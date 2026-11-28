@@ -723,7 +723,8 @@ impl Net {
     }
 
     /// Listens for connections on the local socket `name`, which only programs on this machine
-    /// reach (CLX-480): on Windows the named pipe `\\.\pipe\NAME`, and on Linux and macOS the Unix
+    /// reach (CLX-480): on Windows the named pipe `\\.\pipe\NAME`, which a confined program that
+    /// isn't Calx opens as `\\?\GLOBALROOT\Device\NamedPipe\NAME`, and on Linux and macOS the Unix
     /// socket `/tmp/calx-local-UID/NAME`, in a folder only this user may use, or the path `name`
     /// if it has a `/` in it. A name is 1 to 100 letters, digits, `.`, `-` and `_`. Each
     /// connection is reported as `Accepted`, and is read and written as a TCP one is.

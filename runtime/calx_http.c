@@ -1855,11 +1855,18 @@ static char* find_in(char* p, size_t n, const char* t) {
 /* Opens the connection: 0, or the error. */
 static int l_open(request* r, lconn* c, cx_u64 deadline) {
 #ifdef _WIN32
+    /* By the device's root, as std.net opens it: in a confined program \\.\pipe\ is its container's
+     * own pipes (CLX-484). WaitNamedPipe takes only \\.\pipe\NAME, and there doesn't wait. */
+    static const wchar_t global[] = L"\\\\?\\GLOBALROOT\\Device\\NamedPipe\\";
+    size_t g = sizeof global / sizeof global[0] - 1;
     int k = MultiByteToWideChar(CP_UTF8, 0, r->host, -1, NULL, 0);
-    wchar_t* path = malloc((size_t)(k + 10) * sizeof(wchar_t));
-    if (!path) cx_panic_capacity();
-    wcscpy(path, L"\\\\.\\pipe\\");
-    MultiByteToWideChar(CP_UTF8, 0, r->host, -1, path + 9, k);
+    wchar_t* path = malloc((size_t)k * sizeof(wchar_t) + (g + 1) * sizeof(wchar_t));
+    wchar_t* dot = malloc((size_t)(k + 10) * sizeof(wchar_t));
+    if (!path || !dot) cx_panic_capacity();
+    wcscpy(path, global);
+    MultiByteToWideChar(CP_UTF8, 0, r->host, -1, path + g, k);
+    wcscpy(dot, L"\\\\.\\pipe\\");
+    MultiByteToWideChar(CP_UTF8, 0, r->host, -1, dot + 9, k);
     DWORD access = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
     c->h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
@@ -1868,8 +1875,9 @@ static int l_open(request* r, lconn* c, cx_u64 deadline) {
         if (c->h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
         if (e != ERROR_PIPE_BUSY) break;
-        WaitNamedPipeW(path, 100);
+        if (!WaitNamedPipeW(dot, 100)) Sleep(20);
     }
+    free(dot);
     free(path);
     if (c->h == INVALID_HANDLE_VALUE) {
         r->code = (cx_i32)e;
