@@ -3041,7 +3041,9 @@ $dropall    m->len = 0;
                     break;
                 }
                 if (t->table == TableKind::java) {
-                    s += "    if (!p->heads) return;\n";
+                    // A table never filled has no bins, but may keep its order (CLX-485); one moved
+                    // out of is zeroed, so it has neither.
+                    s += "    if (!p->heads) { cx_jt_forget_order(&p->t); return; }\n";
                     if (!is_copy(slot_type(t))) s += each_slot(t, "p->", "    ", "        " + drop_fn(slot_type(t)) + "(&p->nodes[i].v);\n");
                     s += "    cx_jt_free(&p->t, sizeof(" + jnode(t) + "));\n";
                     break;
@@ -3123,7 +3125,16 @@ $dropall    m->len = 0;
                 }
                 if (t->table == TableKind::java) {
                     // The same bins, trees and order: the arrays as they are, then what they own.
-                    s += "    if (!p->heads) return r;\n    r.t = cx_jt_copy(&p->t, sizeof(" + jnode(t) + "));\n";
+                    // One never filled has no bins, but its order is its own too (CLX-485).
+                    s += "    if (!p->heads) {\n"
+                         "        if (p->order) {\n"
+                         "            cx_usize bytes = (cx_usize)(p->order[1] + 2) * sizeof(cx_i32);\n"
+                         "            r.order = (cx_i32*)cx_alloc(bytes);\n"
+                         "            __builtin_memcpy(r.order, p->order, bytes);\n"
+                         "        }\n"
+                         "        return r;\n"
+                         "    }\n"
+                         "    r.t = cx_jt_copy(&p->t, sizeof(" + jnode(t) + "));\n";
                     if (!is_copy(st)) s += each_slot(t, "p->", "    ", "        r.nodes[i].v = " + copy_fn(st) + "(&p->nodes[i].v);\n");
                     break;
                 }
