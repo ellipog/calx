@@ -1,0 +1,41 @@
+// std.process: a confined `node` starts a child with pipes, and the child starts one of its own,
+// as npm and an agent do. On Windows libuv names a child's pipes \\?\pipe\uv\..., which a
+// confined program makes in its container's own pipes; without that, Node waits forever for a
+// pipe (CLX-484).
+// needs: node
+import std.fs.{make_dir_all, remove_dir_all, separator, temp_dir}
+import std.process.{Command, Confine, confine_supported}
+import std.uuid.{Uuid}
+
+// The child prints 1 + 1 from a node it starts with pipes, as the grandchild's output.
+const SCRIPT: str = #"
+    const cp = require('child_process')
+    const inner = 'const r = require(`child_process`).spawnSync(process.execPath, [`-e`, `console.log(1 + 1)`], {stdio: `pipe`}); console.log(`inner ` + r.stdout.toString().trim())'
+    const p = cp.spawn(process.execPath, ['-e', inner], {stdio: 'pipe'})
+    let out = ''
+    p.stdout.on('data', d => out += d)
+    p.on('close', c => console.log(out.trim() + ', exit ' + c))
+    "#
+
+fn main() {
+    if not confine_supported() {
+        println("inner 2, exit 0")
+        return
+    }
+    // The folder node is really in, past a link to it, as nvm makes.
+    let where = "console.log(require('path').dirname(require('fs').realpathSync(process.execPath)))"
+    let node_dir = Command.new("node").args(["-e", String(where)]).read()!
+    let base = temp_dir()!
+    let box = "{base}{separator()}box"
+    make_dir_all(box)!
+    let name = "calx-test-{Uuid.random().simple()}"
+    let c = Confine.new(name.copy()).write(box.copy()).read(node_dir.copy())
+    let node = "{node_dir}{separator()}node"
+    let said = match Command.new(node).args(["-e", String(SCRIPT)]).dir(box.copy()).confine(c).timeout(60000).output() {
+        ok(o) => if o.status.timed_out { String("timed out") } else { "{o.text().trim()}{o.error_text().trim()}" },
+        err(e) => "failed: {e}",
+    }
+    println(said)                                    // out: inner 2, exit 0
+    Confine.remove(name)!
+    remove_dir_all(base)!
+}

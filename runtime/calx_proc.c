@@ -55,6 +55,7 @@ HRESULT WINAPI CreateAppContainerProfile(PCWSTR name, PCWSTR display, PCWSTR des
                                          DWORD ncaps, PSID* sid);
 HRESULT WINAPI DeleteAppContainerProfile(PCWSTR name);
 HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid);
+HRESULT WINAPI GetAppContainerFolderPath(PCWSTR sid, PWSTR* path);
 #endif
 #ifndef PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
 #define PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES 0x00020009 /* ProcThreadAttributeValue(9, FALSE, TRUE, FALSE) */
@@ -1206,6 +1207,35 @@ static DWORD record_add(const wchar_t* name, wbuf* rec, wchar_t kind, const wcha
  * `mask`, and each folder above it, to pass through. 0, or the step that failed, with its error
  * code in `*e`. */
 enum { G_OK, G_MISSING, G_RECORD, G_ACL };
+
+/* Lets the container `sid` through each folder above `path`, a full path, to pass through: G_OK,
+ * or G_RECORD with the error in `*e`. Each folder above, to the root, which isn't changed: an ACE
+ * there would be for every folder on the drive. One that lets every confinement through, from
+ * `Confine.setup`, needs none of its own, and one Windows won't let this user change, as C:\Users
+ * without it, stays as it is. */
+static int give_above(const wchar_t* name, wbuf* rec, PSID sid, const wchar_t* path, DWORD* e) {
+    wbuf full = {0};
+    w_add(&full, path, wcslen(path));
+    int step = G_OK;
+    BYTE cap_buf[SECURITY_MAX_SID_SIZE];
+    PSID cap = pass_cap(cap_buf);
+    for (;;) {
+        wchar_t* cut = wcsrchr(full.p, L'\\');
+        if (!cut || cut - full.p <= 2) break;
+        *cut = 0;
+        full.len = (size_t)(cut - full.p);
+        if (full.len <= 2) break;
+        if (record_has(rec, L'A', full.p) || lets_pass(full.p, cap) == 1) continue;
+        DWORD ge = grant_here(full.p, sid, PASS_MASK);
+        if (ge == 0 && (*e = record_add(name, rec, L'A', full.p)) != 0) {
+            step = G_RECORD;
+            break;
+        }
+    }
+    w_free(&full);
+    return step;
+}
+
 static int give(const wchar_t* name, wbuf* rec, PSID sid, span p, DWORD mask, DWORD* e) {
     wbuf rel = {0}, full = {0};
     int step = G_OK;
@@ -1231,25 +1261,7 @@ static int give(const wchar_t* name, wbuf* rec, PSID sid, span p, DWORD mask, DW
         step = G_ACL;
         goto done;
     }
-    /* Each folder above, to the root, which isn't changed: an ACE there would be for every folder
-     * on the drive. One that lets every confinement through, from `Confine.setup`, needs none of
-     * its own, and one Windows won't let this user change, as C:\Users without it, stays as it
-     * is. */
-    BYTE cap_buf[SECURITY_MAX_SID_SIZE];
-    PSID cap = pass_cap(cap_buf);
-    for (;;) {
-        wchar_t* cut = wcsrchr(full.p, L'\\');
-        if (!cut || cut - full.p <= 2) break;
-        *cut = 0;
-        full.len = (size_t)(cut - full.p);
-        if (full.len <= 2) break;
-        if (record_has(rec, L'A', full.p) || lets_pass(full.p, cap) == 1) continue;
-        DWORD ge = grant_here(full.p, sid, PASS_MASK);
-        if (ge == 0 && (*e = record_add(name, rec, L'A', full.p)) != 0) {
-            step = G_RECORD;
-            goto done;
-        }
-    }
+    step = give_above(name, rec, sid, full.p, e);
 done:
     w_free(&rel);
     w_free(&full);
@@ -1292,6 +1304,22 @@ static int confine_prepare(const spec* sp, confinement* c) {
     }
     record_read(name.p, &rec);
     int ok = 1;
+    /* Its own folder, in its profile, where its TEMP and LOCALAPPDATA are, is above what it's given
+     * too, for a program that looks at every folder above its own, as npm does above its cache. */
+    wchar_t* sid_text = NULL;
+    wchar_t* own = NULL;
+    if (ConvertSidToStringSidW(sid, &sid_text) && SUCCEEDED(GetAppContainerFolderPath(sid_text, &own)) && own) {
+        DWORD e = 0;
+        if (give_above(name.p, &rec, sid, own, &e) != G_OK) {
+            confine_fail((cx_i32)e, "can't keep in the registry what it was given, for its own folder", NULL, 0);
+            ok = 0;
+        }
+        typedef void(WINAPI * free_fn)(void*);
+        HMODULE ole = LoadLibraryW(L"ole32.dll");
+        free_fn co_free = ole ? (free_fn)(void*)GetProcAddress(ole, "CoTaskMemFree") : NULL;
+        if (co_free) co_free(own);
+    }
+    if (sid_text) LocalFree(sid_text);
     for (int pass = 0; pass < 2 && ok; pass++) {
         span* list = pass ? sp->confine.reads : sp->confine.writes;
         size_t n = pass ? sp->confine.nreads : sp->confine.nwrites;
@@ -1514,6 +1542,321 @@ static int confine_setup_os(int undo) {
         return 0;
     }
     return 1;
+}
+
+/* --- A confined program's pipes (CLX-484) ------------------------------------------------- *
+ *
+ * An AppContainer may make a named pipe only in its own part of the pipes' namespace,
+ * \Device\NamedPipe\Sessions\N\AppContainerNamedObjects\SID, which \\.\pipe\LOCAL\ names for it.
+ * libuv before 1.53, in every Node yet, names a child's stdio pipes \\?\pipe\uv\..., which Windows
+ * refuses with ERROR_ACCESS_DENIED, and libuv takes that for a name in use and tries the next
+ * forever: a confined `node` that starts a child with pipes hangs, and with it npm and most agents.
+ *
+ * So a confined program runs in a logon session of its own, in which \??\pipe, where \\.\pipe\ and
+ * \\?\pipe\ go, is a link to the container's part, and every pipe it and the programs it starts
+ * make or open by name is there. The session is a copy of this user's, as `runas /netonly` makes:
+ * the same user and groups, with credentials for the network that are no one's, so it can't sign
+ * in to a share or a proxy as the user. Windows gives a new session's processes \?? of their own,
+ * the drives of \GLOBAL?? without this user's mapped ones and those `subst` made.
+ *
+ * Starting a program with a token of another session takes a privilege a user hasn't, so the
+ * Secondary Logon service starts this program's own file again in it, with LAUNCH_ARG, as the
+ * launcher. The launcher makes the link, starts the program suspended in the container with the
+ * handles, environment and folder this program gives it, in a section it maps from this one, and
+ * gives this program the process and its thread, so it's started on as any child is: put in its
+ * jobs, pinned and resumed here. The program holds a handle to the link, which lasts while it
+ * runs. Where the service can't be used, as from a service or inside a confinement, the program
+ * starts confined as before, with pipes outside its part refused. */
+
+#define LAUNCH_ARG L"--calx-confine-launch-5c1e"
+
+/* What the launcher is asked for and gives back, at the start of the section, followed by the
+ * container's SID and its capabilities' and the program's file, command line, environment and
+ * folder, each at its offset from the start, 0 for none. */
+typedef struct {
+    cx_u64 std[3];           /* the handles it gets, as this program has them, 0 for none */
+    cx_u64 process, thread;  /* back: the program's, as this program has them */
+    DWORD pid, tid;          /* back */
+    DWORD error;             /* back: 0, or why it couldn't start it */
+    DWORD done;              /* back: 1 once it has answered */
+    DWORD flags;             /* CreateProcess's, but for those the launcher adds */
+    DWORD console;           /* 1 if it shares this program's console */
+    DWORD ncaps;
+    DWORD sids, exe, line, env, dir;
+} launch_req;
+
+typedef LONG(NTAPI* nt_symlink_fn)(PHANDLE, ACCESS_MASK, void*, void*);
+
+/* `v` added to `b` in `base`, 10 or 16. */
+static void w_num(wbuf* b, unsigned long long v, unsigned base) {
+    wchar_t d[24];
+    int m = 0;
+    do {
+        d[m++] = L"0123456789abcdef"[v % base];
+        v /= base;
+    } while (v);
+    while (m) w_push(b, d[--m]);
+}
+
+/* The link \??\pipe to the container's pipes, in this process's session: its handle, or NULL. */
+static HANDLE pipe_link(PSID container) {
+    typedef struct {
+        USHORT len, max;
+        PWSTR p;
+    } ustr;
+    typedef struct {
+        ULONG len;
+        HANDLE root;
+        ustr* name;
+        ULONG attrs;
+        void* sd;
+        void* qos;
+    } oattrs;
+    nt_symlink_fn make = (nt_symlink_fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSymbolicLinkObject");
+    wchar_t* sid = NULL;
+    DWORD session = 0;
+    if (!make || !ConvertSidToStringSidW(container, &sid) || !ProcessIdToSessionId(GetCurrentProcessId(), &session)) {
+        if (sid) LocalFree(sid);
+        return NULL;
+    }
+    wbuf target = {0};
+    const wchar_t* head = L"\\Device\\NamedPipe\\Sessions\\";
+    const wchar_t* mid = L"\\AppContainerNamedObjects\\";
+    w_add(&target, head, wcslen(head));
+    w_num(&target, session, 10);
+    w_add(&target, mid, wcslen(mid));
+    w_add(&target, sid, wcslen(sid));
+    LocalFree(sid);
+    /* This user may do anything with it, which only this launcher needs; a container may only
+     * follow it. */
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)(A;;0x20001;;;WD)(A;;0x20001;;;AC)", SDDL_REVISION_1, &sd, NULL)) {
+        w_free(&target);
+        return NULL;
+    }
+    ustr t = {(USHORT)(target.len * 2), (USHORT)(target.len * 2 + 2), target.p};
+    wchar_t at[] = L"\\??\\pipe";
+    ustr n = {(USHORT)(wcslen(at) * 2), (USHORT)(wcslen(at) * 2 + 2), at};
+    oattrs oa = {sizeof oa, NULL, &n, 0x40 /* OBJ_CASE_INSENSITIVE */, sd, NULL};
+    HANDLE link = NULL;
+    LONG st = make(&link, 0xF0001 /* SYMBOLIC_LINK_ALL_ACCESS */, &oa, &t);
+    LocalFree(sd);
+    w_free(&target);
+    return st < 0 ? NULL : link;
+}
+
+/* The launcher, as the program starts: does what the section asks and exits. */
+static void launch_here(DWORD parent_pid, HANDLE section_there) {
+    HANDLE parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, parent_pid);
+    HANDLE section = NULL;
+    if (!parent || !DuplicateHandle(parent, section_there, GetCurrentProcess(), &section, 0, FALSE, DUPLICATE_SAME_ACCESS)) ExitProcess(GetLastError());
+    launch_req* r = (launch_req*)MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+    if (!r) ExitProcess(GetLastError());
+    BYTE* base = (BYTE*)r;
+    HANDLE std[3] = {NULL, NULL, NULL};
+    HANDLE list[3];
+    DWORD count = 0;
+    DWORD e = 0;
+    for (int i = 0; i < 3 && !e; i++) {
+        if (!r->std[i]) continue;
+        int j = 0;
+        while (j < i && r->std[j] != r->std[i]) j++;
+        if (j < i) {
+            std[i] = std[j];
+            continue;
+        }
+        if (!DuplicateHandle(parent, (HANDLE)(uintptr_t)r->std[i], GetCurrentProcess(), &std[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) e = GetLastError();
+        else list[count++] = std[i];
+    }
+    SECURITY_CAPABILITIES sc;
+    SID_AND_ATTRIBUTES caps[4];
+    memset(&sc, 0, sizeof sc);
+    BYTE* s = base + r->sids;
+    sc.AppContainerSid = (PSID)s;
+    s += GetLengthSid((PSID)s);
+    for (DWORD i = 0; i < r->ncaps && i < 4; i++) {
+        caps[i].Sid = (PSID)s;
+        caps[i].Attributes = SE_GROUP_ENABLED;
+        s += GetLengthSid((PSID)s);
+    }
+    sc.Capabilities = r->ncaps ? caps : NULL;
+    sc.CapabilityCount = r->ncaps < 4 ? r->ncaps : 4;
+    HANDLE link = e ? NULL : pipe_link(sc.AppContainerSid);
+    /* The program shares this program's console, or has one without a window, as it would have
+     * been started from here. */
+    FreeConsole();
+    if (r->console) AttachConsole(parent_pid);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!e) {
+        SIZE_T size = 0;
+        DWORD n = (count ? 1 : 0) + 1;
+        InitializeProcThreadAttributeList(NULL, n, 0, &size);
+        LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)grow(NULL, size);
+        if (!InitializeProcThreadAttributeList(attrs, n, 0, &size) ||
+            (count && !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE), NULL, NULL)) ||
+            !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &sc, sizeof sc, NULL, NULL)) {
+            e = GetLastError();
+        } else {
+            STARTUPINFOEXW si;
+            memset(&si, 0, sizeof si);
+            si.StartupInfo.cb = sizeof si;
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = std[0];
+            si.StartupInfo.hStdOutput = std[1];
+            si.StartupInfo.hStdError = std[2];
+            si.lpAttributeList = attrs;
+            DWORD flags = r->flags | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+            if (!CreateProcessW((wchar_t*)(base + r->exe), (wchar_t*)(base + r->line), NULL, NULL, count > 0, flags,
+                                r->env ? base + r->env : NULL, r->dir ? (wchar_t*)(base + r->dir) : NULL, &si.StartupInfo, &pi)) {
+                e = GetLastError();
+            }
+            DeleteProcThreadAttributeList(attrs);
+        }
+        free(attrs);
+    }
+    if (!e) {
+        HANDLE hp = NULL, ht = NULL, kept = NULL;
+        /* The program keeps the link for as long as it runs, and may only follow it. */
+        if (link) DuplicateHandle(GetCurrentProcess(), link, pi.hProcess, &kept, 0x20001, FALSE, 0);
+        (void)kept;
+        if (!DuplicateHandle(GetCurrentProcess(), pi.hProcess, parent, &hp, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+            !DuplicateHandle(GetCurrentProcess(), pi.hThread, parent, &ht, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            e = GetLastError();
+            TerminateProcess(pi.hProcess, 1);
+        } else {
+            r->process = (cx_u64)(uintptr_t)hp;
+            r->thread = (cx_u64)(uintptr_t)ht;
+            r->pid = pi.dwProcessId;
+            r->tid = pi.dwThreadId;
+        }
+    }
+    r->error = e;
+    r->done = 1;
+    ExitProcess(0);
+}
+
+/* As the program starts: the launcher does its one thing and exits. */
+__attribute__((constructor)) static void launch_at_start(void) {
+    const wchar_t* c = GetCommandLineW();
+    if (*c == L'"') {
+        c++;
+        while (*c && *c != L'"') c++;
+        if (*c) c++;
+    } else {
+        while (*c && *c != L' ' && *c != L'\t') c++;
+    }
+    while (*c == L' ' || *c == L'\t') c++;
+    size_t k = wcslen(LAUNCH_ARG);
+    if (wcsncmp(c, LAUNCH_ARG, k) != 0 || c[k] != L' ') return;
+    wchar_t* end;
+    unsigned long pid = wcstoul(c + k + 1, &end, 10);
+    unsigned long long h = *end == L' ' ? wcstoull(end + 1, &end, 16) : 0;
+    if (!pid || !h || *end) return;
+    launch_here((DWORD)pid, (HANDLE)(uintptr_t)h);
+}
+
+/* Whether the Secondary Logon service has failed to start a launcher in a way that it would
+ * again, so each confined program after starts as before without asking it. */
+static volatile LONG launch_unavailable;
+
+/* Starts the program confined through a launcher, as CreateProcess would, suspended: 1 with `pi`,
+ * or 0 with the error from GetLastError. -1 if there's no launcher to be had, leaving it to
+ * CreateProcess. */
+static int launch_confined(const wchar_t* exe, const wchar_t* line, DWORD flags, const wchar_t* env, const wchar_t* dir, const HANDLE std[3],
+                           const SECURITY_CAPABILITIES* sc, int console, PROCESS_INFORMATION* pi) {
+    if (launch_unavailable) return -1;
+    size_t env_n = 0;
+    if (env) {
+        while (env[env_n] || env[env_n + 1]) env_n++;
+        env_n += 2;
+    }
+    size_t sids_n = GetLengthSid(sc->AppContainerSid);
+    for (DWORD i = 0; i < sc->CapabilityCount; i++) sids_n += GetLengthSid(sc->Capabilities[i].Sid);
+    size_t at = (sizeof(launch_req) + 7) & ~(size_t)7;
+    size_t o_sids = at, o_exe = o_sids + ((sids_n + 7) & ~(size_t)7);
+    size_t o_line = o_exe + (wcslen(exe) + 1) * 2;
+    size_t o_env = o_line + (wcslen(line) + 1) * 2;
+    size_t o_dir = o_env + env_n * 2;
+    size_t total = o_dir + (dir ? (wcslen(dir) + 1) * 2 : 0);
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)((cx_u64)total >> 32), (DWORD)total, NULL);
+    launch_req* r = section ? (launch_req*)MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    if (!r) {
+        DWORD e = GetLastError();
+        if (section) CloseHandle(section);
+        SetLastError(e);
+        return 0;
+    }
+    BYTE* base = (BYTE*)r;
+    memset(r, 0, sizeof *r);
+    for (int i = 0; i < 3; i++) r->std[i] = (cx_u64)(uintptr_t)std[i];
+    r->flags = flags & ~(DWORD)(CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT);
+    r->console = (DWORD)console;
+    r->ncaps = sc->CapabilityCount;
+    BYTE* s = base + o_sids;
+    CopySid((DWORD)sids_n, s, sc->AppContainerSid);
+    s += GetLengthSid(sc->AppContainerSid);
+    for (DWORD i = 0; i < sc->CapabilityCount; i++) {
+        CopySid((DWORD)(base + o_exe - s), s, sc->Capabilities[i].Sid);
+        s += GetLengthSid(sc->Capabilities[i].Sid);
+    }
+    r->sids = (DWORD)o_sids;
+    r->exe = (DWORD)o_exe;
+    memcpy(base + o_exe, exe, (wcslen(exe) + 1) * 2);
+    r->line = (DWORD)o_line;
+    memcpy(base + o_line, line, (wcslen(line) + 1) * 2);
+    if (env) {
+        r->env = (DWORD)o_env;
+        memcpy(base + o_env, env, env_n * 2);
+    }
+    if (dir) {
+        r->dir = (DWORD)o_dir;
+        memcpy(base + o_dir, dir, (wcslen(dir) + 1) * 2);
+    }
+    wchar_t self[32768];
+    DWORD k = GetModuleFileNameW(NULL, self, 32768);
+    wbuf args = {0};
+    w_push(&args, L'"');
+    w_add(&args, self, k < 32768 ? k : 0);
+    w_add(&args, L"\" " LAUNCH_ARG L" ", wcslen(L"\" " LAUNCH_ARG L" "));
+    w_num(&args, GetCurrentProcessId(), 10);
+    w_push(&args, L' ');
+    w_num(&args, (unsigned long long)(uintptr_t)section, 16);
+    /* Its own environment is this one's, since the session's user, as Secondary Logon sees it, has
+     * no profile; and it has no window. */
+    wchar_t* mine = GetEnvironmentStringsW();
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION lpi;
+    int result;
+    if (!k || k >= 32768 ||
+        !CreateProcessWithLogonW(L"calx-confined", L"calx", L"", LOGON_NETCREDENTIALS_ONLY, self, args.p, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                                 mine, dir, &si, &lpi)) {
+        launch_unavailable = 1;
+        result = -1;
+    } else {
+        WaitForSingleObject(lpi.hProcess, INFINITE);
+        CloseHandle(lpi.hThread);
+        CloseHandle(lpi.hProcess);
+        if (!r->done) {
+            result = -1;   /* it couldn't read the section: start it as before */
+        } else if (r->error) {
+            SetLastError(r->error);
+            result = 0;
+        } else {
+            pi->hProcess = (HANDLE)(uintptr_t)r->process;
+            pi->hThread = (HANDLE)(uintptr_t)r->thread;
+            pi->dwProcessId = r->pid;
+            pi->dwThreadId = r->tid;
+            result = 1;
+        }
+    }
+    if (mine) FreeEnvironmentStringsW(mine);
+    w_free(&args);
+    UnmapViewOfFile(r);
+    CloseHandle(section);
+    return result;
 }
 
 /* The handles the child inherits, the job it goes into and the container it's confined to, for
@@ -1973,9 +2316,15 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     }
     PROCESS_INFORMATION pi;
     p->started_ns = cx_clock_ns();
-    BOOL made = CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL,
-                               &si.StartupInfo, &pi);
-    if (!made && job) {
+    /* A confined program starts through a launcher, which leaves it suspended, as it would here
+     * with CREATE_SUSPENDED, for its jobs. */
+    int launched = sc ? launch_confined(exe.p, line.p, flags, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL, child, sc,
+                                        !(flags & CREATE_NO_WINDOW), &pi)
+                      : -1;
+    if (launched >= 0) flags |= CREATE_SUSPENDED;
+    BOOL made = launched >= 0 ? launched : CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL,
+                                                          sp->has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
+    if (!made && job && launched < 0) {
         /* A job this program is in may not allow one inside it: then the child goes without. */
         DWORD e = GetLastError();
         free_attrs(attrs);
@@ -1998,6 +2347,9 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
         goto done;
     }
     if (flags & CREATE_SUSPENDED) {
+        /* One a launcher started goes into the job every child is in here, as the others do as
+         * they're made; a job this program is in that doesn't allow it leaves it without. */
+        if (launched > 0 && job) AssignProcessToJobObject(children_job, pi.hProcess);
         /* Its jobs go inside the one it's in, which Windows 8 allows: the bound one, then its own. */
         if ((pin && !SetProcessAffinityMask(pi.hProcess, pin)) || (sp->bound && !AssignProcessToJobObject(bound_job, pi.hProcess)) ||
             (tree && !AssignProcessToJobObject(tree, pi.hProcess))) {

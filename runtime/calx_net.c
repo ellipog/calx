@@ -1328,14 +1328,21 @@ static cx_u32 net_connect(net* n, const cx_u8* host, cx_usize len, cx_u16 port) 
  * attributes, without FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE would bring. */
 #define PIPE_CLIENT (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
 
-static wchar_t* pipe_path(const char* name) {
+/* The pipe NAME by the path that's \\.\pipe\NAME everywhere: in a confined program, \\.\pipe\ is
+ * its container's own pipes (CLX-484), and the device's root is the same for every program. With
+ * `dot`, \\.\pipe\NAME, which WaitNamedPipe takes. */
+static wchar_t* pipe_path_as(const char* name, int dot) {
+    const wchar_t* head = dot ? L"\\\\.\\pipe\\" : L"\\\\?\\GLOBALROOT\\Device\\NamedPipe\\";
+    size_t h = wcslen(head);
     int k = MultiByteToWideChar(CP_UTF8, 0, name, -1, NULL, 0);
-    wchar_t* w = malloc((size_t)(k + 10) * sizeof(wchar_t));
+    wchar_t* w = malloc((size_t)k * sizeof(wchar_t) + (h + 1) * sizeof(wchar_t));
     if (!w) net_out_of_memory();
-    wcscpy(w, L"\\\\.\\pipe\\");
-    MultiByteToWideChar(CP_UTF8, 0, name, -1, w + 9, k);
+    wcscpy(w, head);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w + h, k);
     return w;
 }
+
+static wchar_t* pipe_path(const char* name) { return pipe_path_as(name, 0); }
 
 /* `s` added to the wide text `b`, of `cap`, from `*len`. */
 static void w_cat(wchar_t** b, size_t* len, size_t* cap, const wchar_t* s) {
@@ -1424,17 +1431,20 @@ static cx_i32 listen_local_os(net* n, const char* name, const char* allow) {
 
 static cx_u32 connect_local_os(net* n, const char* name) {
     wchar_t* path = pipe_path(name);
+    wchar_t* dot = pipe_path_as(name, 1);
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
-    /* Every instance may be busy for a moment, between one client and the next instance. */
+    /* Every instance may be busy for a moment, between one client and the next instance. A
+     * confined program's WaitNamedPipe looks in its own pipes, and doesn't wait. */
     for (int tries = 0; tries < 50; tries++) {
         h = CreateFileW(path, PIPE_CLIENT, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                         NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
         if (e != ERROR_PIPE_BUSY) break;
-        WaitNamedPipeW(path, 100);
+        if (!WaitNamedPipeW(dot, 100)) Sleep(20);
     }
+    free(dot);
     free(path);
     if (h == INVALID_HANDLE_VALUE) {
         net_fail(e == ERROR_FILE_NOT_FOUND || e == ERROR_PIPE_BUSY ? ERR_REFUSED : ERR_OTHER, (cx_i32)e);
