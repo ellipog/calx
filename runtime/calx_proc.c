@@ -1736,6 +1736,20 @@ static void launch_here(DWORD parent_pid, HANDLE section_there) {
     ExitProcess(0);
 }
 
+/* The number in `base`, 10 or 16, at `*c`, which moves past it; 0 if there's none. llvm-mingw's
+ * headers don't declare wcstoull, so it's read here, as w_num writes it. */
+static unsigned long long w_read_num(const wchar_t** c, unsigned base) {
+    unsigned long long v = 0;
+    for (;; (*c)++) {
+        wchar_t d = **c;
+        unsigned digit;
+        if (d >= L'0' && d <= L'9') digit = (unsigned)(d - L'0');
+        else if (base == 16 && d >= L'a' && d <= L'f') digit = (unsigned)(d - L'a') + 10;
+        else return v;
+        v = v * base + digit;
+    }
+}
+
 /* As the program starts: the launcher does its one thing and exits. */
 __attribute__((constructor)) static void launch_at_start(void) {
     const wchar_t* c = GetCommandLineW();
@@ -1749,10 +1763,12 @@ __attribute__((constructor)) static void launch_at_start(void) {
     while (*c == L' ' || *c == L'\t') c++;
     size_t k = wcslen(LAUNCH_ARG);
     if (wcsncmp(c, LAUNCH_ARG, k) != 0 || c[k] != L' ') return;
-    wchar_t* end;
-    unsigned long pid = wcstoul(c + k + 1, &end, 10);
-    unsigned long long h = *end == L' ' ? wcstoull(end + 1, &end, 16) : 0;
-    if (!pid || !h || *end) return;
+    c += k + 1;
+    unsigned long long pid = w_read_num(&c, 10);
+    if (*c != L' ') return;
+    c++;
+    unsigned long long h = w_read_num(&c, 16);
+    if (!pid || pid > 0xffffffffu || !h || *c) return;
     launch_here((DWORD)pid, (HANDLE)(uintptr_t)h);
 }
 
