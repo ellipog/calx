@@ -72,4 +72,15 @@ fn main() {
         s.insert(x)
     }
     println("{s}")    // out: {30, 10, 20}
+
+    // One that keeps its order and never gets a key is freed whole, and so are a copy of it and
+    // one it's moved into.
+    var never = JavaHashMap<String, i32>()
+    never.keep_order()
+    let twin = never.copy()
+    let moved = never
+    println("{moved} {twin} {moved.keeps_order()}")    // out: {} {} true
+    var empty_set = JavaHashSet<i32>()
+    empty_set.keep_order()
+    println("{empty_set.len()}")    // out: 0
 }
