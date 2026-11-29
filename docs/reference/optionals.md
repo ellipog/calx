@@ -68,6 +68,7 @@ fn main() {
 - `?.` on a field that's already an optional gives that optional, not one wrapped twice, and so does a method that gives one back, so `a?.next()?.next()` goes one step at a time and stops at the first `none`. A method that gives nothing back is called or isn't, so `opt?.show()` is a statement.
 - `opt?.method(...)` is `if let v = opt { v.method(...) }`, so the method can look at the value or take it, as a method taking `own self` does, but not change it: change one where it is with `if let v = mut opt { v.method(...) }` ([`if let`](patterns.md#if-let)).
 - Reading a field of an optional without `?.` or unwrapping is an error.
+- So is calling a method of the value on the optional, as `s.len()` for a `String?` `s`. The error says to take the value out first, with `s ?? String()`, `let ... else` or `s?.len()`. It says so too where the optional has a method of that name, `take`, `replace` or `map`, that the call doesn't fit, as in `s.replace("a", "b")`, since an optional's `replace` takes one argument.
 
 ```calx
 struct Player {

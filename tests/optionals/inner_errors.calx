@@ -1,0 +1,36 @@
+// A method of the value called on the optional: the error says the value is to be taken out
+// first, also where the optional has a method of that name of its own (CLX-492).
+
+struct Crate {
+    n: i32
+}
+
+impl Crate {
+    fn grow(self, by: i32) -> i32 {
+        return self.n + by
+    }
+}
+
+fn read_page() -> String? {
+    return some(String("<body></body>"))
+}
+
+fn count(xs: List<i32>?) -> usize {
+    return xs.len()    // error: `xs` is a `List<i32>?`, which has no method `len`; for `List<i32>.len`, take the value out first: `xs ?? List<i32>()`, `let x = xs else { ... }` or `xs?.len()`
+}
+
+fn main() {
+    let page = read_page()
+    _ = page.replace("</body>", "<script></script></body>")    // error: `page` is a `String?`, and `String?.replace` takes one argument; for `String.replace`, take the value out first: `page ?? String()`, `let page = ... else { ... }` or `page?.replace(...)`
+    _ = page.len()    // error: `page` is a `String?`, which has no method `len`; for `String.len`
+    _ = read_page().trim()    // error: this is a `String?`, which has no method `trim`; for `String.trim`, take the value out first: `read_page() ?? String()`, `let x = read_page() else { ... }` or `read_page()?.trim()`
+    let c: Crate? = some(Crate { n: 1 })
+    _ = c.grow(2)    // error: `c` is a `Crate?`, which has no method `grow`; for `Crate.grow`, take the value out first: `c ?? ...`
+    let k: i32? = some(-3)
+    _ = k.abs()    // error: `k` is an `i32?`, which has no method `abs`; for `i32.abs`, take the value out first: `k ?? 0`
+    _ = k.sqrt()    // error: `i32?` has no method `sqrt`
+    let ws: List<i32>? = none
+    _ = ws.map()    // error: `ws` is a `List<i32>?`, and `List<i32>?.map` takes one argument, a closure; for `List<i32>.map`
+    _ = page.take(1)    // error: `take` takes no arguments
+    _ = count(ws)
+}
