@@ -1,0 +1,15 @@
+// Reading the errors of a child whose standard error isn't a pipe is a mistake in the program, so
+// it panics, as reading its output does (CLX-490). Here its errors go with its output, as `2>&1`.
+// The child is this program again, given an argument, which makes it end at once.
+
+import std.env.{args}
+import std.process.{Command, Stdio, current_exe}
+
+fn main() {
+    if args().len() > 0 {
+        return
+    }
+    var c = Command.new(current_exe()).arg("child").stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    let errors = c.read_errors(1000)    // panic: the child's standard error isn't Stdio.Pipe
+    println("{errors.len()} {c.wait().status}")
+}

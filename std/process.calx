@@ -33,6 +33,7 @@ extern "C" {
     fn cx_proc_poll(h: i64) -> i32
     fn cx_proc_line(h: i64, until: u64, wake: bool) -> i64
     fn cx_proc_some(h: i64, until: u64, wake: bool) -> i64
+    fn cx_proc_some_errors(h: i64, until: u64, wake: bool) -> i64
     fn cx_proc_waker(h: i64) -> u64
     fn cx_proc_wake(wh: u64)
     fn cx_proc_wake_on(h: i64, hooks: usize, net: u64) -> bool
@@ -607,6 +608,7 @@ impl Command {
             handle: h,
             input_piped: mode_of(self.in_mode, Stdio.Inherit) == Stdio.Pipe,
             output_piped: mode_of(self.out_mode, Stdio.Inherit) == Stdio.Pipe,
+            errors_piped: mode_of(self.err_mode, Stdio.Inherit) == Stdio.Pipe,
             grouped: self.grouped,
         }
     }
@@ -647,7 +649,7 @@ fn show_word(w: String) {
     print("\"")
 }
 
-/// Wakes a `Child`'s `read_line` or `read` from another thread: the read waiting gives `none` at
+/// Wakes a `Child`'s `read_line`, `read` or `read_errors` from another thread: the read waiting gives `none` at
 /// once, or the next one does if none is waiting, and wakes that come before it are one. It's
 /// `Copy` and `Send`, every copy wakes the same child, and once that has been waited for a wake
 /// does nothing.
@@ -669,6 +671,7 @@ pub struct Child {
     handle: i64,
     input_piped: bool,
     output_piped: bool,
+    errors_piped: bool,
     grouped: bool,
 }
 
@@ -779,6 +782,24 @@ impl Child {
         return take(h, 1, usize.wrap(n))
     }
 
+    /// What has come from its standard error, which is `Stdio.Pipe`, since it was last read, as
+    /// `read` gives its output: waiting at most `ms` milliseconds for something if nothing has,
+    /// and empty if nothing comes in time, a `Waker` woke it first, or its errors have ended. With
+    /// 0 it doesn't wait, but takes what's in the pipe already. What it takes isn't in `wait`'s
+    /// `stderr`. Panics if its standard error isn't a pipe.
+    @track_caller
+    pub fn read_errors(self, ms: u64) -> List<u8> {
+        let h = self.live()
+        if not self.errors_piped {
+            panic("the child's standard error isn't Stdio.Pipe")
+        }
+        let n = unsafe { cx_proc_some_errors(h, deadline(ms), true) }
+        if n < 0 {
+            return List<u8>()
+        }
+        return take(h, 2, usize.wrap(n))
+    }
+
     /// Whether its standard output has ended and all of it has been read, so `read_line` and
     /// `read` won't give anything more.
     @track_caller
@@ -787,7 +808,7 @@ impl Child {
         return unsafe { cx_proc_some(h, 1, false) } == -2
     }
 
-    /// A `Waker` another thread can wake `read_line` and `read` with, so a thread that waits for
+    /// A `Waker` another thread can wake `read_line`, `read` and `read_errors` with, so a thread that waits for
     /// the child's output can also write to it what other threads queue, as soon as they do: the
     /// read waiting gives `none` at a wake, rather than at its timeout. Panics if the system can't
     /// make one, as when the program has run out of file descriptors.
@@ -803,8 +824,9 @@ impl Child {
     /// Wakes `waker`'s `Net` each time something comes from the child, so a loop waiting on a
     /// server's `next_event`, or a `Net`'s `poll`, hears of it then, rather than at the wait's
     /// timeout, as Python's `selectors` hears of a pipe: output, which `read_line(0)` or `read(0)`
-    /// takes, the output's end, its errors, room in its input, and its exit, which `try_wait`
-    /// says. It wakes it at once if output is waiting, the output has ended or it has exited.
+    /// takes, the output's end, its errors, which `read_errors(0)` takes, room in its input, and
+    /// its exit, which `try_wait` says. It wakes it at once if output or errors are waiting, the
+    /// output has ended or it has exited.
     /// Wakes that come before a poll are one, so after one the loop reads until there's nothing.
     /// A later call wakes the `Net` it's given instead. Panics if the system won't watch the
     /// child's pipes, as when it's out of memory for them.
