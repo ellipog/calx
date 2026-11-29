@@ -1,0 +1,41 @@
+// Temporary probe for CLX-487: a confined git in a folder under the temporary folder, as
+// tests/std/process_confine_git.calx runs it. PROBE_HELPER is tools/probe_cwd.c, built.
+import std.env.{variable}
+import std.fs.{make_dir_all, separator, temp_dir}
+import std.path.{parent_dir}
+import std.process.{Command, Confine, current_exe}
+import std.uuid.{Uuid}
+
+fn show(cmd: Command) {
+    match cmd.output() {
+        ok(o) => println("status {o.status.code}\n{o.text()}{o.error_text()}"),
+        err(e) => println("failed: {e}"),
+    }
+}
+
+fn main() {
+    if not Confine.is_set_up() {
+        Confine.setup()!
+    }
+    println("set up: {Confine.is_set_up()}")
+    let s = separator()
+    let tmp = temp_dir()!
+    println("temp: {tmp}")
+    let base = "{tmp}{s}calx-git-{Uuid.random().simple()}"
+    make_dir_all(base)!
+    let helper = variable("PROBE_HELPER") ?? String()
+    let name = "calx-probe-{Uuid.random().simple()}"
+    let exe_dir = parent_dir(current_exe()) ?? String(".")
+    let c = Confine.new(name.copy()).write(base.copy()).read(exe_dir).read(parent_dir(helper) ?? String(".")).internet(true)
+    println("=== helper")
+    show(Command.new(helper.copy()).dir(base.copy()).confine(c.copy()))
+    println("=== git init")
+    show(Command.new("git").args(["init", "-q", "made"]).dir(base.copy()).confine(c.copy()).env("HOME", base.copy()).env("GIT_TRACE", "1"))
+    println("=== helper in D:")
+    let d = "D:\\calx-probe-{Uuid.random().simple()}"
+    make_dir_all(d)!
+    let c2 = Confine.new(name.copy()).write(d.copy()).read(parent_dir(helper) ?? String("."))
+    show(Command.new(helper.copy()).dir(d.copy()).confine(c2.copy()))
+    show(Command.new("git").args(["init", "-q", "made"]).dir(d.copy()).confine(c2).env("HOME", d.copy()))
+    Confine.remove(name)!
+}
