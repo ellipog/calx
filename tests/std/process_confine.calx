@@ -42,10 +42,17 @@ fn child(a: List<String>) {
             err(e) => "failed: {e}",
         })
     } else if what == "nul" {
-        println(match write_text("NUL", "") {
-            ok => "ok",
-            err(_) => "denied",
-        })
+        // The null device, to write and to read, as git opens it as it starts.
+        let nul = if os() == "windows" { "NUL" } else { "/dev/null" }
+        let wrote = match write_text(nul, "thrown away") {
+            ok => true,
+            err(_) => false,
+        }
+        let read = match read_text(nul) {
+            ok(t) => t == some(String()) or t == none,
+            err(_) => false,
+        }
+        println(if wrote and read { "ok" } else { "denied" })
     } else if what == "get" {
         println(match fetch(a[1], 20000) {
             ok(r) => if r.status == 200 { String("ok") } else { "status {r.status}" },
@@ -120,13 +127,11 @@ fn main() {
     }
     println("lists another drive: {other}")                            // out: lists another drive: denied
     println("its programs: {run(c, "nest", home())}")                  // out: its programs: denied
-    // Git for Windows opens NUL as it starts, which Windows Server 2025 keeps from an AppContainer.
-    let git = if os() == "windows" and run(c, "nul", "") == "denied" {
-        String("ok")
-    } else {
-        run(c, "git", "")
-    }
-    println("runs git: {git}")                                         // out: runs git: ok
+    // Git for Windows opens NUL as it starts, which some machines' NUL keeps from a container, as
+    // GitHub's Windows runners' does, until a confined start from an administrator or
+    // `Confine.setup` lets containers in (CLX-487).
+    println("opens the null device: {run(c, "nul", "")}")              // out: opens the null device: ok
+    println("runs git: {run(c, "git", "")}")                           // out: runs git: ok
     println("offline: {run(c, "get", "https://example.com/")}")        // out: offline: failed
     let online = c.internet(true)
     println("online: {run(online, "get", "https://example.com/")}")    // out: online: ok
