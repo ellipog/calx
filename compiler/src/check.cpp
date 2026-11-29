@@ -11800,6 +11800,79 @@ private:
         return k->kind == TypeKind::string ? nullptr : k;
     }
 
+    // Whether a call on a value of `t` reaches a method named `m`: one of its impls' or its
+    // interfaces', or one of its own, as `builtin_method` and `prim_method` read them.
+    bool has_method(Type* t, Name m) {
+        if (is_bad(t)) return false;
+        Member mem = lookup(t, m);
+        if (mem.fn) {
+            return !mem.ambiguous && mem.fn->is_method && member_visible(mem) && prop_of(mem.iface) < 0 &&
+                   operator_of(mem.iface) < 0 && !indexing(mem.iface);
+        }
+        std::string_view n = text(m);
+        switch (t->kind) {
+            case TypeKind::string:
+                return own_name(T.str, n) != nullptr || n == "push" || n == "push_str" || n == "clear" || n == "reserve" ||
+                       n == "truncate";
+            case TypeKind::str: case TypeKind::list: case TypeKind::array: return own_name(t, n) != nullptr;
+            case TypeKind::int_: case TypeKind::float_: {
+                int args = 0;
+                Type* arg_type = nullptr;
+                return prim_of(t, n, args, arg_type) != PrimMethod::none;
+            }
+            default: return false;
+        }
+    }
+
+    // A value of `t` for `??` to give when there's none, as an optional's errors write it.
+    static std::string default_text(const Type* t) {
+        switch (t->kind) {
+            case TypeKind::string: return "String()";
+            case TypeKind::str: return "\"\"";
+            case TypeKind::int_: return "0";
+            case TypeKind::float_: return "0.0";
+            case TypeKind::bool_: return "false";
+            case TypeKind::list:
+                if (t->arena_list || t->boxed || t->shared || t->heap) return "...";
+                return std::string(t->name) + "()";
+            case TypeKind::map: case TypeKind::set:
+                return t->table == TableKind::native ? std::string(t->name) + "()" : "...";
+            default: return "...";
+        }
+    }
+
+    // A call on an optional of a method it hasn't, or of one of its own, `take`, `replace` or
+    // `map`, that the arguments don't fit, when the value's type has a method of that name: the
+    // slip is calling it on the optional, so the error says to take the value out first (CLX-492,
+    // CLX-461). `own` is what the optional's own method takes, or empty when it has none. False,
+    // with nothing said, when the value's type has no such method either.
+    bool optional_slip(Expr* e, Type* recv, std::string_view own) {
+        Name m = e->callee->member;
+        Type* inner = recv->elem;
+        if (!has_method(inner, m)) return false;
+        if (Item* f = lookup(inner, m).fn) use_item(f);  // so it isn't "never used" on top of this
+        Expr* lhs = e->callee->lhs;
+        // The optional as written, if it's short, as in `page ?? String()`.
+        std::string r = span_source(lhs->span);
+        if (r.size() > 40 || r.find('\n') != std::string::npos) r = place_text(lhs);
+        bool place = lhs->kind == ExprKind::name || lhs->kind == ExprKind::self || lhs->kind == ExprKind::field ||
+                     lhs->kind == ExprKind::index;
+        std::string method(text(m));
+        std::string msg = (place ? q(r) + " is " : std::string("this is ")) + a_type(recv);
+        msg += own.empty() ? ", which has no method " + q(method)
+                           : ", and " + q(std::string(recv->name) + "." + method) + " takes " + std::string(own);
+        // A `let` of its own takes the value out where it's declared; anything else, into a name.
+        const Local* l = lhs->kind == ExprKind::name && lhs->ref == Ref::local ? lhs->local : nullptr;
+        bool declared = l && !l->is_param && !l->is_var && !l->is_loop_var && !l->is_part_view;
+        msg += "; for " + q(std::string(inner->name) + "." + method) + ", take the value out first: " +
+               q(r + " ?? " + default_text(inner)) + ", " +
+               q(declared ? "let " + r + " = ... else { ... }" : "let x = " + r + " else { ... }") + " or " +
+               q(r + "?." + method + (e->args.empty() ? "()" : "(...)"));
+        error(own.empty() ? e->callee->span : e->span, msg);
+        check_args(e);
+        return true;
+    }
+
     // The methods of `String`, `List<T>`, `Map<K, V>` and `Set<T>`.
     Type* builtin_method(Expr* e, Type* recv) {
         std::string_view m = text(e->callee->member);
@@ -12101,6 +12174,7 @@ private:
             }
         }
         if (b == BMethod::none) {
+            if (recv->kind == TypeKind::optional && optional_slip(e, recv, "")) return T.error;
             bool is_text = recv->kind == TypeKind::string || recv->kind == TypeKind::str;
             error(e->callee->span, name_of(recv) + " has no method " + q(m) +
                                        (recv->kind == TypeKind::deque       ? deque_hint(m)
@@ -12114,6 +12188,9 @@ private:
         }
         e->bmethod = b;
         if (e->args.size() != params.size()) {
+            if (recv->kind == TypeKind::optional && optional_slip(e, recv, params.empty() ? "no arguments" : "one argument")) {
+                return T.error;
+            }
             error(e->span, q(m) + " takes " +
                                (params.empty() ? std::string("no arguments")
                                                : params.size() == 1 ? std::string("one argument")
@@ -12442,6 +12519,7 @@ private:
     Type* optional_map(Expr* e, Type* recv) {
         e->bmethod = BMethod::opt_map;
         if (e->args.size() != 1) {
+            if (optional_slip(e, recv, "one argument, a closure")) return T.error;
             error(e->span, "`map` takes one argument, a closure, as in " + q("opt.map(|x| x * 2)"));
             check_args(e);
             return T.error;
@@ -12617,12 +12695,12 @@ private:
         return result;
     }
 
-    Type* prim_method(Expr* e, Type* recv) {
-        std::string_view m = text(e->callee->member);
-        e->call = CallKind::prim_method;
+    // The method `m` of the number `recv`, with how many arguments it takes and their type, or
+    // `none`.
+    PrimMethod prim_of(Type* recv, std::string_view m, int& args, Type*& arg_type) const {
         PrimMethod pm = PrimMethod::none;
-        int args = 0;
-        Type* arg_type = recv;
+        args = 0;
+        arg_type = recv;
         bool num = is_numeric(recv);
         if (m == "abs" && num) pm = PrimMethod::abs;
         else if (m == "min" && num) pm = PrimMethod::min, args = 1;
@@ -12656,6 +12734,15 @@ private:
         else if (m == "leading_zeros" && is_int(recv)) pm = PrimMethod::leading_zeros;
         else if (m == "count_ones" && is_int(recv)) pm = PrimMethod::count_ones;
         else if (m == "widening_mul" && is_int(recv) && !recv->is_signed && !recv->is_usize) pm = PrimMethod::widening_mul, args = 1;
+        return pm;
+    }
+
+    Type* prim_method(Expr* e, Type* recv) {
+        std::string_view m = text(e->callee->member);
+        e->call = CallKind::prim_method;
+        int args = 0;
+        Type* arg_type = recv;
+        PrimMethod pm = prim_of(recv, m, args, arg_type);
         if (pm == PrimMethod::none) {
             std::string hint;
             if (m == "widening_mul" && is_int(recv))
