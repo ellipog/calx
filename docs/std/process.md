@@ -122,10 +122,11 @@ fn main() {
 | `child.read_line(ms: u64) -> String?` | The next line of its output, without `\n` or `\r\n`, waiting at most `ms` milliseconds. `none` if it doesn't come in time, a `Waker` woke it first, or the output has ended. The last line needn't end with a line break. With 0 it doesn't wait, but takes what's in the pipe already, as a read of a nonblocking pipe in Python does |
 | `child.wait_for_line(text: String, ms: u64) -> String?` | Reads lines until one has `text` in it, and gives it, waiting at most `ms` milliseconds in all: a server's "Done" line, say. The lines before it are dropped |
 | `child.read(ms: u64) -> List<u8>` | What has come from its output since the last read, waiting at most `ms` milliseconds if nothing has. Empty at the end, if nothing comes in time, or if a `Waker` woke it first. With 0, what's in the pipe already, without waiting |
+| `child.read_errors(ms: u64) -> List<u8>` | What has come from its standard error since the last read, as `read` gives its output. What it takes isn't in `wait`'s `stderr` ([below](#reading-its-errors-as-they-come)) |
 | `child.ended() -> bool` | Whether its output has ended and all of it has been read |
-| `child.waker() -> Waker` | A `Waker` another thread can call `wake()` on, so the `read_line` or `read` waiting gives `none` or nothing at once ([below](#waking-a-read)). `wait_for_line` doesn't stop for it. Panics if the system can't make one, as when the program is out of file descriptors |
+| `child.waker() -> Waker` | A `Waker` another thread can call `wake()` on, so the `read_line`, `read` or `read_errors` waiting gives `none` or nothing at once ([below](#waking-a-read)). `wait_for_line` doesn't stop for it. Panics if the system can't make one, as when the program is out of file descriptors |
 | `Waker` | Wakes one child's reads, from any thread. It can be copied and sent to other threads, and once the child has been waited for a wake does nothing |
-| `child.wake_on(waker: std.net.Waker)` | Wakes the `Net` of a [`std.net.Waker`](net.md), such as a server's, each time output or errors come, as its output ends and as it exits, and at once if output is waiting, the output has ended or it has exited ([below](#waking-a-servers-loop)). Panics if the system won't watch its pipes |
+| `child.wake_on(waker: std.net.Waker)` | Wakes the `Net` of a [`std.net.Waker`](net.md), such as a server's, each time output or errors come, as its output ends and as it exits, and at once if output or errors are waiting, the output has ended or it has exited ([below](#waking-a-servers-loop)). Panics if the system won't watch its pipes |
 | `child.try_wait() -> Status?` | How it ended, if it has, without waiting |
 | `child.wait_timeout(ms: u64) -> Status?` | How it ended, waiting at most `ms` milliseconds for it to, reading its output meanwhile: Python's `p.wait(timeout=...)`. `none` if it's still running |
 | `child.kill()` | Kills it, if it's running, without letting it clean up |
@@ -134,9 +135,44 @@ fn main() {
 | `unsafe child.usage() -> Usage` | What it has used so far, as the system says while it runs: see [What it used](#what-it-used) |
 | `child.wait() -> Output` | Ends its input, waits for it, and gives how it ended with what it wrote that wasn't read. Panics if it was waited for already |
 
-Reading its output panics if the output isn't `Stdio.Pipe`, and writing panics if the input isn't.
+Reading its output panics if the output isn't `Stdio.Pipe`, reading its errors panics if its standard error isn't, and writing panics if the input isn't.
 
 A loop that watches many programs at once reads each with `read_line(0)` or `read(0)`, which take what each has written without waiting for more, so none of them stops on a full pipe while the loop is busy with the others.
+
+### Reading its errors as they come
+
+With `stderr(Stdio.Pipe)`, a child keeps what it writes to its standard error until `wait`, which for a program that runs for days grows without end. `read_errors` takes what has come so far, so a reader can keep only the last few KB, to show if the program fails:
+
+```calx
+import std.env.{args}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.text.utf8.{decode_lossy}
+
+fn main() {
+    if args().len() > 0 {
+        for i in 0..1000 {
+            eprintln("warning {i}")
+        }
+        eprintln("can't open the config")
+        exit(1)
+    }
+    var child = Command.new(current_exe()).arg("child").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+    var tail = List<u8>()
+    while not child.ended() {
+        _ = child.read(100)
+        tail.extend(child.read_errors(0))
+        if tail.len() > 200 {
+            tail = tail[tail.len() - 200..]
+        }
+    }
+    let out = child.wait()
+    tail.extend(out.stderr)
+    let lines = decode_lossy(tail, 0, tail.len()).trim().lines()
+    println("{out.status}: {lines[lines.len() - 1]}")    // out: exited with status 1: can't open the config
+}
+```
+
+What `read_errors` has taken isn't in `wait`'s `stderr`, which has only the rest. The child's `Waker` wakes a `read_errors` that's waiting, as it wakes `read`.
 
 ### Waking a read
 

@@ -4356,10 +4356,10 @@ static cx_i64 line_of(proc* p, cx_u64 until, cx_bool wake) {
     }
 }
 
-/* Waits until some output has come: how much, -1 if `until` came first, -2 at the end, and with
- * `wake`, -3 once a wake has come and nothing else has. */
-static cx_i64 some_of(proc* p, cx_u64 until, cx_bool wake) {
-    stream* s = &p->s[1];
+/* Waits until some of stream 1 or 2, its output or its errors, has come: how much, -1 if `until`
+ * came first, -2 at the end, and with `wake`, -3 once a wake has come and nothing else has. */
+static cx_i64 some_of(proc* p, int i, cx_u64 until, cx_bool wake) {
+    stream* s = &p->s[i];
     for (;;) {
         if (s->b.len > s->b.start) return (cx_i64)(s->b.len - s->b.start);
         if (ended(s)) return -2;
@@ -4388,7 +4388,16 @@ cx_i64 cx_proc_line(cx_i64 h, cx_u64 until, cx_bool wake) {
 cx_i64 cx_proc_some(cx_i64 h, cx_u64 until, cx_bool wake) {
     proc* p = P(h);
     p->reading = wake;
-    cx_i64 r = some_of(p, until, wake);
+    cx_i64 r = some_of(p, 1, until, wake);
+    p->reading = 0;
+    return r;
+}
+
+/* `read_errors` (CLX-490): as `read`, from its errors. */
+cx_i64 cx_proc_some_errors(cx_i64 h, cx_u64 until, cx_bool wake) {
+    proc* p = P(h);
+    p->reading = wake;
+    cx_i64 r = some_of(p, 2, until, wake);
     p->reading = 0;
     return r;
 }
@@ -4599,9 +4608,10 @@ cx_bool cx_proc_wake_on(cx_i64 h, cx_usize hooks, cx_u64 net) {
     }
     int exited = p->exited;
 #endif
-    /* What came before: output that wasn't read, its end, or the exit. */
+    /* What came before: output or errors that weren't read, the output's end, or the exit. */
     stream* out = &p->s[1];
-    if (out->b.len > out->b.start || (out->piped && ended(out)) || exited) k->wake(net);
+    stream* err = &p->s[2];
+    if (out->b.len > out->b.start || err->b.len > err->b.start || (out->piped && ended(out)) || exited) k->wake(net);
     return 1;
 }
 
