@@ -1166,6 +1166,110 @@ static DWORD revoke(const wchar_t* path, PSID sid, int tree) {
     return e;
 }
 
+/* --- NUL (CLX-487) ------------------------------------------------------------------------ *
+ *
+ * Windows lets every AppContainer read and write NUL, \Device\Null, with an ACE for ALL
+ * APPLICATION PACKAGES and one for ALL RESTRICTED APPLICATION PACKAGES. Some machines' NUL hasn't
+ * them, as GitHub's Windows Server 2025 runners', and there a confined program can't open it: nor
+ * can git, which opens it as it starts, nor this runtime, for a child's stream that goes nowhere.
+ * Only an administrator may change it, and a device keeps its DACL only until Windows restarts, so
+ * `Confine.setup` puts them back, and so does a confined start from an administrator, as CI's
+ * runners are. They're the ACEs Windows gives it, letting a container write what's thrown away and
+ * read nothing. */
+
+/* What Windows lets containers do with NUL: read, write, and read and write its attributes. */
+#define NUL_MASK 0x1201bf
+
+/* The DACL of the open NUL `h`, for nul_ok and nul_let; NULL if it can't be read. */
+static PSECURITY_DESCRIPTOR nul_dacl(HANDLE h, PACL* acl) {
+    DWORD need = 0;
+    GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, NULL, 0, &need);
+    if (!need) return NULL;
+    PSECURITY_DESCRIPTOR sd = grow(NULL, need);
+    BOOL present = FALSE, defaulted = FALSE;
+    if (!GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd, need, &need) || !GetSecurityDescriptorDacl(sd, &present, acl, &defaulted)) {
+        free(sd);
+        return NULL;
+    }
+    if (!present) *acl = NULL;
+    return sd;
+}
+
+/* ALL APPLICATION PACKAGES, S-1-15-2-1, or ALL RESTRICTED APPLICATION PACKAGES, S-1-15-2-2. */
+static PSID packages_sid(BYTE buf[SECURITY_MAX_SID_SIZE], DWORD which) {
+    SID_IDENTIFIER_AUTHORITY app = {{0, 0, 0, 0, 0, 15}};
+    InitializeSid((PSID)buf, &app, 2);
+    *GetSidSubAuthority((PSID)buf, 0) = 2;
+    *GetSidSubAuthority((PSID)buf, 1) = which;
+    return (PSID)buf;
+}
+
+/* Whether NUL lets every container read and write it. One whose DACL can't be read, as from
+ * inside a confinement, counts as letting them. */
+static int nul_ok(void) {
+    HANDLE h = CreateFileW(L"\\\\.\\NUL", READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    PACL acl = NULL;
+    PSECURITY_DESCRIPTOR sd = nul_dacl(h, &acl);
+    CloseHandle(h);
+    if (!sd) return 1;
+    BYTE buf[SECURITY_MAX_SID_SIZE];
+    int ok = !acl || has_ace(acl, packages_sid(buf, 1), FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0);
+    free(sd);
+    return ok;
+}
+
+/* Gives NUL the ACEs Windows gives it for containers, those it hasn't: 0, or the error, as
+ * ERROR_ACCESS_DENIED for a user who isn't an administrator. */
+static DWORD nul_let(void) {
+    HANDLE h = CreateFileW(L"\\\\.\\NUL", READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    PACL old = NULL;
+    PSECURITY_DESCRIPTOR sd = nul_dacl(h, &old);
+    DWORD e = sd ? 0 : GetLastError();
+    if (sd && old) {
+        BYTE all[SECURITY_MAX_SID_SIZE], restricted[SECURITY_MAX_SID_SIZE];
+        PSID add[2] = {packages_sid(all, 1), packages_sid(restricted, 2)};
+        ACL_SIZE_INFORMATION info;
+        GetAclInformation(old, &info, sizeof info, AclSizeInformation);
+        DWORD size = info.AclBytesInUse + 2 * (sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(add[0]));
+        PACL acl = grow(NULL, size);
+        InitializeAcl(acl, size, ACL_REVISION);
+        for (DWORD i = 0; i < old->AceCount; i++) {
+            ACE_HEADER* a;
+            if (GetAce(old, i, (void**)&a)) AddAce(acl, ACL_REVISION, MAXDWORD, a, a->AceSize);
+        }
+        int changed = 0;
+        for (int i = 0; i < 2; i++) {
+            if (has_ace(old, add[i], NUL_MASK, 0)) continue;
+            AddAccessAllowedAce(acl, ACL_REVISION, NUL_MASK, add[i]);
+            changed = 1;
+        }
+        if (changed) {
+            SECURITY_DESCRIPTOR next;
+            InitializeSecurityDescriptor(&next, SECURITY_DESCRIPTOR_REVISION);
+            SetSecurityDescriptorDacl(&next, TRUE, acl, FALSE);
+            if (!SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, &next)) e = GetLastError();
+        }
+        free(acl);
+    }
+    if (sd) free(sd);
+    CloseHandle(h);
+    return e;
+}
+
+/* Before the first confined start: NUL lets containers in, if it didn't and this program may
+ * change it. */
+static INIT_ONCE nul_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK nul_check(PINIT_ONCE once, void* param, void** ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    if (!nul_ok()) nul_let();
+    return TRUE;
+}
+
 /* The paths granted to the confinement `name`, as the registry keeps them: a REG_MULTI_SZ whose
  * entries are 'T' and a given path, or 'A' and a folder above one. */
 static void record_read(const wchar_t* name, wbuf* out) {
@@ -1294,6 +1398,7 @@ static int confine_prepare(const spec* sp, confinement* c) {
         confine_fail(0, "a confinement's name is 1 to 64 letters, digits, '.', '-' and '_'", NULL, 0);
         return 0;
     }
+    InitOnceExecuteOnce(&nul_once, nul_check, NULL, NULL);
     wbuf name = {0}, rec = {0};
     confine_name(sp, &name);
     PSID sid = container_sid(name.p, 1);
@@ -1422,7 +1527,8 @@ static int confine_remove_os(span n) {
  * `main`, and exits with 0 or the error. What it does is always the same, so a program that runs
  * it so can make it do nothing else. Each ACE goes on with SetFileSecurity, which doesn't go
  * through what's under the folder, as SetNamedSecurityInfo, and icacls with it, would: for C:\,
- * the whole drive. */
+ * the whole drive. The setup also lets containers open NUL, where they can't (CLX-487), which
+ * lasts until Windows restarts; undoing it leaves NUL as it is, as Windows has it. */
 
 #define SETUP_ARG L"--calx-confine-setup-5c1e"
 
@@ -1447,7 +1553,7 @@ static int setup_done(int undo) {
     BYTE buf[SECURITY_MAX_SID_SIZE];
     PSID cap = pass_cap(buf);
     setup_folders(&f);
-    int done = 1;
+    int done = undo || nul_ok();
     for (size_t i = 0; i < f.len && done; i += wcslen(f.p + i) + 1) {
         int lets = lets_pass(f.p + i, cap);
         if (lets >= 0) done = undo ? lets == 0 : lets == 1;
@@ -1462,7 +1568,7 @@ static DWORD setup_here(int undo) {
     BYTE buf[SECURITY_MAX_SID_SIZE];
     PSID cap = pass_cap(buf);
     setup_folders(&f);
-    DWORD first = 0;
+    DWORD first = undo || nul_ok() ? 0 : nul_let();
     for (size_t i = 0; i < f.len; i += wcslen(f.p + i) + 1) {
         int lets = lets_pass(f.p + i, cap);
         if (lets < 0 || lets == !undo) continue;
@@ -1538,7 +1644,11 @@ static int confine_setup_os(int undo) {
         }
     }
     if (!setup_done(undo)) {
-        confine_fail((cx_i32)e, undo ? "can't take the setup back off C:\\ and C:\\Users" : "can't let confinements through C:\\ and C:\\Users", NULL, 0);
+        confine_fail((cx_i32)e,
+                     undo        ? "can't take the setup back off C:\\ and C:\\Users"
+                     : nul_ok()  ? "can't let confinements through C:\\ and C:\\Users"
+                                 : "can't let confinements open NUL",
+                     NULL, 0);
         return 0;
     }
     return 1;

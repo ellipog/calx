@@ -283,16 +283,18 @@ impl Confine {
     /// and `C:\Users` (CLX-482). It's once for the machine, and lasts until `undo_setup`. Each
     /// fixed drive's root and the folder the users' homes are in get an ACE for a capability every
     /// confinement has, which lets it read the folder's attributes and pass through it, but not
-    /// list or read what's in it. Only an administrator may change them, so a program that isn't
-    /// one runs itself again as one, and Windows asks for consent. Elsewhere there's nothing to set
-    /// up, so it does nothing.
+    /// list or read what's in it. Where `NUL` doesn't let containers open it, as Windows does, it
+    /// gives `NUL` the ACEs Windows gives it, which last until Windows restarts (CLX-487). Only an
+    /// administrator may change them, so a program that isn't one runs itself again as one, and
+    /// Windows asks for consent. Elsewhere there's nothing to set up, so it does nothing.
     pub fn setup() ! ProcessError {
         if not unsafe { cx_proc_confine_setup(false) } {
             fail ProcessError.Unconfined(result())
         }
     }
 
-    /// Takes back what `setup` did, as an administrator, as it does.
+    /// Takes back what `setup` did to the folders, as an administrator, as it does. `NUL` stays
+    /// as it is.
     pub fn undo_setup() ! ProcessError {
         if not unsafe { cx_proc_confine_setup(true) } {
             fail ProcessError.Unconfined(result())
@@ -300,7 +302,7 @@ impl Confine {
     }
 
     /// Whether the machine has what `setup` does: on Windows, whether each folder it changes has
-    /// the ACE; elsewhere always.
+    /// the ACE and `NUL` lets containers open it; elsewhere always.
     pub fn is_set_up() -> bool {
         return unsafe { cx_proc_confine_ready() }
     }
