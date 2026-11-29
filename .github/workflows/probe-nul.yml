@@ -16,32 +16,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          [System.Environment]::OSVersion.VersionString
-          git --version
           $d = "C:\probe"
           New-Item -ItemType Directory -Force $d | Out-Null
           gh release download nightly --repo $env:GITHUB_REPOSITORY --pattern "calx-*-nightly.202611282301-windows-x64.zip" --dir $d
           Expand-Archive (Get-ChildItem "$d\*.zip")[0].FullName -DestinationPath "$d\calx"
-          $calx = (Get-ChildItem -Recurse "$d\calx" -Filter calx.exe)[0].FullName
-          & $calx --version
-          & $calx build tools/probe_nul.calx -o "$d\probe.exe"
-          Write-Host "=== elevated, runner's git"
-          & "$d\probe.exe"
-          Invoke-WebRequest "https://github.com/git-for-windows/git/releases/download/v2.46.0.windows.1/MinGit-2.46.0-64-bit.zip" -OutFile "$d\mingit.zip"
-          Expand-Archive "$d\mingit.zip" -DestinationPath "$d\mingit"
-          Write-Host "=== elevated, git 2.46.0"
-          $old = $env:PATH
-          $env:PATH = "$d\mingit\cmd;$old"
-          $env:PROBE_READ = "$d\mingit"
-          & "$d\probe.exe"
-          $env:PATH = $old
-          Remove-Item Env:PROBE_READ
-          Write-Host "=== not elevated, another user, runner's git"
-          $pw = "Pr0be-" + [guid]::NewGuid().ToString("N")
-          net user probeuser $pw /add | Out-Null
-          icacls $d /grant "probeuser:(OI)(CI)F" | Out-Null
-          $cred = New-Object System.Management.Automation.PSCredential("probeuser", (ConvertTo-SecureString $pw -AsPlainText -Force))
-          $p = Start-Process -FilePath "$d\probe.exe" -Credential $cred -WorkingDirectory $d -RedirectStandardOutput "$d\out.txt" -RedirectStandardError "$d\err.txt" -LoadUserProfile -Wait -PassThru
-          "exit $($p.ExitCode)"
-          Get-Content "$d\out.txt"
-          Get-Content "$d\err.txt"
+          $clang = (Get-ChildItem -Recurse "$d\calx" -Filter clang.exe)[0].FullName
+          $p = "C:\probe2"
+          New-Item -ItemType Directory -Force $p | Out-Null
+          icacls $p /grant "*S-1-15-2-1:(OI)(CI)F" | Out-Null
+          & $clang --target=x86_64-w64-mingw32 -municode -O1 tools/probe_nul.c -o "$p\probe.exe" -luserenv -ladvapi32
+          & "$p\probe.exe"
+          Write-Host "=== whoami"
+          whoami /groups /fo list | Select-String "Label|Mandatory"
+          Get-Service seclogon | Format-List Name,Status,StartType
