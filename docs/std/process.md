@@ -295,6 +295,7 @@ fn main() {
 
 - **`stop` and `kill_tree` panic** unless it was started with `own_group`, on every system, so a program that works on Linux works on Windows. Ctrl+Break reaches only a group, and ending what it started needs one.
 - **What it started is ended even once it has exited itself**, as a launcher does once it has started the server. On Linux and macOS the group's ID stays its own while anything is in the group, and on Windows the job holds what's in it.
+- **A program that has exited keeps its status**, so `wait` after `kill_tree` or `kill` says how it ended, on every system. On Windows its output can end before its exit is seen, and once all its output has ended it has up to 100 ms to finish exiting before it's ended.
 - **The terminal's Ctrl+C doesn't reach it**, on any system: it isn't in the terminal's group, so this program decides when it ends. A panic in this program still ends it and its group, as [When this program ends](#when-this-program-ends) says.
 - **On Windows, Ctrl+Break** ends a program that doesn't handle it with the status `-1073741510`, `0xC000013A`. It's sent through the console the program runs in, so one that has no console of its own, such as a service, joins the child's console for as long as it takes. A program that can't be sent it keeps running, which is why `kill_tree` comes after.
 - **A Calx program hears `stop` as [`std.signal`](signal.md)'s `Terminate`**, on every system, so one that handles it can save its state and end as it means to.

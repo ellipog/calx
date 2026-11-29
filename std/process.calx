@@ -883,8 +883,8 @@ impl Child {
     /// Ends it and every program in its group at once, without letting them clean up: `SIGKILL`
     /// to the group on Linux and macOS, `os.killpg(pid, signal.SIGKILL)`, and on Windows the
     /// end of its job. What it started is ended even when it has exited itself, as a launcher
-    /// script does once it has started the server. Panics unless it was started with
-    /// `Command.own_group`.
+    /// script does once it has started the server, and one that has exited keeps its status.
+    /// Panics unless it was started with `Command.own_group`.
     @track_caller
     pub fn kill_tree(self) {
         unsafe {

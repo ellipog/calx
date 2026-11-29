@@ -2208,13 +2208,30 @@ static void saw_exit(proc* p) {
     pump_heard(p);
 }
 
+/* Whether the child is still running, so that a kill ends it, rather than one that has exited,
+ * whose status it keeps (CLX-491). Its pipes close as it exits, before its handle is signalled,
+ * and one that has called ExitProcess has its status already; one that closes them itself as it
+ * exits, as MSYS2's programs do, takes a few ms more to call it. So once all its output has ended
+ * it has a moment to finish exiting. */
+static int running(proc* p) {
+    if (p->exited) return 0;
+    int piped = 0, open = 0;
+    for (int i = 1; i < 3; i++) {
+        piped |= p->s[i].piped;
+        open |= p->s[i].open || p->s[i].pending;
+    }
+    DWORD code = 0;
+    return WaitForSingleObject(p->process, piped && !open ? 100 : 0) == WAIT_TIMEOUT && GetExitCodeProcess(p->process, &code) &&
+           code == STILL_ACTIVE;
+}
+
 static void kill_proc(proc* p) {
-    if (!p->exited && TerminateProcess(p->process, 1)) p->killed = 1;
+    if (running(p) && TerminateProcess(p->process, 1)) p->killed = 1;
 }
 
 /* Ends the child's job: it, and every program it started that's still in it. */
 static void kill_tree_os(proc* p) {
-    if (!p->exited && WaitForSingleObject(p->process, 0) == WAIT_TIMEOUT) p->killed = 1;
+    if (running(p)) p->killed = 1;
     TerminateJobObject(p->job, 1);
 }
 

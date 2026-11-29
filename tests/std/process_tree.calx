@@ -5,7 +5,7 @@
 import std.env.{args}
 import std.fs.{append_text, metadata, remove_dir_all, separator, temp_dir}
 import std.io.{flush}
-import std.process.{Command, Status, Stdio, current_exe}
+import std.process.{Command, Status, Stdio, current_exe, exit}
 import std.thread.{sleep}
 
 fn pause(ms: u64) {
@@ -16,7 +16,11 @@ fn pause(ms: u64) {
 
 fn child(a: List<String>) {
     let what = a[0].copy()
-    if what == "hi" {
+    if what == "three" {
+        println("bye")
+        flush()
+        exit(3)
+    } else if what == "hi" {
         println("hi")
         flush()
         pause(60000)
@@ -113,6 +117,25 @@ fn main() {
     }
     println("killed: {killed}")    // out: killed: true
     _ = hi2.wait()
+
+    // A program that has exited keeps its status when kill_tree, or kill, comes once its output
+    // has ended, which on Windows can be before its exit is seen (CLX-491).
+    var kept = 0
+    for i in 0..10 {
+        var three = Command.new(me).arg("three").stdout(Stdio.Pipe).own_group().spawn()!
+        while not three.ended() {
+            _ = three.read_line(1000)
+        }
+        if i % 2 == 0 {
+            three.kill_tree()
+        } else {
+            three.kill()
+        }
+        if three.wait().status.code == some(3) {
+            kept += 1
+        }
+    }
+    println("exit status kept: {kept}")    // out: exit status kept: 10
 
     let tmp = temp_dir()!
     let sep = separator()
