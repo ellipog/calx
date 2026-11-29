@@ -2303,6 +2303,30 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
             goto done;
         }
     }
+    /* A confined child starts in its folder by its long name, this program's own if it's given
+     * none: a short one, as C:\Users\RUNNER~1, Windows can make long only by listing the folders
+     * above, which a container can't, so git, which asks, can't tell where it is (CLX-487). */
+    int has_dir = sp->has_dir;
+    if (sp->confined) {
+        if (!has_dir) {
+            DWORD k = GetCurrentDirectoryW(0, NULL);
+            w_reserve(&dir, k);
+            dir.len = k ? GetCurrentDirectoryW(k, dir.p) : 0;
+            has_dir = dir.len > 0;
+        }
+        DWORD k = has_dir ? GetLongPathNameW(dir.p, NULL, 0) : 0;
+        if (k) {
+            wbuf full = {0};
+            w_reserve(&full, k);
+            full.len = GetLongPathNameW(dir.p, full.p, k);
+            if (full.len && full.len < k) {
+                w_free(&dir);
+                dir = full;
+            } else {
+                w_free(&full);
+            }
+        }
+    }
     if (changes) env_block_w(sp, &env, &path, &path_set);
     if (!path_set) path_var_w(&path);
     w_utf8(&name, sp->program);
@@ -2444,12 +2468,12 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     p->started_ns = cx_clock_ns();
     /* A confined program starts through a launcher, which leaves it suspended, as it would here
      * with CREATE_SUSPENDED, for its jobs. */
-    int launched = sc ? launch_confined(exe.p, line.p, flags, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL, child, sc,
+    int launched = sc ? launch_confined(exe.p, line.p, flags, changes ? env.p : NULL, has_dir ? dir.p : NULL, child, sc,
                                         !(flags & CREATE_NO_WINDOW), &pi)
                       : -1;
     if (launched >= 0) flags |= CREATE_SUSPENDED;
     BOOL made = launched >= 0 ? launched : CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL,
-                                                          sp->has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
+                                                          has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
     if (!made && job && launched < 0) {
         /* A job this program is in may not allow one inside it: then the child goes without. */
         DWORD e = GetLastError();
@@ -2457,7 +2481,7 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
         attrs = make_attrs(list, count, 0, sc);
         si.lpAttributeList = attrs;
         made = (attrs || !(count || sc)) && CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL,
-                                                   sp->has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
+                                                   has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
         if (!made) SetLastError(e);
     }
     if (!made) {
