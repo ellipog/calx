@@ -31,5 +31,7 @@ jobs:
           $clang = (Get-ChildItem -Recurse "$d\tc" -Filter clang.exe)[0].FullName
           New-Item -ItemType Directory -Force C:\probe2 | Out-Null
           & $clang --target=x86_64-w64-mingw32 -municode -O1 tools/probe_cwd.c -o C:\probe2\cwd.exe
+          Write-Host "=== devices"
+          C:\probe2\cwd.exe sd
           $env:PROBE_HELPER = "C:\probe2\cwd.exe"
           & $calx tools/probe_cwd.calx
