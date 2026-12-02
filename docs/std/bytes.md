@@ -1,11 +1,11 @@
 ---
 title: std.bytes
-description: Bytes as hex and base64 and back, finding bytes in bytes, and numbers read from and written to bytes in either byte order.
+description: Bytes as hex, base64 and base32 and back, finding bytes in bytes, and numbers read from and written to bytes in either byte order.
 ---
 
 # `std.bytes`
 
-Bytes as text and text as bytes, finding bytes in bytes, and numbers in bytes, as binary files and network protocols lay them out. It's what Python's `bytes.hex`, `bytes.fromhex`, `base64`, `bytes.find` and `struct` do.
+Bytes as text and text as bytes, finding bytes in bytes, and numbers in bytes, as binary files and network protocols lay them out. It's what Python's `bytes.hex`, `bytes.fromhex`, `base64` (base64 and base32), `bytes.find` and `struct` do.
 
 ```calx
 import std.bytes
@@ -34,8 +34,24 @@ fn main() {
 | `from_base64(text)` | The bytes, with or without the padding, or `none` |
 | `base64_url(bytes)` | URL-safe base64, with `-` and `_` and no padding, as JSON Web Tokens and URLs write it |
 | `from_base64_url(text)` | The bytes, with or without padding, or `none` |
+| `base32(bytes)` | Base32, uppercase, with `=` padding to a multiple of 8, as authenticator (TOTP) seeds write it (RFC 4648) |
+| `from_base32(text)` | The bytes, from base32 in either case, with or without the padding, or `none` |
+| `base32_hex(bytes)` | Base32 with the extended hex alphabet, `0` to `9` and `A` to `V`, which sorts as the bytes do (RFC 4648, section 7) |
+| `from_base32_hex(text)` | The bytes, in either case, with or without padding, or `none` |
 
-- Decoding is strict: anything outside the alphabet, padding where it can't be, or bits left over that don't make a whole byte give `none`, so each text means one list of bytes. Python's `b64decode` drops characters it doesn't know unless told to check.
+```calx
+import std.bytes
+
+fn main() {
+    println(bytes.base32("foobar".to_bytes()))                    // out: MZXW6YTBOI======
+    println(bytes.hex(bytes.from_base32("jbswy3dpehpk3pxp")!))    // out: 48656c6c6f21deadbeef
+    println("{bytes.from_base32("MZXW6YQ")} {bytes.from_base32("MZXW6Y")}")    // out: some([102, 111, 111, 98]) none
+    println(bytes.base32_hex("foobar".to_bytes()))                // out: CPNMUOJ1E8======
+}
+```
+
+- Decoding is strict: anything outside the alphabet, a length no bytes have, or padding where it can't be gives `none`. Python's `b64decode` drops characters it doesn't know unless told to check.
+- Base64 bits left over that don't make a whole byte give `none` too, so each text means one list of bytes. Base32's are dropped, as Python's `b32decode` and authenticator apps drop them, since some seeds are random digits rather than bytes encoded.
 - The text functions take a `String` that they only read, so a `str` literal works too.
 
 ## Finding
