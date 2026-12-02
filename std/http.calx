@@ -1,5 +1,7 @@
 /// HTTP and HTTPS requests, on the system's own client, so certificates are checked as the system
-/// checks them: WinHTTP on Windows, URLSession on iOS, and libcurl on Linux and macOS (D118).
+/// checks them: WinHTTP on Windows, URLSession on iOS, and libcurl on Linux and macOS (D118). Any
+/// method, with `get`, `post`, `put`, `patch`, `delete` and `head`, and `request` for the rest
+/// (CLX-353).
 ///
 /// A request runs off the program's thread, and `done` says when it has finished, so a server's
 /// loop goes on while it waits, as vanilla's login waits for Mojang's session server on a thread of
@@ -15,7 +17,7 @@ import std.net.waker.{Waker}
 import std.text.utf8.{decode_lossy_unicode}
 
 extern "C" {
-    fn cx_http_start(post: bool, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, limit: usize, version: u32) -> u64
+    fn cx_http_start(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, limit: usize, version: u32) -> u64
     fn cx_http_done(h: u64) -> i32
     fn cx_http_wait(h: u64) -> i32
     fn cx_http_code(h: u64) -> i32
@@ -30,7 +32,7 @@ extern "C" {
     fn cx_http_version(h: u64) -> u32
     fn cx_http_times(h: u64, out: *u64)
     fn cx_http_wake_on(h: u64, hooks: usize, net: u64)
-    fn cx_http_open(post: bool, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, version: u32) -> u64
+    fn cx_http_open(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, version: u32) -> u64
     fn cx_http_stream_head(h: u64) -> i32
     fn cx_http_stream_read(h: u64, timeout_ms: i64) -> i32
     fn cx_http_stream_ready(h: u64) -> bool
@@ -228,7 +230,7 @@ impl Request {
             unsafe { cx_http_free(h) }
             fail e
         }
-        let head = head_of(h)
+        let top = head_of(h)
         var body = List<u8>()
         var t: List<u64> = [0; 6]
         unsafe {
@@ -240,10 +242,10 @@ impl Request {
             cx_http_free(h)
         }
         return Response {
-            status: head.status,
-            headers: head.headers,
+            status: top.status,
+            headers: top.headers,
             body: body,
-            version: head.version,
+            version: top.version,
             reused: t[5] != 0,
             timings: Timings { resolve_ns: t[0], connect_ns: t[1], tls_ns: t[2], first_byte_ns: t[3], total_ns: t[4] },
         }
@@ -268,14 +270,14 @@ fn error_of(h: u64, kind: i32) -> Error {
 // The status, header lines and version of a request whose response has come, or a stream's whose
 // headers have.
 fn head_of(h: u64) -> Head {
-    var head = List<u8>()
+    var lines = List<u8>()
     var status: u32 = 0
     var used: u32 = 0
     unsafe {
         let hn = cx_http_head_len(h)
-        head.reserve(hn)
-        cx_http_head(h, head.as_mut_ptr())
-        head.set_len(hn)
+        lines.reserve(hn)
+        cx_http_head(h, lines.as_mut_ptr())
+        lines.set_len(hn)
         status = cx_http_status(h)
         used = cx_http_version(h)
     }
@@ -285,7 +287,7 @@ fn head_of(h: u64) -> Head {
         30 => "HTTP/3",
         _ => "HTTP/1.1",
     }
-    return Head { status: status, headers: header_list(String.from_utf8(head) ?? String()), version: String(version) }
+    return Head { status: status, headers: header_list(String.from_utf8(lines) ?? String()), version: String(version) }
 }
 
 /// The status and header lines of a stream's response, which come before its body.
@@ -517,17 +519,13 @@ impl Stream {
 }
 
 @track_caller
-fn open(is_post: bool, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, read_timeout_ms: u32, version: Version) -> Stream {
+fn open(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, read_timeout_ms: u32, version: Version) -> Stream {
     if timeout_ms == 0 {
         panic("a stream's timeout is at least 1 ms")
     }
-    let head = header_lines(headers)
-    let v: u32 = match version {
-        Http1 => 0,
-        Http2 => 1,
-        Http2Only => 2,
-    }
-    let h = unsafe { cx_http_open(is_post, url.as_ptr(), url.len(), head.as_ptr(), head.len(), body.as_ptr(), body.len(), timeout_ms, v) }
+    check_method(method, body)
+    let lines = header_lines(headers)
+    let h = unsafe { cx_http_open(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), body.as_ptr(), body.len(), timeout_ms, version_number(version)) }
     let wait: i64 = if read_timeout_ms == 0 { -1 } else { i64(read_timeout_ms) }
     return Stream { handle: h, wait_ms: wait, buf: List<u8>(), at: 0, scanned: 0, skip_lf: false, ended: false, fault: 0 }
 }
@@ -540,7 +538,7 @@ fn open(is_post: bool, url: String, headers: List<Header>, body: List<u8>, timeo
 /// as `get` does.
 @track_caller
 pub fn stream_get(url: String, headers: List<Header> = [], timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream {
-    return open(false, url, headers, List<u8>(), timeout_ms, read_timeout_ms, version)
+    return open(String("GET"), url, headers, List<u8>(), timeout_ms, read_timeout_ms, version)
 }
 
 /// Starts a POST of `body` to `url` whose answer is read as it comes, as `stream_get` does, as
@@ -548,7 +546,14 @@ pub fn stream_get(url: String, headers: List<Header> = [], timeout_ms: u32 = 300
 /// the body.
 @track_caller
 pub fn stream_post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream {
-    return open(true, url, headers, body, timeout_ms, read_timeout_ms, version)
+    return open(String("POST"), url, headers, body, timeout_ms, read_timeout_ms, version)
+}
+
+/// Starts a request with any method whose answer is read as it comes, as `stream_get` does, and as
+/// httpx's `stream(method, url)`. Its body is sent as `request` sends it. Panics as `request` does.
+@track_caller
+pub fn stream_request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream {
+    return open(method, url, headers, body, timeout_ms, read_timeout_ms, version)
 }
 
 // The runtime's header lines, each "name:value\r\n".
@@ -610,18 +615,43 @@ fn header_lines(headers: List<Header>) -> String {
     return s
 }
 
-@track_caller
-fn start(is_post: bool, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version) -> Request {
-    if timeout_ms == 0 {
-        panic("a request's timeout is at least 1 ms")
-    }
-    let head = header_lines(headers)
-    let v: u32 = match version {
+// The runtime's number for the version.
+fn version_number(version: Version) -> u32 {
+    return match version {
         Http1 => 0,
         Http2 => 1,
         Http2Only => 2,
     }
-    let h = unsafe { cx_http_start(is_post, url.as_ptr(), url.len(), head.as_ptr(), head.len(), body.as_ptr(), body.len(), timeout_ms, limit, v) }
+}
+
+// Panics unless `method` is a token, as RFC 9110 has methods, and one std.http can send with
+// `body`: GET and HEAD have none, and CONNECT's target is a host and port, not a URL's path.
+@track_caller
+fn check_method(method: String, body: List<u8>) {
+    if method.is_empty() {
+        panic("a request's method is empty")
+    }
+    for i in 0..method.len() {
+        if not token_byte(method.byte_at(i)) {
+            panic("the method {method} has a byte HTTP doesn't allow in methods")
+        }
+    }
+    if (method == "GET" or method == "HEAD") and not body.is_empty() {
+        panic("a {method} request has no body")
+    }
+    if method == "CONNECT" {
+        panic("std.http can't send a CONNECT request, whose target is a host and port")
+    }
+}
+
+@track_caller
+fn start(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version) -> Request {
+    if timeout_ms == 0 {
+        panic("a request's timeout is at least 1 ms")
+    }
+    check_method(method, body)
+    let lines = header_lines(headers)
+    let h = unsafe { cx_http_start(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), body.as_ptr(), body.len(), timeout_ms, limit, version_number(version)) }
     return Request { handle: h }
 }
 
@@ -631,13 +661,48 @@ fn start(is_post: bool, url: String, headers: List<Header>, body: List<u8>, time
 /// itself: Host, Content-Length, Transfer-Encoding or Connection.
 @track_caller
 pub fn get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
-    return start(false, url, headers, List<u8>(), timeout_ms, limit, version)
+    return start(String("GET"), url, headers, List<u8>(), timeout_ms, limit, version)
 }
 
 /// Starts a POST of `body` to `url`, as `get` does. Give a Content-Type header for the body.
 @track_caller
 pub fn post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
-    return start(true, url, headers, body, timeout_ms, limit, version)
+    return start(String("POST"), url, headers, body, timeout_ms, limit, version)
+}
+
+/// Starts a PUT of `body` to `url`, as `post` does.
+@track_caller
+pub fn put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
+    return start(String("PUT"), url, headers, body, timeout_ms, limit, version)
+}
+
+/// Starts a PATCH of `body` to `url`, as `post` does.
+@track_caller
+pub fn patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
+    return start(String("PATCH"), url, headers, body, timeout_ms, limit, version)
+}
+
+/// Starts a DELETE of `url`, with an empty body, as `get` does. `request("DELETE", ...)` sends one
+/// with something in its body.
+@track_caller
+pub fn delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
+    return start(String("DELETE"), url, headers, List<u8>(), timeout_ms, limit, version)
+}
+
+/// Starts a HEAD of `url`, as `get` does: the status and headers a GET would give, and no body.
+@track_caller
+pub fn head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1) -> Request {
+    return start(String("HEAD"), url, headers, List<u8>(), timeout_ms, 0, version)
+}
+
+/// Starts a request with `method`, any of HTTP's, such as `PUT`, `PATCH`, `DELETE` or `OPTIONS`,
+/// as Python's `requests.request(method, url)` does, and as `get` and `post` do. The method is sent
+/// as it's written, as HTTP's are case-sensitive. Every method but GET and HEAD sends `body`, with
+/// its Content-Length, 0 when it's empty. Panics if the method isn't a token, is CONNECT, or is GET
+/// or HEAD with a body, or as `get` does.
+@track_caller
+pub fn request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
+    return start(method, url, headers, body, timeout_ms, limit, version)
 }
 
 /// A `multipart/form-data` body (RFC 7578): text fields and files, as an HTML form with a file
@@ -701,12 +766,12 @@ impl Form {
 
     // A part's opening: the boundary line, its headers and the blank line after them.
     fn open(mut self, disposition: String, content_type: String) {
-        let head = if content_type.is_empty() {
+        let opening = if content_type.is_empty() {
             "--{self.mark}\r\nContent-Disposition: form-data; {disposition}\r\n\r\n"
         } else {
             "--{self.mark}\r\nContent-Disposition: form-data; {disposition}\r\nContent-Type: {content_type}\r\n\r\n"
         }
-        self.parts.extend(head.to_bytes())
+        self.parts.extend(opening.to_bytes())
     }
 
     /// Adds a text field, as an HTML form's `<input name=...>` sends it: no Content-Type of its
@@ -765,7 +830,7 @@ pub fn post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32
         all.push(Header { name: h.name.copy(), value: h.value.copy() })
     }
     all.push(Header { name: "Content-Type", value: form.content_type() })
-    return start(true, url, all, form.body(), timeout_ms, limit, version)
+    return start(String("POST"), url, all, form.body(), timeout_ms, limit, version)
 }
 
 /// GETs `url` and waits for what the server answers, as a script wants it, as Python's
@@ -773,6 +838,6 @@ pub fn post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32
 /// Any status is an answer, so a 404 comes back as a `Response` with that status; only no answer
 /// is an error.
 pub fn fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1) -> Response ! Error {
-    var r = start(false, url, List<Header>(), List<u8>(), timeout_ms, 1 << 30, version)
+    var r = start(String("GET"), url, List<Header>(), List<u8>(), timeout_ms, 1 << 30, version)
     return try r.wait()
 }

@@ -1,0 +1,7 @@
+// A method with a space in it would change the request line, so it panics at the call (CLX-353).
+
+import std.http.{request}
+
+fn main() {
+    _ = request("PUT /x", "http://127.0.0.1/", [], List<u8>(), 1000, 100)    // panic: the method PUT /x has a byte HTTP doesn't allow in methods
+}

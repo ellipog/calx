@@ -1,11 +1,11 @@
 ---
 title: std.http
-description: HTTP and HTTPS requests on the system's own client, WinHTTP on Windows, URLSession on iOS and libcurl on Linux and macOS, off the program's thread so its loop goes on while it waits, in HTTP/1.1 or HTTP/2, over connections kept for the requests after them.
+description: HTTP and HTTPS requests with any method, on the system's own client, WinHTTP on Windows, URLSession on iOS and libcurl on Linux and macOS, off the program's thread so its loop goes on while it waits, in HTTP/1.1 or HTTP/2, over connections kept for the requests after them.
 ---
 
 # `std.http`
 
-GET and POST over HTTP and HTTPS, in HTTP/1.1 or [HTTP/2](#http2). An online-mode server uses it to ask Mojang's session server whether a player who's logging in has joined.
+Requests with [any method](#any-method), GET, POST, PUT, PATCH, DELETE, HEAD or another, over HTTP and HTTPS, in HTTP/1.1 or [HTTP/2](#http2). An online-mode server uses it to ask Mojang's session server whether a player who's logging in has joined.
 
 Requests go through the system's own client, so the system checks certificates against the roots it trusts, as browsers do: WinHTTP on Windows, URLSession on iOS, and libcurl on Linux and macOS. To answer requests rather than make them, there's [std.http.server](http-server.md), to talk to a WebSocket, [std.http.websocket](http-websocket.md), and to read server-sent events, [std.http.sse](http-sse.md), over the [streams](#reading-a-response-as-it-comes) below.
 
@@ -22,7 +22,7 @@ fn main() ! Error {
 }
 ```
 
-Each request runs off the program's thread. `get` and `post` return at once, `done` says when the request has finished, and `wait` takes the response. A server's loop asks `done` each tick and goes on with its work until then, as a game server's login might wait on an authentication service.
+Each request runs off the program's thread. `get`, `post` and the others return at once, `done` says when the request has finished, and `wait` takes the response. A server's loop asks `done` each tick and goes on with its work until then, as a game server's login might wait on an authentication service.
 
 ```calx
 import std.env.{args}
@@ -50,6 +50,11 @@ fn main() {
 | --- | --- |
 | `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `version` is the HTTP it asks for ([HTTP/2](#http2)) |
 | `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
+| `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PUT of `body` |
+| `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PATCH of `body` |
+| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a DELETE, with an empty body |
+| `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
+| `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a request with any method ([below](#any-method)) |
 | `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer; only no answer is an error |
 | `r.done() -> bool` | Whether the request has finished, so `wait` won't wait |
 | `r.wake_on(waker: Waker)` | Wakes the [`std.net.Waker`](net.md)'s `Net`, such as a server's, as the request finishes, or at once if it has ([below](#waking-a-servers-loop)) |
@@ -94,7 +99,36 @@ fn main() {
 }
 ```
 
-`get` and `post` panic if the timeout is 0, or if a header is one that `std.http` writes itself (`Host`, `Content-Length`, `Transfer-Encoding` or `Connection`). They also panic if a header's name has a byte HTTP doesn't allow in names, or its value has a line break or a zero byte. Those would let a value a player chose start a header of its own.
+They panic if the timeout is 0, or if a header is one that `std.http` writes itself (`Host`, `Content-Length`, `Transfer-Encoding` or `Connection`). They also panic if a header's name has a byte HTTP doesn't allow in names, or its value has a line break or a zero byte. Those would let a value a player chose start a header of its own. `request` checks its method the same way.
+
+## Any method
+
+`request` starts a request with any method, as Python's `requests.request(method, url, headers=h, data=body)` does: a REST API's PUT, PATCH and DELETE, `OPTIONS`, or WebDAV's `PROPFIND`. `put`, `patch`, `delete` and `head` are short for the usual ones.
+
+```calx
+import std.env.{args}
+import std.http.{Header, request}
+
+fn main() {
+    let a = args()
+    if a.is_empty() {
+        println("give a URL to PATCH, such as https://httpbin.org/patch")    // out: give a URL to PATCH, such as https://httpbin.org/patch
+        return
+    }
+    let json = Header { name: "Content-Type", value: "application/json" }
+    var r = request("PATCH", a[0].copy(), [json], #"{"name": "calx"}"#.to_bytes(), 60000, 1 << 20)
+    match r.wait() {
+        ok(resp) => println("{resp.status}, {resp.body.len()} bytes"),
+        err(e) => println("no response: {e}"),
+    }
+}
+```
+
+- The method is sent as it's written, since HTTP's methods are case-sensitive: `PATCH`, not `patch`. It panics if the method has a byte HTTP doesn't allow in one, such as a space, or is `CONNECT`, whose target is a host and port.
+- Every method but GET and HEAD sends its body with its `Content-Length`, 0 when it's empty, as Python's requests sends it. URLSession always does, so the other systems do too. `delete` sends an empty body, and `request("DELETE", ...)` sends one with something in it.
+- A GET or HEAD with a body panics: URLSession won't send one.
+- A HEAD's response has no body, whatever its `Content-Length` says, so `head` takes no limit, and `progress` gives no total.
+- [Redirects](#whats-sent) keep the method and body, except that a 303 makes the request a GET, and so does a 301 or 302 after a POST.
 
 ## Waking a server's loop
 
@@ -116,7 +150,7 @@ It wakes it from the thread that finished the request, and at once if it had fin
 
 ## Reading a response as it comes
 
-`get` and `post` give the body once it has all come, so a response that never ends, such as an event stream, can't be read with them. `stream_get` and `stream_post` start a request whose status and headers can be read first, then its body a part or a line at a time as it comes, until the server ends it or the program closes it, as Python's `httpx.stream` does. A GET of a live feed, which prints its first lines and stops:
+`get` and `post` give the body once it has all come, so a response that never ends, such as an event stream, can't be read with them. `stream_get`, `stream_post` and `stream_request`, with any method, start a request whose status and headers can be read first, then its body a part or a line at a time as it comes, until the server ends it or the program closes it, as Python's `httpx.stream` does. A GET of a live feed, which prints its first lines and stops:
 
 ```calx
 import std.env.{args}
@@ -164,6 +198,7 @@ while let line = try s.read_line() {
 | --- | --- |
 | `stream_get(url: String, headers: List<Header> = [], timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a GET whose body is read as it comes, and gives it at once, while it connects on its own thread. The status and headers may take `timeout_ms` to come; after them there's no limit on how long the body takes or how long it is. With `read_timeout_ms`, a read that waits that long with nothing coming fails with `Timeout`, as httpx's read timeout does, and 0 waits as long as it takes. Panics as `get` does |
 | `stream_post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a POST of `body` whose answer is read as it comes |
+| `stream_request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a request with [any method](#any-method) whose answer is read as it comes, as httpx's `stream(method, url)`. Panics as `request` does |
 | `s.head() -> Head ! Error` | Waits for the status and header lines and gives them, or fails with why no response came: `Timeout` if they didn't come in `timeout_ms` |
 | `Head { status: u32, headers: List<Header>, version: String }`, `head.header(name) -> String?` | As a `Response` has them. On iOS, `version` is `HTTP/1.1` whichever it was, as URLSession says only at the end |
 | `s.read() -> List<u8>? ! Error` | All of the body that has come and hasn't been given, waiting for some, or `none` once it has ended |
@@ -312,15 +347,16 @@ Both clients are set up to send the same request:
 
 - HTTP/1.1, or HTTP/2 when `version` asks for it, with a `User-Agent` of `Calx` unless a header gives another.
 - No `Accept` or `Accept-Encoding` header unless the caller gives one, so bodies come back as they are, not compressed. On iOS, URLSession adds `Accept: */*` and an `Accept-Language` of its own where the caller gives none, and `Accept-Encoding` is `identity`, so bodies come back as they are there too.
+- The method as it's written, and for every method but GET and HEAD, the body with its `Content-Length`, 0 when it's empty ([any method](#any-method)).
 - No proxy.
-- Redirects are followed up to 10 times, but never from HTTPS to HTTP.
+- Redirects are followed up to 10 times, but never from HTTPS to HTTP. After a 303 the request is a GET with no body, unless it was a HEAD, and after a 301 or 302 a POST is too. Any other goes again with its method and body, as the Fetch standard has it.
 - The fragment, after `#`, isn't sent, as Java and browsers don't send it.
 
 Header values that aren't ASCII are read as Latin-1, as Java reads them, and given as UTF-8.
 
 ## Checked
 
-The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They give the same results on Windows and Linux.
+The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They check that PUT, PATCH, DELETE, OPTIONS and PROPFIND each arrive by their name with their body and `Content-Length`, empty and not, and a DELETE with a body; that a HEAD doesn't wait for the body its `Content-Length` gives; and which method and body go again after a 301, 302, 303 and 307. They give the same results on Windows and Linux, on libcurl 8.18 and on one older than 8.13, which can't be told to make a 303 a GET. [tests/std/http_local.calx](../../tests/std/http_local.calx) sends a DELETE with a body, an OPTIONS, a HEAD and a streamed PUT over a local socket.
 
 [Others](../../tests/std/http_version.calx) check kept connections and timings over HTTP/1.1, that `Http2` is HTTP/1.1 over `http://`, and, with a server that speaks enough HTTP/2 to answer a GET, that two `Http2Only` requests go over one h2c connection at once, the server answering neither until both have come. WinHTTP has no h2c, so on Windows that part checks that the requests are `Unavailable`, and so does it on iOS.
 
@@ -335,6 +371,7 @@ These were also run against the real services, with the same results on both sys
 - An expired certificate and a self-signed one gave `Tls`.
 - A host that doesn't exist gave `Resolve`.
 - With `Http2`, a server that takes HTTP/2 gave `HTTP/2`, and two more requests at once went over its connection; one that doesn't, such as `info.cern.ch`, gave `HTTP/1.1`.
+- To httpbin.org, a PUT, a PATCH, a DELETE with a body and one without, a HEAD, and a PUT sent on by a 307 each came back with what was sent.
 
 ## How it's built
 
@@ -343,7 +380,7 @@ These were also run against the real services, with the same results on both sys
 | Part | How |
 | --- | --- |
 | Windows | WinHTTP, which comes with Windows. The time left is set again before each step, so the timeout is for the whole request. WinHTTP shares kept connections between all of a program's requests, and one that offers HTTP/2 would go over a kept HTTP/1.1 connection, so it requires HTTP/2, unless the host is known not to take it. A server that doesn't fails it, and it's made again in HTTP/1.1, once for the host. While one HTTP/2 request is opening a connection to a host, the others wait for it, as libcurl's `CURLOPT_PIPEWAIT` has them wait |
-| Linux and macOS | libcurl, found with `dlopen` when the first request starts, so a program that makes none doesn't need it installed. `libcurl.so.4` is in every major distribution, and every macOS has it |
+| Linux and macOS | libcurl, found with `dlopen` when the first request starts, so a program that makes none doesn't need it installed. `libcurl.so.4` is in every major distribution, and every macOS has it. A method other than GET, HEAD and POST is libcurl's `CURLOPT_CUSTOMREQUEST`, which a 303 drops, so the request after it is a GET, as libcurl 8.13's `CURLFOLLOW_OBEYCODE` makes it |
 | iOS | URLSession, which iOS has instead of libcurl, on one ephemeral session with no proxy, cookies or cache. Each request is a data task, and the session's delegate, on a queue of its own, gathers the response, keeps to the limit and the redirect rules, and finishes the request. That part of the runtime is Objective-C and links Foundation by itself, so an app adds nothing. The app's App Transport Security applies, so a plain `http://` request to a host by name, not an IP address or a `.local` name, needs an exception in its `Info.plist` |
 | Threads | On Windows one for each request, joined by `wait`. On Linux and macOS, three for all of them, each with a libcurl multi handle and its connections: one for HTTP/1.1 requests, one for `Http2` over TLS and one for `Http2Only`, so an HTTP/2 request never goes over a kept HTTP/1.1 connection. A libcurl older than 7.28, which has no `curl_multi_wait`, gets one for each request, with no kept connections. Requests are slots in a table, named by an index and a generation, so a response that was taken can't be taken again |
 

@@ -124,7 +124,13 @@ static int add(bytes* b, const void* p, size_t n) {
 
 typedef struct request {
     cx_u32 state; /* 0 running, 1 finished */
-    int post, https;
+    int https;
+    /* The method, as the caller wrote it (CLX-353). Every method but GET and HEAD sends the body
+     * with its Content-Length, 0 when it's empty, as URLSession sends it, which can't be told not
+     * to, and as Python's requests does. A HEAD's response has no body, whatever its
+     * Content-Length says. `custom` is a method libcurl only knows by name: not GET, HEAD or POST. */
+    char* method;
+    int with_body, is_head, custom;
     /* A request over a local socket, local://NAME/... (CLX-480), whose name is in `host`, and the
      * pipe's handle or the socket while it runs, under `mu` for a stream, for closing it. */
     int local;
@@ -299,7 +305,7 @@ static void stream_add(request* r, const void* p, size_t n) {
 }
 
 static void request_free(request* r) {
-    free(r->url), free(r->host), free(r->target), free(r->head), free(r->body);
+    free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body);
     free(r->raw.p), free(r->lines.p), free(r->data.p), free(r->taken.p);
 #ifndef _WIN32
     if (r->stream) {
@@ -530,11 +536,11 @@ static cx_u64 content_length(const bytes* raw) {
 }
 
 /* Says how much of the body has come, for a progress bar: with the Content-Length the first
- * time. */
+ * time, which for a HEAD is the length a GET would give, not this body's. */
 static void note_progress(request* r) {
     if (!r->sized) {
         r->sized = 1;
-        __atomic_store_n(&r->expected, content_length(&r->raw), __ATOMIC_RELAXED);
+        if (!r->is_head) __atomic_store_n(&r->expected, content_length(&r->raw), __ATOMIC_RELAXED);
     }
     __atomic_store_n(&r->received, (cx_u64)r->data.len, __ATOMIC_RELAXED);
 }
@@ -770,14 +776,19 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     wchar_t* host = widen(r->host);
     wchar_t* target = widen(r->target);
     wchar_t* head = widen(r->head);
+    wchar_t* method = widen(r->method);
     HINTERNET c = NULL, q = NULL;
     DWORD e = 0;
     int again = 0;
     c = WinHttpConnect(session, host, (INTERNET_PORT)r->port, 0);
     if (!c) goto failed;
-    q = WinHttpOpenRequest(c, r->post ? L"POST" : L"GET", target, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+    q = WinHttpOpenRequest(c, method, target, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                            r->https ? WINHTTP_FLAG_SECURE : 0);
     if (!q) goto failed;
+    /* WinHTTP gives an empty POST or PUT its Content-Length 0, and the others none. */
+    if (r->with_body && !r->body_len && strcmp(r->method, "POST") != 0 && strcmp(r->method, "PUT") != 0) {
+        WinHttpAddRequestHeaders(q, L"Content-Length: 0", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+    }
     if (r->stream) {
         /* Closing the handle from the program's thread ends a call on it that's waiting here. */
         stream_lock(r);
@@ -931,7 +942,7 @@ done:
     }
     if (q) WinHttpCloseHandle(q);
     if (c) WinHttpCloseHandle(c);
-    free(host), free(target), free(head);
+    free(host), free(target), free(head), free(method);
     return again;
 }
 
@@ -1064,7 +1075,7 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
         }
         long long length = response.expectedContentLength;
         r->sized = 1;
-        __atomic_store_n(&r->expected, length >= 0 ? (cx_u64)length + 1 : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->expected, length >= 0 && !r->is_head ? (cx_u64)length + 1 : 0, __ATOMIC_RELAXED);
         if (r->stream) {
             /* URLSession says which HTTP it was only in the task's metrics, once it's done. */
             r->used = 11;
@@ -1099,7 +1110,10 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     else __atomic_store_n(&r->received, (cx_u64)r->data.len, __ATOMIC_RELAXED);
 }
 
-/* Up to 10 redirects, and never from https:// to http://, as libcurl and WinHTTP are told. */
+/* Up to 10 redirects, and never from https:// to http://, as libcurl and WinHTTP are told. The
+ * method goes on as the Fetch standard says, as on the other systems: a 303 is a GET, unless it
+ * was a HEAD, and so is a 301 or 302 after a POST, each with no body; any other keeps its method
+ * and body. */
 - (void)URLSession:(NSURLSession*)session
                           task:(NSURLSessionTask*)task
     willPerformHTTPRedirection:(NSHTTPURLResponse*)response
@@ -1112,7 +1126,17 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
         done(nil);
         return;
     }
-    done(next);
+    if (!r) {
+        done(next);
+        return;
+    }
+    NSInteger code = response.statusCode;
+    int post = strcmp(r->method, "POST") == 0;
+    int to_get = (code == 303 && !r->is_head) || ((code == 301 || code == 302) && post);
+    NSMutableURLRequest* q = [[next mutableCopy] autorelease];
+    q.HTTPMethod = to_get ? @"GET" : [NSString stringWithUTF8String:r->method];
+    q.HTTPBody = to_get || !r->with_body ? nil : [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
+    done(q);
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics*)metrics {
@@ -1201,10 +1225,10 @@ static int transfer(request* r) {
             return 1;
         }
         NSMutableURLRequest* q = [NSMutableURLRequest requestWithURL:url];
-        q.HTTPMethod = r->post ? @"POST" : @"GET";
+        q.HTTPMethod = [NSString stringWithUTF8String:r->method];
         q.timeoutInterval = 24 * 3600;
         q.HTTPShouldHandleCookies = NO;
-        if (r->post) q.HTTPBody = [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
+        if (r->with_body) q.HTTPBody = [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
         for (char* line = r->head; *line;) {
             char* next = strstr(line, "\r\n");
             if (!next) break;
@@ -1250,9 +1274,10 @@ static void run(request* r) {
 /* libcurl's options and infos, by the numbers its ABI gives them. */
 enum {
     O_WRITEDATA = 10001, O_URL = 10002, O_PROXY = 10004, O_POSTFIELDS = 10015, O_USERAGENT = 10018,
-    O_HTTPHEADER = 10023, O_HEADERDATA = 10029, O_PRIVATE = 10103, O_WRITEFUNCTION = 20011, O_HEADERFUNCTION = 20079,
-    O_POST = 47, O_FOLLOWLOCATION = 52, O_MAXREDIRS = 68, O_HTTPGET = 80, O_HTTP_VERSION = 84,
-    O_NOSIGNAL = 99, O_TIMEOUT_MS = 155, O_CONNECTTIMEOUT_MS = 156, O_PROTOCOLS = 181, O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237,
+    O_HTTPHEADER = 10023, O_HEADERDATA = 10029, O_CUSTOMREQUEST = 10036, O_PRIVATE = 10103, O_WRITEFUNCTION = 20011,
+    O_HEADERFUNCTION = 20079, O_NOBODY = 44, O_POST = 47, O_FOLLOWLOCATION = 52, O_MAXREDIRS = 68, O_HTTPGET = 80,
+    O_HTTP_VERSION = 84, O_NOSIGNAL = 99, O_TIMEOUT_MS = 155, O_CONNECTTIMEOUT_MS = 156, O_POSTREDIR = 161, O_PROTOCOLS = 181,
+    O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237,
     O_POSTFIELDSIZE_LARGE = 30120, M_PIPELINING = 3,
     I_RESPONSE_CODE = 0x200002, I_NUM_CONNECTS = 0x200000 + 26, I_PRIVATE = 0x100000 + 21,
     /* In microseconds, from libcurl 7.61; before, in seconds, as doubles. */
@@ -1260,8 +1285,10 @@ enum {
     I_APPCONNECT_T = 0x600000 + 56, I_NAMELOOKUP = 0x300000 + 4, I_CONNECT = 0x300000 + 5, I_STARTTRANSFER = 0x300000 + 17,
     I_TOTAL = 0x300000 + 3, I_APPCONNECT = 0x300000 + 33
 };
-/* CURL_HTTP_VERSION_1_1, _2TLS and _2_PRIOR_KNOWLEDGE; CURLPIPE_MULTIPLEX; CURL_VERSION_HTTP2. */
-enum { CV_1_1 = 2, CV_2TLS = 4, CV_2_PRIOR = 5, PIPE_MULTIPLEX = 2, F_HTTP2 = 1 << 16 };
+/* CURL_HTTP_VERSION_1_1, _2TLS and _2_PRIOR_KNOWLEDGE; CURLPIPE_MULTIPLEX; CURL_VERSION_HTTP2;
+ * CURLFOLLOW_OBEYCODE, which a libcurl older than 8.13 takes as 1, to follow; CURL_REDIR_POST_301
+ * and _302. */
+enum { CV_1_1 = 2, CV_2TLS = 4, CV_2_PRIOR = 5, PIPE_MULTIPLEX = 2, F_HTTP2 = 1 << 16, FOLLOW_OBEYCODE = 2, REDIR_POST_301_302 = 3 };
 
 /* curl_waitfd and CURLMsg, as multi.h lays them out. */
 typedef struct {
@@ -1484,6 +1511,14 @@ static size_t on_header(char* p, size_t size, size_t n, void* user) {
             r->error = E_PROTOCOL;
             return 0;
         }
+        if (!add(&r->raw, p, k)) return 0;
+        /* A 303 after a method libcurl only knows by name is followed with a GET, which a libcurl
+         * older than 8.13 can't be told to do: it would send the method again, with no body.
+         * Without the name, it sends what it makes of a POST after a 303, a GET. */
+        if (r->easy && r->custom && raw_status(&r->raw) == 303) {
+            curl.easy_setopt(r->easy, O_CUSTOMREQUEST, (const char*)NULL);
+        }
+        return k;
     }
     return add(&r->raw, p, k) ? k : 0;
 }
@@ -1513,7 +1548,7 @@ static void* curl_begin(request* r) {
     /* What libcurl adds on its own, which WinHTTP doesn't, taken off unless the caller gave it. */
     if (!has_header(r->head, "accept")) list = curl.slist_append(list, "Accept:");
     if (!has_header(r->head, "expect")) list = curl.slist_append(list, "Expect:");
-    if (r->post && !has_header(r->head, "content-type")) list = curl.slist_append(list, "Content-Type:");
+    if (r->with_body && !has_header(r->head, "content-type")) list = curl.slist_append(list, "Content-Type:");
     curl.easy_setopt(h, O_NOSIGNAL, 1L);
     curl.easy_setopt(h, O_URL, r->url);
     curl.easy_setopt(h, O_PROXY, "");
@@ -1538,12 +1573,23 @@ static void* curl_begin(request* r) {
     curl.easy_setopt(h, O_WRITEDATA, r);
     curl.easy_setopt(h, O_HEADERFUNCTION, on_header);
     curl.easy_setopt(h, O_HEADERDATA, r);
-    if (r->post) {
+    if (r->is_head) {
+        curl.easy_setopt(h, O_NOBODY, 1L);
+    } else if (r->with_body) {
         curl.easy_setopt(h, O_POST, 1L);
         curl.easy_setopt(h, O_POSTFIELDSIZE_LARGE, (long long)r->body_len);
         curl.easy_setopt(h, O_POSTFIELDS, r->body ? (const char*)r->body : "");
     } else {
         curl.easy_setopt(h, O_HTTPGET, 1L);
+    }
+    if (r->custom) {
+        /* Sent as a POST, under its own name. After a 301 or 302 it goes again with its body, as
+         * the Fetch standard has it and WinHTTP and URLSession send it. A 303 makes it a GET,
+         * which libcurl 8.13 and later do with CURLFOLLOW_OBEYCODE, and on_header does for the
+         * others. */
+        curl.easy_setopt(h, O_CUSTOMREQUEST, r->method);
+        curl.easy_setopt(h, O_POSTREDIR, (long)REDIR_POST_301_302);
+        curl.easy_setopt(h, O_FOLLOWLOCATION, (long)FOLLOW_OBEYCODE);
     }
     curl.easy_setopt(h, O_PRIVATE, r);
     r->list = list;
@@ -1588,7 +1634,10 @@ static void run(request* r) {
         r->error = E_OS, r->code = ENOMEM;
         return;
     }
-    curl_end(r, h, curl.easy_perform(h));
+    r->easy = h;
+    int e = curl.easy_perform(h);
+    r->easy = NULL;
+    curl_end(r, h, e);
 }
 
 /* --- Linux and macOS: the transfer threads ------------------------------------------------- *
@@ -2046,12 +2095,12 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
     r->times[T_CONNECT] = (now_ms() - t0) * 1000000;
     /* The request. */
     bytes q = {0};
-    const char* method = r->post ? "POST " : "GET ";
-    int ok = add(&q, method, strlen(method)) && add(&q, r->target, strlen(r->target)) && add(&q, " HTTP/1.1\r\n", 11);
+    int ok = add(&q, r->method, strlen(r->method)) && add(&q, " ", 1) && add(&q, r->target, strlen(r->target)) &&
+             add(&q, " HTTP/1.1\r\n", 11);
     if (!has_header(r->head, "host")) ok = ok && add(&q, "Host: localhost\r\n", 17);
     if (!has_header(r->head, "user-agent")) ok = ok && add(&q, "User-Agent: Calx\r\n", 18);
     ok = ok && add(&q, r->head, strlen(r->head));
-    if (r->post && !has_header(r->head, "content-length")) {
+    if (r->with_body && !has_header(r->head, "content-length")) {
         char cl[48];
         snprintf(cl, sizeof cl, "Content-Length: %llu\r\n", (unsigned long long)r->body_len);
         ok = ok && add(&q, cl, strlen(cl));
@@ -2104,7 +2153,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
     const char* te = head_value(&r->raw, "transfer-encoding", &vn);
     int chunked = te && vn >= 7 && starts_ci(te + vn - 7, 7, "chunked");
     cx_u64 sized = content_length(&r->raw);
-    int none = r->status == 204 || r->status == 304 || (r->status >= 100 && r->status < 200);
+    int none = r->is_head || r->status == 204 || r->status == 304 || (r->status >= 100 && r->status < 200);
     e = 0;
     if (none) {
         /* no body */
@@ -2244,16 +2293,21 @@ static void* thread_main(void* p) {
 }
 #endif
 
-/* Starts a request: a GET, or a POST of the body. `head` is the caller's header lines, each
- * ending in "\r\n", which std.http has checked. A stream's body is read as it comes. */
-static cx_u64 begin(int stream, cx_bool post, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len,
-                    const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
+/* Starts a request with the method and the body, which a GET or a HEAD doesn't send. `method` is
+ * a token and `head` the caller's header lines, each ending in "\r\n", which std.http has checked.
+ * A stream's body is read as it comes. */
+static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
+                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
     r->stream = stream;
     if (stream) stream_init(r);
-    r->post = post;
+    r->method = dup_text((const char*)method, method_len);
+    r->is_head = strcmp(r->method, "HEAD") == 0;
+    int is_get = strcmp(r->method, "GET") == 0, is_post = strcmp(r->method, "POST") == 0;
+    r->with_body = !is_get && !r->is_head;
+    r->custom = !is_get && !is_post && !r->is_head;
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
     r->timeout_ms = timeout_ms;
     r->limit = limit;
@@ -2321,18 +2375,18 @@ static cx_u64 begin(int stream, cx_bool post, const cx_u8* url, cx_usize url_len
     return table_add(&requests, r);
 }
 
-cx_u64 cx_http_start(cx_bool post, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* body,
-                     cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
-    return begin(0, post, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version);
+cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
+                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
+    return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
 
 /* Starts a request whose body the program reads as it comes, as `cx_http_start` starts one, with
  * no limit on its body, and `timeout_ms` for its headers alone. */
-cx_u64 cx_http_open(cx_bool post, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* body,
-                    cx_usize body_len, cx_u32 timeout_ms, cx_u32 version) {
-    return begin(1, post, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version);
+cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
+                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version) {
+    return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it
