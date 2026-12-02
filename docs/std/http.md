@@ -52,7 +52,7 @@ fn main() {
 | `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
 | `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PUT of `body` |
 | `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PATCH of `body` |
-| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a DELETE, with no body |
+| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a DELETE, with an empty body |
 | `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
 | `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a request with any method ([below](#any-method)) |
 | `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer; only no answer is an error |
@@ -125,7 +125,7 @@ fn main() {
 ```
 
 - The method is sent as it's written, since HTTP's methods are case-sensitive: `PATCH`, not `patch`. It panics if the method has a byte HTTP doesn't allow in one, such as a space, or is `CONNECT`, whose target is a host and port.
-- A body goes with its `Content-Length`. An empty body is `Content-Length: 0` for POST, PUT and PATCH, and nothing for the other methods, as RFC 9110 has it. `delete` sends no body, and `request("DELETE", ...)` sends one.
+- Every method but GET and HEAD sends its body with its `Content-Length`, 0 when it's empty, as Python's requests sends it. URLSession always does, so the other systems do too. `delete` sends an empty body, and `request("DELETE", ...)` sends one with something in it.
 - A GET or HEAD with a body panics: URLSession won't send one.
 - A HEAD's response has no body, whatever its `Content-Length` says, so `head` takes no limit, and `progress` gives no total.
 - [Redirects](#whats-sent) keep the method and body, except that a 303 makes the request a GET, and so does a 301 or 302 after a POST.
@@ -347,7 +347,7 @@ Both clients are set up to send the same request:
 
 - HTTP/1.1, or HTTP/2 when `version` asks for it, with a `User-Agent` of `Calx` unless a header gives another.
 - No `Accept` or `Accept-Encoding` header unless the caller gives one, so bodies come back as they are, not compressed. On iOS, URLSession adds `Accept: */*` and an `Accept-Language` of its own where the caller gives none, and `Accept-Encoding` is `identity`, so bodies come back as they are there too.
-- The method as it's written, and a body with its `Content-Length`, which is 0 for an empty POST, PUT or PATCH ([any method](#any-method)).
+- The method as it's written, and for every method but GET and HEAD, the body with its `Content-Length`, 0 when it's empty ([any method](#any-method)).
 - No proxy.
 - Redirects are followed up to 10 times, but never from HTTPS to HTTP. After a 303 the request is a GET with no body, unless it was a HEAD, and after a 301 or 302 a POST is too. Any other goes again with its method and body, as the Fetch standard has it.
 - The fragment, after `#`, isn't sent, as Java and browsers don't send it.

@@ -178,15 +178,15 @@ fn main() {
     let empty = bare.wait()!
     println(String.from_utf8(empty.body.copy()) ?? "bad")    // out: post 0 bytes  type=none
 
-    // Each method arrives by its name, with its body and its Content-Length. An empty body is
-    // Content-Length 0 for PUT and PATCH, as for POST, and nothing for the others (CLX-353).
+    // Each method arrives by its name, with its body, and every one but GET and HEAD with its
+    // Content-Length, 0 when it's empty, as URLSession and Python's requests send it (CLX-353).
     let plain: List<Header> = [Header { name: "Content-Type", value: "text/plain" }]
     var m = put("{base}/echo", plain, "one".to_bytes(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 PUT 3 bytes one type=text/plain length=3
     m = patch("{base}/echo", [], "two".to_bytes(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 PATCH 3 bytes two type=none length=3
     m = delete("{base}/echo", [], 5000, 1000)
-    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=none
+    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=0
     m = request("DELETE", "{base}/echo", plain, "four".to_bytes(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 DELETE 4 bytes four type=text/plain length=4
     m = put("{base}/echo", [], List<u8>(), 5000, 1000)
@@ -194,7 +194,7 @@ fn main() {
     m = patch("{base}/echo", [], List<u8>(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 PATCH 0 bytes  type=none length=0
     m = request("OPTIONS", "{base}/echo", [], List<u8>(), 5000, 1000)
-    println(answered(net, mut bufs, mut m))    // out: 200 OPTIONS 0 bytes  type=none length=none
+    println(answered(net, mut bufs, mut m))    // out: 200 OPTIONS 0 bytes  type=none length=0
     m = request("PROPFIND", "{base}/echo", [Header { name: "Content-Type", value: "application/xml" }], "<x/>".to_bytes(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 PROPFIND 4 bytes <x/> type=application/xml length=4
     m = request("GET", "{base}/echo", [], List<u8>(), 5000, 1000)
@@ -217,7 +217,7 @@ fn main() {
     m = delete("{base}/moved/303", [], 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
     m = delete("{base}/moved/301", [], 5000, 1000)
-    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=none
+    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=0
     m = post("{base}/moved/302", [], "eight".to_bytes(), 5000, 1000)
     println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
 

@@ -125,9 +125,9 @@ static int add(bytes* b, const void* p, size_t n) {
 typedef struct request {
     cx_u32 state; /* 0 running, 1 finished */
     int https;
-    /* The method, as the caller wrote it (CLX-353). It sends the body with its Content-Length if
-     * there's one, and for POST, PUT and PATCH, whose meaning wants one, Content-Length 0 if it's
-     * empty, as RFC 9110 has it and WinHTTP sends it. A HEAD's response has no body, whatever its
+    /* The method, as the caller wrote it (CLX-353). Every method but GET and HEAD sends the body
+     * with its Content-Length, 0 when it's empty, as URLSession sends it, which can't be told not
+     * to, and as Python's requests does. A HEAD's response has no body, whatever its
      * Content-Length says. `custom` is a method libcurl only knows by name: not GET, HEAD or POST. */
     char* method;
     int with_body, is_head, custom;
@@ -785,7 +785,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     q = WinHttpOpenRequest(c, method, target, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                            r->https ? WINHTTP_FLAG_SECURE : 0);
     if (!q) goto failed;
-    /* WinHTTP gives an empty POST or PUT its Content-Length 0, and an empty PATCH none. */
+    /* WinHTTP gives an empty POST or PUT its Content-Length 0, and the others none. */
     if (r->with_body && !r->body_len && strcmp(r->method, "POST") != 0 && strcmp(r->method, "PUT") != 0) {
         WinHttpAddRequestHeaders(q, L"Content-Length: 0", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
     }
@@ -1075,7 +1075,7 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
         }
         long long length = response.expectedContentLength;
         r->sized = 1;
-        __atomic_store_n(&r->expected, length >= 0 ? (cx_u64)length + 1 : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->expected, length >= 0 && !r->is_head ? (cx_u64)length + 1 : 0, __ATOMIC_RELAXED);
         if (r->stream) {
             /* URLSession says which HTTP it was only in the task's metrics, once it's done. */
             r->used = 11;
@@ -1514,7 +1514,7 @@ static size_t on_header(char* p, size_t size, size_t n, void* user) {
         if (!add(&r->raw, p, k)) return 0;
         /* A 303 after a method libcurl only knows by name is followed with a GET, which a libcurl
          * older than 8.13 can't be told to do: it would send the method again, with no body.
-         * Without the name, it sends what it makes of a POST or a GET after a 303, a GET. */
+         * Without the name, it sends what it makes of a POST after a 303, a GET. */
         if (r->easy && r->custom && raw_status(&r->raw) == 303) {
             curl.easy_setopt(r->easy, O_CUSTOMREQUEST, (const char*)NULL);
         }
@@ -1583,10 +1583,10 @@ static void* curl_begin(request* r) {
         curl.easy_setopt(h, O_HTTPGET, 1L);
     }
     if (r->custom) {
-        /* Sent as a POST, or a GET with no body, under its own name. After a 301 or 302 it goes
-         * again with its body, as the Fetch standard has it and WinHTTP and URLSession send it. A
-         * 303 makes it a GET, which libcurl 8.13 and later do with CURLFOLLOW_OBEYCODE, and
-         * on_header does for the others. */
+        /* Sent as a POST, under its own name. After a 301 or 302 it goes again with its body, as
+         * the Fetch standard has it and WinHTTP and URLSession send it. A 303 makes it a GET,
+         * which libcurl 8.13 and later do with CURLFOLLOW_OBEYCODE, and on_header does for the
+         * others. */
         curl.easy_setopt(h, O_CUSTOMREQUEST, r->method);
         curl.easy_setopt(h, O_POSTREDIR, (long)REDIR_POST_301_302);
         curl.easy_setopt(h, O_FOLLOWLOCATION, (long)FOLLOW_OBEYCODE);
@@ -2293,7 +2293,7 @@ static void* thread_main(void* p) {
 }
 #endif
 
-/* Starts a request with the method and the body, which a GET or a HEAD doesn't have. `method` is
+/* Starts a request with the method and the body, which a GET or a HEAD doesn't send. `method` is
  * a token and `head` the caller's header lines, each ending in "\r\n", which std.http has checked.
  * A stream's body is read as it comes. */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
@@ -2306,7 +2306,7 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->method = dup_text((const char*)method, method_len);
     r->is_head = strcmp(r->method, "HEAD") == 0;
     int is_get = strcmp(r->method, "GET") == 0, is_post = strcmp(r->method, "POST") == 0;
-    r->with_body = body_len > 0 || is_post || strcmp(r->method, "PUT") == 0 || strcmp(r->method, "PATCH") == 0;
+    r->with_body = !is_get && !r->is_head;
     r->custom = !is_get && !is_post && !r->is_head;
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
     r->timeout_ms = timeout_ms;

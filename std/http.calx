@@ -682,8 +682,8 @@ pub fn patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32
     return start(String("PATCH"), url, headers, body, timeout_ms, limit, version)
 }
 
-/// Starts a DELETE of `url`, with no body, as `get` does. `request("DELETE", ...)` sends one with
-/// a body.
+/// Starts a DELETE of `url`, with an empty body, as `get` does. `request("DELETE", ...)` sends one
+/// with something in its body.
 @track_caller
 pub fn delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request {
     return start(String("DELETE"), url, headers, List<u8>(), timeout_ms, limit, version)
