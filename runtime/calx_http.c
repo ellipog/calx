@@ -12,11 +12,12 @@
  * was taken can't be taken again: the Calx side panics instead.
  *
  * Both clients are set up to send the same request: HTTP/1.1 unless HTTP/2 is asked for, no proxy
- * (as vanilla's dedicated server uses none), redirects followed up to 10 but never from HTTPS to
- * HTTP, no Accept or Accept-Encoding unless the caller adds them, and a User-Agent of "Calx"
- * unless the caller gives one. The timeout is for the whole request. The response's header lines
- * come back as UTF-8 "name:value\r\n", the value trimmed, its bytes read as Latin-1 as Java reads
- * them.
+ * (as vanilla's dedicated server uses none), redirects followed up to as many as the caller gives,
+ * 10 by default, but never from HTTPS to HTTP, no Accept or Accept-Encoding unless the caller adds
+ * them, and a User-Agent of "Calx" unless the caller gives one. With 0 redirects none is followed,
+ * and the response is the redirect itself (CLX-512). The timeout is for the whole request. The
+ * response's header lines come back as UTF-8 "name:value\r\n", the value trimmed, its bytes read as
+ * Latin-1 as Java reads them.
  *
  * HTTP/2 (CLX-383) is WinHTTP's on Windows 10 1607 and later, over TLS alone, and libcurl's where
  * it's built with nghttp2, as Debian's, Ubuntu's, Fedora's and macOS's are, over TLS or as h2c. A
@@ -152,6 +153,10 @@ typedef struct request {
     cx_u64 received, expected;
     int sized;
     int version;  /* asked for, V_ */
+    /* How many redirects it follows, a redirect past them failing it, or with 0, none: the
+     * response is the redirect, with its Location and Set-Cookie (CLX-512). A request over a local
+     * socket follows none whatever this says. */
+    cx_u32 follow;
     cx_u32 used;  /* the HTTP the response came in: 10, 11 or 20, for 1.0, 1.1 and 2 */
     int reused;   /* whether it went over a connection a request before it had opened */
     cx_u64 times[T_COUNT];
@@ -801,6 +806,16 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         DWORD off = WINHTTP_DISABLE_KEEP_ALIVE;
         WinHttpSetOption(q, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off);
     }
+    /* Its policy already keeps it from following one from https:// to http://. With none to
+     * follow, a redirect is the response, as WinHTTP gives it under REDIRECT_POLICY_NEVER, and one
+     * past the most fails with ERROR_WINHTTP_REDIRECT_FAILED. */
+    if (r->follow == 0) {
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(q, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never)) goto failed;
+    } else {
+        DWORD most = r->follow;
+        if (!WinHttpSetOption(q, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, &most, sizeof most)) goto failed;
+    }
     if (r->version != V_HTTP1) {
         /* Offered in the TLS handshake, so it's HTTP/1.1 on http://. Windows 10 1607 and later
          * have it. Where WinHTTP can't require it, HTTP/2 alone is checked when the response
@@ -1110,18 +1125,23 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     else __atomic_store_n(&r->received, (cx_u64)r->data.len, __ATOMIC_RELAXED);
 }
 
-/* Up to 10 redirects, and never from https:// to http://, as libcurl and WinHTTP are told. The
- * method goes on as the Fetch standard says, as on the other systems: a 303 is a GET, unless it
- * was a HEAD, and so is a 301 or 302 after a POST, each with no body; any other keeps its method
- * and body. */
+/* Up to as many redirects as the request follows, and never from https:// to http://, as libcurl
+ * and WinHTTP are told. With none to follow, nil makes the redirect the response, its body and all
+ * (CLX-512). The method goes on as the Fetch standard says, as on the other systems: a 303 is a
+ * GET, unless it was a HEAD, and so is a 301 or 302 after a POST, each with no body; any other
+ * keeps its method and body. */
 - (void)URLSession:(NSURLSession*)session
                           task:(NSURLSessionTask*)task
     willPerformHTTPRedirection:(NSHTTPURLResponse*)response
                     newRequest:(NSURLRequest*)next
              completionHandler:(void (^)(NSURLRequest*))done {
     request* r = task_request(task);
+    if (r && r->follow == 0) {
+        done(nil);
+        return;
+    }
     int downgrade = r && r->https && ![next.URL.scheme.lowercaseString isEqualToString:@"https"];
-    if (r && (++r->redirects > 10 || downgrade)) {
+    if (r && ((cx_u32)++r->redirects > r->follow || downgrade)) {
         task_fail(task, r, E_PROTOCOL);
         done(nil);
         return;
@@ -1454,7 +1474,7 @@ static void stream_publish(request* r) {
 static void stream_headers_end(request* r) {
     cx_u32 status = raw_status(&r->raw);
     if (status < 200) return;
-    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+    if (r->follow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
         for (size_t i = 0; i < r->raw.len; i++) {
             if ((i == 0 || r->raw.p[i - 1] == '\n') && starts_ci(r->raw.p + i, r->raw.len - i, "location:")) return;
         }
@@ -1515,7 +1535,7 @@ static size_t on_header(char* p, size_t size, size_t n, void* user) {
         /* A 303 after a method libcurl only knows by name is followed with a GET, which a libcurl
          * older than 8.13 can't be told to do: it would send the method again, with no body.
          * Without the name, it sends what it makes of a POST after a 303, a GET. */
-        if (r->easy && r->custom && raw_status(&r->raw) == 303) {
+        if (r->easy && r->custom && r->follow && raw_status(&r->raw) == 303) {
             curl.easy_setopt(r->easy, O_CUSTOMREQUEST, (const char*)NULL);
         }
         return k;
@@ -1562,8 +1582,10 @@ static void* curl_begin(request* r) {
     if (version != CV_1_1) curl.easy_setopt(h, O_PIPEWAIT, 1L);
     curl.easy_setopt(h, O_PROTOCOLS, 3L);
     curl.easy_setopt(h, O_REDIR_PROTOCOLS, r->https ? 2L : 3L);
-    curl.easy_setopt(h, O_FOLLOWLOCATION, 1L);
-    curl.easy_setopt(h, O_MAXREDIRS, 10L);
+    /* With none to follow, a redirect is the response (CLX-512); one past the most fails with
+     * CURLE_TOO_MANY_REDIRECTS. */
+    curl.easy_setopt(h, O_FOLLOWLOCATION, r->follow ? 1L : 0L);
+    curl.easy_setopt(h, O_MAXREDIRS, (long)r->follow);
     /* A stream's timeout is for its headers, which its transfer thread keeps to, since libcurl's
      * is for the whole transfer. */
     if (r->stream) curl.easy_setopt(h, O_CONNECTTIMEOUT_MS, (long)r->timeout_ms);
@@ -1589,7 +1611,7 @@ static void* curl_begin(request* r) {
          * others. */
         curl.easy_setopt(h, O_CUSTOMREQUEST, r->method);
         curl.easy_setopt(h, O_POSTREDIR, (long)REDIR_POST_301_302);
-        curl.easy_setopt(h, O_FOLLOWLOCATION, (long)FOLLOW_OBEYCODE);
+        if (r->follow) curl.easy_setopt(h, O_FOLLOWLOCATION, (long)FOLLOW_OBEYCODE);
     }
     curl.easy_setopt(h, O_PRIVATE, r);
     r->list = list;
@@ -2295,9 +2317,10 @@ static void* thread_main(void* p) {
 
 /* Starts a request with the method and the body, which a GET or a HEAD doesn't send. `method` is
  * a token and `head` the caller's header lines, each ending in "\r\n", which std.http has checked.
- * A stream's body is read as it comes. */
+ * A stream's body is read as it comes. It follows up to `follow` redirects, and with 0, none. */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
+                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
+                    cx_u32 follow) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
@@ -2309,6 +2332,7 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->with_body = !is_get && !r->is_head;
     r->custom = !is_get && !is_post && !r->is_head;
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
+    r->follow = follow;
     r->timeout_ms = timeout_ms;
     r->limit = limit;
     r->head = dup_text((const char*)head, head_len);
@@ -2376,8 +2400,9 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
 }
 
 cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version) {
-    return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version);
+                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
+                     cx_u32 follow) {
+    return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -2385,8 +2410,8 @@ cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url,
 /* Starts a request whose body the program reads as it comes, as `cx_http_start` starts one, with
  * no limit on its body, and `timeout_ms` for its headers alone. */
 cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version) {
-    return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version);
+                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow) {
+    return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it

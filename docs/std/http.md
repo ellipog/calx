@@ -48,14 +48,14 @@ fn main() {
 
 | Item | Gives |
 | --- | --- |
-| `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `version` is the HTTP it asks for ([HTTP/2](#http2)) |
-| `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
-| `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PUT of `body` |
-| `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a PATCH of `body` |
-| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a DELETE, with an empty body |
-| `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
-| `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a request with any method ([below](#any-method)) |
-| `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer; only no answer is an error |
+| `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `version` is the HTTP it asks for ([HTTP/2](#http2)). `redirects` is the most redirects it follows, and with 0 the response is the redirect itself ([what's sent](#whats-sent)) |
+| `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
+| `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a PUT of `body` |
+| `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a PATCH of `body` |
+| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a DELETE, with an empty body |
+| `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
+| `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a request with any method ([below](#any-method)) |
+| `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1, redirects: u32 = 10) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer, a redirect with `redirects: 0` too; only no answer is an error |
 | `r.done() -> bool` | Whether the request has finished, so `wait` won't wait |
 | `r.wake_on(waker: Waker)` | Wakes the [`std.net.Waker`](net.md)'s `Net`, such as a server's, as the request finishes, or at once if it has ([below](#waking-a-servers-loop)) |
 | `r.progress() -> Progress` | How much of the body has come so far, while the request runs or once it's done, for a progress bar. Nothing has come until the headers have, and once the response is taken it's 0 of an unknown length |
@@ -196,9 +196,9 @@ while let line = try s.read_line() {
 
 | Item | Gives |
 | --- | --- |
-| `stream_get(url: String, headers: List<Header> = [], timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a GET whose body is read as it comes, and gives it at once, while it connects on its own thread. The status and headers may take `timeout_ms` to come; after them there's no limit on how long the body takes or how long it is. With `read_timeout_ms`, a read that waits that long with nothing coming fails with `Timeout`, as httpx's read timeout does, and 0 waits as long as it takes. Panics as `get` does |
-| `stream_post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a POST of `body` whose answer is read as it comes |
-| `stream_request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1) -> Stream` | Starts a request with [any method](#any-method) whose answer is read as it comes, as httpx's `stream(method, url)`. Panics as `request` does |
+| `stream_get(url: String, headers: List<Header> = [], timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1, redirects: u32 = 10) -> Stream` | Starts a GET whose body is read as it comes, and gives it at once, while it connects on its own thread. The status and headers may take `timeout_ms` to come; after them there's no limit on how long the body takes or how long it is. With `read_timeout_ms`, a read that waits that long with nothing coming fails with `Timeout`, as httpx's read timeout does, and 0 waits as long as it takes. Panics as `get` does |
+| `stream_post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1, redirects: u32 = 10) -> Stream` | Starts a POST of `body` whose answer is read as it comes |
+| `stream_request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32 = 30000, read_timeout_ms: u32 = 0, version: Version = Version.Http1, redirects: u32 = 10) -> Stream` | Starts a request with [any method](#any-method) whose answer is read as it comes, as httpx's `stream(method, url)`. Panics as `request` does |
 | `s.head() -> Head ! Error` | Waits for the status and header lines and gives them, or fails with why no response came: `Timeout` if they didn't come in `timeout_ms` |
 | `Head { status: u32, headers: List<Header>, version: String }`, `head.header(name) -> String?` | As a `Response` has them. On iOS, `version` is `HTTP/1.1` whichever it was, as URLSession says only at the end |
 | `s.read() -> List<u8>? ! Error` | All of the body that has come and hasn't been given, waiting for some, or `none` once it has ended |
@@ -278,6 +278,7 @@ let r = get("local://tool-a_1/status?x=1", [], 5000, 1 << 20)
 
 - The name may be percent-encoded, and the request's `Host` is `localhost`.
 - It's HTTP/1.1 on a connection of its own, which isn't kept; `Http2Only` gives `Unavailable`, as does iOS.
+- A redirect isn't followed, whatever `redirects` says: it's the response, as with `redirects: 0`.
 - `Connect` means nothing listens on the name, or this program isn't let in.
 - `timings` has `connect_ns`, `first_byte_ns` and `total_ns`, and `reused` is false.
 
@@ -320,7 +321,7 @@ fn main() {
 | `form.content_type() -> String` | `multipart/form-data; boundary=` and the boundary |
 | `form.body() -> List<u8>` | Every part, then the closing boundary |
 | `form.boundary() -> String` | The boundary |
-| `post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1) -> Request` | Starts a POST of the form's body with its `Content-Type`, as `post` does. Panics if `headers` has a `Content-Type` of its own |
+| `post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10) -> Request` | Starts a POST of the form's body with its `Content-Type`, as `post` does. Panics if `headers` has a `Content-Type` of its own |
 
 - A part is written as it's added, so a file's bytes are copied once into the body, and once more by `post_form`'s request.
 - A name or filename is quoted with `"`, carriage return and line feed written `%22`, `%0D` and `%0A`, as browsers and urllib3 write them, so neither can end its line early. Other text, UTF-8 too, goes as it is.
@@ -336,7 +337,7 @@ Why a request got no response, as `Error`:
 | `Connect` | Nothing answered at the host and port, or on the local socket | can't connect: nothing answered at the host and port |
 | `Tls` | The TLS handshake failed, or the system doesn't trust the server's certificate | the TLS handshake failed |
 | `Timeout` | The response didn't come within the time | timed out |
-| `Protocol` | The server closed the connection early, or what it sent isn't HTTP/1.1 or HTTP/2: an HTTP/2-only server's answer to HTTP/1.1, or something that isn't HTTP at all, such as an SSH server on the port. With `Http2Only`, a server that doesn't take HTTP/2 | the response ended early, or the server didn't answer in HTTP/1.1 or HTTP/2 |
+| `Protocol` | The server closed the connection early, or what it sent isn't HTTP/1.1 or HTTP/2: an HTTP/2-only server's answer to HTTP/1.1, or something that isn't HTTP at all, such as an SSH server on the port. With `Http2Only`, a server that doesn't take HTTP/2. Also a redirect past the most the request's `redirects` follows | the response ended early, or the server didn't answer in HTTP/1.1 or HTTP/2 |
 | `TooLong` | The body is longer than the limit | the body is longer than the limit |
 | `Unavailable` | There's no HTTP client on the system that can make the request: on Linux, libcurl isn't installed, or for `Http2Only`, it's built without HTTP/2; on Windows and iOS, `Http2Only` over `http://` | there's no HTTP client on this system for the request; on Linux, install libcurl |
 | `Os(code)` | Something else, with the system's error code | system error 7 |
@@ -349,18 +350,31 @@ Both clients are set up to send the same request:
 - No `Accept` or `Accept-Encoding` header unless the caller gives one, so bodies come back as they are, not compressed. On iOS, URLSession adds `Accept: */*` and an `Accept-Language` of its own where the caller gives none, and `Accept-Encoding` is `identity`, so bodies come back as they are there too.
 - The method as it's written, and for every method but GET and HEAD, the body with its `Content-Length`, 0 when it's empty ([any method](#any-method)).
 - No proxy.
-- Redirects are followed up to 10 times, but never from HTTPS to HTTP. After a 303 the request is a GET with no body, unless it was a HEAD, and after a 301 or 302 a POST is too. Any other goes again with its method and body, as the Fetch standard has it.
+- Redirects are followed up to `redirects` times, 10 unless the request says, but never from HTTPS to HTTP. One past that many fails with `Protocol`, as requests raises `TooManyRedirects`. After a 303 the request is a GET with no body, unless it was a HEAD, and after a 301 or 302 a POST is too. Any other goes again with its method and body, as the Fetch standard has it.
+- With `redirects: 0` none is followed, and the response is the redirect itself ([below](#a-redirect-as-the-response)).
 - The fragment, after `#`, isn't sent, as Java and browsers don't send it.
 
 Header values that aren't ASCII are read as Latin-1, as Java reads them, and given as UTF-8.
 
+### A redirect as the response
+
+With `redirects: 0`, a request follows no redirect, and its response is the redirect, with its status, `Location`, `Set-Cookie` and body, as requests' `allow_redirects=False` and httpx's `follow_redirects=False` give it. A test of a sign-in link, whose answer is a redirect that sets the session's cookie, reads it so:
+
+```
+var r = get(link, [], 10000, 1 << 20, redirects: 0)
+let resp = try r.wait()
+println("{resp.status} {resp.header("location")} {resp.header("set-cookie")}")    // 302 some(/account) some(session=…; Path=/; HttpOnly)
+```
+
+Every request takes `redirects`, streams too, and on every system: WinHTTP's redirect policy is set to never, libcurl's `CURLOPT_FOLLOWLOCATION` is off, and on iOS URLSession's task delegate turns the redirect down, so URLSession gives it as the response.
+
 ## Checked
 
-The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They check that PUT, PATCH, DELETE, OPTIONS and PROPFIND each arrive by their name with their body and `Content-Length`, empty and not, and a DELETE with a body; that a HEAD doesn't wait for the body its `Content-Length` gives; and which method and body go again after a 301, 302, 303 and 307. They give the same results on Windows and Linux, on libcurl 8.18 and on one older than 8.13, which can't be told to make a 303 a GET. [tests/std/http_local.calx](../../tests/std/http_local.calx) sends a DELETE with a body, an OPTIONS, a HEAD and a streamed PUT over a local socket.
+The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They check that PUT, PATCH, DELETE, OPTIONS and PROPFIND each arrive by their name with their body and `Content-Length`, empty and not, and a DELETE with a body; that a HEAD doesn't wait for the body its `Content-Length` gives; and which method and body go again after a 301, 302, 303 and 307. With `redirects: 0`, a 302 that sets a cookie comes back as itself, with its `Location`, `Set-Cookie` and body, as do a PATCH's 307 and a HEAD's 303, while by default the 302 is followed; and with `redirects: 2`, two redirects are followed and a third fails. They give the same results on Windows and Linux, on libcurl 8.18 and on one older than 8.13, which can't be told to make a 303 a GET. [tests/std/http_local.calx](../../tests/std/http_local.calx) sends a DELETE with a body, an OPTIONS, a HEAD and a streamed PUT over a local socket.
 
 [Others](../../tests/std/http_version.calx) check kept connections and timings over HTTP/1.1, that `Http2` is HTTP/1.1 over `http://`, and, with a server that speaks enough HTTP/2 to answer a GET, that two `Http2Only` requests go over one h2c connection at once, the server answering neither until both have come. WinHTTP has no h2c, so on Windows that part checks that the requests are `Unavailable`, and so does it on iOS.
 
-[tests/std/http_stream.calx](../../tests/std/http_stream.calx) checks streams against a server in the same program: a chunked body whose lines are split across chunks and end in CRLF, CR or LF, with a CRLF whose LF comes in the next chunk; a body with a Content-Length read as its parts come, with `ready`; a POST answered with a stream, which the client closes while the server is still sending, and the server hears the connection close; 8 MiB sent at once, which comes whole and in order while the stream holds 1 MiB of it at a time; headers that never come, which time out; and [server-sent events](http-sse.md). It gives the same results on Windows and Linux. Against the real services, Wikimedia's EventStreams feed was followed over TLS, in HTTP/1.1 and HTTP/2, and a POST to httpbin was read as it came, on both systems.
+[tests/std/http_stream.calx](../../tests/std/http_stream.calx) checks streams against a server in the same program: a chunked body whose lines are split across chunks and end in CRLF, CR or LF, with a CRLF whose LF comes in the next chunk; a body with a Content-Length read as its parts come, with `ready`; a redirect, with `redirects: 0`, read as the stream's answer, with its headers and body; a POST answered with a stream, which the client closes while the server is still sending, and the server hears the connection close; 8 MiB sent at once, which comes whole and in order while the stream holds 1 MiB of it at a time; headers that never come, which time out; and [server-sent events](http-sse.md). It gives the same results on Windows and Linux. Against the real services, Wikimedia's EventStreams feed was followed over TLS, in HTTP/1.1 and HTTP/2, and a POST to httpbin was read as it came, on both systems.
 
 [tests/std/http_ios.calx](../../tests/std/http_ios.calx) builds std.http's and std.net's tests for the iOS simulator and runs them there, on a Mac with Xcode. Each gives what it gives on the other systems, except for the `Accept` URLSession adds. From the simulator, `https://example.com` gave 200 over HTTP/2 with its timings, and `self-signed.badssl.com` gave `Tls`.
 

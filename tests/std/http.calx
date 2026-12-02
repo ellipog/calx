@@ -71,6 +71,18 @@ fn answer(text: String) -> List<u8> {
     if line.starts_with("GET /gone ") {
         return reply("302 Found", "Location: /hello\r\n", "")
     }
+    // A sign-in's answer: a redirect that sets the session's cookie (CLX-512).
+    if line.starts_with("GET /signin ") {
+        return reply("302 Found", "Location: /hello\r\nSet-Cookie: session=abc; Path=/; HttpOnly\r\n", "see /hello")
+    }
+    // /hop/N is N redirects from /hop/0, which answers.
+    if line.starts_with("GET /hop/") {
+        let n = usize(line.byte_at(9) - 48)
+        if n == 0 {
+            return reply("200 OK", "", "hopped")
+        }
+        return reply("302 Found", "Location: /hop/{n - 1}\r\n", "")
+    }
     if line.starts_with("GET /none ") {
         return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_bytes()
     }
@@ -232,6 +244,31 @@ fn main() {
     serve(net, mut bufs, moved)
     let after = moved.wait()!
     println("{after.status} {String.from_utf8(after.body.copy()) ?? "bad"}")    // out: 200 ua=Calx accept=none asked=none
+
+    // With `redirects: 0` none is followed, and the redirect is the answer, with its Location,
+    // Set-Cookie and body, as requests' `allow_redirects=False` gives it (CLX-512). By default it's
+    // followed, and it's followed by other methods too.
+    var signin = get("{base}/signin", [], 5000, 1000, redirects: 0)
+    serve(net, mut bufs, signin)
+    let found = signin.wait()!
+    println("{found.status} {found.header("location") ?? "none"} {found.header("set-cookie") ?? "none"} {String.from_utf8(found.body.copy()) ?? "bad"}")    // out: 302 /hello session=abc; Path=/; HttpOnly see /hello
+    m = get("{base}/signin", [], 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 ua=Calx accept=none asked=none
+    m = request("PATCH", "{base}/moved/307", [], "nine".to_bytes(), 5000, 1000, redirects: 0)
+    serve(net, mut bufs, m)
+    let stayed = m.wait()!
+    println("{stayed.status} {stayed.header("location") ?? "none"}")    // out: 307 /echo
+    var once = head("{base}/moved/303", [], 5000, redirects: 0)
+    serve(net, mut bufs, once)
+    let headed_moved = once.wait()!
+    println("{headed_moved.status} {headed_moved.header("location") ?? "none"}")    // out: 303 /echo
+    // Up to `redirects` are followed, and one past them fails, as one past 10 does by default.
+    m = get("{base}/hop/2", [], 5000, 1000, redirects: 2)
+    println(answered(net, mut bufs, mut m))    // out: 200 hopped
+    m = get("{base}/hop/3", [], 5000, 1000, redirects: 2)
+    println(answered(net, mut bufs, mut m))    // out: the response ended early, or the server didn't answer in HTTP/1.1 or HTTP/2
+    m = get("{base}/hop/9", [], 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 hopped
 
     var blank = get("{base}/none", [], 5000, 1000)
     serve(net, mut bufs, blank)

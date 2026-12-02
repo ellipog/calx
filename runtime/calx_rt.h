@@ -1137,9 +1137,11 @@ CX_FN(cx_usize, cx_net_host_name, (cx_u8* to, cx_usize cap));
  * it asks for, as std.http's Version numbers it. `cx_http_done` and `cx_http_wait` give -1 for
  * one that was freed, and `cx_http_wait` gives what went wrong as std.http's Error numbers it, or
  * 0. The getters are for a request that was waited for. `method` is any token, and every method
- * but GET and HEAD sends the body (CLX-353). */
+ * but GET and HEAD sends the body (CLX-353). It follows up to `follow` redirects, and with 0 none,
+ * so the response is the redirect (CLX-512). */
 CX_FN(cx_u64, cx_http_start, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                              cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version));
+                              cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
+                              cx_u32 follow));
 /* The HTTP the response came in: 10, 11 or 20. */
 CX_FN(cx_u32, cx_http_version, (cx_u64 h));
 /* Its times in nanoseconds, resolve, connect, TLS, first byte and total, then 1 if it went over a
@@ -1168,7 +1170,7 @@ CX_FN(void, cx_http_wake_on, (cx_u64 h, cx_usize hooks, cx_u64 net));
  * took some, 0 if none came in the time, 2 once the body has ended, or an error negated.
  * `cx_http_stream_close` closes one and frees it; it's the only way a stream is freed. */
 CX_FN(cx_u64, cx_http_open, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                             cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version));
+                             cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow));
 CX_FN(cx_i32, cx_http_stream_head, (cx_u64 h));
 CX_FN(cx_i32, cx_http_stream_read, (cx_u64 h, cx_i64 timeout_ms));
 CX_FN(cx_bool, cx_http_stream_ready, (cx_u64 h));

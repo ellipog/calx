@@ -215,6 +215,14 @@ fn main() {
     }
     println("{bytes(mut parts)} {bytes(mut parts)} {parts.ready()}")    // out: def end true
 
+    // With `redirects: 0` a redirect is the stream's answer, with its headers and body (CLX-512).
+    var moved = stream_get("{base}/signin", redirects: 0)
+    let (mc, _) = wire.request()
+    wire.send(mc, "HTTP/1.1 302 Found\r\nLocation: /lines\r\nSet-Cookie: session=abc\r\nContent-Length: 4\r\n\r\nsee!")
+    let mh = moved.head()!
+    println("{mh.status} {mh.header("location") ?? "none"} {mh.header("set-cookie") ?? "none"} {bytes(mut moved)}")    // out: 302 /lines session=abc see!
+    moved.close()
+
     // A body of 8 MiB, eight times what a stream keeps unread, which the server queues at once:
     // the client holds 1 MiB until it's read, the server waits, and every byte comes, in order.
     var big = stream_get("{base}/big")
