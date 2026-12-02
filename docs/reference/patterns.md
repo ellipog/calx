@@ -399,4 +399,4 @@ fn main() {
 
 ## In C
 
-A `match` compiles to a chain of tests. A variable or field is tested in place; anything else, or an input with guards, is computed once into a temporary. The last arm is never tested, since coverage proves it matches, and bindings are plain copies of the parts. A `match mut` takes the place's address once, and each name is a pointer to its part, as a `mut` parameter is.
+A `match` compiles to a chain of tests. A variable or field is tested in place. A place whose path has effects is found once: through a pointer to it when its value owns memory, and otherwise copied into a temporary. Anything else, or a `Copy` input with guards, is computed once into a temporary. The last arm is never tested, since coverage proves it matches. A name for a part that owns memory is a `const` pointer to the part where it is, as a loop's element is, unless the arm takes the value apart; other names are plain copies of their parts (CLX-508). `if let`, `while let` and `let ... else` bind the same way. A `match mut` takes the place's address once, and each name is a pointer to its part, as a `mut` parameter is.

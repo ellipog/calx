@@ -3789,7 +3789,7 @@ $dropall    m->len = 0;
     // each with the C for its value.
     struct Match {
         std::vector<std::string> tests;
-        std::vector<std::pair<const Local*, std::string>> binds;
+        std::vector<std::pair<Local*, std::string>> binds;
     };
 
     // The new values a statement only looks at, which live until it ends. Each is declared zeroed
@@ -4655,7 +4655,7 @@ $dropall    m->len = 0;
             Match m = let_match(e, at);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m);
+            bind(m, true);
             if (e->let_consumes) take_apart(m, at, e->cond->type);
             stmts(e->block, false);
             drops(e->let_drops);
@@ -4779,12 +4779,33 @@ $dropall    m->len = 0;
         return c;
     }
 
-    void bind(const Match& m) {
+    // Declares the names a match binds. With `views`, the value matched is in a place that outlives
+    // them: a name that owns nothing and isn't `Copy` is a view, which the ownership pass keeps the
+    // place from changing or moving under, so it points at its part where it is, as a loop's
+    // element does (CLX-197), rather than copying it. An `Entity` of 14 KB was copied twice for
+    // each one a scan over a list of them looked at (CLX-508).
+    void bind(const Match& m, bool views = false) {
         for (const auto& [l, v] : m.binds) {
             // `match mut place`'s names point at their parts, where they are (CLX-233).
-            if (l->is_part_view) line(ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
-            else line(ctype(l->type) + " " + local_name(l) + " = " + v + ";");
+            if (l->is_part_view) {
+                line(ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
+            } else if (views && !l->owns && !l->is_var && !is_copy(l->type) && is_view_type(l->type)) {
+                l->is_view = true;
+                l->mode = ParamMode::read;
+                line("const " + ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
+            } else {
+                line(ctype(l->type) + " " + local_name(l) + " = " + v + ";");
+            }
         }
+    }
+
+    // A place with effects, such as an index worked out by a call, whose value owns memory and is
+    // only looked at: its effects run once, for a pointer to it, which names bound from it view it
+    // through, rather than a copy of the whole value (CLX-508).
+    std::string pointed_place(Expr* v) {
+        std::string p = tmp();
+        line("const " + ctype(v->type) + "* " + p + " = &" + place(v) + ";");
+        return "(*" + p + ")";
     }
 
     // The place `match mut` or `if let ... = mut` matches, found once: a pointer to it, which may
@@ -4805,6 +4826,7 @@ $dropall    m->len = 0;
         // A value that owns memory isn't copied: the names bound are views into it, or take it apart.
         bool owning = !is_copy(v->type);
         if ((!may_change || owning) && is_place(v) && !place_has_effects(v)) return place(v);
+        if (owning && is_place(v)) return pointed_place(v);
         std::string t = tmp();
         line(ctype(v->type) + " " + t + " = " + value(v, v->type) + ";");
         return t;
@@ -4850,6 +4872,8 @@ $dropall    m->len = 0;
             line(ctype(vt) + " " + t + " = " + value(s->value, vt) + ";");
         } else if (!is_copy(vt) && is_place(s->value) && !place_has_effects(s->value)) {
             t = place(s->value);
+        } else if (!is_copy(vt) && is_place(s->value) && !s->consumes) {
+            t = pointed_place(s->value);
         } else {
             t = tmp();
             line(ctype(vt) + " " + t + " = " + value(s->value, vt) + ";");
@@ -4874,7 +4898,7 @@ $dropall    m->len = 0;
             indent_--;
             line("}");
         }
-        bind(m);
+        bind(m, true);
         if (s->consumes) take_apart(m, t, vt);
     }
 
@@ -4896,7 +4920,7 @@ $dropall    m->len = 0;
             directive(arm.pattern->span);
             line(last && !arm.guard ? "{" : "if (" + condition(m) + ") {");
             indent_++;
-            bind(m);
+            bind(m, true);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
@@ -6423,7 +6447,7 @@ $dropall    m->len = 0;
             Match m = let_match(e, at);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m);
+            bind(m, true);
             if (e->let_consumes) take_apart(m, at, e->cond->type);
             indent_--;
             branch_body(e->block, t, r);
