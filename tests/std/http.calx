@@ -2,17 +2,17 @@
 // while each request runs on its own thread, the way a Calcite server's loop goes on while a
 // login waits for Mojang.
 
-import std.http.{Form, Header, Progress, Request, fetch, get, post, post_form}
+import std.http.{Form, Header, Progress, Request, delete, fetch, get, head, patch, post, post_form, put, request}
 import std.net.{Event, Net}
 
 // The value of a header in a request the server got, or "none".
-fn asked(head: String, name: String) -> String {
-    let lower = head.to_lower_root()
+fn asked(lines: String, name: String) -> String {
+    let lower = lines.to_lower_root()
     let at = lower.find("\r\n{name}:") ?? lower.len()
     if at == lower.len() {
         return "none"
     }
-    let rest = head[at + name.len() + 3..]
+    let rest = lines[at + name.len() + 3..]
     let end = rest.find("\r\n") ?? rest.len()
     var value = rest[..end]
     while value.starts_with(" ") {
@@ -39,9 +39,9 @@ fn answer(text: String) -> List<u8> {
     let line_end = text.find("\r\n") ?? 0
     let line = text[..line_end]
     let head_end = text.find("\r\n\r\n") ?? 0
-    let head = text[..head_end + 2]
+    let lines = text[..head_end + 2]
     if line.starts_with("GET /hello ") {
-        let body = "ua={asked(head, "user-agent")} accept={asked(head, "accept")} asked={asked(head, "x-asked")}"
+        let body = "ua={asked(lines, "user-agent")} accept={asked(lines, "accept")} asked={asked(lines, "x-asked")}"
         var out = "HTTP/1.1 200 OK\r\nX-Thing:   seven  \r\nX-Latin: caf".to_bytes()
         // A byte past ASCII in a header, which HTTP reads as Latin-1: é.
         out.push(0xE9)
@@ -52,7 +52,21 @@ fn answer(text: String) -> List<u8> {
     }
     if line.starts_with("POST /post ") {
         let body = text[head_end + 4..]
-        return reply("201 Created", "", "post {body.len()} bytes {body} type={asked(head, "content-type")}")
+        return reply("201 Created", "", "post {body.len()} bytes {body} type={asked(lines, "content-type")}")
+    }
+    // A HEAD's answer says how long a GET's body would be, and has none.
+    if line.starts_with("HEAD /echo ") {
+        return "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n".to_bytes()
+    }
+    // Any other method, with what came with it.
+    if line.contains(" /echo ") {
+        let method = line[..line.find(" ") ?? 0]
+        let body = text[head_end + 4..]
+        return reply("200 OK", "", "{method} {body.len()} bytes {body} type={asked(lines, "content-type")} length={asked(lines, "content-length")}")
+    }
+    if line.contains(" /moved/") {
+        let code = line[line.find("/moved/") ?? 0..][7..10]
+        return reply("{code} Moved", "Location: /echo\r\n", "")
     }
     if line.starts_with("GET /gone ") {
         return reply("302 Found", "Location: /hello\r\n", "")
@@ -128,6 +142,15 @@ fn serve(net: Net, bufs: mut List<List<u8>>, req: Request) {
     }
 }
 
+// Serves `r` until it finishes, and gives its status and body, or why there was no answer.
+fn answered(net: Net, bufs: mut List<List<u8>>, r: mut Request) -> String {
+    serve(net, mut bufs, r)
+    return match r.wait() {
+        ok(resp) => "{resp.status} {String.from_utf8(resp.body) ?? "bad"}",
+        err(e) => "{e}",
+    }
+}
+
 fn main() {
     let net = Net.new()!
     let port = net.listen("127.0.0.1", 0)!
@@ -154,6 +177,49 @@ fn main() {
     serve(net, mut bufs, bare)
     let empty = bare.wait()!
     println(String.from_utf8(empty.body.copy()) ?? "bad")    // out: post 0 bytes  type=none
+
+    // Each method arrives by its name, with its body and its Content-Length. An empty body is
+    // Content-Length 0 for PUT and PATCH, as for POST, and nothing for the others (CLX-353).
+    let plain: List<Header> = [Header { name: "Content-Type", value: "text/plain" }]
+    var m = put("{base}/echo", plain, "one".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PUT 3 bytes one type=text/plain length=3
+    m = patch("{base}/echo", [], "two".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PATCH 3 bytes two type=none length=3
+    m = delete("{base}/echo", [], 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=none
+    m = request("DELETE", "{base}/echo", plain, "four".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 4 bytes four type=text/plain length=4
+    m = put("{base}/echo", [], List<u8>(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PUT 0 bytes  type=none length=0
+    m = patch("{base}/echo", [], List<u8>(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PATCH 0 bytes  type=none length=0
+    m = request("OPTIONS", "{base}/echo", [], List<u8>(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 OPTIONS 0 bytes  type=none length=none
+    m = request("PROPFIND", "{base}/echo", [Header { name: "Content-Type", value: "application/xml" }], "<x/>".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PROPFIND 4 bytes <x/> type=application/xml length=4
+    m = request("GET", "{base}/echo", [], List<u8>(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
+    // A HEAD doesn't wait for the 42 bytes its Content-Length says a GET would give.
+    var top = head("{base}/echo", [], 5000)
+    serve(net, mut bufs, top)
+    println(so_far(top.progress()))    // out: 0/?
+    let headed = top.wait()!
+    println("{headed.status} {headed.body.len()} {headed.header("content-length") ?? "none"}")    // out: 200 0 42
+
+    // After a redirect, a 307 or a 302 sends the method and body again, and a 303 is a GET, as the
+    // Fetch standard has it.
+    m = put("{base}/moved/307", plain, "five".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PUT 4 bytes five type=text/plain length=4
+    m = request("PATCH", "{base}/moved/302", [], "six".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 PATCH 3 bytes six type=none length=3
+    m = request("DELETE", "{base}/moved/303", [], "seven".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
+    m = delete("{base}/moved/303", [], 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
+    m = delete("{base}/moved/301", [], 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 DELETE 0 bytes  type=none length=none
+    m = post("{base}/moved/302", [], "eight".to_bytes(), 5000, 1000)
+    println(answered(net, mut bufs, mut m))    // out: 200 GET 0 bytes  type=none length=none
 
     // A form, with its Content-Type, and its line breaks shown as |.
     var sent = post_form("{base}/post", [], Form.with_boundary("b").field("x", "1"), 5000, 1000)

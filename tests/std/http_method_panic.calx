@@ -1,0 +1,7 @@
+// A GET has no body, which URLSession won't send, so giving one panics at the call (CLX-353).
+
+import std.http.{request}
+
+fn main() {
+    _ = request("GET", "http://127.0.0.1/", [], "x".to_bytes(), 1000, 100)    // panic: a GET request has no body
+}

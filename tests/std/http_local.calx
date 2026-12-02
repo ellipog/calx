@@ -3,23 +3,22 @@
 // internet, asks it over the local socket, as a GET, a POST, and a stream, and gets the answers.
 import std.env.{args}
 import std.fs.{remove_dir_all, temp_dir}
-import std.http.{Header, fetch, post, stream_get}
+import std.http.{Header, Request, Stream, fetch, head, post, request, stream_get, stream_request}
 import std.http.server.{Response, Server}
 import std.path.{parent_dir}
 import std.process.{Command, Confine, Stdio, confine_supported, current_exe}
 import std.uuid.{Uuid}
 
-fn child(name: String) {
-    match fetch("local://{name}/hello?x=1", 10000) {
-        ok(r) => println("get: {r.status} {String.from_utf8(r.body) ?? String()}"),
-        err(e) => println("get: {e}"),
+// Prints the request's status and body, or why there was no answer.
+fn said(what: str, r: mut Request) {
+    match r.wait() {
+        ok(resp) => println("{what}: {resp.status} {String.from_utf8(resp.body) ?? String()}".trim_end()),
+        err(e) => println("{what}: {e}"),
     }
-    var p = post("local://{name}/echo", [Header { name: "Content-Type", value: "text/plain" }], "ping".to_bytes(), 10000, 1 << 20)
-    match p.wait() {
-        ok(r) => println("post: {r.status} {String.from_utf8(r.body) ?? String()}"),
-        err(e) => println("post: {e}"),
-    }
-    var s = stream_get("local://{name}/stream")
+}
+
+// The whole body of the stream, or what ended it, then closes it.
+fn read_all(s: mut Stream) -> String {
     var text = String()
     loop {
         match s.read() {
@@ -33,8 +32,33 @@ fn child(name: String) {
             },
         }
     }
+    return text
+}
+
+fn child(name: String) {
+    match fetch("local://{name}/hello?x=1", 10000) {
+        ok(r) => println("get: {r.status} {String.from_utf8(r.body) ?? String()}"),
+        err(e) => println("get: {e}"),
+    }
+    var p = post("local://{name}/echo", [Header { name: "Content-Type", value: "text/plain" }], "ping".to_bytes(), 10000, 1 << 20)
+    said("post", mut p)
+    // Any method, with its body or none, and a HEAD, which doesn't wait for the body its
+    // Content-Length says a GET would give (CLX-353).
+    var d = request("DELETE", "local://{name}/echo", [], "gone".to_bytes(), 10000, 1 << 20)
+    said("delete", mut d)
+    var o = request("OPTIONS", "local://{name}/echo", [], List<u8>(), 10000, 1 << 20)
+    said("options", mut o)
+    var h = head("local://{name}/hello", [], 10000)
+    match h.wait() {
+        ok(r) => println("head: {r.status} {r.body.len()} {r.header("content-length") ?? "none"}"),
+        err(e) => println("head: {e}"),
+    }
+    var s = stream_get("local://{name}/stream")
+    println("stream: {read_all(mut s)}")
     s.close()
-    println("stream: {text}")
+    var up = stream_request("PUT", "local://{name}/echo", [], "up".to_bytes())
+    println("stream put: {read_all(mut up)}")
+    up.close()
     match fetch("local://calx-nothing-listens-{name}/", 5000) {
         ok(r) => println("nothing: {r.status}"),
         err(e) => println("nothing: {e}"),
@@ -80,7 +104,11 @@ fn main() {
     print(out.text())
     // out: get: 200 hello x=1
     // out: post: 200 POST ping
+    // out: delete: 200 DELETE gone
+    // out: options: 200 OPTIONS
+    // out: head: 200 0 6
     // out: stream: one two three
+    // out: stream put: PUT up
     // out: nothing: can't connect: nothing answered at the host and port
     server.shutdown(1000)
     Confine.remove(jail_name)!
