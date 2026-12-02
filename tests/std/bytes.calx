@@ -2,6 +2,18 @@
 
 import std.bytes
 
+/// Whether base32 or base32hex text gives `want` back as written, in lowercase, without its padding,
+/// and both.
+fn reads_back(text: String, want: List<u8>, hex: bool) -> bool {
+    for form in [text.to_upper_root(), text.to_lower_root(), text.replace("=", ""), text.to_lower_root().replace("=", "")] {
+        let got = if hex { bytes.from_base32_hex(form) } else { bytes.from_base32(form) }
+        if got != some(want.copy()) {
+            return false
+        }
+    }
+    return true
+}
+
 fn main() {
     let data: List<u8> = [0, 255, 16, 1, 2, 3, 4, 5, 6, 7, 8]
     println(bytes.hex(data))                                    // out: 00ff100102030405060708
@@ -16,6 +28,44 @@ fn main() {
     println("{bytes.base64(raw)} {bytes.base64_url(raw)} {bytes.from_base64_url("-_-_")} {bytes.from_base64("-_-_")}")  // out: +/+/ -_-_ some([251, 255, 191]) none
     let long = bytes.base64(data)
     println("{long} {bytes.from_base64(long) == some(data.copy())}")   // out: AP8QAQIDBAUGBwg= true
+
+    // RFC 4648's base32 and base32hex examples (section 10), each read back as written, in
+    // lowercase, without its padding, and both (CLX-427).
+    for word in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        let plain = word.to_bytes()
+        let b32 = bytes.base32(plain)
+        let b32hex = bytes.base32_hex(plain)
+        println("[{b32}] {reads_back(b32, plain, false)} [{b32hex}] {reads_back(b32hex, plain, true)}")
+    }
+    // out: [] true [] true
+    // out: [MY======] true [CO======] true
+    // out: [MZXQ====] true [CPNG====] true
+    // out: [MZXW6===] true [CPNMU===] true
+    // out: [MZXW6YQ=] true [CPNMUOG=] true
+    // out: [MZXW6YTB] true [CPNMUOJ1] true
+    // out: [MZXW6YTBOI======] true [CPNMUOJ1E8======] true
+    // An authenticator seed, as written and as apps often show it.
+    println("{bytes.hex(bytes.from_base32("JBSWY3DPEHPK3PXP")!)} {bytes.hex(bytes.from_base32("jbswy3dpehpk3pxp")!)}")  // out: 48656c6c6f21deadbeef 48656c6c6f21deadbeef
+    // Lengths no bytes have, padding that doesn't fill the last group of 8 exactly, and digits from
+    // outside the alphabet.
+    println("{bytes.from_base32("M")} {bytes.from_base32("MZX")} {bytes.from_base32("MZXW6Y")} {bytes.from_base32("MZX=====")} {bytes.from_base32("MZXW6Y==")}")  // out: none none none none none
+    println("{bytes.from_base32("MY=")} {bytes.from_base32("MY=======")} {bytes.from_base32("========")} {bytes.from_base32("MY======MY======")} {bytes.from_base32("=MZQ")}")  // out: none none none none none
+    println("{bytes.from_base32("M1======")} {bytes.from_base32("MY 3")} {bytes.from_base32("CO======")} {bytes.from_base32_hex("W0======")} {bytes.from_base32_hex("MY======")}")  // out: none none some([19]) none none
+    println("{bytes.from_base32("")} {bytes.from_base32("my")} {bytes.from_base32_hex("co")} {bytes.from_base32_hex("cpnmuoj1e8")}")  // out: some([]) some([102]) some([102]) some([102, 111, 111, 98, 97, 114])
+    // The bits past the last byte are dropped, as authenticator apps drop them.
+    println("{bytes.from_base32("MZ")} {bytes.from_base32("MZXW6YTBOJ")}")  // out: some([102]) some([102, 111, 111, 98, 97, 114])
+    // Every length from 0 to 40 there and back, each way of writing it.
+    var round = 0
+    for n in 0..41 {
+        var some_bytes: List<u8> = []
+        for i in 0..n {
+            some_bytes.push(u8.wrap(i * 37 + n))
+        }
+        if reads_back(bytes.base32(some_bytes), some_bytes, false) and reads_back(bytes.base32_hex(some_bytes), some_bytes, true) {
+            round += 1
+        }
+    }
+    println("{round}")  // out: 41
 
     println("{bytes.find(data, [1u8, 2])} {bytes.find(data, [9u8])} {bytes.find(data, [])} {bytes.find(data, [2u8], from: 5)}")  // out: some(3) none some(0) none
     println("{bytes.find(data, [7u8, 8])} {bytes.find(data, [8u8, 9])} {bytes.find(data, [], from: 11)} {bytes.find(data, [], from: 12)}")  // out: some(9) none some(11) none
