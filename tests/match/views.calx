@@ -1,0 +1,177 @@
+// A name a pattern binds from a place, where it owns memory, is a view of its part there, which the
+// C points at rather than copies (CLX-508). Each kind of pattern binds one: read after the match,
+// read by a closure, passed on, copied out, from a place with effects, from a temporary, and with
+// the place changed once the names are gone.
+
+struct Body {
+    id: i32,
+    name: String,
+    marks: List<i32>,
+    big: [i64; 64],
+}
+
+enum Thing {
+    Rock(Body),
+    Mob(Body, String),
+    Pair { a: Body, b: Body },
+    Nothing,
+}
+
+struct Things {
+    all: List<Thing?>,
+    at: Map<i32, usize>,
+}
+
+fn total(b: Body) -> i64 {
+    var s: i64 = 0
+    for m in b.marks {
+        s += i64(m)
+    }
+    return s + b.big[3]
+}
+
+fn pick(n: i32) -> usize {
+    return usize.wrap(n % 5)
+}
+
+fn apply(f: Fn(i32) -> i32, x: i32) -> i32 {
+    return f(x)
+}
+
+fn call0(g: Fn() -> i32) -> i32 {
+    return g()
+}
+
+impl Things {
+    fn names(self) -> List<String> {
+        var out = List<String>()
+        for slot in self.all {
+            let t = slot else continue
+            match t {
+                Thing.Rock(b) => out.push(b.name.copy()),
+                Thing.Mob(b, kind) => out.push("{b.name}/{kind}"),
+                Thing.Pair { a, b } => out.push("{a.name}+{b.name}"),
+                Thing.Nothing => out.push(String("-")),
+            }
+        }
+        return out
+    }
+
+    fn sum_at(self, id: i32) -> i64? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let t = self.all[self.at[id]] else return none
+        let Thing.Mob(b, _) = t else return none
+        return some(total(b))
+    }
+
+    fn via_effects(self, n: i32) -> String {
+        let t = self.all[pick(n)] else return String("none")
+        return match t {
+            Thing.Rock(b) if b.id > 100 => String("big rock"),
+            Thing.Rock(b) => "rock {b.name}",
+            Thing.Mob(b, k) => "{b.name} {k}",
+            _ => String("other"),
+        }
+    }
+
+    fn closure_reads(self) -> List<i32> {
+        var out = List<i32>()
+        for i in 0..self.all.len() {
+            if let Thing.Mob(b, _) = self.all[i] {
+                let r = apply(|x: i32| x + b.id + i32.wrap(b.marks.len()), 1)
+                out.push(r)
+            }
+            if let t = self.all[i] {
+                if let Thing.Pair { a, b } = t {
+                    let r = call0(|| a.id * 10 + b.id)
+                    out.push(r)
+                }
+            }
+        }
+        return out
+    }
+
+    fn copied_out(self) -> List<Body> {
+        var out = List<Body>()
+        for slot in self.all {
+            if let Thing.Rock(b) = slot {
+                out.push(b.copy())
+            }
+            let t = slot else continue
+            if let Thing.Mob(b, _) = t {
+                var c = b.copy()
+                c.id += 1000
+                out.push(c)
+            }
+        }
+        return out
+    }
+}
+
+fn make(id: i32, name: str) -> Body {
+    var big: [i64; 64] = [0; 64]
+    big[3] = i64(id) * 7
+    return Body { id: id, name: String(name), marks: [id, id + 1, id + 2], big: big }
+}
+
+fn temp_thing(n: i32) -> Thing {
+    return if n > 0 { Thing.Mob(make(n, "temp"), String("kind")) } else { Thing.Nothing }
+}
+
+fn main() {
+    var ts = Things { all: List<Thing?>(), at: Map<i32, usize>() }
+    ts.all.push(some(Thing.Rock(make(1, "stone"))))
+    ts.all.push(some(Thing.Mob(make(2, "zombie"), String("hostile"))))
+    ts.all.push(none)
+    ts.all.push(some(Thing.Pair { a: make(3, "left"), b: make(4, "right") }))
+    ts.all.push(some(Thing.Rock(make(500, "boulder"))))
+    ts.all.push(some(Thing.Nothing))
+    for i in 0..ts.all.len() {
+        ts.at.insert(i32.wrap(i) * 10, i)
+    }
+    println("{ts.names()}")  // out: [stone, zombie/hostile, left+right, boulder, -]
+    println("{ts.sum_at(10)}")  // out: some(23)
+    println("{ts.sum_at(0)}")  // out: none
+    println("{ts.sum_at(99)}")  // out: none
+    for n in 0..6 {
+        println(ts.via_effects(n))
+    }
+    // out: rock stone
+    // out: zombie hostile
+    // out: none
+    // out: other
+    // out: big rock
+    // out: rock stone
+    println("{ts.closure_reads()}")  // out: [6, 34]
+    for b in ts.copied_out() {
+        println("{b.id} {b.name} {b.marks} {b.big[3]}")
+    }
+    // out: 1 stone [1, 2, 3] 7
+    // out: 1002 zombie [2, 3, 4] 14
+    // out: 500 boulder [500, 501, 502] 3500
+    var k: usize = 0
+    var seen = List<String>()
+    while let t = ts.all[k] {
+        if let Thing.Rock(b) = t {
+            seen.push(b.name.copy())
+        }
+        k += 1
+    }
+    println("{seen} {k}")  // out: [stone] 2
+    // From a temporary: the names view the value until they're gone.
+    match temp_thing(5) {
+        Thing.Mob(b, k2) => println("{b.name} {k2} {total(b)}"),  // out: temp kind 53
+        _ => println("nothing"),
+    }
+    let Thing.Mob(tb, tk) = temp_thing(6) else return
+    println("{tb.name} {tk} {total(tb)}")  // out: temp kind 63
+    if let t = ts.all[1] {
+        if let Thing.Mob(b, _) = t {
+            println("before {b.name}")  // out: before zombie
+        }
+    }
+    ts.all[1] = some(Thing.Rock(make(9, "changed")))
+    println("{ts.names()}")  // out: [stone, changed, left+right, boulder, -]
+}
