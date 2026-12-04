@@ -17,6 +17,7 @@ extern "C" {
     fn cx_signal_wait(timeout_ms: i64) -> u32
     fn cx_signal_raise(kind: u32) -> bool
     fn cx_signal_service() -> bool
+    fn cx_signal_hold()
 }
 
 /// A signal, the same on every system. The first three are requests to stop, and the two the user
@@ -90,7 +91,9 @@ fn from_runtime(k: u32) -> Signal? {
 /// `User1` and `User2` are handled only where they're named.
 ///
 /// On POSIX, SIGINT or SIGHUP that the program was started ignoring stays ignored, as `nohup`
-/// ignores SIGHUP and a shell SIGINT for a program it runs in the background.
+/// ignores SIGHUP and a shell SIGINT for a program it runs in the background. One it was started
+/// with blocked, as a program a held one put in its place is, is unblocked, and comes then if it
+/// waited (CLX-528).
 pub fn handle(signals: List<Signal> = []) {
     var kinds: u32 = if signals.is_empty() { 7 } else { 0 }
     for s in signals {
@@ -139,4 +142,17 @@ pub fn raise(s: Signal) -> bool {
 /// as it starts: the manager waits 30 seconds for it to.
 pub fn service() -> bool {
     return unsafe { cx_signal_service() }
+}
+
+/// Holds the signals handled from now on, for a program about to put another in its place with
+/// `std.process`'s `Command.exec`, as a server that has handed over becomes a holder does
+/// (CLX-528): each that arrives waits, pending, through the exec, and the program put in this
+/// one's place gets it once it calls `handle`, rather than it being taken by this program, which
+/// ends at the exec, or ending the new one before it handles it. Call it on the thread that
+/// execs, after taking the signals that came before. None comes to `take`, `wait` or a poll here
+/// after. On Windows, which has no exec, it does nothing.
+pub fn hold() {
+    unsafe {
+        cx_signal_hold()
+    }
 }

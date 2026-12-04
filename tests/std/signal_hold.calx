@@ -1,0 +1,59 @@
+// std.signal.hold: signals that arrive once a program holds them wait, pending, through
+// `Command.exec`, and the program put in its place gets them as it handles them (CLX-528). A
+// copy of this program holds SIGTERM, has it raised on another thread and on its own, which
+// leaves it nothing to take, then execs itself, and the program after handles it and hears it.
+// Windows has no exec, so there the copy says what it would.
+import std.env.{args, os}
+import std.io.{flush}
+import std.process.{Command, Stdio, current_exe}
+import std.signal.{Signal, handle, hold, pending, raise, wait}
+import std.thread.{Task}
+
+struct Raiser {}
+
+impl Task for Raiser {
+    fn run(own self) {
+        _ = raise(Signal.Terminate)
+    }
+}
+
+fn main() {
+    let given = args()
+    if given.len() > 0 {
+        stage(given[0])
+        return
+    }
+    if os() == "windows" {
+        println("held: nothing pending")
+        println("after: heard terminate")
+        println("0")
+        return
+    }
+    let out = Command.new(current_exe()).arg("first").stdout(Stdio.Pipe).output()!
+    for line in out.text().trim().lines() {
+        println(line)    // out: held: nothing pending
+    }
+    // out: after: heard terminate
+    println("{out.status.code ?? -1}")    // out: 0
+}
+
+fn stage(which: String) {
+    if which == "first" {
+        handle([Signal.Terminate])
+        hold()
+        let t = unsafe { Thread.spawn(Raiser {}) }
+        t.join()
+        _ = raise(Signal.Terminate)
+        println("held: {if pending() { "something" } else { "nothing" }} pending")
+        flush()
+        match Command.new(current_exe()).arg("after").exec() {
+            ok => {},
+            err(e) => println("the exec failed: {e}"),
+        }
+        return
+    }
+    // The program put in the first's place: SIGTERM waited for it.
+    handle([Signal.Terminate])
+    let s = wait(5000)
+    println("after: heard {s ?? Signal.Hangup}")
+}

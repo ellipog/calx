@@ -126,6 +126,10 @@ void cx_signal_handle(cx_u32 kinds) {
     if (!__atomic_exchange_n(&installed, 1, __ATOMIC_ACQ_REL)) SetConsoleCtrlHandler(on_control, TRUE);
 }
 
+/* Windows has no execve: a program put in this one's place is another process, so there's
+ * nothing to hold for (CLX-528). */
+void cx_signal_hold(void) {}
+
 /* Waits until a kind arrives, or `timeout_ms` passes, or forever if it's negative. */
 static void wait_arrival(cx_i64 timeout_ms) {
     ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
@@ -248,10 +252,21 @@ static pthread_mutex_t wait_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond;
 static const int signal_of[K_COUNT] = {SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2};
 
+/* Once `cx_signal_hold` has run, the thread that ran it, which has the handled signals blocked, so
+ * each that arrives stays pending on it through execve (CLX-528). */
+static pthread_t held_by;
+static int holding;
+
 /* Async-signal-safe: an atomic bit, and a write to a nonblocking pipe. A full pipe has a byte in
- * it already, which tells the thread as well. */
+ * it already, which tells the thread as well. Held, the signal goes to the holding thread instead,
+ * which has it blocked, so it waits there, pending: tgkill, which pthread_kill is, is safe here. */
 static void on_signal(int sig) {
     int saved = errno;
+    if (__atomic_load_n(&holding, __ATOMIC_ACQUIRE)) {
+        pthread_kill(held_by, sig);
+        errno = saved;
+        return;
+    }
     for (int k = 0; k < K_COUNT; k++) {
         if (signal_of[k] == sig) __atomic_or_fetch(&arrived, 1u << k, __ATOMIC_SEQ_CST);
     }
@@ -378,6 +393,30 @@ void cx_signal_handle(cx_u32 kinds) {
         sigemptyset(&a.sa_mask);
         if (sigaction(signal_of[k], &a, NULL) == 0) __atomic_or_fetch(&handled, 1u << k, __ATOMIC_SEQ_CST);
     }
+    /* A program started with them blocked, as one a held program put in its place with execve
+     * is, gets them now, those that waited first (CLX-528). */
+    sigset_t now;
+    sigemptyset(&now);
+    for (int k = 0; k < K_COUNT; k++) {
+        if (kinds & handled & (1u << k)) sigaddset(&now, signal_of[k]);
+    }
+    pthread_sigmask(SIG_UNBLOCK, &now, NULL);
+}
+
+/* Holds the signals handled from now on: they're blocked on this thread, and one that arrives on
+ * another goes to this one, so each waits pending here, through execve to the program put in this
+ * one's place, which gets them once it handles them (CLX-528). None is recorded for this program
+ * after. */
+void cx_signal_hold(void) {
+    sigset_t s;
+    sigemptyset(&s);
+    unsigned h = __atomic_load_n(&handled, __ATOMIC_ACQUIRE);
+    for (int k = 0; k < K_COUNT; k++) {
+        if (h & (1u << k)) sigaddset(&s, signal_of[k]);
+    }
+    held_by = pthread_self();
+    pthread_sigmask(SIG_BLOCK, &s, NULL);
+    __atomic_store_n(&holding, 1, __ATOMIC_RELEASE);
 }
 
 static void wait_arrival(cx_i64 timeout_ms) {
