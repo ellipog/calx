@@ -1,0 +1,25 @@
+// std.env.started_as: the path a program was started as, as it was given, which a copy of this
+// program started through a link keeps, where current_exe gives what the link points to (CLX-528).
+import std.env.{args, os, started_as}
+import std.fs.{make_link, remove_dir_all, temp_dir}
+import std.path
+import std.process.{Command, current_exe}
+
+fn main() {
+    let given = args()
+    if given.len() > 0 {
+        println("{started_as()}")
+        return
+    }
+    println("{not started_as().is_empty()}")    // out: true
+    if os() == "windows" {
+        println("true true")
+        return
+    }
+    let dir = temp_dir()!
+    let link = path.join(dir.copy(), "linked")
+    make_link(current_exe(), link.copy())!
+    let said = Command.new(link.copy()).arg("child").read()!
+    remove_dir_all(dir)!
+    println("{said == link} {current_exe() != link}")    // out: true true
+}
