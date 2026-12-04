@@ -4,9 +4,10 @@
 // whose PATH entry is a line in a startup file under a HOME of its own on Linux. On Windows the
 // PATH is the user's own, so the test leaves it alone with CALX_NO_MODIFY_PATH.
 import std.env.{os, variable}
-import std.fs.{copy, exists, make_dir_all, read_text, temp_dir, write, write_text, remove_dir_all, separator}
+import std.fs.{copy, exists, make_dir_all, read_text, set_modified, temp_dir, write, write_text, remove_dir_all, separator}
 import std.process.{Command}
 import std.thread.{sleep}
+import std.time.{Timestamp}
 
 // What a calx printed, with `dir` as DIR and backslashes as slashes, and how it ended.
 fn calx(exe: String, args: List<String>, env: List<(String, String)>, dir: String) -> String {
@@ -35,7 +36,42 @@ fn main() {
     let in_cache: List<(String, String)> = [(String("CALX_CACHE"), cache.copy())]
     println(calx(exe, ["clean"], in_cache.copy(), dir))    // out: Removed 2.5 KB of builds from DIR/cache. [exited with status 0]
     println(calx(exe, ["clean"], in_cache.copy(), dir))    // out: The build cache is empty: nothing is in DIR/cache. [exited with status 0]
-    println(calx(exe, ["clean", "now"], in_cache.copy(), dir))    // out: calx clean: takes no arguments [exited with status 2]
+    println(calx(exe, ["clean", "now"], in_cache.copy(), dir))    // out: calx clean: unknown option now; it takes `--keep-mb N`, or nothing to remove the whole cache [exited with status 2]
+
+    // clean --keep-mb: 1 MB of compiled files and 1 MB of programs, least recently used first, as
+    // a build keeps CALX_CACHE_MB of each (CLX-523). What was used in the last 10 minutes stays,
+    // past the limit, and the newest of each stays always.
+    let mb: i64 = 1048576
+    let now = unsafe { Timestamp.now() }
+    let objs = "{cache}{s}obj"
+    let bins = "{cache}{s}bin"
+    make_dir_all(objs)!
+    make_dir_all(bins)!
+    let a = "00000000000000000000000000000001"
+    let b = "00000000000000000000000000000002"
+    let c = "00000000000000000000000000000003"
+    let d = "00000000000000000000000000000004"
+    // name, bytes, minutes since it was used
+    let made: List<(String, i64, i64)> = [
+        ("{objs}{s}{a}.o", mb, 0i64), ("{objs}{s}{b}.o", mb, 0i64), ("{objs}{s}{c}.o", mb, 60i64), ("{objs}{s}{d}.o", mb, 120i64),
+        ("{bins}{s}{a}.exe", mb / 2, 60i64), ("{bins}{s}{a}.pdb", mb / 2, 60i64), ("{bins}{s}{b}.exe", mb, 120i64),
+    ]
+    for (path, size, ago) in made {
+        let zeros: List<u8> = [0u8; usize.wrap(size)]
+        write(path, zeros)!
+        set_modified(path, Timestamp { unix_ms: now.unix_ms - ago * 60000 })!
+    }
+    println(calx(exe, ["clean", "--keep-mb", "1"], in_cache.copy(), dir))    // out: Removed 3.1 MB of builds from DIR/cache. 2.1 MB of compiled files and 1.0 MB of programs are left. [exited with status 0]
+    var left = List<String>()
+    for (path, _, _) in made {
+        if exists(path) {
+            left.push(path.replace(cache, "").replace("\\", "/"))
+        }
+    }
+    println("{left}")    // out: [/obj/00000000000000000000000000000001.o, /obj/00000000000000000000000000000002.o, /bin/00000000000000000000000000000001.exe, /bin/00000000000000000000000000000001.pdb]
+    println(calx(exe, ["clean", "--keep-mb=lots"], in_cache.copy(), dir))    // out: calx clean: `--keep-mb` takes a whole number of megabytes, not `lots` [exited with status 2]
+    println(calx(exe, ["clean", "--keep-mb"], in_cache.copy(), dir))    // out: calx clean: `--keep-mb` takes how many megabytes to keep, such as `--keep-mb 1100` [exited with status 2]
+    println(calx(exe, ["clean"], in_cache.copy(), dir))    // out: Removed 3.1 MB of builds from DIR/cache. [exited with status 0]
 
     // completions: the first line of each, and a shell it doesn't know.
     let shells: List<String> = ["bash", "zsh", "fish", "powershell"]
