@@ -2,7 +2,7 @@
 // "AES/CFB8/NoPadding". RSA keys are random, so their checks are round trips and shapes.
 // build/scratch's wider check had Java encrypt for 201 keys and decode the public keys.
 
-import std.crypto.{Cfb8, RsaKey, random_bytes}
+import std.crypto.{Cfb8, RsaKey, RsaPublicKey, random_bytes}
 import std.hash.{Algorithm}
 
 fn hex(bytes: List<u8>) -> String {
@@ -172,6 +172,12 @@ fn main() {
     println("{primes.len()} {hex(again_k.public_der()) == hex(der.copy())}")    // out: 128 true
     println("{hex(again_k.decrypt(sealed.copy())!) == hex(secret.copy())}")    // out: true
     println("{hex(again_k.sign(Algorithm.Sha256, msg.copy())) == hex(k.sign(Algorithm.Sha256, msg.copy()))}")    // out: true
+    // A public key read from DER encrypts what its key pair opens, as a client encrypts the secret
+    // it sends a server, and the padding is random (CLX-527).
+    let public = RsaPublicKey.from_der(der.copy())!
+    let to_server = public.encrypt(secret.copy())!
+    println("{to_server.len()} {hex(k.decrypt(to_server.copy())!) == hex(secret.copy())} {hex(public.encrypt(secret.copy())!) == hex(to_server.copy())}")    // out: 128 true false
+    println("{public.encrypt(seq(117, 1, 0)) != none} {public.encrypt(seq(118, 1, 0)) != none} {(big.decrypt(pub_big.encrypt([])!)!).len()}")    // out: true false 0
     let big_again = RsaKey.from_primes(big.primes())!
     println("{big.primes().len()} {hex(big_again.public_der()) == hex(big_der.copy())}")    // out: 256 true
 

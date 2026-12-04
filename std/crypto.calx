@@ -343,6 +343,36 @@ impl RsaPublicKey {
         let done = unsafe { cx_rsa_public_op(self.ctx.as_ptr(), signature.as_ptr(), got.as_mut_ptr()) }
         return done and got == want
     }
+
+    /// The message encrypted with the key and random padding, as Java's "RSA/ECB/PKCS1Padding"
+    /// encrypts with a `PublicKey`, as a Minecraft client encrypts the secret it sends a server
+    /// (CLX-527): `size()` bytes, which the key pair's `decrypt` opens. `none` if the message is
+    /// longer than `size() - 11`.
+    pub fn encrypt(self, message: List<u8>) -> List<u8>? {
+        let size = self.size()
+        if message.len() + 11 > size {
+            return none
+        }
+        // 0, 2, at least 8 random bytes none of which is 0, 0, then the message (RFC 8017 7.2.1).
+        var padded: List<u8> = [0; size]
+        padded[1] = 2
+        let filler = size - 3 - message.len()
+        var random = random_bytes(filler)
+        for i in 0..filler {
+            while random[i] == 0 {
+                random[i] = random_bytes(1)[0]
+            }
+            padded[2 + i] = random[i]
+        }
+        for i in 0..message.len() {
+            padded[3 + filler + i] = message[i]
+        }
+        var out: List<u8> = [0; size]
+        if not unsafe { cx_rsa_public_op(self.ctx.as_ptr(), padded.as_ptr(), out.as_mut_ptr()) } {
+            return none
+        }
+        return some(out)
+    }
 }
 
 /// Whether the two are the same bytes, in a time that depends only on their lengths, not on where

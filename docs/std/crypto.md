@@ -75,6 +75,7 @@ fn main() {
 | `k.public_key() -> RsaPublicKey` | The public key, which checks what `k` signs |
 | `RsaPublicKey.from_der(der: List<u8>) -> RsaPublicKey?` | The key in X.509 DER, as Java's `getEncoded()` writes one, or `none` if it isn't one: every length and number in its shortest form, nothing after it, `rsaEncryption` with no parameters, an odd modulus of 512 to 4096 bits, and an exponent from 3 to below the modulus |
 | `p.verify(hash: Algorithm, message: List<u8>, signature: List<u8>) -> bool` | Whether the signature is the key's PKCS#1 v1.5 signature of the message with its `hash`, as Java's `Signature.verify` decides. One that's the modulus or more is no signature, as Java decides too, and nor is one that isn't `p.size()` bytes, where Java throws a `SignatureException`: `Bad signature length: got 255 but was expecting 256` |
+| `p.encrypt(message: List<u8>) -> List<u8>?` | The message encrypted with the key and random padding, as Java's `"RSA/ECB/PKCS1Padding"` encrypts with a `PublicKey`, as a Minecraft client encrypts the secret it sends a server: `p.size()` bytes, which the key pair's `decrypt` opens. `none` if the message is longer than `p.size() - 11` |
 | `p.der() -> List<u8>`, `p.size() -> usize` | The key's DER, as it was read, which is what `getEncoded()` gives, and its modulus's length in bytes |
 
 - CFB8 is a stream cipher: each byte encrypts to one byte, and how a stream is split into calls doesn't change what comes out. A connection keeps one `Cfb8` for each direction for as long as it lasts.
