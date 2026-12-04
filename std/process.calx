@@ -81,6 +81,9 @@ pub enum Stdio {
 pub enum ProcessError {
     /// Nothing by that name is on PATH, or nothing is at that path.
     NotFound(String)
+    /// This program may not look at that path, so whether something is there can't be known: a
+    /// confined program, say, where it isn't given the folder.
+    Unreachable(String)
     /// The system won't run it: it can't be run, or isn't a program.
     Denied(String)
     /// The folder to run it in isn't there.
@@ -111,6 +114,7 @@ impl Display for ProcessError {
                     print("can't find the program {program} on PATH")
                 }
             },
+            Unreachable(program) => print("can't reach {program}: access to it is denied"),
             Denied(program) => print("the system won't run {program}"),
             BadDirectory(dir) => print("can't run it in {dir}, which isn't a folder"),
             BadArgument(why) => print(why),
@@ -1207,6 +1211,7 @@ fn start(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio, 
         }),
         7 => ProcessError.Unsupported,
         8 => ProcessError.Unconfined(result()),
+        9 => ProcessError.Unreachable(c.program.copy()),
         _ => ProcessError.Os(code),
     }
 }

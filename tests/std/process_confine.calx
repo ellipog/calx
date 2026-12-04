@@ -7,7 +7,7 @@ import std.env.{args, os, variable}
 import std.fs.{exists, is_dir, list, make_dir_all, read_text, remove_dir_all, separator, temp_dir, write_text}
 import std.http.{fetch}
 import std.path.{parent_dir}
-import std.process.{Command, Confine, confine_supported, current_exe}
+import std.process.{Command, Confine, ProcessError, confine_supported, current_exe}
 import std.uuid.{Uuid}
 
 // What a confined program sees, each a word: what it tried, and whether it could.
@@ -57,6 +57,17 @@ fn child(a: List<String>) {
         println(match fetch(a[1], 20000) {
             ok(r) => if r.status == 200 { String("ok") } else { "status {r.status}" },
             err(_) => String("failed"),
+        })
+    } else if what == "start" {
+        // A file that's there, in a folder it isn't given: it can't be reached, which isn't the
+        // same as nothing being there (CLX-522). Landlock and Seatbelt let a program see a file's
+        // attributes, so only Windows says so.
+        println(match Command.new(a[1].copy()).output() {
+            ok(_) => String("started"),
+            err(e) => match e {
+                ProcessError.Unreachable(_) => if "{e}".starts_with("can't reach ") { String("unreachable") } else { "{e}" },
+                _ => if os() == "windows" { "{e}" } else { String("unreachable") },
+            },
         })
     } else if what == "nest" {
         // A program this one starts, which wasn't asked to be confined.
@@ -121,6 +132,7 @@ fn main() {
     println("lists a folder beside: {run(c, "list", beside)}")         // out: lists a folder beside: denied
     println("reads a file beside: {run(c, "read", "{beside}{s}secret.txt")}") // out: reads a file beside: denied
     println("writes a folder beside: {run(c, "write", beside)}")       // out: writes a folder beside: denied
+    println("starts a file beside: {run(c, "start", "{beside}{s}secret.txt")}") // out: starts a file beside: unreachable
     let other = match other_drive() {
         some(d) => run(c, "list", d),
         none => String("denied"),
