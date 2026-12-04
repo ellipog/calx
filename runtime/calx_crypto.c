@@ -159,6 +159,15 @@ void cx_cfb8_start(cx_u8* ctx, const cx_u8* key, const cx_u8* iv) {
     memcpy(ctx, &c, sizeof c);
 }
 
+/* The key, which is the first round key as expand_key leaves it, then the shift register: all a
+ * cipher made again with cx_cfb8_start needs to carry the stream on (CLX-527). */
+void cx_cfb8_state(const cx_u8* ctx, cx_u8* out) {
+    cfb8 c;
+    memcpy(&c, ctx, sizeof c);
+    memcpy(out, c.rk[0], 16);
+    memcpy(out + 16, c.iv, 16);
+}
+
 #ifdef CX_X86
 #define AES_TARGET __attribute__((target("aes,sse4.1")))
 

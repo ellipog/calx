@@ -62,6 +62,8 @@ fn main() {
 | `Cfb8.new(key: List<u8>, iv: List<u8>) -> Cfb8` | AES-128 in CFB8 mode, as Java's `Cipher.getInstance("AES/CFB8/NoPadding")`. Panics unless both are 16 bytes |
 | `c.encrypt(bytes: mut List<u8>)` | Encrypts the bytes where they are, carrying on the stream from the last call |
 | `c.decrypt(bytes: mut List<u8>)` | Decrypts the bytes where they are, carrying on the stream from the last call |
+| `c.state() -> List<u8>` | Where the stream is, in 32 bytes: the key, then the shift register, the last 16 bytes of ciphertext. It holds the key, so keep it as secret as the key |
+| `Cfb8.restore(state: List<u8>) -> Cfb8` | A cipher that carries on the stream `state` was taken from, byte for byte, as a server handing a connection to a new process needs (CLX-527). Panics unless `state` is 32 bytes |
 | `RsaKey.generate(bits: u32) -> RsaKey` | A new key pair, `bits` 1024 or 2048, with 65537 as the public exponent, as Java's `KeyPairGenerator` makes. Panics for any other size |
 | `k.primes() -> List<u8>` | The key pair's two primes, each half the modulus's bytes, big-endian: 128 bytes for 1024 bits. Anyone with them has the private key |
 | `RsaKey.from_primes(primes: List<u8>) -> RsaKey?` | The key pair whose `primes` these are, the same as the one that gave them, such as a server's key restored to replay a session. `none` unless they're two different primes as `generate` makes them, their top two bits set, 512 or 1024 bits each. Checking that they're prime takes 1.5 ms for a 1024-bit key and 11 ms for 2048 |

@@ -31,6 +31,7 @@ extern "C" {
     fn cx_cfb8_start(ctx: *u8, key: *const u8, iv: *const u8)
     fn cx_cfb8_encrypt(ctx: *u8, p: *u8, n: usize)
     fn cx_cfb8_decrypt(ctx: *u8, p: *u8, n: usize)
+    fn cx_cfb8_state(ctx: *const u8, out: *u8)
     fn cx_rsa_generate(ctx: *u8, bits: u32) -> bool
     fn cx_rsa_primes(ctx: *const u8, out: *u8) -> usize
     fn cx_rsa_from_primes(ctx: *u8, bytes: *const u8, len: usize) -> bool
@@ -119,6 +120,35 @@ impl Cfb8 {
         unsafe {
             cx_cfb8_decrypt(self.ctx.as_mut_ptr(), bytes.as_mut_ptr(), bytes.len())
         }
+    }
+
+    /// Where the stream is, in 32 bytes: the key, then the shift register, the last 16 bytes of
+    /// ciphertext. `restore` makes a cipher that carries the stream on from there, byte for byte,
+    /// in another program too, as a server handing its connections to a new process needs
+    /// (CLX-527). It holds the key, so it's as secret as the key is.
+    pub fn state(self) -> List<u8> {
+        var out: List<u8> = [0; 32]
+        unsafe {
+            cx_cfb8_state(self.ctx.as_ptr(), out.as_mut_ptr())
+        }
+        return out
+    }
+
+    /// A cipher that carries on the stream `state` was taken from. Encrypting and decrypting are
+    /// the same stream here, so one that was decrypting decrypts on. Panics unless `state` is 32
+    /// bytes.
+    @track_caller
+    pub fn restore(state: List<u8>) -> Cfb8 {
+        if state.len() != 32 {
+            panic("a cipher's state is 32 bytes, not {state.len()}")
+        }
+        var key: List<u8> = [0; 16]
+        var register: List<u8> = [0; 16]
+        for i in 0usize..16 {
+            key[i] = state[i]
+            register[i] = state[16 + i]
+        }
+        return Cfb8.new(key, register)
     }
 }
 

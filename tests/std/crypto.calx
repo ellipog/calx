@@ -99,6 +99,37 @@ fn main() {
     }
     println("{back.len()} {same}")    // out: 5000 true
 
+    // A stream carried on by a cipher made from another's state, mid-stream, both ways (CLX-527):
+    // the same bytes as one cipher all the way. The state is the key, then the last 16 bytes of
+    // ciphertext.
+    var one = Cfb8.new(key.copy(), iv.copy())
+    var first_half = part(plain.copy(), 0, 2049)
+    var second_half = part(plain.copy(), 2049, 5000)
+    one.encrypt(mut first_half)
+    let st = one.state()
+    println("{st.len()} {hex(part(st.copy(), 0, 16)) == hex(key.copy())} {hex(part(st.copy(), 16, 32)) == hex(part(first_half.copy(), 2033, 2049))}")    // out: 32 true true
+    var carried = Cfb8.restore(st)
+    carried.encrypt(mut second_half)
+    println("{hex(first_half.copy()) == hex(part(whole.copy(), 0, 2049))} {hex(second_half.copy()) == hex(part(whole.copy(), 2049, 5000))}")    // out: true true
+    // Decrypting, cut at a byte that isn't on a 16-byte step, and at the very start.
+    var dec_one = Cfb8.new(key.copy(), iv.copy())
+    var head = part(whole.copy(), 0, 37)
+    dec_one.decrypt(mut head)
+    var dec_two = Cfb8.restore(dec_one.state())
+    var tail = part(whole.copy(), 37, 5000)
+    dec_two.decrypt(mut tail)
+    println("{hex(head) == hex(part(plain.copy(), 0, 37))} {hex(tail) == hex(part(plain.copy(), 37, 5000))}")    // out: true true
+    let fresh = Cfb8.new(key.copy(), iv.copy()).state()
+    println("{hex(part(fresh.copy(), 16, 32)) == hex(iv.copy())}")    // out: true
+    // Java's stream from the start of this test, carried on after its first call.
+    var j = Cfb8.new(seq(16, 17, 1), seq(16, 29, 7))
+    var ja = seq(40, 3, 0)
+    j.encrypt(mut ja)
+    var jb = seq(5, 1, 100)
+    var jr = Cfb8.restore(j.state())
+    jr.encrypt(mut jb)
+    println(hex(jb))    // out: 22bb1fa43b
+
     let r = random_bytes(32)
     println("{r.len()} {random_bytes(0).len()}")    // out: 32 0
 
