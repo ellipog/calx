@@ -241,14 +241,47 @@ std::vector<std::string> remove_from_path(const fs::path& bin) {
 }  // namespace
 
 int run_clean(const std::vector<std::string>& args) {
-    if (!args.empty()) {
-        std::fprintf(stderr, "calx clean: takes no arguments\n");
-        return 2;
+    // `--keep-mb N` prunes the cache as a build does with CALX_CACHE_MB, to N megabytes of
+    // compiled files and N of programs, least recently used first, rather than removing it all.
+    std::string keep;
+    bool pruning = false;
+    for (std::size_t i = 0; i < args.size(); i++) {
+        const std::string& a = args[i];
+        if (a == "--keep-mb" && i + 1 < args.size()) {
+            keep = args[++i];
+        } else if (a.rfind("--keep-mb=", 0) == 0) {
+            keep = a.substr(10);
+        } else if (a == "--keep-mb") {
+            std::fprintf(stderr, "calx clean: `--keep-mb` takes how many megabytes to keep, such as `--keep-mb 1100`\n");
+            return 2;
+        } else {
+            std::fprintf(stderr, "calx clean: unknown option %s; it takes `--keep-mb N`, or nothing to remove the whole cache\n", a.c_str());
+            return 2;
+        }
+        pruning = true;
+    }
+    unsigned long long megabytes = 0;
+    if (pruning) {
+        bool digits = !keep.empty() && keep.size() <= 12 && keep.find_first_not_of("0123456789") == std::string::npos;
+        if (!digits) {
+            std::fprintf(stderr, "calx clean: `--keep-mb` takes a whole number of megabytes, not `%s`\n", keep.c_str());
+            return 2;
+        }
+        megabytes = std::strtoull(keep.c_str(), nullptr, 10);
     }
     fs::path dir = cache_dir();
     std::error_code ec;
     if (!fs::exists(dir, ec)) {
         std::printf("The build cache is empty: nothing is in %s.\n", dir.string().c_str());
+        return 0;
+    }
+    if (pruning) {
+        std::uintmax_t budget = static_cast<std::uintmax_t>(megabytes) << 20;
+        Trimmed objects = trim_cache((dir / "obj").string(), static_cast<std::size_t>(-1), budget);
+        Trimmed programs = trim_cache((dir / "bin").string(), static_cast<std::size_t>(-1), budget);
+        std::printf("Removed %s of builds from %s. %s of compiled files and %s of programs are left.\n",
+                    human(objects.freed + programs.freed).c_str(), dir.string().c_str(), human(objects.left).c_str(),
+                    human(programs.left).c_str());
         return 0;
     }
     std::uintmax_t freed = 0;
@@ -391,13 +424,14 @@ std::string bash() {
            "        update) COMPREPLY=($(compgen -W \"" + std::string(kUpdateOptions) + "\" -- \"$cur\")) ;;\n"
            "        completions) COMPREPLY=($(compgen -W \"" + std::string(kShells) + "\" -- \"$cur\")) ;;\n"
            "        uninstall) COMPREPLY=($(compgen -W \"--yes\" -- \"$cur\")) ;;\n"
+           "        clean) COMPREPLY=($(compgen -W \"--keep-mb\" -- \"$cur\")) ;;\n"
            "        serve)\n"
            "            if [[ \"$cur\" == -* ]]; then\n"
            "                COMPREPLY=($(compgen -W \"" + std::string(kServeOptions) + "\" -- \"$cur\"))\n"
            "            else\n"
            "                COMPREPLY=($(compgen -d -- \"$cur\"))\n"
            "            fi ;;\n"
-           "        clean|doctor|version|help) COMPREPLY=() ;;\n"
+           "        doctor|version|help) COMPREPLY=() ;;\n"
            "        *)\n"
            "            if [[ \"$cur\" == -* ]]; then\n"
            "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + "\" -- \"$cur\"))\n"
@@ -432,8 +466,9 @@ std::string zsh() {
            "        update) _values 'option' " + std::string(kUpdateOptions) + " ;;\n"
            "        completions) _values 'shell' " + std::string(kShells) + " ;;\n"
            "        uninstall) _values 'option' --yes ;;\n"
+           "        clean) _arguments '--keep-mb[how many megabytes of each to keep]:megabytes:' ;;\n"
            "        serve) _arguments '--port[the port]:port:' '--bind[the address to listen on]:address:' '*:folder:_files -/' ;;\n"
-           "        clean|doctor|version|help) ;;\n"
+           "        doctor|version|help) ;;\n"
            "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
            "    esac\n"
            "}\n"
@@ -462,6 +497,7 @@ std::string fish() {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from update' -l ") + o + "\n";
     }
     out += "complete -c calx -n '__fish_seen_subcommand_from uninstall' -l yes\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from clean' -l keep-mb -r\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -a '(__fish_complete_directories)'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s p -l port -r\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s b -l bind -r\n";
@@ -493,8 +529,9 @@ std::string powershell() {
            "        'update' { '" + std::string(kUpdateOptions) + "' }\n"
            "        'completions' { '" + std::string(kShells) + "' }\n"
            "        'uninstall' { '--yes' }\n"
+           "        'clean' { '--keep-mb' }\n"
            "        'serve' { if ($wordToComplete -like '-*') { '" + std::string(kServeOptions) + "' } else { $null } }\n"
-           "        { $_ -in 'clean', 'doctor', 'version', 'help' } { '' }\n"
+           "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
            "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"
            "    }\n"
            "    if ($null -eq $options) { & $files; return }\n"

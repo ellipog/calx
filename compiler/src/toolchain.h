@@ -164,7 +164,11 @@ extern const std::chrono::minutes kCacheGrace;
 // Keeps the most recently used entries of a cache folder, up to `keep` of them and `budget`
 // bytes, and deletes the rest, but for anything used in the last kCacheGrace. An entry is every
 // file whose name starts with the same 32-digit hash.
-void trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget);
+struct Trimmed {
+    std::uintmax_t freed = 0;  // the bytes of the files it deleted
+    std::uintmax_t left = 0;   // the bytes of those still there
+};
+Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget);
 
 // What a built library's file name ends with: `.dll`, `.so` or `.dylib`.
 const char* library_suffix(Target t);

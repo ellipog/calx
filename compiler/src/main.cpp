@@ -97,7 +97,7 @@ const std::vector<HelpGroup>& help_groups() {
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
-          {"clean", "", "remove the build cache, and say how much room that gave back"},
+          {"clean", "", "remove the build cache, and say how much room that gave back (`--keep-mb N` keeps N MB of each, used most recently)"},
           {"uninstall", "", "remove Calx, its build cache and its PATH entry (`--yes` doesn't ask)"},
           {"completions", "SHELL", "print completions for bash, zsh, fish or powershell"},
           {"version", "", "print the version, and where this calx is"}}},
@@ -183,7 +183,8 @@ int usage(bool asked = false) {
         "            does: calx serve [folder] [--port N] [--bind ADDRESS]\n"
         "  update    install the newest release (--check, --nightly, --stable, --to V, --rollback)\n"
         "  doctor    check that Calx can build and run programs, and say how to fix what's wrong\n"
-        "  clean     remove the build cache, and say how much that freed\n"
+        "  clean     remove the build cache, and say how much that freed (--keep-mb N keeps N MB\n"
+        "            of compiled files and of programs, used most recently)\n"
         "  uninstall remove Calx, its build cache and its PATH entry (--yes doesn't ask)\n"
         "  completions SHELL\n"
         "            print completions for bash, zsh, fish or powershell\n"

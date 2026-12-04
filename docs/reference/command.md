@@ -28,6 +28,7 @@ calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
 calx clean                     # remove the build cache
+calx clean --keep-mb 1100      # keep 1100 MB of compiled files and of programs, used most recently
 calx uninstall                 # remove Calx, its cache and its PATH entry
 calx completions bash          # print completions for bash, zsh, fish or powershell
 ```
@@ -429,7 +430,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_CC` | The clang to use. Otherwise the one the installation carries in `toolchain/bin`, or else `clang` on `PATH` |
 | `CALX_HOME` | Where the runtime and the [standard library](modules.md#the-standard-library) are. Otherwise, the installation `calx` is in: the folder above its `bin`, which holds `runtime` and `std`. A compiler built from source that isn't in one uses the checkout it was built from |
 | `CALX_CACHE` | The object cache, which holds the git [packages](#packages) fetched too. Otherwise `%LOCALAPPDATA%\calx\cache` on Windows, `$XDG_CACHE_HOME/calx`, or else `~/.cache/calx` on Linux and `~/Library/Caches/calx` on macOS. On Windows it can be at any length: past 100 characters, calx names what's under it in the `\\?\` form, which Windows, clang and lld take past the usual 260 |
-| `CALX_CACHE_MB` | How many megabytes the cache keeps of compiled files, and of programs, however many files that is. Otherwise the limits below hold. For a CI job that builds more than they hold and keeps the cache for its next run |
+| `CALX_CACHE_MB` | How many megabytes the cache keeps of compiled files, and of programs, however many files that is. Otherwise the limits below hold. For a CI job that builds more than they hold and keeps the cache for its next run. `calx clean --keep-mb N` trims it the same way without a build |
 | `CALX_CPU` | The [processor level](#processor-levels) a release build counts on when `--cpu` doesn't say, such as `x86-64-v2`. Otherwise x86-64-v3 on x86, the M1's on macOS and the iOS simulator, the A12's on iOS, and ARMv8.2 on Arm Linux and Windows |
 | `CALX_LEAKS` | Set to `1`, a program built in debug keeps where each block of memory was allocated, so if it ends with blocks still allocated, it says where each came from ([build modes](#build-modes)). The program reads it, not `calx` |
 | `CALX_TRACE_DEBUG` | Set to `1`, a program on Windows writes what dbghelp says of each frame of a stack trace to standard error: its address, its name and line or the error, and the PDB it came from. For bringing traces up on a new system. The program reads it, not `calx` |
@@ -497,12 +498,14 @@ calx update --toolchain    # install the toolchain this release builds with, if 
 
 ```sh
 calx clean                 # remove the build cache, and say how much that freed
+calx clean --keep-mb 1100  # keep 1100 MB of compiled files and 1100 MB of programs, used most recently
 calx uninstall             # remove Calx, after asking
 calx uninstall --yes       # the same, without asking, for a script
 calx completions bash      # print the completions for a shell
 ```
 
 - **`calx clean`** removes the [cache](#fast-builds): every compiled object and program, what attributes answered, the git [packages](#packages) fetched, and what the daily check found. The next build makes what it needs again, so it's always safe, though a build running at the same time may fail and need running again. On Windows a program that's running holds its file, which is kept, and `calx clean` says how many were.
+- **`calx clean --keep-mb N`** trims the cache instead, as a build does with `CALX_CACHE_MB`: it keeps the compiled files and the programs used most recently, up to N megabytes of each, deletes the rest, and says how much it freed and how much is left. As after a build, what was used in the last 10 minutes stays past the limit, and so does the newest of each. A CI job that keeps its cache between runs can run it before saving the cache, to save what its builds used without the leftovers of older runs. The rest of the cache, the packages fetched among it, stays.
 - **`calx uninstall`** removes what the install script made: the installation folder, its build cache, and its `bin` from your PATH. On Windows that's your user Path in the registry, and on Linux the `# Calx` lines the script added to `~/.profile`, `~/.bashrc` and `~/.zshrc`. It says what it will remove and asks first, unless given `--yes`; without a terminal to ask in, it needs `--yes`. `CALX_NO_MODIFY_PATH=1` leaves PATH alone, as it does for the install script. On Windows the folder is removed just after the command ends, since a running `calx.exe` can't remove itself. If something still holds a file in it, such as a virus scanner, it tries again each second for 30 seconds. A Calx built from source has nothing to uninstall, and says so.
 - **`calx completions SHELL`** prints a completion script for `bash`, `zsh`, `fish` or `powershell`: the commands with what each does, their options, and `.calx` files. The script's first line says where it goes:
 

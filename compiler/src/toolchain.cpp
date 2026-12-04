@@ -1577,29 +1577,35 @@ void touch(const std::string& path) {
 // Keeps the most recently used entries of a cache folder, up to `keep` of them and `budget`
 // bytes, and deletes the rest. The newest entry always stays. An entry is every file whose name
 // starts with the same 32-digit hash, such as a program and its PDB.
-void trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
+Trimmed trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
     struct Entry {
         // Not {}: libstdc++'s file clock counts from 2174, so {} is later than any real time.
         fs::file_time_type newest = fs::file_time_type::min();
         std::uintmax_t bytes = 0;
     };
+    struct File {
+        std::string hash;
+        fs::path path;
+        std::uintmax_t bytes;
+    };
     std::error_code ec;
     std::unordered_map<std::string, Entry> by_hash;
-    std::vector<std::pair<std::string, fs::path>> files;
-    std::uintmax_t total = 0;
+    std::vector<File> files;
+    Trimmed r;
     for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
         std::string name = e.path().filename().string();
         if (name.size() < 32 || !e.is_regular_file(ec)) continue;
         std::string hash = name.substr(0, 32);
         fs::file_time_type t = e.last_write_time(ec);
         std::uintmax_t size = e.file_size(ec);
-        files.push_back({hash, e.path()});
+        if (ec) size = 0;
+        files.push_back({hash, e.path(), size});
         Entry& entry = by_hash[hash];
         if (t > entry.newest) entry.newest = t;
         entry.bytes += size;
-        total += size;
+        r.left += size;
     }
-    if (by_hash.size() <= keep && total <= budget) return;
+    if (by_hash.size() <= keep && r.left <= budget) return r;
     std::vector<std::pair<std::string, Entry>> entries(by_hash.begin(), by_hash.end());
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.second.newest > b.second.newest; });
@@ -1612,26 +1618,31 @@ void trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
         kept += entries[i].second.bytes;
         if (i > 0 && (i >= keep || kept > budget) && entries[i].second.newest < recent) old.push_back(entries[i].first);
     }
-    if (old.empty()) return;
+    if (old.empty()) return r;
     std::sort(old.begin(), old.end());
     // Another build may have marked an entry as used since the listing, so its files' times are
     // read again just before it goes, and an entry with any file used since stays whole: a
     // program isn't kept without its PDB.
     std::vector<std::string> used;
-    for (const auto& [hash, path] : files) {
-        if (!std::binary_search(old.begin(), old.end(), hash)) continue;
-        fs::file_time_type t = fs::last_write_time(path, ec);
-        if (!ec && t >= recent) used.push_back(hash);
+    for (const File& f : files) {
+        if (!std::binary_search(old.begin(), old.end(), f.hash)) continue;
+        fs::file_time_type t = fs::last_write_time(f.path, ec);
+        if (!ec && t >= recent) used.push_back(f.hash);
     }
     std::sort(used.begin(), used.end());
-    for (const auto& [hash, path] : files) {
-        if (std::binary_search(old.begin(), old.end(), hash) && !std::binary_search(used.begin(), used.end(), hash)) fs::remove(path, ec);
+    for (const File& f : files) {
+        if (std::binary_search(old.begin(), old.end(), f.hash) && !std::binary_search(used.begin(), used.end(), f.hash) &&
+            fs::remove(f.path, ec)) {
+            r.freed += f.bytes;
+            r.left -= f.bytes;
+        }
     }
+    return r;
 }
 
 }  // namespace
 
-void trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget) { trim(dir, keep, budget); }
+Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget) { return trim(dir, keep, budget); }
 
 std::string compiler_hash(const Toolchain& tc) {
     fs::path exe = self_exe();
