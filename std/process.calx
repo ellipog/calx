@@ -24,6 +24,8 @@ extern "C" {
     fn cx_proc_group() -> i64
     fn cx_proc_group_free(g: i64)
     fn cx_proc_spawn(spec: *const u8, spec_n: usize, input: *const u8, input_n: usize, group: i64) -> i64
+    fn cx_proc_exec(spec: *const u8, spec_n: usize) -> i32
+    fn cx_proc_reap(out: *i32) -> u32
     fn cx_proc_error_kind() -> u32
     fn cx_proc_error_code() -> i32
     fn cx_proc_close_input(h: i64)
@@ -359,6 +361,7 @@ pub struct Command {
     grouped: bool,
     bound: bool,
     jail: Confine?,
+    passes: List<i64>,
 }
 
 impl Command {
@@ -382,6 +385,7 @@ impl Command {
             grouped: false,
             bound: false,
             jail: none,
+            passes: List<i64>(),
         }
     }
 
@@ -561,6 +565,39 @@ impl Command {
         var c = self
         c.jail = some(jail.copy())
         return c
+    }
+
+    /// Hands the program the open file or socket `descriptor`, at the same number, as Python's
+    /// `pass_fds` does, where everything else this program has open stays its own: a socket
+    /// `std.net`'s `Net.socket`, `listen_socket` or `pair` gives, which the program takes in with
+    /// `Net.adopt` or `adopt_listener`, as a server restarting into a new program keeps its
+    /// connections (CLX-527). Tell the program the number, in an argument. Starting it fails with
+    /// `BadArgument` if `descriptor` isn't open or is one of the three streams', 0 to 2, and with
+    /// `Unsupported` on Windows, where sockets don't pass to another program this way. Not with
+    /// `measured` or `ends_with_this`, whose helper starts the program.
+    pub fn pass(own self, descriptor: i64) -> Command {
+        var c = self
+        c.passes.push(descriptor)
+        return c
+    }
+
+    /// Puts the program in this one's place, as Python's `os.execv` and a shell's `exec` do: the
+    /// same process, with its ID, its parent, its terminal and its input and output, and what
+    /// `pass` hands it, while everything else this program has open closes and its threads end
+    /// (CLX-527). The program, its arguments, its folder and its environment are as the command
+    /// says; what was printed is written first. Returns only if it can't, with the reason, and
+    /// this program goes on as it was. It fails with `BadArgument` if the command asks for what
+    /// only a child can have: other streams, input, a timeout, processors, a group, a helper or a
+    /// confinement. `Unsupported` on Windows, which can only start another process.
+    pub fn exec(self) ! ProcessError {
+        try check(self)
+        let streams_kept = mode_of(self.in_mode, Stdio.Inherit) == Stdio.Inherit and mode_of(self.out_mode, Stdio.Inherit) == Stdio.Inherit and mode_of(self.err_mode, Stdio.Inherit) == Stdio.Inherit
+        if not streams_kept or not self.given.is_empty() or self.limit_ms != 0 or not self.cpus.is_empty() or self.fast or self.alone or self.grouped or self.bound or self.jail != none {
+            fail ProcessError.BadArgument(String("exec keeps this process's streams, and takes no input, timeout, processors, group, helper or confinement: those are a child's"))
+        }
+        let spec = spec_of(self, Stdio.Inherit, Stdio.Inherit, Stdio.Inherit)
+        _ = unsafe { cx_proc_exec(spec.as_ptr(), spec.len()) }
+        fail start_failed(self)
     }
 
     /// Runs it, with this program's input, output and error, and waits for it. Fails if it
@@ -1125,12 +1162,26 @@ fn check(c: Command) ! ProcessError {
             }
         }
     }
+    if not c.passes.is_empty() and (c.alone or c.bound) {
+        fail ProcessError.BadArgument(String("a program started from a helper, measured or ending with this one, can't be passed descriptors"))
+    }
 }
 
 // Starts `c`, each stream that it doesn't say where to send going where the method's default
 // says, and gives the runtime's handle.
 fn start(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio, group: i64) -> i64 ! ProcessError {
     try check(c)
+    let spec = spec_of(c, in_default, out_default, err_default)
+    let h = unsafe { cx_proc_spawn(spec.as_ptr(), spec.len(), c.given.as_ptr(), c.given.len(), group) }
+    if h != 0 {
+        return h
+    }
+    fail start_failed(c)
+}
+
+// `c` as the runtime reads it, each stream it doesn't say where to send going where the default
+// says.
+fn spec_of(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio) -> List<u8> {
     var spec = List<u8>()
     spec.push(mode_byte(mode_of(c.in_mode, in_default)))
     spec.push(mode_byte(mode_of(c.out_mode, out_default)))
@@ -1188,12 +1239,18 @@ fn start(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio, 
         },
         none => spec.push(0),
     }
-    let h = unsafe { cx_proc_spawn(spec.as_ptr(), spec.len(), c.given.as_ptr(), c.given.len(), group) }
-    if h != 0 {
-        return h
+    push_u32(mut spec, u32.wrap(c.passes.len()))
+    for fd in c.passes {
+        push_u32(mut spec, u32.wrap(fd))
+        push_u32(mut spec, u32.wrap(fd >> 32))
     }
+    return spec
+}
+
+// Why the runtime couldn't start `c`, or put it in this program's place.
+fn start_failed(c: Command) -> ProcessError {
     let code = unsafe { cx_proc_error_code() }
-    fail match unsafe { cx_proc_error_kind() } {
+    return match unsafe { cx_proc_error_kind() } {
         1 => ProcessError.NotFound(c.program.copy()),
         2 => ProcessError.Denied(c.program.copy()),
         3 => ProcessError.BadDirectory(match c.folder {
@@ -1202,6 +1259,8 @@ fn start(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio, 
         }),
         4 => ProcessError.BadArgument(if code == 2 {
             "an argument to the batch file {c.program} has a line break in it, which cmd.exe can't be given"
+        } else if code == 8 {
+            String("a descriptor passed to the program isn't open, or is one of the three streams', 0 to 2")
         } else if code == 7 {
             String("a Calx library in another program can't start a program that ends with it: ends_with_this() runs this program's own file again")
         } else if code == 5 or code == 6 {
@@ -1363,6 +1422,29 @@ pub unsafe fn machine_cpu() -> MachineCpu {
         cx_proc_machine_cpu(out.as_mut_ptr())
     }
     return MachineCpu { busy_ns: out[0], idle_ns: out[1] }
+}
+
+/// A child of this program that has ended, with its process ID and how it ended, taken from the
+/// system so it doesn't stay a zombie; `none` if none has (CLX-527). It waits for nothing. It's
+/// for a program that has children it has no `Child` for, as an init has: PID 1 in a container
+/// is given every orphan there, and a program that has put another in its place with `exec` has
+/// the children the other started. A child a `Child` is for is left for it, so while one of
+/// those has ended and hasn't been waited for, this can say `none` though others have ended too,
+/// as the system tells of one child at a time. Always `none` on Windows, which keeps nothing of a
+/// process that has ended.
+pub fn reap() -> (u32, Status)? {
+    var out: List<i32> = [-1, -1]
+    let pid = unsafe { cx_proc_reap(out.as_mut_ptr()) }
+    if pid == 0 {
+        return none
+    }
+    let status = Status {
+        code: if out[0] >= 0 { some(out[0]) } else { none },
+        signal: if out[1] >= 0 { some(out[1]) } else { none },
+        timed_out: false,
+        used: Usage { cpu_ns: 0, memory: 0, peak_memory: 0, wall_ns: 0 },
+    }
+    return some((pid, status))
 }
 
 /// Ends the program now, with the status `code`, from any thread: the terminal is put back, as

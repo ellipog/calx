@@ -1,0 +1,131 @@
+// std.net: a listening socket and a connection handed to a copy of this program, as a server
+// restarting into a new program hands them over (CLX-527). The copy takes them in and carries the
+// stream on, bytes the client sent meanwhile too, and accepts the next client, while this side
+// lets the listener go. The client sees one stream throughout. Windows has none of this, so there
+// each part fails as it should.
+import std.env.{args, os}
+import std.net.{Conn, Event, Net, close_socket}
+import std.process.{Command, current_exe}
+
+// What arrives on `conn` until there are `want` bytes, polling `net`, for up to 10 seconds.
+fn read_until(net: Net, conn: Conn, want: usize) -> String {
+    var got = List<u8>()
+    var events = List<Event>()
+    var turns = 0
+    while got.len() < want and turns < 1000 {
+        net.poll(10, mut events)
+        _ = net.read(conn, mut got)
+        turns += 1
+    }
+    return String.from_utf8(got) ?? String("not text")
+}
+
+// Whether `conn`, which `net` is opening, opened within 10 seconds.
+fn opened(net: Net, conn: Conn) -> bool {
+    var events = List<Event>()
+    for _ in 0..1000 {
+        net.poll(10, mut events)
+        for e in events {
+            if e == Event.Connected(conn) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The next connection `net` accepts, within 10 seconds.
+fn accept(net: Net) -> Conn? {
+    var events = List<Event>()
+    for _ in 0..1000 {
+        net.poll(10, mut events)
+        for e in events {
+            if let Event.Accepted(a) = e {
+                return some(a)
+            }
+        }
+    }
+    return none
+}
+
+fn main() {
+    let given = args()
+    if given.len() > 0 {
+        child(given)
+        return
+    }
+    let server = Net.new()!
+    let port = server.listen("127.0.0.1", 0)!
+    let client = Net.new()!
+    let c = client.connect("127.0.0.1", port)!
+    let s = accept(server) else return
+    if not opened(client, c) {
+        return
+    }
+    client.write(c, "one".to_bytes())
+    client.flush()
+    println(read_until(server, s, 3))    // out: one
+
+    if os() == "windows" {
+        let refused = match server.pair() {
+            ok(_) => false,
+            err(_) => true,
+        }
+        println("{server.socket(s) == none and server.listen_socket(port) == none} {refused}")
+        println("{not server.stop_listening(port)} true ready")
+        println("two!")
+        println("true")
+        println("true")
+        return
+    }
+    let sock = server.socket(s) ?? -1
+    let listening = server.listen_socket(port) ?? -1
+    println("{sock >= 3 and listening >= 3} {server.listen_socket(port ^ 1) == none}")    // out: true true
+    // The child's channel is in a `Net` of its own: `server` isn't polled again, so it reads
+    // nothing more of the connection and accepts nothing.
+    let control = Net.new()!
+    let (ctl, other) = control.pair()!
+    // Sent while the sockets change hands.
+    client.write(c, "two".to_bytes())
+    client.flush()
+    var copy = Command.new(current_exe()).args(["child", "{sock}", "{listening}", "{other}"]).pass(sock).pass(listening).pass(other).spawn()!
+    close_socket(other)
+    let said = read_until(control, ctl, 5)
+    println("{server.stop_listening(port)} {not server.stop_listening(port)} {said}")    // out: true true ready
+    // The same stream, from the copy.
+    println(read_until(client, c, 4))    // out: two!
+    // The next client is the copy's.
+    let c2 = client.connect("127.0.0.1", port)!
+    _ = opened(client, c2)
+    println("{read_until(client, c2, "{port}".len()) == "{port}"}")    // out: true
+    control.write(ctl, "done".to_bytes())
+    control.flush()
+    let out = copy.wait()
+    println("{out.status.success()}")    // out: true
+}
+
+fn child(given: List<String>) {
+    let net = Net.new()!
+    let ctl = net.adopt(i64.parse(given[3]) ?? -1)!
+    let port = net.adopt_listener(i64.parse(given[2]) ?? -1)!
+    let conn = net.adopt(i64.parse(given[1]) ?? -1)!
+    // What isn't a connected socket, or a listening one, isn't taken.
+    let refused = match net.adopt(i64.parse(given[2]) ?? -1) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    let not_listening = match net.adopt_listener(i64.parse(given[1]) ?? -1) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    if not refused or not not_listening {
+        return
+    }
+    net.write(ctl, "ready".to_bytes())
+    let heard = read_until(net, conn, 3)
+    net.write(conn, "{heard}!".to_bytes())
+    let next = accept(net) else return
+    net.write(next, "{port}".to_bytes())
+    _ = read_until(net, ctl, 4)
+    _ = net.drain(5000)
+}

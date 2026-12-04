@@ -46,6 +46,13 @@ extern "C" {
     fn cx_net_interfaces() -> i64
     fn cx_net_interfaces_copy(to: *u8)
     fn cx_net_host_name(to: *u8, cap: usize) -> usize
+    fn cx_net_socket(net: u64, conn: u32) -> i64
+    fn cx_net_listen_socket(net: u64, port: u16) -> i64
+    fn cx_net_adopt(net: u64, fd: i64) -> u32
+    fn cx_net_adopt_listener(net: u64, fd: i64) -> i32
+    fn cx_net_pair(net: u64, other: *i64) -> u32
+    fn cx_net_stop_listening(net: u64, port: u16) -> bool
+    fn cx_net_close_socket(fd: i64)
 }
 
 /// Why opening a `Net`, listening or connecting failed.
@@ -919,6 +926,78 @@ impl Net {
             out.set_len(22)
         }
         return address_from(out, 0, family)
+    }
+
+    /// The system's socket of the connection, its file descriptor, to hand to a program this one
+    /// starts, with `std.process`'s `Command.pass`, which takes it in with `adopt`, as a server
+    /// restarting into a new program keeps its connections (CLX-527). It stays this `Net`'s, which
+    /// still reads and writes it, so a program hands it over once it has stopped polling, and
+    /// polls again only if the other program never took it. `none` for a connection that isn't
+    /// open, and on Windows, where sockets don't pass to another program this way.
+    @track_caller
+    pub fn socket(self, conn: Conn) -> i64? {
+        let fd = unsafe { cx_net_socket(self.handle, self.id_of(conn)) }
+        return if fd < 0 { none } else { some(fd) }
+    }
+
+    /// The socket listening on `port`, as `socket` gives a connection's. `none` if this `Net`
+    /// doesn't listen there, and on Windows.
+    pub fn listen_socket(self, port: u16) -> i64? {
+        let fd = unsafe { cx_net_listen_socket(self.handle, port) }
+        return if fd < 0 { none } else { some(fd) }
+    }
+
+    /// Takes in a connected TCP or Unix socket this program was handed, as `socket` gave it in the
+    /// program that had it, as a connection of this `Net` that's open. No `Accepted` is reported:
+    /// what arrives is, bytes that were already waiting too, at the next poll. Fails with `Os`,
+    /// the socket left as it was, if it isn't a connected stream socket, and on Windows.
+    pub fn adopt(self, socket: i64) -> Conn ! NetError {
+        let id = unsafe { cx_net_adopt(self.handle, socket) }
+        if id == 0xFFFFFFFF {
+            fail last_error()
+        }
+        return Conn { number: id, net: self.number }
+    }
+
+    /// Takes in a listening socket this program was handed, and returns its port, 0 for a Unix
+    /// socket's. What it accepts is reported as `Accepted`, connections that were waiting to be
+    /// accepted too. Fails with `Os`, the socket left as it was, if it isn't listening, and on
+    /// Windows.
+    pub fn adopt_listener(self, socket: i64) -> u16 ! NetError {
+        let port = unsafe { cx_net_adopt_listener(self.handle, socket) }
+        if port < 0 {
+            fail last_error()
+        }
+        return u16.wrap(port)
+    }
+
+    /// Two Unix sockets connected to each other, for talking to a program this one starts, as
+    /// Python's `socket.socketpair()` makes: one a connection of this `Net`, open, and the other
+    /// a socket to hand the program with `Command.pass`, which it takes in with `adopt`. Close
+    /// that one here with `close_socket` once the program has started, so the connection closes
+    /// when the program ends. Fails on Windows.
+    pub fn pair(self) -> (Conn, i64) ! NetError {
+        var other: List<i64> = [-1]
+        let id = unsafe { cx_net_pair(self.handle, other.as_mut_ptr()) }
+        if id == 0xFFFFFFFF {
+            fail last_error()
+        }
+        return (Conn { number: id, net: self.number }, other[0])
+    }
+
+    /// Stops listening on `port` here, closing this program's socket, which a program it was
+    /// handed to keeps listening on, so a server that has handed over accepts nothing more while
+    /// it finishes. `false` if this `Net` doesn't listen there, and on Windows.
+    pub fn stop_listening(self, port: u16) -> bool {
+        return unsafe { cx_net_stop_listening(self.handle, port) }
+    }
+}
+
+/// Closes a socket that no `Net` holds: the end of a `pair` once the program it was for has it,
+/// or one this program was handed and won't take in (CLX-527). Nothing on Windows.
+pub fn close_socket(socket: i64) {
+    unsafe {
+        cx_net_close_socket(socket)
     }
 }
 

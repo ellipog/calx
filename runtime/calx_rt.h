@@ -1132,6 +1132,14 @@ CX_FN(void, cx_net_udp_close, (cx_u64 h, cx_u32 id));
 CX_FN(cx_i64, cx_net_interfaces, (void));
 CX_FN(void, cx_net_interfaces_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_net_host_name, (cx_u8* to, cx_usize cap));
+/* Sockets handed to another process, on Linux and macOS (CLX-527). */
+CX_FN(cx_i64, cx_net_socket, (cx_u64 h, cx_u32 id));
+CX_FN(cx_i64, cx_net_listen_socket, (cx_u64 h, cx_u16 port));
+CX_FN(cx_u32, cx_net_adopt, (cx_u64 h, cx_i64 fd));
+CX_FN(cx_i32, cx_net_adopt_listener, (cx_u64 h, cx_i64 fd));
+CX_FN(cx_u32, cx_net_pair, (cx_u64 h, cx_i64* other));
+CX_FN(cx_bool, cx_net_stop_listening, (cx_u64 h, cx_u16 port));
+CX_FN(void, cx_net_close_socket, (cx_i64 fd));
 
 /* HTTP and HTTPS requests, in calx_http.c (D118): each on a thread of its own on Windows, and
  * together on one on Linux and macOS. A request is a handle that's never 0. `version` is the HTTP
@@ -1507,6 +1515,8 @@ CX_FN(void, cx_proc_usage, (cx_i64 h, cx_u64* out));
 CX_FN(cx_i64, cx_proc_some, (cx_i64 h, cx_u64 until, cx_bool wake));
 CX_FN(cx_i64, cx_proc_some_errors, (cx_i64 h, cx_u64 until, cx_bool wake));
 CX_FN(cx_i64, cx_proc_spawn, (const cx_u8* spec_p, cx_usize spec_n, const cx_u8* input, cx_usize input_n, cx_i64 g));
+CX_FN(cx_i32, cx_proc_exec, (const cx_u8* spec_p, cx_usize spec_n));
+CX_FN(cx_u32, cx_proc_reap, (cx_i32* out));
 CX_FN(cx_u32, cx_proc_state, (cx_i64 h));
 CX_FN(void, cx_proc_stop, (cx_i64 h));
 CX_FN(void, cx_proc_take, (cx_i64 h, cx_u32 i, cx_u8* to, cx_usize n));

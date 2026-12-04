@@ -564,6 +564,52 @@ fn main() {
 - **`drain(timeout_ms)`** waits up to that long, or forever if it's negative, until what was written to every connection has gone to the system, and each connection `close` closed has closed: on Windows that's once the receive the runtime cancels comes back. `false` if the time ran out first. Events that come meanwhile wait for the next poll.
 - **[`std.http.server`](http-server.md#stopping-cleanly)** does all of this for a server with `wake_on_signal` and `shutdown`.
 
+## Handing sockets to another program
+
+A server can hand its listening socket and its connections to a new program, as one that restarts into a new version keeps its clients connected (CLX-527). The new program is a child this one starts with [`Command.pass`](process.md#handing-it-sockets), which inherits each socket at the same number, and takes them into a `Net` of its own with `adopt` and `adopt_listener`. Nothing is read or written while they change hands, so each stream goes on from where it was, and what the clients sent meanwhile waits in the system for the new program. A `pair` of local sockets carries what else the two say to each other, such as the state the new program carries on from.
+
+```
+let net = Net.new()!
+let port = net.listen("", 25565)!
+// ...serving, until it's time to hand over: no more polls of `net` from here...
+let control = Net.new()!
+let (talk, theirs) = control.pair()!
+let listening = net.listen_socket(port) ?? -1
+var command = Command.new("./server-new").args(["--adopt", "{listening}", "{theirs}"]).pass(listening).pass(theirs)
+for c in clients {
+    let s = net.socket(c) ?? continue
+    command = command.arg("{s}").pass(s)
+}
+let child = command.spawn()!
+close_socket(theirs)
+// ...wait on `control` for the child to say it has them, then end, or exec into something else...
+```
+
+The new program takes them in:
+
+```
+let net = Net.new()!
+let talk = net.adopt(theirs)!
+let port = net.adopt_listener(listening)!
+let conn = net.adopt(socket)!   // each connection, open: what was waiting comes as `Received`
+```
+
+| Item | Gives |
+| --- | --- |
+| `net.socket(conn: Conn) -> i64?` | The connection's socket, its file descriptor, to hand to a child with `Command.pass`. It stays this `Net`'s. `none` for one that isn't open |
+| `net.listen_socket(port: u16) -> i64?` | The socket listening on `port`, as `socket` gives a connection's. `none` if this `Net` doesn't listen there |
+| `net.adopt(socket: i64) -> Conn ! NetError` | Takes in a connected TCP or Unix socket this program was handed, as a connection that's open. No `Accepted` is reported; bytes that were waiting come as `Received` at the next poll. Fails with `Os`, leaving the socket as it was, if it isn't a connected stream socket |
+| `net.adopt_listener(socket: i64) -> u16 ! NetError` | Takes in a listening socket this program was handed, and gives its port, 0 for a Unix socket's. Connections waiting in its backlog are reported as `Accepted` at the next poll. Fails with `Os` if it isn't listening |
+| `net.pair() -> (Conn, i64) ! NetError` | Two Unix sockets connected to each other, as Python's `socket.socketpair()` makes: one a connection of this `Net`, and the other, blocking, for a child |
+| `net.stop_listening(port: u16) -> bool` | Stops listening on `port` here and closes this program's socket, which a program it was handed to keeps listening on. `false` if this `Net` doesn't listen there |
+| `close_socket(socket: i64)` | Closes a socket no `Net` holds: the end of a `pair` once the child has it, or one this program was handed and won't take in |
+
+- **Only one program reads and writes a socket at a time.** The `Net` that had it still has it after `socket` gives it, so it isn't polled again unless the new program never took it, which is how a server goes on as it was when the new program fails to start. The channel to the child goes in a `Net` of its own, `control` above, which can be polled while the other waits. Bytes the runtime had read but the program hadn't are in the old `Net`: `read` them before handing over.
+- **The old program stops accepting** with `stop_listening` once the new one has the listener, before anything that polls again, such as `drain`, so the next client is the new program's. Ending, or putting another program in its place with [`exec`](process.md#putting-another-program-in-this-ones-place), closes its sockets too.
+- **A connection closes once both programs have closed it**, so the old program's end doesn't reach the client while the new one has it. `close` sends what was queued first; a program that ends lets its sockets go without that.
+- **Close the child's end of a `pair`** here with `close_socket` once the child has started, so the connection reports `Closed` when the child ends.
+- **Windows** has none of this: its sockets cross to another process only through `WSADuplicateSocket`, and its named pipes not at all. There `socket` and `listen_socket` give `none`, `adopt`, `adopt_listener` and `pair` fail with `Os`, `stop_listening` gives `false`, and `Command.pass` fails with `Unsupported`.
+
 ## How it works
 
 The runtime keeps each connection's bytes: what arrived and hasn't been read, and what was written and hasn't been sent. `read` copies out of the first, and `write` appends to the second, so a program never lends a buffer to the system and gets it back later.

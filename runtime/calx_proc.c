@@ -344,7 +344,8 @@ typedef struct {
  * so it can be stopped with what it starts; and a byte that's 1 to end it, with its group, when
  * this program ends. Then a byte that's 1 to confine it (CLX-479), and if it is, the confinement's
  * name, a byte that's 1 to let it reach the internet, and the folders it may write and those it may
- * read, each a u32 count and the paths. Integers are little-endian, and each text is a u32 length
+ * read, each a u32 count and the paths. Then the descriptors the child has open at the same numbers, a
+ * u32 count and an i64 each (CLX-527). Integers are little-endian, and each text is a u32 length
  * and its bytes. */
 typedef struct {
     span name;
@@ -374,6 +375,8 @@ typedef struct {
     int bound;
     int confined;
     confine_spec confine;
+    cx_i64* passes;  /* open descriptors the child has at the same numbers (CLX-527) */
+    size_t npasses;
 } spec;
 
 typedef struct {
@@ -412,6 +415,7 @@ static void spec_free(spec* sp) {
     free(sp->cpus);
     free(sp->confine.writes);
     free(sp->confine.reads);
+    free(sp->passes);
 }
 
 /* A u32 count of texts, then each. */
@@ -466,6 +470,10 @@ static int spec_read(spec* sp, const cx_u8* p, size_t n) {
         sp->confine.writes = rd_spans(&r, &sp->confine.nwrites);
         sp->confine.reads = rd_spans(&r, &sp->confine.nreads);
     }
+    sp->npasses = (size_t)rd_int(&r, 4);
+    if (r.bad || sp->npasses > n) return 0;
+    sp->passes = (cx_i64*)grow(NULL, sp->npasses * sizeof(cx_i64));
+    for (size_t i = 0; i < sp->npasses; i++) sp->passes[i] = (cx_i64)rd_int(&r, 8);
     return !r.bad;
 }
 
@@ -3863,6 +3871,8 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     int ruleset = -1;
 #endif
     int ours[3] = {-1, -1, -1}, theirs[3] = {-1, -1, -1};
+    int* dups = NULL;  /* close-on-exec copies of what `passes` gives, dup2ed back in the child */
+    size_t ndups = 0;
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     posix_spawn_file_actions_init(&fa);
@@ -3997,6 +4007,21 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
 #endif
             break;
         }
+    }
+    /* Each descriptor passed is in the child at its own number, without close-on-exec (CLX-527).
+     * dup2 onto the same number would leave close-on-exec as it is on some C libraries, so it's a
+     * copy, itself close-on-exec, that's dup2ed onto the number in the child. 0 to 2 are the
+     * streams'. */
+    if (sp->npasses) dups = (int*)grow(NULL, sp->npasses * sizeof(int));
+    for (size_t i = 0; i < sp->npasses; i++) {
+        cx_i64 fd = sp->passes[i];
+        int d = fd >= 3 && fd <= 0x7FFFFFFF ? fcntl((int)fd, F_DUPFD_CLOEXEC, 3) : -1;
+        if (d < 0) {
+            fail(E_BAD_ARG, 8);
+            goto done;
+        }
+        dups[ndups++] = d;
+        posix_spawn_file_actions_adddup2(&fa, d, (int)fd);
     }
     if (dir) posix_spawn_file_actions_addchdir_np(&fa, dir);
     /* What this program ignores, the child would too: SIGPIPE, which every Calx program ignores
@@ -4196,6 +4221,8 @@ done:
         if (ours[i] >= 0) close(ours[i]);
         if (theirs[i] >= 0) close(theirs[i]);
     }
+    for (size_t i = 0; i < ndups; i++) close(dups[i]);
+    free(dups);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     for (size_t i = 1; i <= sp->argc; i++) free(argv[i]);
@@ -4276,6 +4303,14 @@ cx_i64 cx_proc_spawn(const cx_u8* spec_p, cx_usize spec_n, const cx_u8* input, c
         fail(E_BAD_ARG, 1);
         return 0;
     }
+#ifdef _WIN32
+    /* A handle passes to a child only through STARTUPINFOEX's list, and a socket not even so. */
+    if (sp.npasses) {
+        spec_free(&sp);
+        fail(E_UNSUPPORTED, 0);
+        return 0;
+    }
+#endif
     proc* p = (proc*)calloc(1, sizeof *p);
     if (!p) out_of_memory();
     p->g = g ? (group*)(intptr_t)g : group_new();
@@ -4312,6 +4347,180 @@ cx_i64 cx_proc_spawn(const cx_u8* spec_p, cx_usize spec_n, const cx_u8* input, c
         return 0;
     }
     return (cx_i64)(intptr_t)p;
+}
+
+/* --- This program replaced, and children reaped (CLX-527) ------------------------------------ */
+
+#if !defined(_WIN32) && !defined(CX_IOS)
+/* The environment the command's changes make of this program's, as spawn_os makes it: the new
+ * entries in `*made`, which the caller frees with the list, and PATH as it is there in `*path`. */
+static char** exec_env(const spec* sp, char*** made_out, size_t* made_n, const char** path) {
+    *made_out = NULL;
+    *made_n = 0;
+    *path = getenv("PATH");
+    if (!sp->clear_env && !sp->envc) return environ;
+    size_t n = 0;
+    if (!sp->clear_env) {
+        while (environ[n]) n++;
+    }
+    char** envp = (char**)grow(NULL, (n + sp->envc + 1) * sizeof *envp);
+    char** made = (char**)grow(NULL, (sp->envc + 1) * sizeof *made);
+    for (size_t i = 0; i < n; i++) envp[i] = environ[i];
+    for (size_t c = 0; c < sp->envc; c++) {
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!same_name(envp[i], sp->env[c].name)) envp[k++] = envp[i];
+        }
+        n = k;
+        int is_path = sp->env[c].name.n == 4 && memcmp(sp->env[c].name.p, "PATH", 4) == 0;
+        if (sp->env[c].set) {
+            size_t len = sp->env[c].name.n + 1 + sp->env[c].value.n;
+            char* e = (char*)grow(NULL, len + 1);
+            memcpy(e, sp->env[c].name.p, sp->env[c].name.n);
+            e[sp->env[c].name.n] = '=';
+            memcpy(e + sp->env[c].name.n + 1, sp->env[c].value.p, sp->env[c].value.n);
+            e[len] = 0;
+            made[(*made_n)++] = e;
+            envp[n++] = e;
+            if (is_path) *path = e + 5;
+        } else if (is_path) {
+            *path = NULL;
+        }
+    }
+    envp[n] = NULL;
+    *made_out = made;
+    return envp;
+}
+#endif
+
+/* Replaces this program with the command `spec_p`, as execve does, in the same process: what
+ * `passes` names stays open, without close-on-exec, and SIGPIPE and SIGXFSZ, which this program
+ * ignores, go back to their defaults, as a child spawn starts gets them. What was printed is
+ * written first. Returns only if it can't, with why, and all of that put back. std.process
+ * checked it asks nothing of the streams, a timeout or the rest, which an exec has no say in. */
+cx_i32 cx_proc_exec(const cx_u8* spec_p, cx_usize spec_n) {
+#if defined(_WIN32) || defined(CX_IOS)
+    (void)spec_p, (void)spec_n;
+    fail(E_UNSUPPORTED, 0);
+    return 0;
+#else
+    spec sp;
+    if (!spec_read(&sp, spec_p, spec_n)) {
+        spec_free(&sp);
+        fail(E_BAD_ARG, 1);
+        return 0;
+    }
+    char* name = cstr(sp.program);
+    char** argv = (char**)grow(NULL, (sp.argc + 2) * sizeof *argv);
+    argv[0] = name;
+    for (size_t i = 0; i < sp.argc; i++) argv[i + 1] = cstr(sp.args[i]);
+    argv[sp.argc + 1] = NULL;
+    char** made = NULL;
+    size_t made_n = 0;
+    const char* path = NULL;
+    char** envp = exec_env(&sp, &made, &made_n, &path);
+    cbuf exe = {0};
+    char* dir = NULL;
+    int back = -1;
+    int* was_flags = (int*)grow(NULL, (sp.npasses + 1) * sizeof(int));
+    size_t cleared = 0;
+    int defaulted = 0;
+    struct sigaction was_pipe, was_xfsz;
+    int found = resolve_posix(name, path, &exe);
+    if (found <= 0) {
+        fail(found == -2 ? E_UNREACHABLE : found < 0 ? E_DENIED : E_NOT_FOUND, found < 0 ? EACCES : ENOENT);
+        goto done;
+    }
+    if (sp.has_dir) {
+        dir = cstr(sp.dir);
+        back = open(".", O_RDONLY | O_CLOEXEC);
+        if (chdir(dir) != 0) {
+            fail(E_BAD_DIR, errno);
+            goto done;
+        }
+    }
+    for (; cleared < sp.npasses; cleared++) {
+        cx_i64 fd = sp.passes[cleared];
+        int f = fd >= 0 && fd <= 0x7FFFFFFF ? fcntl((int)fd, F_GETFD) : -1;
+        if (f < 0 || fcntl((int)fd, F_SETFD, f & ~FD_CLOEXEC) != 0) {
+            fail(E_BAD_ARG, 8);
+            goto done;
+        }
+        was_flags[cleared] = f;
+    }
+    struct sigaction def;
+    memset(&def, 0, sizeof def);
+    def.sa_handler = SIG_DFL;
+    sigemptyset(&def.sa_mask);
+    sigaction(SIGPIPE, &def, &was_pipe);
+    sigaction(SIGXFSZ, &def, &was_xfsz);
+    defaulted = 1;
+    cx_out_flush();
+    execve(exe.p, argv, envp);
+    {
+        int e = errno;
+        fail(e == ENOENT ? E_NOT_FOUND : e == EACCES || e == ENOEXEC || e == EPERM ? E_DENIED : E_OS, e);
+    }
+done:
+    if (defaulted) {
+        sigaction(SIGPIPE, &was_pipe, NULL);
+        sigaction(SIGXFSZ, &was_xfsz, NULL);
+    }
+    for (size_t i = 0; i < cleared; i++) fcntl((int)sp.passes[i], F_SETFD, was_flags[i]);
+    if (back >= 0) {
+        int r = fchdir(back);
+        (void)r;
+        close(back);
+    }
+    free(was_flags);
+    free(dir);
+    free(exe.p);
+    for (size_t i = 0; i < made_n; i++) free(made[i]);
+    free(made);
+    if (envp != environ) free(envp);
+    for (size_t i = 0; i <= sp.argc; i++) free(argv[i]);
+    free(argv);
+    spec_free(&sp);
+    return 0;
+#endif
+}
+
+/* A child that has ended, taken from the system: its process ID, with how it ended in `out`, its
+ * exit status or -1, then the signal that ended it or -1; 0 if none has. One a `Child` is for is
+ * left for it, so while one of those has ended and not been reaped this may say 0, as waitid
+ * tells of one child at a time. For a program that's given children it didn't start, as an init
+ * is the orphans' (CLX-527). Windows leaves nothing of an ended process to reap. */
+cx_u32 cx_proc_reap(cx_i32* out) {
+    out[0] = -1;
+    out[1] = -1;
+#ifdef _WIN32
+    return 0;
+#else
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (info.si_pid == 0) return 0;
+        int ours = 0;
+        pthread_mutex_lock(&live_lock);
+        for (proc* p = live; p; p = p->live_next) {
+            if ((pid_t)p->pid == info.si_pid || (pid_t)p->pgid == info.si_pid) ours = 1;
+        }
+        pthread_mutex_unlock(&live_lock);
+        if (ours) return 0;
+        int status = 0;
+        pid_t r = waitpid(info.si_pid, &status, WNOHANG);
+        if (r == info.si_pid) {
+            if (WIFEXITED(status)) out[0] = WEXITSTATUS(status);
+            if (WIFSIGNALED(status)) out[1] = WTERMSIG(status);
+            return (cx_u32)r;
+        }
+        if (r < 0 && errno != EINTR) return 0;
+    }
+#endif
 }
 
 static int finished(const proc* p) {

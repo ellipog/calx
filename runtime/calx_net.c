@@ -3086,6 +3086,247 @@ cx_usize cx_net_host_name(cx_u8* to, cx_usize cap) {
     return len;
 }
 
+/* --- Sockets handed to another process (CLX-527) ---------------------------------------------
+ *
+ * A server that restarts into a new program hands it its listening socket and its connections,
+ * which a child it starts inherits (std.process's `Command.pass`), and the child takes each into a
+ * poller of its own. Nothing is read or written in the meantime, so the stream goes on where it
+ * was. A socket is a file descriptor on Linux and macOS. Windows' sockets can only cross to
+ * another process through WSADuplicateSocket, and its named pipes not at all, so none of this is
+ * there: each call fails as the system would at something it doesn't do. */
+
+#ifdef _WIN32
+
+cx_i64 cx_net_socket(cx_u64 h, cx_u32 id) {
+    (void)h, (void)id;
+    return -1;
+}
+
+cx_i64 cx_net_listen_socket(cx_u64 h, cx_u16 port) {
+    (void)h, (void)port;
+    return -1;
+}
+
+cx_u32 cx_net_adopt(cx_u64 h, cx_i64 fd) {
+    (void)h, (void)fd;
+    net_fail(ERR_OTHER, ERROR_NOT_SUPPORTED);
+    return NET_NONE;
+}
+
+cx_i32 cx_net_adopt_listener(cx_u64 h, cx_i64 fd) {
+    (void)h, (void)fd;
+    net_fail(ERR_OTHER, ERROR_NOT_SUPPORTED);
+    return -1;
+}
+
+cx_u32 cx_net_pair(cx_u64 h, cx_i64* other) {
+    (void)h;
+    *other = -1;
+    net_fail(ERR_OTHER, ERROR_NOT_SUPPORTED);
+    return NET_NONE;
+}
+
+cx_bool cx_net_stop_listening(cx_u64 h, cx_u16 port) {
+    (void)h, (void)port;
+    return 0;
+}
+
+void cx_net_close_socket(cx_i64 fd) { (void)fd; }
+
+#else
+
+/* The open connection's socket, or -1. It stays the poller's. */
+cx_i64 cx_net_socket(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_i64 fd = s && s->state == CONN_OPEN ? (cx_i64)s->fd : -1;
+    net_leave(n);
+    return fd;
+}
+
+/* The port a listening socket is bound to, or -1 for a Unix socket's or one the system won't
+ * say. */
+static int listener_port(int fd) {
+    struct sockaddr_storage at;
+    socklen_t at_len = sizeof at;
+    if (getsockname(fd, (struct sockaddr*)&at, &at_len) != 0) return -1;
+    if (at.ss_family != AF_INET && at.ss_family != AF_INET6) return -1;
+    return local_port(&at);
+}
+
+static net_slot* listener_on(net* n, cx_u16 port) {
+    for (size_t i = 0; i < n->nslots; i++) {
+        net_slot* s = n->slots[i];
+        if (s->kind == SLOT_LISTENER && s->fd >= 0 && listener_port(s->fd) == port) return s;
+    }
+    return NULL;
+}
+
+/* The socket listening on `port`, or -1. It stays the poller's. */
+cx_i64 cx_net_listen_socket(cx_u64 h, cx_u16 port) {
+    net* n = net_enter(h);
+    net_slot* l = listener_on(n, port);
+    cx_i64 fd = l ? (cx_i64)l->fd : -1;
+    net_leave(n);
+    return fd;
+}
+
+/* The descriptor made nonblocking and close-on-exec, as this file's own sockets are, and on macOS
+ * with SO_NOSIGPIPE. 0 if it isn't a socket of `type`, or can't be made so, with why. */
+static int take_socket(cx_i64 fd, int type) {
+    if (fd < 0 || fd > 0x7FFFFFFF) {
+        net_fail(ERR_OTHER, EBADF);
+        return 0;
+    }
+    int got = 0;
+    socklen_t len = sizeof got;
+    if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &got, &len) != 0) {
+        fail_os();
+        return 0;
+    }
+    if (got != type) {
+        net_fail(ERR_OTHER, ENOTSOCK);
+        return 0;
+    }
+    int flags = fcntl((int)fd, F_GETFL);
+    if (flags < 0 || fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) != 0 || fcntl((int)fd, F_SETFD, FD_CLOEXEC) != 0) {
+        fail_os();
+        return 0;
+    }
+#ifdef __APPLE__
+    int yes = 1;
+    setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+#endif
+    return 1;
+}
+
+/* A connected stream socket, TCP or Unix, taken in as a connection that's open: nothing is
+ * reported of it but what arrives, which the next poll reports, bytes that were waiting too.
+ * NET_NONE, with the socket left as it was, if it isn't one. */
+cx_u32 cx_net_adopt(cx_u64 h, cx_i64 fd) {
+    net* n = net_enter(h);
+    cx_u32 id = NET_NONE;
+    struct sockaddr_storage peer_at;
+    socklen_t peer_len = sizeof peer_at;
+    if (take_socket(fd, SOCK_STREAM)) {
+        if (getpeername((int)fd, (struct sockaddr*)&peer_at, &peer_len) != 0) {
+            fail_os();
+        } else {
+            net_slot* c = new_slot(n, SLOT_CONN);
+            if (!c) {
+                net_fail(ERR_OTHER, EMFILE);
+            } else if (watch(n, c, (int)fd, 1) != 0) {
+                fail_os();
+                release_slot(n, c);
+            } else {
+                c->fd = (int)fd;
+                opened(n, c);
+                id = slot_id(c);
+            }
+        }
+    }
+    net_leave(n);
+    return id;
+}
+
+/* A listening socket taken in: what it accepts is reported as `Accepted`, connections that were
+ * waiting in its backlog too. Its port, 0 for a Unix socket's, or -1, with the socket left as it
+ * was, if it isn't one that's listening. */
+cx_i32 cx_net_adopt_listener(cx_u64 h, cx_i64 fd) {
+    net* n = net_enter(h);
+    cx_i32 port = -1;
+    int listening = 0;
+    socklen_t len = sizeof listening;
+    if (take_socket(fd, SOCK_STREAM)) {
+        if (getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 || !listening) {
+            net_fail(ERR_OTHER, EINVAL);
+        } else {
+            net_slot* l = new_slot(n, SLOT_LISTENER);
+            if (!l) {
+                net_fail(ERR_OTHER, EMFILE);
+            } else if (watch(n, l, (int)fd, 0) != 0) {
+                fail_os();
+                release_slot(n, l);
+            } else {
+                l->fd = (int)fd;
+                int p = listener_port((int)fd);
+                port = p < 0 ? 0 : p;
+            }
+        }
+    }
+    net_leave(n);
+    return port;
+}
+
+/* Two Unix sockets connected to each other: one a connection of the poller's, and the other, in
+ * `*other`, blocking and close-on-exec, for a child to inherit. */
+cx_u32 cx_net_pair(cx_u64 h, cx_i64* other) {
+    net* n = net_enter(h);
+    cx_u32 id = NET_NONE;
+    *other = -1;
+    int fds[2];
+#ifdef __APPLE__
+    int made = socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0;
+    if (made) {
+        if (own_socket(fds[0]) < 0) {
+            close(fds[1]);
+            made = 0;
+        } else {
+            fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        }
+    }
+#else
+    int made = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0;
+    if (made) fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+#endif
+    if (!made) {
+        fail_os();
+    } else {
+        net_slot* c = new_slot(n, SLOT_CONN);
+        if (!c || watch(n, c, fds[0], 1) != 0) {
+            if (c) release_slot(n, c);
+            fail_os();
+            close(fds[0]);
+            close(fds[1]);
+        } else {
+            c->fd = fds[0];
+            opened(n, c);
+            id = slot_id(c);
+            *other = fds[1];
+        }
+    }
+    net_leave(n);
+    return id;
+}
+
+/* Stops listening on `port` here: the poller lets the socket go and closes its descriptor, which
+ * another process that has it keeps listening on. 0 if it has none on that port. */
+cx_bool cx_net_stop_listening(cx_u64 h, cx_u16 port) {
+    net* n = net_enter(h);
+    net_slot* l = listener_on(n, port);
+    if (l) {
+#ifdef __APPLE__
+        struct kevent e;
+        EV_SET(&e, l->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        kevent(n->ep, &e, 1, NULL, 0, NULL);
+#else
+        epoll_ctl(n->ep, EPOLL_CTL_DEL, l->fd, NULL);
+#endif
+        close(l->fd);
+        l->fd = -1;
+        release_slot(n, l);
+    }
+    net_leave(n);
+    return l != NULL;
+}
+
+/* Closes a socket no poller holds, such as the end of a pair once a child has it. */
+void cx_net_close_socket(cx_i64 fd) {
+    if (fd >= 0 && fd <= 0x7FFFFFFF) close((int)fd);
+}
+
+#endif
+
 /* Why the last call that failed on this thread did: each thread has its own. */
 cx_u32 cx_net_error_kind(void) { return net_err_kind; }
 cx_i32 cx_net_error_code(void) { return net_err_code; }

@@ -48,6 +48,7 @@ Each method gives the command back with one more thing said, so they chain. A co
 | `c.measured()` | Starts it so its peak memory is its own on Linux, not at least this program's: see [What it used](#what-it-used). Elsewhere it's its own already, so it does nothing there |
 | `c.own_group()` | Starts it in a process group of its own, with the programs it starts, so they can be stopped together: see [Stopping it and what it started](#stopping-it-and-what-it-started) |
 | `c.ends_with_this()` | Ends it when this program ends, however this program ends, killed too, and with `own_group` its whole group: see [Ending with this program](#ending-with-this-program) |
+| `c.pass(descriptor: i64)` | Hands it an open file or socket at the same number: see [Handing it sockets](#handing-it-sockets) |
 
 `Stdio` is where a stream goes:
 
@@ -493,6 +494,42 @@ A folder given must be there when the program starts, and the program itself mus
 **On Linux** it's Landlock, which a thread of this program takes on before it starts the program, as a pinned one is started, so only the program and what it starts have it. Without the internet it can't make a TCP connection, which needs Linux 6.7; on an older Linux, starting a program confined without the internet fails. UDP isn't Landlock's to stop, and with the internet it may reach this machine's own addresses too. On Linux 6.12 and later it can't signal programs outside it nor connect to their abstract Unix sockets. A program started `measured` or `ends_with_this` is started by this program's own file run again, so that file is readable to it.
 
 **On macOS and Linux** it gets a temporary folder of its own as `TMPDIR`, `calx-confine-NAME` in the user's temporary folder on macOS and `/tmp/calx-confine-UID-NAME` on Linux, which `Confine.remove` deletes, and `HOME` is the first folder given to write, unless the command sets them itself.
+
+## Handing it sockets
+
+`c.pass(descriptor)` hands the program an open file or socket at the same number, as Python's `pass_fds` does, where everything else this program has open stays its own (CLX-527). It's how a server hands its listening socket and its connections to the new version of itself it starts: [`std.net`](net.md#handing-sockets-to-another-program)'s `Net.socket`, `listen_socket` and `pair` give the sockets, and the program takes them in with `Net.adopt` and `adopt_listener`. Tell it the numbers, in its arguments.
+
+| Method | Says |
+| --- | --- |
+| `c.pass(descriptor: i64)` | The program has `descriptor` open at the same number, without close-on-exec. Starting it fails with `BadArgument` if it isn't open or is one of the three streams', 0 to 2, and with `Unsupported` on Windows |
+
+- **Each passed descriptor is the same open file or socket** in both programs, so a socket stays open until both have closed it, and what one reads the other doesn't get.
+- **Not with `measured` or `ends_with_this`**, whose helper starts the program: starting it fails with `BadArgument`.
+
+## Putting another program in this one's place
+
+`c.exec()` runs the program in this process, in place of this one, as Python's `os.execv` and a shell's `exec` do (CLX-527). The process keeps its ID, its parent, its terminal, its input and output, its children, and what `pass` hands on; everything else this program has open closes, and its threads end. What was printed is written first. It returns only if it can't, with why, and this program goes on as it was: `NotFound` for a program that isn't there, `Denied` for one that may not run.
+
+```
+// A server that has handed its clients over stays as the container's first process, holding on
+// only to what it needs to wait for the new one.
+Command.new(current_exe()).args(["--hold", "{channel}"]).pass(channel).exec()!
+```
+
+- **The program, its arguments, folder and environment** are as the command says, and SIGPIPE and SIGXFSZ, which every Calx program ignores, are back to ending it, as for a child.
+- **What only a child can have** fails with `BadArgument`: other streams, input, a timeout, processors, a process group, a helper, a confinement.
+- **Windows** can only start another process, so it fails with `Unsupported` there.
+
+## Reaping children it didn't start
+
+`reap()` takes a child of this program that has ended from the system, with its process ID and how it ended, so it doesn't stay a zombie, or gives `none` if none has (CLX-527). It waits for nothing. It's for a program that has children it has no `Child` for: PID 1 in a container is given every orphan there, as an init is, and a program that has put another in its place with `exec` has the children the other started.
+
+| Function | Gives |
+| --- | --- |
+| `reap() -> (u32, Status)?` | A child that has ended, with its process ID and how it ended, its `code` or `signal`, or `none` |
+
+- **A child a `Child` is for is left for it**, so while one of those has ended and hasn't been waited for, `reap` can give `none` though others have ended too, since the system tells of one child at a time.
+- **Windows** keeps nothing of a process that has ended, so it's always `none` there.
 
 ## Speed
 

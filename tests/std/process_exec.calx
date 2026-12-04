@@ -1,0 +1,103 @@
+// std.process: `exec` puts another program in this one's place, in the same process, so its
+// parent waits for what that program does, with its output and what `pass` hands it, and `reap`
+// takes a child the first program started, which the second has no `Child` for (CLX-527). An exec
+// that can't happen leaves the program as it was. Windows can only start another process.
+import std.env.{args, os}
+import std.io.{flush}
+import std.net.{Conn, Event, Net, close_socket}
+import std.process.{Command, ProcessError, Stdio, current_exe, exit, reap}
+import std.thread.{sleep}
+
+fn why(e: ProcessError) -> String {
+    return match e {
+        ProcessError.NotFound(_) => String("not found"),
+        ProcessError.BadArgument(_) => String("bad argument"),
+        ProcessError.Unsupported => String("unsupported"),
+        _ => "{e}",
+    }
+}
+
+// What arrives on `conn` until there are `want` bytes, polling `net`, for up to 10 seconds.
+fn read_until(net: Net, conn: Conn, want: usize) -> String {
+    var got = List<u8>()
+    var events = List<Event>()
+    var turns = 0
+    while got.len() < want and turns < 1000 {
+        net.poll(10, mut events)
+        _ = net.read(conn, mut got)
+        turns += 1
+    }
+    return String.from_utf8(got) ?? String("not text")
+}
+
+fn main() {
+    let given = args()
+    if given.len() > 0 {
+        stage(given)
+        return
+    }
+    let missing = match Command.new("/no/such/program").arg("x").exec() {
+        ok => String("ran"),
+        err(e) => why(e),
+    }
+    let limited = match Command.new(current_exe()).timeout(1000).exec() {
+        ok => String("ran"),
+        err(e) => why(e),
+    }
+    if os() == "windows" {
+        println("{missing == "unsupported"} {limited}")
+        println("first")
+        println("second 7 true")
+        println("true")
+        return
+    }
+    println("{missing == "not found"} {limited}")    // out: true bad argument
+    let net = Net.new()!
+    let (ctl, other) = net.pair()!
+    var copy = Command.new(current_exe()).args(["first", "{other}"]).pass(other).stdout(Stdio.Pipe).spawn()!
+    close_socket(other)
+    println(copy.read_line(30000) ?? "nothing")    // out: first
+    // The second program, in the first's process: it took the socket, and reaped the child the
+    // first started, which ended with 7.
+    println(read_until(net, ctl, "second 7 true".len()))    // out: second 7 true
+    let out = copy.wait()
+    println("{out.status.code == some(3)}")    // out: true
+}
+
+fn stage(given: List<String>) {
+    let fd = i64.parse(given[1]) ?? -1
+    if given[0] == "first" {
+        let sleeper = Command.new(current_exe()).args(["sleeper", "-1"]).spawn()!
+        let pid = sleeper.id()
+        println("first")
+        flush()
+        // Its `Child` is let go without waiting, so the second program, which has none, reaps it.
+        match Command.new(current_exe()).args(["second", "{fd}", "{pid}"]).pass(fd).exec() {
+            ok => {},
+            err(e) => println("the exec failed: {e}"),
+        }
+        return
+    }
+    if given[0] == "sleeper" {
+        unsafe { sleep(200000000) }
+        exit(7)
+    }
+    // The second.
+    let net = Net.new()!
+    let conn = net.adopt(fd)!
+    let pid = u32.parse(given[2]) ?? 0
+    var found = false
+    var code = -1
+    for _ in 0..1000 {
+        if let r = reap() {
+            let (p, status) = r
+            found = p == pid
+            code = status.code ?? -1
+            break
+        }
+        unsafe { sleep(10000000) }
+    }
+    net.write(conn, "second {code} {found}".to_bytes())
+    _ = net.drain(5000)
+    exit(3)
+}
