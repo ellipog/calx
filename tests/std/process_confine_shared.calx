@@ -1,0 +1,84 @@
+// std.process: confinements of different names that read the same folder, given it and taking it
+// back at once, from programs of their own, each keep their way in: on Windows each change to a
+// folder's DACL waits for the others, so none writes back a DACL without another's ACE (CLX-522).
+// Each confined program starts another from that folder, which it may only if its ACE is still
+// on the program. The test runs itself as each worker and each confined program.
+import std.env.{args}
+import std.fs.{exists, make_dir_all, remove_dir_all, separator, temp_dir}
+import std.path.{parent_dir}
+import std.process.{Command, Confine, current_exe, output_all}
+import std.uuid.{Uuid}
+
+const WORKERS: i64 = 4
+const ROUNDS: i64 = 8
+
+// One worker: ROUNDS times, gives the confinement `name` the folder `shared` to read and `mine`
+// to write, runs this program in it, and takes them back. Prints how many rounds failed, and why.
+fn worker(name: String, shared: String, mine: String) {
+    var failed = 0
+    var k: i64 = 0
+    while k < ROUNDS {
+        k += 1
+        let c = Confine.new(name.copy()).read(shared.copy()).write(mine.copy())
+        match Command.new(current_exe()).arg("outer").confine(c).output() {
+            ok(o) => {
+                if not o.status.success() or o.text().trim() != "hi" {
+                    failed += 1
+                    println("round {k}: {o.status} {o.text().trim()} {o.error_text().trim()}")
+                }
+            },
+            err(e) => {
+                failed += 1
+                println("round {k}: {e}")
+            },
+        }
+        if let err(e) = Confine.remove(name.copy()) {
+            failed += 1
+            println("round {k}: remove: {e}")
+        }
+    }
+    println("failed {failed}")
+}
+
+fn main() {
+    let a = args()
+    if a.len() == 1 and a[0] == "outer" {
+        // Confined: another program from the same folder, which it reads.
+        match Command.new(current_exe()).arg("inner").read() {
+            ok(t) => println(t),
+            err(e) => println("inner: {e}"),
+        }
+        return
+    }
+    if a.len() == 1 and a[0] == "inner" {
+        println("hi")
+        return
+    }
+    if a.len() == 4 and a[0] == "worker" {
+        worker(a[1].copy(), a[2].copy(), a[3].copy())
+        return
+    }
+    let base = temp_dir()!
+    let s = separator()
+    let shared = parent_dir(current_exe()) ?? String(".")
+    let id = Uuid.random().simple()
+    var workers = List<Command>()
+    var n: i64 = 0
+    while n < WORKERS {
+        n += 1
+        let mine = "{base}{s}own-{n}"
+        make_dir_all(mine.copy())!
+        workers.push(Command.new(current_exe()).args(["worker", "calx-test-{id}-{n}", shared.copy(), mine]))
+    }
+    var bad = 0
+    for o in output_all(workers, usize.wrap(WORKERS))! {
+        let t = o.text().trim()
+        if t != "failed 0" {
+            bad += 1
+            println(t)
+        }
+    }
+    println("workers that failed: {bad}")                             // out: workers that failed: 0
+    remove_dir_all(base)!
+    println("cleaned: {not exists(base)}")                             // out: cleaned: true
+}

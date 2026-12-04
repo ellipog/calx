@@ -110,7 +110,7 @@ extern void (*cx_children_at_exit)(int normal);
 /* Where a stream goes, as std.process numbers `Stdio`. */
 enum { IO_INHERIT = 0, IO_PIPE = 1, IO_NULL = 2, IO_STDOUT = 3 };
 /* Why a child didn't start, as std.process numbers `ProcessError`. */
-enum { E_NOT_FOUND = 1, E_DENIED = 2, E_BAD_DIR = 3, E_BAD_ARG = 4, E_CLOSED = 5, E_OS = 6, E_UNSUPPORTED = 7, E_CONFINE = 8 };
+enum { E_NOT_FOUND = 1, E_DENIED = 2, E_BAD_DIR = 3, E_BAD_ARG = 4, E_CLOSED = 5, E_OS = 6, E_UNSUPPORTED = 7, E_CONFINE = 8, E_UNREACHABLE = 9 };
 /* `cx_proc_state`'s bits. */
 enum { ST_EXITED = 1, ST_KILLED = 2, ST_TIMED_OUT = 4, ST_FINISHED = 8, ST_HAS_CODE = 16 };
 
@@ -513,8 +513,11 @@ static void w_utf8(wbuf* b, span s) {
 
 static void w_free(wbuf* b) { free(b->p); }
 
-static int is_file_w(const wchar_t* path) {
+/* Whether `path` is a file; sets `*denied` if this program may not look at it, as a confined one
+ * may not where it isn't given the folder. */
+static int is_file_w(const wchar_t* path, int* denied) {
     DWORD a = GetFileAttributesW(path);
+    if (a == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_ACCESS_DENIED) *denied = 1;
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
@@ -522,13 +525,13 @@ static int is_file_w(const wchar_t* path) {
 static const wchar_t* const EXTS[] = {L".exe", L".com", L".cmd", L".bat"};
 
 /* Whether the path in `b`, or it with one of EXTS, is a file; leaves the one found in `b`. */
-static int try_file(wbuf* b, int dot) {
+static int try_file(wbuf* b, int dot, int* denied) {
     size_t n = b->len;
-    if (dot && is_file_w(b->p)) return 1;
+    if (dot && is_file_w(b->p, denied)) return 1;
     for (int i = 0; i < 4; i++) {
         b->len = n;
         w_add(b, EXTS[i], 4);
-        if (is_file_w(b->p)) return 1;
+        if (is_file_w(b->p, denied)) return 1;
     }
     b->len = n;
     b->p[n] = 0;
@@ -536,8 +539,12 @@ static int try_file(wbuf* b, int dot) {
 }
 
 /* The program `name` names, as a full path in `out`: a path is made whole from this program's
- * current folder, and a name is looked for in each folder on `path`. */
-static int resolve_w(const wchar_t* name, size_t n, const wchar_t* path, wbuf* out) {
+ * current folder, and a name is looked for in each folder on `path`. For a path that isn't found,
+ * `*denied` says whether this program may not look there: then something may be there that it
+ * can't reach. A name looked for on PATH leaves it 0, since a folder there it can't look in is
+ * passed over. */
+static int resolve_w(const wchar_t* name, size_t n, const wchar_t* path, wbuf* out, int* denied) {
+    int skipped = 0;
     int sep = 0, dot = 0;
     for (size_t i = 0; i < n; i++) {
         wchar_t c = name[i];
@@ -555,7 +562,7 @@ static int resolve_w(const wchar_t* name, size_t n, const wchar_t* path, wbuf* o
         w_reserve(out, k + 8);
         k = GetFullPathNameW(name, k, out->p, NULL);
         out->len = k;
-        return try_file(out, dot);
+        return try_file(out, dot, denied);
     }
     if (!path) return 0;
     const wchar_t* p = path;
@@ -573,7 +580,7 @@ static int resolve_w(const wchar_t* name, size_t n, const wchar_t* path, wbuf* o
             w_add(out, a, (size_t)(z - a));
             if (out->p[out->len - 1] != L'\\' && out->p[out->len - 1] != L'/') w_push(out, L'\\');
             w_add(out, name, n);
-            if (try_file(out, dot)) return 1;
+            if (try_file(out, dot, &skipped)) return 1;
         }
         p = *e ? e + 1 : e;
     }
@@ -970,9 +977,36 @@ static BOOL CALLBACK make_bound_job(PINIT_ONCE once, PVOID param, PVOID* ctx) {
  * What was granted is kept in the registry, under HKCU\Software\Calx\Confine, which the container
  * can't write, so `cx_proc_confine_remove` takes each ACE back off before it deletes the profile.
  * The internetClient capability lets it reach the internet; an AppContainer never reaches this
- * machine's own addresses. */
+ * machine's own addresses.
+ *
+ * Each change to a DACL reads it, changes it and writes it back, and confinements of different
+ * names often change the same folders: one they're both given, and those above it, the user's
+ * home and AppData among them. Two programs doing that at once would each write back what it
+ * read, without what the other just added, and a confined program would lose its way in
+ * (CLX-522). So every program on the machine gives and takes back folders one at a time, holding
+ * a mutex named for it while it does. */
 
 #define CONFINE_KEY L"Software\\Calx\\Confine"
+
+/* Holds the machine's lock on confinements' DACLs, with the system's mutex in Global\, or Local\
+ * where this user may not make that one. NULL if neither can be had, as inside a container, which
+ * may not change a folder's DACL anyway, and then it goes on without. A program that ended holding
+ * it leaves it abandoned, which the next one takes as its own. */
+static HANDLE acl_lock(void) {
+    HANDLE m = CreateMutexW(NULL, FALSE, L"Global\\calx-confine-dacl");
+    if (!m) m = CreateMutexW(NULL, FALSE, L"Local\\calx-confine-dacl");
+    if (m && WaitForSingleObject(m, INFINITE) == WAIT_FAILED) {
+        CloseHandle(m);
+        m = NULL;
+    }
+    return m;
+}
+
+static void acl_unlock(HANDLE m) {
+    if (!m) return;
+    ReleaseMutex(m);
+    CloseHandle(m);
+}
 
 /* The confinement's name, as UTF-16. */
 static void confine_name(const spec* sp, wbuf* out) { w_utf8(out, sp->confine.name); }
@@ -1043,17 +1077,25 @@ static DWORD grant_tree(const wchar_t* path, PSID sid, DWORD mask, int folder) {
     return e;
 }
 
-/* The folder's DACL as it is, for set_here, and its control bits. */
+/* The folder's DACL as it is, for set_here, and its control bits. A DACL that grows between
+ * asking its size and reading it, as another program changes it, is read again. */
 static PSECURITY_DESCRIPTOR dacl_of(const wchar_t* path, PACL* acl, SECURITY_DESCRIPTOR_CONTROL* ctl) {
     DWORD need = 0;
     GetFileSecurityW(path, DACL_SECURITY_INFORMATION, NULL, 0, &need);
     if (!need) return NULL;
-    PSECURITY_DESCRIPTOR sd = grow(NULL, need);
+    PSECURITY_DESCRIPTOR sd = NULL;
+    BOOL got = FALSE;
+    for (int tries = 0; tries < 8; tries++) {
+        sd = grow(sd, need);
+        got = GetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd, need, &need);
+        if (got || GetLastError() != ERROR_INSUFFICIENT_BUFFER) break;
+    }
     BOOL present = FALSE, defaulted = FALSE;
     DWORD rev;
-    if (!GetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd, need, &need) || !GetSecurityDescriptorDacl(sd, &present, acl, &defaulted) ||
-        !GetSecurityDescriptorControl(sd, ctl, &rev)) {
+    if (!got || !GetSecurityDescriptorDacl(sd, &present, acl, &defaulted) || !GetSecurityDescriptorControl(sd, ctl, &rev)) {
+        DWORD e = GetLastError();
         free(sd);
+        SetLastError(e);
         return NULL;
     }
     if (!present) *acl = NULL;
@@ -1428,9 +1470,11 @@ static int confine_prepare(const spec* sp, confinement* c) {
     InitOnceExecuteOnce(&devices_once, devices_check, NULL, NULL);
     wbuf name = {0}, rec = {0};
     confine_name(sp, &name);
+    HANDLE lock = acl_lock();
     PSID sid = container_sid(name.p, 1);
     if (!sid) {
         confine_fail((cx_i32)GetLastError(), "Windows couldn't make the AppContainer", NULL, 0);
+        acl_unlock(lock);
         w_free(&name);
         return 0;
     }
@@ -1465,6 +1509,7 @@ static int confine_prepare(const spec* sp, confinement* c) {
             ok = step == G_OK;
         }
     }
+    acl_unlock(lock);
     w_free(&rec);
     w_free(&name);
     if (!ok) {
@@ -1504,6 +1549,7 @@ static int confine_remove_os(span n) {
     }
     wbuf name = {0}, rec = {0};
     w_utf8(&name, n);
+    HANDLE lock = acl_lock();
     record_read(name.p, &rec);
     PSID sid = rec.len ? container_sid(name.p, 0) : NULL;
     int ok = 1;
@@ -1540,6 +1586,7 @@ static int confine_remove_os(span n) {
             ok = 0;
         }
     }
+    acl_unlock(lock);
     w_free(&name);
     w_free(&rec);
     return ok;
@@ -2351,8 +2398,10 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     if (changes) env_block_w(sp, &env, &path, &path_set);
     if (!path_set) path_var_w(&path);
     w_utf8(&name, sp->program);
-    if (!resolve_w(name.p, name.len, path.len ? path.p : NULL, &exe)) {
-        fail(E_NOT_FOUND, ERROR_FILE_NOT_FOUND);
+    int denied = 0;
+    if (!resolve_w(name.p, name.len, path.len ? path.p : NULL, &exe, &denied)) {
+        if (denied) fail(E_UNREACHABLE, ERROR_ACCESS_DENIED);
+        else fail(E_NOT_FOUND, ERROR_FILE_NOT_FOUND);
         goto done;
     }
     int batch = ends_with_ci(&exe, L".bat") || ends_with_ci(&exe, L".cmd");
@@ -2621,7 +2670,8 @@ static int which_os(const cx_u8* name, size_t n) {
     wbuf w = {0}, path = {0}, out = {0};
     span s = {name, n};
     w_utf8(&w, s);
-    int found = resolve_w(w.p, w.len, path_var_w(&path), &out);
+    int denied = 0;
+    int found = resolve_w(w.p, w.len, path_var_w(&path), &out, &denied);
     if (found) {
         int k = WideCharToMultiByte(CP_UTF8, 0, out.p, (int)out.len, NULL, 0, NULL, NULL);
         char* u = (char*)grow(NULL, (size_t)k);
@@ -3004,7 +3054,7 @@ static void c_add(cbuf* b, const char* s, size_t n) {
 }
 
 /* The program `name` names, as a path in `out`: 1 if it's there to run, -1 if it's there but
- * can't run, 0 if nothing's there. */
+ * can't run, -2 if this program may not look at the path, 0 if nothing's there. */
 static int resolve_posix(const char* name, const char* path, cbuf* out) {
     struct stat st;
     out->len = 0;
@@ -3017,7 +3067,7 @@ static int resolve_posix(const char* name, const char* path, cbuf* out) {
             free(cwd);
         }
         c_add(out, name, strlen(name));
-        if (stat(out->p, &st) != 0) return 0;
+        if (stat(out->p, &st) != 0) return errno == EACCES ? -2 : 0;
         return S_ISREG(st.st_mode) && access(out->p, X_OK) == 0 ? 1 : -1;
     }
     int seen = 0;
@@ -3861,7 +3911,7 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     }
     int found = resolve_posix(name, path, &exe);
     if (found <= 0) {
-        fail(found < 0 ? E_DENIED : E_NOT_FOUND, found < 0 ? EACCES : ENOENT);
+        fail(found == -2 ? E_UNREACHABLE : found < 0 ? E_DENIED : E_NOT_FOUND, found < 0 ? EACCES : ENOENT);
         goto done;
     }
     if (sp->confined) {
