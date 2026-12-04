@@ -19,8 +19,9 @@ extern "C" {
     fn cx_signal_service() -> bool
 }
 
-/// A signal, the same on every system. Each is a request to stop, which a program that doesn't
-/// handle it ends at.
+/// A signal, the same on every system. The first three are requests to stop, and the two the user
+/// defines are a program's own, such as to reload or restart; a program that doesn't handle one
+/// ends at it.
 pub enum Signal {
     /// SIGINT: Ctrl+C at the terminal, on Windows too.
     Interrupt
@@ -30,15 +31,22 @@ pub enum Signal {
     Terminate
     /// SIGHUP: the terminal went away. On Windows: the console window closed.
     Hangup
+    /// SIGUSR1, which means what the program says it means (CLX-527). Windows has none, so there
+    /// it comes only from `raise`.
+    User1
+    /// SIGUSR2, as SIGUSR1.
+    User2
 }
 
-/// The signal's name in words: `interrupt`, `terminate` or `hangup`.
+/// The signal's name in words: `interrupt`, `terminate`, `hangup`, `user1` or `user2`.
 impl Display for Signal {
     fn show(self) {
         match self {
             Interrupt => print("interrupt"),
             Terminate => print("terminate"),
             Hangup => print("hangup"),
+            User1 => print("user1"),
+            User2 => print("user2"),
         }
     }
 }
@@ -48,6 +56,8 @@ fn bit(s: Signal) -> u32 {
         Signal.Interrupt => 1,
         Signal.Terminate => 2,
         Signal.Hangup => 4,
+        Signal.User1 => 8,
+        Signal.User2 => 16,
     }
 }
 
@@ -56,6 +66,8 @@ fn number(s: Signal) -> u32 {
         Signal.Interrupt => 0,
         Signal.Terminate => 1,
         Signal.Hangup => 2,
+        Signal.User1 => 3,
+        Signal.User2 => 4,
     }
 }
 
@@ -64,15 +76,18 @@ fn from_runtime(k: u32) -> Signal? {
         1 => some(Signal.Interrupt),
         2 => some(Signal.Terminate),
         3 => some(Signal.Hangup),
+        4 => some(Signal.User1),
+        5 => some(Signal.User2),
         _ => none,
     }
 }
 
-/// Handles each of `signals`, or all three if it's empty or left out, from now until the program
-/// ends: one that arrives no longer ends the program, but waits for `take` or `wait`, and wakes
-/// each `Net` whose `wake_on_signal` was called. A program that's handling them stops when it's
-/// ready, by returning from `main` or with `exit`, and the terminal is put back then as it always
-/// is.
+/// Handles each of `signals`, or the three requests to stop, `Interrupt`, `Terminate` and
+/// `Hangup`, if it's empty or left out, from now until the program ends: one that arrives no
+/// longer ends the program, but waits for `take` or `wait`, and wakes each `Net` whose
+/// `wake_on_signal` was called. A program that's handling them stops when it's ready, by
+/// returning from `main` or with `exit`, and the terminal is put back then as it always is.
+/// `User1` and `User2` are handled only where they're named.
 ///
 /// On POSIX, SIGINT or SIGHUP that the program was started ignoring stays ignored, as `nohup`
 /// ignores SIGHUP and a shell SIGINT for a program it runs in the background.
@@ -87,8 +102,8 @@ pub fn handle(signals: List<Signal> = []) {
 }
 
 /// The signal that arrived and hasn't been taken, if one has, taken. If more than one kind has,
-/// `Interrupt` comes first, then `Terminate`, then `Hangup`, and a kind that arrives again before
-/// it's taken comes as one.
+/// `Interrupt` comes first, then `Terminate`, `Hangup`, `User1` and `User2`, and a kind that
+/// arrives again before it's taken comes as one.
 pub fn take() -> Signal? {
     return from_runtime(unsafe { cx_signal_take() })
 }

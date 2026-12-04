@@ -12,7 +12,8 @@
  * The kinds are the same on each system, so a program handles them the same way: `Interrupt` is
  * SIGINT or Ctrl+C, `Terminate` is SIGTERM, Ctrl+Break (which is how a parent asks a child on
  * Windows), logging off, shutting down or a service's stop, and `Hangup` is SIGHUP or the console
- * closing.
+ * closing. `User1` and `User2` are SIGUSR1 and SIGUSR2, which a program is sent for its own
+ * purposes, such as to reload or restart, and which never come on Windows (CLX-527).
  *
  * std.term puts the terminal back at a signal "where the program hasn't set its own handler". On
  * POSIX that's because it only sets one where the disposition is still the default, and these
@@ -55,7 +56,7 @@ extern unsigned cx_signal_console;
 void cx_signal_exit(void);
 #endif
 
-enum { K_INTERRUPT = 0, K_TERMINATE = 1, K_HANGUP = 2, K_COUNT = 3 };
+enum { K_INTERRUPT = 0, K_TERMINATE = 1, K_HANGUP = 2, K_USER1 = 3, K_USER2 = 4, K_COUNT = 5 };
 
 static unsigned handled; /* a bit for each kind the program handles */
 static unsigned arrived; /* a bit for each kind that arrived and hasn't been taken */
@@ -245,7 +246,7 @@ cx_bool cx_signal_service(void) {
 static int pipe_r = -1, pipe_w = -1;
 static pthread_mutex_t wait_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond;
-static const int signal_of[K_COUNT] = {SIGINT, SIGTERM, SIGHUP};
+static const int signal_of[K_COUNT] = {SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2};
 
 /* Async-signal-safe: an atomic bit, and a write to a nonblocking pipe. A full pipe has a byte in
  * it already, which tells the thread as well. */
@@ -367,7 +368,7 @@ void cx_signal_handle(cx_u32 kinds) {
         /* One the program was started ignoring stays ignored, as nohup ignores SIGHUP, and a shell
          * SIGINT for a program it runs in the background. */
         if (sigaction(signal_of[k], NULL, &was) == 0 && !(was.sa_flags & SA_SIGINFO) && was.sa_handler == SIG_IGN &&
-            signal_of[k] != SIGTERM) {
+            (k == K_INTERRUPT || k == K_HANGUP)) {
             continue;
         }
         struct sigaction a;

@@ -1,0 +1,48 @@
+// std.signal: SIGUSR1 and SIGUSR2, the program's own (CLX-527). `handle()` with nothing named
+// leaves them alone; named, they're recorded as the others are, and a copy of this program that
+// handles SIGUSR2 hears it from its parent. Windows has neither, so there `raise` is all that
+// sends them.
+import std.env.{args, os}
+import std.io.{flush}
+import std.process.{Command, Stdio, current_exe}
+import std.signal.{Signal, handle, pending, raise, take, wait}
+
+fn main() {
+    let given = args()
+    if given.len() > 0 {
+        child()
+        return
+    }
+    handle()
+    handle([Signal.User2, Signal.User1])
+    println("{raise(Signal.User2)} {pending()} {take() ?? Signal.Hangup}")    // out: true true user2
+    // In order after the others, each kind once.
+    _ = raise(Signal.User2)
+    _ = raise(Signal.User1)
+    _ = raise(Signal.Terminate)
+    _ = raise(Signal.User1)
+    println("{wait() ?? Signal.Hangup} {wait() ?? Signal.Hangup} {wait() ?? Signal.Hangup} {wait(0) == none}")    // out: terminate user1 user2 true
+
+    // A copy that handles SIGUSR2 takes it, and goes on.
+    if os() == "windows" {
+        println("true heard user2 0")
+        return
+    }
+    var c = Command.new(current_exe()).arg("child").own_group().stdout(Stdio.Pipe).spawn()!
+    _ = c.wait_for_line("ready", 30000)
+    let usr2 = if os() == "macos" { 31 } else { 12 }
+    let sent = match c.signal(usr2) {
+        ok => true,
+        err(_) => false,
+    }
+    let out = c.wait()
+    println("{sent} {out.text().trim()} {out.status.code ?? -1}")    // out: true heard user2 0
+}
+
+fn child() {
+    handle([Signal.User2])
+    println("ready")
+    flush()
+    let s = wait(60000) ?? Signal.Hangup
+    println("heard {s}")
+}
