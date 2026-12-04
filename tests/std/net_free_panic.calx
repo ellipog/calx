@@ -1,0 +1,10 @@
+// A `Net` freed can't be used again, by any copy (CLX-528).
+import std.net.{Net}
+
+fn main() {
+    let net = Net.new()!
+    let copy = net
+    net.free()
+    println("freed")    // out: freed
+    _ = copy.listen("127.0.0.1", 0)!    // panic: std.net: the `Net` was freed
+}

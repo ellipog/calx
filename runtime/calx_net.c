@@ -262,6 +262,7 @@ typedef struct {
     int has_waker;  /* other threads may wake it */
     int busy;       /* a thread is in one of its calls, set and cleared atomically (see net_enter) */
     int signalled;  /* a signal woke it since `cx_net_signalled` last said so, set atomically */
+    int freed;      /* `cx_net_release` let its sockets and buffers go: any use panics (CLX-528) */
     cx_u32 number;  /* which of the program's pollers it is, from 1, for telling their connections apart */
 #if !defined(_WIN32) && !defined(__APPLE__)
     int wake_fd;    /* the eventfd a wake writes to, once there's a waker; macOS's is in the kqueue */
@@ -279,6 +280,7 @@ static cx_u32 slot_id(const net_slot* s) { return ((cx_u32)s->gen << NET_INDEX_B
 static net* net_enter(cx_u64 h) {
     net_check_thread();
     net* n = (net*)(uintptr_t)h;
+    if (__atomic_load_n(&n->freed, __ATOMIC_ACQUIRE)) cx_panic_text("std.net", "the `Net` was freed");
     int idle = 0;
     if (!__atomic_compare_exchange_n(&n->busy, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         cx_panic_text("std.net", "two threads used one `Net` at once: a `Net` is one thread's at a time, so each "
@@ -3326,6 +3328,160 @@ void cx_net_close_socket(cx_i64 fd) {
 }
 
 #endif
+
+/* --- What a connection hasn't sent, listeners paused, and a poller freed (CLX-528) ------------ *
+ *
+ * A server handing its connections to another process takes what it queued on each and hasn't
+ * given the system yet, to hand over with the socket, since the new process's cipher carries on
+ * after those bytes. While it saves first, it stops accepting without closing the listener, so
+ * connections that come wait in the system's backlog for whichever process listens next. */
+
+static _Thread_local net_buf unsent_taken;
+
+#ifdef _WIN32
+
+cx_usize cx_net_unsent(cx_u64 h, cx_u32 id) {
+    (void)h, (void)id;
+    unsent_taken.len = unsent_taken.at = 0;
+    return 0;
+}
+
+cx_bool cx_net_pause_listening(cx_u64 h, cx_u16 port) {
+    (void)h, (void)port;
+    return 0;
+}
+
+cx_bool cx_net_resume_listening(cx_u64 h, cx_u16 port) {
+    (void)h, (void)port;
+    return 0;
+}
+
+#else
+
+/* `left` bytes of `file` from `at`, onto the end of `b`. 0 if the file couldn't be read. */
+static int read_range(net_buf* b, int file, cx_u64 at, cx_u64 left) {
+    while (left > 0) {
+        size_t want = left > NET_RECV ? NET_RECV : (size_t)left;
+        b->p = net_grow(b->p, &b->cap, b->len + want, 1);
+        ssize_t r = pread(file, b->p + b->len, want, (off_t)at);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        b->len += (size_t)r;
+        at += (cx_u64)r;
+        left -= (cx_u64)r;
+    }
+    return 1;
+}
+
+static void buf_take(net_buf* to, net_buf* from) {
+    if (buf_live(from)) buf_append(to, from->p + from->at, buf_live(from));
+    from->at = from->len = 0;
+}
+
+/* Takes everything queued on the connection that the system hasn't taken, in the order it would
+ * go: what's written, then the file being sent, from where it is, and what was written after
+ * it, then each file waiting with what was written after it. The files are read, and the
+ * runtime's handles of them closed. Gives how many bytes, which cx_net_unsent_copy then copies.
+ * A file that can't be read ends it there, as sending it would have closed the connection. */
+cx_usize cx_net_unsent(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    unsent_taken.len = unsent_taken.at = 0;
+    net_slot* s = conn_of(n, id);
+    if (s && s->state != CONN_CLOSED) {
+        int whole = 1;
+        buf_take(&unsent_taken, &s->out);
+        if (s->has_file) {
+            whole = read_range(&unsent_taken, s->file, s->file_at, s->file_left);
+            drop_file(s);
+        }
+        if (whole) buf_take(&unsent_taken, &s->after);
+        while (whole && s->waiting) {
+            net_wait* w = s->waiting;
+            whole = read_range(&unsent_taken, w->file, w->at, w->left);
+            if (whole) buf_take(&unsent_taken, &w->after);
+            s->waiting = w->next;
+            close_file(w->file);
+            buf_free(&w->after);
+            free(w);
+        }
+        drop_waiting(s);
+        s->after.at = s->after.len = 0;
+    }
+    cx_usize got = unsent_taken.len;
+    net_leave(n);
+    return got;
+}
+
+/* Stops accepting on `port` without closing the listener: connections wait in the system's
+ * backlog till `cx_net_resume_listening`, or for another process that has the socket. */
+cx_bool cx_net_pause_listening(cx_u64 h, cx_u16 port) {
+    net* n = net_enter(h);
+    net_slot* l = listener_on(n, port);
+    if (l) {
+#ifdef __APPLE__
+        struct kevent e;
+        EV_SET(&e, l->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        kevent(n->ep, &e, 1, NULL, 0, NULL);
+#else
+        epoll_ctl(n->ep, EPOLL_CTL_DEL, l->fd, NULL);
+#endif
+    }
+    net_leave(n);
+    return l != NULL;
+}
+
+/* Accepts on `port` again: what waited in the backlog is reported at the next poll. */
+cx_bool cx_net_resume_listening(cx_u64 h, cx_u16 port) {
+    net* n = net_enter(h);
+    net_slot* l = listener_on(n, port);
+    int ok = 0;
+    if (l) ok = watch(n, l, l->fd, 0) == 0 || errno == EEXIST;
+    net_leave(n);
+    return ok;
+}
+
+#endif
+
+/* What cx_net_unsent took, into `to`. */
+void cx_net_unsent_copy(cx_u8* to) {
+    if (unsent_taken.len) memcpy(to, unsent_taken.p, unsent_taken.len);
+    buf_free(&unsent_taken);
+}
+
+/* Closes every socket the poller holds, without sending what's queued, and frees what it kept.
+ * The poller itself stays, marked freed, so a copy of the `Net` used after panics rather than
+ * reaching freed memory. One a `Waker` or a signal may wake from another thread can't be freed:
+ * the wake could reach a descriptor that's another file's by then. */
+void cx_net_release(cx_u64 h) {
+    net* n = net_enter(h);
+    if (n->has_waker) {
+        net_leave(n);
+        cx_panic_text("std.net", "a `Net` with a `Waker`, or woken by signals, can't be freed: another thread could wake it after");
+    }
+    close_all(n);
+    for (size_t i = 0; i < n->nslots; i++) {
+        net_slot* s = n->slots[i];
+        drop_file(s);
+        drop_waiting(s);
+        buf_free(&s->after);
+        buf_free(&s->in);
+        buf_free(&s->out);
+#ifdef _WIN32
+        buf_free(&s->fly);
+        free(s->fbuf);
+        free(s->ubuf);
+        tf_release(s);
+#endif
+        free(s);
+    }
+    free(n->slots);
+    n->slots = NULL;
+    n->nslots = n->slots_cap = 0;
+    n->nfree = 0;
+    n->nev = n->nout = n->nretiring = n->ndirty = 0;
+    __atomic_store_n(&n->freed, 1, __ATOMIC_RELEASE);
+    net_leave(n);
+}
 
 /* Why the last call that failed on this thread did: each thread has its own. */
 cx_u32 cx_net_error_kind(void) { return net_err_kind; }

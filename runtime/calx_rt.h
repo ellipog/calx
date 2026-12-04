@@ -1140,6 +1140,12 @@ CX_FN(cx_i32, cx_net_adopt_listener, (cx_u64 h, cx_i64 fd));
 CX_FN(cx_u32, cx_net_pair, (cx_u64 h, cx_i64* other));
 CX_FN(cx_bool, cx_net_stop_listening, (cx_u64 h, cx_u16 port));
 CX_FN(void, cx_net_close_socket, (cx_i64 fd));
+/* What a connection hasn't sent, listeners paused, and a poller freed (CLX-528). */
+CX_FN(cx_usize, cx_net_unsent, (cx_u64 h, cx_u32 id));
+CX_FN(void, cx_net_unsent_copy, (cx_u8* to));
+CX_FN(cx_bool, cx_net_pause_listening, (cx_u64 h, cx_u16 port));
+CX_FN(cx_bool, cx_net_resume_listening, (cx_u64 h, cx_u16 port));
+CX_FN(void, cx_net_release, (cx_u64 h));
 
 /* HTTP and HTTPS requests, in calx_http.c (D118): each on a thread of its own on Windows, and
  * together on one on Linux and macOS. A request is a handle that's never 0. `version` is the HTTP
@@ -1557,6 +1563,7 @@ CX_FN(cx_u32, cx_signal_take, (void));
 CX_FN(cx_bool, cx_signal_pending, (void));
 CX_FN(cx_u32, cx_signal_wait, (cx_i64 timeout_ms));
 CX_FN(cx_bool, cx_signal_raise, (cx_u32 kind));
+CX_FN(void, cx_signal_hold, (void));
 CX_FN(cx_bool, cx_signal_service, (void));
 CX_FN(void, cx_thread_sleep, (cx_u64 ns));
 /* Whether the static library this thread works for has stopped since the thread started: by a

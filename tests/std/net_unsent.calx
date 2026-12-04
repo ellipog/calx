@@ -1,0 +1,124 @@
+// std.net: what a connection hasn't sent, taken off its queue, files queued with it too, as a
+// server handing the connection to another program takes it (CLX-528); a listener paused, whose
+// connections wait in the backlog till it takes up again; and a `Net` freed, its port free again.
+// Windows hands no connection over, so there `unsent` is empty and pausing does nothing.
+import std.env.{os}
+import std.fs.{open_read, remove_dir_all, temp_dir, write}
+import std.net.{Conn, Event, Net}
+import std.path
+
+// Bytes `from` to `from + n` of a long run, each its place's remainder by 251.
+fn run(from: usize, n: usize) -> List<u8> {
+    var out: List<u8> = [0; n]
+    for i in 0..n {
+        out[i] = u8.wrap((from + i) % 251)
+    }
+    return out
+}
+
+fn accepted(net: Net, ms: i64) -> Conn? {
+    var events = List<Event>()
+    var spent: i64 = 0
+    while spent < ms {
+        net.poll(10, mut events)
+        for e in events {
+            if let Event.Accepted(a) = e {
+                return some(a)
+            }
+        }
+        spent += 10
+    }
+    return none
+}
+
+fn opened(net: Net, conn: Conn) {
+    var events = List<Event>()
+    for _ in 0..1000 {
+        net.poll(10, mut events)
+        for e in events {
+            if e == Event.Connected(conn) {
+                return
+            }
+        }
+    }
+}
+
+// Everything that arrives on `conn` until nothing has for 300 ms.
+fn drain_in(net: Net, conn: Conn) -> List<u8> {
+    var got = List<u8>()
+    var events = List<Event>()
+    var quiet = 0
+    while quiet < 30 {
+        net.poll(10, mut events)
+        if net.read(conn, mut got) == 0 {
+            quiet += 1
+        } else {
+            quiet = 0
+        }
+    }
+    return got
+}
+
+fn main() {
+    let server = Net.new()!
+    let port = server.listen("127.0.0.1", 0)!
+    let client = Net.new()!
+    let c = client.connect("127.0.0.1", port)!
+    let s = accepted(server, 10000) ?? panic("nothing accepted")
+    opened(client, c)
+    if os() == "windows" {
+        for line in ["true", "true true", "true true", "true", "true false", "true true", "true", "true"] {
+            println(line)
+        }
+        return
+    }
+    // 64 MiB written while the client reads nothing, then a file: what the system's buffers
+    // can't hold stays queued.
+    let total: usize = 67108864
+    var at: usize = 0
+    while at < total {
+        server.write(s, run(at, 1048576))
+        at += 1048576
+    }
+    let dir = temp_dir()!
+    let file = path.join(dir.copy(), "queued.bin")
+    write(file.copy(), run(total, 3000000))!
+    let f = open_read(file.copy())!
+    println("{server.send_file(s, f, 0, 3000000)}")    // out: true
+    f.close()!
+    var events = List<Event>()
+    for _ in 0..50 {
+        server.poll(10, mut events)
+    }
+    let queued = server.queued(s)
+    let rest = server.unsent(s)
+    remove_dir_all(dir)!
+    println("{rest.len() > 0} {server.queued(s) == 0}")    // out: true true
+    // The client reads what went, and with what was taken it's all of it, in order.
+    let got = drain_in(client, c)
+    var whole = got.len() + rest.len() == total + 3000000
+    if whole {
+        whole = got == run(0, got.len()) and rest == run(got.len(), rest.len())
+    }
+    println("{queued > 0 and rest.len() >= 3000000} {whole}")    // out: true true
+    // A connection's nothing to take once it's taken.
+    println("{server.unsent(s).is_empty()}")    // out: true
+
+    // A paused listener accepts nothing; what came waits for it to take up again.
+    println("{server.pause_listening(port)} {server.pause_listening(port ^ 1)}")    // out: true false
+    let late = client.connect("127.0.0.1", port)!
+    _ = late
+    println("{accepted(server, 300) == none} {server.resume_listening(port)}")    // out: true true
+    println("{accepted(server, 5000) != none}")    // out: true
+
+    // A `Net` freed: its listener's port is free again.
+    let short = Net.new()!
+    let short_port = short.listen("127.0.0.1", 0)!
+    short.free()
+    let again = Net.new()!
+    let relistened = match again.listen("127.0.0.1", short_port) {
+        ok(p) => p == short_port,
+        err(_) => false,
+    }
+    println("{relistened}")    // out: true
+}

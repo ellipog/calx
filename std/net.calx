@@ -53,6 +53,11 @@ extern "C" {
     fn cx_net_pair(net: u64, other: *i64) -> u32
     fn cx_net_stop_listening(net: u64, port: u16) -> bool
     fn cx_net_close_socket(fd: i64)
+    fn cx_net_unsent(net: u64, conn: u32) -> usize
+    fn cx_net_unsent_copy(to: *u8)
+    fn cx_net_pause_listening(net: u64, port: u16) -> bool
+    fn cx_net_resume_listening(net: u64, port: u16) -> bool
+    fn cx_net_release(net: u64)
 }
 
 /// Why opening a `Net`, listening or connecting failed.
@@ -990,6 +995,49 @@ impl Net {
     /// it finishes. `false` if this `Net` doesn't listen there, and on Windows.
     pub fn stop_listening(self, port: u16) -> bool {
         return unsafe { cx_net_stop_listening(self.handle, port) }
+    }
+
+    /// Takes the bytes queued on the connection that the system hasn't taken yet, in the order
+    /// they'd have gone, files queued with `send_file` read in: for a server handing the
+    /// connection to another program, which sends them first, as what comes after them on the
+    /// stream depends on them, an encrypted one's cipher too (CLX-528). Nothing queued is sent
+    /// here after it. Empty for a connection that has closed, and on Windows.
+    @track_caller
+    pub fn unsent(self, conn: Conn) -> List<u8> {
+        let id = self.id_of(conn)
+        var out = List<u8>()
+        unsafe {
+            let n = cx_net_unsent(self.handle, id)
+            out.reserve(n)
+            cx_net_unsent_copy(out.as_mut_ptr())
+            out.set_len(n)
+        }
+        return out
+    }
+
+    /// Stops accepting on `port` without closing the listener, so the connections that come wait
+    /// in the system's backlog, as a server does while it saves before handing its listener to a
+    /// new program, which accepts them, or takes up again with `resume_listening` (CLX-528).
+    /// `false` if this `Net` doesn't listen there, and on Windows.
+    pub fn pause_listening(self, port: u16) -> bool {
+        return unsafe { cx_net_pause_listening(self.handle, port) }
+    }
+
+    /// Accepts on `port` again after `pause_listening`: what waited in the backlog comes as
+    /// `Accepted` at the next poll. `false` if this `Net` doesn't listen there, and on Windows.
+    pub fn resume_listening(self, port: u16) -> bool {
+        return unsafe { cx_net_resume_listening(self.handle, port) }
+    }
+
+    /// Closes every socket this `Net` holds, without sending what's queued, and frees what it
+    /// kept, for a program done with a `Net` it made for a while, such as a control channel or a
+    /// probe, which would otherwise hold its sockets until the program ends (CLX-528). A copy
+    /// used after panics. Panics for a `Net` with a `Waker` or woken by signals, which another
+    /// thread could still wake.
+    pub fn free(own self) {
+        unsafe {
+            cx_net_release(self.handle)
+        }
     }
 }
 
