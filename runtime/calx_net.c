@@ -71,6 +71,7 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <netinet/tcp_fsm.h>
 #include <sys/event.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -90,6 +91,12 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #include <string.h>
 
 #include "calx_rt.h"
+
+/* After calx_rt.h, which says whether it's iOS, whose SDK has no libproc: macOS's, for what
+ * getsockopt won't say of a socket there (see socket_listening). */
+#if defined(__APPLE__) && !defined(CX_IOS)
+#include <libproc.h>
+#endif
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);
@@ -3202,6 +3209,29 @@ static int take_socket(cx_i64 fd, int type) {
     return 1;
 }
 
+/* 1 if the socket is listening, 0 if it isn't, or -1, with why in errno, if the system won't
+ * say. Linux says with SO_ACCEPTCONN. Apple's getsockopt has no SO_ACCEPTCONN, and fails at it
+ * with ENOPROTOOPT, so on macOS it's the socket's options as proc_pidfdinfo reads them, TCP's
+ * and Unix sockets' alike. iOS's SDK has no libproc, so there it's a TCP socket's state, and a
+ * Unix socket can't be told: no other program hands one to an app there anyway. */
+static int socket_listening(int fd) {
+#if defined(__APPLE__) && defined(CX_IOS)
+    struct tcp_connection_info tcp;
+    socklen_t len = sizeof tcp;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &len) != 0) return -1;
+    return tcp.tcpi_state == TCPS_LISTEN;
+#elif defined(__APPLE__)
+    struct socket_fdinfo info;
+    if (proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, (int)sizeof info) != (int)sizeof info) return -1;
+    return (info.psi.soi_options & SO_ACCEPTCONN) != 0;
+#else
+    int listening = 0;
+    socklen_t len = sizeof listening;
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0) return -1;
+    return listening != 0;
+#endif
+}
+
 /* A connected stream socket, TCP or Unix, taken in as a connection that's open: nothing is
  * reported of it but what arrives, which the next poll reports, bytes that were waiting too.
  * NET_NONE, with the socket left as it was, if it isn't one. */
@@ -3237,10 +3267,11 @@ cx_u32 cx_net_adopt(cx_u64 h, cx_i64 fd) {
 cx_i32 cx_net_adopt_listener(cx_u64 h, cx_i64 fd) {
     net* n = net_enter(h);
     cx_i32 port = -1;
-    int listening = 0;
-    socklen_t len = sizeof listening;
     if (take_socket(fd, SOCK_STREAM)) {
-        if (getsockopt((int)fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 || !listening) {
+        int listening = socket_listening((int)fd);
+        if (listening < 0) {
+            fail_os();
+        } else if (!listening) {
             net_fail(ERR_OTHER, EINVAL);
         } else {
             net_slot* l = new_slot(n, SLOT_LISTENER);
