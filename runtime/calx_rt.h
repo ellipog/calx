@@ -1569,6 +1569,28 @@ CX_FN(void, cx_thread_sleep, (cx_u64 ns));
 /* Whether the static library this thread works for has stopped since the thread started: by a
  * panic, or by its host's `calx_shutdown`. Always false in a program (CLX-407). */
 CX_FN(cx_bool, cx_thread_stopping, (void));
+/* A thread's name, which a panic's hook is told, behind std.thread's `set_name` and `name`. */
+CX_FN(void, cx_thread_set_name, (const cx_u8* name, cx_usize len));
+CX_FN(const cx_u8*, cx_thread_name, (void));
+CX_FN(cx_usize, cx_thread_name_len, (void));
+
+/* std.panic (CLX-533, CLX-534): a thread's context, which a panic prints and its hook is given,
+ * and a program's hook, on a thread of its own. A context's `src` is 0 for this thread's now, and
+ * 1 for the panic the hook is given; a panic's `part` 0 for its message, 1 where it was, 2 its
+ * trace and 3 its thread's name. */
+CX_FN(void, cx_panic_push, (const cx_u8* text, cx_usize len, cx_u32 values, cx_i64 a, cx_i64 b, cx_i64 c, cx_i64 d));
+CX_FN(cx_bool, cx_panic_pop, (void));
+CX_FN(cx_usize, cx_panic_context_count, (cx_u32 src));
+CX_FN(cx_usize, cx_panic_context_more, (cx_u32 src));
+CX_FN(const cx_u8*, cx_panic_context_text, (cx_u32 src, cx_usize i));
+CX_FN(cx_usize, cx_panic_context_text_len, (cx_u32 src, cx_usize i));
+CX_FN(cx_u32, cx_panic_context_values, (cx_u32 src, cx_usize i));
+CX_FN(cx_i64, cx_panic_context_value, (cx_u32 src, cx_usize i, cx_u32 k));
+CX_FN(void, cx_panic_hook_arm, (cx_u32 deadline_ms));
+CX_FN(cx_bool, cx_panic_hook_wait, (void));
+CX_FN(void, cx_panic_hook_done, (void));
+CX_FN(const cx_u8*, cx_panic_got, (cx_u32 part));
+CX_FN(cx_usize, cx_panic_got_len, (cx_u32 part));
 
 /* Hashing, for `Map` and `Set` (D94). The same value hashes the same on every platform and in
  * every run, so a table's layout, and the order a loop goes over it, depend only on what was

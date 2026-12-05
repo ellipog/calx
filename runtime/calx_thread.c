@@ -31,6 +31,7 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg);
 #endif
 void cx_service_enter(void);
 void cx_service_leave(void);
+void cx_thread_name_spawned(cx_u64 n);
 #ifdef CX_STATICLIB
 /* In calx_rt.c, for a static library (CLX-407). */
 cx_u32 cx_staticlib_run_now(void);
@@ -393,12 +394,16 @@ typedef struct {
     void (*run)(void*);
     void* task;
     cx_u32 run_of; /* in a static library, the run the thread that started it works for */
+    cx_u64 number; /* the `number`th thread `Thread.spawn` started, for its name */
 } thread_start;
+
+static cx_u64 spawned;
 
 static void begin(thread_start* s) {
     void (*run)(void*) = s->run;
     void* task = s->task;
     cx_u32 run_of = s->run_of;
+    cx_thread_name_spawned(s->number);
     cx_free(s, sizeof *s);
     cx_service_enter();
 #ifdef CX_STATICLIB
@@ -427,6 +432,7 @@ cx_Thread cx_thread_spawn(void (*run)(void*), void* task) {
     thread_start* s = (thread_start*)cx_alloc(sizeof *s);
     s->run = run;
     s->task = task;
+    s->number = __atomic_add_fetch(&spawned, 1, __ATOMIC_RELAXED);
 #ifdef CX_STATICLIB
     s->run_of = cx_staticlib_run_now();
 #else
