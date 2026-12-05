@@ -101,6 +101,7 @@ fn main() {
 | `interfaces() -> List<Interface> ! NetError` | The machine's network interfaces ([interfaces](#interfaces)) |
 | `Interface` | `name: String`, `index: u32`, `addresses: List<Ip>`, `prefixes: List<u8>`, and `up`, `loopback` and `multicast`, each a `bool` |
 | `host_name() -> String` | The machine's name, as Python's `socket.gethostname()` gives it |
+| `resolve(host: String) -> List<Ip> ! NetError` | The addresses a host name leads to, as Python's `socket.getaddrinfo` gives them ([looking a name up](#looking-a-name-up)) |
 
 ## Events
 
@@ -351,6 +352,26 @@ fn main() {
 ```
 
 On Windows the name is the one the network settings show, `Wi-Fi` or `Ethernet`, and on Linux and macOS the system's, `eth0` or `en0`. An IPv6 link-local address has its interface's index as its scope.
+
+### Looking a name up
+
+`resolve(host)` gives the addresses a name leads to, each once, in the order the system gives them, as Python's `socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)` does: the hosts file first, then the name servers. An address is itself, without a name server, and IPv4 written as IPv6 comes back as IPv4:
+
+```calx
+import std.net.{resolve}
+
+fn main() {
+    let local = resolve("localhost")!
+    println("{local.len() > 0} {local.all(|a| a.is_loopback())}")    // out: true true
+    println(resolve("::ffff:192.0.2.1")![0].to_string())    // out: 192.0.2.1
+    match resolve("no-such-host.invalid") {
+        ok(_) => println("found"),
+        err(e) => println("{e}"),    // out: not an address, or no name server knows the host
+    }
+}
+```
+
+It waits for the answer, which a name server can take seconds to give, so a program that mustn't wait looks names up on a thread of its own. A program that checks where a connection would go, as a proxy that keeps away from some networks does, connects to the address it checked, `net.connect(ip.to_string(), port)`, rather than to the name again, which a second lookup could answer differently. `connect` itself tries only the first address a name has.
 
 ## Addresses
 

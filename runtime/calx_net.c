@@ -3097,6 +3097,54 @@ cx_usize cx_net_host_name(cx_u8* to, cx_usize cap) {
     return len;
 }
 
+/* The addresses a host name leads to (CLX-497), each once, in the order getaddrinfo gives them for
+ * TCP: for each its family, 4 or 6, then 22 bytes as `addr_parts` writes them, the port 0. */
+static _Thread_local net_buf looked_up;
+
+/* Looks `host`, which isn't NUL-terminated, up: the length of the list, or -1 with the error. An
+ * address is itself, without asking a name server. */
+cx_i64 cx_net_resolve(const cx_u8* host, cx_usize len) {
+    net_check_thread();
+    looked_up.at = looked_up.len = 0;
+#ifdef _WIN32
+    if (!net_start()) {
+        net_fail(ERR_OTHER, WSAGetLastError());
+        return -1;
+    }
+#endif
+    if (len == 0) {
+        net_fail(ERR_ADDRESS, 0);
+        return -1;
+    }
+    struct addrinfo* found = resolve(host, len, 0, 0, 0);
+    if (!found) return -1;
+    for (struct addrinfo* a = found; a; a = a->ai_next) {
+        if (!a->ai_addr || (a->ai_family != AF_INET && a->ai_family != AF_INET6)) continue;
+        struct sockaddr_storage st;
+        memset(&st, 0, sizeof st);
+        memcpy(&st, a->ai_addr, a->ai_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in));
+        cx_u8 b[23];
+        b[0] = (cx_u8)addr_parts(&st, b + 1);
+        if (b[0] == 0) continue;
+        int seen = 0;
+        for (size_t at = 0; at + 23 <= looked_up.len && !seen; at += 23) {
+            if (memcmp(looked_up.p + at, b, 23) == 0) seen = 1;
+        }
+        if (!seen) buf_append(&looked_up, b, 23);
+    }
+    freeaddrinfo(found);
+    if (looked_up.len == 0) {
+        net_fail(ERR_ADDRESS, 0);
+        return -1;
+    }
+    return (cx_i64)looked_up.len;
+}
+
+void cx_net_resolve_copy(cx_u8* to) {
+    if (looked_up.len) memcpy(to, looked_up.p, looked_up.len);
+    buf_free(&looked_up);
+}
+
 /* --- Sockets handed to another process (CLX-527) ---------------------------------------------
  *
  * A server that restarts into a new program hands it its listening socket and its connections,
