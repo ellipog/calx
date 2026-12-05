@@ -193,9 +193,11 @@ CX_FN(void, cx_panic_caught_done, (void));
 extern _Thread_local int cx_crit_depth;
 #define CX_CRIT_ENTER() ((void)cx_crit_depth++)
 #define CX_CRIT_LEAVE() ((void)cx_crit_depth--)
-/* Out of memory with one of those locks held, which ends the program even inside `isolate`.
- * Called in the runtime only. */
-CX_COLD void cx_panic_capacity_held(void);
+/* Out of memory with one of those locks held, which ends the program even inside `isolate`. The
+ * runtime calls it, and so does tests/std/panic_isolate_lock.calx, through `extern "C"`, so it's a
+ * `CX_FN`: on macOS that gives it the label Calx's call has, without which ThinLTO dropped its
+ * definition and the test didn't link (CLX-279, CLX-539). */
+CX_COLD CX_FN(void, cx_panic_capacity_held, (void));
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for
  * `caller()` (CLX-175). Panics print only the place, up to the zero. */
