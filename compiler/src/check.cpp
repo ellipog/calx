@@ -80,6 +80,7 @@ struct ClosureCtx {
     std::vector<Local*> captures;
     bool may_change = false;
     std::vector<Local*> changed;
+    std::uint8_t isolate = 0;  // given to std.panic's `isolate` (1) or `isolate_unsafe` (3) (CLX-535)
 };
 
 // A `parallel for` whose body is being checked (D21).
@@ -182,6 +183,7 @@ public:
         }
         for (Module* m : modules) {
             if (m->builtin) find_core(m);
+            else if (module_name(m) == "std.panic") find_panic(m);
         }
         for (Module* m : modules) {
             resolve_imports(m);
@@ -242,6 +244,13 @@ public:
         for (std::size_t i = 0; i < pending_fns_.size(); i++) {
             Item* f = pending_fns_[i];
             if (failed_generics_.count(f->origin)) continue;
+            // std.panic's `isolate` and the rest: the emitter writes their bodies (CLX-535), so only
+            // the signature is checked, which can give back `()`.
+            if (f->isolate) {
+                check_signature(f);
+                prog_.fns.push_back(f);
+                continue;
+            }
             // Copied now, after its definition was checked, so the copy keeps what that check
             // worked out, such as which interface each call through a bound keeps to.
             f->body = clone(f->origin->body);
@@ -265,7 +274,9 @@ public:
         if (ctx_.diags.error_count() == 0) {
             MoveContext mc{ctx_.names, ctx_.arena, ctx_.diags};
             for (Item* f : all_fns_) check_moves(mc, f, true);
-            for (Item* f : pending_fns_) check_moves(mc, f, false);
+            for (Item* f : pending_fns_) {
+                if (!f->isolate) check_moves(mc, f, false);
+            }
             // A closure's, after the code around it's, whose locals it reads (CLX-98).
             for (auto [c, report] : closure_moves_) check_moves(mc, c, report);
         }
@@ -425,6 +436,22 @@ private:
         error_context_fn_ = core_scope_->items.at(ctx_.names.intern("error_context"));
         error_add_fn_ = core_scope_->items.at(ctx_.names.intern("error_add_context"));
         prog_.caller_from = core_scope_->items.at(ctx_.names.intern("caller_from"));
+    }
+
+    // `std.panic` (CLX-535): its `isolate`, `isolate_owned` and `isolate_unsafe`, whose instances
+    // the emitter runs under a catch, and `caught`, which makes the error they give.
+    void find_panic(Module* m) {
+        Scope* scope = scopes_.at(m).get();
+        const char* names[] = {"isolate", "isolate_owned", "isolate_unsafe"};
+        for (std::uint8_t k = 0; k < 3; k++) {
+            auto it = scope->items.find(ctx_.names.intern(names[k]));
+            if (it != scope->items.end() && it->second->kind == ItemKind::fn) it->second->isolate = k + 1;
+        }
+        auto caught = scope->items.find(ctx_.names.intern("caught"));
+        if (caught != scope->items.end() && caught->second->kind == ItemKind::fn) {
+            caught->second->used = true;
+            prog_.panic_caught = caught->second;
+        }
     }
 
     // `std.core`'s `Error` as a type, the error any error converts into (CLX-95).
@@ -4079,7 +4106,8 @@ private:
             }
             if (f->result) public_type(f->result_type, f->result->span, "a `pub` function can't return it");
         }
-        if (f->result && f->result_type->kind == TypeKind::unit) {
+        // An instance's generic result can be `()`, as `isolate`'s is for a closure that gives nothing.
+        if (f->result && f->result_type->kind == TypeKind::unit && !f->origin) {
             error(f->result->span, "leave out `-> ()`: a function without `->` returns nothing");
         }
         if (f->error) f->result_type = fails_with(f, f->result_type);
@@ -4943,6 +4971,13 @@ private:
     void require_writable(Expr* place, Local* l, bool whole) {
         // It's changed where it is, so the rest is checked as for the code around the closures.
         if (captured(l) && !change_capture(l)) {
+            if (isolate_captures(l)) {
+                error(place->span, "a closure given to `isolate` can't change " + q(text(l->name)) + ", which is outside it: a panic "
+                                   "could leave it half changed; build the value in the closure and give it back, or move it in "
+                                   "with `isolate_owned`");
+                l->used = l->mutated = true;
+                return;
+            }
             error(place->span, "a closure reads what it captures where it is, so it can't change " + q(text(l->name)) +
                                    " unless it's passed to a parameter with an `FnMut` bound; change a copy in its body, "
                                    "or use a `for` loop");
@@ -5856,6 +5891,15 @@ private:
     Type* check_unsafe(Expr* e, Type* expected, bool stmt) {
         Span kw{e->span.file, e->span.begin, e->span.begin + 6};
         BlockUse use = stmt ? BlockUse::stmt : BlockUse::value;
+        if (in_isolate()) {
+            error(kw, "a closure given to `isolate` can't use `unsafe`, whose pointers could change what's outside it and "
+                      "leave it half changed if the closure panics; call `isolate_unsafe`, in `unsafe`, for code that leaves "
+                      "what it changes whole wherever it could panic");
+            unsafe_depth_++;
+            Type* t = check_block(e->block, expected, use);
+            unsafe_depth_--;
+            return t;
+        }
         if (unsafe_depth_ > 0) {
             error(kw, "this is already inside `unsafe`; remove the inner `unsafe`");
             return check_block(e->block, expected, use);
@@ -9014,6 +9058,26 @@ private:
 
     // The closures being checked, innermost last.
     std::vector<ClosureCtx> closures_;
+    // What the next closure checked is given to: std.panic's `isolate` (1) or `isolate_unsafe` (3).
+    std::uint8_t isolate_next_ = 0;
+
+    // Whether a closure being checked is given to `isolate`, which can't use `unsafe`: from the
+    // innermost out to the first that isn't inside it (CLX-535).
+    bool in_isolate() const {
+        for (std::size_t k = closures_.size(); k-- > 0;) {
+            if (closures_[k].isolate == 1) return true;
+        }
+        return false;
+    }
+
+    // Whether `l`, captured, is captured by a closure given to `isolate` or `isolate_unsafe`.
+    bool isolate_captures(const Local* l) const {
+        std::size_t at = visible_index(l);
+        for (std::size_t k = closures_.size(); k-- > 0 && at < closures_[k].mark;) {
+            if (closures_[k].isolate) return true;
+        }
+        return false;
+    }
 
     // Where `l` is in `visible_`, or `visible_.size()` if it isn't there.
     std::size_t visible_index(const Local* l) const {
@@ -9104,15 +9168,22 @@ private:
         it->params = ctx_.arena.copy(ps);
         // Its body is checked here, among the locals around it, but `return`, `break`,
         // `continue`, `try` and `fail` don't leave it.
-        closures_.push_back({it, visible_.size(), {}, may_change, {}});
+        std::uint8_t isolate = isolate_next_;
+        isolate_next_ = 0;
+        closures_.push_back({it, visible_.size(), {}, may_change, {}, isolate});
         std::vector<LoopCtx> outer_loops;
         outer_loops.swap(loops_);
+        // Given to `isolate`, it can't use `unsafe`, so an `unsafe` around the call doesn't reach
+        // inside it (CLX-535).
+        int outer_unsafe = unsafe_depth_;
+        if (isolate == 1) unsafe_depth_ = 0;
         push_scope();
         for (Param& p : it->params) declare(p.local);
         // One that gives nothing back is a statement, as a function's body is, so it can end
         // with an `if` that has no `else`.
         Type* body = result && result->kind == TypeKind::unit ? check_expr_stmt(e->body, false) : check(e->body, result);
         pop_scope();
+        unsafe_depth_ = outer_unsafe;
         loops_.swap(outer_loops);
         std::vector<Local*> caps = std::move(closures_.back().captures);
         std::vector<Local*> changed = std::move(closures_.back().changed);
@@ -9880,6 +9951,17 @@ private:
             }
             const Param& p = f->params[index];
             Type* want = p.local ? p.local->type : T.error;
+            if (f->isolate == 2 && index == 1 && a.value->kind == ExprKind::closure) {
+                // CLX-535: what `isolate_owned` runs owns its input, and a closure's parameters
+                // are only read.
+                error(a.value->span, "`isolate_owned` gives its input to a function that takes it with `own`, as "
+                                     "`fn parse(bytes: own List<u8>) -> Packet` does, and a closure's parameters are only "
+                                     "read; pass a function, or give a closure that only reads to `isolate`");
+                if (fn_) closure_fn(a.value, std::vector<Type*>(a.value->params.size(), T.error), nullptr, false, true);
+                ordered[index] = a.value;
+                ok = false;
+                continue;
+            }
             // An untyped literal, such as `1` or `none`, waits until the other arguments have said
             // what the parameters are, so `pick(c, 1, 2i64)` picks between `i64`s.
             if (generic && is_untyped_literal(a.value) && unresolved(subst(want, s), vars, s)) {
@@ -9922,7 +10004,10 @@ private:
         }
         for (auto& [v, want] : later) {
             if (v->kind == ExprKind::closure) {
+                // Given to `isolate`, it's checked for what it may do there (CLX-535).
+                if (f->isolate == 1 || f->isolate == 3) isolate_next_ = f->isolate;
                 if (is_bad(call_closure(v, want, s, vars, bad_arg))) bad_arg = true;
+                isolate_next_ = 0;
                 continue;
             }
             // A second `none` that still can't tell its type would only repeat the first's error.

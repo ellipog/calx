@@ -1,0 +1,19 @@
+// A panic with one of the runtime's locks held isn't caught by `isolate`, since the lock would
+// stay held and the next thread to take it would wait for good: it ends the program (CLX-535).
+// The runtime's own out-of-memory panic for one is called here, as it would be if memory ran out
+// while a lock was held.
+
+import std.panic.{isolate_unsafe}
+
+extern "C" {
+    fn cx_panic_capacity_held()
+}
+
+fn main() {
+    println("before")    // out: before
+    if let ok = unsafe { isolate_unsafe(|| cx_panic_capacity_held()) } {
+        println("never")
+    }
+}
+
+// panic: <memory>: out of memory

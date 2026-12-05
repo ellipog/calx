@@ -3462,6 +3462,16 @@ $dropall    m->len = 0;
         uses_ = &o.uses;
         out_ += " {\n";
         indent_ = 1;
+        if (f->isolate) {
+            isolate_body(f);
+            indent_ = 0;
+            out_ += "}\n\n";
+            o.body = out_;
+            out_.clear();
+            o.helpers.swap(helpers_);
+            uses_ = nullptr;
+            return o;
+        }
         copies_.clear();
         copying_ = false;
         loop_depth_ = 0;
@@ -3512,6 +3522,39 @@ $dropall    m->len = 0;
         o.helpers.swap(helpers_);
         uses_ = nullptr;
         return o;
+    }
+
+    // An instance of std.panic's `isolate`, `isolate_owned` or `isolate_unsafe` (CLX-535): what it
+    // was given goes into a struct on the stack, a function of its own calls the closure or the
+    // function there and keeps what it gives back, and the runtime runs that under a catch. A panic
+    // comes back to `cx_isolate`, which gives 0, and leaves what the call made, and the input it
+    // owned, where they are: nothing here drops them. The error is std.panic's `caught()`.
+    void isolate_body(Item* f) {
+        bool owned = f->isolate == 2;
+        const Local* fl = f->params[owned ? 1 : 0].local;
+        const Local* in = owned ? f->params[0].local : nullptr;
+        Type* rt = f->result_type;
+        const VariantDecl& okv = rt->item->variants[0];
+        const Type* ot = okv.types.empty() ? nullptr : okv.types[0];
+        std::string name = "cx_iso_" + std::string(f->c_name), st = "struct " + name;
+        std::string fields = " " + ctype(fl->type) + " f;";
+        if (in) fields += " " + ctype(in->type) + " in;";
+        if (ot) fields += " " + ctype(ot) + " out;";
+        std::vector<std::string> args;
+        if (in) args.push_back("cx_k->in");
+        std::string call = call_given(fl->type, "cx_k->f", args);
+        helpers_ += st + " {" + fields + " };\n";
+        helpers_ += "static void " + name + "_run(void* cx_p) {\n    " + st + "* cx_k = (" + st + "*)cx_p;\n    " +
+                    (ot ? "cx_k->out = " : "") + call + ";\n}\n\n";
+        line(st + " cx_k;");
+        line("cx_k.f = " + local_name(fl) + ";");
+        if (in) line("cx_k.in = " + local_name(in) + ";");
+        std::vector<std::string> ok_values;
+        if (ot) ok_values.push_back("cx_k.out");
+        line("if (cx_isolate(" + name + "_run, &cx_k)) return " + variant_value(rt, 0, ok_values) + ";");
+        Item* caught = prog_.panic_caught;
+        if (uses_) uses_->add_fn(caught);
+        line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
     }
 
     // What `f` copies of its `mut` view `l` into a local, which its loops work on, each written

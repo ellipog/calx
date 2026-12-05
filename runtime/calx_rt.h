@@ -178,6 +178,24 @@ CX_FN(void, cx_err_end, (cx_out_to was));
  * it, and `cx_panic_end` finishes it, writes the stack trace and exits with status 101. */
 CX_FN(void, cx_panic_begin, (const char* at));
 CX_COLD CX_FN(void, cx_panic_end, (void));
+/* std.panic's `isolate` (CLX-535): runs `run(arg)`, and comes back here if it panics: 1 if it
+ * returned, and 0 if it panicked, when the panic's text is kept for `cx_panic_caught` and what the
+ * call made is left where it is, never freed. */
+CX_FN(cx_bool, cx_isolate, (void (*run)(void*), void* arg));
+/* The panic `cx_isolate` last caught on this thread, as std.panic's hook is given one: its message
+ * (0), its place (1), its trace (2) and its thread's name (3), as UTF-8, and each one's length, until
+ * `cx_panic_caught_done` lets it go. Its context is `cx_panic_context_count(2)` and the rest. */
+CX_FN(const cx_u8*, cx_panic_caught, (cx_u32 part));
+CX_FN(cx_usize, cx_panic_caught_len, (cx_u32 part));
+CX_FN(void, cx_panic_caught_done, (void));
+/* How many of the runtime's locks this thread holds: `isolate` can't catch a panic then, since the
+ * lock would stay held, so the panic ends the program (CLX-535). Called in the runtime only. */
+extern _Thread_local int cx_crit_depth;
+#define CX_CRIT_ENTER() ((void)cx_crit_depth++)
+#define CX_CRIT_LEAVE() ((void)cx_crit_depth--)
+/* Out of memory with one of those locks held, which ends the program even inside `isolate`.
+ * Called in the runtime only. */
+CX_COLD void cx_panic_capacity_held(void);
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for
  * `caller()` (CLX-175). Panics print only the place, up to the zero. */
@@ -192,6 +210,9 @@ __attribute__((cold)) CX_FN(void, cx_trace_write, (void (*text)(const char*), in
 /* Writes the Calx frames of a stack taken earlier, `n` return addresses with the innermost first,
  * as `cx_trace_write` writes a thread's own. Called in the runtime only. */
 __attribute__((cold)) void cx_trace_frames(void (*text)(const char*), void* const* frames, int n);
+/* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
+ * the runtime only. */
+__attribute__((cold)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
 #ifdef _WIN32
 /* Up to `max` return addresses of the calling thread's stack into `frames`, the innermost first,
  * from its caller's caller on after skipping `skip`: Windows' RtlCaptureStackBackTrace, or on Arm64

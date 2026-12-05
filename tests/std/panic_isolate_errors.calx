@@ -1,0 +1,27 @@
+// What `isolate` refuses (CLX-535): code that could change something outside it.
+
+import std.panic.{isolate, isolate_owned}
+
+extern "C" {
+    fn abs(x: i32) -> i32
+}
+
+fn count(xs: own List<u8>) -> usize {
+    return xs.len()
+}
+
+fn main() {
+    var n = 0
+    _ = isolate(|| {
+        n += 1    // error: a closure given to `isolate` can't change `n`, which is outside it
+        n
+    })!
+    _ = isolate(|| unsafe { abs(-3) })!    // error: a closure given to `isolate` can't use `unsafe`
+    unsafe {
+        _ = isolate(|| abs(-3))!    // error: `abs` is a C function, so calling it needs `unsafe`
+    }
+    let bytes: List<u8> = [1, 2]
+    _ = isolate_owned(bytes, |b| b.len())!    // error: `isolate_owned` gives its input to a function that takes it with `own`
+    let one: List<u8> = [1]
+    _ = isolate_owned(one, count)!
+}

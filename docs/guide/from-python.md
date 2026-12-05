@@ -111,6 +111,7 @@ fn main() ! Error {
 - `.context(...)` adds what was being done, the way a good traceback reads.
 - `read_text` gives a `String?`. It's `none` when the file isn't UTF-8, and `?? String()` turns that into empty text. Python would raise `UnicodeDecodeError` instead.
 - `match` handles a failure where it happens, as `try`/`except` does in Python ([errors](../reference/errors.md)).
+- A panic is a bug, not an exception, and ends the program. Around a parser of untrusted input, where Python would write `try: ... except Exception:`, [`std.panic`](../std/panic.md)'s `isolate` catches one and gives it back as an error.
 
 ## Text
 

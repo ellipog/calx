@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h> /* _resetstkoflw */
 #include <signal.h> /* SIGABRT, for std.panic's hook */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -38,6 +39,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 #include <termios.h>
 #include <unistd.h>
 #if defined(CX_IOS)
@@ -141,22 +143,33 @@ static SRWLOCK out_mutex = SRWLOCK_INIT;
 static pthread_mutex_t out_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
+/* The runtime's locks this thread holds (see "catching panics" below). */
+_Thread_local int cx_crit_depth;
+/* This thread holds `out_mutex`, so a panic that ends the program can't write standard output. */
+static _Thread_local int out_held;
+
 /* Read once, so a lock and its unlock agree. */
 static int out_lock(void) {
     int shared = __atomic_load_n(&out_shared, __ATOMIC_ACQUIRE);
+    if (!shared) return 0;
 #ifdef _WIN32
-    if (shared) AcquireSRWLockExclusive(&out_mutex);
+    AcquireSRWLockExclusive(&out_mutex);
 #else
-    if (shared) pthread_mutex_lock(&out_mutex);
+    pthread_mutex_lock(&out_mutex);
 #endif
+    out_held = 1;
+    CX_CRIT_ENTER();
     return shared;
 }
 
 static void out_unlock(int shared) {
+    if (!shared) return;
+    CX_CRIT_LEAVE();
+    out_held = 0;
 #ifdef _WIN32
-    if (shared) ReleaseSRWLockExclusive(&out_mutex);
+    ReleaseSRWLockExclusive(&out_mutex);
 #else
-    if (shared) pthread_mutex_unlock(&out_mutex);
+    pthread_mutex_unlock(&out_mutex);
 #endif
 }
 
@@ -267,17 +280,13 @@ static void err_bytes(const void* p, size_t n) {
  * (see "std.panic" and "panics in a static library" below). */
 typedef struct panic_capture panic_capture;
 static _Thread_local panic_capture* panic_cap;
-static void cap_write(const void* p, size_t n);
+/* Keeps the bytes, and gives whether they're only kept: what a static library's panic says is the
+ * host's, and what one `isolate` catches is its error, so neither is written. */
+static int cap_write(const void* p, size_t n);
 
 static void write_bytes(const void* p, size_t n) {
     if (n == 0) return;
-    if (panic_cap) {
-        cap_write(p, n);
-#ifdef CX_STATICLIB
-        /* What a static library's panic says is the host's, and isn't written. */
-        return;
-#endif
-    }
+    if (panic_cap && cap_write(p, n)) return;
     if (fmt_to) {
         cx_string_push_bytes(fmt_to, (const cx_u8*)p, n);
     } else if (par_buffered) {
@@ -448,9 +457,23 @@ static CX_COLD void overflow_panic(void) {
     cx_panic_text("<stack>", "the calls went deeper than the thread's 8 MiB stack holds");
 }
 
+/* Whether `isolate` can catch a stack that overflowed at the instruction `pc` (see "catching
+ * panics" below). */
+static void catch_overflow(uintptr_t pc);
+#ifdef __APPLE__
+static int catch_return(void* context);
+#endif
+
 #ifdef _WIN32
 static LONG WINAPI overflow_handler(EXCEPTION_POINTERS* e) {
-    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) overflow_panic();
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+        catch_overflow((uintptr_t)e->ContextRecord->Pc);
+#else
+        catch_overflow((uintptr_t)e->ContextRecord->Rip);
+#endif
+        overflow_panic();
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -479,10 +502,37 @@ static void fatal_signal(int sig, siginfo_t* info);
  * are a page for a thread and a megabyte for the main thread. Any other goes to the program's
  * panic hook if it has one, and is left to the system if not, which ends the program as it would
  * without the handler. */
+/* The instruction that faulted, from the context the handler is given, or 0 where it isn't known. */
+static uintptr_t fault_pc(void* context) {
+    ucontext_t* u = (ucontext_t*)context;
+#if defined(__APPLE__) && defined(__aarch64__)
+#ifdef __darwin_arm_thread_state64_get_pc
+    return (uintptr_t)__darwin_arm_thread_state64_get_pc(u->uc_mcontext->__ss);
+#else
+    return (uintptr_t)u->uc_mcontext->__ss.__pc;
+#endif
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return (uintptr_t)u->uc_mcontext->__ss.__rip;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+#elif defined(__linux__) && defined(__aarch64__)
+    return (uintptr_t)u->uc_mcontext.pc;
+#else
+    (void)u;
+    return 0;
+#endif
+}
+
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
-    (void)context;
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
-    if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) overflow_panic();
+    if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
+        catch_overflow(fault_pc(context));
+#ifdef __APPLE__
+        /* Caught on macOS: the handler returns to the jump, as Darwin needs (see `catch_return`). */
+        if (catch_return(context)) return;
+#endif
+        overflow_panic();
+    }
 #ifndef CX_STATICLIB
     if (__atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE)) fatal_signal(sig, info);
 #endif
@@ -1126,6 +1176,9 @@ static void lib_tell_threads(void) {
 }
 static void lib_forget_panic(void);
 #endif
+/* Set once `isolate` has caught a panic, after which what the code inside it made, and leaves
+ * allocated, can't be told from a leak (CLX-535). */
+static int catch_ever;
 
 /* A static library's start, which its host calls before anything else in it: what `main`
  * does for a program, but for the command line, which is the host's, so std.env's `args` is
@@ -1181,6 +1234,7 @@ int calx_shutdown(void) {
 #ifdef CX_STATICLIB
     if (__atomic_load_n(&lib_ever_panicked, __ATOMIC_ACQUIRE)) live = 0;
 #endif
+    if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) live = 0;
     if (live && !__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) {
         fprintf(stderr, "calx: %llu allocation%s never freed when the library was shut down\n", (unsigned long long)live,
                 live == 1 ? " was" : "s were");
@@ -1203,8 +1257,11 @@ int cx_finish(void) {
     hook_dismiss();
     /* Debug builds count the blocks still allocated, and a program that ends with any left has
      * leaked: the compiler drops every value that owns memory (D76), so that's a compiler bug.
-     * A thread still running owns what it holds, and stops where it is, so then there's no check. */
+     * A thread still running owns what it holds, and stops where it is, so then there's no check.
+     * Nor is there once `isolate` has caught a panic, which leaves what the code inside made
+     * allocated (CLX-535). */
     cx_usize live = cx_alloc_live();
+    if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) live = 0;
     if (live && !__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) {
         fprintf(stderr, "calx: %llu allocation%s never freed; this is a bug in calx, please report it\n",
                 (unsigned long long)live, live == 1 ? " was" : "s were");
@@ -2809,6 +2866,7 @@ cx_usize cx_thread_name_len(void) { return strlen(thread_name); }
 
 struct panic_capture {
     int part; /* what's being written: 0 the message, 1 what isn't kept, such as the line end, 2 the trace */
+    int quiet; /* only kept, not written: a static library's, or one `isolate` catches */
     size_t message_len, trace_len;
     char at[CAP_AT];
     char message[CAP_MESSAGE];
@@ -2824,16 +2882,18 @@ static void cap_text(char* to, size_t cap, size_t* len, const void* p, size_t n)
     to[*len] = 0;
 }
 
-static void cap_write(const void* p, size_t n) {
+static int cap_write(const void* p, size_t n) {
     panic_capture* c = panic_cap;
     if (c->part == 2) cap_text(c->trace, CAP_TRACE, &c->trace_len, p, n);
     else if (c->part == 0) cap_text(c->message, CAP_MESSAGE, &c->message_len, p, n);
+    return c->quiet;
 }
 
 /* A panic at `at`, about to be written on this thread. */
 static void cap_start(panic_capture* c, const char* at) {
     size_t n = 0;
     c->part = 0;
+    c->quiet = 0;
     c->message_len = c->trace_len = 0;
     c->message[0] = c->trace[0] = 0;
     c->at[0] = 0;
@@ -2858,6 +2918,9 @@ static panic_capture* cap_new(const char* at) {
         return 0;
     }
     cap_start(c, at);
+#ifdef CX_STATICLIB
+    c->quiet = 1;
+#endif
     return c;
 }
 
@@ -3234,9 +3297,18 @@ const cx_u8* cx_panic_got(cx_u32 part) {
 
 cx_usize cx_panic_got_len(cx_u32 part) { return strlen((const char*)cx_panic_got(part)); }
 
+/* The panic `isolate` last caught on this thread (see "catching panics" below). */
+static const ctx_list* catch_context(void);
+
 /* Declared by std/panic.calx: a frame of context, the `i`th from the innermost, of `src`: 0 this
- * thread's now, 1 the panic the hook is given. */
+ * thread's now, 1 the panic the hook is given, 2 the panic `isolate` last caught on this thread. */
 static const ctx_frame* ctx_get(cx_u32 src, cx_usize i, cx_usize* count, cx_usize* more) {
+    if (src == 2) {
+        const ctx_list* l = catch_context();
+        if (count) *count = l ? l->n : 0;
+        if (more) *more = l ? l->more : 0;
+        return l && i < l->n ? &l->f[i] : 0;
+    }
 #ifndef CX_STATICLIB
     if (src == 1) {
         const ctx_list* l = &hook_rec.context;
@@ -3278,11 +3350,14 @@ cx_i64 cx_panic_context_value(cx_u32 src, cx_usize i, cx_u32 k) { return ctx_get
 
 static CX_COLD void par_panicked(void);
 
-#ifdef CX_STATICLIB
 static void lib_panic_begin(const char* at);
 static CX_COLD void lib_finish(void);
 static void lib_trace_begin(void);
-#endif
+static int catch_takes(void);
+static int catch_here(void);
+static CX_COLD void catch_fatal_end(void);
+/* A panic that `isolate` would catch but can't, as its text is written: it ends the program. */
+static _Thread_local int catch_fatal;
 
 void cx_panic_begin(const char* at) {
 #ifdef CX_STATICLIB
@@ -3290,6 +3365,14 @@ void cx_panic_begin(const char* at) {
     lib_panic_begin(at);
     return;
 #endif
+    if (catch_takes()) {
+        /* Inside `isolate`, the text is kept for the error it gives, and not written. With one of
+         * the runtime's locks held, the lock would stay held, so the panic ends the program,
+         * written from what was kept, which takes no lock. */
+        if (cx_crit_depth) catch_fatal = 1;
+        lib_panic_begin(at);
+        return;
+    }
     fmt_to = 0;
 #ifndef CX_STATICLIB
     int hooked = __atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE);
@@ -3319,13 +3402,18 @@ void cx_panic_begin(const char* at) {
 
 void cx_panic_end(void) {
     if (panic_cap) panic_cap->part = 1;
-#ifdef CX_STATICLIB
-    panic_context();
-    lib_trace_begin();
-    cx_trace_write(panic_text, par_buffered ? 1 : 0, 0);
-    if (par_buffered) par_panicked();
-    lib_finish();
-#endif
+    if (panic_cap && panic_cap->quiet) {
+        /* Caught, by `isolate` or a static library's host: where it is when `isolate` is in the
+         * same chunk of a `parallel for`, or outside one; otherwise the chunk's loop gives it to
+         * its owner first. */
+        int here = !par_buffered || catch_here();
+        panic_context();
+        lib_trace_begin();
+        cx_trace_write(panic_text, here || catch_fatal ? 0 : 1, 0);
+        if (catch_fatal) catch_fatal_end();
+        if (!here) par_panicked();
+        lib_finish();
+    }
     panic_text("\n");
     panic_context();
     if (panic_cap) panic_cap->part = 2;
@@ -3385,6 +3473,11 @@ void cx_panic_div_zero(const char* at) {
     cx_panic_begin(at);
     panic_text("division by zero");
     cx_panic_end();
+}
+
+void cx_panic_capacity_held(void) {
+    CX_CRIT_ENTER();
+    cx_panic_capacity();
 }
 
 void cx_panic_capacity(void) {
@@ -3667,9 +3760,12 @@ typedef struct par_job {
     PAR_SHARED cx_u32 word;   /* jobs opened * 2, plus 1 while one is open */
     PAR_SHARED cx_u32 active; /* an inner job: threads in it besides its owner */
     PAR_SHARED cx_u64 panic;  /* the first chunk that panicked */
+    /* Whether its panics are caught: always in a static library, and in a program when the loop
+     * is inside `isolate`, or inside a chunk of a job whose are (CLX-535). */
+    int caught;
     /* What the first chunk that panicked said, for the owner to give a static library's host
-     * (CLX-407), or a program's hook: a `panic_capture`, the chunk it's from, and a lock for the
-     * two. */
+     * (CLX-407), `isolate`, or a program's hook: a `panic_capture`, the chunk it's from, and a
+     * lock for the two. */
     panic_capture* cap_rec;
     cx_u64 cap_chunk;
     int cap_lock;
@@ -3978,6 +4074,14 @@ static __attribute__((noinline)) cx_u64 par_claim(par_job* j, int owner, par_met
     return ran;
 }
 
+static int lib_run(int kind, const char* name, void (*run)(void*), void* args);
+static void lib_help_turn(void* j);
+static int catch_job(void);
+/* What a catch point is for (see "catching panics" below): `isolate`'s call; a static library's
+ * `@export_c` call or thread, which the host hears of; a `parallel for` worker's turn; or a
+ * thread's turn helping an inner loop. */
+enum { CATCH_ISOLATE, CATCH_LIBRARY, CATCH_WORKER, CATCH_HELPER };
+
 /* Runs chunks of every open inner job of `p` once. Returns whether there were any. */
 static int par_help_once(par_pool* p) {
     cx_u64 open = __atomic_load_n(&p->open, __ATOMIC_ACQUIRE);
@@ -3989,7 +4093,9 @@ static int par_help_once(par_pool* p) {
         if (!(w & 1)) continue;
         __atomic_fetch_add(&j->active, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&j->word, __ATOMIC_SEQ_CST) == w) {
-            par_claim(j, 0, 0);
+            /* A chunk that panics comes back here when the job's panics are caught (CLX-535). */
+            if (j->caught) (void)lib_run(CATCH_HELPER, NULL, lib_help_turn, j);
+            else par_claim(j, 0, 0);
             helped = 1;
         }
         __atomic_fetch_sub(&j->active, 1, __ATOMIC_RELEASE);
@@ -4034,10 +4140,8 @@ static void par_drain(par_job* j) {
  * message and the frames inside the loop, then the frames outside it, and exits. The job stays
  * open until then, since a range of chunks before the one that panicked may belong to a worker
  * that hasn't come yet. */
-#ifdef CX_STATICLIB
 static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first);
 static CX_COLD void lib_jump(void);
-#endif
 
 /* A chunk of `j`, `c`, panicked on this thread: its text is kept in `j` if it's the first, for
  * the job's owner, and this thread has none. */
@@ -4068,16 +4172,22 @@ static void cap_par_take(par_job* j) {
 #endif
     free(panic_cap);
     panic_cap = c ? c : cap_new("<parallel>");
-    if (panic_cap) panic_cap->part = 2;
+    if (panic_cap) {
+        panic_cap->part = 2;
+        /* `isolate`'s, which isn't written. */
+        if (j->caught) panic_cap->quiet = 1;
+    }
 }
 
 static CX_COLD void par_end_panic(par_pool* p) {
+    int caught = p->top.caught;
 #ifndef CX_STATICLIB
-    int hooked = __atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE);
+    /* A loop inside `isolate` gives it the panic, not the hook. */
+    int hooked = !caught && __atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE);
     if (hooked) {
         panic_how = hook_claim();
         if (panic_how == 1) take_exit();
-    } else {
+    } else if (!caught) {
         take_exit();
     }
 #endif
@@ -4090,18 +4200,15 @@ static CX_COLD void par_end_panic(par_pool* p) {
         if (spins < 4096) par_pause();
         else par_yield();
     }
-#ifdef CX_STATICLIB
     cx_u32 open = __atomic_load_n(&p->top.word, __ATOMIC_ACQUIRE);
-#endif
     par_close(&p->top);
     par_cur = 0;
     par_buffered = 0;
     to_stderr = 0;
     par_replay(&p->top, first + 1);
     flush_out();
-#ifdef CX_STATICLIB
-    lib_par_end(p, open, first);
-#else
+    if (caught) lib_par_end(p, open, first);
+#ifndef CX_STATICLIB
     if (hooked) cap_par_take(&p->top);
 #endif
     fmt_to = 0;
@@ -4149,13 +4256,15 @@ static CX_COLD void par_end_inner(par_job* j) {
 #ifdef CX_STATICLIB
     cap_par_take(j);
 #else
-    if (__atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE)) cap_par_take(j);
+    if (j->caught || __atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE)) cap_par_take(j);
 #endif
     /* None of these return, so each inner loop this thread has ended a panic in is on its stack. */
     fmt_to = 0;
     to_stderr = 1;
     cx_trace_write(panic_text, 3, ++par_ending);
     __atomic_fetch_and(&p->taken, ~((cx_u64)1 << j->slot), __ATOMIC_RELEASE);
+    /* `isolate` in the chunk that opened the loop takes it there (CLX-535). */
+    if (j->caught && catch_here()) lib_finish();
     par_panicked();
 }
 
@@ -4172,7 +4281,10 @@ static CX_COLD void par_panicked(void) {
         if (j == &p->top) par_end_panic(p);
         par_end_inner(j);
     }
-    /* A helper leaves the job, and its owner takes the panic from there. */
+    /* A helper leaves the job, and its owner takes the panic from there. A thread helping an inner
+     * job whose panics are caught goes back to helping, which leaves it (`par_help_once`), since
+     * the loops around it may go on (CLX-535). */
+    if (j != &p->top && j->caught) lib_jump();
     if (j == &p->top) __atomic_store_n(&par_mine->in, 0, __ATOMIC_RELEASE);
     else __atomic_fetch_sub(&j->active, 1, __ATOMIC_RELEASE);
     if (!par_worker) {
@@ -4181,12 +4293,10 @@ static CX_COLD void par_panicked(void) {
         while (__atomic_load_n(&p->top.panic, __ATOMIC_ACQUIRE) == PAR_NONE) par_yield();
         par_end_panic(p);
     }
-#ifdef CX_STATICLIB
-    /* A static library's worker goes back to waiting for loops; the top job's owner gives the
-     * panic to the host. */
-    lib_jump();
-#endif
-    /* A worker stops for good; the top job's owner ends the program. */
+    /* A worker goes back to waiting for loops, when the job's panics are caught; the top job's
+     * owner gives the panic to the host, or to `isolate`. */
+    if (j->caught) lib_jump();
+    /* Otherwise a worker stops for good; the top job's owner ends the program. */
     for (;;) {
 #ifdef _WIN32
         Sleep(INFINITE);
@@ -4227,10 +4337,6 @@ static void par_take_turn(void* arg) {
     par_depth = 0;
 }
 
-#ifdef CX_STATICLIB
-static int lib_run(const char* name, void (*run)(void*), void* args);
-#endif
-
 static void par_work(par_pool* p, cx_usize id, par_line* mine) {
     par_worker = 1;
     name_default("worker ", (cx_u64)id + 1);
@@ -4248,13 +4354,11 @@ static void par_work(par_pool* p, cx_usize id, par_line* mine) {
         __atomic_store_n(&mine->in, in, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == w) {
             par_turn t = {p, w, in, mine};
-#ifdef CX_STATICLIB
-            /* A chunk that panics in a static library comes back here, and the worker waits for
-             * the next loop, as the job's owner gives the panic to the host (CLX-407). */
-            (void)lib_run(0, par_take_turn, &t);
-#else
-            par_take_turn(&t);
-#endif
+            /* A chunk that panics comes back here when the job's panics are caught, and the worker
+             * waits for the next loop, as the job's owner gives the panic to the host (CLX-407) or
+             * to `isolate` (CLX-535). */
+            if (p->top.caught) (void)lib_run(CATCH_WORKER, NULL, par_take_turn, &t);
+            else par_take_turn(&t);
         }
         __atomic_store_n(&mine->in, 0, __ATOMIC_RELEASE);
     }
@@ -4318,30 +4422,45 @@ cx_bool cx_thread_stopping(void) {
 #endif
 }
 
-#ifdef CX_STATICLIB
-/* --- panics in a static library (CLX-407) --------------------------------------------------
- * A program ends when it panics. A static library is part of its host's process, so a panic in
- * it comes back to the host instead, as a panic in a Rust library does to a host that catches it:
+/* --- catching panics (CLX-407, CLX-535) ----------------------------------------------------
+ * A program ends when it panics, except inside std.panic's `isolate`. A static library is part of
+ * its host's process, so a panic in it comes back to the host instead, as a panic in a Rust library
+ * does to a host that catches it. Both work the same way:
  *
- * - Each `@export_c` function calls its Calx function through `cx_staticlib_call`, which marks the
- *   place to come back to with `setjmp`. A panic writes its message and trace into a `panic_capture`
- *   rather than standard error, gives them to the host, and `longjmp`s back there, so the call
- *   returns to C with its `on_panic` value, or its result type's zero.
- * - A thread `Thread.spawn` started has such a place where it starts, so a panic on it ends that
- *   thread, and `join` returns. A `parallel for` worker has one where it takes its part of a loop,
- *   and goes back to waiting for loops, as the loop's owner gives the panic to the host.
- * - Nothing is dropped on the way: Calx has no unwinding. What the panicking calls owned stays
- *   allocated, and what a value was in the middle of may be half done, so the first panic stops
- *   the library. Later calls into it return at once, without running, until the host shuts it down
- *   and starts it again, with `calx_shutdown` and `calx_init`. Its threads are told: a queue's
- *   `wait` gives `none` to a thread of a run that has stopped, and std.thread's `stopping()` says
- *   so, but each runs until it ends by itself, since nothing can stop a thread safely from
- *   outside.
- * - The host hears of each panic through the hook it gave `calx_on_panic`, on the thread that
+ * - The place to come back to is a `lib_catch`, marked with `setjmp` by `lib_run`, with what the
+ *   thread's runtime state was there: what it prints into, its `parallel for` bookkeeping, its
+ *   std.panic context and the runtime's locks it holds. A panic writes its message, context and
+ *   trace into a `panic_capture` rather than standard error, and `longjmp`s back to the innermost
+ *   point, which puts the state back. Nothing is dropped on the way: Calx has no unwinding, so what
+ *   the panicking calls owned stays allocated, and a value they were changing may be half done.
+ * - `isolate` runs code that can't have changed anything outside it: a closure that only reads
+ *   what it captures, or a function given what it owns, with no `unsafe` (the checker sees to
+ *   that). So what may be half done is only what that code made, which nothing will read again,
+ *   and it's left allocated rather than dropped, since dropping a half-written value could free
+ *   memory twice. Nothing outside is stopped, and the call gives the panic back as an error, in the
+ *   shape the program's hook is given one (see "std.panic: a program's hook" above).
+ * - A panic with one of the runtime's locks held, `cx_crit_depth`, would leave the lock held for
+ *   good, so `isolate` doesn't catch it, and the program ends. So does a stack that overflows
+ *   anywhere but in code compiled from Calx: in the runtime's C, or the system's, a lock may be
+ *   held, or the runtime's own state half changed. Effects that aren't memory, such as what was
+ *   written to a file, stay done.
+ * - In a static library, each `@export_c` function calls its Calx function through
+ *   `cx_staticlib_call`, which marks a point, so the call returns to C with its `on_panic` value, or
+ *   its result type's zero. A thread `Thread.spawn` started has one where it starts, so a panic on it
+ *   ends that thread, and `join` returns. A panic that reaches one of these points stops the
+ *   library: later calls into it return at once, without running, until the host shuts it down and
+ *   starts it again, with `calx_shutdown` and `calx_init`. Its threads are told: a queue's `wait`
+ *   gives `none` to a thread of a run that has stopped, and std.thread's `stopping()` says so, but
+ *   each runs until it ends by itself, since nothing can stop a thread safely from outside. The
+ *   host hears of each such panic through the hook it gave `calx_on_panic`, on the thread that
  *   panicked, or, without one, it's written to standard error, as a program's is. `calx_panicked`
- *   gives the first, the one that stopped the library, until the next `calx_init`.
- * - A stack that overflows isn't a panic here: `calx_init` leaves the handlers for such faults to
- *   the host, whose own, such as Rust's, are for the whole process. */
+ *   gives the first, the one that stopped the library, until the next `calx_init`. A stack that
+ *   overflows isn't a panic there: `calx_init` leaves the handlers for such faults to the host,
+ *   whose own, such as Rust's, are for the whole process.
+ * - A `parallel for` whose panics are caught (`par_job.caught`) has points of its own: a worker has
+ *   one where it takes its part of a loop, and goes back to waiting for loops, and a thread helping
+ *   an inner loop has one around each turn, and goes back to helping, as the loop's owner gives the
+ *   panic to the point outside the loop, once the iterations before it have run. */
 
 #include <setjmp.h>
 
@@ -4349,43 +4468,41 @@ cx_bool cx_thread_stopping(void) {
 #define LIB_SETJMP(b) setjmp(b)
 #define LIB_LONGJMP(b) longjmp(b, 1)
 #else
-/* Without saving the signal mask, which would be a call to the system on every call in. */
+/* Without saving the signal mask, which would be a call to the system on every call in. A stack
+ * that overflowed comes back from its handler with its signal blocked, which `lib_run` unblocks
+ * then (`catch_signal`). */
 #define LIB_SETJMP(b) _setjmp(b)
 #define LIB_LONGJMP(b) _longjmp(b, 1)
 #endif
-
-/* What the header gives the host. */
-typedef struct calx_panic {
-    const char* message;
-    const char* location;
-    const char* trace;
-    const char* function;
-    const char* context;
-} calx_panic;
-
-/* A panic's context as text, a `while:` line for each frame. */
-#define LIB_CONTEXT (CTX_LIST * (16 + CTX_TEXT + CTX_VALUES * 21) + 48)
 
 /* Where a panic on this thread comes back to, innermost first, with what the thread's runtime
  * state was there, which is put back as it does. */
 typedef struct lib_catch {
     jmp_buf jb;
     struct lib_catch* outer;
-    const char* name; /* the `@export_c` function's, or null for a thread of the library's */
+    int kind;         /* `CATCH_ISOLATE` and the rest, declared before `par_help_once` */
+    const char* name; /* the `@export_c` function's, or null */
     cx_String* fmt_to;
-    int to_stderr, par_buffered, par_depth, par_owner, par_ending;
+    int to_stderr, par_buffered, par_depth, par_owner, par_ending, crit;
     par_job* par_cur;
     cx_u64 par_chunk;
     par_pool* par_home;
     par_pool* par_taken;
     cx_u32 par_slot;
+#ifdef CX_STATICLIB
     cx_u32 run;
+#endif
     /* std.panic's context, which a panic leaves as it was. */
     const ctx_stack* ctx_outer;
     cx_u32 ctx_outer_depth, ctx_depth;
 } lib_catch;
 
 static _Thread_local lib_catch* lib_top;
+/* The panic `isolate` last caught on this thread, until std.panic has taken it. */
+static _Thread_local panic_capture* catch_caught;
+/* The panic being written came from a stack that overflowed, whose handler's signal is still
+ * blocked; and one that overflowed where it can't be caught, which ends the program. */
+static _Thread_local int catch_signal, catch_off;
 
 static void par_give(par_pool* p);
 
@@ -4399,12 +4516,68 @@ static CX_COLD void lib_give_up(const char* at, const char* why) {
 static void lib_panic_begin(const char* at) {
     if (panic_cap) {
         /* Something the first panic's message called panicked too. */
-        lib_give_up(at, "the library panicked while it was saying why it panicked");
+        lib_give_up(at, "it panicked while it was saying why it panicked");
     }
     panic_cap = cap_new(at);
+    if (!panic_cap) lib_give_up(at, "out of memory, as the panic was caught");
+    panic_cap->quiet = 1;
 }
 
 static void lib_trace_begin(void) { panic_cap->part = 2; }
+
+/* The innermost point is `isolate`'s, and in the chunk of a `parallel for` this thread is running,
+ * or outside one if it's in none, so a panic here comes back to it. */
+static int catch_here(void) {
+    lib_catch* k = lib_top;
+    return k && k->kind == CATCH_ISOLATE && k->par_cur == par_cur && (!par_cur || k->par_chunk == par_chunk);
+}
+
+/* Whether a point on this thread takes a panic now, in a program: `isolate`'s, where it is or at
+ * the end of the loops it's around. */
+static int catch_takes(void) {
+    if (catch_off || !lib_top) return 0;
+    if (par_cur) return par_cur->caught || catch_here();
+    return lib_top->kind == CATCH_ISOLATE;
+}
+
+/* Whether a job opened now has its panics caught: always in a static library; in a program when
+ * `isolate` is where it opens, or the chunk it opens in is of a job whose are. */
+static int catch_job(void) {
+#ifdef CX_STATICLIB
+    return 1;
+#else
+    if (par_cur) return par_cur->caught || catch_here();
+    return catch_here();
+#endif
+}
+
+/* A stack overflowed at `pc`, in the handler: the panic is caught if `isolate` would take it, no
+ * lock of the runtime's is held, and the instruction is in code compiled from Calx, by its line.
+ * Otherwise it ends the program, as it does outside `isolate`. */
+static void catch_overflow(uintptr_t pc) {
+#ifndef CX_STATICLIB
+    if (catch_takes() && !cx_crit_depth && pc && cx_trace_calx_pc(pc)) {
+        catch_signal = 1;
+        return;
+    }
+    catch_off = 1;
+#else
+    (void)pc;
+#endif
+}
+
+#ifdef CX_STATICLIB
+/* What the header gives the host. */
+typedef struct calx_panic {
+    const char* message;
+    const char* location;
+    const char* trace;
+    const char* function;
+    const char* context;
+} calx_panic;
+
+/* A panic's context as text, a `while:` line for each frame. */
+#define LIB_CONTEXT (CTX_LIST * (16 + CTX_TEXT + CTX_VALUES * 21) + 48)
 
 /* The host's hook, and the panic that stopped the library, under `lib_lock`. */
 static int lib_lock;
@@ -4491,31 +4664,151 @@ static void lib_deliver(panic_capture* c, const char* function, int fatal) {
         _Exit(101);
     }
 }
+#endif
 
 /* Back to the innermost place a panic on this thread comes back to. */
+#ifdef __APPLE__
+/* On macOS, the place in `catch_return` a jump out of a stack overflow's handler goes to first, and
+ * the point it was for. */
+static _Thread_local jmp_buf* catch_back;
+static _Thread_local lib_catch* catch_back_to;
+#endif
+
 static CX_COLD void lib_jump(void) {
     lib_catch* k = lib_top;
-    if (!k) lib_give_up("<library>", "a thread with nowhere to go back to panicked");
+    if (!k) lib_give_up("<runtime>", "a thread with nowhere to go back to panicked");
+#ifdef __APPLE__
+    if (catch_back) {
+        jmp_buf* b = catch_back;
+        catch_back = 0;
+        catch_back_to = k;
+        LIB_LONGJMP(*b);
+    }
+#endif
     lib_top = k->outer;
     LIB_LONGJMP(k->jb);
     __builtin_unreachable();
 }
 
-/* The end of a panic on this thread: the host hears of it, and the thread goes back to where it
- * came into the library. */
+#ifdef __APPLE__
+/* Where a caught stack overflow's handler returns to, on the thread's own stack: the jump. */
+static CX_COLD void catch_resume(void) { lib_jump(); }
+
+/* A stack overflow `isolate` catches, on macOS and iOS, in its handler, with the context the
+ * handler was given. Darwin marks a thread as on its signal stack until the handler returns, so a
+ * jump out of the handler would leave it marked, and the next overflow, with nowhere to be handled,
+ * would end the program with SIGILL. So the panic is written here, on the signal stack, to the
+ * jump, which comes back here instead; then the handler returns, to `catch_resume`, on the
+ * thread's stack between the point it jumps to and where it overflowed, and that jumps. Returning
+ * puts back the signal mask too. Gives 0 if `isolate` doesn't catch it. */
+static int catch_return(void* context) {
+    if (!catch_signal) return 0;
+    jmp_buf back;
+    catch_back = &back;
+    if (!LIB_SETJMP(back)) overflow_panic();
+    ucontext_t* u = (ucontext_t*)context;
+    uintptr_t top = (uintptr_t)catch_back_to;
+#if defined(__aarch64__)
+#ifdef __darwin_arm_thread_state64_get_sp
+    uintptr_t low = (uintptr_t)__darwin_arm_thread_state64_get_sp(u->uc_mcontext->__ss);
+#else
+    uintptr_t low = (uintptr_t)u->uc_mcontext->__ss.__sp;
+#endif
+    uintptr_t sp = (low + (top - low) / 2) & ~(uintptr_t)15;
+#ifdef __darwin_arm_thread_state64_set_sp
+    __darwin_arm_thread_state64_set_sp(u->uc_mcontext->__ss, sp);
+    __darwin_arm_thread_state64_set_pc_fptr(u->uc_mcontext->__ss, catch_resume);
+    __darwin_arm_thread_state64_set_lr_fptr(u->uc_mcontext->__ss, catch_resume);
+    __darwin_arm_thread_state64_set_fp(u->uc_mcontext->__ss, 0);
+#else
+    u->uc_mcontext->__ss.__sp = sp;
+    u->uc_mcontext->__ss.__pc = (uintptr_t)catch_resume;
+    u->uc_mcontext->__ss.__lr = (uintptr_t)catch_resume;
+    u->uc_mcontext->__ss.__fp = 0;
+#endif
+#else
+    uintptr_t low = (uintptr_t)u->uc_mcontext->__ss.__rsp;
+    /* As a call leaves it: 8 bytes past a 16-byte boundary. */
+    uintptr_t sp = ((low + (top - low) / 2) & ~(uintptr_t)15) - 8;
+    u->uc_mcontext->__ss.__rsp = sp;
+    u->uc_mcontext->__ss.__rip = (uintptr_t)catch_resume;
+    u->uc_mcontext->__ss.__rbp = 0;
+#endif
+    /* The mask comes back as the handler returns. */
+    catch_signal = 0;
+    return 1;
+}
+#endif
+
+/* Text that may have been cut short in the middle of a rune, or a path that isn't UTF-8, made
+ * UTF-8 for std.panic's `String`s, with `?` for each byte that isn't. */
+static void catch_utf8(char* s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        size_t len = 0;
+        for (size_t k = 1; k <= 4 && i + k <= n; k++) {
+            if (cx_utf8_valid((const cx_u8*)s + i, k)) {
+                len = k;
+                break;
+            }
+        }
+        if (len) {
+            i += len;
+        } else {
+            s[i++] = '?';
+        }
+    }
+}
+
+/* The end of a panic on this thread: back to `isolate`, which gives it as an error, or, in a
+ * static library, the host hears of it, and the thread goes back to where it came into the
+ * library. */
 static CX_COLD void lib_finish(void) {
     panic_capture* c = panic_cap;
     panic_cap = 0;
     lib_catch* k = lib_top;
-    lib_deliver(c, k ? k->name : NULL, !k);
-    free(c);
+#ifdef CX_STATICLIB
+    /* With one of the runtime's locks held, the lock would stay held, so the library's own point
+     * takes it, which stops the library. */
+    while (k && k->kind == CATCH_ISOLATE && cx_crit_depth) k = k->outer;
+    if (!k || k->kind != CATCH_ISOLATE) {
+        lib_top = k;
+        lib_deliver(c, k ? k->name : NULL, !k);
+        free(c);
+        lib_jump();
+    }
+#else
+    if (!k || k->kind != CATCH_ISOLATE) lib_give_up(c->at, c->message);
+#endif
+    catch_utf8(c->at, strlen(c->at));
+    catch_utf8(c->message, c->message_len);
+    catch_utf8(c->trace, c->trace_len);
+    free(catch_caught);
+    catch_caught = c;
+    __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
     lib_jump();
 }
 
+static void catch_fatal_line(const char* s) { fputs(s, stderr); }
+
+/* A panic `isolate` would catch, but that holds a lock of the runtime's: it ends the program, with
+ * its text written from what was kept, which takes no lock. */
+static CX_COLD void catch_fatal_end(void) {
+    panic_capture* c = panic_cap;
+    panic_cap = 0;
+    take_exit();
+    if (!out_held) flush_out();
+    fprintf(stderr, "panic at %s: %s\n", c->at, c->message);
+    ctx_lines(catch_fatal_line, &c->context);
+    fputs(c->trace, stderr);
+    fflush(stderr);
+    _Exit(101);
+}
+
 /* Runs `run(args)`, coming back here if it panics: 1 if it returned, 0 if it panicked. */
-static int lib_run(const char* name, void (*run)(void*), void* args) {
+static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
     lib_catch k;
     k.outer = lib_top;
+    k.kind = kind;
     k.name = name;
     k.fmt_to = fmt_to;
     k.to_stderr = to_stderr;
@@ -4523,16 +4816,33 @@ static int lib_run(const char* name, void (*run)(void*), void* args) {
     k.par_depth = par_depth;
     k.par_owner = par_owner;
     k.par_ending = par_ending;
+    k.crit = cx_crit_depth;
     k.par_cur = par_cur;
     k.par_chunk = par_chunk;
     k.par_home = par_home;
     k.par_taken = par_taken;
     k.par_slot = par_slot;
+#ifdef CX_STATICLIB
     k.run = lib_my_run;
+#endif
     k.ctx_outer = my_ctx.outer;
     k.ctx_outer_depth = my_ctx.outer_depth;
     k.ctx_depth = my_ctx.depth;
     if (LIB_SETJMP(k.jb)) {
+        /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
+         * catches the next overflow is put back. */
+        if (catch_signal) {
+            catch_signal = 0;
+#ifdef _WIN32
+            _resetstkoflw();
+#else
+            sigset_t s;
+            sigemptyset(&s);
+            sigaddset(&s, SIGSEGV);
+            sigaddset(&s, SIGBUS);
+            pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+#endif
+        }
         my_ctx.outer = k.ctx_outer;
         my_ctx.outer_depth = k.ctx_outer_depth;
         my_ctx.depth = k.ctx_depth;
@@ -4544,12 +4854,15 @@ static int lib_run(const char* name, void (*run)(void*), void* args) {
         par_depth = k.par_depth;
         par_owner = k.par_owner;
         par_ending = k.par_ending;
+        cx_crit_depth = k.crit;
         par_cur = k.par_cur;
         par_chunk = k.par_chunk;
         par_home = k.par_home;
         par_taken = k.par_taken;
         par_slot = k.par_slot;
+#ifdef CX_STATICLIB
         lib_my_run = k.run;
+#endif
         return 0;
     }
     lib_top = &k;
@@ -4558,6 +4871,32 @@ static int lib_run(const char* name, void (*run)(void*), void* args) {
     return 1;
 }
 
+cx_bool cx_isolate(void (*run)(void*), void* arg) { return (cx_bool)lib_run(CATCH_ISOLATE, NULL, run, arg); }
+
+/* Declared by std/panic.calx: the panic `isolate` last caught on this thread, by `part`, as the
+ * hook's is (`cx_panic_got`): 0 its message, 1 where it was, 2 its trace, 3 the thread's name. Its
+ * context is `src` 2 of `cx_panic_context_count` and the rest. */
+const cx_u8* cx_panic_caught(cx_u32 part) {
+    panic_capture* c = catch_caught;
+    if (!c) return (const cx_u8*)"";
+    switch (part) {
+    case 0: return (const cx_u8*)c->message;
+    case 1: return (const cx_u8*)c->at;
+    case 2: return (const cx_u8*)c->trace;
+    default: return (const cx_u8*)c->thread;
+    }
+}
+
+cx_usize cx_panic_caught_len(cx_u32 part) { return strlen((const char*)cx_panic_caught(part)); }
+
+void cx_panic_caught_done(void) {
+    free(catch_caught);
+    catch_caught = 0;
+}
+
+static const ctx_list* catch_context(void) { return catch_caught ? &catch_caught->context : 0; }
+
+#ifdef CX_STATICLIB
 int cx_staticlib_call(const char* name, void (*run)(void*), void* args) {
     int state = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(state != 1, 0)) {
@@ -4567,7 +4906,7 @@ int cx_staticlib_call(const char* name, void (*run)(void*), void* args) {
     }
     cx_u32 was = lib_my_run;
     lib_my_run = __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE);
-    int ok = lib_run(name, run, args);
+    int ok = lib_run(CATCH_LIBRARY, name, run, args);
     lib_my_run = was;
     return ok;
 }
@@ -4578,7 +4917,7 @@ cx_u32 cx_staticlib_run_now(void) { return lib_my_run ? lib_my_run : __atomic_lo
 
 void cx_staticlib_thread(void (*run)(void*), void* task, cx_u32 run_of) {
     lib_my_run = run_of;
-    (void)lib_run(NULL, run, task);
+    (void)lib_run(CATCH_LIBRARY, NULL, run, task);
     lib_my_run = 0;
 }
 
@@ -4587,11 +4926,12 @@ int cx_staticlib_told(void) {
     cx_u32 run = lib_my_run ? lib_my_run : __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE);
     return run <= __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST);
 }
+#endif
 
 /* After a panic in `p`'s top job, whose open word was `w`, on its owner, once the chunks before
  * the first one that panicked, `first`, have run and their output is written: waits for every
- * worker to leave the job, so the pool is ready for the next loop, then gives the host the panic,
- * with the frames outside the loop. */
+ * worker to leave the job, so the pool is ready for the next loop, then gives the panic, with the
+ * frames outside the loop, to the point outside it. */
 static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first) {
     par_nudge(p);
     for (cx_usize k = 0; k < p->started; k++) {
@@ -4613,6 +4953,10 @@ static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first) {
     lib_finish();
 }
 
+/* A thread's turn helping the inner job `j`, as `par_help_once` takes it. */
+static void lib_help_turn(void* j) { (void)par_claim((par_job*)j, 0, 0); }
+
+#ifdef CX_STATICLIB
 /* The host's: its hook, which may be null, for every panic from now on. */
 void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx) {
     lib_lock_take();
@@ -4729,6 +5073,7 @@ static void par_setup(par_pool* p, par_job* j, cx_u64 base, cx_u64 n, par_body b
     j->chunk = chunk;
     j->chunks = chunks;
     j->panic = PAR_NONE;
+    j->caught = catch_job();
     j->cap_chunk = PAR_NONE;
     j->ctx_owner = &my_ctx;
     j->ctx_depth = my_ctx.depth;

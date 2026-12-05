@@ -1,11 +1,11 @@
 ---
 title: std.panic
-description: What a thread was doing when it panicked, from frames it pushes around its work, and a program's panic hook, on a thread of its own, which runs before the program ends, as Python's sys.excepthook and faulthandler do, crashes such as SIGSEGV included.
+description: What a thread was doing when it panicked, a hook that runs at a panic or crash, and isolate, which catches a panic where nothing outside could be changed.
 ---
 
 # `std.panic`
 
-A [panic](../reference/printing.md#panics) says where the program was, and its trace which calls got there, but not what the code was working on: which entity, which chunk, which request. A thread says that by pushing a frame of context before a unit of work and popping it after, and a panic prints the frames after its message. A program can also give `on_panic` a hook, which runs on a thread of its own when the program first panics, before it ends, to write a crash report and let threads that save files finish what they were given (CLX-533, CLX-534).
+A [panic](../reference/printing.md#panics) says where the program was, and its trace which calls got there, but not what the code was working on: which entity, which chunk, which request. A thread says that by pushing a frame of context before a unit of work and popping it after, and a panic prints the frames after its message. A program can also give `on_panic` a hook, which runs on a thread of its own when the program first panics, before it ends, to write a crash report and let threads that save files finish what they were given (CLX-533, CLX-534). And `isolate` catches a panic around code that can't change anything outside it, and gives it back as an error ([below](#catching-a-panic), CLX-535).
 
 `panic` is a built-in name, so the module's items are imported by name, as `import std.panic.{push_context, pop_context}`.
 
@@ -55,7 +55,10 @@ while: ticking the overworld
 | `Context` | A frame: `what: String` and `values: List<i64>`. It shows as a panic prints it, `entity 8 1` |
 | `on_panic(hook: own H, deadline_ms: u32 = 5000)` | Gives the program `hook`, of a type that implements `PanicHook`, which runs when it first panics ([below](#the-hook)). Needs `unsafe`. A second call panics |
 | `interface PanicHook { fn run(own self, p: Panic) }` | What a hook does. `run` owns the hook |
-| `Panic` | What the hook is given: `message`, `location`, `trace`, `thread` and `context` ([below](#what-the-hook-is-given)). It shows as the program printed it |
+| `Panic` | What the hook is given, and `isolate`'s error: `message`, `location`, `trace`, `thread` and `context` ([below](#what-the-hook-is-given)). It shows as the program printed it |
+| `isolate(f: F) -> O ! Panic` | Runs `f`, a closure that only reads what it captures, or a function, and gives its panic back as an error ([below](#catching-a-panic)) |
+| `isolate_owned(input: own T, f: fn(own T) -> O) -> O ! Panic` | Runs `f(input)`, which owns `input` from then on, the same way |
+| `isolate_unsafe(f: F) -> O ! Panic` | As `isolate`, for a closure that uses `unsafe`. Needs `unsafe` |
 | `set_name(to: str)`, `name() -> String` | In [`std.thread`](thread.md): this thread's name, which a panic gives the hook |
 
 ## Context
@@ -169,6 +172,98 @@ On Windows, an exception nothing handles, such as `EXCEPTION_ACCESS_VIOLATION`, 
 
 A crash is written with what's safe to call in a signal handler, as `panic at <signal>: SIGSEGV, a bad memory access at 0x10` and the thread's frames. Its trace is read the way a panic's is, which isn't safe there, so if that hangs, the deadline ends the program without the hook. Without a hook, these end the program as they always have.
 
+## Catching a panic
+
+A panic is a bug, and it ends the program ([panics](../reference/printing.md#panics)). Calx has no unwinding, so the calls that panicked can leave a value half changed, and dropping it later could free memory twice. That's why a general `catch` isn't sound in Calx. `isolate` catches a panic where it is: around code that can't have changed anything outside it. The code's own values are left as they are, never dropped, and the call gives the panic back as an error, so the program goes on. It's what Python's `try: ... except Exception:` does around a parser of untrusted input.
+
+```calx
+import std.panic.{isolate, isolate_owned}
+
+// A parser that trusts its input's first byte, as a bug would.
+fn total(bytes: own List<u8>) -> u64 {
+    var sum: u64 = 0
+    for i in 1..usize(bytes[0]) + 1 {
+        sum += u64(bytes[i])
+    }
+    return sum
+}
+
+fn main() {
+    let packet: List<u8> = [5, 1, 2]
+    match isolate_owned(packet, total) {
+        ok(n) => println("total {n}"),
+        err(p) => println("bad packet: {p.message}"),    // out: bad packet: index 3 is out of bounds for length 3
+    }
+    let next: List<u8> = [2, 1, 2]
+    println("{isolate_owned(next, total)!}")    // out: 3
+
+    let names: List<String> = ["ann", "bob"]
+    let at: usize = 4
+    if let err(p) = isolate(|| names[at].len()) {
+        println(p.message)    // out: index 4 is out of bounds for length 2
+    }
+}
+```
+
+| Function | Runs |
+| --- | --- |
+| `isolate(f)` | `f`, a closure that only reads what it captures, or a function, with no arguments. Gives `O ! Panic`, where `O` is what `f` gives back |
+| `isolate_owned(input, f)` | `f(input)`, where `f` is a function that takes `input` with `own`. `input` is `f`'s from then on, whether it returns or panics |
+| `isolate_unsafe(f)` | As `isolate`, for a closure that uses `unsafe`. It's an `unsafe fn`, so it's called in `unsafe` |
+
+The error is the same `Panic` a [hook](#what-the-hook-is-given) is given: `message`, `location` (`<stack>` for a stack that overflowed), `trace`, `thread`, and `context`, the frames the thread had when it panicked, the innermost first. The frames pushed inside the call are popped as it gives the error back, so the thread's context is as it was before the call. It shows as the program would have printed the panic.
+
+### What it refuses
+
+The code inside can only change what it made, or what it was given to own. The checker sees to it:
+
+- A closure given to `isolate` can't change or move what it captures, as any closure passed to an `Fn` bound can't ([closures](../reference/closures.md#captures)). One that tries is an error that says to build the value in the closure and give it back, or to move it in with `isolate_owned`.
+- It can't use `unsafe`, whose pointers could change anything, even inside an `unsafe` block around the call. `isolate_unsafe` takes one that does: calling it says that the unsafe code leaves what it changes whole wherever it could panic.
+- `isolate_owned` takes a function, not a closure, since a closure's parameters are only read.
+- A function given to either, such as `isolate(parse_all)`, is safe code, so whatever it changes is its own, or what it was given. One that uses `unsafe` inside must leave what it changes whole wherever it could panic, as it must for a caller in safe code to use it at all.
+
+```calx
+import std.panic.{isolate}
+
+fn main() {
+    var seen = 0
+    let n = isolate(|| {
+        seen += 1    // error: a closure given to `isolate` can't change `seen`, which is outside it
+        seen
+    })!
+    println("{n}")
+}
+```
+
+### What it doesn't catch
+
+These end the program as they would without `isolate`:
+
+- **A panic with one of the runtime's locks held**, such as its allocator's or a queue's. The lock would stay held, and the next thread to take it would wait for good. Only running out of memory inside the runtime can panic there.
+- **A stack that overflows outside code compiled from Calx**, such as in the runtime's C, a C library's, or the system's, where a lock may be held or the runtime's own state half changed. One that overflows in Calx code is caught, as many times as it happens. A parser that recurses on what it reads should still limit its depth, since where the stack runs out isn't up to it.
+- **A panic while a panic is being written**, as in a `Display` that panics inside a panic's message.
+
+### What it leaves
+
+- What the code inside allocated, and the input `isolate_owned` gave it, stay allocated, since dropping a value a panic left half written isn't safe. A caught panic is still a bug, so this is bounded: a program that catches one on every packet should count them and stop after a few. A debug build doesn't check for leaks at the end once `isolate` has caught a panic.
+- What was written to a file, a socket or standard output stays written.
+- A `Sender` the input held is never dropped, so its queue's receivers never see it close. Code that's isolated gives back results rather than sending them.
+
+### Threads and loops
+
+- `isolate` catches the panics of the thread it's called on, on any thread, a thread `Thread.spawn` started too.
+- A `parallel for` inside gives its panic back to `isolate` once the iterations before it have run, as it does to a program outside, and the loop's threads are ready for the next loop. An `isolate` inside an iteration catches that iteration's panic alone, and the loop goes on.
+- Calls nest: a panic comes back to the innermost `isolate` around it.
+- In a [static library](../reference/embedding.md#panics), a panic `isolate` catches doesn't stop the library or reach the host's hook.
+
+### Cost
+
+A call costs a `setjmp` and a few stores, tens of nanoseconds, so it suits a packet, a job or a command, not each element of a big loop.
+
+### In C
+
+The compiler writes each instance of `isolate`, `isolate_owned` and `isolate_unsafe` itself. What it's given goes into a struct on the stack, and a function of its own calls the closure or the function and keeps what it gives back there. The runtime's `cx_isolate` runs that function after a `setjmp`, with the thread's runtime state saved: what it's printing into, its `parallel for` bookkeeping, and how many of the runtime's locks it holds. A panic inside writes its text into a buffer instead of standard error, puts the state back and `longjmp`s to it, and the instance builds the `Panic` from the buffer. A stack that overflowed comes back from its signal handler, whose signal is unblocked then, and on Windows the page that catches the next overflow is put back with `_resetstkoflw`. Whether the overflow was in Calx code is read from the line tables a panic's trace reads, at the faulting instruction. The static library's catch around each `@export_c` call is the same machinery ([embedding](../reference/embedding.md#panics)).
+
 ## In other languages
 
 | | Calx |
@@ -178,3 +273,5 @@ A crash is written with what's safe to call in a signal handler, as `panic at <s
 | Rust's `std::panic::set_hook` | `on_panic`, but the hook runs on its own thread, and the program ends after it, since Calx doesn't unwind |
 | Java's `Thread.setDefaultUncaughtExceptionHandler` | `on_panic`, but the thread that panicked never goes on |
 | Python's `contextvars`, or a log's `MDC` read in a handler | `push_context` and `pop_context`, which a panic prints and the hook is given |
+| Python's `try: ... except Exception:` around a parser | `isolate` or `isolate_owned`, only around code that can't change anything outside it |
+| Rust's `std::panic::catch_unwind` | `isolate`, which needs no `UnwindSafe`: the checker sees that nothing outside can be half changed, and what was made inside is left allocated, since nothing unwinds |
