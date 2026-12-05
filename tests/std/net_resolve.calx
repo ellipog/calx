@@ -1,0 +1,56 @@
+// std.net's `resolve`, as Python's `socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)` looks a
+// name up: an address is itself, each address comes once, IPv4 written as IPv6 is IPv4, and a name
+// nobody knows, or a host that isn't one, is `BadAddress` (CLX-497).
+import std.net.{Ip, NetError, Event, Net, resolve}
+
+fn shown(host: String) -> String {
+    return match resolve(host) {
+        ok(list) => list.map(|a| a.to_string()).join(" "),
+        err(e) => "{e}",
+    }
+}
+
+fn main() {
+    println(shown("127.0.0.1"))    // out: 127.0.0.1
+    println(shown("::1"))    // out: ::1
+    println(shown("::ffff:10.1.2.3"))    // out: 10.1.2.3
+    // The hosts file has localhost, as loopback, and every address it gives is there once.
+    let local = resolve("localhost")!
+    var once = true
+    for (i, a) in local.enumerate() {
+        for b in local[i + 1..] {
+            if a == b {
+                once = false
+            }
+        }
+    }
+    println("{local.len() > 0} {local.all(|a| a.is_loopback())} {once}")    // out: true true true
+    println(shown("no-such-host.invalid"))    // out: not an address, or no name server knows the host
+    println(shown(""))    // out: not an address, or no name server knows the host
+    println(shown("not a host"))    // out: not an address, or no name server knows the host
+    match resolve("bad host") {
+        ok(_) => println("found"),
+        err(e) => println("{e == NetError.BadAddress}"),    // out: true
+    }
+    // What it gives is what a connection to it reaches.
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let ip = resolve("127.0.0.1")![0]
+    _ = net.connect(ip.to_string(), port)!
+    var events = List<Event>()
+    var reached = false
+    while not reached {
+        net.poll(1000, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => {
+                    if let a = net.peer(c) {
+                        println("{a.ip == Ip.V4([127, 0, 0, 1])}")    // out: true
+                    }
+                    reached = true
+                }
+                _ => {}
+            }
+        }
+    }
+}

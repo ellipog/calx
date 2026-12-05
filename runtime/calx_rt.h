@@ -1155,6 +1155,8 @@ CX_FN(void, cx_net_udp_close, (cx_u64 h, cx_u32 id));
 CX_FN(cx_i64, cx_net_interfaces, (void));
 CX_FN(void, cx_net_interfaces_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_net_host_name, (cx_u8* to, cx_usize cap));
+CX_FN(cx_i64, cx_net_resolve, (const cx_u8* host, cx_usize len));
+CX_FN(void, cx_net_resolve_copy, (cx_u8* to));
 /* Sockets handed to another process, on Linux and macOS (CLX-527). */
 CX_FN(cx_i64, cx_net_socket, (cx_u64 h, cx_u32 id));
 CX_FN(cx_i64, cx_net_listen_socket, (cx_u64 h, cx_u16 port));
