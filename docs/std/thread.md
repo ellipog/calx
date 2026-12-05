@@ -56,13 +56,15 @@ A thread runs a task: a value whose type implements `Task`, which moves to the n
 | `Thread.spawn(task)` | Starts a thread that runs `task.run()`, and gives its `Thread`. Needs `unsafe`. The task's type must be `Send` |
 | `t.join()` | Waits for the thread to end, and uses `t` up |
 | `sleep(ns)` | Waits `ns` nanoseconds, or a little longer. Needs `unsafe` |
+| `set_name(to: str)` | Names this thread, as a [panic's hook](panic.md#what-the-hook-is-given) is told it, and as debuggers and `top -H` show it, as far as the system keeps: 15 bytes on Linux. Its first 31 bytes are kept. Panics inside a `parallel for` |
+| `name() -> String` | This thread's name: what `set_name` gave it, `main`, `thread 2` for the second thread `Thread.spawn` started, or `worker 3` for one of `parallel for`'s. Empty on a thread C started. Panics inside a `parallel for` |
 | `stopping()` | Whether the [static library](../reference/embedding.md#panics) the thread works for has stopped, by a panic or its host's `calx_shutdown`, since the thread started. Always `false` in a program. Needs `unsafe`, and can't be asked inside a `parallel for` |
 
 Every thread's stack is 8 MiB, the main thread's too, on every system, so a program recurses as deep on Windows, Linux and macOS, and on any of its threads (D135). It's address space: memory is taken only as the stack grows into it. A call that would go past the end [panics](../reference/printing.md#panics), at `<stack>`, as any other bug does.
 
 A `Thread` that's dropped without `join()` carries on by itself, and ends with the program if it hasn't ended before. Memory such a thread still holds when the program ends isn't reported as a leak, since it's still in use.
 
-A panic on any thread ends the whole program, as one on the main thread does. Its message and [stack trace](../reference/printing.md#stack-traces) are the panicking thread's, and everything printed before it is written first. Lines printed from different threads never mix: each `println` is written whole.
+A panic on any thread ends the whole program, as one on the main thread does. Its message and [stack trace](../reference/printing.md#stack-traces) are the panicking thread's, and everything printed before it is written first. Lines printed from different threads never mix: each `println` is written whole. A program with a [panic hook](panic.md#the-hook) runs it first, on a thread of its own, while the thread that panicked stops and the others keep running.
 
 In a [static library](../reference/embedding.md#panics), a panic goes to the host instead, and ends only the thread it happened on, which `join` then sees end. It stops the library, and its other threads are told: `wait` and `wait_for` give `none` from then on, so a service's loop ends, and `stopping()` turns `true`, for a thread that loops on something else to ask between turns (CLX-407).
 

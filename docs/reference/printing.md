@@ -126,6 +126,11 @@ fn main() {
 }
 ```
 
+Calx can't catch a panic, and doesn't unwind: what the code that panicked was changing stays as it was. Two things in [`std.panic`](../std/panic.md) help after one (CLX-533, CLX-534):
+
+- **Context.** A thread pushes a frame around a unit of work, as `push_context_values("entity", [id])`, and pops it after. A panic prints the thread's frames after its message, a `while:` line each, the innermost first, before the trace.
+- **A hook.** `on_panic(hook)` gives the program a hook that runs on a thread of its own at the first panic, or a crash such as SIGSEGV, before the program ends, while the other threads keep running, so it can write a crash report and let a thread that saves files finish. The thread that panicked stops where it is, and the program ends when the hook does, or at its time limit.
+
 `panic(...)` never returns, so code after it is unreachable, and it fits wherever a value is needed:
 
 ```calx

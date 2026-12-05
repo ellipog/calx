@@ -1,0 +1,223 @@
+/// What a panic says about the work it stopped, and a hook that runs when a program panics, as
+/// Python's `sys.excepthook` and `faulthandler` do.
+///
+/// `panic` is a built-in name, so the module's items are imported by name:
+/// `import std.panic.{push_context, pop_context}`.
+///
+/// A thread's context is a stack of frames it pushes before a unit of work, such as one entity's
+/// tick, and pops after it. Each is a short text and up to four numbers, copied into memory the
+/// thread already has, so pushing one is a few stores, cheap enough for every entity of every
+/// tick. A panic prints them after its message, innermost first, as `while: entity 7 12`, and
+/// gives them to the hook.
+///
+/// `on_panic` gives the program a hook: a value it moves to a thread of its own, which waits for
+/// the first panic on any thread, or a crash such as SIGSEGV, and runs then, before the program
+/// ends. The thread that panicked stops where it is, and nothing it was changing is read again,
+/// since Calx doesn't unwind. The other threads keep running, so the hook can let a thread that
+/// writes files finish what it was given. The hook has a time limit, after which the program ends
+/// anyway.
+module std.panic
+
+import std.text.utf8
+import std.thread.{Task}
+
+extern "C" {
+    fn cx_panic_push(text: *const u8, len: usize, values: u32, a: i64, b: i64, c: i64, d: i64)
+    fn cx_panic_pop() -> bool
+    fn cx_panic_context_count(src: u32) -> usize
+    fn cx_panic_context_more(src: u32) -> usize
+    fn cx_panic_context_text(src: u32, i: usize) -> *const u8
+    fn cx_panic_context_text_len(src: u32, i: usize) -> usize
+    fn cx_panic_context_values(src: u32, i: usize) -> u32
+    fn cx_panic_context_value(src: u32, i: usize, k: u32) -> i64
+    fn cx_panic_hook_arm(deadline_ms: u32)
+    fn cx_panic_hook_wait() -> bool
+    fn cx_panic_hook_done()
+    fn cx_panic_got(part: u32) -> *const u8
+    fn cx_panic_got_len(part: u32) -> usize
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// One frame of a thread's context: the text `push_context` was given, cut to 64 bytes, and its
+/// numbers.
+pub struct Context {
+    pub what: String,
+    pub values: List<i64>,
+}
+
+/// As a panic prints it: the text, then each number after a space, as `entity 7 12`.
+impl Display for Context {
+    fn show(self) {
+        print(self.what)
+        for i in 0..self.values.len() {
+            if i > 0 or not self.what.is_empty() {
+                print(" ")
+            }
+            print("{self.values[i]}")
+        }
+    }
+}
+
+/// A panic, as the hook is given it.
+pub struct Panic {
+    /// What went wrong, as `index 5 is out of bounds for length 3`. For a crash, the signal and
+    /// what it means, as `SIGSEGV, a bad memory access at 0x10`.
+    pub message: String,
+    /// Where: `file.calx:line:column`, or a part of the runtime in angle brackets, as `<stack>`
+    /// for a stack that overflowed, and `<signal>` for a crash.
+    pub location: String,
+    /// The calls that led there, innermost first, a line each, as `\tat game.tick(game.calx:12)`.
+    pub trace: String,
+    /// The name of the thread that panicked: `main`, `thread 2` for the second thread
+    /// `Thread.spawn` started, `worker 3` for one of `parallel for`'s, or what
+    /// std.thread's `set_name` named it.
+    pub thread: String,
+    /// The thread's context when it panicked, innermost first. Inside a `parallel for`, the
+    /// iteration's own frames come first, then those the loop's thread had as the loop started.
+    pub context: List<Context>,
+}
+
+/// As the program printed it: `panic at LOCATION: MESSAGE`, the context's lines, then the trace.
+impl Display for Panic {
+    fn show(self) {
+        println("panic at {self.location}: {self.message}")
+        for c in self.context {
+            println("while: {c}")
+        }
+        print(self.trace)
+    }
+}
+
+/// Pushes a frame of context, `what`, onto this thread's stack, until `pop_context`: it says
+/// what the thread is doing, as `"loading chunk -3 7"`. Only its first 64 bytes are kept, and
+/// only the 16 innermost frames, though deeper ones are counted.
+pub fn push_context(what: str) {
+    unsafe {
+        cx_panic_push(what.as_ptr(), what.len(), 0, 0, 0, 0, 0)
+    }
+}
+
+/// Pushes a frame of context, `what` and up to 4 numbers, as
+/// `push_context_values("entity", [level, uuid_hi, uuid_lo, pos])`, which a hook can read back
+/// as numbers. Panics with more than 4.
+@track_caller
+pub fn push_context_values<const N: usize>(what: str, values: [i64; N]) {
+    if N > 4 {
+        panic("a frame of context holds up to 4 numbers, not {N}")
+    }
+    var v: [i64; 4] = [0; 4]
+    for i in 0..N {
+        v[i] = values[i]
+    }
+    unsafe {
+        cx_panic_push(what.as_ptr(), what.len(), u32.wrap(N), v[0], v[1], v[2], v[3])
+    }
+}
+
+/// Pops the innermost frame of this thread's context. Panics if there's none.
+@track_caller
+pub fn pop_context() {
+    if not unsafe { cx_panic_pop() } {
+        panic("`pop_context` with no context pushed")
+    }
+}
+
+// The context of `src`: 0 this thread's, 1 the panic's the hook is given.
+fn frames(src: u32) -> List<Context> {
+    var out = List<Context>()
+    let n = unsafe { cx_panic_context_count(src) }
+    for i in 0..n {
+        let len = unsafe { cx_panic_context_text_len(src, i) }
+        var bytes = List<u8>()
+        if len > 0 {
+            unsafe {
+                bytes.reserve(len)
+                _ = memcpy(bytes.as_mut_ptr(), cx_panic_context_text(src, i), len)
+                bytes.set_len(len)
+            }
+        }
+        var values = List<i64>()
+        let k = unsafe { cx_panic_context_values(src, i) }
+        for j in 0..k {
+            values.push(unsafe { cx_panic_context_value(src, i, j) })
+        }
+        out.push(Context { what: utf8.decode_lossy_unicode(bytes, 0, len), values: values })
+    }
+    let more = unsafe { cx_panic_context_more(src) }
+    if more > 0 {
+        out.push(Context { what: "({more} more)", values: [] })
+    }
+    return out
+}
+
+/// This thread's context now, innermost first, as a panic here would give it.
+pub fn context() -> List<Context> {
+    return frames(0)
+}
+
+/// What a program runs when it panics. `run` is given the panic, and owns the hook, so it can
+/// use only what the hook holds: the program's other threads can't be reached but through
+/// queues and the files it writes.
+pub interface PanicHook {
+    fn run(own self, p: Panic)
+}
+
+// The text of part `part` of the panic the hook is given.
+fn got(part: u32) -> String {
+    let len = unsafe { cx_panic_got_len(part) }
+    var bytes = List<u8>()
+    if len > 0 {
+        unsafe {
+            bytes.reserve(len)
+            _ = memcpy(bytes.as_mut_ptr(), cx_panic_got(part), len)
+            bytes.set_len(len)
+        }
+    }
+    return utf8.decode_lossy_unicode(bytes, 0, len)
+}
+
+struct HookThread<H> {
+    hook: H,
+}
+
+impl<H: PanicHook + Send> Task for HookThread<H> {
+    fn run(own self) {
+        if not unsafe { cx_panic_hook_wait() } {
+            return
+        }
+        let p = Panic { message: got(0), location: got(1), trace: got(2), thread: got(3), context: frames(1) }
+        self.hook.run(p)
+        unsafe {
+            cx_panic_hook_done()
+        }
+    }
+}
+
+/// Gives the program `hook`, which runs on a thread of its own when the program first panics, on
+/// any thread, before it ends. It's for writing a crash report and letting threads that write
+/// files finish the work they were given. Call it once, early in `main`; a second call panics.
+///
+/// - The panic is written to standard error, as without a hook. Then the thread that panicked
+///   stops where it is, for good, and the hook's thread runs `hook.run(p)`.
+/// - The program's other threads keep running. One that panics too is written and stops.
+///   Returning from `main` waits for the hook.
+/// - The program ends when the hook returns, with status 101, or when it calls
+///   `std.process.exit`, with that status. A panic in the hook ends it at once.
+/// - If the hook hasn't ended the program `deadline_ms` milliseconds after the panic, the program
+///   ends then, with 101, whatever the hook is doing.
+/// - SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, as from C code that crashes or calls `abort`,
+///   go to the hook the same way, with `location` `<signal>`. On Windows, so do an exception
+///   nothing handles, such as an access violation, and `abort`.
+///
+/// The hook must use only what it owns. The thread that panicked may have been changing any value
+/// it could reach, so a value it shares with the hook, through a `Shared` or a pointer, may be half
+/// changed, and a lock it held stays held. After a crash, memory itself may be damaged, so the hook
+/// does what it can, and the time limit ends the program if it can't.
+///
+/// Starting a thread depends on timing, so it's `unsafe`, as `Thread.spawn` is.
+pub unsafe fn on_panic<H: PanicHook + Send>(hook: own H, deadline_ms: u32 = 5000) {
+    unsafe {
+        cx_panic_hook_arm(deadline_ms)
+        _ = Thread.spawn(HookThread { hook: hook })
+    }
+}

@@ -214,12 +214,13 @@ Built: `Arena`, whose lists take memory from its chunks and are freed all at onc
 
 ## Panics
 
-What a panic does in a plain program is built, its stack trace too: see [Printing and panics](reference/printing.md#panics). The rest of this section isn't.
+Built: what a panic does in a plain program, its stack trace, a static library's panics coming back to its host ([Printing and panics](reference/printing.md#panics), [embedding](reference/embedding.md#panics)), and [`std.panic`](std/panic.md): the context a thread pushes around its work, which a panic prints, and a program's hook, which runs on a thread of its own at the first panic or crash, before the program ends (CLX-533, CLX-534). The rest of this section isn't.
 
 - A panic is an unrecoverable bug: a failed bounds check, a division by zero, `opt!` on `none`, `map[h]` on a stale handle, or `panic("message")`.
-- Calx can't catch a panic. Expected failures are errors (`! E`).
+- Calx can't catch a panic, and doesn't unwind. Expected failures are errors (`! E`).
+- **A program's hook** owns what it uses, and the thread that panicked stops for good, so the hook can't read what that thread was half way through changing. The other threads keep running, so the hook can let a thread that saves files finish what it was given. SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, and on Windows an unhandled exception and `abort`, go to the hook too. The program ends when the hook does, or at its time limit.
 - **In a plugin instance:** the panic unwinds to the host's dispatch point, which stops that instance and frees its heap. The region keeps ticking. A plugin that keeps panicking is disabled (D25). Native plugins unwind with a saved jump point at each dispatch, and no destructors are needed because all of the instance's memory is in its heap. WASM traps.
-- **In Calcite core:** the runtime writes a crash report with the Calx stack trace ([stack traces](reference/printing.md#stack-traces)), then saves and stops, as vanilla does.
+- **In Calcite core:** a panic goes to Calcite's hook, which writes a crash report with the Calx stack trace ([stack traces](reference/printing.md#stack-traces)) and the context's entity or block, and lets the threads that save finish what they were given. Nothing the panicking thread may have been changing is saved.
 - **Tick budgets** for plugins use the same path: a handler over budget is stopped like a panic (`P7.3`).
 
 ## Strings

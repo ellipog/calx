@@ -1,0 +1,263 @@
+// std.panic's context and hook, each case in a copy of this program, whose standard error and
+// output the test reads: the context's lines in a panic without a hook, inside a `parallel for`,
+// a crash (SIGSEGV, or an access violation on Windows) and `abort` from C going to the hook, a
+// hook that calls `exit`, a panic in the hook, a hook that runs past its time, `main` returning
+// while the hook runs, and a thread's name.
+import std.env.{args}
+import std.panic.{Panic, PanicHook, on_panic, pop_context, push_context, push_context_values}
+import std.process.{Command, current_exe, exit}
+import std.thread
+import std.thread.{Task}
+
+extern "C" {
+    fn abort()
+}
+
+// What the hook says, on standard output.
+struct Teller {
+    then: u8,
+    held: List<i64>,
+}
+
+impl PanicHook for Teller {
+    fn run(own self, p: Panic) {
+        var message = p.message.copy()
+        if p.location == "<signal>" and message.contains("a bad memory access at ") {
+            // The address, and on Windows the exception's name, differ by system.
+            message = String("a bad memory access")
+        }
+        let at = if p.location.contains("panic_hook_cases.calx:") { String("the test") } else { p.location.copy() }
+        println("hook: {message}, at {at}, holding {self.held.len()}")
+        println("thread: {p.thread}")
+        for c in p.context {
+            println("while {c}")
+        }
+        if self.then == 1 {
+            exit(3)
+        } else if self.then == 2 {
+            let xs: List<i32> = []
+            println("{xs[0]}")
+        } else if self.then == 3 {
+            loop {
+                unsafe { thread.sleep(1000000000) }
+            }
+        } else if self.then == 4 {
+            unsafe { thread.sleep(300000000) }
+            println("hook done")
+        }
+    }
+}
+
+struct Panicker {
+    what: String,
+}
+
+impl Task for Panicker {
+    fn run(own self) {
+        if self.what == "named" {
+            thread.set_name("saver")
+        }
+        push_context_values("chunk", [-3, 7])
+        if self.what == "segv" {
+            // Far past the end of the address space, by a distance the compiler can't know.
+            let xs: List<i64> = [1, 2]
+            unsafe {
+                let p = xs.as_ptr().add(self.what.len() << 44)
+                println("{p.read()}")
+            }
+        } else if self.what == "abort" {
+            unsafe { abort() }
+        }
+        let xs: List<i32> = [1]
+        println("{xs[self.what.len()]}")
+        pop_context()
+    }
+}
+
+fn child(what: String) {
+    if what == "plain" {
+        push_context("loading the world")
+        push_context("control\tcharacters\nbecome spaces")
+        push_context("a frame of more than sixty-four bytes is cut where a rune starts: ééééé")
+        push_context_values("", [1, -2, 3, -4])
+        let xs: List<i32> = []
+        println("{xs[0]}")
+    } else if what == "deep" {
+        for i in 0..20 {
+            push_context_values("depth", [i64(i)])
+        }
+        panic("deep")
+    } else if what == "parallel" {
+        unsafe { on_panic(Teller { then: 0, held: [1, 2, 3] }) }
+        push_context_values("batch", [9])
+        let n: usize = 64
+        parallel for i in 0..n {
+            push_context_values("item", [i64.wrap(i)])
+            if i == 37 {
+                panic("item {i}")
+            }
+            pop_context()
+        }
+    } else if what == "parallel_plain" {
+        push_context_values("batch", [9])
+        let n: usize = 64
+        parallel for i in 0..n {
+            push_context_values("item", [i64.wrap(i)])
+            if i == 37 {
+                panic("item {i}")
+            }
+            pop_context()
+        }
+    } else if what == "too_many" {
+        push_context_values("five", [1, 2, 3, 4, 5])
+    } else if what == "pop" {
+        pop_context()
+    } else if what == "twice" {
+        unsafe {
+            on_panic(Teller { then: 0, held: [1, 2, 3] })
+            on_panic(Teller { then: 0, held: [1, 2, 3] })
+        }
+    } else if what == "unused" {
+        // A debug build still checks for leaks: the hook's thread drops what it holds and ends.
+        unsafe { on_panic(Teller { then: 0, held: [1, 2, 3] }) }
+        println("ended without a panic")
+    } else {
+        // The cases with a hook, the panic on a thread of its own.
+        let then: u8 = if what == "exit" { 1 } else if what == "hook_panics" { 2 } else if what == "slow" { 3 } else if what == "main_returns" { 4 } else { 0 }
+        unsafe { on_panic(Teller { then: then, held: [1, 2, 3] }, if what == "slow" { 300 } else { 5000 }) }
+        let t = unsafe { Thread.spawn(Panicker { what: what.copy() }) }
+        if what == "main_returns" {
+            unsafe { thread.sleep(100000000) }
+            return
+        }
+        t.join()
+    }
+}
+
+fn run(what: str) {
+    let o = Command.new(current_exe()).arg(what).output()!
+    println("{what}: {o.status}")
+    for line in o.text().lines() {
+        println("  {line}")
+    }
+    for line in o.error_text().lines() {
+        if line.contains("a bad memory access at ") {
+            // SIGSEGV or SIGBUS, or EXCEPTION_ACCESS_VIOLATION on Windows, at an address that
+            // differs by system.
+            println("  ! {line[0..line.find(": ").map(|k| k + 2) ?? 0]}a bad memory access")
+        } else if line.starts_with("while: ") or line.starts_with("calx: ") or line.starts_with("panic at <") {
+            println("  ! {line}")
+        } else if line.starts_with("panic at ") {
+            println("  ! panic: {line[line.find(": ").map(|k| k + 2) ?? 0..]}")
+        }
+    }
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        child(a[0].copy())
+        return
+    }
+    for what in ["plain", "deep", "parallel_plain", "too_many", "pop", "twice", "unused", "worker", "named", "parallel", "segv", "abort", "exit", "hook_panics", "slow", "main_returns"] {
+        run(what)
+    }
+}
+// out: plain: exited with status 101
+// out:   ! panic: index 0 is out of bounds for length 0
+// out:   ! while: 1 -2 3 -4
+// out:   ! while: a frame of more than sixty-four bytes is cut where a rune starts
+// out:   ! while: control characters become spaces
+// out:   ! while: loading the world
+// out: deep: exited with status 101
+// out:   ! panic: deep
+// out:   ! while: depth 15
+// out:   ! while: depth 14
+// out:   ! while: depth 13
+// out:   ! while: depth 12
+// out:   ! while: depth 11
+// out:   ! while: depth 10
+// out:   ! while: depth 9
+// out:   ! while: depth 8
+// out:   ! while: depth 7
+// out:   ! while: depth 6
+// out:   ! while: depth 5
+// out:   ! while: depth 4
+// out:   ! while: depth 3
+// out:   ! while: depth 2
+// out:   ! while: depth 1
+// out:   ! while: depth 0
+// out:   ! while: (4 more)
+// out: parallel_plain: exited with status 101
+// out:   ! panic: item 37
+// out:   ! while: item 37
+// out:   ! while: batch 9
+// out: too_many: exited with status 101
+// out:   ! panic: a frame of context holds up to 4 numbers, not 5
+// out: pop: exited with status 101
+// out:   ! panic: `pop_context` with no context pushed
+// out: twice: exited with status 101
+// out:   hook: `on_panic` was called before, and a program has one hook, at std.panic, holding 3
+// out:   thread: main
+// out:   ! panic: `on_panic` was called before, and a program has one hook
+// out: unused: exited with status 0
+// out:   ended without a panic
+// out: worker: exited with status 101
+// out:   hook: index 6 is out of bounds for length 1, at the test, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic: index 6 is out of bounds for length 1
+// out:   ! while: chunk -3 7
+// out: named: exited with status 101
+// out:   hook: index 5 is out of bounds for length 1, at the test, holding 3
+// out:   thread: saver
+// out:   while chunk -3 7
+// out:   ! panic: index 5 is out of bounds for length 1
+// out:   ! while: chunk -3 7
+// out: parallel: exited with status 101
+// out:   hook: item 37, at the test, holding 3
+// out:   thread: main
+// out:   while item 37
+// out:   while batch 9
+// out:   ! panic: item 37
+// out:   ! while: item 37
+// out:   ! while: batch 9
+// out: segv: exited with status 101
+// out:   hook: a bad memory access, at <signal>, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic at <signal>: a bad memory access
+// out:   ! while: chunk -3 7
+// out: abort: exited with status 101
+// out:   hook: SIGABRT, the program aborted, at <signal>, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic at <signal>: SIGABRT, the program aborted
+// out:   ! while: chunk -3 7
+// out: exit: exited with status 3
+// out:   hook: index 4 is out of bounds for length 1, at the test, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic: index 4 is out of bounds for length 1
+// out:   ! while: chunk -3 7
+// out: hook_panics: exited with status 101
+// out:   hook: index 11 is out of bounds for length 1, at the test, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic: index 11 is out of bounds for length 1
+// out:   ! while: chunk -3 7
+// out:   ! panic: index 0 is out of bounds for length 0
+// out: slow: exited with status 101
+// out:   hook: index 4 is out of bounds for length 1, at the test, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   ! panic: index 4 is out of bounds for length 1
+// out:   ! while: chunk -3 7
+// out:   ! calx: the panic hook didn't end the program within 300 ms
+// out: main_returns: exited with status 101
+// out:   hook: index 12 is out of bounds for length 1, at the test, holding 3
+// out:   thread: thread 2
+// out:   while chunk -3 7
+// out:   hook done
+// out:   ! panic: index 12 is out of bounds for length 1
+// out:   ! while: chunk -3 7

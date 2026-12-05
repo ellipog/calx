@@ -188,6 +188,8 @@ fn main() ! Error {
 | `loop.add_signal_handler(SIGTERM, stop)`, `server.shutdown()` | `net.wake_on_signal()`, or `server.wake_on_signal()` and `server.shutdown()` from [`std.http.server`](../std/http-server.md#stopping-cleanly), whose `next` gives `none` at a signal |
 | `lib = ctypes.CDLL(path)`, `lib.name`, `ctypes.CFUNCTYPE` | `unsafe { CLibrary.open(path) }` from [`std.c`](../std/c.md), `unsafe { lib.symbol(name) }`, and `to_fn<extern "C" fn(...) -> T>()` on the address it gives |
 | pywin32's `win32serviceutil.ServiceFramework` | `service()` from [`std.signal`](../std/signal.md#windows-services), which runs the program as a Windows service, its stop coming as `Terminate` |
+| `sys.excepthook`, `threading.excepthook`, `faulthandler.enable()` | `unsafe { on_panic(hook) }` from [`std.panic`](../std/panic.md), which runs on a thread of its own at the first panic on any thread, or a crash such as SIGSEGV, before the program ends |
+| `contextvars`, or what's being worked on in a log record | `push_context_values("chunk", [x, z])` and `pop_context()` from [`std.panic`](../std/panic.md), which a panic prints after its message |
 
 ```calx
 import std.fs.{temp_dir, write_text, make_dir_all, glob, remove_dir_all}

@@ -1,0 +1,98 @@
+// A panic on a worker thread goes to the program's hook, on a thread of its own. The thread that
+// panicked stops there, and the others keep running: the saver finishes the file it was given
+// after the panic, and the hook waits for it before the program ends with 101.
+
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.panic.{on_panic, Panic, PanicHook, pop_context, push_context, push_context_values}
+import std.thread
+import std.thread.{Task}
+
+enum Save {
+    File(String, String)
+    Barrier(Sender<bool>)
+}
+
+struct Saver {
+    jobs: Receiver<Save>
+}
+
+impl Task for Saver {
+    fn run(own self) {
+        while let job = self.jobs.wait() {
+            match job {
+                Save.File(path, text) => {
+                    // Slow enough that the panic comes first.
+                    unsafe { thread.sleep(200000000) }
+                    write_text(path, text)!
+                },
+                Save.Barrier(done) => {
+                    var d = done
+                    d.send(true)
+                },
+            }
+        }
+    }
+}
+
+struct Keeper {
+    saver: Sender<Save>,
+    file: String,
+    dir: String,
+}
+
+impl PanicHook for Keeper {
+    fn run(own self, p: Panic) {
+        println("hook: {p.message}")
+        println("at panic_hook.calx:70:42 {p.location.ends_with("panic_hook.calx:70:42")} on {p.thread}")
+        for c in p.context {
+            println("while {c} ({c.values.len()} values)")
+        }
+        println("trace starts {p.trace.starts_with("\tat panic_hook.Worker.Task.run(")}")
+        var done = Receiver<bool>()
+        var saver = self.saver
+        saver.send(Save.Barrier(done.sender()))
+        println("saver finished: {done.wait() ?? false}")
+        let text = read_text(self.file)!
+        println("file holds: {text ?? String()}")
+        remove_dir_all(self.dir)!
+    }
+}
+
+struct Worker {
+    cells: List<i32>,
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        push_context("level overworld")
+        for i in 0usize..4 {
+            push_context_values("entity", [i64.wrap(i), -7])
+            println("ticking {self.cells[i]}")    // panic: index 3 is out of bounds for length 3
+            pop_context()
+        }
+        pop_context()
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}/chunk.txt"
+    let jobs = Receiver<Save>()
+    var saver = jobs.sender()
+    _ = unsafe { Thread.spawn(Saver { jobs: jobs }) }
+    unsafe { on_panic(Keeper { saver: saver.copy(), file: file.copy(), dir: dir }) }
+    saver.send(Save.File(file, "region data"))
+    let w = unsafe { Thread.spawn(Worker { cells: [1, 2, 3] }) }
+    w.join()
+    println("never")
+}
+// out: ticking 1
+// out: ticking 2
+// out: ticking 3
+// out: hook: index 3 is out of bounds for length 3
+// out: at panic_hook.calx:70:42 true on thread 3
+// out: while entity 3 -7 (2 values)
+// out: while level overworld (0 values)
+// out: trace starts true
+// out: saver finished: true
+// out: file holds: region data

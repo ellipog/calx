@@ -35,6 +35,35 @@ pub interface Task {
 extern "C" {
     fn cx_thread_sleep(ns: u64)
     fn cx_thread_stopping() -> bool
+    fn cx_thread_set_name(name: *const u8, len: usize)
+    fn cx_thread_name() -> *const u8
+    fn cx_thread_name_len() -> usize
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// Names this thread `to`, as a panic's hook is told ([std.panic](panic.md)), and as debuggers and
+/// `top -H` show it, as far as the system keeps: its first 15 bytes on Linux. Only its first 31
+/// bytes are kept.
+pub fn set_name(to: str) {
+    unsafe {
+        cx_thread_set_name(to.as_ptr(), to.len())
+    }
+}
+
+/// This thread's name: what `set_name` gave it, or `main`, `thread 2` for the second thread
+/// `Thread.spawn` started, or `worker 3` for one that runs `parallel for`'s chunks. Empty on a
+/// thread C started.
+pub fn name() -> String {
+    var bytes = List<u8>()
+    unsafe {
+        let n = cx_thread_name_len()
+        if n > 0 {
+            bytes.reserve(n)
+            _ = memcpy(bytes.as_mut_ptr(), cx_thread_name(), n)
+            bytes.set_len(n)
+        }
+    }
+    return String.from_utf8(bytes)!
 }
 
 /// Whether the static library this thread works for has stopped since the thread started, or
