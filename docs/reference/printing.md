@@ -104,7 +104,7 @@ Standard error isn't buffered. `eprint` and `eprintln` first write out whatever 
 
 ## Panics
 
-A panic is an unrecoverable bug: an index out of bounds, a division by zero, `opt!` on `none`, a failed `assert`, a call deeper than the stack holds, or `panic(...)`. The program writes its output so far, then prints `panic at file:line:column: message` to standard error and exits with status 101.
+A panic is a bug: an index out of bounds, a division by zero, `opt!` on `none`, a failed `assert`, a call deeper than the stack holds, or `panic(...)`. The program writes its output so far, then prints `panic at file:line:column: message` to standard error and exits with status 101.
 
 Every thread's stack is 8 MiB ([std.thread](../std/thread.md), D135). A call that would go past its end panics like the rest, on any thread and in any build. That's no one line's fault, so the place is `<stack>`, and the [trace](#stack-traces) shows the calls that got there:
 
@@ -126,10 +126,11 @@ fn main() {
 }
 ```
 
-Calx can't catch a panic, and doesn't unwind: what the code that panicked was changing stays as it was. Two things in [`std.panic`](../std/panic.md) help after one (CLX-533, CLX-534):
+Calx doesn't unwind: what the code that panicked was changing stays as it was. Three things in [`std.panic`](../std/panic.md) help (CLX-533, CLX-534, CLX-535):
 
 - **Context.** A thread pushes a frame around a unit of work, as `push_context_values("entity", [id])`, and pops it after. A panic prints the thread's frames after its message, a `while:` line each, the innermost first, before the trace.
 - **A hook.** `on_panic(hook)` gives the program a hook that runs on a thread of its own at the first panic, or a crash such as SIGSEGV, before the program ends, while the other threads keep running, so it can write a crash report and let a thread that saves files finish. The thread that panicked stops where it is, and the program ends when the hook does, or at its time limit.
+- **`isolate`.** Around code that can't change anything outside it, a closure that only reads what it captures or a function given what it owns, `isolate` catches a panic and gives it back as an error, with the same message, place, trace, thread and context a hook is given. What the code made is left allocated, never dropped, and the program goes on.
 
 `panic(...)` never returns, so code after it is unreachable, and it fits wherever a value is needed:
 

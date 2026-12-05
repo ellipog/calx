@@ -85,18 +85,19 @@ fn main() {
     }
     // out: true true
     // out: eng_divide(7, 2) gave 3
-    // out: eng_divide(1, 0) gave -1; the hook heard: eng_divide: division by zero, at engine.calx:222:13, while: dividing 1 0
+    // out: eng_index_isolated(5) gave -2, and the library goes on: yes
+    // out: eng_divide(1, 0) gave -1; the hook heard: eng_divide: division by zero, at engine.calx:224:13, while: dividing 1 0
     // out: calx_panicked: division by zero, in eng_divide
     // out: eng_divide(8, 2) gave -1 at once, and eng_send gave -2, as the library has stopped
     // out: worker: its queue gave none after 0 messages, stopping: true
     // out: ticker: the library stopped
     // out: calx_shutdown gave 101
     // out: after calx_init, calx_panicked gives none, and eng_divide(9, 3) gave 3
-    // out: eng_send(crash) gave 0; the hook heard: a thread of the library's: the worker was told to crash, at engine.calx:166:17
+    // out: eng_send(crash) gave 0; the hook heard: a thread of the library's: the worker was told to crash, at engine.calx:168:17
     // out: ticker: the library stopped
     // out: eng_divide(9, 3) gave -1
     // out: calx_shutdown gave 101
-    // out: eng_sum(1000) gave -1; the hook heard: eng_sum: the loop met 700, at engine.calx:246:9, while: item 700, while: summing 1000
+    // out: eng_sum(1000) gave -1; the hook heard: eng_sum: the loop met 700, at engine.calx:248:9, while: item 700, while: summing 1000
     // out: calx_shutdown gave 101
     // out: eng_sum(500) gave 374250
     // out: worker: its queue gave none after 1 messages, stopping: false
@@ -105,22 +106,23 @@ fn main() {
     // out: eng_index(5) gave 0, without a hook
     // out: calx_shutdown gave 101
     // out: 3 panics reached the hook
-    // out: standard error: panic at engine.calx:276:15: index 5 is out of bounds for length 3
+    // out: standard error: panic at engine.calx:278:15: index 5 is out of bounds for length 3
     // out: exited with status 0
     // out: true true
     // out: eng_divide(7, 2) gave 3
-    // out: eng_divide(1, 0) gave -1; the hook heard: eng_divide: division by zero, at engine.calx:222:13, while: dividing 1 0
+    // out: eng_index_isolated(5) gave -2, and the library goes on: yes
+    // out: eng_divide(1, 0) gave -1; the hook heard: eng_divide: division by zero, at engine.calx:224:13, while: dividing 1 0
     // out: calx_panicked: division by zero, in eng_divide
     // out: eng_divide(8, 2) gave -1 at once, and eng_send gave -2, as the library has stopped
     // out: worker: its queue gave none after 0 messages, stopping: true
     // out: ticker: the library stopped
     // out: calx_shutdown gave 101
     // out: after calx_init, calx_panicked gives none, and eng_divide(9, 3) gave 3
-    // out: eng_send(crash) gave 0; the hook heard: a thread of the library's: the worker was told to crash, at engine.calx:166:17
+    // out: eng_send(crash) gave 0; the hook heard: a thread of the library's: the worker was told to crash, at engine.calx:168:17
     // out: ticker: the library stopped
     // out: eng_divide(9, 3) gave -1
     // out: calx_shutdown gave 101
-    // out: eng_sum(1000) gave -1; the hook heard: eng_sum: the loop met 700, at engine.calx:246:9, while: item 700, while: summing 1000
+    // out: eng_sum(1000) gave -1; the hook heard: eng_sum: the loop met 700, at engine.calx:248:9, while: item 700, while: summing 1000
     // out: calx_shutdown gave 101
     // out: eng_sum(500) gave 374250
     // out: worker: its queue gave none after 1 messages, stopping: false
@@ -129,12 +131,12 @@ fn main() {
     // out: eng_index(5) gave 0, without a hook
     // out: calx_shutdown gave 101
     // out: 3 panics reached the hook
-    // out: standard error: panic at engine.calx:276:15: index 5 is out of bounds for length 3
+    // out: standard error: panic at engine.calx:278:15: index 5 is out of bounds for length 3
     // out: exited with status 0
 }
 
 // file: engine.calx
-import std.panic.{pop_context, push_context_values}
+import std.panic.{isolate, pop_context, push_context_values}
 import std.thread
 import std.thread.{Task}
 
@@ -294,6 +296,17 @@ fn eng_stop(engine: *u8) {
     }
 }
 
+/// The `i`th of three numbers, or -2 when `isolate` catches the panic, which leaves the library
+/// running.
+@export_c
+fn eng_index_isolated(i: usize) -> i64 {
+    let xs: List<i64> = [10, 20, 30]
+    match isolate(|| xs[i]) {
+        ok(n) => return n,
+        err(_) => return -2,
+    }
+}
+
 // file: host.c
 #include <stdio.h>
 #include <string.h>
@@ -360,6 +373,9 @@ int main(void) {
     calx_init();
     uint8_t* engine = eng_start(on_event, NULL);
     printf("eng_divide(7, 2) gave %d\n", eng_divide(7, 2));
+    /* A panic `isolate` catches inside a call doesn't stop the library (CLX-535). */
+    long long isolated = (long long)eng_index_isolated(5);
+    printf("eng_index_isolated(5) gave %lld, and the library goes on: %s\n", isolated, calx_panicked() ? "no" : "yes");
     int r = eng_divide(1, 0);
     await(&hooked, "hook");
     printf("eng_divide(1, 0) gave %d; the hook heard: %s\n", r, hook_text);

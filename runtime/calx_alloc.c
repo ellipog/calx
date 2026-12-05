@@ -114,8 +114,14 @@ static int track_on(void) {
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static SRWLOCK track_lock = SRWLOCK_INIT;
-static void track_take(void) { AcquireSRWLockExclusive(&track_lock); }
-static void track_give(void) { ReleaseSRWLockExclusive(&track_lock); }
+static void track_take(void) {
+    AcquireSRWLockExclusive(&track_lock);
+    CX_CRIT_ENTER();
+}
+static void track_give(void) {
+    CX_CRIT_LEAVE();
+    ReleaseSRWLockExclusive(&track_lock);
+}
 
 /* Windows unwinds from the program's tables: clang's x64 frame pointer doesn't point at the one
  * before it. The walk is the runtime's, which on Arm finds each caller as debuggers do. */
@@ -127,8 +133,14 @@ static __attribute__((noinline, disable_tail_calls)) void track_stack(void** at)
 #include <pthread.h>
 #include <stdint.h>
 static pthread_mutex_t track_lock = PTHREAD_MUTEX_INITIALIZER;
-static void track_take(void) { pthread_mutex_lock(&track_lock); }
-static void track_give(void) { pthread_mutex_unlock(&track_lock); }
+static void track_take(void) {
+    pthread_mutex_lock(&track_lock);
+    CX_CRIT_ENTER();
+}
+static void track_give(void) {
+    CX_CRIT_LEAVE();
+    pthread_mutex_unlock(&track_lock);
+}
 
 /* This thread's stack, which the walk below never reads outside of; `track_hi` is 1 if it isn't
  * known, so the walk reads nothing. */
@@ -348,9 +360,14 @@ static void lock(int* l) {
             }
         }
     }
+    /* A panic while it's held can't be caught: the lock would stay held (CLX-535). */
+    CX_CRIT_ENTER();
 }
 
-static void unlock(int* l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+static void unlock(int* l) {
+    CX_CRIT_LEAVE();
+    __atomic_store_n(l, 0, __ATOMIC_RELEASE);
+}
 
 /* --- sizes ------------------------------------------------------------------------------ */
 

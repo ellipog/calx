@@ -16,12 +16,24 @@
 
 #ifdef _WIN32
 static SRWLOCK log_mutex = SRWLOCK_INIT;
-static void log_lock(void) { AcquireSRWLockExclusive(&log_mutex); }
-static void log_unlock(void) { ReleaseSRWLockExclusive(&log_mutex); }
+static void log_lock(void) {
+    AcquireSRWLockExclusive(&log_mutex);
+    CX_CRIT_ENTER();
+}
+static void log_unlock(void) {
+    CX_CRIT_LEAVE();
+    ReleaseSRWLockExclusive(&log_mutex);
+}
 #else
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void log_lock(void) { pthread_mutex_lock(&log_mutex); }
-static void log_unlock(void) { pthread_mutex_unlock(&log_mutex); }
+static void log_lock(void) {
+    pthread_mutex_lock(&log_mutex);
+    CX_CRIT_ENTER();
+}
+static void log_unlock(void) {
+    CX_CRIT_LEAVE();
+    pthread_mutex_unlock(&log_mutex);
+}
 #endif
 
 /* Whether the root logger has been set up, by `config` or by a root function's first call, which

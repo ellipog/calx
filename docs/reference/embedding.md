@@ -166,6 +166,7 @@ fn core_number(index: usize) -> i64 {
 - **The library's threads are told.** A panic on a thread the library started with `Thread.spawn` ends that thread there, and `join` on it returns. The library's other threads keep running, since nothing can stop a thread safely from outside, but a queue's `wait` gives `none` to each of them from then on, so a thread that takes its work from a queue ends its loop, and std.thread's [`stopping()`](../std/thread.md) turns true, for a thread that loops on something else, such as a `Net`'s `poll`, to ask between turns. `calx_shutdown` tells them too. A thread that doesn't ask runs on, and can still call the host back. Calls that were already running on other threads when the panic happened finish as they would have.
 - **`parallel for`.** A panic in an iteration of a `parallel for` comes back from the call that ran the loop, once the iterations before it have run, as in a program, and the threads that help with loops wait for the next one.
 - **A stack that overflows** isn't a panic in a static library. `calx_init` leaves the handlers for such faults to the host, since the host's own, such as Rust's, are for the whole process, so the process ends as the system or the host ends it, as for C code that recursed too deep.
+- **`isolate`.** A panic that [`std.panic`](../std/panic.md)'s `isolate` catches inside the library comes back to it, as in a program: the library doesn't stop, and the host's hook doesn't hear of it.
 
 A host that starts the core again after a panic:
 

@@ -1,0 +1,134 @@
+// std.panic's `isolate` and `isolate_owned` (CLX-535): a panic inside comes back as an error, and
+// the program goes on and can call them again.
+
+import std.panic.{context, isolate, isolate_owned, pop_context, push_context, push_context_values}
+
+// A parser that trusts its input's length byte, as a bug would.
+fn parse(bytes: own List<u8>) -> u64 {
+    let n = usize(bytes[0])
+    var sum: u64 = 0
+    for i in 1..n + 1 {
+        sum += u64(bytes[i])
+    }
+    return sum
+}
+
+struct Loud {
+    n: i32
+}
+
+impl Display for Loud {
+    fn show(self) {
+        if self.n > 1 {
+            panic("too loud")
+        }
+        print("loud {self.n}")
+    }
+}
+
+// Each frame holds an array the frame below changes, so a release build can't make it a loop.
+fn deep(n: u64, above: mut [u64; 64]) -> u64 {
+    above[usize.wrap(n % 64)] += 1
+    if n == 0 {
+        return above[0]
+    }
+    var mine = [n; 64]
+    let below = deep(n - 1, mut mine)
+    return below + mine[usize.wrap(n % 64)] % 7
+}
+
+fn overflow() -> u64 {
+    var start = [1u64; 64]
+    return deep(100000000, mut start)
+}
+
+fn halves(xs: List<i32>) -> i32 {
+    var out = List<i32>()
+    for _ in 0..xs.len() {
+        out.push(0)
+    }
+    parallel for k in 0..xs.len() {
+        out[k] = 100 / xs[k]
+    }
+    var total = 0
+    for x in out {
+        total += x
+    }
+    return total
+}
+
+fn main() {
+    // A panic while parsing owned bytes is an error, and the parser can be called again.
+    let short: List<u8> = [3, 1, 2]
+    match isolate_owned(short, parse) {
+        ok(n) => println("parsed {n}"),
+        err(p) => println("failed: {p.message}"),
+    }
+    // out: failed: index 3 is out of bounds for length 3
+    let whole: List<u8> = [2, 1, 2]
+    match isolate_owned(whole, parse) {
+        ok(n) => println("parsed {n}"),
+        err(p) => println("failed: {p.message}"),
+    }
+    // out: parsed 3
+
+    // A closure that only reads what it captures.
+    let xs: List<i32> = [1, 2, 3]
+    let i: usize = 7
+    if let err(p) = isolate(|| xs[i] + 1) {
+        println(p.message)    // out: index 7 is out of bounds for length 3
+        println("{p.location.ends_with("panic_isolate.calx:78:35")}")    // out: true
+        println("{p.trace.contains("panic_isolate.main")}")    // out: true
+        println("{"{p}".starts_with("panic at ")}")    // out: true
+    }
+    println("{isolate(|| xs[1] + 1)!}")    // out: 3
+
+    // Nested: the inner one catches, and the outer one goes on.
+    let n = isolate(|| {
+        match isolate(|| { panic("inner") }) {
+            ok => 0usize,
+            err(p) => p.message.len(),
+        }
+    })!
+    println("{n}")    // out: 5
+
+    // A panic in a `parallel for` comes back once the iterations before it have run, and the
+    // loop's threads are ready for the next loop.
+    let ys: List<i32> = [5, 10, 0, 20, 25, 50]
+    if let err(p) = isolate(|| halves(ys)) {
+        println(p.message)    // out: division by zero
+    }
+    let zs: List<i32> = [5, 10, 20, 25, 50, 100]
+    println("{isolate(|| halves(zs))!}")    // out: 42
+
+    // A stack that overflows, twice in a row.
+    var overflows = 0
+    for _ in 0..2 {
+        if let err(p) = isolate(overflow) {
+            if p.location == "<stack>" {
+                overflows += 1
+            }
+        }
+    }
+    println("{overflows} overflows caught")    // out: 2 overflows caught
+
+    // The thread's runtime state is put back: a panic in the middle of building a string.
+    let loud = Loud { n: 2 }
+    if let err(p) = isolate(|| "say {loud}") {
+        println(p.message)    // out: too loud
+    }
+    println("after {Loud { n: 1 }}")    // out: after loud 1
+
+    // The error is the panic as a hook would be given it, its thread and context too, and the
+    // frames pushed inside are popped as it comes back.
+    push_context_values("packet", [7])
+    if let err(p) = isolate(|| {
+        push_context("decoding")
+        xs[i]
+    }) {
+        println("{p.thread}: {p.context.len()} frames, {p.context[0]}, {p.context[1]}")    // out: main: 2 frames, decoding, packet 7
+        println("{"{p}".contains("while: decoding\n")}")    // out: true
+    }
+    println("{context().len()} frame left")    // out: 1 frame left
+    pop_context()
+}

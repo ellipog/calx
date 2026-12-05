@@ -302,7 +302,7 @@ static void stream_head(request* r) {
 /* Keeps `n` bytes of the body for the program to take. */
 static void stream_add(request* r, const void* p, size_t n) {
     stream_lock(r);
-    if (!add(&r->data, p, n)) cx_panic_capacity();
+    if (!add(&r->data, p, n)) cx_panic_capacity_held();
     __atomic_store_n(&r->received, __atomic_load_n(&r->received, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
     stream_signal(r);
     stream_unlock(r);
@@ -660,7 +660,7 @@ static host_state* host_wait(request* r, ULONGLONG deadline, int* opening) {
     if (!h) {
         size_t n = strlen(r->host);
         h = calloc(1, sizeof(host_state) + n + 1);
-        if (!h) cx_panic_capacity();
+        if (!h) cx_panic_capacity_held();
         memcpy(h->name, r->host, n + 1);
         h->port = r->port;
         h->next = hosts;
@@ -3095,7 +3095,7 @@ static void link_receive(nw_connection_t conn, ws_link_state* s) {
         if (content) {
             dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void* p, size_t n) {
                 (void)region, (void)offset;
-                if (!add(&s->in, p, n)) cx_panic_capacity();
+                if (!add(&s->in, p, n)) cx_panic_capacity_held();
                 return true;
             });
         }
@@ -3283,7 +3283,7 @@ static int ws_recv_some(ws_link* l, bytes* in) {
     pthread_mutex_lock(&s->mu);
     int got = s->in.len > 0, ended = s->ended;
     if (got) {
-        if (!add(in, s->in.p, s->in.len)) cx_panic_capacity();
+        if (!add(in, s->in.p, s->in.len)) cx_panic_capacity_held();
         s->in.len = 0;
     }
     pthread_mutex_unlock(&s->mu);
@@ -3960,7 +3960,7 @@ static void ws_talk(wsock* w, ws_link* l, cx_u64 deadline) {
                 failed = E_PROTOCOL;
             } else {
                 ws_lock(w);
-                if (proto && pl && !add(&w->protocol, proto, pl)) cx_panic_capacity();
+                if (proto && pl && !add(&w->protocol, proto, pl)) cx_panic_capacity_held();
                 if (w->state == WS_CONNECTING) w->state = WS_OPEN;
                 w->heard_ms = ws_now_ms();
                 ws_signal(w);
@@ -4332,7 +4332,7 @@ cx_i32 cx_http_ws_send(cx_u64 h, cx_u32 op, const cx_u8* p, cx_usize n) {
     cx_u8 rec[9];
     rec[0] = (cx_u8)op;
     for (int k = 0; k < 8; k++) rec[1 + k] = (cx_u8)((cx_u64)n >> (56 - 8 * k));
-    if (!add(&w->out, rec, 9) || (n && !add(&w->out, p, n))) cx_panic_capacity();
+    if (!add(&w->out, rec, 9) || (n && !add(&w->out, p, n))) cx_panic_capacity_held();
     ws_unlock(w);
     ws_wake(w);
     return 0;
@@ -4352,7 +4352,7 @@ cx_i32 cx_http_ws_receive(cx_u64 h, cx_u32 timeout_ms) {
             w->first = m->next;
             if (!w->first) w->last = NULL;
             w->taken.len = 0;
-            if (m->len && !add(&w->taken, m->data, m->len)) cx_panic_capacity();
+            if (m->len && !add(&w->taken, m->data, m->len)) cx_panic_capacity_held();
             int kind = m->kind;
             free(m);
             ws_unlock(w);
@@ -4450,7 +4450,7 @@ void cx_http_ws_close(cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reaso
     if (!w->closing) {
         w->closing = 1;
         w->my_code = code;
-        if (reason_len && !add(&w->my_reason, reason, reason_len > 123 ? 123 : reason_len)) cx_panic_capacity();
+        if (reason_len && !add(&w->my_reason, reason, reason_len > 123 ? 123 : reason_len)) cx_panic_capacity_held();
     }
     ws_unlock(w);
     ws_wake(w);

@@ -273,6 +273,24 @@ void cx_trace_frames(void (*text)(const char*), void* const* frames, int n) {
     free(f.list);
 }
 
+/* Whether the instruction at `pc` is in code compiled from Calx: its line, the innermost if it
+ * was inlined, is in a .calx file. The runtime's C inlined into Calx keeps its own lines, so it
+ * isn't. For std.panic's `isolate`, which catches a stack that overflowed only there (CLX-535). */
+int cx_trace_calx_pc(uintptr_t pc) {
+    found f;
+    f.n = 0;
+    f.cwd[0] = 0;
+    f.split[0] = 0;
+    f.list = malloc(MAX_FOUND * sizeof *f.list);
+    if (!f.list) return 0;
+    /* As a return address, which `name_frames` looks a byte back from. */
+    void* frames[1] = {(void*)(pc + 1)};
+    name_frames(&f, frames, 1);
+    int calx = f.n > 0 && ends_with(f.list[0].file, ".calx");
+    free(f.list);
+    return calx;
+}
+
 
 #ifdef _WIN32
 
@@ -364,6 +382,7 @@ typedef BOOL(WINAPI* module_fn)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
 
 static void name_frames(found* f, void* const* frames, int n) {
     AcquireSRWLockExclusive(&trace_lock);
+    CX_CRIT_ENTER();
     HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
     if (!dbghelp) goto done;
     set_options_fn set_options = (set_options_fn)(void*)GetProcAddress(dbghelp, "SymSetOptions");
@@ -445,6 +464,7 @@ static void name_frames(found* f, void* const* frames, int n) {
         add(f, &outer, &line);
     }
 done:
+    CX_CRIT_LEAVE();
     ReleaseSRWLockExclusive(&trace_lock);
 }
 
@@ -1328,6 +1348,7 @@ static int open_image(object* o, const void* header, const char* path) {
 
 static void name_frames(found* f, void* const* frames, int n) {
     pthread_mutex_lock(&trace_lock);
+    CX_CRIT_ENTER();
     /* Each image is opened once, when a frame is first in it; one with no DWARF file, such as the
      * system's libraries, is remembered so it isn't looked for again. */
     object objects[MAX_OBJECTS];
@@ -1361,6 +1382,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     for (int k = 0; k < count; k++) {
         if (objects[k].image) munmap((void*)objects[k].image, objects[k].size);
     }
+    CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
 }
 
@@ -1460,6 +1482,7 @@ static int find_object(struct dl_phdr_info* info, size_t size, void* data) {
 
 static void name_frames(found* f, void* const* frames, int n) {
     pthread_mutex_lock(&trace_lock);
+    CX_CRIT_ENTER();
     /* Each object is opened once, when a frame is first in it; one without line tables, such as
      * the C library, is remembered so it isn't opened again. */
     object objects[MAX_OBJECTS];
@@ -1503,6 +1526,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     for (int k = 0; k < count; k++) {
         if (objects[k].image) munmap((void*)objects[k].image, objects[k].size);
     }
+    CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
 }
 

@@ -16,6 +16,14 @@
 /// since Calx doesn't unwind. The other threads keep running, so the hook can let a thread that
 /// writes files finish what it was given. The hook has a time limit, after which the program ends
 /// anyway.
+///
+/// `isolate` catches a panic around code that can't change anything outside it, and gives it
+/// back as an error, a `Panic` as the hook is given one, so the program goes on (CLX-535). The
+/// code is a closure that only reads what it captures, or a function, and `isolate_owned` gives a
+/// function what it owns, so the only values it changes are ones it made or was given. Calx
+/// doesn't unwind, so when it panics they're left as they are, never dropped or freed, since a
+/// half-written value isn't safe to drop. A panic with one of the runtime's locks held, and a
+/// stack that overflows outside code compiled from Calx, end the program as they would without it.
 module std.panic
 
 import std.text.utf8
@@ -35,6 +43,9 @@ extern "C" {
     fn cx_panic_hook_done()
     fn cx_panic_got(part: u32) -> *const u8
     fn cx_panic_got_len(part: u32) -> usize
+    fn cx_panic_caught(part: u32) -> *const u8
+    fn cx_panic_caught_len(part: u32) -> usize
+    fn cx_panic_caught_done()
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 }
 
@@ -122,7 +133,8 @@ pub fn pop_context() {
     }
 }
 
-// The context of `src`: 0 this thread's, 1 the panic's the hook is given.
+// The context of `src`: 0 this thread's, 1 the panic's the hook is given, 2 the one `isolate` just
+// caught.
 fn frames(src: u32) -> List<Context> {
     var out = List<Context>()
     let n = unsafe { cx_panic_context_count(src) }
@@ -220,4 +232,52 @@ pub unsafe fn on_panic<H: PanicHook + Send>(hook: own H, deadline_ms: u32 = 5000
         cx_panic_hook_arm(deadline_ms)
         _ = Thread.spawn(HookThread { hook: hook })
     }
+}
+
+/// Runs `f`, and gives what it gives back, or the panic it ended with. `f` only reads what it
+/// captures, and can't use `unsafe`. What it made is left as it was when it panicked, never
+/// dropped.
+pub fn isolate<O, F: Fn() -> O>(f: F) -> O ! Panic {
+    // The compiler runs `f` under a catch in each instance of this function, in place of this body.
+    return f()
+}
+
+/// Runs `f` on `input`, which it owns from then on, and gives what it gives back, or the panic it
+/// ended with. When it panics, `input` and what `f` made from it are left as they were, never
+/// dropped.
+pub fn isolate_owned<T, O>(input: own T, f: fn(own T) -> O) -> O ! Panic {
+    // The compiler runs `f` under a catch in each instance of this function, in place of this body.
+    return f(input)
+}
+
+/// As `isolate`, for a closure that uses `unsafe`: calling it says that the unsafe code leaves
+/// whatever it changes outside the closure whole at every point where it could panic.
+pub unsafe fn isolate_unsafe<O, F: Fn() -> O>(f: F) -> O ! Panic {
+    // The compiler runs `f` under a catch in each instance of this function, in place of this body.
+    return f()
+}
+
+// The text of part `part` of the panic `isolate` just caught on this thread.
+fn caught_part(part: u32) -> String {
+    let len = unsafe { cx_panic_caught_len(part) }
+    var bytes = List<u8>()
+    if len > 0 {
+        unsafe {
+            bytes.reserve(len)
+            _ = memcpy(bytes.as_mut_ptr(), cx_panic_caught(part), len)
+            bytes.set_len(len)
+        }
+    }
+    return utf8.decode_lossy_unicode(bytes, 0, len)
+}
+
+// The panic `isolate` just caught on this thread, which the compiler's code for `isolate` makes its
+// error: as the hook is given one.
+fn caught() -> Panic {
+    let p = Panic { message: caught_part(0), location: caught_part(1), trace: caught_part(2), thread: caught_part(3),
+        context: frames(2) }
+    unsafe {
+        cx_panic_caught_done()
+    }
+    return p
 }

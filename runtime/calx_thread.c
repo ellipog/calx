@@ -61,8 +61,14 @@ struct cx_queue {
 void cx_alloc_idle(void);
 
 #ifdef _WIN32
-static void q_lock(cx_queue* q) { AcquireSRWLockExclusive(&q->lock); }
-static void q_unlock(cx_queue* q) { ReleaseSRWLockExclusive(&q->lock); }
+static void q_lock(cx_queue* q) {
+    AcquireSRWLockExclusive(&q->lock);
+    CX_CRIT_ENTER();
+}
+static void q_unlock(cx_queue* q) {
+    CX_CRIT_LEAVE();
+    ReleaseSRWLockExclusive(&q->lock);
+}
 static void q_wait(cx_queue* q) { SleepConditionVariableSRW(&q->ready, &q->lock, INFINITE, 0); }
 /* Waits until woken, or `ms` has gone by. */
 static void q_wait_ms(cx_queue* q, cx_u64 ms) {
@@ -80,8 +86,14 @@ static cx_u64 now_ns(void) {
     return c / f * 1000000000ull + c % f * 1000000000ull / f;
 }
 #else
-static void q_lock(cx_queue* q) { pthread_mutex_lock(&q->lock); }
-static void q_unlock(cx_queue* q) { pthread_mutex_unlock(&q->lock); }
+static void q_lock(cx_queue* q) {
+    pthread_mutex_lock(&q->lock);
+    CX_CRIT_ENTER();
+}
+static void q_unlock(cx_queue* q) {
+    CX_CRIT_LEAVE();
+    pthread_mutex_unlock(&q->lock);
+}
 static void q_wait(cx_queue* q) { pthread_cond_wait(&q->ready, &q->lock); }
 static void q_wait_ms(cx_queue* q, cx_u64 ms) {
     struct timespec t;
