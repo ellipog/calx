@@ -71,7 +71,6 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <netinet/tcp_fsm.h>
 #include <sys/event.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -92,10 +91,13 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 
 #include "calx_rt.h"
 
-/* After calx_rt.h, which says whether it's iOS, whose SDK has no libproc: macOS's, for what
- * getsockopt won't say of a socket there (see socket_listening). */
+/* After calx_rt.h, which says whether it's iOS. macOS's libproc says what getsockopt won't of a
+ * socket there (see socket_listening). iOS's SDK has neither libproc nor netinet/tcp_fsm.h, so
+ * the TCP state a listening socket has is given here, 1, as every BSD numbers it. */
 #if defined(__APPLE__) && !defined(CX_IOS)
 #include <libproc.h>
+#elif defined(CX_IOS) && !defined(TCPS_LISTEN)
+#define TCPS_LISTEN 1
 #endif
 
 int cx_in_parallel(void);
