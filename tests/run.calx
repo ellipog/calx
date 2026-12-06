@@ -55,6 +55,8 @@
 //   with Xcode. It finds the simulator in CALX_SIMULATOR, the UDID `xcrun simctl` takes, of one
 //   that this started for the run, or found running. Elsewhere, or without one, such a test is skipped,
 //   saying so; in CI on macOS, a missing simulator fails the run (CLX-408).
+// - `// mode: once` marks a driver test that invokes `CALX` directly with its own flags, so it runs
+//   once (in the first mode) instead of duplicating all its subprocess builds across every mode.
 //
 // A test can be several modules. A line `// file: NAME.calx` starts each one, and the first is the
 // main module. Each file keeps its lines' numbers from the whole test, so errors in any of them are
@@ -106,6 +108,24 @@ struct Args {
     /// Tests that fail are run once more, alone and one at a time, and the run fails only if one
     /// fails again. Each that passed then is named, as flaky.
     retry: bool
+    /// Folder for multi-file tests and doc examples; a fixed path across runs keeps their
+    /// generated C identical so they hit the build cache.
+    work_dir: String = ""
+    /// Skip tests that need the iOS simulator.
+    no_simulator: bool
+    /// Run only tests that need the iOS simulator.
+    simulator_only: bool
+    /// Build each runnable test once and run its program this many times.
+    repeat: u32 = 1
+}
+
+// 64-bit FNV-1a of `s`, as 16 lower-case hex digits, for stable per-test folders.
+fn name_hash(s: String) -> String {
+    var h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() {
+        h = (h ^ u64(s.byte_at(i))) * 0x100000001b3
+    }
+    return "{h:016x}"
 }
 
 // Which part of the tests, from 0, a test is in when they're split into `n`, by its name, so a test
@@ -161,7 +181,7 @@ struct Patterns {
 
 fn patterns() -> Patterns {
     return Patterns {
-        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|kind|firewall|needs|simulator):(.*)$")!,
+        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|kind|firewall|needs|simulator|mode):(.*)$")!,
         file: Regex.new("^// file: (\\S+)\\s*$")!,
         diag: Regex.new("^(.*?):(\\d+):(\\d+): error: (.*)$")!,
         panic_line: Regex.new("^panic at (.*?):(\\d+):(\\d+): (.*)$")!,
@@ -191,13 +211,14 @@ struct Test {
     firewall: String?             // why it listens on every address
     needs: List<String>           // programs it runs that Calx doesn't need, such as `rustc`
     simulator: String?            // what it runs on the iOS simulator
+    once: bool                    // driver/CLI test: run once instead of once per build mode
     files: List<(String, String)> // (name, text) for a test of several modules, the main one first
 }
 
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], kind: String(), firewall: none, needs: [], simulator: none, files: [],
+        stdin: [], args: [], status: 0, libs: [], kind: String(), firewall: none, needs: [], simulator: none, once: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -240,6 +261,8 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
                 t.kind = text.trim()
             } else if kind == "simulator" {
                 t.simulator = some(text.trim())
+            } else if kind == "mode" {
+                t.once = text.trim() == "once"
             } else if kind == "firewall" {
                 t.firewall = some(text.trim())
             } else if kind == "needs" {
@@ -370,7 +393,11 @@ struct Job {
     source: String       // what's compiled
     libs: List<String>   // the libraries it builds, in order
     lib_cmds: List<usize>
+    build_cmd: usize?    // set when --repeat > 1 builds the program once in round one
+    prog: String         // built executable when --repeat > 1
+    stdin_text: String   // stdin for --repeat > 1 runs
     main_cmd: usize
+    run_cmds: List<usize> // extra runs when --repeat > 1
     json_cmd: usize
     problems: List<String>
     sim: bool            // main_cmd is in the simulator's runs
@@ -407,6 +434,11 @@ fn main() {
     // No firewall prompts at a Windows desktop: those tests run there only in CI.
     let asks = windows and env.variable("CI") == none
     var tests = all
+    if a.no_simulator {
+        tests.retain(|t| t.simulator == none)
+    } else if a.simulator_only {
+        tests.retain(|t| t.simulator != none)
+    }
     if let s = shard {
         var sims: List<String> = []
         for t in tests {
@@ -477,7 +509,20 @@ fn main() {
         some(s) => s.id.copy(),
         none => String(),
     }
-    let tmp = slashes(fs.temp_dir()!)
+    let repeat: usize = if a.repeat > 1 { usize(a.repeat) } else { 1 }
+    let fixed_work = not a.work_dir.is_empty()
+    let tmp = if fixed_work {
+        let here = slashes(fs.current_dir()!)
+        let full = if path.is_absolute(a.work_dir.copy()) { a.work_dir.copy() } else { path.join(here, a.work_dir.copy()) }
+        let base = slashes(path.normalize(full))
+        if fs.exists(base.copy()) {
+            fs.remove_dir_all(base.copy())!
+        }
+        fs.make_dir_all(base.copy())!
+        base
+    } else {
+        slashes(fs.temp_dir()!)
+    }
 
     // The jobs, each test's files written into its folder, and the commands of each round.
     var jobs: List<Job> = []
@@ -490,9 +535,13 @@ fn main() {
     var folders: List<Folder> = []
     var ti: usize = 0
     for t in tests {
-        let count = if t.errors.is_empty() { modes.len() } else { 1 }
+        let count = if t.errors.is_empty() and not t.once { modes.len() } else { 1 }
+        // A multi-file test that checks stderr (such as attribute expansion printing) expects a
+        // fresh folder each run so compile-time expansion isn't skipped by the expand cache.
+        let fresh_dir = fixed_work and not t.files.is_empty() and not t.stderr.is_empty()
         for mi in 0..count {
-            let dir = "{tmp}/{jobs.len()}"
+            let mode_name = if modes[mi] == "release" { "release" } else { "debug" }
+            let dir = if fresh_dir { slashes(fs.temp_dir()!) } else if fixed_work { "{tmp}/{name_hash(t.name)}/{mode_name}" } else { "{tmp}/{jobs.len()}" }
             var folder = Folder { dir: dir.copy(), files: [], temp: t.errors.is_empty() }
             var source = String()
             if not t.files.is_empty() {
@@ -509,7 +558,7 @@ fn main() {
             folders.push(folder)
             var job = Job {
                 test: ti, release: modes[mi] == "release", dir: dir.copy(), source: source.copy(), libs: [], lib_cmds: [],
-                main_cmd: 0, json_cmd: 0, problems: [], sim: false,
+                build_cmd: none, prog: String(), stdin_text: String(), main_cmd: 0, run_cmds: [], json_cmd: 0, problems: [], sim: false,
             }
             let lib_flag: List<String> = if t.kind == "library" { ["--lib"] } else if t.kind == "staticlib" { ["--staticlib"] } else { [] }
             // A static library has no `main` to run, so it's checked, for no errors if none are expected.
@@ -545,35 +594,51 @@ fn main() {
                     lib_cmds.push(calx_cmd(calx.copy(), root.copy(), words))
                     job.libs.push(lib_out)
                 }
-                var words: List<String> = ["run"]
-                if job.release {
-                    words.push("--release")
-                }
-                words.push(source.copy())
-                if not t.args.is_empty() or not job.libs.is_empty() {
-                    words.push("--")
-                    words.extend(job.libs)
-                    words.extend(t.args)
-                }
                 var input = String()
                 for line in t.stdin {
                     input.push_str(line)
                     input.push('\n')
                 }
-                // The system's temporary folder, for the program, is one of its own in its test's
-                // folder, so what it leaves there is seen, and removed with the test's folder.
-                let run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
-                if t.simulator != none {
-                    job.sim = true
-                    job.main_cmd = sim_cmds.len()
-                    sim_cmds.push(run.env("CALX_SIMULATOR", sim_id.copy()).env("TMPDIR", "{dir}/tmp"))
-                } else if windows {
-                    job.main_cmd = cmds.len()
-                    let temp = "{dir}/tmp".replace("/", "\\")
-                    cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+                if repeat > 1 and t.simulator == none {
+                    // Build once in round one, then run the built program `repeat` times in round two.
+                    let prog = "{dir}/prog{if windows { ".exe" } else { "" }}"
+                    var bwords: List<String> = ["build"]
+                    if job.release {
+                        bwords.push("--release")
+                    }
+                    bwords.push(source.copy())
+                    bwords.push("-o")
+                    bwords.push(prog.copy())
+                    job.build_cmd = some(lib_cmds.len())
+                    job.prog = prog
+                    job.stdin_text = input
+                    lib_cmds.push(calx_cmd(calx.copy(), root.copy(), bwords))
                 } else {
-                    job.main_cmd = cmds.len()
-                    cmds.push(run.env("TMPDIR", "{dir}/tmp"))
+                    var words: List<String> = ["run"]
+                    if job.release {
+                        words.push("--release")
+                    }
+                    words.push(source.copy())
+                    if not t.args.is_empty() or not job.libs.is_empty() {
+                        words.push("--")
+                        words.extend(job.libs)
+                        words.extend(t.args)
+                    }
+                    // The system's temporary folder, for the program, is one of its own in its test's
+                    // folder, so what it leaves there is seen, and removed with the test's folder.
+                    let run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
+                    if t.simulator != none {
+                        job.sim = true
+                        job.main_cmd = sim_cmds.len()
+                        sim_cmds.push(run.env("CALX_SIMULATOR", sim_id.copy()).env("TMPDIR", "{dir}/tmp"))
+                    } else if windows {
+                        job.main_cmd = cmds.len()
+                        let temp = "{dir}/tmp".replace("/", "\\")
+                        cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+                    } else {
+                        job.main_cmd = cmds.len()
+                        cmds.push(run.env("TMPDIR", "{dir}/tmp"))
+                    }
                 }
             }
             jobs.push(job)
@@ -606,6 +671,11 @@ fn main() {
     // Written at once, as making files is slow on Windows, where each new one is scanned.
     parallel for f in folders {
         fs.make_dir_all(if f.temp { "{f.dir}/tmp" } else { f.dir.copy() })!
+        if f.temp and repeat > 1 {
+            for r in 1..repeat {
+                fs.make_dir_all("{f.dir}/tmp-{r}")!
+            }
+        }
         for w in f.files {
             if let parent = path.parent_dir(w.0.copy()) {
                 fs.make_dir_all(parent)!
@@ -615,7 +685,8 @@ fn main() {
     }
     let at_once = if a.jobs > 0 { usize(a.jobs) } else { usize(unsafe { process.processors() }) }
 
-    // Round one: the libraries. A test whose library didn't build doesn't run.
+    // Round one: the libraries (and programs built once when --repeat > 1). A test whose build
+    // didn't succeed doesn't run.
     let lib_outs = output_all(lib_cmds, at_once)!
     var broken: List<bool> = []
     for job in mut jobs {
@@ -627,6 +698,34 @@ fn main() {
                 let said = "{lib_outs[ix].text()}{lib_outs[ix].error_text()}"
                 job.problems.push("building the library {name} failed:\n{indent(said.trim_end())}")
                 failed = true
+            }
+        }
+        if let bix = job.build_cmd {
+            if not lib_outs[bix].status.success() {
+                let said = "{lib_outs[bix].text()}{lib_outs[bix].error_text()}"
+                job.problems.push("building failed:\n{indent(said.trim_end())}")
+                failed = true
+            } else if not failed {
+                var pargs: List<String> = []
+                pargs.extend(job.libs.copy())
+                pargs.extend(tests[job.test].args.copy())
+                let ms = limit(tests[job.test]) * 1000
+                for r in 0..repeat {
+                    let rtmp = if r == 0 { "{job.dir}/tmp" } else { "{job.dir}/tmp-{r}" }
+                    let run = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy()).input_text(job.stdin_text.copy()).timeout(ms)
+                    let ix = cmds.len()
+                    if windows {
+                        let temp = rtmp.replace("/", "\\")
+                        cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+                    } else {
+                        cmds.push(run.env("TMPDIR", rtmp))
+                    }
+                    if r == 0 {
+                        job.main_cmd = ix
+                    } else {
+                        job.run_cmds.push(ix)
+                    }
+                }
             }
         }
         broken.push(failed)
@@ -653,6 +752,11 @@ fn main() {
                     check_run(tests[job.test], job, sim_outs[job.main_cmd], mut p, mut problems)
                 } else {
                     check_run(tests[job.test], job, outs[job.main_cmd], mut p, mut problems)
+                    for rix in job.run_cmds {
+                        if problems.is_empty() {
+                            check_run(tests[job.test], job, outs[rix], mut p, mut problems)
+                        }
+                    }
                 }
                 // A folder `fs.temp_dir()` gave is the program's to remove (CLX-317).
                 match fs.list("{job.dir}/tmp") {
@@ -660,6 +764,15 @@ fn main() {
                         problems.push("left {left.join(", ")} in the temporary folder; remove what `fs.temp_dir()` gives, with `fs.remove_dir_all`, once it's done")
                     },
                     err(e) => problems.push("its temporary folder, {job.dir}/tmp, can't be listed: {e}"),
+                }
+                for r in 0..job.run_cmds.len() {
+                    let rtmp = "{job.dir}/tmp-{r + 1}"
+                    match fs.list(rtmp.copy()) {
+                        ok(left) => if not left.is_empty() {
+                            problems.push("left {left.join(", ")} in the temporary folder; remove what `fs.temp_dir()` gives, with `fs.remove_dir_all`, once it's done")
+                        },
+                        err(e) => problems.push("its temporary folder, {rtmp}, can't be listed: {e}"),
+                    }
                 }
             }
         }

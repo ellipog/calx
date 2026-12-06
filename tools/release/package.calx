@@ -179,22 +179,38 @@ fn toolchain_archive(os: String, dir: String, out: String) -> (String, String, S
         t.add(path, data, mode: mode)
     }
     let tar = t.finish()
-    let bytes = kept_archive(asset, tar) ?? xz.compress(tar, 9)
+    let tar_sum = hex(sha256(tar))
+    let bytes = kept_archive(asset, tar, tar_sum) ?? xz.compress(tar, 9)
     let sum = hex(sha256(bytes))
     try save("{out}/{asset}", bytes)
     try save("{out}/{asset}.sha256", "{sum}  {asset}\n".to_bytes())
+    if let archives = variable("CALX_TOOLCHAIN_ARCHIVES") {
+        if let err(_) = write("{archives}/{asset}.tar.sha256", "{tar_sum} {sum}\n".to_bytes()) {
+        }
+    }
     println("{asset}: {files.len()} files, {bytes.len()} bytes, sha256 {sum}")
     return (asset, sum, name)
 }
 
 // The archive named `asset` in the folder CALX_TOOLCHAIN_ARCHIVES names, if it's there and unpacks
-// to `tar` exactly.
-fn kept_archive(asset: String, tar: List<u8>) -> List<u8>? {
+// to `tar` exactly. When a sidecar `<asset>.tar.sha256` records both the uncompressed tar's and
+// compressed archive's SHA-256 hashes, matching both skips decompressing hundreds of MB of XZ.
+fn kept_archive(asset: String, tar: List<u8>, tar_sum: String) -> List<u8>? {
     let dir = variable("CALX_TOOLCHAIN_ARCHIVES") else return none
     let path = "{dir}/{asset}"
     let bytes = match read(path) {
         ok(b) => b,
         err(_) => return none,
+    }
+    let xz_sum = hex(sha256(bytes))
+    let sidecar = "{path}.tar.sha256"
+    if let ok(raw) = read(sidecar) {
+        if let text = String.from_utf8(raw) {
+            if text.trim() == "{tar_sum} {xz_sum}" {
+                println("{asset} is the one in {dir} (verified by hash)")
+                return some(bytes)
+            }
+        }
     }
     let same = match xz.decompress(bytes) {
         ok(unpacked) => unpacked == tar,
@@ -203,6 +219,8 @@ fn kept_archive(asset: String, tar: List<u8>) -> List<u8>? {
     if not same {
         println("{path} holds another toolchain, so this one is compressed")
         return none
+    }
+    if let err(_) = write(sidecar, "{tar_sum} {xz_sum}\n".to_bytes()) {
     }
     println("{asset} is the one in {dir}")
     return some(bytes)

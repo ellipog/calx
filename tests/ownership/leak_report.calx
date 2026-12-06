@@ -3,6 +3,7 @@
 // The program here leaks two blocks on purpose, through the runtime's own allocator, which only
 // C can call. Before that it grows a list, builds strings and runs a `parallel for`, all freed,
 // so the report holds only the two.
+// mode: once
 import std.env.{variable}
 import std.fs.{temp_dir, write_text, remove_dir_all}
 import std.process.{Command}

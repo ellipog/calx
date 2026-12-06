@@ -1,6 +1,7 @@
 // `calx new` starts a program (CLX-86): `calx new NAME` makes a folder with NAME.calx and a
 // .gitignore, `calx new NAME.calx` one script, and `calx new .` one in the current folder, named
 // after it. What it makes then runs, tests and builds as it says, and it never overwrites.
+// mode: once
 import std.env.{os, variable}
 import std.fs.{exists, make_dir_all, metadata, read_text, temp_dir, write_text, remove_dir_all, separator}
 import std.process.{Command}

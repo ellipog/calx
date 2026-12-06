@@ -4,6 +4,7 @@
 // a server built again after an edit isn't asked about again. A program still running from there
 // is renamed aside, and goes once it has ended. Elsewhere the program starts from the cache, so
 // each line prints true there too.
+// mode: once
 import std.env.{os, variable}
 import std.fs.{list, make_dir_all, remove_dir_all, temp_dir, write_text, separator}
 import std.process.{Command, Stdio}

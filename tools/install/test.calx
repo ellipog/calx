@@ -14,7 +14,7 @@ import std.env.{arch, args, os}
 import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{get}
-import std.process.{Command, Output, Stdio, exit}
+import std.process.{Command, Output, Stdio, exit, output_all, which}
 import std.tar.{Writer as TarWriter}
 import std.thread.{sleep}
 import std.zip.{Writer as ZipWriter}
@@ -76,33 +76,63 @@ fn cases(updater: String, dir: String) ! String {
     let releases = "http://127.0.0.1:{PORT}"
     try wait_for("{releases}/download/nightly/version.txt")
 
+    // Run all six independent install/update cases in parallel.
+    let cmds: List<Command> = [
+        Command.new(updater.copy()).args(["--home", "{dir}/update-1", "--current", GONE, "--to", String(NEW)]).env("CALX_RELEASES", releases.copy()).timeout(300000),
+        Command.new(updater.copy()).args(["--home", "{dir}/update-2", "--current", GONE, "--to", String(OLD)]).env("CALX_RELEASES", releases.copy()).timeout(300000),
+        Command.new(updater.copy()).args(["--home", "{dir}/update-3", "--current", NEW, "--to", String(GONE)]).env("CALX_RELEASES", releases.copy()).timeout(300000),
+        script(releases.copy(), "{dir}/install-1", NEW).timeout(300000),
+        script(releases.copy(), "{dir}/install-2", OLD).timeout(300000),
+        script(releases.copy(), "{dir}/install-3", GONE).timeout(300000),
+    ]
+    let outs = match output_all(cmds, 6) {
+        ok(o) => o,
+        err(e) => fail "running the install cases failed: {e}",
+    }
+
     // calx update --to, for a nightly in its own release, one only in `nightly`, and one in neither.
-    for (version, n) in [(NEW, 1), (OLD, 2)] {
-        let home = "{dir}/update-{n}"
-        let out = try call(Command.new(updater).args(["--home", home.copy(), "--current", GONE, "--to", String(version)]).env("CALX_RELEASES", releases))
-        try installed(home, version, out)
+    for (version, i) in [(NEW, 0usize), (OLD, 1usize)] {
+        let out = try expect_ok("calx update --to {version}", outs[i])
+        try installed("{dir}/update-{i + 1}", version, out)
         println("ok: calx update --to {version}")
     }
-    let missing = try call_failing(Command.new(updater).args(["--home", "{dir}/update-3", "--current", NEW, "--to", GONE]).env("CALX_RELEASES", releases))
+    let missing = try expect_fail("calx update --to {GONE}", outs[2])
     try says(missing, "no calx {GONE}")
     println("ok: calx update --to {GONE} says there's none")
 
     // The install script, with CALX_VERSION, for the same three.
-    for (version, n) in [(NEW, 1), (OLD, 2)] {
-        let home = "{dir}/install-{n}"
-        let out = try call(script(releases, home, version))
-        try installed(home, version, out)
+    for (version, i) in [(NEW, 0usize), (OLD, 1usize)] {
+        let out = try expect_ok("install script {version}", outs[3 + i])
+        try installed("{dir}/install-{i + 1}", version, out)
         println("ok: CALX_VERSION={version} with the install script")
     }
-    let none_out = try call_failing(script(releases, "{dir}/install-3", GONE))
+    let none_out = try expect_fail("install script {GONE}", outs[5])
     try says(none_out, GONE)
     println("ok: CALX_VERSION={GONE} with the install script says there's none")
+}
+
+fn expect_ok(what: String, out: Output) -> String ! String {
+    if not out.status.success() {
+        fail "{what} {out.status}:\n{out.text()}{out.error_text()}"
+    }
+    return "{out.text()}{out.error_text()}"
+}
+
+fn expect_fail(what: String, out: Output) -> String ! String {
+    if out.status.success() {
+        fail "{what} succeeded, but shouldn't have:\n{out.text()}{out.error_text()}"
+    }
+    return "{out.text()}{out.error_text()}"
 }
 
 // The install script for this system, installing `version` from `releases` into `home`.
 fn script(releases: String, home: String, version: String) -> Command {
     let c = if os() == "windows" {
-        Command.new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/install/install.ps1"])
+        if which("pwsh") != none {
+            Command.new("pwsh").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/install/install.ps1"])
+        } else {
+            Command.new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/install/install.ps1"])
+        }
     } else {
         Command.new("sh").arg("tools/install/install.sh")
     }
@@ -180,15 +210,6 @@ fn call(c: Command) -> String ! String {
     let out = try ran(c)
     if not out.status.success() {
         fail "{c} {out.status}:\n{out.text()}{out.error_text()}"
-    }
-    return "{out.text()}{out.error_text()}"
-}
-
-// Runs `c` and gives what it wrote, failing if it succeeds.
-fn call_failing(c: Command) -> String ! String {
-    let out = try ran(c)
-    if out.status.success() {
-        fail "{c} succeeded, but shouldn't have:\n{out.text()}{out.error_text()}"
     }
     return "{out.text()}{out.error_text()}"
 }

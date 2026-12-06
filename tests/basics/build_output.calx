@@ -2,6 +2,7 @@
 // would get is left as it is; one that doesn't, even by a byte, is written again. On Windows the
 // PDB goes beside it, and the program names it there. They're compared with the cache's copies
 // a block at a time, never read whole (CLX-241).
+// mode: once
 import std.env.{os, variable}
 import std.fs.{exists, read, remove_dir_all, remove_file, temp_dir, write_parts, write_text, separator}
 import std.process.{Command}

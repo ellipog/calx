@@ -2,6 +2,7 @@
 // rules, the parser's view of `<` and `>`, blank lines, line ends, and comments where they were.
 // It keeps line breaks, checks that what it writes means the same, and leaves alone a file it
 // can't read.
+// mode: once
 import std.env.{variable}
 import std.fs.{read_text, temp_dir, write_text, remove_dir_all, separator}
 import std.process.{Command}

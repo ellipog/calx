@@ -3,6 +3,7 @@
 // changed module, embedded file or folder, or one changed as the build ran, means a full build.
 // `--timings` says which it was. The files are given times well in the past, as files not being
 // edited have, since a record isn't kept of one changed in the two seconds before a build.
+// mode: once
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, set_modified, temp_dir, write, write_text, separator}
 import std.process.{Command}

@@ -3,6 +3,7 @@
 // folders of its own: a cache named by CALX_CACHE, and a copy of calx laid out as an installation,
 // whose PATH entry is a line in a startup file under a HOME of its own on Linux. On Windows the
 // PATH is the user's own, so the test leaves it alone with CALX_NO_MODIFY_PATH.
+// mode: once
 import std.env.{os, variable}
 import std.fs.{copy, exists, make_dir_all, read_text, set_modified, temp_dir, write, write_text, remove_dir_all, separator}
 import std.process.{Command}

@@ -157,3 +157,4 @@ fn main() {
         println!("calx_shutdown gave {}", calx_shutdown());
     }
 }
+// mode: once

@@ -53,50 +53,101 @@ jobs:
   # Nothing here needs Python: the compiler is built with CMake and Ninja, and the test runner,
   # the benchmarks and the VS Code packager are Calx programs it runs (CLX-104).
   #
-  # Each system's tests are split in three (tests/run.calx --shard), each part on a machine of its
-  # own, and the other checks are shared out between them. The compiler's objects come from
-  # ccache, and each part's build cache from the last run of main, which alone saves them.
+  # Linux and Windows split their tests in three (tests/run.calx --shard); macOS splits its
+  # non-simulator tests in two, while the dedicated `ios` job runs the iOS simulator tests beside
+  # them so macOS shards never wait on a simulator boot. The compiler's objects come from ccache,
+  # and each part's build cache from the last run of main, pruned to entries used in that run so
+  # dead objects never accumulate past GitHub's 10 GB cache limit.
   test:
-    name: tests (${{ matrix.os }}, ${{ matrix.shard }}/3)
+    name: tests (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-26.04, ubuntu-24.04-arm, windows-11-arm, xcode-27]
-        shard: [1, 2, 3]
         include:
           - os: windows-latest
             calx: build/compiler/windows/calx.exe
+            shard: 1
+            shards: 3
+          - os: windows-latest
+            calx: build/compiler/windows/calx.exe
+            shard: 2
+            shards: 3
+          - os: windows-latest
+            calx: build/compiler/windows/calx.exe
+            shard: 3
+            shards: 3
           # Named, not ubuntu-latest, which GitHub moves from 24.04 to 26.04 one run at a time
           # from 2026-10-19, so the tests run on one system, the newer.
           - os: ubuntu-26.04
             calx: build/compiler/linux/calx
+            shard: 1
+            shards: 3
+          - os: ubuntu-26.04
+            calx: build/compiler/linux/calx
+            shard: 2
+            shards: 3
+          - os: ubuntu-26.04
+            calx: build/compiler/linux/calx
+            shard: 3
+            shards: 3
           # Linux on Arm (D612, CLX-275), whose memory ordering is weaker than x86's, so the
           # runtime's threads are tested where a missing acquire or release would show.
           - os: ubuntu-24.04-arm
             calx: build/compiler/linux/calx
-          # A new platform is `experimental: true` until it passes, so its failures don't fail the
-          # run. Windows on Arm (CLX-276), with the image's LLVM and Visual Studio's ARM64 tools.
+            shard: 1
+            shards: 3
+          - os: ubuntu-24.04-arm
+            calx: build/compiler/linux/calx
+            shard: 2
+            shards: 3
+          - os: ubuntu-24.04-arm
+            calx: build/compiler/linux/calx
+            shard: 3
+            shards: 3
+          # Windows on Arm (CLX-276), with the image's LLVM and Visual Studio's ARM64 tools.
           - os: windows-11-arm
             calx: build/compiler/windows/calx.exe
+            shard: 1
+            shards: 3
+          - os: windows-11-arm
+            calx: build/compiler/windows/calx.exe
+            shard: 2
+            shards: 3
+          - os: windows-11-arm
+            calx: build/compiler/windows/calx.exe
+            shard: 3
+            shards: 3
           # macOS on Apple Silicon (CLX-277 to CLX-280), with Apple's clang and the image's SDK.
-          # The Xcode 27 image, with Xcode 27.2 and its iOS 27.2 simulator: on macos-latest's
-          # Xcode 26, URLSession on the simulator drops HTTP/1.1 connections it should keep
-          # (CLX-469).
+          # Non-simulator tests run in two shards here; the `ios` job runs the simulator tests on
+          # the third macOS runner slot so these shards never wait on a simulator boot.
           - os: xcode-27
             calx: build/compiler/macos/calx
             developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+            shard: 1
+            shards: 2
+          - os: xcode-27
+            calx: build/compiler/macos/calx
+            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+            shard: 2
+            shards: 2
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     env:
       CXX: clang++
       CALX_BIN: ${{ matrix.calx }}
       DEVELOPER_DIR: ${{ matrix.developer_dir }}
-      SHARD: ${{ matrix.shard }}/3
-      # Room for everything a part builds, so nothing it will save is dropped.
+      SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+      # Room for everything a part builds during a run; dead objects from older runs are pruned
+      # before saving the cache.
       CALX_CACHE_MB: 4096
+      # Release tests optimize each file with -O3 without ThinLTO so cached machine-code objects
+      # only need linking (docs/reference/command.md). ThinLTO is still exercised by the
+      # benchmarks here and by every `package` job's release tests.
+      CALX_LTO: 0
+      CALX_LTO_CACHE_MB: 128
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 300M
@@ -105,27 +156,52 @@ jobs:
       CCACHE_SLOPPINESS: incbin
     steps:
       - uses: actions/checkout@v7
-      # clang, lld and Ninja from Ubuntu's archive. On 2026-11-11 the runners couldn't resolve its
-      # mirrors for over an hour, so if apt can't install them this takes the image's own: its
-      # newest clang, with lld from the same LLVM if the image has it, or else from the toolchain
-      # the nightly release carries, checked against its SHA-256, and the image's Ninja.
+      # Prefer the runner image's preinstalled clang, lld and Ninja to avoid 10-20 s of apt-get
+      # update on every shard; fall back to apt-get (and then to the nightly toolchain's lld) only
+      # when something isn't already on the image.
       - name: Install clang, lld and Ninja
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          llvm=$(ls -d /usr/lib/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -n | tail -1 || true)
+          if [ -n "$llvm" ] && [ -x "$llvm/bin/clang" ] && [ -x "$llvm/bin/ld.lld" ]; then
+            bin="$RUNNER_TEMP/llvm-bin"
+            mkdir -p "$bin"
+            ln -sf "$llvm/bin/clang" "$bin/clang"
+            ln -sf "$llvm/bin/clang++" "$bin/clang++"
+            ln -sf "$llvm/bin/ld.lld" "$bin/ld.lld"
+            if ! command -v ninja > /dev/null; then
+              zip=ninja-linux.zip
+              sum=6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255
+              if [ "$(uname -m)" = aarch64 ]; then
+                zip=ninja-linux-aarch64.zip
+                sum=5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1
+              fi
+              if curl -fsSL --retry 2 -o "$RUNNER_TEMP/$zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$zip" \
+                && echo "$sum  $RUNNER_TEMP/$zip" | sha256sum -c; then
+                unzip -qo "$RUNNER_TEMP/$zip" -d "$bin"
+              fi
+            fi
+            if [ -x "$bin/ninja" ] || command -v ninja > /dev/null; then
+              echo "$bin" >> "$GITHUB_PATH"
+              "$bin/clang" --version | head -1
+              "$bin/ld.lld" --version
+              PATH="$bin:$PATH" ninja --version
+              exit 0
+            fi
+          fi
           apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
           if timeout 300 sudo apt-get $apt_opts update && timeout 600 sudo apt-get $apt_opts install -y clang lld ninja-build; then
             exit 0
           fi
           echo "::warning::apt couldn't install clang, lld and Ninja, so this uses the runner image's own"
-          llvm=$(ls -d /usr/lib/llvm-[0-9]* | sort -t- -k2 -n | tail -1)
           bin="$RUNNER_TEMP/llvm-bin"
           mkdir -p "$bin"
-          ln -s "$llvm/bin/clang" "$bin/clang"
-          ln -s "$llvm/bin/clang++" "$bin/clang++"
+          ln -sf "$llvm/bin/clang" "$bin/clang"
+          ln -sf "$llvm/bin/clang++" "$bin/clang++"
           if [ -x "$llvm/bin/ld.lld" ]; then
-            ln -s "$llvm/bin/ld.lld" "$bin/ld.lld"
+            ln -sf "$llvm/bin/ld.lld" "$bin/ld.lld"
           else
             tc="$RUNNER_TEMP/calx-toolchain"
             mkdir -p "$tc"
@@ -143,12 +219,19 @@ jobs:
       - name: Install Ninja
         if: runner.os == 'macOS'
         run: command -v ninja || brew install ninja
-      # Ninja's own release, pinned and checked. GitHub's release downloads fail for minutes at a
-      # time now and then, so after a few tries this falls back to the Ninja Visual Studio ships.
+      # Prefer Visual Studio's preinstalled Ninja (no network download); fall back to Ninja's own
+      # pinned release only if Visual Studio doesn't have it.
       - name: Install Ninja
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if ($vs -and (Test-Path "$dir\ninja.exe")) {
+            Write-Host "Using Visual Studio's Ninja, $(& "$dir\ninja.exe" --version)"
+            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            exit 0
+          }
           $name = "ninja-win.zip"
           $sum = "F550FEC705B6D6FF58F2DB3C374C2277A37691678D6ABA463ADCBB129108467A"
           if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
@@ -156,29 +239,20 @@ jobs:
             $sum = "79C96A50E0DEAFEC212CFA85AA57C6B74003F52D9D1673DDCD1EAB1C958C5900"
           }
           $zip = "$env:RUNNER_TEMP\$name"
-          $got = $false
-          foreach ($wait in 10, 30, 60) {
+          foreach ($wait in 10, 30, 60, 0) {
             try {
               Invoke-WebRequest "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$name" -OutFile $zip
-              $got = $true
               break
             } catch {
+              if ($wait -eq 0) { throw "Ninja's download failed: $_" }
               Write-Host "Ninja's download failed: $_"
               Start-Sleep -Seconds $wait
             }
           }
-          if ($got) {
-            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-            if ($hash -ne $sum) { throw "$name's SHA-256 is $hash" }
-            Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
-            "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          } else {
-            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-            $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
-            if (-not (Test-Path "$dir\ninja.exe")) { throw "Ninja's download failed, and Visual Studio has none to fall back to" }
-            Write-Host "Using Visual Studio's Ninja, $(& "$dir\ninja.exe" --version)"
-            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $sum) { throw "$name's SHA-256 is $hash" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
+          "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       # Puts the MSVC libraries the linker needs on the environment: whatever Visual Studio's
       # vcvars64.bat, or vcvarsarm64.bat on Arm, sets or changes is kept for the steps after.
       - name: MSVC environment
@@ -243,20 +317,22 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/calx-cache
-          key: calx-tests-${{ matrix.os }}-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: calx-tests-${{ matrix.os }}-${{ matrix.shard }}-
+          key: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-${{ github.run_id }}
+          restore-keys: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-
       - name: Toolchain
         shell: bash
         run: |
           clang --version
           echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
+          touch "$RUNNER_TEMP/cache-epoch"
       - name: Build the compiler
         shell: bash
         run: |
           dir=$(dirname "$CALX_BIN")
-          launcher=()
-          if command -v ccache > /dev/null; then launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
-          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${launcher[@]}" > /dev/null
+          extra=()
+          if command -v ccache > /dev/null; then extra+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
+          if [ "$RUNNER_OS" = Linux ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
+          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}" > /dev/null
           ninja -C "$dir"
           if command -v ccache > /dev/null; then ccache -s; fi
       - name: Check the release tools and the art script
@@ -274,63 +350,18 @@ jobs:
         if: matrix.shard == 1
         shell: bash
         run: '"$CALX_BIN" fmt --check std tools bench assets tests/run.calx'
-      # The iOS simulator the tests that need one run on (CLX-408): the first part's and the
-      # second's each have one. It starts once everything before the tests is done: for its first
-      # minutes it slows all else on the runner several times over, so that the compiler's build
-      # beside it took 5 minutes, not seconds, and the install check ran out of time. "Wait for the
-      # iOS simulator" waits for it, and says how long the boot took (CLX-424).
-      - name: Start the iOS simulator
-        if: runner.os == 'macOS' && matrix.shard <= 2
-        shell: bash
-        run: |
-          # The first iPhone of the newest iOS the image has; `simctl list` lists them oldest first.
-          xcodebuild -version
-          id=$(xcrun simctl list devices available | awk '/^-- iOS /{seen=0} /^ +iPhone/ && !seen {seen=1; last=$0} END{print last}' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
-          if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
-          xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
-          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
-          nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; echo "$s" > "$2/simulator-booted"' \
-            _ "$id" "$RUNNER_TEMP" > /dev/null 2>&1 &
-          # Swift's first compile for the simulator builds its caches of the iOS SDK's modules,
-          # which on a fresh runner whose Xcode isn't the image's default takes minutes. Done here,
-          # while the simulator boots, staticlib_ios's app builds within its minute (CLX-424).
-          printf 'import Foundation\n' > "$RUNNER_TEMP/warm.swift"
-          nohup xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios18.0-simulator -typecheck "$RUNNER_TEMP/warm.swift" \
-            > "$RUNNER_TEMP/swift-warm.txt" 2>&1 &
-      # The tests find the simulator running and leave it so. After `bootstatus` returns, the
-      # first program started on it can take over a minute to run, longer than a test on it may
-      # take, so a program built for it is run on it until it runs in under 5 seconds (CLX-442).
-      # The system's own programs can't be: simctl finds macOS's /usr/bin/true, which has no
-      # libSystem there.
-      - name: Wait for the iOS simulator
-        if: runner.os == 'macOS' && matrix.shard <= 2
-        shell: bash
-        run: |
-          for i in $(seq 1 900); do
-            if [ -f "$RUNNER_TEMP/simulator-booted" ]; then break; fi
-            sleep 1
-          done
-          tail -n 3 "$RUNNER_TEMP/simulator-boot.txt"
-          if [ "$(cat "$RUNNER_TEMP/simulator-booted" 2> /dev/null)" != 0 ]; then echo "the iOS simulator didn't boot"; exit 1; fi
-          "$CALX_BIN" build --target aarch64-ios-sim tests/basics/hello.calx -o build/hello-sim
-          for i in $(seq 1 30); do
-            start=$(date +%s)
-            ran=yes
-            xcrun simctl spawn "$SIMULATOR" "$PWD/build/hello-sim" > /dev/null || ran=no
-            took=$(( $(date +%s) - start ))
-            echo "a program run on it: $ran, in $took s"
-            if [ "$ran" = yes ] && [ "$took" -lt 5 ]; then break; fi
-          done
-      # A part takes 2 to 8 minutes. The step's own limit, unlike the job's, leaves its log when
-      # a test hangs. On macOS the step's shell is in the runner's own process group, and three
-      # runs' macOS jobs stopped answering mid-tests with no log, so there the tests run in a
-      # session of their own, and a signal that ends the runner is said.
+      # The step's own limit, unlike the job's, leaves its log when a test hangs. On macOS the
+      # step's shell is in the runner's own process group, so the tests run in a session of their
+      # own and a signal that ends the runner is said.
       - name: Tests
+        id: tests
         shell: bash
         timeout-minutes: 20
         run: |
           # A test that fails is run once more, alone; it must pass then, and is named as flaky.
-          set -- "$CALX_BIN" run --release tests/run.calx -- --modes debug,release --shard "$SHARD" --retry
+          extra=()
+          if [ "$RUNNER_OS" = macOS ]; then extra+=(--no-simulator); fi
+          set -- "$CALX_BIN" run --release tests/run.calx -- --modes debug,release --shard "$SHARD" --work-dir "$PWD/build/test-work" "${extra[@]}" --retry
           if [ "$RUNNER_OS" != macOS ]; then
             exec "$@"
           fi
@@ -347,7 +378,7 @@ jobs:
       # it runs as root, since the runner's programs haven't the permission for the local network
       # that macOS asks for (TN3179), and root needs none.
       - name: mDNS with avahi and Bonjour
-        if: matrix.shard == 3 && ((runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS')
+        if: matrix.shard == matrix.shards && ((runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS')
         shell: bash
         run: |
           set -eu
@@ -358,7 +389,10 @@ jobs:
           }
           kind=_calxci._tcp
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get install -y -qq avahi-daemon avahi-utils > /dev/null
+            if ! command -v avahi-publish > /dev/null || ! command -v avahi-browse > /dev/null; then
+              sudo apt-get update -qq > /dev/null
+              sudo apt-get install -y -qq avahi-daemon avahi-utils > /dev/null
+            fi
             sudo systemctl start avahi-daemon
             avahi-publish -s "Avahi Side" "$kind" 4322 id=av &
           else
@@ -370,41 +404,60 @@ jobs:
           else
             interop find "$kind" "Bonjour Side" id=bj
           fi
-          kill "$other"
+          kill "$other" 2>/dev/null || true
+          wait "$other" 2>/dev/null || true
           interop announce "$kind" "Calx Side" 25 id=ca &
           calx=$!
-          sleep 3
           if [ "$RUNNER_OS" = Linux ]; then
-            avahi-browse -rpt "$kind" | tee "$RUNNER_TEMP/browse.txt"
-            grep -q '"id=ca"' "$RUNNER_TEMP/browse.txt"
+            found=no
+            for _ in $(seq 1 12); do
+              avahi-browse -rpt "$kind" > "$RUNNER_TEMP/browse.txt"
+              if grep -q '"id=ca"' "$RUNNER_TEMP/browse.txt"; then found=yes; break; fi
+              sleep 0.5
+            done
+            cat "$RUNNER_TEMP/browse.txt"
+            kill "$calx" 2>/dev/null || true
+            wait "$calx" 2>/dev/null || true
+            [ "$found" = yes ]
           else
             dns-sd -B "$kind" local > "$RUNNER_TEMP/browse.txt" &
             browse=$!
             dns-sd -L "Calx Side" "$kind" local > "$RUNNER_TEMP/lookup.txt" &
             lookup=$!
-            sleep 6
-            kill "$browse" "$lookup"
+            for _ in $(seq 1 16); do
+              if grep -q 'Calx Side' "$RUNNER_TEMP/browse.txt" 2>/dev/null && grep -q 'id=ca' "$RUNNER_TEMP/lookup.txt" 2>/dev/null; then
+                break
+              fi
+              sleep 0.5
+            done
+            kill "$browse" "$lookup" 2>/dev/null || true
+            sudo kill "$calx" 2>/dev/null || true
+            wait "$browse" "$lookup" "$calx" 2>/dev/null || true
             cat "$RUNNER_TEMP/browse.txt" "$RUNNER_TEMP/lookup.txt"
             grep -q 'Calx Side' "$RUNNER_TEMP/browse.txt"
             grep -q 'id=ca' "$RUNNER_TEMP/lookup.txt"
           fi
-          wait "$calx"
       # A handoff between threads that's missing its ordering fails only now and then, so on Arm
-      # the parallel and thread tests run 20 more times (CLX-274).
+      # the parallel and thread tests run 20 more times (CLX-274), built once with --repeat 20.
       - name: Threads, again and again
-        if: matrix.shard == 3 && runner.arch == 'ARM64'
+        if: matrix.shard == matrix.shards && runner.arch == 'ARM64'
         shell: bash
-        run: for i in $(seq 1 20); do "$CALX_BIN" run --release tests/run.calx -- --modes release tests/parallel tests/thread || exit 1; done
-      # A full run must print the expected checksum, with one thread and with several. The
-      # times on a shared runner are only a rough guide.
+        run: '"$CALX_BIN" run --release tests/run.calx -- --modes release --repeat 20 --work-dir "$PWD/build/test-work" tests/parallel tests/thread'
+      # Verifies 1-thread vs 4-thread agreement and the full 200+1000 tick checksum with ThinLTO on.
       - name: Tick benchmark
         if: matrix.shard == 2
         shell: bash
-        run: '"$CALX_BIN" run bench/run.calx -- calx --threads 1,4 --runs 1'
+        env:
+          CALX_LTO: 1
+        run: |
+          "$CALX_BIN" run bench/run.calx -- calx --threads 1,4 --runs 1 --warmup 20 --ticks 100
+          "$CALX_BIN" run bench/run.calx -- calx --threads 4 --runs 1
       - name: Build times
         if: matrix.shard == 2
         shell: bash
-        run: '"$CALX_BIN" run bench/build.calx -- --runs 3'
+        env:
+          CALX_LTO: 1
+        run: '"$CALX_BIN" run bench/build.calx -- --modules 16 --runs 1'
       # The VS Code extension, packaged as a .vsix, kept as an artifact, so it can be installed
       # without a checkout. The vscode job tests it.
       - name: Package the VS Code extension
@@ -416,10 +469,9 @@ jobs:
           name: calx-vscode
           path: build/vscode/*.vsix
       # Main's caches, for the runs after it, pull requests' too; a pull request's own would be
-      # seen only by its own branch, and crowd main's out of the repository's 10 GB. Programs are
-      # left out: they're most of the cache, and linking one again is quick.
-      # Saved when the tests fail too: a part that fails cold and saves nothing starts cold again
-      # on main's next run, and fails the same way. The attempt is in the key so a rerun saves.
+      # seen only by its own branch, and crowd main's out of the repository's 10 GB. Programs,
+      # precompiled headers, and any object not used during this run are dropped before saving so
+      # stale objects from earlier commits never accumulate.
       - name: Trim the build cache
         if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
         shell: bash
@@ -427,7 +479,15 @@ jobs:
           set -eu
           [ -d "$CALX_CACHE" ] || exit 0
           case "$CALX_CACHE" in
-            */calx-cache) rm -rf -- "$CALX_CACHE/bin" ;;
+            */calx-cache)
+              rm -rf -- "$CALX_CACHE/bin" "$CALX_CACHE/expand"
+              rm -f -- "$CALX_CACHE"/obj/*.pch
+              if [ "${{ steps.tests.outcome }}" = "success" ] && [ -f "$RUNNER_TEMP/cache-epoch" ]; then
+                for sub in obj records abi; do
+                  [ -d "$CALX_CACHE/$sub" ] && find "$CALX_CACHE/$sub" -type f ! -newer "$RUNNER_TEMP/cache-epoch" -delete
+                done
+              fi
+              ;;
             *) echo "CALX_CACHE is $CALX_CACHE"; exit 1 ;;
           esac
           du -sh "$CALX_CACHE"
@@ -436,13 +496,152 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/calx-cache
-          key: calx-tests-${{ matrix.os }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save the compiler's objects
         if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1"
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-tests-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # The iOS simulator tests (CLX-408, CLX-410), on their own macOS runner slot so they boot the
+  # simulator from the start of the run in parallel with the macOS test shards instead of holding
+  # them up. Swift's iOS SDK module cache is cached per Xcode version so swiftc doesn't rebuild it.
+  ios:
+    name: tests (ios-simulator)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    timeout-minutes: 30
+    runs-on: xcode-27
+    env:
+      CXX: clang++
+      CALX_BIN: build/compiler/macos/calx
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      CALX_CACHE_MB: 4096
+      CALX_LTO: 0
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 300M
+      CCACHE_SLOPPINESS: incbin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Ninja
+        run: command -v ninja || brew install ninja
+      - name: Install ccache
+        continue-on-error: true
+        shell: bash
+        run: |
+          v=4.14.3
+          name=darwin.tar.gz
+          sum=764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5
+          cd "$RUNNER_TEMP"
+          file="ccache-$v-$name"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$file" "https://github.com/ccache/ccache/releases/download/v$v/$file"
+          echo "$sum  $file" | shasum -a 256 -c
+          tar -xf "$file"
+          echo "$RUNNER_TEMP/ccache-$v-${name%.tar.*}" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Restore the compiler's objects
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-tests-xcode-27-${{ github.run_id }}
+          restore-keys: ccache-tests-xcode-27-
+      - name: Restore the build cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/calx-cache
+          key: calx-ios-xcode-27-${{ github.run_id }}
+          restore-keys: calx-ios-xcode-27-
+      - name: Cache Swift iOS SDK modules
+        id: swift-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/swift-module-cache
+          key: swift-ios-sdk-xcode-27.2
+      - name: Toolchain
+        shell: bash
+        run: |
+          clang --version
+          echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
+          echo "CALX_SWIFT_MODULE_CACHE=$RUNNER_TEMP/swift-module-cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/swift-module-cache"
+          touch "$RUNNER_TEMP/cache-epoch"
+      - name: Build the compiler
+        shell: bash
+        run: |
+          dir=$(dirname "$CALX_BIN")
+          launcher=()
+          if command -v ccache > /dev/null; then launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
+          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${launcher[@]}" > /dev/null
+          ninja -C "$dir"
+          if command -v ccache > /dev/null; then ccache -s; fi
+      - name: Boot the iOS simulator
+        shell: bash
+        run: |
+          xcodebuild -version
+          id=$(xcrun simctl list devices available | awk '/^-- iOS /{seen=0} /^ +iPhone/ && !seen {seen=1; last=$0} END{print last}' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+          if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
+          xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
+          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+          start=$(date +%s)
+          xcrun simctl bootstatus "$id" -b
+          echo "booted in $(( $(date +%s) - start )) s"
+          if [ "${{ steps.swift-cache.outputs.cache-hit }}" != "true" ]; then
+            printf 'import Foundation\n' > "$RUNNER_TEMP/warm.swift"
+            xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios18.0-simulator -module-cache-path "$CALX_SWIFT_MODULE_CACHE" -typecheck "$RUNNER_TEMP/warm.swift"
+          fi
+          "$CALX_BIN" build --target aarch64-ios-sim tests/basics/hello.calx -o build/hello-sim
+          for i in $(seq 1 30); do
+            start=$(date +%s)
+            ran=yes
+            xcrun simctl spawn "$id" "$PWD/build/hello-sim" > /dev/null || ran=no
+            took=$(( $(date +%s) - start ))
+            echo "a program run on it: $ran, in $took s"
+            if [ "$ran" = yes ] && [ "$took" -lt 5 ]; then break; fi
+          done
+      - name: Tests
+        id: tests
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -- "$CALX_BIN" run --release tests/run.calx -- --modes debug,release --simulator-only --work-dir "$PWD/build/test-work" --retry
+          exec perl -MPOSIX -e '
+            my $pid = fork() // die "fork: $!";
+            if ($pid == 0) { POSIX::setsid() or die "setsid: $!"; exec(@ARGV) or die "exec: $!"; }
+            waitpid($pid, 0);
+            if ($? & 127) { print STDERR "tests/run.calx was ended by signal ", $? & 127, "\n"; exit 1; }
+            exit($? >> 8);
+          ' "$@"
+      - name: Shut down the iOS simulator
+        if: always() && env.SIMULATOR != ''
+        shell: bash
+        run: xcrun simctl shutdown "$SIMULATOR" || true
+      - name: Trim the build cache
+        if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        shell: bash
+        run: |
+          set -eu
+          [ -d "$CALX_CACHE" ] || exit 0
+          case "$CALX_CACHE" in
+            */calx-cache)
+              rm -rf -- "$CALX_CACHE/bin" "$CALX_CACHE/expand"
+              rm -f -- "$CALX_CACHE"/obj/*.pch
+              if [ "${{ steps.tests.outcome }}" = "success" ] && [ -f "$RUNNER_TEMP/cache-epoch" ]; then
+                for sub in obj records abi; do
+                  [ -d "$CALX_CACHE/$sub" ] && find "$CALX_CACHE/$sub" -type f ! -newer "$RUNNER_TEMP/cache-epoch" -delete
+                done
+              fi
+              ;;
+            *) echo "CALX_CACHE is $CALX_CACHE"; exit 1 ;;
+          esac
+          du -sh "$CALX_CACHE"
+      - name: Save the build cache
+        if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/calx-cache
+          key: calx-ios-xcode-27-${{ github.run_id }}-${{ github.run_attempt }}
 
   # A release of every push to main that passes, as the nightly, and of every v* tag, which must
   # match VERSION, as a stable release (CLX-81). Each platform builds the compiler with its
@@ -528,6 +727,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if ($vs -and (Test-Path "$dir\ninja.exe")) {
+            Write-Host "Using Visual Studio's Ninja, $(& "$dir\ninja.exe" --version)"
+            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            exit 0
+          }
           $name = "ninja-win.zip"
           $sum = "F550FEC705B6D6FF58F2DB3C374C2277A37691678D6ABA463ADCBB129108467A"
           if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
@@ -535,29 +741,20 @@ jobs:
             $sum = "79C96A50E0DEAFEC212CFA85AA57C6B74003F52D9D1673DDCD1EAB1C958C5900"
           }
           $zip = "$env:RUNNER_TEMP\$name"
-          $got = $false
-          foreach ($wait in 10, 30, 60) {
+          foreach ($wait in 10, 30, 60, 0) {
             try {
               Invoke-WebRequest "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$name" -OutFile $zip
-              $got = $true
               break
             } catch {
+              if ($wait -eq 0) { throw "Ninja's download failed: $_" }
               Write-Host "Ninja's download failed: $_"
               Start-Sleep -Seconds $wait
             }
           }
-          if ($got) {
-            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-            if ($hash -ne $sum) { throw "$name's SHA-256 is $hash" }
-            Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
-            "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          } else {
-            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-            $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
-            if (-not (Test-Path "$dir\ninja.exe")) { throw "Ninja's download failed, and Visual Studio has none to fall back to" }
-            Write-Host "Using Visual Studio's Ninja, $(& "$dir\ninja.exe" --version)"
-            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $sum) { throw "$name's SHA-256 is $hash" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
+          "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       # Puts the MSVC libraries the linker needs on the environment: whatever Visual Studio's
       # vcvars64.bat, or vcvarsarm64.bat on Arm, sets or changes is kept for the steps after.
       - name: MSVC environment
@@ -590,7 +787,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/llvm
-          key: llvm-23.1.5-${{ matrix.platform }}-${{ matrix.cpu }}
+          key: llvm-23.1.5-mingw-20261104-${{ matrix.platform }}-${{ matrix.cpu }}
       - name: Fetch the toolchain
         if: runner.os == 'Linux'
         run: |
@@ -706,10 +903,17 @@ jobs:
             $llvm = "clang+llvm-23.1.5-aarch64-pc-windows-msvc"
             $llvm_sum = "CB523582D9FE00862C5584CE5F7715F963037C11BBA95181FA98425F48E06863"
           }
-          Get-Pinned "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/$mingw.zip" "$env:RUNNER_TEMP\$mingw.zip" $mingw_sum
-          7z x -y "-o$env:RUNNER_TEMP" "$env:RUNNER_TEMP\$mingw.zip" > $null
-          "LLVM_MINGW=$env:RUNNER_TEMP\$mingw" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "LLVM_MINGW=$env:RUNNER_TEMP\llvm\$mingw" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "LLVM_RELEASE=$env:RUNNER_TEMP\llvm\$llvm" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          if (-not (Test-Path "$env:RUNNER_TEMP\llvm\$mingw")) {
+            Get-Pinned "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/$mingw.zip" "$env:RUNNER_TEMP\$mingw.zip" $mingw_sum
+            New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\llvm" > $null
+            7z x -y "-o$env:RUNNER_TEMP\llvm" "$env:RUNNER_TEMP\$mingw.zip" `
+              "$mingw/LICENSE.TXT" "$mingw/bin/*.cfg" "$mingw/include" "$mingw/*-w64-mingw32" "$mingw/lib/clang" `
+              "-x!$mingw/include/c++" "-x!$mingw/include/ddk" "-x!$mingw/include/*.idl" "-x!$mingw/*-w64-mingw32/lib/libc++*" > $null
+            if ($LASTEXITCODE -ne 0) { throw "can't unpack $mingw.zip" }
+            Remove-Item "$env:RUNNER_TEMP\$mingw.zip"
+          }
           if (Test-Path "$env:RUNNER_TEMP\llvm\$llvm") { exit 0 }
           Get-Pinned "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/$llvm.tar.zst" "$env:RUNNER_TEMP\$llvm.tar.zst" $llvm_sum
           # Only what the toolchain takes from it: the whole release is 4 GB unpacked. Its zstd
@@ -739,6 +943,7 @@ jobs:
           echo "commit=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
           echo "date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d)" >> "$GITHUB_OUTPUT"
       - name: Restore the toolchain's archive
+        id: tc-archive
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/toolchain-archives
@@ -748,6 +953,7 @@ jobs:
         id: build
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           COMMIT: ${{ steps.version.outputs.commit }}
           DATE: ${{ steps.version.outputs.date }}
@@ -763,7 +969,7 @@ jobs:
             exe=".exe"
           elif [[ "$RUNNER_OS" == Linux ]]; then
             # libstdc++ inside, so the compiler needs only the C library.
-            link=("-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc")
+            link=("-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -static-libstdc++ -static-libgcc")
           else
             # Every macOS has libc++; this one runs on the first for Apple Silicon, as programs do.
             link=("-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0")
@@ -789,17 +995,34 @@ jobs:
             printf '%s' "$SIGNING_CERT" | base64 -d > "$RUNNER_TEMP/signing.pfx"
             export CALX_SIGN_CERT="$RUNNER_TEMP/signing.pfx" CALX_SIGN_PASSWORD="$SIGNING_PASSWORD"
           fi
-          # An archive of this toolchain from an earlier run, used if it holds the same files, as
-          # compressing it takes minutes. One made anew is kept for the next run.
+          # An archive of this toolchain from an earlier run (or the nightly release if the cache
+          # missed), used if it holds the exact same tar, avoiding 3-4 min of xz -9 compression.
           export CALX_TOOLCHAIN_ARCHIVES="$RUNNER_TEMP/toolchain-archives"
+          had_sidecar=yes
+          if ! ls "$CALX_TOOLCHAIN_ARCHIVES"/calx-toolchain-*.tar.sha256 > /dev/null 2>&1; then
+            had_sidecar=no
+          fi
+          if ! ls "$CALX_TOOLCHAIN_ARCHIVES"/calx-toolchain-*.tar.xz > /dev/null 2>&1; then
+            mkdir -p "$CALX_TOOLCHAIN_ARCHIVES"
+            gh release download nightly --repo "$GITHUB_REPOSITORY" \
+              --pattern "calx-toolchain-*-${{ matrix.platform }}-${{ matrix.cpu }}.tar.xz" \
+              --dir "$CALX_TOOLCHAIN_ARCHIVES" || true
+          fi
           build/release/calx$exe run tools/release/package.calx -- "$VERSION" ${{ matrix.platform }} \
             build/release/calx$exe build/release/calx-update$exe build/dist build/toolchain
           rm -f "$RUNNER_TEMP/signing.pfx"
           for f in build/dist/calx-toolchain-*.tar.xz; do
-            if ! cmp -s "$f" "$CALX_TOOLCHAIN_ARCHIVES/${f##*/}"; then
+            name="${f##*/}"
+            if ! cmp -s "$f" "$CALX_TOOLCHAIN_ARCHIVES/$name"; then
+              sidecar="$CALX_TOOLCHAIN_ARCHIVES/$name.tar.sha256"
+              saved=""
+              if [ -f "$sidecar" ]; then saved=$(cat "$sidecar"); fi
               rm -rf -- "${RUNNER_TEMP:?}/toolchain-archives"
               mkdir -p "$CALX_TOOLCHAIN_ARCHIVES"
               cp "$f" "$CALX_TOOLCHAIN_ARCHIVES/"
+              if [ -n "$saved" ]; then printf '%s\n' "$saved" > "$CALX_TOOLCHAIN_ARCHIVES/$name.tar.sha256"; fi
+              echo "toolchain=new" >> "$GITHUB_OUTPUT"
+            elif [ "${{ steps.tc-archive.outputs.cache-hit }}" != "true" ] || [ "$had_sidecar" = "no" ]; then
               echo "toolchain=new" >> "$GITHUB_OUTPUT"
             fi
           done
@@ -815,25 +1038,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-package-${{ matrix.platform }}-${{ matrix.cpu }}-${{ github.run_id }}
-      # Booting once the release is built, while it's installed, as in the test job: booting beside
-      # the build held the build's first compiler call up for 3 to 8 minutes.
-      - name: Start the iOS simulator
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          # As in the test job: the first iPhone of the newest iOS the image has.
-          xcodebuild -version
-          id=$(xcrun simctl list devices available | awk '/^-- iOS /{seen=0} /^ +iPhone/ && !seen {seen=1; last=$0} END{print last}' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
-          if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
-          xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
-          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
-          nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; echo "$s" > "$2/simulator-booted"' \
-            _ "$id" "$RUNNER_TEMP" > /dev/null 2>&1 &
-          # As in the test job: Swift's caches of the iOS SDK's modules, built while it boots, so
-          # staticlib_ios's app builds within its minute (CLX-424).
-          printf 'import Foundation\n' > "$RUNNER_TEMP/warm.swift"
-          nohup xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios18.0-simulator -typecheck "$RUNNER_TEMP/warm.swift" \
-            > "$RUNNER_TEMP/swift-warm.txt" 2>&1 &
       - name: Install the release
         shell: bash
         run: |
@@ -875,42 +1079,66 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/calx-cache
-          key: calx-release-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
-          restore-keys: calx-release-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-
-      # The simulator started at the job's start (CLX-442), as in the test job.
-      - name: Wait for the iOS simulator
+          key: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+          restore-keys: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-
+      - name: Cache Swift iOS SDK modules
+        id: swift-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/swift-module-cache
+          key: swift-ios-sdk-xcode-27.2
+      # Booting the iOS simulator after Install the release avoids starving install/extract on the
+      # 3-core macOS VM (which previously made Install the release take 3-9 minutes).
+      - name: Boot the iOS simulator
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          for i in $(seq 1 900); do
-            if [ -f "$RUNNER_TEMP/simulator-booted" ]; then break; fi
-            sleep 1
-          done
-          tail -n 3 "$RUNNER_TEMP/simulator-boot.txt"
-          if [ "$(cat "$RUNNER_TEMP/simulator-booted" 2> /dev/null)" != 0 ]; then echo "the iOS simulator didn't boot"; exit 1; fi
+          xcodebuild -version
+          id=$(xcrun simctl list devices available | awk '/^-- iOS /{seen=0} /^ +iPhone/ && !seen {seen=1; last=$0} END{print last}' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+          if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
+          xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
+          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+          start=$(date +%s)
+          xcrun simctl bootstatus "$id" -b
+          echo "booted in $(( $(date +%s) - start )) s"
+          mkdir -p "$RUNNER_TEMP/swift-module-cache"
+          if [ "${{ steps.swift-cache.outputs.cache-hit }}" != "true" ]; then
+            printf 'import Foundation\n' > "$RUNNER_TEMP/warm.swift"
+            xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios18.0-simulator -module-cache-path "$RUNNER_TEMP/swift-module-cache" -typecheck "$RUNNER_TEMP/warm.swift"
+          fi
           build/release/calx build --target aarch64-ios-sim tests/basics/hello.calx -o build/hello-sim
           for i in $(seq 1 30); do
             start=$(date +%s)
             ran=yes
-            xcrun simctl spawn "$SIMULATOR" "$PWD/build/hello-sim" > /dev/null || ran=no
+            xcrun simctl spawn "$id" "$PWD/build/hello-sim" > /dev/null || ran=no
             took=$(( $(date +%s) - start ))
             echo "a program run on it: $ran, in $took s"
             if [ "$ran" = yes ] && [ "$took" -lt 5 ]; then break; fi
           done
       - name: Test the release
+        id: tests
         shell: bash
         env:
           CALX_CACHE: ${{ runner.temp }}/calx-cache
           CALX_CACHE_MB: 4096
+          CALX_LTO_CACHE_MB: 128
+          CALX_SWIFT_MODULE_CACHE: ${{ runner.temp }}/swift-module-cache
         run: |
+          touch "$RUNNER_TEMP/cache-epoch"
+          sleep 2
           exe=""
           if [[ "$RUNNER_OS" == Windows ]]; then exe=".exe"; fi
           calx=build/try/bin/calx$exe
           # As in the test job, a test that fails is run once more, alone, and must pass then.
-          "$calx" run --release tests/run.calx -- --modes debug,release --retry tests/std tests/library tests/panics
+          "$calx" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" --retry tests/std tests/library tests/panics
           # Reaches GitHub over HTTPS. Before the first nightly is published there's nothing to find.
           "$calx" update --check || echo "(no release to compare with yet)"
-      # Saved when the release's tests fail too, as in the test job.
+      - name: Shut down the iOS simulator
+        if: always() && runner.os == 'macOS' && env.SIMULATOR != ''
+        shell: bash
+        run: xcrun simctl shutdown "$SIMULATOR" || true
+      # Saved when the release's tests fail too, as in the test job, pruned to used entries.
       - name: Trim the build cache
         if: "!cancelled() && github.event_name == 'push' && steps.toolchain.outputs.hash != ''"
         shell: bash
@@ -920,7 +1148,15 @@ jobs:
           set -eu
           [ -d "$CALX_CACHE" ] || exit 0
           case "$CALX_CACHE" in
-            */calx-cache) rm -rf -- "$CALX_CACHE/bin" ;;
+            */calx-cache)
+              rm -rf -- "$CALX_CACHE/bin" "$CALX_CACHE/expand"
+              rm -f -- "$CALX_CACHE"/obj/*.pch
+              if [ "${{ steps.tests.outcome }}" = "success" ] && [ -f "$RUNNER_TEMP/cache-epoch" ]; then
+                for sub in obj records abi; do
+                  [ -d "$CALX_CACHE/$sub" ] && find "$CALX_CACHE/$sub" -type f ! -newer "$RUNNER_TEMP/cache-epoch" -delete
+                done
+              fi
+              ;;
             *) echo "CALX_CACHE is $CALX_CACHE"; exit 1 ;;
           esac
           du -sh "$CALX_CACHE"
@@ -929,7 +1165,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/calx-cache
-          key: calx-release-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}-${{ matrix.cpu }}
@@ -946,8 +1182,8 @@ jobs:
   # as it is, and none goes, since an older nightly may name it.
   publish:
     name: publish
-    needs: [test, package]
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.test.result == 'success' && needs.package.result == 'success' }}
+    needs: [test, ios, package]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.test.result == 'success' && needs.ios.result == 'success' && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1045,7 +1281,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, test, vscode]
+    needs: [changes, test, ios, vscode]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -3,6 +3,7 @@
 // A branch moving on doesn't move a pinned build; taking its entry out of calx.lock does. The
 // repository is a bare one the test makes and pushes to, reached by a `file://` URL, and the cache
 // is one of the test's own, CALX_CACHE, so nothing is fetched from or left anywhere else.
+// mode: once
 import std.env.{variable}
 import std.fs.{make_dir_all, read_text, remove_dir_all, remove_file, rename, temp_dir, write_text}
 import std.process.{Command}

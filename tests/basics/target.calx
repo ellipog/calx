@@ -4,6 +4,7 @@
 // calx can't build for from where it runs, is an error before anything is built, and so is
 // running what's built for another system, and an XCFramework, for iOS, anywhere but in a build on
 // a Mac.
+// mode: once
 import std.env.{arch, os, variable}
 import std.fs.{remove_dir_all, temp_dir, write_text, separator}
 import std.process.{Command}

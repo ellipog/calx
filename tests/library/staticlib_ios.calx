@@ -11,13 +11,14 @@
 // simulator and launched there, and what it prints is what the test prints. A C host, `host.c`,
 // links the iPhone's library too, which can't run here.
 // simulator: runs a Swift app that links the core
+// mode: once
 // file: main.calx
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.env.{script, variable}
 import std.fs.{exists, make_dir_all, read_text, remove_dir_all, write_text}
 import std.path.{join, parent_dir}
-import std.process.{Command}
+import std.process.{Command, Output, output_all}
 import std.thread.{sleep}
 
 const PLIST: str = #"
@@ -73,23 +74,90 @@ fn run_for(exe: String, args: List<String>, dir: String, ms: u64) -> String {
     }
 }
 
+// Formats an Output the way run_for does.
+fn format_out(what: String, o: Output, ms: u64) -> String {
+    let text = "{o.text()}{o.error_text()}".trim_end()
+    if o.status.timed_out {
+        return "{text} [{what} still running after {ms / 1000} s, so it was stopped]"
+    }
+    return if o.status.success() { text } else { "{text} [{o.status}]" }
+}
+
 fn main() {
     let calx = variable("CALX") ?? String("calx")
     let sim = variable("CALX_SIMULATOR") ?? String()
+    let swift_cache = variable("CALX_SWIFT_MODULE_CACHE") ?? String()
     let dir = parent_dir(script()!)!
     // Each run's apps are its own, so runs side by side don't replace each other's.
     let tag = hex(random_bytes(4))
-    for mode in ["debug", "release"] {
-        let out = "out/{mode}"
-        let xcf = "{out}/Core.xcframework"
+    let modes: List<str> = ["debug", "release"]
+
+    // Build both debug and release XCFrameworks in parallel.
+    var xcf_cmds: List<Command> = []
+    var xcf_whats: List<String> = []
+    for mode in modes {
+        let xcf = "out/{mode}/Core.xcframework"
         var words: List<String> = ["build", "--xcframework"]
         if mode == "release" {
             words.push("--release")
         }
-        words.extend(["core.calx", "-o", xcf.copy()])
-        // It builds the runtime twice, so it has three minutes.
-        let built = run_for(calx.copy(), words, dir.copy(), 180000)
+        words.extend(["core.calx", "-o", xcf])
+        xcf_whats.push("{calx} {words.join(" ")}")
+        xcf_cmds.push(Command.new(calx.copy()).args(words).dir(dir.copy()).timeout(180000))
+    }
+    let xcf_outs = output_all(xcf_cmds, 2)!
+
+    // Build host.c and App.swift for each mode that built cleanly, in parallel.
+    var build_cmds: List<Command> = []
+    var build_whats: List<String> = []
+    var build_ok: List<bool> = []
+    var host_ix: List<usize> = []
+    var swift_ix: List<usize> = []
+    var bundles: List<String> = []
+    for mi in 0..modes.len() {
+        let mode = modes[mi]
+        let out = "out/{mode}"
+        let xcf = "{out}/Core.xcframework"
+        let bundle = "dev.calx.tests.staticlib-ios.{mode}.{tag}"
+        bundles.push(bundle.copy())
+        let built = format_out(xcf_whats[mi].copy(), xcf_outs[mi], 180000)
         if not built.is_empty() {
+            build_ok.push(false)
+            host_ix.push(0)
+            swift_ix.push(0)
+            continue
+        }
+        build_ok.push(true)
+        let device = "{xcf}/ios-arm64"
+        let simulator = "{xcf}/ios-arm64-simulator"
+        let app = "{out}/CoreCheck.app"
+        make_dir_all(join(dir.copy(), app.copy()))!
+        write_text(join(dir.copy(), "{app}/Info.plist"), PLIST.replace("BUNDLE", bundle.copy()))!
+        write_text(join(dir.copy(), "{out}/app.entitlements"), ENTITLEMENTS.replace("BUNDLE", bundle.copy()))!
+        let host_args: List<String> = ["-sdk", "iphoneos", "clang", "--target=arm64-apple-ios18.0", "host.c", "-I", "{device}/Headers/Core",
+                                       "{device}/libCore.a", "-o", "{out}/host"]
+        host_ix.push(build_cmds.len())
+        build_whats.push("xcrun {host_args.join(" ")}")
+        build_cmds.push(Command.new("xcrun").args(host_args).dir(dir.copy()).timeout(60000))
+        var swift_args: List<String> = ["-sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios18.0-simulator"]
+        if not swift_cache.is_empty() {
+            swift_args.push("-module-cache-path")
+            swift_args.push(swift_cache.copy())
+        }
+        swift_args.extend(["-I", "{simulator}/Headers", "App.swift", "{simulator}/libCore.a", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                           "-Xlinker", "__entitlements", "-Xlinker", "{out}/app.entitlements", "-o", "{app}/CoreCheck"])
+        swift_ix.push(build_cmds.len())
+        build_whats.push("xcrun {swift_args.join(" ")}")
+        build_cmds.push(Command.new("xcrun").args(swift_args).dir(dir.copy()).timeout(60000))
+    }
+    let build_outs = if build_cmds.is_empty() { List<Output>() } else { output_all(build_cmds, 4)! }
+
+    for mi in 0..modes.len() {
+        let mode = modes[mi]
+        let out = "out/{mode}"
+        let xcf = "{out}/Core.xcframework"
+        if not build_ok[mi] {
+            let built = format_out(xcf_whats[mi].copy(), xcf_outs[mi], 180000)
             println("building the {mode} XCFramework: {built}")
             continue
         }
@@ -106,19 +174,13 @@ fn main() {
         println("{plist.contains("<string>ios-arm64</string>")} {plist.contains("<string>simulator</string>")} {parts.join(" ")}")
 
         // The iPhone's library links, with the iPhone's SDK.
-        let host = run("xcrun", ["-sdk", "iphoneos", "clang", "--target=arm64-apple-ios18.0", "host.c", "-I", "{device}/Headers/Core",
-                                 "{device}/libCore.a", "-o", "{out}/host"], dir.copy())
+        let host = format_out(build_whats[host_ix[mi]].copy(), build_outs[host_ix[mi]], 60000)
         println("linked for an iPhone: {if host.is_empty() { String("yes") } else { host }}")
 
         // The app: built against the simulator's library, signed ad hoc, installed and launched.
         let app = "{out}/CoreCheck.app"
-        make_dir_all(join(dir.copy(), app.copy()))!
-        let bundle = "dev.calx.tests.staticlib-ios.{mode}.{tag}"
-        write_text(join(dir.copy(), "{app}/Info.plist"), PLIST.replace("BUNDLE", bundle.copy()))!
-        write_text(join(dir.copy(), "{out}/app.entitlements"), ENTITLEMENTS.replace("BUNDLE", bundle.copy()))!
-        let swift = run("xcrun", ["-sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios18.0-simulator", "-I",
-                                  "{simulator}/Headers", "App.swift", "{simulator}/libCore.a", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
-                                  "-Xlinker", "__entitlements", "-Xlinker", "{out}/app.entitlements", "-o", "{app}/CoreCheck"], dir.copy())
+        let bundle = bundles[mi].copy()
+        let swift = format_out(build_whats[swift_ix[mi]].copy(), build_outs[swift_ix[mi]], 60000)
         let signed = run("codesign", ["-s", "-", "-f", app.copy()], dir.copy())
         if not swift.is_empty() or signed.contains("[") {
             println("building the {mode} app: {swift} {signed}")
@@ -206,7 +268,7 @@ import std.env.{os}
 import std.fs.{remove_dir_all, temp_dir, write}
 import std.json
 import std.keyring
-import std.process.{Command}
+import std.process.{Command, Output, output_all}
 import std.json.{Json}
 import std.net.{Event, Net, NetError}
 import std.thread.{Task}

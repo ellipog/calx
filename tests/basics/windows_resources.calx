@@ -4,6 +4,7 @@
 // executable, and no symbol table or DWARF of mingw-w64's left in it. Without them, Windows
 // Defender's machine-learning models took some programs for malware. Elsewhere it prints what
 // Windows gives, so the test passes there too.
+// mode: once
 import std.env.{os, variable}
 import std.fs.{read, remove_dir_all, temp_dir, write_text, separator}
 import std.process.{Command}

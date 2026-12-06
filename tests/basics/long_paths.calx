@@ -1,6 +1,7 @@
 // A program whose folder and cache both have paths of over 300 characters, past the 260 Windows'
 // paths are limited to, builds, writes its output there and runs (CLX-209). std.fs makes, writes,
 // lists and removes the folders too. On Linux, whose limit is far higher, it's an ordinary build.
+// mode: once
 import std.env.{variable}
 import std.fs.{is_file, list, make_dir_all, read_text, remove_dir_all, separator, temp_dir, write_text}
 import std.process.{Command}

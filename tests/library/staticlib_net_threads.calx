@@ -4,6 +4,7 @@
 // the host each one's line, while a thread the C host starts runs `net_echo`, a `Net` of its own
 // that echoes a burst at itself, at the same time. Built in debug and release, and linked with
 // clang as tests/library/staticlib.calx links its host.
+// mode: once
 // file: main.calx
 import std.env.{arch, os, script, variable}
 import std.path.{join, parent_dir}

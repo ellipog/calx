@@ -57,17 +57,24 @@ fn main() {
     mixed.extend(gap)
     mixed.extend(text[0..50000])
 
-    // Every preset, and the extreme ones, each with a check of its own.
+    // Every preset, and the extreme ones, each with a check of its own, compressed in parallel.
     let checks: List<Check> = [Check.Crc64, Check.None, Check.Crc32, Check.Sha256]
-    var all = true
-    for p in 0u32..10 {
-        for data in [text.copy(), mixed.copy()] {
+    let extremes: List<u32> = [0, 3, 6]
+    var preset_ok: List<bool> = [false; 23]
+    parallel for idx in 0usize..23 {
+        if idx < 20 {
+            let p = u32.wrap(idx / 2)
+            let data = if idx % 2 == 0 { text.copy() } else { mixed.copy() }
             let packed = compress(data.copy(), p, checks[usize(p % 4)])
-            all = all and is_xz(packed) and back(packed, data)
+            preset_ok[idx] = is_xz(packed) and back(packed, data)
+        } else {
+            let p = extremes[idx - 20]
+            preset_ok[idx] = back(compress(mixed.copy(), p, Check.Crc64, Format.Xz, true), mixed)
         }
     }
-    for p in [0u32, 3, 6] {
-        all = all and back(compress(mixed.copy(), p, Check.Crc64, Format.Xz, true), mixed)
+    var all = true
+    for passed in preset_ok {
+        all = all and passed
     }
     println("{all}")    // out: true
 
