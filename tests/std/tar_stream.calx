@@ -54,7 +54,77 @@ fn extract_error(archive: own List<u8>, to: String) -> String {
     }
 }
 
+// A ustar header block for `name`, of type `kind`, with `size` bytes after it, and its checksum.
+fn header(name: str, kind: u8, size: usize) -> List<u8> {
+    var h = List<u8>()
+    h.extend([0u8; 512])
+    for k in 0..name.len() {
+        h[k] = name.byte_at(k)
+    }
+    let octal_size = "{size:o}"
+    for k in 0usize..11 {
+        h[124 + k] = 48
+    }
+    for k in 0..octal_size.len() {
+        h[135 - octal_size.len() + k] = octal_size.byte_at(k)
+    }
+    h[156] = kind
+    for k in 0usize..5 {
+        h[257 + k] = "ustar".byte_at(k)
+    }
+    h[263] = 48
+    h[264] = 48
+    for k in 148usize..156 {
+        h[k] = 32
+    }
+    var sum: u32 = 0
+    for k in 0usize..512 {
+        sum += u32(h[k])
+    }
+    for k in 0usize..6 {
+        h[153 - k] = u8.wrap(48 + (sum >> u32.wrap(3 * k)) % 8)
+    }
+    h[154] = 0
+    return h
+}
+
+// An archive of dir/a.md, `kept`, after a pax header of `records`, as bsdtar and GNU tar's
+// `--xattrs` write a file's extended attributes.
+fn with_pax(records: List<u8>) -> List<u8> {
+    var out = header("PaxHeader/a.md", 120, records.len())    // `x`
+    out.extend(records.copy())
+    for _ in 0..512 - records.len() % 512 {
+        out.push(0)
+    }
+    out.extend(header("a.md", 48, 4))
+    out.extend("kept".to_bytes())
+    out.extend([0u8; 508])
+    out.extend([0u8; 1024])
+    return out
+}
+
 fn main() {
+    // A pax record tar doesn't read is passed over whatever its bytes: a SCHILY.xattr value is the
+    // attribute's raw bytes, as macOS's com.apple.provenance is.
+    var xattr = "29 SCHILY.xattr.user.bin=".to_bytes()
+    xattr.extend([0xffu8, 0, 0xfe, 10])
+    xattr.extend("17 path=dir/a.md\n".to_bytes())
+    var xr0 = StreamReader.new(ByteReader.new(with_pax(xattr.copy())))
+    while let e = xr0.next()! {
+        println("{e.name} {e.size} {String.from_utf8(xr0.read_all()!) ?? String()}")    // out: dir/a.md 4 kept
+    }
+    for e in Tar.open(with_pax(xattr.copy()))!.entries() {
+        println("{e.name} {e.size}")    // out: dir/a.md 4
+    }
+    // One it reads has to be UTF-8.
+    var bad_path = "10 path=".to_bytes()
+    bad_path.extend([0xffu8, 10])
+    var pr = StreamReader.new(ByteReader.new(with_pax(bad_path)))
+    match pr.next() {
+        ok(_) => println("read"),
+        err(e) => println(e),    // out: a pax path isn't UTF-8
+    }
+
     let at = Timestamp { unix_ms: 1793491200999 }
     var large = List<u8>()
     for i in 0..5000 {
