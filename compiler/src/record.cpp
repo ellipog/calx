@@ -150,6 +150,8 @@ bool load_record(const std::string& path, BuildRecord& r) {
             if (!number(arg, time)) return false;
             Stamp s = stamp_of(std::string(arg));
             if (!s.ok || s.time != time) return false;
+        } else if (kind == "libdir") {
+            r.library_folders.emplace_back(arg);
         } else if (kind == "none") {
             if (stamp_of(std::string(arg)).ok) return false;
         } else {
@@ -189,6 +191,10 @@ void save_record(const std::string& path, const BuildRecord& r, std::int64_t sta
     for (const std::string& f : r.missing) {
         if (stamp_of(f).ok || !plain_line(f)) return;
         text += "none " + f + "\n";
+    }
+    for (const std::string& f : r.library_folders) {
+        if (!plain_line(f)) return;
+        text += "libdir " + f + "\n";
     }
     text += "end\n";
     fs::path dir = fs::path(path).parent_path();

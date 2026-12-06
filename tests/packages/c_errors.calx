@@ -1,0 +1,50 @@
+// CLX-371: each mistake in a calx.toml's [c] table is an error at its place that says what to write.
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// The first error `calx check main.calx` gave in `dir`, with the folder as `<tmp>`, or "ok".
+fn check(exe: String, dir: String) -> String {
+    match Command.new(exe).args(["check", "main.calx"]).dir(dir.copy()).output() {
+        ok(o) => {
+            if o.status.success() {
+                return String("ok")
+            }
+            let said = o.error_text().replace("\\", "/").replace(dir.replace("\\", "/"), "<tmp>")
+            for line in said.lines() {
+                if line.contains("error: ") {
+                    return line.copy()
+                }
+            }
+            return said
+        },
+        err(e) => return "{e}",
+    }
+}
+
+/// `calx check` with `c`, the [c] table, in the program's calx.toml.
+fn with_c(exe: String, dir: String, c: str) -> String {
+    write_text("{dir}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{c}")!
+    return check(exe, dir)
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    make_dir_all("{dir}/c")!
+    write_text("{dir}/main.calx", "fn main() \{\n\}\n")!
+    write_text("{dir}/c/a.c", "int a(void) \{ return 1; \}\n")!
+
+    println(with_c(exe.copy(), dir.copy(), "[c]\nsources = [\"c/a.c\"]\ninclude = [\"c\"]\n"))    // out: ok
+    println(with_c(exe.copy(), dir.copy(), "[c]\nsources = [\"c/b.c\"]\n"))    // out: calx.toml:6:12: error: there's no file `c/b.c` beside this calx.toml
+    println(with_c(exe.copy(), dir.copy(), "[c]\nsources = [\"c/a.rs\"]\n"))    // out: calx.toml:6:12: error: `c/a.rs` isn't a file clang compiles here: a source is C (`.c`), C++ (`.cc`, `.cpp`, `.cxx`) or Objective-C (`.m`, `.mm`)
+    println(with_c(exe.copy(), dir.copy(), "[c]\ninclude = [\"headers\"]\n"))    // out: calx.toml:6:12: error: there's no folder `headers` beside this calx.toml
+    println(with_c(exe.copy(), dir.copy(), "[c]\nsources = \"c/a.c\"\n"))    // out: calx.toml:6:11: error: `sources` is a list of strings, as `sources = ["..."]`, not a string
+    println(with_c(exe.copy(), dir.copy(), "[c]\nlibraries = [\"-lmpv\"]\n"))    // out: calx.toml:6:14: error: `-lmpv` is a name, without the `-`: `libraries = ["mpv"]` gives the linker `-lmpv`
+    println(with_c(exe.copy(), dir.copy(), "[c]\ndefine = [\"-DX\"]\n"))    // out: calx.toml:6:11: error: `-DX` is a name, without the `-`: `define = ["NAME=1"]` gives clang `-DNAME=1`
+    println(with_c(exe.copy(), dir.copy(), "[c]\nflags = [\"std=c++17\"]\n"))    // out: calx.toml:6:10: error: `std=c++17` isn't one of clang's options, which start with `-`, as "-std=c++17"; a file to compile goes in `sources`
+    println(with_c(exe.copy(), dir.copy(), "[c]\nlinker = [\"x\"]\n"))    // out: calx.toml:6:1: error: [c] has no `linker`; it has `sources`, `include`, `define`, `flags`, `libraries`, `frameworks`, `library_path` and `pkg_config`, and the tables [c.windows], [c.linux], [c.macos] and [c.ios]
+    println(with_c(exe.copy(), dir.copy(), "[c.windows]\nlinker = [\"x\"]\n"))    // out: calx.toml:6:1: error: [c.windows] has no `linker`; it has `sources`, `include`, `define`, `flags`, `libraries`, `frameworks`, `library_path` and `pkg_config`
+    println(with_c(exe.copy(), dir.copy(), "[c]\nwindows = 1\n"))    // out: calx.toml:6:1: error: `windows` is a table: `[c.windows]`
+    remove_dir_all(dir)!
+}

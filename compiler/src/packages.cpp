@@ -1,6 +1,7 @@
 #include "packages.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -156,6 +157,8 @@ struct Manifest {
     std::string description, company, copyright;  // optional, for a Windows program's version resource
     Span name_at;
     std::vector<DepSpec> deps;
+    CBuild c;
+    std::map<std::string, CBuild> c_os;
 };
 
 struct LockEntry {
@@ -471,6 +474,8 @@ public:
         p.description = main.m.description;
         p.company = main.m.company;
         p.copyright = main.m.copyright;
+        p.c = main.m.c;
+        p.c_os = main.m.c_os;
         p.dir = display(dir);
         p.source = p.dir;
         out_.packages.push_back(p);
@@ -525,10 +530,12 @@ private:
                 package = &v;
             } else if (k == "dependencies" && v.kind == toml::Kind::table) {
                 deps = &v;
-            } else if (k == "package" || k == "dependencies") {
+            } else if (k == "c" && v.kind == toml::Kind::table) {
+                c_build(id, to_path(path).parent_path(), v, m);
+            } else if (k == "package" || k == "dependencies" || k == "c") {
                 diags_.error(key_span(id, v), q(k) + " is a table: " + q("[" + k + "]"));
             } else {
-                diags_.error(key_span(id, v), "calx.toml has no " + q(k) + "; it has the tables [package] and [dependencies]");
+                diags_.error(key_span(id, v), "calx.toml has no " + q(k) + "; it has the tables [package], [dependencies] and [c]");
             }
         }
         if (!package) {
@@ -572,6 +579,94 @@ private:
             for (const toml::Value& v : deps->entries) dependency(id, v.key, v, m);
         }
         return diags_.error_count() == errors;
+    }
+
+    // CLX-371: `[c]`, the C, C++ and Objective-C the package compiles and the libraries it links,
+    // with `[c.windows]`, `[c.linux]`, `[c.macos]` and `[c.ios]` for one system's.
+    void c_build(std::uint32_t id, const fs::path& dir, const toml::Value& table, Manifest& m) {
+        for (const toml::Value& v : table.entries) {
+            const std::string& k = v.key;
+            if (k == "windows" || k == "linux" || k == "macos" || k == "ios") {
+                if (v.kind != toml::Kind::table) {
+                    diags_.error(key_span(id, v), q(k) + " is a table: " + q("[c." + k + "]"));
+                    continue;
+                }
+                CBuild& to = m.c_os[k];
+                for (const toml::Value& x : v.entries) c_entry(id, dir, x, to, "[c." + k + "]");
+                continue;
+            }
+            c_entry(id, dir, v, m.c, "[c]");
+        }
+    }
+
+    void c_entry(std::uint32_t id, const fs::path& dir, const toml::Value& v, CBuild& to, const std::string& table) {
+        const std::string& k = v.key;
+        std::vector<std::string>* list = k == "sources"        ? &to.sources
+                                         : k == "include"      ? &to.include
+                                         : k == "define"       ? &to.define
+                                         : k == "flags"        ? &to.flags
+                                         : k == "libraries"    ? &to.libraries
+                                         : k == "frameworks"   ? &to.frameworks
+                                         : k == "library_path" ? &to.library_path
+                                         : k == "pkg_config"   ? &to.pkg_config
+                                                               : nullptr;
+        if (!list) {
+            diags_.error(key_span(id, v), table + " has no " + q(k) +
+                                              "; it has `sources`, `include`, `define`, `flags`, `libraries`, `frameworks`, "
+                                              "`library_path` and `pkg_config`" +
+                                              (table == "[c]" ? ", and the tables [c.windows], [c.linux], [c.macos] and [c.ios]" : ""));
+            return;
+        }
+        if (v.kind != toml::Kind::array) {
+            diags_.error(span(id, v), q(k) + " is a list of strings, as `" + k + " = [\"...\"]`, not " + toml::kind_name(v.kind));
+            return;
+        }
+        for (const toml::Value& x : v.items) {
+            if (x.kind != toml::Kind::string || x.string.empty()) {
+                diags_.error(span(id, x), q(k) + " holds strings, in quotes, that aren't empty");
+                continue;
+            }
+            const std::string& s = x.string;
+            if (k == "sources" || k == "include" || k == "library_path") {
+                fs::path p = to_path(s);
+                if (p.is_relative()) p = dir / p;
+                p = p.lexically_normal();
+                if (k == "sources") {
+                    std::string ext = p.extension().string();
+                    if (c_language(ext).empty()) {
+                        diags_.error(span(id, x), q(s) + " isn't a file clang compiles here: a source is C (`.c`), C++ (`.cc`, "
+                                                         "`.cpp`, `.cxx`) or Objective-C (`.m`, `.mm`)");
+                        continue;
+                    }
+                    if (!is_file(p)) {
+                        diags_.error(span(id, x), "there's no file " + q(s) + " beside this calx.toml");
+                        continue;
+                    }
+                } else if (k == "include" && !is_dir(p)) {
+                    diags_.error(span(id, x), "there's no folder " + q(s) + " beside this calx.toml");
+                    continue;
+                }
+                std::error_code ec;
+                fs::path whole = fs::absolute(p, ec);
+                list->push_back(from_path(ec ? p : whole));
+                continue;
+            }
+            // What goes to clang or the linker as a name is a name, never an option.
+            bool option = k == "flags";
+            if (!option && s[0] == '-') {
+                diags_.error(span(id, x), q(s) + " is a name, without the `-`: " +
+                                              (k == "define" ? "`define = [\"NAME=1\"]` gives clang `-DNAME=1`"
+                                               : k == "libraries" ? "`libraries = [\"mpv\"]` gives the linker `-lmpv`"
+                                                                  : "the name alone"));
+                continue;
+            }
+            if (option && s[0] != '-') {
+                diags_.error(span(id, x), q(s) + " isn't one of clang's options, which start with `-`, as \"-std=c++17\"; a "
+                                                 "file to compile goes in `sources`");
+                continue;
+            }
+            list->push_back(s);
+        }
     }
 
     std::string suggest_name(const std::string& path) {
@@ -775,6 +870,8 @@ private:
         p.name = n.m.name;
         p.version = n.m.version;
         p.dir = display(n.dir);
+        p.c = n.m.c;
+        p.c_os = n.m.c_os;
         p.source = source;
         std::size_t index = nodes_.size();
         by_name_[p.name] = index;
@@ -947,6 +1044,128 @@ void load_packages(Sources& sources, Diagnostics& diags, const std::string& from
         if (up == dir || up.empty()) return;
         dir = up;
     }
+}
+
+std::string c_language(const std::string& ext) {
+    std::string e;
+    for (char ch : ext) e += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (e == ".c") return "c";
+    if (e == ".cc" || e == ".cpp" || e == ".cxx" || e == ".c++") return "c++";
+    if (e == ".m") return "objective-c";
+    if (e == ".mm") return "objective-c++";
+    return "";
+}
+
+
+namespace {
+
+bool header_file(const fs::path& p) {
+    std::string e;
+    for (char ch : p.extension().string()) e += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return e == ".h" || e == ".hh" || e == ".hpp" || e == ".hxx" || e == ".h++" || e == ".inl" || e == ".inc" || e == ".ipp";
+}
+
+// What `pkg-config ARGS` wrote, split at spaces, or false with what went wrong in `error`.
+bool pkg_config(const std::vector<std::string>& args, std::vector<std::string>& words, std::string& error) {
+    std::string exe = which("pkg-config");
+    if (exe.empty()) {
+        error = "a calx.toml lists `pkg_config`, which needs `pkg-config` on PATH, and it isn't there";
+        return false;
+    }
+    std::error_code ec;
+    fs::path tmp = to_path(cache_dir()) / "tmp";
+    fs::create_directories(long_path(from_path(tmp)), ec);
+    std::string base = from_path(tmp / unique_stamp());
+    std::string in = base + ".in", o = base + ".out", e = base + ".err";
+    write_file_atomic(in, "");
+    std::vector<std::string> argv = {exe};
+    argv.insert(argv.end(), args.begin(), args.end());
+    int status = run_redirected(argv, in, o, e);
+    std::string out, err;
+    read_file(o, out);
+    read_file(e, err);
+    for (const std::string& f : {in, o, e}) fs::remove(long_path(f), ec);
+    if (status != 0) {
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
+        std::string names;
+        for (std::size_t i = 1; i < args.size(); i++) names += (names.empty() ? "" : " ") + args[i];
+        error = "pkg-config can't find " + names + (err.empty() ? std::string() : ": " + err);
+        return false;
+    }
+    std::string word;
+    for (char ch : out + " ") {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+            if (!word.empty()) words.push_back(word);
+            word.clear();
+        } else {
+            word += ch;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& error) {
+    auto add_once = [](std::vector<std::string>& to, const std::string& s) {
+        if (std::find(to.begin(), to.end(), s) == to.end()) to.push_back(s);
+    };
+    std::set<std::string> headers;
+    for (const Package& p : set.packages) {
+        std::vector<const CBuild*> tables = {&p.c};
+        auto own = p.c_os.find(os_name(os));
+        if (own != p.c_os.end()) tables.push_back(&own->second);
+        std::vector<std::string> flags, pkgs;
+        for (const CBuild* b : tables) {
+            for (const std::string& d : b->include) flags.push_back("-I" + d);
+            for (const std::string& d : b->define) flags.push_back("-D" + d);
+            for (const std::string& n : b->pkg_config) pkgs.push_back(n);
+        }
+        if (!pkgs.empty()) {
+            std::vector<std::string> args = {"--cflags"}, libs = {"--libs"};
+            args.insert(args.end(), pkgs.begin(), pkgs.end());
+            libs.insert(libs.end(), pkgs.begin(), pkgs.end());
+            std::vector<std::string> link;
+            if (!pkg_config(args, flags, error) || !pkg_config(libs, link, error)) return false;
+            for (const std::string& l : link) {
+                if (l.rfind("-l", 0) == 0 && l.size() > 2) add_once(out.libraries, l.substr(2));
+                else if (l.rfind("-L", 0) == 0 && l.size() > 2) add_once(out.folders, l.substr(2));
+                else out.link_options.push_back(l);
+            }
+        }
+        for (const CBuild* b : tables) flags.insert(flags.end(), b->flags.begin(), b->flags.end());
+        std::error_code ec;
+        fs::path root = fs::absolute(to_path(p.dir), ec).lexically_normal();
+        std::string root_text = from_path(root);
+        for (const CBuild* b : tables) {
+            for (const std::string& s : b->sources) {
+                out.sources.push_back(ForeignSource{s, c_language(to_path(s).extension().string()), flags});
+                // The headers beside it, which it may include by their names alone.
+                for (const fs::directory_entry& e : fs::directory_iterator(long_path(from_path(to_path(s).parent_path())), ec)) {
+                    if (e.is_regular_file(ec) && header_file(e.path())) headers.insert(from_path(to_path(s).parent_path() / e.path().filename()));
+                }
+            }
+            // A folder of the package's own, whose headers can change with it. One elsewhere is the
+            // system's, as pkg-config's are.
+            for (const std::string& d : b->include) {
+                if (d.rfind(root_text, 0) != 0) continue;
+                for (auto it = fs::recursive_directory_iterator(long_path(d), ec); !ec && it != fs::recursive_directory_iterator();
+                     it.increment(ec)) {
+                    if (it->is_regular_file(ec) && header_file(it->path())) {
+                        fs::path rel = it->path().lexically_relative(long_path(d));
+                        headers.insert(from_path(to_path(d) / rel));
+                    }
+                }
+            }
+            for (const std::string& l : b->libraries) add_once(out.libraries, l);
+            if (apple({os, Arch::x86_64, false})) {
+                for (const std::string& f : b->frameworks) add_once(out.frameworks, f);
+            }
+            for (const std::string& f : b->library_path) add_once(out.folders, f);
+        }
+    }
+    out.headers.assign(headers.begin(), headers.end());
+    return true;
 }
 
 }  // namespace calx

@@ -97,6 +97,86 @@ A `git` dependency with none of the three uses the repository's default branch. 
 
 calx reads TOML strictly: a key it doesn't know is an error that says which ones it has, so a typo like `brnach` doesn't quietly do nothing.
 
+## C and C++ in a package
+
+A package that wraps a C or C++ library can carry its code and build it, as a Rust crate's `build.rs` does with the `cc` crate, but written down in calx.toml rather than scripted (CLX-371). `[c]` lists the files, the folders their headers are in, the macros they're given and the libraries they link; `[c.windows]`, `[c.linux]`, `[c.macos]` and `[c.ios]` add what one system needs. The package's Calx declares the functions with [`extern "C"`](../reference/unsafe.md#c-functions):
+
+```calx
+// file: main.calx
+import blend.{mix}
+
+fn main() {
+    println("{mix(10, 30)}")    // out: 25
+}
+
+// file: calx.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+blend = { path = "libs/blend" }
+
+// file: libs/blend/calx.toml
+[package]
+name = "blend"
+version = "0.1.0"
+
+[c]
+sources = ["src/blend.c"]
+include = ["include"]
+define = ["BLEND_WEIGHT=3"]
+
+// file: libs/blend/blend.calx
+extern "C" fn blend_mix(a: i32, b: i32) -> i32
+
+pub fn mix(a: i32, b: i32) -> i32 {
+    return unsafe { blend_mix(a, b) }
+}
+
+// file: libs/blend/include/blend.h
+int blend_mix(int a, int b);
+
+// file: libs/blend/src/blend.c
+#include "blend.h"
+
+int blend_mix(int a, int b) { return (a + b * BLEND_WEIGHT) / (1 + BLEND_WEIGHT); }
+```
+
+| Key | Means |
+| --- | --- |
+| `sources` | The files to compile: C (`.c`), C++ (`.cc`, `.cpp`, `.cxx`) and Objective-C (`.m`, `.mm`), from the folder calx.toml is in |
+| `include` | Folders of headers, each given to clang as `-I` |
+| `define` | Macros, as `"NAME"` or `"NAME=VALUE"`, each given as `-D` |
+| `flags` | More of clang's options for these files, as `"-std=c++20"` |
+| `libraries` | Libraries to link, by the name the linker's `-l` takes: `"mpv"` for libmpv, `"ole32"` for Windows' ole32.lib |
+| `frameworks` | macOS and iOS frameworks, as `"WebKit"`, left out on other systems |
+| `library_path` | Folders to look for the libraries in, as [`-L`](../reference/command.md#options) gives |
+| `pkg_config` | Names `pkg-config` knows, as `"webkit2gtk-4.1"`, whose compile options go to these files and whose libraries are linked. It needs `pkg-config` on PATH |
+
+```toml
+[c]
+sources = ["webview/webview.cc"]
+include = ["webview"]
+define = ["WEBVIEW_STATIC"]
+flags = ["-std=c++17"]
+
+[c.windows]
+libraries = ["advapi32", "ole32", "shell32", "shlwapi", "user32", "version"]
+
+[c.linux]
+pkg_config = ["gtk+-3.0", "webkit2gtk-4.1"]
+
+[c.macos]
+frameworks = ["WebKit"]
+```
+
+- Each file is compiled with the build's clang, for the build's system, mode and processor, as the program's own C is, but as plain C or C++: its own standard and semantics, with no warnings shown. A system's table comes after `[c]`, so its `define` and `flags` add to those.
+- A program that has C++ in it links the C++ library, as `clang++` does: libstdc++ on Linux, libc++ on macOS and with the toolchain Calx carries on Windows.
+- Each object is cached under a hash of its file, its options and the headers in its package's own folders, those its `include` names and those beside it, so only a file whose text or headers changed is compiled again. A header from elsewhere, such as the system's, isn't in the hash.
+- The program's own calx.toml can have `[c]` too, for C it keeps beside its Calx.
+- A [static library](../reference/embedding.md) holds the packages' compiled C as it holds the program's; the program that links it links the libraries they name.
+
 ## Git dependencies and calx.lock
 
 The first build that needs a git dependency fetches it, with `git` from PATH, into the [cache](../reference/command.md#packages), and writes `calx.lock` beside calx.toml with the commit it was pinned to:

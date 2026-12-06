@@ -2398,6 +2398,48 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_c, flag_text, tc.identity});
     std::string alloc_obj = (fs::path(obj_dir) / (alloc_key + ".o")).string();
     all_keys += " " + alloc_key;
+    // CLX-371: the C, C++ and Objective-C packages list, compiled with the build's target, mode,
+    // processor and debug info, but as C is otherwise compiled, without the semantics the
+    // generated C counts on, and each cached under a hash of its text, its options and the
+    // headers in its package's folders.
+    std::vector<std::string> foreign_flags;
+    for (const std::string& f : flags) {
+        if (f == "-std=gnu17" || f == "-fwrapv" || f == "-ffp-contract=off" || f == "-fno-math-errno" ||
+            f == "-fsigned-char" || f.rfind("-DCX_", 0) == 0) {
+            continue;
+        }
+        foreign_flags.push_back(f);
+    }
+    std::vector<std::pair<const ForeignSource*, std::string>> foreign;  // each file and its object
+    bool cxx = false;
+    if (!linking.sources.empty()) {
+        std::vector<std::string> header_parts = {"headers"};
+        for (const std::string& h : linking.headers) {
+            std::string text;
+            if (!read_file(h, text)) continue;
+            r.inputs.push_back(h);
+            header_parts.push_back(h);
+            header_parts.push_back(std::move(text));
+        }
+        std::vector<std::string_view> header_views(header_parts.begin(), header_parts.end());
+        std::string headers_hash = hash_hex(header_views);
+        std::string foreign_text;
+        for (const std::string& f : foreign_flags) foreign_text += f + " ";
+        for (const ForeignSource& s : linking.sources) {
+            std::string text;
+            if (!read_file(s.path, text)) {
+                std::fprintf(stderr, "calx: can't read %s, which a calx.toml lists under [c]\n", s.path.c_str());
+                return r;
+            }
+            r.inputs.push_back(s.path);
+            std::string own;
+            for (const std::string& f : s.flags) own += f + "\n";
+            std::string key = hash_hex({"foreign", s.path, s.language, text, own, headers_hash, foreign_text, tc.identity});
+            foreign.push_back({&s, (fs::path(obj_dir) / (key + ".o")).string()});
+            all_keys += " " + key;
+            cxx = cxx || s.language.find("++") != std::string::npos;
+        }
+    }
     // A program that asks for its build ID (std.build) gets it from a file of its own: a hash of
     // its generated C and the runtime it links, without the build's flags, so it's the same in
     // debug and release and changes exactly when the program's code does. Only that small file
@@ -2483,6 +2525,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (!staticlib && (linking.any() || !linking.folders.empty())) {
         for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
         for (const std::string& lib : linking.libraries) link_flags.push_back("-l" + lib);
+        link_flags.insert(link_flags.end(), linking.link_options.begin(), linking.link_options.end());
         if (apple(tc.target)) {
             for (const std::string& fw : linking.frameworks) {
                 link_flags.push_back("-framework");
@@ -2500,6 +2543,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             r.inputs.push_back(f);
         }
     }
+    // CLX-371: a program or library with C++ in it links the C++ library, as clang++ links one.
+    if (cxx && !staticlib) link_flags.push_back("--driver-mode=g++");
     if (lto) {
         // lld keeps each file's machine code in a cache of its own, so a link after an edit
         // compiles again only the files the edit could change. It prunes the cache itself.
@@ -2660,6 +2705,18 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 return false;
             }
         }
+        // CLX-371: the files packages list under [c], in the language their extension names.
+        std::size_t foreign_count = 0;
+        for (const auto& [s, obj] : foreign) {
+            if (file_exists(obj)) {
+                touch(obj);
+                continue;
+            }
+            std::vector<std::string> extra = {"-x", s->language};
+            extra.insert(extra.end(), s->flags.begin(), s->flags.end());
+            compile(s->path, obj, extra, &foreign_flags);
+            foreign_count++;
+        }
         // Each build writes its C under a name of its own: two builds that need the same module, such
         // as a std one, would otherwise share the file, and one could delete it while the other's
         // clang is still to read it.
@@ -2726,9 +2783,18 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             std::size_t n = c_paths.size();
             term::step(sqlite_too    ? std::string("Compiling SQLite for std.sqlite, once (about 15 seconds)")
                        : runtime_too ? std::string("Compiling the runtime, once for this toolchain and mode")
-                                     : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
+                       : foreign_count > 0 && n == 0
+                           ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
+                           : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
             int status = run_parallel(compiles);
             std::error_code ec;
+            if (status != 0 && foreign_count > 0) {
+                for (auto& [temp, obj] : renames) fs::remove(temp, ec);
+                std::fprintf(stderr, "calx: clang failed (status %d); what it said above is about the files a calx.toml lists "
+                                     "under [c], or else `calx doctor` says what's missing\n",
+                             status);
+                return false;
+            }
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(temp, ec);
                 // The compiler checks everything it emits, so a failure is either clang not finding the
@@ -2797,6 +2863,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (const auto& [file, obj] : parts) inputs.push_back(obj);
         if (!sqlite_obj.empty()) inputs.push_back(sqlite_obj);
     }
+    for (const auto& [s, obj] : foreign) inputs.push_back(obj);
     if (!res_obj.empty()) inputs.push_back(res_obj);
     term::step(staticlib ? "Making the static library" : lto ? "Linking, and optimizing across modules" : "Linking");
     auto put_together = [&]() {

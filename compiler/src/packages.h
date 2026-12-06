@@ -10,8 +10,24 @@
 #include <vector>
 
 #include "source.h"
+#include "target.h"
 
 namespace calx {
+
+// CLX-371: what a calx.toml's `[c]` table, or `[c.windows]`, `[c.linux]`, `[c.macos]` or
+// `[c.ios]`, says the package compiles and links: its C, C++ and Objective-C files, compiled with
+// the build's clang, with the folders their headers are in and the macros they're given, and the
+// libraries and frameworks it links. Paths are whole, from the package's folder.
+struct CBuild {
+    std::vector<std::string> sources;
+    std::vector<std::string> include;       // `-I`
+    std::vector<std::string> define;        // `-D`: `NAME` or `NAME=VALUE`
+    std::vector<std::string> flags;         // more of clang's options for its files, such as `-std=c++17`
+    std::vector<std::string> libraries;     // `-l`
+    std::vector<std::string> frameworks;    // macOS and iOS
+    std::vector<std::string> library_path;  // `-L`
+    std::vector<std::string> pkg_config;    // names `pkg-config` gives the compile and link options of
+};
 
 struct Package {
     std::string name;
@@ -25,6 +41,9 @@ struct Package {
     // How it was found, for messages: `../util`, or `https://host/spar.git` at tag `v1.0.0`.
     std::string source;
     std::map<std::string, std::size_t> deps;  // each dependency's name, and its index
+    // CLX-371: its `[c]` table, for every system, and each system's own, by its name.
+    CBuild c;
+    std::map<std::string, CBuild> c_os;
 };
 
 struct PackageSet {
@@ -48,5 +67,17 @@ struct PackageSet {
 // field, a path that isn't there or two packages of one name, go to `diags`. With no calx.toml,
 // `out` is left with no packages and nothing is an error.
 void load_packages(Sources& sources, Diagnostics& diags, const std::string& from, PackageSet& out);
+
+// CLX-371: adds to `out` what the packages' `[c]` tables give for `os`, each system's table after
+// the one for all: the files to compile with their options, the headers in the packages' own folders
+// that they may include, and the libraries, frameworks and folders to link with, with what
+// `pkg-config` gives for the names they list. Returns false with the reason in `error` if
+// pkg-config can't give it.
+struct Linking;
+bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& error);
+
+// CLX-371: the language clang compiles a file with the extension `ext` in, as its `-x` names it:
+// `c`, `c++`, `objective-c` or `objective-c++`; "" for any other.
+std::string c_language(const std::string& ext);
 
 }  // namespace calx

@@ -15,6 +15,8 @@ struct BuildRecord {
     std::vector<std::string> files;    // each file the build read
     std::vector<std::string> missing;  // each path it looked for a file at and found none
     std::vector<std::string> folders;  // each folder an import listed
+    // CLX-331, CLX-371: the folders `calx run` has the program find its C libraries in.
+    std::vector<std::string> library_folders;
 };
 
 // A file's or folder's size and modified time, as the system gives them, or `ok` false if
