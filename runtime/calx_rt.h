@@ -1560,6 +1560,11 @@ CX_FN(cx_i32, cx_proc_exec, (const cx_u8* spec_p, cx_usize spec_n));
 CX_FN(cx_u32, cx_proc_reap, (cx_i32* out));
 /* With `cx_proc_error_kind` 10, which stream's file couldn't be opened, times 16, and why (CLX-340). */
 CX_FN(cx_u32, cx_proc_error_file, (void));
+/* A process found by its ID, and when it started, in ms since 1970, which a later call checks, so
+ * another given the ID once it ends isn't taken for it (CLX-375). */
+CX_FN(cx_bool, cx_proc_find, (cx_u32 pid, cx_i64* since));
+CX_FN(void, cx_proc_pid_usage, (cx_u32 pid, cx_i64 since, cx_u64* out));
+CX_FN(cx_i32, cx_proc_pid_signal, (cx_u32 pid, cx_i64 since, cx_i32 sig));
 CX_FN(cx_u32, cx_proc_state, (cx_i64 h));
 CX_FN(void, cx_proc_stop, (cx_i64 h));
 CX_FN(void, cx_proc_take, (cx_i64 h, cx_u32 i, cx_u8* to, cx_usize n));

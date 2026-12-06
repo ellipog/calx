@@ -80,6 +80,8 @@ extern char** environ;
 #ifdef __APPLE__
 #ifndef CX_IOS
 #include <libproc.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
 #endif
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -280,6 +282,7 @@ struct proc {
     cx_u32 pid;
     group* g;
     int own_group;      /* started in a group of its own, with what it starts */
+    int outlives;       /* left running when this program ends, however it ends (CLX-375) */
 #ifdef _WIN32
     HANDLE job;         /* with own_group, the job it and what it starts are in */
     HANDLE process, wait;
@@ -347,7 +350,8 @@ typedef struct {
  * a byte that's 1 to take it out of power throttling; a byte that's 1 to start it from a
  * helper, so its peak memory is its own; a byte that's 1 to start it in a group of its own,
  * so it can be stopped with what it starts; and a byte that's 1 to end it, with its group, when
- * this program ends. Then a byte that's 1 to confine it (CLX-479), and if it is, the confinement's
+ * this program ends. Then a byte that's 1 to let it outlive this program (CLX-375), which starts it in
+ * a group of its own too. Then a byte that's 1 to confine it (CLX-479), and if it is, the confinement's
  * name, a byte that's 1 to let it reach the internet, and the folders it may write and those it may
  * read, each a u32 count and the paths. Then the descriptors the child has open at the same numbers, a
  * u32 count and an i64 each (CLX-527). Then, for each stream that's `Stdio.File` or `Stdio.Append`, in
@@ -379,6 +383,7 @@ typedef struct {
     int measured;
     int own_group;
     int bound;
+    int outlives;   /* runs on after this program ends, in a group of its own (CLX-375) */
     int confined;
     confine_spec confine;
     cx_i64* passes;  /* open descriptors the child has at the same numbers (CLX-527) */
@@ -470,6 +475,8 @@ static int spec_read(spec* sp, const cx_u8* p, size_t n) {
     sp->measured = (int)rd_int(&r, 1);
     sp->own_group = (int)rd_int(&r, 1);
     sp->bound = (int)rd_int(&r, 1);
+    sp->outlives = (int)rd_int(&r, 1);
+    if (sp->outlives) sp->own_group = 1;
     sp->confined = (int)rd_int(&r, 1);
     if (sp->confined) {
         sp->confine.name = rd_span(&r);
@@ -2543,7 +2550,9 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
         sc = &conf.sc;
     }
     InitOnceExecuteOnce(&children_once, make_job, NULL, NULL);
-    int job = children_job != NULL;
+    /* One that outlives this program isn't put in the job every child is in, which kills them
+     * as this program ends without meaning to (CLX-375). */
+    int job = children_job != NULL && !sp->outlives;
     attrs = make_attrs(list, count, job, sc);
     if (!attrs && job) {
         job = 0;   /* a Windows without job lists, before 10's 1607 */
@@ -2561,6 +2570,10 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
      * an editor or a service often has, shares it: making each child one costs 15 ms. */
     DWORD console;
     if (GetConsoleProcessList(&console, 1) == 0) flags |= CREATE_NO_WINDOW;
+    /* One that outlives this program leaves the jobs this program is in, where they let it, as a
+     * job that kills what's in it as it closes would end it with this program, as `calx run`'s
+     * does. It has a console of its own, with no window, so closing this one's doesn't end it. */
+    if (sp->outlives) flags |= CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
     /* A child to pin, to run at full speed, or to put in a job of its own or the bound one, starts
      * suspended, so it runs no instruction before. */
     if (pin || sp->full_speed || sp->own_group || sp->bound) flags |= CREATE_SUSPENDED;
@@ -2589,7 +2602,7 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     p->started_ns = cx_clock_ns();
     /* A confined program starts through a launcher, which leaves it suspended, as it would here
      * with CREATE_SUSPENDED, for its jobs. */
-    int launched = sc ? launch_confined(exe.p, line.p, flags, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL, child, sc,
+    int launched = sc ? launch_confined(exe.p, line.p, flags & ~(DWORD)CREATE_BREAKAWAY_FROM_JOB, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL, child, sc,
                                         !(flags & CREATE_NO_WINDOW), &pi)
                       : -1;
     if (launched >= 0) flags |= CREATE_SUSPENDED;
@@ -2604,6 +2617,12 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
         made = (attrs || !(count || sc)) && CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL,
                                                    sp->has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
         if (!made) SetLastError(e);
+    }
+    if (!made && (flags & CREATE_BREAKAWAY_FROM_JOB) && launched < 0 && GetLastError() == ERROR_ACCESS_DENIED) {
+        /* A job this program is in doesn't let a program leave it, as some services' don't: then it
+         * stays in that one, and only that one, so this program ending still doesn't end it. */
+        flags &= ~(DWORD)CREATE_BREAKAWAY_FROM_JOB;
+        made = CreateProcessW(exe.p, line.p, NULL, NULL, count > 0, flags, changes ? env.p : NULL, sp->has_dir ? dir.p : NULL, &si.StartupInfo, &pi);
     }
     if (!made) {
         DWORD e = GetLastError();
@@ -2640,6 +2659,7 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     p->job = tree;
     p->own_group = tree != NULL;
     tree = NULL;
+    p->outlives = sp->outlives;
     for (int i = 0; i < 3; i++) {
         stream* s = &p->s[i];
         if (!ours[i]) continue;
@@ -2911,7 +2931,7 @@ static void child_exited(proc* p, int status, const struct rusage* used) {
  * wrong shouldn't leave them running. Only these, and the process groups of those started in one
  * of their own: what the others started runs on, as Linux has no job to hold them all, though
  * stopping this program's process group, as a terminal's Ctrl+C or a test runner does, reaches
- * them too. */
+ * them too. One started to outlive this program is left alone. */
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static proc* live;
 
@@ -2919,6 +2939,8 @@ static void children_at_exit(int normal) {
     if (normal) return;
     pthread_mutex_lock(&live_lock);
     for (proc* p = live; p; p = p->live_next) {
+        /* One that outlives this program is left running, with its group (CLX-375). */
+        if (p->outlives) continue;
         /* One in a group of its own goes with what it started. */
         if (p->own_group && p->pgid > 1) killpg(p->pgid, SIGKILL);
         kill((pid_t)p->pid, SIGKILL);
@@ -4271,6 +4293,7 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
     }
     p->pid = (cx_u32)pid;
     p->own_group = sp->own_group;
+    p->outlives = sp->outlives;
 #ifdef __APPLE__
     /* A kqueue that's ready once the child exits; one that has exited already is looked for. */
     p->pidfd = kqueue();
@@ -4602,6 +4625,186 @@ cx_u32 cx_proc_reap(cx_i32* out) {
         }
         if (r < 0 && errno != EINTR) return 0;
     }
+#endif
+}
+
+/* --- Processes found by their ID (CLX-375) -------------------------------------------------- *
+ *
+ * std.process's `Process` is a process ID and when that process started, in ms since 1970: a
+ * process with the ID and another start is another process, given the ID once the first ended.
+ * Each call looks again, so nothing is held open between them. */
+
+#ifdef _WIN32
+static cx_i64 filetime_ms(FILETIME t) {
+    cx_u64 v = ((cx_u64)t.dwHighDateTime << 32) | t.dwLowDateTime;
+    return (cx_i64)(v / 10000) - 11644473600000LL;   /* 100 ns units since 1601 */
+}
+
+/* The process `pid`, with `access` as well as what's needed to see whether it's running and when
+ * it started, if it's running: NULL otherwise, with the error OpenProcess gave, if it gave one. */
+static HANDLE open_pid(cx_u32 pid, DWORD access, cx_i64* since) {
+    HANDLE h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return NULL;
+    FILETIME made, ended, kernel, user;
+    if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT || !GetProcessTimes(h, &made, &ended, &kernel, &user)) {
+        CloseHandle(h);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    *since = filetime_ms(made);
+    return h;
+}
+#elif !defined(CX_IOS)
+/* Whether the process `pid` is running, not a zombie, and if it is, when it started. */
+static int pid_running(cx_u32 pid, cx_i64* since) {
+#ifdef __APPLE__
+    /* sysctl's, which says it of every user's processes, as `ps` reads them. */
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    memset(&kp, 0, sizeof kp);
+    if (pid == 0 || sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0 || kp.kp_proc.p_pid != (pid_t)pid) return 0;
+    if (kp.kp_proc.p_stat == SZOMB) return 0;
+    *since = (cx_i64)kp.kp_proc.p_starttime.tv_sec * 1000 + kp.kp_proc.p_starttime.tv_usec / 1000;
+    return 1;
+#else
+    /* /proc's start, in clock ticks since the system started, after the state, field 3. The
+     * system's start, /proc/stat's btime, is read once: it's the wall clock less the time since
+     * it started, which moves when the clock is set, and a process's start mustn't. */
+    static cx_i64 boot_s = -1;
+    char path[64], buf[1024];
+    snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char* p = strrchr(buf, ')');
+    if (!p || !p[1] || p[2] == 'Z' || p[2] == 'X' || p[2] == 'x') return 0;
+    for (int field = 2; field < 22 && p; field++) p = strchr(p + 1, ' ');
+    if (!p) return 0;
+    unsigned long long ticks = strtoull(p + 1, NULL, 10);
+    cx_i64 boot = __atomic_load_n(&boot_s, __ATOMIC_RELAXED);
+    if (boot < 0) {
+        FILE* f = fopen("/proc/stat", "re");
+        char line[256];
+        unsigned long long b;
+        while (f && fgets(line, sizeof line, f)) {
+            if (sscanf(line, "btime %llu", &b) == 1) {
+                boot = (cx_i64)b;
+                break;
+            }
+        }
+        if (f) fclose(f);
+        if (boot < 0) return 0;
+        __atomic_store_n(&boot_s, boot, __ATOMIC_RELAXED);
+    }
+    long tick = sysconf(_SC_CLK_TCK);
+    if (tick <= 0) tick = 100;
+    *since = boot * 1000 + (cx_i64)(ticks * 1000 / (unsigned long long)tick);
+    return 1;
+#endif
+}
+#endif
+
+/* Whether the process `pid` is running, and if it is, when it started, in `*since`. */
+cx_bool cx_proc_find(cx_u32 pid, cx_i64* since) {
+#ifdef _WIN32
+    HANDLE h = open_pid(pid, 0, since);
+    if (!h) return 0;
+    CloseHandle(h);
+    return 1;
+#elif defined(CX_IOS)
+    (void)pid, (void)since;
+    return 0;
+#else
+    return pid_running(pid, since) ? 1 : 0;
+#endif
+}
+
+/* What the process `pid` that started at `since` has used, as `cx_proc_usage` says of a child,
+ * the wall time from its start: all 0 if it isn't running. */
+void cx_proc_pid_usage(cx_u32 pid, cx_i64 since, cx_u64* out) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    cx_i64 now_since = 0;
+    proc q;
+    memset(&q, 0, sizeof q);
+#ifdef _WIN32
+    HANDLE h = open_pid(pid, 0, &now_since);
+    if (!h) return;
+    if (now_since == since) {
+        q.process = h;
+        usage_os(&q, out);
+    }
+    CloseHandle(h);
+#elif defined(CX_IOS)
+    (void)pid;
+    return;
+#else
+    if (!pid_running(pid, &now_since) || now_since != since) return;
+    q.pid = pid;
+    usage_os(&q, out);
+    /* Gone meanwhile, its ID maybe another's: then nothing it said counts. */
+    if (!pid_running(pid, &now_since) || now_since != since) {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+#endif
+    if (now_since != since) return;
+    cx_i64 wall = cx_clock_unix_ms() - since;
+    out[3] = wall > 0 ? (cx_u64)wall * 1000000u : 0;
+}
+
+/* Sends the process `pid` that started at `since` the signal `sig`, 9 killing it on Windows: 0 if
+ * it was sent or the process has gone, -1 if `sig` isn't a signal, -2 for another on Windows, and
+ * otherwise the system's error, as when this program may not. */
+cx_i32 cx_proc_pid_signal(cx_u32 pid, cx_i64 since, cx_i32 sig) {
+#ifdef _WIN32
+    if (sig != 9) return -2;
+    cx_i64 now_since = 0;
+    HANDLE h = open_pid(pid, PROCESS_TERMINATE, &now_since);
+    if (!h) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED) return 0;
+        /* It may be another's process, or one this program may see but not end. */
+        HANDLE seen = open_pid(pid, 0, &now_since);
+        if (!seen) return 0;
+        CloseHandle(seen);
+        return now_since == since ? (cx_i32)e : 0;
+    }
+    cx_i32 r = 0;
+    /* The handle holds the process, so its ID can't go to another before TerminateProcess. */
+    if (now_since == since && !TerminateProcess(h, 1)) {
+        DWORD e = GetLastError();
+        /* One that's exiting already says access is denied. */
+        if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) r = (cx_i32)e;
+    }
+    CloseHandle(h);
+    return r;
+#elif defined(CX_IOS)
+    (void)pid, (void)since, (void)sig;
+    return 0;
+#else
+    if (sig < 0 || sig >= NSIG) return -1;
+    cx_i64 now_since = 0;
+#ifndef __APPLE__
+    /* A pidfd holds the process: once its start is seen to be `since`, what's signalled through it
+     * is that process, or nothing if it has ended, never another given its ID. */
+    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+    if (pidfd >= 0) {
+        int r = 0;
+        if (pid_running(pid, &now_since) && now_since == since && syscall(SYS_pidfd_send_signal, pidfd, sig, NULL, 0) != 0) {
+            r = errno == EINVAL ? -1 : errno == ESRCH ? 0 : errno;
+        }
+        close(pidfd);
+        return r;
+    }
+    if (errno == ESRCH) return 0;
+#endif
+    if (!pid_running(pid, &now_since) || now_since != since) return 0;
+    if (kill((pid_t)pid, sig) != 0) return errno == EINVAL ? -1 : errno == ESRCH ? 0 : errno;
+    return 0;
 #endif
 }
 

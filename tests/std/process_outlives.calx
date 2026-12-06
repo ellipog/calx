@@ -1,0 +1,115 @@
+// std.process: a program started with `outlives_this` runs on after the program that started it
+// panics, where one started without it is killed, and `attach` finds it again by its ID, to see
+// when it started, whether it's running, what it uses, and to kill it (CLX-375).
+//
+// The test starts "mid", which starts "server" to outlive it and "plain" not to, says their IDs,
+// and panics. Each of the two ends by itself after 30 seconds, so a failed test leaves nothing
+// running for long.
+import std.env.{args, os}
+import std.fs
+import std.io.{flush}
+import std.process.{Command, ProcessError, Stdio, attach, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+
+fn nap(ms: u64) {
+    unsafe {
+        sleep(ms * 1000000)
+    }
+}
+
+fn child(a: List<String>) {
+    if a[0] == "mid" {
+        let server = Command.new(current_exe()).arg("server").stdout(Stdio.Append(a[1].copy())).stderr(Stdio.Null).outlives_this().spawn()!
+        let plain = Command.new(current_exe()).arg("plain").stdout(Stdio.Null).spawn()!
+        println("{server.id()} {plain.id()}")
+        flush()
+        panic("mid goes wrong")
+    }
+    if a[0] == "server" {
+        println("up")
+        flush()
+    }
+    // Held memory, for usage to see.
+    let held: List<u64> = [7; 1000000]
+    for _ in 0..300 {
+        nap(100)
+    }
+    println("{held.len()}")
+}
+
+// Whether `pid` stops running within 10 seconds.
+fn ends(pid: u32) -> bool {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 10000000000 {
+        match attach(pid) {
+            some(p) => {
+                if not p.running() {
+                    return true
+                }
+            },
+            none => return true,
+        }
+        nap(20)
+    }
+    return false
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        child(a)
+        return
+    }
+    let dir = fs.temp_dir()!
+    let log = "{dir}/server.log"
+    let before = unsafe { Timestamp.now() }
+    let mid = Command.new(current_exe()).args(["mid", log.copy()]).output()!
+    println("{mid.status.code ?? 0}")    // out: 101
+    let ids = mid.text().trim().split(" ")
+    let server_id = u32.parse(ids[0]) ?? 0
+    let plain_id = u32.parse(ids[1]) ?? 0
+    println("{server_id > 0 and plain_id > 0 and server_id != plain_id}")    // out: true
+
+    // The plain one went with mid; the server didn't.
+    println("{ends(plain_id)}")    // out: true
+    let server = attach(server_id) ?? panic("the server didn't outlive mid")
+    println("{server.id() == server_id} {server.running()}")    // out: true true
+    let started = server.started()
+    let now = unsafe { Timestamp.now() }
+    println("{started.unix_ms >= before.unix_ms - 1000 and started.unix_ms <= now.unix_ms}")    // out: true
+    println("{(attach(server_id) ?? panic("gone")).started() == started}")    // out: true
+
+    // It says "up" to the file once it runs; then it holds 8 MB.
+    let start = unsafe { Instant.now() }
+    while not (fs.read_text(log)! ?? String()).contains("up") and unsafe { Instant.now() }.nanos_since(start) < 10000000000 {
+        nap(20)
+    }
+    nap(200)
+    let used = unsafe { server.usage() }
+    println("{used.memory > 8000000} {used.peak_memory >= used.memory} {used.wall_ns > 0}")    // out: true true true
+
+    // Signals on Linux and macOS; Windows has none.
+    match server.signal(-3) {
+        ok => println("sent"),
+        err(e) => println("{e == ProcessError.BadArgument(String("-3 isn't a signal")) or os() == "windows"}"),    // out: true
+    }
+
+    // Killed through what attach found, it ends, and then has nothing to say.
+    server.kill()!
+    println("{ends(server_id)}")    // out: true
+    println("{server.running()}")    // out: false
+    let gone = unsafe { server.usage() }
+    println("{gone.cpu_ns} {gone.memory} {gone.wall_ns}")    // out: 0 0 0
+    server.kill()!    // gone already: nothing happens
+
+    // No process has this ID.
+    println("{attach(u32.MAX) == none}")    // out: true
+
+    // It can't both outlive this program and end with it.
+    match Command.new(current_exe()).arg("plain").outlives_this().ends_with_this().status() {
+        ok(_) => println("started"),
+        err(e) => println("{e}"),    // out: a program can't both outlive this one and end with it
+    }
+    fs.remove_dir_all(dir)!
+}
