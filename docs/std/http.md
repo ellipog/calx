@@ -51,7 +51,9 @@ fn main() {
 | `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `connect_timeout_ms` and `read_timeout_ms` limit the connection and each wait for something to come within that ([timeouts](#timeouts)). `version` is the HTTP it asks for ([HTTP/2](#http2)). `redirects` is the most redirects it follows, and with 0 the response is the redirect itself ([what's sent](#whats-sent)) |
 | `get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET whose body is written to the file at `path` as it comes, and with `resume` from where the file ends ([downloading to a file](#downloading-to-a-file)) |
 | `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
+| `post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST whose body is the file at `path`, read as it's sent ([uploading a file](#uploading-a-file)) |
 | `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PUT of `body` |
+| `put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PUT whose body is the file at `path`, as `post_file` does |
 | `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PATCH of `body` |
 | `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a DELETE, with an empty body |
 | `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
@@ -165,6 +167,35 @@ fn main() {
 - The file isn't checked against what the server has now, so a resumed file must be the same one. `If-Range`, with the `ETag` the first response gave, makes a server send the whole file if it changed.
 - A file that can't be opened or written fails with `File`, with the system's error code. A download that fails partway leaves what it wrote, for `resume` to go on from.
 - It panics with `resume` and a `Range` header of the caller's, which it sets itself.
+
+## Uploading a file
+
+`post` and `put` take the body as a `List<u8>`, so a file read with `fs.read` and sent is in memory twice: once in the list, and once more in the request. `post_file` and `put_file` read it from the file as it's sent, with its length as the `Content-Length`, as Python's `requests.post(url, data=open(path, "rb"))` does. A 100 MiB file sent so took 10 MB at most, and with `read` and `post` 210 MB.
+
+```calx
+import std.env.{args}
+import std.http.{Header, put_file}
+
+fn main() {
+    let a = args()
+    if a.len() < 2 {
+        println("give a file and a URL to PUT it to")    // out: give a file and a URL to PUT it to
+        return
+    }
+    let kind = Header { name: "Content-Type", value: "application/octet-stream" }
+    var r = put_file(a[1].copy(), [kind], a[0].copy(), 600000, 1 << 20, read_timeout_ms: 30000)
+    match r.wait() {
+        ok(resp) => println("{resp.status} {resp.reason}"),    // 201 Created
+        err(e) => println("not sent: {e}"),
+    }
+}
+```
+
+- The file is opened as the request starts, so one that's missing or can't be read, or a folder, fails with `File` before anything is sent.
+- A redirect that keeps the body, a 307 or 308, sends the file again from its start. One that makes the request a GET sends no body ([what's sent](#whats-sent)).
+- The file shouldn't change while it's sent. One that gets shorter fails with `File(0)`; one that gets longer is sent as long as it was when the request started.
+- The response is as `post` gives it, with its body at most `limit` bytes, and `progress` counts the response's body, not what has been sent.
+- On Linux and macOS libcurl reads it with `CURLOPT_READFUNCTION`, on Windows it's written with `WinHttpWriteData` after the head, on iOS it's an upload task's from the file, and over a [local socket](#local-sockets) it's written in parts after the head.
 
 ## Timeouts
 
@@ -399,7 +430,7 @@ Why a request got no response, as `Error`:
 | `TooLong` | The body is longer than the limit | the body is longer than the limit |
 | `Unavailable` | There's no HTTP client on the system that can make the request: on Linux, libcurl isn't installed, or for `Http2Only`, it's built without HTTP/2; on Windows and iOS, `Http2Only` over `http://` | there's no HTTP client on this system for the request; on Linux, install libcurl |
 | `Os(code)` | Something else, with the system's error code | system error 7 |
-| `File(code)` | A download's file couldn't be opened or written, with the system's error code | can't write the file: system error 2 |
+| `File(code)` | A download's file couldn't be opened or written, or an upload's opened or read, with the system's error code. 0 is an upload's file that got shorter while it was sent | can't read or write the file: system error 2 |
 
 ## What's sent
 
@@ -435,6 +466,8 @@ The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in th
 
 [tests/std/http_download.calx](../../tests/std/http_download.calx) checks downloads to a file over TCP and a local socket: a 300 KB body written whole; a partial file resumed with a 206, and `progress` counting the file's bytes; a file that's whole already, answered with 416 and left alone; a server that answers a range with 200, whose body replaces the part; a 206 that starts elsewhere, which is `Protocol`; a 404, which leaves no file and has its body; an empty 200, which makes an empty file; and a folder that isn't there, which is `File`.
 
+[tests/std/http_upload.calx](../../tests/std/http_upload.calx) checks uploads from a file against a [`std.http.server`](http-server.md) in the same program, by the SHA-256 of what it got: a 3 MB file sent whole by POST and PUT, with its `Content-Length`; a 307 and a 308, after which the file comes whole again; a 303, after which the request is a GET with no body; an empty file, whose `Content-Length` is 0; a file that isn't there and a folder, which are `File` before any request comes; and the 3 MB file over a local socket.
+
 [tests/std/http_timeouts.calx](../../tests/std/http_timeouts.calx) checks the limits and the reason phrase: a TLS handshake the server never answers, which the connect limit ends as `ConnectTimeout`, for a request and a stream, and the whole time as `Timeout` without one; a server that never answers, which the read limit ends long before the whole time, over TCP and a local socket; a body sent a byte every 120 ms, which a 400 ms read limit lets come; and reasons in ASCII, in Latin-1, and none.
 
 [tests/std/http_stream.calx](../../tests/std/http_stream.calx) checks streams against a server in the same program: a chunked body whose lines are split across chunks and end in CRLF, CR or LF, with a CRLF whose LF comes in the next chunk; a body with a Content-Length read as its parts come, with `ready`; a redirect, with `redirects: 0`, read as the stream's answer, with its headers and body; a POST answered with a stream, which the client closes while the server is still sending, and the server hears the connection close; 8 MiB sent at once, which comes whole and in order while the stream holds 1 MiB of it at a time; headers that never come, which time out; and [server-sent events](http-sse.md). It gives the same results on Windows and Linux. Against the real services, Wikimedia's EventStreams feed was followed over TLS, in HTTP/1.1 and HTTP/2, and a POST to httpbin was read as it came, on both systems.
@@ -458,7 +491,7 @@ These were also run against the real services, with the same results on both sys
 | --- | --- |
 | Windows | WinHTTP, which comes with Windows. The time left is set again before each step, so the timeout is for the whole request. WinHTTP shares kept connections between all of a program's requests, and one that offers HTTP/2 would go over a kept HTTP/1.1 connection, so it requires HTTP/2, unless the host is known not to take it. A server that doesn't fails it, and it's made again in HTTP/1.1, once for the host. While one HTTP/2 request is opening a connection to a host, the others wait for it, as libcurl's `CURLOPT_PIPEWAIT` has them wait |
 | Linux and macOS | libcurl, found with `dlopen` when the first request starts, so a program that makes none doesn't need it installed. `libcurl.so.4` is in every major distribution, and every macOS has it. A method other than GET, HEAD and POST is libcurl's `CURLOPT_CUSTOMREQUEST`, which a 303 drops, so the request after it is a GET, as libcurl 8.13's `CURLFOLLOW_OBEYCODE` makes it |
-| iOS | URLSession, which iOS has instead of libcurl, on one ephemeral session with no proxy, cookies or cache. Each request is a data task, and the session's delegate, on a queue of its own, gathers the response, keeps to the limit and the redirect rules, and finishes the request. That part of the runtime is Objective-C and links Foundation by itself, so an app adds nothing. The app's App Transport Security applies, so a plain `http://` request to a host by name, not an IP address or a `.local` name, needs an exception in its `Info.plist` |
+| iOS | URLSession, which iOS has instead of libcurl, on one ephemeral session with no proxy, cookies or cache. Each request is a data task, or an upload task for a body from a file, and the session's delegate, on a queue of its own, gathers the response, keeps to the limit and the redirect rules, and finishes the request. That part of the runtime is Objective-C and links Foundation by itself, so an app adds nothing. The app's App Transport Security applies, so a plain `http://` request to a host by name, not an IP address or a `.local` name, needs an exception in its `Info.plist` |
 | Threads | On Windows one for each request, joined by `wait`. On Linux and macOS, three for all of them, each with a libcurl multi handle and its connections: one for HTTP/1.1 requests, one for `Http2` over TLS and one for `Http2Only`, so an HTTP/2 request never goes over a kept HTTP/1.1 connection. A libcurl older than 7.28, which has no `curl_multi_wait`, gets one for each request, with no kept connections. Requests are slots in a table, named by an index and a generation, so a response that was taken can't be taken again |
 
 `std.http` is written in Calx over those runtime calls: [std/http.calx](../../std/http.calx).

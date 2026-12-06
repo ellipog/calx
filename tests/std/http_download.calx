@@ -150,7 +150,7 @@ fn main() {
     // A file that can't be written.
     r = get_to_file("{base}/ranges", [], "{dir}/no/such/dir/x.bin", 10000)
     let failed = run(net, mut r, whole)
-    println("{failed.starts_with("can't write the file: system error ")}")    // out: true
+    println("{failed.starts_with("can't read or write the file: system error ")}")    // out: true
 
     // The same over a local socket.
     net.listen_local("http-download-{port}")!

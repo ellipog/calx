@@ -1225,6 +1225,12 @@ CX_FN(cx_u64, cx_http_start, (const cx_u8* method, cx_usize method_len, const cx
 CX_FN(cx_u64, cx_http_download, (const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path,
                                  cx_usize path_len, cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms,
                                  cx_u32 read_ms));
+/* A request with `method` whose body is the file at `path`, read as it's sent, with the file's
+ * length as its Content-Length (CLX-546). A file that can't be read fails it with error 11 and the
+ * system's code before anything is sent. */
+CX_FN(cx_u64, cx_http_upload, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
+                               cx_usize head_len, const cx_u8* path, cx_usize path_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
+                               cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms));
 /* The HTTP the response came in: 10, 11 or 20. */
 CX_FN(cx_u32, cx_http_version, (cx_u64 h));
 /* Its times in nanoseconds, resolve, connect, TLS, first byte and total, then 1 if it went over a
