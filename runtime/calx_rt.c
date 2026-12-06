@@ -1180,6 +1180,21 @@ static void lib_forget_panic(void);
  * allocated, can't be told from a leak (CLX-535). */
 static int catch_ever;
 
+#ifdef CX_DEBUG
+/* For a debug build's leak check as the runtime ends: the blocks still allocated, or 0 when they
+ * can't be told from a leak. A thread `Thread.spawn` started that's still running owns what it
+ * holds, and stops where it is, and once `isolate` has caught a panic, what the code inside made
+ * is left allocated (CLX-535). Whether a thread is running is read before the blocks are
+ * counted: a thread frees what it holds before it stops counting as running, so once none is,
+ * what's counted is what's left. Counted first, the blocks of a thread that ended between the two
+ * were taken for a leak, and the report of where each was allocated found none left (CLX-488). */
+static cx_usize leak_count(void) {
+    if (__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) return 0;
+    return cx_alloc_live();
+}
+#endif
+
 /* A static library's start, which its host calls before anything else in it: what `main`
  * does for a program, but for the command line, which is the host's, so std.env's `args` is
  * empty, and the handlers for a stack that overflows, since the host's own, such as Rust's,
@@ -1230,12 +1245,11 @@ int calx_shutdown(void) {
     term_end(1);
     if (state == 3) return 101;
 #ifdef CX_DEBUG
-    cx_usize live = cx_alloc_live();
+    cx_usize live = leak_count();
 #ifdef CX_STATICLIB
     if (__atomic_load_n(&lib_ever_panicked, __ATOMIC_ACQUIRE)) live = 0;
 #endif
-    if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) live = 0;
-    if (live && !__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) {
+    if (live) {
         fprintf(stderr, "calx: %llu allocation%s never freed when the library was shut down\n", (unsigned long long)live,
                 live == 1 ? " was" : "s were");
         if (!cx_alloc_report()) fputs("calx: run it with CALX_LEAKS=1 to see where each was allocated\n", stderr);
@@ -1257,12 +1271,9 @@ int cx_finish(void) {
     hook_dismiss();
     /* Debug builds count the blocks still allocated, and a program that ends with any left has
      * leaked: the compiler drops every value that owns memory (D76), so that's a compiler bug.
-     * A thread still running owns what it holds, and stops where it is, so then there's no check.
-     * Nor is there once `isolate` has caught a panic, which leaves what the code inside made
-     * allocated (CLX-535). */
-    cx_usize live = cx_alloc_live();
-    if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) live = 0;
-    if (live && !__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) {
+     * `leak_count` says when there's no check. */
+    cx_usize live = leak_count();
+    if (live) {
         fprintf(stderr, "calx: %llu allocation%s never freed; this is a bug in calx, please report it\n",
                 (unsigned long long)live, live == 1 ? " was" : "s were");
         /* With CALX_LEAKS=1, where each was allocated (CLX-261). */
