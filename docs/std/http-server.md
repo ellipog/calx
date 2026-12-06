@@ -64,6 +64,7 @@ fn main() ! Error {
 | `server.url() -> String` | The address to open in a browser: `http://127.0.0.1:8000/` |
 | `server.next(timeout_ms: i64 = -1) -> Request?` | The next request, from whichever connection has one, waiting up to `timeout_ms` milliseconds for it, or forever if it's negative. `none` if none came in that time |
 | `server.respond(req: Request, res: Response)` | Sends `res` as the answer to `req` |
+| `server.respond_file(req: Request, path: String, headers: List<Header> = []) ! FsError` | Sends the file at `path` as the answer to `req`, with `Range` requests answered with the part they ask for, and big files sent by the system from the file ([below](#sending-a-file)) |
 | `server.serve(dir: String)` | The folder `dir` served on this server until the program is stopped, as `serve_dir` serves it, with its files opened on worker threads and big ones sent by the system from the file ([below](#serving-a-folder)) |
 | `server.wake_on_signal() ! NetError` | Stops `next`, `next_event` and `serve` at each signal the program handles with [`std.signal`](signal.md): the first two give `none` while one is pending, and once after each, whichever thread takes it, and `serve` returns ([below](#stopping-cleanly)) |
 | `server.waker() -> Waker ! NetError` | A [`std.net.Waker`](net.md) another thread can call `wake()` on, so `next` or `next_event` gives `none` at once, after what's ready, rather than at its timeout ([below](#waking-the-loop-from-another-thread)). WebSocket clients, requests and programs the loop started wake it with it too ([below](#clients-requests-and-programs-on-the-same-loop)) |
@@ -331,6 +332,7 @@ An event stream goes one way, from the server, over plain HTTP, and a browser co
 - **The file.** The request's path is decoded and found under `dir`. A `.` is skipped, a `..` goes up a folder but never above `dir`, and on Windows a part with `\` or `:` is left out, so nothing outside `dir` is served. A path with a zero byte gets `404`.
 - **A folder.** A request for a folder without a `/` at its end is redirected to the path with one, with `301 Moved Permanently`, as Python does, so links in the page work. Then its `index.html` or `index.htm` is served, if it has one. Otherwise it gets a page listing what's in it, sorted by name without case, with a `/` after each folder's name and an `@` after each link's.
 - **Headers.** A file comes with its `Content-Type`, from `content_type`, and its `Last-Modified` time. It gets `304 Not Modified` if the request's `If-Modified-Since` is the same or later, unless the request has an `If-None-Match`.
+- **Ranges.** A file comes with `Accept-Ranges: bytes`, and a `Range` gets the part it asks for, as [`respond_file`](#sending-a-file) sends it.
 - **Errors.** A file or folder that isn't there gets `404 File not found`. A method other than `GET` and `HEAD` gets `501`.
 
 `serve_dir`, and `serve` on a server of the program's own, answer as `from_dir` does, but not one at a time:
@@ -344,6 +346,45 @@ They print a first line saying where, and log each request to standard error as 
 Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 127.0.0.1 - - [08/Nov/2026 12:55:25] "GET / HTTP/1.1" 200 -
 ```
+
+## Sending a file
+
+`respond_file(req, path)` answers a request in a program's own loop with a file, as Go's `http.ServeContent` does. A video player such as mpv reads a file with `Range: bytes=N-` and seeks with new ranges, and each gets the part it asks for. A part of 64 KiB or more isn't read: its headers go first, then the system sends its bytes from the file with [`Net.send_file`](net.md#sending-files), so a 10 GB file takes no more memory than a small one, and the loop goes on at once.
+
+```
+import std.http.server.{Response, Server}
+
+fn main() ! Error {
+    var server = try Server.listen(8000)
+    loop {
+        if let req = server.next() {
+            if req.path == "/film.mkv" {
+                match server.respond_file(req, "/srv/media/film.mkv") {
+                    ok => {},
+                    err(_) => server.respond(req, Response.error(404)),
+                }
+            } else {
+                server.respond(req, api(req))    // the program's own
+            }
+        }
+    }
+}
+```
+
+| Request | Answer |
+| --- | --- |
+| No `Range` | `200` with the whole file |
+| `Range: bytes=N-`, `bytes=N-M` or `bytes=-N`, one range | `206 Partial Content` with that part, its `Content-Range` and `Content-Length`. An end past the file's is cut to it, and `bytes=-N` past its start is the whole file |
+| A range that starts past the end, or `bytes=-0` | `416 Range Not Satisfiable`, with `Content-Range: bytes */SIZE` |
+| Several ranges, or one that isn't one of those | `200` with the whole file, as RFC 9110 lets a server answer |
+| `If-Range` that names another `ETag`, a weak one, or another date than the file's | `200` with the whole file, since the part asked for may be of an older one |
+| `If-None-Match` that names the `ETag`, or without one, an `If-Modified-Since` the file hasn't changed since | `304 Not Modified` |
+| `HEAD` | The same headers, without the bytes |
+
+- Every answer but a `304` has `Accept-Ranges: bytes`, its `Content-Type` from `content_type`, and its `Last-Modified`.
+- `headers` go first in the answer. A `Content-Type` or `Last-Modified` there is used instead of the file's, and `If-Range` and `If-Modified-Since` are compared with that date. An `ETag` there is what `If-Range` and `If-None-Match` are compared with.
+- A file that can't be opened, or a folder, fails with its `FsError` before anything is sent, so the program answers it, as with a 404.
+- `from_dir`, `serve` and `serve_dir` answer ranges the same way.
 
 ## Stopping cleanly
 
@@ -382,7 +423,8 @@ fn main() ! Error {
 - **Threads.** A program's own loop gets requests one at a time, in the thread that calls `next`, so a slow answer holds up the rest. `serve_dir` reads files on up to 8 worker threads. Python's `ThreadingHTTPServer`, which `python -m http.server` runs, gives each connection a thread. A server is one thread's at a time, as its [`Net`](net.md#threads) is, so a program with servers on several threads makes one on each, and they serve at once; a server can be made on one thread and moved to another, and a [WebSocket client](http-websocket.md) to it can be on any thread.
 - **Kept open.** It speaks HTTP/1.1 and keeps connections open. Python's handler speaks HTTP/1.0 unless it's set otherwise, and closes each connection after one answer.
 - **Types.** They come from a table of 52 extensions, the same on every machine, and text types are given with `; charset=utf-8`. Python's come from `mimetypes`, which on Windows also reads the registry, so they can differ from machine to machine.
-- **Whole files from `from_dir`.** `from_dir` reads a file whole, so a program's own loop needs a file's size in memory to send it. `serve_dir` has the system send files of 64 KiB or more from the file.
+- **Whole files from `from_dir`.** `from_dir` reads a file, or the part a `Range` asks for, whole, so a program's own loop needs that much memory to send it with `respond`. `respond_file` and `serve_dir` have the system send 64 KiB or more from the file.
+- **Ranges.** `python -m http.server` ignores `Range` and always sends the whole file. These answer a single range with `206`, as Go's `http.FileServer` does, and several with the whole file.
 - **No HTTPS.** Python 3.14's `--tls-cert` has no match here yet.
 - **A zero byte.** A path with `%00` in it gets `404`. Python's handler raises an error at it and closes the connection without an answer.
 - **Pages.** Error pages and folder listings are its own short HTML, with the same statuses, links and names as Python's.
@@ -398,6 +440,7 @@ The [tests](../../tests/std/http_server.calx) send requests to a server in the s
 - keep-alive, pipelining, `HEAD` and HTTP/1.0;
 - each request it refuses;
 - `from_dir` on a folder of its own.
+- [`respond_file`](../../tests/std/http_respond_file.calx): each form of range, ranges past the end, several ranges and ones it doesn't read, `HEAD`, `If-Range` by date and `ETag`, `If-None-Match`, the program's own headers, a big file's part sent from the file, and a file that isn't there; and with [`serve`](../../tests/std/http_serve.calx), a range of a 9 MiB file sent from the file with a request behind it, and a range past its end.
 
 `serve_dir` was also run beside `python -m http.server` 3.14 on the same folder. Both were sent the same 65 requests, and their answers compared:
 

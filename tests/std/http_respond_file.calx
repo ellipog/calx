@@ -1,0 +1,178 @@
+// std.http.server's respond_file (CLX-351), in a program's own loop, to requests a std.net client
+// sends on loopback: single ranges of each form, ranges it can't satisfy, several ranges and ones
+// it doesn't read, which get the whole file, HEAD, If-Range by date and by ETag, If-None-Match,
+// the program's own headers, a big file's part sent by the system from the file, and a file that
+// isn't there. The Date and Last-Modified lines are left out of what's shown.
+import std.fs.{FsError, make_dir_all, remove_dir_all, temp_dir, write}
+import std.http.{Header}
+import std.http.server.{Request, Response, Server}
+import std.net.{Event, Net}
+
+// The answer to a request: its file, under `dir`, with an ETag for `/tagged`, and for `/own` a
+// type, a date and a `Connection: close` of the program's own.
+fn answer(server: mut Server, req: Request, dir: String) {
+    let tagged = req.path == "/tagged"
+    let own_headers = req.path == "/own"
+    let name = if tagged or own_headers { String("/digits.txt") } else { req.path.copy() }
+    var headers = List<Header>()
+    if tagged {
+        headers.push(Header { name: "ETag", value: "\"v1\"" })
+    }
+    if own_headers {
+        headers.push(Header { name: "Content-Type", value: "application/octet-stream" })
+        headers.push(Header { name: "Last-Modified", value: "Sat, 01 Jan 2000 00:00:00 GMT" })
+        headers.push(Header { name: "Connection", value: "close" })
+    }
+    match server.respond_file(req, "{dir}{name}", headers) {
+        ok => {},
+        err(e) => server.respond(req, no_file(e)),
+    }
+}
+
+fn no_file(e: FsError) -> Response {
+    return Response.text("no file: {e}", 404)
+}
+
+// `raw` sent on a new connection, answered, and what came back until the server closes it.
+fn exchange(server: mut Server, client: Net, raw: String, dir: String) -> List<u8> {
+    let c = client.connect("127.0.0.1", server.port)!
+    client.write(c, raw.to_bytes())
+    var got = List<u8>()
+    var events = List<Event>()
+    var closed = false
+    var rounds = 0
+    while not closed and rounds < 5000 {
+        rounds += 1
+        client.poll(2, mut events)
+        for e in events {
+            match e {
+                Received(x) => {
+                    if x.id() == c.id() {
+                        _ = client.read(x, mut got)
+                    }
+                }
+                Closed(x) => {
+                    if x.id() == c.id() {
+                        closed = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let req = server.next(2) {
+            answer(mut server, req, dir)
+        }
+    }
+    return got
+}
+
+// The response's head, without Date, Last-Modified and Server, and its body, as text.
+fn shown(got: own List<u8>) -> String {
+    let text = String.from_utf8(got) ?? String("<not UTF-8>")
+    var out = List<String>()
+    for line in text.split("\r\n") {
+        if not line.starts_with("Date: ") and not line.starts_with("Last-Modified: ") and not line.starts_with("Server: ") {
+            out.push(line.copy())
+        }
+    }
+    return out.join("|")
+}
+
+// Where the head in `bytes` ends, after its blank line.
+fn head_end(bytes: List<u8>) -> usize {
+    var i: usize = 0
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'\r' and bytes[i + 1] == b'\n' and bytes[i + 2] == b'\r' and bytes[i + 3] == b'\n' {
+            return i + 4
+        }
+        i += 1
+    }
+    return bytes.len()
+}
+
+fn get(range: str, more: String = "") -> String {
+    return "GET /digits.txt HTTP/1.1\r\nRange: {range}\r\n{more}Connection: close\r\n\r\n"
+}
+
+fn main() {
+    let temp = temp_dir()!
+    let dir = "{temp}/files"
+    make_dir_all(dir.copy())!
+    write("{dir}/digits.txt", "0123456789".to_bytes())!
+    var big = List<u8>()
+    for i in 0..300000 {
+        big.push(u8.wrap(i * 13 + i / 977))
+    }
+    write("{dir}/big.bin", big.copy())!
+    var server = Server.listen(0)!
+    let client = Net.new()!
+
+    println(shown(exchange(mut server, client, "GET /digits.txt HTTP/1.1\r\nConnection: close\r\n\r\n", dir)))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Accept-Ranges: bytes|Content-Length: 10|Connection: close||0123456789
+    println(shown(exchange(mut server, client, get("bytes=2-5"), dir)))
+    // out: HTTP/1.1 206 Partial Content|Content-Type: text/plain; charset=utf-8|Accept-Ranges: bytes|Content-Range: bytes 2-5/10|Content-Length: 4|Connection: close||2345
+    for range in ["bytes=7-", "bytes=-3", "bytes=-20", "bytes=5-100", "bytes=10-", "bytes=-0", "bytes=1-2,4-5", "bytes=5-2", "items=1-2"] {
+        let got = shown(exchange(mut server, client, get(range), dir))
+        let range_line = got.find("Content-Range: ") ?? got.len()
+        let what = if range_line == got.len() { String("-") } else { got[range_line + 15..range_line + 15 + (got[range_line..].find("|") ?? 15) - 15] }
+        println("{range}: {got[9..12]} {what} {got[(got.find("||") ?? got.len()) + 2..]}".trim_end())
+    }
+    // out: bytes=7-: 206 bytes 7-9/10 789
+    // out: bytes=-3: 206 bytes 7-9/10 789
+    // out: bytes=-20: 206 bytes 0-9/10 0123456789
+    // out: bytes=5-100: 206 bytes 5-9/10 56789
+    // out: bytes=10-: 416 bytes */10
+    // out: bytes=-0: 416 bytes */10
+    // out: bytes=1-2,4-5: 200 - 0123456789
+    // out: bytes=5-2: 200 - 0123456789
+    // out: items=1-2: 200 - 0123456789
+
+    // HEAD gets the part's headers, without its bytes.
+    println(shown(exchange(mut server, client, "HEAD /digits.txt HTTP/1.1\r\nRange: bytes=-4\r\nConnection: close\r\n\r\n", dir)))
+    // out: HTTP/1.1 206 Partial Content|Content-Type: text/plain; charset=utf-8|Accept-Ranges: bytes|Content-Range: bytes 6-9/10|Content-Length: 4|Connection: close||
+
+    // If-Range: the range only for the file as it is now, by its ETag or the date it changed.
+    let tag = "GET /tagged HTTP/1.1\r\nRange: bytes=0-1\r\nIf-Range: "
+    println(shown(exchange(mut server, client, "{tag}\"v1\"\r\nConnection: close\r\n\r\n", dir))[9..12])    // out: 206
+    println(shown(exchange(mut server, client, "{tag}\"v2\"\r\nConnection: close\r\n\r\n", dir))[9..12])    // out: 200
+    println(shown(exchange(mut server, client, "{tag}W/\"v1\"\r\nConnection: close\r\n\r\n", dir))[9..12])    // out: 200
+    println(shown(exchange(mut server, client, get("bytes=0-1", "If-Range: Sat, 01 Jan 2000 00:00:00 GMT\r\n"), dir))[9..12])    // out: 200
+    let first = String.from_utf8(exchange(mut server, client, "GET /digits.txt HTTP/1.1\r\nConnection: close\r\n\r\n", dir)) ?? String()
+    let at = (first.find("Last-Modified: ") ?? 0) + 15
+    let modified = first[at..at + (first[at..].find("\r\n") ?? 0)]
+    println(shown(exchange(mut server, client, get("bytes=0-1", "If-Range: {modified}\r\n"), dir))[9..12])    // out: 206
+
+    // The program's own headers go first and are used instead of the file's, and its
+    // Connection: close isn't said twice.
+    let mine = String.from_utf8(exchange(mut server, client, "GET /own HTTP/1.1\r\nRange: bytes=0-0\r\n\r\n", dir)) ?? String()
+    var own_lines = List<String>()
+    for line in mine.split("\r\n") {
+        if not line.starts_with("Date: ") and not line.starts_with("Server: ") {
+            own_lines.push(line.copy())
+        }
+    }
+    println(own_lines.join("|"))
+    // out: HTTP/1.1 206 Partial Content|Content-Type: application/octet-stream|Last-Modified: Sat, 01 Jan 2000 00:00:00 GMT|Connection: close|Accept-Ranges: bytes|Content-Range: bytes 0-0/10|Content-Length: 1||0
+    // Its Last-Modified is the date If-Range and If-Modified-Since are compared with, and a 304
+    // keeps its headers but the type.
+    let y2k = "Sat, 01 Jan 2000 00:00:00 GMT"
+    println(shown(exchange(mut server, client, "GET /own HTTP/1.1\r\nRange: bytes=0-1\r\nIf-Range: {y2k}\r\n\r\n", dir))[9..12])    // out: 206
+    println(shown(exchange(mut server, client, "GET /own HTTP/1.1\r\nIf-Modified-Since: {y2k}\r\n\r\n", dir)))    // out: HTTP/1.1 304 Not Modified|Connection: close||
+
+    // If-None-Match that names its ETag: not modified.
+    println(shown(exchange(mut server, client, "GET /tagged HTTP/1.1\r\nIf-None-Match: \"v0\", W/\"v1\"\r\nConnection: close\r\n\r\n", dir)))
+    // out: HTTP/1.1 304 Not Modified|ETag: "v1"|Connection: close||
+
+    // A big file's part, sent by the system from the file.
+    let part = exchange(mut server, client, "GET /big.bin HTTP/1.1\r\nRange: bytes=1000-\r\nConnection: close\r\n\r\n", dir)
+    let end = head_end(part)
+    let status = String.from_utf8(part[9..12]) ?? String()
+    println("{status} {part.len() - end} {part[end..] == big[1000..]}")    // out: 206 299000 true
+    let small = exchange(mut server, client, "GET /big.bin HTTP/1.1\r\nRange: bytes=150000-150009\r\nConnection: close\r\n\r\n", dir)
+    println("{small[small.len() - 10..] == big[150000..150010]}")    // out: true
+
+    // A file that isn't there, and a folder, are the program's to answer.
+    println(shown(exchange(mut server, client, "GET /nope.txt HTTP/1.1\r\nConnection: close\r\n\r\n", dir)).split("||")[1])    // out: no file: not found
+    println(shown(exchange(mut server, client, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", dir)).split("||")[1])    // out: no file: is a directory
+    remove_dir_all(temp)!
+}
