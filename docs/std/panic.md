@@ -48,8 +48,8 @@ while: ticking the overworld
 
 | Item | Does |
 | --- | --- |
-| `push_context(what: str)` | Pushes a frame of context, `what`, onto this thread's stack, until `pop_context` |
-| `push_context_values(what: str, values: [i64; N])` | Pushes a frame of `what` and up to 4 numbers, which a hook can read back as numbers. Panics with more than 4 |
+| `push_context(what: String)` | Pushes a frame of context, `what`, onto this thread's stack, until `pop_context`. A literal costs nothing, and text made as the program runs, as `"running {command}"`, works too |
+| `push_context_values(what: String, values: [i64; N])` | Pushes a frame of `what` and up to 4 numbers, which a hook can read back as numbers. Panics with more than 4 |
 | `pop_context()` | Pops the innermost frame. Panics if there's none |
 | `context() -> List<Context>` | This thread's frames now, the innermost first, as a panic here would give them |
 | `Context` | A frame: `what: String` and `values: List<i64>`. It shows as a panic prints it, `entity 8 1` |
