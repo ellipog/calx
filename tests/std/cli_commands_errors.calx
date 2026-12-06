@@ -1,0 +1,90 @@
+// What `@cli` refuses in an enum of commands and a `@command` field, with why, at the attribute
+// (CLX-336).
+import std.cli.{cli}
+
+@cli
+struct Args {
+    verbose: bool
+}
+
+@cli    // error: `@cli` is for a struct, or an enum whose variants are commands
+fn run() {
+}
+
+@cli    // error: `Rect` is a command, so it holds one struct with `@cli`, which reads its arguments, or nothing
+enum Fields {
+    Rect { w: f64, h: f64 }
+}
+
+@cli    // error: `Two` is a command, so it holds one struct with `@cli`, which reads its arguments, or nothing
+enum Two {
+    Two(Args, Args)
+}
+
+@cli    // error: `Tuple` is a command, so it holds one struct with `@cli`, which reads its arguments, not a `(i32, i32)`
+enum Tuple {
+    Tuple((i32, i32))
+}
+
+@cli    // error: `@cli` reads a command into an enum that isn't generic
+enum Generic<T> {
+    Run(T)
+}
+
+@cli
+enum Command {
+    Run(Args)
+    Stop
+}
+
+@cli    // error: `command` takes the command, so `again` can't too
+struct Twice {
+    @command
+    command: Command
+    @command
+    again: Command
+}
+
+@cli    // error: `command` takes the command, which is the first argument by place, so `file` can't be by place
+struct PlaceAfter {
+    @command
+    command: Command
+    @positional
+    file: String
+}
+
+@cli    // error: `command` takes the command, which is the first argument by place, so `file` can't be by place
+struct PlaceBefore {
+    @positional
+    file: String
+    @command
+    command: Command
+}
+
+@cli    // error: `command` takes the command, so it's neither by place nor has `@short`
+struct Short {
+    @command
+    @short("c")
+    command: Command
+}
+
+@cli    // error: `commands` takes the command, so it's an enum with `@cli`, or an optional one, with no default, not a `List<Command>`
+struct Many {
+    @command
+    commands: List<Command>
+}
+
+@cli    // error: `command` takes the command, so it's an enum with `@cli`, or an optional one, with no default, not a `Command`
+struct Default {
+    @command
+    command: Command = Command.Stop
+}
+
+@cli    // error: `@command` takes no arguments
+struct Arg {
+    @command(1)
+    command: Command
+}
+
+fn main() {
+}

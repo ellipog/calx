@@ -71,6 +71,7 @@ struct Attr {
     Module* module = nullptr;
     std::size_t index = 0;   // its place in the request and the driver
     ItemKind applies_to = ItemKind::struct_;
+    bool any_kind = false;   // its first parameter is a `Decl`: it goes on a struct, an enum or a function
     std::vector<ParamInfo> params;
     bool can_fail = false;
     bool valid = true;
@@ -289,7 +290,7 @@ private:
         };
         if (!f->generics.empty()) bad(f->generics[0].span, "an attribute can't be generic");
         if (f->params.empty() || f->params[0].is_self) {
-            bad(f->name_span, "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl` or an `FnDecl`");
+            bad(f->name_span, "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl`, an `FnDecl` or a `Decl`");
         } else {
             const Param& p = f->params[0];
             std::string t = p.type && p.type->kind == TypeExprKind::named && p.type->path.parts.size() == 1
@@ -301,8 +302,10 @@ private:
                 a->applies_to = ItemKind::enum_;
             } else if (t == "FnDecl") {
                 a->applies_to = ItemKind::fn;
+            } else if (t == "Decl") {
+                a->any_kind = true;
             } else {
-                bad(p.span, "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl` or an `FnDecl`");
+                bad(p.span, "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl`, an `FnDecl` or a `Decl`");
             }
         }
         for (std::size_t i = 1; i < f->params.size(); i++) {
@@ -366,7 +369,7 @@ private:
             error(u.attr->span, attr_name(u) + " can't run until the errors in its definition are fixed");
             return;
         }
-        if (u.item->kind != a->applies_to) {
+        if (!a->any_kind && u.item->kind != a->applies_to) {
             const char* what = a->applies_to == ItemKind::struct_ ? "a struct" : a->applies_to == ItemKind::enum_ ? "an enum" : "a function";
             error(u.attr->span, attr_name(u) + " is for " + what + ", since its first parameter is " +
                                     (a->applies_to == ItemKind::struct_ ? "a `StructDecl`" : a->applies_to == ItemKind::enum_ ? "an `EnumDecl`" : "an `FnDecl`"));
@@ -424,6 +427,8 @@ private:
         put_count(out, values.size());
         for (const std::string& v : values) put(out, v);
         writing_in_ = u.module;
+        // Which kind it is, for a `Decl`.
+        if (a->any_kind) put_count(out, u.item->kind == ItemKind::struct_ ? 0 : u.item->kind == ItemKind::enum_ ? 1 : 2);
         switch (u.item->kind) {
             case ItemKind::struct_: write_struct(out, u.item); break;
             case ItemKind::enum_: write_enum(out, u.item); break;
@@ -724,7 +729,10 @@ private:
         s += "\nfn run(r: mut MetaRequest) -> MetaGenerated ! String {\n    let which = r.attribute()\n";
         for (const Attr* a : order) {
             s += "    if which == " + std::to_string(a->index) + " {\n";
-            const char* decl = a->applies_to == ItemKind::struct_ ? "struct_decl" : a->applies_to == ItemKind::enum_ ? "enum_decl" : "fn_decl";
+            const char* decl = a->any_kind                         ? "decl"
+                               : a->applies_to == ItemKind::struct_ ? "struct_decl"
+                               : a->applies_to == ItemKind::enum_   ? "enum_decl"
+                                                                    : "fn_decl";
             s += "        let decl = r." + std::string(decl) + "()\n";
             std::string call = "attribute_" + std::to_string(a->index) + "(decl";
             for (std::size_t i = 0; i < a->params.size(); i++) {

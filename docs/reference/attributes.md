@@ -62,7 +62,7 @@ impl Point {
 
 An attribute is a `pub fn` marked `@attribute`:
 
-- **Its first parameter is the declaration**, as [std.meta](../std/meta.md) describes it: a `StructDecl`, an `EnumDecl` or an `FnDecl`. That says what the attribute can go on.
+- **Its first parameter is the declaration**, as [std.meta](../std/meta.md) describes it: a `StructDecl`, an `EnumDecl` or an `FnDecl`. That says what the attribute can go on. A `Decl` is any of the three, for an attribute that goes on more than one kind: it matches on which it got, and fails for a kind it isn't for, as [`@cli`](../std/cli.md) goes on a struct and on an enum of commands.
 - **Its other parameters are the arguments** a use gives it. Each is a `String`, an integer type, a `bool`, or an enum whose variants have no data.
 - **It returns a `Generated`**: the code to add. One that can refuse a declaration returns `Generated ! String`, and fails with the reason, which is the error at the use.
 - **Every parameter is looked at.** None is `mut` or `own`.

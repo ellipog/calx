@@ -1,0 +1,39 @@
+// A command that isn't one ends the program with status 2, having said what's wrong on standard
+// error (CLX-336).
+// args: --loud
+// args: gret
+// status: 2
+import std.cli.{cli}
+
+/// Greets someone.
+@cli
+struct GreetArgs {
+    /// Who to greet.
+    @positional
+    who: String
+}
+
+@cli
+enum Command {
+    Greet(GreetArgs)
+    /// Says goodbye.
+    Leave
+}
+
+@cli
+struct Args {
+    /// In capitals.
+    loud: bool
+    @command
+    command: Command
+}
+
+fn main() {
+    let a = Args.parse()
+    println("not reached {a.loud}")
+    // stderr: error: `gret` isn't a command; did you mean `greet`?
+    // stderr:
+    // stderr: Usage: cli_command_mistake [options] <command> ...
+    // stderr:
+    // stderr: For more, try `--help`.
+}

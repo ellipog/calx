@@ -360,7 +360,7 @@ Three kinds of generated code:
 
 ### Library-defined attributes
 
-Attributes like `@packet`, `@command`, `@save` and `@message` are defined by libraries, not built into the compiler (D57). Built ([attributes](reference/attributes.md), D124): an attribute is a Calx function marked `@attribute`, which the compiler runs while it compiles. It reads the declaration it's on, as a `StructDecl`, `EnumDecl` or `FnDecl` from [std.meta](std/meta.md), with literal arguments and the attributes on its fields, and returns the code to add as text, which is checked like the rest and shown by `calx expand`. The compiler builds the attributes into a native program of their own and caches their answers. The compiler itself knows `@track_caller` (D115), `@export` (D123) and `@attribute`.
+Attributes like `@packet`, `@command`, `@save` and `@message` are defined by libraries, not built into the compiler (D57). Built ([attributes](reference/attributes.md), D124): an attribute is a Calx function marked `@attribute`, which the compiler runs while it compiles. It reads the declaration it's on, as a `StructDecl`, `EnumDecl` or `FnDecl`, or a `Decl` for any of them, from [std.meta](std/meta.md), with literal arguments and the attributes on its fields, and returns the code to add as text, which is checked like the rest and shown by `calx expand`. The compiler builds the attributes into a native program of their own and caches their answers. The compiler itself knows `@track_caller` (D115), `@export` (D123) and `@attribute`.
 
 ```calx
 /// Declares a packet. Generates its reader, its writer and its ID lookup.
