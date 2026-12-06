@@ -49,6 +49,7 @@ fn main() {
 | Item | Gives |
 | --- | --- |
 | `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `connect_timeout_ms` and `read_timeout_ms` limit the connection and each wait for something to come within that ([timeouts](#timeouts)). `version` is the HTTP it asks for ([HTTP/2](#http2)). `redirects` is the most redirects it follows, and with 0 the response is the redirect itself ([what's sent](#whats-sent)) |
+| `get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET whose body is written to the file at `path` as it comes, and with `resume` from where the file ends ([downloading to a file](#downloading-to-a-file)) |
 | `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
 | `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PUT of `body` |
 | `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PATCH of `body` |
@@ -130,6 +131,40 @@ fn main() {
 - A GET or HEAD with a body panics: URLSession won't send one.
 - A HEAD's response has no body, whatever its `Content-Length` says, so `head` takes no limit, and `progress` gives no total.
 - [Redirects](#whats-sent) keep the method and body, except that a 303 makes the request a GET, and so does a 301 or 302 after a POST.
+
+## Downloading to a file
+
+`get` holds the whole body in memory. `get_to_file` writes it to a file as it comes, so a file bigger than memory can be fetched, as Python's `urllib.request.urlretrieve(url, path)` and Go's `io.Copy(file, resp.Body)` do. `progress` counts what has been written. With `resume: true`, a file that's there already is taken as the start of the body, and the rest is asked for with `Range: bytes=N-`, N the file's length, so a download that was cut off goes on from where it stopped:
+
+```calx
+import std.env.{args}
+import std.http.{get_to_file}
+
+fn main() {
+    let a = args()
+    if a.len() < 2 {
+        println("give a URL and a file to download it to")    // out: give a URL and a file to download it to
+        return
+    }
+    var r = get_to_file(a[0].copy(), [], a[1].copy(), 3600000, resume: true, read_timeout_ms: 30000)
+    match r.wait() {
+        ok(resp) => println("{resp.status} {resp.reason}"),    // 206 Partial Content
+        err(e) => println("stopped: {e}; run it again to go on"),
+    }
+}
+```
+
+| Status | The file |
+| --- | --- |
+| 200 | Written from its start, replacing what it held, also when resuming from a server that doesn't take ranges |
+| 206 | Written after what it holds, when its `Content-Range` starts where the file ends, and `Protocol` if it starts elsewhere. `progress` counts the file's bytes too |
+| 416 | Left alone: the file is whole already, or longer than what's at the URL |
+| Any other | Left alone. The response's `body` has up to 1 MiB of what the server sent |
+
+- A 200 or 206's `body` is empty, and a 200 with no body makes an empty file.
+- The file isn't checked against what the server has now, so a resumed file must be the same one. `If-Range`, with the `ETag` the first response gave, makes a server send the whole file if it changed.
+- A file that can't be opened or written fails with `File`, with the system's error code. A download that fails partway leaves what it wrote, for `resume` to go on from.
+- It panics with `resume` and a `Range` header of the caller's, which it sets itself.
 
 ## Timeouts
 
@@ -364,6 +399,7 @@ Why a request got no response, as `Error`:
 | `TooLong` | The body is longer than the limit | the body is longer than the limit |
 | `Unavailable` | There's no HTTP client on the system that can make the request: on Linux, libcurl isn't installed, or for `Http2Only`, it's built without HTTP/2; on Windows and iOS, `Http2Only` over `http://` | there's no HTTP client on this system for the request; on Linux, install libcurl |
 | `Os(code)` | Something else, with the system's error code | system error 7 |
+| `File(code)` | A download's file couldn't be opened or written, with the system's error code | can't write the file: system error 2 |
 
 ## What's sent
 
@@ -396,6 +432,8 @@ Every request takes `redirects`, streams too, and on every system: WinHTTP's red
 The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They check that PUT, PATCH, DELETE, OPTIONS and PROPFIND each arrive by their name with their body and `Content-Length`, empty and not, and a DELETE with a body; that a HEAD doesn't wait for the body its `Content-Length` gives; and which method and body go again after a 301, 302, 303 and 307. With `redirects: 0`, a 302 that sets a cookie comes back as itself, with its `Location`, `Set-Cookie` and body, as do a PATCH's 307 and a HEAD's 303, while by default the 302 is followed; and with `redirects: 2`, two redirects are followed and a third fails. They give the same results on Windows and Linux, on libcurl 8.18 and on one older than 8.13, which can't be told to make a 303 a GET. [tests/std/http_local.calx](../../tests/std/http_local.calx) sends a DELETE with a body, an OPTIONS, a HEAD and a streamed PUT over a local socket.
 
 [Others](../../tests/std/http_version.calx) check kept connections and timings over HTTP/1.1, that `Http2` is HTTP/1.1 over `http://`, and, with a server that speaks enough HTTP/2 to answer a GET, that two `Http2Only` requests go over one h2c connection at once, the server answering neither until both have come. WinHTTP has no h2c, so on Windows that part checks that the requests are `Unavailable`, and so does it on iOS.
+
+[tests/std/http_download.calx](../../tests/std/http_download.calx) checks downloads to a file over TCP and a local socket: a 300 KB body written whole; a partial file resumed with a 206, and `progress` counting the file's bytes; a file that's whole already, answered with 416 and left alone; a server that answers a range with 200, whose body replaces the part; a 206 that starts elsewhere, which is `Protocol`; a 404, which leaves no file and has its body; an empty 200, which makes an empty file; and a folder that isn't there, which is `File`.
 
 [tests/std/http_timeouts.calx](../../tests/std/http_timeouts.calx) checks the limits and the reason phrase: a TLS handshake the server never answers, which the connect limit ends as `ConnectTimeout`, for a request and a stream, and the whole time as `Timeout` without one; a server that never answers, which the read limit ends long before the whole time, over TCP and a local socket; a body sent a byte every 120 ms, which a 400 ms read limit lets come; and reasons in ASCII, in Latin-1, and none.
 
