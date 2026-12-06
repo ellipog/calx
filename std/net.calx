@@ -25,7 +25,7 @@ extern "C" {
     fn cx_net_send(net: u64, conn: u32, from: *const u8, n: usize)
     fn cx_net_queued(net: u64, conn: u32) -> usize
     fn cx_net_send_file(net: u64, conn: u32, file: i64, at: u64, len: u64) -> bool
-    fn cx_net_close(net: u64, conn: u32)
+    fn cx_net_close(net: u64, conn: u32, linger_ms: i64)
     fn cx_net_flush(net: u64)
     fn cx_net_waker(net: u64) -> bool
     fn cx_net_wake_on_signal(net: u64) -> bool
@@ -944,11 +944,16 @@ impl Net {
     }
 
     /// Sends what was queued on the connection, then closes it. A poll reports `Closed` after.
+    /// The close is graceful: once what was queued has gone, the end of the stream is sent, and
+    /// what the other end sends is read and dropped for up to `linger_ms` milliseconds, or until
+    /// it closes too, before the socket closes, so the other end isn't sent a reset that could
+    /// throw away the last bytes. A negative `linger_ms` waits for the other end however long
+    /// it takes; 0 closes the socket as soon as what was queued has gone.
     @track_caller
-    pub fn close(self, conn: Conn) {
+    pub fn close(self, conn: Conn, linger_ms: i64 = 5000) {
         let id = self.id_of(conn)
         unsafe {
-            cx_net_close(self.handle, id)
+            cx_net_close(self.handle, id, linger_ms)
         }
     }
 

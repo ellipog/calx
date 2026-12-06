@@ -23,7 +23,8 @@
  *
  * A connection's id is its slot in the poller and the slot's generation, so a stale id never
  * reaches a newer connection in the same slot. A slot is reused only after the poll that
- * reported its `Closed` event, and, on Windows, once the system has returned every operation.
+ * reported its `Closed` event, once a graceful close has closed its socket (see linger_start), and,
+ * on Windows, once the system has returned every operation.
  *
  * UDP sockets are slots of the same poller (CLX-412), so a program's datagrams come as events
  * in the loop its connections do. Each datagram that arrives waits in the slot's `in`, with the
@@ -201,6 +202,12 @@ struct net_slot {
     int received;  /* a Received event is waiting in this poll */
     int dirty;     /* bytes were queued since the last flush */
     int reported;  /* a poll before this one returned its Closed event */
+    /* A graceful close (CLX-530): once what was queued has gone, the write side is shut and what
+     * arrives is read and dropped until the other end closes or `linger_until`, a monotonic
+     * millisecond, passes. `linger_ms` is how long `close` gave it, and `shared` says the socket
+     * was handed out with `cx_net_socket`, so only this program's descriptor closes. */
+    int lingering, shared;
+    cx_i64 linger_ms, linger_until;
     net_buf in, out;
     net_buf after;  /* what was queued while a file is being sent, which goes after it */
     int has_file;   /* a file is being sent: `file`, from `file_at`, `file_left` bytes */
@@ -266,6 +273,8 @@ typedef struct {
     size_t nretiring, retiring_cap;
     cx_u32* dirty; /* connections with bytes queued since the last flush */
     size_t ndirty, dirty_cap;
+    cx_u32* linger; /* connections closing gracefully, reading and dropping until the other end closes */
+    size_t nlinger, linger_cap;
     int woken;      /* a wake is on its way, set and cleared atomically, so wakes come as one */
     int woke;       /* this poll's events have a Woken already */
     int has_waker;  /* other threads may wake it */
@@ -299,6 +308,74 @@ static net* net_enter(cx_u64 h) {
 }
 
 static void net_leave(net* n) { __atomic_store_n(&n->busy, 0, __ATOMIC_RELEASE); }
+
+/* Milliseconds on a clock that only goes forward. */
+static cx_i64 now_ms(void) {
+#ifdef _WIN32
+    return (cx_i64)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (cx_i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/* --- Graceful close (CLX-530) ----------------------------------------------------------------- *
+ *
+ * Closing a socket that has input the program hasn't read makes the system answer with a reset,
+ * not the end of the stream, and drop what it hadn't sent yet, so the other end can miss the last
+ * bytes. So once what a closed connection queued has gone, its write side is shut, which sends
+ * the end after those bytes, and what arrives is read and dropped until the other end closes too,
+ * or the time `close` gave runs out. Only then does the socket close. The program has its `Closed`
+ * when the write side is shut; the slot waits until the socket has closed. */
+
+#define LINGER_FOREVER INT64_MAX
+
+static void linger_start(net* n, net_slot* s) {
+    s->lingering = 1;
+    s->linger_until = s->linger_ms < 0 ? LINGER_FOREVER : now_ms() + s->linger_ms;
+    n->linger = net_grow(n->linger, &n->linger_cap, n->nlinger + 1, sizeof(cx_u32));
+    n->linger[n->nlinger++] = s->index;
+}
+
+static void linger_stop(net* n, net_slot* s) {
+    if (!s->lingering) return;
+    s->lingering = 0;
+    for (size_t i = 0; i < n->nlinger; i++) {
+        if (n->linger[i] == s->index) {
+            n->linger[i] = n->linger[--n->nlinger];
+            break;
+        }
+    }
+}
+
+/* Ends a graceful close: the socket closes, or on Windows its receive is cancelled first. */
+static void linger_end(net* n, net_slot* s);
+
+/* `wait`, in milliseconds or forever if it's negative, cut short to when the first graceful
+ * close's time runs out. */
+static cx_i64 linger_wait(net* n, cx_i64 wait) {
+    cx_i64 first = LINGER_FOREVER;
+    for (size_t i = 0; i < n->nlinger; i++) {
+        cx_i64 until = n->slots[n->linger[i]]->linger_until;
+        if (until < first) first = until;
+    }
+    if (first == LINGER_FOREVER) return wait;
+    cx_i64 left = first - now_ms();
+    if (left < 0) left = 0;
+    return wait < 0 || left < wait ? left : wait;
+}
+
+/* Ends the graceful closes whose time has run out. */
+static void linger_expire(net* n) {
+    if (!n->nlinger) return;
+    cx_i64 now = now_ms();
+    /* From the last, since ending one moves the last into its place. */
+    for (size_t i = n->nlinger; i-- > 0;) {
+        net_slot* s = n->slots[n->linger[i]];
+        if (s->linger_until <= now) linger_end(n, s);
+    }
+}
 
 /* A new poller's number: never 0, which a connection made from an id has, for any poller. */
 static void net_number(net* n) {
@@ -675,11 +752,13 @@ static void retire(net* n) {
     for (size_t i = 0; i < n->nretiring; i++) {
         net_slot* s = n->slots[n->retiring[i]];
 #ifdef _WIN32
-        if (s->pending) {
+        if (s->pending || s->lingering) {
+#else
+        if (s->lingering) {
+#endif
             n->retiring[keep++] = s->index;
             continue;
         }
-#endif
         release_slot(n, s);
     }
     n->nretiring = keep;
@@ -851,10 +930,44 @@ static void lost(net* n, net_slot* s) {
     emit(n, EV_CLOSED, s);
 }
 
+/* A receive on a connection closing gracefully, whose bytes are dropped. */
+static void linger_recv(net* n, net_slot* s) {
+    op_reset(&s->rop, s, OP_RECV);
+    if (!recv_into(s, s->rbuf, NET_RECV, &s->rop.ov)) {
+        linger_end(n, s);
+        return;
+    }
+    s->pending++;
+    s->receiving = 1;
+}
+
+static void linger_end(net* n, net_slot* s) {
+    linger_stop(n, s);
+    if (s->receiving) {
+        CancelIoEx((HANDLE)s->s, &s->rop.ov); /* the socket closes when it comes back */
+    } else if (s->s != INVALID_SOCKET) {
+        close_h(s, s->s);
+        s->s = INVALID_SOCKET;
+    }
+}
+
 /* Closes a connection the program closed, once what it queued is sent. Closing a socket while a
  * receive is pending resets the connection, which can throw away what was sent before the peer
- * read it, so the receive is cancelled first, and the socket closes when it comes back. */
+ * read it, so a socket's write side is shut and its receives go on, dropping what comes, until
+ * the other end closes or the time runs out (see linger_start). A pipe, or a close given no time,
+ * cancels the receive, and the handle closes when it comes back. */
 static void finish(net* n, net_slot* s) {
+    if (!s->pipe && s->linger_ms != 0) {
+        if (shutdown(s->s, SD_SEND) != 0) {
+            lost(n, s);
+            return;
+        }
+        s->state = CONN_CLOSED;
+        emit(n, EV_CLOSED, s);
+        linger_start(n, s);
+        if (!s->receiving) linger_recv(n, s);
+        return;
+    }
     if (!s->receiving) {
         lost(n, s);
         return;
@@ -1100,7 +1213,14 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
         case OP_RECV:
             s->receiving = 0;
             if (s->state == CONN_CLOSED) {
-                /* The receive `finish` cancelled: now the socket closes gracefully. */
+                /* A connection closing gracefully drops what came, and reads on until the end. */
+                if (s->lingering && ok && bytes) {
+                    linger_recv(n, s);
+                    break;
+                }
+                linger_stop(n, s);
+                /* The other end closed, the time ran out, or `finish` cancelled the receive: now
+                 * the socket closes. */
                 if (s->s != INVALID_SOCKET) {
                     if (!s->pipe) shutdown(s->s, SD_SEND);
                     close_h(s, s->s);
@@ -1206,7 +1326,9 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
     for (;;) {
         OVERLAPPED_ENTRY entries[64];
         ULONG got = 0;
-        if (GetQueuedCompletionStatusEx(n->iocp, entries, 64, &got, wait, FALSE)) {
+        /* A graceful close whose time runs out ends the wait, to close its socket. */
+        DWORD w = n->nlinger ? (DWORD)linger_wait(n, wait == INFINITE ? -1 : (cx_i64)wait) : wait;
+        if (GetQueuedCompletionStatusEx(n->iocp, entries, 64, &got, w, FALSE)) {
             /* A wake is posted with no operation. */
             for (ULONG i = 0; i < got; i++) {
                 if (entries[i].lpOverlapped) completed(n, &entries[i]);
@@ -1220,6 +1342,7 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
         } else if (GetLastError() != WAIT_TIMEOUT) {
             return;
         }
+        linger_expire(n);
         if (n->nev || timeout_ms == 0) return;
         if (timeout_ms > 0) {
             ULONGLONG now = GetTickCount64();
@@ -1519,6 +1642,40 @@ static void lost(net* n, net_slot* s) {
     emit(n, EV_CLOSED, s);
 }
 
+static void linger_end(net* n, net_slot* s) {
+    linger_stop(n, s);
+    if (s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+}
+
+/* Reads and drops what arrived on a connection closing gracefully, and closes it at the end. */
+static void linger_read(net* n, net_slot* s) {
+    cx_u8 drop[NET_RECV];
+    for (;;) {
+        ssize_t r = recv(s->fd, drop, sizeof drop, 0);
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        linger_end(n, s);
+        return;
+    }
+}
+
+/* Closes a connection the program closed, once what it queued is sent: gracefully (see
+ * linger_start), unless `close` gave it no time, or the socket was handed to another program,
+ * whose connection it still is. */
+static void finish(net* n, net_slot* s) {
+    if (s->shared || s->linger_ms == 0 || shutdown(s->fd, SHUT_WR) != 0) {
+        lost(n, s);
+        return;
+    }
+    s->state = CONN_CLOSED;
+    emit(n, EV_CLOSED, s);
+    linger_start(n, s);
+    linger_read(n, s);
+}
+
 /* sendfile, giving EPIPE where the other end has gone rather than SIGPIPE, which would end the
  * program without a word: send's MSG_NOSIGNAL has no sendfile form, so the signal is blocked
  * around it, and taken if the call raised it, as calx_proc.c's write_quiet does. sendfile sends
@@ -1597,7 +1754,7 @@ static void flush(net* n, net_slot* s) {
     }
     if (!buf_live(&s->out) && !s->has_file) {
         s->out.at = s->out.len = 0;
-        if (s->state == CONN_CLOSING) lost(n, s);
+        if (s->state == CONN_CLOSING) finish(n, s);
     }
 }
 
@@ -1773,6 +1930,10 @@ static void ready(net* n, net_slot* s, cx_u32 e) {
         }
         return;
     }
+    if (s->lingering) {
+        if (e & (RD_IN | RD_ERR)) linger_read(n, s);
+        return;
+    }
     if (s->state == CONN_CLOSED) return;
     if (s->state == CONN_CONNECTING) {
         if (!(e & (RD_OUT | RD_ERR))) return;
@@ -1792,23 +1953,19 @@ static void ready(net* n, net_slot* s, cx_u32 e) {
     }
 }
 
-static cx_i64 monotonic_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (cx_i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* Waits until something the program is told of happens, or the time is up. Some readiness is the
  * runtime's own, such as a socket taking more of what's queued, and gives no event, so that
  * doesn't end the wait. */
 static void wait_events(net* n, cx_i64 timeout_ms) {
-    cx_i64 deadline = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
+    cx_i64 deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
     int wait = timeout_ms < 0 ? -1 : timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)timeout_ms;
     for (;;) {
+        /* A graceful close whose time runs out ends the wait, to close its socket. */
+        int w = n->nlinger ? (int)linger_wait(n, wait) : wait;
 #ifdef __APPLE__
         struct kevent evs[64];
-        struct timespec ts = {wait / 1000, (long)(wait % 1000) * 1000000};
-        int got = kevent(n->ep, NULL, 0, evs, 64, wait < 0 ? NULL : &ts);
+        struct timespec ts = {w / 1000, (long)(w % 1000) * 1000000};
+        int got = kevent(n->ep, NULL, 0, evs, 64, w < 0 ? NULL : &ts);
         if (got < 0 && errno != EINTR) return;
         if (got > 0) {
             for (int i = 0; i < got; i++) {
@@ -1823,7 +1980,7 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
             }
 #else
         struct epoll_event evs[64];
-        int got = epoll_wait(n->ep, evs, 64, wait);
+        int got = epoll_wait(n->ep, evs, 64, w);
         if (got < 0 && errno != EINTR) return;
         if (got > 0) {
             for (int i = 0; i < got; i++) {
@@ -1848,9 +2005,10 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
                 continue;
             }
         }
+        linger_expire(n);
         if (n->nev || timeout_ms == 0) return;
         if (timeout_ms > 0) {
-            cx_i64 left = deadline - monotonic_ms();
+            cx_i64 left = deadline - now_ms();
             if (left <= 0) return;
             wait = left > 0x7FFFFFFF ? 0x7FFFFFFF : (int)left;
         } else {
@@ -2093,6 +2251,7 @@ void cx_net_free(cx_u64 h) {
     free(n->free_ids);
     free(n->ev);
     free(n->out);
+    free(n->linger);
     free(n->retiring);
     free(n->dirty);
     free(n);
@@ -2334,8 +2493,10 @@ static const cx_net_hooks_t net_hooks = {cx_net_wake, net_watch};
 cx_usize cx_net_hooks(void) { return (cx_usize)(uintptr_t)&net_hooks; }
 
 /* Whether every connection has sent what was queued on it, and each the program closed has
- * closed: on Windows, once the receive `finish` cancelled has come back and the socket with it. */
+ * closed: once a graceful close has seen the other end close or run out of time, and on Windows
+ * once its receive has come back and the socket closed with it. */
 static int settled(net* n) {
+    if (n->nlinger) return 0;
     for (size_t i = 0; i < n->nslots; i++) {
         net_slot* s = n->slots[i];
         if (s->kind == SLOT_UDP && s->state != CONN_CLOSED) {
@@ -2368,7 +2529,7 @@ static cx_bool drain(net* n, cx_i64 timeout_ms) {
 #ifdef _WIN32
     ULONGLONG start = GetTickCount64();
 #else
-    cx_i64 start = monotonic_ms();
+    cx_i64 start = now_ms();
 #endif
     for (;;) {
         send_dirty(n);
@@ -2376,7 +2537,7 @@ static cx_bool drain(net* n, cx_i64 timeout_ms) {
 #ifdef _WIN32
         cx_i64 spent = (cx_i64)(GetTickCount64() - start);
 #else
-        cx_i64 spent = monotonic_ms() - start;
+        cx_i64 spent = now_ms() - start;
 #endif
         if (timeout_ms >= 0 && spent >= timeout_ms) return 0;
         cx_i64 slice = timeout_ms < 0 || timeout_ms - spent > 10 ? 10 : timeout_ms - spent;
@@ -2416,9 +2577,10 @@ cx_bool cx_net_signalled(cx_u64 h) {
     return __atomic_exchange_n(&((net*)(uintptr_t)h)->signalled, 0, __ATOMIC_SEQ_CST) != 0;
 }
 
-static void close_conn(net* n, cx_u32 id) {
+static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
     net_slot* s = conn_of(n, id);
     if (!s || s->state == CONN_CLOSED || s->state == CONN_CLOSING) return;
+    s->linger_ms = linger_ms;
     if (s->state == CONN_CONNECTING) {
         lost(n, s);
         return;
@@ -2432,14 +2594,17 @@ static void close_conn(net* n, cx_u32 id) {
 #else
     flush(n, s);
     if (s->state == CONN_CLOSED) return;
-    if (!buf_live(&s->out) && !s->has_file) lost(n, s);
+    if (!buf_live(&s->out) && !s->has_file) finish(n, s);
     else s->state = CONN_CLOSING;
 #endif
 }
 
-void cx_net_close(cx_u64 h, cx_u32 id) {
+/* Closes the connection once what was queued has gone, then reads and drops what comes for up to
+ * `linger_ms` milliseconds, or until the other end closes if it's negative, before the socket
+ * closes. 0 closes it at once. */
+void cx_net_close(cx_u64 h, cx_u32 id, cx_i64 linger_ms) {
     net* n = net_enter(h);
-    close_conn(n, id);
+    close_conn(n, id, linger_ms);
     net_leave(n);
 }
 
@@ -3199,6 +3364,7 @@ cx_i64 cx_net_socket(cx_u64 h, cx_u32 id) {
     net* n = net_enter(h);
     net_slot* s = conn_of(n, id);
     cx_i64 fd = s && s->state == CONN_OPEN ? (cx_i64)s->fd : -1;
+    if (fd >= 0) s->shared = 1;
     net_leave(n);
     return fd;
 }
@@ -3560,6 +3726,7 @@ void cx_net_release(cx_u64 h) {
     n->nslots = n->slots_cap = 0;
     n->nfree = 0;
     n->nev = n->nout = n->nretiring = n->ndirty = 0;
+    n->nlinger = 0;
     __atomic_store_n(&n->freed, 1, __ATOMIC_RELEASE);
     net_leave(n);
 }

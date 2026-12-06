@@ -1,0 +1,143 @@
+// std.net: a close is graceful when input is unread (CLX-530). The server closes a connection
+// whose last bytes the system still holds while input it hasn't read waits: the other end still
+// gets every byte and then the end, not a reset. `drain` waits for a connection closing gracefully
+// until the other end closes or the time `close` gave runs out.
+import std.net.{Conn, Event, Net}
+import std.thread.{sleep}
+
+fn accepted(net: Net, ms: i64) -> Conn? {
+    var events = List<Event>()
+    var spent: i64 = 0
+    while spent < ms {
+        net.poll(10, mut events)
+        for e in events {
+            if let Event.Accepted(a) = e {
+                return some(a)
+            }
+        }
+        spent += 10
+    }
+    return none
+}
+
+fn opened(net: Net, conn: Conn) {
+    var events = List<Event>()
+    for _ in 0..1000 {
+        net.poll(10, mut events)
+        for e in events {
+            if e == Event.Connected(conn) {
+                return
+            }
+        }
+    }
+}
+
+fn has_closed(events: List<Event>, conn: Conn) -> bool {
+    for e in events {
+        if e == Event.Closed(conn) {
+            return true
+        }
+    }
+    return false
+}
+
+fn pair(server: Net, client: Net) -> (Conn, Conn) {
+    let port = server.listen("127.0.0.1", 0)!
+    let c = client.connect("127.0.0.1", port)!
+    let s = accepted(server, 10000) ?? panic("nothing accepted")
+    opened(client, c)
+    return (s, c)
+}
+// The server writes 1 MiB to a client that doesn't read yet. Once the system has taken all of it,
+// the client sends a few bytes, and the server closes without reading them: the client should
+// still get every byte, then the end, where a close at once would reset the connection and drop
+// what the system still held. Gives whether the server's `Closed` came, whether the
+// client's did, and whether the client got every byte.
+fn last_bytes(server: Net, client: Net, linger_ms: i64) -> String {
+    let (s, c) = pair(server, client)
+    let total: usize = 1048576
+    var out: List<u8> = [0; total]
+    for i in 0..total {
+        out[i] = u8.wrap(i % 251)
+    }
+    server.write(s, out)
+    var events = List<Event>()
+    var got = List<u8>()
+    var rounds = 0
+    while server.queued(s) > 0 and rounds < 3000 {
+        server.poll(1, mut events)
+        rounds += 1
+    }
+    client.write(c, [1, 2, 3, 4])
+    client.flush()
+    unsafe {
+        sleep(20000000)
+    }
+    server.close(s, linger_ms)
+    var server_closed = false
+    var client_closed = false
+    rounds = 0
+    while not client_closed and rounds < 20000 {
+        server.poll(0, mut events)
+        if has_closed(events, s) {
+            server_closed = true
+        }
+        client.poll(2, mut events)
+        _ = client.read(c, mut got)
+        if has_closed(events, c) {
+            client_closed = true
+        }
+        rounds += 1
+    }
+    var same = got.len() == total
+    if same {
+        for i in 0..total {
+            if got[i] != out[i] {
+                same = false
+                break
+            }
+        }
+    }
+    return "{server_closed} {client_closed} {same}"
+}
+
+fn main() {
+    let server = Net.new()!
+    let client = Net.new()!
+    println(last_bytes(server, client, 5000))    // out: true true true
+    println("{server.drain(5000)}")    // out: true
+    var events = List<Event>()
+
+    // A client that neither reads nor closes: the server's close lingers until its time is up,
+    // and `drain` waits for it.
+    let (s2, c2) = pair(server, client)
+    server.write(s2, [98, 121, 101])
+    server.close(s2, 300)
+    println("{server.drain(100)} {server.drain(2000)}")    // out: false true
+    var bye = List<u8>()
+    var ended = false
+    for _ in 0..500 {
+        client.poll(5, mut events)
+        _ = client.read(c2, mut bye)
+        if has_closed(events, c2) {
+            ended = true
+            break
+        }
+    }
+    println("{String.from_utf8(bye) ?? "?"} {ended}")    // out: bye true
+
+    // `close` given no time closes the socket as soon as what was queued has gone.
+    let (s3, c3) = pair(server, client)
+    server.write(s3, [111, 107])
+    server.close(s3, 0)
+    println("{server.drain(100)}")    // out: true
+    var last = List<u8>()
+    for _ in 0..500 {
+        client.poll(5, mut events)
+        _ = client.read(c3, mut last)
+        if has_closed(events, c3) {
+            break
+        }
+    }
+    println("{String.from_utf8(last) ?? "?"}")    // out: ok
+}
