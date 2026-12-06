@@ -1,0 +1,55 @@
+// A release link runs a ThinLTO job for each logical processor, `all` to lld, rather than lld's
+// one for each physical core, and CALX_LTO_JOBS sets a number instead (CLX-496). The program is
+// the same either way.
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text, separator}
+import std.process.{Command}
+
+// The jobs the link asked lld for, as `--verbose` printed them, and what the program printed. A
+// build without ThinLTO, as with CALX_LTO=0 or no lld, asks for none, and gives `expected`.
+fn jobs(calx: String, dir: String, jobs_env: String, name: str, expected: str) -> String {
+    let exe = if os() == "windows" { ".exe" } else { "" }
+    var cmd = Command.new(calx).args(["build", "--release", "--verbose", "flag.calx", "-o", "{name}{exe}"]).dir(dir.copy())
+    if not jobs_env.is_empty() {
+        cmd = cmd.env("CALX_LTO_JOBS", jobs_env)
+    }
+    let built = match cmd.output() {
+        ok(o) => o,
+        err(e) => return "{e}",
+    }
+    let said = built.error_text()
+    var asked = String("none")
+    for flag in ["--thinlto-jobs=", "/opt:lldltojobs="] {
+        // Up to what ends the flag, a space or, where the command is shown quoted, a quote.
+        if let at = said.find(flag) {
+            let rest = said[at + flag.len()..]
+            var end: usize = 0
+            while end < rest.len() and rest[end..end + 1] != " " and rest[end..end + 1] != "\"" and rest[end..end + 1] != "\n" and rest[end..end + 1] != "\r" {
+                end += 1
+            }
+            asked = rest[..end].copy()
+        }
+    }
+    if said.find("-flto=thin") == none {
+        asked = String(expected)
+    }
+    let ran = match Command.new("{dir}{separator()}{name}{exe}").output() {
+        ok(o) => o.text().trim_end().copy(),
+        err(e) => "{e}",
+    }
+    return "{asked} {ran == dir}"
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    // The program's text is new each run, so it's linked, and printed with --verbose, rather than
+    // found in the cache: it prints its temporary folder.
+    write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n\}\n")!
+    println(jobs(calx.copy(), dir.copy(), "", "all", "all"))    // out: all true
+    write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n    println(\"\")\n\}\n")!
+    println(jobs(calx.copy(), dir.copy(), "3", "three", "3"))    // out: 3 true
+    write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n    println(\"\")\n    println(\"\")\n\}\n")!
+    println(jobs(calx.copy(), dir.copy(), "many", "many", "all"))    // out: all true
+    remove_dir_all(dir)!
+}
