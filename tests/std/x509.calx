@@ -1,0 +1,187 @@
+// X.509 certificates from std.crypto's X509Builder (CLX-553): one with a fixed key, times and
+// serial number, byte for byte as OpenSSL 4.1 read it, whose signature its key checks; random
+// serial numbers; then a self-signed certificate and a chain of an authority's and a leaf it
+// signed, served by `Server.listen_https` and `Net.listen_tls`. std.http refuses the self-signed
+// one, as the system doesn't trust it, and curl, where it's installed, takes each with the
+// certificate or authority it's given, and pins the server's key.
+import std.bytes.{base64, from_hex, hex}
+import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
+import std.env
+import std.fs.{remove_dir_all, separator, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http
+import std.http.server.{Response, Server}
+import std.net.{Certificate, Event, Ip, Net}
+import std.process.{Child, Command, Stdio, which}
+import std.time.{Timestamp}
+
+fn unhex(text: str) -> List<u8> {
+    return from_hex(String(text)) ?? panic("hex")
+}
+
+// A DER element's start, where its content starts, and where it ends.
+fn element(der: List<u8>, at: usize) -> (usize, usize) {
+    let first = der[at + 1]
+    if first < 0x80 {
+        return (at + 2, at + 2 + usize(first))
+    }
+    let count = usize(first & 0x7F)
+    var len: usize = 0
+    for i in 0..count {
+        len = len * 256 + usize(der[at + 2 + i])
+    }
+    return (at + 2 + count, at + 2 + count + len)
+}
+
+// Whether the certificate's signature is `key`'s of its TBSCertificate.
+fn signed_by(cert: X509Certificate, key: P256Key) -> bool {
+    let der = cert.der()
+    let (body, _) = element(der.copy(), 0)
+    let (_, tbs_end) = element(der.copy(), body)
+    let (_, algorithm_end) = element(der.copy(), tbs_end)
+    let (bits, bits_end) = element(der.copy(), algorithm_end)
+    return key.public_key().verify_der(der[body..tbs_end], der[bits + 1..bits_end])
+}
+
+// Runs curl with `args` while `server` answers each request with `hi`, and gives what it wrote,
+// or `failed` and what it wrote to stderr.
+fn curl(server: mut Server, args: List<String>) -> String {
+    var child: Child = Command.new("curl").args(args).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(20000).spawn()!
+    while child.try_wait() == none {
+        if let req = server.next(20) {
+            server.respond(req, Response.text("hi"))
+        }
+    }
+    let out = child.wait()
+    if not out.status.success() {
+        return "failed: {out.error_text()}"
+    }
+    return out.text()
+}
+
+fn main() {
+    // RFC 6979's P-256 key, signing deterministically, so the certificate is the same each time.
+    let key = P256Key.from_scalar(unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))!
+    let fixed = X509Builder {
+        subject: X509Name { common_name: "kernd", organization: "Kern", country: "NO" },
+        // 2026-12-06T00:00:00Z to 2029-03-10T00:00:00Z, 825 days.
+        not_before: Timestamp { unix_ms: 1796515200000 },
+        not_after: Timestamp { unix_ms: 1867795200000 },
+        dns: ["localhost", "kern.local"],
+        ips: [Ip.parse("127.0.0.1")!, Ip.parse("::1")!],
+        serial: unhex("0102030405060708090a0b0c0d0e0f1011121314"),
+    }.sign(key)
+    println("{fixed.der().len()} {signed_by(fixed, key)}")
+    println(hex(fixed.fingerprint()))
+    println("{fixed.fingerprint() == sha256(fixed.der())} {fixed.pem().lines()[0]}")
+    println(fixed.pem().lines()[1])
+
+    // Each certificate gets a serial number of its own unless it's given one.
+    let a = X509Builder { subject: X509Name { common_name: "a" }, not_before: Timestamp { unix_ms: 0 }, not_after: Timestamp { unix_ms: 0 } }.sign(key)
+    let b = X509Builder { subject: X509Name { common_name: "a" }, not_before: Timestamp { unix_ms: 0 }, not_after: Timestamp { unix_ms: 0 } }.sign(key)
+    println("{a.der() == b.der()} {signed_by(a, key)}")
+
+    // A self-signed certificate for a new key, valid from now.
+    let now = unsafe { Timestamp.now() }
+    let later = Timestamp { unix_ms: now.unix_ms + 825 * 86400000 }
+    let own_key = P256Key.generate()
+    let mine = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: now,
+        not_after: later,
+        dns: ["localhost"],
+        ips: [Ip.parse("127.0.0.1")!],
+    }.sign(own_key)
+    var server = Server.listen_https(0, Certificate.from_pem(mine.pem(), own_key.pem())!)!
+
+    // std.http checks it against the system's roots, which don't have it.
+    var request = http.get("https://127.0.0.1:{server.port}/", [], 10000, 1 << 16)
+    while not request.done() {
+        if let req = server.next(20) {
+            server.respond(req, Response.text("hi"))
+        }
+    }
+    match request.wait() {
+        ok(r) => println("got {r.status}"),
+        err(e) => println("{e}"),
+    }
+
+    // An authority, and a certificate for localhost it signs, served with the authority's after
+    // it, as a fullchain.pem has them.
+    let ca_key = P256Key.generate()
+    let ca_name = X509Name { common_name: "Kern test CA", organization: "Kern" }
+    let ca = X509Builder { subject: ca_name.copy(), not_before: now, not_after: later, ca: true }.sign(ca_key)
+    let leaf_key = P256Key.generate()
+    let leaf = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: now,
+        not_after: later,
+        dns: ["localhost"],
+        ips: [Ip.parse("127.0.0.1")!],
+        issuer: some(ca_name),
+        public_key: some(leaf_key.public_key()),
+    }.sign(ca_key)
+    println("{signed_by(ca, ca_key)} {signed_by(leaf, ca_key)} {signed_by(leaf, leaf_key)}")
+    let chain = Certificate.from_pem("{leaf.pem()}{ca.pem()}", leaf_key.pem())!
+    let net = Net.new()!
+    let tls_port = net.listen_tls("127.0.0.1", 0, chain, ["http/1.1"])!
+
+    // curl, where it's installed, takes the certificate it's given as the one it trusts, by name
+    // and by address, takes the chain with the authority's, and pins the server's key.
+    if let _ = which("curl") {
+        if env.os() == "linux" or env.os() == "macos" {
+            let dir = temp_dir()!
+            let own_path = "{dir}{separator()}own.pem"
+            let ca_path = "{dir}{separator()}ca.pem"
+            write_text(own_path.copy(), mine.pem())!
+            write_text(ca_path.copy(), ca.pem())!
+            let url = "https://localhost:{server.port}/"
+            let runs: List<List<String>> = [
+                ["-sS", "--cacert", own_path.copy(), url.copy()],
+                ["-sS", "--cacert", own_path.copy(), "https://127.0.0.1:{server.port}/"],
+                ["-sS", "-k", "--pinnedpubkey", "sha256//{base64(sha256(own_key.public_key().der()))}", url.copy()],
+            ]
+            for args in runs {
+                let got = curl(mut server, args.copy())
+                if got != "hi" {
+                    println("curl {args}: {got}")
+                }
+            }
+            // A certificate it isn't given isn't trusted.
+            if not curl(mut server, ["-sS", "--cacert", ca_path.copy(), url.copy()]).starts_with("failed") {
+                println("curl trusted a certificate it wasn't given")
+            }
+
+            // The chain, from Net.listen_tls: the program answers each connection with a line.
+            var child = Command.new("curl").args(["-sS", "--cacert", ca_path.copy(), "https://localhost:{tls_port}/"]).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(20000).spawn()!
+            var events = List<Event>()
+            while child.try_wait() == none {
+                net.poll(20, mut events)
+                for e in events {
+                    match e {
+                        Event.Received(c) => {
+                            var buf = List<u8>()
+                            _ = net.read(c, mut buf)
+                            net.write(c, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nchain".to_bytes())
+                            net.close(c)
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            let out = child.wait()
+            if out.text() != "chain" {
+                println("curl, the chain: {out.text()} {out.error_text()}")
+            }
+            remove_dir_all(dir)!
+        }
+    }
+}
+
+// out: 527 true
+// out: a000fb0fba0c2985a96f77b065d5f13643c84a6f2d1abf4fa1a5007d1dfac31c
+// out: true -----BEGIN CERTIFICATE-----
+// out: MIICCzCCAbGgAwIBAgIUAQIDBAUGBwgJCgsMDQ4PEBESExQwCgYIKoZIzj0EAwIw
+// out: false true
+// out: the TLS handshake failed
+// out: true true false
