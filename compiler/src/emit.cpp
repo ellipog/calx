@@ -740,7 +740,8 @@ private:
     // flag, a tuple a struct of `f0`, `f1`..., and an enum with data a tag and a union of its
     // variants' values. An enum without data is its tag.
     std::vector<const Type*> emit_types(const std::vector<const Type*>& used) {
-        std::unordered_set<const Type*> need = closure(used);
+        std::vector<const Type*> reached = closure(used);
+        std::unordered_set<const Type*> need(reached.begin(), reached.end());
         std::vector<const Type*> order;
         for (const Type* t : prog_.type_order) {
             if (need.count(t)) order.push_back(t);
@@ -749,9 +750,12 @@ private:
         return order;
     }
 
-    // The types in `used`, and those they hold.
-    static std::unordered_set<const Type*> closure(const std::vector<const Type*>& used) {
+    // The types in `used`, and those they hold, each once, in the order they're first reached. What
+    // is emitted from them follows that order, never where the types are in memory, so the same
+    // program gives the same C every time (CLX-495).
+    static std::vector<const Type*> closure(const std::vector<const Type*>& used) {
         std::unordered_set<const Type*> need;
+        std::vector<const Type*> order;
         std::function<void(const Type*)> close = [&](const Type* t) {
             switch (t->kind) {
                 case TypeKind::struct_: case TypeKind::enum_: case TypeKind::array: case TypeKind::optional:
@@ -760,6 +764,7 @@ private:
                 default: return;
             }
             if (!need.insert(t).second) return;
+            order.push_back(t);
             switch (t->kind) {
                 case TypeKind::struct_: for (const FieldDecl& f : t->item->fields) close(f.resolved); break;
                 case TypeKind::enum_:
@@ -780,7 +785,7 @@ private:
             }
         };
         for (const Type* t : used) close(t);
-        return need;
+        return order;
     }
 
     void emit_type_defs(const std::vector<const Type*>& order) {
