@@ -101,8 +101,10 @@ impl Display for Panic {
 
 /// Pushes a frame of context, `what`, onto this thread's stack, until `pop_context`: it says
 /// what the thread is doing, as `"loading chunk -3 7"`. Only its first 64 bytes are kept, and
-/// only the 16 innermost frames, though deeper ones are counted.
-pub fn push_context(what: str) {
+/// only the 16 innermost frames, though deeper ones are counted. The text is copied in, so a
+/// literal costs nothing and text made as the program runs, as `"running {command}"`, can be a
+/// frame too.
+pub fn push_context(what: String) {
     unsafe {
         cx_panic_push(what.as_ptr(), what.len(), 0, 0, 0, 0, 0)
     }
@@ -112,7 +114,7 @@ pub fn push_context(what: str) {
 /// `push_context_values("entity", [level, uuid_hi, uuid_lo, pos])`, which a hook can read back
 /// as numbers. Panics with more than 4.
 @track_caller
-pub fn push_context_values<const N: usize>(what: str, values: [i64; N]) {
+pub fn push_context_values<const N: usize>(what: String, values: [i64; N]) {
     if N > 4 {
         panic("a frame of context holds up to 4 numbers, not {N}")
     }

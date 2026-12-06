@@ -77,6 +77,9 @@ impl Task for Panicker {
 fn child(what: String) {
     if what == "plain" {
         push_context("loading the world")
+        // Text made as it runs, a `String`, as well as a literal (CLX-536).
+        push_context("loading {what} chunks")
+        push_context_values("item {what}", [5])
         push_context("control\tcharacters\nbecome spaces")
         push_context("a frame of more than sixty-four bytes is cut where a rune starts: ééééé")
         push_context_values("", [1, -2, 3, -4])
@@ -168,6 +171,8 @@ fn main() {
 // out:   ! while: 1 -2 3 -4
 // out:   ! while: a frame of more than sixty-four bytes is cut where a rune starts
 // out:   ! while: control characters become spaces
+// out:   ! while: item plain 5
+// out:   ! while: loading plain chunks
 // out:   ! while: loading the world
 // out: deep: exited with status 101
 // out:   ! panic: deep
