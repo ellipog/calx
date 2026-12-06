@@ -1,0 +1,115 @@
+// RSA key pairs read from PEM and DER (CLX-344), and what they sign, against OpenSSL 4.1: keys it
+// made with `genpkey`, in PKCS#8 (`-----BEGIN PRIVATE KEY-----`), and one it wrote as PKCS#1
+// (`pkey -traditional`), of 1031 bits with 3 as e, 2048, 3072 and 4096 bits, and a 2048-bit key of
+// a 700-bit and a 1348-bit prime, which `openssl pkey -check` takes. Each signs "calx signs this"
+// as `openssl dgst -sign` signed it; the SHA-256s below are of OpenSSL's signatures and of
+// `pkey -pubout -outform DER`. These keys are for this test only.
+
+import std.bytes.{from_base64, hex}
+import std.crypto.{P256Key, RsaKey}
+import std.hash.{Algorithm, sha256}
+
+const K1031: [u8; 916] = embed("rsa/k1031e3.pem")
+const K2048: [u8; 1708] = embed("rsa/k2048.pem")
+const K3072: [u8; 2455] = embed("rsa/k3072.pem")
+const K4096: [u8; 3268] = embed("rsa/k4096.pem")
+const UNBALANCED: [u8; 1618] = embed("rsa/unbalanced.pem")
+
+fn text(bytes: own List<u8>) -> String {
+    return String.from_utf8(bytes) ?? panic("UTF-8")
+}
+
+// The DER in a PEM file.
+fn der_of(pem: String) -> List<u8> {
+    var body = List<String>()
+    for line in pem.lines() {
+        if not line.starts_with("-----") {
+            body.push(line.copy())
+        }
+    }
+    return from_base64(body.join("")) ?? panic("base64")
+}
+
+// A SEQUENCE around `content`, with a length of two bytes, as every key here has.
+fn sequence(content: List<u8>) -> List<u8> {
+    var out: List<u8> = [0x30, 0x82, u8.wrap(content.len() >> 8), u8.wrap(content.len())]
+    out.extend(content)
+    return out
+}
+
+fn check(name: str, pem: String, sig256: str, public: str) {
+    let key = RsaKey.from_pem(pem.copy()) ?? panic("{name} didn't read")
+    let message = "calx signs this".to_bytes()
+    let signature = key.sign(Algorithm.Sha256, message.copy())
+    let same = hex(sha256(signature.copy())) == sig256
+    let der = hex(sha256(key.public_der())) == public
+    let checks = key.public_key().verify(Algorithm.Sha256, message.copy(), signature)
+    let again = RsaKey.from_der(der_of(pem)) ?? panic("{name}'s DER didn't read")
+    println("{name} {key.size()} {same} {der} {checks} {again.public_der() == key.public_der()}")
+}
+
+fn main() {
+    check("1031", text(K1031[..]), "149113719ae69abe78a090e14552d9025b631dde4f406d650231fa0900d9c027", "012d674fd1e220ca5d8f06a2628a9a6d0c7a5e651a14c519134bdea92f92a277")    // out: 1031 129 true true true true
+    check("2048", text(K2048[..]), "963ee7b20aa4327f5df7d8f048108e95ff2ee6331eff7ce3cd57dcd461caf377", "0b4704392109a95ad035f28d1f90915698a48ac7e82574d3e38d37ffd7835d31")    // out: 2048 256 true true true true
+    check("3072", text(K3072[..]), "df43ea5b09e3be208c8c7265c7e1816ac8d8c00f67e9cbf8564f767d5fd1e1fb", "eaac464ce5c14907194b277e2073dad367feec0cc97d3da4d7847ac573c3180a")    // out: 3072 384 true true true true
+    check("4096", text(K4096[..]), "fe90f3fc1ad3d0a125a54ddf83ba9a8a988ae9be86c2fe13c816fac2a09f3c68", "186eece6cfc629cf47ced31d89265891e1fe9d20e248ecb0cc736238ce34c221")    // out: 4096 512 true true true true
+    check("unbalanced", text(UNBALANCED[..]), "9b33f060884d56816ae74cb350155c8d68080fba1b9548a355436e640a20cd0a", "36a7afde15c4c9b09971a10197551368b45fa2a270491243b5e5cfcbfa873e34")    // out: unbalanced 256 true true true true
+
+    // Other hashes: SHA-512 with 4096 bits, SHA-1 with 1031, as OpenSSL signed them.
+    let big = RsaKey.from_pem(text(K4096[..]))!
+    let small = RsaKey.from_pem(text(K1031[..]))!
+    println(hex(sha256(big.sign(Algorithm.Sha512, "calx signs this".to_bytes()))))    // out: eadab29aa99d4d8c7881a0b21c22cb3cf46cface1d192fc2eff7848b70e4ee4f
+    println(hex(sha256(small.sign(Algorithm.Sha1, "calx signs this".to_bytes()))))    // out: 535da556a09de03d635b7730a69786f25a2cf6a249ca5c7278e72618d2cc104d
+
+    // Encrypting and decrypting with a key read: 3072 bits, and the unbalanced primes, whose CRT
+    // reduces a number below the larger prime by the smaller.
+    let pkcs1 = RsaKey.from_pem(text(K3072[..]))!
+    let odd = RsaKey.from_pem(text(UNBALANCED[..]))!
+    let secret = "a shared secret of 16".to_bytes()
+    println("{pkcs1.decrypt(pkcs1.encrypt(secret.copy())!) == some(secret.copy())} {odd.decrypt(odd.public_key().encrypt(secret.copy())!) == some(secret.copy())} {small.decrypt(small.encrypt(secret.copy())!) == some(secret.copy())}")    // out: true true true
+
+    // Text around the block is skipped, as are CR LF line ends.
+    let crlf = text(K2048[..]).replace("\n", "\r\n")
+    println("{RsaKey.from_pem("A key:\n{crlf}and after") != none}")    // out: true
+
+    // A PKCS#8 with attributes after the key, as Windows writes, and as version 1 with its public
+    // key in [1], as RFC 5958 has it.
+    let p8 = der_of(text(K2048[..]))
+    var attributes = p8[4..]
+    attributes.extend([0xA0, 0x00])
+    var one = p8[4..]
+    one[2] = 1
+    one.extend([0x81, 0x02, 0x00, 0x07])
+    println("{RsaKey.from_der(sequence(attributes)) != none} {RsaKey.from_der(sequence(one)) != none}")    // out: true true
+
+    // What isn't such a key: a byte after the end, a number changed so the key's numbers don't
+    // belong together (qinv's last byte, and e), the PKCS#1 version 1 of more primes, an EC key,
+    // an encrypted key, and nothing.
+    let rsa1 = der_of(text(K3072[..]))
+    var trailing = rsa1.copy()
+    trailing.push(0)
+    var qinv = rsa1.copy()
+    let last = qinv.len() - 1
+    qinv[last] ^= 1
+    var e = rsa1.copy()
+    var at = 0usize
+    // e is the INTEGER after n: 02 03 01 00 01, made 01 00 03.
+    for i in 0..e.len() - 4 {
+        if e[i] == 0x02 and e[i + 1] == 0x03 and e[i + 2] == 0x01 and e[i + 3] == 0x00 and e[i + 4] == 0x01 {
+            at = i + 4
+            break
+        }
+    }
+    e[at] = 0x03
+    var multi = rsa1.copy()
+    multi[6] = 1
+    let ec = P256Key.generate().pem()
+    let encrypted = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQI\n-----END ENCRYPTED PRIVATE KEY-----\n"
+    println("{RsaKey.from_der(trailing) == none} {RsaKey.from_der(qinv) == none} {RsaKey.from_der(e) == none} {RsaKey.from_der(multi) == none}")    // out: true true true true
+    println("{RsaKey.from_pem(ec) == none} {RsaKey.from_pem(String(encrypted)) == none} {RsaKey.from_der([]) == none} {RsaKey.from_pem(String()) == none}")    // out: true true true true
+
+    // A key made here still writes and reads its primes, and signs as before.
+    let made = RsaKey.generate(1024)
+    let back = RsaKey.from_primes(made.primes())!
+    println("{made.primes().len()} {back.public_der() == made.public_der()} {back.sign(Algorithm.Sha256, [1, 2]) == made.sign(Algorithm.Sha256, [1, 2])}")    // out: 128 true true
+}

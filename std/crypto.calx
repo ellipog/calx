@@ -5,7 +5,9 @@
 /// From then on both sides encrypt everything with AES-CFB8, using the secret as key and IV. Each
 /// gives what Java's `SecureRandom`, `Cipher` and `KeyPairGenerator` give, for the same inputs.
 /// Signatures are what signed chat uses: a player's key, which Mojang's key signs, signs each of
-/// their messages, and each is checked as Java's `Signature` checks `SHA256withRSA`.
+/// their messages, and each is checked as Java's `Signature` checks `SHA256withRSA`. RSA key pairs
+/// of up to 4096 bits are read from PKCS#8 and PKCS#1 files too (CLX-344), as `cryptography`'s
+/// `load_pem_private_key` reads them, which sign RS256 JWTs.
 ///
 /// Beside those, argon2id for storing passwords (CLX-384), as Python's argon2-cffi does, in the
 /// PHC strings it writes, and Ed25519 signatures (CLX-379), which minisign and SSH keys are, as
@@ -39,6 +41,7 @@ extern "C" {
     fn cx_rsa_generate(ctx: *u8, bits: u32) -> bool
     fn cx_rsa_primes(ctx: *const u8, out: *u8) -> usize
     fn cx_rsa_from_primes(ctx: *u8, bytes: *const u8, len: usize) -> bool
+    fn cx_rsa_from_parts(ctx: *u8, parts: *const u8, lens: *const usize) -> bool
     fn cx_rsa_public_der(ctx: *const u8, out: *u8) -> usize
     fn cx_rsa_encrypt(ctx: *const u8, msg: *const u8, len: usize, out: *u8) -> bool
     fn cx_rsa_decrypt(ctx: *const u8, bytes: *const u8, len: usize, out: *u8) -> i64
@@ -156,17 +159,21 @@ impl Cfb8 {
     }
 }
 
-/// An RSA key pair, with 65537 as the public exponent, as Java's `KeyPairGenerator` makes.
+/// An RSA key pair: one `generate` makes, with 65537 as the public exponent, as Java's
+/// `KeyPairGenerator` makes, or one read from a PKCS#8 or PKCS#1 file, of up to 4096 bits.
 pub struct RsaKey {
     ctx: List<u8>,
 }
+
+// The bytes of a key pair's context, CX_RSA_CTX in calx_rt.h.
+const RSA_CTX: usize = 2320
 
 impl RsaKey {
     /// A new key pair with a modulus of `bits` bits, 1024 or 2048. Vanilla uses 1024. Panics for
     /// any other size.
     @track_caller
     pub fn generate(bits: u32) -> RsaKey {
-        var ctx: List<u8> = [0; 912]
+        var ctx: List<u8> = [0; RSA_CTX]
         let made = unsafe { cx_rsa_generate(ctx.as_mut_ptr(), bits) }
         if not made {
             panic("RSA keys are 1024 or 2048 bits, not {bits}")
@@ -175,9 +182,11 @@ impl RsaKey {
     }
 
     /// The key pair's two primes, each half the modulus's bytes, big-endian, which `from_primes`
-    /// makes the same key pair from. Anyone with them has the private key.
+    /// makes the same key pair from. Anyone with them has the private key. A key read from a file
+    /// gives its primes each in the bytes of 64-bit limbs the larger one fills, which
+    /// `from_primes` takes only where they're as `generate` makes them.
     pub fn primes(self) -> List<u8> {
-        var out: List<u8> = [0; 256]
+        var out: List<u8> = [0; 512]
         unsafe {
             let n = cx_rsa_primes(self.ctx.as_ptr(), out.as_mut_ptr())
             out.truncate(n)
@@ -188,7 +197,7 @@ impl RsaKey {
     /// The key pair whose `primes` these are, or `none` unless they're two different primes as
     /// `generate` makes them, of 512 or 1024 bits each.
     pub fn from_primes(primes: List<u8>) -> RsaKey? {
-        var ctx: List<u8> = [0; 912]
+        var ctx: List<u8> = [0; RSA_CTX]
         let made = unsafe { cx_rsa_from_primes(ctx.as_mut_ptr(), primes.as_ptr(), primes.len()) }
         if not made {
             return none
@@ -196,10 +205,40 @@ impl RsaKey {
         return some(RsaKey { ctx: ctx })
     }
 
+    /// The key pair in DER, as `serialization.load_der_private_key(der, None)` and Java's
+    /// `KeyFactory` with a `PKCS8EncodedKeySpec` read it: a PKCS#8 PrivateKeyInfo for
+    /// `rsaEncryption`, which `openssl genpkey` and Java's `getEncoded()` write and a PKCS #12
+    /// file holds, or a PKCS#1 RSAPrivateKey, which `openssl genrsa -traditional` writes, every
+    /// length and number in its shortest form and nothing after it. Its modulus is odd and of 512
+    /// to 4096 bits, its public exponent odd, from 3 to below the modulus, and its two primes of up
+    /// to 2048 bits each. A PKCS#8's attributes, which Windows writes, and its public key are
+    /// skipped. `none` for anything else: an encrypted key, another algorithm's, one of more than
+    /// two primes, or one whose numbers don't belong together, which it checks by taking two random
+    /// numbers through the private key and back through the public one.
+    pub fn from_der(der: List<u8>) -> RsaKey? {
+        if let key = rsa_pkcs8(der.copy()) {
+            return some(key)
+        }
+        return rsa_private_key(der)
+    }
+
+    /// The key pair in PEM, as `serialization.load_pem_private_key(pem, None)` reads it: the PKCS#8
+    /// of a `-----BEGIN PRIVATE KEY-----` block or the PKCS#1 of a `-----BEGIN RSA PRIVATE
+    /// KEY-----` one, read as `from_der` reads them. Text before and after the block is skipped.
+    /// `none` if there's no such block, or what's in it isn't such a key, as an encrypted one
+    /// isn't.
+    pub fn from_pem(pem: String) -> RsaKey? {
+        if let der = pem_block(pem.copy(), "PRIVATE KEY") {
+            return rsa_pkcs8(der)
+        }
+        let der = pem_block(pem, "RSA PRIVATE KEY") else return none
+        return rsa_private_key(der)
+    }
+
     /// The public key as Java's `PublicKey.getEncoded()` gives it, an X.509 SubjectPublicKeyInfo
     /// in DER, which is what vanilla's encryption request sends: 162 bytes for 1024 bits.
     pub fn public_der(self) -> List<u8> {
-        var out: List<u8> = [0; 300]
+        var out: List<u8> = [0; 1100]
         unsafe {
             let n = cx_rsa_public_der(self.ctx.as_ptr(), out.as_mut_ptr())
             out.truncate(n)
@@ -211,7 +250,7 @@ impl RsaKey {
     /// "RSA/ECB/PKCS1Padding" does: the key's length in bytes. `none` if the message is longer
     /// than that less 11.
     pub fn encrypt(self, message: List<u8>) -> List<u8>? {
-        var out: List<u8> = [0; 256]
+        var out: List<u8> = [0; 512]
         unsafe {
             if not cx_rsa_encrypt(self.ctx.as_ptr(), message.as_ptr(), message.len(), out.as_mut_ptr()) {
                 return none
@@ -225,7 +264,7 @@ impl RsaKey {
     /// aren't the key's length or the padding inside them is wrong. What's wrong isn't told, and
     /// it takes the same time either way, so a client can't learn about the key from it.
     pub fn decrypt(self, bytes: List<u8>) -> List<u8>? {
-        var out: List<u8> = [0; 256]
+        var out: List<u8> = [0; 512]
         unsafe {
             let n = cx_rsa_decrypt(self.ctx.as_ptr(), bytes.as_ptr(), bytes.len(), out.as_mut_ptr())
             if n < 0 {
@@ -249,11 +288,13 @@ impl RsaKey {
 
     /// The signature of `message` with the `hash` of it, as Java's `Signature` signs with
     /// "SHA256withRSA" for `Sha256`: PKCS#1 v1.5, the key's length in bytes. The same message
-    /// always signs the same.
+    /// always signs the same. Panics if the hash's DigestInfo and padding don't fit the key, as
+    /// SHA-384's need 624 bits and SHA-512's 752, where Java throws `SignatureException`.
+    @track_caller
     pub fn sign(self, hash: Algorithm, message: List<u8>) -> List<u8> {
         let size = self.size()
-        let padded = pkcs1_digest(hash, message, size) ?? panic("every digest fits a key of 1024 bits")
-        var out: List<u8> = [0; 256]
+        let padded = pkcs1_digest(hash, message, size) ?? panic("the digest doesn't fit a key of {size * 8} bits")
+        var out: List<u8> = [0; 512]
         unsafe {
             if not cx_rsa_private_op(self.ctx.as_ptr(), padded.as_ptr(), size, out.as_mut_ptr()) {
                 panic("a padded digest is below the modulus")
@@ -1052,6 +1093,78 @@ fn ec_private_key(der: List<u8>, named: bool) -> P256Key? {
         }
     }
     return some(key)
+}
+
+// rsaEncryption's OBJECT IDENTIFIER, 1.2.840.113549.1.1.1.
+const RSA_OID: [u8; 11] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+
+// An RSA key pair from a PKCS#8 PrivateKeyInfo, or RFC 5958's OneAsymmetricKey: version 0 or 1,
+// rsaEncryption's AlgorithmIdentifier with NULL parameters or none, the RSAPrivateKey in an
+// OCTET STRING, then the attributes in [0] and the public key in [1], which are skipped.
+fn rsa_pkcs8(der: List<u8>) -> RsaKey? {
+    var r = Der { bytes: der.copy(), at: 0 }
+    let info = r.enter(0x30) else return none
+    if info != der.len() {
+        return none
+    }
+    let version = r.enter(0x02) else return none
+    if version != r.at + 1 or der[r.at] > 1 {
+        return none
+    }
+    r.at = version
+    let algorithm = r.enter(0x30) else return none
+    if not r.next_are(RSA_OID[..]) {
+        return none
+    }
+    if r.at != algorithm and not r.next_are([0x05, 0x00]) {
+        return none
+    }
+    if r.at != algorithm {
+        return none
+    }
+    let inner = r.enter(0x04) else return none
+    let key = rsa_private_key(der[r.at..inner]) else return none
+    r.at = inner
+    if r.at < info and der[r.at] == 0xA0 {
+        let attributes = r.enter(0xA0) else return none
+        r.at = attributes
+    }
+    if r.at < info and der[r.at] == 0x81 {
+        let public = r.enter(0x81) else return none
+        r.at = public
+    }
+    if r.at != info {
+        return none
+    }
+    return some(key)
+}
+
+// An RSA key pair from a PKCS#1 RSAPrivateKey: version 0, then n, e, d, p, q, dp, dq and qinv as
+// positive INTEGERs. Version 1 has more primes after them, which isn't taken. d isn't kept: dp
+// and dq are d mod p - 1 and q - 1, which is all signing and decrypting use.
+fn rsa_private_key(der: List<u8>) -> RsaKey? {
+    var r = Der { bytes: der.copy(), at: 0 }
+    let end = r.enter(0x30) else return none
+    if end != der.len() or not r.next_are([0x02, 0x01, 0x00]) {
+        return none
+    }
+    var parts = List<u8>()
+    var lens = List<usize>()
+    for i in 0usize..8 {
+        let number = r.integer() else return none
+        if i != 2 {
+            lens.push(number.len())
+            parts.extend(number)
+        }
+    }
+    if r.at != end {
+        return none
+    }
+    var ctx: List<u8> = [0; RSA_CTX]
+    if not unsafe { cx_rsa_from_parts(ctx.as_mut_ptr(), parts.as_ptr(), lens.as_ptr()) } {
+        return none
+    }
+    return some(RsaKey { ctx: ctx })
 }
 
 // A tag, its length in DER's shortest form, and the content.

@@ -1075,7 +1075,7 @@ CX_FN(cx_bool, cx_gcm_open, (const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, 
 /* Random bytes from the system, AES-128-CFB8 and RSA, in calx_crypto.c (D118). The contexts are
  * CX_CFB8_CTX, CX_RSA_CTX and CX_RSA_PUBLIC_CTX bytes, with no alignment needed. */
 #define CX_CFB8_CTX 208
-#define CX_RSA_CTX 912
+#define CX_RSA_CTX 2320
 #define CX_RSA_PUBLIC_CTX 1568
 CX_FN(void, cx_crypto_random, (cx_u8* p, cx_usize n));
 CX_FN(void, cx_cfb8_start, (cx_u8* ctx, const cx_u8* key, const cx_u8* iv));
@@ -1085,6 +1085,7 @@ CX_FN(void, cx_cfb8_state, (const cx_u8* ctx, cx_u8* out));
 CX_FN(cx_bool, cx_rsa_generate, (cx_u8* ctx, cx_u32 bits));
 CX_FN(cx_usize, cx_rsa_primes, (const cx_u8* ctx, cx_u8* out));
 CX_FN(cx_bool, cx_rsa_from_primes, (cx_u8* ctx, const cx_u8* in, cx_usize len));
+CX_FN(cx_bool, cx_rsa_from_parts, (cx_u8* ctx, const cx_u8* in, const cx_usize* lens));
 CX_FN(cx_usize, cx_rsa_public_der, (const cx_u8* ctx, cx_u8* out));
 CX_FN(cx_bool, cx_rsa_encrypt, (const cx_u8* ctx, const cx_u8* msg, cx_usize len, cx_u8* out));
 CX_FN(cx_bool, cx_rsa_private_op, (const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* out));
