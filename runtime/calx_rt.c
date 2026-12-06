@@ -39,6 +39,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <termios.h>
 #include <unistd.h>
@@ -1343,7 +1344,11 @@ cx_u32 cx_out_is_terminal(void) {
 
 /* Reads at most `n` bytes, returning 0 only at the end of the input. Output waiting in the
  * buffer is written first, since the program may be waiting for an answer to it. Standard input
- * that isn't open, as a service's or a detached process's may not be, reads as empty. */
+ * that isn't open, as a service's or a detached process's may not be, reads as empty, and so does
+ * a terminal that has hung up: Linux fails the read with EIO once a pseudo-terminal's other end
+ * has closed, as when its window is, and with EIO or ENXIO after a hangup; macOS gives the end
+ * itself. A program that handles `Hangup` then gets to clean up rather than panicking on a thread
+ * that reads keys (CLX-531). */
 cx_usize cx_in_read(cx_u8* p, cx_usize n) {
     if (par_depth) {
         /* Which iteration got which bytes would depend on timing. One thread or many, it's the same panic. */
@@ -1355,13 +1360,17 @@ cx_usize cx_in_read(cx_u8* p, cx_usize n) {
     if (out_len) flush_out();
 #ifdef _WIN32
     int r = _read(0, p, n > 0x40000000 ? 0x40000000u : (unsigned)n);
+    if (r < 0 && errno == EBADF) return 0;
 #else
     ssize_t r;
     do {
         r = read(0, p, n > 0x40000000 ? 0x40000000 : n);
     } while (r < 0 && errno == EINTR);
-#endif
     if (r < 0 && errno == EBADF) return 0;
+    /* Only a device ends this way: a disk that fails under a file still panics. */
+    struct stat st;
+    if (r < 0 && (errno == EIO || errno == ENXIO) && fstat(0, &st) == 0 && S_ISCHR(st.st_mode)) return 0;
+#endif
     if (r < 0) {
         cx_panic_begin("<stdin>");
         panic_text("can't read standard input");
@@ -1562,7 +1571,10 @@ static cx_usize utf8_put(cx_u8* p, cx_u32 c) {
  * reading it as bytes loses what isn't ASCII; a surrogate whose pair hasn't come waits for the
  * next read. Outside raw mode, a read that starts with Ctrl+Z is the end of the input, as
  * `ReadFile` makes it, which is what Java's `System.in` and C's `read` see. Elsewhere, and from a
- * pipe or a file, it's `cx_in_read`. `n` is at least 8. */
+ * pipe or a file, it's `cx_in_read`. `n` is at least 8. A console that has gone, as one whose
+ * window was closed goes while the `Hangup` handler waits, is the end too, as a hung-up terminal
+ * is in `cx_in_read`: Windows doesn't say how a read fails then, so each error that means the
+ * console's handle or connection has gone counts. */
 cx_usize cx_term_read(cx_u8* p, cx_usize n) {
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
@@ -1576,6 +1588,8 @@ cx_usize cx_term_read(cx_u8* p, cx_usize n) {
     for (;;) {
         DWORD got = 0;
         if (!ReadConsoleW(h, units, want, &got, NULL)) {
+            DWORD e = GetLastError();
+            if (e == ERROR_INVALID_HANDLE || e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED || e == ERROR_NO_DATA) return 0;
             cx_panic_begin("<stdin>");
             panic_text("can't read standard input");
             cx_panic_end();

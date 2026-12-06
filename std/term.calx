@@ -64,9 +64,10 @@ pub fn at_exit(text: String) {
 }
 
 /// Reads up to `n` bytes of what's typed onto the end of `buf`, as `std.io.read` reads standard
-/// input, and gives how many it read: 0 only at the end of the input. It's UTF-8 on Windows too,
-/// where a console's input is UTF-16, which `std.io.read` would give in the console's code page,
-/// and there a character is never split between two reads. `n` is at least 8.
+/// input, and gives how many it read: 0 only at the end of the input, which a terminal that has
+/// hung up is too. It's UTF-8 on Windows too, where a console's input is UTF-16, which
+/// `std.io.read` would give in the console's code page, and there a character is never split
+/// between two reads. `n` is at least 8.
 pub fn read(buf: mut List<u8>, n: usize) -> usize {
     if n < 8 {
         panic("std.term.read reads at least 8 bytes at a time, not {n}")
