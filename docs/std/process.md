@@ -1,6 +1,6 @@
 ---
 title: std.process
-description: Running other programs with their arguments, folder, environment, input, output and timeouts, finding them, and the CPU time and memory they used; and this process's memory, CPU time and exit.
+description: Running other programs with their arguments, folder, environment, input, output and timeouts, finding them, the CPU time and memory they used, ones that outlive this program and processes found by their ID; and this process's memory, CPU time and exit.
 ---
 
 # `std.process`
@@ -48,6 +48,7 @@ Each method gives the command back with one more thing said, so they chain. A co
 | `c.measured()` | Starts it so its peak memory is its own on Linux, not at least this program's: see [What it used](#what-it-used). Elsewhere it's its own already, so it does nothing there |
 | `c.own_group()` | Starts it in a process group of its own, with the programs it starts, so they can be stopped together: see [Stopping it and what it started](#stopping-it-and-what-it-started) |
 | `c.ends_with_this()` | Ends it when this program ends, however this program ends, killed too, and with `own_group` its whole group: see [Ending with this program](#ending-with-this-program) |
+| `c.outlives_this()` | Lets it run on after this program ends, however this program ends, in a group of its own: see [Outliving this program](#outliving-this-program) |
 | `c.pass(descriptor: i64)` | Hands it an open file or socket at the same number: see [Handing it sockets](#handing-it-sockets) |
 
 `Stdio` is where a stream goes:
@@ -453,6 +454,7 @@ A program that ends without meaning to takes the programs it started with it, so
 - **On Linux**, a panic kills the programs the Calx program started, and the whole group of each started with [`own_group`](#stopping-it-and-what-it-started). What the others started runs on, since Linux has no job to hold them, but stopping the process group, as a terminal's Ctrl+C or a test runner does, reaches them all.
 - **A program that ends as it means to**, by returning from `main` or calling `exit`, leaves what it started running, as in other languages, unless it started it with [`ends_with_this`](#ending-with-this-program). A `Child` that's never waited for keeps running until it ends.
 - **On Linux and macOS, a program that's killed**, with `kill -9` or by the OOM killer, can do nothing as it ends, so what it started runs on, unless it was started with `ends_with_this`.
+- **A program started with [`outlives_this`](#outliving-this-program)** runs on however this program ends, on every system.
 
 ### Ending with this program
 
@@ -477,6 +479,70 @@ var browser = Command.new("chrome").args(["--headless", "--user-data-dir={profil
 - **On Linux**, killing `calx run` kills the program, which the system sends `SIGKILL` when `calx run` ends, however it ends.
 
 So a test runner that stops a `calx run` that ran too long stops the program too, and it doesn't keep the runner's pipes open. Asking it to stop is different: Ctrl+C, SIGTERM, SIGHUP and Ctrl+Break don't end `calx run` while its program runs, so a program that [handles](signal.md) them ends as it means to, and `calx run` ends with its status ([`calx run`](../reference/command.md#running-a-file)).
+
+### Outliving this program
+
+`c.outlives_this()` starts a program that runs on after this one ends, however this one ends: by a panic or a crash too, or with the terminal it runs in closed. A daemon that supervises servers starts them this way, so restarting or updating the daemon leaves them running, and the new daemon finds them again with [`attach`](#processes-found-by-their-id). It's Python's `Popen(cmd, start_new_session=True)` on Linux and macOS, and `creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows (CLX-375).
+
+```
+let server = Command.new("java").args(["-jar", "server.jar"]).dir(folder)
+    .stdout(Stdio.Append("{folder}/console.log")).stderr(Stdio.Stdout).stdin(Stdio.Null)
+    .outlives_this().spawn()!
+let found = attach(server.id()) ?? panic("it ended at once")
+save_server(server.id(), found.started())
+```
+
+- **It starts in a group of its own**, as [`own_group`](#stopping-it-and-what-it-started) starts one, so `stop` and `kill_tree` work on its `Child` as on any in a group, and the terminal's Ctrl+C doesn't reach it. On Linux and macOS it's a session of its own, with no terminal, so a terminal that closes doesn't send it `SIGHUP`.
+- **A panic or a crash here leaves it running**: on Linux and macOS it isn't among the children a panic kills, and on Windows it isn't in the job every other child goes into. On Windows it leaves the jobs this program is in, as `CREATE_BREAKAWAY_FROM_JOB` does, so killing `calx run` doesn't end it either. A job that doesn't let a program leave it, as some services run in, keeps it, and ends it as that job ends. It has a console of its own on Windows, with no window, so closing this program's console doesn't end it.
+- **Its streams** should be files or nothing: a pipe to this program ends with this program, and what it writes there after is lost, or ends it, as `SIGPIPE` does. `Stdio.Append` keeps its output in a log another program can read as it grows.
+- **Starting it** with `ends_with_this` too fails with `BadArgument`.
+
+## Processes found by their ID
+
+`attach(pid)` finds a process that's running, by its ID, as Python's `psutil.Process(pid)` does: one this program started with `outlives_this` before it restarted, or any other. A `Process` is the process that had that ID when `attach` found it, known by its start time too, so once it ends, another given the same ID isn't taken for it: `running` says `false`, and `kill` leaves the other alone.
+
+| Item | Is |
+| --- | --- |
+| `attach(pid: u32) -> Process?` | The process with that ID, or `none` if none is running, or this program may not see it |
+| `p.id() -> u32` | Its ID |
+| `p.started() -> Timestamp` | When it started: to the millisecond on Windows and macOS, and on Linux to a hundredth of a second |
+| `p.running() -> bool` | Whether it's still running: it hasn't ended, and its ID isn't another's. A zombie, ended and not yet waited for, isn't |
+| `unsafe p.usage() -> Usage` | What it has used so far, as `child.usage()` says: its CPU time, its memory now and at its peak, and the wall time since it started. All 0 once it has ended |
+| `p.kill() ! ProcessError` | Kills it, as `child.kill()` does. One that has ended is left alone. Fails with `Os` where this program may not, as for another user's |
+| `p.signal(sig: i32) ! ProcessError` | Sends it a signal on Linux and macOS. `BadArgument` if it isn't one, and on Windows |
+
+```calx
+import std.env.{args}
+import std.process.{Command, Stdio, attach, current_exe}
+import std.thread.{sleep}
+
+fn main() {
+    if args().len() > 0 {
+        unsafe {
+            sleep(30000000000)
+        }
+        return
+    }
+    let child = Command.new(current_exe()).arg("server").stdout(Stdio.Null).outlives_this().spawn()!
+    // What a daemon would keep, to find the server again after it restarts.
+    let pid = child.id()
+    let found = attach(pid) else return
+    let started = found.started()
+
+    // Later, in a new daemon: the same ID, started at the same time, is the same server.
+    if let server = attach(pid) {
+        if server.started() == started {
+            let used = unsafe { server.usage() }
+            println("{server.running()} {used.memory > 0}")    // out: true true
+            server.kill()!
+        }
+    }
+}
+```
+
+- **The start time** is the system's own record of when the process started: `GetProcessTimes` on Windows, the process's `p_starttime` on macOS, and on Linux its start in `/proc/<pid>/stat`, in clock ticks since the system started, added to the time the system started. A program reads that last once, so a process's start doesn't move as it runs, but a program started after the clock was set can see the processes started before then a second or more apart: compare them to within a few seconds where that matters.
+- **A process ID and its start time** name one process: two processes can have the same ID only one after the other, and the second starts after the first ends. On Linux, `kill` and `signal` reach it through a pidfd, so the process they check is the one they send to. On Windows a handle to it does the same.
+- **What this program may see** is the system's to say: another user's process on Windows may not be opened, so `attach` gives `none`, and its usage is 0 on macOS.
 
 ## Confining it
 

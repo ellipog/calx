@@ -14,6 +14,7 @@ module std.process
 import std.fs.{FsError}
 import std.net.waker.{Waker as NetWaker}
 import std.text.utf8.{decode_lossy}
+import std.time.{Timestamp}
 
 extern "C" {
     fn cx_process_memory() -> u64
@@ -27,6 +28,9 @@ extern "C" {
     fn cx_proc_spawn(spec: *const u8, spec_n: usize, input: *const u8, input_n: usize, group: i64) -> i64
     fn cx_proc_exec(spec: *const u8, spec_n: usize) -> i32
     fn cx_proc_reap(out: *i32) -> u32
+    fn cx_proc_find(pid: u32, since: *i64) -> bool
+    fn cx_proc_pid_usage(pid: u32, since: i64, out: *u64)
+    fn cx_proc_pid_signal(pid: u32, since: i64, sig: i32) -> i32
     fn cx_proc_error_kind() -> u32
     fn cx_proc_error_code() -> i32
     fn cx_proc_error_file() -> u32
@@ -373,6 +377,7 @@ pub struct Command {
     alone: bool,
     grouped: bool,
     bound: bool,
+    outlives: bool,
     jail: Confine?,
     passes: List<i64>,
 }
@@ -397,6 +402,7 @@ impl Command {
             alone: false,
             grouped: false,
             bound: false,
+            outlives: false,
             jail: none,
             passes: List<i64>(),
         }
@@ -573,6 +579,23 @@ impl Command {
         return c
     }
 
+    /// Lets it run on after this program ends, however this program ends, as a daemon's servers
+    /// outlive a restart of the daemon (CLX-375). It starts in a group of its own, as `own_group`
+    /// starts it, so the terminal's Ctrl+C and its closing don't reach it, and a panic or a crash
+    /// here doesn't kill it. On Linux and macOS that's a session of its own, as Python's
+    /// `start_new_session=True` starts it. On Windows it leaves this program's jobs, as
+    /// `CREATE_BREAKAWAY_FROM_JOB` does, where they let it, and has a console of its own, with no
+    /// window, so closing this program's console doesn't end it. A pipe to this program ends
+    /// with this program, so its output is for `Stdio.File`, `Stdio.Append` or `Stdio.Null`.
+    /// `attach` finds it again by its ID. Starting it fails with `BadArgument` with
+    /// `ends_with_this`.
+    pub fn outlives_this(own self) -> Command {
+        var c = self
+        c.outlives = true
+        c.grouped = true
+        return c
+    }
+
     /// Runs it confined to what `jail` gives it, with every program it starts (CLX-479): it reads
     /// the system's own programs and libraries, and the folders given, writes only the folders
     /// given to write, and reaches the internet only if it may. Starting it fails with
@@ -609,7 +632,7 @@ impl Command {
     pub fn exec(self) ! ProcessError {
         try check(self)
         let streams_kept = mode_of(self.in_mode, Stdio.Inherit) == 0 and mode_of(self.out_mode, Stdio.Inherit) == 0 and mode_of(self.err_mode, Stdio.Inherit) == 0
-        if not streams_kept or not self.given.is_empty() or self.limit_ms != 0 or not self.cpus.is_empty() or self.fast or self.alone or self.grouped or self.bound or self.jail != none {
+        if not streams_kept or not self.given.is_empty() or self.limit_ms != 0 or not self.cpus.is_empty() or self.fast or self.alone or self.grouped or self.bound or self.outlives or self.jail != none {
             fail ProcessError.BadArgument(String("exec keeps this process's streams, and takes no input, timeout, processors, group, helper or confinement: those are a child's"))
         }
         let spec = spec_of(self, Stdio.Inherit, Stdio.Inherit, Stdio.Inherit)
@@ -1189,6 +1212,9 @@ fn check(c: Command) ! ProcessError {
             }
         }
     }
+    if c.outlives and c.bound {
+        fail ProcessError.BadArgument(String("a program can't both outlive this one and end with it"))
+    }
     if not c.passes.is_empty() and (c.alone or c.bound) {
         fail ProcessError.BadArgument(String("a program started from a helper, measured or ending with this one, can't be passed descriptors"))
     }
@@ -1250,6 +1276,7 @@ fn spec_of(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio
     spec.push(if c.alone { 1 } else { 0 })
     spec.push(if c.grouped { 1 } else { 0 })
     spec.push(if c.bound { 1 } else { 0 })
+    spec.push(if c.outlives { 1 } else { 0 })
     match c.jail {
         some(j) => {
             spec.push(1)
@@ -1489,6 +1516,89 @@ pub unsafe fn machine_cpu() -> MachineCpu {
         cx_proc_machine_cpu(out.as_mut_ptr())
     }
     return MachineCpu { busy_ns: out[0], idle_ns: out[1] }
+}
+
+/// A process on this machine, found by its ID with `attach`: one this program didn't start, or
+/// started with `Command.outlives_this` before it restarted, as a daemon finds its servers again
+/// (CLX-375), as Python's `psutil.Process(pid)`. It's the process that had the ID when `attach`
+/// found it, known by its start time too: once that has ended, another given the same ID isn't
+/// it, so `running` says `false` and `kill` leaves the other alone.
+pub struct Process {
+    pid: u32,
+    since: i64,
+}
+
+/// The process with the ID `pid`, if one is running; `none` if none is, or this program may not
+/// see it, as a confined one may not.
+pub fn attach(pid: u32) -> Process? {
+    var since: List<i64> = [0]
+    if not unsafe { cx_proc_find(pid, since.as_mut_ptr()) } {
+        return none
+    }
+    return some(Process { pid: pid, since: since[0] })
+}
+
+impl Process {
+    /// Its process ID.
+    pub fn id(self) -> u32 {
+        return self.pid
+    }
+
+    /// When it started, as Python's `psutil.Process.create_time()` says: to the millisecond on
+    /// Windows and macOS, and on Linux to its clock's tick, a hundredth of a second. It's the
+    /// same each time it's asked, so a program that keeps a process's ID and start time, to find
+    /// it again after it restarts, compares the start time `attach` gives with the one it kept,
+    /// and so knows the ID wasn't given to another process meanwhile.
+    pub fn started(self) -> Timestamp {
+        return Timestamp { unix_ms: self.since }
+    }
+
+    /// Whether it's still running: it hasn't ended, and no other process has its ID. One that has
+    /// ended and that its parent hasn't waited for, a zombie, isn't.
+    pub fn running(self) -> bool {
+        var since: List<i64> = [0]
+        return unsafe { cx_proc_find(self.pid, since.as_mut_ptr()) } and since[0] == self.since
+    }
+
+    /// What it has used so far, as `Child.usage` says of a child: its CPU time, its memory in RAM
+    /// now and at its peak, and the wall time since it started. All 0 once it has ended, or
+    /// where this program may not look at it, as another user's on macOS. `unsafe`, as reading
+    /// the clock is.
+    pub unsafe fn usage(self) -> Usage {
+        var out: List<u64> = [0, 0, 0, 0]
+        unsafe {
+            cx_proc_pid_usage(self.pid, self.since, out.as_mut_ptr())
+        }
+        return Usage { cpu_ns: out[0], memory: out[1], peak_memory: out[2], wall_ns: out[3] }
+    }
+
+    /// Kills it, at once, without letting it clean up, as `Child.kill` does a child: `SIGKILL` on
+    /// Linux and macOS, `TerminateProcess` on Windows. One that has ended is left alone. Fails
+    /// with `Os` and the system's code where this program may not, as with another user's.
+    pub fn kill(self) ! ProcessError {
+        try send(self, 9)
+    }
+
+    /// Sends it the signal `sig`, such as 15 for `SIGTERM`, on Linux and macOS, as `Child.signal`
+    /// does a child. One that has ended is left alone. Fails with `BadArgument` if `sig` isn't a
+    /// signal, and on Windows, which has none, with `Os` where this program may not send it.
+    pub fn signal(self, sig: i32) ! ProcessError {
+        try send(self, sig)
+    }
+}
+
+// Sends `p` the signal `sig`, 9 killing it on Windows too, if it's still the process `attach` found.
+fn send(p: Process, sig: i32) ! ProcessError {
+    let r = unsafe { cx_proc_pid_signal(p.pid, p.since, sig) }
+    if r == -1 {
+        fail ProcessError.BadArgument("{sig} isn't a signal")
+    }
+    if r == -2 {
+        fail ProcessError.BadArgument(String("Windows has no signals: kill() ends a process there"))
+    }
+    if r != 0 {
+        fail ProcessError.Os(r)
+    }
 }
 
 /// A child of this program that has ended, with its process ID and how it ended, taken from the
