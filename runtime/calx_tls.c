@@ -15,8 +15,10 @@
  * certificates. A client that offers only TLS 1.2 or older gets a protocol_version alert.
  *
  * Application data waits until the client's Finished has been checked, so nothing the program
- * writes goes before the handshake is done. Each direction's keys are updated when the client
- * sends a KeyUpdate, and the server's own after 2^24 records, as AES-GCM's limits ask. */
+ * writes goes before the handshake is done. The client's close_notify ends what it sends, not what
+ * the server sends, as RFC 8446 6.1 has it. The client's keys are updated at each KeyUpdate it
+ * sends, and the server's before its next record once one asked it to, however many did, and
+ * after 2^24 records, as AES-GCM's limits ask. */
 #include "calx_rt.h"
 
 #include <stdint.h>
@@ -123,6 +125,10 @@ typedef struct {
     int ccs_sent;
     int early;     /* the client offered 0-RTT data, which is skipped */
     cx_usize early_skipped;
+    int peer_closed;    /* the client sent close_notify: what it sends after is ignored */
+    int update_pending; /* the client asked for a KeyUpdate, which goes before the next record */
+    cx_u8 session_id[32]; /* the first ClientHello's legacy session id, which the second repeats */
+    cx_usize session_id_len;
     cx_u8 transcript[CX_DIGEST_CTX];
     cx_u8 client_app[48]; /* the client's application traffic secret, once its Finished is checked */
     cx_u8 expected[48];   /* the client's Finished */
@@ -605,10 +611,16 @@ static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* 
         c->suite = pick_suite(&h);
         if (!c->suite) return fail(c, AL_HANDSHAKE_FAILURE, wire);
         c->compat = h.session_id.n != 0;
+        memcpy(c->session_id, h.session_id.p, h.session_id.n);
+        c->session_id_len = h.session_id.n;
         c->early = h.early;
         cx_digest_start(c->transcript, (cx_u32)c->suite->hash);
-    } else if (!offers_suite(&h, c->suite->id) || h.early) {
+    } else if (!offers_suite(&h, c->suite->id) || h.early || h.session_id.n != c->session_id_len ||
+               memcmp(h.session_id.p, c->session_id, c->session_id_len) != 0) {
         return fail(c, AL_ILLEGAL_PARAMETER, wire);
+    } else {
+        /* The 0-RTT data the first hello was sent with came before this one, and no more follows. */
+        c->early = 0;
     }
     if (!h.has_sigs) return fail(c, AL_MISSING_EXTENSION, wire);
     if (!h.ecdsa) return fail(c, AL_HANDSHAKE_FAILURE, wire);
@@ -657,7 +669,10 @@ static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* 
         share_len = 32;
         int ok = cx_x25519(secret, h.x25519.p, shared);
         wipe(secret, sizeof secret);
-        if (!ok) return fail(c, AL_ILLEGAL_PARAMETER, wire);
+        if (!ok) {
+            wipe(shared, sizeof shared);
+            return fail(c, AL_ILLEGAL_PARAMETER, wire);
+        }
     } else {
         if (h.p256.n != 65 || h.p256.p[0] != 4) return fail(c, AL_ILLEGAL_PARAMETER, wire);
         do cx_crypto_random(secret, 32);
@@ -667,7 +682,10 @@ static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* 
         share_len = 65;
         int ok = cx_p256_ecdh(secret, h.p256.p + 1, shared);
         wipe(secret, sizeof secret);
-        if (!ok) return fail(c, AL_ILLEGAL_PARAMETER, wire);
+        if (!ok) {
+            wipe(shared, sizeof shared);
+            return fail(c, AL_ILLEGAL_PARAMETER, wire);
+        }
     }
     cx_digest_add(c->transcript, msg, len);
 
@@ -780,13 +798,16 @@ static void send_key_update(conn* c, cx_tls_buf* wire) {
     static const cx_u8 update[5] = {HS_KEY_UPDATE, 0, 0, 1, 0};
     record(c, CT_HANDSHAKE, update, sizeof update, wire);
     update_keys(c->suite, &c->wr);
+    c->update_pending = 0;
 }
 
+/* A KeyUpdate that asks for the server's goes before its next record, RFC 8446 4.6.3, so any
+ * number of them between two of its records cost one. */
 static cx_i32 key_update(conn* c, const cx_u8* body, cx_usize len, cx_tls_buf* wire) {
     if (len != 1) return fail(c, AL_DECODE_ERROR, wire);
     if (body[0] > 1) return fail(c, AL_ILLEGAL_PARAMETER, wire);
     update_keys(c->suite, &c->rd);
-    if (body[0] == 1) send_key_update(c, wire);
+    if (body[0] == 1) c->update_pending = 1;
     return CX_TLS_GO;
 }
 
@@ -839,11 +860,18 @@ static cx_i32 handshake(conn* c, const cx_u8* p, cx_usize n, cx_tls_buf* wire) {
     return CX_TLS_GO;
 }
 
+/* An alert from the client. Its close_notify ends what it sends, and the server may go on
+ * sending until it closes too, once the handshake is done; before then nothing can go, so it's
+ * closed. */
 static cx_i32 alert(conn* c, const cx_u8* p, cx_usize n, cx_tls_buf* wire) {
     if (n != 2) return fail(c, AL_DECODE_ERROR, wire);
     if (p[1] == AL_USER_CANCELED) return CX_TLS_GO;
+    if (p[1] == AL_CLOSE_NOTIFY) {
+        if (c->state == ST_OPEN) c->peer_closed = 1;
+        else c->state = ST_CLOSED;
+        return CX_TLS_END;
+    }
     c->state = ST_CLOSED;
-    if (p[1] == AL_CLOSE_NOTIFY) return CX_TLS_END;
     c->finished = 1; /* the client's alert ended it: nothing more goes to it */
     return CX_TLS_FAIL;
 }
@@ -853,14 +881,20 @@ static cx_i32 take_record(conn* c, const cx_u8* rec, cx_usize len, cx_tls_buf* p
     int type = rec[0];
     const cx_u8* body = rec + 5;
     /* A change_cipher_spec of one byte, 1, may come between the ClientHello and the client's
-     * Finished, for middleboxes, and is dropped. */
+     * Finished, for middleboxes, and is dropped, though not inside a handshake message. */
     if (type == CT_CCS) {
-        if (len != 1 || body[0] != 1 || c->state == ST_HELLO || c->state == ST_OPEN) {
+        if (len != 1 || body[0] != 1 || c->state == ST_HELLO || c->state == ST_OPEN || c->hs.len != c->hs.at) {
             return fail(c, AL_UNEXPECTED_MESSAGE, wire);
         }
         return CX_TLS_GO;
     }
     if (!c->rd.on) {
+        /* 0-RTT data the client sent after its first hello, which a HelloRetryRequest turned
+         * down, is skipped until its second hello, RFC 8446 4.2.10. */
+        if (type == CT_DATA && c->early && c->state == ST_HELLO_AGAIN && c->early_skipped + len <= EARLY_SKIP_MAX) {
+            c->early_skipped += len;
+            return CX_TLS_GO;
+        }
         if (type == CT_ALERT) return alert(c, body, len, wire);
         if (type != CT_HANDSHAKE || !len) return fail(c, AL_UNEXPECTED_MESSAGE, wire);
         return handshake(c, body, len, wire);
@@ -921,14 +955,15 @@ static void* tls_open(void* cert_, const cx_u8* alpn, cx_usize alpn_len) {
 
 static cx_i32 tls_input(void* c_, const cx_u8* p, cx_usize n, cx_tls_buf* plain, cx_tls_buf* wire) {
     conn* c = (conn*)c_;
-    if (c->state == ST_CLOSED) return CX_TLS_GO;
+    if (c->state == ST_CLOSED || c->peer_closed) return CX_TLS_GO;
     put(&c->rx, p, n);
     for (;;) {
         cx_usize live = c->rx.len - c->rx.at;
         if (live < 5) break;
         const cx_u8* h = c->rx.p + c->rx.at;
         cx_usize len = (cx_usize)h[3] << 8 | h[4];
-        if (len > CIPHERTEXT_MAX) return fail(c, AL_RECORD_OVERFLOW, wire);
+        /* An encrypted record is application_data outside; any other is plaintext, at most 2^14. */
+        if (len > (h[0] == CT_DATA ? CIPHERTEXT_MAX : RECORD_MAX)) return fail(c, AL_RECORD_OVERFLOW, wire);
         if (live < 5 + len) break;
         c->rx.at += 5 + len;
         cx_i32 r = take_record(c, h, len, plain, wire);
@@ -943,7 +978,7 @@ static void tls_seal(void* c_, const cx_u8* p, cx_usize n, cx_tls_buf* wire) {
     conn* c = (conn*)c_;
     if (c->state != ST_OPEN) return;
     while (n) {
-        if (c->wr.seq >= UPDATE_AFTER) send_key_update(c, wire);
+        if (c->update_pending || c->wr.seq >= UPDATE_AFTER) send_key_update(c, wire);
         cx_usize part = n > RECORD_MAX ? RECORD_MAX : n;
         record(c, CT_DATA, p, part, wire);
         p += part;
@@ -979,6 +1014,11 @@ static void tls_free(void* c_) {
 }
 
 static const cx_tls_ops_t tls_ops = {tls_open, tls_input, tls_seal, tls_close, tls_ready, tls_protocol, tls_free};
+
+/* Zeroes `n` bytes a secret was in, which its owner is done with, in a way the compiler keeps. */
+void cx_tls_wipe(const cx_u8* p, cx_usize n) {
+    if (p) wipe((void*)(uintptr_t)p, n);
+}
 
 /* The Certificate message for the chain: no request context, and each certificate with no
  * extensions. 0 unless the key's public point is in the first certificate, as its

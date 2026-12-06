@@ -67,6 +67,7 @@ extern "C" {
     fn cx_net_resume_listening(net: u64, port: u16) -> bool
     fn cx_net_release(net: u64)
     fn cx_tls_cert_new(chain: *const u8, len: usize, key: *const u8) -> u64
+    fn cx_tls_wipe(p: *const u8, n: usize)
     fn cx_net_listen_tls(net: u64, host: *const u8, len: usize, port: u16, cert: u64, alpn: *const u8, alpn_len: usize) -> i32
     fn cx_net_start_tls(net: u64, conn: u32, cert: u64, alpn: *const u8, alpn_len: usize) -> bool
     fn cx_net_tls_protocol(net: u64, conn: u32, out: *u8) -> usize
@@ -168,6 +169,10 @@ impl Certificate {
         }
         let scalar = k.scalar()
         let handle = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), scalar.as_ptr()) }
+        // The runtime keeps its own copy of the key.
+        unsafe {
+            cx_tls_wipe(scalar.as_ptr(), scalar.len())
+        }
         if handle == 0 {
             fail CertificateError.WrongKey
         }
@@ -186,7 +191,23 @@ impl Certificate {
             ok(text) => text ?? String(),
             err(e) => fail CertificateError.Read(key_path.copy(), e),
         }
-        return try Certificate.from_pem(chain, key)
+        // The key's text, read here, goes no further.
+        let made = match Certificate.from_pem(chain, key) {
+            ok(cert) => cert,
+            err(e) => {
+                wipe_text(key)
+                fail e
+            }
+        }
+        wipe_text(key)
+        return made
+    }
+}
+
+// Zeroes the text of a key read from a file, once it's been read.
+fn wipe_text(text: String) {
+    unsafe {
+        cx_tls_wipe(text.as_ptr(), text.len())
     }
 }
 

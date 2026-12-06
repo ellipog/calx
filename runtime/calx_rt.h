@@ -1146,7 +1146,8 @@ CX_FN(cx_usize, cx_net_hooks, (void));
  * offering the ALPN protocols `alpn`, in ALPN's list form. `input` takes bytes from the socket,
  * puts the application data in them onto `plain` and what TLS answers onto `wire`, and returns
  * CX_TLS_GO, CX_TLS_END once the client has closed with close_notify, or CX_TLS_FAIL once the
- * connection has failed, with the alert for the client on `wire`. `seal` puts application data
+ * connection has failed, with the alert for the client on `wire`. After CX_TLS_END, `ready` still
+ * says whether the server may send, which it may once the handshake is done. `seal` puts application data
  * onto `wire` as records, once `ready` says the handshake is done, and `close` puts close_notify
  * there. `protocol` gives the ALPN protocol chosen, or 0 bytes. */
 typedef struct {
@@ -1167,6 +1168,8 @@ typedef struct {
  * and the first one's P-256 private key, 32 bytes: 0 if the key isn't that certificate's. It's
  * kept until the program ends. */
 CX_FN(cx_u64, cx_tls_cert_new, (const cx_u8* chain, cx_usize len, const cx_u8* key));
+/* Zeroes `n` bytes at `p`, a secret's copy that its owner is done with, in a way the compiler keeps. */
+CX_FN(void, cx_tls_wipe, (const cx_u8* p, cx_usize n));
 CX_FN(cx_i32, cx_net_listen_tls, (cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len));
 CX_FN(cx_bool, cx_net_start_tls, (cx_u64 h, cx_u32 id, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len));
 CX_FN(cx_usize, cx_net_tls_protocol, (cx_u64 h, cx_u32 id, cx_u8* out));

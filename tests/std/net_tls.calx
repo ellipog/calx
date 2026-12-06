@@ -1,9 +1,12 @@
 // TLS servers in std.net and std.http.server (CLX-374). A thread runs a small TLS 1.3 client, made
 // here from std.crypto, against a `listen_tls` listener: a handshake with X25519 and AES-128-GCM
 // that checks the certificate's signature and the server's Finished, application data both ways,
-// a KeyUpdate the server answers, and close_notify; a HelloRetryRequest when the client sends no
-// key share, with ChaCha20-Poly1305; the alerts for a TLS 1.2 client and a wrong Finished;
-// `start_tls` after a plain line; and a GET to `Server.listen_https`.
+// two KeyUpdates the server answers once, and close_notify; a HelloRetryRequest when the client
+// sends no key share, with ChaCha20-Poly1305; the alerts for a TLS 1.2 client and a wrong Finished;
+// `start_tls` after a plain line; data and close_notify at once, which still get their answer;
+// 0-RTT data around a HelloRetryRequest; the alerts for a second hello that changes its session
+// id or has a change_cipher_spec inside, and for a plaintext record over 2^14 bytes; a line
+// written and the connection closed before the handshake; and a GET to `Server.listen_https`.
 import std.crypto.{AesGcm, ChaCha20Poly1305, P256Key, P256PublicKey, X25519Key, X25519PublicKey}
 import std.hash.{Algorithm, hmac, sha256}
 import std.http.server.{Response, Server}
@@ -166,13 +169,14 @@ fn send_plain(s: mut Stream, msg: List<u8>) {
 }
 
 // A ClientHello offering `suite`, X25519 with `key`'s share or none, ecdsa_secp256r1_sha256, h2
-// and http/1.1, and TLS 1.3 unless `old`.
-fn client_hello(key: X25519Key, suite: u16, share: bool, old: bool) -> List<u8> {
+// and http/1.1, TLS 1.3 unless `old`, 0-RTT data if `early`, and a legacy session id of 32
+// `session` bytes.
+fn client_hello(key: X25519Key, suite: u16, share: bool, old: bool, early: bool, session: u8) -> List<u8> {
     var b = List<u8>()
     put16(mut b, 0x0303)
     b.extend([7u8; 32])
     b.push(32)
-    b.extend([9u8; 32])
+    b.extend([session; 32])
     put16(mut b, 2)
     put16(mut b, usize(suite))
     b.push(1)
@@ -188,6 +192,9 @@ fn client_hello(key: X25519Key, suite: u16, share: bool, old: bool) -> List<u8> 
         ext.extend(key.public_key().bytes())
     } else {
         ext.extend([0u8, 51, 0, 2, 0, 0])
+    }
+    if early {
+        ext.extend([0u8, 42, 0, 0])
     }
     let alpn: List<u8> = [2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49]
     put16(mut ext, 16)
@@ -250,28 +257,50 @@ impl Session {
     }
 }
 
-// What a handshake is asked to do differently.
+// What a handshake is asked to do differently. `Early` offers 0-RTT data and sends a record of it
+// after a first hello with no key share, and `EarlyGarbage` sends another after the second hello
+// too. `NewSession` changes the legacy session id in the second hello, and `SplitCcs` sends a
+// change_cipher_spec between two parts of it.
 enum Mode {
     Plain
     Retry
     Old
     BadFinished
+    Early
+    EarlyGarbage
+    NewSession
+    SplitCcs
+}
+
+// A record that looks like an encrypted one, of `n` bytes that open with no key.
+fn junk_record(n: usize) -> List<u8> {
+    var rec: List<u8> = [23, 3, 3]
+    put16(mut rec, n)
+    rec.extend([0x55u8; n])
+    return rec
 }
 
 // The client's handshake on `stream`, printing what it checks; none if the server refused it.
 fn handshake(stream: own Stream, suite: u16, mode: Mode, server_key: P256PublicKey) -> Session? {
     var s = stream
     let eph = X25519Key.generate()
-    let retry = match mode {
-        Retry => true,
-        _ => false,
-    }
     let old = match mode {
         Old => true,
         _ => false,
     }
-    let first = client_hello(eph, suite, not retry, old)
+    let zero_rtt = match mode {
+        Early | EarlyGarbage => true,
+        _ => false,
+    }
+    let retry = match mode {
+        Plain | Old | BadFinished => false,
+        _ => true,
+    }
+    let first = client_hello(eph, suite, not retry, old, zero_rtt, 9)
     send_plain(mut s, first.copy())
+    if zero_rtt {
+        s.write(junk_record(40))!
+    }
     var transcript = first.copy()
     var r = read_record(mut s) else return none
     if r.kind == 21 {
@@ -283,14 +312,33 @@ fn handshake(stream: own Stream, suite: u16, mode: Mode, server_key: P256PublicK
         transcript = [254, 0, 0, 32]
         transcript.extend(sha256(first))
         transcript.extend(r.body.copy())
-        let second = client_hello(eph, suite, true, false)
-        send_plain(mut s, second.copy())
+        let session: u8 = match mode {
+            NewSession => 8,
+            _ => 9,
+        }
+        let second = client_hello(eph, suite, true, false, false, session)
+        match mode {
+            SplitCcs => {
+                var rec: List<u8> = [22, 3, 3]
+                put16(mut rec, 20)
+                rec.extend(second[..20])
+                rec.extend([20u8, 3, 3, 0, 1, 1, 22, 3, 3])
+                put16(mut rec, second.len() - 20)
+                rec.extend(second[20..])
+                s.write(rec)!
+            },
+            _ => send_plain(mut s, second.copy()),
+        }
         transcript.extend(second)
         let again = read_record(mut s) else return none
         r = again
         while r.kind == 20 {
             let next = read_record(mut s) else return none
             r = next
+        }
+        if r.kind == 21 {
+            println("alert {r.body[1]}")
+            return none
         }
     }
     let (share, chosen) = server_share(r.body.copy())
@@ -349,6 +397,7 @@ fn handshake(stream: own Stream, suite: u16, mode: Mode, server_key: P256PublicK
     var verify = hmac(Algorithm.Sha256, expand(c_hs, "finished", [], 32), th)
     match mode {
         BadFinished => verify[0] ^= 1,
+        EarlyGarbage => sess.stream.write(junk_record(41))!,
         _ => {},
     }
     var fin: List<u8> = [20, 0, 0, 32]
@@ -389,15 +438,20 @@ impl Task for Client {
     fn run(own self) {
         let key = P256Key.from_pem(key_pem())!.public_key()
 
-        // A whole handshake, data both ways, a KeyUpdate and close_notify.
+        // A whole handshake, data both ways, two KeyUpdates that ask for the server's, which
+        // answers once, before its next record, and close_notify.
         var sess = handshake(connect(self.tls), AES, Mode.Plain, key)!
         echo(mut sess, "ping")
         sess.send(22, [24, 0, 0, 1, 1])
         sess.wr = sess.wr.updated()
+        sess.send(22, [24, 0, 0, 1, 1])
+        sess.wr = sess.wr.updated()
+        sess.send(23, "pong".to_bytes())
         let r = sess.receive()!
         println("key update {r.kind} {r.body[0]} {r.body[4]}")
         sess.rd = sess.rd.updated()
-        echo(mut sess, "pong")
+        let pong = sess.receive()!
+        println("{pong.kind} {String.from_utf8(pong.body) ?? "?"}")
         sess.send(21, [1, 0])
         let bye = sess.receive()!
         println("alert {bye.body[0]} {bye.body[1]}")
@@ -420,6 +474,74 @@ impl Task for Client {
         var started = handshake(s, AES, Mode.Plain, key)!
         echo(mut started, "inside")
 
+        // Data and close_notify at once: the answer to the data still comes, then the server's
+        // close_notify.
+        var last = handshake(connect(self.tls), AES, Mode.Plain, key)!
+        var both = last.wr.seal(23, "bye".to_bytes())
+        both.extend(last.wr.seal(21, [1, 0]))
+        last.stream.write(both)!
+        rest(mut last)
+
+        // 0-RTT data after a first hello the server asks again for is skipped, and a record that
+        // doesn't open after the second hello isn't.
+        echo_if(handshake(connect(self.tls), AES, Mode.Early, key), "early")
+        echo_if(handshake(connect(self.tls), AES, Mode.EarlyGarbage, key), "late")
+
+        // A second hello with another legacy session id, and one with a change_cipher_spec inside.
+        echo_if(handshake(connect(self.tls), AES, Mode.NewSession, key), "new session")
+        echo_if(handshake(connect(self.tls), AES, Mode.SplitCcs, key), "split")
+
+        // A plaintext record longer than 2^14 bytes.
+        var big = connect(self.tls)
+        var rec: List<u8> = [22, 3, 1]
+        put16(mut rec, 16385)
+        rec.extend([0u8; 16385])
+        big.write(rec)!
+        let overflow = read_record(mut big)!
+        println("alert {overflow.body[1]}")
+
+        var done = self.done
+        done.send(true)
+    }
+}
+
+// Echoes `text` on the session, if there is one.
+fn echo_if(sess: own Session?, text: str) {
+    let open = sess else return
+    var s = open
+    echo(mut s, text)
+}
+
+// Prints each record left, its text or the alert in it, until the connection closes.
+fn rest(sess: mut Session) {
+    while let got = sess.receive() {
+        if got.kind == 21 {
+            println("alert {got.body[0]} {got.body[1]}")
+        } else {
+            println((String.from_utf8(got.body) ?? "?").trim())
+        }
+    }
+    println("closed")
+}
+
+// A client of a server that writes a line and closes as soon as it accepts the connection, before
+// the handshake: the line comes after it, then close_notify.
+struct Greeted {
+    port: u16
+    done: Sender<bool>
+}
+
+impl Task for Greeted {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+        let greeted = handshake(connect(self.port), AES, Mode.Plain, key) else {
+            println("refused")
+            var failed = self.done
+            failed.send(true)
+            return
+        }
+        var sess = greeted
+        rest(mut sess)
         var done = self.done
         done.send(true)
     }
@@ -500,6 +622,25 @@ fn main() {
         println(line)
     }
 
+    // A line written and the connection closed before its handshake.
+    let greet = net.listen_tls("127.0.0.1", 0, cert, ["http/1.1"])!
+    let greeted = unsafe { Thread.spawn(Greeted { port: greet, done: done.sender() }) }
+    var greeting = true
+    while greeting {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => {
+                    net.write(c, "hello\n".to_bytes())
+                    net.close(c)
+                },
+                _ => {},
+            }
+        }
+        greeting = done.next() == none
+    }
+    greeted.join()
+
     var server = Server.listen_https(0, cert)!
     let url = server.url()
     let https = unsafe { Thread.spawn(HttpsClient { port: server.port, done: done.sender() }) }
@@ -522,7 +663,7 @@ fn main() {
 // out: server finished true
 // out: echo: ping
 // out: key update 22 24 0
-// out: echo: pong
+// out: 23 echo: pong
 // out: alert 1 0
 // out: then true
 // out: hello retry request
@@ -543,11 +684,44 @@ fn main() {
 // out: certificate verify 0403 true
 // out: server finished true
 // out: echo: inside
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: bye
+// out: alert 1 0
+// out: closed
+// out: hello retry request
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: early
+// out: hello retry request
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: alert 20
+// out: hello retry request
+// out: alert 47
+// out: hello retry request
+// out: alert 10
+// out: alert 22
 // out: ping over http/1.1
 // out: pong over http/1.1
 // out: retried over http/1.1
 // out: start_tls true, again false
 // out: inside over http/1.1
+// out: bye over http/1.1
+// out: early over http/1.1
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: hello
+// out: alert 1 0
+// out: closed
 // out: suite 1301
 // out: alpn http/1.1
 // out: certificate verify 0403 true
