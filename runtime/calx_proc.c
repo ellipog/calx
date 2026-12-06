@@ -5159,7 +5159,12 @@ void cx_proc_machine_cpu(cx_u64* out) {
 #elif defined(__APPLE__)
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS) return;
+    /* Each mach_host_self() takes a reference to the port, given back here, as psutil does, so a
+     * program that reads this every second doesn't pile them up. */
+    mach_port_t host = mach_host_self();
+    kern_return_t got = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (got != KERN_SUCCESS) return;
     long hz = sysconf(_SC_CLK_TCK);
     cx_u64 tick = hz > 0 ? 1000000000ull / (cx_u64)hz : 10000000ull;
     out[0] = ((cx_u64)info.cpu_ticks[CPU_STATE_USER] + info.cpu_ticks[CPU_STATE_SYSTEM] + info.cpu_ticks[CPU_STATE_NICE]) * tick;
@@ -5209,10 +5214,11 @@ void cx_proc_machine_memory(cx_u64* out) {
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     vm_size_t page = 0;
-    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
-        return;
-    }
+    mach_port_t host = mach_host_self();
+    int counted = host_page_size(host, &page) == KERN_SUCCESS &&
+                  host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!counted) return;
     cx_u64 free_pages = vm.free_count > vm.speculative_count ? (cx_u64)vm.free_count - vm.speculative_count : 0;
     out[1] = (free_pages + (cx_u64)vm.inactive_count) * (cx_u64)page;
 #else
