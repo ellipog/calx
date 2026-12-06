@@ -343,7 +343,7 @@ fn main() ! Error {
 ```
 
 - **Files** that `serve` would have the system send from the file go in parts instead, as they're encrypted on the server's thread: 1 MiB at a time, with at most 4 MiB queued on a connection.
-- **The certificate** is checked by each client as it checks any: one from a certificate authority, such as Let's Encrypt, is trusted everywhere, and a self-signed one only by a client told to trust it, such as `curl --cacert cert.pem`, or one that pins it.
+- **The certificate** is checked by each client as it checks any: one from a certificate authority, such as Let's Encrypt, is trusted everywhere, and a self-signed one only by a client told to trust it, such as `curl --cacert cert.pem`, or one that pins it. [`std.crypto`'s `X509Builder`](crypto.md#x509-certificates) makes a self-signed one, or an authority's and the certificates its key signs.
 - **Clients** need TLS 1.3, which every browser has. A client that only speaks TLS 1.2, as `std.http` on Windows 10 does through WinHTTP, can't connect ([TLS](net.md#tls)).
 
 ## Serving a folder

@@ -1,0 +1,262 @@
+/// `std.net`'s `Ip`, in a module of its own that imports nothing, so `std.crypto` can put one in a
+/// certificate (CLX-553) without importing `std.net`, which imports it. Programs name it
+/// `std.net.Ip`, which is this type.
+module std.net.ip
+
+/// An IP address.
+pub enum Ip {
+    /// An IPv4 address, such as `127.0.0.1`.
+    V4([u8; 4])
+    /// An IPv6 address, and its scope: the interface a link-local address is on, or 0.
+    V6([u8; 16], u32)
+}
+
+impl Ip {
+    /// The address that `text` writes, as Python's `ipaddress.ip_address` reads it: four decimal
+    /// numbers for IPv4, `192.168.1.20`, without leading zeros, and IPv6 in any form RFC 4291
+    /// allows, `::1`, `fe80::1`, `::ffff:192.0.2.1`, with a scope as a number after `%`,
+    /// `fe80::1%3`. `none` for anything else, a host name too: `connect` and `bind_udp` look those
+    /// up.
+    pub fn parse(text: String) -> Ip? {
+        if text.contains(":") {
+            return parse_v6(text)
+        }
+        let b = parse_v4(text) else return none
+        return some(Ip.V4(b))
+    }
+
+    /// Whether it's an IPv4 address.
+    pub fn is_v4(self) -> bool {
+        return match self {
+            Ip.V4(_) => true,
+            Ip.V6(_, _) => false,
+        }
+    }
+
+    /// Whether it's a loopback address, `127.0.0.0/8` or `::1`.
+    pub fn is_loopback(self) -> bool {
+        return match self {
+            Ip.V4(b) => b[0] == 127,
+            Ip.V6(b, _) => {
+                var rest = b[15] == 1
+                let count: usize = 15
+                for i in 0..count {
+                    rest = rest and b[i] == 0
+                }
+                rest
+            },
+        }
+    }
+
+    /// Whether it's link-local, `169.254.0.0/16` or `fe80::/10`, which reaches only the
+    /// machines on the same link, and as IPv6 needs its scope to say which link.
+    pub fn is_link_local(self) -> bool {
+        return match self {
+            Ip.V4(b) => b[0] == 169 and b[1] == 254,
+            Ip.V6(b, _) => b[0] == 0xFE and (b[1] & 0xC0) == 0x80,
+        }
+    }
+
+    /// Whether it's a multicast group's address, `224.0.0.0/4` or `ff00::/8`.
+    pub fn is_multicast(self) -> bool {
+        return match self {
+            Ip.V4(b) => (b[0] & 0xF0) == 0xE0,
+            Ip.V6(b, _) => b[0] == 0xFF,
+        }
+    }
+
+    /// The address as RFC 5952 writes it: `127.0.0.1`, `::1`, `2001:db8::8:800:200c:417a`,
+    /// `::ffff:192.0.2.1` for an IPv4-mapped address, and `fe80::1%3` with a scope.
+    pub fn to_string(self) -> String {
+        return match self {
+            Ip.V4(b) => "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
+            Ip.V6(b, scope) => {
+                var out = v6_text(b)
+                if scope != 0 {
+                    out.push_str("%{scope}")
+                }
+                out
+            },
+        }
+    }
+}
+
+// An IPv6 address's text, without its scope: each 16-bit group in lowercase hex without leading
+// zeros, and the longest run of two or more zero groups, the first if there's a tie, as `::`.
+fn v6_text(b: [u8; 16]) -> String {
+    var mapped = b[10] == 0xFF and b[11] == 0xFF
+    let prefix: usize = 10
+    for i in 0..prefix {
+        mapped = mapped and b[i] == 0
+    }
+    if mapped {
+        return "::ffff:{b[12]}.{b[13]}.{b[14]}.{b[15]}"
+    }
+    var groups: [u32; 8] = [0; 8]
+    let count: usize = 8
+    for i in 0..count {
+        groups[i] = (u32(b[2 * i]) << 8) | u32(b[2 * i + 1])
+    }
+    var best_at: usize = 8
+    var best_len: usize = 1
+    var i: usize = 0
+    while i < 8 {
+        if groups[i] != 0 {
+            i += 1
+            continue
+        }
+        var end = i
+        while end < 8 and groups[end] == 0 {
+            end += 1
+        }
+        if end - i > best_len {
+            best_at = i
+            best_len = end - i
+        }
+        i = end
+    }
+    let digits = "0123456789abcdef"
+    var out = String()
+    var g: usize = 0
+    while g < 8 {
+        if g == best_at {
+            out.push_str("::")
+            g += best_len
+            continue
+        }
+        if g > 0 and g != best_at + best_len {
+            out.push(':')
+        }
+        let v = groups[g]
+        var started = false
+        var shift: i32 = 12
+        while shift >= 0 {
+            let d = usize((v >> shift) & 15)
+            if d != 0 or started or shift == 0 {
+                out.push_str(digits[d..d + 1])
+                started = true
+            }
+            shift -= 4
+        }
+        g += 1
+    }
+    return out
+}
+
+// Four decimal numbers from 0 to 255 with dots between, without leading zeros, as Python's
+// `ipaddress` takes them since 3.9.5, since some systems read a leading zero as octal.
+fn parse_v4(text: String) -> [u8; 4]? {
+    let parts = text.split(".")
+    if parts.len() != 4 {
+        return none
+    }
+    var out: [u8; 4] = [0; 4]
+    let count: usize = 4
+    for i in 0..count {
+        let p = parts[i].copy()
+        if p.is_empty() or p.len() > 3 or (p.len() > 1 and p.byte_at(0) == 48) {
+            return none
+        }
+        var v: u32 = 0
+        for k in 0..p.len() {
+            let c = p.byte_at(k)
+            if c < 48 or c > 57 {
+                return none
+            }
+            v = v * 10 + u32(c - 48)
+        }
+        if v > 255 {
+            return none
+        }
+        out[i] = u8.wrap(v)
+    }
+    return some(out)
+}
+
+// A hex digit's value, or 16 for a byte that isn't one.
+fn hex_digit(c: u8) -> u32 {
+    if c >= 48 and c <= 57 {
+        return u32(c - 48)
+    }
+    if c >= 97 and c <= 102 {
+        return u32(c - 87)
+    }
+    if c >= 65 and c <= 70 {
+        return u32(c - 55)
+    }
+    return 16
+}
+
+// The 16-bit groups of one side of `::`, an IPv4 address as the last two if `last` lets it.
+fn v6_groups(text: String, last: bool, out: mut List<u32>) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    let parts = text.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i].copy()
+        if last and i == parts.len() - 1 and p.contains(".") {
+            let b = parse_v4(p) else return false
+            out.push((u32(b[0]) << 8) | u32(b[1]))
+            out.push((u32(b[2]) << 8) | u32(b[3]))
+            continue
+        }
+        if p.is_empty() or p.len() > 4 {
+            return false
+        }
+        var v: u32 = 0
+        for k in 0..p.len() {
+            let d = hex_digit(p.byte_at(k))
+            if d == 16 {
+                return false
+            }
+            v = (v << 4) | d
+        }
+        out.push(v)
+    }
+    return true
+}
+
+fn parse_v6(full: String) -> Ip? {
+    var scope: u32 = 0
+    var end = full.len()
+    if let at = full.find("%") {
+        let digits = full[at + 1..]
+        let s = u32.parse(digits) else return none
+        scope = s
+        if digits.byte_at(0) == 43 {
+            return none
+        }
+        end = at
+    }
+    let text = full[..end]
+    var head = List<u32>()
+    var tail = List<u32>()
+    if let at = text.find("::") {
+        let rest = text[at + 2..]
+        if rest.contains("::") {
+            return none
+        }
+        if not v6_groups(text[..at], false, mut head) or not v6_groups(rest, true, mut tail) {
+            return none
+        }
+        if head.len() + tail.len() > 7 {
+            return none
+        }
+    } else {
+        if not v6_groups(text, true, mut head) or head.len() != 8 {
+            return none
+        }
+    }
+    var b: [u8; 16] = [0; 16]
+    for i in 0..head.len() {
+        b[2 * i] = u8.wrap(head[i] >> 8)
+        b[2 * i + 1] = u8.wrap(head[i])
+    }
+    let start = 8 - tail.len()
+    for i in 0..tail.len() {
+        b[2 * (start + i)] = u8.wrap(tail[i] >> 8)
+        b[2 * (start + i) + 1] = u8.wrap(tail[i])
+    }
+    return some(Ip.V6(b, scope))
+}

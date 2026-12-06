@@ -11,7 +11,9 @@
 /// PHC strings it writes, and Ed25519 signatures (CLX-379), which minisign and SSH keys are, as
 /// Python's `cryptography` signs and checks them. And ES256 signatures (CLX-406), ECDSA on P-256
 /// with SHA-256, which JWTs for Apple's push service and App Store Connect are signed with, from
-/// PKCS#8 keys such as Apple's `.p8` files, as `cryptography` signs and checks them.
+/// PKCS#8 keys such as Apple's `.p8` files, as `cryptography` signs and checks them. With them,
+/// X.509 certificates (CLX-553), self-signed or signed by an authority's key, for a TLS server,
+/// as `cryptography`'s `x509.CertificateBuilder` makes them.
 ///
 /// X25519 key exchange (CLX-411), as `cryptography`'s `X25519PrivateKey` makes it, and Noise
 /// handshakes over it, as Python's `noiseprotocol` runs them: the patterns of revision 34 of the
@@ -24,7 +26,9 @@
 module std.crypto
 
 import std.bytes.{base64, from_base64}
-import std.hash.{Algorithm, Digest, blake2b, blake2s, sha256, sha512}
+import std.hash.{Algorithm, Digest, blake2b, blake2s, sha1, sha256, sha512}
+import std.net.ip.{Ip}
+import std.time.{Timestamp}
 
 extern "C" {
     fn cx_crypto_random(p: *u8, n: usize)
@@ -1059,8 +1063,13 @@ fn der_tlv(tag: u8, content: List<u8>) -> List<u8> {
     } else if n < 0x100 {
         out.push(0x81)
         out.push(u8.wrap(n))
-    } else {
+    } else if n < 0x10000 {
         out.push(0x82)
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    } else {
+        out.push(0x83)
+        out.push(u8.wrap(n >> 16))
         out.push(u8.wrap(n >> 8))
         out.push(u8.wrap(n))
     }
@@ -1138,6 +1147,275 @@ fn pem_text(der: List<u8>, label: str) -> String {
     }
     out.push_str("-----END {label}-----\n")
     return out
+}
+
+/// A subject's or an issuer's name in an X.509 certificate, as Python's `x509.Name` holds one,
+/// with the attributes a TLS certificate uses. An empty one isn't written.
+pub struct X509Name {
+    /// `CN`, the name the certificate is for, such as `kernd`. Browsers and curl check the host
+    /// against the certificate's DNS names and IP addresses alone, never this.
+    pub common_name: String = "",
+    /// `O`, the organization.
+    pub organization: String = "",
+    /// `OU`, a unit of the organization.
+    pub organizational_unit: String = "",
+    /// `L`, the city or town.
+    pub locality: String = "",
+    /// `ST`, the state or province.
+    pub state: String = "",
+    /// `C`, the country, as its two letters in ISO 3166: `NO`.
+    pub country: String = "",
+}
+
+/// An X.509 certificate before it's signed, as Python's `x509.CertificateBuilder` makes one
+/// (CLX-553): version 3, with a subject, the time it's valid for, and the DNS names and IP
+/// addresses it's for. `sign` checks it, signs it and gives the certificate.
+pub struct X509Builder {
+    /// Who the certificate is for.
+    pub subject: X509Name,
+    /// When it starts and stops being valid, to the second, as `not_valid_before` and
+    /// `not_valid_after` set them.
+    pub not_before: Timestamp,
+    pub not_after: Timestamp,
+    /// The DNS names it's for: `kern.local`, or `*.kern.local` for every name one level below
+    /// it. ASCII, `!` to `~`, so an internationalized name is in its `xn--` form.
+    pub dns: List<String> = [],
+    /// The IP addresses it's for, IPv4 or IPv6, for a client that connects to an address rather
+    /// than a name. An IPv6 address's scope isn't part of it.
+    pub ips: List<Ip> = [],
+    /// Whether it's a certificate authority's, which signs other certificates: its basic
+    /// constraints say so, and its key usage is signing certificates and CRLs, not a TLS
+    /// server's.
+    pub ca: bool = false,
+    /// The issuer's name, for a certificate an authority's key signs: the subject of the
+    /// authority's own certificate. Without it, the issuer is the subject, as a self-signed
+    /// certificate's is.
+    pub issuer: X509Name? = none,
+    /// The subject's public key, for a certificate an authority's key signs. Without it, the
+    /// certificate is for the key that signs it.
+    pub public_key: P256PublicKey? = none,
+    /// The serial number, big-endian, which an issuer gives each certificate its own. Without it,
+    /// it's 159 random bits, as `x509.random_serial_number()` makes it.
+    pub serial: List<u8> = [],
+}
+
+impl X509Builder {
+    /// The certificate, signed with `key` with ECDSA and SHA-256, as `sign(key, hashes.SHA256())`
+    /// signs it. Panics if `not_after` is before `not_before`, either is outside the years 0 to
+    /// 9999, a DNS name isn't ASCII, a country isn't two letters, or the serial number is 0 or
+    /// takes more than 20 bytes as a DER INTEGER, RFC 5280's most.
+    @track_caller
+    pub fn sign(self, key: P256Key) -> X509Certificate {
+        let signer = key.public_key().der()
+        var subject = signer.copy()
+        if let other = self.public_key.copy() {
+            subject = other.der()
+        }
+        let tbs = self.tbs(subject, ECDSA_SHA256[..], signer)
+        return x509_signed(tbs.copy(), ECDSA_SHA256[..], key.sign_der(tbs))
+    }
+
+    // The TBSCertificate, what the issuer signs: for the subject's key `spki`, signed with
+    // `algorithm` by the key whose SubjectPublicKeyInfo is `signer`. RSA and Ed25519 keys sign
+    // through it as well once they're taken, with their own algorithm.
+    @track_caller
+    fn tbs(self, spki: List<u8>, algorithm: List<u8>, signer: List<u8>) -> List<u8> {
+        if self.not_after.unix_ms < self.not_before.unix_ms or self.not_before.date_time(0).year < 0 or self.not_after.date_time(0).year > 9999 {
+            panic("a certificate is valid from a time to a later one, in the years 0 to 9999, not from {self.not_before.iso(0)} to {self.not_after.iso(0)}")
+        }
+        check_name(self.subject)
+        if let issuer = self.issuer.copy() {
+            check_name(issuer)
+        }
+        var serial = self.serial.copy()
+        if serial.is_empty() {
+            // Zero isn't a serial number, and is drawn once in 2^159 times.
+            while serial.is_empty() or der_uint(serial.copy()) == [0x02, 0x01, 0x00] {
+                serial = random_bytes(20)
+                serial[0] &= 0x7F
+            }
+        } else if der_uint(serial.copy()) == [0x02, 0x01, 0x00] or der_uint(serial.copy()).len() > 22 {
+            panic("a certificate's serial number is above 0 and fits 20 bytes as a DER INTEGER")
+        }
+        var names = List<u8>()
+        for name in self.dns {
+            var good = not name.is_empty()
+            for i in 0..name.len() {
+                let c = name.byte_at(i)
+                good = good and c > 0x20 and c < 0x7F
+            }
+            if not good {
+                panic("a DNS name in a certificate is ASCII, an internationalized one in its xn-- form, not {name}")
+            }
+            names.extend(der_tlv(0x82, name.to_bytes()))
+        }
+        for address in self.ips {
+            let raw: List<u8> = match address {
+                Ip.V4(v4) => v4[..],
+                Ip.V6(v6, _) => v6[..],
+            }
+            names.extend(der_tlv(0x87, raw))
+        }
+
+        // Version 3, which is 2.
+        var t: List<u8> = [0xA0, 0x03, 0x02, 0x01, 0x02]
+        t.extend(der_uint(serial))
+        t.extend(algorithm)
+        let subject = name_der(self.subject.copy())
+        if let issuer = self.issuer.copy() {
+            t.extend(name_der(issuer))
+        } else {
+            t.extend(subject.copy())
+        }
+        var validity = der_time(self.not_before)
+        validity.extend(der_time(self.not_after))
+        t.extend(der_tlv(0x30, validity))
+        t.extend(subject.copy())
+        t.extend(spki.copy())
+
+        var exts = List<u8>()
+        if self.ca {
+            // cA true; digitalSignature, keyCertSign and cRLSign.
+            exts.extend(extension(BASIC_CONSTRAINTS[..], true, [0x30, 0x03, 0x01, 0x01, 0xFF]))
+            exts.extend(extension(KEY_USAGE[..], true, [0x03, 0x02, 0x01, 0x86]))
+        } else {
+            // cA false, its default, so nothing; digitalSignature, which signs TLS 1.3's
+            // handshake; and serverAuth.
+            exts.extend(extension(BASIC_CONSTRAINTS[..], true, [0x30, 0x00]))
+            exts.extend(extension(KEY_USAGE[..], true, [0x03, 0x02, 0x07, 0x80]))
+            exts.extend(extension(EXT_KEY_USAGE[..], false, SERVER_AUTH[..]))
+        }
+        if not names.is_empty() {
+            // Critical when the subject is empty, so they're all that names it (RFC 5280).
+            exts.extend(extension(SUBJECT_ALT_NAME[..], subject.len() == 2, der_tlv(0x30, names)))
+        }
+        exts.extend(extension(SUBJECT_KEY_ID[..], false, der_tlv(0x04, key_id(spki))))
+        exts.extend(extension(AUTHORITY_KEY_ID[..], false, der_tlv(0x30, der_tlv(0x80, key_id(signer)))))
+        t.extend(der_tlv(0xA3, der_tlv(0x30, exts)))
+        return der_tlv(0x30, t)
+    }
+}
+
+/// A signed X.509 certificate, as `X509Builder.sign` gives it and Python's `x509.Certificate`
+/// holds one. `std.net`'s `Certificate.from_pem(cert.pem(), key.pem())` serves it.
+pub struct X509Certificate {
+    bytes: List<u8>,
+}
+
+impl X509Certificate {
+    /// The certificate in DER, as `public_bytes(Encoding.DER)` writes it.
+    pub fn der(self) -> List<u8> {
+        return self.bytes.copy()
+    }
+
+    /// `der()` as a `-----BEGIN CERTIFICATE-----` PEM block, base64 in lines of 64, as
+    /// `public_bytes(Encoding.PEM)` and OpenSSL write it.
+    pub fn pem(self) -> String {
+        return pem_text(self.bytes.copy(), "CERTIFICATE")
+    }
+
+    /// The SHA-256 of the DER, 32 bytes, as `fingerprint(hashes.SHA256())` gives it and
+    /// `openssl x509 -fingerprint -sha256` shows it in hex: what a client that pins the
+    /// certificate compares the server's with.
+    pub fn fingerprint(self) -> List<u8> {
+        return sha256(self.bytes.copy())
+    }
+}
+
+// ecdsa-with-SHA256, 1.2.840.10045.4.3.2, as an AlgorithmIdentifier, without parameters.
+const ECDSA_SHA256: [u8; 12] = [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+
+// The certificate extensions' OBJECT IDENTIFIERs' content, 2.5.29.x.
+const BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13]
+const KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x0F]
+const EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x25]
+const SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1D, 0x11]
+const SUBJECT_KEY_ID: [u8; 3] = [0x55, 0x1D, 0x0E]
+const AUTHORITY_KEY_ID: [u8; 3] = [0x55, 0x1D, 0x23]
+
+// An extended key usage of id-kp-serverAuth, 1.3.6.1.5.5.7.3.1, alone.
+const SERVER_AUTH: [u8; 12] = [0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+// A Certificate: the TBSCertificate, the algorithm that signed it and the signature.
+fn x509_signed(tbs: List<u8>, algorithm: List<u8>, signature: List<u8>) -> X509Certificate {
+    var all = tbs.copy()
+    all.extend(algorithm)
+    var bits: List<u8> = [0]
+    bits.extend(signature)
+    all.extend(der_tlv(0x03, bits))
+    return X509Certificate { bytes: der_tlv(0x30, all) }
+}
+
+// An extension: its OBJECT IDENTIFIER, whether it's critical, and its value's DER in an OCTET
+// STRING.
+fn extension(oid: List<u8>, critical: bool, value: List<u8>) -> List<u8> {
+    var e = der_tlv(0x06, oid)
+    if critical {
+        e.extend([0x01, 0x01, 0xFF])
+    }
+    e.extend(der_tlv(0x04, value))
+    return der_tlv(0x30, e)
+}
+
+// A Name: each attribute that isn't empty as an RDN of its own, in the order OpenSSL writes
+// them, the country first, and as UTF8String but the country, which is a PrintableString.
+fn name_der(n: X509Name) -> List<u8> {
+    var rdns = rdn(6, 0x13, n.country.copy())
+    rdns.extend(rdn(8, 0x0C, n.state.copy()))
+    rdns.extend(rdn(7, 0x0C, n.locality.copy()))
+    rdns.extend(rdn(10, 0x0C, n.organization.copy()))
+    rdns.extend(rdn(11, 0x0C, n.organizational_unit.copy()))
+    rdns.extend(rdn(3, 0x0C, n.common_name.copy()))
+    return der_tlv(0x30, rdns)
+}
+
+// The attribute 2.5.4.`kind` with its value as an RDN, or nothing for an empty value.
+fn rdn(kind: u8, tag: u8, value: String) -> List<u8> {
+    if value.is_empty() {
+        return List<u8>()
+    }
+    var atv: List<u8> = [0x06, 0x03, 0x55, 0x04, kind]
+    atv.extend(der_tlv(tag, value.to_bytes()))
+    return der_tlv(0x31, der_tlv(0x30, atv))
+}
+
+@track_caller
+fn check_name(n: X509Name) {
+    let c = n.country.copy()
+    var good = c.is_empty() or c.len() == 2
+    for i in 0..c.len() {
+        let b = c.byte_at(i) | 0x20
+        good = good and b >= 97 and b <= 122
+    }
+    if not good {
+        panic("a certificate's country is two letters, as ISO 3166 gives them, not {c}")
+    }
+}
+
+// A time as RFC 5280 has a certificate hold it, in UTC to the second: a UTCTime with two digits
+// of the year from 1950 to 2049, and a GeneralizedTime with four outside them.
+fn der_time(t: Timestamp) -> List<u8> {
+    let d = t.date_time(0)
+    let rest = "{d.month:02}{d.day:02}{d.hour:02}{d.minute:02}{d.second:02}Z"
+    if d.year >= 1950 and d.year < 2050 {
+        return der_tlv(0x17, "{d.year % 100:02}{rest}".to_bytes())
+    }
+    return der_tlv(0x18, "{d.year:04}{rest}".to_bytes())
+}
+
+// The key identifier of RFC 5280's first method: the SHA-1 of the key's BIT STRING in its
+// SubjectPublicKeyInfo, without the tag, the length and the count of unused bits.
+fn key_id(spki: List<u8>) -> List<u8> {
+    var r = Der { bytes: spki.copy(), at: 0 }
+    if r.enter(0x30) != none {
+        if let algorithm = r.enter(0x30) {
+            r.at = algorithm
+            if let bits = r.enter(0x03) {
+                return sha1(spki[r.at + 1..bits])
+            }
+        }
+    }
+    panic("not a SubjectPublicKeyInfo")
 }
 
 /// ChaCha20-Poly1305, RFC 8439's authenticated encryption, as Python's `cryptography`

@@ -1,6 +1,6 @@
 ---
 title: std.crypto
-description: Random bytes from the system, AES-128 in CFB8 mode, RSA with PKCS#1 v1.5 padding and signatures - what Minecraft's online-mode login and signed chat use - and argon2id password hashing in PHC strings, Ed25519 signatures, ES256 signatures on P-256 for JWTs and Apple's push service, X25519 key exchange and Noise handshakes, and authenticated encryption with ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM, as Python's argon2-cffi, cryptography and noiseprotocol give them.
+description: Random bytes from the system, AES-128 in CFB8 mode, RSA with PKCS#1 v1.5 padding and signatures - what Minecraft's online-mode login and signed chat use - and argon2id password hashing in PHC strings, Ed25519 signatures, ES256 signatures on P-256 for JWTs and Apple's push service, X.509 certificates signed with P-256 keys, X25519 key exchange and Noise handshakes, and authenticated encryption with ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM, as Python's argon2-cffi, cryptography and noiseprotocol give them.
 ---
 
 # `std.crypto`
@@ -15,7 +15,7 @@ Each gives what Java's `Cipher`, `KeyPairGenerator` and `SecureRandom` give for 
 
 Signed chat uses RSA signatures. Mojang's key signs each player's key, and the player's key signs each of their messages. The server checks both as Java's `Signature` checks `SHA1withRSA` and `SHA256withRSA`.
 
-For everything else there are [passwords](#passwords), hashed with argon2id into the PHC strings Python's argon2-cffi writes, [Ed25519](#ed25519) signatures, which minisign and SSH keys are, as Python's `cryptography` makes and checks them, [ES256](#es256) signatures, ECDSA on P-256, which JWTs for Apple's push service and App Store Connect are signed with, [X25519](#x25519) key exchange, [Noise](#noise) handshakes, which give two sides that know each other's keys, or learn them, a connection only they can read, as Python's `noiseprotocol` runs them, and [authenticated encryption](#authenticated-encryption), ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM, for keeping secrets that only a key opens and that can't be changed unnoticed, as `cryptography` seals them.
+For everything else there are [passwords](#passwords), hashed with argon2id into the PHC strings Python's argon2-cffi writes, [Ed25519](#ed25519) signatures, which minisign and SSH keys are, as Python's `cryptography` makes and checks them, [ES256](#es256) signatures, ECDSA on P-256, which JWTs for Apple's push service and App Store Connect are signed with, [X.509 certificates](#x509-certificates), self-signed or an authority's, for a TLS server, as `cryptography`'s `x509.CertificateBuilder` makes them, [X25519](#x25519) key exchange, [Noise](#noise) handshakes, which give two sides that know each other's keys, or learn them, a connection only they can read, as Python's `noiseprotocol` runs them, and [authenticated encryption](#authenticated-encryption), ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM, for keeping secrets that only a key opens and that can't be changed unnoticed, as `cryptography` seals them.
 
 ```calx
 import std.crypto.{Cfb8, RsaKey, random_bytes}
@@ -261,6 +261,73 @@ fn main() {
 - There's no ECDH yet, and no other curve: not P-384, P-521 or secp256k1.
 - The [tests](../../tests/std/p256.calx) hold RFC 6979's test of P-256 with SHA-256, its key's public key and its signatures of "sample" and "test", byte for byte, a key OpenSSL 3.5 made, in PKCS#8 and SEC1, with its signature, then keys, points and signatures that aren't. [Those of Wycheproof](../../tests/std/p256_wycheproof.calx) hold all of its ECDSA P-256 SHA-256 vectors, 484 signatures in DER and 262 as r then s under 225 keys, each valid one taken and each invalid one refused, as it says.
 - Checked wider than the tests: for 300 random keys and messages of up to 765 bytes, OpenSSL 3.5 verified every signature `sign_der` made, and its own RFC 6979 signatures, from `pkeyutl -pkeyopt nonce-type:1`, were the same bytes. 300 keys from `openssl genpkey` read in PKCS#8, in SEC1 from `openssl ec`, and in SEC1's DER, all to the same number; `der` wrote each back as the bytes `openssl pkcs8 -topk8` gave, and each of OpenSSL's signatures with them verified, and didn't with a byte added to its message.
+
+## X.509 certificates
+
+`X509Builder` makes X.509 certificates, as Python's `cryptography` makes them with `x509.CertificateBuilder` (CLX-553): a self-signed one for a server on a LAN whose clients trust or pin it, or an authority's and the certificates its key signs. A P-256 key signs them, with ECDSA and SHA-256, and [`std.net`'s `Certificate`](net.md#tls) serves them with that key.
+
+```calx
+import std.bytes.{from_hex, hex}
+import std.crypto.{P256Key, X509Builder, X509Name}
+import std.net.{Certificate, Ip}
+import std.time.{Timestamp}
+
+fn main() {
+    // A fixed key, times and serial number, so the certificate is the same each time.
+    let key = P256Key.from_scalar(from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")!)!
+    let cert = X509Builder {
+        subject: X509Name { common_name: "kernd" },
+        not_before: Timestamp { unix_ms: 1796515200000 },    // 2026-12-06
+        not_after: Timestamp { unix_ms: 1867795200000 },    // 825 days later
+        dns: ["kern.local"],
+        ips: [Ip.parse("192.168.1.20")!],
+        serial: [1],
+    }.sign(key)
+    println(cert.pem().lines()[0])    // out: -----BEGIN CERTIFICATE-----
+    println(hex(cert.fingerprint()))    // out: 096eccc0fde50dd196299e03a6ad9e3e998939bc0869943694a857cc02fe9a2a
+
+    // std.net serves it with its key.
+    _ = Certificate.from_pem(cert.pem(), key.pem())!
+}
+```
+
+A server that makes its certificate on its first start keeps it and its key in files, and gives clients the certificate, or its fingerprint for them to pin:
+
+```
+let now = unsafe { Timestamp.now() }
+let key = P256Key.generate()
+let cert = X509Builder {
+    subject: X509Name { common_name: "kernd" },
+    not_before: now,
+    not_after: Timestamp { unix_ms: now.unix_ms + 825 * 86400000 },
+    dns: ["kern.local"],
+    ips: [lan_ip],
+}.sign(key)
+write_text("cert.pem", cert.pem())!
+write_text("key.pem", key.pem())!
+var server = Server.listen_https(8443, Certificate.load("cert.pem", "key.pem")!, "")!
+```
+
+| Item | Gives |
+| --- | --- |
+| `X509Builder { subject: X509Name, not_before: Timestamp, not_after: Timestamp, ... }` | A certificate before it's signed: who it's for, and when it's valid, to the second. The fields below have defaults |
+| `dns: List<String>` | The DNS names it's for, `kern.local`, or `*.kern.local` for every name one level below. ASCII, so an internationalized name is in its `xn--` form |
+| `ips: List<Ip>` | The IP addresses it's for, IPv4 or IPv6, [`std.net`'s `Ip`](net.md) |
+| `ca: bool` | Whether it's a certificate authority's, which signs other certificates. `false` |
+| `issuer: X509Name?` | The issuer's name, for a certificate an authority's key signs: the subject of the authority's certificate. Without it, the issuer is the subject |
+| `public_key: P256PublicKey?` | The subject's key, for a certificate an authority's key signs. Without it, the certificate is for the key that signs it |
+| `serial: List<u8>` | The serial number, big-endian. Without it, 159 random bits, as `x509.random_serial_number()` makes it |
+| `b.sign(key: P256Key) -> X509Certificate` | The certificate, signed with ECDSA and SHA-256, as `builder.sign(key, hashes.SHA256())`. Panics if `not_after` is before `not_before`, either is outside the years 0 to 9999, a DNS name isn't ASCII, a country isn't two letters, or the serial number is 0 or takes more than 20 bytes |
+| `X509Name { common_name, organization, organizational_unit, locality, state, country }` | A subject's or an issuer's name, as `x509.Name` holds its `CN`, `O`, `OU`, `L`, `ST` and `C`. Each is a `String`, `""` unless it's given, and an empty one isn't written. The country is two letters |
+| `c.der() -> List<u8>`, `c.pem() -> String` | The certificate in DER, and as a `-----BEGIN CERTIFICATE-----` block, as `public_bytes(Encoding.DER)` and `public_bytes(Encoding.PEM)` write it |
+| `c.fingerprint() -> List<u8>` | The SHA-256 of the DER, 32 bytes, as `fingerprint(hashes.SHA256())` gives it and `openssl x509 -fingerprint -sha256` shows it, for a client that pins the certificate |
+
+- **What's in it.** Version 3, with the extensions a TLS server's certificate has, as `openssl req -x509` and `mkcert` write them: basic constraints, critical, and key usage, critical, digitalSignature for a server's and digitalSignature, keyCertSign and cRLSign for an authority's; serverAuth as the extended key usage of a server's; the DNS names and IP addresses as subject alternative names, critical if the subject is empty; and key identifiers for the subject's key and the issuer's, the SHA-1 of each, RFC 5280's first method. Names are UTF8String, but the country, which is PrintableString. Times are UTCTime from 1950 to 2049 and GeneralizedTime outside them.
+- **Clients check the host against the DNS names and IP addresses**, never the common name, so a certificate a browser or curl takes has the name or address they connect to among them.
+- **Trusting it.** A client trusts a self-signed certificate it's told to, such as `curl --cacert cert.pem`, or one whose authority's certificate it's told to. Apple's systems take a server's certificate only if it's valid for 825 days or fewer. A client that pins the certificate compares the server's fingerprint with the one it was given, and one that pins its key, as `curl --pinnedpubkey sha256//...` does, the SHA-256 of the key's `der()`, in base64.
+- **`std.http`** checks a server's certificate against the system's roots only, so it refuses a self-signed one with `Tls`.
+- Only a P-256 key signs them for now. RSA and Ed25519 keys can follow: the certificate is built for the key's own algorithm and public key.
+- The [tests](../../tests/std/x509.calx) hold a certificate made from a fixed key, byte for byte as OpenSSL 4.1 read it, serve a self-signed certificate and a chain from an authority with `listen_https` and `listen_tls`, and have curl take each, where it's installed, with the certificate or the authority, and with the key pinned. Checked wider than the tests: OpenSSL 4.1's `openssl verify -x509_strict -purpose sslserver` took a self-signed certificate and an authority's chain, and their host names and IPv4 and IPv6 addresses, and refused another host.
 
 ## X25519
 

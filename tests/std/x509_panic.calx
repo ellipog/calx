@@ -1,0 +1,12 @@
+// A certificate's DNS names are ASCII, an internationalized one in its xn-- form.
+
+import std.crypto.{P256Key, X509Builder, X509Name}
+import std.time.{Timestamp}
+
+fn main() {
+    let key = P256Key.generate()
+    let names: List<String> = ["xn--bcher-kva.example"]
+    let idn = X509Builder { subject: X509Name { common_name: "a" }, not_before: Timestamp { unix_ms: 0 }, not_after: Timestamp { unix_ms: 0 }, dns: names }.sign(key)
+    println("{idn.der().len() > 0}")    // out: true
+    _ = X509Builder { subject: X509Name { common_name: "a" }, not_before: Timestamp { unix_ms: 0 }, not_after: Timestamp { unix_ms: 0 }, dns: ["bücher.example"] }.sign(key)    // panic: a DNS name in a certificate is ASCII, an internationalized one in its xn-- form, not bücher.example
+}
