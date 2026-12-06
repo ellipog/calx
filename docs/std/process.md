@@ -624,9 +624,7 @@ fn main() {
         spin = spin ^ (i * 2654435761)
     }
     let after = unsafe { machine_cpu() }
-    let busy = f64.nearest(after.busy_ns - before.busy_ns)
-    let all = busy + f64.nearest(after.idle_ns - before.idle_ns)
-    let share = if all > 0.0 { busy / all } else { 0.0 }
+    let share = after.busy_since(before)
     println("{share >= 0.0 and share <= 1.0} {spin != 1}")    // out: true true
 }
 ```
@@ -636,11 +634,44 @@ fn main() {
 | `set_affinity(cpus: List<u32>) ! ProcessError` | Keeps this program to these processors, numbered from 0 as the system numbers them, and so the programs it starts after. Panics if the list is empty |
 | `set_full_speed()` | Takes this program out of Windows' power throttling, as `c.full_speed()` does a program it starts, and does nothing elsewhere |
 | `unsafe machine_cpu() -> MachineCpu` | The CPU time of the whole machine since it started, summed over its processors: `busy_ns`, spent running anything, and `idle_ns`, spent idle |
+| `after.busy_since(before: MachineCpu) -> f64` | The share of the time between two readings that the machine's processors were busy, from 0 to 1, as Python's `psutil.cpu_percent()` gives it over 100 |
 
 - **Which processors are which** is the system's numbering. Windows numbers a core's two threads next to each other, so on the i9-13900K 0, 2, 4 and on to 14 is one thread on each performance core. Linux often does too, but not always: `lscpu --extended` shows which are which.
 - **Processors the machine doesn't have** give `BadArgument`, and nothing changes. On Windows they're those of the program's processor group, up to 64. On Linux, a container that allows only some of them keeps the program to those it allows, and it's `BadArgument` only if it allows none.
 - **macOS can't pin a program to processors**: there `set_affinity` and a command with `affinity` give `BadArgument`, saying so. It runs where the system puts it, and `full_speed` does nothing, as on Linux.
-- **The share busy** over a stretch is the change in `busy_ns` over the change in both. A program's own work counts in it, so take its `cpu_time()` out to see what else was running. Under WSL, `machine_cpu` sees only the Linux system's processes, not Windows'. Windows adds to the times at each tick of its clock, as with `cpu_time()`.
+- **The share busy** over a stretch is the change in `busy_ns` over the change in both, which `busy_since` gives. A program's own work counts in it, so take its `cpu_time()` out to see what else was running. Under WSL, `machine_cpu` sees only the Linux system's processes, not Windows'. Windows adds to the times at each tick of its clock, as with `cpu_time()`.
 - **`machine_cpu` is `unsafe`** for the reason `cpu_time` is, and gives zeros where the system can't say. Setting affinity isn't: it changes where the program runs, not what it computes.
+
+## The machine
+
+These read the whole machine's memory, processors and how long it has been up, as Python's `psutil` does (CLX-378). A volume's size, use and free space is [`std.fs`](fs.md#room-on-the-disk)'s `disk_usage`, as Python's `shutil.disk_usage`.
+
+```calx
+import std.fs
+import std.process.{machine_memory, machine_processors, uptime_ns, boot_time}
+import std.time.{Timestamp}
+
+fn main() {
+    unsafe {
+        let m = machine_memory()
+        println("{m.available <= m.total} {machine_processors() >= 1}")    // out: true true
+        let up_s = uptime_ns() / 1000000000
+        println("{boot_time().unix_ms < Timestamp.now().unix_ms} {up_s >= 0}")    // out: true true
+        let disk = fs.disk_usage(".")!
+        println("{disk.available <= disk.total}")    // out: true
+    }
+}
+```
+
+| Function | Gives |
+| --- | --- |
+| `unsafe machine_memory() -> MachineMemory` | The machine's RAM, `total`, and how much programs can still have without the system swapping, `available`: what's free and what it gives back as it's needed, as caches, as `psutil.virtual_memory()` counts it |
+| `unsafe machine_processors() -> u32` | The processors the machine has, each core's threads counted, as `psutil.cpu_count()` counts them, whichever this process may run on |
+| `unsafe uptime_ns() -> u64` | The nanoseconds since the machine started, the time it was asleep counted |
+| `unsafe boot_time() -> Timestamp` | When the machine started, as `psutil.boot_time()` says |
+
+- **Memory** is `GlobalMemoryStatusEx`'s on Windows, `/proc/meminfo`'s `MemTotal` and `MemAvailable` on Linux, the kernel's own estimate, and on macOS `hw.memsize` and the pages free and inactive, as psutil adds them. In a container it's the machine's: what this program may use is `memory_limit()`.
+- **The start** is `/proc/stat`'s `btime` on Linux, to the second, `kern.boottime` on macOS, and on Windows the clock less `GetTickCount64`, which can move by a millisecond or so from one call to the next. Setting the clock moves it on Linux and Windows. The uptime is `CLOCK_BOOTTIME` on Linux, the monotonic clock on macOS and `GetTickCount64` on Windows.
+- **They're `unsafe`**, as `machine_cpu` is: each changes as programs run, or with the machine. Each gives 0 where the system can't say.
 
 `std.process` is written in Calx over the runtime: [std/process.calx](../../std/process.calx), and [runtime/calx_proc.c](../../runtime/calx_proc.c), which starts programs and reads and writes their pipes.
