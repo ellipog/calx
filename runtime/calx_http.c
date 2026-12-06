@@ -57,6 +57,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -91,7 +92,7 @@ static void once(cx_u32* state, void (*init)(void)) {
 }
 
 /* What went wrong, as std.http's Error numbers it. */
-enum { E_OK, E_BAD_URL, E_RESOLVE, E_CONNECT, E_TLS, E_TIMEOUT, E_PROTOCOL, E_TOO_LONG, E_UNAVAILABLE, E_OS, E_CONNECT_TIMEOUT };
+enum { E_OK, E_BAD_URL, E_RESOLVE, E_CONNECT, E_TLS, E_TIMEOUT, E_PROTOCOL, E_TOO_LONG, E_UNAVAILABLE, E_OS, E_CONNECT_TIMEOUT, E_FILE };
 
 /* The HTTP a request asks for, as std.http's Version numbers it (CLX-383): HTTP/1.1; HTTP/2 if the
  * server offers it in the TLS handshake's ALPN, else HTTP/1.1; or HTTP/2 and nothing else, with
@@ -149,6 +150,18 @@ typedef struct request {
     cx_u32 connect_ms, read_ms;
     int connected;
     cx_u64 last_io;
+    /* A download to a file (CLX-356): the file's path, or NULL. `offset` is how long the file was
+     * when it's resumed, asked for from there with Range. `file_state` is 0 until the response's
+     * status is known, then 1 if its body goes to the file, from `file_base`, `written` bytes so
+     * far, or 2 if it doesn't, being neither 200 nor 206. */
+    char* to_path;
+    cx_u64 offset, file_base, written;
+    int file_state;
+#ifdef _WIN32
+    HANDLE file;
+#else
+    int file;
+#endif
     int error;
     cx_i32 code;
     cx_u32 status;
@@ -320,8 +333,15 @@ static void stream_add(request* r, const void* p, size_t n) {
     request_tell(r);
 }
 
+/* A download's file (CLX-356), below the requests over local sockets: whether its body goes to the
+ * file, which is opened once its status is known; some of its body; and its end, which closes it. */
+static int file_open(request* r, cx_u32 status);
+static int body_take(request* r, const void* p, size_t n);
+static void file_end(request* r);
+
 static void request_free(request* r) {
-    free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body);
+    file_end(r);
+    free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body), free(r->to_path);
     free(r->raw.p), free(r->lines.p), free(r->reason.p), free(r->data.p), free(r->taken.p);
 #ifndef _WIN32
     if (r->stream) {
@@ -553,13 +573,35 @@ static cx_u64 content_length(const bytes* raw) {
 }
 
 /* Says how much of the body has come, for a progress bar: with the Content-Length the first
- * time, which for a HEAD is the length a GET would give, not this body's. */
+ * time, which for a HEAD is the length a GET would give, not this body's. A download that's
+ * resumed counts what its file had too (CLX-356). */
 static void note_progress(request* r) {
     if (!r->sized) {
         r->sized = 1;
-        if (!r->is_head) __atomic_store_n(&r->expected, content_length(&r->raw), __ATOMIC_RELAXED);
+        cx_u64 length = content_length(&r->raw);
+        if (length && r->file_state == 1) length += r->file_base;
+        if (!r->is_head) __atomic_store_n(&r->expected, length, __ATOMIC_RELAXED);
     }
-    __atomic_store_n(&r->received, (cx_u64)r->data.len, __ATOMIC_RELAXED);
+    cx_u64 got = r->file_state == 1 ? r->file_base + r->written : (cx_u64)r->data.len;
+    __atomic_store_n(&r->received, got, __ATOMIC_RELAXED);
+}
+
+/* The value of the header `name` in the head `raw`, or NULL, and its length in `*len`. */
+static const char* head_value(const bytes* raw, const char* name, size_t* len) {
+    size_t k = strlen(name), i = 0;
+    while (i < raw->len) {
+        size_t s = i;
+        while (i < raw->len && raw->p[i] != '\n') i++;
+        if (i - s > k && starts_ci(raw->p + s, i - s, name) && raw->p[s + k] == ':') {
+            size_t v = s + k + 1, e = i;
+            while (v < e && (raw->p[v] == ' ' || raw->p[v] == '\t')) v++;
+            while (e > v && (raw->p[e - 1] == '\r' || raw->p[e - 1] == ' ' || raw->p[e - 1] == '\t')) e--;
+            *len = e - v;
+            return raw->p + v;
+        }
+        i++;
+    }
+    return NULL;
 }
 
 /* The header lines from `raw` as "name:value\r\n" in UTF-8: the status line dropped, each value
@@ -965,6 +1007,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         free(w);
     }
     if (!tidy_headers(r, 0)) cx_panic_capacity();
+    if ((r->error = file_open(r, r->status)) != 0) goto done;
     note_progress(r);
     if (r->stream) {
         /* The timeout was for the headers. The body comes for as long as the server sends it,
@@ -1004,6 +1047,15 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         }
         ms = read_left(r, deadline);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
+        if (r->to_path) {
+            /* To the file, through a buffer that's used again (CLX-356). */
+            char chunk[65536];
+            DWORD got = 0;
+            if (!WinHttpReadData(q, chunk, (DWORD)sizeof chunk, &got)) goto failed;
+            if (got == 0) break;
+            if ((r->error = body_take(r, chunk, got)) != 0) break;
+            continue;
+        }
         size_t want = r->limit - r->data.len + 1;
         if (want > 65536) want = 65536;
         if (!grow(&r->data, want)) cx_panic_capacity();
@@ -1088,6 +1140,7 @@ static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
 
 static void transfer_done(request* r) {
+    file_end(r);
     pthread_mutex_lock(&done_lock);
     __atomic_store_n(&r->state, 1, __ATOMIC_SEQ_CST);
     if (r->stream) stream_tell(r);
@@ -1170,6 +1223,12 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
         }
         long long length = response.expectedContentLength;
         r->sized = 1;
+        int e = file_open(r, r->status);
+        if (e) {
+            task_fail(task, r, e);
+        } else if (r->file_state == 1 && length >= 0) {
+            length += (long long)r->file_base;
+        }
         __atomic_store_n(&r->expected, length >= 0 && !r->is_head ? (cx_u64)length + 1 : 0, __ATOMIC_RELAXED);
         if (r->stream) {
             /* URLSession says which HTTP it was only in the task's metrics, once it's done. */
@@ -1190,6 +1249,15 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
         [data enumerateByteRangesUsingBlock:^(const void* bytes_at, NSRange range, BOOL* stop) {
             stream_add(r, bytes_at, range.length);
         }];
+        return;
+    }
+    if (r->to_path) {
+        __block int failed = 0;
+        [data enumerateByteRangesUsingBlock:^(const void* bytes_at, NSRange range, BOOL* stop) {
+            failed = body_take(r, bytes_at, range.length);
+            if (failed) *stop = YES;
+        }];
+        if (failed) task_fail(task, r, failed);
         return;
     }
     __block int too_long = 0;
@@ -1588,6 +1656,13 @@ static size_t on_body(char* p, size_t size, size_t n, void* user) {
     size_t k = size * n;
     if (r->read_ms) r->last_io = now_ms();
     if (r->stream) return stream_body(r, p, k);
+    if (r->to_path) {
+        /* libcurl gives no body of a redirect it follows, so this is the response's. */
+        r->status = raw_status(&r->raw);
+        int e = body_take(r, p, k);
+        if (e) r->error = e;
+        return e ? 0 : k;
+    }
     if (r->data.len + k > r->limit) {
         r->error = E_TOO_LONG;
         return 0;
@@ -1743,6 +1818,9 @@ static void curl_end(request* r, void* h, int e) {
         r->times[T_TOTAL] = curl_time(h, I_TOTAL_T, I_TOTAL);
         set_reason(r, 1);
         if (!tidy_headers(r, 1)) cx_panic_capacity();
+        /* A body that's empty gave on_body nothing, so its Content-Length is taken here, as
+         * WinHTTP's is: 0 is a total, not one that isn't known. */
+        if (!r->sized) note_progress(r);
     }
     curl.easy_cleanup(h);
     curl.slist_free_all(r->list);
@@ -1798,6 +1876,7 @@ static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
 
 static void transfer_done(request* r) {
+    file_end(r);
     pthread_mutex_lock(&done_lock);
     __atomic_store_n(&r->state, 1, __ATOMIC_SEQ_CST);
     if (r->stream) stream_tell(r);
@@ -2293,28 +2372,11 @@ static int l_body(request* r, const char* p, size_t n) {
         stream_add(r, p, n);
         return 0;
     }
+    if (r->to_path) return body_take(r, p, n);
     if (r->data.len + n > r->limit) return E_TOO_LONG;
     if (!add(&r->data, p, n)) cx_panic_capacity();
     note_progress(r);
     return 0;
-}
-
-/* The value of the header `name` in the head `raw`, or NULL, and its length in `*len`. */
-static const char* head_value(const bytes* raw, const char* name, size_t* len) {
-    size_t k = strlen(name), i = 0;
-    while (i < raw->len) {
-        size_t s = i;
-        while (i < raw->len && raw->p[i] != '\n') i++;
-        if (i - s > k && starts_ci(raw->p + s, i - s, name) && raw->p[s + k] == ':') {
-            size_t v = s + k + 1, e = i;
-            while (v < e && (raw->p[v] == ' ' || raw->p[v] == '\t')) v++;
-            while (e > v && (raw->p[e - 1] == '\r' || raw->p[e - 1] == ' ' || raw->p[e - 1] == '\t')) e--;
-            *len = e - v;
-            return raw->p + v;
-        }
-        i++;
-    }
-    return NULL;
 }
 
 static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
@@ -2371,6 +2433,10 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
     set_reason(r, 1);
     if (!tidy_headers(r, 1)) cx_panic_capacity();
     r->times[T_FIRST_BYTE] = (now_ms() - t0) * 1000000;
+    if ((e = file_open(r, r->status)) != 0) {
+        free(b);
+        return e;
+    }
     note_progress(r);
     if (r->stream) {
         stream_head(r);
@@ -2498,6 +2564,124 @@ static void local_cancel(request* r) {
 
 #endif
 
+/* --- downloads to a file (CLX-356) --------------------------------------------------------- *
+ *
+ * A GET whose body goes to a file as it comes, rather than into memory. The file is opened once
+ * the response's status is known: a 200 writes it from the start, and a 206, the answer to a
+ * resumed download's Range, from where it ended, once its Content-Range says it starts there. Any
+ * other status leaves the file alone, and up to FILE_KEEP bytes of its body are kept, so the
+ * program can see what the server said. */
+
+#define FILE_KEEP ((size_t)1 << 20)
+
+/* How long the file at `path` is, or 0 if there's none. */
+static cx_u64 file_size(const char* path) {
+#ifdef _WIN32
+    wchar_t* w = widen(path);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &a);
+    free(w);
+    if (!ok || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return (cx_u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+#else
+    struct stat s;
+    if (stat(path, &s) != 0 || !S_ISREG(s.st_mode)) return 0;
+    return (cx_u64)s.st_size;
+#endif
+}
+
+static int file_open(request* r, cx_u32 status) {
+    if (!r->to_path || r->file_state) return 0;
+    if (status != 200 && status != 206) {
+        r->file_state = 2;
+        return 0;
+    }
+    cx_u64 at = 0;
+    if (status == 206) {
+        /* "bytes START-END/LENGTH", whose START must be where the file ends. */
+        size_t n = 0, i = 6;
+        const char* v = head_value(&r->raw, "content-range", &n);
+        int digits = 0;
+        if (v && n > 6 && starts_ci(v, n, "bytes ")) {
+            for (; i < n && v[i] >= '0' && v[i] <= '9' && digits < 19; i++, digits++) at = at * 10 + (cx_u64)(v[i] - '0');
+        }
+        if (!digits || i >= n || v[i] != '-' || at != r->offset) return E_PROTOCOL;
+    }
+#ifdef _WIN32
+    wchar_t* w = widen(r->to_path);
+    HANDLE f = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ, NULL, at ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    LARGE_INTEGER to;
+    to.QuadPart = (LONGLONG)at;
+    if (f == INVALID_HANDLE_VALUE || !SetFilePointerEx(f, to, NULL, FILE_BEGIN) || !SetEndOfFile(f)) {
+        r->code = (cx_i32)GetLastError();
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        return E_FILE;
+    }
+#else
+    int f = open(r->to_path, O_WRONLY | O_CREAT | O_CLOEXEC | (at ? 0 : O_TRUNC), 0666);
+    if (f < 0 || (at && (ftruncate(f, (off_t)at) != 0 || lseek(f, (off_t)at, SEEK_SET) < 0))) {
+        r->code = errno;
+        if (f >= 0) close(f);
+        return E_FILE;
+    }
+#endif
+    r->file = f;
+    r->file_state = 1;
+    r->file_base = at;
+    return 0;
+}
+
+/* Some of a download's body, `r->status` being its response's: to the file, or kept, up to
+ * FILE_KEEP, if it isn't the file's. 0, or the error. */
+static int body_take(request* r, const void* p, size_t n) {
+    int e = file_open(r, r->status);
+    if (e) return e;
+    if (r->file_state == 1) {
+        const char* at = p;
+        size_t left = n;
+        while (left) {
+#ifdef _WIN32
+            DWORD put = 0;
+            if (!WriteFile(r->file, at, left > 0x40000000 ? 0x40000000 : (DWORD)left, &put, NULL)) {
+                r->code = (cx_i32)GetLastError();
+                return E_FILE;
+            }
+#else
+            ssize_t put = write(r->file, at, left);
+            if (put < 0 && errno == EINTR) continue;
+            if (put < 0) {
+                r->code = errno;
+                return E_FILE;
+            }
+#endif
+            at += put, left -= (size_t)put;
+        }
+        r->written += n;
+    } else {
+        if (r->data.len >= FILE_KEEP) return 0;
+        if (n > FILE_KEEP - r->data.len) n = FILE_KEEP - r->data.len;
+        if (!add(&r->data, p, n)) cx_panic_capacity();
+    }
+    note_progress(r);
+    return 0;
+}
+
+/* Ends a download: a 200 or 206 with no body makes its file too, and the file is closed. */
+static void file_end(request* r) {
+    if (!r->to_path) return;
+    if (!r->error && !r->file_state) r->error = file_open(r, r->status);
+    if (r->file_state == 1) {
+#ifdef _WIN32
+        if (r->file != INVALID_HANDLE_VALUE) CloseHandle(r->file);
+        r->file = INVALID_HANDLE_VALUE;
+#else
+        if (r->file >= 0) close(r->file);
+        r->file = -1;
+#endif
+    }
+}
+
 /* --- the calls std.http makes -------------------------------------------------------------- */
 
 static void finish(request* r) {
@@ -2506,6 +2690,7 @@ static void finish(request* r) {
     else
 #endif
         run(r);
+    file_end(r);
     __atomic_store_n(&r->state, 1, __ATOMIC_SEQ_CST);
     if (r->stream) stream_tell(r);
     else request_tell(r);
@@ -2525,13 +2710,20 @@ static void* thread_main(void* p) {
 
 /* Starts a request with the method and the body, which a GET or a HEAD doesn't send. `method` is
  * a token and `head` the caller's header lines, each ending in "\r\n", which std.http has checked.
- * A stream's body is read as it comes. It follows up to `follow` redirects, and with 0, none. */
+ * A stream's body is read as it comes. It follows up to `follow` redirects, and with 0, none. With
+ * `to_path`, the body goes to that file, and with `resume`, from where the file ends, asked for with
+ * Range (CLX-356). */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                    cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
+                    cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, const cx_u8* to_path, cx_usize to_len, int resume) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
+#ifdef _WIN32
+    r->file = INVALID_HANDLE_VALUE;
+#else
+    r->file = -1;
+#endif
     r->stream = stream;
     if (stream) stream_init(r);
     r->method = dup_text((const char*)method, method_len);
@@ -2546,6 +2738,20 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->read_ms = read_ms;
     r->limit = limit;
     r->head = dup_text((const char*)head, head_len);
+    if (to_path) {
+        r->to_path = dup_text((const char*)to_path, to_len);
+        r->offset = resume ? file_size(r->to_path) : 0;
+        if (r->offset) {
+            char range[64];
+            int n = snprintf(range, sizeof range, "Range: bytes=%llu-\r\n", (unsigned long long)r->offset);
+            char* more = malloc(head_len + (size_t)n + 1);
+            if (!more) cx_panic_capacity();
+            memcpy(more, r->head, head_len);
+            memcpy(more + head_len, range, (size_t)n + 1);
+            free(r->head);
+            r->head = more;
+        }
+    }
     if (body_len) {
         r->body = malloc(body_len);
         if (!r->body) cx_panic_capacity();
@@ -2613,7 +2819,15 @@ cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url,
                      cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
                      cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
     return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow, connect_ms,
-                 read_ms);
+                 read_ms, NULL, 0, 0);
+}
+
+/* Starts a GET whose body goes to the file at `path` as it comes, from where the file ends with
+ * `resume` (CLX-356). */
+cx_u64 cx_http_download(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path, cx_usize path_len,
+                        cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
+    return begin(0, (const cx_u8*)"GET", 3, url, url_len, head, head_len, NULL, 0, timeout_ms, (cx_usize)-1, version, follow, connect_ms,
+                 read_ms, path, path_len, resume != 0);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -2624,7 +2838,7 @@ cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, 
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow,
                     cx_u32 connect_ms) {
     return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow,
-                 connect_ms, 0);
+                 connect_ms, 0, NULL, 0, 0);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it

@@ -1183,6 +1183,12 @@ CX_FN(void, cx_net_release, (cx_u64 h));
 CX_FN(cx_u64, cx_http_start, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                               cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
                               cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms));
+/* A GET whose body goes to the file at `path` as it comes, for a 200 or a 206, and with `resume`
+ * from where the file ends, asked for with Range (CLX-356). A file that can't be written fails it
+ * with error 11 and the system's code. */
+CX_FN(cx_u64, cx_http_download, (const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path,
+                                 cx_usize path_len, cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms,
+                                 cx_u32 read_ms));
 /* The HTTP the response came in: 10, 11 or 20. */
 CX_FN(cx_u32, cx_http_version, (cx_u64 h));
 /* Its times in nanoseconds, resolve, connect, TLS, first byte and total, then 1 if it went over a

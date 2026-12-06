@@ -1,0 +1,163 @@
+// std.http's downloads to a file (CLX-356), against a server in the same program, over TCP and a
+// local socket: the body written as it comes, resuming from where a file ends with Range, a server
+// that answers a range with the whole file, a file that's whole already, a status that leaves the
+// file alone, a 206 that starts somewhere else, and a file that can't be written.
+import std.fs.{exists, read, remove_dir_all, temp_dir, write}
+import std.http.{Request, get_to_file}
+import std.net.{Event, Net}
+
+const SIZE: usize = 300000
+
+fn content() -> List<u8> {
+    var out = List<u8>()
+    for i in 0..SIZE {
+        out.push(u8.wrap(i * 7 + i / 251))
+    }
+    return out
+}
+
+// The value of the request's Range header, `bytes=N-`, as N, if it has one.
+fn range_start(head: String) -> usize? {
+    let lower = head.to_lower_root()
+    let at = lower.find("\r\nrange: bytes=") else return none
+    let rest = lower[at + 15..]
+    let dash = rest.find("-") else return none
+    return usize.parse(rest[..dash])
+}
+
+// The answer to a request's head.
+fn answer(head: String, whole: List<u8>) -> List<u8> {
+    let first = head.find(" ") ?? 0
+    let rest = head[first + 1..]
+    let path = rest[..rest.find(" ") ?? rest.len()]
+    let from = range_start(head)
+    if path == "/missing" {
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone".to_bytes()
+    }
+    if path == "/empty" {
+        return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_bytes()
+    }
+    var out = List<u8>()
+    if path == "/ranges" and from != none {
+        let start = from ?? 0
+        if start >= whole.len() {
+            return "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{whole.len()}\r\nContent-Length: 0\r\n\r\n".to_bytes()
+        }
+        out.extend("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{whole.len() - 1}/{whole.len()}\r\nContent-Length: {whole.len() - start}\r\n\r\n".to_bytes())
+        out.extend(whole[start..])
+        return out
+    }
+    if path == "/elsewhere" and from != none {
+        out.extend("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/{whole.len()}\r\nContent-Length: 10\r\n\r\n".to_bytes())
+        out.extend(whole[..10])
+        return out
+    }
+    // `/ranges` without a Range, and `/whole`, which doesn't take them.
+    out.extend("HTTP/1.1 200 OK\r\nContent-Length: {whole.len()}\r\n\r\n".to_bytes())
+    out.extend(whole.copy())
+    return out
+}
+
+// Serves until `r` finishes, and says what it gave: the status and body, or the error, and how far
+// `progress` said it had come.
+fn run(net: Net, r: mut Request, whole: List<u8>) -> String {
+    var events = List<Event>()
+    while not r.done() {
+        net.poll(10, mut events)
+        for e in events {
+            if let Received(c) = e {
+                var got = List<u8>()
+                _ = net.read(c, mut got)
+                let text = String.from_utf8(got) ?? String()
+                if text.contains("\r\n\r\n") {
+                    net.write(c, answer(text, whole))
+                    net.close(c)
+                }
+            }
+        }
+    }
+    let p = r.progress()
+    let total = match p.total {
+        some(n) => "{n}",
+        none => String("?"),
+    }
+    return match r.wait() {
+        ok(resp) => "{resp.status} body={String.from_utf8(resp.body) ?? "bad"} progress={p.received}/{total}",
+        err(e) => "{e}",
+    }
+}
+
+// Whether the file at `path` holds `want`, or what it holds.
+fn holds(path: String, want: List<u8>) -> String {
+    if not exists(path.copy()) {
+        return String("no file")
+    }
+    let got = read(path)!
+    if got == want {
+        return String("whole")
+    }
+    return "{got.len()} bytes"
+}
+
+fn main() {
+    let whole = content()
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let base = "http://127.0.0.1:{port}"
+    let dir = temp_dir()!
+    let path = "{dir}/video.bin"
+
+    // The body, written as it comes.
+    var r = get_to_file("{base}/ranges", [], path.copy(), 10000)
+    println(run(net, mut r, whole))    // out: 200 body= progress=300000/300000
+    println(holds(path.copy(), whole))    // out: whole
+
+    // Resumed from where a partial file ends: the server's 206 goes after it, and progress
+    // counts the file's bytes too.
+    write(path.copy(), whole[..100000])!
+    r = get_to_file("{base}/ranges", [], path.copy(), 10000, resume: true)
+    println(run(net, mut r, whole))    // out: 206 body= progress=300000/300000
+    println(holds(path.copy(), whole))    // out: whole
+
+    // A file that's whole already: the server can't give what's after it.
+    r = get_to_file("{base}/ranges", [], path.copy(), 10000, resume: true)
+    println(run(net, mut r, whole))    // out: 416 body= progress=0/0
+    println(holds(path.copy(), whole))    // out: whole
+
+    // A server that doesn't take ranges answers with the whole file, which replaces the part.
+    write(path.copy(), whole[..5000])!
+    r = get_to_file("{base}/whole", [], path.copy(), 10000, resume: true)
+    println(run(net, mut r, whole))    // out: 200 body= progress=300000/300000
+    println(holds(path.copy(), whole))    // out: whole
+
+    // A 206 that starts somewhere else than the file ends.
+    write(path.copy(), whole[..5000])!
+    r = get_to_file("{base}/elsewhere", [], path.copy(), 10000, resume: true)
+    println(run(net, mut r, whole))    // out: the response ended early, or the server didn't answer in HTTP/1.1 or HTTP/2
+    println(holds(path.copy(), whole))    // out: 5000 bytes
+
+    // A status other than 200 and 206 leaves the file alone, and its body is the response's.
+    let other = "{dir}/other.bin"
+    r = get_to_file("{base}/missing", [], other.copy(), 10000)
+    println(run(net, mut r, whole))    // out: 404 body=gone progress=4/4
+    println(holds(other.copy(), whole))    // out: no file
+
+    // An empty body makes an empty file.
+    r = get_to_file("{base}/empty", [], other.copy(), 10000)
+    println(run(net, mut r, whole))    // out: 200 body= progress=0/0
+    println(holds(other.copy(), List<u8>()))    // out: whole
+
+    // A file that can't be written.
+    r = get_to_file("{base}/ranges", [], "{dir}/no/such/dir/x.bin", 10000)
+    let failed = run(net, mut r, whole)
+    println("{failed.starts_with("can't write the file: system error ")}")    // out: true
+
+    // The same over a local socket.
+    net.listen_local("http-download-{port}")!
+    write(path.copy(), whole[..200000])!
+    r = get_to_file("local://http-download-{port}/ranges", [], path.copy(), 10000, resume: true)
+    println(run(net, mut r, whole))    // out: 206 body= progress=300000/300000
+    println(holds(path.copy(), whole))    // out: whole
+
+    remove_dir_all(dir)!
+}
