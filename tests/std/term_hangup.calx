@@ -1,0 +1,89 @@
+// A read of standard input from a terminal that has hung up, as one whose window was closed has,
+// gives 0, the end of the input, rather than panicking (CLX-531). On Linux the read fails with EIO
+// once the terminal's other end has closed, and macOS gives the end itself. The test makes a pseudo-terminal, starts this program
+// again reading from it, through `std.io.read` and through `std.term.read`, closes the terminal's
+// other end once the child has read a line, and the child sees the end and says so. Windows has
+// no pseudo-terminals of this kind, so there it only says what the others do.
+import std.env.{args, os}
+import std.io
+import std.io.{flush}
+import std.process.{Command, Stdio, current_exe}
+import std.term
+import std.text.utf8.{decode_lossy}
+
+extern "C" {
+    fn posix_openpt(flags: i32) -> i32
+    fn grantpt(fd: i32) -> i32
+    fn unlockpt(fd: i32) -> i32
+    fn ptsname_r(fd: i32, buf: *u8, n: usize) -> i32
+    fn ioctl(fd: i32, request: u64) -> i32
+    fn close(fd: i32) -> i32
+    fn write(fd: i32, p: *const u8, n: usize) -> i64
+}
+
+fn child(how: String) {
+    var buf = List<u8>()
+    loop {
+        buf.clear()
+        let n = if how == "io" { io.read(mut buf, 64) } else { term.read(mut buf, 64) }
+        if n == 0 {
+            println("end")
+            return
+        }
+        println("got {decode_lossy(buf, 0, buf.len()).trim()}")
+        flush()
+    }
+}
+
+fn open_terminal() -> (i32, String) {
+    let fd = unsafe { posix_openpt(2) }    // O_RDWR
+    if fd < 0 or unsafe { grantpt(fd) } != 0 or unsafe { unlockpt(fd) } != 0 {
+        panic("can't make a pseudo-terminal")
+    }
+    // FIOCLEX, so the child doesn't keep the other end open and the close hangs the terminal up.
+    let fioclex: u64 = if os() == "macos" { 0x20006601 } else { 0x5451 }
+    if unsafe { ioctl(fd, fioclex) } != 0 {
+        panic("can't keep the pseudo-terminal from the child")
+    }
+    var name: List<u8> = [0; 256]
+    if unsafe { ptsname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        panic("can't name the pseudo-terminal")
+    }
+    var end = 0usize
+    while end < name.len() and name[end] != 0 {
+        end += 1
+    }
+    return (fd, decode_lossy(name, 0, end))
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        child(a[0])
+        return
+    }
+    if os() == "windows" {
+        for _ in 0..2 {
+            println("got hi")
+            println("end")
+        }
+        return
+    }
+    for how in ["io", "term"] {
+        let (fd, path) = open_terminal()
+        var c = Command.new("sh").args(["-c", "exec \"$0\" \"$1\" < \"$2\"", current_exe(), String(how), path]).stdout(Stdio.Pipe).spawn()!
+        let line = "hi\n".to_bytes()
+        _ = unsafe { write(fd, line.as_ptr(), line.len()) }
+        println(c.read_line(30000) ?? String("nothing"))
+        _ = unsafe { close(fd) }
+        println(c.read_line(30000) ?? String("nothing"))
+        let out = c.wait()
+        if not out.status.success() {
+            println("{out.status}")
+        }
+    }
+}
+// out: got hi
+// out: end
+// out: got hi
+// out: end
