@@ -2543,8 +2543,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             r.inputs.push_back(f);
         }
     }
-    // CLX-371: a program or library with C++ in it links the C++ library, as clang++ links one.
-    if (cxx && !staticlib) link_flags.push_back("--driver-mode=g++");
+    // CLX-371: a program or library with C++ in it links the C++ library, as clang++ links one. On
+    // Linux that's the system's libstdc++, and the toolchain Calx carries links no unwinder of its
+    // own (`-unwindlib=none`), so C++'s exceptions take GCC's, which g++ installs with libstdc++.
+    if (cxx && !staticlib) {
+        link_flags.push_back("--driver-mode=g++");
+        if (tc.target.os == Os::linux) link_flags.push_back("-lgcc_s");
+    }
     if (lto) {
         // lld keeps each file's machine code in a cache of its own, so a link after an edit
         // compiles again only the files the edit could change. It prunes the cache itself.

@@ -172,7 +172,7 @@ frameworks = ["WebKit"]
 ```
 
 - Each file is compiled with the build's clang, for the build's system, mode and processor, as the program's own C is, but as plain C or C++: its own standard and semantics, with no warnings shown. A system's table comes after `[c]`, so its `define` and `flags` add to those.
-- A program that has C++ in it links the C++ library, as `clang++` does: libstdc++ on Linux, libc++ on macOS and with the toolchain Calx carries on Windows.
+- A program that has C++ in it links the C++ library, as `clang++` does: on Linux the system's libstdc++ and GCC's unwinder, which installing g++ gives, and on macOS and Windows the one the toolchain has.
 - Each object is cached under a hash of its file, its options and the headers in its package's own folders, those its `include` names and those beside it, so only a file whose text or headers changed is compiled again. A header from elsewhere, such as the system's, isn't in the hash.
 - The program's own calx.toml can have `[c]` too, for C it keeps beside its Calx.
 - A [static library](../reference/embedding.md) holds the packages' compiled C as it holds the program's; the program that links it links the libraries they name.
