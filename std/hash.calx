@@ -1,4 +1,4 @@
-/// MD5, SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC with any of them (D118), BLAKE2b (CLX-384)
+/// MD5, SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC with any of them (D118) and PBKDF2 (CLX-501), BLAKE2b (CLX-384)
 /// and BLAKE2s (CLX-411).
 ///
 /// Vanilla uses MD5 for an offline player's UUID, SHA-1 for the server hash the session server
@@ -184,6 +184,54 @@ pub fn hmac_sha256(key: List<u8>, message: List<u8>) -> List<u8> {
         cx_digest_hmac_sha256(key.as_ptr(), key.len(), message.as_ptr(), message.len(), out.as_mut_ptr())
     }
     return out
+}
+
+/// `len` bytes of key from a password and a salt by PBKDF2 (RFC 8018) with HMAC and `algorithm`,
+/// as Python's `hashlib.pbkdf2_hmac(name, password, salt, iterations, len)` and Java's
+/// `SecretKeyFactory` "PBKDF2WithHmacSHA256" give them: each block of the hash's length the xor
+/// of `iterations` HMACs, each of the one before. The hash's state after each padded key is worked
+/// out once, so an iteration costs two of the hash's blocks. Panics if `iterations` is 0.
+@track_caller
+pub fn pbkdf2_hmac(algorithm: Algorithm, password: List<u8>, salt: List<u8>, iterations: u32, len: usize) -> List<u8> {
+    if iterations == 0 {
+        panic("PBKDF2 takes at least 1 iteration")
+    }
+    let block = algorithm.block_len()
+    var k = if password.len() > block { digest(algorithm, password) } else { password.copy() }
+    while k.len() < block {
+        k.push(0)
+    }
+    var inner = Digest.new(algorithm)
+    inner.add(k.map(|b| b ^ 0x36))
+    var outer = Digest.new(algorithm)
+    outer.add(k.map(|b| b ^ 0x5c))
+    var out = List<u8>()
+    var index: u32 = 1
+    while out.len() < len {
+        var first = salt.copy()
+        first.extend([u8.wrap(index >> 24), u8.wrap(index >> 16), u8.wrap(index >> 8), u8.wrap(index)])
+        var u = hmac_from(inner, outer, first)
+        var t = u.copy()
+        for _ in 1u32..iterations {
+            u = hmac_from(inner, outer, u)
+            for i in 0..t.len() {
+                t[i] ^= u[i]
+            }
+        }
+        out.extend(t)
+        index += 1
+    }
+    out.truncate(len)
+    return out
+}
+
+// The HMAC of `message` from the hash's states after the inner and outer padded keys.
+fn hmac_from(inner: Digest, outer: Digest, message: List<u8>) -> List<u8> {
+    var i = Digest { ctx: inner.ctx.copy() }
+    i.add(message)
+    var o = Digest { ctx: outer.ctx.copy() }
+    o.add(i.finish())
+    return o.finish()
 }
 
 /// A BLAKE2b hash being worked out, as RFC 7693 makes it and Python's `hashlib.blake2b` does: of

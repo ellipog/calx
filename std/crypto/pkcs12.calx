@@ -1,0 +1,1337 @@
+/// PKCS #12 files, `.p12` and `.pfx` (RFC 7292): the private keys and certificates a password
+/// keeps, read as Java's `KeyStore.getInstance("PKCS12").load(stream, password)` reads them, and
+/// Python's `cryptography` `pkcs12.load_pkcs12(data, password)` (CLX-501).
+///
+/// The file's MAC is checked first, with PKCS #12's own key derivation over SHA-1, SHA-256,
+/// SHA-384, SHA-512 or MD5, or RFC 9579's PBMAC1 over PBKDF2. Its encrypted parts are decrypted
+/// with what OpenSSL, Java's `keytool` and Windows write: PBES2 with PBKDF2 and AES-128, -192 or
+/// -256 or triple DES in CBC mode, the newer files, and PKCS #12's own schemes, triple DES, RC2
+/// and RC4 with keys from SHA-1, the older. Each private key comes out as a PKCS#8
+/// PrivateKeyInfo in DER, which `RsaKey.from_der` and `P256Key.from_der` read, with the chain of
+/// certificates that goes with it, built as Java's keystore builds it.
+///
+/// The ciphers here only decrypt, and they're written for reading a key file once: in Calx, by
+/// table, so their time depends on the key and the data, which matters for a secret an attacker
+/// can time again and again, not for a file read at start.
+module std.crypto.pkcs12
+
+import std.crypto.{compare_digest}
+import std.hash.{Algorithm, Digest, digest, hmac, pbkdf2_hmac}
+
+/// What a PKCS #12 file holds.
+pub struct Pkcs12 {
+    /// Its private keys, in the file's order.
+    pub keys: List<Pkcs12Key>,
+    /// Every certificate in it, in the file's order, the keys' own among them.
+    pub certificates: List<Pkcs12Certificate>,
+}
+
+/// A private key from a PKCS #12 file.
+pub struct Pkcs12Key {
+    /// The key, a PKCS#8 PrivateKeyInfo in DER, decrypted.
+    pub der: List<u8>,
+    /// Its `friendlyName` attribute, which Java takes as its alias, if it has one.
+    pub name: String?,
+    /// Its `localKeyId` attribute, which ties it to its certificate, if it has one.
+    pub key_id: List<u8>?,
+    /// Its certificate chain, each certificate in DER, its own first, then each one's issuer, as
+    /// Java's `getCertificateChain` gives it. Empty if no certificate is the key's.
+    pub chain: List<List<u8>>,
+}
+
+/// A certificate from a PKCS #12 file.
+pub struct Pkcs12Certificate {
+    /// The X.509 certificate in DER.
+    pub der: List<u8>,
+    /// Its `friendlyName` attribute, if it has one.
+    pub name: String?,
+    /// Its `localKeyId` attribute, if it has one.
+    pub key_id: List<u8>?,
+}
+
+/// Why a PKCS #12 file didn't read.
+pub enum Pkcs12Error {
+    /// It isn't PKCS #12, or something in it isn't as RFC 7292 has it: what, in words.
+    Malformed(String)
+    /// The password isn't the file's: its MAC doesn't check out, or, in a file with no MAC,
+    /// something encrypted doesn't decrypt.
+    WrongPassword
+    /// It's PKCS #12, but uses what this doesn't read: which, in words, such as a cipher's name.
+    Unsupported(String)
+}
+
+/// What went wrong, in words: `the password is wrong`, or what isn't as it should be.
+impl Display for Pkcs12Error {
+    fn show(self) {
+        match self {
+            Malformed(what) => print("not a PKCS #12 file as RFC 7292 has it: {what}"),
+            WrongPassword => print("the password is wrong"),
+            Unsupported(what) => print("PKCS #12 with something this doesn't read: {what}"),
+        }
+    }
+}
+
+/// The keys and certificates in a PKCS #12 file, decrypted with `password`, as Java's
+/// `KeyStore.load(stream, password.toCharArray())` and `cryptography`'s
+/// `pkcs12.load_pkcs12(data, password)` read them. An empty password is tried as two zero bytes
+/// and then as none, as Java tries `""` and then `"\0"`. A file with no MAC isn't checked;
+/// what's encrypted in it then has to decrypt. A file's version must be 3, and its MAC and
+/// ciphers take at most 5,000,000 iterations, as Java's limits are. Bytes after the file are
+/// ignored, as Java ignores them.
+pub fn read_pkcs12(bytes: List<u8>, password: String) -> Pkcs12 ! Pkcs12Error {
+    let pfx = try node_at(bytes, 0, bytes.len(), 0)
+    let parts = try sequence(pfx, "the PFX")
+    if parts.len() < 2 or parts.len() > 3 {
+        fail malformed("the PFX has {parts.len()} parts")
+    }
+    let version = try small_integer(bytes, parts[0], "the version")
+    if version != 3 {
+        fail Pkcs12Error.Unsupported("version {version}, where 3 is PKCS #12's")
+    }
+    let auth = try sequence(parts[1], "the authSafe")
+    if auth.len() != 2 {
+        fail malformed("the authSafe has {auth.len()} parts")
+    }
+    if is_oid(bytes, auth[0], SIGNED_DATA[..]) {
+        fail Pkcs12Error.Unsupported(String("public-key integrity, signedData"))
+    }
+    if not is_oid(bytes, auth[0], DATA[..]) {
+        fail malformed("the authSafe isn't data")
+    }
+    let safe = octets(bytes, try explicit(auth[1], "the authSafe's content"))
+    var passwords = passwords_of(password)
+    if parts.len() == 3 {
+        passwords = try check_mac(bytes, parts[2], safe, passwords)
+    }
+    var bags = List<Bag>()
+    let infos = try node_at(safe, 0, safe.len(), 0)
+    if infos.next != safe.len() {
+        fail malformed("bytes after the AuthenticatedSafe")
+    }
+    for info in try sequence(infos, "the AuthenticatedSafe") {
+        let fields = try sequence(info, "a ContentInfo")
+        if fields.len() != 2 {
+            fail malformed("a ContentInfo has {fields.len()} parts")
+        }
+        if is_oid(safe, fields[0], DATA[..]) {
+            let contents = octets(safe, try explicit(fields[1], "a ContentInfo's content"))
+            try read_bags(contents, mut bags, passwords, 0)
+        } else if is_oid(safe, fields[0], ENCRYPTED_DATA[..]) {
+            let data = try sequence(try explicit(fields[1], "encryptedData"), "encryptedData")
+            if data.len() < 2 {
+                fail malformed("encryptedData has {data.len()} parts")
+            }
+            let content = try sequence(data[1], "encryptedContentInfo")
+            if content.len() != 3 or content[2].tag & 0xDF != 0x80 {
+                fail malformed("encryptedContentInfo has no encrypted content")
+            }
+            let (plain, used) = try decrypt_with(safe, content[1], octets(safe, content[2]), passwords)
+            passwords = used
+            try read_bags(plain, mut bags, passwords, 0)
+        } else if is_oid(safe, fields[0], ENVELOPED_DATA[..]) {
+            fail Pkcs12Error.Unsupported(String("public-key privacy, envelopedData"))
+        } else {
+            fail malformed("a ContentInfo isn't data or encryptedData")
+        }
+    }
+    return chains(bags)
+}
+
+// --- The password ---
+
+// A password as each scheme takes it: UTF-8 for PBKDF2, and PKCS #12's BMPString, UTF-16 big-endian
+// with two zero bytes after, for its own derivation.
+struct Password {
+    utf8: List<u8>,
+    bmp: List<u8>,
+}
+
+// The ways to try `password`: itself, and for an empty one, Java's `"\0"` too, a BMPString with
+// no bytes, which OpenSSL writes for no password.
+fn passwords_of(password: String) -> List<Password> {
+    var bmp = List<u8>()
+    for c in password.chars() {
+        let unit = u32(c)
+        bmp.push(u8.wrap(unit >> 8))
+        bmp.push(u8.wrap(unit))
+    }
+    bmp.extend([0, 0])
+    var out: List<Password> = [Password { utf8: password.to_bytes(), bmp: bmp }]
+    if password.is_empty() {
+        out.push(Password { utf8: List<u8>(), bmp: List<u8>() })
+    }
+    return out
+}
+
+// --- The MAC ---
+
+// The passwords whose MAC of `data` is the file's MacData's, the first that is and none after,
+// or WrongPassword if none is.
+fn check_mac(src: List<u8>, mac_data: Node, data: List<u8>, passwords: List<Password>) -> List<Password> ! Pkcs12Error {
+    let fields = try sequence(mac_data, "the MacData")
+    if fields.len() < 2 or fields.len() > 3 {
+        fail malformed("the MacData has {fields.len()} parts")
+    }
+    let info = try sequence(fields[0], "the MAC's DigestInfo")
+    if info.len() != 2 {
+        fail malformed("the MAC's DigestInfo has {info.len()} parts")
+    }
+    let algorithm = try sequence(info[0], "the MAC's algorithm")
+    if algorithm.is_empty() {
+        fail malformed("the MAC's algorithm is empty")
+    }
+    let want = try octet_string(src, info[1], "the MAC")
+    let salt = try octet_string(src, fields[1], "the MAC's salt")
+    var iterations: u32 = 1
+    if fields.len() == 3 {
+        iterations = try count(src, fields[2], "the MAC's iterations")
+    }
+    for p in passwords {
+        var got = List<u8>()
+        if is_oid(src, algorithm[0], PBMAC1[..]) {
+            if algorithm.len() != 2 {
+                fail malformed("PBMAC1 has no parameters")
+            }
+            let params = try sequence(algorithm[1], "PBMAC1's parameters")
+            if params.len() != 2 {
+                fail malformed("PBMAC1's parameters have {params.len()} parts")
+            }
+            let kdf = try pbkdf2_of(src, params[0])
+            let length = kdf.length else fail malformed("PBMAC1's PBKDF2 has no key length")
+            let scheme = try sequence(params[1], "PBMAC1's MAC")
+            let hash = try hmac_of(src, scheme[0])
+            let key = pbkdf2_hmac(kdf.prf, p.utf8, kdf.salt, kdf.iterations, length)
+            got = hmac(hash, key, data)
+        } else {
+            let hash = try hash_of(src, algorithm[0])
+            let key = pkcs12_kdf(hash, 3, p.bmp, salt, iterations, hash.len())
+            got = hmac(hash, key, data)
+        }
+        if compare_digest(got, want) {
+            return [p.copy()]
+        }
+    }
+    fail Pkcs12Error.WrongPassword
+}
+
+// --- Decrypting ---
+
+// `encrypted` decrypted with the AlgorithmIdentifier `algorithm` and the first of the passwords it
+// decrypts with, and that password alone; WrongPassword if it decrypts with none.
+fn decrypt_with(src: List<u8>, algorithm: Node, encrypted: List<u8>, passwords: List<Password>) -> (List<u8>, List<Password>) ! Pkcs12Error {
+    for p in passwords {
+        if let plain = try decrypt(src, algorithm, encrypted, p) {
+            return (plain, [p.copy()])
+        }
+    }
+    fail Pkcs12Error.WrongPassword
+}
+
+// `encrypted` decrypted with the AlgorithmIdentifier `algorithm` and the password, or none if its
+// padding comes out wrong, as it does for another password.
+fn decrypt(src: List<u8>, algorithm: Node, encrypted: List<u8>, password: Password) -> List<u8>? ! Pkcs12Error {
+    let fields = try sequence(algorithm, "an encryption algorithm")
+    if fields.len() != 2 {
+        fail malformed("an encryption algorithm has no parameters")
+    }
+    let oid = try oid_of(src, fields[0], "an encryption algorithm")
+    if oid == PBES2[..] {
+        let params = try sequence(fields[1], "PBES2's parameters")
+        if params.len() != 2 {
+            fail malformed("PBES2's parameters have {params.len()} parts")
+        }
+        let kdf = try pbkdf2_of(src, params[0])
+        let scheme = try sequence(params[1], "PBES2's cipher")
+        if scheme.len() != 2 {
+            fail malformed("PBES2's cipher has no IV")
+        }
+        let cipher_oid = try oid_of(src, scheme[0], "PBES2's cipher")
+        let iv = try octet_string(src, scheme[1], "PBES2's IV")
+        var cipher = Cipher.Aes
+        var key_len: usize = 0
+        if cipher_oid == nist([0x01, 0x02])[..] {
+            key_len = 16
+        } else if cipher_oid == nist([0x01, 0x16])[..] {
+            key_len = 24
+        } else if cipher_oid == nist([0x01, 0x2A])[..] {
+            key_len = 32
+        } else if cipher_oid == rsadsi([0x03, 0x07])[..] {
+            cipher = Cipher.TripleDes
+            key_len = 24
+        } else {
+            fail Pkcs12Error.Unsupported("PBES2 with the cipher {oid_text(cipher_oid)}")
+        }
+        if let length = kdf.length {
+            if length != key_len {
+                fail malformed("PBES2's key length is {length}, not its cipher's {key_len}")
+            }
+        }
+        let key = pbkdf2_hmac(kdf.prf, password.utf8, kdf.salt, kdf.iterations, key_len)
+        return try cbc_decrypt(cipher, key, iv, encrypted)
+    }
+    if oid.len() == 10 and oid[..9] == PKCS12_PBE[..] {
+        let params = try sequence(fields[1], "the PBE's parameters")
+        if params.len() != 2 {
+            fail malformed("the PBE's parameters have {params.len()} parts")
+        }
+        let salt = try octet_string(src, params[0], "the PBE's salt")
+        let iterations = try count(src, params[1], "the PBE's iterations")
+        let scheme = oid[9]
+        // RC4 with 128 or 40 bits, then triple DES with 3 keys or 2, then RC2 with 128 or 40.
+        let key_len: usize = match scheme {
+            1 => 16,
+            2 => 5,
+            3 => 24,
+            4 => 16,
+            5 => 16,
+            6 => 5,
+            _ => fail Pkcs12Error.Unsupported("PKCS #12's PBE scheme {scheme}"),
+        }
+        var key = pkcs12_kdf(Algorithm.Sha1, 1, password.bmp, salt, iterations, key_len)
+        if scheme <= 2 {
+            return some(rc4(key, encrypted))
+        }
+        let iv = pkcs12_kdf(Algorithm.Sha1, 2, password.bmp, salt, iterations, 8)
+        if scheme == 4 {
+            let first = key[..8]
+            key.extend(first)
+        }
+        let cipher = if scheme <= 4 { Cipher.TripleDes } else { Cipher.Rc2 }
+        return try cbc_decrypt(cipher, key, iv, encrypted)
+    }
+    fail Pkcs12Error.Unsupported("the encryption {oid_text(oid)}")
+}
+
+// PBKDF2's parameters.
+struct Pbkdf2 {
+    salt: List<u8>,
+    iterations: u32,
+    length: usize?,
+    prf: Algorithm,
+}
+
+// The parameters of a PBKDF2 AlgorithmIdentifier: its salt, iterations, key length if it says, and
+// HMAC's hash, SHA-1 if it doesn't say.
+fn pbkdf2_of(src: List<u8>, node: Node) -> Pbkdf2 ! Pkcs12Error {
+    let fields = try sequence(node, "a key derivation")
+    if fields.len() != 2 or not is_oid(src, fields[0], PBKDF2[..]) {
+        fail Pkcs12Error.Unsupported(String("a key derivation other than PBKDF2"))
+    }
+    let params = try sequence(fields[1], "PBKDF2's parameters")
+    if params.len() < 2 or params.len() > 4 {
+        fail malformed("PBKDF2's parameters have {params.len()} parts")
+    }
+    if params[0].tag != 0x04 {
+        fail Pkcs12Error.Unsupported(String("PBKDF2's salt from another source"))
+    }
+    let salt = octets(src, params[0])
+    let iterations = try count(src, params[1], "PBKDF2's iterations")
+    var at: usize = 2
+    var length: usize? = none
+    if at < params.len() and params[at].tag == 0x02 {
+        length = some(usize(try count(src, params[at], "PBKDF2's key length")))
+        at += 1
+    }
+    var prf = Algorithm.Sha1
+    if at < params.len() {
+        let algorithm = try sequence(params[at], "PBKDF2's PRF")
+        if algorithm.is_empty() {
+            fail malformed("PBKDF2's PRF is empty")
+        }
+        prf = try hmac_of(src, algorithm[0])
+        at += 1
+    }
+    if at != params.len() {
+        fail malformed("PBKDF2's parameters have more after them")
+    }
+    return Pbkdf2 { salt: salt, iterations: iterations, length: length, prf: prf }
+}
+
+// The hash of an HMAC algorithm's OID, `hmacWithSHA256` and the others.
+fn hmac_of(src: List<u8>, node: Node) -> Algorithm ! Pkcs12Error {
+    let oid = try oid_of(src, node, "an HMAC")
+    if oid.len() == 8 and oid[..7] == rsadsi([0x02])[..] {
+        return match oid[7] {
+            0x07 => Algorithm.Sha1,
+            0x09 => Algorithm.Sha256,
+            0x0A => Algorithm.Sha384,
+            0x0B => Algorithm.Sha512,
+            _ => fail Pkcs12Error.Unsupported("the HMAC {oid_text(oid)}"),
+        }
+    }
+    fail Pkcs12Error.Unsupported("the HMAC {oid_text(oid)}")
+}
+
+// The hash of a digest algorithm's OID, for a MAC by PKCS #12's own derivation.
+fn hash_of(src: List<u8>, node: Node) -> Algorithm ! Pkcs12Error {
+    let oid = try oid_of(src, node, "a hash")
+    if oid == [0x2B, 0x0E, 0x03, 0x02, 0x1A] {
+        return Algorithm.Sha1
+    }
+    if oid == rsadsi([0x02, 0x05])[..] {
+        return Algorithm.Md5
+    }
+    if oid.len() == 9 and oid[..8] == nist([0x02])[..] {
+        return match oid[8] {
+            0x01 => Algorithm.Sha256,
+            0x02 => Algorithm.Sha384,
+            0x03 => Algorithm.Sha512,
+            _ => fail Pkcs12Error.Unsupported("the hash {oid_text(oid)}"),
+        }
+    }
+    fail Pkcs12Error.Unsupported("the hash {oid_text(oid)}")
+}
+
+// PKCS #12's key derivation, RFC 7292 appendix B.2: `n` bytes for the purpose `id`, 1 a key, 2 an
+// IV and 3 a MAC's key, from the password as a BMPString and the salt, each block `iterations`
+// hashes of the one before.
+fn pkcs12_kdf(hash: Algorithm, id: u8, password: List<u8>, salt: List<u8>, iterations: u32, n: usize) -> List<u8> {
+    let v = hash.block_len()
+    var i = repeated(salt, v)
+    i.extend(repeated(password, v))
+    let d: List<u8> = [id; v]
+    var out = List<u8>()
+    loop {
+        var first = Digest.new(hash)
+        first.add(d.copy())
+        first.add(i.copy())
+        var a = first.finish()
+        for _ in 1u32..iterations {
+            a = digest(hash, a)
+        }
+        out.extend(a.copy())
+        if out.len() >= n {
+            break
+        }
+        // Each block of I has B, A repeated to a block, and 1 added, as a number of v bytes.
+        var b = List<u8>()
+        while b.len() < v {
+            b.push(a[b.len() % a.len()])
+        }
+        var block: usize = 0
+        while block < i.len() {
+            var carry: u32 = 1
+            var k = v
+            while k > 0 {
+                k -= 1
+                let sum = u32(i[block + k]) + u32(b[k]) + carry
+                i[block + k] = u8.wrap(sum)
+                carry = sum >> 8
+            }
+            block += v
+        }
+    }
+    out.truncate(n)
+    return out
+}
+
+// The bytes repeated to the next whole number of `v`-byte blocks, none for none.
+fn repeated(bytes: List<u8>, v: usize) -> List<u8> {
+    var out = List<u8>()
+    if bytes.is_empty() {
+        return out
+    }
+    let len = (bytes.len() + v - 1) / v * v
+    while out.len() < len {
+        out.push(bytes[out.len() % bytes.len()])
+    }
+    return out
+}
+
+// --- Bags ---
+
+// What a SafeBag held: a key or a certificate, with its attributes, and Java's view of its
+// `localKeyId`, which it makes up as `01` for the one key and a first certificate where the file
+// gives none.
+enum Item {
+    Key(List<u8>)
+    Certificate(List<u8>)
+}
+
+struct Bag {
+    item: Item,
+    name: String?,
+    key_id: List<u8>?,
+    java_id: List<u8>?,
+}
+
+// The SafeBags of a SafeContents, added to `bags`, the keys among them decrypted.
+fn read_bags(contents: List<u8>, bags: mut List<Bag>, passwords: List<Password>, depth: u32) ! Pkcs12Error {
+    if depth > 8 {
+        fail malformed("SafeContents nested too deep")
+    }
+    let top = try node_at(contents, 0, contents.len(), 0)
+    if top.next != contents.len() {
+        fail malformed("bytes after a SafeContents")
+    }
+    let list = try sequence(top, "a SafeContents")
+    for at in 0..list.len() {
+        let fields = try sequence(list[at], "a SafeBag")
+        if fields.len() < 2 or fields.len() > 3 {
+            fail malformed("a SafeBag has {fields.len()} parts")
+        }
+        let kind = try oid_of(contents, fields[0], "a SafeBag's type")
+        let value = try explicit(fields[1], "a SafeBag's value")
+        var name: String? = none
+        var key_id: List<u8>? = none
+        if fields.len() == 3 {
+            if fields[2].tag != 0x31 {
+                fail malformed("a SafeBag's attributes aren't a SET")
+            }
+            for attribute in fields[2].children {
+                let parts = try sequence(attribute, "an attribute")
+                if parts.len() != 2 or parts[1].tag != 0x31 or parts[1].children.is_empty() {
+                    fail malformed("an attribute has no values")
+                }
+                let first = parts[1].children[0].copy()
+                if is_oid(contents, parts[0], FRIENDLY_NAME[..]) {
+                    if first.tag != 0x1E {
+                        fail malformed("a friendlyName isn't a BMPString")
+                    }
+                    name = some(from_bmp(contents[first.start..first.end]))
+                } else if is_oid(contents, parts[0], LOCAL_KEY_ID[..]) {
+                    key_id = some(try octet_string(contents, first, "a localKeyId"))
+                }
+            }
+        }
+        var item: Item? = none
+        if kind == bag_oid(1)[..] {
+            item = some(Item.Key(contents[value.head..value.next]))
+        } else if kind == bag_oid(2)[..] {
+            let shrouded = try sequence(value, "an EncryptedPrivateKeyInfo")
+            if shrouded.len() != 2 {
+                fail malformed("an EncryptedPrivateKeyInfo has {shrouded.len()} parts")
+            }
+            let (plain, _) = try decrypt_with(contents, shrouded[0], try octet_string(contents, shrouded[1], "an encrypted key"), passwords)
+            item = some(Item.Key(plain))
+        } else if kind == bag_oid(3)[..] {
+            let cert = try sequence(value, "a CertBag")
+            if cert.len() != 2 {
+                fail malformed("a CertBag has {cert.len()} parts")
+            }
+            if is_oid(contents, cert[0], X509_CERTIFICATE[..]) {
+                let inside = try explicit(cert[1], "a CertBag's value")
+                item = some(Item.Certificate(try octet_string(contents, inside, "a certificate")))
+            }
+        } else if kind == bag_oid(6)[..] {
+            try read_bags(contents[value.head..value.next], mut bags, passwords, depth + 1)
+        }
+        let found = item else continue
+        // Java's stand-in IDs: `01` for a key with none while it's the only key read so far, and
+        // for a certificate with none that's first in its SafeContents while there's one key.
+        var keys: usize = 0
+        for b in bags {
+            if let Item.Key(_) = b.item {
+                keys += 1
+            }
+        }
+        var java_id = key_id.copy()
+        if java_id == none {
+            match found {
+                Item.Key(_) => {
+                    if keys == 0 {
+                        java_id = some([0x30, 0x31])
+                    }
+                },
+                Item.Certificate(_) => {
+                    if keys == 1 and at == 0 {
+                        java_id = some([0x30, 0x31])
+                    }
+                },
+            }
+        }
+        bags.push(Bag { item: found, name: name, key_id: key_id, java_id: java_id })
+    }
+}
+
+// The keys with their chains, and the certificates, as Java's `engineLoad` matches them: each
+// key's certificate is the one with its ID and name, else the last with its ID, else the last with
+// its name ignoring case; then each certificate's issuer, the first certificate whose subject is
+// its issuer and whose subject key ID is its authority key ID, or failing that the last whose
+// subject is its issuer and that has no subject key ID, until one is its own issuer or comes again.
+fn chains(bags: List<Bag>) -> Pkcs12 {
+    var certificates = List<Pkcs12Certificate>()
+    var parsed = List<Certificate>()
+    for b in bags {
+        if let Item.Certificate(der) = b.item {
+            certificates.push(Pkcs12Certificate { der: der.copy(), name: b.name.copy(), key_id: b.key_id.copy() })
+            parsed.push(certificate_of(der))
+        }
+    }
+    var keys = List<Pkcs12Key>()
+    for b in bags {
+        let Item.Key(der) = b.item else continue
+        var chain = List<List<u8>>()
+        if let id = b.java_id {
+            var next = matched(bags, b.name, id)
+            while let at = next {
+                if chain.contains(parsed[at].der) {
+                    break
+                }
+                chain.push(parsed[at].der.copy())
+                if parsed[at].subject == parsed[at].issuer {
+                    break
+                }
+                next = issuer_of(parsed, at)
+            }
+        }
+        keys.push(Pkcs12Key { der: der.copy(), name: b.name.copy(), key_id: b.key_id.copy(), chain: chain })
+    }
+    return Pkcs12 { keys: keys, certificates: certificates }
+}
+
+// The certificate of a key with the ID and name, by its place among the certificates.
+fn matched(bags: List<Bag>, name: String?, id: List<u8>) -> usize? {
+    var by_id: usize? = none
+    var by_name: usize? = none
+    var at: usize = 0
+    for b in bags {
+        let Item.Certificate(_) = b.item else continue
+        let same_name = name != none and b.name != none and same_alias(name.copy()!, b.name.copy()!)
+        if b.java_id == some(id.copy()) {
+            if same_name {
+                return some(at)
+            }
+            by_id = some(at)
+        } else if same_name {
+            by_name = some(at)
+        }
+        at += 1
+    }
+    return by_id ?? by_name
+}
+
+// Whether two aliases are the same, as Java's `equalsIgnoreCase` decides.
+fn same_alias(a: String, b: String) -> bool {
+    return a.to_lower_root() == b.to_lower_root() or a.to_upper_root() == b.to_upper_root()
+}
+
+// The issuer of the certificate at `at`, as Java's `findIssuer` finds it.
+fn issuer_of(certs: List<Certificate>, at: usize) -> usize? {
+    let wanted = certs[at].authority_key_id.copy()
+    var fallback: usize? = none
+    for i in 0..certs.len() {
+        if certs[i].subject != certs[at].issuer {
+            continue
+        }
+        let id = wanted else return some(i)
+        if let subject_id = certs[i].subject_key_id {
+            if subject_id == id {
+                return some(i)
+            }
+        } else {
+            fallback = some(i)
+        }
+    }
+    return fallback
+}
+
+// What chains are built from of a certificate: its issuer's and subject's names, in DER, and its
+// authority and subject key IDs. A certificate that doesn't parse has empty names, which match
+// no other's.
+struct Certificate {
+    der: List<u8>,
+    issuer: List<u8>,
+    subject: List<u8>,
+    authority_key_id: List<u8>?,
+    subject_key_id: List<u8>?,
+}
+
+fn certificate_of(der: List<u8>) -> Certificate {
+    var out = Certificate { der: der.copy(), issuer: List<u8>(), subject: List<u8>(), authority_key_id: none, subject_key_id: none }
+    let top = match node_at(der, 0, der.len(), 0) {
+        ok(n) => n,
+        err(_) => return out,
+    }
+    if top.tag != 0x30 or top.children.is_empty() or top.children[0].tag != 0x30 {
+        return out
+    }
+    let tbs = top.children[0].children.copy()
+    var at: usize = 0
+    if at < tbs.len() and tbs[at].tag == 0xA0 {
+        at += 1
+    }
+    // The serial number, the signature's algorithm, the issuer, the validity, the subject.
+    if at + 5 > tbs.len() {
+        return out
+    }
+    let issuer = tbs[at + 2].copy()
+    let subject = tbs[at + 4].copy()
+    out.issuer = der[issuer.head..issuer.next]
+    out.subject = der[subject.head..subject.next]
+    for part in tbs {
+        if part.tag != 0xA3 or part.children.len() != 1 {
+            continue
+        }
+        for extension in part.children[0].children {
+            if extension.tag != 0x30 or extension.children.len() < 2 {
+                continue
+            }
+            let id = extension.children[0].copy()
+            let value = extension.children[extension.children.len() - 1].copy()
+            if value.tag != 0x04 {
+                continue
+            }
+            let inner = match node_at(der, value.start, value.end, 0) {
+                ok(n) => n,
+                err(_) => continue,
+            }
+            if is_oid(der, id, [0x55, 0x1D, 0x0E]) and inner.tag == 0x04 {
+                out.subject_key_id = some(der[inner.start..inner.end])
+            } else if is_oid(der, id, [0x55, 0x1D, 0x23]) and inner.tag == 0x30 {
+                for piece in inner.children {
+                    if piece.tag == 0x80 {
+                        out.authority_key_id = some(der[piece.start..piece.end])
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A BMPString's text: UTF-16 big-endian, a surrogate pair one rune, and a lone surrogate U+FFFD.
+fn from_bmp(bytes: List<u8>) -> String {
+    var out = String()
+    var i: usize = 0
+    while i + 1 < bytes.len() {
+        var unit = u32(bytes[i]) << 8 | u32(bytes[i + 1])
+        i += 2
+        if unit >= 0xD800 and unit < 0xDC00 and i + 1 < bytes.len() {
+            let low = u32(bytes[i]) << 8 | u32(bytes[i + 1])
+            if low >= 0xDC00 and low < 0xE000 {
+                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        out.push(rune.try_from(unit) ?? rune.try_from(0xFFFD)!)
+    }
+    return out
+}
+
+// --- Ciphers ---
+
+enum Cipher {
+    Aes
+    TripleDes
+    Rc2
+}
+
+// The ciphertext decrypted in CBC mode with the key and IV, and its PKCS#7 padding taken off, or
+// none if the padding isn't right, as it isn't with another key.
+fn cbc_decrypt(cipher: Cipher, key: List<u8>, iv: List<u8>, encrypted: List<u8>) -> List<u8>? ! Pkcs12Error {
+    let block: usize = if cipher == Cipher.Aes { 16 } else { 8 }
+    if iv.len() != block {
+        fail malformed("an IV of {iv.len()} bytes, where the cipher's block is {block}")
+    }
+    if encrypted.is_empty() or encrypted.len() % block != 0 {
+        return none
+    }
+    var out = List<u8>()
+    var previous = iv.copy()
+    match cipher {
+        Cipher.Aes => {
+            let aes = Aes.new(key)
+            var at: usize = 0
+            while at < encrypted.len() {
+                let c = encrypted[at..at + block]
+                let p = aes.decrypt(c.copy())
+                for i in 0..block {
+                    out.push(p[i] ^ previous[i])
+                }
+                previous = c
+                at += block
+            }
+        },
+        Cipher.TripleDes => {
+            let k1 = des_keys(key[..8])
+            let k2 = des_keys(key[8..16])
+            let k3 = des_keys(key[16..24])
+            var at: usize = 0
+            while at < encrypted.len() {
+                let c = encrypted[at..at + block]
+                // EDE: decrypt with the third key, encrypt with the second, decrypt with the first.
+                let p = des_block(des_block(des_block(c.copy(), k3, true), k2, false), k1, true)
+                for i in 0..block {
+                    out.push(p[i] ^ previous[i])
+                }
+                previous = c
+                at += block
+            }
+        },
+        Cipher.Rc2 => {
+            let words = rc2_keys(key, key.len() * 8)
+            var at: usize = 0
+            while at < encrypted.len() {
+                let c = encrypted[at..at + block]
+                let p = rc2_decrypt(c.copy(), words)
+                for i in 0..block {
+                    out.push(p[i] ^ previous[i])
+                }
+                previous = c
+                at += block
+            }
+        },
+    }
+    let pad = usize(out[out.len() - 1])
+    if pad == 0 or pad > block {
+        return none
+    }
+    for i in out.len() - pad..out.len() {
+        if usize(out[i]) != pad {
+            return none
+        }
+    }
+    out.truncate(out.len() - pad)
+    return some(out)
+}
+
+// AES (FIPS 197), decrypting: the key's round keys, and the inverse S-box.
+struct Aes {
+    rounds: usize,
+    keys: List<u8>,
+    inverse: List<u8>,
+}
+
+impl Aes {
+    // Round keys from a key of 16, 24 or 32 bytes.
+    fn new(key: List<u8>) -> Aes {
+        let sbox = aes_sbox()
+        var inverse: List<u8> = [0; 256]
+        for i in 0..256usize {
+            inverse[usize(sbox[i])] = u8.wrap(i)
+        }
+        let nk = key.len() / 4
+        let rounds = nk + 6
+        var w = key.copy()
+        var rcon: u8 = 1
+        var i = nk
+        while i < 4 * (rounds + 1) {
+            var t = w[4 * (i - 1)..4 * i]
+            if i % nk == 0 {
+                t = [sbox[usize(t[1])] ^ rcon, sbox[usize(t[2])], sbox[usize(t[3])], sbox[usize(t[0])]]
+                rcon = xtime(rcon)
+            } else if nk > 6 and i % nk == 4 {
+                t = [sbox[usize(t[0])], sbox[usize(t[1])], sbox[usize(t[2])], sbox[usize(t[3])]]
+            }
+            for j in 0..4usize {
+                w.push(w[4 * (i - nk) + j] ^ t[j])
+            }
+            i += 1
+        }
+        return Aes { rounds: rounds, keys: w, inverse: inverse }
+    }
+
+    // One 16-byte block decrypted, by the inverse cipher.
+    fn decrypt(self, block: List<u8>) -> List<u8> {
+        var s = block.copy()
+        self.add_key(mut s, self.rounds)
+        var round = self.rounds
+        while round > 0 {
+            round -= 1
+            // InvShiftRows and InvSubBytes: row r of column c comes from column c - r.
+            var t: List<u8> = [0; 16]
+            for c in 0..4usize {
+                for r in 0..4usize {
+                    t[r + 4 * c] = self.inverse[usize(s[r + 4 * ((c + 4 - r) % 4)])]
+                }
+            }
+            s = t
+            self.add_key(mut s, round)
+            if round > 0 {
+                for c in 0..4usize {
+                    let a0 = s[4 * c]
+                    let a1 = s[4 * c + 1]
+                    let a2 = s[4 * c + 2]
+                    let a3 = s[4 * c + 3]
+                    s[4 * c] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9)
+                    s[4 * c + 1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13)
+                    s[4 * c + 2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11)
+                    s[4 * c + 3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14)
+                }
+            }
+        }
+        return s
+    }
+
+    fn add_key(self, s: mut List<u8>, round: usize) {
+        for i in 0..16usize {
+            s[i] ^= self.keys[16 * round + i]
+        }
+    }
+}
+
+// x times 2 in AES's field.
+fn xtime(x: u8) -> u8 {
+    let v = u32(x) << 1
+    return u8.wrap(if v & 0x100 != 0 { v ^ 0x11B } else { v })
+}
+
+// a times b in AES's field.
+fn mul(a: u8, b: u8) -> u8 {
+    var x = a
+    var y = u32(b)
+    var out: u8 = 0
+    while y != 0 {
+        if y & 1 != 0 {
+            out ^= x
+        }
+        x = xtime(x)
+        y >>= 1
+    }
+    return out
+}
+
+// AES's S-box, worked out from its definition: each byte's inverse in the field, then the affine
+// map.
+fn aes_sbox() -> List<u8> {
+    var out: List<u8> = [0; 256]
+    for i in 0..256usize {
+        let x = u8.wrap(i)
+        // x^254 is x's inverse, and 0's 0.
+        var inverse: u8 = 1
+        var power = x
+        var e: u32 = 254
+        while e != 0 {
+            if e & 1 != 0 {
+                inverse = mul(inverse, power)
+            }
+            power = mul(power, power)
+            e >>= 1
+        }
+        if x == 0 {
+            inverse = 0
+        }
+        var s = u32(inverse)
+        var r = u32(inverse)
+        for _ in 0..4 {
+            r = ((r << 1) | (r >> 7)) & 0xFF
+            s ^= r
+        }
+        out[i] = u8.wrap(s ^ 0x63)
+    }
+    return out
+}
+
+// DES (FIPS 46-3): the 16 round keys of 48 bits from an 8-byte key, its parity bits ignored.
+fn des_keys(key: List<u8>) -> List<List<u8>> {
+    let cd = permute(bits_of(key), DES_PC1[..])
+    var c = cd[..28]
+    var d = cd[28..]
+    var out = List<List<u8>>()
+    let shifts: List<usize> = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1]
+    for s in shifts {
+        c = rotate(c, s)
+        d = rotate(d, s)
+        var both = c.copy()
+        both.extend(d.copy())
+        out.push(permute(both, DES_PC2[..]))
+    }
+    return out
+}
+
+// One 8-byte block through DES, with the round keys in order, or in reverse to decrypt.
+fn des_block(block: List<u8>, keys: List<List<u8>>, decrypting: bool) -> List<u8> {
+    let start = permute(bits_of(block), DES_IP[..])
+    var l = start[..32]
+    var r = start[32..]
+    for round in 0..16usize {
+        let k = if decrypting { 15 - round } else { round }
+        let f = feistel(r, keys[k])
+        var next = List<u8>()
+        for i in 0..32usize {
+            next.push(l[i] ^ f[i])
+        }
+        l = r
+        r = next
+    }
+    var both = r
+    both.extend(l)
+    return bytes_of(permute(both, DES_FP[..]))
+}
+
+// DES's round function of the right half and a round key.
+fn feistel(r: List<u8>, key: List<u8>) -> List<u8> {
+    let e = permute(r, DES_E[..])
+    var out = List<u8>()
+    for box in 0..8usize {
+        var six: List<usize> = [0; 6]
+        for i in 0..6usize {
+            six[i] = usize(e[6 * box + i] ^ key[6 * box + i])
+        }
+        let row = six[0] * 2 + six[5]
+        let column = six[1] * 8 + six[2] * 4 + six[3] * 2 + six[4]
+        let v = u32(DES_SBOX[64 * box + 16 * row + column])
+        for b in 0..4u32 {
+            out.push(u8.wrap((v >> (3 - b)) & 1))
+        }
+    }
+    return permute(out, DES_P[..])
+}
+
+// The bits of the bytes, the first byte's top bit first, a byte each.
+fn bits_of(bytes: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    for b in bytes {
+        for i in 0..8u32 {
+            out.push(u8.wrap((u32(b) >> (7 - i)) & 1))
+        }
+    }
+    return out
+}
+
+fn bytes_of(input: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    var at: usize = 0
+    while at < input.len() {
+        var b: u32 = 0
+        for i in 0..8usize {
+            b = (b << 1) | u32(input[at + i])
+        }
+        out.push(u8.wrap(b))
+        at += 8
+    }
+    return out
+}
+
+// The bits a table picks, by FIPS 46's numbers, from 1.
+fn permute(input: List<u8>, table: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    for t in table {
+        out.push(input[usize(t) - 1])
+    }
+    return out
+}
+
+fn rotate(input: List<u8>, n: usize) -> List<u8> {
+    var out = input[n..]
+    out.extend(input[..n])
+    return out
+}
+
+// RC2 (RFC 2268): the 64 key words from a key, with `effective` bits of it in use.
+fn rc2_keys(key: List<u8>, effective: usize) -> List<u32> {
+    var l: List<u8> = [0; 128]
+    for i in 0..key.len() {
+        l[i] = key[i]
+    }
+    let t = key.len()
+    for i in t..128 {
+        l[i] = RC2_PI[usize(l[i - 1] + l[i - t])]
+    }
+    let t8 = (effective + 7) / 8
+    let tm = u8.wrap(255usize >> (8 * t8 - effective))
+    l[128 - t8] = RC2_PI[usize(l[128 - t8] & tm)]
+    var i = 128 - t8
+    while i > 0 {
+        i -= 1
+        l[i] = RC2_PI[usize(l[i + 1] ^ l[i + t8])]
+    }
+    var words = List<u32>()
+    for j in 0..64usize {
+        words.push(u32(l[2 * j]) | u32(l[2 * j + 1]) << 8)
+    }
+    return words
+}
+
+// One 8-byte block decrypted with RC2's key words, 16-bit words kept in u32s.
+fn rc2_decrypt(block: List<u8>, k: List<u32>) -> List<u8> {
+    var r: List<u32> = [0; 4]
+    for i in 0..4usize {
+        r[i] = u32(block[2 * i]) | u32(block[2 * i + 1]) << 8
+    }
+    let s: List<u32> = [1, 2, 3, 5]
+    var j: usize = 63
+    // Five r-mixing rounds, an r-mashing round, six r-mixing rounds, an r-mashing round, five
+    // r-mixing rounds.
+    for step in 0..18usize {
+        if step == 5 or step == 12 {
+            var i: usize = 4
+            while i > 0 {
+                i -= 1
+                r[i] = (r[i] - k[usize(r[(i + 3) % 4] & 63)]) & 0xFFFF
+            }
+            continue
+        }
+        var i: usize = 4
+        while i > 0 {
+            i -= 1
+            let x = r[i]
+            let rotated = ((x >> s[i]) | (x << (16 - s[i]))) & 0xFFFF
+            let a = r[(i + 3) % 4]
+            r[i] = (rotated - k[j] - (a & r[(i + 2) % 4]) - ((a ^ 0xFFFF) & r[(i + 1) % 4])) & 0xFFFF
+            if j > 0 {
+                j -= 1
+            }
+        }
+    }
+    var out = List<u8>()
+    for i in 0..4usize {
+        out.push(u8.wrap(r[i]))
+        out.push(u8.wrap(r[i] >> 8))
+    }
+    return out
+}
+
+// RC4, which encrypts and decrypts alike.
+fn rc4(key: List<u8>, data: List<u8>) -> List<u8> {
+    var s: List<u8> = [0; 256]
+    for i in 0..256usize {
+        s[i] = u8.wrap(i)
+    }
+    var j: u8 = 0
+    for i in 0..256usize {
+        j = j + s[i] + key[i % key.len()]
+        let t = s[i]
+        s[i] = s[usize(j)]
+        s[usize(j)] = t
+    }
+    var out = List<u8>()
+    var a: u8 = 0
+    var b: u8 = 0
+    for byte in data {
+        a = a + 1
+        b = b + s[usize(a)]
+        let t = s[usize(a)]
+        s[usize(a)] = s[usize(b)]
+        s[usize(b)] = t
+        out.push(byte ^ s[usize(s[usize(a)] + s[usize(b)])])
+    }
+    return out
+}
+
+// --- BER ---
+
+// A value read from BER, by where it is in the bytes it was read from: its tag, where its tag is,
+// where its content starts and ends, where the next value starts, and, constructed, its values.
+struct Node {
+    tag: u8,
+    head: usize,
+    start: usize,
+    end: usize,
+    next: usize,
+    children: List<Node>,
+}
+
+// The value at `at`, which ends by `end`. BER, as PKCS #12 is: indefinite lengths, and strings
+// in pieces, as Windows and Java have written them.
+fn node_at(src: List<u8>, at: usize, end: usize, depth: u32) -> Node ! Pkcs12Error {
+    if depth > 32 {
+        fail malformed("values nested too deep")
+    }
+    if at + 2 > end {
+        fail malformed("a value runs past its end")
+    }
+    let tag = src[at]
+    if tag & 0x1F == 0x1F {
+        fail malformed("a tag of more than one byte")
+    }
+    let constructed = tag & 0x20 != 0
+    var p = at + 2
+    let first = src[at + 1]
+    var children = List<Node>()
+    if first == 0x80 {
+        if not constructed {
+            fail malformed("a primitive value of indefinite length")
+        }
+        loop {
+            if p + 2 > end {
+                fail malformed("a value of indefinite length with no end")
+            }
+            if src[p] == 0 and src[p + 1] == 0 {
+                return Node { tag: tag, head: at, start: at + 2, end: p, next: p + 2, children: children }
+            }
+            let child = try node_at(src, p, end, depth + 1)
+            p = child.next
+            children.push(child)
+        }
+    }
+    var length: usize = 0
+    if first < 0x80 {
+        length = usize(first)
+    } else {
+        let bytes_count = usize(first & 0x7F)
+        if bytes_count > 4 or p + bytes_count > end {
+            fail malformed("a length that runs past its end")
+        }
+        for _ in 0..bytes_count {
+            length = length * 256 + usize(src[p])
+            p += 1
+        }
+    }
+    if length > end - p {
+        fail malformed("a value runs past its end")
+    }
+    let stop = p + length
+    if constructed {
+        var q = p
+        while q < stop {
+            let child = try node_at(src, q, stop, depth + 1)
+            q = child.next
+            children.push(child)
+        }
+    }
+    return Node { tag: tag, head: at, start: p, end: stop, next: stop, children: children }
+}
+
+fn malformed(what: own String) -> Pkcs12Error {
+    return Pkcs12Error.Malformed(what)
+}
+
+// The values of a SEQUENCE.
+fn sequence(n: Node, what: str) -> List<Node> ! Pkcs12Error {
+    if n.tag != 0x30 {
+        fail malformed("{what} isn't a SEQUENCE")
+    }
+    return n.children.copy()
+}
+
+// The value inside a [0] EXPLICIT.
+fn explicit(n: Node, what: str) -> Node ! Pkcs12Error {
+    if n.tag != 0xA0 or n.children.len() != 1 {
+        fail malformed("{what} isn't in [0]")
+    }
+    return n.children[0].copy()
+}
+
+// The bytes of a string, primitive or constructed in pieces, whatever its tag.
+fn octets(src: List<u8>, n: Node) -> List<u8> {
+    if n.tag & 0x20 == 0 {
+        return src[n.start..n.end]
+    }
+    var out = List<u8>()
+    for c in n.children {
+        out.extend(octets(src, c))
+    }
+    return out
+}
+
+// The bytes of an OCTET STRING.
+fn octet_string(src: List<u8>, n: Node, what: str) -> List<u8> ! Pkcs12Error {
+    if n.tag & 0xDF != 0x04 {
+        fail malformed("{what} isn't an OCTET STRING")
+    }
+    return octets(src, n)
+}
+
+fn oid_of(src: List<u8>, n: Node, what: str) -> List<u8> ! Pkcs12Error {
+    if n.tag != 0x06 {
+        fail malformed("{what} isn't an OBJECT IDENTIFIER")
+    }
+    return src[n.start..n.end]
+}
+
+fn is_oid(src: List<u8>, n: Node, oid: List<u8>) -> bool {
+    return n.tag == 0x06 and n.end - n.start == oid.len() and src[n.start..n.end] == oid
+}
+
+// An INTEGER of up to 32 bits that isn't negative.
+fn small_integer(src: List<u8>, n: Node, what: str) -> u64 ! Pkcs12Error {
+    if n.tag != 0x02 or n.end == n.start or src[n.start] & 0x80 != 0 or n.end - n.start > 5 {
+        fail malformed("{what} isn't an INTEGER from 0 to 2^32 - 1")
+    }
+    var v: u64 = 0
+    for i in n.start..n.end {
+        v = v * 256 + u64(src[i])
+    }
+    if v > 0xFFFFFFFF {
+        fail malformed("{what} isn't an INTEGER from 0 to 2^32 - 1")
+    }
+    return v
+}
+
+// An iteration count, or a key length: from 1 to Java's limit, 5,000,000.
+fn count(src: List<u8>, n: Node, what: str) -> u32 ! Pkcs12Error {
+    let v = try small_integer(src, n, what)
+    if v == 0 {
+        fail malformed("{what} is 0")
+    }
+    if v > 5000000 {
+        fail Pkcs12Error.Unsupported("{what}, {v}, more than Java's 5,000,000")
+    }
+    return u32.wrap(v)
+}
+
+// An OID's text, dotted, for what isn't read.
+fn oid_text(oid: List<u8>) -> String {
+    if oid.is_empty() {
+        return String("an empty OID")
+    }
+    var parts = List<String>()
+    let first = u32(oid[0])
+    parts.push("{if first < 80 { first / 40 } else { 2 }}")
+    parts.push("{if first < 80 { first % 40 } else { first - 80 }}")
+    var v: u64 = 0
+    for b in oid[1..] {
+        v = (v << 7) | u64(b & 0x7F)
+        if b & 0x80 == 0 {
+            parts.push("{v}")
+            v = 0
+        }
+    }
+    return parts.join(".")
+}
+
+// --- Object identifiers, as their content bytes ---
+
+// Under RSA Data Security's arc, 1.2.840.113549.
+fn rsadsi(tail: List<u8>) -> List<u8> {
+    var out: List<u8> = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D]
+    out.extend(tail)
+    return out
+}
+
+// Under NIST's algorithms, 2.16.840.1.101.3.4.
+fn nist(tail: List<u8>) -> List<u8> {
+    var out: List<u8> = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04]
+    out.extend(tail)
+    return out
+}
+
+// A bag type, 1.2.840.113549.1.12.10.1.n: 1 keyBag, 2 pkcs8ShroudedKeyBag, 3 certBag, 6
+// safeContentsBag.
+fn bag_oid(n: u8) -> List<u8> {
+    return rsadsi([0x01, 0x0C, 0x0A, 0x01, n])
+}
+
+const DATA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01]
+const SIGNED_DATA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]
+const ENVELOPED_DATA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x03]
+const ENCRYPTED_DATA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x06]
+const PBES2: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D]
+const PBKDF2: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C]
+const PBMAC1: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0E]
+// PKCS #12's PBE schemes, 1.2.840.113549.1.12.1, then 1 to 6.
+const PKCS12_PBE: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C, 0x01]
+const FRIENDLY_NAME: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x14]
+const LOCAL_KEY_ID: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x15]
+const X509_CERTIFICATE: [u8; 10] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x16, 0x01]
+
+// RC2's PITABLE, RFC 2268 section 2.
+const RC2_PI: [u8; 256] = [
+    0xd9, 0x78, 0xf9, 0xc4, 0x19, 0xdd, 0xb5, 0xed, 0x28, 0xe9, 0xfd, 0x79, 0x4a, 0xa0, 0xd8, 0x9d,
+    0xc6, 0x7e, 0x37, 0x83, 0x2b, 0x76, 0x53, 0x8e, 0x62, 0x4c, 0x64, 0x88, 0x44, 0x8b, 0xfb, 0xa2,
+    0x17, 0x9a, 0x59, 0xf5, 0x87, 0xb3, 0x4f, 0x13, 0x61, 0x45, 0x6d, 0x8d, 0x09, 0x81, 0x7d, 0x32,
+    0xbd, 0x8f, 0x40, 0xeb, 0x86, 0xb7, 0x7b, 0x0b, 0xf0, 0x95, 0x21, 0x22, 0x5c, 0x6b, 0x4e, 0x82,
+    0x54, 0xd6, 0x65, 0x93, 0xce, 0x60, 0xb2, 0x1c, 0x73, 0x56, 0xc0, 0x14, 0xa7, 0x8c, 0xf1, 0xdc,
+    0x12, 0x75, 0xca, 0x1f, 0x3b, 0xbe, 0xe4, 0xd1, 0x42, 0x3d, 0xd4, 0x30, 0xa3, 0x3c, 0xb6, 0x26,
+    0x6f, 0xbf, 0x0e, 0xda, 0x46, 0x69, 0x07, 0x57, 0x27, 0xf2, 0x1d, 0x9b, 0xbc, 0x94, 0x43, 0x03,
+    0xf8, 0x11, 0xc7, 0xf6, 0x90, 0xef, 0x3e, 0xe7, 0x06, 0xc3, 0xd5, 0x2f, 0xc8, 0x66, 0x1e, 0xd7,
+    0x08, 0xe8, 0xea, 0xde, 0x80, 0x52, 0xee, 0xf7, 0x84, 0xaa, 0x72, 0xac, 0x35, 0x4d, 0x6a, 0x2a,
+    0x96, 0x1a, 0xd2, 0x71, 0x5a, 0x15, 0x49, 0x74, 0x4b, 0x9f, 0xd0, 0x5e, 0x04, 0x18, 0xa4, 0xec,
+    0xc2, 0xe0, 0x41, 0x6e, 0x0f, 0x51, 0xcb, 0xcc, 0x24, 0x91, 0xaf, 0x50, 0xa1, 0xf4, 0x70, 0x39,
+    0x99, 0x7c, 0x3a, 0x85, 0x23, 0xb8, 0xb4, 0x7a, 0xfc, 0x02, 0x36, 0x5b, 0x25, 0x55, 0x97, 0x31,
+    0x2d, 0x5d, 0xfa, 0x98, 0xe3, 0x8a, 0x92, 0xae, 0x05, 0xdf, 0x29, 0x10, 0x67, 0x6c, 0xba, 0xc9,
+    0xd3, 0x00, 0xe6, 0xcf, 0xe1, 0x9e, 0xa8, 0x2c, 0x63, 0x16, 0x01, 0x3f, 0x58, 0xe2, 0x89, 0xa9,
+    0x0d, 0x38, 0x34, 0x1b, 0xab, 0x33, 0xff, 0xb0, 0xbb, 0x48, 0x0c, 0x5f, 0xb9, 0xb1, 0xcd, 0x2e,
+    0xc5, 0xf3, 0xdb, 0x47, 0xe5, 0xa5, 0x9c, 0x77, 0x0a, 0xa6, 0x20, 0x68, 0xfe, 0x7f, 0xc1, 0xad,
+]
+
+// DES's tables, FIPS 46-3's, its bits numbered from 1, the S-boxes 16 entries a row, 4 rows a box.
+const DES_IP: [u8; 64] = [58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7]
+const DES_FP: [u8; 64] = [40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25]
+const DES_E: [u8; 48] = [32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1]
+const DES_P: [u8; 32] = [16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25]
+const DES_PC1: [u8; 56] = [57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4]
+const DES_PC2: [u8; 48] = [14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32]
+const DES_SBOX: [u8; 512] = [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13, 15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9, 10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12, 7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14, 2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3, 12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13, 4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12, 13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11]

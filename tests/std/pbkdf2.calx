@@ -1,0 +1,20 @@
+// PBKDF2 with HMAC (CLX-501): RFC 6070's SHA-1 vectors, RFC 7914's SHA-256 one, and a SHA-512
+// one from OpenSSL 4.1's `kdf PBKDF2`, which gives the others too.
+
+import std.bytes.{hex}
+import std.hash.{Algorithm, pbkdf2_hmac}
+
+fn main() {
+    let p = "password".to_bytes()
+    let s = "salt".to_bytes()
+    println(hex(pbkdf2_hmac(Algorithm.Sha1, p.copy(), s.copy(), 1, 20)))    // out: 0c60c80f961f0e71f3a9b524af6012062fe037a6
+    println(hex(pbkdf2_hmac(Algorithm.Sha1, p.copy(), s.copy(), 2, 20)))    // out: ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957
+    println(hex(pbkdf2_hmac(Algorithm.Sha1, p.copy(), s.copy(), 4096, 20)))    // out: 4b007901b765489abead49d926f721d065a429c1
+    println(hex(pbkdf2_hmac(Algorithm.Sha1, "passwordPASSWORDpassword".to_bytes(), "saltSALTsaltSALTsaltSALTsaltSALTsalt".to_bytes(), 4096, 25)))    // out: 3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038
+    println(hex(pbkdf2_hmac(Algorithm.Sha256, "passwd".to_bytes(), s.copy(), 1, 64)))    // out: 55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783
+    println(hex(pbkdf2_hmac(Algorithm.Sha512, p.copy(), s.copy(), 1000, 40)))    // out: afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5bf59de69c48f774ef
+    // A password longer than the hash's block is hashed first, as HMAC hashes a long key.
+    let long: List<u8> = [0x61; 200]
+    println(hex(pbkdf2_hmac(Algorithm.Sha256, long, s.copy(), 2, 8)))    // out: 040a6032fbebd64d
+    _ = pbkdf2_hmac(Algorithm.Sha256, p, s, 0, 32)    // panic: PBKDF2 takes at least 1 iteration
+}

@@ -1,6 +1,6 @@
 ---
 title: std.hash
-description: MD5, SHA-1, SHA-256, SHA-384 and SHA-512, at once or in pieces, HMAC with any of them, and BLAKE2b and BLAKE2s of any length with a key or none, giving what Java's MessageDigest and Mac and Python's hashlib and hmac give, at or near OpenSSL's speed.
+description: MD5, SHA-1, SHA-256, SHA-384 and SHA-512, at once or in pieces, HMAC and PBKDF2 with any of them, and BLAKE2b and BLAKE2s of any length with a key or none, giving what Java's MessageDigest and Mac and Python's hashlib and hmac give, at or near OpenSSL's speed.
 ---
 
 # `std.hash`
@@ -50,6 +50,7 @@ fn main() {
 | `file_digest(algorithm: Algorithm, path: String) -> List<u8> ! FsError` | The hash of a file, read a mebibyte at a time so a file of any size takes no more memory than that, as Python's `hashlib.file_digest`. `NotFound` if it isn't there |
 | `hmac(algorithm: Algorithm, key: List<u8>, message: List<u8>) -> List<u8>` | The HMAC of the message under the key, as RFC 2104 makes it and Java's `Mac` and Python's `hmac.digest` give it. A key longer than a block is hashed first |
 | `hmac_sha256(key: List<u8>, message: List<u8>) -> List<u8>` | The HMAC-SHA256 of the message under the key, 32 bytes, as Java's `Mac.getInstance("HmacSHA256")` gives. A key longer than 64 bytes is hashed first, as the RFC says |
+| `pbkdf2_hmac(algorithm: Algorithm, password: List<u8>, salt: List<u8>, iterations: u32, len: usize) -> List<u8>` | `len` bytes of key from a password and a salt by PBKDF2 (RFC 8018) with HMAC and `algorithm`, as Python's `hashlib.pbkdf2_hmac` and Java's `SecretKeyFactory` "PBKDF2WithHmacSHA256" give them. Each iteration costs two of the hash's blocks, as the state after each padded key is worked out once. Panics if `iterations` is 0 |
 | `Algorithm` | `Md5`, `Sha1`, `Sha256`, `Sha384` or `Sha512` |
 | `a.len() -> usize`, `a.block_len() -> usize` | How many bytes its hash is, and how many it hashes at a time: 128 for SHA-384 and SHA-512, 64 for the others |
 | `Digest.new(algorithm: Algorithm) -> Digest` | A hash to work out in pieces |

@@ -1,0 +1,113 @@
+// PKCS #12 files (CLX-501) that OpenSSL 4.1 and Java 25's keytool wrote, each with a client's
+// RSA key and its certificate, and most with the intermediate's and root's that issued it. Each
+// way of keeping them that the two write: PBES2 with AES-256 and SHA-256 (`modern`, and keytool's
+// `java`), PBMAC1, PBES2 with triple DES and a SHA-512 MAC, and the legacy schemes, triple DES
+// with 3 keys and 2, RC2 with 40 bits and 128, and RC4 with 40 and 128, then an empty password,
+// no MAC, and a P-256 key under a password that isn't ASCII. For each file Java's `KeyStore.load`
+// reads, Java gave the same key bytes and the same chains. These keys are for this test only.
+
+import std.bytes.{from_base64}
+import std.crypto.{P256Key}
+import std.crypto.pkcs12.{read_pkcs12}
+
+const MODERN: [u8; 4290] = embed("pkcs12/modern.p12")
+const PBMAC1: [u8; 4359] = embed("pkcs12/pbmac1.p12")
+const DES3: [u8; 4305] = embed("pkcs12/des3.p12")
+const LEGACY3DES: [u8; 4132] = embed("pkcs12/legacy3des.p12")
+const LEGACYRC2: [u8; 4053] = embed("pkcs12/legacyrc2.p12")
+const RC4: [u8; 4047] = embed("pkcs12/rc4.p12")
+const DES2: [u8; 2400] = embed("pkcs12/des2.p12")
+const JAVA: [u8; 4434] = embed("pkcs12/java.p12")
+const EMPTY: [u8; 2571] = embed("pkcs12/empty.p12")
+const NOMAC: [u8; 2364] = embed("pkcs12/nomac.p12")
+const EC: [u8; 1032] = embed("pkcs12/ec.p12")
+const LEAF_KEY: [u8; 1704] = embed("pkcs12/leaf.key")
+const EC_KEY: [u8; 241] = embed("pkcs12/ec.key")
+const LEAF: [u8; 1131] = embed("pkcs12/leaf.pem")
+const MID: [u8; 1139] = embed("pkcs12/mid.pem")
+const ROOT: [u8; 1082] = embed("pkcs12/root.pem")
+
+// The DER in a PEM file.
+fn der_of(pem: own List<u8>) -> List<u8> {
+    let text = String.from_utf8(pem) ?? panic("UTF-8")
+    var body = List<String>()
+    for line in text.lines() {
+        if not line.starts_with("-----") {
+            body.push(line.copy())
+        }
+    }
+    return from_base64(body.join("")) ?? panic("base64")
+}
+
+// What a file reads as: its keys, each named for the fixture it is, with its friendlyName and its
+// chain, then how many certificates it has; or the error, in words.
+fn summary(file: List<u8>, password: str) -> String {
+    let named: List<(List<u8>, str)> = [
+        (der_of(LEAF_KEY[..]), "leaf key"),
+        (der_of(EC_KEY[..]), "ec key"),
+        (der_of(LEAF[..]), "leaf"),
+        (der_of(MID[..]), "mid"),
+        (der_of(ROOT[..]), "root"),
+    ]
+    let p = match read_pkcs12(file, String(password)) {
+        ok(p) => p,
+        err(e) => return "{e}",
+    }
+    var parts = List<String>()
+    for k in p.keys {
+        var chain = List<String>()
+        for c in k.chain {
+            var name = String("?")
+            for (der, n) in named {
+                if der == c {
+                    name = String(n)
+                }
+            }
+            chain.push(name)
+        }
+        var key = String("?")
+        for (der, n) in named {
+            if der == k.der {
+                key = String(n)
+            }
+        }
+        parts.push("{key} '{k.name.copy() ?? String("-")}' [{chain.join(" ")}]")
+    }
+    return "{parts.join(", ")}, {p.certificates.len()} certificates"
+}
+
+fn main() {
+    println(summary(MODERN[..], "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+    println(summary(JAVA[..], "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+    println(summary(PBMAC1[..], "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+    println(summary(DES3[..], "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+    println(summary(LEGACY3DES[..], "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+    println(summary(LEGACYRC2[..], "secret"))    // out: leaf key '-' [leaf mid root], 3 certificates
+    println(summary(RC4[..], "secret"))    // out: leaf key '-' [leaf mid root], 3 certificates
+    println(summary(DES2[..], "secret"))    // out: leaf key '-' [leaf], 1 certificates
+    println(summary(EMPTY[..], ""))    // out: leaf key '-' [leaf], 1 certificates
+    println(summary(NOMAC[..], "secret"))    // out: leaf key '-' [leaf], 1 certificates
+    println(summary(EC[..], "pässwörd"))    // out: ec key '-' [?], 1 certificates
+
+    // The EC key reads as a P-256 key, as Java's `getKey` gives it.
+    let ec = read_pkcs12(EC[..], String("pässwörd"))!
+    println("{P256Key.from_der(ec.keys[0].der.copy())!.der() == der_of(EC_KEY[..])}")    // out: true
+
+    // The wrong password, with a MAC and without one.
+    println(summary(MODERN[..], "Secret"))    // out: the password is wrong
+    println(summary(EMPTY[..], "secret"))    // out: the password is wrong
+    println(summary(NOMAC[..], "nope"))    // out: the password is wrong
+
+    // What isn't PKCS #12 as it should be: cut short, version 2, nothing, and a byte that isn't DER.
+    var two = MODERN[..]
+    two[6] = 2
+    println(summary(MODERN[..1000], "secret"))    // out: not a PKCS #12 file as RFC 7292 has it: a value runs past its end
+    println(summary(two, "secret"))    // out: PKCS #12 with something this doesn't read: version 2, where 3 is PKCS #12's
+    println(summary([], "secret"))    // out: not a PKCS #12 file as RFC 7292 has it: a value runs past its end
+    println(summary([0x04, 0x01, 0x00], "secret"))    // out: not a PKCS #12 file as RFC 7292 has it: the PFX isn't a SEQUENCE
+
+    // Bytes after the file are ignored, as Java ignores them.
+    var after = MODERN[..]
+    after.extend([0, 1, 2])
+    println(summary(after, "secret"))    // out: leaf key 'calx client' [leaf mid root], 3 certificates
+}
