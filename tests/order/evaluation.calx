@@ -33,4 +33,9 @@ fn main() {
     c.n = 10
     c.n += next(mut c)
     println("{c.n}")                                   // out: 21
+    // `cmp` on numbers runs each side once (CLX-516).
+    c.n = 0
+    println("{next(mut c).cmp(next(mut c))} {c.n}")   // out: Less 2
+    println("{c.n.cmp(next(mut c))} {c.n}")            // out: Less 3
+    println("{(5).cmp(next(mut c))} {c.n}")            // out: Greater 4
 }
