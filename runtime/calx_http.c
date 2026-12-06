@@ -1385,14 +1385,23 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     NSMutableURLRequest* q = [[next mutableCopy] autorelease];
     q.HTTPMethod = to_get ? @"GET" : [NSString stringWithUTF8String:r->method];
     if (r->from_path) {
-        /* An upload task sends its file again, read from the start, with a request that keeps its
-         * body, and none with a GET (CLX-546). */
+        /* An upload task doesn't send its file again after a redirect, so a request that keeps its
+         * body (307, 308) reads it from the start as a stream, with its Content-Length so it isn't
+         * sent chunked, and a GET has none (CLX-546). */
         q.HTTPBody = nil;
-        q.HTTPBodyStream = nil;
+        q.HTTPBodyStream = to_get ? nil : [NSInputStream inputStreamWithFileAtPath:[NSString stringWithUTF8String:r->from_path]];
+        [q setValue:to_get ? nil : [NSString stringWithFormat:@"%llu", (unsigned long long)r->body_len] forHTTPHeaderField:@"Content-Length"];
     } else {
         q.HTTPBody = to_get || !r->with_body ? nil : [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
     }
     done(q);
+}
+
+/* A body from a file read again from its start, when URLSession has to send a stream's body once
+ * more, as on a connection that closed before it took it (CLX-546). */
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task needNewBodyStream:(void (^)(NSInputStream*))done {
+    request* r = task_request(task);
+    done(r && r->from_path ? [NSInputStream inputStreamWithFileAtPath:[NSString stringWithUTF8String:r->from_path]] : nil);
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics*)metrics {

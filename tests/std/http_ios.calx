@@ -88,6 +88,7 @@ fn main() {
     // out: http: as on the other systems
     // out: http_version: as on the other systems
     // out: http_form: as on the other systems
+    // out: http_upload: as on the other systems
     // out: http_websocket: as on the other systems
     // out: http_server: as on the other systems
     // out: http_server_shutdown: as on the other systems
