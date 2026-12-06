@@ -215,6 +215,7 @@ fn main() {
 - `@link(framework: "Cocoa")` links a macOS or iOS framework, and is left out on the other systems.
 - A library is linked only when the program calls a function under its `@link`, so a module that wraps one costs nothing to a program that doesn't use it.
 - [`calx build -l mpv`](command.md#options) links one without an attribute, and `-L FOLDER` adds a folder the linker looks in, for a library that isn't where the system keeps its own: `calx run -L vendor/mpv app.calx`.
+- A package lists the libraries it links, and the C and C++ it compiles, under [`[c]` in its calx.toml](../guide/packages.md#c-and-c-in-a-package), for every system or each one (CLX-371).
 
 A program that links a shared library finds it as it starts in the folders the system looks in, and beside the program itself, on every system, as Windows finds a DLL; on macOS, one whose install name starts with `@rpath/`, as `-install_name @rpath/libmpv.dylib` gives it. So a program built with `calx build -o dist/app` runs with `libmpv.so`, `libmpv.dylib` or `mpv.dll` copied into `dist`. `calx run`, `calx test` and `calx eval` start it from the build cache, so they also have it look in the `-L` folders. A [static library](embedding.md) doesn't link them itself; the program that links it does.
 

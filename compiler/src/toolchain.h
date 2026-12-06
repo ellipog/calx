@@ -146,11 +146,25 @@ struct BuildResult {
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
 // `calx build -l`, the folders `-L` adds to where the linker looks for them, and the macOS
 // frameworks it links.
+// CLX-371: a C, C++ or Objective-C file a package's calx.toml lists, compiled with the build's
+// clang and linked into the program, with its language as `-x` names it, and the options its
+// package gives it: `-I`, `-D`, pkg-config's and its own.
+struct ForeignSource {
+    std::string path;  // absolute
+    std::string language;
+    std::vector<std::string> flags;
+};
+
 struct Linking {
     std::vector<std::string> libraries;   // `mpv` for `-lmpv`
     std::vector<std::string> frameworks;  // `Cocoa` for `-framework Cocoa`
     std::vector<std::string> folders;     // absolute
-    bool any() const { return !libraries.empty() || !frameworks.empty(); }
+    // CLX-371: what packages compile, the headers in their own folders that it may include, which
+    // the objects' keys hold, and the linker's options pkg-config gave.
+    std::vector<ForeignSource> sources;
+    std::vector<std::string> headers;
+    std::vector<std::string> link_options;
+    bool any() const { return !libraries.empty() || !frameworks.empty() || !link_options.empty(); }
 };
 
 // The files in `linking`'s folders the linker could take for its libraries, on `t`: `libmpv.so`,

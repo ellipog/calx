@@ -1110,6 +1110,7 @@ int main(int argc, char** argv) {
         BuildRecord found;
         if (!record.empty() && load_record(record, found)) {
             if (opt.timings) std::fprintf(stderr, "nothing changed: reused the cached program (%.1f ms)\n", ms(t0));
+            opt.library_folders = found.library_folders;
             return finish(opt, serve, found.exe, found.tests, t0, true);
         }
     }
@@ -1295,6 +1296,15 @@ int main(int argc, char** argv) {
             }
         }
         linking.folders = opt.library_folders;
+        // CLX-371: and the C, C++ and libraries the packages' calx.toml files list under [c].
+        std::string why;
+        if (!package_linking(front->loader->packages(), opt.target.os, linking, why)) {
+            building.reset();
+            std::fprintf(stderr, "calx: %s\n", why.c_str());
+            return 1;
+        }
+        opt.library_folders = linking.folders;
+        made.library_folders = linking.folders;
     }
     // CLX-408: an XCFramework is a static library for an iPhone and one for the simulator, each
     // built as `--target` would build it, from the same C, put together with the header.
@@ -1316,7 +1326,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "calx: %s\n", error.c_str());
                 return 1;
             }
-            BuildResult r = build_program(t, c_sources, opt.mode, BuildKind::staticlib, opt.verbose, level);
+            BuildResult r = build_program(t, c_sources, opt.mode, BuildKind::staticlib, opt.verbose, level, {}, linking);
             if (!r.ok) return 1;
             built[i] = r.exe;
             reused = reused && r.reused;

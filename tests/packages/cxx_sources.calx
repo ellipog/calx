@@ -1,0 +1,46 @@
+// CLX-371: a package's C++, with its standard library, compiled with the options its calx.toml
+// gives and linked with the C++ library and its unwinder. On Linux that takes the system's
+// libstdc++, which installing g++ gives, so the test needs g++ there.
+// needs: g++
+// file: main.calx
+import words.{count}
+
+fn main() {
+    println("{count("one two  three")}")    // out: 3
+}
+
+// file: calx.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+words = { path = "libs/words" }
+
+// file: libs/words/calx.toml
+[package]
+name = "words"
+version = "0.1.0"
+
+[c]
+sources = ["words.cpp"]
+flags = ["-std=c++17"]
+
+// file: libs/words/words.calx
+extern "C" fn words_count(text: *const u8, len: usize) -> i32
+
+pub fn count(text: String) -> i32 {
+    return unsafe { words_count(text.as_ptr(), text.len()) }
+}
+
+// file: libs/words/words.cpp
+#include <sstream>
+#include <string>
+#include <vector>
+
+extern "C" int words_count(const unsigned char* text, size_t len) {
+    std::istringstream in(std::string(reinterpret_cast<const char*>(text), len));
+    std::vector<std::string> words;
+    for (std::string w; in >> w;) words.push_back(w);
+    return static_cast<int>(words.size());
+}

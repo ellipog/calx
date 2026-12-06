@@ -141,7 +141,7 @@ fn main() {
     put("{app}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[package]\n")
     println(calx(exe.copy(), ["check", "main.calx"], app.copy(), tmp.copy()))    // out: calx.toml:5:1: error: the table `[package]` is written twice; give each of its keys in one place
     put("{app}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[bin]\n")
-    println(calx(exe.copy(), ["check", "main.calx"], app.copy(), tmp.copy()))    // out: calx.toml:4:2: error: calx.toml has no `bin`; it has the tables [package] and [dependencies]
+    println(calx(exe.copy(), ["check", "main.calx"], app.copy(), tmp.copy()))    // out: calx.toml:4:2: error: calx.toml has no `bin`; it has the tables [package], [dependencies] and [c]
 
     // A file with no calx.toml above it imports as it always has.
     put("{tmp}/loose/main.calx", "import spar.window\n\nfn main() \{\n    window.open()\n\}\n")

@@ -1,0 +1,85 @@
+// CLX-371: a package compiles the C its calx.toml lists under [c], with the folders its headers
+// are in and the macros it defines, and each system's table adds its own, and the program links
+// it. The program's own calx.toml can list C too, and both link the libraries they name.
+// file: main.calx
+import std.env.{os}
+import fast.{scale, system}
+
+extern "C" fn glue_add(a: i32, b: i32) -> i32
+
+fn main() {
+    println("{scale(14)} {unsafe { glue_add(40, 2) }}")    // out: 42 42
+    let expected = match os() {
+        "windows" => 1,
+        "linux" => 2,
+        "macos" => 3,
+        _ => 0,
+    }
+    println("{system() == expected}")    // out: true
+}
+
+// file: calx.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+fast = { path = "libs/fast" }
+
+[c]
+sources = ["glue.c"]
+
+// file: glue.c
+int glue_add(int a, int b) { return a + b; }
+
+// file: libs/fast/calx.toml
+[package]
+name = "fast"
+version = "0.1.0"
+
+[c]
+sources = ["c/fast.c", "c/system.c"]
+include = ["c/include"]
+define = ["FAST_SCALE=3"]
+
+[c.windows]
+define = ["FAST_SYSTEM=1"]
+
+[c.linux]
+define = ["FAST_SYSTEM=2"]
+libraries = ["m"]
+
+[c.macos]
+define = ["FAST_SYSTEM=3"]
+
+// file: libs/fast/fast.calx
+extern "C" {
+    fn fast_scale(x: i32) -> i32
+    fn fast_system() -> i32
+}
+
+pub fn scale(x: i32) -> i32 {
+    return unsafe { fast_scale(x) }
+}
+
+pub fn system() -> i32 {
+    return unsafe { fast_system() }
+}
+
+// file: libs/fast/c/include/fast.h
+#define FAST_TIMES(x) ((x) * FAST_SCALE)
+int fast_scale(int x);
+
+// file: libs/fast/c/fast.c
+#include "fast.h"
+#include "helper.h"
+
+int fast_scale(int x) { return HELPER_ID(FAST_TIMES(x)); }
+
+// file: libs/fast/c/helper.h
+#define HELPER_ID(x) (x)
+
+// file: libs/fast/c/system.c
+#include <math.h>
+
+int fast_system(void) { return FAST_SYSTEM + (int)floor(0.5); }
