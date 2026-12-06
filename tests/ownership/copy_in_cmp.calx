@@ -1,0 +1,39 @@
+// A copy passed into a call on either side of a number's `cmp` is freed once that call is done,
+// in a closure whose body is one expression too, as `sort_by` takes (CLX-516). `cmp` used to read
+// its argument twice, so the copy was made twice and only the last one freed.
+import std.json.{Json, parse}
+
+fn at_of(j: Json) -> i64? {
+    let v = j.get(String("at")) ?? Json.Null
+    return match v {
+        Json.Int(n) => some(n),
+        _ => none,
+    }
+}
+
+fn n_of(j: Json) -> i64 {
+    return at_of(j) ?? 0
+}
+
+fn obj(n: i64) -> Json {
+    return match parse("\{\"at\": {n}\}") {
+        ok(j) => j,
+        err(_) => Json.Null,
+    }
+}
+
+fn len_of(s: String) -> usize {
+    return s.len()
+}
+
+fn main() {
+    var list = [obj(3), obj(1), obj(2)].to_list()
+    list.sort_by(|a, b| n_of(a.copy()).cmp(n_of(b.copy())))
+    println("{n_of(list[0].copy())} {n_of(list[2].copy())}")    // out: 1 3
+    list.sort_by(|a, b| (at_of(b.copy()) ?? 0).cmp(at_of(a.copy()) ?? 0))
+    println("{n_of(list[0].copy())} {n_of(list[2].copy())}")    // out: 3 1
+
+    let words = [String("a longer word"), String("short")].to_list()
+    let f = |x: String, y: String| len_of(x.copy()).cmp(len_of(y.copy()))
+    println("{f(words[0], words[1])}")    // out: Greater
+}

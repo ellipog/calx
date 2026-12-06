@@ -7282,6 +7282,14 @@ $dropall    m->len = 0;
             // `Ordering`'s variants are -1, 0 and 1, plus one.
             std::string decls;
             std::vector<std::string> v = sequence({{recv, t}, {e->args[0].value, t}}, decls);
+            // A number is compared as `(a > b) - (a < b)`, which reads each side twice, so each is
+            // evaluated once first: an argument that copies a value or calls a function isn't done
+            // twice, and a copy isn't made twice and freed once (CLX-516).
+            if (t->kind != TypeKind::str && t->kind != TypeKind::string && !has_cmp_glue(t)) {
+                std::string a = tmp(), b = tmp(), c = ctype(t);
+                return wrap(decls, "({ " + c + " " + a + " = " + v[0] + "; " + c + " " + b + " = " + v[1] + "; (" + ctype(e->type) +
+                                       ")(" + compare(t, a, b) + " + 1); })");
+            }
             return wrap(decls, "((" + ctype(e->type) + ")(" + compare(t, v[0], v[1]) + " + 1))");
         }
         std::string p = tmp();
