@@ -23,7 +23,9 @@ fn run(exe: String, args: List<String>, dir: String) -> String {
 }
 
 /// Builds `greet` into `out/lib` as a shared library, with what the linker takes to link it: on
-/// Windows its import library, `greet.lib` or `libgreet.dll.a`, beside the DLL.
+/// Windows its import library, `greet.lib` or `libgreet.dll.a`, beside the DLL. On macOS it's for
+/// the macOS Calx builds for, 11, or `ld` warns as it links the program. Empty when it's made, as
+/// lld-link says it made the import library.
 fn build_greet(clang: String, dir: String) -> String {
     var args: List<String> = ["-shared", "greet.c"]
     match os() {
@@ -33,10 +35,13 @@ fn build_greet(clang: String, dir: String) -> String {
                 args.push("-Wl,--out-implib,out/lib/libgreet.dll.a")
             }
         },
-        "macos" => args.extend(["-fPIC", "-o", "out/lib/libgreet.dylib", "-Wl,-install_name,@rpath/libgreet.dylib"]),
+        "macos" => args.extend(["-fPIC", "-mmacosx-version-min=11.0", "-o", "out/lib/libgreet.dylib", "-Wl,-install_name,@rpath/libgreet.dylib"]),
         _ => args.extend(["-fPIC", "-o", "out/lib/libgreet.so"]),
     }
-    return run(clang, args, dir)
+    match Command.new(clang.copy()).args(args).dir(dir).output() {
+        ok(o) => return if o.status.success() { String() } else { "{o.text()}{o.error_text()}".trim_end().copy() },
+        err(e) => return "can't run {clang}: {e}",
+    }
 }
 
 fn main() {
