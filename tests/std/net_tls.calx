@@ -1,0 +1,809 @@
+// TLS servers in std.net and std.http.server (CLX-374). A thread runs a small TLS 1.3 client, made
+// here from std.crypto, against a `listen_tls` listener: a handshake with X25519 and AES-128-GCM
+// that checks the certificate's signature and the server's Finished, application data both ways,
+// two KeyUpdates the server answers once, and close_notify; a HelloRetryRequest when the client
+// sends no key share, with ChaCha20-Poly1305; the alerts for a TLS 1.2 client and a wrong Finished;
+// `start_tls` after a plain line; data and close_notify at once, which still get their answer;
+// 0-RTT data around a HelloRetryRequest; the alerts for a second hello that changes its session
+// id or has a change_cipher_spec inside, and for a plaintext record over 2^14 bytes; a line
+// written and the connection closed before the handshake; and a GET to `Server.listen_https`.
+import std.crypto.{AesGcm, ChaCha20Poly1305, P256Key, P256PublicKey, X25519Key, X25519PublicKey}
+import std.hash.{Algorithm, hmac, sha256}
+import std.fs.{remove_dir_all, separator, temp_dir, write}
+import std.http.server.{Response, Server}
+import std.net.{Certificate, Event, Net, Stream}
+import std.thread.{Task}
+
+const AES: u16 = 0x1301
+const CHACHA: u16 = 0x1303
+
+// A self-signed certificate for localhost and its key, from OpenSSL.
+fn chain_pem() -> String {
+    return [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBejCCASCgAwIBAgIUSEc65hv0bOsCh5UwxZfmzGmkGS8wCgYIKoZIzj0EAwIw",
+        "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjE2MjY1NVoYDzIxMjYxMTEy",
+        "MTYyNjU1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO",
+        "PQMBBwNCAATLip52lPGR+45NMcx/G5vggMQSLOjpDxEd2aCJboOrJ3vpTTvIcfBL",
+        "iH6TaeDFqtC1Eai9KAKG7PQgSoSRllo+o04wTDAdBgNVHQ4EFgQUvaH33Ww92Kun",
+        "84SuhcRLv4VIvTUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv",
+        "c3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgep05sD0yC0/hLPXUkeseZ0Dx7wXd",
+        "cgSBcBYsth9+ZmwCIQC4NtvQ3lRTQ/X1JBE7+9FcpUXpzvkKfC1uQbvhMaSWYg==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+}
+
+fn key_pem() -> String {
+    return [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/g+29XVlaUkgzXe1",
+        "7Pt1A0pyTgCKb3GFxQXwT2jmhkGhRANCAATLip52lPGR+45NMcx/G5vggMQSLOjp",
+        "DxEd2aCJboOrJ3vpTTvIcfBLiH6TaeDFqtC1Eai9KAKG7PQgSoSRllo+",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+}
+
+// --- a TLS 1.3 client, just enough to check the server with ---------------------------------
+
+fn put16(b: mut List<u8>, v: usize) {
+    b.push(u8.wrap(v >> 8))
+    b.push(u8.wrap(v))
+}
+
+// HKDF-Expand-Label with SHA-256, for at most 32 bytes.
+fn expand(secret: List<u8>, label: str, context: List<u8>, len: usize) -> List<u8> {
+    var info = List<u8>()
+    put16(mut info, len)
+    let full = "tls13 {label}"
+    info.push(u8.wrap(full.len()))
+    info.extend(full.to_bytes())
+    info.push(u8.wrap(context.len()))
+    info.extend(context)
+    info.push(1)
+    var out = hmac(Algorithm.Sha256, secret, info)
+    out.truncate(len)
+    return out
+}
+
+// One direction's keys.
+struct Dir {
+    suite: u16
+    secret: List<u8>
+    key: List<u8>
+    iv: List<u8>
+    seq: u64
+}
+
+fn keys(suite: u16, secret: List<u8>) -> Dir {
+    let len: usize = if suite == AES { 16 } else { 32 }
+    return Dir { suite: suite, secret: secret.copy(), key: expand(secret, "key", [], len), iv: expand(secret, "iv", [], 12), seq: 0 }
+}
+
+// A record as it came: its type, header and body.
+struct Record {
+    kind: u8
+    head: List<u8>
+    body: List<u8>
+}
+
+impl Dir {
+    fn nonce(self) -> List<u8> {
+        var n = self.iv.copy()
+        var seq = self.seq
+        var i: usize = 11
+        while seq != 0 {
+            n[i] ^= u8.wrap(seq)
+            seq = seq >> 8
+            i -= 1
+        }
+        return n
+    }
+
+    fn seal(mut self, kind: u8, data: List<u8>) -> List<u8> {
+        var inner = data.copy()
+        inner.push(kind)
+        var head: List<u8> = [23, 3, 3]
+        put16(mut head, inner.len() + 16)
+        let sealed = if self.suite == AES {
+            AesGcm.new(self.key.copy()).encrypt(self.nonce(), inner, head.copy())
+        } else {
+            ChaCha20Poly1305.new(self.key.copy()).encrypt(self.nonce(), inner, head.copy())
+        }
+        self.seq += 1
+        head.extend(sealed)
+        return head
+    }
+
+    // The inner type and content of an encrypted record, or none if it doesn't open.
+    fn open(mut self, r: Record) -> Record? {
+        let opened = if self.suite == AES {
+            AesGcm.new(self.key.copy()).decrypt(self.nonce(), r.body.copy(), r.head.copy())
+        } else {
+            ChaCha20Poly1305.new(self.key.copy()).decrypt(self.nonce(), r.body.copy(), r.head.copy())
+        }
+        let plain = opened else return none
+        self.seq += 1
+        var n = plain.len()
+        while n > 0 and plain[n - 1] == 0 {
+            n -= 1
+        }
+        if n == 0 {
+            return none
+        }
+        return some(Record { kind: plain[n - 1], head: [], body: plain[..n - 1] })
+    }
+
+    fn updated(self) -> Dir {
+        return keys(self.suite, expand(self.secret.copy(), "traffic upd", [], 32))
+    }
+}
+
+fn read_exact(s: mut Stream, n: usize) -> List<u8> {
+    var out = List<u8>()
+    while out.len() < n {
+        let want = n - out.len()
+        if s.read(mut out, want)! == 0 {
+            break
+        }
+    }
+    return out
+}
+
+// The next record, or none once the connection has closed.
+fn read_record(s: mut Stream) -> Record? {
+    let head = read_exact(mut s, 5)
+    if head.len() < 5 {
+        return none
+    }
+    let len = usize(head[3]) << 8 | usize(head[4])
+    let body = read_exact(mut s, len)
+    return some(Record { kind: head[0], head: head, body: body })
+}
+
+fn send_plain(s: mut Stream, msg: List<u8>) {
+    var rec: List<u8> = [22, 3, 1]
+    put16(mut rec, msg.len())
+    rec.extend(msg)
+    s.write(rec)!
+}
+
+// A ClientHello offering `suite`, X25519 with `key`'s share or none, ecdsa_secp256r1_sha256, h2
+// and http/1.1, TLS 1.3 unless `old`, 0-RTT data if `early`, and a legacy session id of 32
+// `session` bytes.
+fn client_hello(key: X25519Key, suite: u16, share: bool, old: bool, early: bool, session: u8) -> List<u8> {
+    var b = List<u8>()
+    put16(mut b, 0x0303)
+    b.extend([7u8; 32])
+    b.push(32)
+    b.extend([session; 32])
+    put16(mut b, 2)
+    put16(mut b, usize(suite))
+    b.push(1)
+    b.push(0)
+    var ext = List<u8>()
+    if not old {
+        ext.extend([0u8, 43, 0, 3, 2, 3, 4])
+    }
+    ext.extend([0u8, 10, 0, 4, 0, 2, 0, 0x1d])
+    ext.extend([0u8, 13, 0, 4, 0, 2, 4, 3])
+    if share {
+        ext.extend([0u8, 51, 0, 38, 0, 36, 0, 0x1d, 0, 32])
+        ext.extend(key.public_key().bytes())
+    } else {
+        ext.extend([0u8, 51, 0, 2, 0, 0])
+    }
+    if early {
+        ext.extend([0u8, 42, 0, 0])
+    }
+    let alpn: List<u8> = [2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49]
+    put16(mut ext, 16)
+    put16(mut ext, alpn.len() + 2)
+    put16(mut ext, alpn.len())
+    ext.extend(alpn)
+    put16(mut b, ext.len())
+    b.extend(ext)
+    var msg: List<u8> = [1, 0]
+    put16(mut msg, b.len())
+    msg.extend(b)
+    return msg
+}
+
+// The X25519 share in a ServerHello, and its suite.
+fn server_share(sh: List<u8>) -> (List<u8>, u16) {
+    var at: usize = 4 + 2 + 32
+    at += 1 + usize(sh[at])
+    let suite = u16.wrap(usize(sh[at]) << 8 | usize(sh[at + 1]))
+    at += 2 + 1 + 2
+    var share = List<u8>()
+    while at + 4 <= sh.len() {
+        let kind = usize(sh[at]) << 8 | usize(sh[at + 1])
+        let len = usize(sh[at + 2]) << 8 | usize(sh[at + 3])
+        if kind == 51 and len > 4 {
+            share = sh[at + 8..at + 4 + len]
+        }
+        at += 4 + len
+    }
+    return (share, suite)
+}
+
+fn hrr_random() -> List<u8> {
+    return sha256("HelloRetryRequest".to_bytes())
+}
+
+// A connection after the handshake.
+struct Session {
+    stream: Stream
+    rd: Dir
+    wr: Dir
+}
+
+impl Session {
+    fn send(mut self, kind: u8, data: List<u8>) {
+        let rec = self.wr.seal(kind, data)
+        self.stream.write(rec)!
+    }
+
+    // The next record, opened, change_cipher_spec passed over; none once the connection has
+    // closed, or if a record doesn't open.
+    fn receive(mut self) -> Record? {
+        loop {
+            let r = read_record(mut self.stream) else return none
+            if r.kind == 20 {
+                continue
+            }
+            return self.rd.open(r)
+        }
+    }
+}
+
+// What a handshake is asked to do differently. `Early` offers 0-RTT data and sends a record of it
+// after a first hello with no key share, and `EarlyGarbage` sends another after the second hello
+// too. `NewSession` changes the legacy session id in the second hello, and `SplitCcs` sends a
+// change_cipher_spec between two parts of it.
+enum Mode {
+    Plain
+    Retry
+    Old
+    BadFinished
+    Early
+    EarlyGarbage
+    NewSession
+    SplitCcs
+}
+
+// A record that looks like an encrypted one, of `n` bytes that open with no key.
+fn junk_record(n: usize) -> List<u8> {
+    var rec: List<u8> = [23, 3, 3]
+    put16(mut rec, n)
+    rec.extend([0x55u8; n])
+    return rec
+}
+
+// The client's handshake on `stream`, printing what it checks; none if the server refused it.
+fn handshake(stream: own Stream, suite: u16, mode: Mode, server_key: P256PublicKey) -> Session? {
+    var s = stream
+    let eph = X25519Key.generate()
+    let old = match mode {
+        Old => true,
+        _ => false,
+    }
+    let zero_rtt = match mode {
+        Early | EarlyGarbage => true,
+        _ => false,
+    }
+    let retry = match mode {
+        Plain | Old | BadFinished => false,
+        _ => true,
+    }
+    let first = client_hello(eph, suite, not retry, old, zero_rtt, 9)
+    send_plain(mut s, first.copy())
+    if zero_rtt {
+        s.write(junk_record(40))!
+    }
+    var transcript = first.copy()
+    var r = read_record(mut s) else return none
+    if r.kind == 21 {
+        println("alert {r.body[1]}")
+        return none
+    }
+    if r.body[6..38] == hrr_random() {
+        println("hello retry request")
+        transcript = [254, 0, 0, 32]
+        transcript.extend(sha256(first))
+        transcript.extend(r.body.copy())
+        let session: u8 = match mode {
+            NewSession => 8,
+            _ => 9,
+        }
+        let second = client_hello(eph, suite, true, false, false, session)
+        match mode {
+            SplitCcs => {
+                var rec: List<u8> = [22, 3, 3]
+                put16(mut rec, 20)
+                rec.extend(second[..20])
+                rec.extend([20u8, 3, 3, 0, 1, 1, 22, 3, 3])
+                put16(mut rec, second.len() - 20)
+                rec.extend(second[20..])
+                s.write(rec)!
+            },
+            _ => send_plain(mut s, second.copy()),
+        }
+        transcript.extend(second)
+        let again = read_record(mut s) else return none
+        r = again
+        while r.kind == 20 {
+            let next = read_record(mut s) else return none
+            r = next
+        }
+        if r.kind == 21 {
+            println("alert {r.body[1]}")
+            return none
+        }
+    }
+    let (share, chosen) = server_share(r.body.copy())
+    println("suite {chosen:04x}")
+    transcript.extend(r.body.copy())
+    let shared = eph.exchange(X25519PublicKey.from_bytes(share)!)!
+    let zero: List<u8> = [0; 32]
+    let empty = sha256([])
+    let early = hmac(Algorithm.Sha256, zero.copy(), zero.copy())
+    let hs = hmac(Algorithm.Sha256, expand(early, "derived", empty.copy(), 32), shared)
+    let c_hs = expand(hs.copy(), "c hs traffic", sha256(transcript.copy()), 32)
+    let s_hs = expand(hs.copy(), "s hs traffic", sha256(transcript.copy()), 32)
+    let master = hmac(Algorithm.Sha256, expand(hs, "derived", empty, 32), zero)
+    var sess = Session { stream: s, rd: keys(suite, s_hs.copy()), wr: keys(suite, c_hs.copy()) }
+
+    // The server's encrypted messages, up to its Finished.
+    var msgs = List<u8>()
+    var finished = false
+    while not finished {
+        let rec = sess.receive() else return none
+        if rec.kind == 21 {
+            println("alert {rec.body[1]}")
+            return none
+        }
+        msgs.extend(rec.body)
+        while msgs.len() >= 4 {
+            let len = usize(msgs[1]) << 16 | usize(msgs[2]) << 8 | usize(msgs[3])
+            if msgs.len() < 4 + len {
+                break
+            }
+            let msg = msgs[..4 + len]
+            msgs = msgs[4 + len..]
+            if msg[0] == 8 {
+                // ALPN's protocol is the last of EncryptedExtensions, when there is one.
+                if len > 2 {
+                    println("alpn {String.from_utf8(msg[13..]) ?? "?"}")
+                }
+            } else if msg[0] == 15 {
+                var content: List<u8> = [32; 64]
+                content.extend("TLS 1.3, server CertificateVerify".to_bytes())
+                content.push(0)
+                content.extend(sha256(transcript.copy()))
+                let scheme = usize(msg[4]) << 8 | usize(msg[5])
+                println("certificate verify {scheme:04x} {server_key.verify_der(content, msg[8..])}")
+            } else if msg[0] == 20 {
+                let fk = expand(s_hs.copy(), "finished", [], 32)
+                println("server finished {msg[4..] == hmac(Algorithm.Sha256, fk, sha256(transcript.copy()))}")
+                finished = true
+            }
+            transcript.extend(msg)
+        }
+    }
+    let th = sha256(transcript.copy())
+    let c_ap = expand(master.copy(), "c ap traffic", th.copy(), 32)
+    let s_ap = expand(master, "s ap traffic", th.copy(), 32)
+    var verify = hmac(Algorithm.Sha256, expand(c_hs, "finished", [], 32), th)
+    match mode {
+        BadFinished => verify[0] ^= 1,
+        EarlyGarbage => sess.stream.write(junk_record(41))!,
+        _ => {},
+    }
+    var fin: List<u8> = [20, 0, 0, 32]
+    fin.extend(verify)
+    sess.send(22, fin)
+    sess.wr = keys(suite, c_ap)
+    sess.rd = keys(suite, s_ap)
+    return some(sess)
+}
+
+// Sends `text` and prints what comes back.
+fn echo(sess: mut Session, text: str) {
+    sess.send(23, text.to_bytes())
+    let r = sess.receive() else {
+        println("closed")
+        return
+    }
+    if r.kind == 21 {
+        println("alert {r.body[1]}")
+    } else {
+        println(String.from_utf8(r.body) ?? "?")
+    }
+}
+
+fn connect(port: u16) -> Stream {
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", port)!
+    return Stream.new(net, conn)
+}
+
+struct Client {
+    tls: u16
+    plain: u16
+    done: Sender<bool>
+}
+
+impl Task for Client {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+
+        // A whole handshake, data both ways, two KeyUpdates that ask for the server's, which
+        // answers once, before its next record, and close_notify.
+        var sess = handshake(connect(self.tls), AES, Mode.Plain, key)!
+        echo(mut sess, "ping")
+        sess.send(22, [24, 0, 0, 1, 1])
+        sess.wr = sess.wr.updated()
+        sess.send(22, [24, 0, 0, 1, 1])
+        sess.wr = sess.wr.updated()
+        sess.send(23, "pong".to_bytes())
+        let r = sess.receive()!
+        println("key update {r.kind} {r.body[0]} {r.body[4]}")
+        sess.rd = sess.rd.updated()
+        let pong = sess.receive()!
+        println("{pong.kind} {String.from_utf8(pong.body) ?? "?"}")
+        sess.send(21, [1, 0])
+        let bye = sess.receive()!
+        println("alert {bye.body[0]} {bye.body[1]}")
+        println("then {sess.receive() == none}")
+
+        // No key share, so the server asks again, with ChaCha20-Poly1305.
+        var again = handshake(connect(self.tls), CHACHA, Mode.Retry, key)!
+        echo(mut again, "retried")
+
+        // TLS 1.2 alone, and a Finished that's wrong.
+        _ = handshake(connect(self.tls), AES, Mode.Old, key)
+        var wrong = handshake(connect(self.tls), AES, Mode.BadFinished, key)!
+        let refused = wrong.receive()!
+        println("alert {refused.body[0]} {refused.body[1]}")
+
+        // A line in the clear, then TLS on the same connection.
+        var s = connect(self.plain)
+        s.write("STARTTLS\n".to_bytes())!
+        println((String.from_utf8(read_exact(mut s, 3)) ?? "?").trim())
+        var started = handshake(s, AES, Mode.Plain, key)!
+        echo(mut started, "inside")
+
+        // Data and close_notify at once: the answer to the data still comes, then the server's
+        // close_notify.
+        var last = handshake(connect(self.tls), AES, Mode.Plain, key)!
+        var both = last.wr.seal(23, "bye".to_bytes())
+        both.extend(last.wr.seal(21, [1, 0]))
+        last.stream.write(both)!
+        rest(mut last)
+
+        // 0-RTT data after a first hello the server asks again for is skipped, and a record that
+        // doesn't open after the second hello isn't.
+        echo_if(handshake(connect(self.tls), AES, Mode.Early, key), "early")
+        echo_if(handshake(connect(self.tls), AES, Mode.EarlyGarbage, key), "late")
+
+        // A second hello with another legacy session id, and one with a change_cipher_spec inside.
+        echo_if(handshake(connect(self.tls), AES, Mode.NewSession, key), "new session")
+        echo_if(handshake(connect(self.tls), AES, Mode.SplitCcs, key), "split")
+
+        // A plaintext record longer than 2^14 bytes.
+        var big = connect(self.tls)
+        var rec: List<u8> = [22, 3, 1]
+        put16(mut rec, 16385)
+        rec.extend([0u8; 16385])
+        big.write(rec)!
+        let overflow = read_record(mut big)!
+        println("alert {overflow.body[1]}")
+
+        var done = self.done
+        done.send(true)
+    }
+}
+
+// Echoes `text` on the session, if there is one.
+fn echo_if(sess: own Session?, text: str) {
+    let open = sess else return
+    var s = open
+    echo(mut s, text)
+}
+
+// Prints each record left, its text or the alert in it, until the connection closes.
+fn rest(sess: mut Session) {
+    while let got = sess.receive() {
+        if got.kind == 21 {
+            println("alert {got.body[0]} {got.body[1]}")
+        } else {
+            println((String.from_utf8(got.body) ?? "?").trim())
+        }
+    }
+    println("closed")
+}
+
+// A client of a server that writes a line and closes as soon as it accepts the connection, before
+// the handshake: the line comes after it, then close_notify.
+struct Greeted {
+    port: u16
+    done: Sender<bool>
+}
+
+impl Task for Greeted {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+        let greeted = handshake(connect(self.port), AES, Mode.Plain, key) else {
+            println("refused")
+            var failed = self.done
+            failed.send(true)
+            return
+        }
+        var sess = greeted
+        rest(mut sess)
+        var done = self.done
+        done.send(true)
+    }
+}
+
+struct HttpsClient {
+    port: u16
+    done: Sender<bool>
+}
+
+impl Task for HttpsClient {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+        var sess = handshake(connect(self.port), AES, Mode.Plain, key)!
+        sess.send(23, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_bytes())
+        var got = List<u8>()
+        while let r = sess.receive() {
+            if r.kind != 23 {
+                println("alert {r.body[1]}")
+                break
+            }
+            got.extend(r.body)
+        }
+        let text = String.from_utf8(got) ?? "?"
+        println(text.lines()[0])
+        println(text.lines()[text.lines().len() - 1])
+        var done = self.done
+        done.send(true)
+    }
+}
+
+// The bytes of the file `respond_file` sends: byte `i` is `i * 7 % 251`.
+fn file_byte(i: usize) -> u8 {
+    return u8.wrap(i * 7 % 251)
+}
+
+// A client that GETs the file, the part `range` asks for if it isn't empty, and says whether the
+// body is the file's bytes from `from`.
+struct HttpsFile {
+    port: u16
+    range: String
+    from: usize
+    done: Sender<bool>
+}
+
+impl Task for HttpsFile {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+        var sess = handshake(connect(self.port), AES, Mode.Plain, key)!
+        let asked = if self.range.is_empty() { String() } else { "Range: {self.range}\r\n" }
+        sess.send(23, "GET /file HTTP/1.1\r\nHost: localhost\r\n{asked}Connection: close\r\n\r\n".to_bytes())
+        var got = List<u8>()
+        while let r = sess.receive() {
+            if r.kind != 23 {
+                break
+            }
+            got.extend(r.body)
+        }
+        var end: usize = 0
+        while end + 4 <= got.len() and got[end..end + 4] != "\r\n\r\n".to_bytes() {
+            end += 1
+        }
+        let head = String.from_utf8(got[..end].copy()) ?? "?"
+        let body = got[end + 4..]
+        var same = true
+        for i in 0..body.len() {
+            same = same and body[i] == file_byte(self.from + i)
+        }
+        println("{head.lines()[0]}, {body.len()} bytes, the file's {same}")
+        var done = self.done
+        done.send(true)
+    }
+}
+
+fn main() {
+    // Certificates that can't be made.
+    for (chain, key) in [(String(""), key_pem()), (chain_pem(), String("not a key")), (chain_pem(), P256Key.generate().pem())] {
+        match Certificate.from_pem(chain, key) {
+            ok(_) => println("made"),
+            err(e) => println("{e}"),
+        }
+    }
+    match Certificate.load("/nonexistent/cert.pem", "/nonexistent/key.pem") {
+        ok(_) => println("made"),
+        err(e) => println("{e}"),
+    }
+    let cert = Certificate.from_pem(chain_pem(), key_pem())!
+
+    let net = Net.new()!
+    let tls = net.listen_tls("127.0.0.1", 0, cert, ["http/1.1"])!
+    let plain = net.listen("127.0.0.1", 0)!
+    var done = Receiver<bool>()
+    let client = unsafe { Thread.spawn(Client { tls: tls, plain: plain, done: done.sender() }) }
+    var events = List<Event>()
+    var buf = List<u8>()
+    var seen = List<String>()
+    var finished = false
+    while not finished {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Received(c) => {
+                    buf.clear()
+                    _ = net.read(c, mut buf)
+                    let text = String.from_utf8(buf.copy()) ?? "?"
+                    if text == "STARTTLS\n" {
+                        net.write(c, "go\n".to_bytes())
+                        seen.push("start_tls {net.start_tls(c, cert, ["http/1.1"])}, again {net.start_tls(c, cert)}")
+                    } else {
+                        seen.push("{text} over {net.alpn_protocol(c) ?? "no protocol"}")
+                        net.write(c, "echo: {text}".to_bytes())
+                    }
+                },
+                _ => {},
+            }
+        }
+        finished = done.next() != none
+    }
+    client.join()
+    for line in seen {
+        println(line)
+    }
+
+    // A line written and the connection closed before its handshake.
+    let greet = net.listen_tls("127.0.0.1", 0, cert, ["http/1.1"])!
+    let greeted = unsafe { Thread.spawn(Greeted { port: greet, done: done.sender() }) }
+    var greeting = true
+    while greeting {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => {
+                    net.write(c, "hello\n".to_bytes())
+                    net.close(c)
+                },
+                _ => {},
+            }
+        }
+        greeting = done.next() == none
+    }
+    greeted.join()
+
+    var server = Server.listen_https(0, cert)!
+    let url = server.url()
+    let https = unsafe { Thread.spawn(HttpsClient { port: server.port, done: done.sender() }) }
+    let req = server.next(10000)!
+    let asked = "{req.method} {req.path}"
+    server.respond(req, Response.text("hi over https"))
+    _ = done.wait()
+    https.join()
+    println(asked)
+    println("{url == "https://127.0.0.1:{server.port}/"}")
+
+    // A file `respond_file` sends over HTTPS goes in parts, as the system can't send it from the
+    // file, and the program's own loop of `next` sends them, whole and for a Range.
+    let dir = temp_dir()!
+    let path = "{dir}{separator()}file.bin"
+    var bytes = List<u8>()
+    for i in 0usize..3000000 {
+        bytes.push(file_byte(i))
+    }
+    write(path.copy(), bytes)!
+    for (range, from) in [(String(""), 0usize), (String("bytes=1000000-1000999"), 1000000usize)] {
+        let fetch = unsafe { Thread.spawn(HttpsFile { port: server.port, range: range.copy(), from: from, done: done.sender() }) }
+        let file_req = server.next(10000)!
+        server.respond_file(file_req, path.copy())!
+        var fetching = true
+        while fetching {
+            _ = server.next(50)
+            fetching = done.next() == none
+        }
+        fetch.join()
+    }
+    remove_dir_all(dir)!
+}
+
+// out: no certificate in the PEM
+// out: not a P-256 private key in PEM
+// out: the key isn't the certificate's
+// out: reading /nonexistent/cert.pem: not found
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: ping
+// out: key update 22 24 0
+// out: 23 echo: pong
+// out: alert 1 0
+// out: then true
+// out: hello retry request
+// out: suite 1303
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: retried
+// out: alert 70
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: alert 2 51
+// out: go
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: inside
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: bye
+// out: alert 1 0
+// out: closed
+// out: hello retry request
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: echo: early
+// out: hello retry request
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: alert 20
+// out: hello retry request
+// out: alert 47
+// out: hello retry request
+// out: alert 10
+// out: alert 22
+// out: ping over http/1.1
+// out: pong over http/1.1
+// out: retried over http/1.1
+// out: start_tls true, again false
+// out: inside over http/1.1
+// out: bye over http/1.1
+// out: early over http/1.1
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: hello
+// out: alert 1 0
+// out: closed
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: alert 0
+// out: HTTP/1.1 200 OK
+// out: hi over https
+// out: GET /hello
+// out: true
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: HTTP/1.1 200 OK, 3000000 bytes, the file's true
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: HTTP/1.1 206 Partial Content, 1000 bytes, the file's true

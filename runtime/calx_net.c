@@ -149,11 +149,8 @@ static void* net_grow(void* p, size_t* cap, size_t need, size_t size) {
     return q;
 }
 
-/* Bytes waiting: the live ones are [at, len). */
-typedef struct {
-    cx_u8* p;
-    size_t len, cap, at;
-} net_buf;
+/* Bytes waiting: the live ones are [at, len). It's how calx_tls.c takes them too. */
+typedef cx_tls_buf net_buf;
 
 static void buf_append(net_buf* b, const cx_u8* p, size_t n) {
     if (b->at && b->at == b->len) b->at = b->len = 0;
@@ -222,6 +219,20 @@ struct net_slot {
     struct net_wait* waiting_last;
     struct sockaddr_storage peer;  /* the other end, from when it opened */
     int has_peer;
+    /* A connection's TLS (CLX-374), driven through `tls_ops`, and what the program wrote that
+     * waits to be sealed into records: until the next flush, and until the handshake is done. A
+     * listener's certificate, for the connections it accepts, with the ALPN protocols offered. */
+    void* tls;
+    const cx_tls_ops_t* tls_ops;
+    net_buf clear;
+    /* `tls_wait`: the program closed it during the handshake, with bytes to send after it, so the
+     * close waits for the handshake, until `linger_until` at most. `tls_end`: the client sent
+     * close_notify with what's waiting to be read, so the close waits for the next poll, which
+     * sends what the program wrote in answer. */
+    int tls_wait, tls_end;
+    void* tls_cert;
+    cx_u8* alpn;
+    size_t alpn_len;
     /* A UDP socket's family and whether it's IPv6 alone, and the multicast interface the
      * program asked for and the one the socket has, which a queued datagram's can differ from. */
     int ufamily, uv6only;
@@ -340,8 +351,8 @@ static void linger_start(net* n, net_slot* s) {
 }
 
 static void linger_stop(net* n, net_slot* s) {
-    if (!s->lingering) return;
-    s->lingering = 0;
+    if (!s->lingering && !s->tls_wait) return;
+    s->lingering = s->tls_wait = 0;
     for (size_t i = 0; i < n->nlinger; i++) {
         if (n->linger[i] == s->index) {
             n->linger[i] = n->linger[--n->nlinger];
@@ -367,14 +378,19 @@ static cx_i64 linger_wait(net* n, cx_i64 wait) {
     return wait < 0 || left < wait ? left : wait;
 }
 
-/* Ends the graceful closes whose time has run out. */
+/* A TLS connection the program closed whose handshake ran out of time (see tls_wait_start). */
+static void tls_wait_over(net* n, net_slot* s);
+
+/* Ends the graceful closes whose time has run out, and the waits for a TLS handshake. */
 static void linger_expire(net* n) {
     if (!n->nlinger) return;
     cx_i64 now = now_ms();
     /* From the last, since ending one moves the last into its place. */
     for (size_t i = n->nlinger; i-- > 0;) {
         net_slot* s = n->slots[n->linger[i]];
-        if (s->linger_until <= now) linger_end(n, s);
+        if (s->linger_until > now) continue;
+        if (s->tls_wait) tls_wait_over(n, s);
+        else linger_end(n, s);
     }
 }
 
@@ -387,6 +403,10 @@ static void net_number(net* n) {
 #ifdef _WIN32
 static void tf_release(net_slot* s);
 #endif
+
+/* TLS's side of a connection's bytes (CLX-374), below the platforms' parts that call it. */
+static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len);
+static void tls_begin(net_slot* s, void* cert, const cx_u8* alpn, size_t alpn_len);
 
 static void emit(net* n, cx_u32 kind, net_slot* s) {
     n->ev = net_grow(n->ev, &n->ev_cap, n->nev + 2, sizeof(cx_u32));
@@ -483,9 +503,22 @@ static void file_done(net_slot* s) {
     free(w);
 }
 
+/* Frees a connection's TLS and a listener's ALPN protocols. A certificate is kept until the
+ * program ends. */
+static void tls_drop(net_slot* s) {
+    if (s->tls) s->tls_ops->free(s->tls);
+    s->tls = NULL;
+    buf_free(&s->clear);
+    free(s->alpn);
+    s->alpn = NULL;
+    s->alpn_len = 0;
+    s->tls_cert = NULL;
+}
+
 static void release_slot(net* n, net_slot* s) {
     drop_file(s);
     drop_waiting(s);
+    tls_drop(s);
     buf_free(&s->after);
     buf_free(&s->in);
     buf_free(&s->out);
@@ -924,6 +957,7 @@ static void parts_done(net_slot* s) {
 static void lost(net* n, net_slot* s) {
     if (s->state == CONN_CLOSED) return;
     s->state = CONN_CLOSED;
+    linger_stop(n, s); /* a TLS close waiting for its handshake */
     if (s->s != INVALID_SOCKET) {
         close_h(s, s->s); /* what the system holds comes back aborted */
         s->s = INVALID_SOCKET;
@@ -1196,6 +1230,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                 } else {
                     c->s = a;
                     c->family = s->family;
+                    if (s->tls_cert) tls_begin(c, s->tls_cert, s->alpn, s->alpn_len);
                     emit(n, EV_ACCEPTED, c);
                     opened(n, c);
                 }
@@ -1232,15 +1267,23 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                 break;
             }
             if (!ok || bytes == 0) {
+                /* After the client's close_notify, the end of its stream leaves what the program
+                 * may still send to go (see tls_arrived). */
+                if (ok && s->tls_end) break;
                 lost(n, s);
                 break;
             }
-            buf_append(&s->in, s->rbuf, bytes);
-            if (!s->received) {
-                s->received = 1;
-                emit(n, EV_RECEIVED, s);
+            if (s->tls) {
+                tls_arrived(n, s, s->rbuf, bytes);
+            } else {
+                buf_append(&s->in, s->rbuf, bytes);
+                if (!s->received) {
+                    s->received = 1;
+                    emit(n, EV_RECEIVED, s);
+                }
             }
-            post_recv(n, s);
+            /* TLS may have closed it, and a graceful close has its own receive going. */
+            if (s->state != CONN_CLOSED && !s->receiving) post_recv(n, s);
             break;
         case OP_SEND:
             s->sending = 0;
@@ -1375,7 +1418,7 @@ cx_u64 cx_net_open(void) {
     return (cx_u64)(uintptr_t)n;
 }
 
-static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port) {
+static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port, net_slot** made) {
     struct addrinfo* a = resolve(host, len, port, 1, 0);
     if (!a) return -1;
     const struct addrinfo* b = listen_addr(a, len == 0);
@@ -1415,6 +1458,7 @@ static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port) {
     l->s = s;
     l->family = family;
     post_accept(n, l);
+    if (made) *made = l;
     return local_port(&at);
 }
 
@@ -1751,6 +1795,7 @@ static void fail_os(void) {
 static void lost(net* n, net_slot* s) {
     if (s->state == CONN_CLOSED) return;
     s->state = CONN_CLOSED;
+    linger_stop(n, s); /* a TLS close waiting for its handshake */
     if (s->fd >= 0) {
         close(s->fd);
         s->fd = -1;
@@ -1931,7 +1976,32 @@ static void opened(net* n, net_slot* s) {
     flush(n, s);
 }
 
+/* What arrived on a TLS connection, through TLS, while it's open. */
+static void tls_readable(net* n, net_slot* s) {
+    cx_u8 buf[NET_RECV];
+    int end = 0;
+    while (s->state == CONN_OPEN || s->state == CONN_CLOSING) {
+        ssize_t r = recv(s->fd, buf, sizeof buf, 0);
+        if (r > 0) {
+            tls_arrived(n, s, buf, (size_t)r);
+        } else if (r == 0) {
+            /* After the client's close_notify, the end of its stream leaves what the program may
+             * still send to go (see tls_arrived). */
+            end = !s->tls_end;
+            break;
+        } else if (errno != EINTR) {
+            end = errno != EAGAIN && errno != EWOULDBLOCK;
+            break;
+        }
+    }
+    if (end) lost(n, s);
+}
+
 static void readable(net* n, net_slot* s) {
+    if (s->tls) {
+        tls_readable(n, s);
+        return;
+    }
     int got = 0, end = 0;
     for (;;) {
         s->in.p = net_grow(s->in.p, &s->in.cap, s->in.len + NET_RECV, 1);
@@ -1980,6 +2050,7 @@ static void accept_all(net* n, net_slot* l) {
             release_slot(n, c);
             continue;
         }
+        if (l->tls_cert) tls_begin(c, l->tls_cert, l->alpn, l->alpn_len);
         emit(n, EV_ACCEPTED, c);
         opened(n, c);
     }
@@ -2151,7 +2222,7 @@ cx_u64 cx_net_open(void) {
     return (cx_u64)(uintptr_t)n;
 }
 
-static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port) {
+static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port, net_slot** made) {
     struct addrinfo* a = resolve(host, len, port, 1, 0);
     if (!a) return -1;
     const struct addrinfo* b = listen_addr(a, len == 0);
@@ -2182,6 +2253,7 @@ static cx_i32 net_listen(net* n, const cx_u8* host, cx_usize len, cx_u16 port) {
         return -1;
     }
     l->fd = fd;
+    if (made) *made = l;
     return local_port(&at);
 }
 
@@ -2329,12 +2401,116 @@ static void close_all(net* n) {
 
 #endif
 
-/* Hands the system what was queued on each connection since the last flush. */
+/* --- TLS (CLX-374) ----------------------------------------------------------------------------- *
+ *
+ * A connection `listen_tls` accepted, or one `start_tls` was called on, is the server's side of a
+ * TLS one, which calx_tls.c works out: what arrives goes through it, so `in` holds the application
+ * data and a `Received` says some came, and what the program writes waits in `clear`, to be
+ * sealed into records when the connection is flushed, so many writes between two polls make few
+ * records. What TLS answers on its own, the handshake's messages and alerts, goes at once, since
+ * the poll waiting for an event wouldn't otherwise send it. */
+
+/* How long a connection that TLS closes, at the client's close_notify or an alert, waits for the
+ * other end to close, as `close` waits by default. */
+#define TLS_LINGER_MS 5000
+
+/* How long a connection the program closed during its handshake, with bytes to send after it,
+ * waits for the handshake to finish before it closes without them. */
+#define TLS_HANDSHAKE_WAIT_MS 10000
+
+static void send_now(net* n, net_slot* s) {
+#ifdef _WIN32
+    post_send(n, s);
+#else
+    flush(n, s);
+#endif
+}
+
+static void tls_begin(net_slot* s, void* cert, const cx_u8* alpn, size_t alpn_len) {
+    s->tls_ops = *(const cx_tls_ops_t* const*)cert;
+    s->tls = s->tls_ops->open(cert, alpn, alpn_len);
+    if (!s->tls) net_out_of_memory();
+}
+
+/* What the program wrote, sealed into records after what's queued, once the handshake is done. */
+static void tls_seal_clear(net_slot* s) {
+    if (!buf_live(&s->clear) || !s->tls_ops->ready(s->tls)) return;
+    s->tls_ops->seal(s->tls, s->clear.p + s->clear.at, buf_live(&s->clear), &s->out);
+    s->clear.at = s->clear.len = 0;
+}
+
+static void close_slot(net* n, net_slot* s, cx_i64 linger_ms);
+
+/* The program closed a connection whose handshake isn't done, with bytes to send after it: the
+ * close waits for the handshake, then sends them and close_notify, or for it to fail, which drops
+ * them. It waits in the graceful closes' list, which ends a poll's wait when its time is up. */
+static void tls_wait_start(net* n, net_slot* s, cx_i64 linger_ms) {
+    s->linger_ms = linger_ms;
+    s->tls_wait = 1;
+    s->linger_until = now_ms() + TLS_HANDSHAKE_WAIT_MS;
+    n->linger = net_grow(n->linger, &n->linger_cap, n->nlinger + 1, sizeof(cx_u32));
+    n->linger[n->nlinger++] = s->index;
+}
+
+static void tls_wait_over(net* n, net_slot* s) {
+    linger_stop(n, s);
+    s->tls_ops->close(s->tls, &s->out);
+    close_slot(n, s, 0);
+}
+
+/* Bytes from a TLS connection's socket. Once the handshake is done, what the program wrote
+ * meanwhile is sealed and sent, and a close the program asked for meanwhile goes after it. When
+ * TLS fails, the connection closes after the alert. The client's close_notify ends only what it
+ * sends: it's answered with the server's, and the connection closes, at once if nothing came with
+ * it to read, or else at the next poll, so what the program writes in answer to that goes first,
+ * as RFC 8446 6.1 asks. */
+static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len) {
+    size_t plain = buf_live(&s->in), wire = buf_live(&s->out);
+    int was_ready = s->tls_ops->ready(s->tls);
+    cx_i32 r = s->tls_ops->input(s->tls, p, len, &s->in, &s->out);
+    if (buf_live(&s->in) > plain && !s->received) {
+        s->received = 1;
+        emit(n, EV_RECEIVED, s);
+    }
+    int ready = s->tls_ops->ready(s->tls);
+    if (!was_ready && ready) tls_seal_clear(s);
+    if (s->tls_wait && (ready || r != CX_TLS_GO)) {
+        linger_stop(n, s);
+        s->tls_ops->close(s->tls, &s->out);
+        close_slot(n, s, ready ? s->linger_ms : TLS_LINGER_MS);
+        return;
+    }
+    if (r == CX_TLS_GO || s->state != CONN_OPEN) {
+        if (buf_live(&s->out) != wire) send_now(n, s);
+        return;
+    }
+    if (r == CX_TLS_END && ready && s->received) {
+        s->tls_end = 1;
+        if (!s->dirty) {
+            s->dirty = 1;
+            n->dirty = net_grow(n->dirty, &n->dirty_cap, n->ndirty + 1, sizeof(cx_u32));
+            n->dirty[n->ndirty++] = s->index;
+        }
+        if (buf_live(&s->out) != wire) send_now(n, s);
+        return;
+    }
+    s->tls_ops->close(s->tls, &s->out);
+    close_slot(n, s, TLS_LINGER_MS);
+}
+
+/* Hands the system what was queued on each connection since the last flush, and closes the TLS
+ * ones whose client closed while the program had something to read (see tls_arrived). */
 static void send_dirty(net* n) {
     for (size_t i = 0; i < n->ndirty; i++) {
         net_slot* s = n->slots[n->dirty[i]];
         s->dirty = 0;
         if (s->kind != SLOT_CONN) continue;
+        if (s->tls) tls_seal_clear(s);
+        if (s->tls_end && s->state == CONN_OPEN) {
+            s->tls_ops->close(s->tls, &s->out);
+            close_slot(n, s, TLS_LINGER_MS);
+            continue;
+        }
 #ifdef _WIN32
         post_send(n, s);
 #else
@@ -2352,6 +2528,7 @@ void cx_net_free(cx_u64 h) {
         net_slot* s = n->slots[i];
         drop_file(s);
         drop_waiting(s);
+        tls_drop(s);
         buf_free(&s->after);
         buf_free(&s->in);
         buf_free(&s->out);
@@ -2419,7 +2596,7 @@ cx_usize cx_net_read(cx_u64 h, cx_u32 id, cx_u8* to, cx_usize max) {
  * send in flight still holds. */
 static cx_usize queued(const net_slot* s) {
     if (!s) return 0;
-    cx_u64 left = buf_live(&s->out) + buf_live(&s->after) + s->file_left;
+    cx_u64 left = buf_live(&s->out) + buf_live(&s->clear) + buf_live(&s->after) + s->file_left;
     for (const net_wait* w = s->waiting; w; w = w->next) left += w->left + buf_live(&w->after);
 #ifdef _WIN32
     left += buf_live(&s->fly) + (s->fbuf_len - s->fbuf_at);
@@ -2437,8 +2614,8 @@ cx_usize cx_net_queued(cx_u64 h, cx_u32 id) {
 void cx_net_send(cx_u64 h, cx_u32 id, const cx_u8* p, cx_usize len) {
     net* n = net_enter(h);
     net_slot* s = conn_of(n, id);
-    if (s && len != 0 && s->state != CONN_CLOSED && s->state != CONN_CLOSING) {
-        buf_append(s->waiting_last ? &s->waiting_last->after : s->has_file ? &s->after : &s->out, p, len);
+    if (s && len != 0 && s->state != CONN_CLOSED && s->state != CONN_CLOSING && !s->tls_wait) {
+        buf_append(s->tls ? &s->clear : s->waiting_last ? &s->waiting_last->after : s->has_file ? &s->after : &s->out, p, len);
         if (!s->dirty) {
             s->dirty = 1;
             n->dirty = net_grow(n->dirty, &n->dirty_cap, n->ndirty + 1, sizeof(cx_u32));
@@ -2453,7 +2630,9 @@ void cx_net_send(cx_u64 h, cx_u32 id, const cx_u8* p, cx_usize len) {
  * own, so the program may close its own at once. */
 static cx_bool send_file(net* n, cx_u32 id, cx_i64 file, cx_u64 at, cx_u64 len) {
     net_slot* s = conn_of(n, id);
-    if (!s || s->state == CONN_CLOSED || s->state == CONN_CLOSING) return 0;
+    /* A TLS connection's bytes are sealed by the program's thread, so the system can't send
+     * them from the file. */
+    if (!s || s->state == CONN_CLOSED || s->state == CONN_CLOSING || s->tls) return 0;
     if (len == 0) return 1;
 #ifdef _WIN32
     if (!transmit_file) return 0;
@@ -2633,7 +2812,7 @@ static int settled(net* n) {
 #else
         if (s->state == CONN_CLOSED) continue;
 #endif
-        if (buf_live(&s->out) || s->has_file || s->waiting) return 0;
+        if (buf_live(&s->out) || buf_live(&s->clear) || s->has_file || s->waiting) return 0;
     }
     return 1;
 }
@@ -2693,9 +2872,8 @@ cx_bool cx_net_signalled(cx_u64 h) {
     return __atomic_exchange_n(&((net*)(uintptr_t)h)->signalled, 0, __ATOMIC_SEQ_CST) != 0;
 }
 
-static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
-    net_slot* s = conn_of(n, id);
-    if (!s || s->state == CONN_CLOSED || s->state == CONN_CLOSING) return;
+/* Closes an open or opening connection once what was queued has gone (see finish). */
+static void close_slot(net* n, net_slot* s, cx_i64 linger_ms) {
     s->linger_ms = linger_ms;
     if (s->state == CONN_CONNECTING) {
         lost(n, s);
@@ -2713,6 +2891,22 @@ static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
     if (!buf_live(&s->out) && !s->has_file) finish(n, s);
     else s->state = CONN_CLOSING;
 #endif
+}
+
+static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
+    net_slot* s = conn_of(n, id);
+    if (!s || s->state == CONN_CLOSED || s->state == CONN_CLOSING || s->tls_wait) return;
+    /* A TLS connection's last bytes, then its close_notify, once the handshake is done if they
+     * wait for it. */
+    if (s->tls) {
+        if (buf_live(&s->clear) && !s->tls_ops->ready(s->tls)) {
+            tls_wait_start(n, s, linger_ms);
+            return;
+        }
+        tls_seal_clear(s);
+        s->tls_ops->close(s->tls, &s->out);
+    }
+    close_slot(n, s, linger_ms);
 }
 
 /* Closes the connection once what was queued has gone, then reads and drops what comes for up to
@@ -2743,9 +2937,64 @@ cx_u32 cx_net_peer(cx_u64 h, cx_u32 id, cx_u8* out) {
 
 cx_i32 cx_net_listen(cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port) {
     net* n = net_enter(h);
-    cx_i32 bound = net_listen(n, host, len, port);
+    cx_i32 bound = net_listen(n, host, len, port, NULL);
     net_leave(n);
     return bound;
+}
+
+/* Listens as `cx_net_listen` does, and each connection accepted is the server's side of a TLS
+ * one with `cert`, offering the ALPN protocols `alpn`. */
+cx_i32 cx_net_listen_tls(cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port, cx_u64 cert, const cx_u8* alpn,
+                         cx_usize alpn_len) {
+    net* n = net_enter(h);
+    net_slot* l = NULL;
+    cx_i32 bound = net_listen(n, host, len, port, &l);
+    if (bound >= 0) {
+        l->tls_cert = (void*)(uintptr_t)cert;
+        if (alpn_len) {
+            l->alpn = malloc(alpn_len);
+            if (!l->alpn) net_out_of_memory();
+            memcpy(l->alpn, alpn, alpn_len);
+            l->alpn_len = alpn_len;
+        }
+    }
+    net_leave(n);
+    return bound;
+}
+
+/* Starts the server's side of TLS on an open connection that has none, with nothing queued from a
+ * file: what arrived and wasn't read is the start of the client's. What was written before goes
+ * first, as it is. 0 if it can't. */
+cx_bool cx_net_start_tls(cx_u64 h, cx_u32 id, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_bool ok = s && !s->tls && s->state == CONN_OPEN && !s->has_file && !s->waiting;
+    if (ok) {
+        tls_begin(s, (void*)(uintptr_t)cert, alpn, alpn_len);
+        if (buf_live(&s->in)) {
+            net_buf raw = s->in;
+            memset(&s->in, 0, sizeof s->in);
+            tls_arrived(n, s, raw.p + raw.at, buf_live(&raw));
+            buf_free(&raw);
+        }
+    }
+    net_leave(n);
+    return ok;
+}
+
+/* The ALPN protocol a TLS connection's client and server agreed on, into `out`, which has room for
+ * 255 bytes: how many bytes it is, 0 for none. */
+cx_usize cx_net_tls_protocol(cx_u64 h, cx_u32 id, cx_u8* out) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_usize len = 0;
+    if (s && s->tls) {
+        const cx_u8* name;
+        len = s->tls_ops->protocol(s->tls, &name);
+        if (len) memcpy(out, name, len);
+    }
+    net_leave(n);
+    return len;
 }
 
 cx_u32 cx_net_connect(cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port) {
@@ -3479,7 +3728,7 @@ void cx_net_close_socket(cx_i64 fd) { (void)fd; }
 cx_i64 cx_net_socket(cx_u64 h, cx_u32 id) {
     net* n = net_enter(h);
     net_slot* s = conn_of(n, id);
-    cx_i64 fd = s && s->state == CONN_OPEN ? (cx_i64)s->fd : -1;
+    cx_i64 fd = s && s->state == CONN_OPEN && !s->tls ? (cx_i64)s->fd : -1;
     if (fd >= 0) s->shared = 1;
     net_leave(n);
     return fd;
@@ -3750,7 +3999,7 @@ cx_usize cx_net_unsent(cx_u64 h, cx_u32 id) {
     net* n = net_enter(h);
     unsent_taken.len = unsent_taken.at = 0;
     net_slot* s = conn_of(n, id);
-    if (s && s->state != CONN_CLOSED) {
+    if (s && s->state != CONN_CLOSED && !s->tls) {
         int whole = 1;
         buf_take(&unsent_taken, &s->out);
         if (s->has_file) {
@@ -3826,6 +4075,7 @@ void cx_net_release(cx_u64 h) {
         net_slot* s = n->slots[i];
         drop_file(s);
         drop_waiting(s);
+        tls_drop(s);
         buf_free(&s->after);
         buf_free(&s->in);
         buf_free(&s->out);
