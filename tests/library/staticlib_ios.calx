@@ -268,7 +268,7 @@ import std.env.{os}
 import std.fs.{remove_dir_all, temp_dir, write}
 import std.json
 import std.keyring
-import std.process.{Command, Output, output_all}
+import std.process.{Command}
 import std.json.{Json}
 import std.net.{Event, Net, NetError}
 import std.thread.{Task}
