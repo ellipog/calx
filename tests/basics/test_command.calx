@@ -2,6 +2,7 @@
 // own, so a panic fails only its test, and reports them in the order they're written (CLX-87).
 // Names after the file pick the tests whose names hold one. The test it runs is named by a first
 // argument the runtime takes out, so a test sees no arguments, and `calx run` still runs `main`.
+// mode: once
 import std.env.{variable}
 import std.fs.{temp_dir, write_text, remove_dir_all, separator}
 import std.process.{Command}

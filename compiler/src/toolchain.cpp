@@ -1574,6 +1574,32 @@ void touch(const std::string& path) {
     fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
 }
 
+// Atomically claims a cross-process compile lock file (CREATE_NEW / O_CREAT|O_EXCL).
+bool claim_compile_lock(const std::string& lock_path) {
+#ifdef _WIN32
+    std::wstring w = long_path(lock_path).wstring();
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+#else
+    int fd = ::open(lock_path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) return false;
+    ::close(fd);
+    return true;
+#endif
+}
+
+struct CompileLockGuard {
+    std::string path;
+    ~CompileLockGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove(long_path(path), ec);
+        }
+    }
+};
+
 // Keeps the most recently used entries of a cache folder, up to `keep` of them and `budget`
 // bytes, and deletes the rest. The newest entry always stays. An entry is every file whose name
 // starts with the same 32-digit hash, such as a program and its PDB.
@@ -2241,8 +2267,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // SQLite, under std.sqlite (CLX-108), is its amalgamation: 9.6 MB of C that takes clang 12 s to
     // optimize. So it's compiled once for each build mode, always with -O2, as SQLite advises, and
-    // never with ThinLTO, which would optimize it again in every release link. It's keyed by its
-    // size and time rather than its text, which would take each build that uses it 15 ms to hash.
+    // never with ThinLTO, which would optimize it again in every release link. Its content hash is
+    // kept in the cache under its path, size and time, as compiler_hash keeps calx's, so a fresh
+    // checkout with a new mtime hashes it once and still hits the cached object.
     // The options are SQLite's recommended ones (https://sqlite.org/compile.html#rcmd): strings
     // only in single quotes, no memory statistics, and no deprecated, shared-cache, progress or
     // extension-loading code. Then the full-text search, R-tree and math functions Python's builds
@@ -2256,7 +2283,25 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         r.inputs.push_back(src.string());
         auto size = fs::file_size(src, ec);
         auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(src, ec).time_since_epoch().count());
-        if (ec) parts_ok = false;
+        std::string sqlite_hash;
+        if (ec) {
+            parts_ok = false;
+        } else {
+            std::string id = src.string() + "|" + std::to_string(size) + "|" + std::to_string(time);
+            fs::path saved = fs::path(tc.cache) / "abi" / (hash_hex({"sqlite-src", id}) + ".txt");
+            if (!read_file(saved.string(), sqlite_hash) || sqlite_hash.size() != 32) {
+                std::string bytes;
+                if (read_file(src.string(), bytes)) {
+                    sqlite_hash = hash_hex({"sqlite-bytes", bytes});
+                    fs::create_directories(saved.parent_path(), ec);
+                    write_file_atomic(saved.string(), sqlite_hash);
+                } else {
+                    parts_ok = false;
+                }
+            } else {
+                touch(saved.string());
+            }
+        }
         for (const std::string& f : flags) {
             if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only") {
                 sqlite_flags.push_back(f);
@@ -2271,7 +2316,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         std::string sqlite_text;
         for (const std::string& f : sqlite_flags) sqlite_text += f + " ";
-        std::string key = hash_hex({"sqlite", std::to_string(size), std::to_string(time), sqlite_text, tc.identity});
+        std::string key = hash_hex({"sqlite", sqlite_hash, sqlite_text, tc.identity});
         sqlite_obj = (fs::path(obj_dir) / (key + ".o")).string();
         all_keys += " " + key;
     }
@@ -2368,21 +2413,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (lto) {
         // lld keeps each file's machine code in a cache of its own, so a link after an edit
         // compiles again only the files the edit could change. It prunes the cache itself.
+        // CALX_LTO_CACHE_MB bounds it (default 512 MB) and sets a shorter prune interval for CI.
         std::string lto_cache = (fs::path(tc.cache) / "lto").string();
+        std::string lto_mb = env("CALX_LTO_CACHE_MB");
+        unsigned long long lto_limit = lto_mb.empty() ? 0 : std::strtoull(lto_mb.c_str(), nullptr, 10);
+        std::string lto_policy = lto_limit > 0 ? "cache_size_bytes=" + std::to_string(lto_limit) + "m:prune_interval=60s"
+                                               : std::string("cache_size_bytes=512m");
         link_flags.push_back("-flto=thin");
 #ifdef _WIN32
         if (tc.mingw) {
             // mingw's lld takes ld.lld's options, and the optimization level from the driver.
             link_flags.push_back("-O3");
             link_flags.push_back(march);
-            for (const std::string& f : {std::string("--thinlto-cache-policy=cache_size_bytes=512m"),
+            for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
                                          "--thinlto-cache-dir=" + lto_cache}) {
                 link_flags.push_back("-Xlinker");
                 link_flags.push_back(f);
             }
         } else {
             // The driver doesn't pass the optimization level to lld-link, which would use -O2.
-            for (const char* f : {"/opt:lldlto=3", "/lldltocachepolicy:cache_size_bytes=512m"}) {
+            for (const std::string& f : {std::string("/opt:lldlto=3"), "/lldltocachepolicy:" + lto_policy}) {
                 link_flags.push_back("-Xlinker");
                 link_flags.push_back(f);
             }
@@ -2393,7 +2443,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // ld64.lld takes ld64's name for the cache's folder, and lld's for its policy.
         link_flags.push_back("-O3");
         link_flags.push_back(march);
-        for (const std::string& f : {std::string("--thinlto-cache-policy=cache_size_bytes=512m"), std::string("-cache_path_lto"),
+        for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy, std::string("-cache_path_lto"),
                                      lto_cache}) {
             link_flags.push_back("-Xlinker");
             link_flags.push_back(f);
@@ -2401,7 +2451,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
 #else
         link_flags.push_back("-O3");
         link_flags.push_back(march);
-        for (const std::string& f : {std::string("--thinlto-cache-policy=cache_size_bytes=512m"),
+        for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
                                      "--thinlto-cache-dir=" + lto_cache}) {
             link_flags.push_back("-Xlinker");
             link_flags.push_back(f);
@@ -2452,7 +2502,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             compiles.push_back(cmd);
             renames.push_back({temp, obj});
         };
-        bool runtime_too = false, sqlite_too = false;
+        bool runtime_too = false, sqlite_too = false, wait_sqlite = false;
+        std::string sqlite_lock = sqlite_obj.empty() ? std::string() : sqlite_obj + ".lock";
+        CompileLockGuard sqlite_guard;
         if (!library) {  // a library links none of the runtime
             if (file_exists(rt_obj)) {
                 touch(rt_obj);
@@ -2476,14 +2528,22 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             if (!sqlite_obj.empty()) {
                 if (file_exists(sqlite_obj)) {
                     touch(sqlite_obj);
-                } else {
-                    // Seconds of waiting with nothing said would look like a hang. The status line
-                    // says it where there is one.
-                    sqlite_too = true;
-                    if (stderr_is_terminal() && !term::err().live) {
-                        std::fprintf(stderr, "calx: compiling SQLite for std.sqlite, once (about 15 seconds)\n");
+                } else if (claim_compile_lock(sqlite_lock)) {
+                    sqlite_guard.path = sqlite_lock;
+                    // Re-check after claiming the lock in case another process just placed it.
+                    if (file_exists(sqlite_obj)) {
+                        touch(sqlite_obj);
+                    } else {
+                        // Seconds of waiting with nothing said would look like a hang. The status line
+                        // says it where there is one.
+                        sqlite_too = true;
+                        if (stderr_is_terminal() && !term::err().live) {
+                            std::fprintf(stderr, "calx: compiling SQLite for std.sqlite, once (about 15 seconds)\n");
+                        }
+                        compile((runtime / "sqlite" / "sqlite3.c").string(), sqlite_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &sqlite_flags);
                     }
-                    compile((runtime / "sqlite" / "sqlite3.c").string(), sqlite_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &sqlite_flags);
+                } else {
+                    wait_sqlite = true;
                 }
             }
         }
@@ -2499,6 +2559,44 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // Each build writes its C under a name of its own: two builds that need the same module, such
         // as a std one, would otherwise share the file, and one could delete it while the other's
         // clang is still to read it.
+        // Precompile calx_rt.h once per header path/mtime and flag set so cold module compiles don't
+        // re-parse the 132 KB runtime header on every file.
+        std::vector<std::string> pch_extra;
+        bool need_module_compile = false;
+        for (std::size_t i = 0; i < c_sources.size(); i++) {
+            if (!file_exists(objs[i])) {
+                need_module_compile = true;
+                break;
+            }
+        }
+        if (need_module_compile) {
+            std::error_code pch_ec;
+            fs::path hdr = runtime / "calx_rt.h";
+            auto h_size = fs::file_size(hdr, pch_ec);
+            auto h_time = pch_ec ? 0LL : static_cast<long long>(fs::last_write_time(hdr, pch_ec).time_since_epoch().count());
+            if (!pch_ec) {
+                std::string pch_key = hash_hex({"pch", hdr.string(), std::to_string(h_size), std::to_string(h_time),
+                                                rt_hash, flag_text, tc.identity});
+                std::string pch_path = (fs::path(obj_dir) / (pch_key + ".pch")).string();
+                if (file_exists(pch_path)) {
+                    touch(pch_path);
+                    pch_extra = {"-include-pch", pch_path};
+                } else {
+                    std::string temp_pch = pch_path + ".tmp" + unique_stamp();
+                    std::vector<std::string> pch_cmd = {tc.clang, "-x", "c-header"};
+                    pch_cmd.insert(pch_cmd.end(), flags.begin(), flags.end());
+                    pch_cmd.push_back("-I" + runtime.string());
+                    pch_cmd.push_back(hdr.string());
+                    pch_cmd.push_back("-o");
+                    pch_cmd.push_back(temp_pch);
+                    if (run_parallel({pch_cmd}) == 0 && place_new(temp_pch, pch_path) != Placed::failed) {
+                        pch_extra = {"-include-pch", pch_path};
+                    } else {
+                        fs::remove(temp_pch, pch_ec);
+                    }
+                }
+            }
+        }
         std::string c_stamp = unique_stamp();
         std::vector<std::string> c_paths;
         for (std::size_t i = 0; i < c_sources.size(); i++) {
@@ -2512,7 +2610,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 return false;
             }
             c_paths.push_back(c_path);
-            compile(c_path, objs[i], {});
+            compile(c_path, objs[i], pch_extra);
         }
         if (verbose) {
             for (const auto& c : compiles) {
@@ -2546,6 +2644,37 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 }
             }
             for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
+        }
+        if (wait_sqlite && !file_exists(sqlite_obj)) {
+            auto wait_start = std::chrono::steady_clock::now();
+            while (!file_exists(sqlite_obj)) {
+                if (!file_exists(sqlite_lock)) break;
+                std::error_code lec;
+                auto ltime = fs::last_write_time(long_path(sqlite_lock), lec);
+                if (!lec && fs::file_time_type::clock::now() - ltime > std::chrono::seconds(120)) {
+                    fs::remove(long_path(sqlite_lock), lec);
+                    break;
+                }
+                if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(120)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (file_exists(sqlite_obj)) {
+                touch(sqlite_obj);
+            } else {
+                std::string temp = sqlite_obj + ".tmp" + unique_stamp();
+                std::vector<std::string> cmd = {tc.clang, "-c"};
+                cmd.insert(cmd.end(), sqlite_flags.begin(), sqlite_flags.end());
+                cmd.push_back("-D_CRT_SECURE_NO_WARNINGS");
+                cmd.push_back("-I" + runtime.string());
+                cmd.push_back((runtime / "sqlite" / "sqlite3.c").string());
+                cmd.push_back("-o");
+                cmd.push_back(temp);
+                if (run_parallel({cmd}) != 0 || place_new(temp, sqlite_obj) == Placed::failed) {
+                    std::error_code ec;
+                    fs::remove(temp, ec);
+                    return false;
+                }
+            }
         }
         return true;
     };
@@ -2610,16 +2739,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // `CALX_CACHE_MB` keeps that many megabytes of each, however many files: a CI job that builds
     // more programs than the limits hold, and keeps the cache for its next run, then finds the
     // files its first builds made still there.
-    std::size_t keep_programs = kKeepPrograms, keep_objects = kKeepObjects;
-    std::uintmax_t program_bytes = kProgramBytes, object_bytes = kObjectBytes;
-    std::string mb = env("CALX_CACHE_MB");
-    unsigned long long megabytes = mb.empty() ? 0 : std::strtoull(mb.c_str(), nullptr, 10);
-    if (megabytes > 0) {
-        keep_programs = keep_objects = static_cast<std::size_t>(-1);
-        program_bytes = object_bytes = static_cast<std::uintmax_t>(megabytes) << 20;
+    // Nothing used in the last 10 minutes (kCacheGrace) is ever trimmed, so scanning the cache at
+    // most once every 30 seconds avoids millions of stat calls during a test suite.
+    fs::path trim_mark = fs::path(tc.cache) / ".trimmed";
+    auto trim_now = fs::file_time_type::clock::now();
+    std::error_code trim_ec;
+    auto last_trim = fs::last_write_time(trim_mark, trim_ec);
+    if (trim_ec || trim_now - last_trim >= std::chrono::seconds(30)) {
+        if (trim_ec) write_file_atomic(trim_mark.string(), "");
+        else fs::last_write_time(trim_mark, trim_now, trim_ec);
+        std::size_t keep_programs = kKeepPrograms, keep_objects = kKeepObjects;
+        std::uintmax_t program_bytes = kProgramBytes, object_bytes = kObjectBytes;
+        std::string mb = env("CALX_CACHE_MB");
+        unsigned long long megabytes = mb.empty() ? 0 : std::strtoull(mb.c_str(), nullptr, 10);
+        if (megabytes > 0) {
+            keep_programs = keep_objects = static_cast<std::size_t>(-1);
+            program_bytes = object_bytes = static_cast<std::uintmax_t>(megabytes) << 20;
+        }
+        trim(fs::path(tc.cache) / "bin", keep_programs, program_bytes);
+        trim(obj_dir, keep_objects, object_bytes);
     }
-    trim(fs::path(tc.cache) / "bin", keep_programs, program_bytes);
-    trim(obj_dir, keep_objects, object_bytes);
     return r;
 }
 

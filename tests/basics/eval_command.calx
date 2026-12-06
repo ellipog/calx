@@ -1,6 +1,7 @@
 // `calx eval CODE` runs code given on the command line, as `python -c` does, and prints its last
 // statement's value if it has one (CLX-88). Statements are split at line breaks and `;`s, a
 // standard module the code names is imported for it, and arguments after `--` reach it.
+// mode: once
 import std.env.{variable}
 import std.process.{Command}
 

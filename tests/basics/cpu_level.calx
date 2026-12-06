@@ -3,9 +3,10 @@
 // program runs, or has an SSE2 path a build without it takes, so the program gives the same output
 // at each level: here a search, zstd, JPEG, the hashes and normalizing, which have such code. The
 // level is in clang's flags, and so in the cache's keys; one the target hasn't is an error.
+// mode: once
 import std.env.{arch, os, variable}
 import std.fs.{remove_dir_all, temp_dir, write_text, separator}
-import std.process.{Command}
+import std.process.{Command, output_all}
 
 const PROGRAM: str = #"
     import std.hash.{sha256, sha512}
@@ -89,11 +90,21 @@ fn main() {
     write_text("{dir}{s}simd.calx", PROGRAM)!
     let x86 = arch() == "x86_64"
 
-    // The default level, and each older one this target has, give the same output.
+    // The default level, and each older one this target has, built in parallel and giving the same output.
     let levels: List<String> = if x86 { ["x86-64-v2", "x86-64"] } else if os() == "macos" { ["apple-m1"] } else { ["armv8-a"] }
-    let base = run(calx.copy(), ["build", "--release", "simd.calx", "-o", "simd-default{exe}"], dir.copy(), "")
+    write_text("{dir}{s}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n\}\n")!
+    var builds: List<Command> = []
+    builds.push(Command.new(calx.copy()).args(["build", "--release", "simd.calx", "-o", "simd-default{exe}"]).dir(dir.copy()))
+    for level in levels {
+        builds.push(Command.new(calx.copy()).args(["build", "--release", "--cpu", level.copy(), "simd.calx", "-o", "simd-{level}{exe}"]).dir(dir.copy()))
+    }
+    builds.push(Command.new(calx.copy()).args(["build", "--release", "simd.calx", "-o", "simd-env{exe}"]).dir(dir.copy()).env("CALX_CPU", levels[0].copy()))
+    builds.push(Command.new(calx.copy()).args(["run", "--cpu={levels[0]}", "simd.calx"]).dir(dir.copy()))
+    builds.push(Command.new(calx.copy()).args(["build", "--release", "--verbose", "--cpu", levels[0].copy(), "flag.calx", "-o", "flag{exe}"]).dir(dir.copy()))
+    let built_outs = output_all(builds, 4)!
+    let base_status = "{built_outs[0].status}"
     let want = run("{dir}{s}simd-default{exe}", [], dir.copy(), "")
-    println("{base.status} {want.status}")    // out: exited with status 0 exited with status 0
+    println("{base_status} {want.status}")    // out: exited with status 0 exited with status 0
     println(want.out)
     // out: 675947 21
     // out: 3383215220 3275834758
@@ -103,27 +114,24 @@ fn main() {
     // out: 4074380844
     // out: 786573989 1711182831
     var same = true
-    for level in levels {
-        let name = "simd-{level}{exe}"
-        let built = run(calx.copy(), ["build", "--release", "--cpu", level.copy(), "simd.calx", "-o", name.copy()], dir.copy(), "")
+    for li in 0..levels.len() {
+        let name = "simd-{levels[li]}{exe}"
         let got = run("{dir}{s}{name}", [], dir.copy(), "")
-        if built.status != "exited with status 0" or got.out != want.out {
-            println("{level}: {built.status} {built.err} {got.status}\n{got.out}")
+        if "{built_outs[1 + li].status}" != "exited with status 0" or got.out != want.out {
+            println("{levels[li]}: {built_outs[1 + li].status} {built_outs[1 + li].error_text().trim_end()} {got.status}\n{got.out}")
             same = false
         }
     }
     // CALX_CPU says the same as --cpu, and a debug build takes it too, counting on nothing.
-    let env_built = run(calx.copy(), ["build", "--release", "simd.calx", "-o", "simd-env{exe}"], dir.copy(), levels[0].copy())
+    let env_built_status = "{built_outs[1 + levels.len()].status}"
     let env_got = run("{dir}{s}simd-env{exe}", [], dir.copy(), "")
-    let debug_got = run(calx.copy(), ["run", "--cpu={levels[0]}", "simd.calx"], dir.copy(), "")
-    println("{same} {env_built.status} {env_got.out == want.out} {debug_got.out == want.out}")    // out: true exited with status 0 true true
+    let debug_out = built_outs[2 + levels.len()].text().trim_end()
+    println("{same} {env_built_status} {env_got.out == want.out} {debug_out == want.out}")    // out: true exited with status 0 true true
 
     // The level is in clang's flags. The program's text is new each run, so its module is compiled,
     // and printed with --verbose, rather than found in the cache: it prints its temporary folder.
-    write_text("{dir}{s}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n\}\n")!
-    let flagged = run(calx.copy(), ["build", "--release", "--verbose", "--cpu", levels[0].copy(), "flag.calx", "-o", "flag{exe}"], dir.copy(), "")
     let march = if os() == "macos" { "-mcpu=" } else { "-march=" }
-    println("{flagged.status} {flagged.err.contains("{march}{levels[0]} ")}")    // out: exited with status 0 true
+    println("{built_outs[3 + levels.len()].status} {built_outs[3 + levels.len()].error_text().trim_end().contains("{march}{levels[0]} ")}")    // out: exited with status 0 true
 
     // A level the target hasn't is an error, from --cpu or CALX_CPU, before anything is built.
     let other = String(if x86 { "armv8-a" } else { "x86-64-v2" })

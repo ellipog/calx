@@ -3,6 +3,7 @@
 // window.calx, and its module of its own name, spar.calx, as `spar`. A package's own modules
 // import each other by their own names, and two packages that depend on one package share it.
 // Each mistake in a calx.toml, or in what imports a package, is an error that says what to write.
+// mode: once
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write_text}
 import std.process.{Command}

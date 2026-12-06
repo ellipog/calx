@@ -1,5 +1,6 @@
 // `calx test` on a file of tests with no `fn main`, whose C's `main` only runs the test it's
 // given (CLX-243). It crashed the compiler, looking for the error a failing `main` shows.
+// mode: once
 import std.env.{variable}
 import std.fs.{remove_dir_all, temp_dir, write_text, separator}
 import std.process.{Command}

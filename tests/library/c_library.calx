@@ -5,6 +5,7 @@
 // path, which loads `dep` from that folder too, calls `api_twice`, finds that a name it doesn't
 // export is null, and opens it twice and closes both. Then the same from a static library, built
 // in debug and release and linked into a C host, which hands it the path.
+// mode: once
 // file: main.calx
 import std.c.{CLibrary}
 import std.env.{arch, os, script, variable}

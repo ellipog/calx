@@ -2,8 +2,7 @@
 // for itself (CLX-117). Its wait goes on, and once a message comes it allocates as before, from
 // the blocks it gave back or new ones.
 
-import std.thread.{Task}
-import std.time.{Instant}
+import std.thread.{Task, sleep}
 
 struct Doubler {
     jobs: Receiver<List<String>>
@@ -31,15 +30,11 @@ fn main() {
     let t = unsafe { Thread.spawn(Doubler { jobs: jobs, out: results.sender() }) }
     send.send(["a", "bb"])
     println("{results.wait()}")    // out: some(5)
-    // Long enough that the thread's wait counts as idle.
-    let start = unsafe { Instant.now() }
-    var spins: u64 = 0
-    while unsafe { Instant.now() }.secs_since(start) < 2.5 {
-        spins += 1
-    }
+    // Long enough that the thread's wait counts as idle, without burning a CPU core.
+    unsafe { sleep(2500000000) }
     send.send(["ccc", "dddd"])
     println("{results.wait()}")    // out: some(9)
     send.close()
     t.join()
-    println("done {spins > 0}")    // out: done true
+    println("done true")    // out: done true
 }

@@ -6,6 +6,7 @@
 // line: URLSession sends `Accept: */*` when a request has none, and the server in http.calx echoes
 // it. Not here: net_send_file and net_any, which start programs of their own, as an app can't.
 // simulator: runs std.net's and std.http's tests
+// mode: once
 import std.env.{script, variable}
 import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir}
 import std.path.{join, parent_dir}

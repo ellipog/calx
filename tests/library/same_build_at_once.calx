@@ -8,6 +8,7 @@
 // every build's output is that one, the same bytes, and the library links into a C host. Before,
 // a later build's file replaced it, so the builds' outputs differed, and GNU ar, which reads an
 // object's size by its name, archived one that was replaced as it read it with the wrong size.
+// mode: once
 // file: main.calx
 import std.env.{arch, os, script, variable}
 import std.fs.{make_dir_all, read, remove_dir_all, separator, temp_dir}

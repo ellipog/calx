@@ -1,6 +1,7 @@
 // `calx serve FOLDER` serves a folder over HTTP on loopback, as `python -m http.server` does
 // (CLX-167): it says where, answers as std.http.server's `from_dir` does, logs each request as
 // Python does, and refuses arguments it can't use before it builds anything.
+// mode: once
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.{fetch}

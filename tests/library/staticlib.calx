@@ -6,6 +6,7 @@
 // `calx_shutdown` last, as its header says. It's built in debug and release, and compiled and
 // linked with clang, which on Windows uses Visual Studio's linker and DLL C runtime, as Rust's
 // MSVC target does. Then the host runs without `calx_init`, which the library refuses, saying so.
+// mode: once
 // file: main.calx
 import std.env.{arch, os, script, variable}
 import std.fs.{read_text}

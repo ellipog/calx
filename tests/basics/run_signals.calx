@@ -3,6 +3,7 @@
 // `calx run` alone, and ends with the program's status. Killed, it still takes the program with
 // it. The test writes a script that handles them, as a server that cleans up does, and runs it
 // with `calx run`: after the signal it waits 300 ms, then writes which signal came to a file.
+// mode: once
 import std.env.{variable}
 import std.fs.{metadata, read_text, remove_dir_all, separator, temp_dir, write_text}
 import std.process.{Child, Command, Status, Stdio}
