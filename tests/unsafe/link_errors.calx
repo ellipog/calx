@@ -1,0 +1,31 @@
+// CLX-331: what `@link` takes, and what it goes on.
+@link("greet")    // error: `@link` goes on an `extern "C"` block or a C function
+struct Greeter {
+    n: i32
+}
+
+@link()    // error: `@link` takes the C library's name
+extern "C" fn first() -> i32
+
+@link("-lgreet")    // error: `-lgreet` isn't a library's name
+extern "C" fn second() -> i32
+
+@link("../greet")    // error: `../greet` isn't a library's name
+extern "C" fn third() -> i32
+
+@link("greet", os: "plan9")    // error: `plan9` isn't a system Calx builds for
+extern "C" fn fourth() -> i32
+
+@link(os: "linux")    // error: `@link` takes the C library's name
+extern "C" fn fifth() -> i32
+
+@link("greet", "again")    // error: `@link` takes the C library's name
+extern "C" fn sixth() -> i32
+
+fn main() {
+    let g = Greeter { n: 1 }
+    println("{g.n}")
+    unsafe {
+        println("{first() + second() + third() + fourth() + fifth() + sixth()}")
+    }
+}

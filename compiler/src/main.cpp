@@ -109,6 +109,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
           {"-o", "PATH", "where build and emit-c write"},
+          {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
+          {"-L", "FOLDER", "a folder to look for C libraries in, which `calx run` finds them in as the program starts too"},
           {"--timings", "", "print how long each step took"},
           {"--verbose", "", "print the clang commands"},
           {"--no-line", "", "leave #line directives out of the C"},
@@ -230,7 +232,27 @@ struct Options {
     bool line_directives = true;
     bool json = false;
     bool stdin_text = false;
+    // CLX-331: `-l NAME`, C libraries to link, and `-L FOLDER`, where to look for them, absolute.
+    std::vector<std::string> libraries;
+    std::vector<std::string> library_folders;
 };
+
+// `-l NAME` or `-lNAME`, and `-L FOLDER` or `-LFOLDER`, at `argv[i]`, put in `opt` (CLX-331): 1 if it
+// was one, 0 if it's something else, and 2, the status to stop with, if it names nothing.
+int link_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    if (a.size() < 2 || a[0] != '-' || (a[1] != 'l' && a[1] != 'L')) return 0;
+    bool folder = a[1] == 'L';
+    std::string v = a.size() > 2 ? a.substr(2) : i + 1 < argc ? argv[++i] : "";
+    if (v.empty() || v[0] == '-') {
+        std::fprintf(stderr, folder ? "calx: -L takes a folder to look for C libraries in, such as `-L vendor/lib`\n"
+                                    : "calx: -l takes a C library to link, such as `-l mpv` for libmpv\n");
+        return 2;
+    }
+    if (folder) opt.library_folders.push_back(absolute_path(v));
+    else opt.libraries.push_back(v);
+    return 1;
+}
 
 double ms(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -294,8 +316,10 @@ int direct_run(int argc, char** argv, Options& opt) {
             if (got == 2) return 2;
         } else if (a == "--verbose") {
             opt.verbose = true;
+        } else if (int got = link_option(argc, argv, i, opt)) {
+            if (got == 2) return 2;
         } else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, --timings and --verbose\n", a.c_str());
+            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, -l, -L, --timings and --verbose\n", a.c_str());
             return 2;
         } else {
             break;
@@ -799,6 +823,8 @@ std::string record_for(const Options& opt) {
                                     env("CALX_LTO"),
                                     env("CALX_CPU"),
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
+    for (const std::string& l : opt.libraries) key.push_back("-l" + l);
+    for (const std::string& f : opt.library_folders) key.push_back("-L" + f);
     std::vector<std::string_view> parts(key.begin(), key.end());
     return record_path(cache_dir(), parts);
 }
@@ -900,6 +926,9 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
         }
         return 0;
     }
+    // CLX-331: the program runs from the cache, not beside its C libraries, so it finds them
+    // where `-L` said they are.
+    add_library_folders(opt.library_folders);
     if (opt.command == "eval") {
         std::vector<std::string> run = {exe};
         run.insert(run.end(), opt.program_args.begin(), opt.program_args.end());
@@ -993,6 +1022,8 @@ int main(int argc, char** argv) {
             if (got == 2) return 2;
         } else if (a == "-o" && i + 1 < argc) {
             opt.output = argv[++i];
+        } else if (int got = !(opt.command == "eval" && opt.input.empty()) ? link_option(argc, argv, i, opt) : 0) {
+            if (got == 2) return 2;
         } else if (!a.empty() && a[0] == '-' && !(opt.command == "eval" && opt.input.empty())) {
             std::fprintf(stderr, "calx: unknown option %s\n", a.c_str());
             return 2;
@@ -1251,6 +1282,20 @@ int main(int argc, char** argv) {
     } else {
         info.name = opt.staticlib ? staticlib_stem(opt) : std::filesystem::path(opt.input).stem().string();
     }
+    // CLX-331: the C libraries the program links, from its `@link`s and `-l`, and where `-L` says
+    // to look for them.
+    Linking linking;
+    {
+        LinkedLibraries named = linked_libraries(program, os_name(opt.target.os));
+        linking.libraries = std::move(named.libraries);
+        linking.frameworks = std::move(named.frameworks);
+        for (const std::string& l : opt.libraries) {
+            if (std::find(linking.libraries.begin(), linking.libraries.end(), l) == linking.libraries.end()) {
+                linking.libraries.push_back(l);
+            }
+        }
+        linking.folders = opt.library_folders;
+    }
     // CLX-408: an XCFramework is a static library for an iPhone and one for the simulator, each
     // built as `--target` would build it, from the same C, put together with the header.
     if (opt.xcframework) {
@@ -1295,7 +1340,7 @@ int main(int argc, char** argv) {
     // that uses std.regex half a millisecond (CLX-240).
     (void)front.release();
     BuildKind kind = opt.library ? BuildKind::library : opt.staticlib ? BuildKind::staticlib : BuildKind::program;
-    BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info);
+    BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking);
     building.reset();
     if (!b.ok) return 1;
     if (opt.staticlib) {

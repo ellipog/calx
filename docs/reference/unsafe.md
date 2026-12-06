@@ -196,6 +196,28 @@ fn main() {
 
 The only foreign ABI is `"C"`. `@repr(c)` structs are designed but not built ([spec](../CALX_SPEC.md#ffi)), so a struct goes to C as a pointer to memory C lays out.
 
+### Linking a C library
+
+A function from the C library and the system's own libraries links as it is. One from another library, such as libmpv, needs `@link` on its `extern` block or on the function, naming the library as the linker's `-l` does: `@link("mpv")` links `libmpv.so` on Linux, `libmpv.dylib` on macOS, and `mpv.lib` or `libmpv.dll.a`, the import library for `mpv.dll`, on Windows (CLX-331). A static library, `libmpv.a`, links the same way.
+
+```calx
+@link("m", os: "linux")
+extern "C" {
+    fn sqrt(x: f64) -> f64
+}
+
+fn main() {
+    println("{unsafe { sqrt(2.25) } == 1.5}")    // out: true
+}
+```
+
+- `@link("name", os: "windows")` links it only for that system: `"windows"`, `"linux"`, `"macos"` or `"ios"`. Several `@link`s on one block can each name a system, for a library whose name differs on each.
+- `@link(framework: "Cocoa")` links a macOS or iOS framework, and is left out on the other systems.
+- A library is linked only when the program calls a function under its `@link`, so a module that wraps one costs nothing to a program that doesn't use it.
+- [`calx build -l mpv`](command.md#options) links one without an attribute, and `-L FOLDER` adds a folder the linker looks in, for a library that isn't where the system keeps its own: `calx run -L vendor/mpv app.calx`.
+
+A program that links a shared library finds it as it starts in the folders the system looks in, and beside the program itself, on every system, as Windows finds a DLL; on macOS, one whose install name starts with `@rpath/`, as `-install_name @rpath/libmpv.dylib` gives it. So a program built with `calx build -o dist/app` runs with `libmpv.so`, `libmpv.dylib` or `mpv.dll` copied into `dist`. `calx run`, `calx test` and `calx eval` start it from the build cache, so they also have it look in the `-L` folders. A [static library](embedding.md) doesn't link them itself; the program that links it does.
+
 ## C function values
 
 `extern "C" fn(params) -> T` is the type of a C function's address, C's `T (*)(params)` (CLX-333). Its parameters and result are C types, as a C function's are. A value of it is a C function, which a C function takes to call back, such as `qsort`'s comparison; an [`@export_c`](#calling-calx-from-c) function, which C can call; or an address C gave, with `p.to_fn<F>()`. Calling one is calling C, so it needs `unsafe`.

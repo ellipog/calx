@@ -52,7 +52,24 @@ struct Program {
     // CLX-87: the functions marked `@test` in the main module, in the order they're written,
     // which `calx test` runs.
     std::vector<Item*> tests;
+    // CLX-331: each `@link` on an `extern` block or C function: the C library or macOS framework
+    // the program links when it calls one of those functions, on every system or the one `os` names.
+    struct Link {
+        const Item* item;        // the `extern` block, or the C function
+        std::string_view name;   // `mpv` for `-lmpv`, or the framework's name
+        bool framework = false;  // `@link(framework: "Cocoa")`
+        std::string_view os;     // "" for every system
+    };
+    std::vector<Link> links;
 };
+
+// CLX-331: the libraries and frameworks a program's `@link`s name for `os`, in the order the
+// modules have them, each once, for those whose functions it calls.
+struct LinkedLibraries {
+    std::vector<std::string> libraries;
+    std::vector<std::string> frameworks;
+};
+LinkedLibraries linked_libraries(const Program& program, std::string_view os);
 
 // Checks a program: its modules, from `load_program`, as one. With `need_main`, the main module
 // must have `fn main()`. A `library` has none, and exports at least one function (D123), as a

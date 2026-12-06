@@ -1764,6 +1764,59 @@ std::string library_attach_c(const RuntimeApi& api) {
 
 const char* library_suffix(Target t) { return lib_suffix(t.os); }
 
+std::vector<std::string> library_files(Target t, const Linking& linking) {
+    std::vector<std::string> out;
+    for (const std::string& dir : linking.folders) {
+        for (const std::string& lib : linking.libraries) {
+            std::vector<std::string> names;
+            if (t.os == Os::windows) {
+                // Visual Studio's linker takes `mpv.lib`; mingw's lld `libmpv.dll.a` or `libmpv.a` too.
+                names = {lib + ".lib", "lib" + lib + ".dll.a", lib + ".dll.a", "lib" + lib + ".a", "lib" + lib + ".lib"};
+            } else if (apple(t)) {
+                names = {"lib" + lib + ".tbd", "lib" + lib + ".dylib", "lib" + lib + ".a"};
+            } else {
+                names = {"lib" + lib + ".so", "lib" + lib + ".a"};
+            }
+            for (const std::string& n : names) {
+                std::string path = dir + "/" + n;
+                std::error_code ec;
+                if (fs::is_regular_file(long_path(path), ec)) out.push_back(path);
+            }
+        }
+    }
+    return out;
+}
+
+void add_library_folders(const std::vector<std::string>& folders) {
+    if (folders.empty()) return;
+#ifdef _WIN32
+    const char* name = "PATH";
+    const char* sep = ";";
+#elif defined(__APPLE__)
+    const char* name = "DYLD_FALLBACK_LIBRARY_PATH";
+    const char* sep = ":";
+#else
+    const char* name = "LD_LIBRARY_PATH";
+    const char* sep = ":";
+#endif
+    std::string value;
+    for (const std::string& f : folders) value += (value.empty() ? "" : sep) + f;
+    std::string was = env(name);
+#ifdef __APPLE__
+    // Unset, it stands for these, which setting it would otherwise lose.
+    if (was.empty()) {
+        std::string home = env("HOME");
+        was = (home.empty() ? "" : home + "/lib:") + "/usr/local/lib:/usr/lib";
+    }
+#endif
+    if (!was.empty()) value += sep + was;
+#ifdef _WIN32
+    SetEnvironmentVariableW(L"PATH", widen(value).c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
 namespace {
 
 // Whether the file at `path` holds what the file at `from` does, with `patch` in place of its
@@ -2037,7 +2090,7 @@ void RunPath::started() {
 }
 
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
-                          bool verbose, const std::string& cpu, const ProgramInfo& info) {
+                          bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking) {
     BuildResult r;
     // The processor a release build counts on, in its compile and its link, and so in every key.
     const std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
@@ -2410,6 +2463,31 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     link_flags.push_back("-lm");
     link_flags.push_back("-Wl,--gc-sections");
 #endif
+    // CLX-331: the C libraries the program's `@link`s and `-l` name, found in the `-L` folders and
+    // then where the linker looks itself. A static library's host links them. A shared library
+    // beside the program, or beside a library, is found as it starts, on every system, as
+    // Windows finds a DLL.
+    std::string library_stamps;
+    if (!staticlib && (linking.any() || !linking.folders.empty())) {
+        for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
+        for (const std::string& lib : linking.libraries) link_flags.push_back("-l" + lib);
+        if (apple(tc.target)) {
+            for (const std::string& fw : linking.frameworks) {
+                link_flags.push_back("-framework");
+                link_flags.push_back(fw);
+            }
+        }
+        if (linking.any() && apple(tc.target)) link_flags.push_back("-Wl,-rpath,@loader_path");
+        else if (linking.any() && tc.target.os == Os::linux) link_flags.push_back("-Wl,-rpath,$ORIGIN");
+        // A library built again links again: the files the linker could take are in the key.
+        for (const std::string& f : library_files(tc.target, linking)) {
+            std::error_code ec;
+            auto size = fs::file_size(long_path(f), ec);
+            auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
+            library_stamps += f + " " + std::to_string(size) + " " + std::to_string(time) + "\n";
+            r.inputs.push_back(f);
+        }
+    }
     if (lto) {
         // lld keeps each file's machine code in a cache of its own, so a link after an edit
         // compiles again only the files the edit could change. It prunes the cache itself.
@@ -2471,7 +2549,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     std::string link_text;
     for (const std::string& f : link_flags) link_text += f + " ";
-    std::string exe_key = hash_hex({"exe", all_keys, link_text, staticlib ? "staticlib" : "", tc.identity});
+    std::string exe_key = hash_hex({"exe", all_keys, link_text, staticlib ? "staticlib" : "", tc.identity, library_stamps});
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : library ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     if (file_exists(r.exe)) {
@@ -2703,7 +2781,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         linked = make_objects() && put_together();
     }
     if (!linked) {
-        if (!staticlib) std::fprintf(stderr, "calx: linking failed; `calx doctor` checks the linker and the system's libraries\n");
+        if (!staticlib && linking.any()) {
+            std::string names;
+            for (const std::string& lib : linking.libraries) names += (names.empty() ? "" : ", ") + lib;
+            for (const std::string& fw : linking.frameworks) names += (names.empty() ? "" : ", ") + fw;
+            std::fprintf(stderr,
+                         "calx: linking failed; if it couldn't find a C library the program links (%s), `-L FOLDER` adds "
+                         "where to look, and `calx doctor` checks the linker and the system's libraries\n",
+                         names.c_str());
+        } else if (!staticlib) {
+            std::fprintf(stderr, "calx: linking failed; `calx doctor` checks the linker and the system's libraries\n");
+        }
         return r;
     }
     [[maybe_unused]] std::error_code ec;

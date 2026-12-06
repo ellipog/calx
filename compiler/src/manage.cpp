@@ -391,7 +391,7 @@ const Command kCommands[] = {
     {"help", "list the commands"},
 };
 
-const char* const kBuildOptions = "--release --cpu --target --lib --staticlib --xcframework -o --timings --verbose --no-line --json --stdin";
+const char* const kBuildOptions = "--release --cpu --target --lib --staticlib --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
 const char* const kShells = "bash zsh fish powershell";
@@ -447,7 +447,7 @@ std::string zsh() {
     std::string commands;
     for (const Command& c : kCommands) commands += std::string("        '") + c.name + ":" + c.about + "'\n";
     std::string options;
-    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--lib[build a library]", "--staticlib[build a static library]", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "--timings[print how long each step took]",
+    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--lib[build a library]", "--staticlib[build a static library]", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
                           "--verbose[print the clang commands]", "--no-line[leave #line directives out]", "--json[print errors as JSON]",
                           "--stdin[read the text from standard input]"}) {
         options += " '" + o + "'";
@@ -488,6 +488,8 @@ std::string fish() {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l " + o + "\n";
     }
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s o -r -F\n";
+    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s l -r -d 'a C library to link'\n";
+    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s L -r -a '(__fish_complete_directories)' -d 'a folder of C libraries'\n";
     std::string levels;
     for (const char* const* l = cpu_levels(kHost); *l; l++) levels += std::string(levels.empty() ? "" : " ") + *l;
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l cpu -r -a '" + levels + "'\n";
