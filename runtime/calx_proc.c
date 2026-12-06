@@ -108,9 +108,9 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
 extern void (*cx_children_at_exit)(int normal);
 
 /* Where a stream goes, as std.process numbers `Stdio`. */
-enum { IO_INHERIT = 0, IO_PIPE = 1, IO_NULL = 2, IO_STDOUT = 3 };
+enum { IO_INHERIT = 0, IO_PIPE = 1, IO_NULL = 2, IO_STDOUT = 3, IO_FILE = 4, IO_APPEND = 5 };
 /* Why a child didn't start, as std.process numbers `ProcessError`. */
-enum { E_NOT_FOUND = 1, E_DENIED = 2, E_BAD_DIR = 3, E_BAD_ARG = 4, E_CLOSED = 5, E_OS = 6, E_UNSUPPORTED = 7, E_CONFINE = 8, E_UNREACHABLE = 9 };
+enum { E_NOT_FOUND = 1, E_DENIED = 2, E_BAD_DIR = 3, E_BAD_ARG = 4, E_CLOSED = 5, E_OS = 6, E_UNSUPPORTED = 7, E_CONFINE = 8, E_UNREACHABLE = 9, E_FILE = 10 };
 /* `cx_proc_state`'s bits. */
 enum { ST_EXITED = 1, ST_KILLED = 2, ST_TIMED_OUT = 4, ST_FINISHED = 8, ST_HAS_CODE = 16 };
 
@@ -119,6 +119,10 @@ enum { ST_EXITED = 1, ST_KILLED = 2, ST_TIMED_OUT = 4, ST_FINISHED = 8, ST_HAS_C
 
 static _Thread_local cx_u32 err_kind;
 static _Thread_local cx_i32 err_code;
+/* With E_FILE, the stream whose file couldn't be opened, times 16, and why, as std.fs numbers
+ * `FsError`: 1 not found, 2 denied, 4 a bad path, 5 a folder, and 0 something else, as calx_fs.c
+ * sorts the system's errors. */
+static _Thread_local cx_u32 err_file;
 /* `cx_proc_which`'s answer, which std.process copies out. */
 static _Thread_local char* result;
 static _Thread_local size_t result_len, result_cap;
@@ -345,8 +349,9 @@ typedef struct {
  * this program ends. Then a byte that's 1 to confine it (CLX-479), and if it is, the confinement's
  * name, a byte that's 1 to let it reach the internet, and the folders it may write and those it may
  * read, each a u32 count and the paths. Then the descriptors the child has open at the same numbers, a
- * u32 count and an i64 each (CLX-527). Integers are little-endian, and each text is a u32 length
- * and its bytes. */
+ * u32 count and an i64 each (CLX-527). Then, for each stream that's `Stdio.File` or `Stdio.Append`, in
+ * order, the file's path (CLX-340). Integers are little-endian, and each text is a u32 length and
+ * its bytes. */
 typedef struct {
     span name;
     int internet;
@@ -377,6 +382,7 @@ typedef struct {
     confine_spec confine;
     cx_i64* passes;  /* open descriptors the child has at the same numbers (CLX-527) */
     size_t npasses;
+    span files[3];   /* the path of each stream's file, for IO_FILE and IO_APPEND (CLX-340) */
 } spec;
 
 typedef struct {
@@ -474,6 +480,9 @@ static int spec_read(spec* sp, const cx_u8* p, size_t n) {
     if (r.bad || sp->npasses > n) return 0;
     sp->passes = (cx_i64*)grow(NULL, sp->npasses * sizeof(cx_i64));
     for (size_t i = 0; i < sp->npasses; i++) sp->passes[i] = (cx_i64)rd_int(&r, 8);
+    for (int i = 0; i < 3; i++) {
+        if (sp->io[i] == IO_FILE || sp->io[i] == IO_APPEND) sp->files[i] = rd_span(&r);
+    }
     return !r.bad;
 }
 
@@ -862,6 +871,35 @@ static HANDLE open_null(int reads) {
     HANDLE h = CreateFileW(L"NUL", reads ? GENERIC_READ : GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                            OPEN_EXISTING, 0, NULL);
     return h == INVALID_HANDLE_VALUE ? NULL : h;
+}
+
+/* An inheritable handle to the file stream `i` comes from or goes to, `Stdio.File` or
+ * `Stdio.Append` (CLX-340), as a shell's `<`, `>` and `>>` open it, shared so others may read it,
+ * write it and remove it meanwhile, as a log is tailed. Appending, it may only add to the end, as
+ * Rust's `append(true)` opens one, so each write lands there whoever else writes. NULL, having said
+ * why, if it can't be opened. */
+static HANDLE open_stream_file(const spec* sp, int i) {
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    wbuf w = {0};
+    w_utf8(&w, sp->files[i]);
+    w_push(&w, 0);
+    DWORD access = i == 0 ? GENERIC_READ : sp->io[i] == IO_APPEND ? (FILE_GENERIC_WRITE & ~FILE_WRITE_DATA) | FILE_READ_ATTRIBUTES : GENERIC_WRITE | FILE_READ_ATTRIBUTES;
+    DWORD how = i == 0 ? OPEN_EXISTING : sp->io[i] == IO_APPEND ? OPEN_ALWAYS : CREATE_ALWAYS;
+    HANDLE h = CreateFileW(w.p, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, how, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        DWORD attrs = GetFileAttributesW(w.p);
+        cx_u32 why = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_DRIVE || e == ERROR_BAD_NETPATH ? 1u
+                     : e == ERROR_ACCESS_DENIED && attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) ? 5u
+                     : e == ERROR_ACCESS_DENIED || e == ERROR_PRIVILEGE_NOT_HELD || e == ERROR_SHARING_VIOLATION ? 2u
+                     : e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME || e == ERROR_DIRECTORY ? 4u
+                     : 0u;
+        fail(E_FILE, (cx_i32)e);
+        err_file = (cx_u32)i * 16 + why;
+        h = NULL;
+    }
+    w_free(&w);
+    return h;
 }
 
 /* Takes the process `h` out of power throttling, EcoQoS, so Windows doesn't move it to the
@@ -2474,6 +2512,10 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
             break;
         case IO_STDOUT:
             break;
+        case IO_FILE:
+        case IO_APPEND:
+            if (!(child[i] = open_stream_file(sp, i))) goto done;
+            break;
         default:
             child[i] = dup_std(STD[i]);
         }
@@ -3042,6 +3084,37 @@ static char* cstr(span s) {
     memcpy(c, s.p, s.n);
     c[s.n] = 0;
     return c;
+}
+
+/* Opens the file stream `i` comes from or goes to, `Stdio.File` or `Stdio.Append` (CLX-340), as a
+ * shell's `<`, `>` and `>>` do: close-on-exec, at 3 or above, so a dup2 onto 0 to 2 in the child
+ * gives it a copy that isn't. -1, having said why, if it can't be opened. */
+static int open_stream_file(const spec* sp, int i) {
+    char* path = cstr(sp->files[i]);
+    int flags = i == 0 ? O_RDONLY : sp->io[i] == IO_APPEND ? O_WRONLY | O_CREAT | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC;
+    int fd = open(path, flags | O_CLOEXEC, 0666);
+    int e = errno;
+    free(path);
+    if (fd >= 0) {
+        /* A folder opens to read on Linux; reading it is the error, so say so now. */
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+            close(fd);
+            fd = -1;
+            e = EISDIR;
+        }
+    }
+    if (fd >= 0 && fd <= 2) {
+        int d = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        e = errno;
+        close(fd);
+        fd = d;
+    }
+    if (fd < 0) {
+        fail(E_FILE, e);
+        err_file = (cx_u32)i * 16 + (e == ENOENT ? 1u : e == EACCES || e == EPERM || e == EROFS ? 2u : e == EISDIR ? 5u : 0u);
+    }
+    return fd;
 }
 
 typedef struct {
@@ -4000,6 +4073,13 @@ static int spawn_os(proc* p, const spec* sp, const cx_u8* input, size_t input_n)
         case IO_STDOUT:
             posix_spawn_file_actions_adddup2(&fa, 1, 2);
             break;
+        case IO_FILE:
+        case IO_APPEND:
+            /* Opened here, not by the child's file actions, so a file that can't be opened is
+             * said as such rather than as the program failing to start (CLX-340). */
+            if ((theirs[i] = open_stream_file(sp, i)) < 0) goto done;
+            posix_spawn_file_actions_adddup2(&fa, theirs[i], i);
+            break;
         default:
 #ifdef __APPLE__
             /* Kept through CLOEXEC_DEFAULT, where this program has it open. */
@@ -4284,6 +4364,7 @@ void cx_proc_group_free(cx_i64 g) {
 
 cx_u32 cx_proc_error_kind(void) { return err_kind; }
 cx_i32 cx_proc_error_code(void) { return err_code; }
+cx_u32 cx_proc_error_file(void) { return err_file; }
 
 /* Starts the command `spec_p`, which std.process wrote and checked, writing `input` to it if its
  * input is a pipe. Returns the child, or 0 with why in `cx_proc_error_kind`. With `g` 0 the child

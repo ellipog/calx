@@ -1548,6 +1548,8 @@ CX_FN(cx_i64, cx_proc_some_errors, (cx_i64 h, cx_u64 until, cx_bool wake));
 CX_FN(cx_i64, cx_proc_spawn, (const cx_u8* spec_p, cx_usize spec_n, const cx_u8* input, cx_usize input_n, cx_i64 g));
 CX_FN(cx_i32, cx_proc_exec, (const cx_u8* spec_p, cx_usize spec_n));
 CX_FN(cx_u32, cx_proc_reap, (cx_i32* out));
+/* With `cx_proc_error_kind` 10, which stream's file couldn't be opened, times 16, and why (CLX-340). */
+CX_FN(cx_u32, cx_proc_error_file, (void));
 CX_FN(cx_u32, cx_proc_state, (cx_i64 h));
 CX_FN(void, cx_proc_stop, (cx_i64 h));
 CX_FN(void, cx_proc_take, (cx_i64 h, cx_u32 i, cx_u8* to, cx_usize n));

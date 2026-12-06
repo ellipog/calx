@@ -1,0 +1,84 @@
+// std.process: `Stdio.File` and `Stdio.Append` send a child's output and errors to a file as it
+// writes them, and `Stdio.File` gives it a file as its input, as a shell's `>`, `>>` and `<` do
+// (CLX-340). A file that can't be opened fails the start with `BadFile`. The child is this
+// program again, which says something on each stream, or with "echo" writes back its input.
+import std.env.{args}
+import std.fs
+import std.io.{Lines, flush}
+import std.process.{Command, ProcessError, Stdio, current_exe}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        if a[0] == "echo" {
+            var lines = Lines {}
+            while let l = lines.next() {
+                println("read {l}")
+            }
+            return
+        }
+        println("out {a[0]}")
+        eprint("err {a[0]}\n")
+        return
+    }
+    let dir = fs.temp_dir()!
+    let out = "{dir}/out.txt"
+    let log = "{dir}/log.txt"
+
+    // Output made empty each time, errors added to.
+    for run in ["one", "two"] {
+        let status = Command.new(current_exe()).arg(run).stdout(Stdio.File(out.copy())).stderr(Stdio.Append(log.copy())).status()!
+        println("{status.success()}")    // out: true
+        // out: true
+    }
+    print(fs.read_text(out)! ?? String())    // out: out two
+    print(fs.read_text(log)! ?? String())    // out: err one
+    // out: err two
+
+    // Both streams in one file, in the order written.
+    _ = Command.new(current_exe()).arg("both").stdout(Stdio.Append(log.copy())).stderr(Stdio.Stdout).status()!
+    print(fs.read_text(log)! ?? String())    // out: err one
+    // out: err two
+    // out: out both
+    // out: err both
+
+    // A file as input, while what the child writes is kept.
+    let echoed = Command.new(current_exe()).arg("echo").stdin(Stdio.File(out.copy())).output()!
+    print(echoed.text())    // out: read out two
+
+    // A spawned child's output goes to the file as it runs; the Child can't read it.
+    var c = Command.new(current_exe()).arg("three").stdout(Stdio.File(out.copy())).stderr(Stdio.Null).spawn()!
+    println("{c.wait().status.success()} {(fs.read_text(out)! ?? String()) == "out three\n"}")    // out: true true
+
+    // Files that can't be opened.
+    match Command.new(current_exe()).arg("x").stdout(Stdio.File("{dir}/missing/out.txt")).status() {
+        ok(_) => println("started"),
+        err(e) => {
+            let fine = match e {
+                BadFile { path, why } => path == "{dir}/missing/out.txt" and why == fs.FsError.NotFound,
+                _ => false,
+            }
+            println("{fine}")    // out: true
+        },
+    }
+    match Command.new(current_exe()).arg("echo").stdin(Stdio.File("{dir}/none.txt")).output() {
+        ok(_) => println("started"),
+        err(e) => println("{e == ProcessError.BadFile { path: "{dir}/none.txt", why: fs.FsError.NotFound }}"),    // out: true
+    }
+    match Command.new(current_exe()).arg("x").stderr(Stdio.Append(dir.copy())).status() {
+        ok(_) => println("started"),
+        err(e) => println("{e == ProcessError.BadFile { path: dir.copy(), why: fs.FsError.IsDirectory }}"),    // out: true
+    }
+    match Command.new(current_exe()).arg("x").stdout(Stdio.File(String())).status() {
+        ok(_) => println("started"),
+        err(e) => println("{e}"),    // out: the path of a file a stream comes from or goes to is empty or has a zero byte in it
+    }
+    let shown = match Command.new(current_exe()).arg("x").stdout(Stdio.File("{dir}/missing/out.txt")).status() {
+        ok(_) => String("started"),
+        err(e) => "{e}",
+    }
+    println("{shown.starts_with("can't open ")} {shown.ends_with("/missing/out.txt for the program: not found")}")    // out: true true
+
+    fs.remove_dir_all(dir)!
+    flush()
+}

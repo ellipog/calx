@@ -1,0 +1,9 @@
+// A program's input can't be appended to, so `stdin(Stdio.Append(...))` is a mistake in the
+// program, and panics where it's written (CLX-340).
+
+import std.process.{Command, Stdio}
+
+fn main() {
+    let c = Command.new("cat").stdin(Stdio.Append(String("in.txt")))    // panic: standard input can't be Stdio.Append
+    println("{c}")
+}

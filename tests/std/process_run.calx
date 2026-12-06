@@ -75,6 +75,7 @@ fn kind(e: ProcessError) -> String {
         Unreachable(_) => String("unreachable"),
         Denied(_) => String("denied"),
         BadDirectory(_) => String("bad directory"),
+        BadFile { path, why } => "bad file: {path} {why}",
         BadArgument(why) => "bad argument: {why}",
         Failed { command, status } => "failed: {command.ends_with(" fail")} {status}",
         InputClosed => String("input closed"),

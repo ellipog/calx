@@ -11,6 +11,7 @@
 /// ends it.
 module std.process
 
+import std.fs.{FsError}
 import std.net.waker.{Waker as NetWaker}
 import std.text.utf8.{decode_lossy}
 
@@ -28,6 +29,7 @@ extern "C" {
     fn cx_proc_reap(out: *i32) -> u32
     fn cx_proc_error_kind() -> u32
     fn cx_proc_error_code() -> i32
+    fn cx_proc_error_file() -> u32
     fn cx_proc_close_input(h: i64)
     fn cx_proc_write(h: i64, from: *const u8, n: usize) -> i32
     fn cx_proc_wait(h: i64)
@@ -77,6 +79,13 @@ pub enum Stdio {
     /// For standard error only: wherever standard output goes, as a shell's `2>&1`, so the two
     /// arrive together in the order the program wrote them.
     Stdout
+    /// The file at this path, relative to this program's current folder (CLX-340). Input is read
+    /// from its start, as a shell's `< path`. Output is written to it as the program writes it,
+    /// made empty first, or made if it isn't there, as `> path`.
+    File(String)
+    /// For output and errors only: the file at this path, the program's writes added to its end,
+    /// as a shell's `>> path`, made if it isn't there.
+    Append(String)
 }
 
 /// Why a program didn't start, or, for `run` and `read`, didn't succeed.
@@ -86,6 +95,9 @@ pub enum ProcessError {
     /// This program may not look at that path, so whether something is there can't be known: a
     /// confined program, say, where it isn't given the folder.
     Unreachable(String)
+    /// A file a stream was to come from or go to, `Stdio.File` or `Stdio.Append`, couldn't be
+    /// opened: its path, and why.
+    BadFile { path: String, why: FsError }
     /// The system won't run it: it can't be run, or isn't a program.
     Denied(String)
     /// The folder to run it in isn't there.
@@ -117,6 +129,7 @@ impl Display for ProcessError {
                 }
             },
             Unreachable(program) => print("can't reach {program}: access to it is denied"),
+            BadFile { path, why } => print("can't open {path} for the program: {why}"),
             Denied(program) => print("the system won't run {program}"),
             BadDirectory(dir) => print("can't run it in {dir}, which isn't a folder"),
             BadArgument(why) => print(why),
@@ -436,14 +449,18 @@ impl Command {
         return c
     }
 
-    /// Where its standard input comes from. `Stdio.Stdout` is only for standard error, so it panics.
+    /// Where its standard input comes from. `Stdio.Stdout` and `Stdio.Append` are only for output,
+    /// so they panic.
     @track_caller
     pub fn stdin(own self, mode: Stdio) -> Command {
         if mode == Stdio.Stdout {
             panic("standard input can't be Stdio.Stdout")
         }
+        if let Append(_) = mode {
+            panic("standard input can't be Stdio.Append")
+        }
         var c = self
-        c.in_mode = some(mode)
+        c.in_mode = some(mode.copy())
         if mode != Stdio.Pipe {
             c.given.clear()
         }
@@ -457,14 +474,14 @@ impl Command {
             panic("standard output can't be Stdio.Stdout")
         }
         var c = self
-        c.out_mode = some(mode)
+        c.out_mode = some(mode.copy())
         return c
     }
 
     /// Where its standard error goes.
     pub fn stderr(own self, mode: Stdio) -> Command {
         var c = self
-        c.err_mode = some(mode)
+        c.err_mode = some(mode.copy())
         return c
     }
 
@@ -591,7 +608,7 @@ impl Command {
     /// confinement. `Unsupported` on Windows, which can only start another process.
     pub fn exec(self) ! ProcessError {
         try check(self)
-        let streams_kept = mode_of(self.in_mode, Stdio.Inherit) == Stdio.Inherit and mode_of(self.out_mode, Stdio.Inherit) == Stdio.Inherit and mode_of(self.err_mode, Stdio.Inherit) == Stdio.Inherit
+        let streams_kept = mode_of(self.in_mode, Stdio.Inherit) == 0 and mode_of(self.out_mode, Stdio.Inherit) == 0 and mode_of(self.err_mode, Stdio.Inherit) == 0
         if not streams_kept or not self.given.is_empty() or self.limit_ms != 0 or not self.cpus.is_empty() or self.fast or self.alone or self.grouped or self.bound or self.jail != none {
             fail ProcessError.BadArgument(String("exec keeps this process's streams, and takes no input, timeout, processors, group, helper or confinement: those are a child's"))
         }
@@ -647,9 +664,9 @@ impl Command {
         let h = try start(self, Stdio.Inherit, Stdio.Inherit, Stdio.Inherit, 0)
         return Child {
             handle: h,
-            input_piped: mode_of(self.in_mode, Stdio.Inherit) == Stdio.Pipe,
-            output_piped: mode_of(self.out_mode, Stdio.Inherit) == Stdio.Pipe,
-            errors_piped: mode_of(self.err_mode, Stdio.Inherit) == Stdio.Pipe,
+            input_piped: mode_of(self.in_mode, Stdio.Inherit) == 1,
+            output_piped: mode_of(self.out_mode, Stdio.Inherit) == 1,
+            errors_piped: mode_of(self.err_mode, Stdio.Inherit) == 1,
             grouped: self.grouped,
         }
     }
@@ -1088,10 +1105,11 @@ fn has_separator(s: String) -> bool {
     return false
 }
 
-fn mode_of(given: Stdio?, default: Stdio) -> Stdio {
+// Where a stream goes, as the runtime numbers it: as `given` says, or else `default`.
+fn mode_of(given: Stdio?, default: Stdio) -> u8 {
     return match given {
-        some(m) => m,
-        none => default,
+        some(m) => mode_byte(m),
+        none => mode_byte(default),
     }
 }
 
@@ -1101,6 +1119,8 @@ fn mode_byte(m: Stdio) -> u8 {
         Pipe => 1,
         Null => 2,
         Stdout => 3,
+        File(_) => 4,
+        Append(_) => 5,
     }
 }
 
@@ -1162,6 +1182,13 @@ fn check(c: Command) ! ProcessError {
             }
         }
     }
+    for path in [path_of(c.in_mode), path_of(c.out_mode), path_of(c.err_mode)] {
+        if let p = path {
+            if p.is_empty() or has_zero(p) {
+                fail ProcessError.BadArgument(String("the path of a file a stream comes from or goes to is empty or has a zero byte in it"))
+            }
+        }
+    }
     if not c.passes.is_empty() and (c.alone or c.bound) {
         fail ProcessError.BadArgument(String("a program started from a helper, measured or ending with this one, can't be passed descriptors"))
     }
@@ -1183,9 +1210,9 @@ fn start(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio, 
 // says.
 fn spec_of(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio) -> List<u8> {
     var spec = List<u8>()
-    spec.push(mode_byte(mode_of(c.in_mode, in_default)))
-    spec.push(mode_byte(mode_of(c.out_mode, out_default)))
-    spec.push(mode_byte(mode_of(c.err_mode, err_default)))
+    spec.push(mode_of(c.in_mode, in_default))
+    spec.push(mode_of(c.out_mode, out_default))
+    spec.push(mode_of(c.err_mode, err_default))
     spec.push(if c.clear_env { 1 } else { 0 })
     push_u32(mut spec, u32.wrap(c.limit_ms))
     push_u32(mut spec, u32.wrap(c.limit_ms >> 32))
@@ -1244,7 +1271,29 @@ fn spec_of(c: Command, in_default: Stdio, out_default: Stdio, err_default: Stdio
         push_u32(mut spec, u32.wrap(fd))
         push_u32(mut spec, u32.wrap(fd >> 32))
     }
+    push_path(mut spec, c.in_mode)
+    push_path(mut spec, c.out_mode)
+    push_path(mut spec, c.err_mode)
     return spec
+}
+
+// The path of the file a stream comes from or goes to, if it's `File` or `Append`.
+fn path_of(given: Stdio?) -> String? {
+    if let m = given {
+        return match m {
+            File(p) => some(p.copy()),
+            Append(p) => some(p.copy()),
+            _ => none,
+        }
+    }
+    return none
+}
+
+// The path of the file a stream comes from or goes to, if it's one, for the runtime.
+fn push_path(out: mut List<u8>, given: Stdio?) {
+    if let p = path_of(given) {
+        push_text(mut out, p)
+    }
 }
 
 // Why the runtime couldn't start `c`, or put it in this program's place.
@@ -1271,8 +1320,26 @@ fn start_failed(c: Command) -> ProcessError {
         7 => ProcessError.Unsupported,
         8 => ProcessError.Unconfined(result()),
         9 => ProcessError.Unreachable(c.program.copy()),
+        10 => file_failed(c, code),
         _ => ProcessError.Os(code),
     }
+}
+
+// Which file couldn't be opened, from the runtime's cx_proc_error_file, and why, with the system's
+// error `code`.
+fn file_failed(c: Command, code: i32) -> ProcessError {
+    let said = unsafe { cx_proc_error_file() }
+    let given = if said >> 4 == 0 { path_of(c.in_mode) } else if said >> 4 == 1 { path_of(c.out_mode) } else { path_of(c.err_mode) }
+    let why = match said & 15 {
+        1 => FsError.NotFound,
+        2 => FsError.Denied,
+        3 => FsError.Exists,
+        4 => FsError.BadPath,
+        5 => FsError.IsDirectory,
+        6 => FsError.NotEmpty,
+        _ => FsError.Os(code),
+    }
+    return ProcessError.BadFile { path: given ?? String(), why: why }
 }
 
 // Why a program can't be pinned to `cpus`: the runtime's code 5, a processor it can't have, or 6,
