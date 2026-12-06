@@ -538,6 +538,12 @@ jobs:
           if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
           xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
           echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+          # DIAGNOSTIC (CLX-564), taken out before merging: the simulator's caches before the boot,
+          # and what uses the CPU every 15 s while it boots and the tests run.
+          xcrun simctl runtime list || true
+          sudo du -sh /Library/Developer/CoreSimulator/Caches/dyld/*/* 2> /dev/null || echo "no dyld caches"
+          du -sh "$HOME/Library/Developer/CoreSimulator/Devices/$id/data" 2> /dev/null || echo "no data for $id"
+          nohup bash -c 'for i in $(seq 1 60); do echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg)"; ps -Aro pcpu,comm | head -8 | cut -c1-150; sleep 15; done' > "$RUNNER_TEMP/cpu.txt" 2>&1 &
           nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; echo "$s" > "$2/simulator-booted"' \
             _ "$id" "$RUNNER_TEMP" > /dev/null 2>&1 &
       - name: Install Ninja
@@ -642,6 +648,15 @@ jobs:
         if: always() && env.SIMULATOR != ''
         shell: bash
         run: xcrun simctl shutdown "$SIMULATOR" || true
+      # DIAGNOSTIC (CLX-564), taken out before merging.
+      - name: What the simulator's boot used
+        if: always()
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/cpu.txt" || true
+          sudo du -sh /Library/Developer/CoreSimulator/Caches/dyld/*/* 2> /dev/null || echo "no dyld caches"
+          du -sh "$HOME/Library/Developer/CoreSimulator/Devices/$SIMULATOR/data" 2> /dev/null || true
+          sudo du -sh /Library/Developer/CoreSimulator/Caches "$HOME/Library/Developer/CoreSimulator/Caches" 2> /dev/null || true
       - name: Trim the build cache
         if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
         shell: bash
