@@ -543,7 +543,7 @@ jobs:
           xcrun simctl runtime list || true
           sudo du -sh /Library/Developer/CoreSimulator/Caches/dyld/*/* 2> /dev/null || echo "no dyld caches"
           du -sh "$HOME/Library/Developer/CoreSimulator/Devices/$id/data" 2> /dev/null || echo "no data for $id"
-          nohup bash -c 'for i in $(seq 1 60); do echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg)"; ps -Aro pcpu,comm | head -8 | cut -c1-150; sleep 15; done' > "$RUNNER_TEMP/cpu.txt" 2>&1 &
+          nohup bash -c 'for i in $(seq 1 60); do echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg) procs $(ps -A | wc -l) sim $(ps -A | grep -c CoreSimulator/Profiles)"; ps -Aro pcpu,comm | head -8 | sed -E "s#/.*/(RuntimeRoot|Profiles/Runtimes)/#…/#"; sleep 15; done' > "$RUNNER_TEMP/cpu.txt" 2>&1 &
           nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; echo "$s" > "$2/simulator-booted"' \
             _ "$id" "$RUNNER_TEMP" > /dev/null 2>&1 &
       - name: Install Ninja
@@ -654,6 +654,9 @@ jobs:
         shell: bash
         run: |
           cat "$RUNNER_TEMP/cpu.txt" || true
+          echo "== crash reports"
+          ls -la "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports 2> /dev/null | head -60 || true
+          for f in $(ls -t "$HOME/Library/Logs/DiagnosticReports"/*.ips 2> /dev/null | head -3); do echo "== $f"; head -c 1500 "$f"; echo; done
           sudo du -sh /Library/Developer/CoreSimulator/Caches/dyld/*/* 2> /dev/null || echo "no dyld caches"
           du -sh "$HOME/Library/Developer/CoreSimulator/Devices/$SIMULATOR/data" 2> /dev/null || true
           sudo du -sh /Library/Developer/CoreSimulator/Caches "$HOME/Library/Developer/CoreSimulator/Caches" 2> /dev/null || true
