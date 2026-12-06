@@ -68,7 +68,7 @@ fn main() {
 | `net.send_file(conn: Conn, file: File, at: u64, n: u64) -> bool` | Queues `n` bytes of the open [`File`](fs.md), from byte `at`, after what's queued, files too. The system sends them from the file, without them passing through the program ([below](#sending-files)). `false` if the connection is closing, or the file can't be opened again |
 | `net.flush()` | Sends what was queued on every connection now, rather than at the next poll |
 | `net.queued(conn: Conn) -> usize` | How many bytes queued on the connection the system hasn't taken yet, a file's too, so something big can be sent in parts, the next queued once most of the last has gone. 0 once it's closed |
-| `net.close(conn: Conn)` | Sends what was queued on the connection, then closes it |
+| `net.close(conn: Conn, linger_ms: i64 = 5000)` | Sends what was queued on the connection, then closes it [gracefully](#closing), reading and dropping what comes for up to `linger_ms` milliseconds until the other side closes too: forever if it's negative, not at all if it's 0 |
 | `net.drain(timeout_ms: i64) -> bool` | Waits up to `timeout_ms` milliseconds, or forever if it's negative, until what was written has gone and what was closed has closed, for a program about to end, as asyncio's `drain()` and `wait_closed()` do. `false` if the time ran out ([below](#stopping-at-a-signal)) |
 | `net.wake_on_signal() ! NetError` | Wakes the poll at each signal the program handles with [`std.signal`](signal.md), which reports `Woken` ([below](#stopping-at-a-signal)) |
 | `net.signalled() -> bool` | Whether a signal has woken the `Net` since `wake_on_signal`, or since `signalled` last said so, which it then forgets. Each `Net` hears of each signal, so loops on several threads each stop at one, though only one thread `take`s it ([below](#stopping-at-a-signal)) |
@@ -120,7 +120,13 @@ Bytes written before `Connected` wait until the connection opens. Bytes written 
 
 Writes wait for the next poll so that a program that writes many times between polls, such as a server sending a tick's packets, hands the system each connection's bytes once, in one send. `flush` sends them sooner, and `close` sends the connection's first.
 
-A `close` is graceful: the other side gets every byte queued before it, then the end of the stream, not a reset. On Windows that means cancelling the receive the runtime keeps pending, and closing the socket once it comes back, since closing it with a receive pending resets the connection.
+### Closing
+
+A `close` is graceful: the other side gets every byte queued before it, then the end of the stream, not a reset. Closing a socket while bytes the program hasn't read are waiting, or on Windows while a receive is pending, makes the system reset the connection and throw away what it hadn't sent yet, so the other side could miss the last bytes, such as a server's goodbye to a client that's still sending. So once what was queued has gone, the runtime shuts the connection's write side, which sends the end, and reads and drops what arrives until the other side closes too, then closes the socket (CLX-530), as Python's `shutdown(SHUT_WR)` and reading to the end do.
+
+- **`Closed` comes when the write side is shut**, so the program is done with the connection then. The socket stays open until the other side closes, or `linger_ms` runs out, 5 seconds unless `close` is given another; `drain` waits for it.
+- **`close(conn, 0)`** closes the socket as soon as what was queued has gone, as before: on Windows by cancelling the receive the runtime keeps pending and closing the socket once it comes back.
+- **A socket handed out with [`socket`](#handing-sockets-to-another-program)** isn't shut down, since the other program's connection is the same one: only this program's descriptor closes. A named pipe on Windows has no write side to shut, so it closes as `close(conn, 0)` does.
 
 ## Sending files
 
@@ -582,7 +588,7 @@ fn main() {
 
 - **A signal wakes a poll from the thread that hears of it**, as a `Waker` would, so it comes as `Woken`, one with any other wakes before the poll, and `take` says which signal it was. A `Net` can be woken by signals and `Waker`s both.
 - **Loops on several threads** each call `wake_on_signal` on their own `Net`, and each is woken by each signal. But a signal is taken once for the whole program, so a loop that asks `take` or `pending` whether one came can find that another thread took it first, and miss it. Each asks its own `Net` instead: `signalled()` says whether a signal woke that `Net` since it last said so ([tests/thread/net_signal_two.calx](../../tests/thread/net_signal_two.calx)).
-- **`drain(timeout_ms)`** waits up to that long, or forever if it's negative, until what was written to every connection has gone to the system, and each connection `close` closed has closed: on Windows that's once the receive the runtime cancels comes back. `false` if the time ran out first. Events that come meanwhile wait for the next poll.
+- **`drain(timeout_ms)`** waits up to that long, or forever if it's negative, until what was written to every connection has gone to the system, and each connection `close` closed has closed: once the other side has closed too, or the time `close` gave has run out ([above](#closing)). `false` if the time ran out first. Events that come meanwhile wait for the next poll.
 - **[`std.http.server`](http-server.md#stopping-cleanly)** does all of this for a server with `wake_on_signal` and `shutdown`.
 
 ## Handing sockets to another program
