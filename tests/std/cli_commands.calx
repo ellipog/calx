@@ -1,0 +1,205 @@
+// `@cli` on an enum makes each variant a command, and a `@command` field takes it after the
+// options before it, as argparse's subparsers and clap's `Subcommand` do (CLX-336).
+import std.cli.{cli}
+
+/// Lists the rigs.
+@cli
+struct ListArgs {
+    /// Only the rigs whose names start with this.
+    prefix: String?
+}
+
+/// Runs an adapter against the expected hashes.
+///
+/// Each rig is run once, and its hashes compared.
+@cli
+struct ScoreArgs {
+    /// The adapter to run.
+    @positional
+    adapter: String
+    /// Fail on the first mismatch.
+    strict: bool
+}
+
+/// Runs Calcite's rigs.
+@cli(name: "rig")
+enum Command {
+    List(ListArgs)
+    /// Scores an adapter.
+    Score(ScoreArgs)
+    /// Prints the rig runner's version.
+    ShowVersion
+}
+
+/// Runs Calcite's rigs.
+@cli(name: "rig")
+struct Rig {
+    /// The game version to run against.
+    @short("v")
+    version: String = "26.3"
+    /// What to do.
+    @command
+    command: Command
+}
+
+/// Rigs, maybe.
+@cli(name: "maybe")
+struct Maybe {
+    @command
+    command: Command?
+}
+
+/// Adds a remote.
+@cli
+struct AddArgs {
+    @positional
+    url: String
+}
+
+/// Manages remotes.
+@cli
+enum Remote {
+    Add(AddArgs)
+    /// Lists the remotes.
+    List
+}
+
+/// A command whose variant holds an enum of commands.
+@cli(name: "git")
+enum Git {
+    Remote(Remote)
+}
+
+fn show(c: Command) -> String {
+    return match c {
+        Command.List(a) => "list {a.prefix}",
+        Command.Score(a) => "score {a.adapter} {a.strict}",
+        Command.ShowVersion => "show-version",
+    }
+}
+
+fn main() {
+    println(show(Command.parse_from(["score", "fabric", "--strict"])!))    // out: score fabric true
+    println(show(Command.parse_from(["list"])!))                           // out: list none
+    println(show(Command.parse_from(["list", "--prefix", "net"])!))        // out: list some(net)
+    println(show(Command.parse_from(["show-version"])!))                   // out: show-version
+
+    let r = Rig.parse_from(["--version", "26.1", "score", "forge"])!
+    println("{r.version} {show(r.command)}")    // out: 26.1 score forge false
+    let r2 = Rig.parse_from(["list"])!
+    println("{r2.version} {show(r2.command)}")    // out: 26.3 list none
+
+    let m = Maybe.parse_from([])!
+    println("{m.command == none}")    // out: true
+    if let c = Maybe.parse_from(["show-version"])!.command {
+        println(show(c))    // out: show-version
+    }
+
+    // Commands of commands.
+    match Git.parse_from(["remote", "add", "https://example.com/r.git"])! {
+        Git.Remote(Remote.Add(a)) => println("add {a.url}"),    // out: add https://example.com/r.git
+        Git.Remote(Remote.List) => println("list"),
+    }
+    match Git.parse_from(["remote", "--help"]) {
+        ok(_) => println("not reached"),
+        err(e) => print(e.message),
+    }
+    // out: Manages remotes.
+    // out:
+    // out: Usage: git remote [options] <command> ...
+    // out:
+    // out: Commands:
+    // out:   add         Adds a remote.
+    // out:   list        Lists the remotes.
+    // out:
+    // out: Options:
+    // out:   -h, --help  Print this help.
+    match Git.parse_from(["remote", "add"]) {
+        ok(_) => println("not reached"),
+        err(e) => println("{e.message} | {e.usage}"),    // out: <url> is needed | git remote add [options] <url>
+    }
+    println(Git.help().lines()[5])    // out:   remote      Manages remotes.
+
+    print(Command.help())
+    // out: Runs Calcite's rigs.
+    // out:
+    // out: Usage: rig [options] <command> ...
+    // out:
+    // out: Commands:
+    // out:   list          Lists the rigs.
+    // out:   score         Scores an adapter.
+    // out:   show-version  Prints the rig runner's version.
+    // out:
+    // out: Options:
+    // out:   -h, --help    Print this help.
+
+    print(Rig.help())
+    // out: Runs Calcite's rigs.
+    // out:
+    // out: Usage: rig [options] <command> ...
+    // out:
+    // out: Commands:
+    // out:   list                     Lists the rigs.
+    // out:   score                    Scores an adapter.
+    // out:   show-version             Prints the rig runner's version.
+    // out:
+    // out: Options:
+    // out:   -v, --version <VERSION>  The game version to run against. [default: 26.3]
+    // out:   -h, --help               Print this help.
+
+    // A command's own help names it after the program.
+    match Rig.parse_from(["score", "--help"]) {
+        ok(_) => println("not reached"),
+        err(e) => print(e.message),
+    }
+    // out: Runs an adapter against the expected hashes.
+    // out:
+    // out: Each rig is run once, and its hashes compared.
+    // out:
+    // out: Usage: rig score [options] <adapter>
+    // out:
+    // out: Arguments:
+    // out:   <adapter>     The adapter to run.
+    // out:
+    // out: Options:
+    // out:       --strict  Fail on the first mismatch.
+    // out:   -h, --help    Print this help.
+
+    match Command.parse_from(["show-version", "--help"]) {
+        ok(_) => println("not reached"),
+        err(e) => print(e.message),
+    }
+    // out: Prints the rig runner's version.
+    // out:
+    // out: Usage: rig show-version [options]
+    // out:
+    // out: Options:
+    // out:   -h, --help  Print this help.
+
+    // Mistakes, as `parse` would print them.
+    for given in [
+        List<String>(),
+        ["scroe"],
+        ["frobnicate"],
+        ["--strict", "score", "fabric"],
+        ["score"],
+        ["score", "fabric", "--version", "26.1"],
+        ["show-version", "now"],
+    ] {
+        match Rig.parse_from(given) {
+            ok(_) => println("not reached"),
+            err(e) => println("{e.message} | {e.usage}"),
+        }
+    }
+    // out: a command is needed, one of: list, score, show-version | rig [options] <command> ...
+    // out: `scroe` isn't a command; did you mean `score`? | rig [options] <command> ...
+    // out: `frobnicate` isn't a command | rig [options] <command> ...
+    // out: `--strict` isn't an option | rig [options] <command> ...
+    // out: <adapter> is needed | rig score [options] <adapter>
+    // out: `--version` isn't an option | rig score [options] <adapter>
+    // out: `now` is one argument more than the program takes | rig show-version [options]
+    match Maybe.parse_from(["--help"]) {
+        ok(_) => println("not reached"),
+        err(e) => println(e.usage),    // out: maybe [options] [command] ...
+    }
+}

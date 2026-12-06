@@ -19,7 +19,7 @@ This page puts the Python you know next to the Calx that does the same. It assum
 | `#!/usr/bin/env python3` | `#!/usr/bin/env calx` ([running a file](../reference/command.md#running-a-file)) |
 | `if __name__ == "__main__":` | `fn main()`, where the program starts |
 | `sys.argv[1:]` | `args()` from [`std.env`](../std/env.md), without the program's name |
-| `argparse` | `@cli` on a struct, from [`std.cli`](../std/cli.md), with `--help` written from its docs |
+| `argparse` | `@cli` on a struct, from [`std.cli`](../std/cli.md), with `--help` written from its docs. Subparsers are `@cli` on an enum of [commands](../std/cli.md#commands) |
 | `sys.exit(2)` | `exit(2)` from [`std.process`](../std/process.md), which returns `never`, so it can end a function that returns a value |
 | `sys.exit("bad input")` | A function of your own that prints it and calls `exit`, declared `-> never` ([functions that never return](../reference/functions.md#functions-that-never-return)) |
 | `os.environ.get("HOME")` | `variable("HOME")` from [`std.env`](../std/env.md), a `String?` |

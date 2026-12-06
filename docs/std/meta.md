@@ -1,11 +1,11 @@
 ---
 title: std.meta
-description: Declarations as data for attributes - StructDecl, EnumDecl and FnDecl with their fields, variants and parameters, and Generated, the code an attribute returns.
+description: Declarations as data for attributes - StructDecl, EnumDecl, FnDecl and Decl with their fields, variants and parameters, and Generated, the code an attribute returns.
 ---
 
 # `std.meta`
 
-What an [attribute](../reference/attributes.md) reads and returns. The compiler gives an attribute the declaration it's on as one of three types, `StructDecl`, `EnumDecl` or `FnDecl`, and the attribute returns a `Generated` with the code to add (D124).
+What an [attribute](../reference/attributes.md) reads and returns. The compiler gives an attribute the declaration it's on as one of three types, `StructDecl`, `EnumDecl` or `FnDecl`, or as a `Decl`, which is any of them, and the attribute returns a `Generated` with the code to add (D124).
 
 ```calx
 // file: main.calx
@@ -100,6 +100,48 @@ Everything is as the source writes it. Types, defaults and values are text, and 
 | `StructDecl` | `name`, `is_pub`, `generics`, the names of its generic parameters, `lengths`, those of them that are lengths, `fields: List<Field>`, `doc` |
 | `EnumDecl` | `name`, `is_pub`, `generics`, `lengths`, `variants: List<Variant>`, `repr`, such as `"u8"` for `enum Flag: u8` or `""`, `doc` |
 | `FnDecl` | `name`, `is_pub`, `is_unsafe`, `generics`, `lengths`, `params: List<Param>`, `result: TypeRef`, `error: TypeRef`, `can_fail`, `doc` |
+
+`Decl` is an enum of the three, `Decl.Struct(StructDecl)`, `Decl.Enum(EnumDecl)` and `Decl.Fn(FnDecl)`. An attribute whose first parameter is a `Decl` goes on any of them, matches on which it got, and refuses a kind it isn't for:
+
+```calx
+// file: main.calx
+import gen.{named}
+
+@named
+struct Point {
+    x: i32
+}
+
+@named
+enum Shape {
+    Dot
+}
+
+fn main() {
+    println(point_named())    // out: the struct Point
+    println(shape_named())    // out: the enum Shape
+}
+
+// file: gen.calx
+import std.meta.{Decl, Generated}
+
+/// A function that says what it's on.
+@attribute
+pub fn named(decl: Decl) -> Generated ! String {
+    let (name, what) = match decl {
+        Decl.Struct(s) => (s.name.copy(), "struct"),
+        Decl.Enum(e) => (e.name.copy(), "enum"),
+        Decl.Fn(_) => fail "`@named` is for a struct or an enum",
+    }
+    var g = Generated.new()
+    g.add(#"
+        fn #{name.to_lower_root()}_named() -> String {
+            return "the #{what} #{name}"
+        }
+        "#)
+    return g
+}
+```
 
 `doc` is the declaration's `///` lines, joined with newlines, without the slashes and the space after them.
 

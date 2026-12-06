@@ -2,7 +2,7 @@
 /// read a declaration and give back code to add beside it (D57, D124).
 ///
 /// An attribute is a `pub fn` marked `@attribute`. Its first parameter is the declaration it's on,
-/// a `StructDecl`, an `EnumDecl` or an `FnDecl`, and it returns a `Generated`, or a
+/// a `StructDecl`, an `EnumDecl`, an `FnDecl`, or a `Decl` for any of them, and it returns a `Generated`, or a
 /// `Generated ! String` when it can refuse a declaration, with the reason.
 module std.meta
 
@@ -95,6 +95,15 @@ pub struct EnumDecl {
     /// Its representation as written, for `enum Flag: u8`, or `""`.
     pub repr: String
     pub doc: String
+}
+
+/// The declaration an attribute is on, for an attribute that goes on more than one kind: one whose
+/// first parameter is a `Decl` goes on a struct, an enum or a function, and refuses the kinds it
+/// isn't for.
+pub enum Decl {
+    Struct(StructDecl)
+    Enum(EnumDecl)
+    Fn(FnDecl)
 }
 
 /// How a parameter is passed.
@@ -289,6 +298,15 @@ impl Request {
     /// Argument `i`: `true` or `false`.
     pub fn flag(self, i: usize) -> bool {
         return self.args[i] == "1"
+    }
+
+    /// The declaration the use is on, whichever kind it is, for an attribute that takes a `Decl`.
+    pub fn decl(mut self) -> Decl {
+        return match self.count() {
+            0 => Decl.Struct(self.struct_decl()),
+            1 => Decl.Enum(self.enum_decl()),
+            _ => Decl.Fn(self.fn_decl()),
+        }
     }
 
     /// The declaration the use is on, when it's a struct.

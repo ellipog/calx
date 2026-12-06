@@ -1,0 +1,46 @@
+// An attribute whose first parameter is a `Decl` goes on a struct, an enum or a function, and
+// matches on which it's on (CLX-336).
+// file: main.calx
+import gen.{named}
+
+@named
+struct Point {
+    x: i32
+}
+
+@named
+enum Shape {
+    Dot
+}
+
+@named
+fn twice(n: i32) -> i32 {
+    return n * 2
+}
+
+fn main() {
+    println(point_named())    // out: the struct Point, with 1 field
+    println(shape_named())    // out: the enum Shape, with 1 variant
+    println(twice_named())    // out: the function twice, with 1 parameter
+    println("{twice(2)}")    // out: 4
+}
+
+// file: gen.calx
+import std.meta.{Decl, Generated}
+
+/// A function that says what it's on.
+@attribute
+pub fn named(decl: Decl) -> Generated {
+    let (name, what) = match decl {
+        Decl.Struct(s) => (s.name.copy(), "the struct {s.name}, with {s.fields.len()} field"),
+        Decl.Enum(e) => (e.name.copy(), "the enum {e.name}, with {e.variants.len()} variant"),
+        Decl.Fn(f) => (f.name.copy(), "the function {f.name}, with {f.params.len()} parameter"),
+    }
+    var g = Generated.new()
+    g.add(#"
+        fn #{name.to_lower_root()}_named() -> String {
+            return "#{what}"
+        }
+        "#)
+    return g
+}

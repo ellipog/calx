@@ -1,10 +1,11 @@
 /// A program's command-line arguments, read into a struct: `@cli` on one writes `T.parse()`, which
 /// reads them into it, with `--help` written from its docs, as Rust's clap derive and Python's
-/// argparse do. `@choices` on an enum lets a field be one of its variants. See docs/std/cli.md.
+/// argparse do. `@cli` on an enum makes each variant a command, as argparse's subparsers and clap's
+/// `Subcommand` do. `@choices` on an enum lets a field be one of its variants. See docs/std/cli.md.
 module std.cli
 
 import std.env.{args, program}
-import std.meta.{StructDecl, EnumDecl, Field, TypeRef, TypeKind, Generated}
+import std.meta.{Decl, StructDecl, EnumDecl, Field, TypeRef, TypeKind, Generated}
 import std.process.{exit}
 
 /// Why the arguments aren't ones the program takes, or the help that `--help` asked for.
@@ -49,6 +50,11 @@ pub struct CliParser {
     choices: List<String>    // what it can be, as `--help` lists them, or ""
     required: List<bool>
     seen: List<List<String>>   // what was given for each
+    commands: List<String>     // the commands the first argument by place can name
+    command_helps: List<String>
+    command_needed: bool
+    chosen: usize?             // the command given
+    command_rest: List<String> // the arguments after it
 }
 
 impl CliParser {
@@ -66,7 +72,45 @@ impl CliParser {
             choices: List<String>(),
             required: List<bool>(),
             seen: List<List<String>>(),
+            commands: List<String>(),
+            command_helps: List<String>(),
+            command_needed: true,
+            chosen: none,
+            command_rest: List<String>(),
         }
+    }
+
+    /// Adds command `name`, which `help` says what it's for. The first argument by place names
+    /// one, the options before it are the parser's, and the arguments after it are the command's.
+    pub fn command(mut self, name: String, help: String) {
+        self.commands.push(name.copy())
+        self.command_helps.push(help.copy())
+    }
+
+    /// Lets the arguments leave out the command.
+    pub fn command_optional(mut self) {
+        self.command_needed = false
+    }
+
+    /// Which command was given, counting from 0, if one was.
+    pub fn chosen_command(self) -> usize? {
+        return self.chosen
+    }
+
+    /// The command's name after the program's, `rig score`, as its own help names it.
+    pub fn command_name(self) -> String {
+        let k = self.chosen else return self.name.copy()
+        return "{self.name} {self.commands[k]}"
+    }
+
+    /// The arguments after the command.
+    pub fn command_args(self) -> List<String> {
+        return self.command_rest.copy()
+    }
+
+    /// The error for a command that's needed but not given.
+    pub fn no_command(self) -> CliError {
+        return self.mistake("a command is needed, one of: {self.commands.join(", ")}")
     }
 
     /// Adds field `name`, which `help` says what it's for, as `kind`.
@@ -91,6 +135,16 @@ impl CliParser {
             let a = given[i].copy()
             i += 1
             if only_places or a == "-" or not a.starts_with("-") {
+                if not self.commands.is_empty() {
+                    // The command, and the arguments after it are its own.
+                    let c = self.find_command(a) else fail self.mistake("`{a}` isn't a command{self.close_command(a)}")
+                    self.chosen = some(c)
+                    while i < given.len() {
+                        self.command_rest.push(given[i].copy())
+                        i += 1
+                    }
+                    break
+                }
                 try self.positional(a, mut place)
                 continue
             }
@@ -155,6 +209,9 @@ impl CliParser {
             if self.required[k] and self.seen[k].is_empty() {
                 fail self.mistake("{self.shown(k)} is needed")
             }
+        }
+        if not self.commands.is_empty() and self.command_needed and self.chosen == none {
+            fail self.no_command()
         }
     }
 
@@ -226,8 +283,15 @@ impl CliParser {
             options.push((left, help))
         }
         options.push((String("-h, --help"), String("Print this help.")))
+        var commands = List<(String, String)>()
+        for c in 0usize..self.commands.len() {
+            commands.push((self.commands[c].copy(), self.command_helps[c].copy()))
+        }
         var width: usize = 0
         for (left, _) in places {
+            width = if left.len() > width { left.len() } else { width }
+        }
+        for (left, _) in commands {
             width = if left.len() > width { left.len() } else { width }
         }
         for (left, _) in options {
@@ -240,6 +304,13 @@ impl CliParser {
                 out.push('\n')
             }
         }
+        if not commands.is_empty() {
+            out.push_str("\nCommands:\n")
+            for (left, help) in commands {
+                out.push_str("  {left.pad_end(width, ' ')}  {help}".trim_end())
+                out.push('\n')
+            }
+        }
         out.push_str("\nOptions:\n")
         for (left, help) in options {
             out.push_str("  {left.pad_end(width, ' ')}  {help}".trim_end())
@@ -248,7 +319,7 @@ impl CliParser {
         return out
     }
 
-    /// The usage line: the program's name, `[options]`, and the arguments by place.
+    /// The usage line: the program's name, `[options]`, and the arguments by place or the command.
     pub fn usage(self) -> String {
         var out = "{self.name} [options]"
         for k in 0usize..self.kinds.len() {
@@ -257,7 +328,33 @@ impl CliParser {
                 out.push_str(self.place_text(k))
             }
         }
+        if not self.commands.is_empty() {
+            out.push_str(if self.command_needed { " <command> ..." } else { " [command] ..." })
+        }
         return out
+    }
+
+    fn find_command(self, name: String) -> usize? {
+        for c in 0usize..self.commands.len() {
+            if self.commands[c] == name {
+                return some(c)
+            }
+        }
+        return none
+    }
+
+    // `; did you mean `score`?` when a command's name is a letter or two from `name`.
+    fn close_command(self, name: String) -> String {
+        var best = String()
+        var least: usize = 3
+        for c in self.commands {
+            let d = distance(name, c)
+            if d < least {
+                least = d
+                best = c.copy()
+            }
+        }
+        return if best.is_empty() { String() } else { "; did you mean `{best}`?" }
     }
 
     // `<file>`, `[out]`, `<files>...` or `[files]...`.
@@ -393,8 +490,21 @@ fn distance(a: String, b: String) -> usize {
 /// is a flag; `@short("n")` adds `-n`, and `@positional` makes it an argument by place. A field
 /// is needed unless it's a flag, optional, a list or has a default. `name` names the program in
 /// the help, which is `std.env.program()` otherwise.
-@attribute("short", "positional")
-pub fn cli(decl: StructDecl, name: String = "") -> Generated ! String {
+///
+/// On an enum, each variant is a command, named after it in kebab-case: `Name(T)` for a `T` with
+/// `@cli`, which reads the arguments after the command, or `Name` for one that takes none. A
+/// struct's field marked `@command`, of such an enum, takes the command after its options.
+@attribute("short", "positional", "command")
+pub fn cli(decl: Decl, name: String = "") -> Generated ! String {
+    match decl {
+        Decl.Struct(s) => return try cli_struct(s, name),
+        Decl.Enum(e) => return try cli_enum(e, name),
+        Decl.Fn(_) => {},
+    }
+    fail "`@cli` is for a struct, or an enum whose variants are commands"
+}
+
+fn cli_struct(decl: StructDecl, name: String) -> Generated ! String {
     if not decl.generics.is_empty() {
         fail "`@cli` reads arguments into a struct that isn't generic"
     }
@@ -404,13 +514,21 @@ pub fn cli(decl: StructDecl, name: String = "") -> Generated ! String {
     var shorts = List<String>()
     var rest = String()          // a `List` by place, which takes the arguments left
     var optional_place = String()
+    var command = String()       // the field that takes the command
+    var places = String()        // a field by place, which a command can't follow
     var k: usize = 0
     for f in decl.fields {
         let long = f.name.replace("_", "-")
         var short = String()
         var positional = false
+        var is_command = false
         for a in f.attributes {
-            if a.name == "positional" {
+            if a.name == "command" {
+                if not a.args.is_empty() {
+                    fail "`@command` takes no arguments"
+                }
+                is_command = true
+            } else if a.name == "positional" {
                 if not a.args.is_empty() {
                     fail "`@positional` takes no arguments"
                 }
@@ -433,6 +551,41 @@ pub fn cli(decl: StructDecl, name: String = "") -> Generated ! String {
                 }
                 shorts.push(short.copy())
             }
+        }
+        if is_command {
+            if positional or not short.is_empty() {
+                fail "`{f.name}` takes the command, so it's neither by place nor has `@short`"
+            }
+            if not command.is_empty() {
+                fail "`{command}` takes the command, so `{f.name}` can't too"
+            }
+            if not places.is_empty() {
+                fail "`{f.name}` takes the command, which is the first argument by place, so `{places}` can't be by place"
+            }
+            var c = f.ty.copy()
+            let optional_command = c.kind == TypeKind.Optional
+            if optional_command {
+                c = c.args[0].copy()
+            }
+            if c.kind != TypeKind.Named or not c.args.is_empty() or not f.default.is_empty() {
+                fail "`{f.name}` takes the command, so it's an enum with `@cli`, or an optional one, with no default, not a `{f.ty.text}`"
+            }
+            command = f.name.copy()
+            specs.push_str("        {c.name}.cli_commands(mut cli_p)\n")
+            if optional_command {
+                specs.push_str("        cli_p.command_optional()\n")
+                reads.push_str("        var cli_command: {f.ty.text} = none\n        if cli_p.chosen_command() != none \{\n            cli_command = some(try {c.name}.cli_read(cli_p))\n        \}\n")
+            } else {
+                reads.push_str("        let cli_command = try {c.name}.cli_read(cli_p)\n")
+            }
+            fields.push_str("            {f.name}: cli_command,\n")
+            continue
+        }
+        if positional {
+            if not command.is_empty() {
+                fail "`{command}` takes the command, which is the first argument by place, so `{f.name}` can't be by place"
+            }
+            places = f.name.copy()
         }
         if long == "help" {
             fail "`--help` is the help's, so a field can't be named `help`"
@@ -519,20 +672,136 @@ pub fn cli(decl: StructDecl, name: String = "") -> Generated ! String {
             /// The arguments `cli_given`, read as `parse` reads the program's, but given back as a
             /// `CliError` rather than printed: for tests, and for arguments from elsewhere.
             pub fn parse_from(cli_given: List<String>) -> #{decl.name} ! CliError {
-                var cli_p = #{decl.name}.cli_parser()
+                return try #{decl.name}.cli_parse(cli_given, String())
+            }
+
+            /// The help that `--help` prints.
+            pub fn help() -> String {
+                return #{decl.name}.cli_parser(String()).help()
+            }
+
+            /// The arguments `cli_given`, read as `parse_from` reads them, with the program named
+            /// `cli_name` in the help, when it isn't empty: for the code `@cli` writes for a command.
+            pub fn cli_parse(cli_given: List<String>, cli_name: String) -> #{decl.name} ! CliError {
+                var cli_p = #{decl.name}.cli_parser(cli_name)
                 try cli_p.run(cli_given)
         #{reads}        return #{decl.name} {
         #{fields}        }
             }
 
-            /// The help that `--help` prints.
-            pub fn help() -> String {
-                return #{decl.name}.cli_parser().help()
+            /// The first paragraph of the help, for a command's line in its program's help.
+            pub fn cli_summary() -> String {
+                return #{literal(summary(decl.doc))}
             }
 
-            fn cli_parser() -> CliParser {
-                var cli_p = CliParser.new(#{about}, #{literal(name)})
+            fn cli_parser(cli_name: String) -> CliParser {
+                var cli_p = CliParser.new(#{about}, if cli_name.is_empty() { String(#{literal(name)}) } else { cli_name.copy() })
         #{specs}        return cli_p
+            }
+        }
+        "#)
+    return g
+}
+
+fn cli_enum(decl: EnumDecl, name: String) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "`@cli` reads a command into an enum that isn't generic"
+    }
+    if decl.variants.is_empty() {
+        fail "`@cli` on an enum makes each variant a command, and `{decl.name}` has none"
+    }
+    var commands = String()
+    var reads = String()
+    var c: usize = 0
+    for v in decl.variants {
+        if not v.fields.is_empty() or v.payload.len() > 1 {
+            fail "`{v.name}` is a command, so it holds one struct with `@cli`, which reads its arguments, or nothing"
+        }
+        var help = literal(summary(v.doc))
+        if v.payload.is_empty() {
+            reads.push_str(#"
+                if cli_k == #{c} {
+                    var cli_none = CliParser.new(#{literal(v.doc)}, cli_name)
+                    try cli_none.run(cli_rest)
+                    return #{decl.name}.#{v.name}
+                }
+        "#)
+            reads.push('\n')
+        } else {
+            let t = v.payload[0].copy()
+            if t.kind != TypeKind.Named or not t.args.is_empty() {
+                fail "`{v.name}` is a command, so it holds one struct with `@cli`, which reads its arguments, not a `{t.text}`"
+            }
+            if v.doc.trim().is_empty() {
+                help = "{t.name}.cli_summary()"
+            }
+            reads.push_str(#"
+                if cli_k == #{c} {
+                    return #{decl.name}.#{v.name}(try #{t.name}.cli_parse(cli_rest, cli_name))
+                }
+        "#)
+            reads.push('\n')
+        }
+        commands.push_str("        cli_p.command(\"{kebab(v.name)}\", {help})\n")
+        c += 1
+    }
+    let about = literal(decl.doc)
+    var g = Generated.new()
+    g.add("import std.cli.\{CliParser, CliError, cli_args, cli_exit\}")
+    g.add(#"
+        impl #{decl.name} {
+            /// The program's arguments, read as `@cli` reads them: a command and its arguments.
+            /// `--help` prints the help and ends the program with status 0, and a mistake prints
+            /// what's wrong, with the usage line, and ends it with status 2.
+            pub fn parse() -> #{decl.name} {
+                match #{decl.name}.parse_from(cli_args()) {
+                    ok(cli_ok) => return cli_ok,
+                    err(cli_err) => cli_exit(cli_err),
+                }
+                panic("`cli_exit` returned")
+            }
+
+            /// The arguments `cli_given`, read as `parse` reads the program's, but given back as a
+            /// `CliError` rather than printed: for tests, and for arguments from elsewhere.
+            pub fn parse_from(cli_given: List<String>) -> #{decl.name} ! CliError {
+                return try #{decl.name}.cli_parse(cli_given, String())
+            }
+
+            /// The help that `--help` prints.
+            pub fn help() -> String {
+                return #{decl.name}.cli_parser(String()).help()
+            }
+
+            /// The arguments `cli_given`, read as `parse_from` reads them, with the program named
+            /// `cli_name` in the help, when it isn't empty: for the code `@cli` writes for a command.
+            pub fn cli_parse(cli_given: List<String>, cli_name: String) -> #{decl.name} ! CliError {
+                var cli_p = #{decl.name}.cli_parser(cli_name)
+                try cli_p.run(cli_given)
+                return try #{decl.name}.cli_read(cli_p)
+            }
+
+            /// The first paragraph of the help, for a command's line in its program's help.
+            pub fn cli_summary() -> String {
+                return #{literal(summary(decl.doc))}
+            }
+
+            /// Adds the commands to `cli_p`, for the code `@cli` writes for a `@command` field.
+            pub fn cli_commands(cli_p: mut CliParser) {
+        #{commands}    }
+
+            /// The command `cli_p` found, read from the arguments after it, for the code `@cli`
+            /// writes for a `@command` field.
+            pub fn cli_read(cli_p: CliParser) -> #{decl.name} ! CliError {
+                let cli_k = cli_p.chosen_command() else fail cli_p.no_command()
+                let cli_name = cli_p.command_name()
+                let cli_rest = cli_p.command_args()
+        #{reads}        fail cli_p.no_command()
+            }
+
+            fn cli_parser(cli_name: String) -> CliParser {
+                var cli_p = CliParser.new(#{about}, if cli_name.is_empty() { String(#{literal(name)}) } else { cli_name.copy() })
+                #{decl.name}.cli_commands(mut cli_p)
+                return cli_p
             }
         }
         "#)
@@ -603,6 +872,25 @@ fn one_line(doc: String) -> String {
     for line in doc.lines() {
         let l = line.trim()
         if l.is_empty() {
+            continue
+        }
+        if not out.is_empty() {
+            out.push(' ')
+        }
+        out.push_str(l)
+    }
+    return out
+}
+
+// A doc comment's first paragraph as one line, for a command's line of the help.
+fn summary(doc: String) -> String {
+    var out = String()
+    for line in doc.lines() {
+        let l = line.trim()
+        if l.is_empty() {
+            if not out.is_empty() {
+                break
+            }
             continue
         }
         if not out.is_empty() {

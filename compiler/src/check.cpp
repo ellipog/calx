@@ -13062,8 +13062,8 @@ private:
     // --- attributes from libraries (D57, D124) ------------------------------------------------
 
     bool meta_type(const Type* t, std::string_view name) const {
-        return t && t->kind == TypeKind::struct_ && t->item && t->item->module && module_name(t->item->module) == "std.meta" &&
-               text(t->item->name) == name;
+        return t && (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) && t->item && t->item->module &&
+               module_name(t->item->module) == "std.meta" && text(t->item->name) == name;
     }
 
     // What an attribute's parameter after the declaration can be: what a use can give as a
@@ -13078,13 +13078,15 @@ private:
         if (!f->generics.empty()) error(f->generics[0].span, "an attribute can't be generic");
         if (f->is_unsafe) error(f->name_span, "an attribute can't be `unsafe`: it runs while the compiler compiles");
         if (f->track_caller || f->exported) error(f->name_span, "an attribute runs while compiling, so it can't also be `@track_caller` or `@export`");
-        const char* first = "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl` or an `FnDecl`, from `std.meta`";
+        const char* first = "an attribute's first parameter is the declaration it's on: a `StructDecl`, an `EnumDecl`, an `FnDecl` "
+                            "or a `Decl`, from `std.meta`";
         if (f->params.empty() || !f->params[0].local) {
             error(f->name_span, first);
         } else {
             const Param& p = f->params[0];
             Type* t = p.local->type;
-            if (!is_bad(t) && !(meta_type(t, "StructDecl") || meta_type(t, "EnumDecl") || meta_type(t, "FnDecl"))) {
+            if (!is_bad(t) && !(meta_type(t, "StructDecl") || meta_type(t, "EnumDecl") || meta_type(t, "FnDecl") ||
+                                meta_type(t, "Decl"))) {
                 error(p.type ? p.type->span : p.span, first);
             } else if (p.mode != ParamMode::read) {
                 error(p.span, "an attribute looks at the declaration, so its first parameter isn't `mut` or `own`");
