@@ -1004,20 +1004,41 @@ impl Guard {
     }
 }
 
-// The records of a pax header, `LENGTH KEY=VALUE` and a newline each, that matter here.
+// The records of a pax header, `LENGTH KEY=VALUE` and a newline each, that matter here. Only the
+// ones read need be UTF-8: bsdtar and GNU tar put an extended attribute's raw bytes in
+// `SCHILY.xattr.NAME`, and those are passed over.
 fn read_pax(b: List<u8>, at: usize, n: usize, path: mut String?, link: mut String?, size: mut u64?, time: mut i64?) ! String {
-    let text = String.from_utf8(slice(b, at, n)) else fail "a pax header isn't UTF-8"
-    var i: usize = 0
-    while i < text.len() {
-        let space = text[i..].find(" ") else fail "bad pax record"
-        let len = usize.parse(text[i..i + space]) else fail "bad pax record length"
-        if len <= space + 1 or i + len > text.len() {
+    let end = at + n
+    if end > b.len() {
+        fail "bad pax record length"
+    }
+    var i = at
+    while i < end {
+        var space = i
+        while space < end and b[space] != 32 {    // ` `
+            space += 1
+        }
+        if space == end {
+            fail "bad pax record"
+        }
+        let count = String.from_utf8(b[i..space]) else fail "bad pax record length"
+        let len = usize.parse(count) else fail "bad pax record length"
+        if len <= space - i + 1 or len > end - i {
             fail "bad pax record length"
         }
-        let line = text[i + space + 1..i + len - 1]
-        let eq = line.find("=") else fail "bad pax record"
-        let key = line[..eq]
-        let value = line[eq + 1..]
+        let stop = i + len - 1    // the newline
+        var eq = space + 1
+        while eq < stop and b[eq] != 61 {    // `=`
+            eq += 1
+        }
+        if eq == stop {
+            fail "bad pax record"
+        }
+        let key = String.from_utf8(b[space + 1..eq]) ?? String()
+        let read = key == "path" or key == "linkpath" or key == "size" or key == "mtime"
+        // Records it passes over, `SCHILY.xattr.*` among them, may hold any bytes.
+        let text = if read { String.from_utf8(b[eq + 1..stop]) } else { some(String()) }
+        let value = text else fail "a pax {key} isn't UTF-8"
         if key == "path" {
             path = some(value.copy())
         } else if key == "linkpath" {
