@@ -2718,6 +2718,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 continue;
             }
             std::vector<std::string> extra = {"-x", s->language};
+            // Visual Studio's C++ library stops a clang older than the one it was made with, and
+            // the clang Calx carries isn't made to match whichever Visual Studio is installed.
+            if (tc.target.os == Os::windows && !tc.mingw && s->language.find("++") != std::string::npos) {
+                extra.push_back("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH");
+            }
             extra.insert(extra.end(), s->flags.begin(), s->flags.end());
             compile(s->path, obj, extra, &foreign_flags);
             foreign_count++;
