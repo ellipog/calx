@@ -1,0 +1,20 @@
+// `@json` in a module that has a function `text` and imports `std.path`, names its generated
+// readers' parameters use (CLX-348).
+import std.json.{json}
+import std.path
+
+fn text() -> i32 {
+    return 1
+}
+
+@json
+struct Head {
+    kind: String?
+    size: i32
+}
+
+fn main() {
+    let h = Head { kind: some(String("a")), size: 2 }
+    let back = Head.from_json_text(h.to_json_text())!
+    println("{text()} {path.join("a", "b")} {back.kind} {back.size}")    // out: 1 a/b some(a) 2
+}
