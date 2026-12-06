@@ -320,8 +320,7 @@ void cx_cfb8_decrypt(cx_u8* ctx, cx_u8* p, cx_usize n) {
 /* --- numbers for RSA ----------------------------------------------------------------------- */
 
 typedef unsigned __int128 u128;
-#define MAXL 64  // limbs in the largest modulus, 4096 bits, which public keys may have
-#define KEYL 32  // limbs in the modulus of the largest key pair made, 2048 bits
+#define MAXL 64  // limbs in the largest modulus, 4096 bits
 
 /* r = a - b over n limbs; the borrow out. */
 static cx_u64 sub_n(cx_u64* r, const cx_u64* a, const cx_u64* b, int n) {
@@ -424,7 +423,8 @@ static void mont_mul(const mont* M, cx_u64* r, const cx_u64* a, const cx_u64* b)
     select_n(r, s, take, n);
 }
 
-/* Sets up an odd modulus of n limbs whose top limb isn't 0. */
+/* Sets up an odd modulus of n limbs. Its top limbs may be 0, as the smaller of a key's two primes
+ * kept in as many limbs as the larger has. */
 static void mont_setup(mont* M, const cx_u64* m, int n) {
     M->n = n;
     memcpy(M->m, m, sizeof(cx_u64) * (size_t)n);
@@ -435,7 +435,9 @@ static void mont_setup(mont* M, const cx_u64* m, int n) {
     // (2^n)^64 = R. 2^n R mod m is the highest power of 2 below m, 2^(b-1), doubled 64n + n - b + 1
     // times, less m each time it reaches m: about n doublings, where 1 doubled 128n times takes
     // 128n.
-    int b = 64 * n - __builtin_clzll(m[n - 1]);
+    int top = n;
+    while (top > 1 && m[top - 1] == 0) top--;
+    int b = 64 * top - __builtin_clzll(m[top - 1]);
     cx_u64 r[MAXL];
     memset(r, 0, sizeof(cx_u64) * (size_t)n);
     r[(b - 1) / 64] = (cx_u64)1 << ((b - 1) % 64);
@@ -525,12 +527,22 @@ static void mont_pow_public(const mont* M, cx_u64* r, const cx_u64* a, const cx_
 
 /* --- RSA ----------------------------------------------------------------------------------- */
 
+/* A key pair: the modulus and public exponent, and the primes with their CRT exponents and
+ * coefficient, which the private operation uses. p, q, dp, dq and qinv are kept in `half` limbs,
+ * the larger prime's, with zeros above the smaller one's. */
 typedef struct {
-    cx_u32 bits;  // of the modulus, 1024 or 2048
-    cx_u32 half;  // limbs in p and q
-    cx_u64 n[KEYL];
-    cx_u64 p[KEYL / 2], q[KEYL / 2], dp[KEYL / 2], dq[KEYL / 2], qinv[KEYL / 2];
+    cx_u32 bits;   // of the modulus, 512 to 4096
+    cx_u32 half;   // limbs in p and q, at most MAXL / 2
+    cx_u32 ebits;  // of the public exponent
+    cx_u32 unused;
+    cx_u64 n[MAXL];
+    cx_u64 e[MAXL];
+    cx_u64 p[MAXL / 2], q[MAXL / 2], dp[MAXL / 2], dq[MAXL / 2], qinv[MAXL / 2];
 } rsa;
+
+/* The modulus's bytes and limbs. */
+static cx_usize rsa_bytes(const rsa* k) { return (k->bits + 7) / 8; }
+static int rsa_limbs(const rsa* k) { return (int)((k->bits + 63) / 64); }
 
 _Static_assert(sizeof(rsa) <= CX_RSA_CTX, "the context fits what std.crypto makes room for");
 
@@ -674,6 +686,8 @@ cx_bool cx_rsa_generate(cx_u8* ctx, cx_u32 bits) {
     rsa k;
     memset(&k, 0, sizeof k);
     k.bits = bits;
+    k.e[0] = E;
+    k.ebits = 17;
     int h = (int)(bits / 128);
     k.half = (cx_u32)h;
     random_prime(k.p, h);
@@ -684,13 +698,13 @@ cx_bool cx_rsa_generate(cx_u8* ctx, cx_u32 bits) {
     return 1;
 }
 
-/* The key pair's primes, p then q, each half the modulus's bytes, big-endian, which is all
- * `cx_rsa_from_primes` needs to make it again. Writes them to `out`, which has room for 256
- * bytes, and returns their length: the modulus's. */
+/* The key pair's primes, p then q, big-endian, each in the larger one's limbs, which for a key
+ * `cx_rsa_generate` made is half the modulus's bytes, all `cx_rsa_from_primes` needs to make it
+ * again. Writes them to `out`, which has room for 512 bytes, and returns their length. */
 cx_usize cx_rsa_primes(const cx_u8* ctx, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    cx_usize hb = k.bits / 16;
+    cx_usize hb = 8 * (cx_usize)k.half;
     to_bytes(out, hb, k.p);
     to_bytes(out + hb, hb, k.q);
     return 2 * hb;
@@ -704,6 +718,8 @@ cx_bool cx_rsa_from_primes(cx_u8* ctx, const cx_u8* in, cx_usize len) {
     rsa k;
     memset(&k, 0, sizeof k);
     k.bits = (cx_u32)(8 * len);
+    k.e[0] = E;
+    k.ebits = 17;
     int h = (int)(len / 16);
     k.half = (cx_u32)h;
     from_bytes(k.p, h, in, len / 2);
@@ -723,7 +739,7 @@ cx_bool cx_rsa_from_primes(cx_u8* ctx, const cx_u8* in, cx_usize len) {
 cx_usize cx_rsa_size(const cx_u8* ctx) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    return k.bits / 8;
+    return rsa_bytes(&k);
 }
 
 /* DER: a length, and an INTEGER of big-endian bytes with a 0 before them if the top bit is set. */
@@ -740,20 +756,34 @@ static cx_usize der_len(cx_u8* o, cx_usize n) {
     return 1 + bytes;
 }
 
+/* A number of `limbs` limbs and `bits` bits as a DER INTEGER: its shortest big-endian bytes, with
+ * a 0 before them if the top one's top bit is set. Writes it to `o` if `o` isn't null, and returns
+ * its length. */
+static cx_usize der_integer(cx_u8* o, const cx_u64* x, cx_u32 bits) {
+    cx_usize nb = (bits + 7) / 8;
+    if (nb == 0) nb = 1;
+    cx_u8 bytes[8 * MAXL + 1];
+    bytes[0] = 0;
+    to_bytes(bytes + 1, nb, x);
+    cx_usize start = (bytes[1] & 0x80) ? 0 : 1;
+    cx_usize len = nb + 1 - start;
+    cx_usize head = 1 + der_len(0, len);
+    if (o) {
+        o[0] = 0x02;
+        der_len(o + 1, len);
+        memcpy(o + head, bytes + start, len);
+    }
+    return head + len;
+}
+
 /* The public key as Java's `getEncoded()` gives it, an X.509 SubjectPublicKeyInfo: the RSA
  * algorithm's identifier, then the modulus and exponent in a bit string. Writes it to `out`,
- * which has room for 300 bytes, and returns its length. */
+ * which has room for 1100 bytes, and returns its length. */
 cx_usize cx_rsa_public_der(const cx_u8* ctx, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    cx_usize nb = k.bits / 8;
-    cx_u8 modulus[257];
-    modulus[0] = 0;
-    to_bytes(modulus + 1, nb, k.n);  // the top bit is always set, so the 0 always goes first
-    static const cx_u8 exponent[] = {0x02, 0x03, 0x01, 0x00, 0x01};
     static const cx_u8 algorithm[] = {0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00};
-    cx_usize int_len = 1 + der_len(0, nb + 1) + nb + 1;
-    cx_usize seq_len = int_len + sizeof exponent;
+    cx_usize seq_len = der_integer(0, k.n, k.bits) + der_integer(0, k.e, k.ebits);
     cx_usize seq_all = 1 + der_len(0, seq_len) + seq_len;
     cx_usize bit_len = 1 + seq_all;
     cx_usize body = sizeof algorithm + 1 + der_len(0, bit_len) + bit_len;
@@ -767,12 +797,8 @@ cx_usize cx_rsa_public_der(const cx_u8* ctx, cx_u8* out) {
     out[o++] = 0x00;  // no unused bits
     out[o++] = 0x30;
     o += der_len(out + o, seq_len);
-    out[o++] = 0x02;
-    o += der_len(out + o, nb + 1);
-    memcpy(out + o, modulus, nb + 1);
-    o += nb + 1;
-    memcpy(out + o, exponent, sizeof exponent);
-    o += sizeof exponent;
+    o += der_integer(out + o, k.n, k.bits);
+    o += der_integer(out + o, k.e, k.ebits);
     return o;
 }
 
@@ -782,9 +808,9 @@ cx_usize cx_rsa_public_der(const cx_u8* ctx, cx_u8* out) {
 cx_bool cx_rsa_encrypt(const cx_u8* ctx, const cx_u8* msg, cx_usize len, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    cx_usize nb = k.bits / 8;
+    cx_usize nb = rsa_bytes(&k);
     if (len + 11 > nb) return 0;
-    cx_u8 em[256];
+    cx_u8 em[8 * MAXL];
     em[0] = 0;
     em[1] = 2;
     cx_usize ps = nb - 3 - len;
@@ -794,44 +820,52 @@ cx_bool cx_rsa_encrypt(const cx_u8* ctx, const cx_u8* msg, cx_usize len, cx_u8* 
     }
     em[2 + ps] = 0;
     memcpy(em + 3 + ps, msg, len);
-    int n = (int)(nb / 8);
+    int n = rsa_limbs(&k);
     mont M;
     mont_setup(&M, k.n, n);
-    cx_u64 m[MAXL], c[MAXL], e[MAXL] = {E};
+    cx_u64 m[MAXL], c[MAXL];
     from_bytes(m, n, em, nb);
-    mont_pow(&M, c, m, e, 17);
+    mont_pow_public(&M, c, m, k.e, (int)k.ebits);
     to_bytes(out, nb, c);
     return 1;
 }
 
-/* m = c^d mod pq, by the Chinese remainder theorem: c^dp mod p and c^dq mod q, combined. */
-static void private_op(const rsa* k, cx_u64* m, const cx_u64* c) {
+/* x mod p, for x of 2h limbs below p R: x / R mod p, then times R^2 / R. */
+static void reduce_mod(const mont* P, cx_u64* r, const cx_u64* x) {
+    mont_reduce(P, r, x);
+    mont_mul(P, r, r, P->rr);
+}
+
+/* m = c^d mod pq, by the Chinese remainder theorem: c^dp mod p and c^dq mod q, combined. `c` is
+ * below pq, in `limbs` limbs, and `m` has room for 2 * half. */
+static void private_op(const rsa* k, cx_u64* m, const cx_u64* c_in, int limbs) {
     int h = (int)k->half;
     mont P, Q;
     mont_setup(&P, k->p, h);
     mont_setup(&Q, k->q, h);
+    // c in 2h limbs, which may be more than the modulus has where one prime is longer.
+    cx_u64 c[MAXL];
+    memset(c, 0, sizeof c);
+    memcpy(c, c_in, sizeof(cx_u64) * (size_t)limbs);
     cx_u64 cp[MAXL / 2], cq[MAXL / 2], m1[MAXL / 2], m2[MAXL / 2];
-    // c mod p: c / R mod p, then times R^2 / R.
-    mont_reduce(&P, cp, c);
-    mont_mul(&P, cp, cp, P.rr);
-    mont_reduce(&Q, cq, c);
-    mont_mul(&Q, cq, cq, Q.rr);
+    reduce_mod(&P, cp, c);
+    reduce_mod(&Q, cq, c);
     mont_pow(&P, m1, cp, k->dp, 64 * h);
     mont_pow(&Q, m2, cq, k->dq, 64 * h);
-    // h = qinv (m1 - m2) mod p, with m2 first reduced below p.
-    cx_u64 m2p[MAXL / 2], s[MAXL / 2], diff[MAXL / 2], t[MAXL / 2];
-    memcpy(m2p, m2, sizeof m2p);
-    cx_u64 borrow = sub_n(s, m2p, k->p, h);
-    select_n(m2p, s, (cx_u64)0 - (borrow ^ 1), h);
-    borrow = sub_n(diff, m1, m2p, h);
+    // h = qinv (m1 - m2) mod p, with m2 first reduced mod p: it's below q, which may be more than
+    // twice p.
+    cx_u64 m2w[MAXL], m2p[MAXL / 2], s[MAXL / 2], diff[MAXL / 2], t[MAXL / 2];
+    memset(m2w, 0, sizeof m2w);
+    memcpy(m2w, m2, sizeof(cx_u64) * (size_t)h);
+    reduce_mod(&P, m2p, m2w);
+    cx_u64 borrow = sub_n(diff, m1, m2p, h);
     add_n(s, diff, k->p, h);
     select_n(diff, s, (cx_u64)0 - borrow, h);
     mont_mul(&P, t, diff, k->qinv);
     mont_mul(&P, t, t, P.rr);
     // m = m2 + h q.
-    cx_u64 hq[MAXL], m2w[MAXL] = {0};
+    cx_u64 hq[MAXL];
     mul_n(hq, t, k->q, h);
-    memcpy(m2w, m2, sizeof(cx_u64) * (size_t)h);
     add_n(m, hq, m2w, 2 * h);
 }
 
@@ -842,14 +876,14 @@ static void private_op(const rsa* k, cx_u64* m, const cx_u64* c) {
 cx_i64 cx_rsa_decrypt(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    cx_usize nb = k.bits / 8;
-    int n = (int)(nb / 8);
+    cx_usize nb = rsa_bytes(&k);
+    int n = rsa_limbs(&k);
     if (len != nb) return -1;
     cx_u64 c[MAXL], m[MAXL];
     from_bytes(c, n, in, nb);
     if (cmp_n(c, k.n, n) >= 0) return -1;
-    private_op(&k, m, c);
-    cx_u8 em[256];
+    private_op(&k, m, c, n);
+    cx_u8 em[8 * MAXL];
     to_bytes(em, nb, m);
     // 0, 2, at least eight bytes that aren't 0, a 0, then the message.
     cx_u32 bad = em[0] | (em[1] ^ 2);
@@ -876,14 +910,91 @@ cx_i64 cx_rsa_decrypt(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* ou
 cx_bool cx_rsa_private_op(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
-    cx_usize nb = k.bits / 8;
-    int n = (int)(nb / 8);
+    cx_usize nb = rsa_bytes(&k);
+    int n = rsa_limbs(&k);
     if (len != nb) return 0;
     cx_u64 c[MAXL], m[MAXL];
     from_bytes(c, n, in, nb);
     if (cmp_n(c, k.n, n) >= 0) return 0;
-    private_op(&k, m, c);
+    private_op(&k, m, c, n);
     to_bytes(out, nb, m);
+    return 1;
+}
+
+/* The bits of a number of `n` limbs: 0 for 0. */
+static cx_u32 bit_length(const cx_u64* x, int n) {
+    for (int i = n; i-- > 0;) {
+        if (x[i]) return (cx_u32)(64 * i + 64 - __builtin_clzll(x[i]));
+    }
+    return 0;
+}
+
+/* A number from `len` big-endian bytes into `n` limbs, or 0 if it doesn't fit, is empty, or has
+ * a 0 in front. */
+static int read_number(cx_u64* r, int n, const cx_u8* b, cx_usize len) {
+    if (len == 0 || len > 8 * (cx_usize)n || b[0] == 0) return 0;
+    from_bytes(r, n, b, len);
+    return 1;
+}
+
+/* A key pair from the numbers a PKCS#1 RSAPrivateKey holds after its private exponent: n, e, p,
+ * q, dp, dq and qinv, big-endian with no zeros in front, `lens[i]` bytes each, one after another
+ * in `in`. Returns 0 unless n is odd, of 512 to 4096 bits, and is p times q, each prime odd and
+ * of at most 2048 bits; e is odd, at least 3 and below n; dp, dq and qinv are below p, q and p;
+ * and two random numbers taken through the private operation and back through the public one
+ * come back, which a key whose numbers don't belong together doesn't do. */
+cx_bool cx_rsa_from_parts(cx_u8* ctx, const cx_u8* in, const cx_usize* lens) {
+    const cx_u8* at[7];
+    const cx_u8* p = in;
+    for (int i = 0; i < 7; i++) {
+        at[i] = p;
+        p += lens[i];
+    }
+    rsa k;
+    memset(&k, 0, sizeof k);
+    if (!read_number(k.n, MAXL, at[0], lens[0])) return 0;
+    k.bits = bit_length(k.n, MAXL);
+    int n = rsa_limbs(&k);
+    if (k.bits < 512 || k.bits > 4096 || !(k.n[0] & 1)) return 0;
+    if (!read_number(k.e, MAXL, at[1], lens[1])) return 0;
+    k.ebits = bit_length(k.e, MAXL);
+    if (!(k.e[0] & 1) || (k.ebits <= 64 && k.e[0] < 3) || cmp_n(k.e, k.n, MAXL) >= 0) return 0;
+    cx_u64 pq[2][MAXL / 2];
+    for (int i = 0; i < 2; i++) {
+        memset(pq[i], 0, sizeof pq[i]);
+        if (!read_number(pq[i], MAXL / 2, at[2 + i], lens[2 + i]) || !(pq[i][0] & 1)) return 0;
+        if (bit_length(pq[i], MAXL / 2) < 2) return 0;
+    }
+    cx_u32 pb = bit_length(pq[0], MAXL / 2), qb = bit_length(pq[1], MAXL / 2);
+    int h = (int)(((pb > qb ? pb : qb) + 63) / 64);
+    k.half = (cx_u32)h;
+    memcpy(k.p, pq[0], sizeof k.p);
+    memcpy(k.q, pq[1], sizeof k.q);
+    // n = p q, in 2h limbs, which may be more than n's own.
+    cx_u64 product[MAXL];
+    mul_n(product, k.p, k.q, h);
+    if (2 * h < n || cmp_n(product, k.n, n) != 0) return 0;
+    for (int i = n; i < 2 * h; i++) {
+        if (product[i]) return 0;
+    }
+    cx_u64* crt[3] = {k.dp, k.dq, k.qinv};
+    const cx_u64* below[3] = {k.p, k.q, k.p};
+    for (int i = 0; i < 3; i++) {
+        if (!read_number(crt[i], h, at[4 + i], lens[4 + i]) || cmp_n(crt[i], below[i], h) >= 0) return 0;
+    }
+    mont M;
+    mont_setup(&M, k.n, n);
+    for (int round = 0; round < 2; round++) {
+        cx_u64 x[MAXL], y[MAXL], z[MAXL];
+        memset(x, 0, sizeof x);
+        cx_crypto_random((cx_u8*)x, sizeof(cx_u64) * (size_t)n);
+        int top = (int)((k.bits - 1) % 64);  // below n: clear the top limb from n's top bit up
+        x[n - 1] &= top == 0 ? 0 : (((cx_u64)1 << top) - 1);
+        private_op(&k, y, x, n);
+        mont_pow_public(&M, z, y, k.e, (int)k.ebits);
+        if (cmp_n(z, x, n) != 0) return 0;
+    }
+    memcpy(ctx, &k, sizeof k);
     return 1;
 }
 
