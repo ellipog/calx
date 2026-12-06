@@ -9,6 +9,7 @@
 // written and the connection closed before the handshake; and a GET to `Server.listen_https`.
 import std.crypto.{AesGcm, ChaCha20Poly1305, P256Key, P256PublicKey, X25519Key, X25519PublicKey}
 import std.hash.{Algorithm, hmac, sha256}
+import std.fs.{remove_dir_all, separator, temp_dir, write}
 import std.http.server.{Response, Server}
 import std.net.{Certificate, Event, Net, Stream}
 import std.thread.{Task}
@@ -573,6 +574,49 @@ impl Task for HttpsClient {
     }
 }
 
+// The bytes of the file `respond_file` sends: byte `i` is `i * 7 % 251`.
+fn file_byte(i: usize) -> u8 {
+    return u8.wrap(i * 7 % 251)
+}
+
+// A client that GETs the file, the part `range` asks for if it isn't empty, and says whether the
+// body is the file's bytes from `from`.
+struct HttpsFile {
+    port: u16
+    range: String
+    from: usize
+    done: Sender<bool>
+}
+
+impl Task for HttpsFile {
+    fn run(own self) {
+        let key = P256Key.from_pem(key_pem())!.public_key()
+        var sess = handshake(connect(self.port), AES, Mode.Plain, key)!
+        let asked = if self.range.is_empty() { String() } else { "Range: {self.range}\r\n" }
+        sess.send(23, "GET /file HTTP/1.1\r\nHost: localhost\r\n{asked}Connection: close\r\n\r\n".to_bytes())
+        var got = List<u8>()
+        while let r = sess.receive() {
+            if r.kind != 23 {
+                break
+            }
+            got.extend(r.body)
+        }
+        var end: usize = 0
+        while end + 4 <= got.len() and got[end..end + 4] != "\r\n\r\n".to_bytes() {
+            end += 1
+        }
+        let head = String.from_utf8(got[..end].copy()) ?? "?"
+        let body = got[end + 4..]
+        var same = true
+        for i in 0..body.len() {
+            same = same and body[i] == file_byte(self.from + i)
+        }
+        println("{head.lines()[0]}, {body.len()} bytes, the file's {same}")
+        var done = self.done
+        done.send(true)
+    }
+}
+
 fn main() {
     // Certificates that can't be made.
     for (chain, key) in [(String(""), key_pem()), (chain_pem(), String("not a key")), (chain_pem(), P256Key.generate().pem())] {
@@ -651,6 +695,28 @@ fn main() {
     https.join()
     println(asked)
     println("{url == "https://127.0.0.1:{server.port}/"}")
+
+    // A file `respond_file` sends over HTTPS goes in parts, as the system can't send it from the
+    // file, and the program's own loop of `next` sends them, whole and for a Range.
+    let dir = temp_dir()!
+    let path = "{dir}{separator()}file.bin"
+    var bytes = List<u8>()
+    for i in 0usize..3000000 {
+        bytes.push(file_byte(i))
+    }
+    write(path.copy(), bytes)!
+    for (range, from) in [(String(""), 0usize), (String("bytes=1000000-1000999"), 1000000usize)] {
+        let fetch = unsafe { Thread.spawn(HttpsFile { port: server.port, range: range.copy(), from: from, done: done.sender() }) }
+        let file_req = server.next(10000)!
+        server.respond_file(file_req, path.copy())!
+        var fetching = true
+        while fetching {
+            _ = server.next(50)
+            fetching = done.next() == none
+        }
+        fetch.join()
+    }
+    remove_dir_all(dir)!
 }
 
 // out: no certificate in the PEM
@@ -731,3 +797,13 @@ fn main() {
 // out: hi over https
 // out: GET /hello
 // out: true
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: HTTP/1.1 200 OK, 3000000 bytes, the file's true
+// out: suite 1301
+// out: alpn http/1.1
+// out: certificate verify 0403 true
+// out: server finished true
+// out: HTTP/1.1 206 Partial Content, 1000 bytes, the file's true

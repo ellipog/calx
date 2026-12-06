@@ -666,7 +666,11 @@ impl Server {
     // Waits up to `wait` milliseconds for the network, or forever if it's negative, and takes in
     // what came: new connections, bytes, and connections that closed.
     fn poll_events(mut self, wait: i64) {
-        self.net.poll(wait, mut self.events)
+        // Files `respond_file` sends in parts, as it does over HTTPS, are topped up here too, so
+        // a program's own loop sends them as `serve` does, polling again soon while they last.
+        self.pump()
+        let soon: i64 = if not self.streams.is_empty() and (wait < 0 or wait > 1) { 1 } else { wait }
+        self.net.poll(soon, mut self.events)
         // WebSockets with bytes to read as frames, and sockets and streams that ended, which are
         // seen to after the events, since their frames come before their end.
         var sockets = List<u32>()
