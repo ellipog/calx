@@ -119,6 +119,21 @@ fn main() {
     let (_, m3) = status_and_length(three, f2 + m2, f3)
     println("{three[f1..f1 + m1] == big} {three[f2..f2 + m2] == big} {String.from_utf8(three[f3..f3 + m3]) ?? String()}")    // out: true true small
 
+    // A range of the big file, as a video player seeks (CLX-351): the part from the file, by the
+    // system, with its Content-Range, then a request behind it on the same connection.
+    let part = fetch(net, port, "GET /big.bin HTTP/1.1\r\nRange: bytes=5000000-\r\n\r\nGET /small.txt HTTP/1.1\r\nRange: bytes=-3\r\nConnection: close\r\n\r\n", 4437184 + 2000)
+    let g1 = head_end(part, 0)
+    let (r1, n1) = status_and_length(part, 0, g1)
+    let ranged = String.from_utf8(part[0..g1]) ?? String()
+    let g2 = head_end(part, g1 + n1)
+    let (r2, n2) = status_and_length(part, g1 + n1, g2)
+    println("{r1} {n1} {ranged.contains("\r\nContent-Range: bytes 5000000-9437183/9437184\r\n")} {part[g1..g1 + n1] == big[5000000..]}")    // out: HTTP/1.1 206 Partial Content 4437184 true true
+    println("{r2} {String.from_utf8(part[g2..g2 + n2]) ?? String()}")    // out: HTTP/1.1 206 Partial Content all
+    let past = fetch(net, port, "GET /big.bin HTTP/1.1\r\nRange: bytes=9437184-\r\nConnection: close\r\n\r\n", 1000)
+    let past_end = head_end(past, 0)
+    let (past_status, past_length) = status_and_length(past, 0, past_end)
+    println("{past_status} {past_length}")    // out: HTTP/1.1 416 Range Not Satisfiable 0
+
     // Several connections at once.
     var answered = 0
     for _ in 0..6 {

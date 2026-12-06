@@ -129,7 +129,7 @@ fn main() {
     // Files, as from_dir serves them.
     let files = exchange(mut server, client, "GET /files/hello.txt HTTP/1.1\r\nConnection: close\r\n\r\n", dir)
     println(files.replace(files[files.find("Last-Modified: ") ?? 0..(files.find("Last-Modified: ") ?? 0) + 44], "Last-Modified: ..."))
-    // out: HTTP/1.1 200 OK|Server: Calx|Content-Type: text/plain; charset=utf-8|Last-Modified: ...|Content-Length: 5|Connection: close||hello [closed]
+    // out: HTTP/1.1 200 OK|Server: Calx|Content-Type: text/plain; charset=utf-8|Last-Modified: ...|Accept-Ranges: bytes|Content-Length: 5|Connection: close||hello [closed]
     println(exchange(mut server, client, "GET /files/sub HTTP/1.1\r\nConnection: close\r\n\r\n", dir))
     // out: HTTP/1.1 301 Moved Permanently|Server: Calx|Location: /sub/|Content-Length: 0|Connection: close|| [closed]
     let page = exchange(mut server, client, "GET /files/sub/ HTTP/1.1\r\nConnection: close\r\n\r\n", dir)

@@ -10,7 +10,7 @@ module std.http.server
 
 import std.bytes.{base64, from_base64}
 import std.env.{os}
-import std.fs.{File, Kind, Metadata, is_dir, kind, list, open_read}
+import std.fs.{File, FsError, Kind, Metadata, is_dir, kind, list, open_read}
 import std.hash.{sha1}
 import std.html.{escape}
 import std.io.{flush}
@@ -317,16 +317,16 @@ struct Stream {
 }
 
 // The answer to a request from a folder: the whole response, or its head and an open file whose
-// bytes, as many as the `u64`, go after it.
+// bytes, from the first `u64`, as many as the second, go after it.
 enum Answer {
     Whole(Response)
-    Head(Response, File, u64)
+    Head(Response, File, u64, u64)
 }
 
 // A worker's answer, with the request it answers.
 enum Served {
     Whole(Request, Response)
-    Head(Request, Response, File, u64)
+    Head(Request, Response, File, u64, u64)
 }
 
 // A thread that answers requests from the folder `dir`, as `from_dir` does but for big files,
@@ -343,7 +343,7 @@ impl Task for FileWorker {
         while let req = self.jobs.wait() {
             match answer_dir(self.dir, req, SEND_FROM - 1) {
                 Whole(res) => self.out.send(Served.Whole(req, res)),
-                Head(res, f, size) => self.out.send(Served.Head(req, res, f, size)),
+                Head(res, f, at, size) => self.out.send(Served.Head(req, res, f, at, size)),
             }
             self.waker.wake()
         }
@@ -781,6 +781,55 @@ impl Server {
             self.clients[id].busy = false
             self.ready.push_last(id)
         }
+    }
+
+    /// The file at `path` sent as the response to `req`, as Go's `http.ServeContent` sends one
+    /// (CLX-351): a `Range` of one range, `bytes=N-`, `bytes=N-M` or `bytes=-N`, gets `206 Partial
+    /// Content` with that part and its `Content-Range`, unless an `If-Range` names another `ETag`
+    /// or date; a range past the file's end gets `416`; and every answer has `Accept-Ranges:
+    /// bytes`, so a video player can seek. `HEAD` gets the headers alone, and `If-Modified-Since`,
+    /// or `If-None-Match` with an `ETag` in `headers`, gets `304`. `headers` go first, and a
+    /// `Content-Type` from the file's name and its `Last-Modified` unless they give them.
+    ///
+    /// A part of 64 KiB or more isn't read: the system sends it from the file, with
+    /// `Net.send_file`, so a 10 GB file takes no more memory than a small one, and the loop goes
+    /// on at once. Fails, without answering, if the file can't be opened, or is a folder
+    /// (`IsDirectory`), so the program answers that itself, as with a 404.
+    pub fn respond_file(mut self, req: Request, path: String, headers: List<Header> = []) ! FsError {
+        let f = try open_read(path)
+        var meta = Metadata { size: 0, modified: Timestamp { unix_ms: 0 }, mode: 0, kind: Kind.Other }
+        match f.metadata() {
+            ok(m) => meta = m,
+            err(e) => {
+                close_quietly(f)
+                fail e
+            }
+        }
+        if not is_plain_file(meta.kind) {
+            close_quietly(f)
+            fail FsError.IsDirectory
+        }
+        let part = file_part(req, meta.size, meta.modified.unix_ms, content_type(path), headers)
+        let res = Response { status: part.status, headers: part.headers, body: List<u8>() }
+        if req.method == "HEAD" or part.len == 0 {
+            close_quietly(f)
+            self.respond(req, res)
+            return
+        }
+        if part.len < SEND_FROM {
+            match f.read_part(part.at, usize.wrap(part.len)) {
+                ok(bytes) => {
+                    close_quietly(f)
+                    self.respond(req, with_part(res, bytes, part.len))
+                    return
+                }
+                err(e) => {
+                    close_quietly(f)
+                    fail e
+                }
+            }
+        }
+        self.start_stream(req, res, f, part.at, part.len)
     }
 
     // Whether the request on the connection `id` waits for its answer: the connection is open,
@@ -1247,20 +1296,20 @@ impl Server {
                 }
                 self.respond(req, res)
             },
-            Head(req, res, f, size) => {
+            Head(req, res, f, at, size) => {
                 if self.log {
                     log_request(req, res.status)
                 }
-                self.start_stream(req, res, f, size)
+                self.start_stream(req, res, f, at, size)
             },
         }
     }
 
-    // The head of `res`, the response to `req`, sent, then the file `f`'s `size` bytes: by the
-    // system from the file, or in parts if it can't open the file again. The system's way, the
-    // runtime queues the file, and what's written after it, behind what the connection is sending
-    // already, so the connection's next request can be answered at once.
-    fn start_stream(mut self, req: Request, res: Response, f: own File, size: u64) {
+    // The head of `res`, the response to `req`, sent, then `size` bytes of the file `f` from `at`:
+    // by the system from the file, or in parts if it can't open the file again. The system's way,
+    // the runtime queues the file, and what's written after it, behind what the connection is
+    // sending already, so the connection's next request can be answered at once.
+    fn start_stream(mut self, req: Request, res: Response, f: own File, at: u64, size: u64) {
         let id = req.conn.id()
         if not self.answerable(id) {
             close_quietly(f)
@@ -1269,7 +1318,7 @@ impl Server {
         let keep = keeps_open(req, res)
         let head = self.head_of(res, keep)
         self.net.write(req.conn, head.to_bytes())
-        if self.net.send_file(req.conn, f, 0, size) {
+        if self.net.send_file(req.conn, f, at, size) {
             close_quietly(f)
             if not keep {
                 self.net.close(req.conn)
@@ -1279,7 +1328,7 @@ impl Server {
             }
             return
         }
-        self.streams.push(Stream { conn: req.conn, file: f, at: 0, left: size, keep: keep })
+        self.streams.push(Stream { conn: req.conn, file: f, at: at, left: size, keep: keep })
     }
 
     // The next parts of each file being sent, for each connection that has taken most of what was
@@ -1350,9 +1399,12 @@ impl Server {
         head.push_str(self.date)
         head.push_str("\r\n")
         var has_length = false
+        var says_close = false
         for h in res.headers {
             if same_name(h.name, "content-length") {
                 has_length = true
+            } else if same_name(h.name, "connection") and has_token(h.value, "close") {
+                says_close = true
             }
             head.push_str(clean(h.name))
             head.push_str(": ")
@@ -1363,7 +1415,7 @@ impl Server {
         if length and not has_length and not no_body {
             head.push_str("Content-Length: {res.body.len()}\r\n")
         }
-        if not keep {
+        if not keep and not says_close {
             head.push_str("Connection: close\r\n")
         }
         head.push_str("\r\n")
@@ -1978,10 +2030,11 @@ pub fn reason(status: u16) -> str {
 ///   `index.html` or `index.htm` if it has one, and otherwise a page listing what's in it.
 /// - `304 Not Modified` for an `If-Modified-Since` the file hasn't changed since, `404` for a
 ///   file that isn't there, and `501` for a method other than `GET` and `HEAD`.
+/// - The part a `Range` asks for, as `respond_file` sends it, read whole (CLX-351).
 pub fn from_dir(dir: String, req: Request) -> Response {
     return match answer_dir(dir, req, u64.MAX) {
         Whole(res) => res,
-        Head(res, f, _) => {
+        Head(res, f, _, _) => {
             close_quietly(f)
             res
         },
@@ -2062,8 +2115,8 @@ fn answer_dir(dir: String, req: Request, stream_from: u64) -> Answer {
 }
 
 // The file `f`, open at `path`, as the answer to `req`, closed after it's read. A `HEAD` request
-// gets its length without its bytes being read, and one bigger than `stream_from` bytes is left
-// open to be sent after the head.
+// gets its length without its bytes being read, and a body bigger than `stream_from` bytes is left
+// open to be sent after the head. A `Range` gets the part it asks for (CLX-351).
 fn serve_file(f: own File, path: String, req: Request, stream_from: u64) -> Answer {
     var meta = Metadata { size: 0, modified: Timestamp { unix_ms: 0 }, mode: 0, kind: Kind.Other }
     match f.metadata() {
@@ -2074,40 +2127,209 @@ fn serve_file(f: own File, path: String, req: Request, stream_from: u64) -> Answ
         close_quietly(f)
         return Answer.Whole(Response.error(404, "File not found"))
     }
-    let modified = meta.modified.unix_ms
-    let seconds = if modified >= 0 { modified / 1000 } else { -((-modified + 999) / 1000) }
-    if req.header("if-none-match") == none {
-        if let since = req.header("if-modified-since") {
-            if let ims = parse_http_date(since) {
-                if seconds * 1000 <= ims {
-                    close_quietly(f)
-                    return Answer.Whole(Response { status: 304, headers: List<Header>(), body: List<u8>() })
-                }
-            }
-        }
+    let part = file_part(req, meta.size, meta.modified.unix_ms, content_type(path), List<Header>())
+    let res = Response { status: part.status, headers: part.headers, body: List<u8>() }
+    if req.method == "HEAD" or part.len == 0 {
+        close_quietly(f)
+        return Answer.Whole(res)
     }
-    if req.method == "HEAD" or meta.size > stream_from {
-        var res = Response.new(200, content_type(path), List<u8>())
-        res.headers.push(Header { name: "Content-Length", value: "{meta.size}" })
-        res.headers.push(Header { name: "Last-Modified", value: http_date(seconds * 1000) })
-        if req.method == "HEAD" {
-            close_quietly(f)
-            return Answer.Whole(res)
-        }
-        return Answer.Head(res, f, meta.size)
+    if part.len > stream_from {
+        return Answer.Head(res, f, part.at, part.len)
     }
-    match f.read_part(0, usize.wrap(meta.size)) {
+    match f.read_part(part.at, usize.wrap(part.len)) {
         ok(bytes) => {
             close_quietly(f)
-            var res = Response.new(200, content_type(path), bytes)
-            res.headers.push(Header { name: "Last-Modified", value: http_date(seconds * 1000) })
-            return Answer.Whole(res)
+            return Answer.Whole(with_part(res, bytes, part.len))
         }
         err(_) => {
             close_quietly(f)
             return Answer.Whole(Response.error(404, "File not found"))
         }
     }
+}
+
+// What a file answers to `req`, as Go's `http.ServeContent` answers (CLX-351): its status, its
+// headers, and the part of it that's the body, from `at`, `len` bytes, of the file's `size`. The
+// headers are `extra`, then a `Content-Type` of `type_name` and a `Last-Modified` unless `extra`
+// gives them, `Accept-Ranges: bytes`, and the `Content-Length` and `Content-Range` of the part.
+// A `Last-Modified` in `extra` is the date `If-Modified-Since` and `If-Range` are compared with.
+//
+// - `304` for an `If-None-Match` that names the `ETag` in `extra`, or without one, an
+//   `If-Modified-Since` the file hasn't changed since.
+// - `206` for a `Range` of one range, `bytes=N-`, `bytes=N-M` or `bytes=-N`, unless an `If-Range`
+//   names another `ETag` or date than the file's. Several ranges, or one that isn't one of those,
+//   get the whole file, as RFC 9110 lets a server answer.
+// - `416` for a range that starts past the file's end, or a suffix of 0 bytes.
+// - `200` with the whole file otherwise, and for methods other than GET and HEAD.
+fn file_part(req: Request, size: u64, modified_ms: i64, type_name: String, extra: List<Header>) -> FilePart {
+    var seconds = if modified_ms >= 0 { modified_ms / 1000 } else { -((-modified_ms + 999) / 1000) }
+    var headers = List<Header>()
+    var typed = false
+    var dated = false
+    var etag = String()
+    for h in extra {
+        if same_name(h.name, "content-type") {
+            typed = true
+        } else if same_name(h.name, "last-modified") {
+            dated = true
+            if let given = parse_http_date(h.value) {
+                seconds = given / 1000
+            }
+        } else if same_name(h.name, "etag") {
+            etag = h.value.copy()
+        }
+        headers.push(Header { name: h.name.copy(), value: h.value.copy() })
+    }
+    let none_match = req.header("if-none-match")
+    var fresh = false
+    if let tags = none_match {
+        fresh = not etag.is_empty() and names_tag(tags, etag, true)
+    } else if let since = req.header("if-modified-since") {
+        if let ims = parse_http_date(since) {
+            fresh = seconds * 1000 <= ims
+        }
+    }
+    if fresh and (req.method == "GET" or req.method == "HEAD") {
+        // `extra`, as its `ETag` and a `Connection: close`, without what describes a body.
+        var kept = List<Header>()
+        for h in headers {
+            if not same_name(h.name, "content-type") and not same_name(h.name, "content-length") {
+                kept.push(Header { name: h.name.copy(), value: h.value.copy() })
+            }
+        }
+        return FilePart { status: 304, headers: kept, at: 0, len: 0 }
+    }
+    if not typed {
+        headers.push(Header { name: "Content-Type", value: type_name.copy() })
+    }
+    if not dated {
+        headers.push(Header { name: "Last-Modified", value: http_date(seconds * 1000) })
+    }
+    headers.push(Header { name: "Accept-Ranges", value: "bytes" })
+    var answer = RangeAnswer.All
+    if req.method == "GET" or req.method == "HEAD" {
+        if let range = req.header("range") {
+            if if_range_holds(req, etag, seconds) {
+                answer = parse_range(range, size)
+            }
+        }
+    }
+    return match answer {
+        All => {
+            headers.push(Header { name: "Content-Length", value: "{size}" })
+            FilePart { status: 200, headers: headers, at: 0, len: size }
+        },
+        Part(start, end) => {
+            headers.push(Header { name: "Content-Range", value: "bytes {start}-{end}/{size}" })
+            headers.push(Header { name: "Content-Length", value: "{end - start + 1}" })
+            FilePart { status: 206, headers: headers, at: start, len: end - start + 1 }
+        },
+        Unsatisfiable => {
+            headers.push(Header { name: "Content-Range", value: "bytes */{size}" })
+            FilePart { status: 416, headers: headers, at: 0, len: 0 }
+        },
+    }
+}
+
+// `res` with the part of a file read for it, `bytes`, which its head says is `len` bytes long. If
+// the file got shorter after its size was read, the connection is closed after what's there, so
+// the client sees the answer end before its length, as when a bigger part is sent in pieces.
+fn with_part(res: own Response, bytes: own List<u8>, len: u64) -> Response {
+    var out = Response { status: res.status, headers: res.headers, body: bytes }
+    if u64(out.body.len()) < len {
+        out.headers.push(Header { name: "Connection", value: "close" })
+    }
+    return out
+}
+
+// A file's answer: its status and headers, and the part of it that's the body.
+struct FilePart {
+    status: u16
+    headers: List<Header>
+    at: u64
+    len: u64
+}
+
+// What a `Range` header asks of a file: all of it, as for one that isn't a single byte range,
+// the bytes from the first number to the second, both in it, or nothing it has.
+enum RangeAnswer {
+    All
+    Part(u64, u64)
+    Unsatisfiable
+}
+
+// The range a `Range` header's `value` asks of a file of `size` bytes.
+fn parse_range(value: String, size: u64) -> RangeAnswer {
+    let v = value.trim()
+    if not v.to_lower_root().starts_with("bytes=") {
+        return RangeAnswer.All
+    }
+    let spec = v[6..].trim()
+    if spec.contains(",") {
+        return RangeAnswer.All
+    }
+    let dash = spec.find("-") else return RangeAnswer.All
+    let first = spec[..dash].trim()
+    let last = spec[dash + 1..].trim()
+    if first.is_empty() {
+        // The last `n` bytes.
+        let n = u64.parse(last) else return RangeAnswer.All
+        if n == 0 or size == 0 {
+            return RangeAnswer.Unsatisfiable
+        }
+        let start = if n >= size { 0u64 } else { size - n }
+        return RangeAnswer.Part(start, size - 1)
+    }
+    let start = u64.parse(first) else return RangeAnswer.All
+    var end = if size == 0 { 0u64 } else { size - 1 }
+    if not last.is_empty() {
+        let asked = u64.parse(last) else return RangeAnswer.All
+        if asked < start {
+            return RangeAnswer.All
+        }
+        end = end.min(asked)
+    }
+    if start >= size {
+        return RangeAnswer.Unsatisfiable
+    }
+    return RangeAnswer.Part(start, end)
+}
+
+// Whether `tags`, an `If-None-Match` or `If-Range` value, names `etag`, or is `*`. `weak` lets a
+// `W/` tag match as the same tag, as `If-None-Match` compares them; `If-Range` doesn't.
+fn names_tag(tags: String, etag: String, weak: bool) -> bool {
+    let mine = if etag.starts_with("W/") { etag[2..] } else { etag.copy() }
+    if etag.starts_with("W/") and not weak {
+        return false
+    }
+    for t in tags.split(",") {
+        let tag = t.trim()
+        if tag == "*" {
+            return true
+        }
+        if tag.starts_with("W/") {
+            if weak and tag[2..] == mine {
+                return true
+            }
+        } else if tag == mine {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether the request's `If-Range`, if it has one, names the file as it is now: its strong
+// `etag`, or the second it was last changed, `seconds`.
+fn if_range_holds(req: Request, etag: String, seconds: i64) -> bool {
+    let cond = req.header("if-range") else return true
+    let v = cond.trim()
+    if v.starts_with("\"") or v.starts_with("W/") {
+        return not etag.is_empty() and not v.starts_with("W/") and names_tag(v, etag, false)
+    }
+    if let at = parse_http_date(v) {
+        return at == seconds * 1000
+    }
+    return false
 }
 
 // Closes a file only read from, where closing can't lose anything.
