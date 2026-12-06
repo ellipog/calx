@@ -5,9 +5,15 @@
 /// connection closed, datagrams arrived, or another thread waking it. The runtime keeps what
 /// arrived until `read` or `receive_from` takes it, and what `write` queued until the socket takes
 /// it, so nothing here waits for the network except `poll`.
+///
+/// A listener from `listen_tls`, or a connection given to `start_tls`, is the server's side of
+/// TLS 1.3 (CLX-374): the runtime does the handshake and the encryption, and the program reads
+/// and writes plaintext, as it does on any connection.
 module std.net
 
-import std.fs.{File}
+import std.bytes.{from_base64}
+import std.crypto.{P256Key}
+import std.fs.{File, FsError, read_text}
 import std.io
 import std.net.waker.{Waker as NetWaker}
 
@@ -60,6 +66,10 @@ extern "C" {
     fn cx_net_pause_listening(net: u64, port: u16) -> bool
     fn cx_net_resume_listening(net: u64, port: u16) -> bool
     fn cx_net_release(net: u64)
+    fn cx_tls_cert_new(chain: *const u8, len: usize, key: *const u8) -> u64
+    fn cx_net_listen_tls(net: u64, host: *const u8, len: usize, port: u16, cert: u64, alpn: *const u8, alpn_len: usize) -> i32
+    fn cx_net_start_tls(net: u64, conn: u32, cert: u64, alpn: *const u8, alpn_len: usize) -> bool
+    fn cx_net_tls_protocol(net: u64, conn: u32, out: *u8) -> usize
 }
 
 /// Why opening a `Net`, listening or connecting failed.
@@ -85,6 +95,113 @@ impl Display for NetError {
             Os(code) => print("system error {code}"),
         }
     }
+}
+
+/// A certificate chain and the private key of its first certificate, which a TLS server shows a
+/// client and proves it holds, as Go's `tls.Certificate` holds them (CLX-374). The key is a P-256
+/// one, as Let's Encrypt, Caddy and `mkcert -ecdsa` make them; an RSA or Ed25519 key can't be
+/// served yet. It's `Copy`, so one serves any number of listeners and connections, and it's kept
+/// until the program ends.
+pub struct Certificate {
+    handle: u64
+}
+
+/// Why `Certificate.from_pem` or `Certificate.load` couldn't make a certificate.
+pub enum CertificateError {
+    /// The file at the path couldn't be read.
+    Read(String, FsError)
+    /// There's no `-----BEGIN CERTIFICATE-----` block, or one isn't base64.
+    NoCertificate
+    /// The key isn't a P-256 private key in PEM, unencrypted: PKCS #8's
+    /// `-----BEGIN PRIVATE KEY-----` or SEC 1's `-----BEGIN EC PRIVATE KEY-----`.
+    BadKey
+    /// The key isn't the first certificate's.
+    WrongKey
+}
+
+/// What went wrong, in words: `reading cert.pem: not found`, or `the key isn't the
+/// certificate's`.
+impl Display for CertificateError {
+    fn show(self) {
+        match self {
+            Read(path, e) => print("reading {path}: {e}"),
+            NoCertificate => print("no certificate in the PEM"),
+            BadKey => print("not a P-256 private key in PEM"),
+            WrongKey => print("the key isn't the certificate's"),
+        }
+    }
+}
+
+impl Certificate {
+    /// The chain in `chain`, its `-----BEGIN CERTIFICATE-----` blocks in order, the server's own
+    /// first and then each that signed the one before, as a certificate authority's
+    /// `fullchain.pem` holds them, with the first one's key in `key`, as Python's
+    /// `SSLContext.load_cert_chain` reads them. Text around the blocks is skipped.
+    pub fn from_pem(chain: String, key: String) -> Certificate ! CertificateError {
+        let k = P256Key.from_pem(key) else {
+            fail CertificateError.BadKey
+        }
+        let begin = "-----BEGIN CERTIFICATE-----"
+        let end = "-----END CERTIFICATE-----"
+        // Each certificate after its length in 3 bytes, as TLS lists them.
+        var list = List<u8>()
+        var at: usize = 0
+        while let start = chain[at..].find(begin) {
+            let body = at + start + begin.len()
+            let stop = chain[body..].find(end) else {
+                fail CertificateError.NoCertificate
+            }
+            let der = from_base64(chain[body..body + stop].split_whitespace().join("")) else {
+                fail CertificateError.NoCertificate
+            }
+            if der.is_empty() or der.len() > 0xFFFFFF {
+                fail CertificateError.NoCertificate
+            }
+            list.push(u8.wrap(der.len() >> 16))
+            list.push(u8.wrap(der.len() >> 8))
+            list.push(u8.wrap(der.len()))
+            list.extend(der)
+            at = body + stop + end.len()
+        }
+        if list.is_empty() {
+            fail CertificateError.NoCertificate
+        }
+        let scalar = k.scalar()
+        let handle = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), scalar.as_ptr()) }
+        if handle == 0 {
+            fail CertificateError.WrongKey
+        }
+        return Certificate { handle: handle }
+    }
+
+    /// The chain and key in the PEM files at `chain_path` and `key_path`, read as `from_pem`
+    /// reads them, as Python's `load_cert_chain(certfile, keyfile)` and Go's
+    /// `tls.LoadX509KeyPair` do. One file can hold both: give its path twice.
+    pub fn load(chain_path: String, key_path: String) -> Certificate ! CertificateError {
+        let chain = match read_text(chain_path) {
+            ok(text) => text ?? String(),
+            err(e) => fail CertificateError.Read(chain_path.copy(), e),
+        }
+        let key = match read_text(key_path) {
+            ok(text) => text ?? String(),
+            err(e) => fail CertificateError.Read(key_path.copy(), e),
+        }
+        return try Certificate.from_pem(chain, key)
+    }
+}
+
+// The ALPN protocols, each after its length in a byte, as TLS lists them.
+@track_caller
+fn alpn_list(protocols: List<String>) -> List<u8> {
+    var out = List<u8>()
+    for p in protocols {
+        if p.is_empty() or p.len() > 255 {
+            panic("an ALPN protocol's name is 1 to 255 bytes, not {p.len()}")
+        }
+        out.push(u8.wrap(p.len()))
+        out.extend(p.to_bytes())
+    }
+    return out
 }
 
 /// A connection, as `Event`s name it and `read`, `write` and `close` take it. It's the `Net`'s
@@ -759,6 +876,53 @@ impl Net {
         return u16.wrap(bound)
     }
 
+    /// Listens as `listen` does, and each connection it accepts is the server's side of a TLS 1.3
+    /// one that shows `cert`, as Python's `SSLContext.wrap_socket(sock, server_side=True)` makes
+    /// one (CLX-374). It's reported as `Accepted` straight away, and the handshake happens as polls
+    /// go on: what the client sends after it comes as `Received`, decrypted, and what's written
+    /// waits until it's done, then goes encrypted. A client that fails the handshake, or doesn't
+    /// speak TLS 1.3, is sent an alert and its connection closes. `protocols` are the ALPN
+    /// protocols the server speaks, in the order it prefers them, such as `["http/1.1"]`: a client
+    /// that offers some and none of them is refused, and `alpn_protocol` says which one was agreed.
+    @track_caller
+    pub fn listen_tls(self, host: String, port: u16, cert: Certificate, protocols: List<String> = []) -> u16 ! NetError {
+        let alpn = alpn_list(protocols)
+        let bound = unsafe { cx_net_listen_tls(self.handle, host.as_ptr(), host.len(), port, cert.handle, alpn.as_ptr(), alpn.len()) }
+        if bound < 0 {
+            fail last_error()
+        }
+        return u16.wrap(bound)
+    }
+
+    /// Makes an open connection, one accepted on a plain `listen` most often, the server's side
+    /// of a TLS 1.3 one that shows `cert`, as `listen_tls` makes each it accepts, for a protocol
+    /// that starts in the clear and switches, as STARTTLS does, or a server that turns TLS on per
+    /// connection, as asyncio's `loop.start_tls(..., server_side=True)` does. What was written
+    /// before goes first, unencrypted; what arrived and hasn't been read is taken as the start of
+    /// the client's handshake. `false` if the connection isn't open, has TLS already, or has a
+    /// file from `send_file` queued.
+    @track_caller
+    pub fn start_tls(self, conn: Conn, cert: Certificate, protocols: List<String> = []) -> bool {
+        let id = self.id_of(conn)
+        let alpn = alpn_list(protocols)
+        return unsafe { cx_net_start_tls(self.handle, id, cert.handle, alpn.as_ptr(), alpn.len()) }
+    }
+
+    /// The ALPN protocol the client and a TLS connection agreed on, one of those `listen_tls` or
+    /// `start_tls` was given, as Python's `selected_alpn_protocol()` gives it: `none` until the
+    /// handshake has picked one, if the client offered none, and for a connection without TLS.
+    @track_caller
+    pub fn alpn_protocol(self, conn: Conn) -> String? {
+        let id = self.id_of(conn)
+        var out: List<u8> = [0; 255]
+        let n = unsafe { cx_net_tls_protocol(self.handle, id, out.as_mut_ptr()) }
+        if n == 0 {
+            return none
+        }
+        out.truncate(n)
+        return String.from_utf8(out)
+    }
+
     /// Starts opening a connection to `host` and `port`. A poll reports `Connected` once it's
     /// open, or `Closed` if it couldn't be. What's sent before then waits.
     pub fn connect(self, host: String, port: u16) -> Conn ! NetError {
@@ -883,8 +1047,9 @@ impl Net {
     /// on it, files too. The system sends them from the file without them passing through the
     /// program: TransmitFile on Windows, sendfile on Linux. The runtime keeps its own handle to
     /// the file, so `file` can be closed at once. What's written while it waits or goes is sent
-    /// after it. `false` if the connection is closing or closed, or the file can't be opened
-    /// again. A file shorter than the range closes the connection when its end is reached.
+    /// after it. `false` if the connection is closing or closed, has TLS, whose records the
+    /// program's thread seals, or the file can't be opened again. A file shorter than the range
+    /// closes the connection when its end is reached.
     @track_caller
     pub fn send_file(self, conn: Conn, file: File, at: u64, n: u64) -> bool {
         return unsafe { cx_net_send_file(self.handle, self.id_of(conn), file.raw(), at, n) }
@@ -979,7 +1144,8 @@ impl Net {
     /// restarting into a new program keeps its connections (CLX-527). It stays this `Net`'s, which
     /// still reads and writes it, so a program hands it over once it has stopped polling, and
     /// polls again only if the other program never took it. `none` for a connection that isn't
-    /// open, and on Windows, where sockets don't pass to another program this way.
+    /// open, one with TLS, whose keys can't go with it, and on Windows, where sockets don't pass
+    /// to another program this way.
     @track_caller
     pub fn socket(self, conn: Conn) -> i64? {
         let fd = unsafe { cx_net_socket(self.handle, self.id_of(conn)) }
@@ -1042,7 +1208,7 @@ impl Net {
     /// they'd have gone, files queued with `send_file` read in: for a server handing the
     /// connection to another program, which sends them first, as what comes after them on the
     /// stream depends on them, an encrypted one's cipher too (CLX-528). Nothing queued is sent
-    /// here after it. Empty for a connection that has closed, and on Windows.
+    /// here after it. Empty for a connection that has closed or has TLS, and on Windows.
     @track_caller
     pub fn unsent(self, conn: Conn) -> List<u8> {
         let id = self.id_of(conn)

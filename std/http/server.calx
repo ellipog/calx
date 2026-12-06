@@ -5,7 +5,9 @@
 /// events, `text/event-stream`, which a browser's `EventSource` reads.
 ///
 /// It listens on loopback, `127.0.0.1`, unless it's given another address, so only programs on
-/// the same machine reach it, and Windows' firewall never asks about it.
+/// the same machine reach it, and Windows' firewall never asks about it. `listen_https` serves
+/// HTTPS, with a certificate and key from PEM files, as Python 3.14's `--tls-cert` and
+/// `--tls-key` do (CLX-374).
 module std.http.server
 
 import std.bytes.{base64, from_base64}
@@ -16,7 +18,7 @@ import std.html.{escape}
 import std.io.{flush}
 import std.http.{Header}
 import std.http.websocket.{Message}
-import std.net.{Conn, Event, Net, NetError, Waker}
+import std.net.{Certificate, Conn, Event, Net, NetError, Waker}
 import std.process.{processors}
 import std.signal.{pending}
 import std.thread.{Task}
@@ -299,11 +301,13 @@ pub struct Server {
     due_timeout: u64
     // It listens on the local socket `host`, from `listen_local`.
     local: bool
+    // It serves HTTPS, from `listen_https`.
+    secure: bool
 }
 
 // A server on `net`, which listens already.
-fn on(net: Net, port: u16, host: String, local: bool) -> Server {
-    return Server { port: port, host: host.copy(), max_body: 67108864, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local }
+fn on(net: Net, port: u16, host: String, local: bool, secure: bool) -> Server {
+    return Server { port: port, host: host.copy(), max_body: 67108864, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure }
 }
 
 // A file `serve` is sending in parts after its response's head: where the next part starts, how
@@ -357,7 +361,17 @@ impl Server {
     pub fn listen(port: u16, host: String = "127.0.0.1") -> Server ! NetError {
         let net = try Net.new()
         let p = try net.listen(host, port)
-        return on(net, p, host, false)
+        return on(net, p, host, false, false)
+    }
+
+    /// A server listening on `port` of `host` as `listen` does, that speaks HTTPS: TLS 1.3 with
+    /// `cert`, as `std.net`'s `Net.listen_tls` serves it, offering `http/1.1` by ALPN. Its
+    /// WebSockets are `wss://` and its event streams go over TLS too. `serve` sends files in parts
+    /// rather than from the file, since each part is encrypted.
+    pub fn listen_https(port: u16, cert: Certificate, host: String = "127.0.0.1") -> Server ! NetError {
+        let net = try Net.new()
+        let p = try net.listen_tls(host, port, cert, ["http/1.1"])
+        return on(net, p, host, false, true)
     }
 
     /// A server listening on the local socket `name`, as `std.net`'s `Net.listen_local` listens,
@@ -366,11 +380,12 @@ impl Server {
     pub fn listen_local(name: String, allow: List<String> = []) -> Server ! NetError {
         let net = try Net.new()
         try net.listen_local(name, allow)
-        return on(net, 0, name, true)
+        return on(net, 0, name, true, false)
     }
 
-    /// The address to open in a browser: `http://127.0.0.1:8000/`, or for a local socket the URL
-    /// `std.http` takes, `local://NAME/`, a path percent-encoded: `local://%2Frun%2Fx.sock/`.
+    /// The address to open in a browser: `http://127.0.0.1:8000/`, `https://` for a server from
+    /// `listen_https`, or for a local socket the URL `std.http` takes, `local://NAME/`, a path
+    /// percent-encoded: `local://%2Frun%2Fx.sock/`.
     pub fn url(self) -> String {
         if self.local {
             return "local://{encode(self.host, "")}/"
@@ -379,7 +394,8 @@ impl Server {
         if h.contains(":") {
             h = "[{h}]"
         }
-        return "http://{h}:{self.port}/"
+        let scheme = if self.secure { "https" } else { "http" }
+        return "{scheme}://{h}:{self.port}/"
     }
 
     /// The next request, from whichever connection has one, waiting for it up to `timeout_ms`

@@ -1,5 +1,5 @@
-/* ECDSA over NIST P-256 with SHA-256, JWS's ES256, behind std.crypto (CLX-406). Linked only into
- * programs that call it. SHA-256 and HMAC-SHA256, which it hashes messages and makes nonces with,
+/* ECDSA over NIST P-256 with SHA-256, JWS's ES256, behind std.crypto (CLX-406), and the ECDH a
+ * TLS server's key exchange does on the curve (CLX-374). Linked only into programs that call it. SHA-256 and HMAC-SHA256, which it hashes messages and makes nonces with,
  * are in calx_digest.c.
  *
  * Numbers mod p, the field's prime, and mod n, the group's order, are four 64-bit limbs in
@@ -414,12 +414,11 @@ static void point_cmov(point* r, const point* a, cx_u64 flag) {
     }
 }
 
-/* [k]G for a secret k, four bits at a time from the top. Each window's entry is picked by
+/* [k]P for a secret k, four bits at a time from the top. Each window's entry is picked by
  * reading all 16 under masks. */
-static void base_mul(point* r, const cx_u8* k) {
-    point table[16], pick, g;
-    point_base(&g);
-    point_table(table, &g);
+static void point_mul(point* r, const cx_u8* k, const point* p) {
+    point table[16], pick;
+    point_table(table, p);
     point_zero(r);
     for (int i = 0; i < 64; i++) {
         if (i > 0) {
@@ -432,6 +431,13 @@ static void base_mul(point* r, const cx_u8* k) {
     }
     wipe(table, sizeof table);
     wipe(&pick, sizeof pick);
+}
+
+/* [k]G for a secret k. */
+static void base_mul(point* r, const cx_u8* k) {
+    point g;
+    point_base(&g);
+    point_mul(r, k, &g);
 }
 
 /* [a]G + [b]Q, for public a and b. The sums are complete, so a step that lands on the neutral
@@ -489,6 +495,22 @@ void cx_p256_public(const cx_u8* d, cx_u8* out) {
 cx_bool cx_p256_check(const cx_u8* xy) {
     point q;
     return point_load(&q, xy);
+}
+
+/* ECDH (CLX-374): x of [d]Q, 32 bytes, for the private key d, from 1 to n - 1, and the public
+ * point Q, x then y. 0 if Q isn't on the curve. With a cofactor of 1 and d below n, [d]Q is never
+ * the neutral point for a Q on the curve. */
+cx_bool cx_p256_ecdh(const cx_u8* d, const cx_u8* xy, cx_u8* out) {
+    point q, r;
+    num x, y;
+    if (!point_load(&q, xy)) return 0;
+    point_mul(&r, d, &q);
+    point_affine(x, y, &r);
+    store(out, x);
+    wipe(&r, sizeof r);
+    wipe(x, sizeof x);
+    wipe(y, sizeof y);
+    return 1;
 }
 
 /* y for x and y's parity, from y^2 = x^3 - 3x + b by the power (p + 1) / 4, or 0 if x isn't

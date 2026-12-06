@@ -2291,12 +2291,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // argon2 hashes with BLAKE2b, Ed25519 with SHA-512 and P-256 with SHA-256 and its HMAC, all
     // in calx_digest.c. X25519 is in calx_ed25519.c, whose numbers it shares, so it needs both.
-    if (parts_ok && calls({"cx_digest_", "cx_argon2_", "cx_ed25519_", "cx_x25519", "cx_p256_"})) parts_ok = part("calx_digest.c");
-    if (parts_ok && calls({"cx_crypto_", "cx_cfb8_", "cx_rsa_"})) parts_ok = part("calx_crypto.c");
+    // A TLS server (CLX-374) is calx_tls.c, on the hashes, random bytes, X25519, P-256 and the
+    // AEADs.
+    if (parts_ok && calls({"cx_tls_"})) parts_ok = part("calx_tls.c");
+    if (parts_ok && calls({"cx_digest_", "cx_argon2_", "cx_ed25519_", "cx_x25519", "cx_p256_", "cx_tls_"})) parts_ok = part("calx_digest.c");
+    if (parts_ok && calls({"cx_crypto_", "cx_cfb8_", "cx_rsa_", "cx_tls_"})) parts_ok = part("calx_crypto.c");
     if (parts_ok && calls({"cx_argon2_"})) parts_ok = part("calx_argon2.c");
-    if (parts_ok && calls({"cx_ed25519_", "cx_x25519"})) parts_ok = part("calx_ed25519.c");
-    if (parts_ok && calls({"cx_p256_"})) parts_ok = part("calx_p256.c");
-    if (parts_ok && calls({"cx_aead_", "cx_gcm_"})) parts_ok = part("calx_aead.c");
+    if (parts_ok && calls({"cx_ed25519_", "cx_x25519", "cx_tls_"})) parts_ok = part("calx_ed25519.c");
+    if (parts_ok && calls({"cx_p256_", "cx_tls_"})) parts_ok = part("calx_p256.c");
+    if (parts_ok && calls({"cx_aead_", "cx_gcm_", "cx_tls_"})) parts_ok = part("calx_aead.c");
     if (parts_ok && calls({"cx_zlib_", "cx_inflate", "cx_deflate"})) parts_ok = part("calx_zlib.c");
     if (parts_ok && calls({"cx_http_"})) parts_ok = part("calx_http.c");
     if (parts_ok && calls({"cx_keyring_"})) parts_ok = part("calx_keyring.c");

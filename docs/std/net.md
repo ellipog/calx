@@ -1,11 +1,11 @@
 ---
 title: std.net
-description: TCP connections and UDP sockets driven by events, on IOCP on Windows, epoll on Linux and kqueue on macOS, with the buffers kept by the runtime, multicast, IP addresses and the machine's interfaces.
+description: TCP connections and UDP sockets driven by events, on IOCP on Windows, epoll on Linux and kqueue on macOS, with the buffers kept by the runtime, TLS 1.3 servers, multicast, IP addresses and the machine's interfaces.
 ---
 
 # `std.net`
 
-TCP servers and clients, and [UDP sockets](#udp). A `Net` holds listening sockets, connections and UDP sockets, and `poll` reports what happened to them as events. Nothing else waits for the network: `write` queues bytes and returns, and `read` takes bytes that have already arrived. Another thread can wake a poll with a `Waker`, and so can a signal, so a server [stops cleanly](#stopping-at-a-signal) when it's asked to. Services on the local network are announced and found with mDNS by [`std.net.mdns`](net-mdns.md), which runs on a `Net` of its own.
+TCP servers and clients, [TLS servers](#tls), and [UDP sockets](#udp). A `Net` holds listening sockets, connections and UDP sockets, and `poll` reports what happened to them as events. Nothing else waits for the network: `write` queues bytes and returns, and `read` takes bytes that have already arrived. Another thread can wake a poll with a `Waker`, and so can a signal, so a server [stops cleanly](#stopping-at-a-signal) when it's asked to. Services on the local network are announced and found with mDNS by [`std.net.mdns`](net-mdns.md), which runs on a `Net` of its own.
 
 ```calx
 import std.net.{Event, Net}
@@ -65,7 +65,7 @@ fn main() {
 | `net.poll(timeout_ms: i64, events: mut List<Event>)` | Waits up to `timeout_ms` milliseconds for something to happen, or forever if it's negative, and replaces what's in `events` with what happened. It returns as soon as there's an event, so `events` is empty only once the time is up: the runtime's own work, such as finishing a send or a close, doesn't end the wait |
 | `net.read(conn: Conn, buf: mut List<u8>) -> usize` | Moves every byte that has arrived on the connection onto the end of `buf`, and returns how many there were |
 | `net.write(conn: Conn, bytes: List<u8>)` | Queues the bytes to send. They go to the system at the next poll or `flush`, with everything else queued on the connection since the last, then as soon as the socket takes them |
-| `net.send_file(conn: Conn, file: File, at: u64, n: u64) -> bool` | Queues `n` bytes of the open [`File`](fs.md), from byte `at`, after what's queued, files too. The system sends them from the file, without them passing through the program ([below](#sending-files)). `false` if the connection is closing, or the file can't be opened again |
+| `net.send_file(conn: Conn, file: File, at: u64, n: u64) -> bool` | Queues `n` bytes of the open [`File`](fs.md), from byte `at`, after what's queued, files too. The system sends them from the file, without them passing through the program ([below](#sending-files)). `false` if the connection is closing, has [TLS](#tls), or the file can't be opened again |
 | `net.flush()` | Sends what was queued on every connection now, rather than at the next poll |
 | `net.queued(conn: Conn) -> usize` | How many bytes queued on the connection the system hasn't taken yet, a file's too, so something big can be sent in parts, the next queued once most of the last has gone. 0 once it's closed |
 | `net.close(conn: Conn, linger_ms: i64 = 5000)` | Sends what was queued on the connection, then closes it [gracefully](#closing), reading and dropping what comes for up to `linger_ms` milliseconds until the other side closes too: forever if it's negative, not at all if it's 0 |
@@ -91,6 +91,12 @@ fn main() {
 | `udp.close()` | Closes it. What waited, either way, is dropped |
 | `Datagram` | `bytes: List<u8>`, and `from: Address`, where it came from |
 | `NetError` | `AddressInUse`, `BadAddress`, `Refused`, or `Os(i32)` with the system's error code |
+| `net.listen_tls(host: String, port: u16, cert: Certificate, protocols: List<String> = []) -> u16 ! NetError` | Listens as `listen` does, and each connection it accepts is the server's side of a [TLS](#tls) 1.3 one that shows `cert`. `protocols` are the ALPN protocols it speaks, in the order it prefers them |
+| `net.start_tls(conn: Conn, cert: Certificate, protocols: List<String> = []) -> bool` | Makes an open connection the server's side of a TLS 1.3 one, as STARTTLS does. `false` if it isn't open, has TLS already, or has a file queued |
+| `net.alpn_protocol(conn: Conn) -> String?` | The ALPN protocol the client and a TLS connection agreed on, or `none` |
+| `Certificate.load(chain_path: String, key_path: String) -> Certificate ! CertificateError` | A certificate chain and its key from PEM files, as Python's `load_cert_chain` reads them. It's `Copy`, and kept until the program ends |
+| `Certificate.from_pem(chain: String, key: String) -> Certificate ! CertificateError` | The same from PEM text |
+| `CertificateError` | `Read(String, FsError)` with the path, `NoCertificate`, `BadKey`, or `WrongKey`, the key not the first certificate's |
 | `Stream.new(net: Net, conn: Conn) -> Stream` | The connection as a [`std.io`](io.md#reader-and-writer) `Reader` and `Writer` that wait, as a blocking socket does ([a connection as a stream](#a-connection-as-a-stream)) |
 | `Ip` | `V4([u8; 4])`, or `V6([u8; 16], u32)` with its scope, the interface a link-local address is on, or 0 |
 | `Ip.parse(text: String) -> Ip?` | The address `text` writes, as Python's `ipaddress.ip_address` reads it: `192.168.1.20`, `::1`, `fe80::1%3`. `none` for anything else, a host name too |
@@ -229,6 +235,37 @@ fn main() {
 
 - **Its `Net` is its own while it's used.** A stream polls its `Net` while it waits, and passes over what those polls say of other connections, so a thread makes a `Net` for the transfer, as a blocking socket is one thread's. Its polls, a flush's too, take every event, an `Accepted` among them, so two streams share a `Net` in one thread only once the connections are open, and while neither waits for the other, as above.
 - **Memory stays bounded both ways.** A write waits once 4 MiB is queued, and the runtime reads a connection only while its `Net` is polled, which a stream does only when it has nothing left to give: a slow reader holds the sender back through TCP, rather than the bytes piling up in either.
+
+## TLS
+
+`listen_tls` serves TLS 1.3 on a port, as Python's `SSLContext.wrap_socket(sock, server_side=True)` and Go's `tls.Listen` do (CLX-374). The runtime does the handshake and the encryption, so the program reads and writes plaintext with the same `read`, `write` and events as on any connection: a connection is `Accepted` at once, what the client sends comes as `Received` once it's decrypted, and what's written waits until the handshake is done, then goes encrypted. A client that fails the handshake is sent an alert, and its connection comes as `Closed`.
+
+```
+let cert = Certificate.load("fullchain.pem", "privkey.pem")!
+let net = Net.new()!
+let port = net.listen_tls("", 8443, cert, ["http/1.1"])!
+var events = List<Event>()
+loop {
+    net.poll(-1, mut events)
+    for e in events {
+        match e {
+            Received(c) => {
+                var buf = List<u8>()
+                _ = net.read(c, mut buf)
+                net.write(c, buf)   // sent back encrypted
+            },
+            _ => {},
+        }
+    }
+}
+```
+
+- **The certificate** is a chain in PEM, the server's own first and then each that signed the one before, as a certificate authority's `fullchain.pem` holds them, and the first one's private key, unencrypted, in PKCS #8 (`-----BEGIN PRIVATE KEY-----`) or SEC 1 (`-----BEGIN EC PRIVATE KEY-----`). The key is a P-256 one, as Let's Encrypt, Caddy, `mkcert -ecdsa` and `openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256` make; RSA and Ed25519 keys can't be served yet. `load` fails with `WrongKey` if the key isn't the first certificate's.
+- **What it speaks** is TLS 1.3 alone: X25519 or secp256r1 for the key exchange, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256, whichever the client lists first, and ecdsa_secp256r1_sha256 signatures. Every browser and current curl, OpenSSL, Java and .NET client speaks it. A client that only speaks TLS 1.2, as WinHTTP on Windows 10 does, is refused with a `protocol_version` alert. There's no session resumption, 0-RTT or client certificates.
+- **ALPN**: given `protocols`, the server picks the first of its own that the client offers, and `alpn_protocol` says which. A client that offers protocols and none of the server's is refused, as RFC 7301 has it; one that offers none is served without.
+- **`start_tls`** turns TLS on for a connection that's already open, as STARTTLS does, or as a server that looks at a connection's first bytes before deciding does: what was written before goes first, in the clear, and what arrived and hasn't been read is taken as the start of the client's handshake.
+- **`send_file`** gives `false` on a TLS connection, since each part is encrypted on the program's thread. [`std.http.server`](http-server.md#https) then sends a file in parts.
+- **`socket` and `unsent`** give `none` and nothing for a TLS connection, whose keys can't go to another program with it.
 
 ## Local sockets
 
@@ -625,13 +662,13 @@ let conn = net.adopt(socket)!   // each connection, open: what was waiting comes
 
 | Item | Gives |
 | --- | --- |
-| `net.socket(conn: Conn) -> i64?` | The connection's socket, its file descriptor, to hand to a child with `Command.pass`. It stays this `Net`'s. `none` for one that isn't open |
+| `net.socket(conn: Conn) -> i64?` | The connection's socket, its file descriptor, to hand to a child with `Command.pass`. It stays this `Net`'s. `none` for one that isn't open, or has [TLS](#tls) |
 | `net.listen_socket(port: u16) -> i64?` | The socket listening on `port`, as `socket` gives a connection's. `none` if this `Net` doesn't listen there |
 | `net.adopt(socket: i64) -> Conn ! NetError` | Takes in a connected TCP or Unix socket this program was handed, as a connection that's open. No `Accepted` is reported; bytes that were waiting come as `Received` at the next poll. Fails with `Os`, leaving the socket as it was, if it isn't a connected stream socket |
 | `net.adopt_listener(socket: i64) -> u16 ! NetError` | Takes in a listening socket this program was handed, and gives its port, 0 for a Unix socket's. Connections waiting in its backlog are reported as `Accepted` at the next poll. Fails with `Os` if it isn't listening |
 | `net.pair() -> (Conn, i64) ! NetError` | Two Unix sockets connected to each other, as Python's `socket.socketpair()` makes: one a connection of this `Net`, and the other, blocking, for a child |
 | `net.stop_listening(port: u16) -> bool` | Stops listening on `port` here and closes this program's socket, which a program it was handed to keeps listening on. `false` if this `Net` doesn't listen there |
-| `net.unsent(conn: Conn) -> List<u8>` | Takes the bytes queued on the connection that the system hasn't taken yet, files queued with `send_file` read in, in the order they'd have gone, for the program the connection is handed to, which sends them first (CLX-528). Nothing queued is sent here after. Empty on Windows |
+| `net.unsent(conn: Conn) -> List<u8>` | Takes the bytes queued on the connection that the system hasn't taken yet, files queued with `send_file` read in, in the order they'd have gone, for the program the connection is handed to, which sends them first (CLX-528). Nothing queued is sent here after. Empty for one with TLS, and on Windows |
 | `net.pause_listening(port: u16) -> bool`, `net.resume_listening(port: u16) -> bool` | Stops accepting on `port` without closing the listener, so connections wait in the system's backlog, and takes up again, what waited coming as `Accepted`. `false` if this `Net` doesn't listen there, and on Windows |
 | `net.free()` | Closes every socket the `Net` holds, without sending what's queued, and frees what it kept, for a `Net` made for a while, such as a control channel. A copy used after panics, and so does freeing one with a `Waker` or woken by signals |
 | `close_socket(socket: i64)` | Closes a socket no `Net` holds: the end of a `pair` once the child has it, or one this program was handed and won't take in |
@@ -662,6 +699,8 @@ Each `Net` has its own port, epoll or kqueue, and its own slots, buffers and eve
 Both read up to 16 KB at a time per connection. A listening socket on Windows uses `SO_EXCLUSIVEADDRUSE`, so a second listener on the same port fails with `AddressInUse` on both platforms.
 
 A UDP socket is a slot of the same `Net` as its connections. On Windows it keeps an overlapped `WSARecvFrom` pending into a buffer of 64 KiB, and on Linux and macOS it reads with `recvfrom` until the system has nothing left, each datagram kept with its length and where it came from until `receive_from` takes it. A send is a `sendto` there and then, on a socket that doesn't block; one the system has no room for waits, with where it goes and the multicast interface it was sent on, and goes when epoll or kqueue says there's room, or on Windows by an overlapped `WSASendTo` at a time. On Windows the socket has `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` off, so an ICMP error that a send brought back doesn't end the next receive, and `reuse` is `SO_REUSEADDR` where a socket without it has `SO_EXCLUSIVEADDRUSE`. On macOS `reuse` is `SO_REUSEPORT` too, as sharing a port there needs. On Linux a socket has `IP_MULTICAST_ALL` off, so it gets only the groups it joined, as on the other systems, rather than every group any socket on the machine joined. An interface's addresses come from `GetAdaptersAddresses` on Windows and `getifaddrs` elsewhere.
+
+A TLS connection's bytes go through a TLS 1.3 server in the runtime, [runtime/calx_tls.c](../../runtime/calx_tls.c), the same on every system, built on the runtime's own X25519, P-256, AES-GCM, ChaCha20-Poly1305 and SHA-2, all constant-time, rather than on Schannel, Secure Transport or OpenSSL, so it needs nothing a system may not have and works the same everywhere. What arrives is decrypted as it's read, so `in` holds only application data, and the handshake's messages and alerts are sent at once from inside the poll. What the program writes waits until the connection is flushed, and goes as few records as it fits in, at most 16 KiB each. Each side's keys are updated when the client asks with a KeyUpdate, and the server's after 2^24 records. It's linked only into programs that make a `Certificate`.
 
 A program that doesn't import `std.net` doesn't link it.
 

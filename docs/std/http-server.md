@@ -1,13 +1,13 @@
 ---
 title: std.http.server
-description: A small HTTP/1.1 server for scripts, as Python's http.server is, which hands a program each request in turn on std.net's event loop and serves a folder as python -m http.server does.
+description: A small HTTP/1.1 and HTTPS server for scripts, as Python's http.server is, which hands a program each request in turn on std.net's event loop and serves a folder as python -m http.server does.
 ---
 
 # `std.http.server`
 
 A small HTTP/1.1 server for scripts, as Python's `http.server` is. A `Server` takes requests from as many connections as come and hands them to the program one at a time, as `next` gives them. The program answers each with `respond`. `serve_dir` serves a folder's files, as `python -m http.server` does, and [`calx serve`](../reference/command.md#serving-a-folder) runs it from the command line. It also [pushes to a browser](#pushing-to-a-browser) as things happen: over a WebSocket, as Python's `websockets.serve` does, or as a stream of events, which a browser's `EventSource` reads.
 
-It listens on loopback, `127.0.0.1`, unless it's given another address. So only programs on the same machine reach it, and Windows' firewall doesn't ask about it.
+It listens on loopback, `127.0.0.1`, unless it's given another address. So only programs on the same machine reach it, and Windows' firewall doesn't ask about it. It serves [HTTPS](#https) with a certificate and key from PEM files.
 
 ```calx
 import std.http.{Header, get}
@@ -61,7 +61,8 @@ fn main() ! Error {
 | `server.port: u16`, `server.host: String` | The port and address it listens on |
 | `server.max_body: usize` | The longest body it takes, in bytes: 64 MB to start with. A longer one gets `413 Content Too Large` |
 | `server.log: bool` | Whether `serve` prints where it's serving and logs each request to standard error, as Python does: `true` to start with |
-| `server.url() -> String` | The address to open in a browser: `http://127.0.0.1:8000/` |
+| `Server.listen_https(port: u16, cert: Certificate, host: String = "127.0.0.1") -> Server ! NetError` | A server listening as `listen` does, that speaks [HTTPS](#https) with the [`Certificate`](net.md#tls) `cert` (CLX-374) |
+| `server.url() -> String` | The address to open in a browser: `http://127.0.0.1:8000/`, or `https://127.0.0.1:8443/` for one from `listen_https` |
 | `server.next(timeout_ms: i64 = -1) -> Request?` | The next request, from whichever connection has one, waiting up to `timeout_ms` milliseconds for it, or forever if it's negative. `none` if none came in that time |
 | `server.respond(req: Request, res: Response)` | Sends `res` as the answer to `req` |
 | `server.respond_file(req: Request, path: String, headers: List<Header> = []) ! FsError` | Sends the file at `path` as the answer to `req`, with `Range` requests answered with the part they ask for, and big files sent by the system from the file ([below](#sending-a-file)) |
@@ -325,6 +326,26 @@ server.ping_timeout_ms = 60000
 
 An event stream goes one way, from the server, over plain HTTP, and a browser connects again by itself when it's cut off. A WebSocket goes both ways. A browser keeps at most six HTTP/1.1 connections to one server, so a page should open one stream, not one for each thing it shows.
 
+## HTTPS
+
+`listen_https` serves HTTPS, as Python 3.14's `python -m http.server --tls-cert cert.pem --tls-key key.pem` does: TLS 1.3 from [`std.net`'s `listen_tls`](net.md#tls), with a certificate chain and its P-256 key from PEM files, offering `http/1.1` by ALPN. Everything else is the same: `next`, `respond`, `serve`, WebSockets, which a page opens at `wss://`, and event streams.
+
+```
+import std.http.server.{Server}
+import std.net.{Certificate}
+
+fn main() ! Error {
+    let cert = try Certificate.load("fullchain.pem", "privkey.pem")
+    var server = try Server.listen_https(8443, cert, "")    // every address, for the LAN
+    println("open {server.url()}")
+    server.serve("public")
+}
+```
+
+- **Files** that `serve` would have the system send from the file go in parts instead, as they're encrypted on the server's thread: 1 MiB at a time, with at most 4 MiB queued on a connection.
+- **The certificate** is checked by each client as it checks any: one from a certificate authority, such as Let's Encrypt, is trusted everywhere, and a self-signed one only by a client told to trust it, such as `curl --cacert cert.pem`, or one that pins it.
+- **Clients** need TLS 1.3, which every browser has. A client that only speaks TLS 1.2, as `std.http` on Windows 10 does through WinHTTP, can't connect ([TLS](net.md#tls)).
+
 ## Serving a folder
 
 `from_dir(dir, req)` answers as Python's `SimpleHTTPRequestHandler` does:
@@ -425,7 +446,7 @@ fn main() ! Error {
 - **Types.** They come from a table of 52 extensions, the same on every machine, and text types are given with `; charset=utf-8`. Python's come from `mimetypes`, which on Windows also reads the registry, so they can differ from machine to machine.
 - **Whole files from `from_dir`.** `from_dir` reads a file, or the part a `Range` asks for, whole, so a program's own loop needs that much memory to send it with `respond`. `respond_file` and `serve_dir` have the system send 64 KiB or more from the file.
 - **Ranges.** `python -m http.server` ignores `Range` and always sends the whole file. These answer a single range with `206`, as Go's `http.FileServer` does, and several with the whole file.
-- **No HTTPS.** Python 3.14's `--tls-cert` has no match here yet.
+- **HTTPS.** `listen_https` is Python 3.14's `--tls-cert` and `--tls-key`. It speaks TLS 1.3 alone and takes a P-256 key; Python takes any key OpenSSL reads, and speaks TLS 1.2 too. It has no `--tls-password-file`, as the key isn't encrypted.
 - **A zero byte.** A path with `%00` in it gets `404`. Python's handler raises an error at it and closes the connection without an answer.
 - **Pages.** Error pages and folder listings are its own short HTML, with the same statuses, links and names as Python's.
 - **WebSockets in the loop.** Python's `websockets.serve` runs a coroutine for each connection. Here each socket's messages come from `next_event`, in the one loop, with the requests.

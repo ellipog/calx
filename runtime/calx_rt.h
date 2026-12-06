@@ -1053,6 +1053,8 @@ CX_FN(cx_bool, cx_p256_check, (const cx_u8* xy));
 CX_FN(cx_bool, cx_p256_decompress, (const cx_u8* x, cx_bool odd, cx_u8* y_out));
 CX_FN(void, cx_p256_sign, (const cx_u8* d, const cx_u8* msg, cx_usize len, cx_u8* out));
 CX_FN(cx_bool, cx_p256_verify, (const cx_u8* xy, const cx_u8* msg, cx_usize len, const cx_u8* sig));
+/* ECDH (CLX-374): x of [d]Q, 32 bytes, or false if Q, x then y, isn't on the curve. */
+CX_FN(cx_bool, cx_p256_ecdh, (const cx_u8* d, const cx_u8* xy, cx_u8* out));
 
 /* Authenticated encryption, in calx_aead.c (CLX-397). ChaCha20-Poly1305 takes a 32-byte key and a
  * 12-byte nonce, or a 24-byte one for XChaCha20-Poly1305. AES-GCM's context, CX_GCM_CTX bytes with
@@ -1137,6 +1139,37 @@ typedef struct {
     cx_bool (*watch)(cx_u64 net, int fd, int what);
 } cx_net_hooks_t;
 CX_FN(cx_usize, cx_net_hooks, (void));
+/* TLS on a connection (CLX-374). A certificate from `cx_tls_cert_new`, in calx_tls.c, starts with
+ * a pointer to these, which calx_net.c drives each TLS connection through, so a program with
+ * sockets and no TLS links none of calx_tls.c. Bytes are kept as calx_net.c keeps them: the live
+ * ones are [at, len), and what's added goes at len. `open` starts a server's side of a connection,
+ * offering the ALPN protocols `alpn`, in ALPN's list form. `input` takes bytes from the socket,
+ * puts the application data in them onto `plain` and what TLS answers onto `wire`, and returns
+ * CX_TLS_GO, CX_TLS_END once the client has closed with close_notify, or CX_TLS_FAIL once the
+ * connection has failed, with the alert for the client on `wire`. `seal` puts application data
+ * onto `wire` as records, once `ready` says the handshake is done, and `close` puts close_notify
+ * there. `protocol` gives the ALPN protocol chosen, or 0 bytes. */
+typedef struct {
+    cx_u8* p;
+    cx_usize len, cap, at;
+} cx_tls_buf;
+enum { CX_TLS_GO, CX_TLS_END, CX_TLS_FAIL };
+typedef struct {
+    void* (*open)(void* cert, const cx_u8* alpn, cx_usize alpn_len);
+    cx_i32 (*input)(void* conn, const cx_u8* p, cx_usize n, cx_tls_buf* plain, cx_tls_buf* wire);
+    void (*seal)(void* conn, const cx_u8* p, cx_usize n, cx_tls_buf* wire);
+    void (*close)(void* conn, cx_tls_buf* wire);
+    cx_bool (*ready)(void* conn);
+    cx_usize (*protocol)(void* conn, const cx_u8** name);
+    void (*free)(void* conn);
+} cx_tls_ops_t;
+/* A certificate chain, each certificate in DER after its length in 3 bytes, as TLS lists them,
+ * and the first one's P-256 private key, 32 bytes: 0 if the key isn't that certificate's. It's
+ * kept until the program ends. */
+CX_FN(cx_u64, cx_tls_cert_new, (const cx_u8* chain, cx_usize len, const cx_u8* key));
+CX_FN(cx_i32, cx_net_listen_tls, (cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len));
+CX_FN(cx_bool, cx_net_start_tls, (cx_u64 h, cx_u32 id, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len));
+CX_FN(cx_usize, cx_net_tls_protocol, (cx_u64 h, cx_u32 id, cx_u8* out));
 CX_FN(cx_bool, cx_net_signalled, (cx_u64 h));
 CX_FN(cx_u32, cx_net_number, (cx_u64 h));
 CX_FN(cx_bool, cx_net_drain, (cx_u64 h, cx_i64 timeout_ms));
