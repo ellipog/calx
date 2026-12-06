@@ -19,10 +19,12 @@ on:
       - 'site/**'
   pull_request:
 
-# A pull request's new push cancels the run of the one before. A run of main or a tag is never
-# cancelled, since each publishes what it built.
+# A pull request's new push cancels the run of the one before. Pushes to main run one at a time:
+# a running one is never cancelled, since it publishes what it built, but a push that arrives
+# while one waits replaces the waiting one, so a burst of merges runs twice and publishes the
+# newest as the nightly, not once per merge behind GitHub's few macOS runners. Each tag runs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.ref == 'refs/heads/main' && 'main') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -1081,41 +1083,10 @@ jobs:
           path: ${{ runner.temp }}/calx-cache
           key: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
           restore-keys: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-
-      - name: Cache Swift iOS SDK modules
-        id: swift-cache
-        if: runner.os == 'macOS'
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/swift-module-cache
-          key: swift-ios-sdk-xcode-27.2
-      # Booting the iOS simulator after Install the release avoids starving install/extract on the
-      # 3-core macOS VM (which previously made Install the release take 3-9 minutes).
-      - name: Boot the iOS simulator
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          xcodebuild -version
-          id=$(xcrun simctl list devices available | awk '/^-- iOS /{seen=0} /^ +iPhone/ && !seen {seen=1; last=$0} END{print last}' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
-          if [ -z "$id" ]; then echo "this runner's Xcode has no iPhone simulator"; exit 1; fi
-          xcrun simctl list devices available | grep -E "^-- |$id" | grep -B1 "$id"
-          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
-          start=$(date +%s)
-          xcrun simctl bootstatus "$id" -b
-          echo "booted in $(( $(date +%s) - start )) s"
-          mkdir -p "$RUNNER_TEMP/swift-module-cache"
-          if [ "${{ steps.swift-cache.outputs.cache-hit }}" != "true" ]; then
-            printf 'import Foundation\n' > "$RUNNER_TEMP/warm.swift"
-            xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios18.0-simulator -module-cache-path "$RUNNER_TEMP/swift-module-cache" -typecheck "$RUNNER_TEMP/warm.swift"
-          fi
-          build/release/calx build --target aarch64-ios-sim tests/basics/hello.calx -o build/hello-sim
-          for i in $(seq 1 30); do
-            start=$(date +%s)
-            ran=yes
-            xcrun simctl spawn "$id" "$PWD/build/hello-sim" > /dev/null || ran=no
-            took=$(( $(date +%s) - start ))
-            echo "a program run on it: $ran, in $took s"
-            if [ "$ran" = yes ] && [ "$took" -lt 5 ]; then break; fi
-          done
+      # macOS's test jobs already run tests/std, and the ios job runs the simulator's tests, so on
+      # the 3-core macOS runner, where the whole set took 12-14 minutes and timed tests out, the
+      # release runs what reaches the toolchain it carries most, libraries and stack traces, and
+      # builds a program for the simulator without booting one.
       - name: Test the release
         id: tests
         shell: bash
@@ -1123,7 +1094,6 @@ jobs:
           CALX_CACHE: ${{ runner.temp }}/calx-cache
           CALX_CACHE_MB: 4096
           CALX_LTO_CACHE_MB: 128
-          CALX_SWIFT_MODULE_CACHE: ${{ runner.temp }}/swift-module-cache
         run: |
           touch "$RUNNER_TEMP/cache-epoch"
           sleep 2
@@ -1131,13 +1101,14 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe=".exe"; fi
           calx=build/try/bin/calx$exe
           # As in the test job, a test that fails is run once more, alone, and must pass then.
-          "$calx" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" --retry tests/std tests/library tests/panics
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            "$calx" build --target aarch64-ios-sim tests/basics/hello.calx -o build/hello-sim
+            "$calx" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" --retry --no-simulator tests/library tests/panics
+          else
+            "$calx" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" --retry tests/std tests/library tests/panics
+          fi
           # Reaches GitHub over HTTPS. Before the first nightly is published there's nothing to find.
           "$calx" update --check || echo "(no release to compare with yet)"
-      - name: Shut down the iOS simulator
-        if: always() && runner.os == 'macOS' && env.SIMULATOR != ''
-        shell: bash
-        run: xcrun simctl shutdown "$SIMULATOR" || true
       # Saved when the release's tests fail too, as in the test job, pruned to used entries.
       - name: Trim the build cache
         if: "!cancelled() && github.event_name == 'push' && steps.toolchain.outputs.hash != ''"
