@@ -58,6 +58,34 @@ Each method gives the command back with one more thing said, so they chain. A co
 | `Pipe` | A pipe to this program: input comes from `input` or `Child.write`, and output is kept |
 | `Null` | Nothing: input that has ended already, output thrown away |
 | `Stdout` | Standard error only: wherever standard output goes, as `2>&1`, so the two arrive together in the order written |
+| `File(path)` | The file at `path`, relative to this program's current folder: input read from its start, as `< path`, and output written to it as the program writes it, the file made empty first or made if it isn't there, as `> path` |
+| `Append(path)` | Output and errors only: the file at `path`, each write added to its end, as `>> path`, made if it isn't there |
+
+A file is opened by this program before the child starts, so one that can't be opened fails the start with `BadFile`, saying which and why, and the child has its own copy of it: it keeps writing there after this program has ended, and a log another program tails grows as it writes, as Python's `stdout=open(log, "ab")` gives it (CLX-340). On Windows it's opened so others may read, write and remove it meanwhile. For output and errors in one file, give errors `Stdio.Stdout`: two `File`s of the same path would each write from the start, over each other.
+
+```calx
+import std.env.{args}
+import std.fs
+import std.process.{Command, Stdio, current_exe}
+
+fn main() {
+    if args().len() > 0 {
+        println("started")
+        eprint("a warning\n")
+        return
+    }
+    let dir = fs.temp_dir()!
+    let log = "{dir}/server.log"
+    for _ in 0..2 {
+        _ = Command.new(current_exe()).arg("child").stdout(Stdio.Append(log.copy())).stderr(Stdio.Stdout).status()!
+    }
+    print(fs.read_text(log)! ?? String())    // out: started
+                                             // out: a warning
+                                             // out: started
+                                             // out: a warning
+    fs.remove_dir_all(dir)!
+}
+```
 
 ## Running it
 
@@ -80,7 +108,7 @@ Where each stream goes unless the command says:
 | `read` | `Inherit` | `Pipe` | `Inherit` |
 | `output`, `output_all` | `Null` | `Pipe` | `Pipe` |
 
-`input` and `input_text` make the input a pipe. `stdin` and `stdout` panic when given `Stdio.Stdout`, which is only for standard error.
+`input` and `input_text` make the input a pipe. `stdin` and `stdout` panic when given `Stdio.Stdout`, which is only for standard error, and `stdin` when given `Stdio.Append`, which is only for output.
 
 What a program writes is read as it comes, whatever this program is waiting for, so a program that fills one stream while this one waits for the other never stops for it, and a large input and a large output can't wait on each other. `output_all` reads every program it's running the same way, in one loop.
 
@@ -388,7 +416,8 @@ Starting it takes a few hundred microseconds more, 0.6 ms in all on the referenc
 | `Unreachable(program)` | This program may not look at that path, so something may be there: on Windows, a confined program where it isn't given the folder, and elsewhere, a folder on the way that this program may not pass through |
 | `Denied(program)` | The system won't run it: it can't be run, or isn't a program |
 | `BadDirectory(folder)` | The folder to run it in isn't there |
-| `BadArgument(why)` | It can't be given what the command says: a name that's empty, a zero byte in an argument, a variable's name with `=` in it, a line break in an argument to a batch file, or processors to pin it to that the machine doesn't have, or that macOS can't pin it to |
+| `BadFile { path, why }` | A file a stream was to come from or go to, `Stdio.File` or `Stdio.Append`, couldn't be opened: its path, and why, as a [`std.fs`](fs.md) `FsError`: `NotFound` where it or a folder on the way isn't there, `Denied`, or `IsDirectory` |
+| `BadArgument(why)` | It can't be given what the command says: a name that's empty, a zero byte in an argument or a file's path, a file's path that's empty, a variable's name with `=` in it, a line break in an argument to a batch file, or processors to pin it to that the machine doesn't have, or that macOS can't pin it to |
 | `Failed { command, status }` | It ran, and didn't succeed. Only `run` and `read` fail with it |
 | `InputClosed` | It stopped reading before all of its input was written. Only `Child.write` fails with it |
 | `Unsupported` | The system starts no programs: iOS, where an app runs alone in its sandbox, so every way to start one fails with it there, on the simulator too ([iOS](#ios)) |
