@@ -1,0 +1,60 @@
+// The same program gives the same C every time it's emitted, so the object cache finds each
+// file's object again (CLX-495). The order of the glue, such as the `java_hash` of each key of a
+// Java table, followed where the types were in memory, which differs between runs on Windows.
+import std.env.{variable}
+import std.fs.{list, read, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// A module of `n` structs, each a key of a Java table and of a list of Java tables, which are
+// counted in `count`.
+fn module_text(prefix: str, n: i32) -> String {
+    var s = String("")
+    for i in 0..n {
+        s.push_str("pub struct {prefix}{i} \{ x: i32, name: String \}\n")
+        s.push_str("impl JavaHash for {prefix}{i} \{ fn java_hash(self) -> i32 \{ return self.x * {i + 1} \} \}\n")
+    }
+    s.push_str("pub fn count_{prefix}() -> usize \{\n    var total = 0usize\n")
+    for i in 0..n {
+        s.push_str("    var m{i} = JavaHashMap<{prefix}{i}, List<{prefix}{i}>>()\n")
+        s.push_str("    m{i}.insert({prefix}{i} \{ x: {i}, name: String(\"a\") \}, List<{prefix}{i}>())\n")
+        s.push_str("    var s{i} = JavaHashSet<List<{prefix}{i}>>()\n")
+        s.push_str("    s{i}.insert(List<{prefix}{i}>())\n")
+        s.push_str("    total += m{i}.len() + s{i}.len()\n")
+    }
+    s.push_str("    return total\n\}\n")
+    return s
+}
+
+// The C `calx emit-c --release` writes for `file` into `out`, file by file.
+fn emit(exe: String, file: String, out: String) -> List<List<u8>> {
+    match Command.new(exe).args(["emit-c", "--release", file.copy(), "-o", out.copy()]).output() {
+        ok(o) => {
+            if not o.status.success() {
+                println(o.error_text())
+            }
+        },
+        err(e) => println("{e}"),
+    }
+    var files = List<List<u8>>()
+    for name in list(out.copy())! {
+        files.push(read("{out}/{name}")!)
+    }
+    return files
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let tmp = temp_dir()!
+    write_text("{tmp}/keys.calx", module_text("Key", 24))!
+    write_text("{tmp}/main.calx", "{module_text("Pos", 24)}import keys\n\nfn main() \{\n    println(\"\{count_Pos() + keys.count_Key()\}\")\n\}\n")!
+    let first = emit(exe.copy(), "{tmp}/main.calx", "{tmp}/c0")
+    var differ = 0
+    for run in 1..6 {
+        let again = emit(exe.copy(), "{tmp}/main.calx", "{tmp}/c{run}")
+        if again != first {
+            differ += 1
+        }
+    }
+    println("{first.len()} files, {differ} of 5 emits differ")    // out: 2 files, 0 of 5 emits differ
+    remove_dir_all(tmp)!
+}
