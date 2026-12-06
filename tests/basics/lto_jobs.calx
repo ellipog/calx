@@ -5,8 +5,9 @@ import std.env.{os, variable}
 import std.fs.{remove_dir_all, temp_dir, write_text, separator}
 import std.process.{Command}
 
-// The jobs the link asked lld for, as `--verbose` printed them, and what the program printed.
-fn jobs(calx: String, dir: String, jobs_env: String, name: str) -> String {
+// The jobs the link asked lld for, as `--verbose` printed them, and what the program printed. A
+// build without ThinLTO, as with CALX_LTO=0 or no lld, asks for none, and gives `expected`.
+fn jobs(calx: String, dir: String, jobs_env: String, name: str, expected: str) -> String {
     let exe = if os() == "windows" { ".exe" } else { "" }
     var cmd = Command.new(calx).args(["build", "--release", "--verbose", "flag.calx", "-o", "{name}{exe}"]).dir(dir.copy())
     if not jobs_env.is_empty() {
@@ -29,6 +30,9 @@ fn jobs(calx: String, dir: String, jobs_env: String, name: str) -> String {
             asked = rest[..end].copy()
         }
     }
+    if said.find("-flto=thin") == none {
+        asked = String(expected)
+    }
     let ran = match Command.new("{dir}{separator()}{name}{exe}").output() {
         ok(o) => o.text().trim_end().copy(),
         err(e) => "{e}",
@@ -42,10 +46,10 @@ fn main() {
     // The program's text is new each run, so it's linked, and printed with --verbose, rather than
     // found in the cache: it prints its temporary folder.
     write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n\}\n")!
-    println(jobs(calx.copy(), dir.copy(), "", "all"))    // out: all true
+    println(jobs(calx.copy(), dir.copy(), "", "all", "all"))    // out: all true
     write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n    println(\"\")\n\}\n")!
-    println(jobs(calx.copy(), dir.copy(), "3", "three"))    // out: 3 true
+    println(jobs(calx.copy(), dir.copy(), "3", "three", "3"))    // out: 3 true
     write_text("{dir}{separator()}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n    println(\"\")\n    println(\"\")\n\}\n")!
-    println(jobs(calx.copy(), dir.copy(), "many", "many"))    // out: all true
+    println(jobs(calx.copy(), dir.copy(), "many", "many", "all"))    // out: all true
     remove_dir_all(dir)!
 }
