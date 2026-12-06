@@ -39,6 +39,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <afunix.h>
 #include <iphlpapi.h>
 #include <windows.h>
 #include <sddl.h>
@@ -880,8 +881,9 @@ static void post_recv(net* n, net_slot* s) {
  * bytes, into `fbuf`. The file stays the one being sent until its last part has gone, so what's
  * written after it still waits. */
 static void post_file(net* n, net_slot* s) {
-    /* A pipe has no TransmitFile, so its file goes in parts. */
-    if ((transmit_limited || s->pipe) && (s->fbuf_at < s->fbuf_len || s->pipe || !tf_take(s))) {
+    /* A pipe has no TransmitFile, and a Unix socket's isn't documented, so their files go in parts. */
+    int parts = s->pipe || s->family == AF_UNIX;
+    if ((transmit_limited || parts) && (s->fbuf_at < s->fbuf_len || parts || !tf_take(s))) {
         if (s->fbuf_at < s->fbuf_len) {
             op_reset(&s->sop, s, OP_FSEND);
             if (!send_from(s, s->fbuf + s->fbuf_at, s->fbuf_len - s->fbuf_at, &s->sop.ov)) {
@@ -992,7 +994,7 @@ static void post_accept(net* n, net_slot* l) {
         accept_pipe(n, l, INVALID_HANDLE_VALUE);
         return;
     }
-    l->accept_s = WSASocketW(l->family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    l->accept_s = WSASocketW(l->family, SOCK_STREAM, l->family == AF_UNIX ? 0 : IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (l->accept_s == INVALID_SOCKET) return;
     op_reset(&l->cop, l, OP_ACCEPT);
     DWORD got;
@@ -1080,6 +1082,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                     closesocket(a);
                 } else {
                     c->s = a;
+                    c->family = s->family;
                     emit(n, EV_ACCEPTED, c);
                     opened(n, c);
                 }
@@ -1415,7 +1418,119 @@ static PSECURITY_DESCRIPTOR pipe_security(const char* allow) {
     return sd;
 }
 
+/* --- Unix sockets at a path on Windows (CLX-382) ------------------------------------------- *
+ *
+ * Windows 10 1803 and later have AF_UNIX stream sockets, at a path in the file system, as Docker
+ * and WSL use them. A local name with a '/', '\' or ':' in it is one, as a name with a '/' is
+ * on Linux and macOS. It's a socket on the poller's port like a TCP one: accepted with AcceptEx,
+ * read and written with WSARecv and WSASend. Its connect is a plain one, which a local socket
+ * answers at once, as Go's runtime does, since ConnectEx is TCP's alone. */
+
+#ifndef IO_REPARSE_TAG_AF_UNIX
+#define IO_REPARSE_TAG_AF_UNIX 0x80000023L
+#endif
+
+static int unix_addr(const char* path, struct sockaddr_un* a) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    size_t k = strlen(path);
+    if (k >= sizeof a->sun_path) {
+        net_fail(ERR_ADDRESS, WSAENAMETOOLONG);
+        return 0;
+    }
+    memcpy(a->sun_path, path, k + 1);
+    return 1;
+}
+
+/* The UTF-8 path as Windows' file functions take it, or NULL. */
+static wchar_t* wide_path(const char* path) {
+    int k = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    wchar_t* w = k > 0 ? malloc((size_t)k * sizeof(wchar_t)) : NULL;
+    if (w) MultiByteToWideChar(CP_UTF8, 0, path, -1, w, k);
+    return w;
+}
+
+/* Removes the file at `path` if it's a Unix socket's, a reparse point with AF_UNIX's tag, which a
+ * program that has ended left behind: another file there stays, and bind fails on it. */
+static void drop_old_socket(const char* path) {
+    wchar_t* w = wide_path(path);
+    if (!w) return;
+    WIN32_FIND_DATAW d;
+    HANDLE f = FindFirstFileW(w, &d);
+    int is = f != INVALID_HANDLE_VALUE && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && d.dwReserved0 == IO_REPARSE_TAG_AF_UNIX;
+    if (f != INVALID_HANDLE_VALUE) FindClose(f);
+    if (is) DeleteFileW(w);
+    free(w);
+}
+
+static cx_i32 listen_unix(net* n, const char* path) {
+    struct sockaddr_un a;
+    if (!unix_addr(path, &a)) return -1;
+    /* A socket left by a program that has ended is taken over; one that's listening isn't. */
+    SOCKET probe = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, 0);
+    int live = probe != INVALID_SOCKET && connect(probe, (struct sockaddr*)&a, (int)sizeof a) == 0;
+    if (probe != INVALID_SOCKET) closesocket(probe);
+    if (live) {
+        net_fail(ERR_IN_USE, WSAEADDRINUSE);
+        return -1;
+    }
+    drop_old_socket(path);
+    SOCKET s = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET || bind(s, (struct sockaddr*)&a, (int)sizeof a) != 0 || listen(s, SOMAXCONN) != 0 ||
+        !CreateIoCompletionPort((HANDLE)s, n->iocp, 0, 0)) {
+        fail_os();
+        if (s != INVALID_SOCKET) closesocket(s);
+        return -1;
+    }
+    net_slot* l = new_slot(n, SLOT_LISTENER);
+    if (!l) {
+        net_fail(ERR_OTHER, 0);
+        closesocket(s);
+        return -1;
+    }
+    l->s = s;
+    l->family = AF_UNIX;
+    post_accept(n, l);
+    return 0;
+}
+
+static cx_u32 connect_unix(net* n, const char* path) {
+    struct sockaddr_un a;
+    if (!unix_addr(path, &a)) return NET_NONE;
+    SOCKET s = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+        fail_os();
+        return NET_NONE;
+    }
+    if (connect(s, (struct sockaddr*)&a, (int)sizeof a) != 0) {
+        int e = WSAGetLastError();
+        /* Nothing listening on it, or no file there. */
+        wchar_t* w = wide_path(path);
+        int none = w && GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES;
+        free(w);
+        net_fail(e == WSAECONNREFUSED || none ? ERR_REFUSED : ERR_OTHER, e);
+        closesocket(s);
+        return NET_NONE;
+    }
+    net_slot* c = new_slot(n, SLOT_CONN);
+    if (!c || !CreateIoCompletionPort((HANDLE)s, n->iocp, 0, 0)) {
+        net_fail(ERR_OTHER, c ? (cx_i32)GetLastError() : 0);
+        closesocket(s);
+        if (c) release_slot(n, c);
+        return NET_NONE;
+    }
+    c->s = s;
+    c->family = AF_UNIX;
+    emit(n, EV_CONNECTED, c);
+    opened(n, c);
+    return slot_id(c);
+}
+
+/* Whether a local name is a path: a Unix socket's rather than a named pipe's. */
+static int local_is_path(const char* name) { return strpbrk(name, "/\\:") != NULL; }
+
 static cx_i32 listen_local_os(net* n, const char* name, const char* allow) {
+    if (local_is_path(name)) return listen_unix(n, name);
     net_slot* l = new_slot(n, SLOT_LISTENER);
     if (!l) {
         net_fail(ERR_OTHER, 0);
@@ -1441,6 +1556,7 @@ static cx_i32 listen_local_os(net* n, const char* name, const char* allow) {
 }
 
 static cx_u32 connect_local_os(net* n, const char* name) {
+    if (local_is_path(name)) return connect_unix(n, name);
     wchar_t* path = pipe_path(name);
     wchar_t* dot = pipe_path_as(name, 1);
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -2481,11 +2597,11 @@ static char* local_name(const cx_u8* p, cx_usize n) {
     int path = 0;
     for (cx_usize i = 0; i < n; i++) {
         if (p[i] == '/') path = 1;
+#ifdef _WIN32
+        if (p[i] == '\\' || p[i] == ':') path = 1;
+#endif
         if (p[i] == 0) return NULL;
     }
-#ifdef _WIN32
-    if (path) return NULL;
-#endif
     for (cx_usize i = 0; i < n && !path; i++) {
         cx_u8 c = p[i];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return NULL;

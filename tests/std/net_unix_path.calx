@@ -1,0 +1,79 @@
+// std.net, std.http.server and std.http over a Unix socket at a path (CLX-382), as Docker's API
+// is at /var/run/docker.sock, on Windows too, which has AF_UNIX from Windows 10 1803: a listener
+// and a client echo bytes; a second listener on the path fails, one after the first `Net` is freed
+// takes over the socket file it left, and a path nothing listens on is refused; and an HTTP server
+// on a path answers a request sent to its `local://` URL.
+import std.fs.{remove_dir_all, temp_dir}
+import std.http.{get}
+import std.http.server.{Response, Server}
+import std.net.{Conn, Event, Net, NetError}
+import std.path.{join}
+
+// Sends "ping" on `c` and echoes what the other end of it gets back, on the same `Net`.
+fn echo(net: Net, c: Conn) -> String {
+    net.write(c, "ping".to_bytes())
+    var events = List<Event>()
+    var got = List<u8>()
+    for _ in 0..100 {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Received(x) => {
+                    var buf = List<u8>()
+                    _ = net.read(x, mut buf)
+                    if x == c {
+                        got.extend(buf)
+                    } else {
+                        net.write(x, buf)
+                    }
+                },
+                _ => {},
+            }
+        }
+        if got.len() >= 4 {
+            return String.from_utf8(got) ?? String("?")
+        }
+    }
+    return String("nothing came back")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let path = join(dir, "s.sock")
+    let net = Net.new()!
+    net.listen_local(path)!
+    let c = net.connect_local(path)!
+    println("echo: {echo(net, c)}")                                     // out: echo: ping
+    let again = Net.new()!
+    println(match again.listen_local(path) {
+        ok => String("listened twice"),
+        err(e) => "twice: {e == NetError.AddressInUse}",                // out: twice: true
+    })
+    net.free()
+    println(match again.listen_local(path) {
+        ok => String("taken over"),                                     // out: taken over
+        err(e) => "not taken over: {e}",
+    })
+    println(match again.connect_local(join(dir, "nothing.sock")) {
+        ok(_) => String("connected to nothing"),
+        err(e) => "nothing: {e == NetError.Refused}",                   // out: nothing: true
+    })
+    again.free()
+
+    var server = Server.listen_local(join(dir, "http.sock"))!
+    println("{server.url().starts_with("local://")} {server.url().contains("/http.sock")}")    // out: true false
+    var r = get("{server.url()}hello?x=1", [], 10000, 1 << 20)
+    for _ in 0..200 {
+        if let req = server.next(50) {
+            server.respond(req, Response.text("hi from {req.path}"))
+        }
+        if r.done() {
+            break
+        }
+    }
+    match r.wait() {
+        ok(resp) => println("{resp.status} {String.from_utf8(resp.body) ?? "?"}"),    // out: 200 hi from /hello
+        err(e) => println("get: {e}"),
+    }
+    remove_dir_all(dir)!
+}

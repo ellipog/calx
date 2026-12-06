@@ -231,11 +231,13 @@ A local socket reaches a program on the same machine by name rather than by port
 ```
 let net = Net.new()!
 net.listen_local("tool-a_1", ["agent-a_1"])!   // a program confined as agent-a_1 may connect
+let docker = net.connect_local("/var/run/docker.sock")!
 ```
 
-- **A name** is 1 to 100 letters, digits, `.`, `-` and `_`. On Windows it's the named pipe `\\.\pipe\NAME`, which a confined program that isn't Calx opens as `\\?\GLOBALROOT\Device\NamedPipe\NAME`, since its `\\.\pipe\` is its [confinement's](process.md#confining-it) own. On Linux and macOS it's the Unix socket `/tmp/calx-local-UID/NAME`, in a folder only this user may use, and a name with a `/` in it is the socket's own path.
-- **Who may connect:** this user's programs. On Windows a confined program may only if its confinement is in `allow`: the pipe's ACL lets that AppContainer read and write it, but not make instances of it, so it can't pose as the listener. On Linux and macOS any of this user's programs may, confined or not, since neither Landlock nor the macOS sandbox can tell one confinement from another there, so a server that serves several confinements checks who's asking itself, such as with a token each is given.
-- **One listener a name:** a second fails with `AddressInUse`. On Linux and macOS a socket file a program that has ended left behind is taken over.
+- **A name** is 1 to 100 letters, digits, `.`, `-` and `_`. On Windows it's the named pipe `\\.\pipe\NAME`, which a confined program that isn't Calx opens as `\\?\GLOBALROOT\Device\NamedPipe\NAME`, since its `\\.\pipe\` is its [confinement's](process.md#confining-it) own: Docker Desktop's `\\.\pipe\docker_engine` is `connect_local("docker_engine")`. On Linux and macOS it's the Unix socket `/tmp/calx-local-UID/NAME`, in a folder only this user may use.
+- **A path**, a name with a `/` in it, or on Windows a `\` or `:`, is a Unix socket at that path, such as Docker's and Podman's, at most 107 bytes. Windows has these from Windows 10 1803 (CLX-382). The file's permissions decide who may connect, and `allow` doesn't apply.
+- **Who may connect** to a name: this user's programs. On Windows a confined program may only if its confinement is in `allow`: the pipe's ACL lets that AppContainer read and write it, but not make instances of it, so it can't pose as the listener. On Linux and macOS any of this user's programs may, confined or not, since neither Landlock nor the macOS sandbox can tell one confinement from another there, so a server that serves several confinements checks who's asking itself, such as with a token each is given.
+- **One listener a name:** a second fails with `AddressInUse`. A Unix socket's file that a program that has ended left behind is taken over.
 - **A connection's `peer`** is `none`.
 
 ## UDP
