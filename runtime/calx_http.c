@@ -1818,6 +1818,9 @@ static void curl_end(request* r, void* h, int e) {
         r->times[T_TOTAL] = curl_time(h, I_TOTAL_T, I_TOTAL);
         set_reason(r, 1);
         if (!tidy_headers(r, 1)) cx_panic_capacity();
+        /* A body that's empty gave on_body nothing, so its Content-Length is taken here, as
+         * WinHTTP's is: 0 is a total, not one that isn't known. */
+        if (!r->sized) note_progress(r);
     }
     curl.easy_cleanup(h);
     curl.slist_free_all(r->list);

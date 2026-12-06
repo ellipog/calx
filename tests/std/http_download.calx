@@ -121,7 +121,7 @@ fn main() {
 
     // A file that's whole already: the server can't give what's after it.
     r = get_to_file("{base}/ranges", [], path.copy(), 10000, resume: true)
-    println(run(net, mut r, whole))    // out: 416 body= progress=0/?
+    println(run(net, mut r, whole))    // out: 416 body= progress=0/0
     println(holds(path.copy(), whole))    // out: whole
 
     // A server that doesn't take ranges answers with the whole file, which replaces the part.
@@ -144,7 +144,7 @@ fn main() {
 
     // An empty body makes an empty file.
     r = get_to_file("{base}/empty", [], other.copy(), 10000)
-    println(run(net, mut r, whole))    // out: 200 body= progress=0/?
+    println(run(net, mut r, whole))    // out: 200 body= progress=0/0
     println(holds(other.copy(), List<u8>()))    // out: whole
 
     // A file that can't be written.
