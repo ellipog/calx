@@ -1,25 +1,17 @@
 // A read of standard input from a terminal that has hung up, as one whose window was closed has,
 // gives 0, the end of the input, rather than panicking (CLX-531). On Linux the read fails with EIO
-// once the terminal's other end has closed, and macOS gives the end itself. The test makes a pseudo-terminal, starts this program
-// again reading from it, through `std.io.read` and through `std.term.read`, closes the terminal's
-// other end once the child has read a line, and the child sees the end and says so. Windows has
-// no pseudo-terminals of this kind, so there it only says what the others do.
+// once the terminal's other end has closed, and macOS gives the end itself. The test makes a
+// pseudo-terminal, starts this program again reading from it, through `std.io.read` and through
+// `std.term.read`, closes the terminal's other end once the child has read a line, and the child
+// sees the end and says so. Windows has no pseudo-terminals of this kind, so there it only says
+// what the others do. The C functions are found as the program runs, so it links on Windows too.
+import std.c.{CLibrary}
 import std.env.{args, os}
 import std.io
 import std.io.{flush}
 import std.process.{Command, Stdio, current_exe}
 import std.term
 import std.text.utf8.{decode_lossy}
-
-extern "C" {
-    fn posix_openpt(flags: i32) -> i32
-    fn grantpt(fd: i32) -> i32
-    fn unlockpt(fd: i32) -> i32
-    fn ptsname_r(fd: i32, buf: *u8, n: usize) -> i32
-    fn ioctl(fd: i32, request: u64) -> i32
-    fn close(fd: i32) -> i32
-    fn write(fd: i32, p: *const u8, n: usize) -> i64
-}
 
 fn child(how: String) {
     var buf = List<u8>()
@@ -35,7 +27,12 @@ fn child(how: String) {
     }
 }
 
-fn open_terminal() -> (i32, String) {
+fn open_terminal(libc: CLibrary) -> (i32, String) {
+    let posix_openpt = unsafe { libc.symbol("posix_openpt").to_fn<extern "C" fn(i32) -> i32>() }
+    let grantpt = unsafe { libc.symbol("grantpt").to_fn<extern "C" fn(i32) -> i32>() }
+    let unlockpt = unsafe { libc.symbol("unlockpt").to_fn<extern "C" fn(i32) -> i32>() }
+    let ptsname_r = unsafe { libc.symbol("ptsname_r").to_fn<extern "C" fn(i32, *u8, usize) -> i32>() }
+    let ioctl = unsafe { libc.symbol("ioctl").to_fn<extern "C" fn(i32, u64) -> i32>() }
     let fd = unsafe { posix_openpt(2) }    // O_RDWR
     if fd < 0 or unsafe { grantpt(fd) } != 0 or unsafe { unlockpt(fd) } != 0 {
         panic("can't make a pseudo-terminal")
@@ -69,8 +66,11 @@ fn main() {
         }
         return
     }
+    let libc = unsafe { CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })! }
+    let write = unsafe { libc.symbol("write").to_fn<extern "C" fn(i32, *const u8, usize) -> i64>() }
+    let close = unsafe { libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>() }
     for how in ["io", "term"] {
-        let (fd, path) = open_terminal()
+        let (fd, path) = open_terminal(libc)
         var c = Command.new("sh").args(["-c", "exec \"$0\" \"$1\" < \"$2\"", current_exe(), String(how), path]).stdout(Stdio.Pipe).spawn()!
         let line = "hi\n".to_bytes()
         _ = unsafe { write(fd, line.as_ptr(), line.len()) }
@@ -82,6 +82,7 @@ fn main() {
             println("{out.status}")
         }
     }
+    unsafe { libc.close() }
 }
 // out: got hi
 // out: end
