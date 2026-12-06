@@ -1,0 +1,109 @@
+// CLX-331: a program links a C library its `@link` names, or `-l` does, found in the folder `-L`
+// gives. The test builds the shared library `greet` with clang into `out/lib`, then runs a program
+// that calls it, from its own module and from one it imports, with `calx run`, which finds the
+// library in that folder as the program starts, and builds it into that folder with `calx build`,
+// where it finds the library beside itself. A block whose functions it never calls links nothing,
+// so its library needn't be there. Then the same with `-l greet` in place of the `@link`, and the
+// error a library that isn't there gives.
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir_all}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+/// What a program printed, or with how it ended if it failed.
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+/// Builds `greet` into `out/lib` as a shared library, with what the linker takes to link it: on
+/// Windows its import library, `greet.lib` or `libgreet.dll.a`, beside the DLL.
+fn build_greet(clang: String, dir: String) -> String {
+    var args: List<String> = ["-shared", "greet.c"]
+    match os() {
+        "windows" => {
+            args.extend(["-o", "out/lib/greet.dll"])
+            if run(clang.copy(), ["-dumpmachine"], dir.copy()).contains("mingw") {
+                args.push("-Wl,--out-implib,out/lib/libgreet.dll.a")
+            }
+        },
+        "macos" => args.extend(["-fPIC", "-o", "out/lib/libgreet.dylib", "-Wl,-install_name,@rpath/libgreet.dylib"]),
+        _ => args.extend(["-fPIC", "-o", "out/lib/libgreet.so"]),
+    }
+    return run(clang, args, dir)
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    make_dir_all(join(dir.copy(), "out/lib"))!
+    let built = build_greet(clang, dir.copy())
+    if not built.is_empty() {
+        println("building greet: {built}")
+        return
+    }
+    println(run(calx.copy(), ["run", "-L", "out/lib", "app.calx"], dir.copy()))    // out: greet_add(2, 40) = 42, twice(4) = 8
+    let exe = String(if os() == "windows" { "out/lib/app.exe" } else { "out/lib/app" })
+    let made = run(calx.copy(), ["build", "-L", "out/lib", "-o", exe.copy(), "app.calx"], dir.copy())
+    println(if made.is_empty() { run(join(dir.copy(), exe), [], dir.copy()) } else { made })    // out: greet_add(2, 40) = 42, twice(4) = 8
+    println(run(calx.copy(), ["run", "-Lout/lib", "-l", "greet", "plain.calx"], dir.copy()))    // out: greet_twice(21) = 42
+    let missing = run(calx.copy(), ["run", "plain.calx"], dir.copy())
+    println("{missing.contains("linking failed")}")    // out: true
+    let named = run(calx.copy(), ["build", "-o", "out/none", "app.calx"], dir.copy())
+    println("{named.contains("a C library the program links (greet)")}")    // out: true
+}
+
+// file: app.calx
+import greeter.{twice}
+
+@link("greet")
+extern "C" {
+    fn greet_add(a: i32, b: i32) -> i32
+}
+
+// Never called, so `nothere` isn't linked.
+@link("nothere")
+extern "C" {
+    pub fn nothere_start() -> i32
+}
+
+fn main() {
+    println("greet_add(2, 40) = {unsafe { greet_add(2, 40) }}, twice(4) = {twice(4)}")
+}
+
+// file: greeter.calx
+// The `@link` is in the module that declares the C function, wherever it's called from.
+extern "C" {
+    @link("greet", os: "windows")
+    @link("greet", os: "linux")
+    @link("greet", os: "macos")
+    fn greet_twice(x: i32) -> i32
+}
+
+pub fn twice(x: i32) -> i32 {
+    return unsafe { greet_twice(x) }
+}
+
+// file: plain.calx
+extern "C" fn greet_twice(x: i32) -> i32
+
+fn main() {
+    println("greet_twice(21) = {unsafe { greet_twice(21) }}")
+}
+
+// file: greet.c
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT __attribute__((visibility("default")))
+#endif
+
+EXPORT int greet_add(int a, int b) { return a + b; }
+EXPORT int greet_twice(int x) { return x * 2; }

@@ -45,6 +45,8 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--cpu LEVEL` | The processor a release build counts on: `x86-64-v2` for one without AVX2, and the others [below](#processor-levels). `--cpu=LEVEL` is the same |
 | `--target TARGET` | The system to build for: the machine calx runs on by default, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
 | `-o PATH` | Where `build` writes the executable, or `emit-c` the C: a file for one module, a folder for several. Folders on the way are made if they aren't there. `build` defaults to the file's name in the current folder |
+| `-l NAME` | Link the C library NAME, as an [`@link`](unsafe.md#linking-a-c-library) does: `-l mpv` for libmpv. `-lNAME` is the same |
+| `-L FOLDER` | Look for C libraries in FOLDER too. `calx run`, `calx test` and `calx eval` start the program so it finds them there as well. `-LFOLDER` is the same |
 | `--lib` | Build or check a [library](libraries.md): a `.dll` or `.so` with the functions marked `@export`, which a program opens while it runs. `calx run` doesn't take it |
 | `--staticlib` | Build or check a [static library](embedding.md): a `.lib` on Windows or a `.a` elsewhere, with the runtime and the functions marked `@export_c`, which a program in another language links, and a C header for them beside it. Only `build`, `check` and `emit-c` take it |
 | `--xcframework` | Build a static library for an iPhone and one for the iOS simulator, and put them in an [XCFramework](embedding.md#ios-and-swift) with the header and a module map, for an Xcode project or a Swift package to link. It takes a Mac with Xcode, and `build` and `check` take it |
@@ -82,7 +84,7 @@ calx tool.calx --release -o out.txt   # tool.calx gets --release, -o and out.txt
 calx --release tool.calx input.txt    # built optimized; tool.calx gets input.txt
 ```
 
-The program sees the file as its `argv[0]`, as a Python script sees `sys.argv[0]`, rather than the path of the program built from it, so [`std.env.program()`](../std/env.md) names it after the file, as `calx run` does too, and [`std.env.script()`](../std/env.md) gives its full path, as Python's `__file__` does. The options before the file are `--release`, `--cpu`, `--timings` and `--verbose`. The file is one whose name ends in `.calx`, or any file that's there, for a script without the extension. A name that's neither a command nor a file is an error, with status 2, so `calx biuld x.calx` says so instead of running anything.
+The program sees the file as its `argv[0]`, as a Python script sees `sys.argv[0]`, rather than the path of the program built from it, so [`std.env.program()`](../std/env.md) names it after the file, as `calx run` does too, and [`std.env.script()`](../std/env.md) gives its full path, as Python's `__file__` does. The options before the file are `--release`, `--cpu`, `-l`, `-L`, `--timings` and `--verbose`. The file is one whose name ends in `.calx`, or any file that's there, for a script without the extension. A name that's neither a command nor a file is an error, with status 2, so `calx biuld x.calx` says so instead of running anything.
 
 A first line that starts with `#!` is the system's, and the compiler skips it, so on Linux a program runs by its own name, as a shell or Python script does:
 

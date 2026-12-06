@@ -1099,6 +1099,10 @@ private:
                 }
                 continue;
             }
+            if (name == "link") {
+                check_link(it, a);
+                continue;
+            }
             if (name == "handle") {
                 if (!a.args.empty()) {
                     error(a.span, "`@handle` takes no arguments");
@@ -3356,6 +3360,70 @@ private:
             "true", "false", "_Bool", "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn",
             "_Static_assert", "_Thread_local", "asm", "typeof", "main"};
         return words.count(s) != 0;
+    }
+
+    // CLX-331: `@link("mpv")` or `@link(framework: "Cocoa")`, with `os: "windows"` after it for
+    // one system's, on an `extern` block or a C function: the library the program links when it
+    // calls one of them.
+    void check_link(const Item* it, const Attribute& a) {
+        bool c_fn = it->kind == ItemKind::fn && it->is_extern;
+        if (it->kind != ItemKind::extern_block && !c_fn) {
+            error(a.span, "`@link` goes on an `extern \"C\"` block or a C function, naming the C library they're in");
+            return;
+        }
+        auto plain = [](const Expr* e) {
+            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal.parts.size() == 1;
+        };
+        static const char* kShape = "`@link` takes the C library's name, as in `@link(\"mpv\")` for libmpv, or a macOS "
+                                    "framework's, as in `@link(framework: \"Cocoa\")`, then `os:` and the one system it's "
+                                    "for, if it's for one, as in `@link(\"opengl32\", os: \"windows\")`";
+        Program::Link link{it, {}, false, {}};
+        bool named = false, shaped = true;
+        Span name_at = a.span;
+        for (std::size_t i = 0; i < a.args.size() && shaped; i++) {
+            const Arg& arg = a.args[i];
+            if (!plain(arg.value)) {
+                shaped = false;
+                break;
+            }
+            std::string_view v = arg.value->literal.parts[0].text;
+            std::string_view key = arg.name ? text(arg.name) : std::string_view();
+            if (!arg.name && i == 0) {
+                link.name = v;
+                named = true;
+                name_at = arg.span;
+            } else if (key == "framework" && !named) {
+                link.name = v;
+                link.framework = true;
+                named = true;
+                name_at = arg.span;
+            } else if (key == "os" && named && link.os.empty()) {
+                if (v != "windows" && v != "linux" && v != "macos" && v != "ios") {
+                    error(arg.span, q(v) + " isn't a system Calx builds for: `os:` is \"windows\", \"linux\", \"macos\" or \"ios\"");
+                    return;
+                }
+                link.os = v;
+            } else {
+                shaped = false;
+            }
+        }
+        if (!shaped || !named) {
+            error(a.span, kShape);
+            return;
+        }
+        // The name goes to the linker as `-lNAME` or `-framework NAME`, so it's a name, never an option.
+        std::string_view n = link.name;
+        bool ok = !n.empty() && n[0] != '-' && n[0] != '.';
+        for (char c : n) {
+            ok = ok && (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.' || c == '+' ||
+                        (link.framework && c == ' '));
+        }
+        if (!ok) {
+            error(name_at, q(n) + " isn't a library's name: `@link` takes the name the linker's `-l` does, such as \"mpv\" "
+                                  "for libmpv.so, libmpv.dylib or mpv.lib, and `calx build -L FOLDER` says where to find it");
+            return;
+        }
+        prog_.links.push_back(link);
     }
 
     // `@export_c`'s arguments: the name C calls it by, as a plain string literal, then `on_panic:`
@@ -13464,6 +13532,22 @@ void check_program(CheckContext ctx, const std::vector<Module*>& modules, Progra
                    bool c_library) {
     Checker c(ctx, program);
     c.run(modules, need_main, library, c_library);
+}
+
+LinkedLibraries linked_libraries(const Program& program, std::string_view os) {
+    LinkedLibraries out;
+    for (const Program::Link& l : program.links) {
+        if (!l.os.empty() && l.os != os) continue;
+        // Frameworks are Apple's, so they're linked only for macOS and iOS.
+        if (l.framework && os != "macos" && os != "ios") continue;
+        bool called = l.item->used;
+        for (const Item* m : l.item->members) called = called || m->used;
+        if (!called) continue;
+        std::vector<std::string>& to = l.framework ? out.frameworks : out.libraries;
+        std::string name(l.name);
+        if (std::find(to.begin(), to.end(), name) == to.end()) to.push_back(name);
+    }
+    return out;
 }
 
 }  // namespace calx

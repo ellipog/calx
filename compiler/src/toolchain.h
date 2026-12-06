@@ -143,15 +143,38 @@ struct BuildResult {
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
 };
 
+// CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
+// `calx build -l`, the folders `-L` adds to where the linker looks for them, and the macOS
+// frameworks it links.
+struct Linking {
+    std::vector<std::string> libraries;   // `mpv` for `-lmpv`
+    std::vector<std::string> frameworks;  // `Cocoa` for `-framework Cocoa`
+    std::vector<std::string> folders;     // absolute
+    bool any() const { return !libraries.empty() || !frameworks.empty(); }
+};
+
+// The files in `linking`'s folders the linker could take for its libraries, on `t`: `libmpv.so`,
+// `libmpv.a`, `mpv.lib` and the like, which a build's keys and record hold, so a library built
+// again links again.
+std::vector<std::string> library_files(Target t, const Linking& linking);
+
+// CLX-331: puts `folders` first in where the system finds a program's shared libraries as it
+// starts, for `calx run` and `calx test`: PATH on Windows, LD_LIBRARY_PATH on Linux, and
+// DYLD_FALLBACK_LIBRARY_PATH on macOS, as `cargo run` does.
+void add_library_folders(const std::vector<std::string>& folders);
+
 // Compiles each of `c_sources`, one per module, and links them with the runtime. Each object is
 // cached under a hash of its C text, so only files whose text changed are compiled again, in
 // parallel (D64), at most one clang for each logical processor on the machine at a time
 // (run_parallel, CLX-205), and an unchanged program is reused whole. A library has no runtime of
 // its own: it takes the program's when the program opens it (D123). A release build counts on the
 // processor `cpu` names, clang's flag for it, or on the default with "" (CLX-381). On Windows a
-// program or library carries a version resource and a manifest made from `info` (CLX-414).
+// program or library carries a version resource and a manifest made from `info` (CLX-414). A
+// program or library links the C libraries `linking` names, and finds them beside itself as it
+// starts, on every system, as Windows finds a DLL (CLX-331); a static library's host links them.
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources, BuildMode mode, BuildKind kind,
-                          bool verbose, const std::string& cpu = "", const ProgramInfo& info = {});
+                          bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
+                          const Linking& linking = {});
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.
