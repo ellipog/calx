@@ -49,6 +49,15 @@ std::string env(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
+// How many ThinLTO jobs a release link runs: `CALX_LTO_JOBS` when it's a number from 1 up, and
+// otherwise `all`, one for each logical processor (CLX-496).
+std::string lto_jobs() {
+    std::string v = env("CALX_LTO_JOBS");
+    bool number = !v.empty() && v.size() <= 6 && v.find_first_not_of("0123456789") == std::string::npos;
+    if (number && std::stoul(v) > 0) return std::to_string(std::stoul(v));
+    return "all";
+}
+
 #ifdef _WIN32
 constexpr char kPathSep = ';';
 #else
@@ -2550,6 +2559,20 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string link_text;
     for (const std::string& f : link_flags) link_text += f + " ";
     std::string exe_key = hash_hex({"exe", all_keys, link_text, staticlib ? "staticlib" : "", tc.identity, library_stamps});
+    if (lto) {
+        // ThinLTO runs a job for each logical processor, as clang does for the files. lld's
+        // default is one for each physical core, which on a runner with two threads to a core
+        // left half the processors idle for the whole link (CLX-496). `CALX_LTO_JOBS` sets a
+        // number instead. It's not in the key: the program is the same however many jobs made it.
+        std::string jobs = lto_jobs();
+#ifdef _WIN32
+        link_flags.push_back("-Xlinker");
+        link_flags.push_back(tc.mingw ? "--thinlto-jobs=" + jobs : "/opt:lldltojobs=" + jobs);
+#else
+        link_flags.push_back("-Xlinker");
+        link_flags.push_back("--thinlto-jobs=" + jobs);
+#endif
+    }
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : library ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     if (file_exists(r.exe)) {
