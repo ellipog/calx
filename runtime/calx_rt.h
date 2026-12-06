@@ -1166,9 +1166,11 @@ typedef struct {
     void (*free)(void* conn);
 } cx_tls_ops_t;
 /* A certificate chain, each certificate in DER after its length in 3 bytes, as TLS lists them,
- * and the first one's P-256 private key, 32 bytes: 0 if the key isn't that certificate's. It's
- * kept until the program ends. */
-CX_FN(cx_u64, cx_tls_cert_new, (const cx_u8* chain, cx_usize len, const cx_u8* key));
+ * and the first one's private key of the kind `kind`: 1 for a P-256 key's private number, 32
+ * bytes, 2 for an RSA key pair's context, CX_RSA_CTX bytes, of 2048 to 4096 bits, and 3 for an
+ * Ed25519 key's seed, 32 bytes (CLX-554). 0 if the key isn't that certificate's. It's kept until
+ * the program ends. */
+CX_FN(cx_u64, cx_tls_cert_new, (const cx_u8* chain, cx_usize len, cx_u32 kind, const cx_u8* key, cx_usize key_len));
 /* Zeroes `n` bytes at `p`, a secret's copy that its owner is done with, in a way the compiler keeps. */
 CX_FN(void, cx_tls_wipe, (const cx_u8* p, cx_usize n));
 CX_FN(cx_i32, cx_net_listen_tls, (cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port, cx_u64 cert, const cx_u8* alpn, cx_usize alpn_len));

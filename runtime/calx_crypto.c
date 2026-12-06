@@ -466,7 +466,7 @@ static void mont_reduce(const mont* M, cx_u64* r, const cx_u64* wide) {
             t[i + j] = (cx_u64)x;
             carry = (cx_u64)(x >> 64);
         }
-        for (int j = i + n; carry && j <= 2 * n; j++) {
+        for (int j = i + n; j <= 2 * n; j++) {  // to the end, whatever the carry, so the time is the same
             u128 x = (u128)t[j] + carry;
             t[j] = (cx_u64)x;
             carry = (cx_u64)(x >> 64);
@@ -869,6 +869,127 @@ static void private_op(const rsa* k, cx_u64* m, const cx_u64* c_in, int limbs) {
     add_n(m, hq, m2w, 2 * h);
 }
 
+/* A random number below the key's modulus, in its `n` limbs: random bits up to the one below
+ * the modulus's top bit. */
+static void random_below(const rsa* k, cx_u64* x, int n) {
+    memset(x, 0, sizeof(cx_u64) * (size_t)n);
+    cx_crypto_random((cx_u8*)x, sizeof(cx_u64) * (size_t)n);
+    int top = (int)((k->bits - 1) % 64);
+    x[n - 1] &= top == 0 ? 0 : (((cx_u64)1 << top) - 1);
+}
+
+/* x / 2^t mod m, for x below the odd m and t from 1 to 63: x + q m for the q below 2^t that makes
+ * it a multiple of 2^t, shifted down t bits, which is below m. `minv` is -m^-1 mod 2^64. */
+static void halve_mod(cx_u64* x, const cx_u64* m, cx_u64 minv, int t, int n) {
+    cx_u64 q = (x[0] * minv) & (((cx_u64)1 << t) - 1);
+    cx_u64 carry = 0;
+    for (int i = 0; i < n; i++) {
+        u128 s = (u128)q * m[i] + x[i] + carry;
+        x[i] = (cx_u64)s;
+        carry = (cx_u64)(s >> 64);
+    }
+    for (int i = 0; i < n - 1; i++) x[i] = (x[i] >> t) | (x[i + 1] << (64 - t));
+    x[n - 1] = (x[n - 1] >> t) | (carry << (64 - t));
+}
+
+/* r = a - b mod m, for a and b below m, in a time that depends on them. */
+static void sub_mod(cx_u64* r, const cx_u64* a, const cx_u64* b, const cx_u64* m, int n) {
+    if (sub_n(r, a, b, n)) add_n(r, r, m, n);
+}
+
+/* Shifts the `*len` limbs of x down to its lowest set bit, which there is, and x / 2 mod m as many
+ * times in y, then drops x's top limbs that are 0. */
+static void strip_twos(cx_u64* x, int* len, cx_u64* y, const mont* M) {
+    while (!(x[0] & 1)) {
+        int t = x[0] ? __builtin_ctzll(x[0]) : 63;
+        int n = *len;
+        for (int i = 0; i < n - 1; i++) x[i] = (x[i] >> t) | (x[i + 1] << (64 - t));
+        x[n - 1] >>= t;
+        halve_mod(y, M->m, M->inv, t, M->n);
+    }
+    while (*len > 1 && x[*len - 1] == 0) (*len)--;
+}
+
+/* r = x^-1 mod m, for x below m, by the binary extended Euclidean algorithm, or 0 if x has no
+ * inverse. Its time depends on x, so it's given only a number that's random and tells nothing of a
+ * secret, as `private_blinded` gives it. */
+static int inverse_mod(cx_u64* r, const cx_u64* x, const mont* M) {
+    int n = M->n;
+    cx_u64 u[MAXL], v[MAXL], x1[MAXL], x2[MAXL];
+    memcpy(u, x, sizeof(cx_u64) * (size_t)n);
+    memcpy(v, M->m, sizeof(cx_u64) * (size_t)n);
+    memset(x1, 0, sizeof(cx_u64) * (size_t)n);
+    memset(x2, 0, sizeof(cx_u64) * (size_t)n);
+    x1[0] = 1;
+    int un = n, vn = n;
+    while (un > 1 && u[un - 1] == 0) un--;
+    if (un == 1 && u[0] == 0) return 0;
+    // Each step keeps u = x1 x and v = x2 x mod m, both odd after the twos are taken out, and
+    // takes the smaller from the larger, until one is 1, or 0 if x and m share a factor.
+    for (;;) {
+        strip_twos(u, &un, x1, M);
+        strip_twos(v, &vn, x2, M);
+        if (un == 1 && u[0] == 1) {
+            memcpy(r, x1, sizeof(cx_u64) * (size_t)n);
+            return 1;
+        }
+        if (vn == 1 && v[0] == 1) {
+            memcpy(r, x2, sizeof(cx_u64) * (size_t)n);
+            return 1;
+        }
+        int len = un > vn ? un : vn;
+        int order = un != vn ? (un > vn ? 1 : -1) : cmp_n(u, v, len);
+        if (order == 0) return 0;
+        if (order > 0) {
+            sub_n(u, u, v, len);
+            sub_mod(x1, x1, x2, M->m, n);
+            while (un > 1 && u[un - 1] == 0) un--;
+        } else {
+            sub_n(v, v, u, len);
+            sub_mod(x2, x2, x1, M->m, n);
+            while (vn > 1 && v[vn - 1] == 0) vn--;
+        }
+    }
+}
+
+/* r = a b mod m, for a and b below m: a b / R, then times R^2 / R. */
+static void mul_mod(const mont* M, cx_u64* r, const cx_u64* a, const cx_u64* b) {
+    mont_mul(M, r, a, b);
+    mont_mul(M, r, r, M->rr);
+}
+
+/* m = c^d mod n, for c below n in `n` limbs, as `private_op` works it out, with two defences
+ * around it. The base is blinded, as OpenSSL and BoringSSL blind it: c is multiplied by r^e for a
+ * random r first, and the result by r^-1 after, so the numbers the private key works on are
+ * random, whatever c is, and nothing a caller chooses steers them. r^-1 is worked out as
+ * (r a)^-1 a for another random a, since the inverse's time depends on its number, which is then
+ * random and unrelated to r. Then the result is checked with the public key, m^e = c, so a fault
+ * in the arithmetic, which would give away a prime as Boneh, DeMillo and Lipton showed, gives
+ * nothing out. Returns 0 if the check fails. */
+static int private_blinded(const rsa* k, cx_u64* m, const cx_u64* c, int n) {
+    mont N;
+    mont_setup(&N, k->n, n);
+    cx_u64 r[MAXL], a[MAXL], ra[MAXL], inv[MAXL], rinv[MAXL], b[MAXL], cb[MAXL], mb[MAXL], back[MAXL];
+    for (;;) {
+        random_below(k, r, n);
+        random_below(k, a, n);
+        mul_mod(&N, ra, r, a);
+        // Without an inverse, r or a shares a prime with n, which a random number all but never
+        // does.
+        if (inverse_mod(inv, ra, &N)) break;
+    }
+    mul_mod(&N, rinv, inv, a);
+    mont_pow_public(&N, b, r, k->e, (int)k->ebits);
+    mul_mod(&N, cb, c, b);
+    memset(mb, 0, sizeof mb);
+    private_op(k, mb, cb, n);
+    mul_mod(&N, m, mb, rinv);
+    mont_pow_public(&N, back, m, k->e, (int)k->ebits);
+    cx_u64 diff = 0;
+    for (int i = 0; i < n; i++) diff |= back[i] ^ c[i];
+    return diff == 0;
+}
+
 /* Decrypts a message the public key encrypted, as Java's "RSA/ECB/PKCS1Padding" does. `c` is
  * the key's bytes long. Writes the message to `out`, which has room for the key's bytes, and
  * returns its length, or -1 if the padding is wrong. The padding is checked in the same time
@@ -882,7 +1003,7 @@ cx_i64 cx_rsa_decrypt(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* ou
     cx_u64 c[MAXL], m[MAXL];
     from_bytes(c, n, in, nb);
     if (cmp_n(c, k.n, n) >= 0) return -1;
-    private_op(&k, m, c, n);
+    if (!private_blinded(&k, m, c, n)) return -1;
     cx_u8 em[8 * MAXL];
     to_bytes(em, nb, m);
     // 0, 2, at least eight bytes that aren't 0, a 0, then the message.
@@ -903,10 +1024,11 @@ cx_i64 cx_rsa_decrypt(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* ou
     return (cx_i64)mlen;
 }
 
-/* The private operation alone, c^d mod n, with no padding: `in` is the key's bytes long, and is
- * read as a number below the modulus. Writes the key's bytes to `out` and returns 1, or returns 0
- * if the length is wrong or the number isn't below the modulus. It's what a PKCS#1 v1.5 signature
- * is, of the padded digest. */
+/* The private operation alone, c^d mod n, with no padding, blinded and checked as
+ * `private_blinded` does: `in` is the key's bytes long, and is read as a number below the
+ * modulus. Writes the key's bytes to `out` and returns 1, or returns 0 if the length is wrong, the
+ * number isn't below the modulus, or the check failed. It's what a PKCS#1 v1.5 signature is, of
+ * the padded digest, and a PSS one, of the encoded message. */
 cx_bool cx_rsa_private_op(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8* out) {
     rsa k;
     memcpy(&k, ctx, sizeof k);
@@ -916,7 +1038,7 @@ cx_bool cx_rsa_private_op(const cx_u8* ctx, const cx_u8* in, cx_usize len, cx_u8
     cx_u64 c[MAXL], m[MAXL];
     from_bytes(c, n, in, nb);
     if (cmp_n(c, k.n, n) >= 0) return 0;
-    private_op(&k, m, c, n);
+    if (!private_blinded(&k, m, c, n)) return 0;
     to_bytes(out, nb, m);
     return 1;
 }
@@ -982,17 +1104,12 @@ cx_bool cx_rsa_from_parts(cx_u8* ctx, const cx_u8* in, const cx_usize* lens) {
     for (int i = 0; i < 3; i++) {
         if (!read_number(crt[i], h, at[4 + i], lens[4 + i]) || cmp_n(crt[i], below[i], h) >= 0) return 0;
     }
-    mont M;
-    mont_setup(&M, k.n, n);
     for (int round = 0; round < 2; round++) {
-        cx_u64 x[MAXL], y[MAXL], z[MAXL];
-        memset(x, 0, sizeof x);
-        cx_crypto_random((cx_u8*)x, sizeof(cx_u64) * (size_t)n);
-        int top = (int)((k.bits - 1) % 64);  // below n: clear the top limb from n's top bit up
-        x[n - 1] &= top == 0 ? 0 : (((cx_u64)1 << top) - 1);
-        private_op(&k, y, x, n);
-        mont_pow_public(&M, z, y, k.e, (int)k.ebits);
-        if (cmp_n(z, x, n) != 0) return 0;
+        cx_u64 x[MAXL], y[MAXL];
+        random_below(&k, x, n);
+        // Blinded, the private key works on a third random number, and the result is checked with
+        // the public key.
+        if (!private_blinded(&k, y, x, n)) return 0;
     }
     memcpy(ctx, &k, sizeof k);
     return 1;

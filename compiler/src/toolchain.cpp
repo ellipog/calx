@@ -2300,8 +2300,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // argon2 hashes with BLAKE2b, Ed25519 with SHA-512 and P-256 with SHA-256 and its HMAC, all
     // in calx_digest.c. X25519 is in calx_ed25519.c, whose numbers it shares, so it needs both.
-    // A TLS server (CLX-374) is calx_tls.c, on the hashes, random bytes, X25519, P-256 and the
-    // AEADs.
+    // A TLS server (CLX-374) is calx_tls.c, on the hashes, random bytes, X25519, P-256, Ed25519,
+    // RSA and the AEADs.
     if (parts_ok && calls({"cx_tls_"})) parts_ok = part("calx_tls.c");
     if (parts_ok && calls({"cx_digest_", "cx_argon2_", "cx_ed25519_", "cx_x25519", "cx_p256_", "cx_tls_"})) parts_ok = part("calx_digest.c");
     if (parts_ok && calls({"cx_crypto_", "cx_cfb8_", "cx_rsa_", "cx_tls_"})) parts_ok = part("calx_crypto.c");

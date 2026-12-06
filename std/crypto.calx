@@ -281,6 +281,13 @@ impl RsaKey {
         return unsafe { cx_rsa_size(self.ctx.as_ptr()) }
     }
 
+    /// The key pair as the runtime keeps it, a copy of its RSA functions' context, for another
+    /// part of the runtime that signs with it, as `std.net`'s TLS server does. Anyone who reads it
+    /// has the private key.
+    pub unsafe fn context(self) -> List<u8> {
+        return self.ctx.copy()
+    }
+
     /// The public key, which `verify`s what this key signs.
     pub fn public_key(self) -> RsaPublicKey {
         return RsaPublicKey.from_der(self.public_der()) ?? panic("a key pair's own public key reads")
@@ -658,6 +665,53 @@ impl Ed25519Key {
             cx_ed25519_public(seed.as_ptr(), public.as_mut_ptr())
         }
         return some(Ed25519Key { secret: seed.copy(), public: public })
+    }
+
+    /// The key in DER, as `serialization.load_der_private_key(der, None)` reads it: a PKCS#8
+    /// PrivateKeyInfo for Ed25519, RFC 8410's, which `openssl genpkey -algorithm ed25519` writes,
+    /// version 0, or version 1 with the public key after the seed, which must be the seed's, every
+    /// length in its shortest form and nothing after it. Attributes are skipped. `none` for
+    /// anything else, an encrypted key or another algorithm's among them.
+    pub fn from_der(der: List<u8>) -> Ed25519Key? {
+        var r = Der { bytes: der.copy(), at: 0 }
+        let info = r.enter(0x30) else return none
+        if info != der.len() or not r.next_are([0x02, 0x01]) {
+            return none
+        }
+        let version = r.byte() else return none
+        if version > 1 or not r.next_are(ED25519_ALGORITHM[..]) {
+            return none
+        }
+        let outer = r.enter(0x04) else return none
+        let inner = r.enter(0x04) else return none
+        if inner != outer or inner - r.at != 32 {
+            return none
+        }
+        let key = Ed25519Key.from_seed(der[r.at..inner]) else return none
+        r.at = inner
+        if r.at < info and der[r.at] == 0xA0 {
+            let attributes = r.enter(0xA0) else return none
+            r.at = attributes
+        }
+        if r.at < info and der[r.at] == 0x81 and version == 1 {
+            let public = r.enter(0x81) else return none
+            if public - r.at != 33 or der[r.at] != 0 or der[r.at + 1..public] != key.public {
+                return none
+            }
+            r.at = public
+        }
+        if r.at != info {
+            return none
+        }
+        return some(key)
+    }
+
+    /// The key in a `-----BEGIN PRIVATE KEY-----` block, PKCS#8, read as `from_der` reads it, as
+    /// `serialization.load_pem_private_key(pem, None)` reads it. Text before and after the block
+    /// is skipped. `none` if there's no such block, or what's in it isn't such a key.
+    pub fn from_pem(pem: String) -> Ed25519Key? {
+        let der = pem_block(pem, "PRIVATE KEY") else return none
+        return Ed25519Key.from_der(der)
     }
 
     /// The 32-byte seed, which `from_seed` makes the same key from, as `private_bytes_raw()` gives
@@ -1094,6 +1148,9 @@ fn ec_private_key(der: List<u8>, named: bool) -> P256Key? {
     }
     return some(key)
 }
+
+// The AlgorithmIdentifier of an Ed25519 key, id-Ed25519, 1.3.101.112, with no parameters.
+const ED25519_ALGORITHM: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70]
 
 // rsaEncryption's OBJECT IDENTIFIER, 1.2.840.113549.1.1.1.
 const RSA_OID: [u8; 11] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
