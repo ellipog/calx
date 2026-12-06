@@ -90,7 +90,7 @@ static void once(cx_u32* state, void (*init)(void)) {
 }
 
 /* What went wrong, as std.http's Error numbers it. */
-enum { E_OK, E_BAD_URL, E_RESOLVE, E_CONNECT, E_TLS, E_TIMEOUT, E_PROTOCOL, E_TOO_LONG, E_UNAVAILABLE, E_OS };
+enum { E_OK, E_BAD_URL, E_RESOLVE, E_CONNECT, E_TLS, E_TIMEOUT, E_PROTOCOL, E_TOO_LONG, E_UNAVAILABLE, E_OS, E_CONNECT_TIMEOUT };
 
 /* The HTTP a request asks for, as std.http's Version numbers it (CLX-383): HTTP/1.1; HTTP/2 if the
  * server offers it in the TLS handshake's ALPN, else HTTP/1.1; or HTTP/2 and nothing else, with
@@ -141,11 +141,19 @@ typedef struct request {
     size_t body_len, limit;
     unsigned port;
     cx_u32 timeout_ms;
+    /* The connect limit, for TCP and TLS, within the whole time, and the read limit, the longest
+     * wait for any read once it's connected, the status line's too (CLX-502); 0 for none. A
+     * connect limit that runs out is E_CONNECT_TIMEOUT. `connected` says the connection is made,
+     * and `last_io` when something last came, in now_ms's milliseconds. */
+    cx_u32 connect_ms, read_ms;
+    int connected;
+    cx_u64 last_io;
     int error;
     cx_i32 code;
     cx_u32 status;
     bytes raw;  /* the response's header lines as they came */
     bytes lines; /* and as std.http reads them */
+    bytes reason; /* the status line's reason phrase, in UTF-8; empty in HTTP/2 */
     bytes data;
     /* For a progress bar, read by the program's thread while the request's writes them: how much
      * of the body has come, and its Content-Length plus 1, or 0 until that's known or if there's
@@ -193,6 +201,8 @@ typedef struct request {
     cx_u32 poke;               /* in that queue, or being looked at */
     struct request* waiting;   /* the next stream whose headers haven't come */
     cx_u64 head_deadline;      /* when its headers are due, in now_ms's milliseconds */
+    struct request* reads;     /* the next request with a read limit, on its transfer thread */
+    long long sent_seen;       /* how much of its body libcurl had sent when last looked at */
     struct pool* pool;
 #ifdef CX_IOS
     void* task; /* its NSURLSessionDataTask, retained */
@@ -311,7 +321,7 @@ static void stream_add(request* r, const void* p, size_t n) {
 
 static void request_free(request* r) {
     free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body);
-    free(r->raw.p), free(r->lines.p), free(r->data.p), free(r->taken.p);
+    free(r->raw.p), free(r->lines.p), free(r->reason.p), free(r->data.p), free(r->taken.p);
 #ifndef _WIN32
     if (r->stream) {
         pthread_mutex_destroy(&r->mu);
@@ -592,6 +602,42 @@ static cx_u32 line_version(const char* p, size_t n) {
     return v;
 }
 
+/* The reason phrase of the status line `raw` starts with, "HTTP/1.1 404 Not Found", into `reason`
+ * in UTF-8, its bytes read as Latin-1 if `latin1` (CLX-502). HTTP/2's status line has none. */
+static void set_reason(request* r, int latin1) {
+    r->reason.len = 0;
+    const char* p = r->raw.p;
+    size_t e = 0;
+    while (e < r->raw.len && p[e] != '\n') e++;
+    if (e > 0 && p[e - 1] == '\r') e--;
+    cx_u32 v = line_version(p, e);
+    if (v == 0 || v >= 20) return;
+    size_t i = 0;
+    while (i < e && p[i] != ' ') i++;
+    while (i < e && p[i] == ' ') i++;
+    while (i < e && p[i] >= '0' && p[i] <= '9') i++;
+    if (i < e && p[i] == ' ') i++;
+    for (; i < e; i++) {
+        unsigned char b = (unsigned char)p[i];
+        char two[2] = {(char)(0xC0 | b >> 6), (char)(0x80 | (b & 0x3F))};
+        if (!(latin1 && b >= 0x80 ? add(&r->reason, two, 2) : add(&r->reason, &p[i], 1))) cx_panic_capacity();
+    }
+}
+
+/* The timeout that ran out: the connect limit, if the request has one, no longer than the whole
+ * time, and the connection isn't made, or else the whole time or the read limit. */
+static int timed_out(request* r) {
+    return !r->connected && r->connect_ms && r->connect_ms <= r->timeout_ms ? E_CONNECT_TIMEOUT : E_TIMEOUT;
+}
+
+/* When the next read must have given something by, in now_ms's milliseconds: `deadline`, or
+ * sooner with a read limit. */
+static cx_u64 read_by(request* r, cx_u64 deadline) {
+    if (!r->read_ms) return deadline;
+    cx_u64 by = now_ms() + r->read_ms;
+    return by < deadline ? by : deadline;
+}
+
 /* --- Windows: WinHTTP ---------------------------------------------------------------------- */
 
 #ifdef _WIN32
@@ -740,6 +786,12 @@ static DWORD left(ULONGLONG deadline) {
     return now + 1 >= deadline ? 1 : (DWORD)(deadline - now);
 }
 
+/* What a read may wait: what's left of the time, or less with a read limit (CLX-502). */
+static DWORD read_left(request* r, ULONGLONG deadline) {
+    DWORD ms = left(deadline);
+    return r->read_ms && r->read_ms < ms ? r->read_ms : ms;
+}
+
 /* `d` performance-counter ticks, at `f` a second, in nanoseconds. */
 static cx_u64 tick_ns(LONGLONG d, LONGLONG f) {
     if (d <= 0) return 0;
@@ -827,15 +879,19 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         }
         if (require_h2) WinHttpSetOption(q, WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED, &yes, sizeof yes);
     }
+    /* WinHttpSendRequest connects, makes the TLS handshake, whose reads wait the receive timeout,
+     * and sends the request, so the connect limit is for all of it but the sending (CLX-502). */
     int t = (int)left(deadline);
-    if (!WinHttpSetTimeouts(q, t, t, t, t)) goto failed;
-    DWORD ms = left(deadline);
+    int conn = r->connect_ms && r->connect_ms < (cx_u32)t ? (int)r->connect_ms : t;
+    if (!WinHttpSetTimeouts(q, conn, conn, t, conn)) goto failed;
+    DWORD ms = (DWORD)conn;
     if (!WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms)) goto failed;
     if (!WinHttpSendRequest(q, head[0] ? head : WINHTTP_NO_ADDITIONAL_HEADERS, head[0] ? (DWORD)-1L : 0, r->body,
                             (DWORD)r->body_len, (DWORD)r->body_len, 0)) {
         goto failed;
     }
-    ms = left(deadline);
+    r->connected = 1;
+    ms = read_left(r, deadline);
     WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
     WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
     if (!WinHttpReceiveResponse(q, NULL)) goto failed;
@@ -868,6 +924,24 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         goto failed;
     }
     r->status = status;
+    /* WinHTTP gives an HTTP/2 response a reason phrase of its own, which the server didn't send. */
+    size = 0;
+    r->reason.len = 0;
+    if (r->used != 20) WinHttpQueryHeaders(q, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &size, WINHTTP_NO_HEADER_INDEX);
+    if (r->used != 20 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size) {
+        wchar_t* w = malloc(size + sizeof(wchar_t));
+        if (!w) cx_panic_capacity();
+        if (WinHttpQueryHeaders(q, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, w, &size, WINHTTP_NO_HEADER_INDEX)) {
+            /* Each byte as the UTF-16 unit of the same number, as with the headers below. */
+            int wn = (int)(size / sizeof(wchar_t));
+            int n = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
+            if (n > 0 && grow(&r->reason, (size_t)n)) {
+                WideCharToMultiByte(CP_UTF8, 0, w, wn, r->reason.p, n, NULL, NULL);
+                r->reason.len = (size_t)n;
+            }
+        }
+        free(w);
+    }
     size = 0;
     WinHttpQueryHeaders(q, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, NULL, &size, WINHTTP_NO_HEADER_INDEX);
     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && size) {
@@ -923,7 +997,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
             r->error = E_TIMEOUT;
             break;
         }
-        ms = left(deadline);
+        ms = read_left(r, deadline);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
         size_t want = r->limit - r->data.len + 1;
         if (want > 65536) want = 65536;
@@ -946,6 +1020,7 @@ failed:
         again = 1;
     } else {
         r->error = win_error(e), r->code = (cx_i32)e;
+        if (r->error == E_TIMEOUT) r->error = timed_out(r);
     }
 done:
     if (q && r->stream) {
@@ -1246,7 +1321,9 @@ static int transfer(request* r) {
         }
         NSMutableURLRequest* q = [NSMutableURLRequest requestWithURL:url];
         q.HTTPMethod = [NSString stringWithUTF8String:r->method];
-        q.timeoutInterval = 24 * 3600;
+        /* URLSession's request timeout is the longest wait for anything to come, the connection
+         * included, so it's the read limit; there's no connect limit of its own (CLX-502). */
+        q.timeoutInterval = r->read_ms ? r->read_ms / 1000.0 : 24 * 3600;
         q.HTTPShouldHandleCookies = NO;
         if (r->with_body) q.HTTPBody = [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
         for (char* line = r->head; *line;) {
@@ -1300,6 +1377,7 @@ enum {
     O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237,
     O_POSTFIELDSIZE_LARGE = 30120, M_PIPELINING = 3,
     I_RESPONSE_CODE = 0x200002, I_NUM_CONNECTS = 0x200000 + 26, I_PRIVATE = 0x100000 + 21,
+    I_PRETRANSFER_T = 0x600000 + 53, I_PRETRANSFER = 0x300000 + 6, I_SIZE_UPLOAD_T = 0x600000 + 7,
     /* In microseconds, from libcurl 7.61; before, in seconds, as doubles. */
     I_NAMELOOKUP_T = 0x600000 + 51, I_CONNECT_T = 0x600000 + 52, I_STARTTRANSFER_T = 0x600000 + 54, I_TOTAL_T = 0x600000 + 50,
     I_APPCONNECT_T = 0x600000 + 56, I_NAMELOOKUP = 0x300000 + 4, I_CONNECT = 0x300000 + 5, I_STARTTRANSFER = 0x300000 + 17,
@@ -1465,6 +1543,7 @@ static cx_u32 raw_status(const bytes* raw) {
 static void stream_publish(request* r) {
     r->status = raw_status(&r->raw);
     r->used = line_version(r->raw.p, r->raw.len);
+    set_reason(r, 1);
     if (!tidy_headers(r, 1)) cx_panic_capacity();
     stream_head(r);
 }
@@ -1502,6 +1581,7 @@ static size_t stream_body(request* r, char* p, size_t k) {
 static size_t on_body(char* p, size_t size, size_t n, void* user) {
     request* r = user;
     size_t k = size * n;
+    if (r->read_ms) r->last_io = now_ms();
     if (r->stream) return stream_body(r, p, k);
     if (r->data.len + k > r->limit) {
         r->error = E_TOO_LONG;
@@ -1515,6 +1595,8 @@ static size_t on_body(char* p, size_t size, size_t n, void* user) {
 static size_t on_header(char* p, size_t size, size_t n, void* user) {
     request* r = user;
     size_t k = size * n;
+    r->connected = 1;
+    if (r->read_ms) r->last_io = now_ms();
     /* A stream's trailers, after its body, aren't kept: its headers are the program's by then. */
     if (r->stream && __atomic_load_n(&r->head_ready, __ATOMIC_ACQUIRE)) return k;
     if (r->stream && ((k == 2 && p[0] == '\r' && p[1] == '\n') || (k == 1 && p[0] == '\n'))) {
@@ -1587,9 +1669,11 @@ static void* curl_begin(request* r) {
     curl.easy_setopt(h, O_FOLLOWLOCATION, r->follow ? 1L : 0L);
     curl.easy_setopt(h, O_MAXREDIRS, (long)r->follow);
     /* A stream's timeout is for its headers, which its transfer thread keeps to, since libcurl's
-     * is for the whole transfer. */
-    if (r->stream) curl.easy_setopt(h, O_CONNECTTIMEOUT_MS, (long)r->timeout_ms);
-    else curl.easy_setopt(h, O_TIMEOUT_MS, (long)r->timeout_ms);
+     * is for the whole transfer. libcurl's connect timeout is for TCP and TLS both; the read limit
+     * is the transfer thread's to keep (CLX-502). */
+    cx_u32 connect = r->connect_ms && r->connect_ms < r->timeout_ms ? r->connect_ms : r->timeout_ms;
+    if (r->stream || r->connect_ms) curl.easy_setopt(h, O_CONNECTTIMEOUT_MS, (long)connect);
+    if (!r->stream) curl.easy_setopt(h, O_TIMEOUT_MS, (long)r->timeout_ms);
     curl.easy_setopt(h, O_HTTPHEADER, list);
     curl.easy_setopt(h, O_WRITEFUNCTION, on_body);
     curl.easy_setopt(h, O_WRITEDATA, r);
@@ -1618,12 +1702,22 @@ static void* curl_begin(request* r) {
     return h;
 }
 
+/* Whether the request's connection is made, TLS and all: libcurl has got as far as sending it. */
+static int curl_connected(request* r, void* h) {
+    if (!r->connected && h && curl_time(h, I_PRETRANSFER_T, I_PRETRANSFER) > 0) r->connected = 1;
+    return r->connected;
+}
+
 /* Takes what the finished transfer gave, `e` its CURLcode, and lets the handle go. */
 static void curl_end(request* r, void* h, int e) {
     if (r->error) {
         /* on_body's or on_header's, which ended the transfer */
     } else if (e != 0) {
         r->error = curl_error(e), r->code = e;
+        if (r->error == E_TIMEOUT) {
+            curl_connected(r, h);
+            r->error = timed_out(r);
+        }
     } else if (r->stream) {
         /* A response with no body gives its headers here, and one with a body gave them already. */
         if (!__atomic_load_n(&r->head_ready, __ATOMIC_ACQUIRE)) stream_publish(r);
@@ -1642,6 +1736,7 @@ static void curl_end(request* r, void* h, int e) {
         }
         r->times[T_FIRST_BYTE] = curl_time(h, I_STARTTRANSFER_T, I_STARTTRANSFER);
         r->times[T_TOTAL] = curl_time(h, I_TOTAL_T, I_TOTAL);
+        set_reason(r, 1);
         if (!tidy_headers(r, 1)) cx_panic_capacity();
     }
     curl.easy_cleanup(h);
@@ -1687,11 +1782,13 @@ typedef struct pool {
     request* poked;
     /* The thread's own: streams whose headers haven't come, which it holds to their timeout. */
     request* waiting;
+    /* And requests with a read limit, which it holds to that (CLX-502). */
+    request* reading;
 } pool;
 
-static pool pools[3] = {{NULL, 0, 0, {-1, -1}, NULL, &pools[0].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL},
-                        {NULL, 0, 0, {-1, -1}, NULL, &pools[1].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL},
-                        {NULL, 0, 0, {-1, -1}, NULL, &pools[2].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL}};
+static pool pools[3] = {{NULL, 0, 0, {-1, -1}, NULL, &pools[0].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[1].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[2].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL}};
 static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
 
@@ -1735,9 +1832,21 @@ static void unwait(pool* p, request* r) {
     }
 }
 
+/* Takes the request off the list of those with a read limit, if it's there. */
+static void unread(pool* p, request* r) {
+    for (request** at = &p->reading; *at; at = &(*at)->reads) {
+        if (*at == r) {
+            *at = r->reads;
+            r->reads = NULL;
+            return;
+        }
+    }
+}
+
 /* Ends a running transfer before libcurl has, with `error`. */
 static void transfer_end(pool* p, request* r, int error) {
     unwait(p, r);
+    unread(p, r);
     curl.multi_remove_handle(p->multi, r->easy);
     if (!r->error) r->error = error;
     curl_end(r, r->easy, 0);
@@ -1796,6 +1905,9 @@ static void* transfers(void* arg) {
                 r->head_deadline = now_ms() + r->timeout_ms;
                 r->waiting = p->waiting;
                 p->waiting = r;
+            } else if (r->read_ms) {
+                r->reads = p->reading;
+                p->reading = r;
             }
             r = next;
         }
@@ -1820,6 +1932,7 @@ static void* transfers(void* arg) {
             curl.multi_remove_handle(p->multi, h);
             if (q) {
                 unwait(p, q);
+                unread(p, q);
                 curl_end(q, h, e);
                 q->easy = NULL;
                 transfer_done(q);
@@ -1835,11 +1948,37 @@ static void* transfers(void* arg) {
                 *at = s->waiting;
                 s->waiting = NULL;
             } else if (now >= s->head_deadline) {
-                transfer_end(p, s, E_TIMEOUT);
+                curl_connected(s, s->easy);
+                transfer_end(p, s, timed_out(s));
             } else {
                 if (s->head_deadline - now < (cx_u64)wait_ms) wait_ms = (int)(s->head_deadline - now);
                 at = &s->waiting;
             }
+        }
+        /* Requests with a read limit end once nothing has come for that long since they
+         * connected, unless more of their body went. The connection's made, or a read done, when
+         * the socket stirs, which wakes the wait. */
+        for (request** at = &p->reading; *at;) {
+            request* s = *at;
+            if (!curl_connected(s, s->easy)) {
+                at = &s->reads;
+                continue;
+            }
+            if (!s->last_io) s->last_io = now;
+            cx_u64 due = s->last_io + s->read_ms;
+            if (now >= due) {
+                long long sent = 0;
+                curl.easy_getinfo(s->easy, I_SIZE_UPLOAD_T, &sent);
+                if (sent == s->sent_seen) {
+                    transfer_end(p, s, E_TIMEOUT);
+                    continue;
+                }
+                s->sent_seen = sent;
+                s->last_io = now;
+                due = now + s->read_ms;
+            }
+            if (due - now < (cx_u64)wait_ms) wait_ms = (int)(due - now);
+            at = &s->reads;
         }
         curl_waitfd wake = {p->wake[0], POLLIN, 0};
         curl.multi_wait(p->multi, &wake, 1, wait_ms, NULL);
@@ -2115,6 +2254,7 @@ static const char* head_value(const bytes* raw, const char* name, size_t* len) {
 
 static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
     r->times[T_CONNECT] = (now_ms() - t0) * 1000000;
+    r->connected = 1;
     /* The request. */
     bytes q = {0};
     int ok = add(&q, r->method, strlen(r->method)) && add(&q, " ", 1) && add(&q, r->target, strlen(r->target)) &&
@@ -2144,7 +2284,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
                 free(b);
                 return E_PROTOCOL;
             }
-            int m = l_more(c, b, deadline);
+            int m = l_more(c, b, read_by(r, deadline));
             if (m != 1) {
                 free(b);
                 return m == -1 ? E_TIMEOUT : E_PROTOCOL;
@@ -2163,6 +2303,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
         if (r->status >= 200 || r->status == 101) break;
     }
     r->lines.len = 0;
+    set_reason(r, 1);
     if (!tidy_headers(r, 1)) cx_panic_capacity();
     r->times[T_FIRST_BYTE] = (now_ms() - t0) * 1000000;
     note_progress(r);
@@ -2183,7 +2324,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
         for (;;) {
             char* nl;
             while (!(nl = b->len > b->at ? memchr(b->buf + b->at, '\n', b->len - b->at) : NULL)) {
-                int m = l_more(c, b, deadline);
+                int m = l_more(c, b, read_by(r, deadline));
                 if (m != 1) {
                     e = m == -1 ? E_TIMEOUT : E_PROTOCOL;
                     goto out;
@@ -2200,7 +2341,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
             if (size == 0) break;
             while (size) {
                 if (b->at == b->len) {
-                    int m = l_more(c, b, deadline);
+                    int m = l_more(c, b, read_by(r, deadline));
                     if (m != 1) {
                         e = m == -1 ? E_TIMEOUT : E_PROTOCOL;
                         goto out;
@@ -2213,7 +2354,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
             }
             /* The chunk's CRLF. */
             while (b->len - b->at < 2) {
-                int m = l_more(c, b, deadline);
+                int m = l_more(c, b, read_by(r, deadline));
                 if (m != 1) {
                     e = m == -1 ? E_TIMEOUT : E_PROTOCOL;
                     goto out;
@@ -2230,7 +2371,7 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
             b->at += here;
             left -= here;
             if (!left) break;
-            int m = l_more(c, b, deadline);
+            int m = l_more(c, b, read_by(r, deadline));
             if (m == 0 && !sized) break;
             if (m != 1) {
                 e = m == -1 ? E_TIMEOUT : E_PROTOCOL;
@@ -2255,7 +2396,9 @@ static void run_local(request* r) {
 #else
     c.fd = -1;
 #endif
-    int e = l_open(r, &c, deadline);
+    cx_u64 connect_by = r->connect_ms && t0 + r->connect_ms < deadline ? t0 + r->connect_ms : deadline;
+    int e = l_open(r, &c, connect_by);
+    if (e == E_TIMEOUT) e = timed_out(r);
     if (!e) {
         /* The program's thread closes a stream through it. */
         if (r->stream) stream_lock(r);
@@ -2320,7 +2463,7 @@ static void* thread_main(void* p) {
  * A stream's body is read as it comes. It follows up to `follow` redirects, and with 0, none. */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                    cx_u32 follow) {
+                    cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
@@ -2334,6 +2477,8 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
     r->follow = follow;
     r->timeout_ms = timeout_ms;
+    r->connect_ms = connect_ms;
+    r->read_ms = read_ms;
     r->limit = limit;
     r->head = dup_text((const char*)head, head_len);
     if (body_len) {
@@ -2401,8 +2546,9 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
 
 cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                      cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                     cx_u32 follow) {
-    return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow);
+                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
+    return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow, connect_ms,
+                 read_ms);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -2410,8 +2556,10 @@ cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url,
 /* Starts a request whose body the program reads as it comes, as `cx_http_start` starts one, with
  * no limit on its body, and `timeout_ms` for its headers alone. */
 cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
-                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow) {
-    return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow);
+                    cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow,
+                    cx_u32 connect_ms) {
+    return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow,
+                 connect_ms, 0);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it
@@ -2605,6 +2753,12 @@ cx_i32 cx_http_code(cx_u64 h) { return request_of(h)->code; }
 cx_u32 cx_http_status(cx_u64 h) { return request_of(h)->status; }
 cx_usize cx_http_head_len(cx_u64 h) { return request_of(h)->lines.len; }
 cx_usize cx_http_body_len(cx_u64 h) { return request_of(h)->data.len; }
+cx_usize cx_http_reason_len(cx_u64 h) { return request_of(h)->reason.len; }
+
+void cx_http_reason(cx_u64 h, cx_u8* out) {
+    request* r = request_of(h);
+    if (r->reason.len) memcpy(out, r->reason.p, r->reason.len);
+}
 
 void cx_http_head(cx_u64 h, cx_u8* out) {
     request* r = request_of(h);

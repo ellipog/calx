@@ -1,0 +1,172 @@
+// std.http's connect and read limits and the reason phrase (CLX-502), against a server in the same
+// program on loopback: a connect limit that runs out in a TLS handshake the server never answers,
+// a read limit that runs out waiting for a status line, a body that comes slowly but within the
+// read limit, and status lines with and without a reason.
+import std.http.{Error, Request, get, stream_get}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+// What the server answers to a request for `path`, or nothing to leave it waiting.
+fn answer(path: String) -> List<u8> {
+    if path == "/missing" {
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone".to_bytes()
+    }
+    if path == "/latin" {
+        // A reason past ASCII, which HTTP reads as Latin-1: è.
+        var out = "HTTP/1.1 200 Tr".to_bytes()
+        out.push(0xE8)
+        out.extend("s bien\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_bytes())
+        return out
+    }
+    if path == "/bare" {
+        return "HTTP/1.1 200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_bytes()
+    }
+    if path == "/slow" {
+        return "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_bytes()
+    }
+    return List<u8>()
+}
+
+// The path of a whole request's head in `text`, or none until it has all come.
+fn path_of(text: String) -> String? {
+    if text.find("\r\n\r\n") == none {
+        return none
+    }
+    let first = text.find(" ") ?? 0
+    let rest = text[first + 1..]
+    let end = rest.find(" ") ?? rest.len()
+    return some(rest[..end])
+}
+
+// Serves until `r` finishes. `/slow` gets its body a byte at a time, 120 ms apart.
+fn serve(net: Net, r: Request) {
+    var events = List<Event>()
+    var slow: List<Conn> = []
+    var sent: u32 = 0
+    var last = unsafe { Instant.now() }
+    while not r.done() {
+        net.poll(10, mut events)
+        for e in events {
+            match e {
+                Received(c) => {
+                    var got = List<u8>()
+                    _ = net.read(c, mut got)
+                    if let path = path_of(String.from_utf8(got.copy()) ?? String()) {
+                        let out = answer(path.copy())
+                        if not out.is_empty() {
+                            net.write(c, out)
+                        }
+                        if path == "/slow" {
+                            slow.push(c)
+                            last = unsafe { Instant.now() }
+                        } else if not out.is_empty() {
+                            net.close(c)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let now = unsafe { Instant.now() }
+        if not slow.is_empty() and now.nanos_since(last) >= 120_000_000 {
+            net.write(slow[0], "x".to_bytes())
+            sent += 1
+            last = now
+            if sent == 5 {
+                net.close(slow[0])
+                slow.clear()
+            }
+        }
+    }
+}
+
+// What the request gave, its status and reason, or the error, with whether it came before
+// `within_ms`.
+fn outcome(r: mut Request, since: Instant, within_ms: u64) -> String {
+    let what = match r.wait() {
+        ok(resp) => "{resp.status} '{resp.reason}' {String.from_utf8(resp.body) ?? "bad"}",
+        err(e) => "{e}",
+    }
+    let ms = unsafe { Instant.now() }.nanos_since(since) / 1_000_000
+    return "{what}, in time {ms < within_ms}"
+}
+
+fn main() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let base = "http://127.0.0.1:{port}"
+
+    // The reason phrase as the server sent it, in UTF-8.
+    for path in ["/missing", "/latin", "/bare"] {
+        var r = get("{base}{path}", [], 5000, 1000)
+        serve(net, r)
+        println(outcome(mut r, unsafe { Instant.now() }, 5000))
+    }
+    // out: 404 'Not Found' gone, in time true
+    // out: 200 'Très bien' , in time true
+    // out: 200 '' , in time true
+
+    // A body that comes slowly, a byte every 120 ms, never waiting the 400 ms the read limit
+    // allows, though it takes longer than that in all.
+    var slow = get("{base}/slow", [], 10000, 1000, read_timeout_ms: 400)
+    serve(net, slow)
+    println(outcome(mut slow, unsafe { Instant.now() }, 10000))    // out: 200 'OK' xxxxx, in time true
+
+    // A server that never answers: the read limit runs out waiting for the status line, long
+    // before the whole time, and it's a Timeout though there's a connect limit too.
+    var start = unsafe { Instant.now() }
+    var silent = get("{base}/silent", [], 20000, 1000, connect_timeout_ms: 5000, read_timeout_ms: 300)
+    serve(net, silent)
+    println(outcome(mut silent, start, 4000))    // out: timed out, in time true
+
+    // The same over a local socket, which std.http speaks HTTP/1.1 on itself.
+    let local = "local://http-timeouts-{port}"
+    net.listen_local(local[8..])!
+    var near = get("{local}/missing", [], 5000, 1000)
+    serve(net, near)
+    println(outcome(mut near, unsafe { Instant.now() }, 5000))    // out: 404 'Not Found' gone, in time true
+    start = unsafe { Instant.now() }
+    var quiet = get("{local}/silent", [], 20000, 1000, read_timeout_ms: 300)
+    serve(net, quiet)
+    println(outcome(mut quiet, start, 4000))    // out: timed out, in time true
+
+    // TLS to a server that never answers the handshake: the connect limit, which covers it, runs
+    // out, as ConnectTimeout. The kernel takes the connection without the server's loop.
+    let tls = "https://127.0.0.1:{port}/"
+    start = unsafe { Instant.now() }
+    var hello = get(tls, [], 20000, 1000, connect_timeout_ms: 300, read_timeout_ms: 10000)
+    println(outcome(mut hello, start, 4000))    // out: timed out connecting, in time true
+    // Without a connect limit, the whole time running out is a Timeout, as it always was.
+    var whole = get(tls, [], 300, 1000)
+    match whole.wait() {
+        ok(_) => println("answered"),
+        err(e) => println("{e == Error.Timeout}"),    // out: true
+    }
+    // A stream's connect limit is the same.
+    let s = stream_get(tls, timeout_ms: 20000, connect_timeout_ms: 300)
+    match s.head() {
+        ok(_) => println("answered"),
+        err(e) => println("{e}"),    // out: timed out connecting
+    }
+    s.close()
+
+    // A stream's head has the reason too.
+    let named = stream_get("{base}/missing")
+    var events = List<Event>()
+    while not named.ready() {
+        net.poll(10, mut events)
+        for e in events {
+            if let Received(c) = e {
+                var got = List<u8>()
+                _ = net.read(c, mut got)
+                if let path = path_of(String.from_utf8(got.copy()) ?? String()) {
+                    net.write(c, answer(path))
+                    net.close(c)
+                }
+            }
+        }
+    }
+    let top = named.head()!
+    println("{top.status} {top.reason}")    // out: 404 Not Found
+    named.close()
+}

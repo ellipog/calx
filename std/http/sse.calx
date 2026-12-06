@@ -212,7 +212,7 @@ pub fn connect_post(url: String, headers: List<Header>, body: List<u8>, timeout_
 impl EventSource {
     /// The status and header lines the server answered with, the last time it connected.
     pub fn head(self) -> Head {
-        return Head { status: self.answered.status, headers: self.answered.headers.copy(), version: self.answered.version.copy() }
+        return Head { status: self.answered.status, headers: self.answered.headers.copy(), version: self.answered.version.copy(), reason: self.answered.reason.copy() }
     }
 
     /// The ID of the last event, from the last `id:` line before it, which `reconnect` sends in
