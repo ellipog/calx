@@ -1,0 +1,39 @@
+// std.process: the whole machine's memory, processors, uptime and start, and how busy its
+// processors were between two readings, as Python's psutil gives them (CLX-378). The values are
+// the machine's, so the test checks only how they relate.
+import std.fs
+import std.process.{MachineCpu, machine_cpu, machine_memory, machine_processors, memory, processors, uptime_ns, boot_time}
+import std.time.{Timestamp}
+
+fn main() {
+    let m = unsafe { machine_memory() }
+    let mine = unsafe { memory() }
+    println("{m.total > mine} {m.available > 0} {m.available <= m.total}")    // out: true true true
+
+    let cpus = unsafe { machine_processors() }
+    println("{cpus >= 1} {cpus >= unsafe { processors() }}")    // out: true true
+
+    // The uptime and the start add up to now, to within the start's second and a little more.
+    let up = unsafe { uptime_ns() }
+    let boot = unsafe { boot_time() }
+    let now = unsafe { Timestamp.now() }
+    let gap = now.unix_ms - boot.unix_ms - i64.wrap(up / 1000000)
+    println("{up > 0} {boot.unix_ms > 0} {gap > -5000 and gap < 5000}")    // out: true true true
+
+    // Busy over a stretch of work, between 0 and 1.
+    let before = unsafe { machine_cpu() }
+    var spin: u64 = 0
+    for i in 0u64..30000000 {
+        spin = spin ^ (i * 2654435761)
+    }
+    let after = unsafe { machine_cpu() }
+    let share = after.busy_since(before)
+    println("{share >= 0.0 and share <= 1.0} {spin != 1}")    // out: true true
+    println("{before.busy_since(before)}")    // out: 0.0
+    let zero = MachineCpu { busy_ns: 0, idle_ns: 0 }
+    println("{zero.busy_since(after)}")    // out: 0.0
+
+    // A volume's room is std.fs's.
+    let disk = unsafe { fs.disk_usage(".") }!
+    println("{disk.total >= disk.available}")    // out: true
+}

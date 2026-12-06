@@ -14,6 +14,7 @@ module std.process
 import std.fs.{FsError}
 import std.net.waker.{Waker as NetWaker}
 import std.text.utf8.{decode_lossy}
+import std.time.{Timestamp}
 
 extern "C" {
     fn cx_process_memory() -> u64
@@ -61,6 +62,9 @@ extern "C" {
     fn cx_proc_set_affinity(cpus: *const u32, n: usize) -> i32
     fn cx_proc_full_speed()
     fn cx_proc_machine_cpu(out: *u64)
+    fn cx_proc_machine_memory(out: *u64)
+    fn cx_proc_machine_processors() -> u32
+    fn cx_proc_machine_up(out: *u64)
     fn cx_proc_confine_supported() -> bool
     fn cx_proc_confine_remove(name: *const u8, n: usize) -> bool
     fn cx_proc_confine_setup(undo: bool) -> bool
@@ -1477,6 +1481,74 @@ pub struct MachineCpu {
     pub busy_ns: u64,
     /// The nanoseconds they spent idle, waiting for I/O too.
     pub idle_ns: u64,
+}
+
+impl MachineCpu {
+    /// The share of the time from `earlier` to this reading that the machine's processors were
+    /// busy, from 0 to 1, as Python's `psutil.cpu_percent()` gives it over 100 (CLX-378): the
+    /// busy time between them over all the time between them. 0 if no time is counted between
+    /// them, as when the system can't say.
+    pub fn busy_since(self, earlier: MachineCpu) -> f64 {
+        let busy = if self.busy_ns > earlier.busy_ns { self.busy_ns - earlier.busy_ns } else { 0 }
+        let idle = if self.idle_ns > earlier.idle_ns { self.idle_ns - earlier.idle_ns } else { 0 }
+        if busy + idle == 0 {
+            return 0.0
+        }
+        return f64.nearest(busy) / f64.nearest(busy + idle)
+    }
+}
+
+/// The machine's memory, in bytes, as `machine_memory` reads it.
+pub struct MachineMemory {
+    /// Its RAM.
+    pub total: u64,
+    /// How much of it programs can still have without the system swapping: what's free, and
+    /// what it holds that it gives back as it's needed, as caches, as Python's
+    /// `psutil.virtual_memory().available` counts it.
+    pub available: u64,
+}
+
+/// The machine's RAM and how much of it is available, as Python's `psutil.virtual_memory()`
+/// says (CLX-378): `GlobalMemoryStatusEx` on Windows, `/proc/meminfo`'s `MemTotal` and
+/// `MemAvailable` on Linux, and on macOS `hw.memsize` and the pages free and inactive. Both 0
+/// where the system can't say. A container's limit is `memory_limit`'s, not this. `unsafe`, as it
+/// changes as programs run.
+pub unsafe fn machine_memory() -> MachineMemory {
+    var out: List<u64> = [0, 0]
+    unsafe {
+        cx_proc_machine_memory(out.as_mut_ptr())
+    }
+    return MachineMemory { total: out[0], available: out[1] }
+}
+
+/// The processors the machine has, as Python's `psutil.cpu_count()` counts them: each thread of
+/// each core, online now, whichever this process may run on, which `processors` counts. `unsafe`,
+/// as it's the machine's, not the program's.
+pub unsafe fn machine_processors() -> u32 {
+    return unsafe { cx_proc_machine_processors() }
+}
+
+/// The nanoseconds since the machine started, the time it was asleep counted, as Python's
+/// `time.time() - psutil.boot_time()` says it. 0 where the system can't say. `unsafe`, as reading
+/// the clock is.
+pub unsafe fn uptime_ns() -> u64 {
+    var out: List<u64> = [0, 0]
+    unsafe {
+        cx_proc_machine_up(out.as_mut_ptr())
+    }
+    return out[0]
+}
+
+/// When the machine started, as Python's `psutil.boot_time()` says: on Linux `/proc/stat`'s
+/// `btime`, to the second, on macOS `kern.boottime`, and on Windows the clock less the time since
+/// it started, which can move by a millisecond or so from one call to the next. Setting the
+/// clock moves it on Linux and Windows. `unsafe`, as reading the clock is.
+pub unsafe fn boot_time() -> Timestamp {
+    var out: List<u64> = [0, 0]
+    unsafe {
+        cx_proc_machine_up(out.as_mut_ptr())
+    }
+    return Timestamp { unix_ms: i64.wrap(out[1]) }
 }
 
 /// The machine's CPU time so far, busy and idle, from `GetSystemTimes` on Windows, `/proc/stat` on

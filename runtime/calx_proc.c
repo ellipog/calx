@@ -85,6 +85,7 @@ extern char** environ;
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #else
 #include <sched.h>
 #include <sys/prctl.h>
@@ -5158,7 +5159,12 @@ void cx_proc_machine_cpu(cx_u64* out) {
 #elif defined(__APPLE__)
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS) return;
+    /* Each mach_host_self() takes a reference to the port, given back here, as psutil does, so a
+     * program that reads this every second doesn't pile them up. */
+    mach_port_t host = mach_host_self();
+    kern_return_t got = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (got != KERN_SUCCESS) return;
     long hz = sysconf(_SC_CLK_TCK);
     cx_u64 tick = hz > 0 ? 1000000000ull / (cx_u64)hz : 10000000ull;
     out[0] = ((cx_u64)info.cpu_ticks[CPU_STATE_USER] + info.cpu_ticks[CPU_STATE_SYSTEM] + info.cpu_ticks[CPU_STATE_NICE]) * tick;
@@ -5184,5 +5190,100 @@ void cx_proc_machine_cpu(cx_u64* out) {
     cx_u64 tick = hz > 0 ? 1000000000ull / (cx_u64)hz : 10000000ull;
     out[0] = (f[0] + f[1] + f[2] + f[5] + f[6] + f[7]) * tick;
     out[1] = (f[3] + f[4]) * tick;
+#endif
+}
+
+/* The machine's RAM in bytes, `out[0]`, and how much of it programs can still have without the
+ * system swapping, `out[1]`: what's free, and what it holds that it gives back at once, as
+ * psutil's `virtual_memory()` counts them (CLX-378). Both 0 where the system can't say. */
+void cx_proc_machine_memory(cx_u64* out) {
+    out[0] = out[1] = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    if (!GlobalMemoryStatusEx(&m)) return;
+    out[0] = m.ullTotalPhys;
+    out[1] = m.ullAvailPhys;
+#elif defined(__APPLE__)
+    cx_u64 total = 0;
+    size_t len = sizeof total;
+    if (sysctlbyname("hw.memsize", &total, &len, NULL, 0) != 0) return;
+    out[0] = total;
+    /* What's free, less what's free only until it's read ahead into, and what's inactive, which
+     * is given back as it's needed: psutil's sum. */
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    mach_port_t host = mach_host_self();
+    int counted = host_page_size(host, &page) == KERN_SUCCESS &&
+                  host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!counted) return;
+    cx_u64 free_pages = vm.free_count > vm.speculative_count ? (cx_u64)vm.free_count - vm.speculative_count : 0;
+    out[1] = (free_pages + (cx_u64)vm.inactive_count) * (cx_u64)page;
+#else
+    /* /proc/meminfo's MemTotal and MemAvailable, the kernel's own estimate, in KiB. */
+    FILE* f = fopen("/proc/meminfo", "re");
+    if (!f) return;
+    char line[256];
+    unsigned long long kb;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemTotal: %llu", &kb) == 1) out[0] = (cx_u64)kb * 1024;
+        else if (sscanf(line, "MemAvailable: %llu", &kb) == 1) out[1] = (cx_u64)kb * 1024;
+    }
+    fclose(f);
+#endif
+}
+
+/* The processors the machine has, each core's threads counted, online now: what psutil's
+ * `cpu_count()` says, whatever this process's affinity. At least 1. */
+cx_u32 cx_proc_machine_processors(void) {
+#ifdef _WIN32
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    return n > 0 ? (cx_u32)n : 1;
+}
+
+/* The time since the machine started, in ns, the time it slept counted, `out[0]`, and when it
+ * started, in ms since 1970, `out[1]` (CLX-378). On Linux that's /proc/stat's btime, whole
+ * seconds; on macOS kern.boottime; on Windows the clock less the time since it started. 0 where
+ * the system can't say. */
+void cx_proc_machine_up(cx_u64* out) {
+    out[0] = out[1] = 0;
+#ifdef _WIN32
+    ULONGLONG ms = GetTickCount64();
+    out[0] = (cx_u64)ms * 1000000u;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    cx_u64 t = ((cx_u64)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    cx_i64 unix_ms = (cx_i64)(t / 10000) - 11644473600000LL;
+    out[1] = unix_ms > (cx_i64)ms ? (cx_u64)(unix_ms - (cx_i64)ms) : 0;
+#else
+    struct timespec ts;
+#ifdef __APPLE__
+    /* macOS's monotonic clock counts from the start, sleep included. */
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) out[0] = (cx_u64)ts.tv_sec * 1000000000u + (cx_u64)ts.tv_nsec;
+    struct timeval boot;
+    size_t len = sizeof boot;
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    if (sysctl(mib, 2, &boot, &len, NULL, 0) == 0 && boot.tv_sec > 0) {
+        out[1] = (cx_u64)boot.tv_sec * 1000u + (cx_u64)boot.tv_usec / 1000u;
+    }
+#else
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) out[0] = (cx_u64)ts.tv_sec * 1000000000u + (cx_u64)ts.tv_nsec;
+    FILE* f = fopen("/proc/stat", "re");
+    if (!f) return;
+    char line[256];
+    unsigned long long b;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "btime %llu", &b) == 1) {
+            out[1] = (cx_u64)b * 1000u;
+            break;
+        }
+    }
+    fclose(f);
+#endif
 #endif
 }

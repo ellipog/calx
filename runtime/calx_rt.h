@@ -1541,6 +1541,11 @@ CX_FN(void, cx_proc_kill, (cx_i64 h));
 CX_FN(void, cx_proc_kill_tree, (cx_i64 h));
 CX_FN(cx_i64, cx_proc_line, (cx_i64 h, cx_u64 until, cx_bool wake));
 CX_FN(void, cx_proc_machine_cpu, (cx_u64* out));
+/* The machine's RAM and what's available, its processors, and the time since it started and when
+ * (CLX-378). */
+CX_FN(void, cx_proc_machine_memory, (cx_u64* out));
+CX_FN(cx_u32, cx_proc_machine_processors, (void));
+CX_FN(void, cx_proc_machine_up, (cx_u64* out));
 CX_FN(cx_i32, cx_proc_poll, (cx_i64 h));
 CX_FN(void, cx_proc_result_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_proc_result_len, (void));
