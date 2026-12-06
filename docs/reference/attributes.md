@@ -223,6 +223,7 @@ pub fn columns(decl: StructDecl) -> Generated {
 - **It's items**: functions, `impl`s, structs, enums, constants and imports, as Calx text. `Generated.add` takes one or more, and an attribute can call it any number of times.
 - **They go in the declaration's module**, as if they were written at its end, so they see what the module sees and can use its private items. An import the module already has is left out. Generated code can't have a `module` line.
 - **It's checked like the rest.** An error in it is at its line in the generated file, with a note at the attribute: "in the code `@x` generated for `Y`". Editors get the error at the attribute, with that said in front of the message.
+- **Its variables and parameters can take the module's names.** `@json` writes a parameter `text` and one called `path`, which is fine in a module with a function `text` or `import std.path`, and a module's variable can take a name the generated code imports. Inside the generated code, `path.len()` is its parameter's length. A variable can't take the name of another variable around it, in generated code too.
 - **An item it generates may go unused**, since an attribute can't know which of them a program wants. Code written by hand still may not ([strictness](strictness.md)).
 - **It costs what the same code would cost written by hand**, since it's compiled like the rest.
 

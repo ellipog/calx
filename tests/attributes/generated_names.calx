@@ -1,0 +1,59 @@
+// Code an attribute generates is checked with the module it's in, but neither can see the other's
+// names, so neither's locals clash with the other's (CLX-348). A generated parameter `text` or
+// `path` takes the name of the module's function `text` or its import of `std.path`, and a
+// generated generic parameter `T` the name of its struct `T`. The module's own locals take the
+// names of what the generated code imports, `std.env` as a module too. Each finds its own first.
+// file: main.calx
+import gen.{measured}
+import std.path
+
+struct T {
+    n: i32
+}
+
+fn text() -> i32 {
+    return 1
+}
+
+@measured
+struct Point {
+    x: i32
+}
+
+fn main() {
+    println("{text()} {path.join("a", "b")} {T { n: 2 }.n}")    // out: 1 a/b 2
+    println("{point_measure(String("ab"), String("cde"))}")    // out: 2 3 a/b/c
+    println("{point_first([4, 5].to_list())} {point_args()}")    // out: 4 0
+    // The generated code imports `std.path.join` as `gen_join`, and `std.env` as `env`.
+    let gen_join = 6
+    let env = String("seven")
+    println("{gen_join} {env.len()}")    // out: 6 5
+}
+
+// file: gen.calx
+import std.meta.{StructDecl, Generated}
+
+@attribute
+pub fn measured(decl: StructDecl) -> Generated {
+    let lower = decl.name.to_lower_root()
+    var g = Generated.new()
+    g.add(#"
+        import std.path.{join as gen_join}
+        import std.env
+
+        fn #{lower}_measure(text: String, path: String) -> String {
+            let joined = gen_join(gen_join("a", "b"), "c")
+            return "{text.len()} {path.len()} {joined}"
+        }
+
+        fn #{lower}_first<T: Copy>(xs: List<T>) -> T {
+            let path = xs[0]
+            return path
+        }
+
+        fn #{lower}_args() -> usize {
+            return env.args().len()
+        }
+        "#)
+    return g
+}

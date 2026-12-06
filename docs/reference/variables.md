@@ -168,3 +168,5 @@ fn main() {
 ```
 
 Two variables in separate blocks can have the same name, since neither is visible from the other.
+
+Code an [attribute](attributes.md#the-code-it-generates) generates goes in the module, but its variables and parameters can take the names of the module's own functions, types and imports, and the module's variables can take the names of what the generated code imports. Neither side can see or rename the other's names, and each finds its own first.

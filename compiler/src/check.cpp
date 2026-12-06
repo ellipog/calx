@@ -339,6 +339,12 @@ private:
         Name member;
     };
     std::unordered_map<Name, Qualified> qualified_;
+    // The names an item binds, as parameters and in patterns, which `qualify_module` gathers
+    // before it qualifies the item. Where a local may take the name of a module import (CLX-348),
+    // `x.y` with `x` one of them is the local's `y`, not the module's. They're gathered only for
+    // such items, and for the whole item rather than each block.
+    std::unordered_set<Name> bound_here_;
+    bool gathering_bound_ = false;
 
     // Work on an item happens among its own module's names. Asked for from another module, say
     // to resolve an imported struct's fields in the middle of a function, it also sets aside that
@@ -693,8 +699,10 @@ private:
     // `alias.member`, where `alias` names a module here: the hidden import's name, which is
     // made the first time it's written. No name when `alias` isn't a module.
     Name qualify(Scope* here, Name alias, Name member, Span at) {
+        if (gathering_bound_) return Name{};
         auto a = here->modules.find(alias);
         if (a == here->modules.end() || !member) return Name{};
+        if (bound_here_.count(alias) && (in_generated(at) || a->second.generated)) return Name{};
         a->second.used = true;
         Name n = ctx_.names.intern(std::string(text(alias)) + "." + std::string(text(member)));
         qualified_.emplace(n, Qualified{alias, member});
@@ -737,6 +745,7 @@ private:
 
     void qualify_pattern(Scope* here, Pattern* p) {
         if (!p) return;
+        if (gathering_bound_ && p->kind == PatternKind::binding) bound_here_.insert(p->name);
         qualify_path(here, p->path);
         for (Pattern* e : p->elems) qualify_pattern(here, e);
         for (FieldPattern& f : p->fields) qualify_pattern(here, f.pattern);
@@ -746,6 +755,7 @@ private:
 
     void qualify_params(Scope* here, Slice<Param> params) {
         for (Param& p : params) {
+            if (gathering_bound_) bound_here_.insert(p.name);
             qualify_type(here, p.type);
             qualify_expr(here, p.default_value);
         }
@@ -841,7 +851,17 @@ private:
     void qualify_module(Module* m) {
         Scope* here = scopes_.at(m).get();
         if (here->modules.empty()) return;
-        for (Item* it : m->items) qualify_item(here, it);
+        bool generated_module = false;
+        for (const auto& [n, imp] : here->modules) generated_module |= imp.generated;
+        for (Item* it : m->items) {
+            if (generated_module || in_generated(it->span)) {
+                gathering_bound_ = true;
+                qualify_item(here, it);
+                gathering_bound_ = false;
+            }
+            qualify_item(here, it);
+            bound_here_.clear();
+        }
     }
 
     // `n`, when it's `m.x` for a module `m` with no `pub` item `x`: says so, rather than that
@@ -1996,10 +2016,10 @@ private:
                 for (Type* other : param_owner_[p]->type_params) {
                     if (param_names_[other] == g->name) param_used_[other] = true;
                 }
-            } else if (Item* it = find_item(g->name)) {
+            } else if (Item* it = may_hide_module_name(g->span, g->name) ? nullptr : find_item(g->name)) {
                 error(g->span, q(text(g->name)) + " is already the name of a " + item_kind(it) +
                                    "; Calx doesn't allow shadowing");
-            } else if (shadows_module(g->span, g->name)) {
+            } else if (!may_hide_module_name(g->span, g->name) && shadows_module(g->span, g->name)) {
             } else if (is_builtin_name(g->name)) {
                 error(g->span, q(text(g->name)) + " is a built-in name");
             }
@@ -4446,20 +4466,41 @@ private:
         return nullptr;
     }
 
+    // Whether `s` is in code an attribute generated (D124).
+    bool in_generated(Span s) const { return s.file != 0 && ctx_.sources.file(s.file).generated_at.file != 0; }
+
+    // Whether the module has `n` only through an import an attribute's code wrote, which the
+    // module's own code can't see written anywhere.
+    bool generated_name(Name n) const {
+        if (scope_->items.count(n)) return false;
+        auto imp = scope_->imports.find(n);
+        auto mod = scope_->modules.find(n);
+        return (imp != scope_->imports.end() || mod != scope_->modules.end()) &&
+               (imp == scope_->imports.end() || imp->second.generated) && (mod == scope_->modules.end() || mod->second.generated);
+    }
+
+    // Whether a local or a generic parameter named `n`, declared at `at`, may take a name the
+    // module has. Code an attribute generated is checked as part of the module, but neither side
+    // can see the other's names: a parameter `text` that `@json` writes can't clash with the
+    // module's function `text`, nor a local of the module's with what the generated code
+    // imports. Each finds its own name first (CLX-348).
+    bool may_hide_module_name(Span at, Name n) const { return in_generated(at) || generated_name(n); }
+
     // No shadowing (D63): a new local can't take a name that's already visible.
     void declare(Local* l) {
         if (l->name == n_underscore_) return;
+        bool hides = may_hide_module_name(l->span, l->name);
         // After a shadowing error, the hidden name counts as used, so it gets no second error.
         if (Local* prev = find_local(l->name)) {
             error(l->span, q(text(l->name)) + " is already defined; Calx doesn't allow shadowing");
             note(prev->span, "the earlier definition is here");
             prev->used = true;
-        } else if (Item* it = find_item(l->name)) {
+        } else if (Item* it = hides ? nullptr : find_item(l->name)) {
             error(l->span, q(text(l->name)) + " is already the name of a " + item_kind(it) +
                                "; Calx doesn't allow shadowing");
             note(it->name_span, "it's defined here");
             it->used = true;
-        } else if (shadows_module(l->span, l->name)) {
+        } else if (!hides && shadows_module(l->span, l->name)) {
         } else if (is_builtin_name(l->name)) {
             error(l->span, q(text(l->name)) + " is a built-in name");
         }
