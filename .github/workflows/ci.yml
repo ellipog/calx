@@ -544,7 +544,10 @@ jobs:
           sudo du -sh /Library/Developer/CoreSimulator/Caches/dyld/*/* 2> /dev/null || echo "no dyld caches"
           du -sh "$HOME/Library/Developer/CoreSimulator/Devices/$id/data" 2> /dev/null || echo "no data for $id"
           nohup bash -c 'for i in $(seq 1 60); do echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg) procs $(ps -A | wc -l) sim $(ps -A | grep -c CoreSimulator/Profiles)"; ps -Aro pcpu,comm | head -8 | sed -E "s#/.*/(RuntimeRoot|Profiles/Runtimes)/#…/#"; sleep 15; done' > "$RUNNER_TEMP/cpu.txt" 2>&1 &
-          nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; echo "$s" > "$2/simulator-booted"' \
+          # EXPERIMENT (CLX-564): the simulator's 200-odd processes log heavily as they start, and
+          # diagnosticd is the busiest process for minutes after the boot, so logging is turned off
+          # in the simulator as soon as it has booted.
+          nohup bash -c 'start=$(date +%s); xcrun simctl bootstatus "$1" -b > "$2/simulator-boot.txt" 2>&1; s=$?; echo "booted in $(( $(date +%s) - start )) s, status $s" >> "$2/simulator-boot.txt"; xcrun simctl spawn "$1" log config --mode "level:off" >> "$2/simulator-boot.txt" 2>&1; xcrun simctl spawn "$1" log config --status >> "$2/simulator-boot.txt" 2>&1; echo "$s" > "$2/simulator-booted"' \
             _ "$id" "$RUNNER_TEMP" > /dev/null 2>&1 &
       - name: Install Ninja
         run: command -v ninja || brew install ninja
@@ -621,7 +624,7 @@ jobs:
             sleep 1
           done
           echo "waited $(( $(date +%s) - start )) s for the boot"
-          tail -n 3 "$RUNNER_TEMP/simulator-boot.txt"
+          tail -n 6 "$RUNNER_TEMP/simulator-boot.txt"
           if [ "$(cat "$RUNNER_TEMP/simulator-booted" 2> /dev/null)" != 0 ]; then echo "the iOS simulator didn't boot"; exit 1; fi
           for i in $(seq 1 30); do
             start=$(date +%s)
