@@ -274,9 +274,10 @@ A URL `local://NAME/path` sends the request over the [local socket](net.md#local
 
 ```
 let r = get("local://tool-a_1/status?x=1", [], 5000, 1 << 20)
+let containers = get("local://%2Fvar%2Frun%2Fdocker.sock/v1.43/containers/json", [], 5000, 1 << 20)
 ```
 
-- The name may be percent-encoded, and the request's `Host` is `localhost`.
+- The name may be percent-encoded, and the request's `Host` is `localhost`. A Unix socket's path, as `std.net` [takes it](net.md#local-sockets), is percent-encoded, as [`std.url`](url.md)'s `encode(path, "")` does, on Windows too (CLX-382).
 - It's HTTP/1.1 on a connection of its own, which isn't kept; `Http2Only` gives `Unavailable`, as does iOS.
 - A redirect isn't followed, whatever `redirects` says: it's the response, as with `redirects: 0`.
 - `Connect` means nothing listens on the name, or this program isn't let in.

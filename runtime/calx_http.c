@@ -41,6 +41,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <afunix.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <winhttp.h>
@@ -409,7 +410,8 @@ static char* dup_text(const char* s, size_t n) {
 static int hex(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
 /* "local://", a local socket's name, percent-encoded, and the path, as std.net names them: 1 to
- * 100 letters, digits, '.', '-' and '_', or on Linux and macOS a path, "local://%2Frun%2Fx.sock/". */
+ * 100 letters, digits, '.', '-' and '_', or a Unix socket's path, "local://%2Frun%2Fx.sock/", which
+ * on Windows may have '\' or ':' in it instead (CLX-382). */
 static int parse_local(request* r, const char* u, size_t n) {
     size_t end = 0;
     while (end < n && u[end] != '#') end++;
@@ -426,13 +428,13 @@ static int parse_local(request* r, const char* u, size_t n) {
         }
         if (c == 0 || k + 1 >= sizeof name) return 0;
         if (c == '/') path = 1;
+#ifdef _WIN32
+        if (c == '\\' || c == ':') path = 1;
+#endif
         name[k++] = (char)c;
     }
     name[k] = 0;
     if (k == 0) return 0;
-#ifdef _WIN32
-    if (path) return 0;
-#endif
     for (size_t j = 0; j < k && !path; j++) {
         int c = (unsigned char)name[j];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return 0;
@@ -1902,6 +1904,7 @@ static int transfer(request* r) {
 typedef struct {
 #ifdef _WIN32
     HANDLE h, ev;
+    int sock; /* `h` is an AF_UNIX socket, at a path, rather than a named pipe (CLX-382) */
     const cx_u32* cancel; /* the request's, which a wait looks at, as a close may come between two */
 #else
     int fd;
@@ -1923,9 +1926,49 @@ static char* find_in(char* p, size_t n, const char* t) {
     return NULL;
 }
 
+#ifdef _WIN32
+static cx_u32 l_wsa_state;
+static int l_wsa_ok;
+static void l_wsa_start(void) {
+    WSADATA d;
+    l_wsa_ok = WSAStartup(MAKEWORD(2, 2), &d) == 0;
+}
+
+/* A Unix socket at a path, as Windows 10 1803 and later have them, connected: 0, or the error. */
+static int l_open_unix(request* r, lconn* c) {
+    once(&l_wsa_state, l_wsa_start);
+    if (!l_wsa_ok) return E_OS;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    if (strlen(r->host) >= sizeof a.sun_path) return E_BAD_URL;
+    memcpy(a.sun_path, r->host, strlen(r->host) + 1);
+    SOCKET s = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+        r->code = WSAGetLastError();
+        return E_OS;
+    }
+    if (connect(s, (struct sockaddr*)&a, (int)sizeof a) != 0) {
+        r->code = WSAGetLastError();
+        closesocket(s);
+        return E_CONNECT;
+    }
+    c->ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!c->ev) {
+        closesocket(s);
+        return E_OS;
+    }
+    c->sock = 1;
+    c->h = (HANDLE)s;
+    return 0;
+}
+#endif
+
 /* Opens the connection: 0, or the error. */
 static int l_open(request* r, lconn* c, cx_u64 deadline) {
 #ifdef _WIN32
+    c->h = INVALID_HANDLE_VALUE;
+    if (strpbrk(r->host, "/\\:")) return l_open_unix(r, c);
     /* By the device's root, as std.net opens it: in a confined program \\.\pipe\ is its container's
      * own pipes (CLX-484). WaitNamedPipe takes only \\.\pipe\NAME, and there doesn't wait. */
     static const wchar_t global[] = L"\\\\?\\GLOBALROOT\\Device\\NamedPipe\\";
@@ -1992,7 +2035,10 @@ static int l_open(request* r, lconn* c, cx_u64 deadline) {
 
 static void l_close(lconn* c) {
 #ifdef _WIN32
-    if (c->h != INVALID_HANDLE_VALUE) CloseHandle(c->h);
+    if (c->h != INVALID_HANDLE_VALUE) {
+        if (c->sock) closesocket((SOCKET)c->h);
+        else CloseHandle(c->h);
+    }
     if (c->ev) CloseHandle(c->ev);
     c->h = INVALID_HANDLE_VALUE;
     c->ev = NULL;
@@ -2012,9 +2058,20 @@ static long l_io(lconn* c, void* p, size_t n, int write, cx_u64 deadline) {
     ov.hEvent = c->ev;
     ResetEvent(c->ev);
     DWORD got = 0;
-    BOOL ok = write ? WriteFile(c->h, p, (DWORD)n, NULL, &ov) : ReadFile(c->h, p, (DWORD)n, NULL, &ov);
-    DWORD e = ok ? 0 : GetLastError();
-    if (!ok && e != ERROR_IO_PENDING) return e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED ? 0 : -2;
+    BOOL ok;
+    DWORD e;
+    if (c->sock) {
+        WSABUF b = {(ULONG)n, (char*)p};
+        DWORD flags = 0;
+        ok = (write ? WSASend((SOCKET)c->h, &b, 1, NULL, 0, &ov, NULL) : WSARecv((SOCKET)c->h, &b, 1, NULL, &flags, &ov, NULL)) == 0;
+        e = ok ? 0 : (DWORD)WSAGetLastError();
+        /* A socket that has gone ends a read, as the end does, and fails a write. */
+        if (!ok && e != WSA_IO_PENDING) return write ? -2 : 0;
+    } else {
+        ok = write ? WriteFile(c->h, p, (DWORD)n, NULL, &ov) : ReadFile(c->h, p, (DWORD)n, NULL, &ov);
+        e = ok ? 0 : GetLastError();
+        if (!ok && e != ERROR_IO_PENDING) return e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED ? 0 : -2;
+    }
     /* In slices, so a close from the program's thread that came before this began is seen. */
     for (;;) {
         cx_u64 now = now_ms();
@@ -2026,6 +2083,11 @@ static long l_io(lconn* c, void* p, size_t n, int write, cx_u64 deadline) {
             GetOverlappedResult(c->h, &ov, &got, TRUE);
             return closed ? -2 : -1;
         }
+    }
+    if (c->sock) {
+        DWORD flags = 0;
+        if (!WSAGetOverlappedResult((SOCKET)c->h, &ov, &got, FALSE, &flags)) return write ? -2 : 0;
+        return (long)got;
     }
     if (!GetOverlappedResult(c->h, &ov, &got, FALSE)) {
         e = GetLastError();

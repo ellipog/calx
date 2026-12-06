@@ -370,10 +370,10 @@ impl Server {
     }
 
     /// The address to open in a browser: `http://127.0.0.1:8000/`, or for a local socket the URL
-    /// `std.http` takes, `local://NAME/`.
+    /// `std.http` takes, `local://NAME/`, a path percent-encoded: `local://%2Frun%2Fx.sock/`.
     pub fn url(self) -> String {
         if self.local {
-            return "local://{self.host}/"
+            return "local://{encode(self.host, "")}/"
         }
         var h = if self.host.is_empty() { String("localhost") } else { self.host.copy() }
         if h.contains(":") {
