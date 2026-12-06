@@ -880,11 +880,14 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         if (require_h2) WinHttpSetOption(q, WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED, &yes, sizeof yes);
     }
     /* WinHttpSendRequest connects, makes the TLS handshake, whose reads wait the receive timeout,
-     * and sends the request, so the connect limit is for all of it but the sending (CLX-502). */
+     * and sends the request, so the connect limit is for all of it but the sending (CLX-502). A
+     * read limit, if shorter, is set here too: set only once the request was sent, below, it
+     * didn't take, and a server that never answered was waited for the whole time. */
     int t = (int)left(deadline);
     int conn = r->connect_ms && r->connect_ms < (cx_u32)t ? (int)r->connect_ms : t;
-    if (!WinHttpSetTimeouts(q, conn, conn, t, conn)) goto failed;
-    DWORD ms = (DWORD)conn;
+    int recv = r->read_ms && r->read_ms < (cx_u32)conn ? (int)r->read_ms : conn;
+    if (!WinHttpSetTimeouts(q, conn, conn, t, recv)) goto failed;
+    DWORD ms = (DWORD)recv;
     if (!WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms)) goto failed;
     if (!WinHttpSendRequest(q, head[0] ? head : WINHTTP_NO_ADDITIONAL_HEADERS, head[0] ? (DWORD)-1L : 0, r->body,
                             (DWORD)r->body_len, (DWORD)r->body_len, 0)) {
