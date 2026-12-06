@@ -162,6 +162,16 @@ typedef struct request {
 #else
     int file;
 #endif
+    /* A body that's a file's, read as it's sent (CLX-546): the file's path, or NULL, and the file,
+     * open for reading in `src`. `body_len` is how long it was when the request started, and
+     * `upload_at` where libcurl reads it next. */
+    char* from_path;
+    cx_u64 upload_at;
+#ifdef _WIN32
+    HANDLE src;
+#else
+    int src;
+#endif
     int error;
     cx_i32 code;
     cx_u32 status;
@@ -338,10 +348,15 @@ static void stream_add(request* r, const void* p, size_t n) {
 static int file_open(request* r, cx_u32 status);
 static int body_take(request* r, const void* p, size_t n);
 static void file_end(request* r);
+#ifndef CX_IOS
+/* And a body sent from a file (CLX-546): `n` bytes of it from `at`. */
+static int source_read(request* r, cx_u64 at, void* p, size_t n);
+#endif
 
 static void request_free(request* r) {
     file_end(r);
     free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body), free(r->to_path);
+    free(r->from_path);
     free(r->raw.p), free(r->lines.p), free(r->reason.p), free(r->data.p), free(r->taken.p);
 #ifndef _WIN32
     if (r->stream) {
@@ -699,6 +714,9 @@ static cx_u64 read_by(request* r, cx_u64 deadline) {
 #ifndef WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED
 #define WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED 145
 #endif
+#ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+#define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
+#endif
 #ifndef ERROR_WINHTTP_HTTP_PROTOCOL_MISMATCH
 #define ERROR_WINHTTP_HTTP_PROTOCOL_MISMATCH (WINHTTP_ERROR_BASE + 190)
 #endif
@@ -870,6 +888,39 @@ static void win_times(request* r, HINTERNET q, LONGLONG t0) {
     }
 }
 
+/* Writes a body from a file after the request's head (CLX-546), in parts, each within what's left of
+ * the whole time: 0, -1 if WinHTTP failed, with its error in GetLastError, or what else went wrong. */
+static int win_write_file(request* r, HINTERNET q, ULONGLONG deadline) {
+    char* chunk = malloc(65536);
+    if (!chunk) cx_panic_capacity();
+    int e = 0;
+    for (cx_u64 at = 0; at < r->body_len && !e;) {
+        if (GetTickCount64() >= deadline) {
+            e = E_TIMEOUT;
+            break;
+        }
+        DWORD ms = left(deadline);
+        WinHttpSetOption(q, WINHTTP_OPTION_SEND_TIMEOUT, &ms, sizeof ms);
+        size_t n = r->body_len - at < 65536 ? (size_t)(r->body_len - at) : 65536;
+        if ((e = source_read(r, at, chunk, n)) != 0) break;
+        DWORD put = 0;
+        if (!WinHttpWriteData(q, chunk, (DWORD)n, &put)) e = -1;
+        else if (put == 0) e = E_PROTOCOL;
+        at += put;
+    }
+    free(chunk);
+    return e;
+}
+
+/* Whether the request, as WinHTTP will send it again, has a body: not once a redirect has made it a
+ * GET. */
+static int win_keeps_body(HINTERNET q) {
+    wchar_t verb[32] = {0};
+    DWORD size = sizeof verb - sizeof(wchar_t);
+    if (!WinHttpQueryHeaders(q, WINHTTP_QUERY_REQUEST_METHOD, WINHTTP_HEADER_NAME_BY_INDEX, verb, &size, WINHTTP_NO_HEADER_INDEX)) return 1;
+    return wcscmp(verb, L"GET") != 0 && wcscmp(verb, L"HEAD") != 0;
+}
+
 /* One try at the request, from `t0`, its start, requiring HTTP/2 if `require_h2`. Gives 1 if the
  * server doesn't take HTTP/2 and the request may have HTTP/1.1, to be made again. If `*opener`,
  * this request is opening the connection to that host, and says so once it's answered. */
@@ -933,15 +984,45 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     if (!WinHttpSetTimeouts(q, conn, conn, t, recv)) goto failed;
     DWORD ms = (DWORD)recv;
     if (!WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms)) goto failed;
-    if (!WinHttpSendRequest(q, head[0] ? head : WINHTTP_NO_ADDITIONAL_HEADERS, head[0] ? (DWORD)-1L : 0, r->body,
-                            (DWORD)r->body_len, (DWORD)r->body_len, 0)) {
-        goto failed;
+    /* A body from a file is written after the head, in parts (CLX-546), with its length given
+     * here, or over 4 GiB, which a DWORD can't hold, as a Content-Length header. */
+    int upload = r->from_path && r->body_len;
+    DWORD total = (DWORD)r->body_len;
+    if (upload && r->body_len > 0xFFFFFFFFull) {
+        char cl[48];
+        snprintf(cl, sizeof cl, "Content-Length: %llu", (unsigned long long)r->body_len);
+        wchar_t* wl = widen(cl);
+        BOOL added = WinHttpAddRequestHeaders(q, wl, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+        free(wl);
+        if (!added) goto failed;
+        total = WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH;
     }
-    r->connected = 1;
-    ms = read_left(r, deadline);
-    WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
-    WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
-    if (!WinHttpReceiveResponse(q, NULL)) goto failed;
+    for (cx_u32 sends = 0;; sends++) {
+        /* The head's lines are the handle's from the first send, so a second sends none again. */
+        int lines = head[0] && sends == 0;
+        int body = !upload || sends == 0 || win_keeps_body(q);
+        if (!WinHttpSendRequest(q, lines ? head : WINHTTP_NO_ADDITIONAL_HEADERS, lines ? (DWORD)-1L : 0,
+                                upload ? WINHTTP_NO_REQUEST_DATA : r->body, upload ? 0 : (DWORD)r->body_len, body ? total : 0, 0)) {
+            goto failed;
+        }
+        r->connected = 1;
+        if (upload && body) {
+            int w = win_write_file(r, q, deadline);
+            if (w < 0) goto failed;
+            if (w) {
+                r->error = w == E_TIMEOUT ? timed_out(r) : w;
+                goto done;
+            }
+        }
+        ms = read_left(r, deadline);
+        WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
+        WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
+        if (WinHttpReceiveResponse(q, NULL)) break;
+        /* WinHTTP doesn't hold a body written in parts, so a redirect that keeps it (307, 308) is
+         * ERROR_WINHTTP_RESEND_REQUEST: the request goes again, to where the redirect points, the
+         * file read from its start. One that makes it a GET (301, 302 or 303) sends no body. */
+        if (!upload || GetLastError() != ERROR_WINHTTP_RESEND_REQUEST || sends >= r->follow) goto failed;
+    }
     if (*opener) {
         host_release(*opener, 1);
         *opener = NULL;
@@ -1303,8 +1384,24 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     int to_get = (code == 303 && !r->is_head) || ((code == 301 || code == 302) && post);
     NSMutableURLRequest* q = [[next mutableCopy] autorelease];
     q.HTTPMethod = to_get ? @"GET" : [NSString stringWithUTF8String:r->method];
-    q.HTTPBody = to_get || !r->with_body ? nil : [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
+    if (r->from_path) {
+        /* An upload task doesn't send its file again after a redirect, so a request that keeps its
+         * body (307, 308) reads it from the start as a stream, with its Content-Length so it isn't
+         * sent chunked, and a GET has none (CLX-546). */
+        q.HTTPBody = nil;
+        q.HTTPBodyStream = to_get ? nil : [NSInputStream inputStreamWithFileAtPath:[NSString stringWithUTF8String:r->from_path]];
+        [q setValue:to_get ? nil : [NSString stringWithFormat:@"%llu", (unsigned long long)r->body_len] forHTTPHeaderField:@"Content-Length"];
+    } else {
+        q.HTTPBody = to_get || !r->with_body ? nil : [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
+    }
     done(q);
+}
+
+/* A body from a file read again from its start, when URLSession has to send a stream's body once
+ * more, as on a connection that closed before it took it (CLX-546). */
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task needNewBodyStream:(void (^)(NSInputStream*))done {
+    request* r = task_request(task);
+    done(r && r->from_path ? [NSInputStream inputStreamWithFileAtPath:[NSString stringWithUTF8String:r->from_path]] : nil);
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics*)metrics {
@@ -1398,7 +1495,7 @@ static int transfer(request* r) {
          * included, so it's the read limit; there's no connect limit of its own (CLX-502). */
         q.timeoutInterval = r->read_ms ? r->read_ms / 1000.0 : 24 * 3600;
         q.HTTPShouldHandleCookies = NO;
-        if (r->with_body) q.HTTPBody = [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
+        if (r->with_body && !r->from_path) q.HTTPBody = [NSData dataWithBytes:r->body ? (const void*)r->body : "" length:r->body_len];
         for (char* line = r->head; *line;) {
             char* next = strstr(line, "\r\n");
             if (!next) break;
@@ -1414,7 +1511,12 @@ static int transfer(request* r) {
         }
         if (!has_header(r->head, "user-agent")) [q setValue:@"Calx" forHTTPHeaderField:@"User-Agent"];
         if (!has_header(r->head, "accept-encoding")) [q setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-        NSURLSessionDataTask* task = [http_session dataTaskWithRequest:q];
+        /* A body from a file is an upload task's, which URLSession reads from the file as it sends
+         * it, with its Content-Length (CLX-546). The task is a data task too, so the delegate
+         * takes its response as any other's. */
+        NSURLSessionDataTask* task =
+            r->from_path ? [http_session uploadTaskWithRequest:q fromFile:[NSURL fileURLWithPath:[NSString stringWithUTF8String:r->from_path]]]
+                         : [http_session dataTaskWithRequest:q];
         cx_u32 timeout_ms = r->timeout_ms;
         if (r->stream) r->task = [task retain];
         [http_queue addOperationWithBlock:^{
@@ -1447,7 +1549,8 @@ enum {
     O_HTTPHEADER = 10023, O_HEADERDATA = 10029, O_CUSTOMREQUEST = 10036, O_PRIVATE = 10103, O_WRITEFUNCTION = 20011,
     O_HEADERFUNCTION = 20079, O_NOBODY = 44, O_POST = 47, O_FOLLOWLOCATION = 52, O_MAXREDIRS = 68, O_HTTPGET = 80,
     O_HTTP_VERSION = 84, O_NOSIGNAL = 99, O_TIMEOUT_MS = 155, O_CONNECTTIMEOUT_MS = 156, O_POSTREDIR = 161, O_PROTOCOLS = 181,
-    O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237,
+    O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237, O_READDATA = 10009, O_READFUNCTION = 20012, O_SEEKFUNCTION = 20167,
+    O_SEEKDATA = 10168,
     O_POSTFIELDSIZE_LARGE = 30120, M_PIPELINING = 3,
     I_RESPONSE_CODE = 0x200002, I_NUM_CONNECTS = 0x200000 + 26, I_PRIVATE = 0x100000 + 21,
     I_PRETRANSFER_T = 0x600000 + 53, I_PRETRANSFER = 0x300000 + 6, I_SIZE_UPLOAD_T = 0x600000 + 7,
@@ -1672,6 +1775,33 @@ static size_t on_body(char* p, size_t size, size_t n, void* user) {
     return k;
 }
 
+/* CURL_READFUNC_ABORT; CURL_SEEKFUNC_OK and _CANTSEEK. */
+enum { READ_ABORT = 0x10000000, SEEK_OK = 0, SEEK_CANT = 2 };
+
+/* Some of a body from a file, as libcurl sends it (CLX-546). */
+static size_t on_read(char* p, size_t size, size_t n, void* user) {
+    request* r = user;
+    size_t k = size * n;
+    if (k > r->body_len - r->upload_at) k = (size_t)(r->body_len - r->upload_at);
+    if (!k) return 0;
+    int e = source_read(r, r->upload_at, p, k);
+    if (e) {
+        r->error = e;
+        return READ_ABORT;
+    }
+    r->upload_at += k;
+    return k;
+}
+
+/* Where libcurl reads the file next: from the start, to send it again after a redirect that keeps
+ * the body (307 or 308). */
+static int on_seek(void* user, long long offset, int origin) {
+    request* r = user;
+    if (origin != SEEK_SET || offset < 0 || (cx_u64)offset > r->body_len) return SEEK_CANT;
+    r->upload_at = (cx_u64)offset;
+    return SEEK_OK;
+}
+
 static size_t on_header(char* p, size_t size, size_t n, void* user) {
     request* r = user;
     size_t k = size * n;
@@ -1764,7 +1894,15 @@ static void* curl_begin(request* r) {
     } else if (r->with_body) {
         curl.easy_setopt(h, O_POST, 1L);
         curl.easy_setopt(h, O_POSTFIELDSIZE_LARGE, (long long)r->body_len);
-        curl.easy_setopt(h, O_POSTFIELDS, r->body ? (const char*)r->body : "");
+        if (r->from_path) {
+            /* Read from the file as it's sent, with its length as the Content-Length (CLX-546). */
+            curl.easy_setopt(h, O_READFUNCTION, on_read);
+            curl.easy_setopt(h, O_READDATA, r);
+            curl.easy_setopt(h, O_SEEKFUNCTION, on_seek);
+            curl.easy_setopt(h, O_SEEKDATA, r);
+        } else {
+            curl.easy_setopt(h, O_POSTFIELDS, r->body ? (const char*)r->body : "");
+        }
     } else {
         curl.easy_setopt(h, O_HTTPGET, 1L);
     }
@@ -2398,7 +2536,19 @@ static int run_local_on(request* r, lconn* c, cx_u64 deadline, cx_u64 t0) {
     if (!ok) cx_panic_capacity();
     int e = l_write_all(c, q.p, q.len, deadline);
     free(q.p);
-    if (!e && r->body_len) e = l_write_all(c, (const char*)r->body, r->body_len, deadline);
+    if (!e && r->body_len && r->from_path) {
+        /* From the file, in parts, as it's read (CLX-546). */
+        char* chunk = malloc(65536);
+        if (!chunk) cx_panic_capacity();
+        for (cx_u64 at = 0; at < r->body_len && !e; at += 65536) {
+            size_t n = r->body_len - at < 65536 ? (size_t)(r->body_len - at) : 65536;
+            e = source_read(r, at, chunk, n);
+            if (!e) e = l_write_all(c, chunk, n, deadline);
+        }
+        free(chunk);
+    } else if (!e && r->body_len) {
+        e = l_write_all(c, (const char*)r->body, r->body_len, deadline);
+    }
     if (e) return e;
     /* The head, after any 1xx ones. */
     lread* b = malloc(sizeof *b);
@@ -2667,8 +2817,99 @@ static int body_take(request* r, const void* p, size_t n) {
     return 0;
 }
 
-/* Ends a download: a 200 or 206 with no body makes its file too, and the file is closed. */
+/* --- request bodies from a file (CLX-546) -------------------------------------------------- *
+ *
+ * A request whose body is a file's, read as it's sent rather than held in memory. The file is
+ * opened as the request starts, on the program's thread, so one that's missing or can't be read
+ * fails the request with E_FILE before anything is sent, and its length then is the body's
+ * Content-Length. It's read by offset, so a redirect that keeps the body (307, 308) reads it again
+ * from the start. A file that has got shorter since fails the request with E_FILE and code 0. */
+
+static int source_open(request* r, const cx_u8* path, cx_usize len) {
+    r->from_path = dup_text((const char*)path, len);
+#ifdef _WIN32
+    wchar_t* w = widen(r->from_path);
+    HANDLE f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(w);
+    LARGE_INTEGER size;
+    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size)) {
+        r->code = (cx_i32)GetLastError();
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        return E_FILE;
+    }
+    r->src = f;
+    r->body_len = (size_t)size.QuadPart;
+#else
+    /* Not waiting on a FIFO, which isn't a file to send. */
+    int f = open(r->from_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat s;
+    if (f < 0 || fstat(f, &s) != 0) {
+        r->code = errno;
+        if (f >= 0) close(f);
+        return E_FILE;
+    }
+    if (!S_ISREG(s.st_mode)) {
+        r->code = S_ISDIR(s.st_mode) ? EISDIR : EINVAL;
+        close(f);
+        return E_FILE;
+    }
+    r->src = f;
+    r->body_len = (size_t)s.st_size;
+#endif
+    return 0;
+}
+
+#ifndef CX_IOS
+static int source_read(request* r, cx_u64 at, void* p, size_t n) {
+    char* to = p;
+    while (n) {
+#ifdef _WIN32
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        ov.Offset = (DWORD)at;
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD got = 0;
+        if (!ReadFile(r->src, to, n > 0x40000000 ? 0x40000000 : (DWORD)n, &got, &ov)) {
+            DWORD e = GetLastError();
+            if (e != ERROR_HANDLE_EOF) {
+                r->code = (cx_i32)e;
+                return E_FILE;
+            }
+            got = 0;
+        }
+#else
+        ssize_t got = pread(r->src, to, n, (off_t)at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) {
+            r->code = errno;
+            return E_FILE;
+        }
+#endif
+        if (got == 0) {
+            r->code = 0;
+            return E_FILE;
+        }
+        to += got, at += (cx_u64)got, n -= (size_t)got;
+    }
+    return 0;
+}
+#endif
+
+static void source_close(request* r) {
+#ifdef _WIN32
+    if (r->src != INVALID_HANDLE_VALUE) CloseHandle(r->src);
+    r->src = INVALID_HANDLE_VALUE;
+#else
+    if (r->src >= 0) close(r->src);
+    r->src = -1;
+#endif
+}
+
+/* Ends a download: a 200 or 206 with no body makes its file too, and the file is closed. A body
+ * sent from a file is done with too. */
 static void file_end(request* r) {
+    source_close(r);
     if (!r->to_path) return;
     if (!r->error && !r->file_state) r->error = file_open(r, r->status);
     if (r->file_state == 1) {
@@ -2715,14 +2956,17 @@ static void* thread_main(void* p) {
  * Range (CLX-356). */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                    cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, const cx_u8* to_path, cx_usize to_len, int resume) {
+                    cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, const cx_u8* to_path, cx_usize to_len, int resume,
+                    const cx_u8* from_path, cx_usize from_len) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
 #ifdef _WIN32
     r->file = INVALID_HANDLE_VALUE;
+    r->src = INVALID_HANDLE_VALUE;
 #else
     r->file = -1;
+    r->src = -1;
 #endif
     r->stream = stream;
     if (stream) stream_init(r);
@@ -2758,6 +3002,14 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
         memcpy(r->body, body, body_len);
     }
     r->body_len = body_len;
+    if (from_path) {
+        /* Before anything is sent, so a file that can't be read is the request's error. */
+        r->error = source_open(r, from_path, from_len);
+        if (r->error) {
+            r->state = 1;
+            return table_add(&requests, r);
+        }
+    }
     if (!parse_url(r, (const char*)url, url_len)) {
         r->error = E_BAD_URL;
     } else if (r->local) {
@@ -2819,7 +3071,7 @@ cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url,
                      cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
                      cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
     return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow, connect_ms,
-                 read_ms, NULL, 0, 0);
+                 read_ms, NULL, 0, 0, NULL, 0);
 }
 
 /* Starts a GET whose body goes to the file at `path` as it comes, from where the file ends with
@@ -2827,7 +3079,15 @@ cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url,
 cx_u64 cx_http_download(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path, cx_usize path_len,
                         cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
     return begin(0, (const cx_u8*)"GET", 3, url, url_len, head, head_len, NULL, 0, timeout_ms, (cx_usize)-1, version, follow, connect_ms,
-                 read_ms, path, path_len, resume != 0);
+                 read_ms, path, path_len, resume != 0, NULL, 0);
+}
+
+/* Starts a request with `method` whose body is the file at `path`, read as it's sent (CLX-546). */
+cx_u64 cx_http_upload(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len,
+                      const cx_u8* path, cx_usize path_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version, cx_u32 follow,
+                      cx_u32 connect_ms, cx_u32 read_ms) {
+    return begin(0, method, method_len, url, url_len, head, head_len, NULL, 0, timeout_ms, limit, version, follow, connect_ms, read_ms,
+                 NULL, 0, 0, path, path_len);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -2838,7 +3098,7 @@ cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, 
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow,
                     cx_u32 connect_ms) {
     return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow,
-                 connect_ms, 0, NULL, 0, 0);
+                 connect_ms, 0, NULL, 0, 0, NULL, 0);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it

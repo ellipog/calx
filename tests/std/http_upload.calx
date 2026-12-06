@@ -1,0 +1,110 @@
+// std.http's request bodies from a file (CLX-546), against a server in the same program, over TCP
+// and a local socket: a file of a few MB sent whole, by POST and PUT, with its Content-Length; a
+// 307 and a 308 that send it again; a 303 that makes the request a GET with no body; an empty
+// file; and a file that's missing or a folder, which fails before anything is sent. On iOS, where
+// an upload is URLSession's from the file, there are no local sockets to reach, so that part prints
+// what it prints elsewhere.
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{remove_dir_all, temp_dir, write}
+import std.hash.{sha256}
+import std.http.{Header, Request, post_file, put_file}
+import std.http.server.{Response, Server}
+
+const SIZE: usize = 3 * 1024 * 1024 + 123
+
+fn content() -> List<u8> {
+    var out = List<u8>()
+    out.reserve(SIZE)
+    for i in 0..SIZE {
+        out.push(u8.wrap(i * 7 + i / 251))
+    }
+    return out
+}
+
+// Serves until `r` finishes, redirecting `/307`, `/308` and `/303` to `/got` with that status,
+// and answering `/got` with the method, Content-Length and the SHA-256 of the body it got. Gives
+// the status and body, or the error, and how many requests came.
+fn run(s: mut Server, r: mut Request) -> String {
+    var came = 0
+    while not r.done() {
+        let req = s.next(10) else continue
+        came += 1
+        if req.path == "/307" or req.path == "/308" or req.path == "/303" {
+            let status = u16.parse(req.path[1..]) ?? 302
+            s.respond(req, Response.redirect("/got", status))
+            continue
+        }
+        let length = req.header("Content-Length") ?? "none"
+        let kind = req.header("Content-Type") ?? "none"
+        s.respond(req, Response.text("{req.method} length={length} type={kind} sha256={hex(sha256(req.body.copy()))}"))
+    }
+    return match r.wait() {
+        ok(resp) => "{resp.status} {String.from_utf8(resp.body) ?? "bad"} requests={came}",
+        err(e) => "{e} requests={came}",
+    }
+}
+
+fn main() {
+    let whole = content()
+    let want = hex(sha256(whole.copy()))
+    var s = Server.listen(0)!
+    s.log = false
+    let base = "http://127.0.0.1:{s.port}"
+    let dir = temp_dir()!
+    let path = "{dir}/upload.bin"
+    write(path.copy(), whole.copy())!
+    let kind: List<Header> = [Header { name: "Content-Type", value: "application/octet-stream" }]
+
+    // The file, sent whole, with its length.
+    var r = post_file("{base}/got", kind.copy(), path.copy(), 30000, 1 << 20)
+    var said = run(mut s, mut r)
+    println("{said.contains("POST length={SIZE} type=application/octet-stream sha256={want}")} {said.starts_with("200 ")}")    // out: true true
+
+    r = put_file("{base}/got", kind.copy(), path.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.contains("PUT length={SIZE} ")} {said.contains(want)}")    // out: true true
+
+    // A 307 and a 308 keep the method and body, so the file is sent again from its start.
+    r = post_file("{base}/307", kind.copy(), path.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.contains("POST length={SIZE} ")} {said.contains(want)} {said.ends_with("requests=2")}")    // out: true true true
+    r = put_file("{base}/308", kind.copy(), path.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.contains("PUT length={SIZE} ")} {said.contains(want)} {said.ends_with("requests=2")}")    // out: true true true
+
+    // A 303 makes it a GET, which sends no body.
+    r = post_file("{base}/303", kind.copy(), path.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.contains("GET length=none ")} {said.contains(hex(sha256(List<u8>())))}")    // out: true true
+
+    // An empty file is an empty body, with its Content-Length 0.
+    let empty = "{dir}/empty.bin"
+    write(empty.copy(), List<u8>())!
+    r = post_file("{base}/got", [], empty.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.contains("POST length=0 ")}")    // out: true
+
+    // A file that's missing, or a folder, fails before anything is sent.
+    r = post_file("{base}/got", [], "{dir}/missing.bin", 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.starts_with("can't read or write the file: system error ")} {said.ends_with("requests=0")}")    // out: true true
+    r = post_file("{base}/got", [], dir.copy(), 30000, 1 << 20)
+    said = run(mut s, mut r)
+    println("{said.starts_with("can't read or write the file: system error ")} {said.ends_with("requests=0")}")    // out: true true
+
+    // The same over a local socket.
+    if os() == "ios" {
+        println("true true")
+    } else {
+        var local = Server.listen_local("http-upload-{s.port}")!
+        local.log = false
+        r = post_file("{local.url()}got", kind.copy(), path.copy(), 30000, 1 << 20)
+        said = run(mut local, mut r)
+        println("{said.contains("POST length={SIZE} ")} {said.contains(want)}")    // out: true true
+        local.shutdown(0)
+    }
+
+    s.shutdown(0)
+    remove_dir_all(dir)!
+}

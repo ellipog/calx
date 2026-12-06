@@ -37,6 +37,7 @@ extern "C" {
     fn cx_http_wake_on(h: u64, hooks: usize, net: u64)
     fn cx_http_open(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, version: u32, follow: u32, connect_ms: u32) -> u64
     fn cx_http_download(url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, resume: u32, timeout_ms: u32, version: u32, follow: u32, connect_ms: u32, read_ms: u32) -> u64
+    fn cx_http_upload(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, timeout_ms: u32, limit: usize, version: u32, follow: u32, connect_ms: u32, read_ms: u32) -> u64
     fn cx_http_stream_head(h: u64) -> i32
     fn cx_http_stream_read(h: u64, timeout_ms: i64) -> i32
     fn cx_http_stream_ready(h: u64) -> bool
@@ -81,8 +82,9 @@ pub enum Error {
     Unavailable
     /// Something else, with the system's error code: libcurl's on Linux, `NSURLError`'s on iOS.
     Os(i32)
-    /// A download's file couldn't be opened or written, with the system's error code: `errno`, or
-    /// `GetLastError` on Windows (CLX-356).
+    /// A download's file couldn't be opened or written, or an upload's opened or read, with the
+    /// system's error code: `errno`, or `GetLastError` on Windows (CLX-356, CLX-546). 0 is an
+    /// upload's file that got shorter while it was sent.
     File(i32)
 }
 
@@ -101,7 +103,7 @@ impl Display for Error {
             TooLong => print("the body is longer than the limit"),
             Unavailable => print("there's no HTTP client on this system for the request; on Linux, install libcurl"),
             Os(code) => print("system error {code}"),
-            File(code) => print("can't write the file: system error {code}"),
+            File(code) => print("can't read or write the file: system error {code}"),
         }
     }
 }
@@ -753,6 +755,42 @@ pub fn put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, 
 @track_caller
 pub fn patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
     return start(String("PATCH"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+}
+
+@track_caller
+fn upload(method: String, url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version, redirects: u32, connect_timeout_ms: u32, read_timeout_ms: u32) -> Request {
+    if timeout_ms == 0 {
+        panic("a request's timeout is at least 1 ms")
+    }
+    for i in 0..path.len() {
+        if path.byte_at(i) == 0 {
+            panic("a file's path has a zero byte")
+        }
+    }
+    let lines = header_lines(headers)
+    let h = unsafe { cx_http_upload(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), path.as_ptr(), path.len(), timeout_ms, limit, version_number(version), redirects, connect_timeout_ms, read_timeout_ms) }
+    return Request { handle: h }
+}
+
+/// Starts a POST to `url` whose body is the file at `path`, read as it's sent rather than held in
+/// memory, with the file's length as its Content-Length, as Python's `requests.post(url,
+/// data=open(path, "rb"))` sends it (CLX-546). The response is as `post` gives it, its body at
+/// most `limit` bytes. Give a Content-Type header for the file.
+///
+/// The file is opened as the request starts, so one that's missing or can't be read fails it with
+/// `File` before anything is sent. A redirect that keeps the body, a 307 or 308, sends the file
+/// again from its start, and one that makes the request a GET sends none. The file shouldn't
+/// change while it's sent: one that gets shorter fails with `File(0)`, and one that gets longer is
+/// sent as long as it was. Panics as `post` does.
+@track_caller
+pub fn post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
+    return upload(String("POST"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+}
+
+/// Starts a PUT to `url` whose body is the file at `path`, as `post_file` does.
+@track_caller
+pub fn put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
+    return upload(String("PUT"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
 }
 
 /// Starts a DELETE of `url`, with an empty body, as `get` does. `request("DELETE", ...)` sends one
