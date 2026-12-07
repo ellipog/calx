@@ -1525,6 +1525,30 @@ CX_FN(cx_i32, cx_sqlite_autocommit, (cx_i64 h));
 CX_FN(cx_usize, cx_sqlite_version_len, (void));
 CX_FN(void, cx_sqlite_version_copy, (cx_u8* out));
 
+/* Opus, in calx_opus.c over runtime/opus's libopus, behind std.opus (CLX-575). A decoder's or
+ * encoder's state is `cx_opus_dec_size` or `cx_opus_enc_size` bytes std.opus holds, set up in
+ * place by `cx_opus_dec_init` and `cx_opus_enc_init`. Each gives libopus's codes: a count, or a
+ * negative OPUS_ error. `_set` and `_get` are libopus's controls that take or give one int. */
+CX_FN(cx_usize, cx_opus_dec_size, (cx_i32 channels));
+CX_FN(cx_i32, cx_opus_dec_init, (cx_u8* st, cx_i32 rate, cx_i32 channels));
+CX_FN(cx_i32, cx_opus_decode, (cx_u8* st, const cx_u8* data, cx_i32 n, cx_i16* out, cx_i32 frame_max, cx_i32 fec));
+CX_FN(void, cx_opus_dec_reset, (cx_u8* st));
+CX_FN(cx_u32, cx_opus_dec_range, (const cx_u8* st));
+CX_FN(cx_i32, cx_opus_dec_set, (cx_u8* st, cx_i32 request, cx_i32 value));
+CX_FN(cx_i32, cx_opus_dec_get, (const cx_u8* st, cx_i32 request, cx_i32* value));
+CX_FN(cx_usize, cx_opus_enc_size, (cx_i32 channels));
+CX_FN(cx_i32, cx_opus_enc_init, (cx_u8* st, cx_i32 rate, cx_i32 channels, cx_i32 application));
+CX_FN(cx_i32, cx_opus_encode, (cx_u8* st, const cx_i16* pcm, cx_i32 frame, cx_u8* out, cx_i32 cap));
+CX_FN(cx_i32, cx_opus_enc_set, (cx_u8* st, cx_i32 request, cx_i32 value));
+CX_FN(cx_i32, cx_opus_enc_get, (const cx_u8* st, cx_i32 request, cx_i32* value));
+CX_FN(cx_u32, cx_opus_enc_range, (const cx_u8* st));
+CX_FN(void, cx_opus_enc_reset, (cx_u8* st));
+CX_FN(cx_i32, cx_opus_packet_samples, (const cx_u8* data, cx_i32 n, cx_i32 rate));
+CX_FN(cx_i32, cx_opus_packet_frames, (const cx_u8* data, cx_i32 n));
+CX_FN(cx_i32, cx_opus_packet_bandwidth, (const cx_u8* data));
+CX_FN(cx_usize, cx_opus_version_len, (void));
+CX_FN(void, cx_opus_version_copy, (cx_u8* out));
+
 /* Files and directories, in calx_fs.c, behind std.fs. A handle is an `cx_i64`, negative when
  * opening failed; a function that fails returns 0 or a negative number and leaves why for
  * `cx_fs_error_kind` and `cx_fs_error_code`, and one that makes text or a list leaves it for

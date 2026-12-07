@@ -1,0 +1,95 @@
+// std.ogg (CLX-575): Ogg pages read and written with their CRCs, and the packets they carry put
+// back together, as libogg does. opus/voice.opus is a file ffmpeg's libopus encoder wrote.
+
+import std.ogg.{Page, Writer, crc, is_ogg, packets, packets_of, pages}
+
+const VOICE: [u8; 6124] = embed("opus/voice.opus")
+
+// A page's flags, granule and segments, as one line.
+fn show(p: Page) -> String {
+    var flags = String()
+    if p.first {
+        flags.push_str("first ")
+    }
+    if p.continued {
+        flags.push_str("continued ")
+    }
+    if p.last {
+        flags.push_str("last ")
+    }
+    return "{p.sequence} {flags}{p.granule} {p.lacing.len()} {p.body.len()}"
+}
+
+fn filled(n: usize, v: u8) -> List<u8> {
+    return [v; n]
+}
+
+fn main() {
+    // CRC-32 with 0x04c11db7, most significant bit first, from 0 and not inverted: CRC-32/CKSUM
+    // without its final inversion, whose check value for "123456789" is 0x765e7680.
+    println("{crc(String("123456789").to_bytes()) ^ 0xffffffff == 0x765e7680} {crc([])}")    // out: true 0
+
+    // ffmpeg's file: OpusHead and OpusTags on pages of their own, then the audio, the last page
+    // ending the stream.
+    let vp = pages(VOICE[..])!
+    println("{is_ogg(VOICE[..])} {vp.len()} {show(vp[0])} | {show(vp[1])} | {show(vp[vp.len() - 1])}")    // out: true 4 0 first 0 1 19 | 1 0 1 60 | 3 last 72312 26 2242
+    let vk = packets(VOICE[..])!
+    println("{vk.len()} {vk[0].first} {vk[1].granule} {vk[2].granule} {vk[vk.len() - 1].granule} {vk[vk.len() - 1].last}")    // out: 78 true 0 -1 72312 true
+
+    // Packets of every awkward size: none, exactly 255, which ends with a segment of 0, and
+    // 70,000, which goes on over 275 segments, so onto the next page. A page's granule is that of
+    // the last packet that ends on it, and a packet that isn't the last to end on its page has
+    // none.
+    var w = Writer.new(1234)
+    w.add([1u8, 2, 3], 0)
+    w.flush()
+    w.add([], 10)
+    w.add(filled(255, 7), 20)
+    w.add(filled(70000, 9), 30)
+    w.add([4u8], 40, true)
+    let bytes = w.finish()
+    let ps = pages(bytes)!
+    for p in ps {
+        println(show(p))
+    }
+    // out: 0 first 0 1 3
+    // out: 1 20 255 64515
+    // out: 2 continued last 40 24 5741
+    let ks = packets(bytes)!
+    var lens: List<usize> = []
+    for k in ks {
+        lens.push(k.data.len())
+    }
+    println("{lens} {ks[3].data == filled(70000, 9)} {ks[2].granule} {ks[3].granule} {ks[4].last} {ks[4].serial}")    // out: [3, 0, 255, 70000, 1] true 20 -1 true 1234
+
+    // `take` gives the pages as they're done, so the bytes can go to a file a piece at a time.
+    var s = Writer.new(7)
+    var streamed: List<u8> = []
+    for i in 0..600 {
+        s.add([u8.wrap(i)], i64(i))
+        streamed.extend(s.take())
+    }
+    streamed.extend(s.finish())
+    let sp = pages(streamed)!
+    println("{sp.len()} {sp[0].lacing.len()} {sp[0].granule} {sp[2].lacing.len()} {sp[2].granule} {packets(streamed)!.len()}")    // out: 3 255 254 90 599 600
+
+    // A page whose CRC is wrong is passed over, as libogg does: the packets on it are lost, and
+    // so is the rest of the one it started, on the next page.
+    var broken = bytes.copy()
+    broken[400] ^= 1
+    let bk = packets(broken)!
+    println("{pages(broken)!.len()} {bk.len()} {bk[0].data.len()} {bk[1].data.len()}")    // out: 2 2 3 1
+
+    // A page cut off by the end is left out.
+    println("{pages(bytes[0..bytes.len() - 1])!.len()} {packets_of(ps[0..2]).len()}")    // out: 2 3
+
+    // Bytes that aren't Ogg.
+    match pages(String("RIFF....WAVE").to_bytes()) {
+        ok(p) => println("{p.len()} pages"),
+        err(e) => println(e),    // out: it doesn't start with OggS, so it isn't an Ogg file
+    }
+    match pages(bytes[0..20]) {
+        ok(p) => println("{p.len()} pages"),
+        err(e) => println(e),    // out: its first page is broken or cut short
+    }
+}

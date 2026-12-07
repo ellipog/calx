@@ -145,6 +145,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 71. [std.crypto.pkcs12](std/crypto-pkcs12.md): PKCS #12 files, `.p12` and `.pfx`, read with their password as Java's keystore and Python's `cryptography` read them: each private key as PKCS#8 with its certificate chain, under PBES2 with AES or triple DES, or the legacy triple DES, RC2 and RC4
 72. [std.crypto.hpke](std/crypto-hpke.md): hybrid public key encryption (RFC 9180), messages sealed to a public key as MLS seals its secrets, with DHKEM over P-256 or X25519, HKDF-SHA256, -SHA384 or -SHA512, and AES-GCM or ChaCha20-Poly1305, in every mode, and secrets exported from its contexts
 73. [std.crypto.mls](std/crypto-mls.md): Messaging Layer Security (RFC 9420), the group key agreement Discord's DAVE is built on: key packages, joining from a Welcome, proposals and commits that add, update and remove members, external senders, the ratchet tree, private messages, and secrets exported from each epoch, in cipher suites 1, 2 and 3
+74. [std.opus](std/opus.md): the Opus codec, as Python's `opuslib` gives it, with libopus built in: packets decoded and encoded in SILK, CELT and hybrid, packet-loss concealment and in-band FEC, and Ogg Opus files, voice notes and recordings, read and written, a packet at a time too
+75. [std.ogg](std/ogg.md): Ogg files, the container of Opus, Vorbis and FLAC: pages read and written with their CRCs, and the packets they carry put back together, as libogg does it
 
 ### Java compatibility
 

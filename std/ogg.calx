@@ -1,0 +1,344 @@
+/// Ogg files, the container Opus, Vorbis and FLAC are kept in: pages read and written with their
+/// CRCs as libogg reads and writes them, and the packets they carry (CLX-575). [std.opus](opus.md)
+/// reads and writes Ogg Opus files on it.
+module std.ogg
+
+import std.bytes.{put_u32_le, u32_le, u64_le}
+
+/// One page: a piece of one logical stream, with up to 255 segments of its packets.
+pub struct Page {
+    /// The logical stream it belongs to, which every page of that stream has.
+    pub serial: u32
+    /// Its number in its stream, from 0, which shows a page that's missing.
+    pub sequence: u32
+    /// Where its stream is after the last packet that ends on it, in units its codec sets: Opus
+    /// counts samples at 48 kHz. -1 when no packet ends on it.
+    pub granule: i64
+    /// Whether it starts its stream, the first page of it.
+    pub first: bool
+    /// Whether it ends its stream, the last page of it.
+    pub last: bool
+    /// Whether its first segment goes on with a packet that started on the page before.
+    pub continued: bool
+    /// Each segment's length: a packet is the segments up to and including one shorter than 255.
+    pub lacing: List<u8>
+    /// The segments, one after another.
+    pub body: List<u8>
+}
+
+/// A packet, put back together from the pages it was on.
+pub struct Packet {
+    /// The logical stream it belongs to.
+    pub serial: u32
+    pub data: List<u8>
+    /// The page's granule position, if this is the last packet that ends on its page, or -1.
+    pub granule: i64
+    /// Whether it's the first packet of its stream.
+    pub first: bool
+    /// Whether it's the last packet of its stream: the last to end on the page that ends it.
+    pub last: bool
+}
+
+// Header flags.
+const CONTINUED: u8 = 1
+const FIRST: u8 = 2
+const LAST: u8 = 4
+
+// Ogg's CRC: CRC-32 with the polynomial 0x04c11db7, most significant bit first, starting from 0
+// and not inverted at the end, one entry a byte.
+fn crc_table() -> List<u32> {
+    var t: List<u32> = []
+    t.reserve(256)
+    for i in 0u32..256 {
+        var r = i << 24
+        for _ in 0..8 {
+            r = if r & 0x80000000 != 0 { (r << 1) ^ 0x04c11db7 } else { r << 1 }
+        }
+        t.push(r)
+    }
+    return t
+}
+
+fn crc_with(t: List<u32>, bytes: List<u8>, from: usize, to: usize, start: u32) -> u32 {
+    var c = start
+    for i in from..to {
+        c = (c << 8) ^ t[usize((c >> 24) ^ u32(bytes[i]))]
+    }
+    return c
+}
+
+/// The CRC Ogg checks a page with: CRC-32 with the polynomial 0x04c11db7, most significant bit
+/// first, from 0 and not inverted. A page's is of the whole page with its own four CRC bytes as
+/// zeros.
+pub fn crc(bytes: List<u8>) -> u32 {
+    return crc_with(crc_table(), bytes, 0, bytes.len(), 0)
+}
+
+/// Whether the bytes start as an Ogg file does: `OggS`.
+pub fn is_ogg(bytes: List<u8>) -> bool {
+    return bytes.len() >= 4 and bytes[0] == 79 and bytes[1] == 103 and bytes[2] == 103 and bytes[3] == 83
+}
+
+// Whether a whole page with a good CRC starts at `at`, and if so where it ends.
+fn page_at(t: List<u32>, bytes: List<u8>, at: usize) -> usize? {
+    if bytes.len() - at < 27 or bytes[at] != 79 or bytes[at + 1] != 103 or bytes[at + 2] != 103 or bytes[at + 3] != 83 or bytes[at + 4] != 0 {
+        return none
+    }
+    let n = usize(bytes[at + 26])
+    if bytes.len() - at < 27 + n {
+        return none
+    }
+    var size = 27 + n
+    for i in 0..n {
+        size += usize(bytes[at + 27 + i])
+    }
+    if bytes.len() - at < size {
+        return none
+    }
+    var c = crc_with(t, bytes, at, at + 22, 0)
+    c = crc_with(t, [0u8, 0, 0, 0], 0, 4, c)
+    c = crc_with(t, bytes, at + 26, at + size, c)
+    if c != u32_le(bytes, at + 22) {
+        return none
+    }
+    return some(at + size)
+}
+
+/// The pages in the bytes, read as libogg's `ogg_sync_pageout` finds them: each where `OggS`
+/// starts a page whose CRC is right, past anything between them, such as a page that's broken.
+/// A page cut off by the end of the bytes is left out. Fails if the bytes don't start with a
+/// page, so they aren't an Ogg file.
+pub fn pages(bytes: List<u8>) -> List<Page> ! String {
+    let t = crc_table()
+    var out: List<Page> = []
+    var at: usize = 0
+    if page_at(t, bytes, 0) == none {
+        fail if is_ogg(bytes) { "its first page is broken or cut short" } else { "it doesn't start with OggS, so it isn't an Ogg file" }
+    }
+    while at < bytes.len() {
+        match page_at(t, bytes, at) {
+            some(end) => {
+                let flags = bytes[at + 5]
+                let n = usize(bytes[at + 26])
+                out.push(Page {
+                    serial: u32_le(bytes, at + 14),
+                    sequence: u32_le(bytes, at + 18),
+                    granule: i64.wrap(u64_le(bytes, at + 6)),
+                    first: flags & FIRST != 0,
+                    last: flags & LAST != 0,
+                    continued: flags & CONTINUED != 0,
+                    lacing: bytes[at + 27..at + 27 + n],
+                    body: bytes[at + 27 + n..end],
+                })
+                at = end
+            },
+            none => {
+                // On to the next place a page could start.
+                at += 1
+                while at < bytes.len() and bytes[at] != 79 {
+                    at += 1
+                }
+            },
+        }
+    }
+    return out
+}
+
+// A stream's packet that the pages so far have only part of, and the page number expected next.
+struct Partial {
+    serial: u32
+    data: List<u8>
+    started: bool
+    next: u32
+    // Whether it's the stream's first packet.
+    first: bool
+}
+
+/// The packets in the bytes, each stream's put back together from its pages as libogg's
+/// `ogg_stream_packetout` does, in the order they end. Where a page of a stream is missing, the
+/// packet it was part of is left out. Fails as `pages` does.
+pub fn packets(bytes: List<u8>) -> List<Packet> ! String {
+    let all = try pages(bytes)
+    return packets_of(all)
+}
+
+/// The packets the pages carry, put back together as `packets` does.
+pub fn packets_of(list: List<Page>) -> List<Packet> {
+    var out: List<Packet> = []
+    var streams: List<Partial> = []
+    for p in list {
+        var s: usize = streams.len()
+        for i in 0..streams.len() {
+            if streams[i].serial == p.serial {
+                s = i
+            }
+        }
+        if s == streams.len() {
+            streams.push(Partial { serial: p.serial, data: [], started: false, next: p.sequence, first: true })
+        }
+        // A page missing before this one: what's started is lost, and so is the rest of it here.
+        var skip = p.continued and not streams[s].started
+        if p.sequence != streams[s].next {
+            streams[s].data.clear()
+            streams[s].started = false
+            skip = p.continued
+        }
+        streams[s].next = p.sequence + 1
+        // How many packets end on this page, to give the last of them its granule.
+        var ends: usize = 0
+        for v in p.lacing {
+            if v < 255 {
+                ends += 1
+            }
+        }
+        var at: usize = 0
+        var k: usize = 0
+        for i in 0..p.lacing.len() {
+            let n = usize(p.lacing[i])
+            if not skip {
+                streams[s].data.extend(p.body[at..at + n])
+                streams[s].started = true
+            }
+            at += n
+            if p.lacing[i] < 255 {
+                if not skip {
+                    let last_here = k + 1 == ends
+                    var data: List<u8> = []
+                    data.extend(streams[s].data)
+                    out.push(Packet {
+                        serial: p.serial,
+                        data,
+                        granule: if last_here { p.granule } else { -1 },
+                        first: streams[s].first,
+                        last: last_here and p.last,
+                    })
+                    streams[s].first = false
+                }
+                streams[s].data.clear()
+                streams[s].started = false
+                skip = false
+                k += 1
+            }
+        }
+    }
+    return out
+}
+
+/// Writes a logical stream's packets into pages, as libogg's `ogg_stream_packetin` and
+/// `ogg_stream_flush` do. Each page has up to 255 segments; a packet too long for what's left of
+/// one goes on over the next. `take` gives the bytes of the pages done so far, so a long stream
+/// can go to a file as it's made.
+pub struct Writer {
+    serial: u32
+    sequence: u32 = 0
+    table: List<u32>
+    // The page being made: its segments' lengths and bytes, the granule of the last packet that
+    // ended on it, and whether it goes on with a packet from the page before.
+    lacing: List<u8>
+    body: List<u8>
+    granule: i64 = -1
+    continued: bool = false
+    ended: bool = false
+    // Pages done and not yet taken.
+    out: List<u8>
+}
+
+impl Writer {
+    /// A writer for the stream numbered `serial`, which tells it apart from others in the file.
+    pub fn new(serial: u32) -> Writer {
+        return Writer { serial, table: crc_table(), lacing: [], body: [], out: [] }
+    }
+
+    /// Adds a packet, which ends at `granule`, and ends the page if it's full. With `last`, it's
+    /// the stream's last packet: its page ends the stream. Panics after the stream has ended.
+    @track_caller
+    pub fn add(mut self, packet: List<u8>, granule: i64, last: bool = false) {
+        if self.ended {
+            panic("the stream has ended: its last packet was added already")
+        }
+        var at: usize = 0
+        loop {
+            if self.lacing.len() == 255 {
+                self.page(false)
+                // The next page goes on with this packet only if part of it is on this one.
+                self.continued = at > 0
+            }
+            let n = (packet.len() - at).min(255)
+            self.lacing.push(u8.wrap(n))
+            self.body.extend(packet[at..at + n])
+            at += n
+            if n < 255 {
+                break
+            }
+        }
+        self.granule = granule
+        if last {
+            self.ended = true
+            self.page(true)
+        }
+    }
+
+    /// Ends the page, if it has anything, so the next packet starts a new one, as Ogg Opus wants
+    /// for its two headers.
+    pub fn flush(mut self) {
+        if self.lacing.len() > 0 {
+            self.page(false)
+        }
+    }
+
+    /// How many segments the page being made has, from 0 to 255.
+    pub fn segments(self) -> usize {
+        return self.lacing.len()
+    }
+
+    /// The bytes of the pages done since the last `take`.
+    pub fn take(mut self) -> List<u8> {
+        var out: List<u8> = []
+        out.extend(self.out)
+        self.out.clear()
+        return out
+    }
+
+    /// Ends the page and gives the bytes of every page not yet taken.
+    pub fn finish(own self) -> List<u8> {
+        var w = self
+        w.flush()
+        return w.take()
+    }
+
+    fn page(mut self, last: bool) {
+        var page: List<u8> = [79, 103, 103, 83, 0]
+        page.reserve(27 + self.lacing.len() + self.body.len())
+        var flags: u8 = 0
+        if self.continued {
+            flags |= CONTINUED
+        }
+        if self.sequence == 0 {
+            flags |= FIRST
+        }
+        if last {
+            flags |= LAST
+        }
+        page.push(flags)
+        let g = u64.wrap(self.granule)
+        for i in 0u64..8 {
+            page.push(u8.wrap(g >> (i * 8)))
+        }
+        put_u32_le(mut page, self.serial)
+        put_u32_le(mut page, self.sequence)
+        put_u32_le(mut page, 0)
+        page.push(u8.wrap(self.lacing.len()))
+        page.extend(self.lacing)
+        page.extend(self.body)
+        let c = crc_with(self.table, page, 0, page.len(), 0)
+        for i in 0usize..4 {
+            page[22 + i] = u8.wrap(c >> (u32.wrap(i) * 8))
+        }
+        self.out.extend(page)
+        self.sequence += 1
+        self.lacing.clear()
+        self.body.clear()
+        self.granule = -1
+        self.continued = false
+    }
+}

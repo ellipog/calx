@@ -1,0 +1,9 @@
+// Opus runs at five rates; any other panics at the call, as libopus's opus_decoder_create fails
+// with OPUS_BAD_ARG (CLX-575).
+
+import std.opus.{Decoder}
+
+fn main() {
+    println("{Decoder.new(24000, 1).rate()}")    // out: 24000
+    _ = Decoder.new(44100, 2)    // panic: Opus runs at 8000, 12000, 16000, 24000 or 48000 samples a second, not 44100
+}

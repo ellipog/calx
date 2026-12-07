@@ -1,0 +1,902 @@
+/// Opus, the codec of Discord's and WebRTC's voice and of Telegram's and WhatsApp's voice notes:
+/// packets decoded to 16-bit samples and samples encoded to packets, with SILK, CELT and hybrid
+/// frames, packet-loss concealment and in-band FEC, as Python's `opuslib` gives them. And Ogg Opus
+/// files, `.opus` and `.ogg`, read and written (CLX-575). libopus 1.5.2 is built into the program,
+/// so there's nothing to install.
+module std.opus
+
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
+import std.fs.{read, write}
+import std.ogg
+
+extern "C" {
+    fn cx_opus_dec_size(channels: i32) -> usize
+    fn cx_opus_dec_init(st: *u8, rate: i32, channels: i32) -> i32
+    fn cx_opus_decode(st: *u8, data: *const u8, n: i32, out: *i16, frame_max: i32, fec: i32) -> i32
+    fn cx_opus_dec_reset(st: *u8)
+    fn cx_opus_dec_range(st: *const u8) -> u32
+    fn cx_opus_dec_set(st: *u8, request: i32, value: i32) -> i32
+    fn cx_opus_dec_get(st: *const u8, request: i32, value: *i32) -> i32
+    fn cx_opus_enc_size(channels: i32) -> usize
+    fn cx_opus_enc_init(st: *u8, rate: i32, channels: i32, application: i32) -> i32
+    fn cx_opus_encode(st: *u8, pcm: *const i16, frame: i32, out: *u8, cap: i32) -> i32
+    fn cx_opus_enc_set(st: *u8, request: i32, value: i32) -> i32
+    fn cx_opus_enc_get(st: *const u8, request: i32, value: *i32) -> i32
+    fn cx_opus_enc_range(st: *const u8) -> u32
+    fn cx_opus_enc_reset(st: *u8)
+    fn cx_opus_packet_samples(data: *const u8, n: i32, rate: i32) -> i32
+    fn cx_opus_packet_frames(data: *const u8, n: i32) -> i32
+    fn cx_opus_packet_bandwidth(data: *const u8) -> i32
+    fn cx_opus_version_len() -> usize
+    fn cx_opus_version_copy(out: *u8)
+}
+
+// libopus's controls, from opus_defines.h.
+const SET_BITRATE: i32 = 4002
+const GET_BITRATE: i32 = 4003
+const SET_MAX_BANDWIDTH: i32 = 4004
+const SET_VBR: i32 = 4006
+const SET_COMPLEXITY: i32 = 4010
+const SET_INBAND_FEC: i32 = 4012
+const SET_PACKET_LOSS: i32 = 4014
+const SET_DTX: i32 = 4016
+const SET_VBR_CONSTRAINT: i32 = 4020
+const SET_SIGNAL: i32 = 4024
+const GET_LOOKAHEAD: i32 = 4027
+const SET_GAIN: i32 = 4034
+const GET_LAST_DURATION: i32 = 4039
+// The longest packet: 120 ms of 20 ms CELT frames at 510 kb/s, with its framing, so the encoder
+// is never held back by its room.
+const PACKET_MAX: usize = 7664
+
+/// Why a packet didn't decode, as libopus's `opus_strerror` and Python's `opuslib.OpusError`
+/// say.
+pub enum OpusError {
+    /// It isn't an Opus packet, or it's broken: "corrupted stream".
+    Corrupt
+    /// libopus took something it was given as wrong: "invalid argument".
+    BadArgument
+    /// libopus failed in itself: "internal error".
+    Internal
+}
+
+/// What went wrong, in words: `corrupted stream`.
+impl Display for OpusError {
+    fn show(self) {
+        match self {
+            Corrupt => print("corrupted stream"),
+            BadArgument => print("invalid argument"),
+            Internal => print("internal error"),
+        }
+    }
+}
+
+fn error_for(code: i32) -> OpusError {
+    if code == -4 {
+        return OpusError.Corrupt
+    }
+    if code == -1 {
+        return OpusError.BadArgument
+    }
+    return OpusError.Internal
+}
+
+/// What an encoder is for, which sets how it spends its bits: libopus's `OPUS_APPLICATION_`s.
+pub enum Application: i32 {
+    /// Speech: voice calls, Discord, voice notes. It favors being understood.
+    Voip = 2048
+    /// Music and anything else that should sound as it was.
+    Audio = 2049
+    /// The least delay, CELT frames only, for when 5 ms matter more than quality.
+    LowDelay = 2051
+}
+
+/// What the sound is, so the encoder needn't guess: libopus's `OPUS_SIGNAL_`s.
+pub enum Signal: i32 {
+    /// It works it out from the sound.
+    Auto = -1000
+    Voice = 3001
+    Music = 3002
+}
+
+/// The frequencies a packet carries, up to: libopus's `OPUS_BANDWIDTH_`s.
+pub enum Bandwidth: i32 {
+    /// 4 kHz, sampled at 8 kHz.
+    Narrow = 1101
+    /// 6 kHz, sampled at 12 kHz.
+    Medium = 1102
+    /// 8 kHz, sampled at 16 kHz.
+    Wide = 1103
+    /// 12 kHz, sampled at 24 kHz.
+    SuperWide = 1104
+    /// 20 kHz, sampled at 48 kHz.
+    Full = 1105
+}
+
+/// How a packet's frames are coded, which its first byte says.
+pub enum Mode {
+    /// SILK, the linear-prediction coder for speech, at up to 8 kHz.
+    Silk
+    /// SILK below 8 kHz and CELT above it.
+    Hybrid
+    /// CELT, the transform coder for music and the lowest delay.
+    Celt
+}
+
+@track_caller
+fn check_rate(rate: u32) {
+    if rate != 8000 and rate != 12000 and rate != 16000 and rate != 24000 and rate != 48000 {
+        panic("Opus runs at 8000, 12000, 16000, 24000 or 48000 samples a second, not {rate}")
+    }
+}
+
+@track_caller
+fn check_channels(channels: u32) {
+    if channels != 1 and channels != 2 {
+        panic("an Opus stream has 1 or 2 channels, not {channels}")
+    }
+}
+
+/// Turns packets back into sound, as libopus's `OpusDecoder` and Python's `opuslib.Decoder` do. A
+/// decoder carries what it learned from one packet into the next, so a stream's packets go
+/// through the same one, in order.
+pub struct Decoder {
+    state: List<u8>
+    hz: u32
+    nch: u32
+}
+
+impl Decoder {
+    /// A decoder that gives `channels` channels at `rate` samples a second, whatever the packets
+    /// were made at: Discord's are 48000 and 2. Panics for a rate other than 8000, 12000, 16000,
+    /// 24000 or 48000, or other than 1 or 2 channels.
+    @track_caller
+    pub fn new(rate: u32, channels: u32) -> Decoder {
+        check_rate(rate)
+        check_channels(channels)
+        let ch = i32.wrap(channels)
+        let size = unsafe { cx_opus_dec_size(ch) }
+        var state: List<u8> = [0; size]
+        let r = unsafe { cx_opus_dec_init(state.as_mut_ptr(), i32.wrap(rate), ch) }
+        if r != 0 {
+            panic("libopus couldn't set up a decoder: {error_for(r)}")
+        }
+        return Decoder { state, hz: rate, nch: channels }
+    }
+
+    /// The samples a second it gives.
+    pub fn rate(self) -> u32 {
+        return self.hz
+    }
+
+    /// The channels it gives.
+    pub fn channels(self) -> u32 {
+        return self.nch
+    }
+
+    /// The packet's sound, each frame's samples in channel order: 960 frames for a 20 ms packet
+    /// at 48 kHz, 1920 samples in stereo. An empty packet is one that was lost, which `conceal`
+    /// makes up for. Fails with `Corrupt` for bytes that aren't an Opus packet.
+    pub fn decode(mut self, packet: List<u8>) -> List<i16> ! OpusError {
+        var out: List<i16> = []
+        try self.decode_into(packet, mut out)
+        return out
+    }
+
+    /// Decodes as `decode` does, putting the samples onto the end of `out`. On an error, `out` is
+    /// as it was.
+    pub fn decode_into(mut self, packet: List<u8>, out: mut List<i16>) ! OpusError {
+        if packet.len() == 0 {
+            self.conceal_into(0, mut out)
+            return
+        }
+        if packet.len() > 2147483647 {
+            fail OpusError.Corrupt
+        }
+        let most = self.most()
+        try self.run(packet, most, 0, mut out)
+    }
+
+    /// Sound to fill the place of a packet that was lost, made from what came before, which
+    /// fades to silence if packets stay lost: libopus's packet-loss concealment, what
+    /// `opus_decode` does with no packet. `samples` is how many frames of it, a multiple of 2.5
+    /// ms up to 120 ms; 0 is as many as the last packet had, or 20 ms before any. Panics for
+    /// another number.
+    @track_caller
+    pub fn conceal(mut self, samples: usize = 0) -> List<i16> {
+        var out: List<i16> = []
+        self.conceal_into(samples, mut out)
+        return out
+    }
+
+    /// Conceals as `conceal` does, putting the samples onto the end of `out`.
+    @track_caller
+    pub fn conceal_into(mut self, samples: usize, out: mut List<i16>) {
+        let n = self.lost_length(samples)
+        match self.run([], n, 0, mut out) {
+            ok => {},
+            err(e) => panic("libopus couldn't conceal a lost packet: {e}"),
+        }
+    }
+
+    /// The packet before this one, which was lost, made from the copy of it at a lower rate that
+    /// this one carries, if its encoder sent one (in-band FEC, which `Encoder.set_inband_fec`
+    /// turns on), and concealed as `conceal` does if it didn't. Decode `packet` itself next.
+    /// `samples` is as long as the lost packet was, as `conceal` takes it. Fails as `decode`
+    /// does.
+    @track_caller
+    pub fn decode_fec(mut self, packet: List<u8>, samples: usize = 0) -> List<i16> ! OpusError {
+        let n = self.lost_length(samples)
+        var out: List<i16> = []
+        if packet.len() == 0 or packet.len() > 2147483647 {
+            fail OpusError.Corrupt
+        }
+        try self.run(packet, n, 1, mut out)
+        return out
+    }
+
+    /// Forgets what it learned from the packets so far, as if new, for a stream that starts
+    /// again: libopus's `OPUS_RESET_STATE`.
+    pub fn reset(mut self) {
+        unsafe {
+            cx_opus_dec_reset(self.state.as_mut_ptr())
+        }
+    }
+
+    /// How many frames the last packet, or concealment, gave.
+    pub fn last_samples(self) -> usize {
+        var v: List<i32> = [0]
+        unsafe {
+            _ = cx_opus_dec_get(self.state.as_ptr(), GET_LAST_DURATION, v.as_mut_ptr())
+        }
+        return usize.wrap(v[0])
+    }
+
+    /// Makes what it gives louder or quieter by `q8_db` 256ths of a decibel, as an Ogg Opus
+    /// file's output gain is applied: 256 is 1 dB. Panics outside -32768 to 32767.
+    @track_caller
+    pub fn set_gain(mut self, q8_db: i32) {
+        if q8_db < -32768 or q8_db > 32767 {
+            panic("the gain is from -32768 to 32767 256ths of a decibel, not {q8_db}")
+        }
+        unsafe {
+            _ = cx_opus_dec_set(self.state.as_mut_ptr(), SET_GAIN, q8_db)
+        }
+    }
+
+    /// The state of the range decoder after the last packet, libopus's `OPUS_GET_FINAL_RANGE`,
+    /// which is the encoder's after it made the packet if both read it alike: what the RFC's test
+    /// vectors check.
+    pub fn final_range(self) -> u32 {
+        return unsafe { cx_opus_dec_range(self.state.as_ptr()) }
+    }
+
+    // The most frames a packet can give: 120 ms.
+    fn most(self) -> usize {
+        return usize(self.hz) / 1000 * 120
+    }
+
+    @track_caller
+    fn lost_length(self, samples: usize) -> usize {
+        if samples == 0 {
+            let last = self.last_samples()
+            return if last == 0 { usize(self.hz) / 50 } else { last }
+        }
+        let step = usize(self.hz) / 400
+        if samples % step != 0 or samples > self.most() {
+            panic("a lost packet is a multiple of 2.5 ms up to 120 ms long, {step} frames at {self.hz}, not {samples}")
+        }
+        return samples
+    }
+
+    fn run(mut self, packet: List<u8>, frames: usize, fec: i32, out: mut List<i16>) ! OpusError {
+        let ch = usize(self.nch)
+        let start = out.len()
+        out.reserve(frames * ch)
+        let n = unsafe { cx_opus_decode(self.state.as_mut_ptr(), packet.as_ptr(), i32.wrap(packet.len()), out.as_mut_ptr().add(start), i32.wrap(frames), fec) }
+        if n < 0 {
+            fail error_for(n)
+        }
+        unsafe {
+            out.set_len(start + usize.wrap(n) * ch)
+        }
+    }
+}
+
+/// Turns sound into packets, as libopus's `OpusEncoder` and Python's `opuslib.Encoder` do. Its
+/// settings start at libopus's defaults: a bitrate for the rate and channels, variable bitrate,
+/// complexity 9.
+pub struct Encoder {
+    state: List<u8>
+    hz: u32
+    nch: u32
+}
+
+impl Encoder {
+    /// An encoder of `channels` channels at `rate` samples a second, for `application`. Discord
+    /// takes 48000 and 2, and voice notes are 48000 and 1. Panics as `Decoder.new` does.
+    @track_caller
+    pub fn new(rate: u32, channels: u32, application: Application = Application.Voip) -> Encoder {
+        check_rate(rate)
+        check_channels(channels)
+        let ch = i32.wrap(channels)
+        let size = unsafe { cx_opus_enc_size(ch) }
+        var state: List<u8> = [0; size]
+        let r = unsafe { cx_opus_enc_init(state.as_mut_ptr(), i32.wrap(rate), ch, i32(application)) }
+        if r != 0 {
+            panic("libopus couldn't set up an encoder: {error_for(r)}")
+        }
+        return Encoder { state, hz: rate, nch: channels }
+    }
+
+    /// The samples a second it takes.
+    pub fn rate(self) -> u32 {
+        return self.hz
+    }
+
+    /// The channels it takes.
+    pub fn channels(self) -> u32 {
+        return self.nch
+    }
+
+    /// The packet for one frame of sound, each frame's samples in channel order: 2.5, 5, 10, 20,
+    /// 40, 60, 80, 100 or 120 ms of it, 960 frames for 20 ms at 48 kHz, 1920 samples in stereo.
+    /// Panics for another length.
+    @track_caller
+    pub fn encode(mut self, pcm: List<i16>) -> List<u8> {
+        var out: List<u8> = []
+        self.encode_into(pcm, mut out)
+        return out
+    }
+
+    /// Encodes as `encode` does, putting the packet onto the end of `out`.
+    @track_caller
+    pub fn encode_into(mut self, pcm: List<i16>, out: mut List<u8>) {
+        let ch = usize(self.nch)
+        let frames = pcm.len() / ch
+        let step = usize(self.hz) / 400
+        // In steps of 2.5 ms: 1, 2 or 4, or 20 ms times 1 to 6.
+        let steps = frames / step
+        if pcm.len() % ch != 0 or frames % step != 0 or (steps != 1 and steps != 2 and steps != 4 and steps % 8 != 0) or steps == 0 or steps > 48 {
+            panic("a frame is 2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms of sound, {usize(self.hz) / 50 * ch} samples for 20 ms here, not {pcm.len()}")
+        }
+        let start = out.len()
+        out.reserve(PACKET_MAX)
+        let n = unsafe { cx_opus_encode(self.state.as_mut_ptr(), pcm.as_ptr(), i32.wrap(frames), out.as_mut_ptr().add(start), i32.wrap(PACKET_MAX)) }
+        if n < 0 {
+            panic("libopus couldn't encode: {error_for(n)}")
+        }
+        unsafe {
+            out.set_len(start + usize.wrap(n))
+        }
+    }
+
+    /// Sets the bitrate it aims for, in bits a second: libopus keeps it from 6 to 510 kb/s, and
+    /// 24000 is good speech. Panics for one under 1.
+    @track_caller
+    pub fn set_bitrate(mut self, bits: i32) {
+        if bits < 1 {
+            panic("a bitrate is at least 1 bit a second, not {bits}")
+        }
+        self.set(SET_BITRATE, bits)
+    }
+
+    /// The bitrate it aims for, in bits a second.
+    pub fn bitrate(self) -> i32 {
+        return self.get(GET_BITRATE)
+    }
+
+    /// Sets how much work it does for each packet, from 0 to 10, more for better sound: 9 unless
+    /// set. Panics outside that.
+    @track_caller
+    pub fn set_complexity(mut self, complexity: u32) {
+        if complexity > 10 {
+            panic("complexity is from 0 to 10, not {complexity}")
+        }
+        self.set(SET_COMPLEXITY, i32.wrap(complexity))
+    }
+
+    /// Whether packets vary in size with what's in them, as they do unless set: off is constant
+    /// bitrate.
+    pub fn set_vbr(mut self, on: bool) {
+        self.set(SET_VBR, if on { 1 } else { 0 })
+    }
+
+    /// Whether a varying bitrate stays close to the one set, as it does unless set.
+    pub fn set_vbr_constraint(mut self, on: bool) {
+        self.set(SET_VBR_CONSTRAINT, if on { 1 } else { 0 })
+    }
+
+    /// Whether each packet carries a copy of the one before at a lower rate, which a decoder's
+    /// `decode_fec` makes the lost one from: in-band FEC, off unless set. It's in SILK and hybrid
+    /// packets, and only once `set_packet_loss` is more than 0.
+    pub fn set_inband_fec(mut self, on: bool) {
+        self.set(SET_INBAND_FEC, if on { 1 } else { 0 })
+    }
+
+    /// The share of packets, from 0 to 100, it expects to be lost, which it spends bits against:
+    /// 0 unless set. Panics outside that.
+    @track_caller
+    pub fn set_packet_loss(mut self, percent: u32) {
+        if percent > 100 {
+            panic("packet loss is from 0 to 100 percent, not {percent}")
+        }
+        self.set(SET_PACKET_LOSS, i32.wrap(percent))
+    }
+
+    /// Whether it sends almost nothing during silence: discontinuous transmission, off unless
+    /// set.
+    pub fn set_dtx(mut self, on: bool) {
+        self.set(SET_DTX, if on { 1 } else { 0 })
+    }
+
+    /// Tells it what the sound is, `Auto` unless set.
+    pub fn set_signal(mut self, signal: Signal) {
+        self.set(SET_SIGNAL, i32(signal))
+    }
+
+    /// The widest band it may code: `Full` unless set.
+    pub fn set_max_bandwidth(mut self, bandwidth: Bandwidth) {
+        self.set(SET_MAX_BANDWIDTH, i32(bandwidth))
+    }
+
+    /// How many frames, at its rate, the sound is behind what it's given: an Ogg Opus file's
+    /// pre-skip, at 48 kHz.
+    pub fn lookahead(self) -> usize {
+        return usize.wrap(self.get(GET_LOOKAHEAD))
+    }
+
+    /// The state of the range coder after the last packet, libopus's `OPUS_GET_FINAL_RANGE`,
+    /// which a decoder of the packet gives too.
+    pub fn final_range(self) -> u32 {
+        return unsafe { cx_opus_enc_range(self.state.as_ptr()) }
+    }
+
+    /// Forgets the sound so far, as if new, keeping its settings: libopus's
+    /// `OPUS_RESET_STATE`.
+    pub fn reset(mut self) {
+        unsafe {
+            cx_opus_enc_reset(self.state.as_mut_ptr())
+        }
+    }
+
+    fn set(mut self, request: i32, value: i32) {
+        let r = unsafe { cx_opus_enc_set(self.state.as_mut_ptr(), request, value) }
+        if r != 0 {
+            panic("libopus didn't take setting {request} as {value}: {error_for(r)}")
+        }
+    }
+
+    fn get(self, request: i32) -> i32 {
+        var v: List<i32> = [0]
+        unsafe {
+            _ = cx_opus_enc_get(self.state.as_ptr(), request, v.as_mut_ptr())
+        }
+        return v[0]
+    }
+}
+
+/// How many frames of sound the packet holds at `rate`, without decoding it: 960 for 20 ms at
+/// 48 kHz. Fails with `Corrupt` if its first bytes don't say.
+pub fn packet_samples(packet: List<u8>, rate: u32 = 48000) -> usize ! OpusError {
+    if packet.len() == 0 or packet.len() > 2147483647 {
+        fail OpusError.Corrupt
+    }
+    let n = unsafe { cx_opus_packet_samples(packet.as_ptr(), i32.wrap(packet.len()), i32.wrap(rate)) }
+    if n < 0 {
+        fail error_for(n)
+    }
+    return usize.wrap(n)
+}
+
+/// How many frames the packet holds, from 1 to 48. Fails with `Corrupt` if its first bytes don't
+/// say.
+pub fn packet_frames(packet: List<u8>) -> usize ! OpusError {
+    if packet.len() == 0 or packet.len() > 2147483647 {
+        fail OpusError.Corrupt
+    }
+    let n = unsafe { cx_opus_packet_frames(packet.as_ptr(), i32.wrap(packet.len())) }
+    if n < 0 {
+        fail error_for(n)
+    }
+    return usize.wrap(n)
+}
+
+/// How many channels the packet was coded with, 1 or 2. Fails with `Corrupt` for no bytes.
+pub fn packet_channels(packet: List<u8>) -> u32 ! OpusError {
+    if packet.len() == 0 {
+        fail OpusError.Corrupt
+    }
+    return if packet[0] & 4 != 0 { 2 } else { 1 }
+}
+
+/// The band the packet carries. Fails with `Corrupt` for no bytes.
+pub fn packet_bandwidth(packet: List<u8>) -> Bandwidth ! OpusError {
+    if packet.len() == 0 {
+        fail OpusError.Corrupt
+    }
+    let b = unsafe { cx_opus_packet_bandwidth(packet.as_ptr()) }
+    return Bandwidth.try_from(b) ?? Bandwidth.Full
+}
+
+/// How the packet's frames are coded. Fails with `Corrupt` for no bytes.
+pub fn packet_mode(packet: List<u8>) -> Mode ! OpusError {
+    if packet.len() == 0 {
+        fail OpusError.Corrupt
+    }
+    let config = u32(packet[0]) >> 3
+    if config < 12 {
+        return Mode.Silk
+    }
+    if config < 16 {
+        return Mode.Hybrid
+    }
+    return Mode.Celt
+}
+
+/// The libopus that's built in: `libopus 1.5.2-fixed`, as `opus_get_version_string` gives it.
+pub fn version() -> String {
+    let n = unsafe { cx_opus_version_len() }
+    var bytes: List<u8> = []
+    bytes.reserve(n)
+    unsafe {
+        cx_opus_version_copy(bytes.as_mut_ptr())
+        bytes.set_len(n)
+    }
+    return String.from_utf8(bytes) ?? String()
+}
+
+// --- Ogg Opus ----------------------------------------------------------------------------------
+
+/// An Ogg Opus file's identification header, its `OpusHead` (RFC 7845).
+pub struct Head {
+    /// The channels it decodes to: 1 or 2 for the files this reads and writes.
+    pub channels: u32
+    /// How many samples at 48 kHz to drop from the start of what it decodes to: the encoder's
+    /// lookahead.
+    pub pre_skip: u32
+    /// The rate the sound had before it was encoded, for show: Opus decodes at any of its rates.
+    pub input_rate: u32
+    /// The gain to apply to what it decodes to, in 1/256ths of a decibel.
+    pub gain: i16
+    /// Its channel mapping family: 0, for 1 or 2 channels in one stream.
+    pub mapping: u8
+}
+
+/// An Ogg Opus file: `.opus`, `.ogg` voice notes. Its headers and its packets, which `samples`
+/// decodes, read and written as libopusfile and opusenc read and write them.
+pub struct OggOpus {
+    pub head: Head
+    /// Who made it: its `OpusTags` vendor string.
+    pub vendor: String
+    /// Its comments, each `NAME=value`, as `TITLE=Meeting`.
+    pub comments: List<String>
+    /// Its audio packets, in order.
+    pub packets: List<List<u8>>
+    /// Where its stream ends, in samples at 48 kHz from the start, the pre-skip with them: the
+    /// granule position of its last page, which trims the end. -1 for none.
+    pub granule: i64
+}
+
+impl OggOpus {
+    /// An empty file for packets of `channels` channels, which `add` adds: for packets that are
+    /// Opus already, as Discord's are, kept as they are. `pre_skip` is their encoder's
+    /// lookahead at 48 kHz, which libopus's is for `Voip` and `Audio`. Panics for other than 1 or
+    /// 2 channels.
+    @track_caller
+    pub fn new(channels: u32, pre_skip: u32 = 312, input_rate: u32 = 48000) -> OggOpus {
+        check_channels(channels)
+        let head = Head { channels, pre_skip, input_rate, gain: 0, mapping: 0 }
+        return OggOpus { head, vendor: version(), comments: [], packets: [], granule: i64(pre_skip) }
+    }
+
+    /// Adds a packet, and moves `granule` on by its length. Fails with `Corrupt` for bytes that
+    /// don't say their length, as packets do.
+    pub fn add(mut self, packet: own List<u8>) ! OpusError {
+        let n = try packet_samples(packet, 48000)
+        self.granule += i64.wrap(n)
+        self.packets.push(packet)
+    }
+
+    /// Sound encoded into a file as `opusenc` would make it: 20 ms packets from an encoder for
+    /// `application` at `bitrate` bits a second, 0 for libopus's choice, and the end trimmed to
+    /// the sound's length. Each frame's samples are in channel order. Panics as `Encoder.new`
+    /// does, or if `pcm` doesn't hold whole frames.
+    @track_caller
+    pub fn from_samples(pcm: List<i16>, rate: u32, channels: u32, application: Application = Application.Voip, bitrate: i32 = 0) -> OggOpus {
+        var enc = Encoder.new(rate, channels, application)
+        if bitrate != 0 {
+            enc.set_bitrate(bitrate)
+        }
+        let ch = usize(channels)
+        if pcm.len() % ch != 0 {
+            panic("{pcm.len()} samples aren't whole frames of {channels} channels")
+        }
+        let scale = 48000 / usize(rate)
+        let ahead = enc.lookahead()
+        var file = OggOpus.new(channels, u32.wrap(ahead * scale), rate)
+        let frames = pcm.len() / ch
+        let step = usize(rate) / 50
+        // Enough packets to bring out the last sample past the lookahead.
+        let count = (frames + ahead + step - 1) / step
+        var frame: List<i16> = []
+        for k in 0..count {
+            frame.clear()
+            let from = k * step * ch
+            let to = ((k + 1) * step * ch).min(pcm.len())
+            if from < to {
+                frame.extend(pcm[from..to])
+            }
+            while frame.len() < step * ch {
+                frame.push(0)
+            }
+            file.packets.push(enc.encode(frame))
+        }
+        file.granule = i64.wrap(ahead * scale + frames * scale)
+        return file
+    }
+
+    /// The Ogg Opus file in a file.
+    pub fn open(path: String) -> OggOpus ! Error {
+        let bytes = try read(path.copy()).context("reading {path}")
+        return match OggOpus.decode(bytes) {
+            ok(f) => f,
+            err(e) => fail "reading {path}: {e}",
+        }
+    }
+
+    /// The Ogg Opus file in the bytes, or why it can't be read: its first Opus stream, from its
+    /// `OpusHead` and `OpusTags` to the page that ends it, read as `std.ogg.packets` reads pages.
+    /// Only channel mapping family 0 is read, the one or two channels voice and most music have.
+    pub fn decode(bytes: List<u8>) -> OggOpus ! String {
+        let all = try ogg.packets(bytes)
+        var serial: u32 = 0
+        var found = false
+        var head = Head { channels: 0, pre_skip: 0, input_rate: 0, gain: 0, mapping: 0 }
+        var vendor = String()
+        var comments: List<String> = []
+        var packets: List<List<u8>> = []
+        var granule: i64 = -1
+        var seen: usize = 0
+        for p in all {
+            if not found {
+                if p.first and starts(p.data, "OpusHead") {
+                    head = try read_head(p.data)
+                    serial = p.serial
+                    found = true
+                    seen = 1
+                }
+                continue
+            }
+            if p.serial != serial {
+                continue
+            }
+            if seen == 1 {
+                if not starts(p.data, "OpusTags") {
+                    fail "its second packet isn't OpusTags"
+                }
+                try read_tags(p.data, mut vendor, mut comments)
+            } else {
+                packets.push(p.data.copy())
+            }
+            seen += 1
+            if p.granule != -1 and seen > 2 {
+                granule = p.granule
+            }
+            if p.last {
+                break
+            }
+        }
+        if not found {
+            fail "it has no Opus stream: no OpusHead"
+        }
+        if seen < 2 {
+            fail "it ends before its OpusTags"
+        }
+        return OggOpus { head, vendor, comments, packets, granule }
+    }
+
+    /// The file's sound at `rate` samples a second, each frame's samples in channel order, as
+    /// libopusfile's `op_read` gives it: decoded, its pre-skip dropped, its end trimmed to its
+    /// last granule position, and its gain applied. Panics as `Decoder.new` does. Fails with
+    /// `Corrupt` for a packet that isn't one.
+    @track_caller
+    pub fn samples(self, rate: u32 = 48000) -> List<i16> ! OpusError {
+        var dec = Decoder.new(rate, self.head.channels)
+        if self.head.gain != 0 {
+            dec.set_gain(i32(self.head.gain))
+        }
+        var out: List<i16> = []
+        for p in self.packets {
+            try dec.decode_into(p, mut out)
+        }
+        let ch = usize(self.head.channels)
+        let scale = 48000 / usize(rate)
+        let skip = (usize(self.head.pre_skip) / scale).min(out.len() / ch)
+        var end = out.len() / ch
+        if self.granule >= i64(self.head.pre_skip) {
+            let want = usize.wrap(self.granule) / scale
+            end = end.min(want)
+        }
+        if end <= skip {
+            return []
+        }
+        return out[skip * ch..end * ch]
+    }
+
+    /// How long it plays, in seconds: its last granule position less its pre-skip, at 48 kHz.
+    pub fn duration(self) -> f64 {
+        if self.granule < i64(self.head.pre_skip) {
+            return 0.0
+        }
+        return f64.nearest(self.granule - i64(self.head.pre_skip)) / 48000.0
+    }
+
+    /// The file's bytes, as opusenc lays them out: `OpusHead` on a page of its own, `OpusTags`
+    /// on the next, then the packets, a page for each second of them or 255 segments, the last
+    /// page ending the stream at `granule`. The stream's serial number is `serial`.
+    pub fn encode(self, serial: u32 = 0x4f707573) -> List<u8> {
+        var w = OggWriter.new(self.head, self.vendor, self.comments, serial)
+        var out = w.take()
+        for p in self.packets {
+            w.add(p)
+            out.extend(w.take())
+        }
+        out.extend(w.finish(self.granule))
+        return out
+    }
+
+    /// Writes the file.
+    pub fn save(self, path: String) ! Error {
+        try write(path.copy(), self.encode()).context("writing {path}")
+    }
+}
+
+/// Writes an Ogg Opus file a packet at a time, for a stream too long to keep, such as a call
+/// being recorded: `take` gives the bytes done so far, to append to the file.
+pub struct OggWriter {
+    pages: ogg.Writer
+    // The packet that came last, held back until the next comes or `finish`, since the last page
+    // says it ends the stream.
+    held: List<u8>
+    has_held: bool = false
+    granule: i64
+    // The granule position where the page being made started.
+    page_start: i64
+}
+
+impl OggWriter {
+    /// A writer that starts the file with `head` and the tags, `vendor` and `comments`, each on a
+    /// page of its own, as RFC 7845 asks. Panics unless `head` has 1 or 2 channels and mapping
+    /// family 0.
+    @track_caller
+    pub fn new(head: Head, vendor: String, comments: List<String>, serial: u32 = 0x4f707573) -> OggWriter {
+        check_channels(head.channels)
+        if head.mapping != 0 {
+            panic("channel mapping family {head.mapping} isn't written, only 0")
+        }
+        var pages = ogg.Writer.new(serial)
+        var h = String("OpusHead").to_bytes()
+        h.push(1)
+        h.push(u8.wrap(head.channels))
+        put_u16_le(mut h, u16.wrap(head.pre_skip))
+        put_u32_le(mut h, head.input_rate)
+        put_u16_le(mut h, u16.wrap(head.gain))
+        h.push(0)
+        pages.add(h, 0)
+        pages.flush()
+        var t = String("OpusTags").to_bytes()
+        let v = vendor.to_bytes()
+        put_u32_le(mut t, u32.wrap(v.len()))
+        t.extend(v)
+        put_u32_le(mut t, u32.wrap(comments.len()))
+        for c in comments {
+            let b = c.to_bytes()
+            put_u32_le(mut t, u32.wrap(b.len()))
+            t.extend(b)
+        }
+        pages.add(t, 0)
+        pages.flush()
+        let start = i64(head.pre_skip)
+        return OggWriter { pages, held: [], granule: start, page_start: start }
+    }
+
+    /// Adds a packet. Panics for one whose first bytes don't say its length.
+    @track_caller
+    pub fn add(mut self, packet: List<u8>) {
+        let n = match packet_samples(packet, 48000) {
+            ok(n) => n,
+            err(e) => panic("the packet doesn't say its length: {e}"),
+        }
+        self.push_held(false, -1)
+        self.held.clear()
+        self.held.extend(packet)
+        self.has_held = true
+        self.granule += i64.wrap(n)
+    }
+
+    /// The bytes of the pages done since the last `take`.
+    pub fn take(mut self) -> List<u8> {
+        return self.pages.take()
+    }
+
+    /// Ends the stream at `granule`, in samples at 48 kHz with the pre-skip, which trims the
+    /// last packet's end: -1 is the end of the packets. Gives the bytes not yet taken.
+    pub fn finish(own self, granule: i64 = -1) -> List<u8> {
+        var w = self
+        if w.has_held {
+            w.push_held(true, granule)
+        } else {
+            // No packets: the stream ends on a page of nothing.
+            w.pages.add([], if granule == -1 { w.granule } else { granule }, true)
+        }
+        return w.pages.finish()
+    }
+
+    // Puts the held packet on its page, ending the page after a second of sound.
+    fn push_held(mut self, last: bool, end: i64) {
+        if not self.has_held {
+            return
+        }
+        let g = if last and end != -1 { end } else { self.granule }
+        self.pages.add(self.held, g, last)
+        self.has_held = false
+        if not last and self.granule - self.page_start >= 48000 {
+            self.pages.flush()
+            self.page_start = self.granule
+        }
+    }
+}
+
+fn starts(data: List<u8>, magic: str) -> bool {
+    let m = String(magic).to_bytes()
+    return data.len() >= m.len() and data[0..m.len()] == m
+}
+
+fn read_head(p: List<u8>) -> Head ! String {
+    if p.len() < 19 {
+        fail "its OpusHead is cut short"
+    }
+    let v = p[8]
+    if v >= 16 {
+        fail "its OpusHead is version {v}, which this can't read"
+    }
+    let channels = u32(p[9])
+    let mapping = p[18]
+    if channels == 0 {
+        fail "its OpusHead says 0 channels"
+    }
+    if mapping != 0 {
+        fail "it uses channel mapping family {mapping}, for {channels} channels, which this can't read: only family 0, mono and stereo"
+    }
+    if channels > 2 {
+        fail "its OpusHead says {channels} channels in mapping family 0, which has 1 or 2"
+    }
+    return Head { channels, pre_skip: u32(u16_le(p, 10)), input_rate: u32_le(p, 12), gain: i16.wrap(u16_le(p, 16)), mapping }
+}
+
+fn read_tags(p: List<u8>, vendor: mut String, comments: mut List<String>) ! String {
+    if p.len() < 16 {
+        fail "its OpusTags is cut short"
+    }
+    let vn = usize(u32_le(p, 8))
+    if p.len() - 12 < vn + 4 {
+        fail "its OpusTags is cut short"
+    }
+    vendor = String.from_utf8(p[12..12 + vn]) ?? String()
+    var at = 12 + vn
+    let count = usize(u32_le(p, at))
+    at += 4
+    for _ in 0..count {
+        if p.len() - at < 4 {
+            fail "its OpusTags is cut short"
+        }
+        let n = usize(u32_le(p, at))
+        at += 4
+        if p.len() - at < n {
+            fail "its OpusTags is cut short"
+        }
+        comments.push(String.from_utf8(p[at..at + n]) ?? String())
+        at += n
+    }
+}
