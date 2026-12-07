@@ -1,5 +1,5 @@
-/// MD5, SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC with any of them (D118) and PBKDF2 (CLX-501), BLAKE2b (CLX-384)
-/// and BLAKE2s (CLX-411).
+/// MD5, SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC with any of them (D118), PBKDF2 (CLX-501) and
+/// HKDF (CLX-576), BLAKE2b (CLX-384) and BLAKE2s (CLX-411).
 ///
 /// Vanilla uses MD5 for an offline player's UUID, SHA-1 for the server hash the session server
 /// checks a login by, and SHA-256 for the seed it sends a joining player. Velocity signs the
@@ -223,6 +223,47 @@ pub fn pbkdf2_hmac(algorithm: Algorithm, password: List<u8>, salt: List<u8>, ite
     }
     out.truncate(len)
     return out
+}
+
+/// HKDF's extract step (RFC 5869): the pseudorandom key, the HMAC of `ikm` under `salt`, as long
+/// as `algorithm`'s hash. An empty salt is a hash's length of zeros, as the RFC says, which gives
+/// the same HMAC.
+pub fn hkdf_extract(algorithm: Algorithm, salt: List<u8>, ikm: List<u8>) -> List<u8> {
+    if algorithm == Algorithm.Sha256 {
+        return hmac_sha256(salt, ikm)
+    }
+    return hmac(algorithm, salt, ikm)
+}
+
+/// HKDF's expand step (RFC 5869): `len` bytes from the pseudorandom key and `info`, each block the
+/// HMAC of the one before, `info` and a counter from 1. Panics if `len` is over 255 of the hash's
+/// lengths, as far as the counter goes.
+@track_caller
+pub fn hkdf_expand(algorithm: Algorithm, prk: List<u8>, info: List<u8>, len: usize) -> List<u8> {
+    if len > 255 * algorithm.len() {
+        panic("HKDF expands to at most {255 * algorithm.len()} bytes with this hash, not {len}")
+    }
+    var out = List<u8>()
+    var block = List<u8>()
+    var counter: u8 = 1
+    while out.len() < len {
+        var input = block
+        input.extend(info)
+        input.push(counter)
+        block = if algorithm == Algorithm.Sha256 { hmac_sha256(prk, input) } else { hmac(algorithm, prk, input) }
+        out.extend(block)
+        counter = u8.wrap(u32(counter) + 1)
+    }
+    out.truncate(len)
+    return out
+}
+
+/// `len` bytes of key from `ikm` by HKDF (RFC 5869), extract then expand, as Python's
+/// `cryptography` `HKDF(algorithm, len, salt, info).derive(ikm)` gives them. Panics if `len` is
+/// over 255 of the hash's lengths.
+@track_caller
+pub fn hkdf(algorithm: Algorithm, ikm: List<u8>, salt: List<u8>, info: List<u8>, len: usize) -> List<u8> {
+    return hkdf_expand(algorithm, hkdf_extract(algorithm, salt, ikm), info, len)
 }
 
 // The HMAC of `message` from the hash's states after the inner and outer padded keys.

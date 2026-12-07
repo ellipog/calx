@@ -82,8 +82,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 8. [std.hint](std/hint.md): `black_box`, which hides a value from the optimizer, for benchmarks
 9. [std.text.mutf8](std/text-mutf8.md): Java's Modified UTF-8, as `DataOutputStream.writeUTF` writes it
 10. [std.mail](std/mail.md): messages between actors, delivered at the barrier in order of sender, then of sending
-11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC and PBKDF2 with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
-12. [std.crypto](std/crypto.md): random bytes from the system, AES-CFB8, RSA with keys read from PKCS#8 and PKCS#1 files, argon2id password hashing in PHC strings, Ed25519 signatures, ES256 (ECDSA P-256) signatures, X25519 key exchange, Noise handshakes, and authenticated encryption: ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM
+11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC, PBKDF2 and HKDF with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
+12. [std.crypto](std/crypto.md): random bytes from the system, AES-CFB8, RSA with keys read from PKCS#8 and PKCS#1 files, argon2id password hashing in PHC strings, Ed25519 signatures, ES256 (ECDSA P-256) signatures, P-256 ECDH, X25519 key exchange, Noise handshakes, and authenticated encryption: ChaCha20-Poly1305, XChaCha20-Poly1305 and AES-GCM
 13. [std.zlib](std/zlib.md): zlib, gzip and raw deflate, as Java's `Deflater`, `Inflater` and GZIP streams write and read them
 14. [std.http](std/http.md): HTTP and HTTPS requests with any method on the system's own client, each on a thread of its own, `fetch`, which waits for one, for scripts, `multipart/form-data` forms for uploads, and responses read as they come, a part or a line at a time
 15. [std.lz4](std/lz4.md): LZ4 block streams, as lz4-java's `LZ4BlockOutputStream` and `LZ4BlockInputStream` write and read them
@@ -143,6 +143,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 69. [std.c](std/c.md): C libraries opened while the program runs, by path or by name, and the addresses of their functions, which `to_fn` makes callable, as Python's `ctypes.CDLL` opens them, in programs and static libraries alike
 70. [std.panic](std/panic.md): what a thread was doing when it panicked, from frames it pushes around its work, and a program's panic hook, on a thread of its own, which runs before the program ends, crashes such as SIGSEGV included, as Python's `sys.excepthook` and `faulthandler` do, and `isolate`, which catches a panic around code that can't change anything outside it and gives it back as an error
 71. [std.crypto.pkcs12](std/crypto-pkcs12.md): PKCS #12 files, `.p12` and `.pfx`, read with their password as Java's keystore and Python's `cryptography` read them: each private key as PKCS#8 with its certificate chain, under PBES2 with AES or triple DES, or the legacy triple DES, RC2 and RC4
+72. [std.crypto.hpke](std/crypto-hpke.md): hybrid public key encryption (RFC 9180), messages sealed to a public key as MLS seals its secrets, with DHKEM over P-256 or X25519, HKDF-SHA256, -SHA384 or -SHA512, and AES-GCM or ChaCha20-Poly1305, in every mode, and secrets exported from its contexts
 
 ### Java compatibility
 

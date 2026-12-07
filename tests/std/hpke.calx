@@ -1,0 +1,183 @@
+// HPKE against RFC 9180's test vectors (CLX-576), in hpke/vectors.txt: all 64 of its vectors for
+// the suites std.crypto.hpke has, every mode with DHKEM(P-256) and DHKEM(X25519), HKDF-SHA256
+// and HKDF-SHA512, and AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 and export-only. Each key
+// must derive from its ikm, the sender must make the vector's encapsulation from its ephemeral
+// ikm, both sides must seal and open the vector's messages at sequence numbers 0, 1 and 256, and
+// both must export its values. Then what fails and how.
+
+import std.bytes.{from_hex}
+import std.crypto.hpke.{Aead, Hpke, HpkeError, HpkeRecipient, HpkeSender, Kdf, Kem}
+
+const VECTORS: [u8; 104677] = embed("hpke/vectors.txt")
+
+fn unhex(text: String) -> List<u8> {
+    if text == "-" {
+        return []
+    }
+    return from_hex(text) ?? panic("hex: {text}")
+}
+
+// The suite a vector's numbers name.
+fn suite(kem: String, kdf: String, aead: String) -> Hpke {
+    return Hpke {
+        kem: Kem.from_id(u16.parse(kem)!)!,
+        kdf: Kdf.from_id(u16.parse(kdf)!)!,
+        aead: Aead.from_id(u16.parse(aead)!)!,
+    }
+}
+
+// Whether the key derived from `ikm` is `sk` and `pk`, or none is given.
+fn derives(h: Hpke, ikm: String, sk: String, pk: String) -> bool {
+    if ikm == "-" {
+        return true
+    }
+    let key = h.derive_key(unhex(ikm))
+    return key.bytes() == unhex(sk) and key.public_key().bytes() == unhex(pk)
+}
+
+// Both sides of a vector, or what's different from it.
+fn sides(v: List<String>) -> (HpkeSender, HpkeRecipient) ! String {
+    let h = suite(v[2].copy(), v[3].copy(), v[4].copy())
+    let mode = u8.parse(v[1].copy())!
+    if not derives(h, v[6].copy(), v[9].copy(), v[12].copy()) or not derives(h, v[7].copy(), v[10].copy(), v[13].copy()) {
+        fail "a key doesn't derive"
+    }
+    if not derives(h, v[8].copy(), v[11].copy(), v[14].copy()) {
+        fail "the ephemeral key doesn't derive"
+    }
+    let info = unhex(v[5].copy())
+    let psk = unhex(v[15].copy())
+    let psk_id = unhex(v[16].copy())
+    let recipient = h.derive_key(unhex(v[6].copy()))
+    let eph = unhex(v[8].copy())
+    let (enc, sender) = if mode >= 2 {
+        let s = h.derive_key(unhex(v[7].copy()))
+        h.sender_auth(recipient.public_key(), s, info.copy(), psk.copy(), psk_id.copy(), eph)!
+    } else {
+        h.sender(recipient.public_key(), info.copy(), psk.copy(), psk_id.copy(), eph)!
+    }
+    if enc != unhex(v[17].copy()) {
+        fail "the encapsulation is different"
+    }
+    let r = if mode >= 2 {
+        let s = h.derive_key(unhex(v[7].copy())).public_key()
+        h.recipient_auth(enc, recipient, s, info, psk, psk_id)!
+    } else {
+        h.recipient(enc, recipient, info, psk, psk_id)!
+    }
+    return (sender, r)
+}
+
+// What's different from the vector `lines[at]` and the lines after it, or empty.
+fn run(lines: List<String>, at: usize) -> String {
+    let v = lines[at].split(" ")
+    let (s, r) = match sides(v.copy()) {
+        ok(both) => both,
+        err(e) => return e,
+    }
+    var sender = s
+    var recipient = r
+    var seq: usize = 0
+    var k = at + 1
+    while k < lines.len() and not lines[k].starts_with("v ") {
+        let w = lines[k].split(" ")
+        if w[0] == "e" {
+            let want = usize.parse(w[1].copy())!
+            // Messages the vector leaves out, to get to its sequence number.
+            while seq < want {
+                let junk = sender.seal([u8.wrap(seq)])
+                if recipient.open(junk) == none {
+                    return "message {seq} doesn't open"
+                }
+                seq += 1
+            }
+            let aad = unhex(w[2].copy())
+            let pt = unhex(w[3].copy())
+            let ct = unhex(w[4].copy())
+            if sender.seal(pt.copy(), aad.copy()) != ct {
+                return "message {seq} seals differently"
+            }
+            if recipient.open(ct, aad) != some(pt) {
+                return "message {seq} opens differently"
+            }
+            seq += 1
+        } else if w[0] == "x" {
+            let ctx = unhex(w[1].copy())
+            let len = usize.parse(w[2].copy())!
+            let want = unhex(w[3].copy())
+            if sender.export(ctx.copy(), len) != want or recipient.export(ctx, len) != want {
+                return "an export is different"
+            }
+        }
+        k += 1
+    }
+    return String()
+}
+
+fn main() {
+    let text = String.from_utf8(VECTORS[..]) ?? panic("vectors aren't UTF-8")
+    let lines = text.lines()
+    var vectors = 0
+    var passed = 0
+    for i in 0usize..lines.len() {
+        if not lines[i].starts_with("v ") {
+            continue
+        }
+        vectors += 1
+        let what = run(lines.copy(), i)
+        if what.is_empty() {
+            passed += 1
+        } else {
+            println("vector {vectors} ({lines[i][..14]}): {what}")
+        }
+    }
+    println("{passed} of {vectors}")    // out: 64 of 64
+
+    // A round trip with new keys in suite 2, MLS's, and what doesn't open.
+    let h = Hpke { kem: Kem.P256, kdf: Kdf.Sha256, aead: Aead.Aes128Gcm }
+    let key = h.generate_key()
+    let (enc, ct) = h.seal(key.public_key(), "hello".to_bytes(), "info".to_bytes(), "aad".to_bytes())!
+    println("{enc.len()} {ct.len()}")    // out: 65 21
+    println("{String.from_utf8(h.open(enc.copy(), key, ct.copy(), "info".to_bytes(), "aad".to_bytes())!)}")    // out: some(hello)
+    let other = h.generate_key()
+    println("{h.open(enc.copy(), other, ct.copy(), "info".to_bytes(), "aad".to_bytes()) == none}")    // out: true
+    println("{h.open(enc.copy(), key, ct.copy(), "inf0".to_bytes(), "aad".to_bytes()) == none}")    // out: true
+    println("{h.open(enc.copy(), key, ct.copy(), "info".to_bytes(), []) == none}")    // out: true
+    var bad = ct.copy()
+    bad[3] ^= 1
+    println("{h.open(enc.copy(), key, bad, "info".to_bytes(), "aad".to_bytes()) == none}")    // out: true
+
+    // Keys back from their bytes.
+    let again = h.private_key(key.bytes())!
+    println("{again.public_key().bytes() == key.public_key().bytes()}")    // out: true
+    println("{h.private_key([0; 32]) == none} {h.private_key([0xFF; 32]) == none} {h.private_key([1; 31]) == none}")    // out: true true true
+    println("{h.public_key(key.public_key().bytes()[1..]) == none}")    // out: true
+
+    // An encapsulation that isn't a point on the curve, and an X25519 one of small order.
+    var off = enc.copy()
+    off[64] ^= 1
+    match h.recipient(off, key) {
+        ok(_) => println("opened"),
+        err(e) => println("{e}"),    // out: the encapsulation or public key isn't one of the KEM's
+    }
+    let x = Hpke { kem: Kem.X25519, kdf: Kdf.Sha256, aead: Aead.ChaCha20Poly1305 }
+    match x.recipient([0; 32], x.generate_key()) {
+        ok(_) => println("opened"),
+        err(e) => println("{e == HpkeError.ZeroSecret}"),    // out: true
+    }
+
+    // A context opens its messages in order, and one that doesn't open leaves it where it was.
+    let (enc2, sender) = h.sender(key.public_key())!
+    var s = sender
+    var r = h.recipient(enc2, h.private_key(key.bytes())!)!
+    let first = s.seal("one".to_bytes())
+    let second = s.seal("two".to_bytes())
+    println("{r.open(second.copy()) == none} {r.open(first) != none} {r.open(second) != none}")    // out: true true true
+
+    // An export-only suite exports, and doesn't open.
+    let e = Hpke { kem: Kem.X25519, kdf: Kdf.Sha512, aead: Aead.ExportOnly }
+    let ek = e.generate_key()
+    let (enc3, es) = e.sender(ek.public_key())!
+    let er = e.recipient(enc3, ek)!
+    println("{es.export("ctx".to_bytes(), 40) == er.export("ctx".to_bytes(), 40)} {es.export([], 64).len()}")    // out: true 64
+}

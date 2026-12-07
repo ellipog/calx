@@ -1,0 +1,624 @@
+/// Hybrid public key encryption, HPKE (RFC 9180): a message sealed to a public key, with a key
+/// encapsulation, a key schedule and an AEAD, as MLS seals its group secrets (CLX-576) and as
+/// Python's `pyhpke` and `cryptography`'s `hpke` module seal them.
+///
+/// The KEMs are DHKEM over P-256 and over X25519, each with HKDF-SHA256, the KDFs HKDF with
+/// SHA-256, SHA-384 or SHA-512, and the AEADs AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, or
+/// none, for a context that only exports secrets. Every mode is here: base, with a pre-shared key,
+/// authenticated by the sender's key, and both.
+module std.crypto.hpke
+
+import std.crypto.{AesGcm, ChaCha20Poly1305, P256Key, P256PublicKey, X25519Key, X25519PublicKey}
+import std.hash.{Algorithm, hkdf_expand, hkdf_extract}
+
+/// A key encapsulation mechanism: how a sender makes a secret only the recipient's key opens.
+pub enum Kem {
+    /// DHKEM(P-256, HKDF-SHA256), 0x0010: public keys of 65 bytes, uncompressed, and private keys
+    /// of 32, a number big-endian.
+    P256
+    /// DHKEM(X25519, HKDF-SHA256), 0x0020: keys of 32 bytes.
+    X25519
+}
+
+impl Kem {
+    /// Its number in the RFC's registry: 0x0010 or 0x0020.
+    pub fn id(self) -> u16 {
+        return match self {
+            P256 => 0x0010,
+            X25519 => 0x0020,
+        }
+    }
+
+    /// The KEM with this number, or `none` for one that isn't here.
+    pub fn from_id(id: u16) -> Kem? {
+        return match id {
+            0x0010 => some(Kem.P256),
+            0x0020 => some(Kem.X25519),
+            _ => none,
+        }
+    }
+
+    /// How long its public keys and encapsulations are: 65 for P-256, 32 for X25519.
+    pub fn public_len(self) -> usize {
+        return match self {
+            P256 => 65,
+            X25519 => 32,
+        }
+    }
+}
+
+/// The key derivation function, HKDF with a hash.
+pub enum Kdf {
+    /// HKDF-SHA256, 0x0001.
+    Sha256
+    /// HKDF-SHA384, 0x0002.
+    Sha384
+    /// HKDF-SHA512, 0x0003.
+    Sha512
+}
+
+impl Kdf {
+    /// Its number in the RFC's registry: 1, 2 or 3.
+    pub fn id(self) -> u16 {
+        return match self {
+            Sha256 => 1,
+            Sha384 => 2,
+            Sha512 => 3,
+        }
+    }
+
+    /// The KDF with this number, or `none`.
+    pub fn from_id(id: u16) -> Kdf? {
+        return match id {
+            1 => some(Kdf.Sha256),
+            2 => some(Kdf.Sha384),
+            3 => some(Kdf.Sha512),
+            _ => none,
+        }
+    }
+
+    /// The hash it's HKDF with.
+    pub fn algorithm(self) -> Algorithm {
+        return match self {
+            Sha256 => Algorithm.Sha256,
+            Sha384 => Algorithm.Sha384,
+            Sha512 => Algorithm.Sha512,
+        }
+    }
+}
+
+/// The authenticated encryption a context seals with.
+pub enum Aead {
+    /// AES-128-GCM, 0x0001: a key of 16 bytes and a tag of 16.
+    Aes128Gcm
+    /// AES-256-GCM, 0x0002: a key of 32 bytes and a tag of 16.
+    Aes256Gcm
+    /// ChaCha20-Poly1305, 0x0003: a key of 32 bytes and a tag of 16.
+    ChaCha20Poly1305
+    /// None, 0xFFFF: the context only exports secrets.
+    ExportOnly
+}
+
+impl Aead {
+    /// Its number in the RFC's registry: 1, 2, 3 or 0xFFFF.
+    pub fn id(self) -> u16 {
+        return match self {
+            Aes128Gcm => 1,
+            Aes256Gcm => 2,
+            ChaCha20Poly1305 => 3,
+            ExportOnly => 0xFFFF,
+        }
+    }
+
+    /// The AEAD with this number, or `none`.
+    pub fn from_id(id: u16) -> Aead? {
+        return match id {
+            1 => some(Aead.Aes128Gcm),
+            2 => some(Aead.Aes256Gcm),
+            3 => some(Aead.ChaCha20Poly1305),
+            0xFFFF => some(Aead.ExportOnly),
+            _ => none,
+        }
+    }
+
+    /// Its key's length, Nk: 16, 32, 32, or 0 for `ExportOnly`.
+    pub fn key_len(self) -> usize {
+        return match self {
+            Aes128Gcm => 16,
+            Aes256Gcm => 32,
+            ChaCha20Poly1305 => 32,
+            ExportOnly => 0,
+        }
+    }
+
+    /// Its nonce's length, Nn: 12, or 0 for `ExportOnly`.
+    pub fn nonce_len(self) -> usize {
+        return if self == Aead.ExportOnly { 0 } else { 12 }
+    }
+}
+
+/// Why a context couldn't be set up.
+pub enum HpkeError {
+    /// The encapsulation, or a public key, isn't one of the KEM's: the wrong length, or for P-256,
+    /// not a point on the curve.
+    BadKey
+    /// X25519 gave all zeros, as it does with a public key of small order, which shares nothing
+    /// secret.
+    ZeroSecret
+}
+
+impl Display for HpkeError {
+    fn show(self) {
+        match self {
+            BadKey => print("the encapsulation or public key isn't one of the KEM's"),
+            ZeroSecret => print("the Diffie-Hellman secret is all zeros"),
+        }
+    }
+}
+
+// A private key of either KEM, typed so that a Diffie-Hellman needn't read it again.
+enum Secret {
+    P(P256Key)
+    X(X25519Key)
+}
+
+/// A private key for a KEM, with its public key.
+pub struct HpkeKey {
+    secret: Secret,
+}
+
+impl HpkeKey {
+    /// Which KEM it's for.
+    pub fn kem(self) -> Kem {
+        return match self.secret {
+            P(_) => Kem.P256,
+            X(_) => Kem.X25519,
+        }
+    }
+
+    /// The private key as the RFC serializes it, 32 bytes, which `Hpke.private_key` reads back.
+    /// Anyone with them opens what's sealed to it.
+    pub fn bytes(self) -> List<u8> {
+        return match self.secret {
+            P(k) => k.scalar(),
+            X(k) => k.bytes(),
+        }
+    }
+
+    /// Its public key.
+    pub fn public_key(self) -> HpkePublicKey {
+        return match self.secret {
+            P(k) => HpkePublicKey { point: Point.P(k.public_key()) },
+            X(k) => HpkePublicKey { point: Point.X(k.public_key()) },
+        }
+    }
+}
+
+enum Point {
+    P(P256PublicKey)
+    X(X25519PublicKey)
+}
+
+/// A public key for a KEM, which things are sealed to.
+pub struct HpkePublicKey {
+    point: Point,
+}
+
+impl HpkePublicKey {
+    /// Which KEM it's for.
+    pub fn kem(self) -> Kem {
+        return match self.point {
+            P(_) => Kem.P256,
+            X(_) => Kem.X25519,
+        }
+    }
+
+    /// The key as the RFC serializes it: for P-256, 65 bytes, 4 then x and y, and for X25519, 32.
+    pub fn bytes(self) -> List<u8> {
+        return match self.point {
+            P(k) => k.sec1(),
+            X(k) => k.bytes(),
+        }
+    }
+}
+
+/// An HPKE suite: a KEM, a KDF and an AEAD, as `pyhpke`'s `CipherSuite.new(kem, kdf, aead)`
+/// names one. MLS's suite 2, the one Discord's DAVE uses, is `Hpke { kem: Kem.P256, kdf:
+/// Kdf.Sha256, aead: Aead.Aes128Gcm }`.
+pub struct Hpke {
+    pub kem: Kem,
+    pub kdf: Kdf,
+    pub aead: Aead,
+}
+
+impl Hpke {
+    /// A new key pair for the suite's KEM, from the system's random source.
+    pub fn generate_key(self) -> HpkeKey {
+        return match self.kem {
+            P256 => HpkeKey { secret: Secret.P(P256Key.generate()) },
+            X25519 => HpkeKey { secret: Secret.X(X25519Key.generate()) },
+        }
+    }
+
+    /// The key pair the RFC's DeriveKeyPair makes from `ikm`: the same bytes always give the same
+    /// key. For P-256, candidates are drawn from HKDF until one is below the group's order, which
+    /// the first is all but once in 2^32 times. `ikm` should hold at least 32 bytes of entropy.
+    pub fn derive_key(self, ikm: List<u8>) -> HpkeKey {
+        let id = kem_suite_id(self.kem)
+        let prk = labeled_extract(Algorithm.Sha256, id, [], "dkp_prk", ikm)
+        match self.kem {
+            X25519 => {
+                let sk = labeled_expand(Algorithm.Sha256, id, prk, "sk", [], 32)
+                return HpkeKey { secret: Secret.X(X25519Key.from_bytes(sk)!) }
+            }
+            P256 => {
+                for counter in 0u32..256 {
+                    let bytes = labeled_expand(Algorithm.Sha256, id, prk, "candidate", [u8.wrap(counter)], 32)
+                    if let key = P256Key.from_scalar(bytes) {
+                        return HpkeKey { secret: Secret.P(key) }
+                    }
+                }
+                panic("256 candidates for a P-256 key, none below the group's order")
+            }
+        }
+    }
+
+    /// The private key in these bytes, as `HpkeKey.bytes` gives them: 32 bytes for either KEM,
+    /// for P-256 a number from 1 to the group's order less 1. `none` for anything else.
+    pub fn private_key(self, bytes: List<u8>) -> HpkeKey? {
+        match self.kem {
+            P256 => {
+                let k = P256Key.from_scalar(bytes) else return none
+                return some(HpkeKey { secret: Secret.P(k) })
+            }
+            X25519 => {
+                let k = X25519Key.from_bytes(bytes) else return none
+                return some(HpkeKey { secret: Secret.X(k) })
+            }
+        }
+    }
+
+    /// The public key in these bytes, as `HpkePublicKey.bytes` gives them, or `none` unless they're
+    /// one: for P-256, 65 bytes of a point on the curve, uncompressed, and for X25519, 32 bytes.
+    pub fn public_key(self, bytes: List<u8>) -> HpkePublicKey? {
+        if bytes.len() != self.kem.public_len() {
+            return none
+        }
+        match self.kem {
+            P256 => {
+                let k = P256PublicKey.from_sec1(bytes) else return none
+                return some(HpkePublicKey { point: Point.P(k) })
+            }
+            X25519 => {
+                let k = X25519PublicKey.from_bytes(bytes) else return none
+                return some(HpkePublicKey { point: Point.X(k) })
+            }
+        }
+    }
+
+    /// A context that seals to `recipient`, and the encapsulation the recipient sets up its own
+    /// from, as `pyhpke`'s `create_sender_context(pkr, info)` gives them: the base mode, or with a
+    /// pre-shared key and its id, the psk mode. The ephemeral key is new from the system's random
+    /// source, unless `ephemeral_ikm` gives the bytes `derive_key` makes it from, as the RFC's test
+    /// vectors do, which only a test should: two messages under one ephemeral key and recipient
+    /// share their key and nonces. Fails if X25519 gives all zeros. Panics if the key isn't the
+    /// suite's KEM's, or only one of `psk` and `psk_id` is given.
+    @track_caller
+    pub fn sender(
+        self,
+        recipient: HpkePublicKey,
+        info: List<u8> = [],
+        psk: List<u8> = [],
+        psk_id: List<u8> = [],
+        ephemeral_ikm: List<u8> = [],
+    ) -> (List<u8>, HpkeSender) ! HpkeError {
+        return try self.setup_sender(recipient, info, psk, psk_id, [], ephemeral_ikm)
+    }
+
+    /// As `sender`, authenticated by the sender's own key, which the recipient checks it with:
+    /// the auth mode, or with a pre-shared key and its id, auth_psk.
+    @track_caller
+    pub fn sender_auth(
+        self,
+        recipient: HpkePublicKey,
+        key: HpkeKey,
+        info: List<u8> = [],
+        psk: List<u8> = [],
+        psk_id: List<u8> = [],
+        ephemeral_ikm: List<u8> = [],
+    ) -> (List<u8>, HpkeSender) ! HpkeError {
+        var auth = List<HpkeKey>()
+        auth.push(self.private_key(key.bytes()) ?? panic("the sender's key is for {key.kem()}, not {self.kem}"))
+        return try self.setup_sender(recipient, info, psk, psk_id, auth, ephemeral_ikm)
+    }
+
+    /// A context that opens what the sender's context seals, from its encapsulation `enc` and the
+    /// recipient's key, as `pyhpke`'s `create_recipient_context(enc, skr, info)`. `info`, and the
+    /// pre-shared key and id, must be the sender's. Fails if `enc` isn't a public key of the KEM,
+    /// or X25519 gives all zeros. Panics if the key isn't the suite's KEM's, or only one of `psk`
+    /// and `psk_id` is given.
+    @track_caller
+    pub fn recipient(self, enc: List<u8>, key: HpkeKey, info: List<u8> = [], psk: List<u8> = [], psk_id: List<u8> = []) -> HpkeRecipient ! HpkeError {
+        return try self.setup_recipient(enc, key, info, psk, psk_id, [])
+    }
+
+    /// As `recipient`, for what `sender_auth` sealed with the key whose public key `sender` is.
+    @track_caller
+    pub fn recipient_auth(
+        self,
+        enc: List<u8>,
+        key: HpkeKey,
+        sender: HpkePublicKey,
+        info: List<u8> = [],
+        psk: List<u8> = [],
+        psk_id: List<u8> = [],
+    ) -> HpkeRecipient ! HpkeError {
+        var auth = List<HpkePublicKey>()
+        auth.push(self.public_key(sender.bytes()) ?? panic("the sender's key is for {sender.kem()}, not {self.kem}"))
+        return try self.setup_recipient(enc, key, info, psk, psk_id, auth)
+    }
+
+    @track_caller
+    fn setup_sender(
+        self,
+        recipient: HpkePublicKey,
+        info: List<u8>,
+        psk: List<u8>,
+        psk_id: List<u8>,
+        auth: List<HpkeKey>,
+        ephemeral_ikm: List<u8>,
+    ) -> (List<u8>, HpkeSender) ! HpkeError {
+        if recipient.kem() != self.kem {
+            panic("the recipient's key is for {recipient.kem()}, not {self.kem}")
+        }
+        let mode = mode_of(psk, psk_id, not auth.is_empty())
+        let eph = if ephemeral_ikm.is_empty() { self.generate_key() } else { self.derive_key(ephemeral_ikm) }
+        let enc = eph.public_key().bytes()
+        var context = enc.copy()
+        context.extend(recipient.bytes())
+        var dh = try exchange(eph, recipient)
+        for s in auth {
+            dh.extend(try exchange(s, recipient))
+            context.extend(s.public_key().bytes())
+        }
+        let shared = extract_and_expand(self.kem, dh, context)
+        return (enc, HpkeSender { context: self.key_schedule(mode, shared, info, psk, psk_id) })
+    }
+
+    @track_caller
+    fn setup_recipient(
+        self,
+        enc: List<u8>,
+        key: HpkeKey,
+        info: List<u8>,
+        psk: List<u8>,
+        psk_id: List<u8>,
+        auth: List<HpkePublicKey>,
+    ) -> HpkeRecipient ! HpkeError {
+        if key.kem() != self.kem {
+            panic("the recipient's key is for {key.kem()}, not {self.kem}")
+        }
+        let mode = mode_of(psk, psk_id, not auth.is_empty())
+        let eph = self.public_key(enc.copy()) else {
+            fail HpkeError.BadKey
+        }
+        var context = enc.copy()
+        context.extend(key.public_key().bytes())
+        var dh = try exchange(key, eph)
+        for s in auth {
+            dh.extend(try exchange(key, s))
+            context.extend(s.bytes())
+        }
+        let shared = extract_and_expand(self.kem, dh, context)
+        return HpkeRecipient { context: self.key_schedule(mode, shared, info, psk, psk_id) }
+    }
+
+    /// The plaintext sealed to `recipient` in the base mode, in one go, as the RFC's SealBase:
+    /// the encapsulation, then the ciphertext with its tag. Fails as `sender` does. Panics for an
+    /// export-only suite.
+    @track_caller
+    pub fn seal(self, recipient: HpkePublicKey, plaintext: List<u8>, info: List<u8> = [], aad: List<u8> = []) -> (List<u8>, List<u8>) ! HpkeError {
+        let (enc, ctx) = try self.sender(recipient, info)
+        var s = ctx
+        return (enc, s.seal(plaintext, aad))
+    }
+
+    /// What `seal` sealed, opened with the recipient's key, as the RFC's OpenBase, or `none` if
+    /// it doesn't open: another key, `info` or `aad`, or a changed byte.
+    pub fn open(self, enc: List<u8>, key: HpkeKey, ciphertext: List<u8>, info: List<u8> = [], aad: List<u8> = []) -> List<u8>? {
+        if key.kem() != self.kem or self.aead == Aead.ExportOnly {
+            return none
+        }
+        let ok(ctx) = self.recipient(enc, key, info) else {
+            return none
+        }
+        var r = ctx
+        return r.open(ciphertext, aad)
+    }
+
+    // The key schedule, from the KEM's shared secret.
+    fn key_schedule(self, mode: u8, shared: List<u8>, info: List<u8>, psk: List<u8>, psk_id: List<u8>) -> Context {
+        let alg = self.kdf.algorithm()
+        var id = "HPKE".to_bytes()
+        id.extend(be16(self.kem.id()))
+        id.extend(be16(self.kdf.id()))
+        id.extend(be16(self.aead.id()))
+        var ksc: List<u8> = [mode]
+        ksc.extend(labeled_extract(alg, id, [], "psk_id_hash", psk_id))
+        ksc.extend(labeled_extract(alg, id, [], "info_hash", info))
+        let secret = labeled_extract(alg, id, shared, "secret", psk)
+        let key = labeled_expand(alg, id, secret, "key", ksc, self.aead.key_len())
+        let nonce = labeled_expand(alg, id, secret, "base_nonce", ksc, self.aead.nonce_len())
+        let exporter = labeled_expand(alg, id, secret, "exp", ksc, alg.len())
+        let cipher = match self.aead {
+            Aes128Gcm | Aes256Gcm => Cipher.Gcm(AesGcm.new(key)),
+            ChaCha20Poly1305 => Cipher.Chacha(ChaCha20Poly1305.new(key)),
+            ExportOnly => Cipher.Nothing,
+        }
+        return Context { suite_id: id, kdf: self.kdf, cipher: cipher, base_nonce: nonce, seq: 0, exporter: exporter }
+    }
+}
+
+/// A sender's context: it seals messages in order, each with the next nonce, and exports secrets.
+pub struct HpkeSender {
+    context: Context,
+}
+
+impl HpkeSender {
+    /// The plaintext encrypted, with the AEAD's tag after it, as `pyhpke`'s `seal(pt, aad)`. Each
+    /// call takes the next nonce, so the recipient opens them in this order. Panics for an
+    /// export-only suite, or after 2^64 - 1 messages.
+    @track_caller
+    pub fn seal(mut self, plaintext: List<u8>, aad: List<u8> = []) -> List<u8> {
+        let nonce = self.context.nonce()
+        let out = match self.context.cipher {
+            Gcm(c) => c.encrypt(nonce, plaintext, aad),
+            Chacha(c) => c.encrypt(nonce, plaintext, aad),
+            Nothing => panic("an export-only HPKE context doesn't seal"),
+        }
+        self.context.seq += 1
+        return out
+    }
+
+    /// `len` bytes exported from the context with `exporter_context`, as the RFC's Export: the
+    /// recipient exports the same. Panics if `len` is over 255 of the KDF's hash lengths.
+    @track_caller
+    pub fn export(self, exporter_context: List<u8>, len: usize) -> List<u8> {
+        return self.context.export(exporter_context, len)
+    }
+}
+
+/// A recipient's context: it opens messages in the order they were sealed, and exports secrets.
+pub struct HpkeRecipient {
+    context: Context,
+}
+
+impl HpkeRecipient {
+    /// The next message, opened, as `pyhpke`'s `open(ct, aad)`, or `none` if it doesn't open with
+    /// the next nonce: it's another, out of order, or changed. A message that doesn't open leaves
+    /// the nonce where it was. `none` too for an export-only suite.
+    pub fn open(mut self, ciphertext: List<u8>, aad: List<u8> = []) -> List<u8>? {
+        let nonce = self.context.nonce()
+        let out = match self.context.cipher {
+            Gcm(c) => c.decrypt(nonce, ciphertext, aad),
+            Chacha(c) => c.decrypt(nonce, ciphertext, aad),
+            Nothing => none,
+        }
+        if out != none {
+            self.context.seq += 1
+        }
+        return out
+    }
+
+    /// `len` bytes exported from the context, as the sender's `export` gives them.
+    @track_caller
+    pub fn export(self, exporter_context: List<u8>, len: usize) -> List<u8> {
+        return self.context.export(exporter_context, len)
+    }
+}
+
+enum Cipher {
+    Gcm(AesGcm)
+    Chacha(ChaCha20Poly1305)
+    Nothing
+}
+
+struct Context {
+    suite_id: List<u8>,
+    kdf: Kdf,
+    cipher: Cipher,
+    base_nonce: List<u8>,
+    seq: u64,
+    exporter: List<u8>,
+}
+
+impl Context {
+    // The base nonce xored with the sequence number, big-endian at its end.
+    @track_caller
+    fn nonce(self) -> List<u8> {
+        if self.seq == u64.MAX {
+            panic("an HPKE context seals at most 2^64 - 1 messages")
+        }
+        var nonce = self.base_nonce.copy()
+        let n = nonce.len()
+        for i in 0usize..8 {
+            nonce[n - 1 - i] ^= u8.wrap(self.seq >> u64(8 * i))
+        }
+        return nonce
+    }
+
+    @track_caller
+    fn export(self, exporter_context: List<u8>, len: usize) -> List<u8> {
+        return labeled_expand(self.kdf.algorithm(), self.suite_id, self.exporter, "sec", exporter_context, len)
+    }
+}
+
+// The mode, from what's given: 0 base, 1 psk, 2 auth, 3 auth_psk.
+@track_caller
+fn mode_of(psk: List<u8>, psk_id: List<u8>, auth: bool) -> u8 {
+    if psk.is_empty() != psk_id.is_empty() {
+        panic("an HPKE pre-shared key needs its id, and an id its key")
+    }
+    let with_psk: u8 = if psk.is_empty() { 0 } else { 1 }
+    let with_auth: u8 = if auth { 2 } else { 0 }
+    return with_psk | with_auth
+}
+
+// Diffie-Hellman between a private key and a public key of the same KEM.
+fn exchange(key: HpkeKey, peer: HpkePublicKey) -> List<u8> ! HpkeError {
+    match key.secret {
+        P(k) => {
+            let P(p) = peer.point else {
+                fail HpkeError.BadKey
+            }
+            return k.exchange(p)
+        }
+        X(k) => {
+            let X(p) = peer.point else {
+                fail HpkeError.BadKey
+            }
+            let shared = k.exchange(p) else {
+                fail HpkeError.ZeroSecret
+            }
+            return shared
+        }
+    }
+}
+
+// The KEM's shared secret from its Diffie-Hellman output and context, ExtractAndExpand.
+fn extract_and_expand(kem: Kem, dh: List<u8>, context: List<u8>) -> List<u8> {
+    let id = kem_suite_id(kem)
+    let prk = labeled_extract(Algorithm.Sha256, id, [], "eae_prk", dh)
+    return labeled_expand(Algorithm.Sha256, id, prk, "shared_secret", context, 32)
+}
+
+fn kem_suite_id(kem: Kem) -> List<u8> {
+    var id = "KEM".to_bytes()
+    id.extend(be16(kem.id()))
+    return id
+}
+
+fn labeled_extract(alg: Algorithm, suite_id: List<u8>, salt: List<u8>, label: str, ikm: List<u8>) -> List<u8> {
+    var input = "HPKE-v1".to_bytes()
+    input.extend(suite_id)
+    input.extend(label.to_bytes())
+    input.extend(ikm)
+    return hkdf_extract(alg, salt, input)
+}
+
+@track_caller
+fn labeled_expand(alg: Algorithm, suite_id: List<u8>, prk: List<u8>, label: str, info: List<u8>, len: usize) -> List<u8> {
+    if len == 0 {
+        return []
+    }
+    var input = be16(u16.wrap(len))
+    input.extend("HPKE-v1".to_bytes())
+    input.extend(suite_id)
+    input.extend(label.to_bytes())
+    input.extend(info)
+    return hkdf_expand(alg, prk, input, len)
+}
+
+fn be16(n: u16) -> List<u8> {
+    return [u8.wrap(u32(n) >> 8), u8.wrap(n)]
+}

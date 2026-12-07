@@ -1,0 +1,8 @@
+// HKDF expands to at most 255 of its hash's lengths, as far as its one-byte counter goes.
+
+import std.hash.{Algorithm, hkdf}
+
+fn main() {
+    println("{hkdf(Algorithm.Sha256, [1], [], [], 8160).len()}")    // out: 8160
+    _ = hkdf(Algorithm.Sha256, [1], [], [], 8161)    // panic: HKDF expands to at most 8160 bytes with this hash, not 8161
+}

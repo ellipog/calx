@@ -1,7 +1,8 @@
 // ECDSA over P-256 with SHA-256, ES256 (CLX-406): RFC 6979's test of the curve with SHA-256 (A.2.5),
 // whose key, public key and signatures `sign` must give exactly, then a key OpenSSL 3.5 made,
 // in PKCS#8 and in SEC1, with a signature it made, and keys, points and signatures that aren't,
-// as OpenSSL refuses them too. tests/std/p256_wycheproof.calx has Wycheproof's vectors.
+// as OpenSSL refuses them too, and RFC 5903's test of ECDH on the curve (8.1).
+// tests/std/p256_wycheproof.calx has Wycheproof's vectors.
 
 import std.bytes.{from_hex, hex}
 import std.crypto.{P256Key, P256PublicKey}
@@ -152,4 +153,13 @@ fn main() {
     let g = P256Key.generate()
     println("{g.scalar() != P256Key.generate().scalar()} {g.public_key().verify([1, 2, 3], g.sign([1, 2, 3]))} {g.sign([4]) == g.sign([4])}")    // out: true true true
     println("{P256Key.from_pem(g.pem())!.scalar() == g.scalar()}")    // out: true
+
+    // ECDH (CLX-576), RFC 5903's test of the curve (8.1): each side's key and the other's public
+    // key share the same x.
+    let i = P256Key.from_scalar(unhex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"))!
+    let r = P256Key.from_scalar(unhex("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53"))!
+    println(hex(i.public_key().x()))    // out: dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180
+    println(hex(r.public_key().x()))    // out: d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63
+    println(hex(i.exchange(r.public_key())))    // out: d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de
+    println("{r.exchange(i.public_key()) == i.exchange(r.public_key())} {g.exchange(i.public_key()) == i.exchange(g.public_key())}")    // out: true true
 }

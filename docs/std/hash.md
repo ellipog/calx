@@ -1,6 +1,6 @@
 ---
 title: std.hash
-description: MD5, SHA-1, SHA-256, SHA-384 and SHA-512, at once or in pieces, HMAC and PBKDF2 with any of them, and BLAKE2b and BLAKE2s of any length with a key or none, giving what Java's MessageDigest and Mac and Python's hashlib and hmac give, at or near OpenSSL's speed.
+description: MD5, SHA-1, SHA-256, SHA-384 and SHA-512, at once or in pieces, HMAC, PBKDF2 and HKDF with any of them, and BLAKE2b and BLAKE2s of any length with a key or none, giving what Java's MessageDigest and Mac and Python's hashlib and hmac give, at or near OpenSSL's speed.
 ---
 
 # `std.hash`
@@ -11,6 +11,7 @@ Common hashes, giving the bytes Java's `MessageDigest` and `Mac` and Python's `h
 - SHA-1, for the server hash a login sends the session server.
 - SHA-256, for the hashed seed in the join packet, and with SHA-512 for checking what a script downloads.
 - HMAC-SHA256, which Velocity signs the player data it forwards with, and HMAC with any of the others.
+- HKDF, which makes keys from a secret, as TLS 1.3, [HPKE](crypto-hpke.md) and MLS do.
 - [BLAKE2b](#blake2b), of 1 to 64 bytes and with a key or none, as Python's `hashlib.blake2b` gives it, which password hashing in [`std.crypto`](crypto.md) is built on.
 - [BLAKE2s](#blake2s), its sibling on 32-bit words, of 1 to 32 bytes, as `hashlib.blake2s` gives it, which WireGuard and [Noise](crypto.md#noise) handshakes hash with.
 
@@ -51,6 +52,9 @@ fn main() {
 | `hmac(algorithm: Algorithm, key: List<u8>, message: List<u8>) -> List<u8>` | The HMAC of the message under the key, as RFC 2104 makes it and Java's `Mac` and Python's `hmac.digest` give it. A key longer than a block is hashed first |
 | `hmac_sha256(key: List<u8>, message: List<u8>) -> List<u8>` | The HMAC-SHA256 of the message under the key, 32 bytes, as Java's `Mac.getInstance("HmacSHA256")` gives. A key longer than 64 bytes is hashed first, as the RFC says |
 | `pbkdf2_hmac(algorithm: Algorithm, password: List<u8>, salt: List<u8>, iterations: u32, len: usize) -> List<u8>` | `len` bytes of key from a password and a salt by PBKDF2 (RFC 8018) with HMAC and `algorithm`, as Python's `hashlib.pbkdf2_hmac` and Java's `SecretKeyFactory` "PBKDF2WithHmacSHA256" give them. Each iteration costs two of the hash's blocks, as the state after each padded key is worked out once. Panics if `iterations` is 0 |
+| `hkdf(algorithm: Algorithm, ikm: List<u8>, salt: List<u8>, info: List<u8>, len: usize) -> List<u8>` | `len` bytes of key from `ikm` by HKDF (RFC 5869), as Python's `cryptography` `HKDF(algorithm, len, salt, info).derive(ikm)` gives them. Panics if `len` is over 255 of the hash's lengths |
+| `hkdf_extract(algorithm: Algorithm, salt: List<u8>, ikm: List<u8>) -> List<u8>` | HKDF's first step, the pseudorandom key: the HMAC of `ikm` under `salt` |
+| `hkdf_expand(algorithm: Algorithm, prk: List<u8>, info: List<u8>, len: usize) -> List<u8>` | HKDF's second step, `len` bytes from the pseudorandom key and `info`, as `HKDFExpand(algorithm, len, info).derive(prk)`. Panics as `hkdf` does |
 | `Algorithm` | `Md5`, `Sha1`, `Sha256`, `Sha384` or `Sha512` |
 | `a.len() -> usize`, `a.block_len() -> usize` | How many bytes its hash is, and how many it hashes at a time: 128 for SHA-384 and SHA-512, 64 for the others |
 | `Digest.new(algorithm: Algorithm) -> Digest` | A hash to work out in pieces |
@@ -61,7 +65,7 @@ fn main() {
 - MD5 and SHA-1 are broken as protection against someone choosing what's hashed. `std.hash` has them for matching programs and protocols that use them where that doesn't matter, not for keeping anything safe.
 - MD5, SHA-1 and SHA-256 gave the same bytes as Java 25's `MessageDigest` and `Mac` for 3000 random inputs of up to 300 bytes, with keys of 1 to 200 bytes, and with each input also added in two pieces cut at a random place.
 - All five gave the same bytes, and the same HMACs, as Python 3.14's `hashlib` and `hmac` for 502 random inputs: every length up to 300 bytes, 200 up to 5000, and two of a MiB, each also in two pieces, with the first piece as the key. The SHA instructions and the plain code were each checked.
-- The [tests](../../tests/std/hash.calx) hold Java's and Python's hashes for the lengths around where the padding takes another block.
+- The [tests](../../tests/std/hash.calx) hold Java's and Python's hashes for the lengths around where the padding takes another block, and RFC 5869's tests of HKDF with SHA-256 and SHA-1. [HPKE's vectors](../../tests/std/hpke.calx) check it with SHA-512 too.
 - To turn a hash into the hex Mojang's session server takes, which is the hash as a signed number, a program does what Java's `new BigInteger(hash).toString(16)` does: the bytes are two's complement, so a hash whose first byte is 0x80 or more is written as `-` and its negation.
 
 ## BLAKE2b
