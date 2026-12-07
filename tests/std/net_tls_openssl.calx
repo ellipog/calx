@@ -1,0 +1,91 @@
+// needs: openssl
+// `Net.listen_tls` with RSA and Ed25519 keys (CLX-554), against `openssl s_client` with the
+// self-signed certificate as the one it trusts: RSA keys of 2048 and 4096 bits, which sign with
+// rsa_pss_rsae_sha256, and an Ed25519 key, which signs with ed25519. OpenSSL checks the signature
+// and the chain, says which scheme it was, and reads what the server answers. A client that
+// offers only ecdsa_secp256r1_sha256 to an RSA key, or only RSA-PSS to an Ed25519 one, gets a
+// handshake_failure alert. OpenSSL 3.0 and 4.1 name the schemes differently, so what's printed
+// is the part they share. The keys and certificates are net_tls_keys.calx's.
+import std.fs.{remove_dir_all, separator, temp_dir, write}
+import std.net.{Certificate, Event, Net}
+import std.process.{Command, Stdio}
+
+const K2048: [u8; 1708] = embed("rsa/k2048.pem")
+const K4096: [u8; 3268] = embed("rsa/k4096.pem")
+const RSA2048_CRT: [u8; 1111] = embed("tls/rsa2048.crt")
+const RSA4096_CRT: [u8; 1801] = embed("tls/rsa4096.crt")
+const ED25519_KEY: [u8; 119] = embed("tls/ed25519.key")
+const ED25519_CRT: [u8; 485] = embed("tls/ed25519.crt")
+
+fn text(bytes: own List<u8>) -> String {
+    return String.from_utf8(bytes) ?? panic("UTF-8")
+}
+
+// s_client against `port`, trusting the certificate at `trusted`, with `sigalgs` if it isn't
+// empty, sending a line, while `net` echoes it; prints what OpenSSL says of the signature and the
+// chain and what came back, or the alert.
+fn client(net: Net, port: u16, trusted: String, sigalgs: String) {
+    var args: List<String> = ["s_client", "-connect", "127.0.0.1:{port}", "-servername", "localhost", "-CAfile", trusted.copy(), "-verify_return_error", "-brief", "-ign_eof"]
+    if not sigalgs.is_empty() {
+        args.extend(["-sigalgs", sigalgs.copy()])
+    }
+    let line = "ping {port}"
+    var p = Command.new("openssl").args(args).input_text("{line}\n").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+    var events = List<Event>()
+    var buf = List<u8>()
+    while p.try_wait() == none {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Received(c) => {
+                    buf.clear()
+                    _ = net.read(c, mut buf)
+                    net.write(c, "echo: {text(buf.copy())}".to_bytes())
+                    net.close(c)
+                },
+                _ => {},
+            }
+        }
+    }
+    let out = p.wait()
+    let said = "{out.text()}\n{out.error_text()}".to_lower_root()
+    var signature = String("no signature")
+    for l in said.lines() {
+        if l.contains("signature type") {
+            signature = if l.contains("pss") { String("rsa-pss") } else if l.contains("ed25519") { String("ed25519") } else { l.copy() }
+        }
+    }
+    let verified = said.contains("verification: ok")
+    let echoed = out.text().contains("echo: {line}")
+    if said.contains("alert handshake failure") or said.contains("alert number 40") {
+        println("handshake failure")
+    } else {
+        println("{signature}, verified {verified}, echoed {echoed}")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let trusted = "{dir}{separator()}cert.pem"
+    let net = Net.new()!
+    let runs = [
+        (RSA2048_CRT[..], K2048[..], String("")),
+        (RSA4096_CRT[..], K4096[..], String("")),
+        (ED25519_CRT[..], ED25519_KEY[..], String("")),
+        (RSA2048_CRT[..], K2048[..], String("ECDSA+SHA256")),
+        (ED25519_CRT[..], ED25519_KEY[..], String("rsa_pss_rsae_sha256")),
+    ]
+    for (crt, key, sigalgs) in runs {
+        write(trusted.copy(), crt.copy())!
+        let cert = Certificate.from_pem(text(crt.copy()), text(key.copy()))!
+        let port = net.listen_tls("127.0.0.1", 0, cert)!
+        client(net, port, trusted.copy(), sigalgs.copy())
+    }
+    remove_dir_all(dir)!
+}
+
+// out: rsa-pss, verified true, echoed true
+// out: rsa-pss, verified true, echoed true
+// out: ed25519, verified true, echoed true
+// out: handshake failure
+// out: handshake failure

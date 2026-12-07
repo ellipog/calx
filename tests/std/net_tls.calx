@@ -720,7 +720,7 @@ fn main() {
 }
 
 // out: no certificate in the PEM
-// out: not a P-256 private key in PEM
+// out: not a P-256, RSA or Ed25519 private key in PEM
 // out: the key isn't the certificate's
 // out: reading /nonexistent/cert.pem: not found
 // out: suite 1301

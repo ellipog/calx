@@ -328,7 +328,7 @@ An event stream goes one way, from the server, over plain HTTP, and a browser co
 
 ## HTTPS
 
-`listen_https` serves HTTPS, as Python 3.14's `python -m http.server --tls-cert cert.pem --tls-key key.pem` does: TLS 1.3 from [`std.net`'s `listen_tls`](net.md#tls), with a certificate chain and its P-256 key from PEM files, offering `http/1.1` by ALPN. Everything else is the same: `next`, `respond`, `serve`, WebSockets, which a page opens at `wss://`, and event streams.
+`listen_https` serves HTTPS, as Python 3.14's `python -m http.server --tls-cert cert.pem --tls-key key.pem` does: TLS 1.3 from [`std.net`'s `listen_tls`](net.md#tls), with a certificate chain and its P-256, RSA or Ed25519 key from PEM files, offering `http/1.1` by ALPN. Everything else is the same: `next`, `respond`, `serve`, WebSockets, which a page opens at `wss://`, and event streams.
 
 ```
 import std.http.server.{Server}
@@ -344,7 +344,7 @@ fn main() ! Error {
 
 - **Files** that `serve` would have the system send from the file go in parts instead, as they're encrypted on the server's thread: 1 MiB at a time, with at most 4 MiB queued on a connection.
 - **The certificate** is checked by each client as it checks any: one from a certificate authority, such as Let's Encrypt, is trusted everywhere, and a self-signed one only by a client told to trust it, such as `curl --cacert cert.pem`, or one that pins it. [`std.crypto`'s `X509Builder`](crypto.md#x509-certificates) makes a self-signed one, or an authority's and the certificates its key signs.
-- **Clients** need TLS 1.3, which every browser has. A client that only speaks TLS 1.2, as `std.http` on Windows 10 does through WinHTTP, can't connect ([TLS](net.md#tls)).
+- **Clients** need TLS 1.3, which every browser has, and a browser needs a P-256 or RSA key, not an Ed25519 one. A client that only speaks TLS 1.2, as `std.http` on Windows 10 does through WinHTTP, can't connect ([TLS](net.md#tls)).
 
 ## Serving a folder
 

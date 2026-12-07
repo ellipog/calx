@@ -1,0 +1,453 @@
+// TLS servers with RSA and Ed25519 keys (CLX-554). A thread runs a small TLS 1.3 client against a
+// `listen_tls` listener for each certificate: RSA keys of 2048 bits in PKCS#8, 4096 bits, and 2048
+// bits of a 700-bit and a 1348-bit prime in PKCS#1, which sign with rsa_pss_rsae_sha256, and an
+// Ed25519 key, which signs with ed25519. The client checks the CertificateVerify signature itself,
+// RSASSA-PSS with std.bigint, as RFC 8017 9.1.2 has it, then the server's Finished, then data both
+// ways. A client that offers only schemes the key can't sign with gets a handshake_failure alert,
+// and a key that isn't its certificate's, or an RSA key under 2048 bits, can't make a
+// certificate. The keys in rsa/ are crypto_rsa_keys.calx's; the certificates in tls/ are
+// self-signed for localhost by OpenSSL 4.1 with `req -x509`, and the Ed25519 key is from
+// `genpkey`. These keys are for tests only.
+import std.bigint.{BigInt}
+import std.bytes.{hex}
+import std.crypto.{AesGcm, Ed25519Key, Ed25519PublicKey, P256Key, RsaKey, X25519Key, X25519PublicKey}
+import std.hash.{Algorithm, hmac, sha256}
+import std.net.{Certificate, Event, Net, Stream}
+import std.thread.{Task}
+
+const K1031: [u8; 916] = embed("rsa/k1031e3.pem")
+const K2048: [u8; 1708] = embed("rsa/k2048.pem")
+const K3072: [u8; 2455] = embed("rsa/k3072.pem")
+const K4096: [u8; 3268] = embed("rsa/k4096.pem")
+const UNBALANCED: [u8; 1618] = embed("rsa/unbalanced.pem")
+const RSA2048_CRT: [u8; 1111] = embed("tls/rsa2048.crt")
+const RSA4096_CRT: [u8; 1801] = embed("tls/rsa4096.crt")
+const UNBALANCED_CRT: [u8; 1111] = embed("tls/unbalanced.crt")
+const ED25519_KEY: [u8; 119] = embed("tls/ed25519.key")
+const ED25519_CRT: [u8; 485] = embed("tls/ed25519.crt")
+
+const ECDSA: u16 = 0x0403
+const PSS: u16 = 0x0804
+const ED25519: u16 = 0x0807
+const PKCS1: u16 = 0x0401
+
+fn text(bytes: own List<u8>) -> String {
+    return String.from_utf8(bytes) ?? panic("UTF-8")
+}
+
+fn put16(b: mut List<u8>, v: usize) {
+    b.push(u8.wrap(v >> 8))
+    b.push(u8.wrap(v))
+}
+
+// HKDF-Expand-Label with SHA-256, for at most 32 bytes.
+fn expand(secret: List<u8>, label: str, context: List<u8>, len: usize) -> List<u8> {
+    var info = List<u8>()
+    put16(mut info, len)
+    let full = "tls13 {label}"
+    info.push(u8.wrap(full.len()))
+    info.extend(full.to_bytes())
+    info.push(u8.wrap(context.len()))
+    info.extend(context)
+    info.push(1)
+    var out = hmac(Algorithm.Sha256, secret, info)
+    out.truncate(len)
+    return out
+}
+
+// One direction's AES-128-GCM keys.
+struct Dir {
+    key: List<u8>
+    iv: List<u8>
+    seq: u64
+}
+
+fn keys(secret: List<u8>) -> Dir {
+    return Dir { key: expand(secret.copy(), "key", [], 16), iv: expand(secret, "iv", [], 12), seq: 0 }
+}
+
+impl Dir {
+    fn nonce(self) -> List<u8> {
+        var n = self.iv.copy()
+        var seq = self.seq
+        var i: usize = 11
+        while seq != 0 {
+            n[i] ^= u8.wrap(seq)
+            seq = seq >> 8
+            i -= 1
+        }
+        return n
+    }
+
+    fn seal(mut self, kind: u8, data: List<u8>) -> List<u8> {
+        var inner = data.copy()
+        inner.push(kind)
+        var head: List<u8> = [23, 3, 3]
+        put16(mut head, inner.len() + 16)
+        let sealed = AesGcm.new(self.key.copy()).encrypt(self.nonce(), inner, head.copy())
+        self.seq += 1
+        head.extend(sealed)
+        return head
+    }
+
+    // The inner type and content of an encrypted record.
+    fn open(mut self, head: List<u8>, body: List<u8>) -> (u8, List<u8>) {
+        let plain = AesGcm.new(self.key.copy()).decrypt(self.nonce(), body, head) ?? panic("a record that doesn't open")
+        self.seq += 1
+        var n = plain.len()
+        while plain[n - 1] == 0 {
+            n -= 1
+        }
+        return (plain[n - 1], plain[..n - 1])
+    }
+}
+
+fn read_exact(s: mut Stream, n: usize) -> List<u8> {
+    var out = List<u8>()
+    while out.len() < n {
+        let want = n - out.len()
+        if s.read(mut out, want)! == 0 {
+            break
+        }
+    }
+    return out
+}
+
+// The next record's type, header and body, past any change_cipher_spec; none once it's closed.
+fn read_record(s: mut Stream) -> (u8, List<u8>, List<u8>)? {
+    loop {
+        let head = read_exact(mut s, 5)
+        if head.len() < 5 {
+            return none
+        }
+        let body = read_exact(mut s, usize(head[3]) << 8 | usize(head[4]))
+        if head[0] != 20 {
+            return some((head[0], head, body))
+        }
+    }
+}
+
+// A ClientHello for TLS_AES_128_GCM_SHA256 and X25519 with `key`'s share, offering `schemes`.
+fn client_hello(key: X25519Key, schemes: List<u16>) -> List<u8> {
+    var b = List<u8>()
+    put16(mut b, 0x0303)
+    b.extend([7u8; 32])
+    b.push(0)
+    put16(mut b, 2)
+    put16(mut b, 0x1301)
+    b.extend([1u8, 0])
+    var ext: List<u8> = [0, 43, 0, 3, 2, 3, 4, 0, 10, 0, 4, 0, 2, 0, 0x1d]
+    put16(mut ext, 13)
+    put16(mut ext, 2 + 2 * schemes.len())
+    put16(mut ext, 2 * schemes.len())
+    for s in schemes {
+        put16(mut ext, usize(s))
+    }
+    ext.extend([0u8, 51, 0, 38, 0, 36, 0, 0x1d, 0, 32])
+    ext.extend(key.public_key().bytes())
+    put16(mut b, ext.len())
+    b.extend(ext)
+    var msg: List<u8> = [1, 0]
+    put16(mut msg, b.len())
+    msg.extend(b)
+    return msg
+}
+
+// The content of the DER element at `at`, and where the next one starts.
+fn der_item(der: List<u8>, at: usize) -> (usize, usize) {
+    var len = usize(der[at + 1])
+    var start = at + 2
+    if len >= 0x80 {
+        let bytes = len & 0x7F
+        len = 0
+        for i in 0..bytes {
+            len = len * 256 + usize(der[start + i])
+        }
+        start += bytes
+    }
+    return (start, start + len)
+}
+
+// The public key of a certificate: the bytes of its SubjectPublicKeyInfo's BIT STRING, after the
+// unused bits.
+fn public_key(cert: List<u8>) -> List<u8> {
+    let (body, _) = der_item(cert.copy(), 0)
+    let (tbs, _) = der_item(cert.copy(), body)
+    var at = tbs
+    // version, serial, signature, issuer, validity and subject, then the key.
+    let (_, after_version) = der_item(cert.copy(), at)
+    at = if cert[tbs] == 0xA0 { after_version } else { tbs }
+    for _ in 0..5 {
+        let (_, next) = der_item(cert.copy(), at)
+        at = next
+    }
+    let (spki, _) = der_item(cert.copy(), at)
+    let (_, after_algorithm) = der_item(cert.copy(), spki)
+    let (bits, end) = der_item(cert.copy(), after_algorithm)
+    return cert[bits + 1..end]
+}
+
+fn mgf1(seed: List<u8>, len: usize) -> List<u8> {
+    var out = List<u8>()
+    var counter: u32 = 0
+    while out.len() < len {
+        var block = seed.copy()
+        block.extend([u8.wrap(counter >> 24), u8.wrap(counter >> 16), u8.wrap(counter >> 8), u8.wrap(counter)])
+        out.extend(sha256(block))
+        counter += 1
+    }
+    out.truncate(len)
+    return out
+}
+
+// Whether `sig` is rsa_pss_rsae_sha256's signature of `msg` by the RSAPublicKey `key`: RFC 8017
+// 8.1.2's RSASSA-PSS-VERIFY and 9.1.2's EMSA-PSS-VERIFY, with SHA-256, MGF1 with SHA-256, and a
+// 32-byte salt.
+fn pss_verify(key: List<u8>, msg: List<u8>, sig: List<u8>) -> bool {
+    let (seq, _) = der_item(key.copy(), 0)
+    let (n_at, n_end) = der_item(key.copy(), seq)
+    let (e_at, e_end) = der_item(key.copy(), n_end)
+    let n = BigInt.from_bytes_be(key[n_at..n_end])
+    let e = BigInt.from_bytes_be(key[e_at..e_end])
+    let k = (n.bit_len() + 7) / 8
+    if u64(sig.len()) != k {
+        return false
+    }
+    let em_bits = n.bit_len() - 1
+    let em_len = usize.wrap((em_bits + 7) / 8)
+    let m = BigInt.from_bytes_be(sig).mod_pow(e, n).to_bytes_be()
+    if m.len() > em_len {
+        return false
+    }
+    var em: List<u8> = [0; em_len - m.len()]
+    em.extend(m)
+    if em[em_len - 1] != 0xBC {
+        return false
+    }
+    let db_len = em_len - 33
+    let h = em[db_len..em_len - 1]
+    let top = 8 * u64(em_len) - em_bits
+    if u64(em[0]) >> (8 - top) != 0 {
+        return false
+    }
+    let mask = mgf1(h.copy(), db_len)
+    var db = List<u8>()
+    for i in 0..db_len {
+        db.push(em[i] ^ mask[i])
+    }
+    db[0] &= u8.wrap(0xFF >> top)
+    for i in 0..db_len - 33 {
+        if db[i] != 0 {
+            return false
+        }
+    }
+    if db[db_len - 33] != 1 {
+        return false
+    }
+    var prime: List<u8> = [0; 8]
+    prime.extend(sha256(msg))
+    prime.extend(db[db_len - 32..])
+    return sha256(prime) == h
+}
+
+// Whether `sig` is the signature of `signed` in `scheme` by the certificate's public key `key`.
+fn checks(scheme: u16, key: List<u8>, signed: List<u8>, sig: List<u8>) -> bool {
+    if scheme == PSS {
+        return pss_verify(key, signed, sig)
+    }
+    return scheme == ED25519 and Ed25519PublicKey.from_bytes(key)!.verify(signed, sig)
+}
+
+// The client's handshake, offering `schemes`, then "ping" sent and its echo read, printing what
+// it checks.
+fn handshake(port: u16, schemes: List<u16>) {
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", port)!
+    var s = Stream.new(net, conn)
+    let eph = X25519Key.generate()
+    let hello = client_hello(eph, schemes)
+    var rec: List<u8> = [22, 3, 1]
+    put16(mut rec, hello.len())
+    rec.extend(hello.copy())
+    s.write(rec)!
+    var transcript = hello
+    let (kind, _, sh) = read_record(mut s)!
+    if kind == 21 {
+        println("alert {sh[1]}")
+        return
+    }
+    transcript.extend(sh.copy())
+    let share = sh[sh.len() - 32..]
+    let shared = eph.exchange(X25519PublicKey.from_bytes(share)!)!
+    let zero: List<u8> = [0; 32]
+    let empty = sha256([])
+    let early = hmac(Algorithm.Sha256, zero.copy(), zero.copy())
+    let hs = hmac(Algorithm.Sha256, expand(early, "derived", empty.copy(), 32), shared)
+    let c_hs = expand(hs.copy(), "c hs traffic", sha256(transcript.copy()), 32)
+    let s_hs = expand(hs.copy(), "s hs traffic", sha256(transcript.copy()), 32)
+    let master = hmac(Algorithm.Sha256, expand(hs, "derived", empty, 32), zero)
+    var rd = keys(s_hs.copy())
+    var wr = keys(c_hs.copy())
+
+    var msgs = List<u8>()
+    var key = List<u8>()
+    var finished = false
+    while not finished {
+        let (_, head, body) = read_record(mut s)!
+        let (inner, content) = rd.open(head, body)
+        if inner == 21 {
+            println("alert {content[1]}")
+            return
+        }
+        msgs.extend(content)
+        while msgs.len() >= 4 {
+            let len = usize(msgs[1]) << 16 | usize(msgs[2]) << 8 | usize(msgs[3])
+            if msgs.len() < 4 + len {
+                break
+            }
+            let msg = msgs[..4 + len]
+            msgs = msgs[4 + len..]
+            if msg[0] == 11 {
+                // The first certificate's DER, after the context and the lengths.
+                let cert_len = usize(msg[8]) << 16 | usize(msg[9]) << 8 | usize(msg[10])
+                key = public_key(msg[11..11 + cert_len])
+            } else if msg[0] == 15 {
+                var signed: List<u8> = [32; 64]
+                signed.extend("TLS 1.3, server CertificateVerify".to_bytes())
+                signed.push(0)
+                signed.extend(sha256(transcript.copy()))
+                let scheme = u16.wrap(usize(msg[4]) << 8 | usize(msg[5]))
+                let sig = msg[8..]
+                // The signature, and the same with a bit changed, which doesn't check.
+                var changed = sig.copy()
+                changed[changed.len() / 2] ^= 4
+                println("certificate verify {scheme:04x}, {sig.len()} bytes, {checks(scheme, key.copy(), signed.copy(), sig.copy())}, changed {checks(scheme, key.copy(), signed.copy(), changed)}")
+            } else if msg[0] == 20 {
+                let fk = expand(s_hs.copy(), "finished", [], 32)
+                println("server finished {msg[4..] == hmac(Algorithm.Sha256, fk, sha256(transcript.copy()))}")
+                finished = true
+            }
+            transcript.extend(msg)
+        }
+    }
+    let th = sha256(transcript.copy())
+    var fin: List<u8> = [20, 0, 0, 32]
+    fin.extend(hmac(Algorithm.Sha256, expand(c_hs, "finished", [], 32), th.copy()))
+    s.write(wr.seal(22, fin))!
+    wr = keys(expand(master.copy(), "c ap traffic", th.copy(), 32))
+    rd = keys(expand(master, "s ap traffic", th, 32))
+    s.write(wr.seal(23, "ping".to_bytes()))!
+    let (_, head, body) = read_record(mut s)!
+    let (_, echoed) = rd.open(head, body)
+    println(text(echoed))
+}
+
+// Handshakes with each listener in `ports`, offering what each asks for.
+struct Client {
+    runs: List<(u16, List<u16>)>
+    done: Sender<bool>
+}
+
+impl Task for Client {
+    fn run(own self) {
+        for (port, schemes) in self.runs {
+            handshake(port, schemes)
+        }
+        var done = self.done
+        done.send(true)
+    }
+}
+
+fn made(chain: List<u8>, key: List<u8>) -> String {
+    return match Certificate.from_pem(text(chain.copy()), text(key.copy())) {
+        ok(_) => String("made"),
+        err(e) => "{e}",
+    }
+}
+
+fn main() {
+    // An RSA key and an Ed25519 key read as the TLS server takes them.
+    println(made(RSA2048_CRT[..], K2048[..]))                               // out: made
+    println(made(ED25519_CRT[..], ED25519_KEY[..]))                         // out: made
+    // A key that isn't the certificate's, of each kind, and an RSA key under 2048 bits.
+    println(made(RSA2048_CRT[..], K3072[..]))                               // out: the key isn't the certificate's
+    println(made(RSA2048_CRT[..], ED25519_KEY[..]))                         // out: the key isn't the certificate's
+    println(made(ED25519_CRT[..], K2048[..]))                               // out: the key isn't the certificate's
+    println(made(ED25519_CRT[..], ED25519_CRT[..]))                         // out: not a P-256, RSA or Ed25519 private key in PEM
+    println(made(RSA4096_CRT[..], P256Key.generate().pem().to_bytes()))     // out: the key isn't the certificate's
+    println(made(RSA2048_CRT[..], K1031[..]))                               // out: not a P-256, RSA or Ed25519 private key in PEM
+    println("{RsaKey.from_pem(text(K1031[..])) != none}")                   // out: true
+
+    // The Ed25519 key's PKCS#8, as OpenSSL wrote it, version 0, whose public key OpenSSL gives as
+    // 6e0a29fe..., and as RFC 8410's version 1 with the public key after the seed, which must be
+    // the seed's.
+    let ed = Ed25519Key.from_pem(text(ED25519_KEY[..]))!
+    println(hex(ed.public_key().bytes()))     // out: 6e0a29fe2bf4a05f7c52c275c1298d49856018a23479f9d2ab7a07a9ff598827
+    for public in [ed.public_key().bytes(), Ed25519Key.generate().public_key().bytes()] {
+        var v1: List<u8> = [0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]
+        v1.extend(ed.seed())
+        v1.extend([0x81u8, 0x21, 0x00])
+        v1.extend(public)
+        println("{Ed25519Key.from_der(v1) != none}")
+    }
+    // out: true
+    // out: false
+    println("{Ed25519Key.from_pem(text(K2048[..])) == none} {RsaKey.from_pem(text(ED25519_KEY[..])) == none}")   // out: true true
+
+    // One file holding the key and then the certificate, as `load` takes it twice.
+    var both = K4096[..]
+    both.extend(RSA4096_CRT[..])
+    println(made(both.copy(), both))                                        // out: made
+
+    let net = Net.new()!
+    var ports = List<u16>()
+    for (crt, key) in [(RSA2048_CRT[..], K2048[..]), (RSA4096_CRT[..], K4096[..]), (UNBALANCED_CRT[..], UNBALANCED[..]), (ED25519_CRT[..], ED25519_KEY[..])] {
+        let cert = Certificate.from_pem(text(crt.copy()), text(key.copy()))!
+        ports.push(net.listen_tls("127.0.0.1", 0, cert)!)
+    }
+    let runs: List<(u16, List<u16>)> = [
+        // RSA keys sign with PSS whatever else the client lists first.
+        (ports[0], [ECDSA, ED25519, PKCS1, PSS]),
+        (ports[1], [PSS]),
+        (ports[2], [ECDSA, PSS]),
+        (ports[3], [ECDSA, PSS, ED25519]),
+        // Nothing the key signs with: handshake_failure.
+        (ports[0], [ECDSA, PKCS1, ED25519, 0x0805, 0x0809]),
+        (ports[3], [ECDSA, PSS, 0x0808]),
+    ]
+    var done = Receiver<bool>()
+    let client = unsafe { Thread.spawn(Client { runs: runs, done: done.sender() }) }
+    var events = List<Event>()
+    var buf = List<u8>()
+    var finished = false
+    while not finished {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Received(c) => {
+                    buf.clear()
+                    _ = net.read(c, mut buf)
+                    net.write(c, "echo: {text(buf.copy())}".to_bytes())
+                },
+                _ => {},
+            }
+        }
+        finished = done.next() != none
+    }
+    client.join()
+}
+
+// out: certificate verify 0804, 256 bytes, true, changed false
+// out: server finished true
+// out: echo: ping
+// out: certificate verify 0804, 512 bytes, true, changed false
+// out: server finished true
+// out: echo: ping
+// out: certificate verify 0804, 256 bytes, true, changed false
+// out: server finished true
+// out: echo: ping
+// out: certificate verify 0807, 64 bytes, true, changed false
+// out: server finished true
+// out: echo: ping
+// out: alert 40
+// out: alert 40

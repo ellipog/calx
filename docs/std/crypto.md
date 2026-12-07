@@ -86,6 +86,7 @@ fn main() {
 - `decrypt` says nothing about why bytes were refused, and takes the same time either way, so a client sending made-up bytes learns nothing about the key from the answers (Bleichenbacher's attack).
 - The padding is random, so the same message encrypts to different bytes each time. A signature's isn't, so the same message signs the same.
 - `from_der` takes keys of up to 4096 bits, Mojang's size; Java's `KeyFactory` takes up to 16384.
+- A key pair of 2048 to 4096 bits serves TLS too, as a [`Certificate`](net.md#tls)'s key, which signs with RSASSA-PSS (CLX-554).
 
 ## Passwords
 
@@ -175,6 +176,8 @@ fn main() {
 | --- | --- |
 | `Ed25519Key.generate() -> Ed25519Key` | A new key from 32 bytes of the system's random source, as `Ed25519PrivateKey.generate()` |
 | `Ed25519Key.from_seed(seed: List<u8>) -> Ed25519Key?` | The key with that seed, as `Ed25519PrivateKey.from_private_bytes(seed)`; `none` unless it's 32 bytes, all of which are seeds |
+| `Ed25519Key.from_der(der: List<u8>) -> Ed25519Key?` | The key in a PKCS#8 PrivateKeyInfo, RFC 8410's, as `load_der_private_key(der, None)` reads it: version 0, as `openssl genpkey -algorithm ed25519` writes it, or version 1 with the public key after the seed, which must be the seed's. Attributes are skipped. `none` for anything else, an encrypted key or another algorithm's among them (CLX-554) |
+| `Ed25519Key.from_pem(pem: String) -> Ed25519Key?` | The key in a `-----BEGIN PRIVATE KEY-----` block, read as `from_der` reads it, as `load_pem_private_key(pem, None)` reads it. Text around the block is skipped |
 | `k.seed() -> List<u8>` | The 32-byte seed, as `private_bytes_raw()`. Anyone with it can sign as the key |
 | `k.public_key() -> Ed25519PublicKey` | The public key, which checks what `k` signs |
 | `k.sign(message: List<u8>) -> List<u8>` | The 64-byte signature, as `k.sign(message)` gives it |
@@ -185,6 +188,7 @@ fn main() {
 - `verify` decides as OpenSSL, which `cryptography` is, and Go decide: S must be below the group's order L, so no second form of a signature passes, the key must be a point in its one encoding, and [S]B − [k]A must encode to the signature's R, byte for byte.
 - A minisign signature is Ed25519 of the file's BLAKE2b-512, `blake2b(bytes)` from [`std.hash`](hash.md#blake2b), for its prehashed `ED` form, or of the file itself for the legacy `Ed`.
 - Key exchange on the same curve is [X25519](#x25519).
+- A key read with `from_pem` serves TLS too, as a [`Certificate`](net.md#tls)'s key, for clients other than browsers.
 - The [tests](../../tests/std/ed25519.calx) hold RFC 8032's five Ed25519 vectors, each signed and verified, and not verified with a bit flipped in R or S or a byte added to the message, then keys that aren't points or aren't in their one encoding, and an S of L more than a good one.
 
 ## ES256
@@ -581,7 +585,8 @@ fn main() {
 | CFB8 encrypting | One AES block for each byte, since each byte's input is the one before it. That's 16 times the work of the block modes, and it's why this mode is slow everywhere |
 | CFB8 decrypting | The inputs are the ciphertext, which is all there already, so it runs 16 blocks at once through the AES instructions' pipeline |
 | RSA numbers | 64-bit limbs, and Montgomery multiplication with a final subtraction that takes the same time whether it's needed or not |
-| RSA private key | Decrypting and signing use the Chinese remainder theorem: two exponents of half the length, each prime kept in the limbs of the larger, so primes of different lengths work too. Exponents go four bits a step from a table that's read whole each time, so neither the time nor the memory touched depends on the key's bits. A key read from a file is checked once as it's read: n is p q, and two random numbers taken through the private key come back through the public one |
+| RSA private key | Decrypting and signing use the Chinese remainder theorem: two exponents of half the length, each prime kept in the limbs of the larger, so primes of different lengths work too. Exponents go four bits a step from a table that's read whole each time, so neither the time nor the memory touched depends on the key's bits, and the reductions mod p and q take the same time for every number. A key read from a file is checked once as it's read: n is p q, and two random numbers taken through the private key come back through the public one |
+| RSA blinding | Each private operation is blinded, as OpenSSL's and BoringSSL's are (CLX-554): the number is multiplied by r^e for a random r first, and the result by r^-1 after, so the numbers the key works on are random whatever the caller gives. r^-1 is (r a)^-1 a for another random a, worked out by the binary extended Euclidean algorithm, whose time depends on its number, which tells nothing of r. Then the result is checked with the public key before it's given out, so a fault in the arithmetic, which would give away a prime, gives nothing. It adds about 45 µs at 1024 bits, 160 µs at 2048 and 0.6 ms at 4096 |
 | RSA public key | Read once, with what Montgomery multiplication needs worked out then: R^2 mod n, as 2^k R doubled up from the top power of 2 below n and squared 6 times, so about 64 doublings where 1 doubled 128 times a limb takes 4096 for 2048 bits. The exponent isn't secret, so it goes a bit at a time, a squaring each and a multiply for each that's set: 65537 takes 17 |
 | Primes | 300 small primes, then 16 rounds of Miller-Rabin, which a composite passes with odds below 2^-32 |
 
@@ -592,7 +597,7 @@ On our benchmark, an i9-13900K. The decrypt and verify rows are the best of 60 r
 | CFB8 encrypting | 135 MB/s | 77 MB/s |
 | CFB8 decrypting | 659 MB/s | 79 MB/s |
 | A 1024-bit key pair | 8.4 ms | 7 to 16 ms |
-| A 1024-bit decrypt | 90 µs | 102 µs |
+| A 1024-bit decrypt, blinded | 136 µs (91 unblinded) | 102 µs |
 | A 2048-bit `SHA256withRSA` verify, of 32 bytes | 18.5 µs | 21 µs |
 
 The ciphers run for every byte a player sends or gets, so they're what counts. RSA runs once for each login, and a verify once for each signed chat message. Java's best rounds come after its JIT has warmed up. Interleaving the multiply's two carry chains with ADX would make RSA about twice as fast again.

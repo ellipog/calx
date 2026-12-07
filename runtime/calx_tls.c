@@ -10,9 +10,12 @@
  * key exchange is X25519 or secp256r1, the first of those the client sent a share for, or asked
  * for with a HelloRetryRequest when it sent a share for neither. The cipher suite is the first
  * the client lists of TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and
- * TLS_CHACHA20_POLY1305_SHA256. The certificate's key is a P-256 one, which signs with
- * ecdsa_secp256r1_sha256. There's no resumption, so no session tickets, no 0-RTT, and no client
- * certificates. A client that offers only TLS 1.2 or older gets a protocol_version alert.
+ * TLS_CHACHA20_POLY1305_SHA256. The certificate's key signs CertificateVerify with the one scheme
+ * it has, which the client must offer: a P-256 key with ecdsa_secp256r1_sha256, an RSA key, of
+ * 2048 to 4096 bits, with rsa_pss_rsae_sha256 (CLX-554), on calx_crypto.c's private operation,
+ * and an Ed25519 key with ed25519, from calx_ed25519.c. There's no resumption, so no session
+ * tickets, no 0-RTT, and no client certificates. A client that offers only TLS 1.2 or older gets
+ * a protocol_version alert.
  *
  * Application data waits until the client's Finished has been checked, so nothing the program
  * writes goes before the handshake is done. The client's close_notify ends what it sends, not what
@@ -62,7 +65,9 @@ enum {
     EXT_KEY_SHARE = 51
 };
 enum { GROUP_P256 = 0x0017, GROUP_X25519 = 0x001d };
-enum { SIG_ECDSA_P256_SHA256 = 0x0403, TLS13 = 0x0304 };
+enum { SIG_ECDSA_P256_SHA256 = 0x0403, SIG_RSA_PSS_RSAE_SHA256 = 0x0804, SIG_ED25519 = 0x0807, TLS13 = 0x0304 };
+/* The kinds of key `cx_tls_cert_new` takes. */
+enum { KEY_P256 = 1, KEY_RSA = 2, KEY_ED25519 = 3 };
 enum { SHA256 = 2, SHA384 = 4 };
 
 #define RECORD_MAX 16384           /* plaintext in a record, at most */
@@ -91,13 +96,17 @@ static const cx_u8 RETRY_RANDOM[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61,
                                        0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
                                        0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
 
-/* A certificate chain and its key: the Certificate message it's sent as, whole, and the first
- * certificate's P-256 private key. */
+/* A certificate chain and its key: the Certificate message it's sent as, whole, the first
+ * certificate's private key, and the scheme it signs with. */
 typedef struct {
     const cx_tls_ops_t* ops; /* first, as calx_net.c reads it */
     cx_u8* message;
     cx_usize message_len;
-    cx_u8 key[32];
+    cx_u16 scheme;
+    cx_u32 rsa_bits; /* the RSA modulus's bits */
+    cx_u8 key[32]; /* P-256's private number, or Ed25519's seed */
+    cx_u8 ed_public[32]; /* Ed25519's public key */
+    cx_u8 rsa[CX_RSA_CTX]; /* an RSA key pair, as calx_crypto.c keeps it */
 } cert;
 
 /* One direction's keys: the traffic secret they're from, the AEAD's key and IV, and the next
@@ -402,7 +411,7 @@ typedef struct {
     reader suites;
     int tls13;
     int has_versions, has_groups, has_shares, has_sigs, has_alpn;
-    int ecdsa;
+    reader sigs; /* the signature schemes it takes, 2 bytes each */
     int groups_x25519, groups_p256;
     reader x25519, p256; /* the client's shares, if it sent them */
     reader alpn;
@@ -467,9 +476,8 @@ static int read_hello(reader* r, hello* h) {
             case EXT_SIGNATURE_ALGORITHMS: {
                 if (h->has_sigs) return AL_ILLEGAL_PARAMETER;
                 h->has_sigs = 1;
-                reader s = rd_vec(&e, 2);
-                if (e.bad || e.n || s.n < 2 || s.n % 2) return AL_DECODE_ERROR;
-                while (s.n) h->ecdsa |= rd_int(&s, 2) == SIG_ECDSA_P256_SHA256;
+                h->sigs = rd_vec(&e, 2);
+                if (e.bad || e.n || h->sigs.n < 2 || h->sigs.n % 2) return AL_DECODE_ERROR;
                 break;
             }
             case EXT_ALPN: {
@@ -488,6 +496,14 @@ static int read_hello(reader* r, hello* h) {
             case EXT_EARLY_DATA: h->early = 1; break;
             default: break;
         }
+    }
+    return 0;
+}
+
+/* Whether the client takes signatures of the scheme. */
+static int offers_scheme(const hello* h, cx_u16 scheme) {
+    for (cx_usize i = 0; i + 1 < h->sigs.n; i += 2) {
+        if ((cx_u16)(h->sigs.p[i] << 8 | h->sigs.p[i + 1]) == scheme) return 1;
     }
     return 0;
 }
@@ -598,6 +614,48 @@ static cx_usize ecdsa_der(const cx_u8 rs[64], cx_u8 out[72]) {
     return at;
 }
 
+/* rsa_pss_rsae_sha256's signature of `msg` with the certificate's RSA key, RFC 8446 4.2.3:
+ * RFC 8017 8.1.1's RSASSA-PSS, with SHA-256 for the hash and for MGF1, a random salt as long as
+ * the hash, and the message encoded as 9.1.1's EMSA-PSS-ENCODE has it, then the private operation
+ * on it. Writes the modulus's bytes to `out` and returns their number, or 0 if the private
+ * operation's check failed. */
+static cx_usize pss_sign(const cert* k, const cx_u8* msg, cx_usize len, cx_u8* out) {
+    enum { HLEN = 32 };
+    cx_usize size = (k->rsa_bits + 7) / 8;
+    cx_u32 em_bits = k->rsa_bits - 1;
+    cx_usize em_len = (em_bits + 7) / 8; /* the modulus's bytes, or one fewer when its bits are 8k + 1 */
+    cx_usize db_len = em_len - HLEN - 1;
+    /* M' = 8 zeros, the message's hash and the salt; H is its hash. */
+    cx_u8 prime[8 + 2 * HLEN], h[HLEN];
+    memset(prime, 0, 8);
+    hash(SHA256, msg, len, prime + 8);
+    cx_crypto_random(prime + 8 + HLEN, HLEN);
+    hash(SHA256, prime, sizeof prime, h);
+    /* DB = zeros, 1 and the salt, masked with MGF1(H): SHA-256 of H and a counter, joined. */
+    cx_u8 em[512];
+    memset(em, 0, sizeof em);
+    cx_u8* db = em + (size - em_len); /* a 0 first if EM is a byte shorter than the modulus */
+    db[db_len - HLEN - 1] = 1;
+    memcpy(db + db_len - HLEN, prime + 8 + HLEN, HLEN);
+    for (cx_u32 counter = 0; counter * HLEN < db_len; counter++) {
+        cx_u8 seed[HLEN + 4], mask[HLEN];
+        memcpy(seed, h, HLEN);
+        seed[HLEN] = (cx_u8)(counter >> 24);
+        seed[HLEN + 1] = (cx_u8)(counter >> 16);
+        seed[HLEN + 2] = (cx_u8)(counter >> 8);
+        seed[HLEN + 3] = (cx_u8)counter;
+        hash(SHA256, seed, sizeof seed, mask);
+        for (cx_usize i = 0; i < HLEN && counter * HLEN + i < db_len; i++) db[counter * HLEN + i] ^= mask[i];
+    }
+    /* The bits above em_bits are 0, so EM is below the modulus. */
+    db[0] &= (cx_u8)(0xFF >> (8 * em_len - em_bits));
+    memcpy(db + db_len, h, HLEN);
+    db[db_len + HLEN] = 0xBC;
+    cx_bool ok = cx_rsa_private_op(k->rsa, em, size, out);
+    wipe(prime, sizeof prime);
+    return ok ? size : 0;
+}
+
 /* The ClientHello, the first or the one after a HelloRetryRequest: the server's whole flight in
  * answer, ServerHello to Finished, or a HelloRetryRequest. */
 static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* wire) {
@@ -623,7 +681,8 @@ static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* 
         c->early = 0;
     }
     if (!h.has_sigs) return fail(c, AL_MISSING_EXTENSION, wire);
-    if (!h.ecdsa) return fail(c, AL_HANDSHAKE_FAILURE, wire);
+    /* RFC 8446 4.4.3: CertificateVerify's scheme is one the client offered, and the key has one. */
+    if (!offers_scheme(&h, c->cert->scheme)) return fail(c, AL_HANDSHAKE_FAILURE, wire);
     if (!h.has_groups || !h.has_shares) return fail(c, AL_MISSING_EXTENSION, wire);
     c->chosen_len = 0;
     if (c->alpn_len && h.has_alpn && !pick_protocol(c, &h)) return fail(c, AL_NO_APPLICATION_PROTOCOL, wire);
@@ -732,17 +791,30 @@ static cx_i32 client_hello(conn* c, const cx_u8* msg, cx_usize len, cx_tls_buf* 
 
     /* CertificateVerify: the key signs 64 spaces, the context string, a 0 and the transcript's
      * hash. */
-    cx_u8 content[64 + 33 + 1 + 48], rs[64], sig[72];
+    const cert* k = c->cert;
+    cx_u8 content[64 + 33 + 1 + 48], rs[64], sig[512];
     memset(content, 0x20, 64);
     memcpy(content + 64, "TLS 1.3, server CertificateVerify", 33);
     content[97] = 0;
     transcript_hash(c, th);
     memcpy(content + 98, th, hl);
-    cx_p256_sign(c->cert->key, content, 98 + hl, rs);
-    cx_usize sig_len = ecdsa_der(rs, sig);
+    cx_usize sig_len;
+    if (k->scheme == SIG_ECDSA_P256_SHA256) {
+        cx_p256_sign(k->key, content, 98 + hl, rs);
+        sig_len = ecdsa_der(rs, sig);
+    } else if (k->scheme == SIG_ED25519) {
+        cx_ed25519_sign(k->key, k->ed_public, content, 98 + hl, sig);
+        sig_len = 64;
+    } else {
+        sig_len = pss_sign(k, content, 98 + hl, sig);
+        if (!sig_len) {
+            drop(&m);
+            return fail(c, AL_INTERNAL_ERROR, wire);
+        }
+    }
     cx_usize verify_at = m.len;
     msg_at = start_message(&m, HS_CERTIFICATE_VERIFY);
-    put16(&m, SIG_ECDSA_P256_SHA256);
+    put16(&m, k->scheme);
     put16(&m, (cx_u32)sig_len);
     put(&m, sig, sig_len);
     end_len(&m, msg_at, 3);
@@ -1020,28 +1092,105 @@ void cx_tls_wipe(const cx_u8* p, cx_usize n) {
     if (p) wipe((void*)(uintptr_t)p, n);
 }
 
+/* The content of the DER element at `r`'s start, whose tag must be `tag`, and `r` moved past it.
+ * `r` is bad if it isn't one, with a length of up to 2 bytes. */
+static reader der_take(reader* r, cx_u8 tag) {
+    reader out = {NULL, 0, 0};
+    if (r->bad || r->n < 2 || r->p[0] != tag) {
+        r->bad = 1;
+        return out;
+    }
+    cx_usize n = r->p[1], head = 2;
+    if (n & 0x80) {
+        cx_usize bytes = n & 0x7F;
+        if (bytes < 1 || bytes > 2 || r->n < 2 + bytes) {
+            r->bad = 1;
+            return out;
+        }
+        n = 0;
+        for (cx_usize i = 0; i < bytes; i++) n = n << 8 | r->p[2 + i];
+        head += bytes;
+    }
+    if (r->n - head < n) {
+        r->bad = 1;
+        return out;
+    }
+    out.p = r->p + head;
+    out.n = n;
+    r->p += head + n;
+    r->n -= head + n;
+    return out;
+}
+
+/* The bits of the modulus in an RSA SubjectPublicKeyInfo, as calx_crypto.c writes it, or 0. */
+static cx_u32 rsa_modulus_bits(const cx_u8* spki, cx_usize len) {
+    reader r = {spki, len, 0};
+    reader info = der_take(&r, 0x30);
+    der_take(&info, 0x30);
+    reader bits = der_take(&info, 0x03);
+    if (info.bad || bits.n < 1) return 0;
+    bits.p++;
+    bits.n--;
+    reader key = der_take(&bits, 0x30);
+    reader n = der_take(&key, 0x02);
+    if (key.bad || n.n < 1) return 0;
+    while (n.n > 1 && n.p[0] == 0) {
+        n.p++;
+        n.n--;
+    }
+    return (cx_u32)(8 * (n.n - 1)) + (cx_u32)(32 - __builtin_clz(n.p[0]));
+}
+
+/* The SubjectPublicKeyInfo prefixes of a P-256 key, id-ecPublicKey with prime256v1, before its
+ * uncompressed point's x and y, and of an Ed25519 key, before its 32 bytes, RFC 5480's and 8410's. */
+static const cx_u8 P256_SPKI[27] = {0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06,
+                                    0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04};
+static const cx_u8 ED25519_SPKI[12] = {0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00};
+
 /* The Certificate message for the chain: no request context, and each certificate with no
- * extensions. 0 unless the key's public point is in the first certificate, as its
- * SubjectPublicKeyInfo holds it, uncompressed, as every certificate authority writes it. */
-cx_u64 cx_tls_cert_new(const cx_u8* chain, cx_usize len, const cx_u8* key) {
+ * extensions, and the first certificate's private key: a P-256 key's private number, 32 bytes,
+ * for KEY_P256, a key pair's context from calx_crypto.c, CX_RSA_CTX bytes, of 2048 to 4096 bits,
+ * for KEY_RSA, and an Ed25519 key's seed, 32 bytes, for KEY_ED25519. 0 unless the key's public
+ * key is in the first certificate as its SubjectPublicKeyInfo, in DER, as every certificate
+ * authority writes it: an RSA key's with NULL parameters and the numbers in their shortest form,
+ * as RFC 3279 has it. */
+cx_u64 cx_tls_cert_new(const cx_u8* chain, cx_usize len, cx_u32 kind, const cx_u8* key, cx_usize key_len) {
+    cert* c = (cert*)calloc(1, sizeof *c);
+    if (!c) out_of_memory();
+    cx_u8 spki[1100];
+    cx_usize spki_len = 0;
+    if (kind == KEY_P256 && key_len == 32) {
+        c->scheme = SIG_ECDSA_P256_SHA256;
+        memcpy(c->key, key, 32);
+        memcpy(spki, P256_SPKI, sizeof P256_SPKI);
+        cx_p256_public(key, spki + sizeof P256_SPKI);
+        spki_len = sizeof P256_SPKI + 64;
+    } else if (kind == KEY_ED25519 && key_len == 32) {
+        c->scheme = SIG_ED25519;
+        memcpy(c->key, key, 32);
+        cx_ed25519_public(key, c->ed_public);
+        memcpy(spki, ED25519_SPKI, sizeof ED25519_SPKI);
+        memcpy(spki + sizeof ED25519_SPKI, c->ed_public, 32);
+        spki_len = sizeof ED25519_SPKI + 32;
+    } else if (kind == KEY_RSA && key_len == CX_RSA_CTX) {
+        c->scheme = SIG_RSA_PSS_RSAE_SHA256;
+        memcpy(c->rsa, key, CX_RSA_CTX);
+        spki_len = cx_rsa_public_der(key, spki);
+        c->rsa_bits = rsa_modulus_bits(spki, spki_len);
+        if (c->rsa_bits < 2048 || c->rsa_bits > 4096) spki_len = 0;
+    }
     reader r = {chain, len, 0};
     cx_tls_buf m = {0};
     cx_usize msg = start_message(&m, HS_CERTIFICATE);
     put8(&m, 0);
     cx_usize list = start_len(&m, 3);
     int first = 1, found = 0;
-    cx_u8 point[65];
-    point[0] = 4;
-    cx_p256_public(key, point + 1);
-    while (r.n) {
+    while (r.n && spki_len) {
         reader der = rd_vec(&r, 3);
-        if (r.bad || !der.n) {
-            drop(&m);
-            return 0;
-        }
+        if (r.bad || !der.n) break;
         if (first) {
-            for (cx_usize i = 0; !found && i + sizeof point <= der.n; i++) {
-                found = memcmp(der.p + i, point, sizeof point) == 0;
+            for (cx_usize i = 0; !found && i + spki_len <= der.n; i++) {
+                found = memcmp(der.p + i, spki, spki_len) == 0;
             }
             first = 0;
         }
@@ -1050,17 +1199,16 @@ cx_u64 cx_tls_cert_new(const cx_u8* chain, cx_usize len, const cx_u8* key) {
         end_len(&m, entry, 3);
         put16(&m, 0);
     }
-    if (!found || m.len - 4 > 0xFFFFFF) {
+    if (!found || r.n || r.bad || m.len - 4 > 0xFFFFFF) {
         drop(&m);
+        wipe(c, sizeof *c);
+        free(c);
         return 0;
     }
     end_len(&m, list, 3);
     end_len(&m, msg, 3);
-    cert* c = (cert*)calloc(1, sizeof *c);
-    if (!c) out_of_memory();
     c->ops = &tls_ops;
     c->message = m.p;
     c->message_len = m.len;
-    memcpy(c->key, key, 32);
     return (cx_u64)(uintptr_t)c;
 }

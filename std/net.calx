@@ -12,7 +12,7 @@
 module std.net
 
 import std.bytes.{from_base64}
-import std.crypto.{P256Key}
+import std.crypto.{Ed25519Key, P256Key, RsaKey}
 import std.fs.{File, FsError, read_text}
 import std.io
 import std.net.waker.{Waker as NetWaker}
@@ -67,7 +67,7 @@ extern "C" {
     fn cx_net_pause_listening(net: u64, port: u16) -> bool
     fn cx_net_resume_listening(net: u64, port: u16) -> bool
     fn cx_net_release(net: u64)
-    fn cx_tls_cert_new(chain: *const u8, len: usize, key: *const u8) -> u64
+    fn cx_tls_cert_new(chain: *const u8, len: usize, kind: u32, key: *const u8, key_len: usize) -> u64
     fn cx_tls_wipe(p: *const u8, n: usize)
     fn cx_net_listen_tls(net: u64, host: *const u8, len: usize, port: u16, cert: u64, alpn: *const u8, alpn_len: usize) -> i32
     fn cx_net_start_tls(net: u64, conn: u32, cert: u64, alpn: *const u8, alpn_len: usize) -> bool
@@ -101,8 +101,9 @@ impl Display for NetError {
 
 /// A certificate chain and the private key of its first certificate, which a TLS server shows a
 /// client and proves it holds, as Go's `tls.Certificate` holds them (CLX-374). The key is a P-256
-/// one, as Let's Encrypt, Caddy and `mkcert -ecdsa` make them; an RSA or Ed25519 key can't be
-/// served yet. It's `Copy`, so one serves any number of listeners and connections, and it's kept
+/// one, as Let's Encrypt, Caddy and `mkcert -ecdsa` make them, an RSA one of 2048 to 4096 bits,
+/// as `mkcert` and many certificate authorities make them, or an Ed25519 one, which browsers
+/// don't take (CLX-554). It's `Copy`, so one serves any number of listeners and connections, and it's kept
 /// until the program ends.
 pub struct Certificate {
     handle: u64
@@ -114,8 +115,10 @@ pub enum CertificateError {
     Read(String, FsError)
     /// There's no `-----BEGIN CERTIFICATE-----` block, or one isn't base64.
     NoCertificate
-    /// The key isn't a P-256 private key in PEM, unencrypted: PKCS #8's
-    /// `-----BEGIN PRIVATE KEY-----` or SEC 1's `-----BEGIN EC PRIVATE KEY-----`.
+    /// The key isn't a private key in PEM, unencrypted, of a kind TLS serves: a P-256 key in
+    /// PKCS #8's `-----BEGIN PRIVATE KEY-----` or SEC 1's `-----BEGIN EC PRIVATE KEY-----`, an RSA
+    /// key of 2048 to 4096 bits in PKCS #8's or PKCS #1's `-----BEGIN RSA PRIVATE KEY-----`, or
+    /// an Ed25519 key in PKCS #8's.
     BadKey
     /// The key isn't the first certificate's.
     WrongKey
@@ -128,7 +131,7 @@ impl Display for CertificateError {
         match self {
             Read(path, e) => print("reading {path}: {e}"),
             NoCertificate => print("no certificate in the PEM"),
-            BadKey => print("not a P-256 private key in PEM"),
+            BadKey => print("not a P-256, RSA or Ed25519 private key in PEM"),
             WrongKey => print("the key isn't the certificate's"),
         }
     }
@@ -140,7 +143,7 @@ impl Certificate {
     /// `fullchain.pem` holds them, with the first one's key in `key`, as Python's
     /// `SSLContext.load_cert_chain` reads them. Text around the blocks is skipped.
     pub fn from_pem(chain: String, key: String) -> Certificate ! CertificateError {
-        let k = P256Key.from_pem(key) else {
+        let k = server_key(key) else {
             fail CertificateError.BadKey
         }
         let begin = "-----BEGIN CERTIFICATE-----"
@@ -168,11 +171,26 @@ impl Certificate {
         if list.is_empty() {
             fail CertificateError.NoCertificate
         }
-        let scalar = k.scalar()
-        let handle = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), scalar.as_ptr()) }
-        // The runtime keeps its own copy of the key.
-        unsafe {
-            cx_tls_wipe(scalar.as_ptr(), scalar.len())
+        // The runtime keeps its own copy of the key, and this one is wiped.
+        let handle = match k {
+            P256(p) => {
+                let scalar = p.scalar()
+                let made = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), 1, scalar.as_ptr(), scalar.len()) }
+                wipe_bytes(scalar)
+                made
+            },
+            Rsa(r) => {
+                let ctx = unsafe { r.context() }
+                let made = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), 2, ctx.as_ptr(), ctx.len()) }
+                wipe_bytes(ctx)
+                made
+            },
+            Ed25519(e) => {
+                let seed = e.seed()
+                let made = unsafe { cx_tls_cert_new(list.as_ptr(), list.len(), 3, seed.as_ptr(), seed.len()) }
+                wipe_bytes(seed)
+                made
+            },
         }
         if handle == 0 {
             fail CertificateError.WrongKey
@@ -202,6 +220,36 @@ impl Certificate {
         }
         wipe_text(key)
         return made
+    }
+}
+
+// A certificate's private key, of a kind TLS serves.
+enum ServerKey {
+    P256(P256Key)
+    Rsa(RsaKey)
+    Ed25519(Ed25519Key)
+}
+
+// The private key in PEM text, as `Certificate.from_pem` takes it, or none. An RSA key under 2048
+// bits isn't taken, as browsers take none.
+fn server_key(pem: String) -> ServerKey? {
+    if let k = P256Key.from_pem(pem.copy()) {
+        return some(ServerKey.P256(k))
+    }
+    if let k = RsaKey.from_pem(pem.copy()) {
+        if k.size() < 256 {
+            return none
+        }
+        return some(ServerKey.Rsa(k))
+    }
+    let k = Ed25519Key.from_pem(pem) else return none
+    return some(ServerKey.Ed25519(k))
+}
+
+// Zeroes a copy of a key, once the runtime has its own.
+fn wipe_bytes(bytes: List<u8>) {
+    unsafe {
+        cx_tls_wipe(bytes.as_ptr(), bytes.len())
     }
 }
 
