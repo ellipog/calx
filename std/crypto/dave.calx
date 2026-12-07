@@ -442,9 +442,6 @@ fn parse_frame(frame: List<u8>) -> ParsedFrame? {
     let tag = frame[start..start + TAG_LEN]
     let trailer_end = n - 3
     let (nonce, after) = read_uleb(frame, start + TAG_LEN, trailer_end) else return none
-    if nonce > u64(u32.MAX) {
-        return none
-    }
     var ranges: List<(usize, usize)> = []
     var at = after
     while at < trailer_end {
