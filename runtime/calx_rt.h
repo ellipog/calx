@@ -1071,6 +1071,9 @@ CX_FN(void, cx_gcm_seal, (const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, con
                           cx_usize alen, cx_u8* out));
 CX_FN(cx_bool, cx_gcm_open, (const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, const cx_u8* sealed, cx_usize n,
                              const cx_u8* aad, cx_usize alen, cx_u8* out));
+/* The same with the tag cut to `taglen` bytes, 4 to 16, after the ciphertext (CLX-576). */
+CX_FN(cx_bool, cx_gcm_open_short, (const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, const cx_u8* sealed, cx_usize n,
+                                   cx_usize taglen, const cx_u8* aad, cx_usize alen, cx_u8* out));
 
 /* Random bytes from the system, AES-128-CFB8 and RSA, in calx_crypto.c (D118). The contexts are
  * CX_CFB8_CTX, CX_RSA_CTX and CX_RSA_PUBLIC_CTX bytes, with no alignment needed. */

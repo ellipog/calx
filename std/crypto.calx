@@ -84,6 +84,7 @@ extern "C" {
     fn cx_gcm_start(ctx: *u8, key: *const u8, len: usize)
     fn cx_gcm_seal(ctx: *const u8, iv: *const u8, ivlen: usize, pt: *const u8, n: usize, aad: *const u8, alen: usize, out: *u8)
     fn cx_gcm_open(ctx: *const u8, iv: *const u8, ivlen: usize, sealed: *const u8, n: usize, aad: *const u8, alen: usize, out: *u8) -> bool
+    fn cx_gcm_open_short(ctx: *const u8, iv: *const u8, ivlen: usize, sealed: *const u8, n: usize, taglen: usize, aad: *const u8, alen: usize, out: *u8) -> bool
 }
 
 /// `n` random bytes from the system's generator, which is good for keys, secrets and tokens.
@@ -1764,13 +1765,18 @@ impl AesGcm {
 
     /// The plaintext encrypted, with the 16-byte tag of it and `aad` after it, as
     /// `encrypt(nonce, plaintext, aad)`; `aad` is as `ChaCha20Poly1305.encrypt` takes it. The
-    /// nonce is 12 bytes, as NIST advises, or 8 to 128, as `cryptography` takes them. Panics for
-    /// another length, or if the plaintext is over 64 GiB less 32 bytes, as far as GCM's counter
-    /// goes.
+    /// nonce is 12 bytes, as NIST advises, or 8 to 128, as `cryptography` takes them. With
+    /// `tag_len`, the tag is cut to its first 4 to 16 bytes, as Discord's DAVE cuts it to 8
+    /// (CLX-576); a shorter tag is easier to forge, so NIST SP 800-38D's Appendix C limits how
+    /// many messages a key may open with one. Panics for another nonce or tag length, or if the
+    /// plaintext is over 64 GiB less 32 bytes, as far as GCM's counter goes.
     @track_caller
-    pub fn encrypt(self, nonce: List<u8>, plaintext: List<u8>, aad: List<u8> = []) -> List<u8> {
+    pub fn encrypt(self, nonce: List<u8>, plaintext: List<u8>, aad: List<u8> = [], tag_len: usize = 16) -> List<u8> {
         if nonce.len() < 8 or nonce.len() > 128 {
             panic("AES-GCM takes a nonce of 12 bytes, or 8 to 128, not {nonce.len()}")
+        }
+        if tag_len < 4 or tag_len > 16 {
+            panic("AES-GCM's tag is 4 to 16 bytes, not {tag_len}")
         }
         if u64(plaintext.len()) > GCM_MAX {
             panic("AES-GCM seals up to {GCM_MAX} bytes under a nonce, not {plaintext.len()}")
@@ -1779,19 +1785,28 @@ impl AesGcm {
         unsafe {
             cx_gcm_seal(self.ctx.as_ptr(), nonce.as_ptr(), nonce.len(), plaintext.as_ptr(), plaintext.len(), aad.as_ptr(), aad.len(), out.as_mut_ptr())
         }
+        out.truncate(plaintext.len() + tag_len)
         return out
     }
 
-    /// The plaintext `encrypt` sealed with this key, nonce and `aad`, or `none` if `sealed` isn't
-    /// that, as when a byte of it, the nonce or the associated data has changed, or the key is
-    /// another, where `cryptography` raises `InvalidTag`. The tag is compared in constant time,
-    /// before anything is decrypted. `none` too unless the nonce is 8 to 128 bytes.
-    pub fn decrypt(self, nonce: List<u8>, sealed: List<u8>, aad: List<u8> = []) -> List<u8>? {
-        if nonce.len() < 8 or nonce.len() > 128 or sealed.len() < 16 or u64(sealed.len() - 16) > GCM_MAX {
+    /// The plaintext `encrypt` sealed with this key, nonce, `aad` and `tag_len`, or `none` if
+    /// `sealed` isn't that, as when a byte of it, the nonce or the associated data has changed,
+    /// or the key is another, where `cryptography` raises `InvalidTag`. The tag is compared in
+    /// constant time, before anything is decrypted. `none` too unless the nonce is 8 to 128 bytes
+    /// and `tag_len` 4 to 16.
+    pub fn decrypt(self, nonce: List<u8>, sealed: List<u8>, aad: List<u8> = [], tag_len: usize = 16) -> List<u8>? {
+        if nonce.len() < 8 or nonce.len() > 128 or tag_len < 4 or tag_len > 16 {
             return none
         }
-        var out: List<u8> = [0; sealed.len() - 16]
-        let opened = unsafe { cx_gcm_open(self.ctx.as_ptr(), nonce.as_ptr(), nonce.len(), sealed.as_ptr(), sealed.len(), aad.as_ptr(), aad.len(), out.as_mut_ptr()) }
+        if sealed.len() < tag_len or u64(sealed.len() - tag_len) > GCM_MAX {
+            return none
+        }
+        var out: List<u8> = [0; sealed.len() - tag_len]
+        let opened = if tag_len == 16 {
+            unsafe { cx_gcm_open(self.ctx.as_ptr(), nonce.as_ptr(), nonce.len(), sealed.as_ptr(), sealed.len(), aad.as_ptr(), aad.len(), out.as_mut_ptr()) }
+        } else {
+            unsafe { cx_gcm_open_short(self.ctx.as_ptr(), nonce.as_ptr(), nonce.len(), sealed.as_ptr(), sealed.len(), tag_len, aad.as_ptr(), aad.len(), out.as_mut_ptr()) }
+        }
         if not opened {
             return none
         }

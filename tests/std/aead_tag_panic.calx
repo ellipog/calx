@@ -1,0 +1,10 @@
+// AES-GCM's tag is cut to 4 to 16 bytes, and sealing with another length panics where opening
+// gives none.
+
+import std.crypto.{AesGcm}
+
+fn main() {
+    let g = AesGcm.new([1; 16])
+    println("{g.encrypt([0; 12], [5], tag_len: 12).len()} {g.decrypt([0; 12], [5, 6, 7], tag_len: 2) == none}")    // out: 13 true
+    _ = g.encrypt([0; 12], [5], tag_len: 17)    // panic: AES-GCM's tag is 4 to 16 bytes, not 17
+}

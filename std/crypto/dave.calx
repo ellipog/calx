@@ -1,0 +1,1162 @@
+/// Discord's audio and video end-to-end encryption, DAVE, protocol version 1 (CLX-576): the MLS
+/// session a client runs with the voice gateway, each sender's key ratchet from the group's
+/// exporter, and the frame encryptor and decryptor, as Discord's libdave has them.
+///
+/// The voice gateway is the MLS delivery service and its one external sender. It proposes adding
+/// and removing members, the members commit what it proposed, and it picks the commit that wins.
+/// Each sender's media keys come from `MLS-Exporter("Discord Secure Frames v0", sender's user ID,
+/// 16)`, ratcheted by the top byte of each frame's nonce, and each frame is sealed with AES-128-GCM
+/// and an 8-byte tag, with its nonce and unencrypted ranges in a trailer that ends with 0xFAFA.
+module std.crypto.dave
+
+import std.crypto.{AesGcm}
+import std.crypto.mls.{
+    CipherSuite, CommitInfo, Credential, ExternalSender, Group, KeyPackageBundle, MlsError, split_first_message, split_messages,
+    SignatureKey, external_senders_extension,
+}
+
+/// The DAVE protocol version this implements.
+pub const PROTOCOL_VERSION: u16 = 1
+
+// The MLS cipher suite of protocol version 1, MLS_128_DHKEMP256_AES128GCM_SHA256_P256.
+fn suite() -> CipherSuite {
+    return CipherSuite.P256Aes128GcmP256
+}
+
+/// The label each sender's key ratchet is exported with.
+pub const EXPORT_LABEL: str = "Discord Secure Frames v0"
+
+/// How long, in milliseconds, keys of an earlier epoch or generation stay usable after a
+/// transition, for media still on its way: 10 seconds, as libdave keeps them.
+pub const TRANSITION_EXPIRY_MS: u64 = 10000
+
+/// Why DAVE couldn't do what was asked.
+pub enum DaveError {
+    /// The bytes aren't what the protocol sends: what, in words.
+    Malformed(String)
+    /// MLS refused it.
+    Mls(MlsError)
+    /// The session isn't in a state that can do it, or the message breaks one of DAVE's rules on
+    /// top of MLS's: which, in words.
+    Invalid(String)
+    /// No key ratchet is set, or none of the decryptor's has a key for the frame's generation.
+    MissingKey
+    /// The frame's nonce was used already, or is too far behind.
+    InvalidNonce
+    /// The frame didn't open with any key: changed, or sealed for another.
+    DecryptionFailed
+}
+
+impl Display for DaveError {
+    fn show(self) {
+        match self {
+            Malformed(what) => print("malformed DAVE: {what}"),
+            Mls(e) => print("{e}"),
+            Invalid(what) => print("invalid DAVE: {what}"),
+            MissingKey => print("no key for the frame"),
+            InvalidNonce => print("the frame's nonce was used already, or is too old"),
+            DecryptionFailed => print("the frame doesn't decrypt"),
+        }
+    }
+}
+
+impl From<MlsError> for DaveError {
+    fn from(value: own MlsError) -> Self {
+        return DaveError.Mls(value)
+    }
+}
+
+// --- Reading the gateway's binary messages --------------------------------------------------------
+
+struct Reader {
+    bytes: List<u8>,
+    at: usize,
+}
+
+impl Reader {
+    fn u8(mut self) -> u8 ! DaveError {
+        if self.at >= self.bytes.len() {
+            fail DaveError.Malformed("it ends too soon")
+        }
+        let b = self.bytes[self.at]
+        self.at += 1
+        return b
+    }
+
+    fn u16(mut self) -> u16 ! DaveError {
+        let hi = try self.u8()
+        let lo = try self.u8()
+        return u16.wrap((u32(hi) << 8) | u32(lo))
+    }
+
+    // An MLS varint length, in its shortest form.
+    fn varint(mut self) -> usize ! DaveError {
+        let first = try self.u8()
+        let prefix = u32(first) >> 6
+        if prefix == 3 {
+            fail DaveError.Malformed("a vector's length starts with the bits 11")
+        }
+        var v = usize(first & 0x3F)
+        let len = 1usize << usize(prefix)
+        for _ in 1usize..len {
+            v = (v << 8) | usize(try self.u8())
+        }
+        if prefix >= 1 and v < (1usize << (8 * (len / 2) - 2)) {
+            fail DaveError.Malformed("a vector's length isn't in its shortest form")
+        }
+        return v
+    }
+
+    fn take(mut self, n: usize) -> List<u8> ! DaveError {
+        if n > self.bytes.len() - self.at {
+            fail DaveError.Malformed("a vector is longer than what's left")
+        }
+        let out = self.bytes[self.at..self.at + n]
+        self.at += n
+        return out
+    }
+
+    fn opaque(mut self) -> List<u8> ! DaveError {
+        let n = try self.varint()
+        return try self.take(n)
+    }
+
+    fn rest(mut self) -> List<u8> {
+        let out = self.bytes[self.at..]
+        self.at = self.bytes.len()
+        return out
+    }
+}
+
+// The MLSMessages a proposals opcode lists, in a vector, each bare.
+fn mls_message_items(bytes: List<u8>) -> List<List<u8>> ! DaveError {
+    var r = Reader { bytes: bytes.copy(), at: 0 }
+    let n = try r.varint()
+    let inner = try r.take(n)
+    if r.at != bytes.len() {
+        fail DaveError.Malformed("bytes after the proposal messages")
+    }
+    return try split_messages(inner)
+}
+
+/// A binary message from the voice gateway, read from the WebSocket frame: its sequence number,
+/// its opcode, and what follows.
+pub enum GatewayMessage {
+    /// dave_mls_external_sender_package (25): the gateway's ExternalSender, for
+    /// `DaveSession.set_external_sender`.
+    ExternalSender { sequence: u16, payload: List<u8> }
+    /// dave_mls_proposals (27): proposals to append or revoke, for `DaveSession.process_proposals`.
+    Proposals { sequence: u16, payload: List<u8> }
+    /// dave_mls_announce_commit_transition (29): the commit that won, for
+    /// `DaveSession.process_commit`.
+    AnnounceCommit { sequence: u16, transition_id: u16, commit: List<u8> }
+    /// dave_mls_welcome (30): the Welcome to this member, for `DaveSession.process_welcome`.
+    Welcome { sequence: u16, transition_id: u16, welcome: List<u8> }
+}
+
+/// The binary message from the voice gateway in these bytes, or a `Malformed` error for one that
+/// isn't one of the four.
+pub fn read_gateway_message(bytes: List<u8>) -> GatewayMessage ! DaveError {
+    var r = Reader { bytes: bytes.copy(), at: 0 }
+    let sequence = try r.u16()
+    let op = try r.u8()
+    return match op {
+        25 => GatewayMessage.ExternalSender { sequence: sequence, payload: r.rest() },
+        27 => GatewayMessage.Proposals { sequence: sequence, payload: r.rest() },
+        29 => {
+            let t = try r.u16()
+            GatewayMessage.AnnounceCommit { sequence: sequence, transition_id: t, commit: r.rest() }
+        }
+        30 => {
+            let t = try r.u16()
+            GatewayMessage.Welcome { sequence: sequence, transition_id: t, welcome: r.rest() }
+        }
+        _ => fail DaveError.Malformed("opcode {op} isn't one of the gateway's binary ones"),
+    }
+}
+
+/// The binary message that sends a key package to the gateway, dave_mls_key_package (26).
+pub fn key_package_message(key_package: List<u8>) -> List<u8> {
+    var out: List<u8> = [26]
+    out.extend(key_package)
+    return out
+}
+
+/// The binary message that sends a commit, and the Welcome if it adds members, to the gateway,
+/// dave_mls_commit_welcome (28), from what `DaveSession.process_proposals` gives.
+pub fn commit_welcome_message(commit_welcome: List<u8>) -> List<u8> {
+    var out: List<u8> = [28]
+    out.extend(commit_welcome)
+    return out
+}
+
+// --- Key ratchets ---------------------------------------------------------------------------------
+
+/// A sender's media key ratchet for an epoch: the MLS hash ratchet, from the secret exported for
+/// the sender, which gives the AES-128 key of each generation.
+pub struct KeyRatchet {
+    base: List<u8>,
+    secret: List<u8>,
+    next: u32,
+    keys: List<(u32, List<u8>)>,
+}
+
+impl KeyRatchet {
+    /// The ratchet from a sender's base secret, 16 bytes from the exporter.
+    pub fn new(base_secret: List<u8>) -> KeyRatchet {
+        return KeyRatchet { base: base_secret.copy(), secret: base_secret.copy(), next: 0, keys: [] }
+    }
+
+    /// The key of a generation, 16 bytes. Getting one ratchets past the generations before it,
+    /// keeping their keys until they're erased. `none` for a generation that was erased.
+    pub fn key(mut self, generation: u32) -> List<u8>? {
+        for (g, k) in self.keys {
+            if g == generation {
+                return some(k.copy())
+            }
+        }
+        if generation < self.next {
+            return none
+        }
+        while self.next <= generation {
+            let key = suite().derive_tree_secret(self.secret, "key", self.next, 16)
+            self.keys.push((self.next, key))
+            self.secret = suite().derive_tree_secret(self.secret, "secret", self.next, 32)
+            self.next += 1
+        }
+        return some(self.keys[self.keys.len() - 1].1.copy())
+    }
+
+    /// Forgets a generation's key.
+    pub fn erase(mut self, generation: u32) {
+        self.keys.retain(|x| x.0 != generation)
+    }
+
+    /// The base secret, which tells one sender's ratchet in one epoch from any other.
+    pub fn base_secret(self) -> List<u8> {
+        return self.base.copy()
+    }
+}
+
+// --- Frames ---------------------------------------------------------------------------------------
+
+const MARKER: [u8; 2] = [0xFA, 0xFA]
+const TAG_LEN: usize = 8
+// The tag, the supplemental size and the marker.
+const SUPPLEMENTAL_MIN: usize = 11
+const GENERATION_GAP: u32 = 250
+const MISSING_NONCES: usize = 1000
+const FRAMES_PER_SECOND: u64 = 170
+
+/// The silence Discord's SFU sends for a muted sender, which isn't encrypted and passes through.
+pub const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE]
+
+/// A codec, which decides what of a frame stays readable for the packetizer.
+pub enum Codec {
+    /// Every byte encrypted.
+    Opus
+    /// The payload header left readable: 10 bytes of a key frame, 1 of another.
+    Vp8
+    /// Every byte encrypted.
+    Vp9
+}
+
+fn put_uleb(out: mut List<u8>, value: u64) {
+    var v = value
+    while v >= 0x80 {
+        out.push(u8.wrap(v | 0x80))
+        v >>= 7
+    }
+    out.push(u8.wrap(v))
+}
+
+// A ULEB128 at `at`, before `end`, as libdave reads it, and where it ends.
+fn read_uleb(bytes: List<u8>, at: usize, end: usize) -> (u64, usize)? {
+    var value: u64 = 0
+    var shift: u64 = 0
+    var i = at
+    while i < end and shift < 57 {
+        let b = bytes[i]
+        value |= u64(b & 0x7F) << shift
+        i += 1
+        shift += 7
+        if b & 0x80 == 0 {
+            return some((value, i))
+        }
+    }
+    if i < end and bytes[i] <= 1 {
+        value |= u64(bytes[i]) << shift
+        return some((value, i + 1))
+    }
+    return none
+}
+
+// The generation a ratchet's 8-bit generation is, wrapped past 255, from the oldest it holds.
+fn wrapped_generation(oldest: u32, generation: u32) -> u32 {
+    let remainder = oldest % 256
+    let factor = oldest / 256 + (if generation < remainder { 1u32 } else { 0u32 })
+    return factor * 256 + generation
+}
+
+fn full_nonce(truncated: u32) -> List<u8> {
+    var n: List<u8> = [0; 12]
+    for i in 0usize..4 {
+        n[8 + i] = u8.wrap(truncated >> u32.wrap(8 * i))
+    }
+    return n
+}
+
+/// Seals one sender's frames: each takes the next nonce, and the generation its top byte gives.
+pub struct FrameEncryptor {
+    ratchet: KeyRatchet?,
+    generation: u32,
+    nonce: u32,
+    cipher: AesGcm?,
+}
+
+impl FrameEncryptor {
+    /// An encryptor with no key ratchet yet.
+    pub fn new() -> FrameEncryptor {
+        return FrameEncryptor { ratchet: none, generation: 0, nonce: 0, cipher: none }
+    }
+
+    /// Uses this ratchet from the next frame on. A ratchet from another base secret, a new epoch's,
+    /// starts the nonces again from 1; the same one again keeps them going.
+    pub fn set_key_ratchet(mut self, ratchet: own KeyRatchet) {
+        let same = match self.ratchet {
+            some(r) => r.base == ratchet.base,
+            none => false,
+        }
+        if not same {
+            self.generation = 0
+            self.nonce = 0
+        }
+        self.ratchet = some(ratchet)
+        self.cipher = none
+    }
+
+    /// Drops the ratchet: frames can't be sealed until another is set.
+    pub fn clear_key_ratchet(mut self) {
+        self.ratchet = none
+        self.cipher = none
+    }
+
+    /// The frame sealed as DAVE has it: the codec's readable ranges as they were, the rest
+    /// encrypted, then the 8-byte tag, the nonce, the ranges, the trailer's size and 0xFAFA.
+    /// Fails without a key ratchet.
+    pub fn encrypt(mut self, frame: List<u8>, codec: Codec = Codec.Opus) -> List<u8> ! DaveError {
+        var ranges: List<(usize, usize)> = []
+        if codec == Codec.Vp8 and not frame.is_empty() {
+            let header = if frame[0] & 1 == 0 { 10usize } else { 1usize }
+            ranges.push((0, header.min(frame.len())))
+        }
+        return try self.encrypt_ranges(frame, ranges)
+    }
+
+    /// The frame sealed with these byte ranges, offset and size, left readable, as a codec's
+    /// packetizer needs, in order and apart. Fails without a key ratchet, or if the ranges aren't
+    /// in order, overlap, or run past the frame.
+    pub fn encrypt_ranges(mut self, frame: List<u8>, ranges: List<(usize, usize)>) -> List<u8> ! DaveError {
+        var end = 0usize
+        for (offset, size) in ranges {
+            if offset < end or offset + size > frame.len() {
+                fail DaveError.Invalid("unencrypted ranges out of order, overlapping, or past the frame")
+            }
+            end = offset + size
+        }
+        if self.ratchet == none {
+            fail DaveError.MissingKey
+        }
+        self.nonce += 1
+        let nonce = self.nonce
+        let generation = wrapped_generation(self.generation, nonce >> 24)
+        if generation != self.generation or self.cipher == none {
+            self.generation = generation
+            var r = self.ratchet.take()!
+            let key = r.key(generation)
+            self.ratchet = some(r)
+            let k = key else {
+                fail DaveError.MissingKey
+            }
+            self.cipher = some(AesGcm.new(k))
+        }
+        // The readable bytes are the associated data, and the rest the plaintext.
+        var aad: List<u8> = []
+        var plain: List<u8> = []
+        var at = 0usize
+        for (offset, size) in ranges {
+            plain.extend(frame[at..offset])
+            aad.extend(frame[offset..offset + size])
+            at = offset + size
+        }
+        plain.extend(frame[at..])
+        let sealed = self.cipher!.encrypt(full_nonce(nonce), plain, aad, tag_len: TAG_LEN)
+        let ct = sealed[..sealed.len() - TAG_LEN]
+        var out: List<u8> = []
+        var used = 0usize
+        at = 0
+        for (offset, size) in ranges {
+            out.extend(ct[used..used + offset - at])
+            used += offset - at
+            out.extend(frame[offset..offset + size])
+            at = offset + size
+        }
+        out.extend(ct[used..])
+        out.extend(sealed[sealed.len() - TAG_LEN..])
+        var trailer: List<u8> = []
+        put_uleb(mut trailer, u64(nonce))
+        for (offset, size) in ranges {
+            put_uleb(mut trailer, u64(offset))
+            put_uleb(mut trailer, u64(size))
+        }
+        let supplemental = TAG_LEN + trailer.len() + 3
+        if supplemental > 255 {
+            fail DaveError.Invalid("too many unencrypted ranges for the trailer")
+        }
+        out.extend(trailer)
+        out.push(u8.wrap(supplemental))
+        out.extend(MARKER)
+        return out
+    }
+}
+
+// A protocol frame, taken apart: the readable bytes, the ciphertext and tag, the nonce, and the
+// ranges, or `none` if it isn't one (RFC-style checks of the protocol frame check).
+struct ParsedFrame {
+    authenticated: List<u8>,
+    sealed: List<u8>,
+    nonce: u32,
+    ranges: List<(usize, usize)>,
+}
+
+fn parse_frame(frame: List<u8>) -> ParsedFrame? {
+    let n = frame.len()
+    if n < SUPPLEMENTAL_MIN or frame[n - 2..] != MARKER[..] {
+        return none
+    }
+    let supplemental = usize(frame[n - 3])
+    if supplemental < SUPPLEMENTAL_MIN or supplemental > n {
+        return none
+    }
+    let start = n - supplemental
+    let tag = frame[start..start + TAG_LEN]
+    let trailer_end = n - 3
+    let (nonce, after) = read_uleb(frame, start + TAG_LEN, trailer_end) else return none
+    if nonce > u64(u32.MAX) {
+        return none
+    }
+    var ranges: List<(usize, usize)> = []
+    var at = after
+    while at < trailer_end {
+        let (offset, a) = read_uleb(frame, at, trailer_end) else return none
+        let (size, b) = read_uleb(frame, a, trailer_end) else return none
+        let o = usize.try_from(offset) else return none
+        let s = usize.try_from(size) else return none
+        ranges.push((o, s))
+        at = b
+    }
+    // In order, apart, and inside the frame.
+    for i in 0usize..ranges.len() {
+        let limit = if i + 1 < ranges.len() { ranges[i + 1].0 } else { n }
+        let (offset, size) = ranges[i]
+        if offset > limit or size > limit - offset {
+            return none
+        }
+    }
+    var authenticated: List<u8> = []
+    var sealed: List<u8> = []
+    var pos = 0usize
+    for (offset, size) in ranges {
+        if offset > pos {
+            sealed.extend(frame[pos..offset])
+        }
+        authenticated.extend(frame[offset..offset + size])
+        pos = offset + size
+    }
+    if pos < start {
+        sealed.extend(frame[pos..start])
+    }
+    sealed.extend(tag)
+    return some(ParsedFrame { authenticated: authenticated, sealed: sealed, nonce: u32.wrap(nonce), ranges: ranges })
+}
+
+// The frame put back together from its readable ranges and its plaintext.
+fn rebuild(ranges: List<(usize, usize)>, authenticated: List<u8>, plain: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    var a = 0usize
+    var p = 0usize
+    for (offset, size) in ranges {
+        if offset > out.len() {
+            let gap = offset - out.len()
+            out.extend(plain[p..p + gap])
+            p += gap
+        }
+        out.extend(authenticated[a..a + size])
+        a += size
+    }
+    out.extend(plain[p..])
+    return out
+}
+
+// One ratchet's keys, with libdave's rules for which nonces and generations it takes.
+struct CryptorManager {
+    ratchet: KeyRatchet,
+    created_ms: u64,
+    expiry_ms: u64,
+    oldest: u32,
+    newest: u32,
+    newest_nonce: u64?,
+    missing: List<u64>,
+    cryptors: List<(u32, AesGcm, u64)>,
+}
+
+impl CryptorManager {
+    fn big_nonce(generation: u32, nonce: u32) -> u64 {
+        return (u64(generation) << 24) | u64(nonce & 0xFFFFFF)
+    }
+
+    fn can_process(self, generation: u32, nonce: u32) -> bool {
+        let expected = match self.newest_nonce {
+            some(n) => n + 1,
+            none => 0,
+        }
+        let big = CryptorManager.big_nonce(generation, nonce)
+        return big >= expected or self.missing.contains(big)
+    }
+
+    fn cleanup(mut self, now_ms: u64) {
+        self.cryptors.retain(|c| c.2 >= now_ms)
+        while self.oldest < self.newest and not self.cryptors.any(|c| c.0 == self.oldest) {
+            self.ratchet.erase(self.oldest)
+            self.oldest += 1
+        }
+    }
+
+    fn cryptor(mut self, generation: u32, now_ms: u64) -> AesGcm? {
+        self.cleanup(now_ms)
+        if generation < self.oldest or generation > self.newest + GENERATION_GAP {
+            return none
+        }
+        let lifetime_s = (now_ms - now_ms.min(self.created_ms)) / 1000
+        let most = (FRAMES_PER_SECOND * lifetime_s) >> 24
+        if u64(generation) > most {
+            return none
+        }
+        for c in self.cryptors {
+            if c.0 == generation {
+                return some(c.1.copy())
+            }
+        }
+        let key = self.ratchet.key(generation) else return none
+        let expiry = if generation < self.newest { now_ms + TRANSITION_EXPIRY_MS } else { u64.MAX }
+        let cipher = AesGcm.new(key)
+        self.cryptors.push((generation, cipher.copy(), expiry))
+        return some(cipher)
+    }
+
+    fn report_success(mut self, generation: u32, nonce: u32, now_ms: u64) {
+        let expected = match self.newest_nonce {
+            some(n) => n + 1,
+            none => 0,
+        }
+        let big = CryptorManager.big_nonce(generation, nonce)
+        if big >= expected {
+            let missing = (big - expected).min(u64(MISSING_NONCES))
+            while not self.missing.is_empty() and self.missing.len() + usize.wrap(missing) > MISSING_NONCES {
+                _ = self.missing.remove(0)
+            }
+            var i = big - missing
+            while i < big {
+                self.missing.push(i)
+                i += 1
+            }
+            self.newest_nonce = some(big)
+        } else if let at = self.missing.position(|m| m == big) {
+            _ = self.missing.remove(at)
+        }
+        if generation <= self.newest or not self.cryptors.any(|c| c.0 == generation) {
+            return
+        }
+        self.newest = generation
+        let expiry = now_ms + TRANSITION_EXPIRY_MS
+        for k in 0usize..self.cryptors.len() {
+            if self.cryptors[k].0 < generation {
+                self.cryptors[k].2 = self.cryptors[k].2.min(expiry)
+            }
+        }
+    }
+}
+
+/// Opens one sender's frames, with the key ratchets of the epochs a transition overlaps: the
+/// newest first, then older ones until they expire. Each nonce opens once. Times are in
+/// milliseconds on any clock that only goes forward, such as `std.time`'s `Instant`.
+pub struct FrameDecryptor {
+    managers: List<CryptorManager>,
+    passthrough_until: u64,
+}
+
+impl FrameDecryptor {
+    /// A decryptor with no key ratchet, which passes nothing through.
+    pub fn new() -> FrameDecryptor {
+        return FrameDecryptor { managers: [], passthrough_until: 0 }
+    }
+
+    /// Adds a new epoch's key ratchet for the sender, and lets the older ones go `expiry_ms` from
+    /// `now_ms`. A ratchet whose base secret one already has is ignored.
+    pub fn transition_to_key_ratchet(mut self, ratchet: own KeyRatchet, now_ms: u64, expiry_ms: u64 = TRANSITION_EXPIRY_MS) {
+        self.managers.retain(|m| m.expiry_ms >= now_ms)
+        if self.managers.any(|m| m.ratchet.base == ratchet.base) {
+            return
+        }
+        let until = now_ms + expiry_ms
+        for k in 0usize..self.managers.len() {
+            self.managers[k].expiry_ms = self.managers[k].expiry_ms.min(until)
+        }
+        self.managers.push(CryptorManager {
+            ratchet: ratchet,
+            created_ms: now_ms,
+            expiry_ms: u64.MAX,
+            oldest: 0,
+            newest: 0,
+            newest_nonce: none,
+            missing: [],
+            cryptors: [],
+        })
+    }
+
+    /// Lets frames that aren't protocol frames through as they are, from now on, or, when `on` is
+    /// false, until `expiry_ms` from `now_ms`, as a downgrade to transport encryption and an
+    /// upgrade back need.
+    pub fn transition_to_passthrough(mut self, on: bool, now_ms: u64, expiry_ms: u64 = TRANSITION_EXPIRY_MS) {
+        if on {
+            self.passthrough_until = u64.MAX
+        } else {
+            self.passthrough_until = self.passthrough_until.min(now_ms + expiry_ms)
+        }
+    }
+
+    /// The frame opened, as the sender's encoder made it, at time `now_ms`. Opus's silence, for
+    /// an audio frame, and a frame that isn't a protocol frame while passthrough is on, come back
+    /// as they are.
+    pub fn decrypt(mut self, frame: List<u8>, now_ms: u64, audio: bool = true) -> List<u8> ! DaveError {
+        if audio and frame == OPUS_SILENCE[..] {
+            return frame.copy()
+        }
+        while not self.managers.is_empty() and self.managers[0].expiry_ms < now_ms {
+            _ = self.managers.remove(0)
+        }
+        let parsed = parse_frame(frame) else {
+            if self.passthrough_until > now_ms {
+                return frame.copy()
+            }
+            fail DaveError.Invalid("not a protocol frame, and passthrough is off")
+        }
+        var result = DaveError.MissingKey
+        var k = self.managers.len()
+        while k > 0 {
+            k -= 1
+            let generation = wrapped_generation(self.managers[k].oldest, parsed.nonce >> 24)
+            if not self.managers[k].can_process(generation, parsed.nonce) {
+                result = DaveError.InvalidNonce
+                continue
+            }
+            let cipher = self.managers[k].cryptor(generation, now_ms) else {
+                result = DaveError.MissingKey
+                continue
+            }
+            match cipher.decrypt(full_nonce(parsed.nonce), parsed.sealed, parsed.authenticated, tag_len: TAG_LEN) {
+                some(plain) => {
+                    self.managers[k].report_success(generation, parsed.nonce, now_ms)
+                    return rebuild(parsed.ranges, parsed.authenticated, plain)
+                }
+                none => result = DaveError.DecryptionFailed,
+            }
+        }
+        fail result
+    }
+}
+
+/// Whether the frame passes DAVE's protocol frame check: the marker, a sane trailer size, a
+/// nonce, and ranges in order inside the frame.
+pub fn is_protocol_frame(frame: List<u8>) -> bool {
+    return parse_frame(frame) != none
+}
+
+// --- The session --------------------------------------------------------------------------------
+
+/// A member's change between two rosters: its user ID and its new signature key, or none when it
+/// left.
+pub struct RosterChange {
+    pub user_id: u64,
+    pub signature_key: List<u8>,
+}
+
+/// What `DaveSession.process_commit` did with a commit.
+pub enum CommitOutcome {
+    /// It came while the session had no group, as one may while it resets, and changed nothing.
+    Ignored
+    /// It moved the group to its epoch: the members who joined, changed their key, or left.
+    Joined(List<RosterChange>)
+}
+
+fn be64(n: u64) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0..8 {
+        out.push(u8.wrap(n >> u64.wrap(56 - 8 * i)))
+    }
+    return out
+}
+
+fn le64(n: u64) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0..8 {
+        out.push(u8.wrap(n >> u64.wrap(8 * i)))
+    }
+    return out
+}
+
+// The user ID a basic credential's 8 bytes hold, big-endian.
+fn user_of(c: Credential) -> u64? {
+    if c.kind != 1 or c.identity.len() != 8 {
+        return none
+    }
+    var v: u64 = 0
+    for b in c.identity {
+        v = (v << 8) | u64(b)
+    }
+    return some(v)
+}
+
+// The most commits a session keeps of its own in an epoch, any of which the gateway may pick.
+const OUTBOUND_KEPT: usize = 16
+
+/// A client's DAVE session with the voice gateway, as libdave's `Session` is: it makes the key
+/// package, keeps a group of its own until one is established, caches the gateway's proposals and
+/// commits them, takes the commit that wins or the Welcome to the group, and gives each sender's
+/// key ratchet. Every DAVE rule on top of MLS is checked: only Add and Remove proposals from the
+/// gateway, Adds only of users the call has, commits only of the cached proposals by reference,
+/// one external sender that's the gateway's, and no user twice in the group.
+pub struct DaveSession {
+    user_id: u64,
+    signer: SignatureKey,
+    version: u16,
+    group_id: List<u8>,
+    sender: ExternalSender?,
+    bundle: KeyPackageBundle?,
+    pending: Group?,
+    current: Group?,
+    with_proposals: Group?,
+    queue: List<(List<u8>, List<u8>)>,
+    outbound: List<(List<u8>, Group)>,
+    recognized: List<u64>,
+    users: List<(u64, List<u8>)>,
+}
+
+impl DaveSession {
+    /// A session for the user, with a new signature key, which it keeps across resets, as DAVE
+    /// wants a client's key the same on all its voice connections.
+    pub fn new(user_id: u64) -> DaveSession {
+        return DaveSession.with_signer(user_id, SignatureKey.generate(suite()))
+    }
+
+    /// A session with this signature key, such as one kept to show a persistent identity.
+    /// Panics unless it's for suite 2.
+    @track_caller
+    pub fn with_signer(user_id: u64, signer: SignatureKey) -> DaveSession {
+        if signer.suite() != suite() {
+            panic("DAVE signs with ECDSA on P-256, suite 2")
+        }
+        return DaveSession {
+            user_id: user_id,
+            signer: signer.copy(),
+            version: 0,
+            group_id: [],
+            sender: none,
+            bundle: none,
+            pending: none,
+            current: none,
+            with_proposals: none,
+            queue: [],
+            outbound: [],
+            recognized: [],
+            users: [],
+        }
+    }
+
+    /// Starts again for `version` of the protocol and the call's group ID, the channel's, as
+    /// select_protocol_ack and dave_protocol_prepare_epoch with epoch 1 ask: any group is dropped,
+    /// a new leaf and key package are made, and with the gateway's external sender known, a group
+    /// of this member alone. Send `key_package()` after.
+    pub fn init(mut self, version: u16, group_id: u64) {
+        self.reset()
+        self.version = version
+        self.group_id = be64(group_id)
+        self.bundle = some(KeyPackageBundle.new(self.signer, Credential.basic(be64(self.user_id))))
+        if self.sender != none {
+            self.create_pending()
+        }
+    }
+
+    /// Drops the group and everything pending, as a downgrade to protocol version 0 does.
+    pub fn reset(mut self) {
+        self.clear_pending()
+        self.current = none
+        self.version = 0
+        self.group_id = []
+    }
+
+    /// The protocol version in use, or 0.
+    pub fn protocol_version(self) -> u16 {
+        return self.version
+    }
+
+    /// Sets the protocol version without starting again, for a change that keeps the group.
+    pub fn set_protocol_version(mut self, version: u16) {
+        self.version = version
+    }
+
+    /// Takes the gateway's external sender from dave_mls_external_sender_package (25). Fails once
+    /// a group is established, or if the bytes aren't an ExternalSender.
+    pub fn set_external_sender(mut self, payload: List<u8>) ! DaveError {
+        if self.current != none {
+            fail DaveError.Invalid("the external sender can't change once the group is established")
+        }
+        let sender = try ExternalSender.from_bytes(payload)
+        if self.pending != none {
+            if let s = self.sender {
+                if s.bytes() == sender.bytes() {
+                    return
+                }
+            }
+        }
+        self.sender = some(sender)
+        if not self.group_id.is_empty() {
+            self.create_pending()
+        }
+    }
+
+    /// Allows the user in the group, as clients_connect (11) names them.
+    pub fn add_recognized_user(mut self, user_id: u64) {
+        if not self.recognized.contains(user_id) {
+            self.recognized.push(user_id)
+        }
+    }
+
+    /// Stops allowing the user, as client_disconnect (13) does.
+    pub fn remove_recognized_user(mut self, user_id: u64) {
+        self.recognized.retain(|u| u != user_id)
+    }
+
+    /// This member's key package, bare, for dave_mls_key_package (26) with
+    /// `key_package_message`. Fails before `init`.
+    pub fn key_package(self) -> List<u8> ! DaveError {
+        let b = self.bundle else {
+            fail DaveError.Invalid("no key package before init")
+        }
+        return b.key_package()
+    }
+
+    /// Takes dave_mls_proposals (27): appends the proposals to the queue, or revokes the ones it
+    /// names, each checked against DAVE's rules. With proposals queued, the commit of them, and the
+    /// Welcome if it adds members, for dave_mls_commit_welcome (28) with
+    /// `commit_welcome_message`; with none, empty. A batch that fails leaves the queue as it was.
+    pub fn process_proposals(mut self, payload: List<u8>) -> List<u8> ! DaveError {
+        let base = if self.pending != none { self.pending.copy() } else { self.current.copy() }
+        let base_group = base else {
+            fail DaveError.Invalid("proposals without a group")
+        }
+        if payload.is_empty() {
+            fail DaveError.Malformed("an empty proposals message")
+        }
+        var queue = self.queue.copy()
+        var next = base_group.copy()
+        let revoke = payload[0]
+        if revoke == 1 {
+            var r = Reader { bytes: payload.copy(), at: 1 }
+            let n = try r.varint()
+            let inner = try r.take(n)
+            if r.at != payload.len() {
+                fail DaveError.Malformed("bytes after the revoked references")
+            }
+            var refs: List<List<u8>> = []
+            var ir = Reader { bytes: inner.copy(), at: 0 }
+            while ir.at < inner.len() {
+                refs.push(try ir.opaque())
+            }
+            let before = queue.len()
+            queue.retain(|q| not refs.contains(q.0))
+            if before - queue.len() != refs.len() {
+                fail DaveError.Invalid("a revoke of a proposal that isn't queued, or of one twice")
+            }
+            for (_, message) in queue {
+                _ = try self.take_proposal(mut next, message)
+            }
+        } else if revoke == 0 {
+            if let w = self.with_proposals {
+                next = w.copy()
+            }
+            for message in try mls_message_items(payload[1..]) {
+                let reference = try self.take_proposal(mut next, message.copy())
+                if queue.any(|q| q.0 == reference) {
+                    fail DaveError.Invalid("a proposal that's queued already")
+                }
+                queue.push((reference, message.copy()))
+            }
+        } else {
+            fail DaveError.Malformed("a proposals operation of {revoke}")
+        }
+        if queue.is_empty() {
+            self.with_proposals = some(next)
+            self.queue = queue
+            return []
+        }
+        let out = try next.commit()
+        var result = out.message.copy()
+        if not out.welcome.is_empty() {
+            result.extend(out.welcome)
+        }
+        self.with_proposals = some(next)
+        self.queue = queue
+        if self.outbound.len() >= OUTBOUND_KEPT {
+            _ = self.outbound.remove(0)
+        }
+        self.outbound.push((out.message, out.group))
+        return result
+    }
+
+    // Checks a proposal message against DAVE's rules and caches it in `g`. Its reference.
+    fn take_proposal(self, g: mut Group, message: List<u8>) -> List<u8> ! DaveError {
+        match try g.process(message) {
+            Proposal { reference, sender, kind } => {
+                let External(_) = sender else {
+                    fail DaveError.Invalid("a proposal that isn't from the gateway")
+                }
+                match kind {
+                    Add { key_package: _, credential, signature_key: _ } => {
+                        if not self.is_recognized(credential) {
+                            fail DaveError.Invalid("an Add of a user who isn't in the call")
+                        }
+                    }
+                    Remove(_) => {}
+                    _ => fail DaveError.Invalid("a proposal other than Add or Remove"),
+                }
+                return reference
+            }
+            _ => fail DaveError.Invalid("a proposals message holds something other than a proposal"),
+        }
+    }
+
+    fn is_recognized(self, c: Credential) -> bool {
+        let user = user_of(c) else return false
+        return user == self.user_id or self.recognized.contains(user)
+    }
+
+    /// Takes the commit of dave_mls_announce_commit_transition (29), an MLSMessage: this member's
+    /// own, if it's one of those it made this epoch, or another member's, which must commit
+    /// exactly the queued proposals, by reference. `Ignored` while there's no group. Fails, and
+    /// leaves the session as it was, for a commit it can't take: send
+    /// dave_mls_invalid_commit_welcome (31), then `init` again and send a new key package.
+    pub fn process_commit(mut self, commit: List<u8>) -> CommitOutcome ! DaveError {
+        let base = self.with_proposals.copy() else {
+            if self.current == none {
+                return CommitOutcome.Ignored
+            }
+            fail DaveError.Invalid("a commit with no proposals queued")
+        }
+        if commit.len() < 4 or commit[2..4] != [0, 1] {
+            fail DaveError.Invalid("a commit that isn't a PublicMessage")
+        }
+        var next: Group? = none
+        for (message, group) in self.outbound {
+            if message == commit {
+                next = some(group.copy())
+            }
+        }
+        if next == none {
+            if self.current == none {
+                fail DaveError.Invalid("another member's commit before this member is in the group")
+            }
+            var g = base.copy()
+            let info = match try g.process(commit) {
+                Commit(i) => i,
+                _ => fail DaveError.Invalid("not a commit"),
+            }
+            try self.check_commit(base, g, info)
+            next = some(g)
+        }
+        let changes = try self.replace(next!)
+        return CommitOutcome.Joined(changes)
+    }
+
+    fn check_commit(self, before: Group, after: Group, info: CommitInfo) ! DaveError {
+        if info.inline != 0 {
+            fail DaveError.Invalid("a commit carries a proposal inline")
+        }
+        if info.references.len() != self.queue.len() {
+            fail DaveError.Invalid("a commit doesn't cover exactly the queued proposals")
+        }
+        for (reference, _) in self.queue {
+            if not info.references.contains(reference) {
+                fail DaveError.Invalid("a commit doesn't cover exactly the queued proposals")
+            }
+        }
+        let was = before.member(info.sender) else {
+            fail DaveError.Invalid("a commit from no member")
+        }
+        let now = after.member(info.sender) else {
+            fail DaveError.Invalid("a commit from no member")
+        }
+        if was.credential.kind != now.credential.kind or was.credential.identity != now.credential.identity {
+            fail DaveError.Invalid("a commit changes its committer's credential")
+        }
+    }
+
+    /// Takes the Welcome of dave_mls_welcome (30), bare: the group must have the gateway as its
+    /// one external sender, and only users the call has. The roster's changes. Fails, and leaves
+    /// the session as it was, for a Welcome it can't take: send dave_mls_invalid_commit_welcome
+    /// (31) and a new key package.
+    pub fn process_welcome(mut self, welcome: List<u8>) -> List<RosterChange> ! DaveError {
+        if self.current != none {
+            fail DaveError.Invalid("a Welcome to a member already in the group")
+        }
+        let bundle = self.bundle.copy() else {
+            fail DaveError.Invalid("a Welcome before init")
+        }
+        let sender = self.sender.copy() else {
+            fail DaveError.Invalid("a Welcome before the external sender")
+        }
+        let g = try Group.join(welcome, bundle)
+        if g.group_id() != self.group_id {
+            fail DaveError.Invalid("a Welcome to another group")
+        }
+        let senders = g.external_senders()
+        if senders.len() != 1 or senders[0].bytes() != sender.bytes() {
+            fail DaveError.Invalid("the group's external sender isn't the gateway")
+        }
+        for m in g.members() {
+            if not self.is_recognized(m.credential) {
+                fail DaveError.Invalid("the group has a user who isn't in the call")
+            }
+        }
+        return try self.replace(g)
+    }
+
+    // Makes `g` the group, clears what was pending, and gives the roster's changes.
+    fn replace(mut self, g: own Group) -> List<RosterChange> ! DaveError {
+        var roster: List<(u64, List<u8>)> = []
+        for m in g.members() {
+            let user = user_of(m.credential) else {
+                fail DaveError.Invalid("a member without a basic credential of a user ID")
+            }
+            if roster.any(|r| r.0 == user) {
+                fail DaveError.Invalid("a user is in the group twice")
+            }
+            roster.push((user, m.signature_key.copy()))
+        }
+        var changes: List<RosterChange> = []
+        for (user, key) in roster {
+            if not self.users.any(|r| r.0 == user and r.1 == key) {
+                changes.push(RosterChange { user_id: user, signature_key: key.copy() })
+            }
+        }
+        for (user, _) in self.users {
+            if not roster.any(|r| r.0 == user) {
+                changes.push(RosterChange { user_id: user, signature_key: [] })
+            }
+        }
+        changes.sort_by(|a, b| a.user_id.cmp(b.user_id))
+        self.users = roster
+        self.current = some(g)
+        self.clear_pending()
+        return changes
+    }
+
+    /// The key ratchet of a sender in the current epoch, from the exporter, for its encryptor or
+    /// the decryptors of its frames. `none` without an established group.
+    pub fn key_ratchet(self, user_id: u64) -> KeyRatchet? {
+        let g = self.current else return none
+        return some(KeyRatchet.new(g.export_secret(EXPORT_LABEL, le64(user_id), 16)))
+    }
+
+    /// The epoch authenticator of the established group, which `displayable_code` shows as 30
+    /// digits, or `none`.
+    pub fn epoch_authenticator(self) -> List<u8>? {
+        return self.current?.epoch_authenticator()
+    }
+
+    /// The established group's epoch, or `none` before there is one.
+    pub fn epoch(self) -> u64? {
+        return self.current?.epoch()
+    }
+
+    /// The established group, for anything else MLS gives, or `none`.
+    pub fn group(self) -> Group? {
+        return self.current.copy()
+    }
+
+    /// The users in the established group, with their signature keys, in the order of their user
+    /// IDs.
+    pub fn roster(self) -> List<RosterChange> {
+        var out: List<RosterChange> = self.users.map(|r| RosterChange { user_id: r.0, signature_key: r.1.copy() })
+        out.sort_by(|a, b| a.user_id.cmp(b.user_id))
+        return out
+    }
+
+    /// This member's signature key.
+    pub fn signature_key(self) -> SignatureKey {
+        return self.signer.copy()
+    }
+
+    fn create_pending(mut self) {
+        self.with_proposals = none
+        self.queue = []
+        self.outbound = []
+        let bundle = self.bundle.copy() else return
+        let sender = self.sender.copy() else return
+        self.pending = some(Group.create(self.group_id, bundle, [external_senders_extension([sender])]))
+    }
+
+    fn clear_pending(mut self) {
+        self.pending = none
+        self.bundle = none
+        self.with_proposals = none
+        self.queue = []
+        self.outbound = []
+    }
+}
+
+/// `data` shown as digits, as DAVE shows epoch authenticators and fingerprints: `len` digits in
+/// groups of `group` digits, each the next `group` bytes, big-endian, modulo 10^`group`, with
+/// zeros in front. An epoch authenticator is 30 digits in groups of 5. Panics unless `data` has
+/// `len` bytes or more, `len` is a multiple of `group`, and `group` is 1 to 8.
+@track_caller
+pub fn displayable_code(data: List<u8>, len: usize = 30, group: usize = 5) -> String {
+    if data.len() < len or group == 0 or len % group != 0 or group > 8 {
+        panic("a displayable code of {len} digits in groups of {group} takes {len} bytes or more, not {data.len()}")
+    }
+    var modulus: u64 = 1
+    for _ in 0usize..group {
+        modulus *= 10
+    }
+    var out = String()
+    var i = 0usize
+    while i < len {
+        var v: u64 = 0
+        for j in 0usize..group {
+            v = (v << 8) | u64(data[i + j])
+        }
+        let digits = "{v % modulus}"
+        for _ in digits.len()..group {
+            out.push_str("0")
+        }
+        out.push_str(digits)
+        i += group
+    }
+    return out
+}
+
+/// A dave_mls_commit_welcome payload taken apart, as the gateway takes it: the commit's MLSMessage,
+/// and the bare Welcome after it, or empty if there's none.
+pub fn split_commit_welcome(payload: List<u8>) -> (List<u8>, List<u8>) ! DaveError {
+    return try split_first_message(payload)
+}

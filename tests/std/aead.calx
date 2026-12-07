@@ -209,4 +209,20 @@ fn main() {
     println("{x.decrypt(nonce, sealed, []) == none} {x.decrypt([0; 24], sealed, []) == none}")    // out: true true
     let g = AesGcm.new(key)
     println("{g.decrypt([0; 7], g.encrypt([0; 8], []), []) == none} {g.decrypt([0; 129], sealed, []) == none} {g.decrypt([0; 8], g.encrypt([0; 8], []), []) == some([])}")    // out: true true true
+
+    // AES-GCM with its tag cut short (CLX-576), as DAVE seals frames with 8 bytes of it: the tag
+    // is the full one's first bytes, opens only at its length, and not with a bit changed.
+    let k16: List<u8> = [7; 16]
+    let n12: List<u8> = [3; 12]
+    let short = AesGcm.new(k16).encrypt(n12, "frame".to_bytes(), [1, 2], tag_len: 8)
+    let full = AesGcm.new(k16).encrypt(n12, "frame".to_bytes(), [1, 2])
+    println("{short.len()} {short == full[..13]} {AesGcm.new(k16).decrypt(n12, short, [1, 2], tag_len: 8) == some("frame".to_bytes())}")    // out: 13 true true
+    var all_refused = AesGcm.new(k16).decrypt(n12, short, [1, 2]) == none and AesGcm.new(k16).decrypt(n12, short, [1, 2], tag_len: 7) == none
+    for i in 0..short.len() {
+        var bad = short.copy()
+        bad[i] ^= 0x40
+        all_refused = all_refused and AesGcm.new(k16).decrypt(n12, bad, [1, 2], tag_len: 8) == none
+    }
+    let four = AesGcm.new(k16).encrypt(n12, [], [], tag_len: 4)
+    println("{all_refused} {four.len()} {AesGcm.new(k16).decrypt(n12, four, [], tag_len: 4) == some([])} {AesGcm.new(k16).decrypt(n12, four, [], tag_len: 3) == none}")    // out: true 4 true true
 }
