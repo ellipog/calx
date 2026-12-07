@@ -1,0 +1,222 @@
+// Discord's DAVE (CLX-576): sessions driven by a voice gateway made here, as the protocol
+// describes it, from the first group, made of pending members' own, to members joining, leaving
+// and committing at once; then frames sealed by one member's encryptor and opened by another's
+// decryptor, with their nonces, generations and passthrough; and libdave's tests of displayable
+// codes.
+
+import std.crypto.dave.{
+    Codec, CommitOutcome, DaveError, DaveSession, FrameDecryptor, FrameEncryptor, KeyRatchet,
+    commit_welcome_message, displayable_code, is_protocol_frame, key_package_message, read_gateway_message,
+    split_commit_welcome,
+}
+import std.crypto.mls.{CipherSuite, Credential, ExternalSender, SignatureKey, external_add, external_remove, proposal_reference}
+
+const GROUP: u64 = 1234567890123
+
+fn be64(n: u64) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0..8 {
+        out.push(u8.wrap(n >> u64.wrap(56 - 8 * i)))
+    }
+    return out
+}
+
+fn put_len(out: mut List<u8>, n: usize) {
+    if n < 64 {
+        out.push(u8.wrap(n))
+    } else {
+        out.push(u8.wrap((n >> 8) | 0x40))
+        out.push(u8.wrap(n))
+    }
+}
+
+// The gateway's dave_mls_proposals payload appending these proposal messages.
+fn append(messages: List<List<u8>>) -> List<u8> {
+    var inner: List<u8> = []
+    for m in messages {
+        inner.extend(m)
+    }
+    var out: List<u8> = [0]
+    put_len(mut out, inner.len())
+    out.extend(inner)
+    return out
+}
+
+// The payload revoking these proposal references.
+fn revoke(refs: List<List<u8>>) -> List<u8> {
+    var inner: List<u8> = []
+    for r in refs {
+        put_len(mut inner, r.len())
+        inner.extend(r)
+    }
+    var out: List<u8> = [1]
+    put_len(mut out, inner.len())
+    out.extend(inner)
+    return out
+}
+
+fn mark(user: u64, gone: bool) -> String {
+    let sign = if gone { "-" } else { "+" }
+    return "{user}{sign}"
+}
+
+fn joined(outcome: CommitOutcome) -> String {
+    return match outcome {
+        Ignored => String("ignored"),
+        Joined(changes) => changes.map(|c| mark(c.user_id, c.signature_key.is_empty())).join(" "),
+    }
+}
+
+fn refusal(e: DaveError) -> String {
+    return "{e}"
+}
+
+// What a frame does: opens, or the error it's refused with.
+fn opens(dec: mut FrameDecryptor, frame: List<u8>, now: u64) -> String {
+    return match dec.decrypt(frame, now) {
+        ok(f) => "{f}",
+        err(e) => "{e}",
+    }
+}
+
+fn session(user: u64, sender: List<u8>, users: List<u64>) -> DaveSession {
+    var s = DaveSession.new(user)
+    s.set_external_sender(sender)!
+    s.init(1, GROUP)
+    for u in users {
+        s.add_recognized_user(u)
+    }
+    return s
+}
+
+fn main() {
+    let gateway = SignatureKey.generate(CipherSuite.P256Aes128GcmP256)
+    let sender = ExternalSender { signature_key: gateway.public_key(), credential: Credential.basic("voice".to_bytes()) }.bytes()
+    let alice_id: u64 = 100
+    let bob_id: u64 = 200
+    let carol_id: u64 = 300
+
+    // The gateway's binary framing.
+    var framed: List<u8> = [0, 7, 25]
+    framed.extend(sender.copy())
+    match read_gateway_message(framed)! {
+        ExternalSender { sequence, payload } => println("{sequence} {payload == sender}"),    // out: 7 true
+        _ => println("another message"),
+    }
+    println("{key_package_message([1, 2])} {commit_welcome_message([3])}")    // out: [26, 1, 2] [28, 3]
+
+    // Alice and Bob each have a pending group of their own. The gateway proposes adding each to
+    // the other's, at epoch 0 of the call's group, and both commit.
+    var alice = session(alice_id, sender.copy(), [bob_id, carol_id])
+    var bob = session(bob_id, sender.copy(), [alice_id, carol_id])
+    let add_alice = external_add(gateway, 0, be64(GROUP), 0, alice.key_package()!)!
+    let add_bob = external_add(gateway, 0, be64(GROUP), 0, bob.key_package()!)!
+    let from_alice = alice.process_proposals(append([add_bob.copy()]))!
+    let from_bob = bob.process_proposals(append([add_alice.copy()]))!
+    println("{from_alice.len() > 0} {from_bob.len() > 0} {alice.epoch()}")    // out: true true none
+
+    // The gateway takes Alice's commit: she gets it back, and Bob the Welcome.
+    let (commit, welcome) = split_commit_welcome(from_alice)!
+    println(joined(alice.process_commit(commit.copy())!))    // out: 100+ 200+
+    let roster = bob.process_welcome(welcome)!
+    println("{roster.map(|c| c.user_id)} {alice.epoch()} {bob.epoch()} {alice.epoch_authenticator() == bob.epoch_authenticator()}")    // out: [100, 200] some(1) some(1) true
+    println("{displayable_code(alice.epoch_authenticator()!).len()}")    // out: 30
+    println("{alice.key_ratchet(alice_id)!.base_secret() == bob.key_ratchet(alice_id)!.base_secret()} {alice.key_ratchet(alice_id)!.base_secret() != alice.key_ratchet(bob_id)!.base_secret()}")    // out: true true
+
+    // Carol joins: both members commit the gateway's Add, and it takes Bob's.
+    var carol = session(carol_id, sender.copy(), [alice_id, bob_id])
+    let add_carol = external_add(gateway, 0, be64(GROUP), 1, carol.key_package()!)!
+    let alice_commit = alice.process_proposals(append([add_carol.copy()]))!
+    let bob_commit = bob.process_proposals(append([add_carol.copy()]))!
+    println("{alice_commit != bob_commit}")    // out: true
+    let (commit2, welcome2) = split_commit_welcome(bob_commit)!
+    println(joined(alice.process_commit(commit2.copy())!))    // out: 300+
+    println(joined(bob.process_commit(commit2.copy())!))    // out: 300+
+    println("{carol.process_welcome(welcome2)!.len()} {carol.epoch()}")    // out: 3 some(2)
+    println("{alice.epoch_authenticator() == carol.epoch_authenticator()} {bob.epoch_authenticator() == carol.epoch_authenticator()}")    // out: true true
+
+    // A proposal that's revoked before anyone commits it.
+    let remove_bob = external_remove(gateway, 0, be64(GROUP), 2, 1)
+    let reference = proposal_reference(CipherSuite.P256Aes128GcmP256, remove_bob.copy())!
+    println("{alice.process_proposals(append([remove_bob.copy()]))!.len() > 0} {alice.process_proposals(revoke([reference.copy()]))!.len()}")    // out: true 0
+    match alice.process_proposals(revoke([reference.copy()])) {
+        ok(_) => println("revoked twice"),
+        err(e) => println(refusal(e)),    // out: invalid DAVE: a revoke of a proposal that isn't queued, or of one twice
+    }
+
+    // The gateway removes Bob, and takes Carol's commit, which has an UpdatePath.
+    _ = alice.process_proposals(append([remove_bob.copy()]))!
+    let carol_commit = carol.process_proposals(append([remove_bob.copy()]))!
+    println(joined(alice.process_commit(carol_commit.copy())!))    // out: 200-
+    println(joined(carol.process_commit(carol_commit.copy())!))    // out: 200-
+    println("{alice.epoch()} {alice.epoch_authenticator() == carol.epoch_authenticator()}")    // out: some(3) true
+
+    // What DAVE refuses on top of MLS: an Add of a user the call doesn't have, and a proposal from
+    // someone other than the gateway. The group stays as it was.
+    let stranger = session(999, sender.copy(), [])
+    let add_stranger = external_add(gateway, 0, be64(GROUP), 3, stranger.key_package()!)!
+    match alice.process_proposals(append([add_stranger])) {
+        ok(_) => println("taken"),
+        err(e) => println(refusal(e)),    // out: invalid DAVE: an Add of a user who isn't in the call
+    }
+    let impostor = SignatureKey.generate(CipherSuite.P256Aes128GcmP256)
+    match alice.process_proposals(append([external_remove(impostor, 0, be64(GROUP), 3, 2)])) {
+        ok(_) => println("taken"),
+        err(e) => println(refusal(e)),    // out: invalid MLS: a message's signature doesn't verify
+    }
+    println("{alice.epoch()}")    // out: some(3)
+
+    // Frames: Alice seals with her ratchet, and Carol opens with hers for Alice.
+    var enc = FrameEncryptor.new()
+    match enc.encrypt([1, 2, 3]) {
+        ok(_) => println("sealed"),
+        err(e) => println(refusal(e)),    // out: no key for the frame
+    }
+    enc.set_key_ratchet(alice.key_ratchet(alice_id)!)
+    var dec = FrameDecryptor.new()
+    dec.transition_to_key_ratchet(carol.key_ratchet(alice_id)!, 1000)
+    let opus: List<u8> = [0x78, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+    let f1 = enc.encrypt(opus.copy())!
+    let f2 = enc.encrypt(opus.copy())!
+    println("{f1.len()} {f1[f1.len() - 2..]} {is_protocol_frame(f1.copy())} {is_protocol_frame(opus.copy())} {f1 != f2}")    // out: 21 [250, 250] true false true
+    // The nonce is 1, then 2, in ULEB128 before the trailer's size, 12.
+    println("{f1[17]} {f1[18]} {f2[17]}")    // out: 1 12 2
+    println("{dec.decrypt(f2.copy(), 1000)! == opus} {dec.decrypt(f1.copy(), 1000)! == opus}")    // out: true true
+    println(opens(mut dec, f2.copy(), 1000))    // out: the frame's nonce was used already, or is too old
+    var bad = f1.copy()
+    bad[2] ^= 1
+    var empty = FrameDecryptor.new()
+    println(opens(mut empty, bad.copy(), 0))    // out: no key for the frame
+    var other = FrameDecryptor.new()
+    other.transition_to_key_ratchet(carol.key_ratchet(alice_id)!, 0)
+    println(opens(mut other, bad, 0))    // out: the frame doesn't decrypt
+
+    // Silence passes through, and so does a frame that isn't a protocol frame, while passthrough
+    // is on, and until its expiry once it's off.
+    println("{opens(mut dec, [0xF8, 0xFF, 0xFE], 1000)} {opens(mut dec, opus.copy(), 1000)}")    // out: [248, 255, 254] invalid DAVE: not a protocol frame, and passthrough is off
+    var pass = FrameDecryptor.new()
+    pass.transition_to_passthrough(true, 0)
+    println("{pass.decrypt(opus.copy(), 5)! == opus}")    // out: true
+    pass.transition_to_passthrough(false, 100)
+    println("{pass.decrypt(opus.copy(), 5000)! == opus} {opens(mut pass, opus.copy(), 20000)}")    // out: true invalid DAVE: not a protocol frame, and passthrough is off
+
+    // VP8 leaves its payload header readable: 10 bytes of a key frame, 1 of another.
+    var video_enc = FrameEncryptor.new()
+    video_enc.set_key_ratchet(KeyRatchet.new([9; 16]))
+    var video_dec = FrameDecryptor.new()
+    video_dec.transition_to_key_ratchet(KeyRatchet.new([9; 16]), 0)
+    var key_frame: List<u8> = [0x10]
+    for i in 1..40 {
+        key_frame.push(u8.wrap(i))
+    }
+    let sealed_video = video_enc.encrypt(key_frame.copy(), codec: Codec.Vp8)!
+    println("{sealed_video[..10] == key_frame[..10]} {sealed_video[10..40] != key_frame[10..40]} {video_dec.decrypt(sealed_video, 0, audio: false)! == key_frame}")    // out: true true true
+
+    // libdave's tests of displayable codes.
+    println(displayable_code([0xaa, 0xbb, 0xcc, 0xdd, 0xee], 5, 5))    // out: 05870
+    let long: List<u8> = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0xcc, 0xdd, 0xee, 0xff, 0xaa, 0xdd, 0xee, 0xff, 0xaa, 0xbb,
+        0xee, 0xff, 0xaa, 0xbb, 0xcc, 0xff, 0xaa, 0xbb, 0xcc, 0xdd,
+    ]
+    println(displayable_code(long, 30, 5))    // out: 058708105556138052119572494877
+}

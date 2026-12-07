@@ -147,6 +147,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 73. [std.crypto.mls](std/crypto-mls.md): Messaging Layer Security (RFC 9420), the group key agreement Discord's DAVE is built on: key packages, joining from a Welcome, proposals and commits that add, update and remove members, external senders, the ratchet tree, private messages, and secrets exported from each epoch, in cipher suites 1, 2 and 3
 74. [std.opus](std/opus.md): the Opus codec, as Python's `opuslib` gives it, with libopus built in: packets decoded and encoded in SILK, CELT and hybrid, packet-loss concealment and in-band FEC, and Ogg Opus files, voice notes and recordings, read and written, a packet at a time too
 75. [std.ogg](std/ogg.md): Ogg files, the container of Opus, Vorbis and FLAC: pages read and written with their CRCs, and the packets they carry put back together, as libogg does it
+76. [std.crypto.dave](std/crypto-dave.md): Discord's audio and video end-to-end encryption, DAVE protocol version 1: the MLS session with the voice gateway over its binary opcodes, each sender's key ratchet, and the frame encryptor and decryptor, as Discord's libdave has them
 
 ### Java compatibility
 

@@ -1397,6 +1397,33 @@ fn message_bytes(m: Message) -> List<u8> {
 
 fn read_message(bytes: List<u8>) -> Message ! MlsError {
     var r = Reader.new(bytes)
+    let m = try read_message_from(mut r)
+    try r.done()
+    return m
+}
+
+/// The MLSMessages one after another in `bytes`, each as its own bytes, as DAVE's proposals
+/// opcode lists them. Fails unless every one reads, to the last byte.
+pub fn split_messages(bytes: List<u8>) -> List<List<u8>> ! MlsError {
+    var r = Reader.new(bytes)
+    var out: List<List<u8>> = []
+    while r.at < r.bytes.len() {
+        let start = r.at
+        _ = try read_message_from(mut r)
+        out.push(r.bytes[start..r.at])
+    }
+    return out
+}
+
+/// The first MLSMessage in `bytes`, and what comes after it, as DAVE's commit and Welcome opcode
+/// puts a bare Welcome after a commit. Fails unless the first reads.
+pub fn split_first_message(bytes: List<u8>) -> (List<u8>, List<u8>) ! MlsError {
+    var r = Reader.new(bytes)
+    _ = try read_message_from(mut r)
+    return (r.bytes[..r.at], r.bytes[r.at..])
+}
+
+fn read_message_from(r: mut Reader) -> Message ! MlsError {
     let version = try r.u16()
     if version != 1 {
         fail MlsError.Unsupported("MLS version {version}")
@@ -1443,7 +1470,6 @@ fn read_message(bytes: List<u8>) -> Message ! MlsError {
         }
         _ => fail MlsError.Unsupported("wire format {wire}"),
     }
-    try r.done()
     return m
 }
 

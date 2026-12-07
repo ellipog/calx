@@ -119,6 +119,7 @@ A `CommitInfo` has the committer's leaf `sender`, the `epoch` it began, the `ref
 | `external_senders_extension(senders: List<ExternalSender>) -> Extension` | The group extension that names them |
 | `external_add(signer: SignatureKey, sender_index: u32, group_id: List<u8>, epoch: u64, key_package: List<u8>) -> List<u8> ! MlsError`, `external_remove(signer, sender_index, group_id, epoch, removed: u32) -> List<u8>` | An Add or Remove proposal from an external sender, as DAVE's gateway makes them |
 | `proposal_reference(suite: CipherSuite, message: List<u8>) -> List<u8> ! MlsError` | The ProposalRef of a proposal in a PublicMessage |
+| `split_messages(bytes: List<u8>) -> List<List<u8>> ! MlsError`, `split_first_message(bytes: List<u8>) -> (List<u8>, List<u8>) ! MlsError` | MLSMessages one after another, each as its own bytes, as DAVE's proposals opcode lists them, or the first and what follows it, as its commit opcode puts a bare Welcome after the commit |
 
 ## Cipher suites
 

@@ -877,3 +877,24 @@ cx_bool cx_gcm_open(const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, const cx_
     wipe(&g, sizeof g);
     return ok != 0;
 }
+
+/* GCM with a tag cut to its first `taglen` bytes, 4 to 16, as NIST SP 800-38D's Appendix C allows
+ * and Discord's DAVE uses with 8 (CLX-576): `sealed` is the ciphertext then that much of the tag.
+ * The tag's bytes are compared in constant time, before anything is decrypted. */
+cx_bool cx_gcm_open_short(const cx_u8* ctx, const cx_u8* iv, cx_usize ivlen, const cx_u8* sealed, cx_usize n, cx_usize taglen,
+                          const cx_u8* aad, cx_usize alen, cx_u8* out) {
+    if (taglen < 4 || taglen > 16 || n < taglen) return 0;
+    n -= taglen;
+    gcm g;
+    cx_u8 j0[16], tag[16];
+    memcpy(&g, ctx, sizeof g);
+    gcm_j0(&g, iv, ivlen, j0);
+    gcm_tag(&g, j0, aad, alen, sealed, n, tag);
+    cx_u32 d = 0;
+    for (cx_usize i = 0; i < taglen; i++) d |= (cx_u32)(tag[i] ^ sealed[n + i]);
+    int ok = (int)(1 & ((d - 1) >> 8));
+    if (ok) gcm_ctr(&g, j0, sealed, out, n);
+    wipe(&g, sizeof g);
+    wipe(tag, sizeof tag);
+    return ok != 0;
+}
