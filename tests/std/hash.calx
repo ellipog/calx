@@ -5,7 +5,7 @@
 // every hash and HMAC with Python, whole and in two pieces (CLX-149).
 
 import std.fs.{exists, remove_dir_all, temp_dir, write}
-import std.hash.{Algorithm, Digest, file_digest, hmac, hmac_sha256, md5, sha1, sha256, sha384, sha512}
+import std.hash.{Algorithm, Digest, file_digest, hkdf, hkdf_expand, hkdf_extract, hmac, hmac_sha256, md5, sha1, sha256, sha384, sha512}
 
 fn hex(bytes: List<u8>) -> String {
     let digits = "0123456789abcdef"
@@ -137,4 +137,16 @@ fn main() {
         err(e) => println("{e} {exists("{dir}/missing.bin")}"),    // out: not found false
     }
     remove_dir_all(dir)!
+
+    // HKDF (CLX-576), RFC 5869's tests A.1, A.3 and A.4: SHA-256 with a salt and info, SHA-256
+    // with neither, and SHA-1. HPKE's vectors check it with SHA-512.
+    let ikm: List<u8> = [0x0b; 22]
+    let salt: List<u8> = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]
+    let info: List<u8> = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9]
+    let prk = hkdf_extract(Algorithm.Sha256, salt.copy(), ikm.copy())
+    println(hex(prk.copy()))    // out: 077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5
+    println(hex(hkdf_expand(Algorithm.Sha256, prk, info.copy(), 42)))    // out: 3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865
+    println(hex(hkdf(Algorithm.Sha256, ikm.copy(), [], [], 42)))    // out: 8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8
+    println(hex(hkdf(Algorithm.Sha1, ikm[..11], salt, info, 42)))    // out: 085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896
+    println("{hkdf(Algorithm.Sha512, ikm.copy(), [], [], 16320).len()} {hkdf(Algorithm.Sha256, ikm, [], [], 0).len()}")    // out: 16320 0
 }

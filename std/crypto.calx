@@ -13,7 +13,8 @@
 /// PHC strings it writes, and Ed25519 signatures (CLX-379), which minisign and SSH keys are, as
 /// Python's `cryptography` signs and checks them. And ES256 signatures (CLX-406), ECDSA on P-256
 /// with SHA-256, which JWTs for Apple's push service and App Store Connect are signed with, from
-/// PKCS#8 keys such as Apple's `.p8` files, as `cryptography` signs and checks them. With them,
+/// PKCS#8 keys such as Apple's `.p8` files, as `cryptography` signs and checks them, and ECDH
+/// with the same keys (CLX-576), which `std.crypto.hpke` seals with. With them,
 /// X.509 certificates (CLX-553), self-signed or signed by an authority's key, for a TLS server,
 /// as `cryptography`'s `x509.CertificateBuilder` makes them.
 ///
@@ -77,6 +78,7 @@ extern "C" {
     fn cx_p256_decompress(x: *const u8, odd: bool, y: *u8) -> bool
     fn cx_p256_sign(d: *const u8, msg: *const u8, len: usize, out: *u8)
     fn cx_p256_verify(xy: *const u8, msg: *const u8, len: usize, sig: *const u8) -> bool
+    fn cx_p256_ecdh(d: *const u8, xy: *const u8, out: *u8) -> bool
     fn cx_aead_chacha_seal(key: *const u8, nonce: *const u8, nonce_len: usize, pt: *const u8, n: usize, aad: *const u8, alen: usize, out: *u8)
     fn cx_aead_chacha_open(key: *const u8, nonce: *const u8, nonce_len: usize, sealed: *const u8, n: usize, aad: *const u8, alen: usize, out: *u8) -> bool
     fn cx_gcm_start(ctx: *u8, key: *const u8, len: usize)
@@ -957,6 +959,20 @@ impl P256Key {
         var both = der_uint(raw[..32])
         both.extend(der_uint(raw[32..]))
         return der_tlv(0x30, both)
+    }
+
+    /// The 32 bytes this key shares with `peer` by ECDH (CLX-576): x of d times the peer's point,
+    /// big-endian, as `exchange(ec.ECDH(), peer)` gives them. The peer's key was checked to be on
+    /// the curve when it was read, and the curve's cofactor is 1, so the product is never the
+    /// point at infinity. Hash them, with both public keys, before using them as a key, as HKDF
+    /// or HPKE does.
+    pub fn exchange(self, peer: P256PublicKey) -> List<u8> {
+        var out: List<u8> = [0; 32]
+        let shared = unsafe { cx_p256_ecdh(self.secret.as_ptr(), peer.point.as_ptr(), out.as_mut_ptr()) }
+        if not shared {
+            panic("a P-256 public key that was checked is on the curve")
+        }
+        return out
     }
 }
 
