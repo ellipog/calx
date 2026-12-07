@@ -5,7 +5,11 @@
 *.nbt binary
 *.mca binary
 *.bin binary
+*.bit binary
+*.opus binary
 # The website's HTML, CSS and scripts don't count toward the repo's languages on GitHub.
 site/** linguist-documentation
 # SQLite's amalgamation is vendored, unchanged.
 runtime/sqlite/** linguist-vendored
+# libopus is vendored, unchanged but for libopus.c, which builds it.
+runtime/opus/** linguist-vendored

@@ -1,0 +1,206 @@
+// Checks std.opus's decoder against the Opus test vectors of RFC 8251, which updates RFC 6716's:
+// twelve streams that go through every mode, bandwidth, frame size and channel count, each with
+// the range coder's final state after every packet, and two references for the samples, RFC
+// 6716's decoder's and RFC 8251's, either of which a decoder may match.
+//
+//     calx run tools/opus/vectors.calx
+//     calx run tools/opus/vectors.calx -- --out build/opus/out    # writes what it decodes, too
+//     calx run tools/opus/vectors.calx -- --excerpt tests/std/opus   # writes the tests' excerpts
+//
+// It downloads opus_testvectors-rfc8251.tar.gz from opus-codec.org into build/opus the first time
+// and checks its SHA-256 against the one below. For each vector it decodes every packet at 48 kHz
+// in stereo and in mono, as opus_demo does (`opus_demo -d 48000 2`), and fails unless every
+// packet's final range is the one the vector gives. It prints how far the samples are from the
+// references', the closer of the two, with mono compared with them mixed down, as opus_compare
+// compares it: libopus's fixed-point decoder, which std.opus is, isn't bit-exact with the float
+// decoder that made them, and RFC 8251 checks them with opus_compare, which allows that. With
+// --out it writes the samples to compare with opus_demo's for the same build, which are the same
+// to the byte, and pass opus_compare.
+//
+// With --excerpt it writes a run of packets from five of them, EXCERPTS below, for
+// tests/std/opus.calx: wideband SILK changing from mono to stereo and from 10 to 60 ms, hybrid
+// changing from 20 to 10 ms, CELT's frames from 2.5 to 60 ms changing between mono and stereo,
+// stereo SILK changing to CELT, and SILK changing to hybrid. A run that starts partway decodes
+// as well as one from the start, every final range right, and opus_demo gives the same samples
+// for it.
+//
+// The .bit format is opus_demo's: for each packet, its length and the encoder's final range as
+// 32-bit big-endian numbers, then its bytes. A length of 0 is a packet that was lost.
+import std.bytes
+import std.env
+import std.fs
+import std.hash
+import std.http
+import std.math
+import std.opus.{Decoder, packet_mode, packet_channels, packet_samples}
+import std.process
+import std.tar.{Tar}
+
+const URL: str = "https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz"
+const SHA256: str = "6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55"
+// Each excerpt's vector, its first packet, and how many packets.
+const EXCERPTS: [(u32, usize, usize); 5] = [(4, 600, 120), (5, 300, 80), (8, 1080, 120), (9, 0, 120), (12, 326, 120)]
+
+fn stop(why: String) -> never {
+    eprintln("vectors: {why}")
+    process.exit(1)
+}
+
+fn tarball(cache: String) -> List<u8> {
+    let local = "{cache}/opus_testvectors-rfc8251.tar.gz"
+    if not fs.is_file(local.copy()) {
+        println("downloading {URL}")
+        var r = http.get(String(URL), [], 120000, 134217728)
+        match r.wait() {
+            ok(resp) => {
+                if resp.status != 200 {
+                    stop("{URL} gave status {resp.status}")
+                }
+                fs.make_dir_all(cache)!
+                fs.write(local.copy(), resp.body)!
+            },
+            err(e) => stop("can't download {URL}: {e}"),
+        }
+    }
+    let data = fs.read(local.copy())!
+    let sum = bytes.hex(hash.sha256(data))
+    if sum != SHA256 {
+        stop("{local} has SHA-256 {sum}, not {SHA256}")
+    }
+    return data
+}
+
+fn be32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) << 24 | u32(b[at + 1]) << 16 | u32(b[at + 2]) << 8 | u32(b[at + 3])
+}
+
+// How far `got` is from `want`, a reference's stereo samples: the largest difference, and the
+// signal to the difference's noise in dB. Mono is compared with the reference mixed down, the
+// two channels' mean, as opus_compare compares it.
+fn compare(got: List<i16>, want: List<u8>, mono: bool) -> (i32, f64) {
+    var most: i32 = 0
+    var signal = 0.0
+    var noise = 0.0
+    let n = got.len().min(if mono { want.len() / 4 } else { want.len() / 2 })
+    for i in 0..n {
+        let w = if mono { (i32(bytes.i16_le(want, 4 * i)) + i32(bytes.i16_le(want, 4 * i + 2))) / 2 } else { i32(bytes.i16_le(want, 2 * i)) }
+        let d = i32(got[i]) - w
+        most = most.max(d.abs())
+        signal += f64(w) * f64(w)
+        noise += f64(d) * f64(d)
+    }
+    if noise == 0.0 {
+        return (most, 999.0)
+    }
+    return (most, 10.0 * math.log10(signal / noise))
+}
+
+fn vector_name(v: u32) -> String {
+    return if v < 10 { "testvector0{v}" } else { "testvector{v}" }
+}
+
+fn excerpt(tar: Tar, dir: String) {
+    for (v, first, count) in EXCERPTS {
+        let name = vector_name(v)
+        let bit = tar.read_named("opus_newvectors/{name}.bit")!
+        var from: usize = 0
+        for _ in 0..first {
+            from += 8 + usize(be32(bit, from))
+        }
+        var to = from
+        for _ in 0..count {
+            to += 8 + usize(be32(bit, to))
+        }
+        fs.write("{dir}/{name}.bit", bit[from..to])!
+        println("{dir}/{name}.bit: packets {first} to {first + count}, {to - from} bytes")
+    }
+}
+
+fn main() {
+    let args = env.args()
+    var out_dir = String()
+    let tar = Tar.open(tarball(String("build/opus")))!
+    if args.len() >= 2 and args[0] == "--excerpt" {
+        excerpt(tar, args[1])
+        return
+    }
+    if args.len() >= 2 and args[0] == "--out" {
+        out_dir = args[1].copy()
+        fs.make_dir_all(out_dir.copy())!
+    }
+    var failed = false
+    for v in 1u32..13 {
+        let name = vector_name(v)
+        let bit = tar.read_named("opus_newvectors/{name}.bit")!
+        var stereo = Decoder.new(48000, 2)
+        var mono = Decoder.new(48000, 1)
+        var out2: List<i16> = []
+        var out1: List<i16> = []
+        var at: usize = 0
+        var packets = 0
+        var lost = 0
+        var wrong = 0
+        var modes: List<usize> = [0, 0, 0]
+        var both: List<usize> = [0, 0]
+        var lengths: List<usize> = []
+        while at + 8 <= bit.len() {
+            let n = usize(be32(bit, at))
+            let range = be32(bit, at + 4)
+            let packet = bit[at + 8..at + 8 + n]
+            at += 8 + n
+            packets += 1
+            if n == 0 {
+                lost += 1
+                stereo.conceal_into(0, mut out2)
+                mono.conceal_into(0, mut out1)
+                continue
+            }
+            let m = packet_mode(packet)!
+            modes[match m {
+                Silk => 0usize,
+                Hybrid => 1usize,
+                Celt => 2usize,
+            }] += 1
+            both[usize(packet_channels(packet)!) - 1] += 1
+            let len = packet_samples(packet)!
+            if not lengths.contains(len) {
+                lengths.push(len)
+            }
+            stereo.decode_into(packet, mut out2)!
+            mono.decode_into(packet, mut out1)!
+            if stereo.final_range() != range or mono.final_range() != range {
+                wrong += 1
+            }
+        }
+        lengths.sort()
+        // RFC 8251 gives two references for each, the first RFC 6716's, and a decoder's output
+        // may match either: the closer is shown.
+        let ref_a = tar.read_named("opus_newvectors/{name}.dec")!
+        let ref_b = tar.read_named("opus_newvectors/{name}m.dec")!
+        let (most2a, snr2a) = compare(out2, ref_a, false)
+        let (most2b, snr2b) = compare(out2, ref_b, false)
+        let (most1a, snr1a) = compare(out1, ref_a, true)
+        let (most1b, snr1b) = compare(out1, ref_b, true)
+        let (most2, snr2) = if snr2a >= snr2b { (most2a, snr2a) } else { (most2b, snr2b) }
+        let (most1, snr1) = if snr1a >= snr1b { (most1a, snr1a) } else { (most1b, snr1b) }
+        let ranges = if wrong == 0 { String("all right") } else { "{wrong} wrong" }
+        let good = wrong == 0 and out2.len() * 2 == ref_a.len() and out1.len() * 4 == ref_a.len()
+        failed = failed or not good
+        println("{name}: {packets} packets, {lost} lost, SILK {modes[0]} hybrid {modes[1]} CELT {modes[2]}, mono {both[0]} stereo {both[1]}, lengths {lengths}; final ranges {ranges}; stereo {snr2:.1} dB (most {most2}), mono {snr1:.1} dB (most {most1}){if good { "" } else { "  FAILED" }}")
+        if out_dir.len() > 0 {
+            var raw: List<u8> = []
+            for s in out2 {
+                bytes.put_i16_le(mut raw, s)
+            }
+            fs.write("{out_dir}/{name}.dec", raw)!
+            raw.clear()
+            for s in out1 {
+                bytes.put_i16_le(mut raw, s)
+            }
+            fs.write("{out_dir}/{name}m.dec", raw)!
+        }
+    }
+    if failed {
+        stop(String("a vector failed"))
+    }
+}

@@ -1,0 +1,10 @@
+// A frame to encode is 2.5 to 120 ms of sound in the steps Opus has; any other length panics at
+// the call, as libopus's opus_encode fails with OPUS_BAD_ARG (CLX-575).
+
+import std.opus.{Encoder}
+
+fn main() {
+    var enc = Encoder.new(48000, 2)
+    println("{enc.encode([0i16; 5760]).len() > 0}")    // out: true
+    _ = enc.encode([0i16; 1000])    // panic: a frame is 2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms of sound, 1920 samples for 20 ms here, not 1000
+}

@@ -1,0 +1,248 @@
+// std.opus (CLX-575): libopus 1.5.2's fixed-point build, which decodes and encodes the same
+// samples and packets on every system. The files in opus/ are runs of packets from five of RFC
+// 8251's test vectors, which tools/opus/vectors.calx writes: wideband SILK changing from mono to
+// stereo, hybrid changing from 20 to 10 ms, CELT's frames from 2.5 to 60 ms changing between mono
+// and stereo, stereo SILK changing to CELT, and SILK changing to hybrid. Every packet's final
+// range is the vector's, and the samples are those libopus's opus_demo of the same build gives,
+// to the byte. The whole vectors decode to the samples opus_demo gives, which pass opus_compare
+// against RFC 8251's references in stereo and in mono; tools/opus/vectors.calx checks every final
+// range and how close the samples are.
+
+import std.bytes.{put_i16_le}
+import std.math
+import std.opus.{Application, Bandwidth, Decoder, Encoder, OpusError, Signal, packet_bandwidth, packet_channels, packet_frames, packet_mode, packet_samples, version}
+import std.zlib.{crc32}
+
+const V04: [u8; 19249] = embed("opus/testvector04.bit")
+const V05: [u8; 7093] = embed("opus/testvector05.bit")
+const V08: [u8; 7182] = embed("opus/testvector08.bit")
+const V09: [u8; 9642] = embed("opus/testvector09.bit")
+const V12: [u8; 6876] = embed("opus/testvector12.bit")
+
+fn be32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) << 24 | u32(b[at + 1]) << 16 | u32(b[at + 2]) << 8 | u32(b[at + 3])
+}
+
+fn crc_of(samples: List<i16>) -> u32 {
+    var raw: List<u8> = []
+    for s in samples {
+        put_i16_le(mut raw, s)
+    }
+    return crc32(raw)
+}
+
+// Decodes an opus_demo stream at 48 kHz in stereo and in mono: how its packets are coded, whether
+// every final range is right, and how many samples each gave, with their CRC.
+fn vector(bit: List<u8>) -> String {
+    var stereo = Decoder.new(48000, 2)
+    var mono = Decoder.new(48000, 1)
+    var out2: List<i16> = []
+    var out1: List<i16> = []
+    var modes: List<usize> = [0, 0, 0]
+    var lengths: List<usize> = []
+    var channels: List<u32> = []
+    var wrong = 0
+    var at: usize = 0
+    while at + 8 <= bit.len() {
+        let n = usize(be32(bit, at))
+        let packet = bit[at + 8..at + 8 + n]
+        let range = be32(bit, at + 4)
+        at += 8 + n
+        modes[match packet_mode(packet)! {
+            Silk => 0usize,
+            Hybrid => 1usize,
+            Celt => 2usize,
+        }] += 1
+        let len = packet_samples(packet)!
+        if not lengths.contains(len) {
+            lengths.push(len)
+        }
+        let c = packet_channels(packet)!
+        if not channels.contains(c) {
+            channels.push(c)
+        }
+        stereo.decode_into(packet, mut out2)!
+        mono.decode_into(packet, mut out1)!
+        if stereo.final_range() != range or mono.final_range() != range {
+            wrong += 1
+        }
+    }
+    lengths.sort()
+    channels.sort()
+    return "SILK {modes[0]} hybrid {modes[1]} CELT {modes[2]}, lengths {lengths}, channels {channels}, {wrong} wrong; {out2.len()} {crc_of(out2)}, {out1.len()} {crc_of(out1)}"
+}
+
+// A tone with a slow swell, as a voice's loudness comes and goes: `frames` frames at `rate`.
+fn tone(rate: u32, channels: u32, frames: usize) -> List<i16> {
+    var out: List<i16> = []
+    for i in 0..frames {
+        let t = f64.nearest(i) / f64(rate)
+        let v = 9000.0 * math.sin(2.0 * math.PI * 220.0 * t) * (0.6 + 0.4 * math.sin(2.0 * math.PI * 3.0 * t))
+        for _ in 0..channels {
+            out.push(i16.wrap(i32.saturate(v.rint())))
+        }
+    }
+    return out
+}
+
+// The signal to noise of `got` against `want`, in whole dB, `got` running `delay` samples behind.
+fn snr(want: List<i16>, got: List<i16>, delay: usize) -> i64 {
+    var signal = 0.0
+    var noise = 0.0
+    for i in 0..want.len() - delay {
+        let w = f64(want[i])
+        let d = f64(got[i + delay]) - w
+        signal += w * w
+        noise += d * d
+    }
+    return i64.saturate((10.0 * math.log10(signal / noise)).floor())
+}
+
+// The best of `snr` for a delay of `around` frames, give or take 32, as the codec shifts a tone's
+// phase a little: that delay and the dB.
+fn best_snr(want: List<i16>, got: List<i16>, channels: usize, around: usize) -> (usize, i64) {
+    var best = (around, i64.MIN)
+    for d in around - 32..around + 33 {
+        let s = snr(want, got, d * channels)
+        if s > best.1 {
+            best = (d, s)
+        }
+    }
+    return best
+}
+
+fn main() {
+    println(version())    // out: libopus 1.5.2-fixed
+
+    println(vector(V04[..]))    // out: SILK 120 hybrid 0 CELT 0, lengths [480, 1920, 2880], channels [1, 2], 0 wrong; 453120 2602531614, 226560 2114272122
+    println(vector(V05[..]))    // out: SILK 0 hybrid 80 CELT 0, lengths [480, 960], channels [1], 0 wrong; 115200 2814483453, 57600 3716990946
+    println(vector(V08[..]))    // out: SILK 0 hybrid 0 CELT 120, lengths [120, 240, 480, 960, 1920, 2880], channels [1, 2], 0 wrong; 315840 1762198548, 157920 2864574964
+    println(vector(V09[..]))    // out: SILK 5 hybrid 0 CELT 115, lengths [120, 240, 960, 2880], channels [1, 2], 0 wrong; 125280 3025763968, 62640 923645315
+    println(vector(V12[..]))    // out: SILK 60 hybrid 60 CELT 0, lengths [960], channels [1], 0 wrong; 230400 2612187798, 115200 1148904651
+
+    // What a packet's first byte says, without decoding it: this is SILK, wideband, mono, 20 ms.
+    let first = V12[8..8 + usize(be32(V12[..], 0))]
+    println("{packet_mode(first)!} {packet_bandwidth(first)!} {packet_channels(first)!} {packet_frames(first)!} {packet_samples(first)!} {packet_samples(first, 16000)!}")    // out: Silk Wide 1 1 960 320
+
+    // Discord's voice: 48 kHz stereo, 20 ms packets. A decoder at another rate gives that rate.
+    var enc = Encoder.new(48000, 2, Application.Voip)
+    var dec = Decoder.new(48000, 2)
+    var low = Decoder.new(16000, 1)
+    let pcm = tone(48000, 2, 48000)
+    var packets: List<List<u8>> = []
+    var back: List<i16> = []
+    var ranges_ok = true
+    var sizes: usize = 0
+    for k in 0usize..50 {
+        let p = enc.encode(pcm[k * 1920..(k + 1) * 1920])
+        sizes += p.len()
+        dec.decode_into(p, mut back)!
+        _ = low.decode(p)!
+        ranges_ok = ranges_ok and dec.final_range() == enc.final_range()
+        packets.push(p)
+    }
+    // The same samples give the same packets on every system, at complexity 9.
+    var all: List<u8> = []
+    for p in packets {
+        all.extend(p)
+    }
+    println("{enc.lookahead()} {enc.bitrate()} {sizes} {crc32(all)} {ranges_ok} {back.len()} {low.last_samples()} {packet_mode(packets[10])!}")    // out: 312 99000 12402 2640109309 true 96000 320 Celt
+    // The sound comes back about 312 frames late, the encoder's lookahead.
+    println("{best_snr(pcm[0..94000], back, 2, enc.lookahead())}")    // out: (298, 30)
+
+    // Every frame length Opus has, from 2.5 to 120 ms.
+    var each = Encoder.new(48000, 1, Application.Audio)
+    var got: List<usize> = []
+    for n in [120usize, 240, 480, 960, 1920, 2880, 3840, 4800, 5760] {
+        got.push(packet_samples(each.encode(tone(48000, 1, n)))!)
+    }
+    println("{got}")    // out: [120, 240, 480, 960, 1920, 2880, 3840, 4800, 5760]
+
+    // Speech settings: mono, 24 kb/s, voice, at 16 kHz, which SILK codes.
+    var voice = Encoder.new(16000, 1)
+    voice.set_bitrate(24000)
+    voice.set_signal(Signal.Voice)
+    voice.set_complexity(5)
+    voice.set_max_bandwidth(Bandwidth.Wide)
+    let speech = tone(16000, 1, 16000)
+    var vdec = Decoder.new(16000, 1)
+    var vout: List<i16> = []
+    var vsizes: usize = 0
+    for k in 0usize..50 {
+        let p = voice.encode(speech[k * 320..(k + 1) * 320])
+        vsizes += p.len()
+        if k == 25 {
+            println("{packet_mode(p)!} {packet_bandwidth(p)!}")    // out: Silk Wide
+        }
+        vdec.decode_into(p, mut vout)!
+    }
+    println("{voice.bitrate()} {vsizes} {voice.lookahead()} {best_snr(speech[0..15000], vout, 1, voice.lookahead())}")    // out: 24000 2370 104 (99, 25)
+
+    // Lost packets: concealment fills in as long as the last packet, or as asked.
+    var plc = Decoder.new(48000, 1)
+    println("{plc.conceal().len()}")    // out: 960
+    var mono_enc = Encoder.new(48000, 1)
+    let m = tone(48000, 1, 9600)
+    let p0 = mono_enc.encode(m[0..960])
+    _ = plc.decode(p0)!
+    let made_up = plc.conceal()
+    var loud = 0
+    for s in made_up {
+        loud = loud.max(i32(s).abs())
+    }
+    println("{made_up.len()} {loud > 1000} {plc.conceal(480).len()} {plc.decode([])!.len()} {plc.last_samples()}")    // out: 960 true 480 480 480
+
+    // In-band FEC: each packet carries the one before at a lower rate, which makes a lost packet
+    // closer to what it was than concealment does.
+    var fec_enc = Encoder.new(16000, 1)
+    fec_enc.set_bitrate(32000)
+    fec_enc.set_inband_fec(true)
+    fec_enc.set_packet_loss(20)
+    var fec_packets: List<List<u8>> = []
+    for k in 0usize..20 {
+        fec_packets.push(fec_enc.encode(speech[k * 320..(k + 1) * 320]))
+    }
+    var clean = Decoder.new(16000, 1)
+    var whole: List<i16> = []
+    for p in fec_packets {
+        clean.decode_into(p, mut whole)!
+    }
+    var a = Decoder.new(16000, 1)
+    var b = Decoder.new(16000, 1)
+    for k in 0usize..10 {
+        _ = a.decode(fec_packets[k])!
+        _ = b.decode(fec_packets[k])!
+    }
+    // Packet 10 is lost: `a` conceals it, `b` makes it from packet 11.
+    let concealed = a.conceal()
+    let recovered = b.decode_fec(fec_packets[11])!
+    let truth = whole[3200..3520]
+    println("{recovered.len()} {snr(truth, recovered, 0) > snr(truth, concealed, 0)}")    // out: 320 true
+
+    // Bytes that aren't a packet.
+    var bad = Decoder.new(48000, 2)
+    // Code 3 with no frame count, code 3 with 0 frames, code 2 with a first frame longer than the
+    // packet, and a frame of 20 ms with 1 byte, which is one.
+    let bads: List<List<u8>> = [[0xff], [0x0b, 0x00], [0x02, 200, 1], [0x0b, 1, 2]]
+    for p in bads {
+        match bad.decode(p) {
+            ok(s) => println("{s.len()} samples"),
+            err(e) => println("{e} {e == OpusError.Corrupt}"),
+        }
+    }
+    // out: corrupted stream true
+    // out: corrupted stream true
+    // out: corrupted stream true
+    // out: 1920 samples
+    match packet_samples([]) {
+        ok(n) => println("{n}"),
+        err(e) => println("{e}"),    // out: corrupted stream
+    }
+
+    // `reset` forgets the stream, so the same packet decodes as it did the first time.
+    var r = Decoder.new(48000, 1)
+    let one = r.decode(p0)!
+    _ = r.decode(p0)!
+    r.reset()
+    println("{r.decode(p0)! == one}")    // out: true
+}

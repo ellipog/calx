@@ -2330,60 +2330,98 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                            "cx_sort_total_"})) {
         parts_ok = part("calx_sort.c");
     }
-    // SQLite, under std.sqlite (CLX-108), is its amalgamation: 9.6 MB of C that takes clang 12 s to
-    // optimize. So it's compiled once for each build mode, always with -O2, as SQLite advises, and
-    // never with ThinLTO, which would optimize it again in every release link. Its content hash is
-    // kept in the cache under its path, size and time, as compiler_hash keeps calx's, so a fresh
-    // checkout with a new mtime hashes it once and still hits the cached object.
-    // The options are SQLite's recommended ones (https://sqlite.org/compile.html#rcmd): strings
-    // only in single quotes, no memory statistics, and no deprecated, shared-cache, progress or
-    // extension-loading code. Then the full-text search, R-tree and math functions Python's builds
-    // have, and multi-thread mode, since a connection is only ever used by one thread at a time.
-    std::vector<std::string> sqlite_flags;
-    std::string sqlite_obj;
-    if (parts_ok && calls({"cx_sqlite_"})) {
-        parts_ok = part("calx_sqlite.c");
+    // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to
+    // optimize. So each is compiled once for each build mode, always with -O2, and never with
+    // ThinLTO, which would optimize it again in every release link. Its content hash is kept in
+    // the cache under its files' paths, sizes and times, as compiler_hash keeps calx's, so a fresh
+    // checkout with new mtimes hashes it once and still hits the cached object.
+    struct Vendored {
+        const char* name;  // what it's called while it compiles: "SQLite for std.sqlite"
+        const char* time;  // and how long that takes: "about 15 seconds"
+        fs::path src;      // the one file clang compiles
+        std::vector<std::string> flags;
+        std::string obj;
+    };
+    std::vector<Vendored> vendored;
+    // `files` are all of its files, `src` among them; `own` are its options after the build's.
+    auto vendor = [&](const char* tag, const char* name, const char* time, const fs::path& src, const std::vector<fs::path>& files,
+                      const std::vector<std::string>& own) {
         std::error_code ec;
-        fs::path src = runtime / "sqlite" / "sqlite3.c";
-        r.inputs.push_back(src.string());
-        auto size = fs::file_size(src, ec);
-        auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(src, ec).time_since_epoch().count());
-        std::string sqlite_hash;
-        if (ec) {
-            parts_ok = false;
-        } else {
-            std::string id = src.string() + "|" + std::to_string(size) + "|" + std::to_string(time);
-            fs::path saved = fs::path(tc.cache) / "abi" / (hash_hex({"sqlite-src", id}) + ".txt");
-            if (!read_file(saved.string(), sqlite_hash) || sqlite_hash.size() != 32) {
-                std::string bytes;
-                if (read_file(src.string(), bytes)) {
-                    sqlite_hash = hash_hex({"sqlite-bytes", bytes});
-                    fs::create_directories(saved.parent_path(), ec);
-                    write_file_atomic(saved.string(), sqlite_hash);
-                } else {
-                    parts_ok = false;
-                }
-            } else {
-                touch(saved.string());
-            }
+        std::string id;
+        for (const fs::path& f : files) {
+            r.inputs.push_back(f.string());
+            auto size = fs::file_size(f, ec);
+            if (ec) return false;
+            auto stamp = static_cast<long long>(fs::last_write_time(f, ec).time_since_epoch().count());
+            if (ec) return false;
+            if (!id.empty()) id += "\n";
+            id += f.string() + "|" + std::to_string(size) + "|" + std::to_string(stamp);
         }
+        std::string hash;
+        fs::path saved = fs::path(tc.cache) / "abi" / (hash_hex({std::string(tag) + "-src", id}) + ".txt");
+        if (read_file(saved.string(), hash) && hash.size() == 32) {
+            touch(saved.string());
+        } else {
+            // One file's hash is of its bytes; several files' of each one's path in the folder
+            // and bytes, in order.
+            std::vector<std::string> texts = {std::string(tag) + "-bytes"};
+            for (const fs::path& f : files) {
+                if (files.size() > 1) texts.push_back(f.lexically_relative(src.parent_path()).generic_string());
+                texts.emplace_back();
+                if (!read_file(f.string(), texts.back())) return false;
+            }
+            hash = hash_hex(std::vector<std::string_view>(texts.begin(), texts.end()));
+            fs::create_directories(saved.parent_path(), ec);
+            write_file_atomic(saved.string(), hash);
+        }
+        Vendored v{name, time, src, {}, {}};
         for (const std::string& f : flags) {
             if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only") {
-                sqlite_flags.push_back(f);
+                v.flags.push_back(f);
             }
         }
-        for (const char* f : {"-O2", "-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=2", "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                              "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1", "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS", "-DSQLITE_MAX_EXPR_DEPTH=0",
-                              "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED", "-DSQLITE_OMIT_PROGRESS_CALLBACK",
-                              "-DSQLITE_OMIT_SHARED_CACHE", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_USE_ALLOCA",
-                              "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_MATH_FUNCTIONS"}) {
-            sqlite_flags.push_back(f);
-        }
-        std::string sqlite_text;
-        for (const std::string& f : sqlite_flags) sqlite_text += f + " ";
-        std::string key = hash_hex({"sqlite", sqlite_hash, sqlite_text, tc.identity});
-        sqlite_obj = (fs::path(obj_dir) / (key + ".o")).string();
+        v.flags.push_back("-O2");
+        v.flags.insert(v.flags.end(), own.begin(), own.end());
+        std::string text;
+        for (const std::string& f : v.flags) text += f + " ";
+        std::string key = hash_hex({tag, hash, text, tc.identity});
+        v.obj = (fs::path(obj_dir) / (key + ".o")).string();
         all_keys += " " + key;
+        vendored.push_back(std::move(v));
+        return true;
+    };
+    // SQLite, under std.sqlite (CLX-108), is its amalgamation: 9.6 MB of C that takes clang 12 s to
+    // optimize. -O2, as SQLite advises, with its recommended options
+    // (https://sqlite.org/compile.html#rcmd): strings only in single quotes, no memory statistics,
+    // and no deprecated, shared-cache, progress or extension-loading code. Then the full-text
+    // search, R-tree and math functions Python's builds have, and multi-thread mode, since a
+    // connection is only ever used by one thread at a time.
+    if (parts_ok && calls({"cx_sqlite_"})) {
+        parts_ok = part("calx_sqlite.c");
+        fs::path src = runtime / "sqlite" / "sqlite3.c";
+        parts_ok = parts_ok && vendor("sqlite", "SQLite for std.sqlite", "about 15 seconds", src, {src},
+                                      {"-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=2", "-DSQLITE_DEFAULT_MEMSTATUS=0",
+                                       "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1", "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+                                       "-DSQLITE_MAX_EXPR_DEPTH=0", "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
+                                       "-DSQLITE_OMIT_PROGRESS_CALLBACK", "-DSQLITE_OMIT_SHARED_CACHE",
+                                       "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_USE_ALLOCA", "-DSQLITE_ENABLE_FTS5",
+                                       "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_MATH_FUNCTIONS"});
+    }
+    // libopus, under std.opus (CLX-575), is runtime/opus/libopus.c, which includes the rest of the
+    // folder's C and sets how it's built. Its headers are found where its build system puts them.
+    if (parts_ok && calls({"cx_opus_"})) {
+        parts_ok = part("calx_opus.c");
+        fs::path dir = runtime / "opus";
+        std::vector<fs::path> files;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec)) files.push_back(it->path());
+        }
+        std::sort(files.begin(), files.end());
+        std::vector<std::string> own;
+        for (const char* sub : {"", "include", "celt", "silk", "silk/fixed"}) own.push_back("-I" + (dir / sub).string());
+        parts_ok = parts_ok && !ec && !files.empty() &&
+                   vendor("opus", "libopus for std.opus", "about 10 seconds", dir / "libopus.c", files, own);
     }
     if (!parts_ok) {
         std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
@@ -2656,9 +2694,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             compiles.push_back(cmd);
             renames.push_back({temp, obj});
         };
-        bool runtime_too = false, sqlite_too = false, wait_sqlite = false;
-        std::string sqlite_lock = sqlite_obj.empty() ? std::string() : sqlite_obj + ".lock";
-        CompileLockGuard sqlite_guard;
+        bool runtime_too = false;
+        // The libraries this build compiles, by their names, and those another build is compiling,
+        // which it waits for, with its lock on each it compiles.
+        std::vector<const Vendored*> vendored_now, vendored_wait;
+        std::vector<CompileLockGuard> vendored_guards(vendored.size());
         if (!library) {  // a library links none of the runtime
             if (file_exists(rt_obj)) {
                 touch(rt_obj);
@@ -2679,25 +2719,27 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     compile((runtime / file).string(), obj, {"-D_CRT_SECURE_NO_WARNINGS"});
                 }
             }
-            if (!sqlite_obj.empty()) {
-                if (file_exists(sqlite_obj)) {
-                    touch(sqlite_obj);
-                } else if (claim_compile_lock(sqlite_lock)) {
-                    sqlite_guard.path = sqlite_lock;
+            for (std::size_t i = 0; i < vendored.size(); i++) {
+                const Vendored& v = vendored[i];
+                std::string lock = v.obj + ".lock";
+                if (file_exists(v.obj)) {
+                    touch(v.obj);
+                } else if (claim_compile_lock(lock)) {
+                    vendored_guards[i].path = lock;
                     // Re-check after claiming the lock in case another process just placed it.
-                    if (file_exists(sqlite_obj)) {
-                        touch(sqlite_obj);
+                    if (file_exists(v.obj)) {
+                        touch(v.obj);
                     } else {
                         // Seconds of waiting with nothing said would look like a hang. The status line
                         // says it where there is one.
-                        sqlite_too = true;
+                        vendored_now.push_back(&v);
                         if (stderr_is_terminal() && !term::err().live) {
-                            std::fprintf(stderr, "calx: compiling SQLite for std.sqlite, once (about 15 seconds)\n");
+                            std::fprintf(stderr, "calx: compiling %s, once (%s)\n", v.name, v.time);
                         }
-                        compile((runtime / "sqlite" / "sqlite3.c").string(), sqlite_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &sqlite_flags);
+                        compile(v.src.string(), v.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &v.flags);
                     }
                 } else {
-                    wait_sqlite = true;
+                    vendored_wait.push_back(&v);
                 }
             }
         }
@@ -2791,8 +2833,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         if (!compiles.empty()) {
             std::size_t n = c_paths.size();
-            term::step(sqlite_too    ? std::string("Compiling SQLite for std.sqlite, once (about 15 seconds)")
-                       : runtime_too ? std::string("Compiling the runtime, once for this toolchain and mode")
+            std::string vendored_names;
+            for (const Vendored* v : vendored_now) vendored_names += (vendored_names.empty() ? "" : " and ") + std::string(v->name);
+            term::step(!vendored_now.empty() ? "Compiling " + vendored_names + ", once (" + vendored_now.back()->time + ")"
+                       : runtime_too         ? std::string("Compiling the runtime, once for this toolchain and mode")
                        : foreign_count > 0 && n == 0
                            ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
                            : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
@@ -2825,31 +2869,38 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
         }
-        if (wait_sqlite && !file_exists(sqlite_obj)) {
+        // Another build is compiling these: they're waited for, for as long as its lock is fresh,
+        // and compiled here if it gave up.
+        for (const Vendored* v : vendored_wait) {
+            if (file_exists(v->obj)) {
+                touch(v->obj);
+                continue;
+            }
+            std::string lock = v->obj + ".lock";
             auto wait_start = std::chrono::steady_clock::now();
-            while (!file_exists(sqlite_obj)) {
-                if (!file_exists(sqlite_lock)) break;
+            while (!file_exists(v->obj)) {
+                if (!file_exists(lock)) break;
                 std::error_code lec;
-                auto ltime = fs::last_write_time(long_path(sqlite_lock), lec);
+                auto ltime = fs::last_write_time(long_path(lock), lec);
                 if (!lec && fs::file_time_type::clock::now() - ltime > std::chrono::seconds(120)) {
-                    fs::remove(long_path(sqlite_lock), lec);
+                    fs::remove(long_path(lock), lec);
                     break;
                 }
                 if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(120)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (file_exists(sqlite_obj)) {
-                touch(sqlite_obj);
+            if (file_exists(v->obj)) {
+                touch(v->obj);
             } else {
-                std::string temp = sqlite_obj + ".tmp" + unique_stamp();
+                std::string temp = v->obj + ".tmp" + unique_stamp();
                 std::vector<std::string> cmd = {tc.clang, "-c"};
-                cmd.insert(cmd.end(), sqlite_flags.begin(), sqlite_flags.end());
+                cmd.insert(cmd.end(), v->flags.begin(), v->flags.end());
                 cmd.push_back("-D_CRT_SECURE_NO_WARNINGS");
                 cmd.push_back("-I" + runtime.string());
-                cmd.push_back((runtime / "sqlite" / "sqlite3.c").string());
+                cmd.push_back(v->src.string());
                 cmd.push_back("-o");
                 cmd.push_back(temp);
-                if (run_parallel({cmd}) != 0 || place_new(temp, sqlite_obj) == Placed::failed) {
+                if (run_parallel({cmd}) != 0 || place_new(temp, v->obj) == Placed::failed) {
                     std::error_code ec;
                     fs::remove(temp, ec);
                     return false;
@@ -2871,7 +2922,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         inputs.push_back(rt_obj);
         inputs.push_back(alloc_obj);
         for (const auto& [file, obj] : parts) inputs.push_back(obj);
-        if (!sqlite_obj.empty()) inputs.push_back(sqlite_obj);
+        for (const Vendored& v : vendored) inputs.push_back(v.obj);
     }
     for (const auto& [s, obj] : foreign) inputs.push_back(obj);
     if (!res_obj.empty()) inputs.push_back(res_obj);

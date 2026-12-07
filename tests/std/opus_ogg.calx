@@ -1,0 +1,156 @@
+// std.opus's Ogg Opus files (CLX-575), as RFC 7845 lays them out. opus/voice.opus is 1.5 s of a
+// tone that ffmpeg's libopus encoder wrote at 24 kb/s, mono; ffmpeg decodes it with libopus to
+// the same 72,000 samples, each within 6 of these, its libopus being the float build.
+
+import std.bytes.{put_i16_le}
+import std.fs
+import std.math
+import std.ogg
+import std.opus.{Application, Encoder, OggOpus, OggWriter}
+import std.zlib.{crc32}
+
+const VOICE: [u8; 6124] = embed("opus/voice.opus")
+
+fn crc_of(samples: List<i16>) -> u32 {
+    var raw: List<u8> = []
+    for s in samples {
+        put_i16_le(mut raw, s)
+    }
+    return crc32(raw)
+}
+
+fn tone(rate: u32, channels: u32, frames: usize) -> List<i16> {
+    var out: List<i16> = []
+    for i in 0..frames {
+        let t = f64.nearest(i) / f64(rate)
+        let v = 9000.0 * math.sin(2.0 * math.PI * 220.0 * t) * (0.6 + 0.4 * math.sin(2.0 * math.PI * 3.0 * t))
+        for _ in 0..channels {
+            out.push(i16.wrap(i32.saturate(v.rint())))
+        }
+    }
+    return out
+}
+
+// The signal to noise of `got` against `want`, mono, in whole dB, at the lag from -32 to 32
+// frames where it's best, as the codec shifts a tone's phase a little: that lag and the dB.
+fn snr(want: List<i16>, got: List<i16>) -> (i64, i64) {
+    var best = (0i64, i64.MIN)
+    for lag in -32i64..33 {
+        var signal = 0.0
+        var noise = 0.0
+        for i in 32..want.len().min(got.len()) - 32 {
+            let w = f64(want[i])
+            let d = f64(got[usize.wrap(i64.wrap(i) + lag)]) - w
+            signal += w * w
+            noise += d * d
+        }
+        let db = i64.saturate((10.0 * math.log10(signal / noise)).floor())
+        if db > best.1 {
+            best = (lag, db)
+        }
+    }
+    return best
+}
+
+fn peak(samples: List<i16>) -> i32 {
+    var most: i32 = 0
+    for s in samples {
+        most = most.max(i32(s).abs())
+    }
+    return most
+}
+
+fn why(bytes: List<u8>) -> String {
+    return match OggOpus.decode(bytes) {
+        ok(f) => "read {f.packets.len()} packets",
+        err(e) => e,
+    }
+}
+
+fn main() {
+    // ffmpeg's file, a voice note's shape: its head, its tags, its packets, and its sound with
+    // the pre-skip dropped and the end trimmed to the last granule position.
+    let f = OggOpus.decode(VOICE[..])!
+    println("{f.head.channels} {f.head.pre_skip} {f.head.input_rate} {f.head.gain} {f.head.mapping} {f.vendor} {f.comments}")    // out: 1 312 48000 0 0 ffmpeg [encoder=Lavc libopus, title=Test]
+    println("{f.packets.len()} {f.granule} {f.duration()}")    // out: 76 72312 1.5
+    let s = f.samples()!
+    println("{s.len()} {crc_of(s)} {f.samples(16000)!.len()} {f.samples(8000)!.len()}")    // out: 72000 874684668 24000 12000
+
+    // Written back, the packets and tags are the same, and so is the sound.
+    let again = OggOpus.decode(f.encode())!
+    println("{again.packets == f.packets} {again.comments} {again.granule} {crc_of(again.samples()!)}")    // out: true [encoder=Lavc libopus, title=Test] 72312 874684668
+
+    // Sound encoded into a file, as opusenc would: 20 ms packets, the pre-skip the encoder's
+    // lookahead, and the end trimmed so it decodes to exactly as many samples as went in.
+    let pcm = tone(48000, 1, 72000 + 123)
+    let made = OggOpus.from_samples(pcm, 48000, 1)
+    let bytes = made.encode()
+    let read = OggOpus.decode(bytes)!
+    let back = read.samples()!
+    println("{read.head.pre_skip} {read.packets.len()} {read.granule} {read.vendor} {back.len()} {snr(pcm, back)}")    // out: 312 76 72435 libopus 1.5.2-fixed 72123 (-18, 25)
+
+    // RFC 7845's layout: OpusHead alone on the first page, OpusTags on the second, then a page
+    // for each second of sound, the last ending the stream at the granule position.
+    let pages = ogg.pages(bytes)!
+    var shape: List<String> = []
+    for p in pages {
+        shape.push("[{p.lacing.len()} {p.granule}{if p.first { " first" } else { "" }}{if p.last { " last" } else { "" }}]")
+    }
+    println(shape.join(" "))    // out: [1 0 first] [1 0] [50 48312] [26 72435 last]
+
+    // At 16 kHz, in stereo, at 32 kb/s: the pre-skip is still counted at 48 kHz, and the rate it
+    // came in at is kept.
+    let st = tone(16000, 2, 16000)
+    let made2 = OggOpus.from_samples(st, 16000, 2, Application.Audio, 32000)
+    let read2 = OggOpus.decode(made2.encode())!
+    println("{read2.head.channels} {read2.head.pre_skip} {read2.head.input_rate} {read2.duration()} {read2.samples(16000)!.len()} {read2.samples()!.len()}")    // out: 2 312 16000 1.0 32000 96000
+
+    // Packets that are Opus already, as Discord's are, go into a file as they are. Ten 20 ms
+    // packets are 9,600 frames, of which the first 312, the pre-skip, are dropped.
+    var enc = Encoder.new(48000, 2)
+    var rec = OggOpus.new(2)
+    let call = tone(48000, 2, 9600)
+    for k in 0usize..10 {
+        rec.add(enc.encode(call[k * 1920..(k + 1) * 1920]))!
+    }
+    rec.comments.push(String("TITLE=Call"))
+    let rec_back = OggOpus.decode(rec.encode())!
+    println("{rec_back.head.channels} {rec_back.granule} {rec_back.duration()} {rec_back.comments} {rec_back.samples()!.len()}")    // out: 2 9912 0.2 [TITLE=Call] 18576
+
+    // A writer a packet at a time gives the same bytes, as it goes.
+    var w = OggWriter.new(rec.head, rec.vendor, rec.comments)
+    var streamed = w.take()
+    for p in rec.packets {
+        w.add(p)
+        streamed.extend(w.take())
+    }
+    streamed.extend(w.finish())
+    println("{streamed == rec.encode()}")    // out: true
+
+    // The head's output gain: 6 dB is about twice as loud.
+    var loud = OggOpus.decode(rec.encode())!
+    loud.head.gain = 6 * 256
+    let quiet_peak = peak(rec_back.samples()!)
+    let loud_peak = peak(loud.samples()!)
+    println("{loud_peak * 10 / quiet_peak}")    // out: 19
+
+    // Through a file.
+    let dir = fs.temp_dir()!
+    let path = "{dir}/call.opus"
+    rec.save(path.copy())!
+    println("{OggOpus.open(path.copy())!.packets.len()}")    // out: 10
+    fs.remove_dir_all(dir)!
+
+    // What isn't an Ogg Opus file.
+    println(why(String("RIFF").to_bytes()))    // out: it doesn't start with OggS, so it isn't an Ogg file
+    var other = ogg.Writer.new(1)
+    other.add(String("\u{1}vorbis").to_bytes(), 0)
+    println(why(other.finish()))    // out: it has no Opus stream: no OpusHead
+    // Five channels, in channel mapping family 1.
+    var surround = ogg.Writer.new(1)
+    var head = String("OpusHead").to_bytes()
+    head.extend([1u8, 5, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 1, 3, 2, 0, 4, 1, 2, 3])
+    surround.add(head, 0)
+    println(why(surround.finish()))    // out: it uses channel mapping family 1, for 5 channels, which this can't read: only family 0, mono and stereo
+    println(why(VOICE[0..100]))    // out: it ends before its OpusTags
+}
