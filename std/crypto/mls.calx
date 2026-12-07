@@ -1,0 +1,3698 @@
+/// Messaging Layer Security, MLS (RFC 9420): a group of clients that agree on a secret for each
+/// epoch, changing with each Commit that adds, removes or updates members, without trusting the
+/// server that carries their messages (CLX-576). It's what Discord's DAVE builds its voice keys
+/// on, and what OpenMLS and mlspp implement.
+///
+/// A client makes a key package, is added to a group by a Welcome, processes the group's
+/// Proposals and Commits, makes Commits of its own, and exports secrets from each epoch. The
+/// cipher suites are 1, 2 and 3, those with SHA-256: X25519 or P-256 for HPKE, AES-128-GCM or
+/// ChaCha20-Poly1305, and Ed25519 or ECDSA on P-256. There are no external commits, and no
+/// ReInit; a Commit that has either is refused.
+module std.crypto.mls
+
+import std.crypto.{AesGcm, ChaCha20Poly1305, Ed25519Key, Ed25519PublicKey, P256Key, P256PublicKey, compare_digest, random_bytes}
+import std.crypto.hpke.{Aead, Hpke, Kdf, Kem}
+import std.hash.{Algorithm, digest, hkdf_expand, hkdf_extract, hmac, hmac_sha256}
+
+/// An MLS cipher suite. The three here hash with SHA-256, and differ in their KEM, AEAD and
+/// signatures.
+pub enum CipherSuite: u16 {
+    /// MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519.
+    X25519Aes128GcmEd25519 = 1
+    /// MLS_128_DHKEMP256_AES128GCM_SHA256_P256, which Discord's DAVE uses.
+    P256Aes128GcmP256 = 2
+    /// MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519.
+    X25519ChaCha20Poly1305Ed25519 = 3
+}
+
+impl CipherSuite {
+    /// The HPKE suite it seals with.
+    pub fn hpke(self) -> Hpke {
+        return match self {
+            X25519Aes128GcmEd25519 => Hpke { kem: Kem.X25519, kdf: Kdf.Sha256, aead: Aead.Aes128Gcm },
+            P256Aes128GcmP256 => Hpke { kem: Kem.P256, kdf: Kdf.Sha256, aead: Aead.Aes128Gcm },
+            X25519ChaCha20Poly1305Ed25519 => Hpke { kem: Kem.X25519, kdf: Kdf.Sha256, aead: Aead.ChaCha20Poly1305 },
+        }
+    }
+
+    /// Its number, as `u16(suite)` gives it: 1, 2 or 3.
+    pub fn id(self) -> u16 {
+        return u16(self)
+    }
+
+    /// The hash it hashes, MACs and derives keys with: SHA-256 for all three.
+    pub fn hash_algorithm(self) -> Algorithm {
+        return match self {
+            X25519Aes128GcmEd25519 | P256Aes128GcmP256 | X25519ChaCha20Poly1305Ed25519 => Algorithm.Sha256,
+        }
+    }
+
+    /// The length of its hash and its KDF's secrets, Nh: 32.
+    pub fn hash_len(self) -> usize {
+        return self.hash_algorithm().len()
+    }
+
+    /// Its AEAD's key length, Nk: 16, or 32 for ChaCha20-Poly1305.
+    pub fn key_len(self) -> usize {
+        return self.hpke().aead.key_len()
+    }
+
+    /// The suite's hash of `bytes`.
+    pub fn hash(self, bytes: List<u8>) -> List<u8> {
+        return digest(self.hash_algorithm(), bytes)
+    }
+
+    /// The suite's MAC of `message` under `key`, HMAC with its hash.
+    pub fn mac(self, key: List<u8>, message: List<u8>) -> List<u8> {
+        if self.hash_algorithm() == Algorithm.Sha256 {
+            return hmac_sha256(key, message)
+        }
+        return hmac(self.hash_algorithm(), key, message)
+    }
+
+    /// KDF.Extract, HKDF's with its hash.
+    pub fn extract(self, salt: List<u8>, ikm: List<u8>) -> List<u8> {
+        return hkdf_extract(self.hash_algorithm(), salt, ikm)
+    }
+
+    /// ExpandWithLabel (RFC 9420, 8): `len` bytes from `secret`, with "MLS 1.0 " and `label`, and
+    /// `context`.
+    pub fn expand_with_label(self, secret: List<u8>, label: String, context: List<u8>, len: usize) -> List<u8> {
+        var info: List<u8> = []
+        put_u16(mut info, u16.wrap(len))
+        put_opaque(mut info, mls_label(label))
+        put_opaque(mut info, context)
+        return hkdf_expand(self.hash_algorithm(), secret, info, len)
+    }
+
+    /// DeriveSecret: ExpandWithLabel with no context, to the hash's length.
+    pub fn derive_secret(self, secret: List<u8>, label: String) -> List<u8> {
+        return self.expand_with_label(secret, label, [], self.hash_len())
+    }
+
+    /// DeriveTreeSecret: ExpandWithLabel with the generation, big-endian, as its context.
+    pub fn derive_tree_secret(self, secret: List<u8>, label: String, generation: u32, len: usize) -> List<u8> {
+        var context: List<u8> = []
+        put_u32(mut context, generation)
+        return self.expand_with_label(secret, label, context, len)
+    }
+
+    /// RefHash (RFC 9420, 5.2): the hash of `label` and `value`, each with its length. A key
+    /// package's reference takes "MLS 1.0 KeyPackage Reference", and a proposal's "MLS 1.0
+    /// Proposal Reference".
+    pub fn ref_hash(self, label: String, value: List<u8>) -> List<u8> {
+        var input: List<u8> = []
+        put_opaque(mut input, label.to_bytes())
+        put_opaque(mut input, value)
+        return self.hash(input)
+    }
+
+    /// SignWithLabel (RFC 9420, 5.1.2): `key`'s signature of `content` with "MLS 1.0 " and
+    /// `label` before it. ECDSA signatures are DER, and Ed25519 ones R and S, as TLS has them.
+    /// Panics if the key isn't for this suite.
+    @track_caller
+    pub fn sign_with_label(self, key: SignatureKey, label: String, content: List<u8>) -> List<u8> {
+        if key.cs.signs_p256() != self.signs_p256() {
+            panic("the signature key is for suite {key.cs.id()}, not {self.id()}")
+        }
+        return key.sign(sign_content(label, content))
+    }
+
+    /// VerifyWithLabel: whether `signature` is the signature of `content` with `label` by the
+    /// public key `key`, in the suite's encoding: 65 bytes for P-256, 32 for Ed25519.
+    pub fn verify_with_label(self, key: List<u8>, label: String, content: List<u8>, signature: List<u8>) -> bool {
+        return verify_signature(self, key, sign_content(label, content), signature)
+    }
+
+    /// EncryptWithLabel (RFC 9420, 5.1.3): `plaintext` sealed to the HPKE public key `key` with
+    /// "MLS 1.0 " and `label`, and `context`, as `(kem_output, ciphertext)`. Fails if `key` isn't
+    /// a public key of the suite's KEM.
+    pub fn encrypt_with_label(self, key: List<u8>, label: String, context: List<u8>, plaintext: List<u8>) -> (List<u8>, List<u8>) ! MlsError {
+        let h = self.hpke()
+        let public = h.public_key(key) else {
+            fail MlsError.Invalid("an HPKE public key isn't one of the suite's")
+        }
+        return match h.seal(public, plaintext, encrypt_context(label, context)) {
+            ok(sealed) => sealed,
+            err(_) => fail MlsError.Invalid("an HPKE public key isn't one of the suite's"),
+        }
+    }
+
+    /// DecryptWithLabel: what `encrypt_with_label` sealed, opened with the private key `key`, its
+    /// 32 bytes, or `none` if it doesn't open.
+    pub fn decrypt_with_label(self, key: List<u8>, label: String, context: List<u8>, kem_output: List<u8>, ciphertext: List<u8>) -> List<u8>? {
+        let h = self.hpke()
+        let private = h.private_key(key) else return none
+        return h.open(kem_output, private, ciphertext, encrypt_context(label, context))
+    }
+
+    fn signs_p256(self) -> bool {
+        return self == CipherSuite.P256Aes128GcmP256
+    }
+
+    // The AEAD's seal with `key` and `nonce`.
+    fn seal(self, key: List<u8>, nonce: List<u8>, plaintext: List<u8>, aad: List<u8>) -> List<u8> {
+        if self == CipherSuite.X25519ChaCha20Poly1305Ed25519 {
+            return ChaCha20Poly1305.new(key).encrypt(nonce, plaintext, aad)
+        }
+        return AesGcm.new(key).encrypt(nonce, plaintext, aad)
+    }
+
+    fn open(self, key: List<u8>, nonce: List<u8>, sealed: List<u8>, aad: List<u8>) -> List<u8>? {
+        if self == CipherSuite.X25519ChaCha20Poly1305Ed25519 {
+            return ChaCha20Poly1305.new(key).decrypt(nonce, sealed, aad)
+        }
+        return AesGcm.new(key).decrypt(nonce, sealed, aad)
+    }
+}
+
+/// Why MLS bytes couldn't be read, or a message, a Welcome or a Commit couldn't be processed or
+/// made. After any of them, the group is as it was.
+pub enum MlsError {
+    /// The bytes aren't what RFC 9420 encodes: what, in words.
+    Malformed(String)
+    /// It reads, but breaks one of the RFC's rules, or doesn't check out: a signature, a tag or a
+    /// key: which, in words.
+    Invalid(String)
+    /// It's MLS, but uses what this doesn't do: another version or cipher suite, an external
+    /// commit, a ReInit, or a pre-shared key it doesn't have.
+    Unsupported(String)
+}
+
+impl Display for MlsError {
+    fn show(self) {
+        match self {
+            Malformed(what) => print("malformed MLS: {what}"),
+            Invalid(what) => print("invalid MLS: {what}"),
+            Unsupported(what) => print("unsupported MLS: {what}"),
+        }
+    }
+}
+
+fn malformed(what: own String) -> MlsError {
+    return MlsError.Malformed(what)
+}
+
+fn invalid(what: own String) -> MlsError {
+    return MlsError.Invalid(what)
+}
+
+fn mls_label(label: String) -> List<u8> {
+    var out = "MLS 1.0 ".to_bytes()
+    out.extend(label.to_bytes())
+    return out
+}
+
+fn sign_content(label: String, content: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    put_opaque(mut out, mls_label(label))
+    put_opaque(mut out, content)
+    return out
+}
+
+fn encrypt_context(label: String, context: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    put_opaque(mut out, mls_label(label))
+    put_opaque(mut out, context)
+    return out
+}
+
+fn verify_signature(suite: CipherSuite, key: List<u8>, message: List<u8>, signature: List<u8>) -> bool {
+    if suite.signs_p256() {
+        if key.len() != 65 {
+            return false
+        }
+        let k = P256PublicKey.from_sec1(key) else return false
+        return k.verify_der(message, signature)
+    }
+    let k = Ed25519PublicKey.from_bytes(key) else return false
+    return k.verify(message, signature)
+}
+
+/// A private key that signs for a member: ECDSA on P-256 for suite 2, Ed25519 for 1 and 3.
+pub struct SignatureKey {
+    cs: CipherSuite,
+    secret: List<u8>,
+    public: List<u8>,
+}
+
+impl SignatureKey {
+    /// A new key for the suite, from the system's random source.
+    pub fn generate(suite: CipherSuite) -> SignatureKey {
+        if suite.signs_p256() {
+            let k = P256Key.generate()
+            return SignatureKey { cs: suite, secret: k.scalar(), public: k.public_key().sec1() }
+        }
+        let k = Ed25519Key.generate()
+        return SignatureKey { cs: suite, secret: k.seed(), public: k.public_key().bytes() }
+    }
+
+    /// The key in its bytes, as `bytes` gives them: P-256's number, 32 bytes big-endian, or
+    /// Ed25519's 32-byte seed. `none` unless they're one.
+    pub fn from_bytes(suite: CipherSuite, bytes: List<u8>) -> SignatureKey? {
+        if suite.signs_p256() {
+            let k = P256Key.from_scalar(bytes) else return none
+            return some(SignatureKey { cs: suite, secret: k.scalar(), public: k.public_key().sec1() })
+        }
+        let k = Ed25519Key.from_seed(bytes) else return none
+        return some(SignatureKey { cs: suite, secret: k.seed(), public: k.public_key().bytes() })
+    }
+
+    /// The private key's bytes. Anyone with them can sign as the member.
+    pub fn bytes(self) -> List<u8> {
+        return self.secret.copy()
+    }
+
+    /// The public key, as a leaf node holds it: 65 bytes for P-256, 4 then x and y, or 32 for
+    /// Ed25519.
+    pub fn public_key(self) -> List<u8> {
+        return self.public.copy()
+    }
+
+    /// The suite it's for.
+    pub fn suite(self) -> CipherSuite {
+        return self.cs
+    }
+
+    fn sign(self, message: List<u8>) -> List<u8> {
+        if self.cs.signs_p256() {
+            return P256Key.from_scalar(self.secret.copy())!.sign_der(message)
+        }
+        return Ed25519Key.from_seed(self.secret.copy())!.sign(message)
+    }
+}
+
+// --- The TLS presentation language, with MLS's variable-length vectors ---------------------------
+
+fn put_u8(out: mut List<u8>, v: u8) {
+    out.push(v)
+}
+
+fn put_u16(out: mut List<u8>, v: u16) {
+    out.push(u8.wrap(u32(v) >> 8))
+    out.push(u8.wrap(v))
+}
+
+fn put_u32(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v >> 24))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v))
+}
+
+fn put_u64(out: mut List<u8>, v: u64) {
+    for i in 0..8 {
+        out.push(u8.wrap(v >> u64.wrap(56 - 8 * i)))
+    }
+}
+
+// A length in the shortest of MLS's varint forms: 1, 2 or 4 bytes for up to 6, 14 or 30 bits.
+@track_caller
+fn put_varint(out: mut List<u8>, n: usize) {
+    if n < 64 {
+        out.push(u8.wrap(n))
+    } else if n < 16384 {
+        out.push(u8.wrap((n >> 8) | 0x40))
+        out.push(u8.wrap(n))
+    } else if n < 1073741824 {
+        out.push(u8.wrap((n >> 24) | 0x80))
+        out.push(u8.wrap(n >> 16))
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    } else {
+        panic("an MLS vector holds at most 2^30 - 1 bytes, not {n}")
+    }
+}
+
+fn put_opaque(out: mut List<u8>, bytes: List<u8>) {
+    put_varint(mut out, bytes.len())
+    out.extend(bytes)
+}
+
+fn put_u16s(out: mut List<u8>, values: List<u16>) {
+    put_varint(mut out, 2 * values.len())
+    for v in values {
+        put_u16(mut out, v)
+    }
+}
+
+fn put_u32s(out: mut List<u8>, values: List<u32>) {
+    put_varint(mut out, 4 * values.len())
+    for v in values {
+        put_u32(mut out, v)
+    }
+}
+
+// Reads what the put_ functions write. A vector's contents are read in place: `start` gives where
+// it ends, and `end` checks that its elements came to exactly there.
+struct Reader {
+    bytes: List<u8>,
+    at: usize,
+}
+
+impl Reader {
+    fn new(bytes: List<u8>) -> Reader {
+        return Reader { bytes: bytes.copy(), at: 0 }
+    }
+
+    fn u8(mut self) -> u8 ! MlsError {
+        if self.at >= self.bytes.len() {
+            fail malformed("it ends too soon")
+        }
+        let b = self.bytes[self.at]
+        self.at += 1
+        return b
+    }
+
+    fn u16(mut self) -> u16 ! MlsError {
+        let hi = try self.u8()
+        let lo = try self.u8()
+        return u16.wrap((u32(hi) << 8) | u32(lo))
+    }
+
+    fn u32(mut self) -> u32 ! MlsError {
+        var v: u32 = 0
+        for _ in 0..4 {
+            v = (v << 8) | u32(try self.u8())
+        }
+        return v
+    }
+
+    fn u64(mut self) -> u64 ! MlsError {
+        var v: u64 = 0
+        for _ in 0..8 {
+            v = (v << 8) | u64(try self.u8())
+        }
+        return v
+    }
+
+    fn varint(mut self) -> usize ! MlsError {
+        let first = try self.u8()
+        let prefix = u32(first) >> 6
+        if prefix == 3 {
+            fail malformed("a vector's length starts with the bits 11")
+        }
+        var v = usize(first & 0x3F)
+        let len = 1usize << usize(prefix)
+        for _ in 1usize..len {
+            v = (v << 8) | usize(try self.u8())
+        }
+        if prefix >= 1 and v < (1usize << (8 * (len / 2) - 2)) {
+            fail malformed("a vector's length isn't in its shortest form")
+        }
+        return v
+    }
+
+    // The end of the vector that starts here, with its length read.
+    fn start(mut self) -> usize ! MlsError {
+        let n = try self.varint()
+        if n > self.bytes.len() - self.at {
+            fail malformed("a vector is longer than what's left")
+        }
+        return self.at + n
+    }
+
+    fn more(self, end: usize) -> bool {
+        return self.at < end
+    }
+
+    fn end(self, end: usize) ! MlsError {
+        if self.at != end {
+            fail malformed("a vector's elements overrun its length")
+        }
+    }
+
+    fn opaque(mut self) -> List<u8> ! MlsError {
+        let end = try self.start()
+        let out = self.bytes[self.at..end]
+        self.at = end
+        return out
+    }
+
+    fn fixed(mut self, n: usize) -> List<u8> ! MlsError {
+        if n > self.bytes.len() - self.at {
+            fail malformed("it ends too soon")
+        }
+        let out = self.bytes[self.at..self.at + n]
+        self.at += n
+        return out
+    }
+
+    fn optional(mut self) -> bool ! MlsError {
+        let b = try self.u8()
+        if b > 1 {
+            fail malformed("an optional's presence is {b}, not 0 or 1")
+        }
+        return b == 1
+    }
+
+    fn u16s(mut self) -> List<u16> ! MlsError {
+        let end = try self.start()
+        var out: List<u16> = []
+        while self.more(end) {
+            out.push(try self.u16())
+        }
+        try self.end(end)
+        return out
+    }
+
+    fn u32s(mut self) -> List<u32> ! MlsError {
+        let end = try self.start()
+        var out: List<u32> = []
+        while self.more(end) {
+            out.push(try self.u32())
+        }
+        try self.end(end)
+        return out
+    }
+
+    fn done(self) ! MlsError {
+        if self.at != self.bytes.len() {
+            fail malformed("there are {self.bytes.len() - self.at} bytes after it")
+        }
+    }
+}
+
+// --- Credentials, extensions and capabilities ----------------------------------------------------
+
+/// A member's credential: who it says it is. A basic credential is an identity the application
+/// defines, such as DAVE's user IDs; an X.509 one is a certificate chain, the end entity's first.
+pub struct Credential {
+    /// Its type: 1 for basic, 2 for X.509.
+    pub kind: u16,
+    /// A basic credential's identity, or empty for an X.509 one.
+    pub identity: List<u8>,
+    /// An X.509 credential's certificates in DER, the end entity's first, or none for a basic one.
+    pub certificates: List<List<u8>>,
+}
+
+impl Credential {
+    /// A basic credential, type 1, of these bytes.
+    pub fn basic(identity: List<u8>) -> Credential {
+        return Credential { kind: 1, identity: identity.copy(), certificates: [] }
+    }
+
+    /// An X.509 credential, type 2, of these certificates in DER, the end entity's first. Nothing
+    /// here checks the chain: that's the application's to do.
+    pub fn x509(certificates: List<List<u8>>) -> Credential {
+        return Credential { kind: 2, identity: [], certificates: certificates.copy() }
+    }
+}
+
+fn put_credential(out: mut List<u8>, c: Credential) {
+    put_u16(mut out, c.kind)
+    if c.kind == 1 {
+        put_opaque(mut out, c.identity)
+    } else {
+        var certs: List<u8> = []
+        for cert in c.certificates {
+            put_opaque(mut certs, cert)
+        }
+        put_opaque(mut out, certs)
+    }
+}
+
+fn read_credential(r: mut Reader) -> Credential ! MlsError {
+    let kind = try r.u16()
+    if kind == 1 {
+        return Credential.basic(try r.opaque())
+    }
+    if kind == 2 {
+        let end = try r.start()
+        var certs: List<List<u8>> = []
+        while r.more(end) {
+            certs.push(try r.opaque())
+        }
+        try r.end(end)
+        return Credential.x509(certs)
+    }
+    fail MlsError.Unsupported("a credential of type {kind}")
+}
+
+/// An extension: its type and its bytes, as a group's, a key package's or a leaf's list holds
+/// them. MLS's own are 1 application_id, 2 ratchet_tree, 3 required_capabilities, 4 external_pub
+/// and 5 external_senders.
+pub struct Extension {
+    pub kind: u16,
+    pub data: List<u8>,
+}
+
+fn put_extensions(out: mut List<u8>, list: List<Extension>) {
+    var inner: List<u8> = []
+    for e in list {
+        put_u16(mut inner, e.kind)
+        put_opaque(mut inner, e.data)
+    }
+    put_opaque(mut out, inner)
+}
+
+fn read_extensions(r: mut Reader) -> List<Extension> ! MlsError {
+    let end = try r.start()
+    var out: List<Extension> = []
+    while r.more(end) {
+        let kind = try r.u16()
+        if out.any(|e| e.kind == kind) {
+            fail invalid("an extension list has type {kind} twice")
+        }
+        out.push(Extension { kind: kind, data: try r.opaque() })
+    }
+    try r.end(end)
+    return out
+}
+
+fn find_extension(list: List<Extension>, kind: u16) -> List<u8>? {
+    for e in list {
+        if e.kind == kind {
+            return some(e.data.copy())
+        }
+    }
+    return none
+}
+
+/// A sender the group lets propose from outside it, in its external_senders extension: the
+/// signature key it signs with and its credential. Discord's voice gateway is DAVE's one.
+pub struct ExternalSender {
+    pub signature_key: List<u8>,
+    pub credential: Credential,
+}
+
+impl ExternalSender {
+    /// The ExternalSender in these bytes, as `bytes` writes it, with nothing after.
+    pub fn from_bytes(bytes: List<u8>) -> ExternalSender ! MlsError {
+        var r = Reader.new(bytes)
+        let s = try read_external_sender(mut r)
+        try r.done()
+        return s
+    }
+
+    /// The ExternalSender in RFC 9420's encoding.
+    pub fn bytes(self) -> List<u8> {
+        var out: List<u8> = []
+        put_opaque(mut out, self.signature_key)
+        put_credential(mut out, self.credential)
+        return out
+    }
+}
+
+fn read_external_sender(r: mut Reader) -> ExternalSender ! MlsError {
+    let key = try r.opaque()
+    return ExternalSender { signature_key: key, credential: try read_credential(mut r) }
+}
+
+/// An external_senders extension, type 5, for a group's extensions.
+pub fn external_senders_extension(senders: List<ExternalSender>) -> Extension {
+    var inner: List<u8> = []
+    for s in senders {
+        inner.extend(s.bytes())
+    }
+    var data: List<u8> = []
+    put_opaque(mut data, inner)
+    return Extension { kind: 5, data: data }
+}
+
+fn read_external_senders(data: List<u8>) -> List<ExternalSender> ! MlsError {
+    var r = Reader.new(data)
+    let end = try r.start()
+    var out: List<ExternalSender> = []
+    while r.more(end) {
+        out.push(try read_external_sender(mut r))
+    }
+    try r.end(end)
+    try r.done()
+    return out
+}
+
+struct Capabilities {
+    versions: List<u16>,
+    suites: List<u16>,
+    extensions: List<u16>,
+    proposals: List<u16>,
+    credentials: List<u16>,
+}
+
+fn put_capabilities(out: mut List<u8>, c: Capabilities) {
+    put_u16s(mut out, c.versions)
+    put_u16s(mut out, c.suites)
+    put_u16s(mut out, c.extensions)
+    put_u16s(mut out, c.proposals)
+    put_u16s(mut out, c.credentials)
+}
+
+fn read_capabilities(r: mut Reader) -> Capabilities ! MlsError {
+    let versions = try r.u16s()
+    let suites = try r.u16s()
+    let extensions = try r.u16s()
+    let proposals = try r.u16s()
+    let credentials = try r.u16s()
+    return Capabilities { versions: versions, suites: suites, extensions: extensions, proposals: proposals, credentials: credentials }
+}
+
+// --- Leaf nodes, parent nodes and key packages ---------------------------------------------------
+
+const SOURCE_KEY_PACKAGE: u8 = 1
+const SOURCE_UPDATE: u8 = 2
+const SOURCE_COMMIT: u8 = 3
+
+struct LeafNode {
+    encryption_key: List<u8>,
+    signature_key: List<u8>,
+    credential: Credential,
+    capabilities: Capabilities,
+    source: u8,
+    not_before: u64,
+    not_after: u64,
+    parent_hash: List<u8>,
+    extensions: List<Extension>,
+    signature: List<u8>,
+}
+
+fn put_leaf_fields(out: mut List<u8>, l: LeafNode) {
+    put_opaque(mut out, l.encryption_key)
+    put_opaque(mut out, l.signature_key)
+    put_credential(mut out, l.credential)
+    put_capabilities(mut out, l.capabilities)
+    put_u8(mut out, l.source)
+    if l.source == SOURCE_KEY_PACKAGE {
+        put_u64(mut out, l.not_before)
+        put_u64(mut out, l.not_after)
+    } else if l.source == SOURCE_COMMIT {
+        put_opaque(mut out, l.parent_hash)
+    }
+    put_extensions(mut out, l.extensions)
+}
+
+// LeafNodeTBS: the fields, and for an update or commit, the group and the leaf's index.
+fn leaf_tbs(l: LeafNode, group_id: List<u8>, index: u32) -> List<u8> {
+    var out: List<u8> = []
+    put_leaf_fields(mut out, l)
+    if l.source != SOURCE_KEY_PACKAGE {
+        put_opaque(mut out, group_id)
+        put_u32(mut out, index)
+    }
+    return out
+}
+
+fn put_leaf(out: mut List<u8>, l: LeafNode) {
+    put_leaf_fields(mut out, l)
+    put_opaque(mut out, l.signature)
+}
+
+fn read_leaf(r: mut Reader) -> LeafNode ! MlsError {
+    let encryption_key = try r.opaque()
+    let signature_key = try r.opaque()
+    let credential = try read_credential(mut r)
+    let capabilities = try read_capabilities(mut r)
+    let source = try r.u8()
+    var not_before: u64 = 0
+    var not_after: u64 = 0
+    var parent_hash: List<u8> = []
+    if source == SOURCE_KEY_PACKAGE {
+        not_before = try r.u64()
+        not_after = try r.u64()
+    } else if source == SOURCE_COMMIT {
+        parent_hash = try r.opaque()
+    } else if source != SOURCE_UPDATE {
+        fail MlsError.Malformed("a leaf node's source is {source}")
+    }
+    let extensions = try read_extensions(mut r)
+    let signature = try r.opaque()
+    return LeafNode {
+        encryption_key: encryption_key,
+        signature_key: signature_key,
+        credential: credential,
+        capabilities: capabilities,
+        source: source,
+        not_before: not_before,
+        not_after: not_after,
+        parent_hash: parent_hash,
+        extensions: extensions,
+        signature: signature,
+    }
+}
+
+struct ParentNode {
+    encryption_key: List<u8>,
+    parent_hash: List<u8>,
+    unmerged: List<u32>,
+}
+
+fn put_parent(out: mut List<u8>, p: ParentNode) {
+    put_opaque(mut out, p.encryption_key)
+    put_opaque(mut out, p.parent_hash)
+    put_u32s(mut out, p.unmerged)
+}
+
+fn read_parent(r: mut Reader) -> ParentNode ! MlsError {
+    let key = try r.opaque()
+    let ph = try r.opaque()
+    return ParentNode { encryption_key: key, parent_hash: ph, unmerged: try r.u32s() }
+}
+
+enum Node {
+    Leaf(LeafNode)
+    Parent(ParentNode)
+}
+
+fn put_node(out: mut List<u8>, n: Node) {
+    match n {
+        Leaf(l) => {
+            put_u8(mut out, 1)
+            put_leaf(mut out, l)
+        }
+        Parent(p) => {
+            put_u8(mut out, 2)
+            put_parent(mut out, p)
+        }
+    }
+}
+
+fn read_node(r: mut Reader) -> Node ! MlsError {
+    let kind = try r.u8()
+    if kind == 1 {
+        return Node.Leaf(try read_leaf(mut r))
+    }
+    if kind == 2 {
+        return Node.Parent(try read_parent(mut r))
+    }
+    fail MlsError.Malformed("a node's type is {kind}")
+}
+
+struct KeyPackage {
+    version: u16,
+    suite: u16,
+    init_key: List<u8>,
+    leaf: LeafNode,
+    extensions: List<Extension>,
+    signature: List<u8>,
+}
+
+fn key_package_tbs(k: KeyPackage) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, k.version)
+    put_u16(mut out, k.suite)
+    put_opaque(mut out, k.init_key)
+    put_leaf(mut out, k.leaf)
+    put_extensions(mut out, k.extensions)
+    return out
+}
+
+fn put_key_package(out: mut List<u8>, k: KeyPackage) {
+    out.extend(key_package_tbs(k))
+    put_opaque(mut out, k.signature)
+}
+
+fn key_package_bytes(k: KeyPackage) -> List<u8> {
+    var out: List<u8> = []
+    put_key_package(mut out, k)
+    return out
+}
+
+fn read_key_package(r: mut Reader) -> KeyPackage ! MlsError {
+    let version = try r.u16()
+    let suite = try r.u16()
+    let init_key = try r.opaque()
+    let leaf = try read_leaf(mut r)
+    let extensions = try read_extensions(mut r)
+    let signature = try r.opaque()
+    return KeyPackage { version: version, suite: suite, init_key: init_key, leaf: leaf, extensions: extensions, signature: signature }
+}
+
+// --- Proposals and commits -----------------------------------------------------------------------
+
+struct PskId {
+    kind: u8,
+    id: List<u8>,
+    usage: u8,
+    group_id: List<u8>,
+    epoch: u64,
+    nonce: List<u8>,
+}
+
+fn put_psk_id(out: mut List<u8>, p: PskId) {
+    put_u8(mut out, p.kind)
+    if p.kind == 1 {
+        put_opaque(mut out, p.id)
+    } else {
+        put_u8(mut out, p.usage)
+        put_opaque(mut out, p.group_id)
+        put_u64(mut out, p.epoch)
+    }
+    put_opaque(mut out, p.nonce)
+}
+
+fn read_psk_id(r: mut Reader) -> PskId ! MlsError {
+    let kind = try r.u8()
+    var id: List<u8> = []
+    var usage: u8 = 0
+    var group_id: List<u8> = []
+    var epoch: u64 = 0
+    if kind == 1 {
+        id = try r.opaque()
+    } else if kind == 2 {
+        usage = try r.u8()
+        group_id = try r.opaque()
+        epoch = try r.u64()
+    } else {
+        fail MlsError.Malformed("a pre-shared key's type is {kind}")
+    }
+    let nonce = try r.opaque()
+    return PskId { kind: kind, id: id, usage: usage, group_id: group_id, epoch: epoch, nonce: nonce }
+}
+
+enum Proposal {
+    Add(KeyPackage)
+    Update(LeafNode)
+    Remove(u32)
+    Psk(PskId)
+    ReInit { group_id: List<u8>, version: u16, suite: u16, extensions: List<Extension> }
+    ExternalInit(List<u8>)
+    Extensions(List<Extension>)
+}
+
+fn proposal_type(p: Proposal) -> u16 {
+    return match p {
+        Add(_) => 1,
+        Update(_) => 2,
+        Remove(_) => 3,
+        Psk(_) => 4,
+        ReInit { .. } => 5,
+        ExternalInit(_) => 6,
+        Extensions(_) => 7,
+    }
+}
+
+fn put_proposal(out: mut List<u8>, p: Proposal) {
+    put_u16(mut out, proposal_type(p))
+    match p {
+        Add(k) => put_key_package(mut out, k),
+        Update(l) => put_leaf(mut out, l),
+        Remove(i) => put_u32(mut out, i),
+        Psk(id) => put_psk_id(mut out, id),
+        ReInit { group_id, version, suite, extensions } => {
+            put_opaque(mut out, group_id)
+            put_u16(mut out, version)
+            put_u16(mut out, suite)
+            put_extensions(mut out, extensions)
+        }
+        ExternalInit(kem_output) => put_opaque(mut out, kem_output),
+        Extensions(list) => put_extensions(mut out, list),
+    }
+}
+
+fn read_proposal(r: mut Reader) -> Proposal ! MlsError {
+    let kind = try r.u16()
+    return match kind {
+        1 => Proposal.Add(try read_key_package(mut r)),
+        2 => Proposal.Update(try read_leaf(mut r)),
+        3 => Proposal.Remove(try r.u32()),
+        4 => Proposal.Psk(try read_psk_id(mut r)),
+        5 => {
+            let group_id = try r.opaque()
+            let version = try r.u16()
+            let suite = try r.u16()
+            Proposal.ReInit { group_id: group_id, version: version, suite: suite, extensions: try read_extensions(mut r) }
+        }
+        6 => Proposal.ExternalInit(try r.opaque()),
+        7 => Proposal.Extensions(try read_extensions(mut r)),
+        _ => fail MlsError.Unsupported("a proposal of type {kind}"),
+    }
+}
+
+enum ProposalOrRef {
+    Inline(Proposal)
+    Ref(List<u8>)
+}
+
+struct HpkeCiphertext {
+    kem_output: List<u8>,
+    ciphertext: List<u8>,
+}
+
+fn put_hpke_ciphertext(out: mut List<u8>, c: HpkeCiphertext) {
+    put_opaque(mut out, c.kem_output)
+    put_opaque(mut out, c.ciphertext)
+}
+
+fn read_hpke_ciphertext(r: mut Reader) -> HpkeCiphertext ! MlsError {
+    let kem_output = try r.opaque()
+    return HpkeCiphertext { kem_output: kem_output, ciphertext: try r.opaque() }
+}
+
+struct PathNode {
+    encryption_key: List<u8>,
+    secrets: List<HpkeCiphertext>,
+}
+
+struct UpdatePath {
+    leaf: LeafNode,
+    nodes: List<PathNode>,
+}
+
+fn put_update_path(out: mut List<u8>, u: UpdatePath) {
+    put_leaf(mut out, u.leaf)
+    var nodes: List<u8> = []
+    for n in u.nodes {
+        put_opaque(mut nodes, n.encryption_key)
+        var secrets: List<u8> = []
+        for s in n.secrets {
+            put_hpke_ciphertext(mut secrets, s)
+        }
+        put_opaque(mut nodes, secrets)
+    }
+    put_opaque(mut out, nodes)
+}
+
+fn read_update_path(r: mut Reader) -> UpdatePath ! MlsError {
+    let leaf = try read_leaf(mut r)
+    let end = try r.start()
+    var nodes: List<PathNode> = []
+    while r.more(end) {
+        let key = try r.opaque()
+        let send = try r.start()
+        var secrets: List<HpkeCiphertext> = []
+        while r.more(send) {
+            secrets.push(try read_hpke_ciphertext(mut r))
+        }
+        try r.end(send)
+        nodes.push(PathNode { encryption_key: key, secrets: secrets })
+    }
+    try r.end(end)
+    return UpdatePath { leaf: leaf, nodes: nodes }
+}
+
+struct Commit {
+    proposals: List<ProposalOrRef>,
+    path: UpdatePath?,
+}
+
+fn put_commit(out: mut List<u8>, c: Commit) {
+    var list: List<u8> = []
+    for p in c.proposals {
+        match p {
+            Inline(x) => {
+                put_u8(mut list, 1)
+                put_proposal(mut list, x)
+            }
+            Ref(reference) => {
+                put_u8(mut list, 2)
+                put_opaque(mut list, reference)
+            }
+        }
+    }
+    put_opaque(mut out, list)
+    if let path = c.path {
+        put_u8(mut out, 1)
+        put_update_path(mut out, path)
+    } else {
+        put_u8(mut out, 0)
+    }
+}
+
+fn read_commit(r: mut Reader) -> Commit ! MlsError {
+    let end = try r.start()
+    var proposals: List<ProposalOrRef> = []
+    while r.more(end) {
+        let kind = try r.u8()
+        if kind == 1 {
+            proposals.push(ProposalOrRef.Inline(try read_proposal(mut r)))
+        } else if kind == 2 {
+            proposals.push(ProposalOrRef.Ref(try r.opaque()))
+        } else {
+            fail MlsError.Malformed("a ProposalOrRef's type is {kind}")
+        }
+    }
+    try r.end(end)
+    var path: UpdatePath? = none
+    if try r.optional() {
+        path = some(try read_update_path(mut r))
+    }
+    return Commit { proposals: proposals, path: path }
+}
+
+// --- Framing ------------------------------------------------------------------------------------
+
+/// Who sent a message: a member by its leaf index, an external sender by its place in the group's
+/// external_senders, or a new member proposing to join or committing its own join.
+pub enum MlsSender {
+    Member(u32)
+    External(u32)
+    NewMemberProposal
+    NewMemberCommit
+}
+
+fn put_sender(out: mut List<u8>, s: MlsSender) {
+    match s {
+        Member(i) => {
+            put_u8(mut out, 1)
+            put_u32(mut out, i)
+        }
+        External(i) => {
+            put_u8(mut out, 2)
+            put_u32(mut out, i)
+        }
+        NewMemberProposal => put_u8(mut out, 3),
+        NewMemberCommit => put_u8(mut out, 4),
+    }
+}
+
+fn read_sender(r: mut Reader) -> MlsSender ! MlsError {
+    let kind = try r.u8()
+    return match kind {
+        1 => MlsSender.Member(try r.u32()),
+        2 => MlsSender.External(try r.u32()),
+        3 => MlsSender.NewMemberProposal,
+        4 => MlsSender.NewMemberCommit,
+        _ => fail MlsError.Malformed("a sender's type is {kind}"),
+    }
+}
+
+const CONTENT_APPLICATION: u8 = 1
+const CONTENT_PROPOSAL: u8 = 2
+const CONTENT_COMMIT: u8 = 3
+
+enum Content {
+    App(List<u8>)
+    Prop(Proposal)
+    Com(Commit)
+}
+
+fn content_type(c: Content) -> u8 {
+    return match c {
+        App(_) => CONTENT_APPLICATION,
+        Prop(_) => CONTENT_PROPOSAL,
+        Com(_) => CONTENT_COMMIT,
+    }
+}
+
+fn put_content_body(out: mut List<u8>, c: Content) {
+    match c {
+        App(data) => put_opaque(mut out, data),
+        Prop(p) => put_proposal(mut out, p),
+        Com(x) => put_commit(mut out, x),
+    }
+}
+
+fn read_content_body(r: mut Reader, kind: u8) -> Content ! MlsError {
+    return match kind {
+        1 => Content.App(try r.opaque()),
+        2 => Content.Prop(try read_proposal(mut r)),
+        3 => Content.Com(try read_commit(mut r)),
+        _ => fail MlsError.Malformed("a content type of {kind}"),
+    }
+}
+
+struct FramedContent {
+    group_id: List<u8>,
+    epoch: u64,
+    sender: MlsSender,
+    authenticated_data: List<u8>,
+    content: Content,
+}
+
+fn put_framed(out: mut List<u8>, f: FramedContent) {
+    put_opaque(mut out, f.group_id)
+    put_u64(mut out, f.epoch)
+    put_sender(mut out, f.sender)
+    put_opaque(mut out, f.authenticated_data)
+    put_u8(mut out, content_type(f.content))
+    put_content_body(mut out, f.content)
+}
+
+fn read_framed(r: mut Reader) -> FramedContent ! MlsError {
+    let group_id = try r.opaque()
+    let epoch = try r.u64()
+    let sender = try read_sender(mut r)
+    let ad = try r.opaque()
+    let kind = try r.u8()
+    let content = try read_content_body(mut r, kind)
+    return FramedContent { group_id: group_id, epoch: epoch, sender: sender, authenticated_data: ad, content: content }
+}
+
+const WIRE_PUBLIC: u16 = 1
+const WIRE_PRIVATE: u16 = 2
+const WIRE_WELCOME: u16 = 3
+const WIRE_GROUP_INFO: u16 = 4
+const WIRE_KEY_PACKAGE: u16 = 5
+
+// AuthenticatedContent: the content, how it went on the wire, and its signature, with a commit's
+// confirmation tag.
+struct Authenticated {
+    wire_format: u16,
+    content: FramedContent,
+    signature: List<u8>,
+    confirmation_tag: List<u8>,
+}
+
+fn put_auth_data(out: mut List<u8>, a: Authenticated) {
+    put_opaque(mut out, a.signature)
+    if content_type(a.content.content) == CONTENT_COMMIT {
+        put_opaque(mut out, a.confirmation_tag)
+    }
+}
+
+fn read_auth_data(r: mut Reader, kind: u8) -> (List<u8>, List<u8>) ! MlsError {
+    let signature = try r.opaque()
+    var tag: List<u8> = []
+    if kind == CONTENT_COMMIT {
+        tag = try r.opaque()
+    }
+    return (signature, tag)
+}
+
+fn authenticated_bytes(a: Authenticated) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, a.wire_format)
+    put_framed(mut out, a.content)
+    put_auth_data(mut out, a)
+    return out
+}
+
+// FramedContentTBS, with the group context for a member's or new member's commit.
+fn framed_tbs(wire_format: u16, f: FramedContent, context: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, 1)
+    put_u16(mut out, wire_format)
+    put_framed(mut out, f)
+    match f.sender {
+        Member(_) | NewMemberCommit => out.extend(context),
+        _ => {}
+    }
+    return out
+}
+
+struct GroupContext {
+    version: u16,
+    suite: u16,
+    group_id: List<u8>,
+    epoch: u64,
+    tree_hash: List<u8>,
+    confirmed_transcript_hash: List<u8>,
+    extensions: List<Extension>,
+}
+
+fn context_bytes(c: GroupContext) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, c.version)
+    put_u16(mut out, c.suite)
+    put_opaque(mut out, c.group_id)
+    put_u64(mut out, c.epoch)
+    put_opaque(mut out, c.tree_hash)
+    put_opaque(mut out, c.confirmed_transcript_hash)
+    put_extensions(mut out, c.extensions)
+    return out
+}
+
+fn read_context(r: mut Reader) -> GroupContext ! MlsError {
+    let version = try r.u16()
+    let suite = try r.u16()
+    let group_id = try r.opaque()
+    let epoch = try r.u64()
+    let tree_hash = try r.opaque()
+    let cth = try r.opaque()
+    let extensions = try read_extensions(mut r)
+    return GroupContext {
+        version: version,
+        suite: suite,
+        group_id: group_id,
+        epoch: epoch,
+        tree_hash: tree_hash,
+        confirmed_transcript_hash: cth,
+        extensions: extensions,
+    }
+}
+
+struct GroupInfo {
+    context: GroupContext,
+    extensions: List<Extension>,
+    confirmation_tag: List<u8>,
+    signer: u32,
+    signature: List<u8>,
+}
+
+fn group_info_tbs(g: GroupInfo) -> List<u8> {
+    var out = context_bytes(g.context)
+    put_extensions(mut out, g.extensions)
+    put_opaque(mut out, g.confirmation_tag)
+    put_u32(mut out, g.signer)
+    return out
+}
+
+fn group_info_bytes(g: GroupInfo) -> List<u8> {
+    var out = group_info_tbs(g)
+    put_opaque(mut out, g.signature)
+    return out
+}
+
+fn read_group_info(r: mut Reader) -> GroupInfo ! MlsError {
+    let context = try read_context(mut r)
+    let extensions = try read_extensions(mut r)
+    let tag = try r.opaque()
+    let signer = try r.u32()
+    let signature = try r.opaque()
+    return GroupInfo { context: context, extensions: extensions, confirmation_tag: tag, signer: signer, signature: signature }
+}
+
+struct GroupSecrets {
+    joiner_secret: List<u8>,
+    path_secret: List<u8>?,
+    psks: List<PskId>,
+}
+
+fn group_secrets_bytes(g: GroupSecrets) -> List<u8> {
+    var out: List<u8> = []
+    put_opaque(mut out, g.joiner_secret)
+    if let p = g.path_secret {
+        put_u8(mut out, 1)
+        put_opaque(mut out, p)
+    } else {
+        put_u8(mut out, 0)
+    }
+    var psks: List<u8> = []
+    for p in g.psks {
+        put_psk_id(mut psks, p)
+    }
+    put_opaque(mut out, psks)
+    return out
+}
+
+fn read_group_secrets(r: mut Reader) -> GroupSecrets ! MlsError {
+    let joiner = try r.opaque()
+    var path: List<u8>? = none
+    if try r.optional() {
+        path = some(try r.opaque())
+    }
+    let end = try r.start()
+    var psks: List<PskId> = []
+    while r.more(end) {
+        psks.push(try read_psk_id(mut r))
+    }
+    try r.end(end)
+    return GroupSecrets { joiner_secret: joiner, path_secret: path, psks: psks }
+}
+
+struct EncryptedGroupSecrets {
+    new_member: List<u8>,
+    secrets: HpkeCiphertext,
+}
+
+struct Welcome {
+    suite: u16,
+    secrets: List<EncryptedGroupSecrets>,
+    encrypted_group_info: List<u8>,
+}
+
+fn welcome_bytes(w: Welcome) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, w.suite)
+    var secrets: List<u8> = []
+    for s in w.secrets {
+        put_opaque(mut secrets, s.new_member)
+        put_hpke_ciphertext(mut secrets, s.secrets)
+    }
+    put_opaque(mut out, secrets)
+    put_opaque(mut out, w.encrypted_group_info)
+    return out
+}
+
+fn read_welcome(r: mut Reader) -> Welcome ! MlsError {
+    let suite = try r.u16()
+    let end = try r.start()
+    var secrets: List<EncryptedGroupSecrets> = []
+    while r.more(end) {
+        let member = try r.opaque()
+        secrets.push(EncryptedGroupSecrets { new_member: member, secrets: try read_hpke_ciphertext(mut r) })
+    }
+    try r.end(end)
+    return Welcome { suite: suite, secrets: secrets, encrypted_group_info: try r.opaque() }
+}
+
+struct PublicMessage {
+    content: FramedContent,
+    signature: List<u8>,
+    confirmation_tag: List<u8>,
+    membership_tag: List<u8>,
+}
+
+struct PrivateMessage {
+    group_id: List<u8>,
+    epoch: u64,
+    content_type: u8,
+    authenticated_data: List<u8>,
+    encrypted_sender_data: List<u8>,
+    ciphertext: List<u8>,
+}
+
+enum Message {
+    Public(PublicMessage)
+    Private(PrivateMessage)
+    WelcomeMessage(Welcome)
+    Info(GroupInfo)
+    Package(KeyPackage)
+}
+
+fn put_public(out: mut List<u8>, m: PublicMessage) {
+    put_framed(mut out, m.content)
+    put_opaque(mut out, m.signature)
+    if content_type(m.content.content) == CONTENT_COMMIT {
+        put_opaque(mut out, m.confirmation_tag)
+    }
+    match m.content.sender {
+        Member(_) => put_opaque(mut out, m.membership_tag),
+        _ => {}
+    }
+}
+
+fn message_bytes(m: Message) -> List<u8> {
+    var out: List<u8> = []
+    put_u16(mut out, 1)
+    match m {
+        Public(p) => {
+            put_u16(mut out, WIRE_PUBLIC)
+            put_public(mut out, p)
+        }
+        Private(p) => {
+            put_u16(mut out, WIRE_PRIVATE)
+            put_opaque(mut out, p.group_id)
+            put_u64(mut out, p.epoch)
+            put_u8(mut out, p.content_type)
+            put_opaque(mut out, p.authenticated_data)
+            put_opaque(mut out, p.encrypted_sender_data)
+            put_opaque(mut out, p.ciphertext)
+        }
+        WelcomeMessage(w) => {
+            put_u16(mut out, WIRE_WELCOME)
+            out.extend(welcome_bytes(w))
+        }
+        Info(g) => {
+            put_u16(mut out, WIRE_GROUP_INFO)
+            out.extend(group_info_bytes(g))
+        }
+        Package(k) => {
+            put_u16(mut out, WIRE_KEY_PACKAGE)
+            put_key_package(mut out, k)
+        }
+    }
+    return out
+}
+
+fn read_message(bytes: List<u8>) -> Message ! MlsError {
+    var r = Reader.new(bytes)
+    let version = try r.u16()
+    if version != 1 {
+        fail MlsError.Unsupported("MLS version {version}")
+    }
+    let wire = try r.u16()
+    let m = match wire {
+        1 => {
+            let content = try read_framed(mut r)
+            let (signature, tag) = try read_auth_data(mut r, content_type(content.content))
+            var membership: List<u8> = []
+            match content.sender {
+                Member(_) => membership = try r.opaque(),
+                _ => {}
+            }
+            Message.Public(PublicMessage { content: content, signature: signature, confirmation_tag: tag, membership_tag: membership })
+        }
+        2 => {
+            let group_id = try r.opaque()
+            let epoch = try r.u64()
+            let kind = try r.u8()
+            if kind < 1 or kind > 3 {
+                fail MlsError.Malformed("a content type of {kind}")
+            }
+            let ad = try r.opaque()
+            let esd = try r.opaque()
+            let ct = try r.opaque()
+            Message.Private(PrivateMessage {
+                group_id: group_id,
+                epoch: epoch,
+                content_type: kind,
+                authenticated_data: ad,
+                encrypted_sender_data: esd,
+                ciphertext: ct,
+            })
+        }
+        3 => Message.WelcomeMessage(try read_welcome(mut r)),
+        4 => Message.Info(try read_group_info(mut r)),
+        5 => {
+            let k = try read_key_package(mut r)
+            if k.version != version {
+                fail invalid("a key package's version isn't its message's")
+            }
+            Message.Package(k)
+        }
+        _ => fail MlsError.Unsupported("wire format {wire}"),
+    }
+    try r.done()
+    return m
+}
+
+// --- Tree math (RFC 9420, Appendix C): nodes in an array, leaf i at 2i ---------------------------
+
+// How many 1 bits end x: 0 for a leaf.
+fn level(x: usize) -> usize {
+    var k = 0usize
+    while ((x >> k) & 1) == 1 {
+        k += 1
+    }
+    return k
+}
+
+fn node_width(leaves: usize) -> usize {
+    return if leaves == 0 { 0 } else { 2 * (leaves - 1) + 1 }
+}
+
+fn root(leaves: usize) -> usize {
+    let w = node_width(leaves)
+    var k = 0usize
+    while (w >> (k + 1)) > 0 {
+        k += 1
+    }
+    return (1usize << k) - 1
+}
+
+fn left(x: usize) -> usize {
+    return x ^ (1usize << (level(x) - 1))
+}
+
+fn right(x: usize) -> usize {
+    return x ^ (3usize << (level(x) - 1))
+}
+
+fn parent(x: usize) -> usize {
+    let k = level(x)
+    let b = (x >> (k + 1)) & 1
+    return (x | (1usize << k)) ^ (b << (k + 1))
+}
+
+fn sibling(x: usize) -> usize {
+    let p = parent(x)
+    return if x < p { right(p) } else { left(p) }
+}
+
+// The nodes from x's parent up to the root of a tree of `leaves` leaves.
+fn direct_path(x: usize, leaves: usize) -> List<usize> {
+    let r = root(leaves)
+    var out: List<usize> = []
+    var at = x
+    while at != r {
+        at = parent(at)
+        out.push(at)
+    }
+    return out
+}
+
+// Whether x is in the subtree under p, p included.
+fn in_subtree(x: usize, p: usize) -> bool {
+    let span = (1usize << level(p)) - 1
+    return x + span >= p and x <= p + span
+}
+
+// The lowest node whose subtree holds both x and y.
+fn common_ancestor(x: usize, y: usize) -> usize {
+    var p = x
+    while not in_subtree(y, p) {
+        p = parent(p)
+    }
+    return p
+}
+
+// --- The ratchet tree ---------------------------------------------------------------------------
+
+struct Tree {
+    nodes: List<Node?>,
+}
+
+impl Tree {
+    fn leaves(self) -> usize {
+        return (self.nodes.len() + 1) / 2
+    }
+
+    fn blank(self, x: usize) -> bool {
+        return self.nodes[x] == none
+    }
+
+    fn leaf(self, i: u32) -> LeafNode? {
+        let x = 2 * usize(i)
+        if x >= self.nodes.len() {
+            return none
+        }
+        return match self.nodes[x] {
+            some(Leaf(l)) => some(l.copy()),
+            _ => none,
+        }
+    }
+
+    fn encryption_key(self, x: usize) -> List<u8> {
+        return match self.nodes[x] {
+            some(Leaf(l)) => l.encryption_key.copy(),
+            some(Parent(p)) => p.encryption_key.copy(),
+            none => [],
+        }
+    }
+
+    fn unmerged(self, x: usize) -> List<u32> {
+        return match self.nodes[x] {
+            some(Parent(p)) => p.unmerged.copy(),
+            _ => [],
+        }
+    }
+
+    // RFC 9420 4.1.2: the node itself if it isn't blank, with a parent's unmerged leaves, or the
+    // resolutions of its children.
+    fn resolution(self, x: usize) -> List<usize> {
+        match self.nodes[x] {
+            some(Leaf(_)) => return [x],
+            some(Parent(p)) => {
+                var out: List<usize> = [x]
+                for l in p.unmerged {
+                    out.push(2 * usize(l))
+                }
+                return out
+            }
+            none => {
+                if level(x) == 0 {
+                    return []
+                }
+                var out = self.resolution(left(x))
+                out.extend(self.resolution(right(x)))
+                return out
+            }
+        }
+    }
+
+    // The nodes of the leaf's direct path whose child off the path has a non-empty resolution.
+    fn filtered_direct_path(self, leaf: u32) -> List<usize> {
+        var out: List<usize> = []
+        var child = 2 * usize(leaf)
+        let r = root(self.leaves())
+        while child != r {
+            let p = parent(child)
+            if not self.resolution(sibling(child)).is_empty() {
+                out.push(p)
+            }
+            child = p
+        }
+        return out
+    }
+
+    // The tree hash of the subtree at x, with the leaves in `without` taken as blank and left out
+    // of unmerged lists, as an original sibling tree hash takes them.
+    fn hash(self, suite: CipherSuite, x: usize, without: List<u32>) -> List<u8> {
+        var input: List<u8> = []
+        if level(x) == 0 {
+            put_u8(mut input, 1)
+            let i = u32.wrap(x / 2)
+            put_u32(mut input, i)
+            match self.nodes[x] {
+                some(Leaf(l)) => {
+                    if without.contains(i) {
+                        put_u8(mut input, 0)
+                    } else {
+                        put_u8(mut input, 1)
+                        put_leaf(mut input, l)
+                    }
+                }
+                _ => put_u8(mut input, 0),
+            }
+        } else {
+            put_u8(mut input, 2)
+            match self.nodes[x] {
+                some(Parent(p)) => {
+                    put_u8(mut input, 1)
+                    put_opaque(mut input, p.encryption_key)
+                    put_opaque(mut input, p.parent_hash)
+                    put_u32s(mut input, p.unmerged.filter(|l| not without.contains(l)))
+                }
+                _ => put_u8(mut input, 0),
+            }
+            put_opaque(mut input, self.hash(suite, left(x), without))
+            put_opaque(mut input, self.hash(suite, right(x), without))
+        }
+        return suite.hash(input)
+    }
+
+    fn root_hash(self, suite: CipherSuite) -> List<u8> {
+        return self.hash(suite, root(self.leaves()), [])
+    }
+
+    // The parent hash of P, with S its child off the path, from P's key, P's own parent hash, and
+    // S's tree hash with P's unmerged leaves taken out.
+    fn parent_hash(self, suite: CipherSuite, p: usize, s: usize) -> List<u8> {
+        var input: List<u8> = []
+        match self.nodes[p] {
+            some(Parent(node)) => {
+                put_opaque(mut input, node.encryption_key)
+                put_opaque(mut input, node.parent_hash)
+                put_opaque(mut input, self.hash(suite, s, node.unmerged))
+            }
+            _ => panic("a parent hash of a blank node"),
+        }
+        return suite.hash(input)
+    }
+
+    fn node_parent_hash(self, x: usize) -> List<u8>? {
+        return match self.nodes[x] {
+            some(Leaf(l)) => if l.source == SOURCE_COMMIT { some(l.parent_hash.copy()) } else { none },
+            some(Parent(p)) => some(p.parent_hash.copy()),
+            none => none,
+        }
+    }
+
+    // RFC 9420 7.9.2, top down: each non-blank parent has exactly one descendant D whose parent
+    // hash is the parent's with the other child as its sibling, where D is in the resolution of
+    // the child on its side, and the parent's unmerged leaves under that child are the rest of it.
+    fn parent_hashes_valid(self, suite: CipherSuite) -> bool {
+        for p in 0usize..self.nodes.len() {
+            if level(p) == 0 or self.blank(p) {
+                continue
+            }
+            let unmerged = self.unmerged(p)
+            var found = 0
+            for side in 0..2 {
+                let c = if side == 0 { left(p) } else { right(p) }
+                let s = if side == 0 { right(p) } else { left(p) }
+                let want = self.parent_hash(suite, p, s)
+                let res = self.resolution(c)
+                for d in res {
+                    if self.node_parent_hash(d) != some(want.copy()) {
+                        continue
+                    }
+                    var rest = res.filter(|y| y != d)
+                    rest.sort()
+                    var under: List<usize> = []
+                    for l in unmerged {
+                        if in_subtree(2 * usize(l), c) {
+                            under.push(2 * usize(l))
+                        }
+                    }
+                    under.sort()
+                    if rest == under {
+                        found += 1
+                    }
+                }
+            }
+            if found != 1 {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Each unmerged leaf of a parent is a non-blank leaf under it, listed by every non-blank node
+    // between them.
+    fn unmerged_valid(self) -> bool {
+        for p in 0usize..self.nodes.len() {
+            let list = self.unmerged(p)
+            for i in 0usize..list.len() {
+                if i > 0 and list[i] <= list[i - 1] {
+                    return false
+                }
+                let x = 2 * usize(list[i])
+                if x >= self.nodes.len() or self.blank(x) or not in_subtree(x, p) {
+                    return false
+                }
+                var at = parent(x)
+                while at != p {
+                    if not self.blank(at) and not self.unmerged(at).contains(list[i]) {
+                        return false
+                    }
+                    at = parent(at)
+                }
+            }
+        }
+        return true
+    }
+
+    // No two nodes share an encryption key, and no two leaves a signature key.
+    fn keys_unique(self) -> bool {
+        var seen: List<List<u8>> = []
+        var signers: List<List<u8>> = []
+        for x in 0usize..self.nodes.len() {
+            if self.blank(x) {
+                continue
+            }
+            let k = self.encryption_key(x)
+            if seen.contains(k) {
+                return false
+            }
+            seen.push(k)
+            match self.nodes[x] {
+                some(Leaf(l)) => {
+                    if signers.contains(l.signature_key) {
+                        return false
+                    }
+                    signers.push(l.signature_key.copy())
+                }
+                _ => {}
+            }
+        }
+        return true
+    }
+
+    // Puts the leaf in the leftmost blank leaf, growing the tree if there's none, and adds it to
+    // the unmerged leaves of every non-blank parent above it. Its index.
+    fn add(mut self, leaf: own LeafNode) -> u32 {
+        var i = 0usize
+        while i < self.leaves() and not self.blank(2 * i) {
+            i += 1
+        }
+        if i == self.leaves() {
+            let more = self.nodes.len() + 1
+            for _ in 0usize..more {
+                self.nodes.push(none)
+            }
+        }
+        let index = u32.wrap(i)
+        self.nodes[2 * i] = some(Node.Leaf(leaf))
+        for p in direct_path(2 * i, self.leaves()) {
+            match mut self.nodes[p] {
+                some(Parent(node)) => {
+                    var at = 0usize
+                    while at < node.unmerged.len() and node.unmerged[at] < index {
+                        at += 1
+                    }
+                    node.unmerged.insert(at, index)
+                }
+                _ => {}
+            }
+        }
+        return index
+    }
+
+    fn blank_path(mut self, x: usize) {
+        for p in direct_path(x, self.leaves()) {
+            self.nodes[p] = none
+        }
+    }
+
+    // Blanks the leaf and its direct path, then halves the tree until its right half has a
+    // non-blank leaf.
+    fn remove(mut self, i: u32) {
+        let x = 2 * usize(i)
+        self.nodes[x] = none
+        self.blank_path(x)
+        while self.leaves() > 1 {
+            var used = false
+            for l in self.leaves() / 2..self.leaves() {
+                if not self.blank(2 * l) {
+                    used = true
+                }
+            }
+            if used {
+                break
+            }
+            self.nodes.truncate((self.nodes.len() - 1) / 2)
+        }
+    }
+
+    fn set_leaf(mut self, i: u32, leaf: own LeafNode) {
+        let x = 2 * usize(i)
+        self.nodes[x] = some(Node.Leaf(leaf))
+        self.blank_path(x)
+    }
+
+    // Puts the UpdatePath's keys on the sender's filtered direct path, with no unmerged leaves,
+    // and works out their parent hashes from the root down. The parent hash the sender's leaf must
+    // have.
+    fn merge_path(mut self, suite: CipherSuite, sender: u32, path: List<usize>, keys: List<List<u8>>) -> List<u8> {
+        self.blank_path(2 * usize(sender))
+        for k in 0usize..path.len() {
+            self.nodes[path[k]] = some(Node.Parent(ParentNode { encryption_key: keys[k].copy(), parent_hash: [], unmerged: [] }))
+        }
+        var k = path.len()
+        while k > 1 {
+            k -= 1
+            // path[k - 1]'s parent hash is path[k]'s, with the child of path[k] that isn't on the
+            // path as its sibling.
+            let s = sibling_toward(path[k], path[k - 1])
+            let ph = self.parent_hash(suite, path[k], s)
+            match mut self.nodes[path[k - 1]] {
+                some(Parent(node)) => node.parent_hash = ph,
+                _ => {}
+            }
+        }
+        if path.is_empty() {
+            return []
+        }
+        return self.parent_hash(suite, path[0], sibling_toward(path[0], 2 * usize(sender)))
+    }
+
+    fn encode(self) -> List<u8> {
+        var last = self.nodes.len()
+        while last > 0 and self.blank(last - 1) {
+            last -= 1
+        }
+        var inner: List<u8> = []
+        for x in 0usize..last {
+            match self.nodes[x] {
+                some(n) => {
+                    put_u8(mut inner, 1)
+                    put_node(mut inner, n)
+                }
+                none => put_u8(mut inner, 0),
+            }
+        }
+        var out: List<u8> = []
+        put_opaque(mut out, inner)
+        return out
+    }
+}
+
+// The child of p that isn't on the way down to x.
+fn sibling_toward(p: usize, x: usize) -> usize {
+    return if in_subtree(x, left(p)) { right(p) } else { left(p) }
+}
+
+// A ratchet tree from its encoding: its last node isn't blank, and it's padded with blanks to
+// a full tree. Leaves must be at even places and parents at odd ones.
+fn read_tree(bytes: List<u8>) -> Tree ! MlsError {
+    var r = Reader.new(bytes)
+    let end = try r.start()
+    var nodes: List<Node?> = []
+    while r.more(end) {
+        if try r.optional() {
+            let n = try read_node(mut r)
+            let is_leaf = match n {
+                Leaf(_) => true,
+                Parent(_) => false,
+            }
+            if is_leaf != (nodes.len() % 2 == 0) {
+                fail malformed("a ratchet tree has a node of the wrong type at {nodes.len()}")
+            }
+            nodes.push(some(n))
+        } else {
+            nodes.push(none)
+        }
+    }
+    try r.end(end)
+    try r.done()
+    if nodes.is_empty() or nodes[nodes.len() - 1] == none {
+        fail malformed("a ratchet tree is empty, or ends in a blank node")
+    }
+    var width = 1usize
+    while width < nodes.len() {
+        width = 2 * width + 1
+    }
+    while nodes.len() < width {
+        nodes.push(none)
+    }
+    return Tree { nodes: nodes }
+}
+
+// --- The key schedule (RFC 9420, 8) --------------------------------------------------------------
+
+struct EpochSecrets {
+    joiner: List<u8>,
+    welcome: List<u8>,
+    sender_data: List<u8>,
+    encryption: List<u8>,
+    exporter: List<u8>,
+    external: List<u8>,
+    confirmation: List<u8>,
+    membership: List<u8>,
+    resumption: List<u8>,
+    authenticator: List<u8>,
+    init: List<u8>,
+}
+
+// The joiner secret from the last epoch's init secret, the commit secret and the new context.
+fn joiner_secret(suite: CipherSuite, init: List<u8>, commit: List<u8>, context: List<u8>) -> List<u8> {
+    return suite.expand_with_label(suite.extract(init, commit), "joiner", context, suite.hash_len())
+}
+
+// An epoch's secrets from its joiner secret, PSK secret and context.
+fn epoch_secrets(suite: CipherSuite, joiner: List<u8>, psk: List<u8>, context: List<u8>) -> EpochSecrets {
+    let member = suite.extract(joiner, psk)
+    let epoch = suite.expand_with_label(member, "epoch", context, suite.hash_len())
+    return EpochSecrets {
+        joiner: joiner.copy(),
+        welcome: suite.derive_secret(member, "welcome"),
+        sender_data: suite.derive_secret(epoch, "sender data"),
+        encryption: suite.derive_secret(epoch, "encryption"),
+        exporter: suite.derive_secret(epoch, "exporter"),
+        external: suite.derive_secret(epoch, "external"),
+        confirmation: suite.derive_secret(epoch, "confirm"),
+        membership: suite.derive_secret(epoch, "membership"),
+        resumption: suite.derive_secret(epoch, "resumption"),
+        authenticator: suite.derive_secret(epoch, "authentication"),
+        init: suite.derive_secret(epoch, "init"),
+    }
+}
+
+// The welcome key and nonce, which seal the GroupInfo in a Welcome.
+fn welcome_key(suite: CipherSuite, welcome: List<u8>) -> (List<u8>, List<u8>) {
+    return (suite.expand_with_label(welcome, "key", [], suite.key_len()), suite.expand_with_label(welcome, "nonce", [], 12))
+}
+
+// RFC 9420 8.4: the PSKs chained through Extract, each first expanded with its id, place and
+// count.
+fn psk_secret(suite: CipherSuite, ids: List<PskId>, psks: List<List<u8>>) -> List<u8> {
+    let zero: List<u8> = [0; suite.hash_len()]
+    var secret = zero.copy()
+    for i in 0usize..ids.len() {
+        let extracted = suite.extract(zero, psks[i])
+        var label: List<u8> = []
+        put_psk_id(mut label, ids[i])
+        put_u16(mut label, u16.wrap(i))
+        put_u16(mut label, u16.wrap(ids.len()))
+        let input = suite.expand_with_label(extracted, "derived psk", label, suite.hash_len())
+        secret = suite.extract(input, secret)
+    }
+    return secret
+}
+
+// The confirmed transcript hash after a commit, from the interim one before it.
+fn confirmed_hash(suite: CipherSuite, interim: List<u8>, a: Authenticated) -> List<u8> {
+    var input = interim.copy()
+    put_u16(mut input, a.wire_format)
+    put_framed(mut input, a.content)
+    put_opaque(mut input, a.signature)
+    return suite.hash(input)
+}
+
+fn interim_hash(suite: CipherSuite, confirmed: List<u8>, tag: List<u8>) -> List<u8> {
+    var input = confirmed.copy()
+    put_opaque(mut input, tag)
+    return suite.hash(input)
+}
+
+// --- The secret tree (RFC 9420, 9) ---------------------------------------------------------------
+
+// A hash ratchet of a leaf: its next generation, and the keys of earlier ones not yet used, for
+// messages that come out of order.
+struct Ratchet {
+    secret: List<u8>,
+    generation: u32,
+    kept: List<(u32, List<u8>, List<u8>)>,
+}
+
+// How far ahead of its ratchet a message's generation may be, and how many skipped keys are kept.
+const RATCHET_AHEAD: u32 = 1024
+const RATCHET_KEPT: usize = 128
+
+struct SecretTree {
+    suite: CipherSuite,
+    // Each node's secret, worked out as a leaf under it is first needed, or empty.
+    nodes: List<List<u8>>,
+    handshake: List<Ratchet?>,
+    application: List<Ratchet?>,
+}
+
+impl SecretTree {
+    fn new(suite: CipherSuite, encryption: List<u8>, leaves: usize) -> SecretTree {
+        var nodes: List<List<u8>> = []
+        for _ in 0usize..node_width(leaves) {
+            nodes.push([])
+        }
+        nodes[root(leaves)] = encryption.copy()
+        var none_yet: List<Ratchet?> = []
+        for _ in 0usize..leaves {
+            none_yet.push(none)
+        }
+        return SecretTree { suite: suite, nodes: nodes, handshake: none_yet.copy(), application: none_yet }
+    }
+
+    // The leaf's secret, worked out from the root down, keeping each node's on the way.
+    fn leaf_secret(mut self, leaf: u32) -> List<u8> {
+        let x = 2 * usize(leaf)
+        let leaves = self.handshake.len()
+        var path = direct_path(x, leaves)
+        path.reverse()
+        path.push(x)
+        for k in 1usize..path.len() {
+            if self.nodes[path[k]].is_empty() {
+                let p = path[k - 1]
+                let side = if path[k] < p { "left" } else { "right" }
+                self.nodes[path[k]] = self.suite.expand_with_label(self.nodes[p], "tree", side.to_bytes(), self.suite.hash_len())
+            }
+        }
+        return self.nodes[x].copy()
+    }
+
+    fn start(mut self, leaf: u32, handshake: bool) {
+        let i = usize(leaf)
+        let have = if handshake { self.handshake[i] != none } else { self.application[i] != none }
+        if have {
+            return
+        }
+        let s = self.leaf_secret(leaf)
+        let label = if handshake { "handshake" } else { "application" }
+        let r = Ratchet { secret: self.suite.expand_with_label(s, label, [], self.suite.hash_len()), generation: 0, kept: [] }
+        if handshake {
+            self.handshake[i] = some(r)
+        } else {
+            self.application[i] = some(r)
+        }
+    }
+
+    // The key and nonce for a generation of the leaf's ratchet, used once: a generation behind
+    // it only if its key was kept, and one ahead skips the generations between, keeping their
+    // keys. `none` for a generation already used, or too far ahead.
+    fn key(mut self, leaf: u32, handshake: bool, generation: u32) -> (List<u8>, List<u8>)? {
+        if usize(leaf) >= self.handshake.len() {
+            return none
+        }
+        self.start(leaf, handshake)
+        let suite = self.suite
+        let i = usize(leaf)
+        var r = if handshake { self.handshake[i].take()! } else { self.application[i].take()! }
+        var out: (List<u8>, List<u8>)? = none
+        if generation < r.generation {
+            for k in 0usize..r.kept.len() {
+                if r.kept[k].0 == generation {
+                    let (_, key, nonce) = r.kept.remove(k)
+                    out = some((key, nonce))
+                    break
+                }
+            }
+        } else if generation - r.generation <= RATCHET_AHEAD {
+            while r.generation <= generation {
+                let key = suite.derive_tree_secret(r.secret, "key", r.generation, suite.key_len())
+                let nonce = suite.derive_tree_secret(r.secret, "nonce", r.generation, 12)
+                if r.generation == generation {
+                    out = some((key, nonce))
+                } else {
+                    r.kept.push((r.generation, key, nonce))
+                    if r.kept.len() > RATCHET_KEPT {
+                        _ = r.kept.remove(0)
+                    }
+                }
+                r.secret = suite.derive_tree_secret(r.secret, "secret", r.generation, suite.hash_len())
+                r.generation += 1
+            }
+        }
+        if handshake {
+            self.handshake[i] = some(r)
+        } else {
+            self.application[i] = some(r)
+        }
+        return out
+    }
+
+    // The next generation of the leaf's ratchet, for sending, with its key and nonce.
+    fn next(mut self, leaf: u32, handshake: bool) -> (u32, List<u8>, List<u8>) {
+        self.start(leaf, handshake)
+        let i = usize(leaf)
+        let generation = if handshake { self.handshake[i]!.generation } else { self.application[i]!.generation }
+        let (key, nonce) = self.key(leaf, handshake, generation)!
+        return (generation, key, nonce)
+    }
+}
+
+// The key and nonce that seal a PrivateMessage's sender data, from the first Nh bytes of its
+// ciphertext.
+fn sender_data_key(suite: CipherSuite, secret: List<u8>, ciphertext: List<u8>) -> (List<u8>, List<u8>) {
+    let n = ciphertext.len().min(suite.hash_len())
+    let sample = ciphertext[..n]
+    return (suite.expand_with_label(secret, "key", sample.copy(), suite.key_len()), suite.expand_with_label(secret, "nonce", sample, 12))
+}
+
+// --- Key packages and leaf validation ------------------------------------------------------------
+
+/// A key package with the private keys behind it: its init key, which a Welcome to it is sealed
+/// to, its leaf's encryption key, and the member's signature key. `key_package` is what's sent
+/// to be added, and the bundle joins the group from the Welcome that adds it. A key package is
+/// for one join: make another for the next.
+pub struct KeyPackageBundle {
+    cs: CipherSuite,
+    package: KeyPackage,
+    init_secret: List<u8>,
+    leaf_secret: List<u8>,
+    signer: SignatureKey,
+}
+
+impl KeyPackageBundle {
+    /// A new key package for the signer's suite, with new init and encryption keys from the
+    /// system's random source, and `credential` in its leaf. Its lifetime is from `not_before` to
+    /// `not_after`, seconds since 1970, every moment unless they're given, as DAVE wants. Its
+    /// capabilities list version 1, the suite, the credential's type and any more in
+    /// `credential_types`, and the non-default extension and proposal types in `extension_types`
+    /// and `proposal_types`. `leaf_extensions` go in its leaf and `extensions` in the package; a
+    /// leaf extension's type must be in `extension_types`, unless it's one of MLS's own.
+    pub fn new(
+        signer: SignatureKey,
+        credential: Credential,
+        not_before: u64 = 0,
+        not_after: u64 = 18446744073709551615,
+        credential_types: List<u16> = [],
+        extension_types: List<u16> = [],
+        proposal_types: List<u16> = [],
+        leaf_extensions: List<Extension> = [],
+        extensions: List<Extension> = [],
+    ) -> KeyPackageBundle {
+        let suite = signer.cs
+        let h = suite.hpke()
+        let init = h.generate_key()
+        let leaf_key = h.generate_key()
+        var credentials: List<u16> = [credential.kind]
+        for t in credential_types {
+            if not credentials.contains(t) {
+                credentials.push(t)
+            }
+        }
+        var leaf = LeafNode {
+            encryption_key: leaf_key.public_key().bytes(),
+            signature_key: signer.public_key(),
+            credential: credential.copy(),
+            capabilities: Capabilities {
+                versions: [1],
+                suites: [suite.id()],
+                extensions: extension_types.copy(),
+                proposals: proposal_types.copy(),
+                credentials: credentials,
+            },
+            source: SOURCE_KEY_PACKAGE,
+            not_before: not_before,
+            not_after: not_after,
+            parent_hash: [],
+            extensions: leaf_extensions.copy(),
+            signature: [],
+        }
+        leaf.signature = suite.sign_with_label(signer, "LeafNodeTBS", leaf_tbs(leaf, [], 0))
+        var package = KeyPackage {
+            version: 1,
+            suite: suite.id(),
+            init_key: init.public_key().bytes(),
+            leaf: leaf,
+            extensions: extensions.copy(),
+            signature: [],
+        }
+        package.signature = suite.sign_with_label(signer, "KeyPackageTBS", key_package_tbs(package))
+        return KeyPackageBundle { cs: suite, package: package, init_secret: init.bytes(), leaf_secret: leaf_key.bytes(), signer: signer.copy() }
+    }
+
+    /// The bundle for a key package made elsewhere, from the package, as an MLSMessage or bare,
+    /// and its private keys: the init key's and the leaf's encryption key's 32 bytes, and the
+    /// signature key. Fails unless the package is valid and the keys are its own.
+    pub fn from_parts(key_package: List<u8>, init_key: List<u8>, encryption_key: List<u8>, signer: SignatureKey) -> KeyPackageBundle ! MlsError {
+        let package = try read_key_package_bytes(key_package)
+        let suite = signer.cs
+        try check_key_package(suite, package)
+        let h = suite.hpke()
+        let init = h.private_key(init_key) else {
+            fail invalid("the init key isn't a private key of the suite")
+        }
+        let leaf = h.private_key(encryption_key) else {
+            fail invalid("the encryption key isn't a private key of the suite")
+        }
+        if init.public_key().bytes() != package.init_key or leaf.public_key().bytes() != package.leaf.encryption_key {
+            fail invalid("the private keys aren't the key package's")
+        }
+        if signer.public_key() != package.leaf.signature_key {
+            fail invalid("the signature key isn't the key package's")
+        }
+        return KeyPackageBundle { cs: suite, package: package, init_secret: init.bytes(), leaf_secret: leaf.bytes(), signer: signer.copy() }
+    }
+
+    /// The KeyPackage, bare, as DAVE's voice gateway takes it.
+    pub fn key_package(self) -> List<u8> {
+        return key_package_bytes(self.package)
+    }
+
+    /// The KeyPackage as an MLSMessage.
+    pub fn message(self) -> List<u8> {
+        return message_bytes(Message.Package(self.package.copy()))
+    }
+
+    /// Its KeyPackageRef, the hash a Welcome names it by.
+    pub fn reference(self) -> List<u8> {
+        return self.cs.ref_hash("MLS 1.0 KeyPackage Reference", self.key_package())
+    }
+
+    /// Its cipher suite.
+    pub fn suite(self) -> CipherSuite {
+        return self.cs
+    }
+
+    /// Its leaf's encryption key, public.
+    pub fn encryption_key(self) -> List<u8> {
+        return self.package.leaf.encryption_key.copy()
+    }
+}
+
+// A KeyPackage from its bytes, bare or in an MLSMessage.
+fn read_key_package_bytes(bytes: List<u8>) -> KeyPackage ! MlsError {
+    if bytes.len() >= 4 and bytes[..4] == [0, 1, 0, 5] {
+        return match try read_message(bytes) {
+            Package(k) => k,
+            _ => fail malformed("not a key package"),
+        }
+    }
+    var r = Reader.new(bytes)
+    let k = try read_key_package(mut r)
+    try r.done()
+    return k
+}
+
+fn is_default_extension(kind: u16) -> bool {
+    return kind >= 1 and kind <= 5
+}
+
+// RFC 9420 10.1: a key package for the suite, signed by its leaf's key, with a leaf that's valid
+// for one, and an init key that isn't the leaf's encryption key.
+fn check_key_package(suite: CipherSuite, k: KeyPackage) ! MlsError {
+    if k.version != 1 {
+        fail MlsError.Unsupported("a key package of version {k.version}")
+    }
+    if k.suite != suite.id() {
+        fail MlsError.Invalid("a key package for suite {k.suite}, not {suite.id()}")
+    }
+    if k.leaf.source != SOURCE_KEY_PACKAGE {
+        fail invalid("a key package's leaf isn't from a key package")
+    }
+    if suite.hpke().public_key(k.init_key.copy()) == none {
+        fail invalid("a key package's init key isn't one of the suite's")
+    }
+    if k.init_key == k.leaf.encryption_key {
+        fail invalid("a key package's init key is its leaf's encryption key")
+    }
+    try check_leaf_alone(suite, k.leaf, [], 0)
+    if not suite.verify_with_label(k.leaf.signature_key, "KeyPackageTBS", key_package_tbs(k), k.signature) {
+        fail invalid("a key package's signature doesn't verify")
+    }
+}
+
+// What a leaf must be whatever group it's in: signed, with keys of the suite, and supporting
+// what it uses.
+fn check_leaf_alone(suite: CipherSuite, l: LeafNode, group_id: List<u8>, index: u32) ! MlsError {
+    if suite.hpke().public_key(l.encryption_key.copy()) == none {
+        fail invalid("a leaf's encryption key isn't one of the suite's")
+    }
+    if not suite.verify_with_label(l.signature_key, "LeafNodeTBS", leaf_tbs(l, group_id, index), l.signature) {
+        fail MlsError.Invalid("leaf {index}'s signature doesn't verify")
+    }
+    if not l.capabilities.versions.contains(1) or not l.capabilities.suites.contains(suite.id()) {
+        fail invalid("a leaf doesn't support MLS 1.0 with the group's suite")
+    }
+    if not l.capabilities.credentials.contains(l.credential.kind) {
+        fail invalid("a leaf doesn't list its own credential's type")
+    }
+    for e in l.extensions {
+        if not is_default_extension(e.kind) and not l.capabilities.extensions.contains(e.kind) {
+            fail MlsError.Invalid("a leaf has extension {e.kind}, which it doesn't list")
+        }
+    }
+}
+
+// What a leaf must be in this group: supporting the group's required capabilities and every
+// member's credential type, of a type every member supports.
+fn check_leaf_in(suite: CipherSuite, l: LeafNode, group_id: List<u8>, index: u32, extensions: List<Extension>, tree: Tree) ! MlsError {
+    try check_leaf_alone(suite, l, group_id, index)
+    if let required = find_extension(extensions, 3) {
+        var r = Reader.new(required)
+        let ext = try r.u16s()
+        let props = try r.u16s()
+        let creds = try r.u16s()
+        try r.done()
+        for t in ext {
+            if not is_default_extension(t) and not l.capabilities.extensions.contains(t) {
+                fail MlsError.Invalid("a leaf doesn't support required extension {t}")
+            }
+        }
+        for t in props {
+            if t > 7 and not l.capabilities.proposals.contains(t) {
+                fail MlsError.Invalid("a leaf doesn't support required proposal {t}")
+            }
+        }
+        for t in creds {
+            if not l.capabilities.credentials.contains(t) {
+                fail MlsError.Invalid("a leaf doesn't support required credential {t}")
+            }
+        }
+    }
+    for i in 0usize..tree.leaves() {
+        if u32.wrap(i) == index {
+            continue
+        }
+        if let other = tree.leaf(u32.wrap(i)) {
+            if not other.capabilities.credentials.contains(l.credential.kind) or not l.capabilities.credentials.contains(other.credential.kind) {
+                fail invalid("two members don't support each other's credential types")
+            }
+        }
+    }
+}
+
+// --- TreeKEM (RFC 9420 7.4 to 7.6) ----------------------------------------------------------------
+
+// What a committer's UpdatePath gives it: the path, its filtered direct path, the path secret of
+// each node on it, the commit secret, and the private keys of its new leaf and nodes.
+struct SentPath {
+    path: UpdatePath,
+    fdp: List<usize>,
+    secrets: List<List<u8>>,
+    commit_secret: List<u8>,
+    keys: List<NodeKey>,
+}
+
+// The private key for a node, from `keys`, if it's still the node's.
+fn key_for(keys: List<NodeKey>, tree: Tree, node: usize) -> List<u8>? {
+    for k in keys {
+        if k.node == node and node < tree.nodes.len() and tree.encryption_key(node) == k.public {
+            return some(k.private.copy())
+        }
+    }
+    return none
+}
+
+// A new UpdatePath from leaf `me` of the tree, which has its proposals applied: new keys for its
+// leaf and filtered direct path, merged into the tree with their parent hashes, a re-signed leaf,
+// and each path secret sealed to the resolution of the node's child off the path, but for the
+// leaves in `added`. `context` is the provisional group context, whose tree hash this sets.
+fn send_path(suite: CipherSuite, tree: mut Tree, me: u32, signer: SignatureKey, context: GroupContext, added: List<usize>) -> SentPath ! MlsError {
+    let fdp = tree.filtered_direct_path(me)
+    let leaf_secret = random_bytes(suite.hash_len())
+    let leaf_pair = suite.hpke().derive_key(suite.derive_secret(leaf_secret, "node"))
+    var secret = suite.derive_secret(leaf_secret, "path")
+    var publics: List<List<u8>> = []
+    var keys: List<NodeKey> = []
+    var secrets: List<List<u8>> = []
+    for x in fdp {
+        let pair = suite.hpke().derive_key(suite.derive_secret(secret, "node"))
+        publics.push(pair.public_key().bytes())
+        keys.push(NodeKey { node: x, private: pair.bytes(), public: pair.public_key().bytes() })
+        secrets.push(secret.copy())
+        secret = suite.derive_secret(secret, "path")
+    }
+    let commit_secret = if fdp.is_empty() { suite.derive_secret(leaf_secret, "path") } else { secret }
+    let ph = tree.merge_path(suite, me, fdp, publics.copy())
+    var leaf = tree.leaf(me) ?? panic("a commit from a blank leaf")
+    leaf.encryption_key = leaf_pair.public_key().bytes()
+    leaf.source = SOURCE_COMMIT
+    leaf.parent_hash = ph
+    leaf.not_before = 0
+    leaf.not_after = 0
+    leaf.signature = suite.sign_with_label(signer, "LeafNodeTBS", leaf_tbs(leaf, context.group_id, me))
+    tree.nodes[2 * usize(me)] = some(Node.Leaf(leaf.copy()))
+    keys.push(NodeKey { node: 2 * usize(me), private: leaf_pair.bytes(), public: leaf_pair.public_key().bytes() })
+    var provisional = context.copy()
+    provisional.tree_hash = tree.root_hash(suite)
+    let ctx = context_bytes(provisional)
+    var nodes: List<PathNode> = []
+    for k in 0usize..fdp.len() {
+        var sealed: List<HpkeCiphertext> = []
+        for r in tree.resolution(sibling_toward(fdp[k], 2 * usize(me))) {
+            if added.contains(r) {
+                continue
+            }
+            let (kem_output, ciphertext) = try suite.encrypt_with_label(tree.encryption_key(r), "UpdatePathNode", ctx.copy(), secrets[k].copy())
+            sealed.push(HpkeCiphertext { kem_output: kem_output, ciphertext: ciphertext })
+        }
+        nodes.push(PathNode { encryption_key: publics[k].copy(), secrets: sealed })
+    }
+    return SentPath { path: UpdatePath { leaf: leaf, nodes: nodes }, fdp: fdp, secrets: secrets, commit_secret: commit_secret, keys: keys }
+}
+
+// Another member's UpdatePath, checked and merged into the tree, which has the commit's
+// proposals applied, and the path secret decrypted with a key in `keys` for the node above leaf
+// `me` (RFC 9420 7.5). The commit secret, the keys with those of the new nodes added, and the
+// path secret this member decrypted.
+fn receive_path(
+    suite: CipherSuite,
+    tree: mut Tree,
+    sender: u32,
+    path: UpdatePath,
+    me: u32,
+    keys: List<NodeKey>,
+    context: GroupContext,
+    added: List<usize>,
+) -> (List<u8>, List<NodeKey>, List<u8>) ! MlsError {
+    let fdp = tree.filtered_direct_path(sender)
+    if path.nodes.len() != fdp.len() {
+        fail invalid("an UpdatePath's length isn't the committer's filtered direct path's")
+    }
+    var resolutions: List<List<usize>> = []
+    for k in 0usize..fdp.len() {
+        let res = tree.resolution(sibling_toward(fdp[k], 2 * usize(sender))).filter(|r| not added.contains(r))
+        if path.nodes[k].secrets.len() != res.len() {
+            fail invalid("an UpdatePath node has the wrong number of encrypted path secrets")
+        }
+        resolutions.push(res)
+    }
+    let old = tree.leaf(sender) else {
+        fail invalid("a commit from a blank leaf")
+    }
+    if path.leaf.source != SOURCE_COMMIT {
+        fail invalid("an UpdatePath's leaf isn't from a commit")
+    }
+    if path.leaf.encryption_key == old.encryption_key {
+        fail invalid("an UpdatePath keeps the committer's encryption key")
+    }
+    try check_leaf_in(suite, path.leaf, context.group_id, sender, context.extensions, tree)
+    let publics = path.nodes.map(|n| n.encryption_key.copy())
+    let ph = tree.merge_path(suite, sender, fdp, publics)
+    if path.leaf.parent_hash != ph {
+        fail invalid("an UpdatePath's leaf has the wrong parent hash")
+    }
+    tree.nodes[2 * usize(sender)] = some(Node.Leaf(path.leaf.copy()))
+    if not tree.keys_unique() {
+        fail invalid("an UpdatePath's keys are in the tree already")
+    }
+    var provisional = context.copy()
+    provisional.tree_hash = tree.root_hash(suite)
+    let ctx = context_bytes(provisional)
+    let ca = common_ancestor(2 * usize(me), 2 * usize(sender))
+    let k = fdp.position(|x| x == ca) else {
+        fail invalid("the UpdatePath leaves out this member's common ancestor with the committer")
+    }
+    var secret: List<u8>? = none
+    for j in 0usize..resolutions[k].len() {
+        // The tree's nodes off the committer's path are as they were, so the keys still fit.
+        if let private = key_for(keys, tree, resolutions[k][j]) {
+            let s = path.nodes[k].secrets[j].copy()
+            secret = suite.decrypt_with_label(private, "UpdatePathNode", ctx.copy(), s.kem_output, s.ciphertext)
+            if secret == none {
+                fail invalid("this member's path secret doesn't open")
+            }
+            break
+        }
+    }
+    let first = secret else {
+        fail invalid("this member holds no key for the UpdatePath's node above it")
+    }
+    var out = keys.copy()
+    var ps = first.copy()
+    for m in k..fdp.len() {
+        let pair = suite.hpke().derive_key(suite.derive_secret(ps, "node"))
+        if pair.public_key().bytes() != path.nodes[m].encryption_key {
+            fail invalid("a path secret doesn't give the UpdatePath's key")
+        }
+        out.push(NodeKey { node: fdp[m], private: pair.bytes(), public: pair.public_key().bytes() })
+        ps = suite.derive_secret(ps, "path")
+    }
+    return (ps, out, first)
+}
+
+// --- Groups ---------------------------------------------------------------------------------------
+
+// A private key this member holds for a node of the tree, with its public key, so it can be
+// dropped when the node changes.
+struct NodeKey {
+    node: usize,
+    private: List<u8>,
+    public: List<u8>,
+}
+
+struct CachedProposal {
+    reference: List<u8>,
+    proposal: Proposal,
+    sender: MlsSender,
+}
+
+/// A member of a group, as its leaf in the ratchet tree describes it.
+pub struct Member {
+    /// Its leaf index.
+    pub index: u32,
+    pub credential: Credential,
+    /// The public key it signs with.
+    pub signature_key: List<u8>,
+    /// Its leaf's HPKE public key.
+    pub encryption_key: List<u8>,
+}
+
+/// What a proposal does, as `Received.Proposal` and `CommitInfo` give it.
+pub enum ProposalKind {
+    /// Adds the member whose key package this is, with its credential and signature key.
+    Add { key_package: List<u8>, credential: Credential, signature_key: List<u8> }
+    /// Updates the leaf of the member at this index.
+    Update(u32)
+    /// Removes the member at this index.
+    Remove(u32)
+    /// Injects a pre-shared key.
+    PreSharedKey
+    /// Asks to reinitialize the group.
+    ReInit
+    /// Starts an external commit.
+    ExternalInit
+    /// Replaces the group's extensions.
+    GroupContextExtensions
+}
+
+/// A commit that was applied: who made it, what it did, and the epoch it began.
+pub struct CommitInfo {
+    /// The committer's leaf index.
+    pub sender: u32,
+    /// The epoch the commit began.
+    pub epoch: u64,
+    /// The proposals it covered by reference, as their ProposalRefs, in its order.
+    pub references: List<List<u8>>,
+    /// Every proposal it covered, by reference or inline, in its order.
+    pub proposals: List<ProposalKind>,
+    /// How many it carried inline.
+    pub inline: usize,
+    /// The leaves members were added at, in order.
+    pub added: List<u32>,
+    /// The leaves members were removed from.
+    pub removed: List<u32>,
+    /// Whether it carried an UpdatePath.
+    pub path: bool,
+    /// Whether it removed this member, whose group can no longer be used.
+    pub removed_me: bool,
+}
+
+/// What `Group.process` found in a message.
+pub enum Received {
+    /// A proposal, now cached for a commit to cover by its reference.
+    Proposal { reference: List<u8>, sender: MlsSender, kind: ProposalKind }
+    /// A commit, now applied: the group is in its epoch.
+    Commit(CommitInfo)
+    /// Application data from a member.
+    Application { sender: u32, data: List<u8>, authenticated_data: List<u8> }
+}
+
+/// A commit this member made: the message to send, the Welcome for those it adds, and the group
+/// as it will be once the commit is accepted.
+pub struct CommitOutput {
+    /// The Commit as an MLSMessage.
+    pub message: List<u8>,
+    /// The Welcome, bare, for the members it adds, or empty if it adds none.
+    pub welcome: List<u8>,
+    /// The group in the commit's epoch. A member can't process its own commit, so when the
+    /// delivery service accepts it, this is the group to go on with.
+    pub group: Group,
+}
+
+/// A client's view of an MLS group in its current epoch: the ratchet tree, the group context, the
+/// epoch's secrets and the keys this member holds.
+pub struct Group {
+    cs: CipherSuite,
+    tree: Tree,
+    context: GroupContext,
+    interim: List<u8>,
+    confirmation_tag: List<u8>,
+    leaf_index: u32,
+    signer: SignatureKey,
+    keys: List<NodeKey>,
+    secrets: EpochSecrets,
+    secret_tree: SecretTree,
+    proposals: List<CachedProposal>,
+    psks: List<(List<u8>, List<u8>)>,
+    resumption: List<(u64, List<u8>)>,
+    active: bool,
+}
+
+// How many epochs' resumption PSKs a group keeps.
+const RESUMPTION_KEPT: usize = 32
+
+impl Group {
+    /// A new group of one member, the bundle's, in epoch 0, with these extensions, such as an
+    /// external_senders one. The bundle's leaf and encryption key are the member's; its init key
+    /// isn't used, so the bundle's key package can still join another group.
+    pub fn create(group_id: List<u8>, bundle: KeyPackageBundle, extensions: List<Extension> = []) -> Group {
+        let suite = bundle.cs
+        let tree = Tree { nodes: [some(Node.Leaf(bundle.package.leaf.copy()))] }
+        var context = GroupContext {
+            version: 1,
+            suite: suite.id(),
+            group_id: group_id.copy(),
+            epoch: 0,
+            tree_hash: [],
+            confirmed_transcript_hash: [],
+            extensions: extensions.copy(),
+        }
+        context.tree_hash = tree.root_hash(suite)
+        let ctx = context_bytes(context)
+        let secrets = epoch_secrets(suite, random_bytes(suite.hash_len()), [0; suite.hash_len()], ctx)
+        let tag = suite.mac(secrets.confirmation, [])
+        let leaf_public = bundle.package.leaf.encryption_key.copy()
+        let resumption = secrets.resumption.copy()
+        return Group {
+            cs: suite,
+            tree: tree,
+            context: context,
+            interim: interim_hash(suite, [], tag.copy()),
+            confirmation_tag: tag,
+            leaf_index: 0,
+            signer: bundle.signer.copy(),
+            keys: [NodeKey { node: 0, private: bundle.leaf_secret.copy(), public: leaf_public }],
+            secret_tree: SecretTree.new(suite, secrets.encryption, 1),
+            secrets: secrets,
+            proposals: [],
+            psks: [],
+            resumption: [(0, resumption)],
+            active: true,
+        }
+    }
+
+    /// The group a Welcome adds the bundle's key package to (RFC 9420 12.4.3.1). The Welcome is
+    /// bare, as DAVE sends it, or an MLSMessage. The ratchet tree comes from its GroupInfo's
+    /// ratchet_tree extension, or from `ratchet_tree` where it has none. `psks` are the external
+    /// pre-shared keys, id and secret, it may name. Everything is checked: the GroupInfo's
+    /// signature, the tree's hash, its parent hashes and every leaf, the keys a path secret gives,
+    /// and the confirmation tag.
+    pub fn join(welcome: List<u8>, bundle: KeyPackageBundle, ratchet_tree: List<u8> = [], psks: List<(List<u8>, List<u8>)> = []) -> Group ! MlsError {
+        let suite = bundle.cs
+        let (gs, info, psk) = try open_welcome(suite, welcome, bundle.reference(), bundle.init_secret, psks)
+        let tree_bytes = find_extension(info.extensions, 2) ?? ratchet_tree.copy()
+        if tree_bytes.is_empty() {
+            fail invalid("the Welcome has no ratchet tree, and none was given")
+        }
+        let tree = try read_tree(tree_bytes)
+        if tree.root_hash(suite) != info.context.tree_hash {
+            fail invalid("the ratchet tree's hash isn't the GroupInfo's")
+        }
+        try check_tree(suite, tree, info.context.group_id, info.context.extensions)
+        let signer_leaf = tree.leaf(info.signer) else {
+            fail invalid("the GroupInfo's signer isn't a member")
+        }
+        if not suite.verify_with_label(signer_leaf.signature_key, "GroupInfoTBS", group_info_tbs(info), info.signature) {
+            fail invalid("the GroupInfo's signature doesn't verify")
+        }
+        // This member's leaf: the one that's the key package's.
+        var mine = key_package_bytes(bundle.package)
+        mine.truncate(0)
+        put_leaf(mut mine, bundle.package.leaf)
+        var found_at: u32? = none
+        for i in 0usize..tree.leaves() {
+            if let l = tree.leaf(u32.wrap(i)) {
+                var b: List<u8> = []
+                put_leaf(mut b, l)
+                if b == mine {
+                    found_at = some(u32.wrap(i))
+                }
+            }
+        }
+        let me = found_at else {
+            fail invalid("the ratchet tree has no leaf for this key package")
+        }
+        var keys: List<NodeKey> = [NodeKey { node: 2 * usize(me), private: bundle.leaf_secret.copy(), public: bundle.package.leaf.encryption_key.copy() }]
+        if let ps = gs.path_secret {
+            let path = tree.filtered_direct_path(info.signer)
+            let ca = common_ancestor(2 * usize(me), 2 * usize(info.signer))
+            let start = path.position(|x| x == ca) else {
+                fail invalid("the Welcome's path secret is for a node not on the committer's path")
+            }
+            var secret = ps.copy()
+            for k in start..path.len() {
+                let pair = suite.hpke().derive_key(suite.derive_secret(secret, "node"))
+                if pair.public_key().bytes() != tree.encryption_key(path[k]) {
+                    fail invalid("the Welcome's path secret doesn't give the tree's keys")
+                }
+                keys.push(NodeKey { node: path[k], private: pair.bytes(), public: pair.public_key().bytes() })
+                secret = suite.derive_secret(secret, "path")
+            }
+        }
+        let ctx = context_bytes(info.context)
+        let secrets = epoch_secrets(suite, gs.joiner_secret, psk, ctx)
+        if not compare_digest(suite.mac(secrets.confirmation, info.context.confirmed_transcript_hash), info.confirmation_tag) {
+            fail invalid("the GroupInfo's confirmation tag doesn't check out")
+        }
+        let leaves = tree.leaves()
+        let resumption = secrets.resumption.copy()
+        return Group {
+            cs: suite,
+            tree: tree,
+            context: info.context.copy(),
+            interim: interim_hash(suite, info.context.confirmed_transcript_hash, info.confirmation_tag),
+            confirmation_tag: info.confirmation_tag.copy(),
+            leaf_index: me,
+            signer: bundle.signer.copy(),
+            keys: keys,
+            secret_tree: SecretTree.new(suite, secrets.encryption, leaves),
+            secrets: secrets,
+            proposals: [],
+            psks: psks.copy(),
+            resumption: [(info.context.epoch, resumption)],
+            active: true,
+        }
+    }
+
+    /// The group's cipher suite.
+    pub fn suite(self) -> CipherSuite {
+        return self.cs
+    }
+
+    /// The group's ID.
+    pub fn group_id(self) -> List<u8> {
+        return self.context.group_id.copy()
+    }
+
+    /// The current epoch, from 0 at creation.
+    pub fn epoch(self) -> u64 {
+        return self.context.epoch
+    }
+
+    /// This member's leaf index.
+    pub fn own_index(self) -> u32 {
+        return self.leaf_index
+    }
+
+    /// Whether the group can still be used: `false` once a commit removed this member.
+    pub fn is_active(self) -> bool {
+        return self.active
+    }
+
+    /// The epoch authenticator (RFC 9420 8.7), the same for every member in this epoch, which
+    /// they can compare out of band. DAVE shows it as a code of 30 digits.
+    pub fn epoch_authenticator(self) -> List<u8> {
+        return self.secrets.authenticator.copy()
+    }
+
+    /// MLS-Exporter (RFC 9420 8.5): `len` bytes for `label` and `context` from this epoch's
+    /// exporter secret, the same for every member. DAVE's sender keys are
+    /// `export_secret("Discord Secure Frames v0", user ID little-endian, 16)`.
+    pub fn export_secret(self, label: String, context: List<u8>, len: usize) -> List<u8> {
+        let suite = self.cs
+        return suite.expand_with_label(suite.derive_secret(self.secrets.exporter, label), "exported", suite.hash(context), len)
+    }
+
+    /// The group context's extensions.
+    pub fn extensions(self) -> List<Extension> {
+        return self.context.extensions.copy()
+    }
+
+    /// The senders the group's external_senders extension lets propose, or none.
+    pub fn external_senders(self) -> List<ExternalSender> {
+        let data = find_extension(self.context.extensions, 5) else return []
+        return match read_external_senders(data) {
+            ok(list) => list,
+            err(_) => [],
+        }
+    }
+
+    /// The members, in order of their leaves.
+    pub fn members(self) -> List<Member> {
+        var out: List<Member> = []
+        for i in 0usize..self.tree.leaves() {
+            if let m = self.member(u32.wrap(i)) {
+                out.push(m)
+            }
+        }
+        return out
+    }
+
+    /// The member at leaf `index`, or `none` if the leaf is blank.
+    pub fn member(self, index: u32) -> Member? {
+        let l = self.tree.leaf(index) else return none
+        return some(Member { index: index, credential: l.credential.copy(), signature_key: l.signature_key.copy(), encryption_key: l.encryption_key.copy() })
+    }
+
+    /// The ratchet tree, as a ratchet_tree extension holds it.
+    pub fn ratchet_tree(self) -> List<u8> {
+        return self.tree.encode()
+    }
+
+    /// The tree hash in the group context.
+    pub fn tree_hash(self) -> List<u8> {
+        return self.context.tree_hash.copy()
+    }
+
+    /// The ProposalRefs of the proposals cached this epoch, in the order they came.
+    pub fn pending_proposals(self) -> List<List<u8>> {
+        return self.proposals.map(|p| p.reference.copy())
+    }
+
+    /// Forgets a cached proposal, as DAVE's gateway revokes them. Whether it was cached.
+    pub fn forget_proposal(mut self, reference: List<u8>) -> bool {
+        let at = self.proposals.position(|p| p.reference == reference) else return false
+        _ = self.proposals.remove(at)
+        return true
+    }
+
+    /// Forgets every cached proposal.
+    pub fn forget_proposals(mut self) {
+        self.proposals.clear()
+    }
+
+    /// Adds an external pre-shared key that commits and Welcomes can name by `id`.
+    pub fn add_psk(mut self, id: List<u8>, secret: List<u8>) {
+        self.psks.push((id.copy(), secret.copy()))
+    }
+
+    /// A GroupInfo for this epoch as an MLSMessage, signed by this member, with the ratchet tree in
+    /// it unless `inline_tree` is false.
+    pub fn group_info(self, inline_tree: bool = true) -> List<u8> {
+        return message_bytes(Message.Info(self.make_group_info(inline_tree)))
+    }
+
+    /// Takes a Proposal, Commit or application message for the group, an MLSMessage, public or
+    /// private. A proposal is checked and cached for a commit to cover, and a commit is checked
+    /// and applied, moving the group to its epoch; if either fails, the group is as it was. A
+    /// member can't process a commit it made: it goes on with `CommitOutput.group` instead.
+    pub fn process(mut self, message: List<u8>) -> Received ! MlsError {
+        if not self.active {
+            fail invalid("this member was removed from the group")
+        }
+        let m = try read_message(message)
+        let a = try self.unprotect(m)
+        match a.content.content {
+            App(data) => {
+                let Member(sender) = a.content.sender else {
+                    fail invalid("application data from a non-member")
+                }
+                if a.wire_format != WIRE_PRIVATE {
+                    fail invalid("application data in a PublicMessage")
+                }
+                return Received.Application { sender: sender, data: data.copy(), authenticated_data: a.content.authenticated_data.copy() }
+            }
+            Prop(p) => {
+                try self.check_proposal_sender(p, a.content.sender)
+                let reference = self.cs.ref_hash("MLS 1.0 Proposal Reference", authenticated_bytes(a))
+                if self.proposals.any(|c| c.reference == reference) {
+                    fail invalid("a proposal that's cached already")
+                }
+                let kind = proposal_kind(p, a.content.sender)
+                self.proposals.push(CachedProposal { reference: reference.copy(), proposal: p.copy(), sender: a.content.sender })
+                return Received.Proposal { reference: reference, sender: a.content.sender, kind: kind }
+            }
+            Com(c) => {
+                let (next, info) = try self.apply_commit(a, c)
+                self.take(next)
+                return Received.Commit(info)
+            }
+        }
+    }
+
+    /// A proposal to add the member whose key package this is, bare or as an MLSMessage, signed by
+    /// this member as a PublicMessage, and cached here too.
+    pub fn propose_add(mut self, key_package: List<u8>) -> List<u8> ! MlsError {
+        let k = try read_key_package_bytes(key_package)
+        try check_key_package(self.cs, k)
+        return try self.propose(Proposal.Add(k))
+    }
+
+    /// A proposal to remove the member at leaf `index`, as `propose_add` makes one.
+    pub fn propose_remove(mut self, index: u32) -> List<u8> ! MlsError {
+        if self.tree.leaf(index) == none {
+            fail MlsError.Invalid("no member at leaf {index}")
+        }
+        return try self.propose(Proposal.Remove(index))
+    }
+
+    fn propose(mut self, p: own Proposal) -> List<u8> ! MlsError {
+        if not self.active {
+            fail invalid("this member was removed from the group")
+        }
+        let framed = FramedContent {
+            group_id: self.context.group_id.copy(),
+            epoch: self.context.epoch,
+            sender: MlsSender.Member(self.leaf_index),
+            authenticated_data: [],
+            content: Content.Prop(p.copy()),
+        }
+        let a = self.sign(WIRE_PUBLIC, framed, [])
+        let reference = self.cs.ref_hash("MLS 1.0 Proposal Reference", authenticated_bytes(a))
+        self.proposals.push(CachedProposal { reference: reference, proposal: p, sender: MlsSender.Member(self.leaf_index) })
+        return message_bytes(Message.Public(self.public_message(a, self.secrets.membership)))
+    }
+
+    /// Application data sealed for the group as a PrivateMessage, with the next key of this
+    /// member's application ratchet, padded with `padding` zeros.
+    pub fn encrypt(mut self, data: List<u8>, authenticated_data: List<u8> = [], padding: usize = 0) -> List<u8> ! MlsError {
+        if not self.active {
+            fail invalid("this member was removed from the group")
+        }
+        if not self.proposals.is_empty() {
+            fail invalid("a member that has proposals must commit them before sending application data")
+        }
+        let framed = FramedContent {
+            group_id: self.context.group_id.copy(),
+            epoch: self.context.epoch,
+            sender: MlsSender.Member(self.leaf_index),
+            authenticated_data: authenticated_data.copy(),
+            content: Content.App(data.copy()),
+        }
+        let a = self.sign(WIRE_PRIVATE, framed, [])
+        return message_bytes(Message.Private(self.protect(a, padding)))
+    }
+
+    /// A Commit of every proposal cached this epoch, by reference, and of Adds of `adds`, key
+    /// packages bare or as MLSMessages, and Removes of the leaves in `removes`, inline. It has an
+    /// UpdatePath when a proposal needs one, when there are none, or with `force_path`. The
+    /// Welcome holds the ratchet tree unless `inline_tree` is false, and the Commit is a
+    /// PublicMessage, as DAVE wants, unless `private` is true. The group doesn't change: its
+    /// next epoch is `CommitOutput.group`.
+    pub fn commit(
+        self,
+        adds: List<List<u8>> = [],
+        removes: List<u32> = [],
+        force_path: bool = false,
+        inline_tree: bool = true,
+        private: bool = false,
+    ) -> CommitOutput ! MlsError {
+        if not self.active {
+            fail invalid("this member was removed from the group")
+        }
+        let suite = self.cs
+        var list: List<ProposalOrRef> = []
+        var resolved: List<(Proposal, MlsSender)> = []
+        for c in self.proposals {
+            list.push(ProposalOrRef.Ref(c.reference.copy()))
+            resolved.push((c.proposal.copy(), c.sender))
+        }
+        for kp in adds {
+            let k = try read_key_package_bytes(kp)
+            list.push(ProposalOrRef.Inline(Proposal.Add(k.copy())))
+            resolved.push((Proposal.Add(k), MlsSender.Member(self.leaf_index)))
+        }
+        for i in removes {
+            list.push(ProposalOrRef.Inline(Proposal.Remove(i)))
+            resolved.push((Proposal.Remove(i), MlsSender.Member(self.leaf_index)))
+        }
+        var tree = self.tree.copy()
+        var extensions = self.context.extensions.copy()
+        let applied = try self.apply_proposals(mut tree, mut extensions, resolved, self.leaf_index)
+        let values = try self.psk_values(applied.psks)
+        let psk = psk_secret(suite, applied.psks, values)
+        var path: UpdatePath? = none
+        var path_secrets: List<List<u8>> = []
+        var fdp: List<usize> = []
+        var commit_secret: List<u8> = [0; suite.hash_len()]
+        var keys: List<NodeKey> = []
+        if force_path or applied.path_required or list.is_empty() {
+            var provisional = self.context.copy()
+            provisional.epoch += 1
+            provisional.extensions = extensions.copy()
+            let added_nodes = applied.added.map(|a| 2 * usize(a.0))
+            let sent = try send_path(suite, mut tree, self.leaf_index, self.signer, provisional, added_nodes)
+            fdp = sent.fdp
+            path_secrets = sent.secrets
+            commit_secret = sent.commit_secret
+            keys = sent.keys
+            path = some(sent.path)
+        }
+        let has_path = path != none
+        let framed = FramedContent {
+            group_id: self.context.group_id.copy(),
+            epoch: self.context.epoch,
+            sender: MlsSender.Member(self.leaf_index),
+            authenticated_data: [],
+            content: Content.Com(Commit { proposals: list, path: path }),
+        }
+        let wire = if private { WIRE_PRIVATE } else { WIRE_PUBLIC }
+        var a = self.sign(wire, framed, [])
+        var context = self.context.copy()
+        context.epoch += 1
+        context.tree_hash = tree.root_hash(suite)
+        context.extensions = extensions
+        context.confirmed_transcript_hash = confirmed_hash(suite, self.interim, a)
+        let ctx = context_bytes(context)
+        let joiner = joiner_secret(suite, self.secrets.init, commit_secret, ctx.copy())
+        let secrets = epoch_secrets(suite, joiner, psk.copy(), ctx)
+        a.confirmation_tag = suite.mac(secrets.confirmation, context.confirmed_transcript_hash)
+        var me = self.copy()
+        let message = if private {
+            message_bytes(Message.Private(me.protect(a.copy(), 0)))
+        } else {
+            message_bytes(Message.Public(self.public_message(a.copy(), self.secrets.membership)))
+        }
+        // The group in the new epoch.
+        var next = self.copy()
+        next.tree = tree
+        next.interim = interim_hash(suite, context.confirmed_transcript_hash, a.confirmation_tag)
+        next.confirmation_tag = a.confirmation_tag.copy()
+        next.context = context
+        if has_path {
+            next.keys = keys
+        }
+        next.secret_tree = SecretTree.new(suite, secrets.encryption, next.tree.leaves())
+        next.secrets = secrets
+        next.proposals = []
+        next.remember_resumption()
+        next.prune_keys()
+        // The Welcome, for the members it adds.
+        var welcome: List<u8> = []
+        if not applied.added.is_empty() {
+            let info = next.make_group_info(inline_tree)
+            let (key, nonce) = welcome_key(suite, next.secrets.welcome)
+            let sealed_info = suite.seal(key, nonce, group_info_bytes(info), [])
+            var entries: List<EncryptedGroupSecrets> = []
+            for (index, kp) in applied.added {
+                var path_secret: List<u8>? = none
+                if has_path {
+                    let ca = common_ancestor(2 * usize(self.leaf_index), 2 * usize(index))
+                    if let k = fdp.position(|x| x == ca) {
+                        path_secret = some(path_secrets[k].copy())
+                    }
+                }
+                let gs = GroupSecrets { joiner_secret: next.secrets.joiner.copy(), path_secret: path_secret, psks: applied.psks.copy() }
+                let (kem_output, ciphertext) = try suite.encrypt_with_label(kp.init_key, "Welcome", sealed_info.copy(), group_secrets_bytes(gs))
+                entries.push(EncryptedGroupSecrets {
+                    new_member: suite.ref_hash("MLS 1.0 KeyPackage Reference", key_package_bytes(kp)),
+                    secrets: HpkeCiphertext { kem_output: kem_output, ciphertext: ciphertext },
+                })
+            }
+            welcome = welcome_bytes(Welcome { suite: suite.id(), secrets: entries, encrypted_group_info: sealed_info })
+        }
+        return CommitOutput { message: message, welcome: welcome, group: next }
+    }
+
+    // --- Inside ---------------------------------------------------------------------------------
+
+    fn take(mut self, next: own Group) {
+        self.tree = next.tree
+        self.context = next.context
+        self.interim = next.interim
+        self.confirmation_tag = next.confirmation_tag
+        self.leaf_index = next.leaf_index
+        self.keys = next.keys
+        self.secrets = next.secrets
+        self.secret_tree = next.secret_tree
+        self.proposals = next.proposals
+        self.psks = next.psks
+        self.resumption = next.resumption
+        self.active = next.active
+    }
+
+    fn remember_resumption(mut self) {
+        self.resumption.push((self.context.epoch, self.secrets.resumption.copy()))
+        if self.resumption.len() > RESUMPTION_KEPT {
+            _ = self.resumption.remove(0)
+        }
+    }
+
+    // Drops the private keys of nodes that are blank now, or hold another key.
+    fn prune_keys(mut self) {
+        let tree = self.tree.copy()
+        self.keys.retain(|k| k.node < tree.nodes.len() and not tree.blank(k.node) and tree.encryption_key(k.node) == k.public)
+    }
+
+    fn make_group_info(self, inline_tree: bool) -> GroupInfo {
+        var extensions: List<Extension> = []
+        if inline_tree {
+            extensions.push(Extension { kind: 2, data: self.tree.encode() })
+        }
+        var info = GroupInfo {
+            context: self.context.copy(),
+            extensions: extensions,
+            confirmation_tag: self.confirmation_tag.copy(),
+            signer: self.leaf_index,
+            signature: [],
+        }
+        info.signature = self.cs.sign_with_label(self.signer, "GroupInfoTBS", group_info_tbs(info))
+        return info
+    }
+
+    // The content signed by this member, for the wire format, with an empty confirmation tag.
+    fn sign(self, wire: u16, framed: own FramedContent, tag: List<u8>) -> Authenticated {
+        let signature = self.cs.sign_with_label(self.signer, "FramedContentTBS", framed_tbs(wire, framed, context_bytes(self.context)))
+        return Authenticated { wire_format: wire, content: framed, signature: signature, confirmation_tag: tag.copy() }
+    }
+
+    fn membership_tag(self, a: Authenticated, key: List<u8>) -> List<u8> {
+        var tbm = framed_tbs(WIRE_PUBLIC, a.content, context_bytes(self.context))
+        put_auth_data(mut tbm, a)
+        return self.cs.mac(key, tbm)
+    }
+
+    fn public_message(self, a: own Authenticated, membership: List<u8>) -> PublicMessage {
+        let tag = self.membership_tag(a, membership)
+        return PublicMessage { content: a.content, signature: a.signature, confirmation_tag: a.confirmation_tag, membership_tag: tag }
+    }
+
+    // A PrivateMessage of the content, with the next key of this member's handshake or
+    // application ratchet.
+    fn protect(mut self, a: own Authenticated, padding: usize) -> PrivateMessage {
+        let suite = self.cs
+        let kind = content_type(a.content.content)
+        var plain: List<u8> = []
+        put_content_body(mut plain, a.content.content)
+        put_auth_data(mut plain, a)
+        for _ in 0usize..padding {
+            plain.push(0)
+        }
+        var aad: List<u8> = []
+        put_opaque(mut aad, self.context.group_id)
+        put_u64(mut aad, self.context.epoch)
+        put_u8(mut aad, kind)
+        put_opaque(mut aad, a.content.authenticated_data)
+        let (generation, key, nonce) = self.secret_tree.next(self.leaf_index, kind != CONTENT_APPLICATION)
+        let guard = random_bytes(4)
+        var n = nonce.copy()
+        for i in 0usize..4 {
+            n[i] ^= guard[i]
+        }
+        let ciphertext = suite.seal(key, n, plain, aad)
+        var sender_data: List<u8> = []
+        put_u32(mut sender_data, self.leaf_index)
+        put_u32(mut sender_data, generation)
+        sender_data.extend(guard)
+        var sd_aad: List<u8> = []
+        put_opaque(mut sd_aad, self.context.group_id)
+        put_u64(mut sd_aad, self.context.epoch)
+        put_u8(mut sd_aad, kind)
+        let (sd_key, sd_nonce) = sender_data_key(suite, self.secrets.sender_data, ciphertext)
+        return PrivateMessage {
+            group_id: self.context.group_id.copy(),
+            epoch: self.context.epoch,
+            content_type: kind,
+            authenticated_data: a.content.authenticated_data.copy(),
+            encrypted_sender_data: suite.seal(sd_key, sd_nonce, sender_data, sd_aad),
+            ciphertext: ciphertext,
+        }
+    }
+
+    // The content of a public or private message, with its signature, and for a member's public
+    // message its membership tag, checked.
+    fn unprotect(mut self, m: own Message) -> Authenticated ! MlsError {
+        let suite = self.cs
+        match m {
+            Public(p) => {
+                if p.content.group_id != self.context.group_id {
+                    fail invalid("a message for another group")
+                }
+                if p.content.epoch != self.context.epoch {
+                    fail MlsError.Invalid("a message for epoch {p.content.epoch}, not {self.context.epoch}")
+                }
+                let a = Authenticated { wire_format: WIRE_PUBLIC, content: p.content, signature: p.signature, confirmation_tag: p.confirmation_tag }
+                let key = try self.sender_key(a)
+                match a.content.sender {
+                    Member(_) => {
+                        if not compare_digest(self.membership_tag(a, self.secrets.membership), p.membership_tag) {
+                            fail invalid("a message's membership tag doesn't check out")
+                        }
+                    }
+                    _ => {}
+                }
+                if not suite.verify_with_label(key, "FramedContentTBS", framed_tbs(WIRE_PUBLIC, a.content, context_bytes(self.context)), a.signature) {
+                    fail invalid("a message's signature doesn't verify")
+                }
+                return a
+            }
+            Private(p) => {
+                if p.group_id != self.context.group_id {
+                    fail invalid("a message for another group")
+                }
+                if p.epoch != self.context.epoch {
+                    fail MlsError.Invalid("a message for epoch {p.epoch}, not {self.context.epoch}")
+                }
+                var sd_aad: List<u8> = []
+                put_opaque(mut sd_aad, p.group_id)
+                put_u64(mut sd_aad, p.epoch)
+                put_u8(mut sd_aad, p.content_type)
+                let (sd_key, sd_nonce) = sender_data_key(suite, self.secrets.sender_data, p.ciphertext)
+                let sender_data = suite.open(sd_key, sd_nonce, p.encrypted_sender_data, sd_aad) else {
+                    fail invalid("a PrivateMessage's sender data doesn't open")
+                }
+                var sr = Reader.new(sender_data)
+                let leaf = try sr.u32()
+                let generation = try sr.u32()
+                let guard = try sr.fixed(4)
+                try sr.done()
+                if self.tree.leaf(leaf) == none {
+                    fail invalid("a PrivateMessage from a blank leaf")
+                }
+                let (key, nonce) = self.secret_tree.key(leaf, p.content_type != CONTENT_APPLICATION, generation) else {
+                    fail MlsError.Invalid("no key for generation {generation} of leaf {leaf}: used already, or too far ahead")
+                }
+                var n = nonce.copy()
+                for i in 0usize..4 {
+                    n[i] ^= guard[i]
+                }
+                var aad: List<u8> = []
+                put_opaque(mut aad, p.group_id)
+                put_u64(mut aad, p.epoch)
+                put_u8(mut aad, p.content_type)
+                put_opaque(mut aad, p.authenticated_data)
+                let plain = suite.open(key, n, p.ciphertext, aad) else {
+                    fail invalid("a PrivateMessage's content doesn't open")
+                }
+                var r = Reader.new(plain)
+                let content = try read_content_body(mut r, p.content_type)
+                let (signature, tag) = try read_auth_data(mut r, p.content_type)
+                while r.at < r.bytes.len() {
+                    if try r.u8() != 0 {
+                        fail malformed("a PrivateMessage's padding isn't all zeros")
+                    }
+                }
+                let framed = FramedContent {
+                    group_id: p.group_id,
+                    epoch: p.epoch,
+                    sender: MlsSender.Member(leaf),
+                    authenticated_data: p.authenticated_data,
+                    content: content,
+                }
+                let a = Authenticated { wire_format: WIRE_PRIVATE, content: framed, signature: signature, confirmation_tag: tag }
+                let skey = try self.sender_key(a)
+                if not suite.verify_with_label(skey, "FramedContentTBS", framed_tbs(WIRE_PRIVATE, a.content, context_bytes(self.context)), a.signature) {
+                    fail invalid("a message's signature doesn't verify")
+                }
+                return a
+            }
+            _ => fail invalid("not a PublicMessage or PrivateMessage"),
+        }
+    }
+
+    // The signature key the sender signs with (RFC 9420 6.1).
+    fn sender_key(self, a: Authenticated) -> List<u8> ! MlsError {
+        match a.content.sender {
+            Member(i) => {
+                let l = self.tree.leaf(i) else {
+                    fail MlsError.Invalid("a message from leaf {i}, which is blank")
+                }
+                return l.signature_key.copy()
+            }
+            External(i) => {
+                let Prop(_) = a.content.content else {
+                    fail invalid("an external sender's message that isn't a proposal")
+                }
+                let senders = self.external_senders()
+                if usize(i) >= senders.len() {
+                    fail MlsError.Invalid("a message from external sender {i}, which the group doesn't have")
+                }
+                return senders[usize(i)].signature_key.copy()
+            }
+            NewMemberProposal => {
+                let Prop(Add(k)) = a.content.content else {
+                    fail invalid("a new member's proposal that isn't an Add")
+                }
+                return k.leaf.signature_key.copy()
+            }
+            NewMemberCommit => fail MlsError.Unsupported("an external commit"),
+        }
+    }
+
+    // Which proposals each kind of sender may send (RFC 9420 12.1.8), and that the proposal is
+    // valid on its own.
+    fn check_proposal_sender(self, p: Proposal, sender: MlsSender) ! MlsError {
+        match sender {
+            External(_) => {
+                match p {
+                    Update(_) | ExternalInit(_) => fail invalid("an external sender may not send that proposal"),
+                    _ => {}
+                }
+            }
+            Member(i) => {
+                if let Update(l) = p {
+                    try self.check_update(l, i)
+                }
+            }
+            _ => {}
+        }
+        try self.check_proposal(p)
+    }
+
+    fn check_update(self, l: LeafNode, i: u32) ! MlsError {
+        if l.source != SOURCE_UPDATE {
+            fail invalid("an Update's leaf isn't from an update")
+        }
+        let old = self.tree.leaf(i) else {
+            fail invalid("an Update from a blank leaf")
+        }
+        if old.encryption_key == l.encryption_key {
+            fail invalid("an Update keeps the leaf's encryption key")
+        }
+        try check_leaf_in(self.cs, l, self.context.group_id, i, self.context.extensions, self.tree)
+    }
+
+    fn check_proposal(self, p: Proposal) ! MlsError {
+        match p {
+            Add(k) => try check_key_package(self.cs, k),
+            Remove(i) => {
+                if self.tree.leaf(i) == none {
+                    fail MlsError.Invalid("a Remove of leaf {i}, which is blank")
+                }
+            }
+            Psk(id) => {
+                if id.nonce.len() != self.cs.hash_len() {
+                    fail invalid("a pre-shared key's nonce isn't the hash's length")
+                }
+                if id.kind == 2 and id.usage != 1 {
+                    fail invalid("a resumption pre-shared key for reinit or branch outside one")
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The secret of each PSK, in order.
+    fn psk_values(self, ids: List<PskId>) -> List<List<u8>> ! MlsError {
+        var out: List<List<u8>> = []
+        for id in ids {
+            var value: List<u8>? = none
+            if id.kind == 1 {
+                for (pid, secret) in self.psks {
+                    if pid == id.id {
+                        value = some(secret.copy())
+                    }
+                }
+            } else if id.group_id == self.context.group_id {
+                for (epoch, secret) in self.resumption {
+                    if epoch == id.epoch {
+                        value = some(secret.copy())
+                    }
+                }
+            }
+            let have = value else {
+                fail MlsError.Unsupported("a pre-shared key it doesn't have")
+            }
+            out.push(have)
+        }
+        return out
+    }
+
+    // RFC 9420 12.2 and 12.3: checks the list, then applies it to the tree and extensions:
+    // extensions first, then updates, removes and adds, and gathers the PSKs.
+    fn apply_proposals(self, tree: mut Tree, extensions: mut List<Extension>, list: List<(Proposal, MlsSender)>, committer: u32) -> Applied ! MlsError {
+        var applied = Applied { added: [], removed: [], updated: [], psks: [], path_required: false }
+        var touched: List<u32> = []
+        var signers: List<List<u8>> = []
+        var gce = 0
+        for (p, sender) in list {
+            try self.check_proposal(p)
+            match p {
+                Update(_) => {
+                    let Member(i) = sender else {
+                        fail invalid("an Update from a non-member")
+                    }
+                    if i == committer {
+                        fail invalid("a commit covers the committer's own Update")
+                    }
+                    if touched.contains(i) {
+                        fail MlsError.Invalid("a commit updates or removes leaf {i} twice")
+                    }
+                    touched.push(i)
+                    applied.path_required = true
+                }
+                Remove(i) => {
+                    if i == committer {
+                        fail invalid("a commit removes its committer")
+                    }
+                    if touched.contains(i) {
+                        fail MlsError.Invalid("a commit updates or removes leaf {i} twice")
+                    }
+                    touched.push(i)
+                    applied.path_required = true
+                }
+                Add(k) => {
+                    if signers.contains(k.leaf.signature_key) {
+                        fail invalid("a commit adds the same signature key twice")
+                    }
+                    signers.push(k.leaf.signature_key.copy())
+                }
+                Psk(id) => {
+                    var b: List<u8> = []
+                    put_psk_id(mut b, id)
+                    for other in applied.psks {
+                        var c: List<u8> = []
+                        put_psk_id(mut c, other)
+                        if b == c {
+                            fail invalid("a commit names a pre-shared key twice")
+                        }
+                    }
+                    applied.psks.push(id.copy())
+                }
+                Extensions(_) => {
+                    gce += 1
+                    applied.path_required = true
+                }
+                ReInit { .. } => fail MlsError.Unsupported("a ReInit"),
+                ExternalInit(_) => fail invalid("an ExternalInit in a member's commit"),
+            }
+        }
+        if gce > 1 {
+            fail invalid("a commit has two GroupContextExtensions proposals")
+        }
+        for (p, _) in list {
+            if let Extensions(e) = p {
+                extensions = e.copy()
+            }
+        }
+        for (p, sender) in list {
+            if let Update(l) = p {
+                let Member(i) = sender else {
+                    fail invalid("an Update from a non-member")
+                }
+                tree.set_leaf(i, l.copy())
+                applied.updated.push(i)
+            }
+        }
+        for (p, _) in list {
+            if let Remove(i) = p {
+                if tree.leaf(i) == none {
+                    fail MlsError.Invalid("a Remove of leaf {i}, which is blank")
+                }
+                tree.remove(i)
+                applied.removed.push(i)
+            }
+        }
+        for (p, _) in list {
+            if let Add(k) = p {
+                for i in 0usize..tree.leaves() {
+                    if let l = tree.leaf(u32.wrap(i)) {
+                        if l.signature_key == k.leaf.signature_key {
+                            fail invalid("a commit adds a member whose signature key is in the group")
+                        }
+                    }
+                }
+                try check_leaf_in(self.cs, k.leaf, [], 0, extensions, tree)
+                let index = tree.add(k.leaf.copy())
+                applied.added.push((index, k.copy()))
+            }
+        }
+        if extensions != self.context.extensions {
+            for i in 0usize..tree.leaves() {
+                if let l = tree.leaf(u32.wrap(i)) {
+                    try check_leaf_in(self.cs, l, self.context.group_id, u32.wrap(i), extensions, tree)
+                }
+            }
+        }
+        if not tree.keys_unique() {
+            fail invalid("after the commit's proposals, two nodes share a key")
+        }
+        return applied
+    }
+
+    // Applies another member's commit to a copy of the group (RFC 9420 12.4.2).
+    fn apply_commit(self, a: Authenticated, c: Commit) -> (Group, CommitInfo) ! MlsError {
+        let suite = self.cs
+        let Member(committer) = a.content.sender else {
+            fail MlsError.Unsupported("a commit from a non-member, an external commit")
+        }
+        if committer == self.leaf_index {
+            fail invalid("a commit by this member, which goes on with CommitOutput.group instead")
+        }
+        var list: List<(Proposal, MlsSender)> = []
+        var references: List<List<u8>> = []
+        var inline = 0usize
+        for p in c.proposals {
+            match p {
+                Inline(x) => {
+                    match x {
+                        Add(_) | Remove(_) | Psk(_) | Extensions(_) | ReInit { .. } => {}
+                        _ => fail invalid("a commit carries an Update or ExternalInit inline"),
+                    }
+                    list.push((x.copy(), MlsSender.Member(committer)))
+                    inline += 1
+                }
+                Ref(reference) => {
+                    let at = self.proposals.position(|q| q.reference == reference) else {
+                        fail invalid("a commit covers a proposal this member doesn't have")
+                    }
+                    if references.contains(reference) {
+                        fail invalid("a commit covers a proposal twice")
+                    }
+                    references.push(reference.copy())
+                    list.push((self.proposals[at].proposal.copy(), self.proposals[at].sender))
+                }
+            }
+        }
+        var tree = self.tree.copy()
+        var extensions = self.context.extensions.copy()
+        let applied = try self.apply_proposals(mut tree, mut extensions, list, committer)
+        let info = CommitInfo {
+            sender: committer,
+            epoch: self.context.epoch + 1,
+            references: references,
+            proposals: list.map(|x| proposal_kind(x.0, x.1)),
+            inline: inline,
+            added: applied.added.map(|x| x.0),
+            removed: applied.removed.copy(),
+            path: c.path != none,
+            removed_me: applied.removed.contains(self.leaf_index),
+        }
+        if applied.updated.contains(self.leaf_index) {
+            fail MlsError.Unsupported("a commit of an Update of this member's leaf")
+        }
+        if (applied.path_required or c.proposals.is_empty()) and c.path == none {
+            fail invalid("a commit without the UpdatePath its proposals need")
+        }
+        let values = try self.psk_values(applied.psks)
+        let psk = psk_secret(suite, applied.psks, values)
+        if info.removed_me {
+            var gone = self.copy()
+            gone.active = false
+            return (gone, info)
+        }
+        var keys = self.keys.copy()
+        var commit_secret: List<u8> = [0; suite.hash_len()]
+        if let path = c.path {
+            var provisional = self.context.copy()
+            provisional.epoch += 1
+            provisional.extensions = extensions.copy()
+            let added_nodes = applied.added.map(|x| 2 * usize(x.0))
+            let (secret, new_keys, _) = try receive_path(suite, mut tree, committer, path, self.leaf_index, keys, provisional, added_nodes)
+            commit_secret = secret
+            keys = new_keys
+        }
+        var context = self.context.copy()
+        context.epoch += 1
+        context.tree_hash = tree.root_hash(suite)
+        context.extensions = extensions
+        context.confirmed_transcript_hash = confirmed_hash(suite, self.interim, a)
+        let ctx = context_bytes(context)
+        let joiner = joiner_secret(suite, self.secrets.init, commit_secret, ctx.copy())
+        let secrets = epoch_secrets(suite, joiner, psk, ctx)
+        if not compare_digest(suite.mac(secrets.confirmation, context.confirmed_transcript_hash), a.confirmation_tag) {
+            fail invalid("the commit's confirmation tag doesn't check out")
+        }
+        var next = self.copy()
+        next.tree = tree
+        next.interim = interim_hash(suite, context.confirmed_transcript_hash, a.confirmation_tag)
+        next.confirmation_tag = a.confirmation_tag.copy()
+        next.context = context
+        next.keys = keys
+        next.secret_tree = SecretTree.new(suite, secrets.encryption, next.tree.leaves())
+        next.secrets = secrets
+        next.proposals = []
+        next.remember_resumption()
+        next.prune_keys()
+        return (next, info)
+    }
+}
+
+struct Applied {
+    added: List<(u32, KeyPackage)>,
+    removed: List<u32>,
+    updated: List<u32>,
+    psks: List<PskId>,
+    path_required: bool,
+}
+
+fn proposal_kind(p: Proposal, sender: MlsSender) -> ProposalKind {
+    return match p {
+        Add(k) => ProposalKind.Add { key_package: key_package_bytes(k), credential: k.leaf.credential.copy(), signature_key: k.leaf.signature_key.copy() },
+        Update(_) => {
+            match sender {
+                Member(i) => ProposalKind.Update(i),
+                _ => ProposalKind.Update(u32.MAX),
+            }
+        }
+        Remove(i) => ProposalKind.Remove(i),
+        Psk(_) => ProposalKind.PreSharedKey,
+        ReInit { .. } => ProposalKind.ReInit,
+        ExternalInit(_) => ProposalKind.ExternalInit,
+        Extensions(_) => ProposalKind.GroupContextExtensions,
+    }
+}
+
+// A Welcome from its bytes, bare or in an MLSMessage.
+fn read_welcome_bytes(bytes: List<u8>) -> Welcome ! MlsError {
+    if bytes.len() >= 4 and bytes[..4] == [0, 1, 0, 3] {
+        return match try read_message(bytes) {
+            WelcomeMessage(w) => w,
+            _ => fail malformed("not a Welcome"),
+        }
+    }
+    var r = Reader.new(bytes)
+    let w = try read_welcome(mut r)
+    try r.done()
+    return w
+}
+
+// RFC 9420 12.4.3.1: what a joiner checks of a ratchet tree.
+fn check_tree(suite: CipherSuite, tree: Tree, group_id: List<u8>, extensions: List<Extension>) ! MlsError {
+    if not tree.parent_hashes_valid(suite) {
+        fail invalid("the ratchet tree's parent hashes don't check out")
+    }
+    if not tree.unmerged_valid() {
+        fail invalid("the ratchet tree's unmerged leaves aren't as they should be")
+    }
+    if not tree.keys_unique() {
+        fail invalid("two nodes of the ratchet tree share a key")
+    }
+    for i in 0usize..tree.leaves() {
+        if let l = tree.leaf(u32.wrap(i)) {
+            try check_leaf_in(suite, l, group_id, u32.wrap(i), extensions, tree)
+        }
+    }
+}
+
+/// An Add proposal from an external sender, the group's external_senders entry `sender_index`,
+/// signed with its key, as a PublicMessage: what DAVE's voice gateway sends. The key package is
+/// bare or an MLSMessage.
+pub fn external_add(signer: SignatureKey, sender_index: u32, group_id: List<u8>, epoch: u64, key_package: List<u8>) -> List<u8> ! MlsError {
+    let k = try read_key_package_bytes(key_package)
+    try check_key_package(signer.cs, k)
+    return external_proposal(signer, sender_index, group_id, epoch, Proposal.Add(k))
+}
+
+/// A Remove proposal from an external sender, as `external_add` makes one.
+pub fn external_remove(signer: SignatureKey, sender_index: u32, group_id: List<u8>, epoch: u64, removed: u32) -> List<u8> {
+    return external_proposal(signer, sender_index, group_id, epoch, Proposal.Remove(removed))
+}
+
+fn external_proposal(signer: SignatureKey, sender_index: u32, group_id: List<u8>, epoch: u64, p: own Proposal) -> List<u8> {
+    let framed = FramedContent {
+        group_id: group_id.copy(),
+        epoch: epoch,
+        sender: MlsSender.External(sender_index),
+        authenticated_data: [],
+        content: Content.Prop(p),
+    }
+    let signature = signer.cs.sign_with_label(signer, "FramedContentTBS", framed_tbs(WIRE_PUBLIC, framed, []))
+    return message_bytes(Message.Public(PublicMessage { content: framed, signature: signature, confirmation_tag: [], membership_tag: [] }))
+}
+
+/// The ProposalRef of a proposal message, an MLSMessage holding a PublicMessage, as a commit
+/// covers it and DAVE's gateway revokes it.
+pub fn proposal_reference(suite: CipherSuite, message: List<u8>) -> List<u8> ! MlsError {
+    let Public(p) = try read_message(message) else {
+        fail invalid("not a PublicMessage")
+    }
+    let a = Authenticated { wire_format: WIRE_PUBLIC, content: p.content, signature: p.signature, confirmation_tag: p.confirmation_tag }
+    return suite.ref_hash("MLS 1.0 Proposal Reference", authenticated_bytes(a))
+}
+
+// A Welcome's group secrets for the key package `reference`, opened with its init key, the PSK
+// secret of the PSKs they name, from `psks`, and the GroupInfo they open (RFC 9420 12.4.3.1).
+fn open_welcome(suite: CipherSuite, welcome: List<u8>, reference: List<u8>, init_secret: List<u8>, psks: List<(List<u8>, List<u8>)>) -> (GroupSecrets, GroupInfo, List<u8>) ! MlsError {
+    let w = try read_welcome_bytes(welcome)
+    if w.suite != suite.id() {
+        fail MlsError.Invalid("the Welcome is for suite {w.suite}, not the key package's {suite.id()}")
+    }
+    var found: HpkeCiphertext? = none
+    for s in w.secrets {
+        if s.new_member == reference {
+            found = some(HpkeCiphertext { kem_output: s.secrets.kem_output.copy(), ciphertext: s.secrets.ciphertext.copy() })
+        }
+    }
+    let sealed = found else {
+        fail invalid("the Welcome isn't for this key package")
+    }
+    let plain = suite.decrypt_with_label(init_secret, "Welcome", w.encrypted_group_info, sealed.kem_output, sealed.ciphertext) else {
+        fail invalid("the Welcome's group secrets don't open with the init key")
+    }
+    var sr = Reader.new(plain)
+    let gs = try read_group_secrets(mut sr)
+    try sr.done()
+    var values: List<List<u8>> = []
+    for id in gs.psks {
+        if id.kind != 1 {
+            fail MlsError.Unsupported("a Welcome with a resumption pre-shared key")
+        }
+        var value: List<u8>? = none
+        for (pid, secret) in psks {
+            if pid == id.id {
+                value = some(secret.copy())
+            }
+        }
+        let have = value else {
+            fail MlsError.Unsupported("a pre-shared key it doesn't have")
+        }
+        values.push(have)
+    }
+    let psk = psk_secret(suite, gs.psks, values)
+    let member = suite.extract(gs.joiner_secret, psk)
+    let (key, nonce) = welcome_key(suite, suite.derive_secret(member, "welcome"))
+    let info_bytes = suite.open(key, nonce, w.encrypted_group_info, []) else {
+        fail invalid("the Welcome's GroupInfo doesn't open")
+    }
+    var ir = Reader.new(info_bytes)
+    let info = try read_group_info(mut ir)
+    try ir.done()
+    if info.context.version != 1 or info.context.suite != suite.id() {
+        fail invalid("the GroupInfo's version or suite isn't the key package's")
+    }
+    return (gs, info, psk)
+}

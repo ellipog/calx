@@ -1,0 +1,122 @@
+// MLS against the mlswg test vectors (CLX-576), in mls/vectors.txt: crypto-basics for suites 1, 2
+// and 3, then passive-client scenarios: every one of suite 2, DAVE's, and three of each file for
+// suites 1 and 3. Each joins a group from its Welcome, with the key package's private keys, and
+// processes each epoch's proposals and commit, and its epoch authenticator must be the vector's at
+// each step. All 64 scenarios of the three suites, and all 200 epochs of the random one, passed in
+// the wider check the file's header describes.
+
+import std.bytes.{from_hex}
+import std.crypto.mls.{CipherSuite, Group, KeyPackageBundle, SignatureKey}
+
+const VECTORS: [u8; 426576] = embed("mls/vectors.txt")
+
+fn unhex(text: String) -> List<u8> {
+    if text == "-" {
+        return []
+    }
+    return from_hex(text) ?? panic("hex: {text}")
+}
+
+fn label(text: String) -> String {
+    return String.from_utf8(unhex(text)) ?? panic("label")
+}
+
+fn suite(text: String) -> CipherSuite {
+    return CipherSuite.try_from(u16.parse(text)!)!
+}
+
+// Whether a crypto-basics line checks out.
+fn basics(c: List<String>) -> bool {
+    let s = suite(c[1].copy())
+    var good = s.ref_hash(label(c[2].copy()), unhex(c[3].copy())) == unhex(c[4].copy())
+    good = good and s.expand_with_label(unhex(c[5].copy()), label(c[6].copy()), unhex(c[7].copy()), usize.parse(c[8].copy())!) == unhex(c[9].copy())
+    good = good and s.derive_secret(unhex(c[10].copy()), label(c[11].copy())) == unhex(c[12].copy())
+    good = good and s.derive_tree_secret(unhex(c[13].copy()), label(c[14].copy()), u32.parse(c[15].copy())!, usize.parse(c[16].copy())!) == unhex(c[17].copy())
+    let key = SignatureKey.from_bytes(s, unhex(c[18].copy()))!
+    good = good and key.public_key() == unhex(c[19].copy())
+    good = good and s.verify_with_label(unhex(c[19].copy()), label(c[21].copy()), unhex(c[20].copy()), unhex(c[22].copy()))
+    let mine = s.sign_with_label(key, label(c[21].copy()), unhex(c[20].copy()))
+    good = good and s.verify_with_label(unhex(c[19].copy()), label(c[21].copy()), unhex(c[20].copy()), mine)
+    good = good and not s.verify_with_label(unhex(c[19].copy()), label(c[21].copy()), unhex(c[17].copy()), unhex(c[22].copy()))
+    let pt = unhex(c[27].copy())
+    good = good and s.decrypt_with_label(unhex(c[23].copy()), label(c[25].copy()), unhex(c[26].copy()), unhex(c[28].copy()), unhex(c[29].copy())) == some(pt.copy())
+    let (ko, ct) = s.encrypt_with_label(unhex(c[24].copy()), label(c[25].copy()), unhex(c[26].copy()), pt.copy())!
+    good = good and s.decrypt_with_label(unhex(c[23].copy()), label(c[25].copy()), unhex(c[26].copy()), ko, ct) == some(pt)
+    return good
+}
+
+// What's different from the scenario at `lines[at]` and the epochs after it, or empty.
+fn passive(lines: List<String>, at: usize) -> String {
+    let p = lines[at].split(" ")
+    let s = suite(p[1].copy())
+    let signer = SignatureKey.from_bytes(s, unhex(p[3].copy()))!
+    let bundle = match KeyPackageBundle.from_parts(unhex(p[2].copy()), unhex(p[5].copy()), unhex(p[4].copy()), signer) {
+        ok(b) => b,
+        err(e) => return "key package: {e}",
+    }
+    var psks: List<(List<u8>, List<u8>)> = []
+    if p[9] != "-" {
+        for pair in p[9].split(",") {
+            let (id, secret) = pair.split_once(":")!
+            psks.push((unhex(id), unhex(secret)))
+        }
+    }
+    var g = match Group.join(unhex(p[6].copy()), bundle, unhex(p[7].copy()), psks) {
+        ok(g) => g,
+        err(e) => return "join: {e}",
+    }
+    if g.epoch_authenticator() != unhex(p[8].copy()) {
+        return "the first epoch authenticator differs"
+    }
+    var k = at + 1
+    while k < lines.len() and lines[k].starts_with("e ") {
+        let e = lines[k].split(" ")
+        if e[3] != "-" {
+            for proposal in e[3].split(",") {
+                if let err(x) = g.process(unhex(proposal)) {
+                    return "epoch {g.epoch()}: a proposal: {x}"
+                }
+            }
+        }
+        if let err(x) = g.process(unhex(e[1].copy())) {
+            return "epoch {g.epoch()}: the commit: {x}"
+        }
+        if g.epoch_authenticator() != unhex(e[2].copy()) {
+            return "epoch {g.epoch()}: the authenticator differs"
+        }
+        k += 1
+    }
+    return String()
+}
+
+fn main() {
+    let text = String.from_utf8(VECTORS[..]) ?? panic("vectors aren't UTF-8")
+    let lines = text.lines()
+    var basics_ran = 0
+    var basics_passed = 0
+    var scenarios = 0
+    var passed = 0
+    var epochs = 0
+    for i in 0usize..lines.len() {
+        if lines[i].starts_with("c ") {
+            basics_ran += 1
+            if basics(lines[i].split(" ")) {
+                basics_passed += 1
+            } else {
+                println("crypto-basics {basics_ran} differs")
+            }
+        } else if lines[i].starts_with("p ") {
+            scenarios += 1
+            let what = passive(lines.copy(), i)
+            if what.is_empty() {
+                passed += 1
+            } else {
+                println("scenario {scenarios}: {what}")
+            }
+        } else if lines[i].starts_with("e ") {
+            epochs += 1
+        }
+    }
+    println("crypto-basics: {basics_passed} of {basics_ran}")    // out: crypto-basics: 3 of 3
+    println("passive clients: {passed} of {scenarios}, {epochs} commits")    // out: passive clients: 34 of 34, 48 commits
+}

@@ -1,0 +1,196 @@
+// MLS groups this client makes and runs (CLX-576), in each of suites 1, 2 and 3, as DAVE runs
+// them: a group with an external sender, which proposes adding and removing members; commits of
+// those proposals, with and without an UpdatePath; members joining from the Welcomes; a member's
+// own proposal and inline Adds; application data in PrivateMessages; and a commit as a
+// PrivateMessage. Every member must agree on the epoch authenticator and the exported secrets at
+// each step. Then what's refused, and the group left as it was.
+
+import std.crypto.mls.{
+    CipherSuite, Credential, ExternalSender, Group, KeyPackageBundle, MlsError, SignatureKey,
+    external_add, external_remove, external_senders_extension, proposal_reference,
+}
+
+fn bundle(suite: CipherSuite, name: str) -> KeyPackageBundle {
+    return KeyPackageBundle.new(SignatureKey.generate(suite), Credential.basic(name.to_bytes()))
+}
+
+// Whether every group is in the same epoch, with the same authenticator and exporter.
+fn agree(groups: List<Group>) -> bool {
+    for g in groups {
+        if g.epoch() != groups[0].epoch() or g.epoch_authenticator() != groups[0].epoch_authenticator() {
+            return false
+        }
+        if g.export_secret("test", [1, 2], 16) != groups[0].export_secret("test", [1, 2], 16) {
+            return false
+        }
+        if g.tree_hash() != groups[0].tree_hash() or g.members().len() != groups[0].members().len() {
+            return false
+        }
+    }
+    return true
+}
+
+// The error a message is refused with.
+fn refusal(g: mut Group, message: List<u8>) -> String {
+    return match g.process(message) {
+        ok(_) => String("processed"),
+        err(e) => "{e}",
+    }
+}
+
+fn names(g: Group) -> String {
+    var out: List<String> = []
+    for m in g.members() {
+        out.push("{m.index}:{String.from_utf8(m.credential.identity.copy()) ?? String()}")
+    }
+    return out.join(" ")
+}
+
+fn run(suite: CipherSuite, log: mut List<String>) ! MlsError {
+    let gateway = SignatureKey.generate(suite)
+    let entry = ExternalSender { signature_key: gateway.public_key(), credential: Credential.basic("gateway".to_bytes()) }
+    let alice_kp = bundle(suite, "alice")
+    var alice = Group.create("room".to_bytes(), alice_kp, [external_senders_extension([entry])])
+    log.push("{alice.epoch()} {names(alice)} {alice.external_senders().len()}")
+
+    // The gateway proposes adding Bob, and Alice commits it: Adds alone need no UpdatePath.
+    let bob_kp = bundle(suite, "bob")
+    let add_bob = try external_add(gateway, 0, alice.group_id(), alice.epoch(), bob_kp.key_package())
+    match try alice.process(add_bob.copy()) {
+        Proposal { reference, sender: _, kind } => {
+            let is_add = match kind {
+                Add { .. } => true,
+                _ => false,
+            }
+            log.push("{reference == try proposal_reference(suite, add_bob)} {is_add} {alice.pending_proposals().len()}")
+        }
+        _ => log.push("not a proposal"),
+    }
+    let first = try alice.commit()
+    var bob = try Group.join(first.welcome.copy(), bob_kp)
+    alice = first.group
+    log.push("{agree([alice.copy(), bob.copy()])} {alice.epoch()} {names(bob)} {bob.own_index()}")
+
+    // Bob adds Carol inline, with an UpdatePath, and Alice follows.
+    let carol_kp = bundle(suite, "carol")
+    let second = try bob.commit(adds: [carol_kp.message()], force_path: true)
+    match try alice.process(second.message.copy()) {
+        Commit(info) => log.push("{info.sender} {info.added} {info.inline} {info.path}"),
+        _ => log.push("not a commit"),
+    }
+    var carol = try Group.join(second.welcome.copy(), carol_kp)
+    bob = second.group
+    log.push("{agree([alice.copy(), bob.copy(), carol.copy()])} {carol.epoch()} {names(carol)}")
+
+    // The gateway removes Bob, and Carol commits it with an UpdatePath, which Bob can't read.
+    let remove_bob = external_remove(gateway, 0, carol.group_id(), carol.epoch(), 1)
+    _ = try alice.process(remove_bob.copy())
+    _ = try bob.process(remove_bob.copy())
+    _ = try carol.process(remove_bob.copy())
+    let third = try carol.commit()
+    match try alice.process(third.message.copy()) {
+        Commit(info) => log.push("{info.removed} {info.path} {info.references.len()} {info.removed_me}"),
+        _ => log.push("not a commit"),
+    }
+    match try bob.process(third.message.copy()) {
+        Commit(info) => log.push("{info.removed_me} {bob.is_active()}"),
+        _ => log.push("not a commit"),
+    }
+    carol = third.group
+    log.push("{agree([alice.copy(), carol.copy()])} {names(alice)}")
+
+    // Application data, sealed by one and opened by the other, in order or not.
+    let hello = try alice.encrypt("hello".to_bytes(), authenticated_data: [9])
+    let again = try alice.encrypt("again".to_bytes(), padding: 7)
+    match try carol.process(again) {
+        Application { sender, data, authenticated_data } => log.push("{sender} {String.from_utf8(data) ?? String()} {authenticated_data}"),
+        _ => log.push("not application data"),
+    }
+    match try carol.process(hello.copy()) {
+        Application { sender, data, authenticated_data } => log.push("{sender} {String.from_utf8(data) ?? String()} {authenticated_data}"),
+        _ => log.push("not application data"),
+    }
+    // A message opens once.
+    log.push(refusal(mut carol, hello))
+
+    // An empty commit, as a PrivateMessage, refreshes Alice's keys.
+    let fourth = try alice.commit(private: true)
+    _ = try carol.process(fourth.message.copy())
+    alice = fourth.group
+    log.push("{agree([alice.copy(), carol.copy()])} {alice.epoch()}")
+
+    // Carol proposes Dave, and Alice commits it by reference, with the tree left out of the
+    // Welcome, which Dave gets from her instead.
+    let dave_kp = bundle(suite, "dave")
+    let proposal = try carol.propose_add(dave_kp.key_package())
+    _ = try alice.process(proposal)
+    let fifth = try alice.commit(inline_tree: false)
+    match try carol.process(fifth.message.copy()) {
+        Commit(info) => log.push("{info.added} {info.references.len()} {info.inline} {info.path}"),
+        _ => log.push("not a commit"),
+    }
+    alice = fifth.group
+    match Group.join(fifth.welcome.copy(), dave_kp.copy()) {
+        ok(_) => log.push("joined"),
+        err(e) => log.push("{e}"),
+    }
+    var dave = try Group.join(fifth.welcome.copy(), dave_kp, ratchet_tree: alice.ratchet_tree())
+    log.push("{agree([alice.copy(), carol.copy(), dave.copy()])} {names(dave)}")
+
+    // What's refused leaves the group as it was: a commit with a byte changed, one for an epoch
+    // gone by, one the member made itself, and a proposal from someone the group doesn't know.
+    let sixth = try dave.commit()
+    var changed = sixth.message.copy()
+    changed[changed.len() - 40] ^= 1
+    let before = carol.epoch_authenticator()
+    log.push(refusal(mut carol, changed))
+    log.push(refusal(mut carol, fourth.message.copy()))
+    let stranger = SignatureKey.generate(suite)
+    let forged = external_remove(stranger, 0, carol.group_id(), carol.epoch(), 0)
+    log.push(refusal(mut carol, forged))
+    log.push("{carol.epoch_authenticator() == before} {carol.pending_proposals().len()}")
+    _ = try carol.process(sixth.message.copy())
+    _ = try alice.process(sixth.message.copy())
+    dave = sixth.group
+    log.push("{agree([alice.copy(), carol.copy(), dave.copy()])} {dave.epoch()}")
+    match dave.process(sixth.message.copy()) {
+        ok(_) => log.push("processed its own commit"),
+        err(e) => log.push("{e}"),
+    }
+}
+
+fn main() {
+    // Suite 2, DAVE's, step by step, then suites 1 and 3, which must go the same way.
+    var lines: List<String> = []
+    run(CipherSuite.P256Aes128GcmP256, mut lines)!
+    for line in lines {
+        println(line)
+    }
+    var x25519: List<String> = []
+    run(CipherSuite.X25519Aes128GcmEd25519, mut x25519)!
+    var chacha: List<String> = []
+    run(CipherSuite.X25519ChaCha20Poly1305Ed25519, mut chacha)!
+    println("{x25519 == lines} {chacha == lines}")
+}
+// out: 0 0:alice 1
+// out: true true 1
+// out: true 1 0:alice 1:bob 1
+// out: 1 [2] 1 true
+// out: true 2 0:alice 1:bob 2:carol
+// out: [1] true 1 false
+// out: true false
+// out: true 0:alice 2:carol
+// out: 0 again []
+// out: 0 hello [9]
+// out: invalid MLS: no key for generation 0 of leaf 0: used already, or too far ahead
+// out: true 4
+// out: [1] 1 0 false
+// out: invalid MLS: the Welcome has no ratchet tree, and none was given
+// out: true 0:alice 1:dave 2:carol
+// out: invalid MLS: a message's membership tag doesn't check out
+// out: invalid MLS: a message for epoch 3, not 5
+// out: invalid MLS: a message's signature doesn't verify
+// out: true 0
+// out: true 6
+// out: invalid MLS: a message for epoch 5, not 6
+// out: true true
