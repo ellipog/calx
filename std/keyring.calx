@@ -1,17 +1,20 @@
 /// Secrets kept in the system's own credential store, as Python's keyring keeps them: Credential
-/// Manager on Windows, the Keychain on macOS, and the Secret Service on Linux, through libsecret.
-/// Each secret is kept under a service and an account, such as `"kern"` and `"rcon:survival"`, so a
-/// program's passwords and tokens stay out of its config files.
+/// Manager on Windows, the Keychain on macOS and iOS, and the Secret Service on Linux, through
+/// libsecret. Each secret is kept under a service and an account, such as `"kern"` and
+/// `"rcon:survival"`, so a program's passwords and tokens stay out of its config files.
 ///
 /// A headless Linux server often has no Secret Service, or not libsecret, and a Windows service's
 /// logon session has no Credential Manager. Then every call fails with `Unavailable`, and a daemon
 /// keeps its secrets in an encrypted file of its own instead.
+///
+/// On Apple's systems a `Store` also says which keychain access group a secret is in, so an app and
+/// its extensions share it, and when it can be read, such as while the phone is locked.
 module std.keyring
 
 extern "C" {
-    fn cx_keyring_set(service: *const u8, service_len: usize, account: *const u8, account_len: usize, secret: *const u8, secret_len: usize, text: u32) -> i32
-    fn cx_keyring_get(service: *const u8, service_len: usize, account: *const u8, account_len: usize, text: u32) -> i32
-    fn cx_keyring_delete(service: *const u8, service_len: usize, account: *const u8, account_len: usize) -> i32
+    fn cx_keyring_set(service: *const u8, service_len: usize, account: *const u8, account_len: usize, secret: *const u8, secret_len: usize, text: u32, group: *const u8, group_len: usize, access: u32) -> i32
+    fn cx_keyring_get(service: *const u8, service_len: usize, account: *const u8, account_len: usize, text: u32, group: *const u8, group_len: usize, access: u32) -> i32
+    fn cx_keyring_delete(service: *const u8, service_len: usize, account: *const u8, account_len: usize, group: *const u8, group_len: usize, access: u32) -> i32
     fn cx_keyring_result_len() -> usize
     fn cx_keyring_result_copy(out: *u8)
     fn cx_keyring_error_code() -> i32
@@ -57,79 +60,186 @@ impl Display for Error {
     }
 }
 
+/// When the Keychain lets a secret be read. Only Apple's systems have this; the other stores take
+/// no notice of it.
+pub enum Access {
+    /// Only while the device is unlocked, which is the Keychain's own choice.
+    WhenUnlocked
+    /// From the first time the device is unlocked after it starts until it's turned off, so a
+    /// notification service extension or a task in the background reads it while it's locked.
+    AfterFirstUnlock
+}
+
+// The runtime's numbers for them (CX_KEYRING_ACCESS_* in calx_rt.h).
+const ACCESS_WHEN_UNLOCKED: u32 = 1
+const ACCESS_AFTER_FIRST_UNLOCK: u32 = 2
+const THIS_DEVICE: u32 = 16
+
+/// The credential store with settings of its own. `Store.new()` is the store the module's own
+/// functions use. The settings are the Keychain's, on macOS and iOS, and the other stores take no
+/// notice of them, so a program that runs everywhere gives them everywhere:
+///
+/// ```
+/// let store = keyring.Store.new().group("ABCDE12345.com.example.shared").access(keyring.Access.AfterFirstUnlock)
+/// try store.set_bytes("example", "push", key)
+/// ```
+///
+/// A group or an access class puts the secret in the data protection keychain, which is iOS's only
+/// keychain and which macOS uses only when it's asked for. Both need the program signed with
+/// entitlements: the group in its `keychain-access-groups`, or for an access class alone, an
+/// application identifier. Without them, each call fails with `Unavailable`.
+pub struct Store {
+    group_name: String,
+    access_class: u32,
+}
+
+impl Store {
+    /// The store with nothing set: the program's own access group, and the Keychain's own access
+    /// class.
+    pub fn new() -> Store {
+        return Store { group_name: String(), access_class: 0 }
+    }
+
+    /// Keeps and looks for secrets in the keychain access group `group`, the team's ID and a name,
+    /// such as `ABCDE12345.com.example.shared`, which every app and extension listing it in its
+    /// `keychain-access-groups` entitlement shares. An empty one is the program's own.
+    pub fn group(own self, group: String) -> Store {
+        var s = self
+        s.group_name = group.copy()
+        return s
+    }
+
+    /// When a secret `set` keeps can be read. A secret already there is moved to it the next time
+    /// it's set. Reading and deleting find a secret whatever its class.
+    pub fn access(own self, access: Access) -> Store {
+        var s = self
+        let device = s.access_class & THIS_DEVICE
+        s.access_class = device | match access {
+            Access.WhenUnlocked => ACCESS_WHEN_UNLOCKED,
+            Access.AfterFirstUnlock => ACCESS_AFTER_FIRST_UNLOCK,
+        }
+        return s
+    }
+
+    /// Keeps the secrets `set` keeps on this device alone, out of its backups and off any other
+    /// device it's restored to. With no `access` given, it's `WhenUnlocked`.
+    pub fn this_device_only(own self) -> Store {
+        var s = self
+        if s.access_class == 0 {
+            s.access_class = ACCESS_WHEN_UNLOCKED
+        }
+        s.access_class = s.access_class | THIS_DEVICE
+        return s
+    }
+
+    /// Keeps `secret` as the secret of `account` of `service`, replacing the one there was, as
+    /// Python's `keyring.set_password(service, account, secret)`.
+    ///
+    /// It's kept as each system's tools keep text, so they and keyring read it: as UTF-16 on
+    /// Windows, and UTF-8 elsewhere.
+    pub fn set(self, service: String, account: String, secret: String) ! Error {
+        try self.check(service, account)
+        let code = unsafe { cx_keyring_set(service.as_ptr(), service.len(), account.as_ptr(), account.len(), secret.as_ptr(), secret.len(), 1, self.group_name.as_ptr(), self.group_name.len(), self.access_class) }
+        try outcome(code)
+    }
+
+    /// The secret of `account` of `service`, or `none` if there isn't one, as Python's
+    /// `keyring.get_password(service, account)`. Fails with `NotText` for a secret that isn't text
+    /// in the form `set` keeps it. It never keeps anything, so `none` always means there's none.
+    pub fn get(self, service: String, account: String) -> String? ! Error {
+        let bytes = try self.read(service, account, 1)
+        return match bytes {
+            some(b) => match String.from_utf8(b) {
+                some(text) => some(text),
+                none => fail Error.NotText,
+            },
+            none => none,
+        }
+    }
+
+    /// Keeps `secret` as the secret of `account` of `service`, as `set` does, as bytes as they
+    /// are, for a key rather than a password.
+    pub fn set_bytes(self, service: String, account: String, secret: List<u8>) ! Error {
+        try self.check(service, account)
+        let code = unsafe { cx_keyring_set(service.as_ptr(), service.len(), account.as_ptr(), account.len(), secret.as_ptr(), secret.len(), 0, self.group_name.as_ptr(), self.group_name.len(), self.access_class) }
+        try outcome(code)
+    }
+
+    /// The secret of `account` of `service` as the bytes the store keeps, or `none` if there
+    /// isn't one. For a secret `set_bytes` kept.
+    pub fn get_bytes(self, service: String, account: String) -> List<u8>? ! Error {
+        return try self.read(service, account, 0)
+    }
+
+    /// Deletes the secret of `account` of `service`, and says whether there was one, as Python's
+    /// `keyring.delete_password(service, account)`, which raises an error when there isn't.
+    pub fn delete(self, service: String, account: String) -> bool ! Error {
+        try self.check(service, account)
+        let code = unsafe { cx_keyring_delete(service.as_ptr(), service.len(), account.as_ptr(), account.len(), self.group_name.as_ptr(), self.group_name.len(), self.access_class) }
+        if code == 1 {
+            return false
+        }
+        try outcome(code)
+        return true
+    }
+
+    // Whether the store can take the names, which it's given ended by a NUL.
+    fn check(self, service: String, account: String) ! Error {
+        if service.is_empty() {
+            fail Error.BadName("the service is empty")
+        }
+        for name in [service.copy(), account.copy(), self.group_name.copy()] {
+            for i in 0usize..name.len() {
+                if name.byte_at(i) == 0 {
+                    fail Error.BadName("a name holds a NUL")
+                }
+            }
+        }
+    }
+
+    fn read(self, service: String, account: String, text: u32) -> List<u8>? ! Error {
+        try self.check(service, account)
+        let code = unsafe { cx_keyring_get(service.as_ptr(), service.len(), account.as_ptr(), account.len(), text, self.group_name.as_ptr(), self.group_name.len(), self.access_class) }
+        if code == 1 {
+            return none
+        }
+        try outcome(code)
+        return some(result())
+    }
+}
+
 /// Keeps `secret` as the secret of `account` of `service`, replacing the one there was, as
 /// Python's `keyring.set_password(service, account, secret)`.
 ///
 /// It's kept as each system's tools keep text, so they and keyring read it: as UTF-16 on Windows,
 /// and UTF-8 elsewhere.
 pub fn set(service: String, account: String, secret: String) ! Error {
-    try check(service, account)
-    let code = unsafe { cx_keyring_set(service.as_ptr(), service.len(), account.as_ptr(), account.len(), secret.as_ptr(), secret.len(), 1) }
-    try outcome(code)
+    try Store.new().set(service, account, secret)
 }
 
 /// The secret of `account` of `service`, or `none` if there isn't one, as Python's
 /// `keyring.get_password(service, account)`. Fails with `NotText` for a secret that isn't text in
 /// the form `set` keeps it.
 pub fn get(service: String, account: String) -> String? ! Error {
-    let bytes = try read(service, account, 1)
-    return match bytes {
-        some(b) => match String.from_utf8(b) {
-            some(text) => some(text),
-            none => fail Error.NotText,
-        },
-        none => none,
-    }
+    return try Store.new().get(service, account)
 }
 
 /// Keeps `secret` as the secret of `account` of `service`, as `set` does, as bytes as they are,
 /// for a key rather than a password.
 pub fn set_bytes(service: String, account: String, secret: List<u8>) ! Error {
-    try check(service, account)
-    let code = unsafe { cx_keyring_set(service.as_ptr(), service.len(), account.as_ptr(), account.len(), secret.as_ptr(), secret.len(), 0) }
-    try outcome(code)
+    try Store.new().set_bytes(service, account, secret)
 }
 
 /// The secret of `account` of `service` as the bytes the store keeps, or `none` if there isn't
 /// one. For a secret `set_bytes` kept.
 pub fn get_bytes(service: String, account: String) -> List<u8>? ! Error {
-    return try read(service, account, 0)
+    return try Store.new().get_bytes(service, account)
 }
 
 /// Deletes the secret of `account` of `service`, and says whether there was one, as Python's
 /// `keyring.delete_password(service, account)`, which raises an error when there isn't.
 pub fn delete(service: String, account: String) -> bool ! Error {
-    try check(service, account)
-    let code = unsafe { cx_keyring_delete(service.as_ptr(), service.len(), account.as_ptr(), account.len()) }
-    if code == 1 {
-        return false
-    }
-    try outcome(code)
-    return true
-}
-
-// Whether the store can take the names, which it's given ended by a NUL.
-fn check(service: String, account: String) ! Error {
-    if service.is_empty() {
-        fail Error.BadName("the service is empty")
-    }
-    for name in [service.copy(), account.copy()] {
-        for i in 0usize..name.len() {
-            if name.byte_at(i) == 0 {
-                fail Error.BadName("a name holds a NUL")
-            }
-        }
-    }
-}
-
-fn read(service: String, account: String, text: u32) -> List<u8>? ! Error {
-    try check(service, account)
-    let code = unsafe { cx_keyring_get(service.as_ptr(), service.len(), account.as_ptr(), account.len(), text) }
-    if code == 1 {
-        return none
-    }
-    try outcome(code)
-    return some(result())
+    return try Store.new().delete(service, account)
 }
 
 // The runtime's result: the secret it read, or the words for what went wrong.

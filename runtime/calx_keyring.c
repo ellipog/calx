@@ -242,7 +242,11 @@ static int win_start(names* t, const cx_u8* service, size_t service_len, const c
 }
 
 cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, const cx_u8* secret,
-                      cx_usize secret_len, cx_u32 text) {
+                      cx_usize secret_len, cx_u32 text, const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     names t;
     int r = win_start(&t, service, service_len, account, account_len);
     if (r) return r;
@@ -280,7 +284,12 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
     return r;
 }
 
-cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text) {
+cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text,
+                      const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     names t;
     int r = win_start(&t, service, service_len, account, account_len);
     if (r) return r;
@@ -321,7 +330,12 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
 
 /* Deletes the secret under the account's own target name and the one under the service's name if
  * it's the account's, as keyring does. 0 if there was neither, 1 if one was deleted. */
-cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len) {
+cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len,
+                         const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     names t;
     int r = win_start(&t, service, service_len, account, account_len);
     if (r) return r;
@@ -384,6 +398,9 @@ static struct {
     const void* key_callbacks;
     const void* value_callbacks;
     CFTypeRef yes, cls, generic, service, account, data, return_data, limit, limit_one;
+    /* For a Store with a group or an access class (CLX-439). `protection` is NULL where the
+     * system hasn't got it, before macOS 10.15. */
+    CFTypeRef group, accessible, when_unlocked, after_first_unlock, when_unlocked_here, after_first_unlock_here, protection;
 } sec;
 static int sec_loaded;
 static cx_u32 sec_state;
@@ -421,6 +438,21 @@ static void sec_load(void) {
         if (!at || !*at) return;
         *consts[i] = *at;
     }
+    CFTypeRef* places[] = {&sec.group, &sec.accessible, &sec.when_unlocked, &sec.after_first_unlock, &sec.when_unlocked_here,
+                           &sec.after_first_unlock_here};
+    const char* place_syms[] = {"kSecAttrAccessGroup",
+                                "kSecAttrAccessible",
+                                "kSecAttrAccessibleWhenUnlocked",
+                                "kSecAttrAccessibleAfterFirstUnlock",
+                                "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+                                "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"};
+    for (int i = 0; i < 6; i++) {
+        CFTypeRef* at = dlsym(s, place_syms[i]);
+        if (!at || !*at) return;
+        *places[i] = *at;
+    }
+    CFTypeRef* protection = dlsym(s, "kSecUseDataProtectionKeychain");
+    sec.protection = protection ? *protection : NULL;
     sec_loaded = 1;
 }
 
@@ -451,47 +483,71 @@ static int mac_error(OSStatus code) {
     }
 }
 
-/* A query for the generic password of `account` of `service`, or NULL if it's out of memory. */
-static void* mac_query(const cx_u8* service, size_t service_len, const cx_u8* account, size_t account_len) {
+/* The accessibility class for `access` (CX_KEYRING_ACCESS_*), or NULL for the system's own. */
+static CFTypeRef mac_accessible(cx_u32 access) {
+    int here = (access & CX_KEYRING_THIS_DEVICE) != 0;
+    switch (access & ~(cx_u32)CX_KEYRING_THIS_DEVICE) {
+    case CX_KEYRING_ACCESS_WHEN_UNLOCKED: return here ? sec.when_unlocked_here : sec.when_unlocked;
+    case CX_KEYRING_ACCESS_AFTER_FIRST_UNLOCK: return here ? sec.after_first_unlock_here : sec.after_first_unlock;
+    default: return NULL;
+    }
+}
+
+/* A query for the generic password of `account` of `service`, in access group `group` when it's
+ * given, or NULL if it's out of memory. A group or an access class means the data protection
+ * keychain, iOS's only one, which macOS uses only when it's asked for: its login keychain has no
+ * groups or classes. The access class is never part of the query, so an item kept with another
+ * one is still found, and `set` moves it to this one. */
+static void* mac_query(const cx_u8* service, size_t service_len, const cx_u8* account, size_t account_len, const cx_u8* group,
+                       size_t group_len, cx_u32 access) {
     void* q = sec.dict_create(NULL, 0, sec.key_callbacks, sec.value_callbacks);
     if (!q) return NULL;
     CFTypeRef s = sec.string_create(NULL, service, (CFIndex)service_len, UTF8_ENCODING, 0);
     CFTypeRef a = sec.string_create(NULL, account, (CFIndex)account_len, UTF8_ENCODING, 0);
-    if (!s || !a) {
+    CFTypeRef g = group_len ? sec.string_create(NULL, group, (CFIndex)group_len, UTF8_ENCODING, 0) : NULL;
+    if (!s || !a || (group_len && !g)) {
         if (s) sec.release(s);
         if (a) sec.release(a);
+        if (g) sec.release(g);
         sec.release(q);
         return NULL;
     }
     sec.dict_set(q, sec.cls, sec.generic);
     sec.dict_set(q, sec.service, s);
     sec.dict_set(q, sec.account, a);
+    if (g) sec.dict_set(q, sec.group, g);
+    if ((g || mac_accessible(access)) && sec.protection) sec.dict_set(q, sec.protection, sec.yes);
     sec.release(s);
     sec.release(a);
+    if (g) sec.release(g);
     return q;
 }
 
-static int mac_start(void** q, const cx_u8* service, size_t service_len, const cx_u8* account, size_t account_len) {
+static int mac_start(void** q, const cx_u8* service, size_t service_len, const cx_u8* account, size_t account_len,
+                     const cx_u8* group, size_t group_len, cx_u32 access) {
     once(&sec_state, sec_load);
     if (!sec_loaded) return fail(K_UNAVAILABLE, 0, "can't open the Security framework");
-    *q = mac_query(service, service_len, account, account_len);
+    *q = mac_query(service, service_len, account, account_len, group, group_len, access);
     return *q ? K_OK : fail(K_OS, 0, "out of memory");
 }
 
 cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, const cx_u8* secret,
-                      cx_usize secret_len, cx_u32 text) {
+                      cx_usize secret_len, cx_u32 text, const cx_u8* group, cx_usize group_len, cx_u32 access) {
     (void)text;
     void* q;
-    int r = mac_start(&q, service, service_len, account, account_len);
+    int r = mac_start(&q, service, service_len, account, account_len, group, group_len, access);
     if (r) return r;
     CFTypeRef data = sec.data_create(NULL, secret, (CFIndex)secret_len);
     void* change = sec.dict_create(NULL, 0, sec.key_callbacks, sec.value_callbacks);
+    CFTypeRef accessible = mac_accessible(access);
     if (!data || !change) {
         r = fail(K_OS, 0, "out of memory");
     } else {
         /* Changing the secret keeps who may read it; adding one lets this program. An update to
-         * empty data leaves the old secret in place, so an empty one replaces the item instead. */
+         * empty data leaves the old secret in place, so an empty one replaces the item instead.
+         * An access class given goes on the item either way. */
         sec.dict_set(change, sec.data, data);
+        if (accessible) sec.dict_set(change, sec.accessible, accessible);
         OSStatus s;
         if (secret_len == 0) {
             s = sec.item_delete(q);
@@ -501,6 +557,7 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
         }
         if (s == errSecItemNotFound) {
             sec.dict_set(q, sec.data, data);
+            if (accessible) sec.dict_set(q, sec.accessible, accessible);
             s = sec.item_add(q, NULL);
         }
         r = s == errSecSuccess ? K_OK : mac_error(s);
@@ -511,10 +568,11 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
     return r;
 }
 
-cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text) {
+cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text,
+                      const cx_u8* group, cx_usize group_len, cx_u32 access) {
     (void)text;
     void* q;
-    int r = mac_start(&q, service, service_len, account, account_len);
+    int r = mac_start(&q, service, service_len, account, account_len, group, group_len, access);
     if (r) return r;
     sec.dict_set(q, sec.return_data, sec.yes);
     sec.dict_set(q, sec.limit, sec.limit_one);
@@ -532,9 +590,10 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
     return r;
 }
 
-cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len) {
+cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len,
+                         const cx_u8* group, cx_usize group_len, cx_u32 access) {
     void* q;
-    int r = mac_start(&q, service, service_len, account, account_len);
+    int r = mac_start(&q, service, service_len, account, account_len, group, group_len, access);
     if (r) return r;
     OSStatus s = sec.item_delete(q);
     sec.release(q);
@@ -755,7 +814,11 @@ static int ss_start(char** s, char** a, const cx_u8* service, size_t service_len
 }
 
 cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, const cx_u8* secret,
-                      cx_usize secret_len, cx_u32 text) {
+                      cx_usize secret_len, cx_u32 text, const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     char *s, *a;
     int r = ss_start(&s, &a, service, service_len, account, account_len);
     if (r) return r;
@@ -781,7 +844,12 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
     return r;
 }
 
-cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text) {
+cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text,
+                      const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     (void)text;
     char *s, *a;
     int r = ss_start(&s, &a, service, service_len, account, account_len);
@@ -806,7 +874,12 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
     return r;
 }
 
-cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len) {
+cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len,
+                         const cx_u8* group, cx_usize group_len, cx_u32 access) {
+    /* The Keychain's alone (Store's group and access). */
+    (void)group;
+    (void)group_len;
+    (void)access;
     char *s, *a;
     int r = ss_start(&s, &a, service, service_len, account, account_len);
     if (r) return r;

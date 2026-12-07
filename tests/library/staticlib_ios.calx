@@ -40,14 +40,16 @@ const PLIST: str = #"
     "#
 
 // The entitlements Xcode gives an app it builds for the simulator, in a section of its own rather
-// than in its signature: an application identifier, which the Keychain keeps its items under.
+// than in its signature: an application identifier, which the Keychain keeps its items under, and
+// a group it shares with other apps and extensions of the team, as loom's app and its notification
+// service extension do (CLX-439).
 const ENTITLEMENTS: str = #"
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
     <plist version="1.0">
     <dict>
         <key>application-identifier</key><string>CALXTESTS0.BUNDLE</string>
-        <key>keychain-access-groups</key><array><string>CALXTESTS0.BUNDLE</string></array>
+        <key>keychain-access-groups</key><array><string>CALXTESTS0.BUNDLE</string><string>CALXTESTS0.calx.shared</string></array>
     </dict>
     </plist>
     "#
@@ -242,7 +244,7 @@ fn main() {
     // out: true true true true true true true true
     // out: linked for an iPhone: yes
     // out: event: started loom, 2 tasks
-    // out: event: on ios: iOS doesn't let an app start other programs; parallel for gave 4032; the Keychain kept it; a downloaded library was refused, saying why
+    // out: event: on ios: iOS doesn't let an app start other programs; parallel for gave 4032; the Keychain kept it; a shared group kept it, readable after first unlock; a group it isn't in was refused; a downloaded library was refused, saying why
     // out: event: worker's event loop echoed hello
     // out: event: worker started
     // out: event: worker got {"n":1}
@@ -253,7 +255,7 @@ fn main() {
     // out: true true true true true true true true
     // out: linked for an iPhone: yes
     // out: event: started loom, 2 tasks
-    // out: event: on ios: iOS doesn't let an app start other programs; parallel for gave 4032; the Keychain kept it; a downloaded library was refused, saying why
+    // out: event: on ios: iOS doesn't let an app start other programs; parallel for gave 4032; the Keychain kept it; a shared group kept it, readable after first unlock; a group it isn't in was refused; a downloaded library was refused, saying why
     // out: event: worker's event loop echoed hello
     // out: event: worker started
     // out: event: worker got {"n":1}
@@ -268,6 +270,7 @@ import std.env.{os}
 import std.fs.{remove_dir_all, temp_dir, write}
 import std.json
 import std.keyring
+import std.keyring.{Error}
 import std.process.{Command}
 import std.json.{Json}
 import std.net.{Event, Net, NetError}
@@ -421,7 +424,34 @@ fn ios_facts() -> String {
         ok(found) => if found { String() } else { String(", but it wasn't there to delete") },
         err(e) => ", but deleting it failed: {e}",
     }
-    return "on {os()}: {started}; parallel for gave {total}; {kept}{gone}; {downloaded_library()}"
+    return "on {os()}: {started}; parallel for gave {total}; {kept}{gone}; {shared_group()}; {downloaded_library()}"
+}
+
+/// A secret in a keychain access group the app shares, readable once the phone has been unlocked
+/// after it started, as a notification service extension reads it, and a group the app isn't in,
+/// which the Keychain refuses (CLX-439).
+fn shared_group() -> String {
+    let store = keyring.Store.new().group("CALXTESTS0.calx.shared").access(keyring.Access.AfterFirstUnlock)
+    let raw: List<u8> = [9, 8, 7]
+    let kept = match store.set_bytes("calx-test", "shared", raw.copy()) {
+        ok => match store.get_bytes("calx-test", "shared") {
+            ok(v) => if v == some(raw.copy()) { String("a shared group kept it, readable after first unlock") } else { "a shared group gave {v}" },
+            err(e) => "a shared group: {e}",
+        },
+        err(e) => "a shared group: {e}",
+    }
+    let gone = match store.delete("calx-test", "shared") {
+        ok(found) => if found { String() } else { String(", but it wasn't there to delete") },
+        err(e) => ", but deleting it failed: {e}",
+    }
+    let other = match keyring.Store.new().group("CALXTESTS0.not.ours").set("calx-test", "shared", "x") {
+        ok => String("a group it isn't in kept it"),
+        err(e) => match e {
+            Error.Unavailable(_) => String("a group it isn't in was refused"),
+            _ => "a group it isn't in: {e}",
+        },
+    }
+    return "{kept}{gone}; {other}"
 }
 
 /// Starts the core with its configuration, JSON in the `len` bytes at `config`, and tells

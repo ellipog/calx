@@ -99,6 +99,30 @@ fn trip(service: String, wrong: mut List<String>) ! Error {
     }
 }
 
+// A Store with a group and an access class (CLX-439): the Keychain's, which the other stores take
+// no notice of, so the same secret comes back. On macOS they mean the data protection keychain,
+// which a program unsigned, as this one is, can't use: staticlib_ios.calx checks them on iOS.
+fn placed(service: String, wrong: mut List<String>) ! Error {
+    if os() == "macos" {
+        return
+    }
+    let store = keyring.Store.new().group("CALXTESTS0.calx.shared").access(keyring.Access.AfterFirstUnlock).this_device_only()
+    let raw: List<u8> = [1, 2, 3]
+    try store.set_bytes(service, "placed", raw.copy())
+    let bytes = shown_bytes(try store.get_bytes(service, "placed"))
+    if bytes != shown_bytes(some(raw)) {
+        wrong.push("a Store's set_bytes then get_bytes gave {bytes}")
+    }
+    if not try store.delete(service, "placed") {
+        wrong.push("a Store's delete found nothing to delete")
+    }
+}
+
+fn both(service: String, wrong: mut List<String>) ! Error {
+    try trip(service, mut wrong)
+    try placed(service, mut wrong)
+}
+
 // Deletes what the test kept, whatever the store says.
 fn tidy(service: String, account: String) {
     match keyring.delete(service, account) {
@@ -110,7 +134,7 @@ fn tidy(service: String, account: String) {
 // The copy: the round trip, saying `ok`, `unavailable` or `denied`, or what went wrong.
 fn child(service: String) {
     var wrong = List<String>()
-    let stopped = match trip(service, mut wrong) {
+    let stopped = match both(service, mut wrong) {
         ok => String(),
         err(e) => match e {
             Error.Unavailable(why) => "unavailable: {why}",
@@ -121,6 +145,7 @@ fn child(service: String) {
     // Whatever happened, nothing of the test's is left behind.
     tidy(service, "player")
     tidy(service, "key")
+    tidy(service, "placed")
     if not stopped.is_empty() {
         println(stopped)
         return
@@ -147,6 +172,10 @@ fn main() {
     }
     match keyring.set("calx-test", "pla\0yer", "x") {
         ok => println("kept it"),
+        err(e) => println("{e}"),    // out: not a name for a secret: a name holds a NUL
+    }
+    match keyring.Store.new().group("CALXTESTS0.sha\0red").get("calx-test", "player") {
+        ok(x) => println("got {shown(x)}"),
         err(e) => println("{e}"),    // out: not a name for a secret: a name holds a NUL
     }
     println("{Error.Unavailable("libsecret isn't installed")}")    // out: no credential store: libsecret isn't installed
