@@ -134,6 +134,12 @@ bool file_exists(const std::string& path);
 // build writes in the shared cache.
 std::string unique_stamp();
 
+struct PrebuiltUnit {
+    std::string obj_path;
+    std::string content_hash;
+    std::uint64_t rt_mask = 0;
+};
+
 struct BuildResult {
     bool ok = false;
     std::string exe;        // the linked program or library, in the cache
@@ -141,6 +147,7 @@ struct BuildResult {
     double compile_ms = 0;  // clang, including the runtime when it wasn't cached
     double link_ms = 0;
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
+    std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
@@ -188,7 +195,7 @@ void add_library_folders(const std::vector<std::string>& folders);
 // starts, on every system, as Windows finds a DLL (CLX-331); a static library's host links them.
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
-                          const Linking& linking = {});
+                          const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {});
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.

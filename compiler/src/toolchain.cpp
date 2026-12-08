@@ -2205,7 +2205,8 @@ void RunPath::started() {
 }
 
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
-                          bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking) {
+                          bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
+                          const std::vector<PrebuiltUnit>& prebuilt) {
     bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
     auto tb0 = std::chrono::steady_clock::now();
     BuildResult r;
@@ -2244,8 +2245,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Each function and each piece of data in a section of its own, so the link drops what nothing
     // reaches. A plain `char` is signed everywhere, as on x86, where Arm Linux makes it unsigned
     // (CLX-274).
-    std::vector<std::string> flags = {"-std=gnu17", "-fwrapv",          "-ffp-contract=off", "-fno-math-errno",
-                                      "-w",         "-gline-tables-only", "-ffunction-sections", "-fdata-sections",
+    std::vector<std::string> flags = {"-std=gnu17",       "-fwrapv",          "-ffp-contract=off",
+                                      "-fno-math-errno",  "-w",               "-gline-tables-only",
+                                      "-gno-column-info", "-ffunction-sections", "-fdata-sections",
                                       "-fsigned-char"};
 #ifndef _WIN32
     // A function whose frame is bigger than a page touches each page of it in turn, so a stack
@@ -2341,57 +2343,175 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // the tables that change the case of text (D117), the hashes, crypto, zlib, lz4 and HTTP (D118),
     // threads and their queues (D121), files, the text methods, and printing floats, with its
     // table of powers of ten.
-    // Scan all module C sources in parallel once for:
-    //  - `cx_lib_` (whether the program opens dynamic libraries)
-    //  - `"cx_build_id"` (whether it asks for std.build.build_id)
-    //  - `cx_` runtime identifiers (which optional runtime parts to link)
-    //  - per-file cache keys and content hashes (for build_id)
-    std::size_t base_n = c_sources.size();
-    std::vector<std::string> base_keys(base_n);
-    std::vector<std::string> base_content_hashes(base_n);
-    std::atomic<bool> opens_flag{false};
-    std::atomic<bool> wants_id_flag{false};
-    auto scan_one = [&](std::size_t i, std::unordered_set<std::string_view>& local_used) {
-        std::string_view s = c_sources[i];
-        base_keys[i] = hash_hex({"module", s, rt_hash, flag_text, tc.identity});
-        base_content_hashes[i] = hash_hex({s});
-        if (!library && !opens_flag.load(std::memory_order_relaxed) && s.find("cx_lib_") != std::string_view::npos) {
-            opens_flag.store(true, std::memory_order_relaxed);
-        }
-        if (!wants_id_flag.load(std::memory_order_relaxed) && s.find("\"cx_build_id\"") != std::string_view::npos) {
-            wants_id_flag.store(true, std::memory_order_relaxed);
-        }
+    // Bitmask indices for optional runtime parts + library-opening + build_id, cached per unit
+    // so incremental builds know exact runtime dependencies without re-scanning clean `.c` files.
+    enum RtPartBit : int {
+        rt_opens = 0, rt_wants_id, rt_clib, rt_net, rt_jtable, rt_ohtable, rt_case, rt_float, rt_fparse,
+        rt_format, rt_text, rt_tls, rt_digest, rt_crypto, rt_argon2, rt_ed25519, rt_p256, rt_aead,
+        rt_zlib, rt_http, rt_keyring, rt_lz4, rt_log, rt_xz, rt_xzenc, rt_zstd, rt_zstdenc, rt_bz2,
+        rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus
+    };
+    auto rt_bit = [](RtPartBit b) -> std::uint64_t { return std::uint64_t{1} << static_cast<int>(b); };
+    auto scan_rt_mask = [&](std::string_view s) -> std::uint64_t {
+        std::uint64_t mask = 0;
+        if (s.find("\"cx_build_id\"") != std::string_view::npos) mask |= rt_bit(rt_wants_id);
+        auto starts = [](std::string_view id, std::string_view p) {
+            return id.size() >= p.size() && id.compare(0, p.size(), p) == 0;
+        };
         for (std::size_t at = s.find("cx_"); at != std::string_view::npos; at = s.find("cx_", at + 3)) {
             std::size_t e = at + 3;
             while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '_')) e++;
             if (e < s.size() && s[e] == '(') e++;
-            local_used.insert(s.substr(at, e - at));
+            std::string_view id = s.substr(at, e - at);
+            if (id.size() < 5) continue;
+            switch (id[3]) {
+                case 'a':
+                    if (starts(id, "cx_aead_")) mask |= rt_bit(rt_aead);
+                    else if (starts(id, "cx_argon2_")) mask |= rt_bit(rt_argon2) | rt_bit(rt_digest);
+                    break;
+                case 'b':
+                    if (starts(id, "cx_bz2_")) mask |= rt_bit(rt_bz2);
+                    else if (starts(id, "cx_bz2e_")) mask |= rt_bit(rt_bz2enc);
+                    break;
+                case 'c':
+                    if (starts(id, "cx_clib_")) mask |= rt_bit(rt_clib);
+                    else if (starts(id, "cx_case_")) mask |= rt_bit(rt_case);
+                    else if (starts(id, "cx_crypto_") || starts(id, "cx_cfb8_")) mask |= rt_bit(rt_crypto);
+                    break;
+                case 'd':
+                    if (starts(id, "cx_digest_")) mask |= rt_bit(rt_digest);
+                    else if (starts(id, "cx_deflate")) mask |= rt_bit(rt_zlib);
+                    break;
+                case 'e':
+                    if (starts(id, "cx_ed25519_")) mask |= rt_bit(rt_ed25519) | rt_bit(rt_digest);
+                    break;
+                case 'f':
+                    if (starts(id, "cx_fs_")) mask |= rt_bit(rt_fs);
+                    else if (starts(id, "cx_format_f")) mask |= rt_bit(rt_float) | rt_bit(rt_format);
+                    else if (starts(id, "cx_format_")) mask |= rt_bit(rt_format);
+                    break;
+                case 'g':
+                    if (starts(id, "cx_gcm_")) mask |= rt_bit(rt_aead);
+                    break;
+                case 'h':
+                    if (starts(id, "cx_http_")) mask |= rt_bit(rt_http);
+                    break;
+                case 'i':
+                    if (starts(id, "cx_inflate")) mask |= rt_bit(rt_zlib);
+                    break;
+                case 'j':
+                    if (starts(id, "cx_jt_")) mask |= rt_bit(rt_jtable);
+                    else if (starts(id, "cx_jpg_")) mask |= rt_bit(rt_jpeg);
+                    break;
+                case 'k':
+                    if (starts(id, "cx_keyring_")) mask |= rt_bit(rt_keyring);
+                    break;
+                case 'l':
+                    if (starts(id, "cx_lib_")) mask |= rt_bit(rt_opens);
+                    else if (starts(id, "cx_lz4_")) mask |= rt_bit(rt_lz4);
+                    else if (starts(id, "cx_log_")) mask |= rt_bit(rt_log);
+                    break;
+                case 'n':
+                    if (starts(id, "cx_net_")) mask |= rt_bit(rt_net);
+                    break;
+                case 'o':
+                    if (starts(id, "cx_oh_")) mask |= rt_bit(rt_ohtable);
+                    else if (starts(id, "cx_opus_")) mask |= rt_bit(rt_opus);
+                    break;
+                case 'p':
+                    if (starts(id, "cx_proc_")) mask |= rt_bit(rt_proc);
+                    else if (starts(id, "cx_print_f")) mask |= rt_bit(rt_float) | rt_bit(rt_format);
+                    else if (starts(id, "cx_parse_f")) mask |= rt_bit(rt_fparse);
+                    else if (starts(id, "cx_p256_")) mask |= rt_bit(rt_p256) | rt_bit(rt_digest);
+                    break;
+                case 'q':
+                    if (starts(id, "cx_queue_")) mask |= rt_bit(rt_thread);
+                    break;
+                case 'r':
+                    if (starts(id, "cx_rsa_")) mask |= rt_bit(rt_crypto);
+                    break;
+                case 's':
+                    if (starts(id, "cx_signal_")) mask |= rt_bit(rt_signal);
+                    else if (starts(id, "cx_sqlite_")) mask |= rt_bit(rt_sqlite);
+                    else if (starts(id, "cx_sort_i8(") || starts(id, "cx_sort_i16(") || starts(id, "cx_sort_i32(") ||
+                             starts(id, "cx_sort_i64(") || starts(id, "cx_sort_u8(") || starts(id, "cx_sort_u16(") ||
+                             starts(id, "cx_sort_u32(") || starts(id, "cx_sort_u64(") || starts(id, "cx_sort_usize(") ||
+                             starts(id, "cx_sort_char(") || starts(id, "cx_sort_rune(") || starts(id, "cx_sort_bool(") ||
+                             starts(id, "cx_sort_total_")) {
+                        mask |= rt_bit(rt_sort);
+                    }
+                    break;
+                case 't':
+                    if (starts(id, "cx_thread_")) mask |= rt_bit(rt_thread);
+                    else if (starts(id, "cx_tls_")) {
+                        mask |= rt_bit(rt_tls) | rt_bit(rt_digest) | rt_bit(rt_crypto) | rt_bit(rt_ed25519) |
+                                rt_bit(rt_p256) | rt_bit(rt_aead);
+                    } else if (starts(id, "cx_text_trim(") || starts(id, "cx_text_replace") ||
+                               starts(id, "cx_text_repeat") || starts(id, "cx_text_pad") ||
+                               starts(id, "cx_text_split(") || starts(id, "cx_text_split_first(") ||
+                               starts(id, "cx_text_split_into(") || starts(id, "cx_text_split_whitespace(") ||
+                               starts(id, "cx_text_lines(") || starts(id, "cx_text_join") ||
+                               starts(id, "cx_text_words")) {
+                        mask |= rt_bit(rt_text);
+                    }
+                    break;
+                case 'x':
+                    if (starts(id, "cx_x25519")) mask |= rt_bit(rt_ed25519) | rt_bit(rt_digest);
+                    else if (starts(id, "cx_xz_")) mask |= rt_bit(rt_xz);
+                    else if (starts(id, "cx_xze_")) mask |= rt_bit(rt_xzenc);
+                    break;
+                case 'z':
+                    if (starts(id, "cx_zlib_")) mask |= rt_bit(rt_zlib);
+                    else if (starts(id, "cx_zstd_")) mask |= rt_bit(rt_zstd);
+                    else if (starts(id, "cx_zse_")) mask |= rt_bit(rt_zstdenc);
+                    break;
+                case 'S':
+                    if (starts(id, "cx_Sender")) mask |= rt_bit(rt_thread);
+                    break;
+                case 'R':
+                    if (starts(id, "cx_Receiver")) mask |= rt_bit(rt_thread);
+                    break;
+                case 'T':
+                    if (starts(id, "cx_Thread")) mask |= rt_bit(rt_thread);
+                    break;
+                default: break;
+            }
         }
+        return mask;
     };
-    std::unordered_set<std::string_view> used;
+    std::size_t base_n = c_sources.size();
+    std::vector<std::string> base_keys(base_n);
+    std::vector<std::string> base_content_hashes(base_n);
+    std::vector<std::uint64_t> base_rt_masks(base_n, 0);
+    auto scan_one = [&](std::size_t i) {
+        std::string_view s = c_sources[i];
+        base_keys[i] = hash_hex({"module", s, rt_hash, flag_text, tc.identity});
+        base_content_hashes[i] = hash_hex({s});
+        base_rt_masks[i] = scan_rt_mask(s);
+    };
     unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), std::max(1u, std::thread::hardware_concurrency())) : 1;
     if (nthreads <= 1) {
-        for (std::size_t i = 0; i < base_n; i++) scan_one(i, used);
+        for (std::size_t i = 0; i < base_n; i++) scan_one(i);
     } else {
-        std::vector<std::unordered_set<std::string_view>> per_thread(nthreads);
         std::atomic<std::size_t> next_idx{0};
         std::vector<std::thread> workers;
         workers.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; t++) {
-            workers.emplace_back([&, t] {
-                auto& lu = per_thread[t];
+            workers.emplace_back([&] {
                 for (;;) {
                     std::size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                     if (i >= base_n) break;
-                    scan_one(i, lu);
+                    scan_one(i);
                 }
             });
         }
         for (auto& w : workers) w.join();
-        for (auto& lu : per_thread) used.insert(lu.begin(), lu.end());
     }
-    bool opens = opens_flag.load(std::memory_order_relaxed);
-    bool wants_id = wants_id_flag.load(std::memory_order_relaxed);
+    std::uint64_t combined_rt_mask = 0;
+    for (std::uint64_t m : base_rt_masks) combined_rt_mask |= m;
+    for (const PrebuiltUnit& pu : prebuilt) combined_rt_mask |= pu.rt_mask;
+    bool opens = !library && ((combined_rt_mask & rt_bit(rt_opens)) != 0);
+    bool wants_id = (combined_rt_mask & rt_bit(rt_wants_id)) != 0;
     // A library takes the runtime's functions from the program that opens it, and a program that
     // opens libraries has every one of them to give (D123).
     if (library || opens) {
@@ -2405,27 +2525,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::string_view s = c_sources.back();
         base_keys.push_back(hash_hex({"module", s, rt_hash, flag_text, tc.identity}));
         base_content_hashes.push_back(hash_hex({s}));
-        for (std::size_t at = s.find("cx_"); at != std::string_view::npos; at = s.find("cx_", at + 3)) {
-            std::size_t e = at + 3;
-            while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '_')) e++;
-            if (e < s.size() && s[e] == '(') e++;
-            used.insert(s.substr(at, e - at));
-        }
+        combined_rt_mask |= scan_rt_mask(s);
     }
-    // Whether the C has one of `names` anywhere: a name of the runtime's that starts with it. The
-    // names it has are sorted, so those that start with one are together, from the first that
-    // isn't less than it, rather than each part going over all of them (CLX-240).
-    std::vector<std::string_view> sorted_used(used.begin(), used.end());
-    std::sort(sorted_used.begin(), sorted_used.end());
-    auto calls = [&](std::initializer_list<const char*> names) {
-        if (opens) return true;
-        for (const char* n : names) {
-            std::string_view want = n;
-            auto it = std::lower_bound(sorted_used.begin(), sorted_used.end(), want);
-            if (it != sorted_used.end() && it->substr(0, want.size()) == want) return true;
-        }
-        return false;
-    };
+    auto has_part = [&](RtPartBit b) { return opens || ((combined_rt_mask & rt_bit(b)) != 0); };
     std::vector<std::pair<std::string, std::string>> parts;  // each file and its object
     std::vector<std::string> part_texts;                      // and its source, for the build ID
     auto part = [&](const char* file) {
@@ -2442,49 +2544,39 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     bool parts_ok = part("calx_trace.c");
     if (parts_ok && opens) parts_ok = part("calx_lib.c");
     // Loading a shared library, which `Library` does and std.c's `CLibrary` (CLX-477).
-    if (parts_ok && calls({"cx_clib_"})) parts_ok = part("calx_clib.c");
-    if (parts_ok && calls({"cx_net_"})) parts_ok = part("calx_net.c");
-    if (parts_ok && calls({"cx_jt_"})) parts_ok = part("calx_jtable.c");
-    if (parts_ok && calls({"cx_oh_"})) parts_ok = part("calx_ohtable.c");
-    if (parts_ok && calls({"cx_case_"})) parts_ok = part("calx_case.c");
-    if (parts_ok && calls({"cx_print_f", "cx_format_f"})) parts_ok = part("calx_float.c");
-    if (parts_ok && calls({"cx_parse_f"})) parts_ok = part("calx_fparse.c");
-    if (parts_ok && calls({"cx_format_", "cx_print_f"})) parts_ok = part("calx_format.c");  // calx_float.c's padding
-    if (parts_ok && calls({"cx_text_trim(", "cx_text_replace", "cx_text_repeat", "cx_text_pad", "cx_text_split(", "cx_text_split_first(", "cx_text_split_into(", "cx_text_split_whitespace(", "cx_text_lines(", "cx_text_join", "cx_text_words"})) {
-        parts_ok = part("calx_text.c");
-    }
-    // argon2 hashes with BLAKE2b, Ed25519 with SHA-512 and P-256 with SHA-256 and its HMAC, all
-    // in calx_digest.c. X25519 is in calx_ed25519.c, whose numbers it shares, so it needs both.
-    // A TLS server (CLX-374) is calx_tls.c, on the hashes, random bytes, X25519, P-256, Ed25519,
-    // RSA and the AEADs.
-    if (parts_ok && calls({"cx_tls_"})) parts_ok = part("calx_tls.c");
-    if (parts_ok && calls({"cx_digest_", "cx_argon2_", "cx_ed25519_", "cx_x25519", "cx_p256_", "cx_tls_"})) parts_ok = part("calx_digest.c");
-    if (parts_ok && calls({"cx_crypto_", "cx_cfb8_", "cx_rsa_", "cx_tls_"})) parts_ok = part("calx_crypto.c");
-    if (parts_ok && calls({"cx_argon2_"})) parts_ok = part("calx_argon2.c");
-    if (parts_ok && calls({"cx_ed25519_", "cx_x25519", "cx_tls_"})) parts_ok = part("calx_ed25519.c");
-    if (parts_ok && calls({"cx_p256_", "cx_tls_"})) parts_ok = part("calx_p256.c");
-    if (parts_ok && calls({"cx_aead_", "cx_gcm_", "cx_tls_"})) parts_ok = part("calx_aead.c");
-    if (parts_ok && calls({"cx_zlib_", "cx_inflate", "cx_deflate"})) parts_ok = part("calx_zlib.c");
-    if (parts_ok && calls({"cx_http_"})) parts_ok = part("calx_http.c");
-    if (parts_ok && calls({"cx_keyring_"})) parts_ok = part("calx_keyring.c");
-    if (parts_ok && calls({"cx_lz4_"})) parts_ok = part("calx_lz4.c");
-    if (parts_ok && calls({"cx_log_"})) parts_ok = part("calx_log.c");
-    if (parts_ok && calls({"cx_xz_"})) parts_ok = part("calx_xz.c");
-    if (parts_ok && calls({"cx_xze_"})) parts_ok = part("calx_xzenc.c");
-    if (parts_ok && calls({"cx_zstd_"})) parts_ok = part("calx_zstd.c");
-    if (parts_ok && calls({"cx_zse_"})) parts_ok = part("calx_zstdenc.c");
-    if (parts_ok && calls({"cx_bz2_"})) parts_ok = part("calx_bz2.c");
-    if (parts_ok && calls({"cx_bz2e_"})) parts_ok = part("calx_bz2enc.c");
-    if (parts_ok && calls({"cx_jpg_"})) parts_ok = part("calx_jpeg.c");
-    if (parts_ok && calls({"cx_fs_"})) parts_ok = part("calx_fs.c");
-    if (parts_ok && calls({"cx_proc_"})) parts_ok = part("calx_proc.c");
-    if (parts_ok && calls({"cx_signal_"})) parts_ok = part("calx_signal.c");
-    if (parts_ok && calls({"cx_queue_", "cx_thread_", "cx_Sender", "cx_Receiver", "cx_Thread"})) parts_ok = part("calx_thread.c");
-    if (parts_ok && calls({"cx_sort_i8(", "cx_sort_i16(", "cx_sort_i32(", "cx_sort_i64(", "cx_sort_u8(", "cx_sort_u16(",
-                           "cx_sort_u32(", "cx_sort_u64(", "cx_sort_usize(", "cx_sort_char(", "cx_sort_rune(", "cx_sort_bool(",
-                           "cx_sort_total_"})) {
-        parts_ok = part("calx_sort.c");
-    }
+    if (parts_ok && has_part(rt_clib)) parts_ok = part("calx_clib.c");
+    if (parts_ok && has_part(rt_net)) parts_ok = part("calx_net.c");
+    if (parts_ok && has_part(rt_jtable)) parts_ok = part("calx_jtable.c");
+    if (parts_ok && has_part(rt_ohtable)) parts_ok = part("calx_ohtable.c");
+    if (parts_ok && has_part(rt_case)) parts_ok = part("calx_case.c");
+    if (parts_ok && has_part(rt_float)) parts_ok = part("calx_float.c");
+    if (parts_ok && has_part(rt_fparse)) parts_ok = part("calx_fparse.c");
+    if (parts_ok && has_part(rt_format)) parts_ok = part("calx_format.c");
+    if (parts_ok && has_part(rt_text)) parts_ok = part("calx_text.c");
+    if (parts_ok && has_part(rt_tls)) parts_ok = part("calx_tls.c");
+    if (parts_ok && has_part(rt_digest)) parts_ok = part("calx_digest.c");
+    if (parts_ok && has_part(rt_crypto)) parts_ok = part("calx_crypto.c");
+    if (parts_ok && has_part(rt_argon2)) parts_ok = part("calx_argon2.c");
+    if (parts_ok && has_part(rt_ed25519)) parts_ok = part("calx_ed25519.c");
+    if (parts_ok && has_part(rt_p256)) parts_ok = part("calx_p256.c");
+    if (parts_ok && has_part(rt_aead)) parts_ok = part("calx_aead.c");
+    if (parts_ok && has_part(rt_zlib)) parts_ok = part("calx_zlib.c");
+    if (parts_ok && has_part(rt_http)) parts_ok = part("calx_http.c");
+    if (parts_ok && has_part(rt_keyring)) parts_ok = part("calx_keyring.c");
+    if (parts_ok && has_part(rt_lz4)) parts_ok = part("calx_lz4.c");
+    if (parts_ok && has_part(rt_log)) parts_ok = part("calx_log.c");
+    if (parts_ok && has_part(rt_xz)) parts_ok = part("calx_xz.c");
+    if (parts_ok && has_part(rt_xzenc)) parts_ok = part("calx_xzenc.c");
+    if (parts_ok && has_part(rt_zstd)) parts_ok = part("calx_zstd.c");
+    if (parts_ok && has_part(rt_zstdenc)) parts_ok = part("calx_zstdenc.c");
+    if (parts_ok && has_part(rt_bz2)) parts_ok = part("calx_bz2.c");
+    if (parts_ok && has_part(rt_bz2enc)) parts_ok = part("calx_bz2enc.c");
+    if (parts_ok && has_part(rt_jpeg)) parts_ok = part("calx_jpeg.c");
+    if (parts_ok && has_part(rt_fs)) parts_ok = part("calx_fs.c");
+    if (parts_ok && has_part(rt_proc)) parts_ok = part("calx_proc.c");
+    if (parts_ok && has_part(rt_signal)) parts_ok = part("calx_signal.c");
+    if (parts_ok && has_part(rt_thread)) parts_ok = part("calx_thread.c");
+    if (parts_ok && has_part(rt_sort)) parts_ok = part("calx_sort.c");
     // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to
     // optimize. So each is compiled once for each build mode, always with -O2, and never with
     // ThinLTO, which would optimize it again in every release link. Its content hash is kept in
@@ -2551,7 +2643,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // and no deprecated, shared-cache, progress or extension-loading code. Then the full-text
     // search, R-tree and math functions Python's builds have, and multi-thread mode, since a
     // connection is only ever used by one thread at a time.
-    if (parts_ok && calls({"cx_sqlite_"})) {
+    if (parts_ok && has_part(rt_sqlite)) {
         parts_ok = part("calx_sqlite.c");
         fs::path src = runtime / "sqlite" / "sqlite3.c";
         parts_ok = parts_ok && vendor("sqlite", "SQLite for std.sqlite", "about 15 seconds", src, {src},
@@ -2564,7 +2656,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // libopus, under std.opus (CLX-575), is runtime/opus/libopus.c, which includes the rest of the
     // folder's C and sets how it's built. Its headers are found where its build system puts them.
-    if (parts_ok && calls({"cx_opus_"})) {
+    if (parts_ok && has_part(rt_opus)) {
         parts_ok = part("calx_opus.c");
         fs::path dir = runtime / "opus";
         std::vector<fs::path> files;
@@ -2635,25 +2727,54 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // A program that asks for its build ID (std.build) gets it from a file of its own: a hash of
     // its generated C and the runtime it links, without the build's flags, so it's the same in
-    // debug and release and changes exactly when the program's code does. Only that small file
-    // is compiled again when it changes. It's declared with the asm label std's call has, as the
-    // runtime's functions are, so on macOS ThinLTO sees the one function (CLX-279).
+    // debug and release and changes exactly when the program's code does. Compiled as a plain
+    // native object (without -flto=thin) so changing the build ID never triggers ThinLTO cache
+    // misses in unrelated modules.
+    std::size_t build_id_idx = SIZE_MAX;
+    std::vector<std::string> build_id_flags;
     if (wants_id) {
+        std::vector<std::string_view> unit_hashes;
+        unit_hashes.reserve(base_content_hashes.size() + prebuilt.size());
+        for (const std::string& h : base_content_hashes) unit_hashes.push_back(h);
+        for (const PrebuiltUnit& pu : prebuilt) unit_hashes.push_back(pu.content_hash);
+        std::sort(unit_hashes.begin(), unit_hashes.end());
         std::vector<std::string_view> id_parts = {"build-id", rt_h_all, rt_c, alloc_c};
         for (const std::string& t : part_texts) id_parts.push_back(t);
-        for (const std::string& h : base_content_hashes) id_parts.push_back(h);
+        for (std::string_view h : unit_hashes) id_parts.push_back(h);
         extra_sources.push_back("// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n"
                                 "const cx_u8* cx_build_id(void) __asm__(CX_SYMBOL(\"cx_build_id\"));\n"
                                 "const cx_u8* cx_build_id(void) { return (const cx_u8*)\"" +
                                 hash_hex(id_parts) + "\"; }\n");
+        build_id_idx = c_sources.size();
         c_sources.push_back(extra_sources.back());
-        base_keys.push_back(hash_hex({"module", c_sources.back(), rt_hash, flag_text, tc.identity}));
+        std::string id_flag_text = flag_text;
+        if (lto) {
+            id_flag_text.clear();
+            for (const std::string& f : flags) {
+                if (f != "-flto=thin") {
+                    build_id_flags.push_back(f);
+                    id_flag_text += f + " ";
+                }
+            }
+        }
+        base_keys.push_back(hash_hex({"module", c_sources.back(), rt_hash, id_flag_text, tc.identity}));
     }
     keys = std::move(base_keys);
     objs.reserve(keys.size());
+    std::vector<std::string> unit_key_list;
+    unit_key_list.reserve(keys.size() + prebuilt.size());
     for (const std::string& k : keys) {
         objs.push_back((fs::path(obj_dir) / (k + ".o")).string());
-        all_keys += " " + k;
+        unit_key_list.push_back(k);
+    }
+    for (const PrebuiltUnit& pu : prebuilt) {
+        unit_key_list.push_back(fs::path(pu.obj_path).stem().string());
+    }
+    std::sort(unit_key_list.begin(), unit_key_list.end());
+    for (const std::string& k : unit_key_list) all_keys += " " + k;
+    r.units.resize(base_n);
+    for (std::size_t i = 0; i < base_n; i++) {
+        r.units[i] = PrebuiltUnit{objs[i], base_content_hashes[i], base_rt_masks[i]};
     }
 
     std::vector<std::string> link_flags;
@@ -2754,19 +2875,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::string lto_policy = lto_limit > 0 ? "cache_size_bytes=" + std::to_string(lto_limit) + "m:prune_interval=60s"
                                                : std::string("cache_size_bytes=512m");
         link_flags.push_back("-flto=thin");
+        // Keep ThinLTO cross-module importing focused on small functions (<= 30 IR instrs,
+        // decaying 0.5x per transitive hop) and run post-link LTO at O2 (each unit already ran
+        // -O3 pre-link). This avoids bloating code and debug info across hundreds of modules while
+        // preserving cross-module inlining.
 #ifdef _WIN32
         if (tc.mingw) {
             // mingw's lld takes ld.lld's options, and the optimization level from the driver.
-            link_flags.push_back("-O3");
+            link_flags.push_back("-O2");
             link_flags.push_back(march);
             for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
-                                         "--thinlto-cache-dir=" + lto_cache}) {
+                                         "--thinlto-cache-dir=" + lto_cache,
+                                         std::string("-mllvm"), std::string("-import-instr-limit=30"),
+                                         std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.5")}) {
                 link_flags.push_back("-Xlinker");
                 link_flags.push_back(f);
             }
         } else {
-            // The driver doesn't pass the optimization level to lld-link, which would use -O2.
-            for (const std::string& f : {std::string("/opt:lldlto=3"), "/lldltocachepolicy:" + lto_policy}) {
+            for (const std::string& f : {std::string("/opt:lldlto=2"), "/lldltocachepolicy:" + lto_policy,
+                                         std::string("/mllvm:-import-instr-limit=30"),
+                                         std::string("/mllvm:-import-instr-evolution-factor=0.5")}) {
                 link_flags.push_back("-Xlinker");
                 link_flags.push_back(f);
             }
@@ -2775,18 +2903,21 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
 #elif defined(__APPLE__)
         // ld64.lld takes ld64's name for the cache's folder, and lld's for its policy.
-        link_flags.push_back("-O3");
+        link_flags.push_back("-O2");
         link_flags.push_back(march);
         for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy, std::string("-cache_path_lto"),
-                                     lto_cache}) {
+                                     lto_cache, std::string("-mllvm"), std::string("-import-instr-limit=30"),
+                                     std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.5")}) {
             link_flags.push_back("-Xlinker");
             link_flags.push_back(f);
         }
 #else
-        link_flags.push_back("-O3");
+        link_flags.push_back("-O2");
         link_flags.push_back(march);
         for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
-                                     "--thinlto-cache-dir=" + lto_cache}) {
+                                     "--thinlto-cache-dir=" + lto_cache,
+                                     std::string("-mllvm"), std::string("-import-instr-limit=30"),
+                                     std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.5")}) {
             link_flags.push_back("-Xlinker");
             link_flags.push_back(f);
         }
@@ -2975,7 +3106,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (std::size_t k = 0; k < missing.size(); k++) {
             std::size_t i = missing[k];
             c_paths[k] = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
-            compile(c_paths[k], objs[i], pch_extra, nullptr, c_sources[i].size());
+            if (i == build_id_idx && !build_id_flags.empty()) {
+                compile(c_paths[k], objs[i], {}, &build_id_flags, c_sources[i].size());
+            } else {
+                compile(c_paths[k], objs[i], pch_extra, nullptr, c_sources[i].size());
+            }
         }
         std::atomic<bool> write_failed{false};
         std::string failed_path;
@@ -3115,6 +3250,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string stamp = unique_stamp();
     std::string temp_exe = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + suffix)).string();
     std::vector<std::string> inputs = objs;
+    for (const PrebuiltUnit& pu : prebuilt) {
+        touch(pu.obj_path);
+        inputs.push_back(pu.obj_path);
+    }
     if (!library) {
         inputs.push_back(rt_obj);
         inputs.push_back(alloc_obj);

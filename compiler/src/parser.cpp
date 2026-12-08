@@ -1,6 +1,10 @@
 #include "parser.h"
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
 
 namespace calx {
 
@@ -105,10 +109,12 @@ struct SyntaxError {};
 
 class Parser {
 public:
-    Parser(ParseContext ctx, std::uint32_t file_id, std::vector<Token> tokens)
+    Parser(ParseContext ctx, std::uint32_t file_id, std::vector<Token> tokens,
+           std::vector<SkippedBody>* skipped = nullptr)
         : ctx_(ctx),
           file_(file_id),
           toks_(std::move(tokens)),
+          skipped_(skipped),
           n_self_(ctx.names.intern("self")),
           n_Self_(ctx.names.intern("Self")),
           n_Fn_(ctx.names.intern("Fn")),
@@ -154,6 +160,17 @@ public:
         } catch (SyntaxError&) {
         }
         return e;
+    }
+
+    // A lone `{ ... }` function body parsed from a deferred byte range.
+    Block* lone_block() {
+        try {
+            return block();
+        } catch (SyntaxError&) {
+            auto* b = ctx_.arena.make<Block>();
+            b->span = toks_.empty() ? Span{file_, 0, 0} : toks_.front().span;
+            return b;
+        }
     }
 
 private:
@@ -545,8 +562,19 @@ private:
         it->generics = slice(generics());
         fn_signature(it);
         callable_params(it);
-        if (at(Tok::lbrace)) it->body = block();
-        else end_line();
+        if (at(Tok::lbrace)) {
+            if (skipped_ && peek().overflow) {
+                Span bs = next().span;
+                skipped_->push_back({it, bs.begin, bs.end});
+                auto* empty = ctx_.arena.make<Block>();
+                empty->span = bs;
+                it->body = empty;
+            } else {
+                it->body = block();
+            }
+        } else {
+            end_line();
+        }
         return it;
     }
 
@@ -1977,6 +2005,7 @@ private:
     ParseContext ctx_;
     std::uint32_t file_;
     std::vector<Token> toks_;
+    std::vector<SkippedBody>* skipped_ = nullptr;
     std::size_t pos_ = 0;
     // Where `expect_close_angle` last split a token, and the `>` it took off.
     std::size_t split_pos_ = SIZE_MAX;
@@ -1988,8 +2017,80 @@ private:
 
 }  // namespace
 
+Module* parse_file_skip_bodies(ParseContext ctx, std::uint32_t file_id, BodySkip skip,
+                               std::vector<SkippedBody>& skipped) {
+    const SourceFile& f = ctx.sources.file(file_id);
+    std::vector<Token> toks = lex_skip_bodies(f, file_id, skip, ctx.names, ctx.arena, ctx.diags);
+    Parser p(ctx, file_id, std::move(toks), &skipped);
+    return p.module();
+}
+
+void parse_deferred_bodies(ParseContext ctx, std::uint32_t file_id, const std::vector<SkippedBody>& bodies) {
+    if (bodies.empty()) return;
+    const SourceFile& f = ctx.sources.file(file_id);
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (hw <= 1 || bodies.size() < 32) {
+        for (const SkippedBody& b : bodies) {
+            std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, ctx.arena, ctx.diags);
+            Parser p(ctx, file_id, std::move(toks));
+            b.fn->body = p.lone_block();
+        }
+        return;
+    }
+    unsigned nt = std::min(hw, static_cast<unsigned>(bodies.size() / 8));
+    if (nt < 1) nt = 1;
+    struct Worker {
+        Arena arena;
+        std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
+    };
+    std::vector<Worker> workers(nt);
+    std::atomic<std::size_t> next{0};
+    ctx.names.set_parallel(true);
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (unsigned w = 0; w < nt; w++) {
+        threads.emplace_back([&, w] {
+            Worker& wk = workers[w];
+            Diagnostics d(ctx.sources);
+            ParseContext wctx{ctx.sources, ctx.names, wk.arena, d, nullptr};
+            constexpr std::size_t kChunk = 8;
+            for (;;) {
+                std::size_t lo = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (lo >= bodies.size()) break;
+                std::size_t hi = std::min(lo + kChunk, bodies.size());
+                for (std::size_t i = lo; i < hi; i++) {
+                    const SkippedBody& b = bodies[i];
+                    std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, wk.arena, d);
+                    Parser p(wctx, file_id, std::move(toks));
+                    b.fn->body = p.lone_block();
+                    if (!d.all().empty()) {
+                        wk.diags.emplace_back(i, std::make_unique<Diagnostics>(std::move(d)));
+                        std::destroy_at(&d);
+                        std::construct_at(&d, ctx.sources);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    ctx.names.set_parallel(false);
+    std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> all_d;
+    for (Worker& wk : workers) {
+        ctx.arena.adopt(std::move(wk.arena));
+        for (auto& p : wk.diags) all_d.push_back(std::move(p));
+    }
+    std::sort(all_d.begin(), all_d.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& p : all_d) ctx.diags.adopt(std::move(*p.second));
+}
+
 Module* parse_file(ParseContext ctx, std::uint32_t file_id) {
     const SourceFile& f = ctx.sources.file(file_id);
+    if (!ctx.binary_ops && f.text.size() > 256 * 1024 && std::thread::hardware_concurrency() > 1) {
+        std::vector<SkippedBody> skipped;
+        Module* m = parse_file_skip_bodies(ctx, file_id, BodySkip::all, skipped);
+        parse_deferred_bodies(ctx, file_id, skipped);
+        return m;
+    }
     std::vector<Token> toks = lex(f, file_id, 0, static_cast<std::uint32_t>(f.text.size()), ctx.names, ctx.arena, ctx.diags);
     Parser p(ctx, file_id, std::move(toks));
     return p.module();

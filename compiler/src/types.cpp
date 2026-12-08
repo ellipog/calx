@@ -37,8 +37,13 @@ Types::Types(Arena& arena) : arena_(arena) {
     }
 }
 
+void Types::set_parallel(bool on) {
+    parallel_ = on;
+    if (!on) arena_.adopt(std::move(par_arena_));
+}
+
 Type* Types::make(TypeKind kind, std::string_view name) {
-    Type* t = arena_.make<Type>();
+    Type* t = alloc().make<Type>();
     t->kind = kind;
     t->name = name;
     t->id = next_id_++;
@@ -60,17 +65,19 @@ Type* Types::primitive(std::string_view name) const {
 }
 
 Type* Types::make_struct(Item* item, std::string_view name) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     Type* t = make(TypeKind::struct_, name);
     t->item = item;
     return t;
 }
 
-Type* Types::array_of(Type* elem, std::uint64_t length) {
+Type* Types::array_of_locked(Type* elem, std::uint64_t length) {
     auto key = std::make_pair(elem, length);
     auto it = array_map_.find(key);
     if (it != array_map_.end()) return it->second;
     std::string name = "[" + std::string(elem->name) + "; " + std::to_string(length) + "]";
-    Type* t = make(TypeKind::array, arena_.copy(name));
+    Type* t = make(TypeKind::array, alloc().copy(name));
     t->elem = elem;
     t->length = length;
     t->open = elem->open;
@@ -81,13 +88,21 @@ Type* Types::array_of(Type* elem, std::uint64_t length) {
     return t;
 }
 
+Type* Types::array_of(Type* elem, std::uint64_t length) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
+    return array_of_locked(elem, length);
+}
+
 Type* Types::array_sized(Type* elem, Type* size) {
-    if (size->kind == TypeKind::length) return array_of(elem, size->length);
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
+    if (size->kind == TypeKind::length) return array_of_locked(elem, size->length);
     auto key = std::make_pair(elem, size);
     auto it = sized_map_.find(key);
     if (it != sized_map_.end()) return it->second;
     std::string name = "[" + std::string(elem->name) + "; " + std::string(size->name) + "]";
-    Type* t = make(TypeKind::array, arena_.copy(name));
+    Type* t = make(TypeKind::array, alloc().copy(name));
     t->elem = elem;
     t->size = size;
     t->open = true;
@@ -99,15 +114,19 @@ Type* Types::array_sized(Type* elem, Type* size) {
 }
 
 Type* Types::length_of(std::uint64_t n) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = length_map_.find(n);
     if (it != length_map_.end()) return it->second;
-    Type* t = make(TypeKind::length, arena_.copy(std::to_string(n)));
+    Type* t = make(TypeKind::length, alloc().copy(std::to_string(n)));
     t->length = n;
     length_map_.emplace(n, t);
     return t;
 }
 
 Type* Types::make_length_param(std::string_view name) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     Type* t = make(TypeKind::param, name);
     t->open = true;
     t->length_param = true;
@@ -115,17 +134,21 @@ Type* Types::make_length_param(std::string_view name) {
 }
 
 Type* Types::make_enum(Item* item, std::string_view name) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     Type* t = make(TypeKind::enum_, name);
     t->item = item;
     return t;
 }
 
 Type* Types::optional_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = optional_map_.find(elem);
     if (it != optional_map_.end()) return it->second;
     // `(fn() -> i32)?`, since `fn() -> i32?` gives back an optional.
     std::string name = elem->kind == TypeKind::fn_ ? "(" + std::string(elem->name) + ")?" : std::string(elem->name) + "?";
-    Type* t = make(TypeKind::optional, arena_.copy(name));
+    Type* t = make(TypeKind::optional, alloc().copy(name));
     t->elem = elem;
     t->open = elem->open;
     t->has_pointer = elem->has_pointer;
@@ -136,9 +159,11 @@ Type* Types::optional_of(Type* elem) {
 }
 
 Type* Types::list_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = list_map_.find(elem);
     if (it != list_map_.end()) return it->second;
-    Type* t = make(TypeKind::list, arena_.copy("List<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::list, alloc().copy("List<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     t->has_pointer = elem->has_pointer;
@@ -149,9 +174,11 @@ Type* Types::list_of(Type* elem) {
 }
 
 Type* Types::heap_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = heap_map_.find(elem);
     if (it != heap_map_.end()) return it->second;
-    Type* t = make(TypeKind::list, arena_.copy("PriorityQueue<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::list, alloc().copy("PriorityQueue<" + std::string(elem->name) + ">"));
     t->heap = true;
     t->elem = elem;
     t->open = elem->open;
@@ -163,9 +190,11 @@ Type* Types::heap_of(Type* elem) {
 }
 
 Type* Types::box_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = box_map_.find(elem);
     if (it != box_map_.end()) return it->second;
-    Type* t = make(TypeKind::list, arena_.copy("Box<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::list, alloc().copy("Box<" + std::string(elem->name) + ">"));
     t->boxed = true;
     t->elem = elem;
     t->open = elem->open;
@@ -177,9 +206,11 @@ Type* Types::box_of(Type* elem) {
 }
 
 Type* Types::shared_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = shared_map_.find(elem);
     if (it != shared_map_.end()) return it->second;
-    Type* t = make(TypeKind::list, arena_.copy("Shared<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::list, alloc().copy("Shared<" + std::string(elem->name) + ">"));
     t->boxed = true;
     t->shared = true;
     t->elem = elem;
@@ -192,9 +223,11 @@ Type* Types::shared_of(Type* elem) {
 }
 
 Type* Types::arena_list_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = arena_list_map_.find(elem);
     if (it != arena_list_map_.end()) return it->second;
-    Type* t = make(TypeKind::list, arena_.copy("ArenaList<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::list, alloc().copy("ArenaList<" + std::string(elem->name) + ">"));
     t->arena_list = true;
     t->scoped = true;
     t->elem = elem;
@@ -206,9 +239,11 @@ Type* Types::arena_list_of(Type* elem) {
 }
 
 Type* Types::deque_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = deque_map_.find(elem);
     if (it != deque_map_.end()) return it->second;
-    Type* t = make(TypeKind::deque, arena_.copy("Deque<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::deque, alloc().copy("Deque<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     t->has_pointer = elem->has_pointer;
@@ -219,9 +254,11 @@ Type* Types::deque_of(Type* elem) {
 }
 
 Type* Types::slot_map_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = slot_map_map_.find(elem);
     if (it != slot_map_map_.end()) return it->second;
-    Type* t = make(TypeKind::slot_map, arena_.copy("SlotMap<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::slot_map, alloc().copy("SlotMap<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     t->has_pointer = elem->has_pointer;
@@ -234,9 +271,11 @@ Type* Types::slot_map_of(Type* elem) {
 // A handle is two numbers whatever its values are, so it's not a compound with glue of its own,
 // and it holds nothing of its type's: no pointer, and nothing scoped.
 Type* Types::handle_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = handle_map_.find(elem);
     if (it != handle_map_.end()) return it->second;
-    Type* t = make(TypeKind::handle, arena_.copy("Handle<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::handle, alloc().copy("Handle<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     handle_map_.emplace(elem, t);
@@ -246,9 +285,11 @@ Type* Types::handle_of(Type* elem) {
 // A queue's ends are handles to the runtime's queue, the same C type whatever the messages are,
 // so they aren't compounds with glue of their own.
 Type* Types::sender_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = sender_map_.find(elem);
     if (it != sender_map_.end()) return it->second;
-    Type* t = make(TypeKind::sender, arena_.copy("Sender<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::sender, alloc().copy("Sender<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     sender_map_.emplace(elem, t);
@@ -256,9 +297,11 @@ Type* Types::sender_of(Type* elem) {
 }
 
 Type* Types::receiver_of(Type* elem) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = receiver_map_.find(elem);
     if (it != receiver_map_.end()) return it->second;
-    Type* t = make(TypeKind::receiver, arena_.copy("Receiver<" + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::receiver, alloc().copy("Receiver<" + std::string(elem->name) + ">"));
     t->elem = elem;
     t->open = elem->open;
     receiver_map_.emplace(elem, t);
@@ -266,16 +309,18 @@ Type* Types::receiver_of(Type* elem) {
 }
 
 Type* Types::map_of(Type* key, Type* value, TableKind table) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto k = std::make_tuple(key, value, table);
     auto it = map_map_.find(k);
     if (it != map_map_.end()) return it->second;
-    Type* entry = tuple_of({key, value});
+    Type* entry = tuple_of_locked({key, value});
     const char* name = table == TableKind::java       ? "JavaHashMap<"
                        : table == TableKind::fastutil ? "OpenHashMap<"
                        : table == TableKind::linked   ? "LinkedMap<"
                        : table == TableKind::sorted   ? "SortedMap<"
                                                       : "Map<";
-    Type* t = make(TypeKind::map, arena_.copy(std::string(name) + std::string(key->name) + ", " + std::string(value->name) + ">"));
+    Type* t = make(TypeKind::map, alloc().copy(std::string(name) + std::string(key->name) + ", " + std::string(value->name) + ">"));
     t->table = table;
     t->key = key;
     t->elem = value;
@@ -289,6 +334,8 @@ Type* Types::map_of(Type* key, Type* value, TableKind table) {
 }
 
 Type* Types::set_of(Type* elem, TableKind table) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto k = std::make_pair(elem, table);
     auto it = set_map_.find(k);
     if (it != set_map_.end()) return it->second;
@@ -297,7 +344,7 @@ Type* Types::set_of(Type* elem, TableKind table) {
                        : table == TableKind::linked   ? "LinkedSet<"
                        : table == TableKind::sorted   ? "SortedSet<"
                                                       : "Set<";
-    Type* t = make(TypeKind::set, arena_.copy(std::string(name) + std::string(elem->name) + ">"));
+    Type* t = make(TypeKind::set, alloc().copy(std::string(name) + std::string(elem->name) + ">"));
     t->table = table;
     t->elem = elem;
     t->open = elem->open;
@@ -308,7 +355,7 @@ Type* Types::set_of(Type* elem, TableKind table) {
     return t;
 }
 
-Type* Types::tuple_of(const std::vector<Type*>& elems) {
+Type* Types::tuple_of_locked(const std::vector<Type*>& elems) {
     auto it = tuple_map_.find(elems);
     if (it != tuple_map_.end()) return it->second;
     std::string name = "(";
@@ -317,8 +364,8 @@ Type* Types::tuple_of(const std::vector<Type*>& elems) {
         name += elems[i]->name;
     }
     name += ")";
-    Type* t = make(TypeKind::tuple, arena_.copy(name));
-    t->elems = arena_.copy(elems);
+    Type* t = make(TypeKind::tuple, alloc().copy(name));
+    t->elems = alloc().copy(elems);
     for (Type* e : elems) {
         t->open = t->open || e->open;
         t->has_pointer = t->has_pointer || e->has_pointer;
@@ -329,17 +376,27 @@ Type* Types::tuple_of(const std::vector<Type*>& elems) {
     return t;
 }
 
+Type* Types::tuple_of(const std::vector<Type*>& elems) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
+    return tuple_of_locked(elems);
+}
+
 Type* Types::make_param(std::string_view name) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     Type* t = make(TypeKind::param, name);
     t->open = true;
     return t;
 }
 
 Type* Types::pointer_of(Type* elem, bool is_const) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto key = std::make_pair(elem, is_const);
     auto it = pointer_map_.find(key);
     if (it != pointer_map_.end()) return it->second;
-    Type* t = make(TypeKind::pointer, arena_.copy((is_const ? "*const " : "*") + std::string(elem->name)));
+    Type* t = make(TypeKind::pointer, alloc().copy((is_const ? "*const " : "*") + std::string(elem->name)));
     t->elem = elem;
     t->is_const = is_const;
     t->open = elem->open;
@@ -352,6 +409,8 @@ Type* Types::pointer_of(Type* elem, bool is_const) {
 // parts: it holds no pointer, nothing scoped and nothing to free.
 Type* Types::fn_of(const std::vector<Type*>& params, const std::vector<std::uint8_t>& modes, Type* result, bool is_unsafe,
                    bool c_abi) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     if (c_abi) is_unsafe = true;
     auto key = std::make_tuple(params, modes, result, is_unsafe, c_abi);
     auto it = fn_map_.find(key);
@@ -369,9 +428,9 @@ Type* Types::fn_of(const std::vector<Type*>& params, const std::vector<std::uint
     } else if (result->kind != TypeKind::unit) {
         name += " -> " + std::string(result->name);
     }
-    Type* t = make(TypeKind::fn_, arena_.copy(name));
-    t->elems = arena_.copy(params);
-    t->modes = arena_.copy(modes);
+    Type* t = make(TypeKind::fn_, alloc().copy(name));
+    t->elems = alloc().copy(params);
+    t->modes = alloc().copy(modes);
     t->elem = result;
     t->unsafe_fn = is_unsafe;
     t->c_abi = c_abi;
@@ -383,7 +442,9 @@ Type* Types::fn_of(const std::vector<Type*>& params, const std::vector<std::uint
 }
 
 Type* Types::closure_of(Item* item, Type* call, std::string_view name) {
-    Type* t = make(TypeKind::closure, arena_.copy(name));
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
+    Type* t = make(TypeKind::closure, alloc().copy(name));
     t->item = item;
     t->call = call;
     t->open = call->open;
@@ -391,6 +452,8 @@ Type* Types::closure_of(Item* item, Type* call, std::string_view name) {
 }
 
 Type* Types::dyn_of(Item* iface, std::string_view name, bool open) {
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    if (parallel_) lock.lock();
     auto it = dyn_map_.find(iface);
     if (it != dyn_map_.end()) return it->second;
     Type* t = make(TypeKind::dyn, name);

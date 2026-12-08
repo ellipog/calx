@@ -71,10 +71,22 @@ struct LinkedLibraries {
 };
 LinkedLibraries linked_libraries(const Program& program, std::string_view os);
 
+// Incremental checking state passed into `check_program`.
+struct IncrementalCheck {
+    bool incremental = false;
+    // Tier 2 partial dirty modules: names & c_names referenced by skipped (unchanged) functions,
+    // seeded as `used = true` before `check_unused_items()`.
+    std::unordered_map<const Module*, std::unordered_set<std::string>> seeded_used_names;
+    // Filled by `check_program` for large modules requested in `capture_used_refs_for`:
+    // maps `fn->c_name` -> list of local item/import/method names used inside that function's body.
+    std::unordered_set<const Module*> capture_used_refs_for;
+    std::unordered_map<std::string, std::vector<std::string>> fn_used_refs;
+};
+
 // Checks a program: its modules, from `load_program`, as one. With `need_main`, the main module
 // must have `fn main()`. A `library` has none, and exports at least one function (D123), as a
 // `c_library` does with `@export_c` (CLX-334). Errors go to `ctx.diags`.
 void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main,
-                   bool library = false, bool c_library = false);
+                   bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr);
 
 }  // namespace calx

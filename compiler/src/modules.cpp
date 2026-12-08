@@ -729,6 +729,8 @@ const PackageSet& ModuleLoader::packages() const { return impl_->packages(); }
 
 std::string ModuleLoader::packages_from() const { return impl_->packages_from(); }
 
+std::string_view core_module_source() { return kCore; }
+
 std::vector<Module*> load_program(ParseContext ctx, Sources& sources, std::uint32_t main_file, const std::string& home,
                                   const std::string& home_error, const PackageOptions& packages) {
     Loader loader(ctx, sources, home, home_error);

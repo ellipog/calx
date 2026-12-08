@@ -87,9 +87,17 @@ struct Token {
     Slice<StringPart> parts;
 };
 
+// Controls whether `lex_skip_bodies` skips function bodies as single `Tok::lbrace` tokens
+// (with `overflow = true` and `span = [open_brace, close_brace_after)`).
+enum class BodySkip : std::uint8_t { none, non_generic, all };
+
 // Lexes a whole file, or a span of it (an interpolated expression). Errors are reported through
 // `diags`, and the lexer keeps going, so one run reports every lexical error.
 std::vector<Token> lex(const SourceFile& file, std::uint32_t file_id, std::uint32_t begin, std::uint32_t end,
                        Names& names, Arena& arena, Diagnostics& diags);
+
+// Lexes a whole file while skipping function bodies according to `skip`.
+std::vector<Token> lex_skip_bodies(const SourceFile& file, std::uint32_t file_id, BodySkip skip,
+                                   Names& names, Arena& arena, Diagnostics& diags);
 
 }  // namespace calx

@@ -132,19 +132,23 @@ public:
     Names(const Names&) = delete;
     Names& operator=(const Names&) = delete;
 
-    // Enables locking on `intern` while multiple threads lex/parse concurrently.
-    void set_parallel(bool on) { parallel_ = on; }
+    // Enables locking on `intern` while multiple threads lex/parse concurrently (nestable).
+    void set_parallel(bool on) {
+        if (on) parallel_depth_.fetch_add(1, std::memory_order_release);
+        else parallel_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    }
 
     Name intern(std::string_view s) {
         std::size_t h = 14695981039346656037ull;
         for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        bool par = parallel_depth_.load(std::memory_order_acquire) > 0;
         Shard& sh = shards_[h & (kShards - 1)];
         std::unique_lock<std::mutex> lock(sh.mu, std::defer_lock);
-        if (parallel_) lock.lock();
+        if (par) lock.lock();
         auto it = sh.ids.find(s);
         if (it != sh.ids.end()) return Name{it->second};
         std::unique_lock<std::mutex> alock(alloc_mu_, std::defer_lock);
-        if (parallel_) alock.lock();
+        if (par) alock.lock();
         std::string_view owned = arena_.copy(s);
         std::uint32_t id = count_++;
         std::size_t ci = id >> kChunkBits;
@@ -159,7 +163,7 @@ public:
         } else {
             chunk[si] = owned;
         }
-        if (parallel_) alock.unlock();
+        if (par) alock.unlock();
         sh.ids.emplace(owned, id);
         return Name{id};
     }
@@ -178,7 +182,7 @@ private:
         std::mutex mu;
         std::unordered_map<std::string_view, std::uint32_t> ids;
     };
-    bool parallel_ = false;
+    std::atomic<int> parallel_depth_{0};
     std::mutex alloc_mu_;
     Arena arena_;
     std::uint32_t count_ = 1;

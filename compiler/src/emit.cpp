@@ -86,11 +86,12 @@ public:
 
     // Stable power-of-2 shard count from emitted body bytes so small edits don't reshuffle buckets.
     static std::size_t shard_count(std::size_t fn_count, std::size_t body_bytes) {
-        if (fn_count < 16 || body_bytes <= (512u << 10)) return 1;
-        if (body_bytes <= (2u << 20)) return 4;
-        if (body_bytes <= (4u << 20)) return 8;
-        if (body_bytes <= (10u << 20)) return 16;
-        return 32;
+        if (fn_count < 16 || body_bytes <= (256u << 10)) return 1;
+        if (body_bytes <= (1u << 20)) return 4;
+        if (body_bytes <= (2u << 20)) return 8;
+        if (body_bytes <= (5u << 20)) return 16;
+        if (body_bytes <= (10u << 20)) return 32;
+        return 64;
     }
 
     // Whether outlining this glue function into a shared unit pays off (keeps tiny 1-line
@@ -119,11 +120,12 @@ public:
         }
     }
 
-    std::vector<CFile> run() {
+    std::vector<CFile> run(IncrementalEmit* incr = nullptr) {
         bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto now = [] { return std::chrono::steady_clock::now(); };
         auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
         auto t0 = now();
+        bool inc = incr && incr->incremental;
         // Precompute source absolute paths and compound type names in deterministic `prog_.type_order`
         // order so worker threads read them lock-free during parallel `emit_fn` and plan assembly.
         for (std::uint32_t id = 1; id <= sources_.count(); id++) (void)abs_path(id);
@@ -137,12 +139,25 @@ public:
                 default: break;
             }
         }
-        std::size_t n_fns = prog_.fns.size();
+        std::vector<Item*> to_emit;
+        to_emit.reserve(prog_.fns.size());
+        for (Item* f : prog_.fns) {
+            if (inc) {
+                if (f->body_skipped) continue;
+                if (!f->origin && !f->is_closure && !f->module->builtin && !incr->dirty_modules.count(f->module)) continue;
+                if ((f->origin || f->module->builtin) && !f->is_closure &&
+                    incr->cached_shared_gens.count(std::string(f->c_name))) {
+                    continue;
+                }
+            }
+            to_emit.push_back(f);
+        }
+        std::size_t n_fns = to_emit.size();
         fns_.reserve(n_fns);
         unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
         unsigned fn_threads = n_fns >= 64 ? std::min<unsigned>(static_cast<unsigned>(n_fns / 16), max_threads) : 1;
         if (fn_threads <= 1) {
-            for (Item* f : prog_.fns) fns_.emplace(f, emit_fn(f));
+            for (Item* f : to_emit) fns_.emplace(f, emit_fn(f));
         } else {
             std::vector<FnOut> results(n_fns);
             parallel_ = true;
@@ -157,14 +172,14 @@ public:
                         if (start >= n_fns) break;
                         std::size_t end = std::min(start + 16, n_fns);
                         for (std::size_t i = start; i < end; i++) {
-                            results[i] = w.emit_fn(prog_.fns[i]);
+                            results[i] = w.emit_fn(to_emit[i]);
                         }
                     }
                 });
             }
             for (auto& w : workers) w.join();
             parallel_ = false;
-            for (std::size_t i = 0; i < n_fns; i++) fns_.emplace(prog_.fns[i], std::move(results[i]));
+            for (std::size_t i = 0; i < n_fns; i++) fns_.emplace(to_emit[i], std::move(results[i]));
         }
         double fn_ms = since(t0);
         auto t1 = now();
@@ -174,7 +189,7 @@ public:
 
         // Group each non-builtin module's own written functions (excluding generic instances and closures).
         std::unordered_map<Module*, std::vector<Item*>> mod_fns;
-        for (Item* f : prog_.fns) {
+        for (Item* f : to_emit) {
             if (!f->origin && !f->is_closure && !f->module->builtin) mod_fns[f->module].push_back(f);
         }
 
@@ -182,6 +197,7 @@ public:
         struct UnitSpec {
             Module* module = nullptr;
             std::string file_name;
+            std::string owner_tag;
             bool has_main = false;
             bool has_exports = false;
             std::vector<Item*> own;
@@ -189,28 +205,38 @@ public:
         };
         std::vector<UnitSpec> units;
         std::unordered_map<const Item*, std::size_t> owner_unit;
+        constexpr std::size_t kExternalCached = SIZE_MAX;
         Module* main_module = prog_.modules.empty() ? nullptr : prog_.modules.back();
         for (Module* m : prog_.modules) {
             if (m->builtin) continue;
+            if (inc && !incr->dirty_modules.count(m)) continue;
             bool is_main = m == main_module;
             bool has_main = is_main && (prog_.main || opt_.tests);
             bool has_exports = is_main && opt_.library && !prog_.exports.empty();
             auto it = mod_fns.find(m);
             const std::vector<Item*>* own = it != mod_fns.end() ? &it->second : nullptr;
             if ((!own || own->empty()) && !has_main && !has_exports) continue;
-            std::size_t body_bytes = 0;
-            if (own) {
+            auto ds_it = inc ? incr->dirty_shards.find(m) : incr->dirty_shards.end();
+            std::size_t k = 1;
+            const std::unordered_set<std::size_t>* only_shards = nullptr;
+            if (ds_it != incr->dirty_shards.end()) {
+                k = ds_it->second.first;
+                only_shards = &ds_it->second.second;
+            } else if (own) {
+                std::size_t body_bytes = 0;
                 for (Item* f : *own) {
                     const FnOut& o = fns_.at(f);
                     body_bytes += o.body.size() + o.helpers.size();
                 }
+                k = shard_count(own->size(), body_bytes);
             }
-            std::size_t k = own ? shard_count(own->size(), body_bytes) : 1;
+            if (incr) incr->out_mod_shards[std::string(m->prefix)] = k;
             if (k == 1) {
                 std::size_t idx = units.size();
                 UnitSpec u;
                 u.module = m;
                 u.file_name = std::string(m->prefix) + ".c";
+                u.owner_tag = std::string(m->prefix);
                 u.has_main = has_main;
                 u.has_exports = has_exports;
                 if (own) {
@@ -219,19 +245,37 @@ public:
                 }
                 units.push_back(std::move(u));
             } else {
-                std::size_t base = units.size();
+                std::vector<std::size_t> shard_uid(k, SIZE_MAX);
                 for (std::size_t s = 0; s < k; s++) {
+                    if (only_shards && !only_shards->count(s)) continue;
+                    shard_uid[s] = units.size();
                     UnitSpec u;
                     u.module = m;
                     u.file_name = std::string(m->prefix) + "__s" + std::to_string(s) + ".c";
+                    u.owner_tag = std::string(m->prefix);
                     u.has_main = has_main && s == 0;
                     u.has_exports = has_exports && s == 0;
                     units.push_back(std::move(u));
                 }
-                for (Item* f : *own) {
-                    std::size_t s = static_cast<std::size_t>(fnv1a(f->c_name) % k);
-                    units[base + s].own.push_back(f);
-                    owner_unit[f] = base + s;
+                if (own) {
+                    for (Item* f : *own) {
+                        std::size_t s = static_cast<std::size_t>(fnv1a(f->c_name) % k);
+                        if (incr) incr->out_fn_shards[std::string(f->c_name)] = s;
+                        if (shard_uid[s] == SIZE_MAX) continue;
+                        units[shard_uid[s]].own.push_back(f);
+                        owner_unit[f] = shard_uid[s];
+                    }
+                }
+            }
+        }
+
+        // Pre-register cached shared generic instances as externally defined so dirty units
+        // emit `extern` prototypes instead of duplicate definitions.
+        if (inc && !incr->cached_shared_gens.empty()) {
+            for (Item* f : prog_.fns) {
+                if ((f->origin || f->module->builtin) && !f->is_closure &&
+                    incr->cached_shared_gens.count(std::string(f->c_name))) {
+                    owner_unit[f] = kExternalCached;
                 }
             }
         }
@@ -242,8 +286,11 @@ public:
         std::unordered_map<const Item*, std::size_t> gen_uses;
         std::vector<Item*> gen_order;
         std::unordered_set<const Item*> gen_seen;
-        auto is_shareable = [](const Item* g) {
-            return !g->is_extern && !g->is_closure && (g->origin != nullptr || g->module->builtin);
+        auto is_shareable = [&](const Item* g) {
+            if (g->is_extern || g->is_closure) return false;
+            if (!g->origin && !g->module->builtin) return false;
+            if (inc && owner_unit.count(g)) return false;  // already in cached __cx_gen*.o
+            return true;
         };
         for (const UnitSpec& u : units) {
             std::unordered_set<const Item*> visited;
@@ -281,38 +328,43 @@ public:
         std::size_t total_gen_bytes = 0;
         for (Item* g : gen_order) {
             if (g->origin) {
-                const FnOut& o = fns_.at(g);
-                total_gen_bytes += o.body.size() + o.helpers.size();
+                auto it = fns_.find(g);
+                if (it != fns_.end()) total_gen_bytes += it->second.body.size() + it->second.helpers.size();
             }
         }
-        bool split_all_gens = total_gen_bytes > (256u << 10);
+        bool split_all_gens = !inc && total_gen_bytes > (256u << 10);
         std::vector<Item*> shared_gens;
         std::size_t shared_bytes = 0;
         for (Item* g : gen_order) {
-            const FnOut& o = fns_.at(g);
-            std::size_t sz = o.body.size() + o.helpers.size();
+            auto it = fns_.find(g);
+            if (it == fns_.end()) continue;
+            std::size_t sz = it->second.body.size() + it->second.helpers.size();
             if (gen_uses[g] >= 2 || (split_all_gens && g->origin && sz > 256)) {
                 shared_gens.push_back(g);
                 shared_bytes += sz;
             }
         }
         if (!shared_gens.empty()) {
-            std::size_t gk = shared_bytes <= (512u << 10)  ? 1
-                             : shared_bytes <= (2u << 20)  ? 4
-                             : shared_bytes <= (4u << 20)  ? 8
-                             : shared_bytes <= (8u << 20)  ? 16
-                             : shared_bytes <= (24u << 20) ? 32
-                                                           : 64;
+            std::size_t gk = inc                          ? 1
+                             : shared_bytes <= (512u << 10) ? 1
+                             : shared_bytes <= (2u << 20)   ? 4
+                             : shared_bytes <= (4u << 20)   ? 8
+                             : shared_bytes <= (8u << 20)   ? 16
+                             : shared_bytes <= (24u << 20)  ? 32
+                                                            : 64;
             std::size_t base = units.size();
             for (std::size_t s = 0; s < gk; s++) {
                 UnitSpec u;
-                u.file_name = gk == 1 ? "__cx_gen.c" : "__cx_gen__s" + std::to_string(s) + ".c";
+                u.file_name = inc ? "__cx_inc_gen.c"
+                                  : (gk == 1 ? "__cx_gen.c" : "__cx_gen__s" + std::to_string(s) + ".c");
+                u.owner_tag = inc ? "__inc_gen__" : "__gen__";
                 units.push_back(std::move(u));
             }
             for (Item* g : shared_gens) {
-                std::size_t s = static_cast<std::size_t>(fnv1a(g->c_name) % gk);
+                std::size_t s = gk == 1 ? 0 : static_cast<std::size_t>(fnv1a(g->c_name) % gk);
                 units[base + s].own.push_back(g);
                 owner_unit[g] = base + s;
+                if (incr) incr->out_shared_gens.emplace_back(g->c_name);
             }
         }
 
@@ -381,6 +433,17 @@ public:
         }
         std::vector<const Type*> shared_glue_list[gk_count];
         for (int gk = 0; gk < gk_count; gk++) shared_glue_[gk].clear();
+        // Pre-seed cached shared glue so dirty units emit 1-line `extern` prototypes linking
+        // against cached `__cx_glue*.o` instead of duplicate definitions.
+        if (inc && !incr->cached_shared_glue.empty()) {
+            for (const Type* t : prog_.type_order) {
+                for (int gk = 0; gk < gk_count; gk++) {
+                    if (is_shareable_glue(t, gk) && incr->cached_shared_glue.count(glue_name(t, gk))) {
+                        shared_glue_[gk].insert(t);
+                    }
+                }
+            }
+        }
         auto add_shared_glue = [&](int gk, const Type* t) {
             if (!t || !is_shareable_glue(t, gk)) return;
             // Only types in prog_.type_order have generated glue (primitives live in calx_rt.h).
@@ -475,20 +538,25 @@ public:
         std::size_t total_shared_glue = 0;
         for (int gk = 0; gk < gk_count; gk++) total_shared_glue += shared_glue_list[gk].size();
         if (total_shared_glue > 0) {
-            std::size_t glk = total_shared_glue <= 64    ? 1
+            std::size_t glk = inc                       ? 1
+                              : total_shared_glue <= 64 ? 1
                               : total_shared_glue <= 256 ? 4
                               : total_shared_glue <= 1024 ? 8
                                                           : 16;
             std::size_t base = units.size();
             for (std::size_t s = 0; s < glk; s++) {
                 UnitSpec u;
-                u.file_name = glk == 1 ? "__cx_glue.c" : "__cx_glue__s" + std::to_string(s) + ".c";
+                u.file_name = inc ? "__cx_inc_glue.c"
+                                  : (glk == 1 ? "__cx_glue.c" : "__cx_glue__s" + std::to_string(s) + ".c");
+                u.owner_tag = inc ? "__inc_glue__" : "__glue__";
                 units.push_back(std::move(u));
             }
             for (int gk = 0; gk < gk_count; gk++) {
                 for (const Type* t : shared_glue_list[gk]) {
-                    std::size_t s = static_cast<std::size_t>(fnv1a(glue_name(t, gk)) % glk);
+                    std::string gn = glue_name(t, gk);
+                    std::size_t s = glk == 1 ? 0 : static_cast<std::size_t>(fnv1a(gn) % glk);
                     units[base + s].own_glue[gk].push_back(t);
+                    if (incr) incr->out_shared_glue.push_back(std::move(gn));
                 }
             }
         }
@@ -503,6 +571,7 @@ public:
             Plan p;
             p.module = u.module;
             p.file_name = u.file_name;
+            p.owner_tag = u.owner_tag;
             p.has_main = u.has_main;
             p.has_exports = u.has_exports;
             for (int gk = 0; gk < gk_count; gk++) p.own_glue[gk] = u.own_glue[gk];
@@ -569,13 +638,17 @@ public:
         auto t3 = now();
 
         std::vector<const Plan*> active_plans;
+        std::vector<std::string> active_owners;
         active_plans.reserve(plans.size());
+        active_owners.reserve(plans.size());
         std::unordered_set<const Item*> embedded;  // the embedded constants some file reads
-        for (const Plan& p : plans) {
+        for (std::size_t pi = 0; pi < plans.size(); pi++) {
+            const Plan& p = plans[pi];
             bool any_own_glue = false;
             for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !p.own_glue[gk].empty();
             if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) continue;
             active_plans.push_back(&p);
+            active_owners.push_back(p.owner_tag);
             for (const Item* c : p.all.consts) {
                 if (!c->embed_file.empty()) embedded.insert(c);
             }
@@ -607,10 +680,20 @@ public:
         // Each embedded file the program reads, before the modules' files, so the main module's
         // stays last.
         std::vector<CFile> embeds;
+        std::vector<std::string> embed_owners;
         for (const Item* c : prog_.consts) {
-            if (embedded.count(c)) embeds.push_back(embed_c(c));
+            if (!embedded.count(c)) continue;
+            if (inc && incr->cached_embeds.count(std::string(c->c_name))) continue;
+            CFile ef = embed_c(c);
+            if (incr) incr->out_embed_consts[ef.name] = std::string(c->c_name);
+            embeds.push_back(std::move(ef));
+            embed_owners.emplace_back("__embed__");
         }
         files.insert(files.begin(), std::make_move_iterator(embeds.begin()), std::make_move_iterator(embeds.end()));
+        if (incr) {
+            incr->out_unit_owner = std::move(embed_owners);
+            incr->out_unit_owner.insert(incr->out_unit_owner.end(), active_owners.begin(), active_owners.end());
+        }
         double assemble_ms = since(t3);
         if (detail) {
             std::fprintf(stderr, "  [emit] fns: %.1f ms (%zu), consts: %.1f ms, plans: %.1f ms, assemble: %.1f ms (%zu files)\n",
@@ -751,6 +834,7 @@ private:
     struct Plan {
         Module* module = nullptr;
         std::string file_name;
+        std::string owner_tag;
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
@@ -800,7 +884,10 @@ private:
         }
         if (!all.consts.empty()) out_ += "\n";
         for (Item* f : p.c_fns) out_ += c_declaration(f);
-        for (Item* f : p.externs) out_ += fns_.at(f).sig + ";\n";
+        for (Item* f : p.externs) {
+            auto it = fns_.find(f);
+            out_ += (it != fns_.end() ? it->second.sig : signature(f)) + ";\n";
+        }
         for (Item* f : p.defs) out_ += linkage(f, external) + fns_.at(f).sig + ";\n";
         for (Item* f : p.externs) {
             if (f->export_c) out_ += export_c_declaration(f);
@@ -1212,6 +1299,7 @@ private:
 
     // Functions are `static` unless another file calls them, which lets clang inline and drop them freely.
     static std::string linkage(const Item* f, const std::unordered_set<const Item*>& external) {
+        if (!f->is_closure && !f->origin && !f->module->builtin) return "";
         return !external.count(f) ? "static " : "";
     }
 
@@ -8630,9 +8718,10 @@ $dropall    m->len = 0;
 
 }  // namespace
 
-std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options) {
+std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
+                          IncrementalEmit* incr) {
     Emitter e(program, sources, names, options);
-    return e.run();
+    return e.run(incr);
 }
 
 namespace {

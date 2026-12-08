@@ -152,8 +152,15 @@ void append_utf8(std::string& out, std::uint32_t cp) {
 class Lexer {
 public:
     Lexer(const SourceFile& file, std::uint32_t file_id, std::uint32_t begin, std::uint32_t end, Names& names,
-          Arena& arena, Diagnostics& diags)
-        : src_(file.text), file_(file_id), pos_(begin), end_(end), names_(names), arena_(arena), diags_(diags) {
+          Arena& arena, Diagnostics& diags, BodySkip skip = BodySkip::none)
+        : src_(file.text),
+          file_(file_id),
+          pos_(begin),
+          end_(end),
+          names_(names),
+          arena_(arena),
+          diags_(diags),
+          skip_(skip) {
         // A UTF-8 byte order mark, which some Windows editors and PowerShell 5's `-Encoding utf8`
         // write, says nothing a source file needs (CLX-206).
         if (begin == 0 && end >= 3 && has_bom(src_)) pos_ = 3;
@@ -167,8 +174,112 @@ public:
     std::vector<Token> run() {
         // Room for a token every two bytes, which even a table of numbers rarely passes, so a big
         // file's tokens aren't copied as the list grows. Pages that go unused cost nothing.
-        out_.reserve((end_ - pos_) / 2 + 8);
+        out_.reserve(skip_ != BodySkip::none ? (end_ - pos_) / 16 + 64 : (end_ - pos_) / 2 + 8);
         bool space = false;
+        int block_kind = 0;  // at brace depth 1: 0 other, 1 non-generic impl, 2 generic impl / interface
+        bool pending_impl = false, pending_impl_generic = false, prev_was_impl = false;
+        bool pending_interface = false, pending_extern = false;
+        bool in_fn = false, fn_generic = false, fn_seen_lparen = false;
+        int fn_paren_depth = 0;
+        int fn_name_state = 0;
+        auto track_token = [&](const Token& t) {
+            if (t.kind == Tok::newline) {
+                if (in_fn && fn_paren_depth == 0) {
+                    in_fn = false;
+                    fn_name_state = 0;
+                }
+                if (brackets_.empty()) {
+                    pending_impl = pending_impl_generic = prev_was_impl = false;
+                    pending_interface = pending_extern = false;
+                }
+                return;
+            }
+            if (t.kind == Tok::lbrace) {
+                if (in_fn && fn_seen_lparen && fn_paren_depth == 0 &&
+                    (skip_ == BodySkip::all || !fn_generic)) {
+                    std::uint32_t open_pos = t.span.begin;
+                    std::uint32_t saved_pos = pos_;
+                    if (skip_brace_block()) {
+                        brackets_.pop_back();
+                        open_at_.pop_back();
+                        out_.back().span = span(open_pos, pos_);
+                        out_.back().overflow = true;
+                        in_fn = false;
+                        fn_name_state = 0;
+                        return;
+                    }
+                    pos_ = saved_pos;
+                }
+                if (brackets_.size() == 1 && brackets_[0] == '{') {
+                    if (pending_impl) block_kind = pending_impl_generic ? 2 : 1;
+                    else if (pending_interface) block_kind = 2;
+                    else block_kind = 0;
+                    pending_impl = pending_impl_generic = prev_was_impl = false;
+                    pending_interface = pending_extern = false;
+                }
+                in_fn = false;
+                fn_name_state = 0;
+                return;
+            }
+            if (t.kind == Tok::rbrace) {
+                if (brackets_.empty()) {
+                    block_kind = 0;
+                    in_fn = false;
+                    fn_name_state = 0;
+                }
+                return;
+            }
+            if (in_fn) {
+                if (t.kind == Tok::lparen) {
+                    fn_paren_depth++;
+                    fn_seen_lparen = true;
+                    fn_name_state = 0;
+                } else if (t.kind == Tok::rparen) {
+                    if (fn_paren_depth > 0) fn_paren_depth--;
+                    fn_name_state = 0;
+                } else if (fn_name_state == 1 && t.kind == Tok::ident) {
+                    fn_name_state = 2;
+                } else if (fn_name_state == 2 && t.kind == Tok::lt) {
+                    fn_generic = true;
+                    fn_name_state = 0;
+                } else {
+                    fn_name_state = 0;
+                }
+                if (t.kind == Tok::ident) {
+                    std::string_view sv = src_.substr(t.span.begin, t.span.end - t.span.begin);
+                    if (sv == "Fn" || sv == "FnMut") fn_generic = true;
+                }
+                return;
+            }
+            if (brackets_.empty()) {
+                if (prev_was_impl && t.kind == Tok::lt) pending_impl_generic = true;
+                prev_was_impl = false;
+                if (t.kind == Tok::kw_impl) {
+                    pending_impl = true;
+                    pending_impl_generic = false;
+                    prev_was_impl = true;
+                } else if (t.kind == Tok::kw_interface) {
+                    pending_interface = true;
+                } else if (t.kind == Tok::kw_extern) {
+                    pending_extern = true;
+                } else if (t.kind == Tok::kw_fn && !pending_extern) {
+                    in_fn = true;
+                    fn_generic = false;
+                    fn_seen_lparen = false;
+                    fn_paren_depth = 0;
+                    fn_name_state = 1;
+                }
+            } else if (brackets_.size() == 1 && brackets_[0] == '{') {
+                bool allow = (skip_ == BodySkip::all && block_kind != 0) || (block_kind == 1);
+                if (allow && t.kind == Tok::kw_fn) {
+                    in_fn = true;
+                    fn_generic = false;
+                    fn_seen_lparen = false;
+                    fn_paren_depth = 0;
+                    fn_name_state = 1;
+                }
+            }
+        };
         while (true) {
             space |= skip_space_and_comments();
             if (pos_ >= end_) break;
@@ -179,13 +290,17 @@ public:
                 bool in_braces = brackets_.empty() || brackets_.back() == '{';
                 if (in_braces && !out_.empty() && out_.back().kind != Tok::newline) {
                     push(Tok::newline, pos_ - 1, pos_);
+                    if (skip_ != BodySkip::none) track_token(out_.back());
                 }
                 space = true;
                 continue;
             }
             std::size_t before = out_.size();
             lex_token();
-            if (out_.size() > before) out_.back().space_before = space;
+            if (out_.size() > before) {
+                out_.back().space_before = space;
+                if (skip_ != BodySkip::none) track_token(out_.back());
+            }
             space = false;
         }
         if (!brackets_.empty()) {
@@ -1118,6 +1233,109 @@ private:
         return false;
     }
 
+    // Skips from right after `{` up to and past its matching `}`, handling comments, strings,
+    // raw strings (single- and multi-line), string interpolations, and char literals.
+    // Returns false if EOF or an unclosed string is encountered (caller falls back to full lex).
+    bool skip_brace_block() {
+        int depth = 0;
+        while (pos_ < end_) {
+            char c = src_[pos_];
+            if (c == '{') {
+                depth++;
+                pos_++;
+                continue;
+            }
+            if (c == '}') {
+                pos_++;
+                if (depth == 0) return true;
+                depth--;
+                continue;
+            }
+            if (c == '/' && pos_ + 1 < end_ && src_[pos_ + 1] == '/') {
+                pos_ += 2;
+                while (pos_ < end_ && src_[pos_] != '\n') pos_++;
+                continue;
+            }
+            if (c == '"') {
+                pos_++;
+                while (pos_ < end_) {
+                    char sc = src_[pos_];
+                    if (sc == '"') {
+                        pos_++;
+                        goto next_ch;
+                    }
+                    if (sc == '\n') return false;
+                    if (sc == '\\') {
+                        pos_ += (pos_ + 1 < end_) ? 2 : 1;
+                        continue;
+                    }
+                    if (sc == '{') {
+                        pos_++;
+                        if (!skip_interpolation()) return false;
+                        continue;
+                    }
+                    pos_++;
+                }
+                return false;
+            }
+            if (c == '\'') {
+                pos_++;
+                if (pos_ < end_ && src_[pos_] == '\\') pos_ += (pos_ + 1 < end_) ? 2 : 1;
+                while (pos_ < end_ && src_[pos_] != '\'' && src_[pos_] != '\n') pos_++;
+                if (pos_ >= end_ || src_[pos_] != '\'') return false;
+                pos_++;
+                continue;
+            }
+            if (c == '#') {
+                std::uint32_t p = pos_, hashes = 0;
+                while (p < end_ && src_[p] == '#') {
+                    p++;
+                    hashes++;
+                }
+                if (p < end_ && src_[p] == '"') {
+                    pos_ = p + 1;
+                    bool block = (pos_ < end_ && src_[pos_] == '\n') ||
+                                 (pos_ + 1 < end_ && src_[pos_] == '\r' && src_[pos_ + 1] == '\n');
+                    while (pos_ < end_) {
+                        pos_ = find_any3(src_, pos_, end_, '"', '#', '\n');
+                        if (pos_ >= end_) return false;
+                        if (src_[pos_] == '"') {
+                            std::uint32_t h = 0;
+                            while (h < hashes && pos_ + 1 + h < end_ && src_[pos_ + 1 + h] == '#') h++;
+                            bool after = pos_ + 1 + hashes < end_ && src_[pos_ + 1 + hashes] == '{';
+                            if (h == hashes && !after) {
+                                pos_ += 1 + hashes;
+                                goto next_ch;
+                            }
+                            pos_++;
+                            continue;
+                        }
+                        if (src_[pos_] == '\n') {
+                            if (!block) return false;
+                            pos_++;
+                            continue;
+                        }
+                        // `#`
+                        std::uint32_t k = 0;
+                        while (k < hashes && pos_ + k < end_ && src_[pos_ + k] == '#') k++;
+                        if (k == hashes && pos_ + k < end_ && src_[pos_ + k] == '{') {
+                            pos_ += k + 1;
+                            if (!skip_interpolation()) return false;
+                            continue;
+                        }
+                        pos_++;
+                    }
+                    return false;
+                }
+                pos_ = p;
+                continue;
+            }
+            pos_++;
+        next_ch:;
+        }
+        return false;
+    }
+
     std::string_view src_;
     std::uint32_t file_;
     std::uint32_t pos_;
@@ -1125,6 +1343,7 @@ private:
     Names& names_;
     Arena& arena_;
     Diagnostics& diags_;
+    BodySkip skip_ = BodySkip::none;
     std::vector<Token> out_;
     std::vector<char> brackets_;
     std::vector<std::uint32_t> open_at_;
@@ -1135,6 +1354,11 @@ private:
 std::vector<Token> lex(const SourceFile& file, std::uint32_t file_id, std::uint32_t begin, std::uint32_t end,
                        Names& names, Arena& arena, Diagnostics& diags) {
     return Lexer(file, file_id, begin, end, names, arena, diags).run();
+}
+
+std::vector<Token> lex_skip_bodies(const SourceFile& file, std::uint32_t file_id, BodySkip skip,
+                                   Names& names, Arena& arena, Diagnostics& diags) {
+    return Lexer(file, file_id, 0, static_cast<std::uint32_t>(file.text.size()), names, arena, diags, skip).run();
 }
 
 }  // namespace calx

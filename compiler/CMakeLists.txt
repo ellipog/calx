@@ -29,6 +29,7 @@ add_executable(calx
     src/toolchain.cpp
     src/clib.cpp
     src/record.cpp
+    src/incr.cpp
     src/update.cpp
     src/manage.cpp
     src/format.cpp

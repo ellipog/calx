@@ -1,9 +1,11 @@
 // Checked types. Every type is interned, so two types are the same exactly when their pointers are.
 #pragma once
 
-#include <map>
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "common.h"
@@ -198,36 +200,89 @@ public:
     Type* dyn_of(Item* iface, std::string_view name, bool open);
     // The function types made so far, in the order they were made.
     const std::vector<Type*>& fn_types() const { return fns_; }
+    std::vector<Type*>& fn_types_mut() { return fns_; }
     // The arrays, optionals, tuples, lists, maps and sets made so far, in the order they were made.
     const std::vector<Type*>& compounds() const { return compounds_; }
+    std::vector<Type*>& compounds_mut() { return compounds_; }
+
+    // Enables locking and an internal arena while worker threads query/intern types concurrently.
+    // Turning it off adopts all parallel allocations back into the main arena.
+    void set_parallel(bool on);
 
 private:
+    struct PairHash {
+        template <typename A, typename B>
+        std::size_t operator()(const std::pair<A, B>& p) const noexcept {
+            std::size_t h1 = std::hash<A>{}(p.first);
+            std::size_t h2 = std::hash<B>{}(p.second);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+    struct TablePairHash {
+        std::size_t operator()(const std::pair<Type*, TableKind>& p) const noexcept {
+            std::size_t h1 = std::hash<Type*>{}(p.first);
+            std::size_t h2 = static_cast<std::size_t>(p.second);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+    struct MapKeyHash {
+        std::size_t operator()(const std::tuple<Type*, Type*, TableKind>& k) const noexcept {
+            std::size_t h = std::hash<Type*>{}(std::get<0>(k));
+            h ^= std::hash<Type*>{}(std::get<1>(k)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(std::get<2>(k)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct TypeVecHash {
+        std::size_t operator()(const std::vector<Type*>& v) const noexcept {
+            std::size_t h = v.size();
+            for (Type* t : v) h ^= std::hash<Type*>{}(t) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct FnKeyHash {
+        std::size_t operator()(
+            const std::tuple<std::vector<Type*>, std::vector<std::uint8_t>, Type*, bool, bool>& k) const noexcept {
+            std::size_t h = TypeVecHash{}(std::get<0>(k));
+            for (std::uint8_t m : std::get<1>(k)) h ^= static_cast<std::size_t>(m) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<Type*>{}(std::get<2>(k)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= (static_cast<std::size_t>(std::get<3>(k)) << 1) | static_cast<std::size_t>(std::get<4>(k));
+            return h;
+        }
+    };
+
+    Arena& alloc() { return parallel_ ? par_arena_ : arena_; }
     Type* make(TypeKind kind, std::string_view name);
     Type* make_int(std::uint8_t bits, bool is_signed, std::string_view name);
+    Type* array_of_locked(Type* elem, std::uint64_t length);
+    Type* tuple_of_locked(const std::vector<Type*>& elems);
 
     Arena& arena_;
+    Arena par_arena_;
+    bool parallel_ = false;
+    std::mutex mu_;
     std::uint32_t next_id_ = 1;
     std::vector<std::pair<std::string_view, Type*>> primitives_;
-    std::map<std::pair<Type*, std::uint64_t>, Type*> array_map_;
-    std::map<std::pair<Type*, Type*>, Type*> sized_map_;
-    std::map<std::uint64_t, Type*> length_map_;
-    std::map<Type*, Type*> optional_map_;
-    std::map<Type*, Type*> list_map_;
-    std::map<Type*, Type*> deque_map_;
-    std::map<Type*, Type*> slot_map_map_;
-    std::map<Type*, Type*> handle_map_;
-    std::map<Type*, Type*> heap_map_;
-    std::map<Type*, Type*> box_map_;
-    std::map<Type*, Type*> shared_map_;
-    std::map<Type*, Type*> arena_list_map_;
-    std::map<Type*, Type*> sender_map_;
-    std::map<Type*, Type*> receiver_map_;
-    std::map<std::tuple<Type*, Type*, TableKind>, Type*> map_map_;
-    std::map<std::pair<Type*, TableKind>, Type*> set_map_;
-    std::map<std::vector<Type*>, Type*> tuple_map_;
-    std::map<std::pair<Type*, bool>, Type*> pointer_map_;
-    std::map<std::tuple<std::vector<Type*>, std::vector<std::uint8_t>, Type*, bool, bool>, Type*> fn_map_;
-    std::map<Item*, Type*> dyn_map_;
+    std::unordered_map<std::pair<Type*, std::uint64_t>, Type*, PairHash> array_map_;
+    std::unordered_map<std::pair<Type*, Type*>, Type*, PairHash> sized_map_;
+    std::unordered_map<std::uint64_t, Type*> length_map_;
+    std::unordered_map<Type*, Type*> optional_map_;
+    std::unordered_map<Type*, Type*> list_map_;
+    std::unordered_map<Type*, Type*> deque_map_;
+    std::unordered_map<Type*, Type*> slot_map_map_;
+    std::unordered_map<Type*, Type*> handle_map_;
+    std::unordered_map<Type*, Type*> heap_map_;
+    std::unordered_map<Type*, Type*> box_map_;
+    std::unordered_map<Type*, Type*> shared_map_;
+    std::unordered_map<Type*, Type*> arena_list_map_;
+    std::unordered_map<Type*, Type*> sender_map_;
+    std::unordered_map<Type*, Type*> receiver_map_;
+    std::unordered_map<std::tuple<Type*, Type*, TableKind>, Type*, MapKeyHash> map_map_;
+    std::unordered_map<std::pair<Type*, TableKind>, Type*, TablePairHash> set_map_;
+    std::unordered_map<std::vector<Type*>, Type*, TypeVecHash> tuple_map_;
+    std::unordered_map<std::pair<Type*, bool>, Type*, PairHash> pointer_map_;
+    std::unordered_map<std::tuple<std::vector<Type*>, std::vector<std::uint8_t>, Type*, bool, bool>, Type*, FnKeyHash> fn_map_;
+    std::unordered_map<Item*, Type*> dyn_map_;
     std::vector<Type*> compounds_;
     std::vector<Type*> fns_;
 };

@@ -64,4 +64,7 @@ private:
 std::vector<Module*> load_program(ParseContext ctx, Sources& sources, std::uint32_t main_file, const std::string& home,
                                   const std::string& home_error, const PackageOptions& packages = {});
 
+// The built-in `std.core` source text held by the compiler.
+std::string_view core_module_source();
+
 }  // namespace calx
