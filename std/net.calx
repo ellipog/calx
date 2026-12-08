@@ -25,6 +25,7 @@ extern "C" {
     fn cx_net_listen_local(net: u64, name: *const u8, len: usize, allow: *const u8, allow_len: usize) -> i32
     fn cx_net_connect_local(net: u64, name: *const u8, len: usize) -> u32
     fn cx_net_poll(net: u64, timeout_ms: i64) -> usize
+    fn cx_net_pump(net: u64)
     fn cx_net_event_kind(net: u64, i: usize) -> u32
     fn cx_net_event_conn(net: u64, i: usize) -> u32
     fn cx_net_available(net: u64, conn: u32) -> usize
@@ -824,6 +825,12 @@ impl Net {
                 })
             }
         }
+    }
+
+    /// Takes in what the system has now without waiting, bytes into each connection's buffer for
+    /// `read`, and holds the events for the next `poll`, which then waits for nothing.
+    pub fn pump(self) {
+        unsafe { cx_net_pump(self.handle) }
     }
 
     // The connection's number, which it panics at for another `Net`'s connection: that number

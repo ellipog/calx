@@ -2561,6 +2561,16 @@ cx_usize cx_net_poll(cx_u64 h, cx_i64 timeout_ms) {
     return got;
 }
 
+/* What the system has now taken in, bytes into each connection's buffer, accepts and closes
+ * noted, without the events handed over: the next poll waits for nothing and returns them. */
+void cx_net_pump(cx_u64 h) {
+    net* n = net_enter(h);
+    send_dirty(n);
+    closed_seen(n);
+    retire(n);
+    wait_events(n, 0);
+    net_leave(n);
+}
 /* What the last poll returned, which the thread that polled reads straight after. */
 cx_u32 cx_net_event_kind(cx_u64 h, cx_usize i) { return ((net*)(uintptr_t)h)->out[2 * i]; }
 cx_u32 cx_net_event_conn(cx_u64 h, cx_usize i) { return ((net*)(uintptr_t)h)->out[2 * i + 1]; }
