@@ -1308,11 +1308,18 @@ CX_FN(void, cx_http_ws_close, (cx_u64 h, cx_u32 code, const cx_u8* reason, cx_us
  * Error number or 0, and leaves the secret it read, or the words for what went wrong, for
  * `cx_keyring_result_len` and `cx_keyring_result_copy`, which wipes it, and the system's code for
  * `cx_keyring_error_code`, per thread. `text` keeps a secret as the system's tools keep text:
- * UTF-16 on Windows. */
+ * UTF-16 on Windows. `group` (empty for the program's own) and `access` are the Keychain's (CLX-439):
+ * the access group the item is in, and when it can be read, `CX_KEYRING_ACCESS_*`, with
+ * `CX_KEYRING_THIS_DEVICE` added for one kept out of backups. The other stores take no notice of them. */
+enum { CX_KEYRING_ACCESS_DEFAULT = 0, CX_KEYRING_ACCESS_WHEN_UNLOCKED = 1, CX_KEYRING_ACCESS_AFTER_FIRST_UNLOCK = 2,
+       CX_KEYRING_THIS_DEVICE = 0x10 };
 CX_FN(cx_i32, cx_keyring_set, (const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len,
-                               const cx_u8* secret, cx_usize secret_len, cx_u32 text));
-CX_FN(cx_i32, cx_keyring_get, (const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text));
-CX_FN(cx_i32, cx_keyring_delete, (const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len));
+                               const cx_u8* secret, cx_usize secret_len, cx_u32 text, const cx_u8* group, cx_usize group_len,
+                               cx_u32 access));
+CX_FN(cx_i32, cx_keyring_get, (const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len, cx_u32 text,
+                               const cx_u8* group, cx_usize group_len, cx_u32 access));
+CX_FN(cx_i32, cx_keyring_delete, (const cx_u8* service, cx_usize service_len, const cx_u8* account, cx_usize account_len,
+                                  const cx_u8* group, cx_usize group_len, cx_u32 access));
 CX_FN(cx_usize, cx_keyring_result_len, (void));
 CX_FN(void, cx_keyring_result_copy, (cx_u8* out));
 CX_FN(cx_i32, cx_keyring_error_code, (void));
