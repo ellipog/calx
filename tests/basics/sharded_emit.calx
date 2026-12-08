@@ -1,0 +1,182 @@
+// A large module shards into hash-bucketed C files with shared out-of-line glue and generic
+// instances (CLX-583). Repeated emits match byte for byte, editing one function changes only its
+// own shard, and cross-shard calls, closures, generics, maps, and derived/hand glue all run.
+import std.env.{variable}
+import std.fs.{list, read, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn big_module(n: i32, tweak: i32) -> String {
+    var s = String(#"
+pub struct Key {
+    pub id: i32,
+    pub label: String,
+}
+impl Display for Key {
+    fn show(self) {
+        print("K({self.id}:{self.label})")
+    }
+}
+impl Equal for Key {
+    fn eq(self, other: Self) -> bool {
+        return self.id == other.id
+    }
+}
+impl Hash for Key {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.id)
+    }
+}
+impl Order for Key {
+    fn cmp(self, other: Self) -> Ordering {
+        return self.id.cmp(other.id)
+    }
+}
+impl JavaHash for Key {
+    fn java_hash(self) -> i32 {
+        return self.id * 31
+    }
+}
+pub struct Boxed<T> {
+    pub value: T,
+}
+impl<T: Display> Display for Boxed<T> {
+    fn show(self) {
+        print("[{self.value}]")
+    }
+}
+pub fn wrap_show<T: Display>(x: own T) -> String {
+    let b = Boxed { value: x }
+    return "{b}"
+}
+"#)
+    s.push_str("\n")
+
+    // Emit enough functions and statements to exceed the 1 MB C-body shard threshold.
+    for i in 0..n {
+        let extra = if i == 0 { tweak } else { 0 }
+        s.push_str("fn helper_{i}(x: i32) -> i32 \{\n    var acc = x + {i + extra}\n")
+        for k in 0..48 {
+            s.push_str("    acc = (acc * 3 + {k + 1}) % 1000003\n")
+        }
+        if i > 0 {
+            s.push_str("    acc += helper_{i - 1}(x % 7) % 13\n")
+        }
+        s.push_str("    return acc\n\}\n")
+    }
+    s.push_str("pub fn run_all() -> String \{\n    var sum = 0\n")
+    for i in 0..n {
+        s.push_str("    sum = (sum + helper_{i}({i})) % 1000003\n")
+    }
+    s.push_str(#"
+    var m = Map<Key, String>()
+    m.insert(Key { id: 2, label: String("b") }, String("two"))
+    m.insert(Key { id: 1, label: String("a") }, String("one"))
+    var jm = JavaHashMap<Key, i32>()
+    jm.insert(Key { id: 3, label: String("c") }, 30)
+    var sm = SortedMap<Key, i32>()
+    sm.insert(Key { id: 5, label: String("e") }, 50)
+    sm.insert(Key { id: 1, label: String("a") }, 10)
+    var slots = SlotMap<String>()
+    let h = slots.insert(String("slot"))
+    var pq = PriorityQueue<i32>()
+    pq.push(9)
+    pq.push(2)
+    var nums: List<i32> = [4, 1, 3, 2]
+    nums.sort_by(|a, b| b.cmp(a))
+    let shown = wrap_show(Key { id: 7, label: String("g") })
+    return "{sum} {m.len()} {jm.len()} {sm.len()} {slots[h]} {pq.pop() ?? 0} {nums} {shown}"
+}
+"#)
+    s.push_str("\n")
+    return s
+}
+
+fn emit_dir(exe: String, file: String, out: String) -> Map<String, List<u8>> {
+    match Command.new(exe).args(["emit-c", "--release", file.copy(), "-o", out.copy()]).output() {
+        ok(o) => {
+            if not o.status.success() {
+                println(o.error_text())
+            }
+        },
+        err(e) => println("{e}"),
+    }
+    var files = Map<String, List<u8>>()
+    for name in list(out.copy())! {
+        files.insert(name.copy(), read("{out}/{name}")!)
+    }
+    return files
+}
+
+fn run_prog(exe: String, file: String, release: bool) -> String {
+    let args: List<String> = if release {
+        [String("run"), String("--release"), file.copy()]
+    } else {
+        [String("run"), file.copy()]
+    }
+    match Command.new(exe).args(args).output() {
+        ok(o) => {
+            if not o.status.success() {
+                return "ERR: {o.error_text()}"
+            }
+            return o.text().trim()
+        },
+        err(e) => return "ERR: {e}",
+    }
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let tmp = temp_dir()!
+    let main_src = #"
+import big
+
+fn main() {
+    println("{big.run_all()}")
+}
+"#
+    write_text("{tmp}/big.calx", big_module(220, 0))!
+    write_text("{tmp}/main.calx", main_src)!
+
+    let first = emit_dir(exe.copy(), "{tmp}/main.calx", "{tmp}/c0")
+    let second = emit_dir(exe.copy(), "{tmp}/main.calx", "{tmp}/c1")
+
+    var big_shards = 0
+    var glue_files = 0
+    var inst_files = 0
+    for (name, _) in first {
+        if name.starts_with("big__s") {
+            big_shards += 1
+        } else if name.starts_with("cx_glue") {
+            glue_files += 1
+        } else if name.starts_with("cx_inst") {
+            inst_files += 1
+        }
+    }
+    let deterministic = first == second
+
+    // Edit one function (`helper_0`) and verify only one `big__s*.c` shard changes.
+    write_text("{tmp}/big.calx", big_module(220, 1))!
+    let edited = emit_dir(exe.copy(), "{tmp}/main.calx", "{tmp}/c2")
+    var changed_big = 0
+    var changed_other = 0
+    for (name, bytes) in first {
+        if let after = edited.find(name) {
+            if after != bytes {
+                if name.starts_with("big__s") {
+                    changed_big += 1
+                } else {
+                    changed_other += 1
+                }
+            }
+        } else {
+            changed_other += 1
+        }
+    }
+
+    let dbg = run_prog(exe.copy(), "{tmp}/main.calx", false)
+    let rel = run_prog(exe.copy(), "{tmp}/main.calx", true)
+    println("shards={big_shards >= 4} glue={glue_files >= 1} inst={inst_files >= 1} det={deterministic}")    // out: shards=true glue=true inst=true det=true
+    println("changed_big={changed_big} changed_other={changed_other}")    // out: changed_big=1 changed_other=0
+    println("match={dbg == rel} out={rel}")    // out: match=true out=735505 2 1 2 slot 2 [4, 3, 2, 1] [K(7:g)]
+    remove_dir_all(tmp)!
+}

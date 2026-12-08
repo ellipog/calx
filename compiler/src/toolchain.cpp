@@ -2812,11 +2812,19 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         std::string c_stamp = unique_stamp();
         std::vector<std::string> c_paths;
+        // Compile largest C files first so long-tail modules start immediately on parallel builds.
+        std::vector<std::size_t> order;
+        order.reserve(c_sources.size());
         for (std::size_t i = 0; i < c_sources.size(); i++) {
             if (file_exists(objs[i])) {
                 touch(objs[i]);
                 continue;
             }
+            order.push_back(i);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](std::size_t a, std::size_t b) { return c_sources[a].size() > c_sources[b].size(); });
+        for (std::size_t i : order) {
             std::string c_path = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
             if (!write_file_atomic(c_path, c_sources[i])) {
                 std::fprintf(stderr, "calx: can't write %s\n", c_path.c_str());

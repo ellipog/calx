@@ -68,63 +68,443 @@ public:
     Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt)
         : prog_(prog), sources_(sources), names_(names), opt_(opt) {}
 
-    // Each module becomes one C file with its own functions, a `static` copy of each generic
-    // instance they use, and exactly the declarations those need, so the file's text says
-    // everything it depends on and its hash is a complete cache key (D64, D75).
+    // Deterministic FNV-1a 64-bit hash so a module's shard assignment is identical across hosts
+    // and adding or editing one function only changes its own shard (CLX-583).
+    static std::uint64_t shard_hash(std::string_view s) {
+        std::uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    // Coarse power-of-2 shard count for large modules so cold builds spread across cores and
+    // small edits keep untouched shards in the object cache without shifting bucket boundaries.
+    static int shard_count(std::size_t fn_count, std::size_t total_body) {
+        if (fn_count < 8 || total_body <= 1024 * 1024) return 1;
+        if (total_body <= 4 * 1024 * 1024) return 4;
+        if (total_body <= 12 * 1024 * 1024) return 8;
+        return 16;
+    }
+
+    static bool is_shared_inst(const Item* f) { return (f->origin || f->module->builtin) && !f->is_closure; }
+
+    // Each module becomes one C file (or several hash-bucketed shards for large modules, CLX-583)
+    // with its own functions and exactly the declarations they need, so each file's text says
+    // everything it depends on and its hash is a complete cache key (D64, D75). Large multi-module
+    // programs share out-of-line type glue (`cx_glue*.c`) and generic instances (`cx_inst*.c`)
+    // instead of duplicating them in every file.
     std::vector<CFile> run() {
         for (Item* f : prog_.fns) fns_.emplace(f, emit_fn(f));
         for (Item* c : prog_.consts) consts_.emplace(c, emit_const(c));
 
-        std::vector<Plan> plans;
-        std::unordered_set<const Item*> external;  // written functions another file calls
-        Module* main_module = prog_.modules.empty() ? nullptr : prog_.modules.back();
+        struct ModInfo {
+            Module* module = nullptr;
+            std::vector<Item*> written;
+            int shards = 1;
+        };
+        std::vector<ModInfo> mod_infos;
+        std::size_t total_mod_plans = 0;
+        bool any_sharded = false;
         for (Module* m : prog_.modules) {
-            Plan p;
-            p.module = m;
-            p.has_main = m == main_module && (prog_.main || opt_.tests);
-            p.has_exports = m == main_module && opt_.library && !prog_.exports.empty();
-            std::unordered_set<const Item*> seen;
-            auto take = [&](Item* g) {
-                if (!seen.insert(g).second) return;
-                if (g->is_extern) {
-                    p.c_fns.push_back(g);
-                } else if (g->origin || g->is_closure || g->module == m || g->module->builtin) {
-                    // `std.core`'s functions, as `Error`'s, are copied into each file that uses one,
-                    // as instances are, so a program that uses none compiles none (CLX-95).
-                    p.defs.push_back(g);
-                } else {
-                    p.externs.push_back(g);
-                    external.insert(g);
-                }
-            };
+            ModInfo info;
+            info.module = m;
+            std::size_t total_body = 0;
             for (Item* f : prog_.fns) {
-                if (f->module == m && !f->origin && !f->is_closure && !m->builtin && seen.insert(f).second) p.defs.push_back(f);
-            }
-            if (p.has_exports) {
-                for (const Program::Export& x : prog_.exports) take(x.fn);
-            }
-            // The glue calls what a type writes for itself (D102), which can need more functions
-            // and more glue, until nothing new turns up.
-            for (std::size_t done = 0;;) {
-                for (; done < p.defs.size(); done++) {
-                    for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
+                if (f->module == m && !f->origin && !f->is_closure && !m->builtin) {
+                    info.written.push_back(f);
+                    const FnOut& o = fns_.at(f);
+                    total_body += o.helpers.size() + o.directive.size() + o.sig.size() + o.body.size();
                 }
-                if (p.defs.empty() && !p.has_main && !p.has_exports) break;  // types and constants go where they're used
-                gather(p);
-                std::size_t defs = p.defs.size(), externs = p.externs.size();
-                for (int prop = 0; prop < kProps; prop++) {
-                    for (const Type* t : p.glue[prop]) {
-                        if (Item* h = hand(t, prop)) take(h);
+            }
+            info.shards = shard_count(info.written.size(), total_body);
+            if (info.shards > 1) any_sharded = true;
+            if (!info.written.empty()) total_mod_plans += static_cast<std::size_t>(info.shards);
+            mod_infos.push_back(std::move(info));
+        }
+        bool split_shared = any_sharded || total_mod_plans >= 8;
+
+        std::vector<Plan> mod_plans;
+        std::unordered_set<const Item*> external;  // functions defined in one file and called from another
+        std::unordered_set<const Item*> shared_inst_set;
+        std::vector<Item*> shared_inst_queue;
+        auto add_shared_inst = [&](Item* g) {
+            if (shared_inst_set.insert(g).second) {
+                shared_inst_queue.push_back(g);
+                external.insert(g);
+            }
+        };
+
+        Module* main_module = prog_.modules.empty() ? nullptr : prog_.modules.back();
+        for (const ModInfo& info : mod_infos) {
+            Module* m = info.module;
+            int shards = info.shards;
+            std::vector<std::vector<Item*>> buckets(static_cast<std::size_t>(shards));
+            for (Item* f : info.written) {
+                int s = shards == 1 ? 0 : static_cast<int>(shard_hash(f->c_name) % static_cast<std::uint64_t>(shards));
+                buckets[static_cast<std::size_t>(s)].push_back(f);
+            }
+            for (int s = 0; s < shards; s++) {
+                Plan p;
+                p.module = m;
+                p.name = shards == 1 ? (std::string(m->prefix) + ".c")
+                                     : (std::string(m->prefix) + "__s" + std::to_string(s) + ".c");
+                bool is_last = s == shards - 1;
+                p.has_main = is_last && m == main_module && (prog_.main || opt_.tests);
+                p.has_exports = is_last && m == main_module && opt_.library && !prog_.exports.empty();
+                std::unordered_set<const Item*> seen;
+                auto take = [&](Item* g) {
+                    if (!seen.insert(g).second) return;
+                    if (g->is_extern) {
+                        p.c_fns.push_back(g);
+                    } else if (split_shared && is_shared_inst(g)) {
+                        p.externs.push_back(g);
+                        add_shared_inst(g);
+                    } else if (g->origin || g->is_closure || g->module->builtin ||
+                               (g->module == m &&
+                                (shards == 1 ||
+                                 static_cast<int>(shard_hash(g->c_name) % static_cast<std::uint64_t>(shards)) == s))) {
+                        // `std.core`'s functions, as `Error`'s, are copied into each file that uses one,
+                        // as instances are, so a program that uses none compiles none (CLX-95).
+                        p.defs.push_back(g);
+                    } else {
+                        p.externs.push_back(g);
+                        external.insert(g);
+                    }
+                };
+                for (Item* f : buckets[static_cast<std::size_t>(s)]) {
+                    if (seen.insert(f).second) p.defs.push_back(f);
+                }
+                if (p.has_main) {
+                    if (opt_.tests) {
+                        for (Item* t : prog_.tests) take(t);
+                    } else if (prog_.main) {
+                        take(prog_.main);
                     }
                 }
-                // A `@handle` struct's drop glue calls its `drop` (CLX-332).
-                for (const Type* t : closure(p.all.types)) {
-                    if (t->kind == TypeKind::struct_ && t->item->drop_fn) take(t->item->drop_fn);
+                if (p.has_exports) {
+                    for (const Program::Export& x : prog_.exports) take(x.fn);
                 }
-                if (p.defs.size() == defs && p.externs.size() == externs) break;
+                // The glue calls what a type writes for itself (D102), which can need more functions
+                // and more glue, until nothing new turns up.
+                for (std::size_t done = 0;;) {
+                    for (; done < p.defs.size(); done++) {
+                        for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
+                    }
+                    if (p.defs.empty() && !p.has_main && !p.has_exports) break;  // types and constants go where they're used
+                    gather(p, split_shared);
+                    std::size_t defs = p.defs.size(), externs = p.externs.size();
+                    for (Item* g : p.all.fns) take(g);
+                    if (!split_shared) {
+                        for (int prop = 0; prop < kProps; prop++) {
+                            for (const Type* t : p.glue[prop]) {
+                                if (Item* h = hand(t, prop)) take(h);
+                            }
+                        }
+                        // A `@handle` struct's drop glue calls its `drop` (CLX-332).
+                        for (const Type* t : closure(p.all.types)) {
+                            if (t->kind == TypeKind::struct_ && t->item->drop_fn) take(t->item->drop_fn);
+                        }
+                    } else {
+                        for (const Type* t : p.glue[prop_java_hash]) {
+                            if (Item* h = hand(t, prop_java_hash)) take(h);
+                        }
+                    }
+                    if (p.defs.size() == defs && p.externs.size() == externs) break;
+                }
+                if (!p.defs.empty() || p.has_main || p.has_exports) mod_plans.push_back(std::move(p));
             }
-            plans.push_back(std::move(p));
         }
+
+        std::vector<CFile> glue_files;
+        std::vector<Plan> inst_plans;
+        if (split_shared) {
+            // Collect all glue types and shared generic/builtin instances to a fixpoint so every
+            // hand-written Equal/Display/Hash/Order/JavaHash/drop called by `cx_glue` is emitted
+            // with external linkage (and included in `cx_inst` if generic).
+            Uses g_uses;
+            for (const Plan& p : mod_plans) {
+                g_uses.merge(p.all);
+                for (const Type* t : p.glue[prop_equal]) g_uses.add_eq(t);
+                for (const Type* t : p.glue[prop_hash]) g_uses.add_hash(t);
+            }
+            std::unordered_set<const Item*> walked_inst_fns;
+            std::vector<Item*> inst_fn_work;
+            std::unordered_set<const Type*> g_owning_set, g_eq_set, g_show_set, g_hash_set, g_cmp_set;
+            auto enqueue_inst_closure = [&](Item* f) {
+                if (walked_inst_fns.insert(f).second) inst_fn_work.push_back(f);
+            };
+            for (;;) {
+                std::size_t prev_insts = shared_inst_queue.size();
+                std::size_t prev_glue = g_owning_set.size() + g_eq_set.size() + g_show_set.size() + g_hash_set.size() + g_cmp_set.size();
+                for (Item* f : shared_inst_queue) enqueue_inst_closure(f);
+                for (std::size_t i = 0; i < inst_fn_work.size(); i++) {
+                    Item* f = inst_fn_work[i];
+                    const FnOut& fo = fns_.at(f);
+                    g_uses.merge(fo.sig_uses);
+                    g_uses.merge(fo.uses);
+                    for (Item* g : fo.uses.fns) {
+                        if (g->is_extern) continue;
+                        if (is_shared_inst(g)) {
+                            add_shared_inst(g);
+                            enqueue_inst_closure(g);
+                        } else if (g->is_closure) {
+                            enqueue_inst_closure(g);
+                        } else {
+                            external.insert(g);
+                        }
+                    }
+                }
+                for (std::size_t i = 0; i < g_uses.consts.size(); i++) {
+                    g_uses.merge(consts_.at(g_uses.consts[i]).uses);
+                }
+                for (Item* g : g_uses.fns) {
+                    if (g->is_extern) continue;
+                    if (is_shared_inst(g)) {
+                        add_shared_inst(g);
+                        enqueue_inst_closure(g);
+                    } else if (g->is_closure) {
+                        enqueue_inst_closure(g);
+                    } else {
+                        external.insert(g);
+                    }
+                }
+                Plan gp;
+                gp.all = g_uses;
+                close_glue(gp, /*restrict_tables=*/false);
+                g_uses = gp.all;
+                auto take_glue_hand = [&](Item* h) {
+                    if (!h) return;
+                    external.insert(h);
+                    g_uses.merge(fns_.at(h).sig_uses);
+                    if (is_shared_inst(h)) {
+                        add_shared_inst(h);
+                        enqueue_inst_closure(h);
+                    }
+                };
+                for (const Type* t : closure(gp.all.types)) {
+                    if (!is_copy(t)) {
+                        g_owning_set.insert(t);
+                        if (t->kind == TypeKind::struct_ && t->item->drop_fn) take_glue_hand(t->item->drop_fn);
+                    }
+                }
+                for (const Type* t : gp.glue[prop_equal]) {
+                    g_eq_set.insert(t);
+                    take_glue_hand(hand(t, prop_equal));
+                }
+                for (const Type* t : gp.glue[prop_display]) {
+                    g_show_set.insert(t);
+                    take_glue_hand(hand(t, prop_display));
+                }
+                for (const Type* t : gp.glue[prop_hash]) {
+                    g_hash_set.insert(t);
+                    if (Item* h = hand(t, prop_hash)) {
+                        take_glue_hand(h);
+                        g_uses.add_type(prog_.hasher);
+                    }
+                }
+                for (const Type* t : gp.glue[prop_order]) {
+                    g_cmp_set.insert(t);
+                    take_glue_hand(hand(t, prop_order));
+                }
+                for (const Type* t : gp.glue[prop_java_hash]) {
+                    take_glue_hand(hand(t, prop_java_hash));
+                }
+                std::size_t now_glue = g_owning_set.size() + g_eq_set.size() + g_show_set.size() + g_hash_set.size() + g_cmp_set.size();
+                if (shared_inst_queue.size() == prev_insts && now_glue == prev_glue) break;
+            }
+
+            // Build `cx_inst` shards in `prog_.fns` order.
+            std::vector<Item*> ordered_insts;
+            std::size_t total_inst_body = 0;
+            for (Item* f : prog_.fns) {
+                if (shared_inst_set.count(f)) {
+                    ordered_insts.push_back(f);
+                    const FnOut& o = fns_.at(f);
+                    total_inst_body += o.helpers.size() + o.directive.size() + o.sig.size() + o.body.size();
+                }
+            }
+            if (!ordered_insts.empty()) {
+                int inst_shards = std::min(8, shard_count(ordered_insts.size(), total_inst_body));
+                std::vector<std::vector<Item*>> buckets(static_cast<std::size_t>(inst_shards));
+                for (Item* f : ordered_insts) {
+                    int s = inst_shards == 1 ? 0 : static_cast<int>(shard_hash(f->c_name) % static_cast<std::uint64_t>(inst_shards));
+                    buckets[static_cast<std::size_t>(s)].push_back(f);
+                }
+                for (int s = 0; s < inst_shards; s++) {
+                    if (buckets[static_cast<std::size_t>(s)].empty()) continue;
+                    Plan p;
+                    p.name = inst_shards == 1 ? "cx_inst.c" : ("cx_inst__s" + std::to_string(s) + ".c");
+                    std::unordered_set<const Item*> seen;
+                    auto take = [&](Item* g) {
+                        if (!seen.insert(g).second) return;
+                        if (g->is_extern) {
+                            p.c_fns.push_back(g);
+                        } else if (g->is_closure ||
+                                   (is_shared_inst(g) &&
+                                    (inst_shards == 1 ||
+                                     static_cast<int>(shard_hash(g->c_name) % static_cast<std::uint64_t>(inst_shards)) == s))) {
+                            p.defs.push_back(g);
+                        } else {
+                            p.externs.push_back(g);
+                            external.insert(g);
+                        }
+                    };
+                    for (Item* f : buckets[static_cast<std::size_t>(s)]) {
+                        if (seen.insert(f).second) p.defs.push_back(f);
+                    }
+                    for (std::size_t done = 0;;) {
+                        for (; done < p.defs.size(); done++) {
+                            for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
+                        }
+                        gather(p, /*split_shared=*/true);
+                        std::size_t defs = p.defs.size(), externs = p.externs.size();
+                        for (Item* g : p.all.fns) take(g);
+                        for (const Type* t : p.glue[prop_java_hash]) {
+                            if (Item* h = hand(t, prop_java_hash)) take(h);
+                        }
+                        if (p.defs.size() == defs && p.externs.size() == externs) break;
+                    }
+                    inst_plans.push_back(std::move(p));
+                }
+            }
+
+            // Build `cx_glue` shards in `prog_.type_order`, hash-bucketed by C type name.
+            std::vector<const Type*> all_glue_types;
+            for (const Type* t : prog_.type_order) {
+                if (g_owning_set.count(t) || g_eq_set.count(t) || g_show_set.count(t) || g_hash_set.count(t) || g_cmp_set.count(t)) {
+                    all_glue_types.push_back(t);
+                }
+            }
+            if (!all_glue_types.empty()) {
+                int g_shards = all_glue_types.size() <= 64 ? 1 : all_glue_types.size() <= 256 ? 4 : 8;
+                std::vector<std::vector<const Type*>> buckets(static_cast<std::size_t>(g_shards));
+                for (const Type* t : all_glue_types) {
+                    int s = g_shards == 1 ? 0 : static_cast<int>(shard_hash(ctype(t)) % static_cast<std::uint64_t>(g_shards));
+                    buckets[static_cast<std::size_t>(s)].push_back(t);
+                }
+                for (int s = 0; s < g_shards; s++) {
+                    if (buckets[static_cast<std::size_t>(s)].empty()) continue;
+                    std::vector<const Type*> my_owning, my_eqs, my_shows, my_hashes, my_cmps;
+                    Uses gu;
+                    std::vector<Item*> glue_externs;
+                    std::unordered_set<const Item*> seen_ext;
+                    auto add_ext = [&](Item* h) {
+                        if (!h || !seen_ext.insert(h).second) return;
+                        glue_externs.push_back(h);
+                        gu.merge(fns_.at(h).sig_uses);
+                    };
+                    for (const Type* t : buckets[static_cast<std::size_t>(s)]) {
+                        gu.add_type(t);
+                        if (g_owning_set.count(t)) {
+                            my_owning.push_back(t);
+                            if (t->kind == TypeKind::struct_ && t->item->drop_fn) add_ext(t->item->drop_fn);
+                            if (t->kind == TypeKind::slot_map) gu.add_slots(t);
+                            if (is_table(t) && t->table == TableKind::sorted) gu.add_table(t);
+                        }
+                        if (g_eq_set.count(t)) {
+                            my_eqs.push_back(t);
+                            if (Item* h = hand(t, prop_equal)) add_ext(h);
+                            else {
+                                if (is_table(t)) gu.add_table(t);
+                                if (t->kind == TypeKind::slot_map) gu.add_slots(t);
+                            }
+                        }
+                        if (g_show_set.count(t)) {
+                            my_shows.push_back(t);
+                            if (Item* h = hand(t, prop_display)) add_ext(h);
+                            else {
+                                if (is_table(t) && t->table == TableKind::sorted) gu.add_table(t);
+                                if (t->kind == TypeKind::slot_map) gu.add_slots(t);
+                                for (const Type* x : held(t)) {
+                                    if (!show_glue(x) && x->kind == TypeKind::enum_) gu.add_name(x);
+                                }
+                            }
+                        }
+                        if (g_hash_set.count(t)) {
+                            my_hashes.push_back(t);
+                            if (Item* h = hand(t, prop_hash)) {
+                                add_ext(h);
+                                gu.add_type(prog_.hasher);
+                            }
+                        }
+                        if (g_cmp_set.count(t)) {
+                            my_cmps.push_back(t);
+                            if (Item* h = hand(t, prop_order)) add_ext(h);
+                        }
+                    }
+                    for (const Type* t : gu.tables) {
+                        if (t->table == TableKind::java || t->table == TableKind::fastutil) {
+                            const Type* k = table_key(t);
+                            while (k->kind == TypeKind::list) k = k->elem;
+                            if (Item* h = hand(k, prop_java_hash)) add_ext(h);
+                        }
+                    }
+                    for (const Type* t : gu.names) gu.add_type(t);
+                    printed_ = std::unordered_set<const Type*>(gu.names.begin(), gu.names.end());
+                    equated_ = g_eq_set;
+                    shown_ = g_show_set;
+                    hashed_ = g_hash_set;
+                    compared_ = g_cmp_set;
+                    sorted_.clear();
+                    sort_bys_.clear();
+
+                    out_.clear();
+                    out_.reserve(std::size_t{1} << 16);
+                    out_ += "// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n";
+                    std::vector<const Type*> order = emit_types(gu.types);
+                    for (Item* f : glue_externs) out_ += fns_.at(f).sig + ";\n";
+                    if (!glue_externs.empty()) out_ += "\n";
+                    out_ += kNoDebugPush;
+                    std::vector<const Type*> decl_owning, decl_eqs, decl_shows, decl_hashes, decl_cmps, decl_tables, decl_slots;
+                    for (const Type* t : order) {
+                        if (!is_copy(t)) decl_owning.push_back(t);
+                        if (g_eq_set.count(t)) decl_eqs.push_back(t);
+                        if (g_show_set.count(t)) decl_shows.push_back(t);
+                        if (g_hash_set.count(t)) decl_hashes.push_back(t);
+                        if (g_cmp_set.count(t)) decl_cmps.push_back(t);
+                        if (is_table(t) && gu.has_table(t)) decl_tables.push_back(t);
+                        if (t->kind == TypeKind::slot_map && gu.has_slots(t)) decl_slots.push_back(t);
+                    }
+                    for (const Type* t : decl_owning) {
+                        std::string c = ctype(t);
+                        out_ += "extern void " + drop_fn(t) + "(" + c + "* p);\n";
+                        out_ += "extern " + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
+                    }
+                    for (const Type* t : decl_eqs) out_ += "extern cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+                    for (const Type* t : decl_shows) out_ += "extern void " + show_fn(t) + "(" + ctype(t) + " v);\n";
+                    for (const Type* t : decl_hashes) out_ += "extern cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
+                    for (const Type* t : decl_cmps) out_ += "extern int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+                    for (const Type* t : decl_tables) out_ += table_decls(t);
+                    for (const Type* t : decl_slots) out_ += slots_decls(t);
+                    for (const Type* t : my_owning) {
+                        out_ += "void " + drop_fn(t) + "(" + ctype(t) + "* p) {\n" + drop_body(t) + "}\n";
+                        out_ += ctype(t) + " " + copy_fn(t) + "(const " + ctype(t) + "* p) {\n" + copy_body(t) + "}\n";
+                    }
+                    for (const Type* t : my_eqs) {
+                        out_ += "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
+                    }
+                    for (const Type* t : my_shows) out_ += "void " + show_fn(t) + "(" + ctype(t) + " v) {\n" + show_body(t) + "}\n";
+                    for (const Type* t : my_hashes) {
+                        out_ += "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v) {\n" + hash_body(t) + "}\n";
+                    }
+                    for (const Type* t : my_cmps) {
+                        out_ += "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
+                    }
+                    for (const Type* t : decl_tables) out_ += table_bodies(t);
+                    out_ += kNoDebugPop;
+                    std::string gname = g_shards == 1 ? "cx_glue.c" : ("cx_glue__s" + std::to_string(s) + ".c");
+                    glue_files.push_back({std::move(gname), std::move(out_)});
+                    out_.clear();
+                }
+            }
+        }
+
+        std::vector<Plan> plans;
+        plans.reserve(inst_plans.size() + mod_plans.size());
+        for (Plan& p : inst_plans) plans.push_back(std::move(p));
+        for (Plan& p : mod_plans) plans.push_back(std::move(p));
 
         std::vector<CFile> files;
         std::unordered_set<const Item*> embedded;  // the embedded constants some file reads
@@ -169,7 +549,7 @@ public:
             out_ += "\n";
             // After the functions' declarations, as a type's glue can call what it writes for itself.
             out_ += kNoDebugPush;
-            emit_glue(order);
+            emit_glue(order, all, split_shared);
             for (const DynTable* d : all.dyns) out_ += dyn_table_text(*d);
             out_ += kNoDebugPop;
             for (Item* f : p.defs) {
@@ -205,16 +585,17 @@ public:
                         call_entry(prog_.main) + "return cx_finish();\n}\n";
             }
             if (p.has_exports) out_ += exports();
-            files.push_back({std::string(p.module->prefix) + ".c", std::move(out_)});
+            files.push_back({p.name, std::move(out_)});
             out_.clear();
         }
-        // Each embedded file the program reads, before the modules' files, so the main module's
+        // Embedded files and shared glue go before the modules' files, so the main module's
         // stays last.
-        std::vector<CFile> embeds;
+        std::vector<CFile> prefix;
         for (const Item* c : prog_.consts) {
-            if (embedded.count(c)) embeds.push_back(embed_c(c));
+            if (embedded.count(c)) prefix.push_back(embed_c(c));
         }
-        files.insert(files.begin(), std::make_move_iterator(embeds.begin()), std::make_move_iterator(embeds.end()));
+        for (CFile& g : glue_files) prefix.push_back(std::move(g));
+        files.insert(files.begin(), std::make_move_iterator(prefix.begin()), std::make_move_iterator(prefix.end()));
         return files;
     }
 
@@ -257,11 +638,29 @@ private:
         std::vector<const Type*> sorts;    // the element types of the lists it sorts
         std::vector<const void*> sort_bys; // the closures, or the function types, `sort_by` calls (CLX-98)
         std::vector<const DynTable*> dyns; // the tables of the `dyn`s it makes (CLX-72)
+        std::vector<const Type*> tables;   // tables whose methods/lookups are called
+        std::vector<const Type*> heaps;    // priority queues whose methods are called
+        std::vector<const Type*> slots;    // slot maps whose methods/loops are used
         std::unordered_set<const void*> seen;
+        std::unordered_set<const Type*> seen_tables;
+        std::unordered_set<const Type*> seen_heaps;
+        std::unordered_set<const Type*> seen_slots;
 
         bool has(const void* p) const { return seen.count(p) != 0; }
+        bool has_table(const Type* t) const { return seen_tables.count(t) != 0; }
+        bool has_heap(const Type* t) const { return seen_heaps.count(t) != 0; }
+        bool has_slots(const Type* t) const { return seen_slots.count(t) != 0; }
         void add_type(const Type* t) {
             if (seen.insert(t).second) types.push_back(t);
+        }
+        void add_table(const Type* t) {
+            if (seen_tables.insert(t).second) tables.push_back(t);
+        }
+        void add_heap(const Type* t) {
+            if (seen_heaps.insert(t).second) heaps.push_back(t);
+        }
+        void add_slots(const Type* t) {
+            if (seen_slots.insert(t).second) slots.push_back(t);
         }
         void add_fn(Item* f) {
             if (seen.insert(f).second) fns.push_back(f);
@@ -307,11 +706,15 @@ private:
             for (const void* k : o.sort_bys) add_sort_by(k);
             for (const Type* t : o.hashes) add_hash(t);
             for (const DynTable* d : o.dyns) add_dyn(d);
+            for (const Type* t : o.tables) add_table(t);
+            for (const Type* t : o.heaps) add_heap(t);
+            for (const Type* t : o.slots) add_slots(t);
         }
     };
 
     struct Plan {
         Module* module = nullptr;
+        std::string name;            // output C file name (`prefix.c` or `prefix__sN.c`)
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
@@ -323,7 +726,7 @@ private:
 
     // Everything a file's functions use, and the glue that takes: comparing or showing a type
     // compares or shows what it holds, and a map's or a set's functions hash and compare its keys.
-    void gather(Plan& p) {
+    void gather(Plan& p, bool restrict_tables = false) {
         Uses all;
         for (Item* f : p.defs) {
             all.merge(fns_.at(f).sig_uses);
@@ -352,6 +755,12 @@ private:
                 else if (rt->args[1]->kind == TypeKind::enum_) all.add_name(rt->args[1]);
             }
         }
+        p.all = std::move(all);
+        close_glue(p, restrict_tables);
+    }
+
+    void close_glue(Plan& p, bool restrict_tables) {
+        Uses& all = p.all;
         for (std::size_t i = 0; i < all.eqs.size(); i++) {
             for (const Type* x : held(all.eqs[i])) {
                 if (eq_glue(x)) all.add_eq(x);
@@ -365,10 +774,11 @@ private:
         }
         // A Java table's tree bins order its keys, when they have `Order` (D105), and a sorted
         // table's always do (D112).
-        for (const Type* x : closure(all.types)) {
+        std::vector<const Type*> closed = closure(all.types);
+        for (const Type* x : closed) {
             // A queue's elements are ordered as it goes (D113).
-            if (x->heap && has_cmp_glue(x->elem)) all.add_cmp(x->elem);
-            if (!is_table(x) || !has_cmp_glue(table_key(x))) continue;
+            if (x->heap && (!restrict_tables || all.has_heap(x)) && has_cmp_glue(x->elem)) all.add_cmp(x->elem);
+            if (!is_table(x) || (restrict_tables && !all.has_table(x)) || !has_cmp_glue(table_key(x))) continue;
             if ((x->table == TableKind::java && prog_.java_ordered.count(table_key(x))) || x->table == TableKind::sorted) {
                 all.add_cmp(table_key(x));
             }
@@ -404,8 +814,8 @@ private:
         // writes, and which a list of them calls for each element.
         std::vector<const Type*> java_order;
         std::unordered_set<const Type*> java_seen;
-        for (const Type* x : closure(all.types)) {
-            if (!is_table(x)) continue;
+        for (const Type* x : closed) {
+            if (!is_table(x) || (restrict_tables && !all.has_table(x))) continue;
             if (own_table(x)) reach(table_key(x), true);
             reach(table_key(x), false);
             if (own_table(x) || x->table == TableKind::sorted) continue;
@@ -420,7 +830,6 @@ private:
         p.glue[prop_hash] = std::move(hash_order);
         p.glue[prop_order] = all.cmps;
         p.glue[prop_java_hash] = std::move(java_order);
-        p.all = std::move(all);
     }
 
     // What a struct or an enum writes for a derived property, which its glue calls (D102).
@@ -549,10 +958,10 @@ private:
         return "(" + t + ")" + bits;
     }
 
-    // Written functions are `static` unless another file calls them, which lets clang inline and
-    // drop them freely. Instances are always `static`: each file has its own copy.
+    // Functions are `static` unless another file calls them, which lets clang inline and
+    // drop them freely.
     static std::string linkage(const Item* f, const std::unordered_set<const Item*>& external) {
-        return f->origin || !external.count(f) ? "static " : "";
+        return !external.count(f) ? "static " : "";
     }
 
     // --- names and types ---------------------------------------------------------------------
@@ -896,10 +1305,14 @@ private:
                 default: break;
             }
         }
-        // A Java table's nodes hold its keys and values, so they come once every type is whole.
+        // A Java table's nodes and a String-keyed map's slots hold its keys and values, so they
+        // come once every type is whole.
         for (const Type* t : order) {
             if (is_table(t) && t->table == TableKind::java) {
                 out_ += "struct " + jnode(t) + " { cx_i32 hash; cx_i32 next; " + ctype(slot_type(t)) + " v; };\n";
+            }
+            if (is_table(t) && skey(t) && t->kind == TypeKind::map) {
+                out_ += "typedef struct " + slot_ctype(t) + " { cx_skey f0; " + ctype(t->elem) + " f1; } " + slot_ctype(t) + ";\n";
             }
         }
         // A `dyn`'s table: drop, which frees the value too, copy, which makes a new one, then
@@ -941,47 +1354,58 @@ private:
     static constexpr const char* kNoDebugPop = "#pragma clang attribute pop\n";
     static std::string no_debug(const std::string& text) { return kNoDebugPush + text + kNoDebugPop; }
 
-    void emit_glue(const std::vector<const Type*>& order) {
+    void emit_glue(const std::vector<const Type*>& order, const Uses& all, bool external_glue) {
         std::vector<const Type*> owning, eqs, shows, hashes, cmps, tables, heaps, slot_maps;
         for (const Type* t : order) {
-            if (t->heap) heaps.push_back(t);
-            if (t->kind == TypeKind::slot_map) slot_maps.push_back(t);
+            if (t->heap && all.has_heap(t)) heaps.push_back(t);
+            if (t->kind == TypeKind::slot_map &&
+                (all.has_slots(t) || (!external_glue && (!is_copy(t) || equated_.count(t) || shown_.count(t))))) {
+                slot_maps.push_back(t);
+            }
             if (!is_copy(t)) owning.push_back(t);
             if (equated_.count(t)) eqs.push_back(t);
             if (shown_.count(t)) shows.push_back(t);
             if (hashed_.count(t)) hashes.push_back(t);
             if (compared_.count(t)) cmps.push_back(t);
-            if (is_table(t)) tables.push_back(t);
+            if (is_table(t) &&
+                (all.has_table(t) ||
+                 (!external_glue &&
+                  (equated_.count(t) || (t->table == TableKind::sorted && (!is_copy(t) || shown_.count(t))))))) {
+                tables.push_back(t);
+            }
         }
         if (owning.empty() && eqs.empty() && shows.empty() && cmps.empty() && tables.empty() && heaps.empty() && sorted_.empty() &&
             sort_bys_.empty() && slot_maps.empty()) {
             return;
         }
+        const char* decl_prefix = external_glue ? "extern " : "static inline ";
         for (const Type* t : owning) {
             std::string c = ctype(t);
-            out_ += "static inline void " + drop_fn(t) + "(" + c + "* p);\n";
-            out_ += "static inline " + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
+            out_ += std::string(decl_prefix) + "void " + drop_fn(t) + "(" + c + "* p);\n";
+            out_ += std::string(decl_prefix) + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
         }
-        for (const Type* t : eqs) out_ += "static inline cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
-        for (const Type* t : shows) out_ += "static inline void " + show_fn(t) + "(" + ctype(t) + " v);\n";
-        for (const Type* t : hashes) out_ += "static inline cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
-        for (const Type* t : cmps) out_ += "static inline int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+        for (const Type* t : eqs) out_ += std::string(decl_prefix) + "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+        for (const Type* t : shows) out_ += std::string(decl_prefix) + "void " + show_fn(t) + "(" + ctype(t) + " v);\n";
+        for (const Type* t : hashes) out_ += std::string(decl_prefix) + "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
+        for (const Type* t : cmps) out_ += std::string(decl_prefix) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
         for (const Type* t : tables) out_ += table_decls(t);
         for (const Type* t : heaps) out_ += heap_decls(t);
         for (const Type* t : slot_maps) out_ += slots_decls(t);
-        for (const Type* t : owning) {
-            out_ += "static inline void " + drop_fn(t) + "(" + ctype(t) + "* p) {\n" + drop_body(t) + "}\n";
-            out_ += "static inline " + ctype(t) + " " + copy_fn(t) + "(const " + ctype(t) + "* p) {\n" + copy_body(t) + "}\n";
-        }
-        for (const Type* t : eqs) {
-            out_ += "static inline cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
-        }
-        for (const Type* t : shows) out_ += "static inline void " + show_fn(t) + "(" + ctype(t) + " v) {\n" + show_body(t) + "}\n";
-        for (const Type* t : hashes) {
-            out_ += "static inline cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v) {\n" + hash_body(t) + "}\n";
-        }
-        for (const Type* t : cmps) {
-            out_ += "static inline int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
+        if (!external_glue) {
+            for (const Type* t : owning) {
+                out_ += "static inline void " + drop_fn(t) + "(" + ctype(t) + "* p) {\n" + drop_body(t) + "}\n";
+                out_ += "static inline " + ctype(t) + " " + copy_fn(t) + "(const " + ctype(t) + "* p) {\n" + copy_body(t) + "}\n";
+            }
+            for (const Type* t : eqs) {
+                out_ += "static inline cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
+            }
+            for (const Type* t : shows) out_ += "static inline void " + show_fn(t) + "(" + ctype(t) + " v) {\n" + show_body(t) + "}\n";
+            for (const Type* t : hashes) {
+                out_ += "static inline cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v) {\n" + hash_body(t) + "}\n";
+            }
+            for (const Type* t : cmps) {
+                out_ += "static inline int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
+            }
         }
         for (const Type* t : tables) out_ += table_bodies(t);
         for (const Type* t : sorted_) out_ += sort_bodies(t);
@@ -1439,10 +1863,12 @@ private:
     }
     std::string table_fn(const char* what, const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_table(t);
         return std::string("cx_") + what + "_" + part(t);
     }
     std::string hash_fn(const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_hash(t);
         return "cx_hash_" + part(t);
     }
 
@@ -1551,6 +1977,7 @@ private:
     std::string heap_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_heap(t);
         Type* et = t->elem;
         std::string l = ctype(t), el = ctype(et), p = tmp(), v = tmp(), r = tmp(), i = tmp();
         std::string head = "({ " + l + "* " + p + " = " + address(recv) + "; ";
@@ -1597,6 +2024,7 @@ private:
     std::string slots_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_slots(t);
         Type* et = t->elem;
         std::string m = ctype(t), el = ctype(et), p = tmp(), v = tmp(), r = tmp(), f = tmp();
         auto arg = [&](std::size_t k) { return value(e->args[k].value, e->args[k].value->type); };
@@ -1651,7 +2079,10 @@ private:
     std::string sorted_less(const Type* t, const std::string& a, const std::string& b) {
         return str_key(t) ? "(cx_str_cmp(" + a + ", " + b + ") < 0)" : less(table_key(t), a, b);
     }
-    std::string sorted_leaf(const Type* t) const { return ctype(t) + "_leaf"; }
+    std::string sorted_leaf(const Type* t) const {
+        if (uses_) uses_->add_table(t);
+        return ctype(t) + "_leaf";
+    }
     // `body`, whose lines are already indented one step past `indent`, for each key of the sorted
     // table `tab` (`a.`, `v.` or `p->`), in order, as `cx_l->k[i]`, with its value `cx_l->v[i]`.
     std::string each_sorted(const Type* t, const std::string& tab, const std::string& indent, const std::string& body) const {
@@ -1684,6 +2115,7 @@ private:
     std::string sorted_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_table(t);
         bool map = t->kind == TypeKind::map;
         Type* k = table_key(t);
         std::string tc = ctype(t), lf = sorted_leaf(t), p = tmp(), key = tmp(), r = tmp();
@@ -1744,9 +2176,7 @@ private:
         if (t->table == TableKind::fastutil) return otable_decls(t);
         if (t->table == TableKind::java) return jtable_decls(t);
         bool map = t->kind == TypeKind::map;
-        // A map keyed by String: its slot, the key and the value (CLX-316).
-        std::string kv = skey(t) && map ? "typedef struct $S { cx_skey f0; $V f1; } $S;\n" : "";
-        return fill(kv + std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n"
+        return fill(std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n"
                                 "static void $grow($T* m, cx_usize buckets);\n") +
                         (map ? std::string(inline_put(t) ? "CX_INLINE" : "static inline") + " void $put($T* m, $K k, $V v);\n"
                              : "static inline void $put($T* m, $K k);\n") +
@@ -4363,6 +4793,7 @@ $dropall    m->len = 0;
                 bins = true;
             } else if (at->kind == TypeKind::slot_map) {
                 // Slot by slot, past the free ones, whose generations are even (CLX-69).
+                if (uses_) uses_->add_slots(at);
                 elem_at = arr + "->ptr[" + i + "].v";
                 line("for (cx_usize " + i + " = 0; " + i + " < " + arr + "->len; " + i + "++) {");
                 indent_++;
@@ -4466,6 +4897,7 @@ $dropall    m->len = 0;
         // values, by slot or by Java's bin, as the table has them (CLX-71). An iteration with a free
         // slot or an empty bin does nothing.
         bool slots = elements && it->type->kind == TypeKind::slot_map;
+        if (slots && uses_) uses_->add_slots(it->type);
         bool table = elements && is_table(it->type);
         std::string at_type = !elements ? std::string()
                               : slots   ? "struct " + ctype(it->type) + "_slot"
@@ -5600,6 +6032,7 @@ $dropall    m->len = 0;
     std::string find_pointer(Expr* e) {
         Type* at = e->lhs->type;
         if (at->kind == TypeKind::slot_map) {
+            if (uses_) uses_->add_slots(at);
             std::string b = tmp();
             return "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_find(" + b + ", " +
                    value(e->rhs, e->rhs->type) + "); })";
@@ -5608,7 +6041,10 @@ $dropall    m->len = 0;
         std::string b = tmp(), k = tmp(), i = tmp();
         std::string head = "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k +
                            " = " + lookup_value(e->rhs, at) + "; ";
-        if (at->table == TableKind::sorted) return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
+        if (at->table == TableKind::sorted) {
+            if (uses_) uses_->add_table(at);
+            return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
+        }
         std::string found = table_fn("find", at) + "(" + b + ", " + k + ", " + lookup_hash(at, k) + ")";
         if (at->table == TableKind::fastutil) {
             return head + "cx_i64 " + i + " = " + found + "; " + i + " < 0 ? (" + vp + ")0 : (" + vp + ")&" + b + "->slots[" + i + "].f1; })";
@@ -5637,6 +6073,7 @@ $dropall    m->len = 0;
         // index
         Type* at = e->lhs->type;
         if (at->kind == TypeKind::map && at->table == TableKind::sorted) {
+            if (uses_) uses_->add_table(at);
             std::string b = tmp(), k = tmp(), v = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
                    lookup_value(e->rhs, at) + "; " + ctype(at->elem) + "* " + v + " = " + ctype(at) + "_at(" + b + ", " + k +
@@ -5666,6 +6103,7 @@ $dropall    m->len = 0;
         }
         if (at->kind == TypeKind::slot_map) {
             // The map is found first, then the handle. A handle whose value was removed panics.
+            if (uses_) uses_->add_slots(at);
             std::string b = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_at(" + b + ", " +
                    value(e->rhs, e->rhs->type) + ", " + location(e->rhs->span) + "); }))";
