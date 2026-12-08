@@ -1,7 +1,11 @@
 // The C emitter: a checked program to C files, one per module, which include only the runtime's header.
 #pragma once
 
+#include <cstddef>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -15,6 +19,30 @@ struct EmitOptions {
     bool staticlib = false;       // a static library, whose `@export_c` functions catch its panics (CLX-407)
 };
 
+// Incremental emission controls and captured unit metadata.
+struct IncrementalEmit {
+    bool incremental = false;
+    // Inputs when `incremental == true`:
+    std::unordered_set<const Module*> dirty_modules;
+    // For Tier 2 partial sharded modules: maps module -> (fixed shard count k, dirty shard indices).
+    std::unordered_map<const Module*, std::pair<std::size_t, std::unordered_set<std::size_t>>> dirty_shards;
+    // For grouped small modules: maps dirty module -> group CFile name (e.g. "__cx_grp_3.c").
+    std::unordered_map<const Module*, std::string> mod_groups;
+    std::unordered_set<std::string> cached_shared_gens;
+    std::unordered_set<std::string> cached_shared_glue;
+    std::unordered_set<std::string> cached_embeds;
+    // Outputs filled by `emit_c` (both full and incremental runs):
+    std::vector<std::string> out_shared_gens;
+    std::vector<std::string> out_shared_glue;
+    std::unordered_map<std::string, std::size_t> out_mod_shards;   // module prefix -> shard count
+    std::unordered_map<std::string, std::size_t> out_fn_shards;    // fn c_name -> shard idx
+    // For each emitted CFile (parallel to returned vector): owner tag
+    // (module prefix for module units, "__grp_<g>", "__gen__", "__glue__", "__inc_gen__", "__inc_glue__", "__embed__").
+    std::vector<std::string> out_unit_owner;
+    std::unordered_map<std::string, std::vector<std::string>> out_group_members;  // "__grp_<g>" -> member prefixes
+    std::unordered_map<std::string, std::string> out_embed_consts; // embed CFile name -> const c_name
+};
+
 // One C file of a program: a module's functions and what they need (D75).
 struct CFile {
     std::string name;  // after the module, as in `geo_shapes.c`
@@ -22,7 +50,8 @@ struct CFile {
 };
 
 // The C files for a checked program, one per module that has functions, the main module last.
-std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options);
+std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
+                          IncrementalEmit* incr = nullptr);
 
 // CLX-334: the C header of a static library named `name`, which declares `calx_init`,
 // `calx_shutdown` and each function the program exports with `@export_c`, in C's own types.

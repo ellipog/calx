@@ -1,6 +1,10 @@
 #include "parser.h"
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
 
 namespace calx {
 
@@ -105,8 +109,18 @@ struct SyntaxError {};
 
 class Parser {
 public:
-    Parser(ParseContext ctx, std::uint32_t file_id, std::vector<Token> tokens)
-        : ctx_(ctx), file_(file_id), toks_(std::move(tokens)) {}
+    Parser(ParseContext ctx, std::uint32_t file_id, std::vector<Token> tokens,
+           std::vector<SkippedBody>* skipped = nullptr)
+        : ctx_(ctx),
+          file_(file_id),
+          toks_(std::move(tokens)),
+          skipped_(skipped),
+          n_self_(ctx.names.intern("self")),
+          n_Self_(ctx.names.intern("Self")),
+          n_Fn_(ctx.names.intern("Fn")),
+          n_FnMut_(ctx.names.intern("FnMut")),
+          n_underscore_(ctx.names.intern("_")),
+          n_as_(ctx.names.intern("as")) {}
 
     Module* module() {
         auto* m = ctx_.arena.make<Module>();
@@ -146,6 +160,17 @@ public:
         } catch (SyntaxError&) {
         }
         return e;
+    }
+
+    // A lone `{ ... }` function body parsed from a deferred byte range.
+    Block* lone_block() {
+        try {
+            return block();
+        } catch (SyntaxError&) {
+            auto* b = ctx_.arena.make<Block>();
+            b->span = toks_.empty() ? Span{file_, 0, 0} : toks_.front().span;
+            return b;
+        }
     }
 
 private:
@@ -368,15 +393,32 @@ private:
     Slice<T> slice(const std::vector<T>& v) { return ctx_.arena.copy(v); }
 
     Path path() {
-        std::vector<Name> parts;
         Span start = peek().span;
-        parts.push_back(ident("in a name"));
+        Name first = ident("in a name");
+        Path p;
+        if (!(at(Tok::dot) && peek(1).kind == Tok::ident)) {
+            p.parts = ctx_.arena.make_slice(first);
+            p.span = Span::join(start, prev_span());
+            return p;
+        }
+        Name buf[8];
+        buf[0] = first;
+        std::size_t n = 1;
+        std::vector<Name> overflow;
         while (at(Tok::dot) && peek(1).kind == Tok::ident) {
             next();
-            parts.push_back(next().name);
+            Name part = next().name;
+            if (overflow.empty()) {
+                if (n < 8) buf[n++] = part;
+                else {
+                    overflow.assign(buf, buf + n);
+                    overflow.push_back(part);
+                }
+            } else {
+                overflow.push_back(part);
+            }
         }
-        Path p;
-        p.parts = slice(parts);
+        p.parts = overflow.empty() ? Slice<Name>(ctx_.arena.copy(buf, n)) : slice(overflow);
         p.span = Span::join(start, prev_span());
         return p;
     }
@@ -490,11 +532,11 @@ private:
             next();
             next();
             p.is_self = true;
-            p.name = ctx_.names.intern("self");
+            p.name = n_self_;
         } else if (at(Tok::kw_self)) {
             next();
             p.is_self = true;
-            p.name = ctx_.names.intern("self");
+            p.name = n_self_;
             if (accept(Tok::colon)) param_type(p);
         } else {
             p.name = ident("as a parameter name");
@@ -520,8 +562,19 @@ private:
         it->generics = slice(generics());
         fn_signature(it);
         callable_params(it);
-        if (at(Tok::lbrace)) it->body = block();
-        else end_line();
+        if (at(Tok::lbrace)) {
+            if (skipped_ && peek().overflow) {
+                Span bs = next().span;
+                skipped_->push_back({it, bs.begin, bs.end});
+                auto* empty = ctx_.arena.make<Block>();
+                empty->span = bs;
+                it->body = empty;
+            } else {
+                it->body = block();
+            }
+        } else {
+            end_line();
+        }
         return it;
     }
 
@@ -757,7 +810,7 @@ private:
                     n.span = peek().span;
                     n.name = ident("in the import list");
                     // `as` is a word only here, so it stays free for names everywhere else.
-                    if (at(Tok::ident) && ctx_.names.text(peek().name) == "as") {
+                    if (at(Tok::ident) && peek().name == n_as_) {
                         next();
                         n.alias_span = peek().span;
                         n.alias = ident("after `as`");
@@ -780,7 +833,7 @@ private:
         it->import_path.span = Span::join(p0, prev_span());
         it->import_names = slice(names);
         // `import std.fs as files`: the module, under another name.
-        if (!listed && at(Tok::ident) && ctx_.names.text(peek().name) == "as") {
+        if (!listed && at(Tok::ident) && peek().name == n_as_) {
             next();
             it->import_alias_span = peek().span;
             it->import_alias = ident("after `as`");
@@ -867,16 +920,16 @@ private:
             case Tok::ident: {
                 TypeExpr* t = new_type(TypeExprKind::named, start);
                 // `Self.Item` is a path, an associated type of `Self` (CLX-72).
-                if (ctx_.names.text(peek().name) == "Self" && peek(1).kind != Tok::dot) {
+                if (peek().name == n_Self_ && peek(1).kind != Tok::dot) {
                     next();
                     t->kind = TypeExprKind::self;
                     return t;
                 }
                 // `Fn(i32) -> i32`: what a closure, or a function, can be called as (CLX-98).
                 // `FnMut(...)` is one whose closures can change what they capture (CLX-161).
-                if ((ctx_.names.text(peek().name) == "Fn" || ctx_.names.text(peek().name) == "FnMut") && peek(1).kind == Tok::lparen &&
+                if ((peek().name == n_Fn_ || peek().name == n_FnMut_) && peek(1).kind == Tok::lparen &&
                     !peek(1).space_before) {
-                    t->callable_mut = ctx_.names.text(peek().name) == "FnMut";
+                    t->callable_mut = peek().name == n_FnMut_;
                     next();
                     t->kind = TypeExprKind::fn;
                     t->callable = true;
@@ -981,11 +1034,22 @@ private:
     Block* block() {
         Span start = expect(Tok::lbrace, "to start a block").span;
         auto* b = ctx_.arena.make<Block>();
-        std::vector<Stmt*> stmts;
+        Stmt* buf[16];
+        std::size_t n = 0;
+        std::vector<Stmt*> overflow;
         skip_lines();
         while (!at(Tok::rbrace) && !at(Tok::eof)) {
             try {
-                stmts.push_back(stmt());
+                Stmt* s = stmt();
+                if (overflow.empty()) {
+                    if (n < 16) buf[n++] = s;
+                    else {
+                        overflow.assign(buf, buf + n);
+                        overflow.push_back(s);
+                    }
+                } else {
+                    overflow.push_back(s);
+                }
             } catch (SyntaxError&) {
                 recover_stmt();
             }
@@ -993,11 +1057,19 @@ private:
         }
         Span end = expect(Tok::rbrace, "to end the block").span;
         // A block's value is its last statement, if that's an expression.
-        if (!stmts.empty() && stmts.back()->kind == StmtKind::expr && !stmts.back()->value->from_while) {
-            b->tail = stmts.back()->value;
-            stmts.pop_back();
+        if (overflow.empty()) {
+            if (n > 0 && buf[n - 1]->kind == StmtKind::expr && !buf[n - 1]->value->from_while) {
+                b->tail = buf[n - 1]->value;
+                n--;
+            }
+            b->stmts = ctx_.arena.copy(buf, n);
+        } else {
+            if (!overflow.empty() && overflow.back()->kind == StmtKind::expr && !overflow.back()->value->from_while) {
+                b->tail = overflow.back()->value;
+                overflow.pop_back();
+            }
+            b->stmts = slice(overflow);
         }
-        b->stmts = slice(stmts);
         b->span = Span::join(start, end);
         return b;
     }
@@ -1249,7 +1321,7 @@ private:
                 return p;
             }
             case Tok::ident: {
-                if (ctx_.names.text(peek().name) == "_") {
+                if (peek().name == n_underscore_) {
                     next();
                     return new_pattern(PatternKind::wildcard, start);
                 }
@@ -1508,7 +1580,38 @@ private:
 
     Slice<Arg> call_args() {
         expect(Tok::lparen, "to start the arguments");
-        return slice(arg_list());
+        Arg buf[8];
+        std::size_t n = 0;
+        std::vector<Arg> overflow;
+        while (!at(Tok::rparen) && !at(Tok::eof)) {
+            Arg a;
+            a.span = peek().span;
+            if (at(Tok::ident) && peek(1).kind == Tok::colon) {
+                a.name = next().name;
+                next();
+            }
+            if (at(Tok::kw_mut)) {
+                next();
+                a.is_mut = true;
+            }
+            bool saved = no_struct_;
+            no_struct_ = false;
+            a.value = expr();
+            no_struct_ = saved;
+            a.span = Span::join(a.span, prev_span());
+            if (overflow.empty()) {
+                if (n < 8) buf[n++] = a;
+                else {
+                    overflow.assign(buf, buf + n);
+                    overflow.push_back(a);
+                }
+            } else {
+                overflow.push_back(a);
+            }
+            if (!accept(Tok::comma)) break;
+        }
+        expect(Tok::rparen, "to end the arguments");
+        return overflow.empty() ? Slice<Arg>(ctx_.arena.copy(buf, n)) : slice(overflow);
     }
 
     // `|a, b| { ... }` right after a call is a trailing closure. Anything else starting with `|`
@@ -1799,8 +1902,7 @@ private:
             case Tok::kw_self: next(); return new_expr(ExprKind::self, start);
             case Tok::ident: {
                 Expr* e = new_expr(ExprKind::name, start);
-                std::vector<Name> one{next().name};
-                e->path.parts = slice(one);
+                e->path.parts = ctx_.arena.make_slice(next().name);
                 e->path.span = start;
                 if (!simple && generic_args_ahead()) {
                     e->type_args = slice(type_args());
@@ -1816,22 +1918,39 @@ private:
                 next();
                 bool saved = no_struct_;
                 no_struct_ = false;
-                std::vector<Expr*> elems;
-                bool trailing_comma = false;
+                if (at(Tok::rparen)) {
+                    no_struct_ = saved;
+                    next();
+                    return new_expr(ExprKind::tuple, Span::join(start, prev_span()));
+                }
+                Expr* first = expr();
+                if (!accept(Tok::comma)) {
+                    no_struct_ = saved;
+                    expect(Tok::rparen, "to close the parenthesis");
+                    first->parens = true;
+                    return first;
+                }
+                Expr* buf[8];
+                buf[0] = first;
+                std::size_t n = 1;
+                std::vector<Expr*> overflow;
                 while (!at(Tok::rparen)) {
-                    elems.push_back(expr());
-                    trailing_comma = false;
+                    Expr* el = expr();
+                    if (overflow.empty()) {
+                        if (n < 8) buf[n++] = el;
+                        else {
+                            overflow.assign(buf, buf + n);
+                            overflow.push_back(el);
+                        }
+                    } else {
+                        overflow.push_back(el);
+                    }
                     if (!accept(Tok::comma)) break;
-                    trailing_comma = true;
                 }
                 no_struct_ = saved;
                 expect(Tok::rparen, "to close the parenthesis");
-                if (elems.size() == 1 && !trailing_comma) {
-                    elems[0]->parens = true;
-                    return elems[0];
-                }
                 Expr* e = new_expr(ExprKind::tuple, Span::join(start, prev_span()));
-                e->elems = slice(elems);
+                e->elems = overflow.empty() ? Slice<Expr*>(ctx_.arena.copy(buf, n)) : slice(overflow);
                 return e;
             }
             case Tok::lbracket: {
@@ -1886,18 +2005,92 @@ private:
     ParseContext ctx_;
     std::uint32_t file_;
     std::vector<Token> toks_;
+    std::vector<SkippedBody>* skipped_ = nullptr;
     std::size_t pos_ = 0;
     // Where `expect_close_angle` last split a token, and the `>` it took off.
     std::size_t split_pos_ = SIZE_MAX;
     Span split_span_{};
     bool no_struct_ = false;
     std::uint32_t last_error_ = UINT32_MAX;
+    Name n_self_, n_Self_, n_Fn_, n_FnMut_, n_underscore_, n_as_;
 };
 
 }  // namespace
 
+Module* parse_file_skip_bodies(ParseContext ctx, std::uint32_t file_id, BodySkip skip,
+                               std::vector<SkippedBody>& skipped) {
+    const SourceFile& f = ctx.sources.file(file_id);
+    std::vector<Token> toks = lex_skip_bodies(f, file_id, skip, ctx.names, ctx.arena, ctx.diags);
+    Parser p(ctx, file_id, std::move(toks), &skipped);
+    return p.module();
+}
+
+void parse_deferred_bodies(ParseContext ctx, std::uint32_t file_id, const std::vector<SkippedBody>& bodies) {
+    if (bodies.empty()) return;
+    const SourceFile& f = ctx.sources.file(file_id);
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (hw <= 1 || bodies.size() < 32) {
+        for (const SkippedBody& b : bodies) {
+            std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, ctx.arena, ctx.diags);
+            Parser p(ctx, file_id, std::move(toks));
+            b.fn->body = p.lone_block();
+        }
+        return;
+    }
+    unsigned nt = std::min(hw, static_cast<unsigned>(bodies.size() / 8));
+    if (nt < 1) nt = 1;
+    struct Worker {
+        Arena arena;
+        std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
+    };
+    std::vector<Worker> workers(nt);
+    std::atomic<std::size_t> next{0};
+    ctx.names.set_parallel(true);
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (unsigned w = 0; w < nt; w++) {
+        threads.emplace_back([&, w] {
+            Worker& wk = workers[w];
+            Diagnostics d(ctx.sources);
+            ParseContext wctx{ctx.sources, ctx.names, wk.arena, d, nullptr};
+            constexpr std::size_t kChunk = 8;
+            for (;;) {
+                std::size_t lo = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (lo >= bodies.size()) break;
+                std::size_t hi = std::min(lo + kChunk, bodies.size());
+                for (std::size_t i = lo; i < hi; i++) {
+                    const SkippedBody& b = bodies[i];
+                    std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, wk.arena, d);
+                    Parser p(wctx, file_id, std::move(toks));
+                    b.fn->body = p.lone_block();
+                    if (!d.all().empty()) {
+                        wk.diags.emplace_back(i, std::make_unique<Diagnostics>(std::move(d)));
+                        std::destroy_at(&d);
+                        std::construct_at(&d, ctx.sources);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    ctx.names.set_parallel(false);
+    std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> all_d;
+    for (Worker& wk : workers) {
+        ctx.arena.adopt(std::move(wk.arena));
+        for (auto& p : wk.diags) all_d.push_back(std::move(p));
+    }
+    std::sort(all_d.begin(), all_d.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& p : all_d) ctx.diags.adopt(std::move(*p.second));
+}
+
 Module* parse_file(ParseContext ctx, std::uint32_t file_id) {
     const SourceFile& f = ctx.sources.file(file_id);
+    if (!ctx.binary_ops && f.text.size() > 256 * 1024 && std::thread::hardware_concurrency() > 1) {
+        std::vector<SkippedBody> skipped;
+        Module* m = parse_file_skip_bodies(ctx, file_id, BodySkip::all, skipped);
+        parse_deferred_bodies(ctx, file_id, skipped);
+        return m;
+    }
     std::vector<Token> toks = lex(f, file_id, 0, static_cast<std::uint32_t>(f.text.size()), ctx.names, ctx.arena, ctx.diags);
     Parser p(ctx, file_id, std::move(toks));
     return p.module();

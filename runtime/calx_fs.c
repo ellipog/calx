@@ -1572,6 +1572,7 @@ cx_i32 cx_fs_set_current_dir(const cx_u8* path, size_t len) {
     char* s = cpath(path, len);
     if (!s) return 0;
     int ok = chdir(s) == 0;
+    if (ok) cx_test_dirty();
     if (!ok) fail_errno(errno);
     free(s);
     return ok;

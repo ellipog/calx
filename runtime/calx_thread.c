@@ -441,6 +441,7 @@ static void* thread_main(void* p) {
 #endif
 
 cx_Thread cx_thread_spawn(void (*run)(void*), void* task) {
+    cx_test_dirty();
     thread_start* s = (thread_start*)cx_alloc(sizeof *s);
     s->run = run;
     s->task = task;

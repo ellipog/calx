@@ -36,9 +36,12 @@ public:
     // Reads a file. Returns its id, or 0 if it can't be read.
     std::uint32_t load(const std::string& path);
     std::uint32_t add(std::string path, std::string text);
+    // Registers a SourceFile that was read and line-indexed on a worker thread.
+    std::uint32_t adopt_loaded(std::unique_ptr<SourceFile> sf);
     // Code an attribute generated, which errors in it say came from `at`.
     std::uint32_t add_generated(std::string path, std::string text, Span at, std::string why);
     const SourceFile& file(std::uint32_t id) const { return *files_[id - 1]; }
+    std::uint32_t count() const { return static_cast<std::uint32_t>(files_.size()); }
 
     // The paths of the files `load` read, and whether an attribute generated any code: what a
     // build's record names (CLX-242).
@@ -70,6 +73,7 @@ public:
     void error(Span span, std::string message) { add(Severity::error, span, std::move(message)); }
     void warning(Span span, std::string message) { add(Severity::warning, span, std::move(message)); }
     void note(Span span, std::string message);  // attached to the last diagnostic
+    void adopt(Diagnostics&& other);
 
     bool has_errors() const { return errors_ > 0; }
     std::size_t error_count() const { return errors_; }

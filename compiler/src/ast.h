@@ -637,6 +637,7 @@ struct Item {
     std::uint32_t instance_depth = 0;
     bool resolved = false;        // struct, enum: its fields have types
     bool resolving = false;
+    bool body_skipped = false;    // incremental Tier 2: body not parsed/checked/emitted
 };
 
 struct Module {
@@ -646,6 +647,7 @@ struct Module {
     Slice<Item*> items;
     std::string_view prefix;  // filled in by the checker: its items' C names start with this
     bool builtin = false;     // `std.core`, which the compiler holds, not a file (D102)
+    bool is_stub = false;     // incremental: loaded from cached stripped interface stub
 };
 
 // Calls `fe` on each expression directly inside `e`, and `fb` on each block.

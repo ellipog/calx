@@ -3,6 +3,8 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "modules.h"
@@ -22,6 +24,12 @@ struct ExpandOptions {
     bool json = false;     // print errors in the attributes' own code as JSON lines
     bool color = false;
     std::vector<Expansion>* shown = nullptr;  // filled in with what each use generated
+    std::string* answer_file = nullptr;       // cached expansion file path, for BuildRecord
+    bool* printed = nullptr;                  // true if an attribute printed to stderr during this run
+    // Incremental frontend metadata: modules in the attribute-defining closure and generated
+    // source text added to each attribute-using module (after import deduplication).
+    std::unordered_set<const Module*>* closure_modules = nullptr;
+    std::unordered_map<const Module*, std::string>* generated_by_module = nullptr;
 };
 
 // Runs the attributes the modules use, which libraries define as Calx functions marked

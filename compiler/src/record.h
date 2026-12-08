@@ -10,11 +10,13 @@
 namespace calx {
 
 struct BuildRecord {
-    std::string exe;                   // the program or library in the cache
-    std::vector<std::string> tests;    // the program's tests, for `calx test`
-    std::vector<std::string> files;    // each file the build read
-    std::vector<std::string> missing;  // each path it looked for a file at and found none
-    std::vector<std::string> folders;  // each folder an import listed
+    bool check_only = false;              // `calx check` record: no exe, only clean check inputs
+    std::string exe;                      // the program or library in the cache
+    std::vector<std::string> tests;       // the program's tests, for `calx test`
+    std::vector<std::string> files;       // each file the build read
+    std::vector<std::string> cache_files; // immutable content-addressed cache files that must still exist
+    std::vector<std::string> missing;     // each path it looked for a file at and found none
+    std::vector<std::string> folders;     // each folder an import listed
     // CLX-331, CLX-371: the folders `calx run` has the program find its C libraries in.
     std::vector<std::string> library_folders;
 };

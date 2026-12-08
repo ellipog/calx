@@ -1,0 +1,291 @@
+// Cache invalidation tests across BuildRecord, incremental frontend manifests (Tier 1 & Tier 2),
+// object cache, flag/env combinations, calx.toml path dependencies, and compiler binary bumps.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{copy, list, make_dir_all, remove_dir_all, remove_file, separator, set_mode, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+struct Outcome {
+    out: String,
+    err: String,
+    how: String,
+    incr: bool,
+    ok: bool,
+}
+
+fn run_calx(exe: String, args: List<String>, dir: String, cache: String, extra_env: List<(String, String)>) -> Outcome {
+    var cmd = Command.new(exe).args(args).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+    for (k, v) in extra_env {
+        cmd = cmd.env(k, v)
+    }
+    match cmd.output() {
+        ok(o) => {
+            let err_txt = o.error_text()
+            let incr = err_txt.contains("[incr] plan:")
+            var how = String("other")
+            for line in err_txt.lines() {
+                if line.starts_with("nothing changed") {
+                    how = String("reused")
+                    break
+                }
+                if line.starts_with("front end") {
+                    how = String("built")
+                    break
+                }
+                if line.starts_with("check:") {
+                    how = String("checked")
+                    break
+                }
+            }
+            return Outcome {
+                out: o.text().trim_end().copy(),
+                err: err_txt,
+                how: how,
+                incr: incr,
+                ok: o.status.success(),
+            }
+        },
+        err(e) => {
+            return Outcome {
+                out: String(),
+                err: "{e}",
+                how: String("spawn_err"),
+                incr: false,
+                ok: false,
+            }
+        },
+    }
+}
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    let cache = "{dir}{s}cache"
+    make_dir_all(cache.copy())!
+
+    // 1. Source edits: incremental Tier 1, external linkage on clean `.o`, pub signature & struct
+    // layout invalidation, deleted `.o`, and corrupt `.inc` manifest recovery.
+    let src_dir = "{dir}{s}src_edits"
+    make_dir_all(src_dir.copy())!
+    let main_f = "{src_dir}{s}main.calx"
+    let mod_b = "{src_dir}{s}helper.calx"
+    write_text(mod_b.copy(), "pub struct Parcel \{\n    a: i32\n\}\n\npub fn make_parcel() -> Parcel \{\n    return Parcel \{ a: 10 \}\n\}\n\npub fn read_parcel(b: Parcel) -> i32 \{\n    return b.a\n\}\n\npub fn unused_yet() -> i32 \{\n    return 77\n\}\n")!
+    write_text(main_f.copy(), "import helper.\{make_parcel, read_parcel\}\n\nfn main() \{\n    let b = make_parcel()\n    println(\"v1:\{read_parcel(b)\}\")\n\}\n")!
+    for f in [main_f.copy(), mod_b.copy(), src_dir.copy()] {
+        age(f, 60)
+    }
+
+    let r1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s1 {r1.ok} {r1.how} {r1.incr} {r1.out}")    // out: s1 true built false v1:10
+    let r2 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s2 {r2.ok} {r2.how} {r2.out}")    // out: s2 true reused v1:10
+
+    // Body-only edit in imported module: must hit incremental path and update output.
+    write_text(mod_b.copy(), "pub struct Parcel \{\n    a: i32\n\}\n\npub fn make_parcel() -> Parcel \{\n    return Parcel \{ a: 25 \}\n\}\n\npub fn read_parcel(b: Parcel) -> i32 \{\n    return b.a\n\}\n\npub fn unused_yet() -> i32 \{\n    return 77\n\}\n")!
+    age(mod_b.copy(), 50)
+    let r3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s3 {r3.ok} {r3.how} {r3.incr} {r3.out}")    // out: s3 true built true v1:25
+
+    // Main starts calling a previously-uncalled `pub fn` in clean module: must link cleanly.
+    write_text(main_f.copy(), "import helper.\{make_parcel, read_parcel, unused_yet\}\n\nfn main() \{\n    let b = make_parcel()\n    println(\"v2:\{read_parcel(b) + unused_yet()\}\")\n\}\n")!
+    age(main_f.copy(), 45)
+    let r4 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s4 {r4.ok} {r4.how} {r4.out}")    // out: s4 true built v2:102
+
+    // Private field added to `pub struct Parcel` in `helper.calx`: must invalidate dependent `main.calx`
+    // and produce the right layout/output.
+    write_text(mod_b.copy(), "pub struct Parcel \{\n    pad: i64,\n    a: i32\n\}\n\npub fn make_parcel() -> Parcel \{\n    return Parcel \{ pad: 999, a: 42 \}\n\}\n\npub fn read_parcel(b: Parcel) -> i32 \{\n    return b.a\n\}\n\npub fn unused_yet() -> i32 \{\n    return 77\n\}\n")!
+    age(mod_b.copy(), 40)
+    let r5 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s5 {r5.ok} {r5.how} {r5.out}")    // out: s5 true built v2:119
+
+    // Breaking `pub fn` signature change in `helper.calx` must fail type-checking in `main.calx`.
+    write_text(mod_b.copy(), "pub struct Parcel \{\n    pad: i64,\n    a: i32\n\}\n\npub fn make_parcel(seed: i32) -> Parcel \{\n    return Parcel \{ pad: 999, a: seed \}\n\}\n\npub fn read_parcel(b: Parcel) -> i32 \{\n    return b.a\n\}\n\npub fn unused_yet() -> i32 \{\n    return 77\n\}\n")!
+    age(mod_b.copy(), 35)
+    let r6 = run_calx(exe.copy(), ["check", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    let r6_build = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s6 {r6.ok} {r6_build.ok}")    // out: s6 false false
+
+    // Fix `main.calx` to match new signature.
+    write_text(main_f.copy(), "import helper.\{make_parcel, read_parcel, unused_yet\}\n\nfn main() \{\n    let b = make_parcel(5)\n    println(\"v3:\{read_parcel(b) + unused_yet()\}\")\n\}\n")!
+    age(main_f.copy(), 30)
+    let r7 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s7 {r7.ok} {r7.how} {r7.out}")    // out: s7 true built v3:82
+
+    // Deleting cached `.o` files + corrupting `.inc` manifests must recover cleanly on next edit.
+    let obj_dir = "{cache}{s}obj"
+    for name in list(obj_dir.copy())! {
+        if name.ends_with(".o") {
+            remove_file("{obj_dir}{s}{name}")!
+        }
+    }
+    let incr_dir = "{cache}{s}incr"
+    for name in list(incr_dir.copy())! {
+        if name.ends_with(".inc") {
+            write_text("{incr_dir}{s}{name}", "CLXINC01badversion")!
+        }
+    }
+    write_text(main_f.copy(), "import helper.\{make_parcel, read_parcel, unused_yet\}\n\nfn main() \{\n    let b = make_parcel(6)\n    println(\"v4:\{read_parcel(b) + unused_yet()\}\")\n\}\n")!
+    age(main_f.copy(), 25)
+    let r8 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
+    println("s8 {r8.ok} {r8.how} {r8.incr} {r8.out}")    // out: s8 true built false v4:83
+
+    // 2. Large-file (> 64 KB) Tier 2 partial check: body-only edit uses partial checking and still
+    // catches an unused private helper when its last call is removed.
+    let big_dir = "{dir}{s}big_mod"
+    make_dir_all(big_dir.copy())!
+    let big_f = "{big_dir}{s}big.calx"
+    var filler = String()
+    for i in 0..1600 {
+        filler = "{filler}pub fn f_{i}(x: i32) -> i32 \{\n    return x + {i}\n\}\n"
+    }
+    let big_head = "fn secret_helper() -> i32 \{\n    return 9\n\}\n\nfn main() \{\n    println(\"\{secret_helper() + f_0(1)\}\")\n\}\n\n"
+    write_text(big_f.copy(), "{big_head}{filler}")!
+    age(big_f.copy(), 60)
+    age(big_dir.copy(), 60)
+    let b1 = run_calx(exe.copy(), ["check", "big.calx", "--timings"], big_dir.copy(), cache.copy(), [])
+    println("b1 {b1.ok} {b1.how}")    // out: b1 true checked
+
+    // Pure body edit keeping call to `secret_helper`: must hit incremental partial check.
+    let big_head_2 = "fn secret_helper() -> i32 \{\n    return 9\n\}\n\nfn main() \{\n    println(\"\{secret_helper() + f_0(2)\}\")\n\}\n\n"
+    write_text(big_f.copy(), "{big_head_2}{filler}")!
+    age(big_f.copy(), 50)
+    let b2 = run_calx(exe.copy(), ["check", "big.calx", "--timings"], big_dir.copy(), cache.copy(), [])
+    println("b2 {b2.ok} {b2.how} {b2.incr}")    // out: b2 true checked true
+
+    // Body edit removing the last call to `secret_helper`: must report unused function error.
+    let big_head_3 = "fn secret_helper() -> i32 \{\n    return 9\n\}\n\nfn main() \{\n    println(\"\{f_0(3)\}\")\n\}\n\n"
+    write_text(big_f.copy(), "{big_head_3}{filler}")!
+    age(big_f.copy(), 40)
+    let b3 = run_calx(exe.copy(), ["check", "big.calx", "--timings"], big_dir.copy(), cache.copy(), [])
+    let has_secret = b3.err.contains("secret_helper")
+    println("b3 {b3.ok} {has_secret}")    // out: b3 false true
+
+    // 3. Flag and environment changes: each must have its own cache entry (no stale reuse),
+    // and switching LTO on/off after an edit must never reuse a stale binary from the other mode.
+    let flag_dir = "{dir}{s}flags"
+    make_dir_all(flag_dir.copy())!
+    let flag_f = "{flag_dir}{s}main.calx"
+    write_text(flag_f.copy(), "fn main() \{\n    println(\"ok-v1\")\n\}\n")!
+    age(flag_f.copy(), 60)
+    age(flag_dir.copy(), 60)
+    let f_dbg1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    let f_dbg2 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    let f_noline = run_calx(exe.copy(), ["run", "--no-line", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    let f_prof = run_calx(exe.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_PROFILE", "1")])
+    let f_rel_nolto = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let f_rel_nolto2 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let f_rel_lto = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
+    println("f {f_dbg1.how} {f_dbg2.how} {f_noline.how} {f_prof.how} {f_rel_nolto.how} {f_rel_nolto2.how} {f_rel_lto.how}")    // out: f built reused built built built reused built
+
+    // Edit source to v2, rebuild with LTO=1, then switch back to LTO=0: must NOT run stale v1.
+    write_text(flag_f.copy(), "fn main() \{\n    println(\"ok-v2\")\n\}\n")!
+    age(flag_f.copy(), 50)
+    let fl1 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
+    let fl2 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let fl3 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let fl4 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
+    println("fl {fl1.how} {fl1.out} | {fl2.how} {fl2.out} | {fl3.how} {fl3.out} | {fl4.how} {fl4.out}")    // out: fl built ok-v2 | built ok-v2 | reused ok-v2 | reused ok-v2
+
+    // 4. Dependency changes: calx.toml path dependency edits and redirecting calx.toml itself.
+    let dep1_dir = "{dir}{s}dep_v1"
+    let dep2_dir = "{dir}{s}dep_v2"
+    let app_dir = "{dir}{s}pkg_app"
+    make_dir_all(dep1_dir.copy())!
+    make_dir_all(dep2_dir.copy())!
+    make_dir_all(app_dir.copy())!
+    write_text("{dep1_dir}{s}calx.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n")!
+    write_text("{dep1_dir}{s}dep.calx", "pub fn tag() -> String \{\n    return String(\"dep1-a\")\n\}\n")!
+    write_text("{dep2_dir}{s}calx.toml", "[package]\nname = \"dep\"\nversion = \"0.2.0\"\n")!
+    write_text("{dep2_dir}{s}dep.calx", "pub fn tag() -> String \{\n    return String(\"dep2-z\")\n\}\n")!
+    write_text("{app_dir}{s}calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = \{ path = \"../dep_v1\" \}\n")!
+    write_text("{app_dir}{s}main.calx", "import dep.\{tag\}\n\nfn main() \{\n    println(tag())\n\}\n")!
+    for p in ["{dep1_dir}{s}calx.toml", "{dep1_dir}{s}dep.calx", "{dep2_dir}{s}calx.toml", "{dep2_dir}{s}dep.calx", "{app_dir}{s}calx.toml", "{app_dir}{s}main.calx", dep1_dir.copy(), dep2_dir.copy(), app_dir.copy()] {
+        age(p, 60)
+    }
+
+    let d1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], app_dir.copy(), cache.copy(), [])
+    let d2 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], app_dir.copy(), cache.copy(), [])
+    println("d12 {d1.ok} {d1.how} {d1.out} | {d2.how} {d2.out}")    // out: d12 true built dep1-a | reused dep1-a
+
+    // Edit dependency source body: must rebuild and reflect new value.
+    write_text("{dep1_dir}{s}dep.calx", "pub fn tag() -> String \{\n    return String(\"dep1-b\")\n\}\n")!
+    age("{dep1_dir}{s}dep.calx", 50)
+    let d3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], app_dir.copy(), cache.copy(), [])
+    println("d3 {d3.ok} {d3.how} {d3.out}")    // out: d3 true built dep1-b
+
+    // Break dependency public signature: consumer build must fail.
+    write_text("{dep1_dir}{s}dep.calx", "pub fn tag(n: i32) -> String \{\n    return \"dep1-\{n\}\"\n\}\n")!
+    age("{dep1_dir}{s}dep.calx", 45)
+    let d4 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], app_dir.copy(), cache.copy(), [])
+    println("d4 {d4.ok}")    // out: d4 false
+    write_text("{dep1_dir}{s}dep.calx", "pub fn tag() -> String \{\n    return String(\"dep1-b\")\n\}\n")!
+    age("{dep1_dir}{s}dep.calx", 40)
+
+    // Redirect calx.toml to dep_v2 while also editing main.calx: watched calx.toml must force full
+    // rebuild so the new dependency package is picked up.
+    write_text("{app_dir}{s}calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = \{ path = \"../dep_v2\" \}\n")!
+    write_text("{app_dir}{s}main.calx", "import dep.\{tag\}\n\nfn main() \{\n    println(\"switched:\{tag()\}\")\n\}\n")!
+    age("{app_dir}{s}calx.toml", 30)
+    age("{app_dir}{s}main.calx", 30)
+    let d5 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], app_dir.copy(), cache.copy(), [])
+    println("d5 {d5.ok} {d5.how} {d5.incr} {d5.out}")    // out: d5 true built false switched:dep2-z
+
+    // 5. Calx binary / version bump: modifying the compiler executable stamp must invalidate both
+    // BuildRecord and incremental manifests.
+    let bin_ext = if os() == "windows" { ".exe" } else { "" }
+    let calx_copy = "{dir}{s}calx_copy{bin_ext}"
+    copy(exe.copy(), calx_copy.copy())!
+    if os() != "windows" {
+        set_mode(calx_copy.copy(), 0o755)!
+    }
+    age(calx_copy.copy(), 60)
+
+    let v1 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    let v2 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    // Simulate a new Calx build/version by advancing the compiler binary's mtime.
+    age(calx_copy.copy(), 10)
+    let v3 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    let v4 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
+    println("v {v1.how} {v2.how} {v3.how} {v3.incr} {v4.how}")    // out: v built reused built false reused
+
+    // 6. Grouped small modules (>= 48 modules packed into __cx_grp_*.c): body edit re-emits
+    // the group incrementally without losing siblings, and a breaking signature fails.
+    let grp_dir = "{dir}{s}grp_mods"
+    make_dir_all(grp_dir.copy())!
+    var imports = String()
+    var sum_expr = String("0")
+    for i in 0..52 {
+        let mf = "{grp_dir}{s}m{i}.calx"
+        write_text(mf.copy(), "pub fn v_{i}() -> i32 \{\n    return 1\n\}\n")!
+        age(mf, 60)
+        imports = "{imports}import m{i}.\{v_{i}\}\n"
+        sum_expr = "{sum_expr} + v_{i}()"
+    }
+    let grp_main = "{grp_dir}{s}main.calx"
+    write_text(grp_main.copy(), "{imports}\nfn main() \{\n    println(\"g:\{{sum_expr}\}\")\n\}\n")!
+    age(grp_main.copy(), 60)
+    age(grp_dir.copy(), 60)
+    let g1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g1 {g1.ok} {g1.how} {g1.incr} {g1.out}")    // out: g1 true built false g:52
+
+    let m7 = "{grp_dir}{s}m7.calx"
+    write_text(m7.copy(), "pub fn v_7() -> i32 \{\n    return 101\n\}\n")!
+    age(m7.copy(), 50)
+    let g2 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g2 {g2.ok} {g2.how} {g2.incr} {g2.out}")    // out: g2 true built true g:152
+
+    write_text(m7.copy(), "pub fn v_7(x: i32) -> i32 \{\n    return x\n\}\n")!
+    age(m7.copy(), 40)
+    let g3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g3 {g3.ok}")    // out: g3 false
+
+    remove_dir_all(dir)!
+}

@@ -21,6 +21,7 @@
 #include "emit.h"
 #include "expand.h"
 #include "format.h"
+#include "incr.h"
 #include "manage.h"
 #include "modules.h"
 #include "parser.h"
@@ -38,7 +39,15 @@
 #define isatty _isatty
 #define fileno _fileno
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+extern char** environ;
 #endif
 
 using namespace calx;
@@ -360,7 +369,16 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     }
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::path(cache_dir()) / "tests" / unique_stamp();
-    std::filesystem::create_directories(dir, ec);
+    bool need_dir = true;
+#if !defined(_WIN32) && defined(__linux__)
+    bool use_batched = chosen.size() > 4;
+    if (use_batched) need_dir = false;
+#elif !defined(_WIN32)
+    bool use_batched = chosen.size() > 4;
+#else
+    bool use_batched = false;
+#endif
+    if (need_dir) std::filesystem::create_directories(dir, ec);
     struct Result {
         bool done = false;
         int status = 0;
@@ -371,7 +389,186 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     std::mutex mu;
     std::condition_variable ready;
     std::atomic<std::size_t> next{0};
-    auto work = [&] {
+    auto work = [&](std::size_t worker_id) {
+#ifndef _WIN32
+        if (use_batched) {
+            auto make_cloexec_pipe = [](int fds[2]) -> bool {
+#ifdef __linux__
+                if (::pipe2(fds, O_CLOEXEC) != 0) return false;
+#else
+                if (::pipe(fds) != 0) return false;
+                ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+                // Keep both ends >= 5 so posix_spawn dup2 to fixed fds 3 and 4 always clears FD_CLOEXEC.
+                for (int j = 0; j < 2; j++) {
+                    if (fds[j] < 5) {
+                        int nfd = ::fcntl(fds[j], F_DUPFD_CLOEXEC, 5);
+                        ::close(fds[j]);
+                        if (nfd < 0) {
+                            ::close(fds[1 - j]);
+                            return false;
+                        }
+                        fds[j] = nfd;
+                    }
+                }
+                return true;
+            };
+            auto read_all_fd = [](int fd) -> std::string {
+                std::string out;
+                ::lseek(fd, 0, SEEK_SET);
+                char buf[4096];
+                for (;;) {
+                    ssize_t n = ::read(fd, buf, sizeof buf);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    out.append(buf, static_cast<std::size_t>(n));
+                }
+                return out;
+            };
+            int out_fd = -1;
+#ifdef __linux__
+            out_fd = ::memfd_create("calx-test", MFD_CLOEXEC);
+#endif
+            if (out_fd < 0) {
+                std::error_code de;
+                std::filesystem::create_directories(dir, de);
+                std::string p = (dir / ("w" + std::to_string(worker_id) + ".txt")).string();
+                out_fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (out_fd >= 0) ::unlink(p.c_str());
+            }
+            if (out_fd >= 0 && out_fd < 5) {
+                int nfd = ::fcntl(out_fd, F_DUPFD_CLOEXEC, 5);
+                ::close(out_fd);
+                out_fd = nfd;
+            }
+            if (out_fd >= 0) {
+                pid_t pid = -1;
+                int req_w = -1, rep_r = -1;
+                auto stop_worker = [&]() -> int {
+                    int status = 0;
+                    if (req_w >= 0) { ::close(req_w); req_w = -1; }
+                    if (rep_r >= 0) { ::close(rep_r); rep_r = -1; }
+                    if (pid > 0) {
+                        int st = 0;
+                        pid_t got;
+                        do { got = ::waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+                        status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+                        pid = -1;
+                    }
+                    return status;
+                };
+                auto start_worker = [&]() -> bool {
+                    int req[2], rep[2];
+                    if (!make_cloexec_pipe(req)) return false;
+                    if (!make_cloexec_pipe(rep)) {
+                        ::close(req[0]); ::close(req[1]);
+                        return false;
+                    }
+                    posix_spawn_file_actions_t fa;
+                    posix_spawn_file_actions_init(&fa);
+                    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+                    posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
+                    posix_spawn_file_actions_adddup2(&fa, out_fd, 2);
+                    posix_spawn_file_actions_adddup2(&fa, req[0], 3);
+                    posix_spawn_file_actions_adddup2(&fa, rep[1], 4);
+                    std::string arg1 = "--calx-test-worker=3,4";
+                    char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(arg1.c_str()), nullptr};
+                    pid_t child = -1;
+                    int rc = ::posix_spawn(&child, exe.c_str(), &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+                    ::close(req[0]);
+                    ::close(rep[1]);
+                    if (rc != 0) {
+                        ::close(req[1]);
+                        ::close(rep[0]);
+                        return false;
+                    }
+                    pid = child;
+                    req_w = req[1];
+                    rep_r = rep[0];
+                    return true;
+                };
+                for (;;) {
+                    std::size_t k = next++;
+                    if (k >= chosen.size()) break;
+                    if (pid <= 0 && !start_worker()) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = Result{true, -1, {}, 0};
+                        ready.notify_all();
+                        continue;
+                    }
+                    (void)::ftruncate(out_fd, 0);
+                    (void)::lseek(out_fd, 0, SEEK_SET);
+                    auto started = std::chrono::steady_clock::now();
+                    std::int64_t idx = static_cast<std::int64_t>(chosen[k]);
+                    const char* wp = reinterpret_cast<const char*>(&idx);
+                    std::size_t wleft = sizeof idx;
+                    bool write_ok = true;
+                    while (wleft > 0) {
+                        ssize_t n = ::write(req_w, wp, wleft);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            write_ok = false;
+                            break;
+                        }
+                        wp += n;
+                        wleft -= static_cast<std::size_t>(n);
+                    }
+                    struct Reply {
+                        std::int32_t status;
+                        std::int32_t recycle;
+                        double ms;
+                    } rep{};
+                    bool read_ok = write_ok;
+                    if (read_ok) {
+                        char* rp = reinterpret_cast<char*>(&rep);
+                        std::size_t rleft = sizeof rep;
+                        while (rleft > 0) {
+                            ssize_t n = ::read(rep_r, rp, rleft);
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                read_ok = false;
+                                break;
+                            }
+                            if (n == 0) {
+                                read_ok = false;
+                                break;
+                            }
+                            rp += n;
+                            rleft -= static_cast<std::size_t>(n);
+                        }
+                    }
+                    double took = ms(started);
+                    Result res;
+                    res.done = true;
+                    if (read_ok) {
+                        res.status = rep.status;
+                        res.ms = rep.ms;
+                        if (rep.status != 0) res.output = read_all_fd(out_fd);
+                        if (rep.recycle != 0) (void)stop_worker();
+                    } else {
+                        int st = stop_worker();
+                        res.status = st != 0 ? st : 1;
+                        res.ms = took;
+                        res.output = read_all_fd(out_fd);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = std::move(res);
+                    }
+                    ready.notify_all();
+                }
+                (void)stop_worker();
+                ::close(out_fd);
+                return;
+            }
+        }
+#endif
+        (void)worker_id;
         for (;;) {
             std::size_t k = next++;
             if (k >= chosen.size()) return;
@@ -391,9 +588,10 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
         }
     };
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    std::size_t workers = std::min<std::size_t>(cores, chosen.size());
+    std::size_t workers = use_batched ? std::min<std::size_t>(cores, std::max<std::size_t>(1, (chosen.size() + 3) / 4))
+                                      : std::min<std::size_t>(cores, chosen.size());
     std::vector<std::thread> pool;
-    for (std::size_t w = 0; w < workers; w++) pool.emplace_back(work);
+    for (std::size_t w = 0; w < workers; w++) pool.emplace_back(work, w);
     // In a terminal, `✓ name` and `✗ name` with how long each took, the names in a column and
     // the times lined up after them, and while a test takes a while, a status line naming it over
     // a bar of how many have finished.
@@ -480,17 +678,26 @@ struct Front {
     Program program;
     bool expanded = true;
     std::vector<Expansion> shown;
+    std::string expand_answer;
+    bool expand_printed = false;
+    std::unordered_set<const Module*> attr_closure_mods;
+    std::unordered_map<const Module*, std::string> generated_by_mod;
+    IncrementalCheck incr_check;
 
     // Reads `file` and the modules it imports, runs their attributes, since what they generate is
     // checked with the rest (D124), and checks the program.
     // A file's imports can name the packages its calx.toml lists; `calx eval`'s code and `calx
     // serve`'s program have none.
-    void check(std::uint32_t file, const Options& opt, bool color, bool packages = false) {
+    void check(std::uint32_t file, const Options& opt, bool color, bool packages = false, bool capture_incr = false) {
+        bool detail = opt.timings && std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+        auto t0 = std::chrono::steady_clock::now();
         loader = std::make_unique<ModuleLoader>(pc, sources, home, home_error);
         PackageOptions po;
         po.enabled = packages;
         loader->use_packages(po);
         loader->load(file);
+        double load_ms = ms(t0);
+        auto t1 = std::chrono::steady_clock::now();
         if (!diags.has_errors()) {
             ExpandOptions xo;
             xo.home = home;
@@ -499,12 +706,35 @@ struct Front {
             xo.json = opt.json;
             xo.color = color;
             if (opt.command == "expand") xo.shown = &shown;
+            xo.answer_file = &expand_answer;
+            xo.printed = &expand_printed;
+            if (capture_incr) {
+                xo.closure_modules = &attr_closure_mods;
+                xo.generated_by_module = &generated_by_mod;
+            }
             expanded = expand_attributes(pc, sources, *loader, xo);
         }
+        double expand_ms = ms(t1);
+        auto t2 = std::chrono::steady_clock::now();
         std::vector<Module*> modules = loader->modules();
         if (!diags.has_errors() && expanded && opt.command != "expand") {
+            if (capture_incr) {
+                for (const Module* m : modules) {
+                    if (m->builtin || m->file == 0) continue;
+                    bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                    if (!is_std && sources.file(m->file).text.size() > kLargeModuleBytes) {
+                        incr_check.capture_used_refs_for.insert(m);
+                    }
+                }
+            }
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program,
-                          opt.command != "check" && opt.command != "test", opt.library, opt.staticlib);
+                          opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
+                          capture_incr ? &incr_check : nullptr);
+        }
+        double check_ms = ms(t2);
+        if (detail) {
+            std::fprintf(stderr, "  [front] load: %.1f ms, expand: %.1f ms, check: %.1f ms (%zu modules)\n",
+                         load_ms, expand_ms, check_ms, modules.size());
         }
     }
 
@@ -787,7 +1017,7 @@ int serve_options(const std::vector<std::string>& rest, Options& opt) {
 // key of everything else that decides what it builds: this compiler, the folder it runs in, the
 // path as given, which panics show, the command and options, the Calx home, the cache, and the
 // environment that finds clang or changes the flags. "" if there's no home.
-std::string record_for(const Options& opt) {
+std::vector<std::string> record_key_strings(const Options& opt) {
     std::string home_error;
     std::string home = find_home(home_error);
     if (home.empty()) return {};
@@ -810,7 +1040,7 @@ std::string record_for(const Options& opt) {
                                     std::to_string(me.time),
                                     cwd,
                                     opt.input,
-                                    opt.command == "test" ? "test" : "program",
+                                    opt.command == "check" ? "check" : opt.command == "test" ? "test" : "program",
                                     opt.library ? "library" : opt.staticlib ? "staticlib" : "",
                                     opt.line_directives ? "lines" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
@@ -825,8 +1055,23 @@ std::string record_for(const Options& opt) {
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     for (const std::string& l : opt.libraries) key.push_back("-l" + l);
     for (const std::string& f : opt.library_folders) key.push_back("-L" + f);
+    return key;
+}
+
+std::string record_for(const Options& opt) {
+    std::vector<std::string> key = record_key_strings(opt);
+    if (key.empty()) return {};
     std::vector<std::string_view> parts(key.begin(), key.end());
     return record_path(cache_dir(), parts);
+}
+
+std::string incr_manifest_for(const Options& opt) {
+    const char* no_incr = std::getenv("CALX_NO_INCR");
+    if (no_incr && std::string_view(no_incr) == "1") return {};
+    std::vector<std::string> key = record_key_strings(opt);
+    if (key.empty()) return {};
+    std::vector<std::string_view> parts(key.begin(), key.end());
+    return incr_manifest_path(cache_dir(), parts);
 }
 
 // CLX-334: a static library's name, which names its header and the header's guard: the output's
@@ -1104,11 +1349,21 @@ int main(int argc, char** argv) {
     // program it made, which is still in the cache, without reading or checking anything.
     std::int64_t started = stamp_now();
     std::string record;
-    if ((opt.command == "run" || opt.command == "build" || opt.command == "test") && !opt.stdin_text && !opt.json &&
-        !opt.xcframework) {
+    if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
+        !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);
         BuildRecord found;
         if (!record.empty() && load_record(record, found)) {
+            if (opt.command == "check") {
+                double check_ms = ms(t0);
+                if (opt.timings) std::fprintf(stderr, "check: %.1f ms (cached)\n", check_ms);
+                if (!opt.json && term::err().color) {
+                    const term::Caps& c = term::err();
+                    std::fprintf(stderr, "%s No errors in %s %s\n", term::tick(c).c_str(), term::accent(c, opt.input).c_str(),
+                                 term::dim(c, term::duration(check_ms / 1000.0)).c_str());
+                }
+                return 0;
+            }
             if (opt.timings) std::fprintf(stderr, "nothing changed: reused the cached program (%.1f ms)\n", ms(t0));
             opt.library_folders = found.library_folders;
             return finish(opt, serve, found.exe, found.tests, t0, true);
@@ -1122,36 +1377,105 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    if (opt.command == "eval") {
-        // The code's last statement is printed if it has a value. If the program that prints it
-        // doesn't compile, the code as it is may: its last statement is a call that returns
-        // nothing, or an assignment.
-        EvalCode code = eval_code(opt.input, front->home);
-        front->check(front->sources.add("eval", eval_program(code, true)), opt, color);
-        if (!front->ok() && code.printable) {
-            auto plain = std::make_unique<Front>();
-            plain->check(plain->sources.add("eval", eval_program(code, false)), opt, color);
-            if (plain->ok()) front = std::move(plain);
-        }
-    } else if (serve) {
-        front->check(front->sources.add("serve", kServeProgram), opt, color);
-    } else {
-        std::uint32_t file;
-        if (opt.stdin_text) {
-            // An editor's unsaved text, checked as if it were the file.
+    bool incr_eligible = !serve && !opt.xcframework &&
+                         (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
+    std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
+    IncrManifest incr_manifest;
+    IncrPlan incr_plan;
+    IncrementalEmit incr_emit;
+    std::vector<Module*> inc_modules;
+    bool used_incr = false;
+    std::string stdin_buf;
+    bool stdin_loaded = false;
+    auto read_stdin_once = [&]() -> const std::string& {
+        if (!stdin_loaded) {
 #ifdef _WIN32
             _setmode(_fileno(stdin), _O_BINARY);
 #endif
-            std::string text((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
-            file = front->sources.add(opt.input, std::move(text));
+            stdin_buf.assign((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+            stdin_loaded = true;
+        }
+        return stdin_buf;
+    };
+
+    if (incr_eligible && !incr_path.empty()) {
+        bool detail = opt.timings && std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+        auto ti0 = std::chrono::steady_clock::now();
+        if (load_incr_manifest(incr_path, incr_manifest)) {
+            const std::string* s_text = opt.stdin_text ? &read_stdin_once() : nullptr;
+            incr_plan = plan_incremental(incr_manifest, opt.command == "check",
+                                         opt.stdin_text ? &opt.input : nullptr, s_text);
+            double plan_ms = ms(ti0);
+            if (incr_plan.valid) {
+                auto ti1 = std::chrono::steady_clock::now();
+                bool loaded = load_incremental_modules(incr_manifest, incr_plan, front->pc, front->sources,
+                                                       inc_modules, front->incr_check,
+                                                       opt.command == "check" ? nullptr : &incr_emit);
+                double load_ms = ms(ti1);
+                if (loaded) {
+                    auto ti2 = std::chrono::steady_clock::now();
+                    if (!front->diags.has_errors()) {
+                        check_program(CheckContext{front->sources, front->names, front->arena, front->diags, front->types},
+                                      inc_modules, front->program,
+                                      opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
+                                      &front->incr_check);
+                    }
+                    double chk_ms = ms(ti2);
+                    bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
+                                       ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
+                                        exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
+                    if (sig_flipped) {
+                        front = std::make_unique<Front>();
+                        incr_emit = IncrementalEmit{};
+                        inc_modules.clear();
+                    } else {
+                        used_incr = true;
+                        if (detail) {
+                            std::fprintf(stderr, "  [incr] plan: %.1f ms, load: %.1f ms, check: %.1f ms (%zu dirty, %zu partial / %zu mods)\n",
+                                         plan_ms, load_ms, chk_ms, incr_plan.dirty_indices.size(), incr_plan.partial.size(),
+                                         incr_manifest.modules.size());
+                        }
+                    }
+                } else {
+                    if (detail) std::fprintf(stderr, "  [incr] fallback: load_incremental_modules failed\n");
+                    front = std::make_unique<Front>();
+                    incr_emit = IncrementalEmit{};
+                    inc_modules.clear();
+                }
+            } else if (detail && !incr_plan.fallback_reason.empty()) {
+                std::fprintf(stderr, "  [incr] fallback (%.1f ms): %s\n", plan_ms, incr_plan.fallback_reason.c_str());
+            }
+        }
+    }
+
+    if (!used_incr) {
+        if (opt.command == "eval") {
+            // The code's last statement is printed if it has a value. If the program that prints it
+            // doesn't compile, the code as it is may: its last statement is a call that returns
+            // nothing, or an assignment.
+            EvalCode code = eval_code(opt.input, front->home);
+            front->check(front->sources.add("eval", eval_program(code, true)), opt, color);
+            if (!front->ok() && code.printable) {
+                auto plain = std::make_unique<Front>();
+                plain->check(plain->sources.add("eval", eval_program(code, false)), opt, color);
+                if (plain->ok()) front = std::move(plain);
+            }
+        } else if (serve) {
+            front->check(front->sources.add("serve", kServeProgram), opt, color);
         } else {
-            file = front->sources.load(opt.input);
+            std::uint32_t file;
+            if (opt.stdin_text) {
+                // An editor's unsaved text, checked as if it were the file.
+                file = front->sources.add(opt.input, read_stdin_once());
+            } else {
+                file = front->sources.load(opt.input);
+            }
+            if (file == 0) {
+                std::fprintf(stderr, "calx: can't read %s\n", opt.input.c_str());
+                return 1;
+            }
+            front->check(file, opt, color, true, !incr_path.empty() && !opt.stdin_text);
         }
-        if (file == 0) {
-            std::fprintf(stderr, "calx: can't read %s\n", opt.input.c_str());
-            return 1;
-        }
-        front->check(file, opt, color, true);
     }
     Sources& sources = front->sources;
     Diagnostics& diags = front->diags;
@@ -1191,9 +1515,87 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (opt.command == "check") {
+        if (used_incr) {
+            if (!opt.stdin_text && diags.all().empty() && !incr_path.empty()) {
+                update_and_save_incr_manifest(incr_path, incr_manifest, incr_plan, program, sources, names,
+                                              inc_modules, started, front->incr_check, nullptr, nullptr, nullptr,
+                                              os_name(opt.target.os));
+                if (!record.empty()) {
+                    BuildRecord made;
+                    made.check_only = true;
+                    for (const IncrModule& im : incr_manifest.modules) made.files.push_back(im.abs_path);
+                    for (const IncrWatchedFile& wf : incr_manifest.watched_files) made.files.push_back(wf.path);
+                    for (const IncrWatchedFile& wd : incr_manifest.watched_folders) made.folders.push_back(wd.path);
+                    made.missing = incr_manifest.missing_files;
+                    if (!incr_manifest.expand_answer.empty()) made.cache_files.push_back(incr_manifest.expand_answer);
+                    for (std::vector<std::string>* v : {&made.files, &made.folders}) {
+                        std::sort(v->begin(), v->end());
+                        v->erase(std::unique(v->begin(), v->end()), v->end());
+                    }
+                    save_record(record, made, started);
+                }
+            }
+        } else if (!record.empty() && !front->expand_printed && (!sources.any_generated() || !front->expand_answer.empty()) &&
+                   diags.all().empty()) {
+            BuildRecord made;
+            made.check_only = true;
+            std::vector<std::string> watched;
+            std::unordered_set<std::string> mod_paths;
+            for (const Module* m : program.modules) {
+                if (!m->builtin && m->file > 0) mod_paths.insert(absolute_path(sources.file(m->file).path));
+            }
+            for (const std::string& f : sources.loaded()) {
+                std::string ap = absolute_path(f);
+                made.files.push_back(ap);
+                if (!mod_paths.count(ap)) watched.push_back(std::move(ap));
+            }
+            for (const std::string& d : front->loader->folders()) made.folders.push_back(absolute_path(d));
+            const PackageSet& packages = front->loader->packages();
+            for (const std::string& f : packages.missing) made.missing.push_back(absolute_path(f));
+            for (const std::string& f : packages.written) made.files.push_back(absolute_path(f));
+            if (packages.any() && !file_exists(packages.lock)) made.missing.push_back(absolute_path(packages.lock));
+            for (const std::string& f : packages.written) watched.push_back(absolute_path(f));
+            for (const Module* m : program.modules) {
+                for (const Item* c : m->items) {
+                    if (!c->embed_file.empty()) {
+                        std::string ap = absolute_path(std::string(c->embed_file));
+                        made.files.push_back(ap);
+                        watched.push_back(std::move(ap));
+                    }
+                }
+            }
+            if (!front->expand_answer.empty()) made.cache_files.push_back(absolute_path(front->expand_answer));
+            for (std::vector<std::string>* v : {&made.files, &made.folders, &watched}) {
+                std::sort(v->begin(), v->end());
+                v->erase(std::unique(v->begin(), v->end()), v->end());
+            }
+            save_record(record, made, started);
+            if (!incr_path.empty() && !opt.stdin_text) {
+                std::size_t user_mods = 0, real_mods = 0;
+                bool any_large = false;
+                for (const Module* m : program.modules) {
+                    if (m->builtin) continue;
+                    real_mods++;
+                    bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                    if (!is_std) {
+                        user_mods++;
+                        if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
+                    }
+                }
+                if (user_mods >= 2 || any_large || real_mods >= 32) {
+                    IncrManifest built_m = build_incr_manifest(
+                        program, sources, names, true, started,
+                        front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
+                        front->attr_closure_mods, front->generated_by_mod,
+                        watched, made.folders, made.missing, {}, front->incr_check,
+                        nullptr, nullptr, nullptr, os_name(opt.target.os));
+                    save_incr_manifest(incr_path, built_m);
+                }
+            }
+        }
         if (opt.timings) std::fprintf(stderr, "check: %.1f ms\n", front_ms);
         // In a terminal, a word that it's fine; nothing otherwise, as before.
-        if (color) {
+        if (color && !opt.json) {
             const term::Caps& c = term::err();
             std::fprintf(stderr, "%s No errors in %s %s\n", term::tick(c).c_str(), term::accent(c, opt.input).c_str(),
                          term::dim(c, term::duration(front_ms / 1000.0)).c_str());
@@ -1207,7 +1609,8 @@ int main(int argc, char** argv) {
     eo.library = opt.library;
     eo.tests = opt.command == "test";
     eo.staticlib = opt.staticlib;
-    std::vector<CFile> files = emit_c(program, sources, names, eo);
+    bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
+    std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
     double emit_ms = ms(t1);
     if (opt.command == "emit-c") {
         // One module's C goes to the output as it is. With several, each starts with a line
@@ -1252,24 +1655,53 @@ int main(int argc, char** argv) {
     // beside the library, as a build found unchanged does too.
     std::string header = opt.staticlib ? c_header(program, names, staticlib_stem(opt)) : std::string();
     // What the build read, for its record: each source file, each folder an import looked
-    // through, and each file a constant embeds. Code an attribute generated comes from a program
-    // the build ran, so a build with any keeps no record.
+    // through, each file a constant embeds, and any cached attribute expansion answer.
     BuildRecord made;
-    if (!record.empty() && !sources.any_generated() && diags.all().empty()) {
-        for (const std::string& f : sources.loaded()) made.files.push_back(absolute_path(f));
+    std::vector<std::string> watched_non_mod;
+    if (used_incr) {
+        if (!record.empty() && diags.all().empty()) {
+            for (const IncrModule& im : incr_manifest.modules) made.files.push_back(im.abs_path);
+            for (const IncrWatchedFile& wf : incr_manifest.watched_files) made.files.push_back(wf.path);
+            for (const IncrWatchedFile& wd : incr_manifest.watched_folders) made.folders.push_back(wd.path);
+            made.missing = incr_manifest.missing_files;
+            if (!incr_manifest.expand_answer.empty()) made.cache_files.push_back(incr_manifest.expand_answer);
+            made.tests = tests;
+        } else {
+            record.clear();
+        }
+    } else if (!record.empty() && !front->expand_printed && (!sources.any_generated() || !front->expand_answer.empty()) &&
+               diags.all().empty()) {
+        std::unordered_set<std::string> mod_paths;
+        for (const Module* m : program.modules) {
+            if (!m->builtin && m->file > 0) mod_paths.insert(absolute_path(sources.file(m->file).path));
+        }
+        for (const std::string& f : sources.loaded()) {
+            std::string ap = absolute_path(f);
+            made.files.push_back(ap);
+            if (!mod_paths.count(ap)) watched_non_mod.push_back(std::move(ap));
+        }
         for (const std::string& d : front->loader->folders()) made.folders.push_back(absolute_path(d));
         // Each place a calx.toml was looked for and wasn't, since one added there would be the
         // program's, and calx.lock if this build wrote it (CLX-370).
         const PackageSet& packages = front->loader->packages();
         for (const std::string& f : packages.missing) made.missing.push_back(absolute_path(f));
-        for (const std::string& f : packages.written) made.files.push_back(absolute_path(f));
+        for (const std::string& f : packages.written) {
+            std::string ap = absolute_path(f);
+            made.files.push_back(ap);
+            watched_non_mod.push_back(std::move(ap));
+        }
         if (packages.any() && !file_exists(packages.lock)) made.missing.push_back(absolute_path(packages.lock));
         // Every constant's, used or not, since the checker checks each one's size.
         for (const Module* m : program.modules) {
             for (const Item* c : m->items) {
-                if (!c->embed_file.empty()) made.files.emplace_back(c->embed_file);
+                if (!c->embed_file.empty()) {
+                    std::string ap = absolute_path(std::string(c->embed_file));
+                    made.files.push_back(ap);
+                    watched_non_mod.push_back(std::move(ap));
+                }
             }
         }
+        if (!front->expand_answer.empty()) made.cache_files.push_back(absolute_path(front->expand_answer));
         made.tests = tests;
     } else {
         record.clear();
@@ -1277,8 +1709,8 @@ int main(int argc, char** argv) {
     // What a Windows program says it is, in its version resource (CLX-414): its package's name,
     // version and the rest calx.toml gives, or else its file's name.
     ProgramInfo info;
-    if (const PackageSet& packages = front->loader->packages(); packages.any()) {
-        const Package& p = packages.packages[0];
+    if (!used_incr && front->loader && front->loader->packages().any()) {
+        const Package& p = front->loader->packages().packages[0];
         info = {p.name, p.version, p.description, p.company, p.copyright};
     } else {
         info.name = opt.staticlib ? staticlib_stem(opt) : std::filesystem::path(opt.input).stem().string();
@@ -1290,18 +1722,32 @@ int main(int argc, char** argv) {
         LinkedLibraries named = linked_libraries(program, os_name(opt.target.os));
         linking.libraries = std::move(named.libraries);
         linking.frameworks = std::move(named.frameworks);
+        if (used_incr) {
+            for (const std::string& l : incr_plan.clean_linked_libs) {
+                if (std::find(linking.libraries.begin(), linking.libraries.end(), l) == linking.libraries.end()) {
+                    linking.libraries.push_back(l);
+                }
+            }
+            for (const std::string& fw : incr_plan.clean_linked_frameworks) {
+                if (std::find(linking.frameworks.begin(), linking.frameworks.end(), fw) == linking.frameworks.end()) {
+                    linking.frameworks.push_back(fw);
+                }
+            }
+        }
         for (const std::string& l : opt.libraries) {
             if (std::find(linking.libraries.begin(), linking.libraries.end(), l) == linking.libraries.end()) {
                 linking.libraries.push_back(l);
             }
         }
-        linking.folders = opt.library_folders;
+        linking.folders = used_incr ? incr_manifest.library_folders : opt.library_folders;
         // CLX-371: and the C, C++ and libraries the packages' calx.toml files list under [c].
-        std::string why;
-        if (!package_linking(front->loader->packages(), opt.target.os, linking, why)) {
-            building.reset();
-            std::fprintf(stderr, "calx: %s\n", why.c_str());
-            return 1;
+        if (!used_incr && front->loader) {
+            std::string why;
+            if (!package_linking(front->loader->packages(), opt.target.os, linking, why)) {
+                building.reset();
+                std::fprintf(stderr, "calx: %s\n", why.c_str());
+                return 1;
+            }
         }
         opt.library_folders = linking.folders;
         made.library_folders = linking.folders;
@@ -1345,12 +1791,9 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    // The checked program isn't needed past here, and is left for the system to free as the
-    // process ends: freeing its many small pieces one at a time took a cached build of a program
-    // that uses std.regex half a millisecond (CLX-240).
-    (void)front.release();
     BuildKind kind = opt.library ? BuildKind::library : opt.staticlib ? BuildKind::staticlib : BuildKind::program;
-    BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking);
+    BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking,
+                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{});
     building.reset();
     if (!b.ok) return 1;
     if (opt.staticlib) {
@@ -1365,20 +1808,65 @@ int main(int argc, char** argv) {
     }
     if (!record.empty()) {
         // And the runtime's files and the toolchain, which the cache's keys hold.
-        for (const std::string& f : b.inputs) made.files.push_back(absolute_path(f));
-        made.files.push_back(absolute_path(tc.clang));
+        for (const std::string& f : b.inputs) {
+            std::string ap = absolute_path(f);
+            made.files.push_back(ap);
+            watched_non_mod.push_back(std::move(ap));
+        }
+        std::string clang_abs = absolute_path(tc.clang);
+        made.files.push_back(clang_abs);
+        watched_non_mod.push_back(clang_abs);
         if (!tc.lld_path.empty() && tc.lld_path == tc.lld_beside) {
-            made.files.push_back(absolute_path(tc.lld_beside));
+            std::string lld_abs = absolute_path(tc.lld_beside);
+            made.files.push_back(lld_abs);
+            watched_non_mod.push_back(lld_abs);
         } else {
             made.missing.push_back(absolute_path(tc.lld_beside));
-            if (!tc.lld_path.empty()) made.files.push_back(absolute_path(tc.lld_path));
+            if (!tc.lld_path.empty()) {
+                std::string lld_abs = absolute_path(tc.lld_path);
+                made.files.push_back(lld_abs);
+                watched_non_mod.push_back(lld_abs);
+            }
         }
-        for (std::vector<std::string>* v : {&made.files, &made.folders}) {
+        for (std::vector<std::string>* v : {&made.files, &made.folders, &watched_non_mod}) {
             std::sort(v->begin(), v->end());
             v->erase(std::unique(v->begin(), v->end()), v->end());
         }
         made.exe = b.exe;
         save_record(record, made, started);
     }
+    if (!incr_path.empty() && !opt.stdin_text && diags.all().empty() && !front->expand_printed &&
+        linking.sources.empty() && linking.link_options.empty()) {
+        if (used_incr) {
+            update_and_save_incr_manifest(incr_path, incr_manifest, incr_plan, program, sources, names,
+                                          inc_modules, started, front->incr_check, &incr_emit, &files, &b,
+                                          os_name(opt.target.os));
+        } else if (!record.empty()) {
+            std::size_t user_mods = 0, real_mods = 0;
+            bool any_large = false;
+            for (const Module* m : program.modules) {
+                if (m->builtin) continue;
+                real_mods++;
+                bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                if (!is_std) {
+                    user_mods++;
+                    if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
+                }
+            }
+            if (user_mods >= 2 || any_large || real_mods >= 32) {
+                IncrManifest built_m = build_incr_manifest(
+                    program, sources, names, false, started,
+                    front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
+                    front->attr_closure_mods, front->generated_by_mod,
+                    watched_non_mod, made.folders, made.missing, made.library_folders,
+                    front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
+                save_incr_manifest(incr_path, built_m);
+            }
+        }
+    }
+    // The checked program isn't needed past here, and is left for the system to free as the
+    // process ends: freeing its many small pieces one at a time took a cached build of a program
+    // that uses std.regex half a millisecond (CLX-240).
+    (void)front.release();
     return finish(opt, serve, b.exe, tests, t0, b.reused);
 }

@@ -7,6 +7,9 @@
 #include "source.h"
 #include "types.h"
 
+#include <utility>
+#include <vector>
+
 namespace calx {
 
 struct MoveContext {
@@ -17,5 +20,6 @@ struct MoveContext {
 
 // `report` is false for a generic function's instances, whose definition reported its errors.
 void check_moves(MoveContext ctx, Item* fn, bool report);
+void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources);
 
 }  // namespace calx

@@ -1,15 +1,20 @@
 #include "emit.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -65,43 +70,645 @@ std::string c_string_literal(std::string_view s) {
 
 class Emitter {
 public:
+    enum GlueKind : int { gk_drop = 0, gk_copy = 1, gk_eq = 2, gk_show = 3, gk_hash = 4, gk_cmp = 5, gk_table = 6, gk_count = 7 };
+
     Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt)
-        : prog_(prog), sources_(sources), names_(names), opt_(opt) {}
+        : Emitter(prog, sources, names, opt, std::make_unique<SharedEmit>()) {}
 
-    // Each module becomes one C file with its own functions, a `static` copy of each generic
-    // instance they use, and exactly the declarations those need, so the file's text says
-    // everything it depends on and its hash is a complete cache key (D64, D75).
-    std::vector<CFile> run() {
-        for (Item* f : prog_.fns) fns_.emplace(f, emit_fn(f));
+    // Each module becomes one C file (or deterministic hash-bucketed shards when large), with
+    // shared generic instances emitted once in shared units and exact per-file glue, so every
+    // file's text says everything it depends on and its hash is a complete cache key (D64, D75).
+    static std::uint64_t fnv1a(std::string_view s) {
+        std::uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        return h;
+    }
+
+    // Stable power-of-2 shard count from emitted body bytes so small edits don't reshuffle buckets.
+    std::size_t shard_count(std::size_t fn_count, std::size_t body_bytes, bool small_prog = false) const {
+        if (opt_.tests && fn_count >= 64) return 4;
+        std::size_t min_bytes = small_prog ? (192u << 10) : (512u << 10);
+        if (fn_count < 16 || body_bytes <= min_bytes) return 1;
+        if (body_bytes <= (2u << 20)) return 4;
+        if (body_bytes <= (6u << 20)) return 8;
+        if (body_bytes <= (12u << 20)) return 16;
+        return 32;
+    }
+
+    // Whether outlining this glue function into a shared unit pays off (keeps tiny 1-line
+    // primitive List/Optional drop/copy inline everywhere).
+    static bool is_shareable_glue(const Type* t, int gk) {
+        if (gk == gk_table) return is_table(t) && t->table != TableKind::sorted;
+        if (gk == gk_drop || gk == gk_copy) {
+            if (is_copy(t)) return false;
+            if ((t->kind == TypeKind::list && !t->shared && !t->arena_list) || t->kind == TypeKind::optional) {
+                if (is_copy(t->elem)) return false;
+            }
+            return true;
+        }
+        if (gk == gk_eq && t->kind == TypeKind::optional) return false;
+        return true;
+    }
+
+    std::string glue_name(const Type* t, int gk) const {
+        switch (gk) {
+            case gk_drop: return "cx_drop_" + part(t);
+            case gk_copy: return "cx_copy_" + part(t);
+            case gk_eq: return "cx_eq_" + part(t);
+            case gk_show: return "cx_show_" + part(t);
+            case gk_hash: return "cx_hash_" + part(t);
+            case gk_cmp: return "cx_cmp_" + part(t);
+            case gk_table: return "cx_table_" + part(t);
+            default: return {};
+        }
+    }
+
+    std::vector<CFile> run(IncrementalEmit* incr = nullptr) {
+        bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+        auto t0 = now();
+        bool inc = incr && incr->incremental;
+        // Precompute source absolute paths and compound type names in deterministic `prog_.type_order`
+        // order so worker threads read them lock-free during parallel `emit_fn` and plan assembly.
+        for (std::uint32_t id = 1; id <= sources_.count(); id++) (void)abs_path(id);
+        for (const Type* t : prog_.type_order) {
+            switch (t->kind) {
+                case TypeKind::array: case TypeKind::optional: case TypeKind::tuple: case TypeKind::list:
+                case TypeKind::deque: case TypeKind::map: case TypeKind::set: case TypeKind::fn_:
+                case TypeKind::slot_map: case TypeKind::dyn:
+                    (void)compound_name(t);
+                    break;
+                default: break;
+            }
+        }
+        std::vector<Item*> to_emit;
+        to_emit.reserve(prog_.fns.size());
+        for (Item* f : prog_.fns) {
+            if (inc) {
+                if (f->body_skipped) continue;
+                if (!f->origin && !f->is_closure && !f->module->builtin && !incr->dirty_modules.count(f->module)) continue;
+                if ((f->origin || f->module->builtin) && !f->is_closure &&
+                    incr->cached_shared_gens.count(std::string(f->c_name))) {
+                    continue;
+                }
+            }
+            to_emit.push_back(f);
+        }
+        std::size_t n_fns = to_emit.size();
+        fns_.reserve(n_fns);
+        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
+        unsigned fn_threads = n_fns >= 64 ? std::min<unsigned>(static_cast<unsigned>(n_fns / 16), max_threads) : 1;
+        if (fn_threads <= 1) {
+            for (Item* f : to_emit) fns_.emplace(f, emit_fn(f));
+        } else {
+            std::vector<FnOut> results(n_fns);
+            parallel_ = true;
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(fn_threads);
+            for (unsigned t = 0; t < fn_threads; t++) {
+                workers.emplace_back([&] {
+                    Emitter w(prog_, sources_, names_, opt_, *shared_);
+                    for (;;) {
+                        std::size_t start = next.fetch_add(16, std::memory_order_relaxed);
+                        if (start >= n_fns) break;
+                        std::size_t end = std::min(start + 16, n_fns);
+                        for (std::size_t i = start; i < end; i++) {
+                            results[i] = w.emit_fn(to_emit[i]);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            parallel_ = false;
+            for (std::size_t i = 0; i < n_fns; i++) fns_.emplace(to_emit[i], std::move(results[i]));
+        }
+        double fn_ms = since(t0);
+        auto t1 = now();
         for (Item* c : prog_.consts) consts_.emplace(c, emit_const(c));
+        double const_ms = since(t1);
+        auto t2 = now();
 
-        std::vector<Plan> plans;
-        std::unordered_set<const Item*> external;  // written functions another file calls
+        // Group each non-builtin module's own written functions (excluding generic instances and closures).
+        std::unordered_map<Module*, std::vector<Item*>> mod_fns;
+        for (Item* f : to_emit) {
+            if (!f->origin && !f->is_closure && !f->module->builtin) mod_fns[f->module].push_back(f);
+        }
+
+        // Assign each own function to its unit index (sharding large modules deterministically).
+        struct UnitSpec {
+            Module* module = nullptr;
+            std::string file_name;
+            std::string owner_tag;
+            bool has_main = false;
+            bool has_exports = false;
+            bool sharded = false;
+            bool is_main_mod = false;
+            std::vector<Item*> own;
+            std::vector<const Type*> own_glue[gk_count];
+        };
+        std::vector<UnitSpec> units;
+        std::unordered_map<const Item*, std::size_t> owner_unit;
+        constexpr std::size_t kExternalCached = SIZE_MAX;
         Module* main_module = prog_.modules.empty() ? nullptr : prog_.modules.back();
+        struct SmallMod {
+            Module* m;
+            const std::vector<Item*>* own;
+            std::size_t body_bytes;
+        };
+        std::vector<SmallMod> small_mods;
+        std::size_t small_total_bytes = 0;
+        std::unordered_map<std::string, std::size_t> inc_grp_uid;
         for (Module* m : prog_.modules) {
+            if (m->builtin) continue;
+            if (inc && !incr->dirty_modules.count(m)) continue;
+            bool is_main = m == main_module;
+            bool has_main = is_main && (prog_.main || opt_.tests);
+            bool has_exports = is_main && opt_.library && !prog_.exports.empty();
+            auto it = mod_fns.find(m);
+            const std::vector<Item*>* own = it != mod_fns.end() ? &it->second : nullptr;
+            if ((!own || own->empty()) && !has_main && !has_exports) continue;
+            std::size_t k = 1;
+            std::size_t body_bytes = 0;
+            const std::unordered_set<std::size_t>* only_shards = nullptr;
+            bool has_dirty_shards = false;
+            if (inc) {
+                auto ds_it = incr->dirty_shards.find(m);
+                if (ds_it != incr->dirty_shards.end()) {
+                    k = ds_it->second.first;
+                    only_shards = &ds_it->second.second;
+                    has_dirty_shards = true;
+                }
+            }
+            if (!has_dirty_shards && own) {
+                for (Item* f : *own) {
+                    const FnOut& o = fns_.at(f);
+                    body_bytes += o.body.size() + o.helpers.size();
+                }
+                k = shard_count(own->size(), body_bytes, prog_.modules.size() < 48);
+            }
+            if (incr) incr->out_mod_shards[std::string(m->prefix)] = k;
+            if (k == 1) {
+                if (inc) {
+                    auto mg = incr->mod_groups.find(m);
+                    if (mg != incr->mod_groups.end() && !has_main && !has_exports) {
+                        const std::string& gfile = mg->second;
+                        auto gi = inc_grp_uid.find(gfile);
+                        std::size_t uid = 0;
+                        if (gi == inc_grp_uid.end()) {
+                            uid = units.size();
+                            UnitSpec u;
+                            u.file_name = gfile;
+                            std::string stem = gfile.size() > 2 ? gfile.substr(0, gfile.size() - 2) : gfile;
+                            if (stem.compare(0, 5, "__cx_") == 0) stem = "__" + stem.substr(5);
+                            u.owner_tag = stem;
+                            units.push_back(std::move(u));
+                            inc_grp_uid[gfile] = uid;
+                        } else {
+                            uid = gi->second;
+                        }
+                        if (own) {
+                            for (Item* f : *own) {
+                                units[uid].own.push_back(f);
+                                owner_unit[f] = uid;
+                            }
+                        }
+                        incr->out_group_members[units[uid].owner_tag].push_back(std::string(m->prefix));
+                        continue;
+                    }
+                } else if (!has_main && !has_exports && own && body_bytes < (256u << 10)) {
+                    small_mods.push_back({m, own, body_bytes});
+                    small_total_bytes += body_bytes;
+                    continue;
+                }
+                std::size_t idx = units.size();
+                UnitSpec u;
+                u.module = m;
+                u.file_name = std::string(m->prefix) + ".c";
+                u.owner_tag = std::string(m->prefix);
+                u.has_main = has_main;
+                u.has_exports = has_exports;
+                u.is_main_mod = is_main;
+                if (own) {
+                    u.own = *own;
+                    for (Item* f : u.own) owner_unit[f] = idx;
+                }
+                units.push_back(std::move(u));
+            } else {
+                std::vector<std::size_t> shard_uid(k, SIZE_MAX);
+                for (std::size_t s = 0; s < k; s++) {
+                    if (only_shards && !only_shards->count(s)) continue;
+                    shard_uid[s] = units.size();
+                    UnitSpec u;
+                    u.module = m;
+                    u.file_name = std::string(m->prefix) + "__s" + std::to_string(s) + ".c";
+                    u.owner_tag = std::string(m->prefix);
+                    u.has_main = has_main && s == 0;
+                    u.has_exports = has_exports && s == 0;
+                    u.sharded = true;
+                    u.is_main_mod = is_main;
+                    units.push_back(std::move(u));
+                }
+                if (own) {
+                    for (Item* f : *own) {
+                        std::size_t s = static_cast<std::size_t>(fnv1a(f->c_name) % k);
+                        if (incr) incr->out_fn_shards[std::string(f->c_name)] = s;
+                        if (shard_uid[s] == SIZE_MAX) continue;
+                        units[shard_uid[s]].own.push_back(f);
+                        owner_unit[f] = shard_uid[s];
+                    }
+                }
+            }
+        }
+        // Group small unsharded modules deterministically on large projects (> 48 modules) to
+        // eliminate hundreds of redundant clang spawns and repeated typedef/struct headers without
+        // hurting parallelism on small/medium scripts.
+        if (!small_mods.empty()) {
+            if (small_mods.size() >= 48) {
+                std::size_t by_bytes = (small_total_bytes + (256u << 10) - 1) / (256u << 10);
+                std::size_t g_count = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                std::size_t base = units.size();
+                for (std::size_t g = 0; g < g_count; g++) {
+                    UnitSpec u;
+                    u.file_name = "__cx_grp_" + std::to_string(g) + ".c";
+                    u.owner_tag = "__grp_" + std::to_string(g);
+                    units.push_back(std::move(u));
+                }
+                for (const SmallMod& sm : small_mods) {
+                    std::size_t g = static_cast<std::size_t>(fnv1a(sm.m->prefix) % g_count);
+                    std::size_t uid = base + g;
+                    for (Item* f : *sm.own) {
+                        units[uid].own.push_back(f);
+                        owner_unit[f] = uid;
+                    }
+                    if (incr) incr->out_group_members[units[uid].owner_tag].push_back(std::string(sm.m->prefix));
+                }
+            } else {
+                for (const SmallMod& sm : small_mods) {
+                    std::size_t idx = units.size();
+                    UnitSpec u;
+                    u.module = sm.m;
+                    u.file_name = std::string(sm.m->prefix) + ".c";
+                    u.owner_tag = std::string(sm.m->prefix);
+                    u.own = *sm.own;
+                    for (Item* f : u.own) owner_unit[f] = idx;
+                    units.push_back(std::move(u));
+                }
+            }
+        }
+
+        // Pre-register cached shared generic instances as externally defined so dirty units
+        // emit `extern` prototypes instead of duplicate definitions.
+        if (inc && !incr->cached_shared_gens.empty()) {
+            for (Item* f : prog_.fns) {
+                if ((f->origin || f->module->builtin) && !f->is_closure &&
+                    incr->cached_shared_gens.count(std::string(f->c_name))) {
+                    owner_unit[f] = kExternalCached;
+                }
+            }
+        }
+
+        // Count how many units reach each generic instance or builtin (`std.core`) function.
+        // Instances reached by 2+ units are emitted once in shared units instead of duplicated
+        // into every caller `.c` file.
+        std::unordered_map<const Item*, std::size_t> gen_uses;
+        std::vector<Item*> gen_order;
+        std::unordered_set<const Item*> gen_seen;
+        auto is_shareable = [&](const Item* g) {
+            if (g->is_extern || g->is_closure) return false;
+            if (!g->origin && !g->module->builtin) return false;
+            if (inc && owner_unit.count(g)) return false;  // already in cached __cx_gen*.o
+            return true;
+        };
+        for (const UnitSpec& u : units) {
+            std::unordered_set<const Item*> visited;
+            std::vector<Item*> stack = u.own;
+            if (u.has_exports) {
+                for (const Program::Export& x : prog_.exports) stack.push_back(x.fn);
+            }
+            if (u.has_main) {
+                if (opt_.tests) {
+                    for (Item* t : prog_.tests) stack.push_back(t);
+                } else if (prog_.main) {
+                    stack.push_back(prog_.main);
+                }
+            }
+            for (Item* f : stack) visited.insert(f);
+            for (std::size_t i = 0; i < stack.size(); i++) {
+                Item* cur = stack[i];
+                auto fn_it = fns_.find(cur);
+                if (fn_it == fns_.end()) continue;
+                for (Item* g : fn_it->second.uses.fns) {
+                    if (g->is_extern) continue;
+                    if (is_shareable(g)) {
+                        if (visited.insert(g).second) {
+                            gen_uses[g]++;
+                            if (gen_seen.insert(g).second) gen_order.push_back(g);
+                            stack.push_back(g);
+                        }
+                    } else if (g->is_closure) {
+                        if (visited.insert(g).second) stack.push_back(g);
+                    }
+                }
+            }
+        }
+
+        std::size_t total_gen_bytes = 0;
+        for (Item* g : gen_order) {
+            if (g->origin) {
+                auto it = fns_.find(g);
+                if (it != fns_.end()) total_gen_bytes += it->second.body.size() + it->second.helpers.size();
+            }
+        }
+        bool split_all_gens = !inc && total_gen_bytes > (256u << 10);
+        std::vector<Item*> shared_gens;
+        std::size_t shared_bytes = 0;
+        for (Item* g : gen_order) {
+            auto it = fns_.find(g);
+            if (it == fns_.end()) continue;
+            std::size_t sz = it->second.body.size() + it->second.helpers.size();
+            if (gen_uses[g] >= 2 || (split_all_gens && g->origin && sz > 256)) {
+                shared_gens.push_back(g);
+                shared_bytes += sz;
+            }
+        }
+        if (!shared_gens.empty()) {
+            std::size_t gk = inc                            ? 1
+                             : shared_bytes <= (512u << 10) ? 1
+                             : shared_bytes <= (2u << 20)   ? 4
+                             : shared_bytes <= (4u << 20)   ? 8
+                                                            : 16;
+            std::size_t base = units.size();
+            for (std::size_t s = 0; s < gk; s++) {
+                UnitSpec u;
+                u.file_name = inc ? "__cx_inc_gen.c"
+                                  : (gk == 1 ? "__cx_gen.c" : "__cx_gen__s" + std::to_string(s) + ".c");
+                u.owner_tag = inc ? "__inc_gen__" : "__gen__";
+                units.push_back(std::move(u));
+            }
+            for (Item* g : shared_gens) {
+                std::size_t s = gk == 1 ? 0 : static_cast<std::size_t>(fnv1a(g->c_name) % gk);
+                units[base + s].own.push_back(g);
+                owner_unit[g] = base + s;
+                if (incr) incr->out_shared_gens.emplace_back(g->c_name);
+            }
+        }
+
+        // Identify nontrivial glue functions (`drop`, `copy`, `eq`, `show`, `hash`, `cmp`) used
+        // across 2+ code units, plus their transitive nontrivial glue children, and emit each once
+        // in deterministic shared glue units so caller files only emit a 1-line `extern` prototype.
+        std::unordered_map<const Type*, std::size_t> glue_uses[gk_count];
+        for (const UnitSpec& u : units) {
+            std::unordered_set<const Type*> seen_g[gk_count];
+            auto note_g = [&](int gk, const Type* t) {
+                if (is_shareable_glue(t, gk) && seen_g[gk].insert(t).second) glue_uses[gk][t]++;
+            };
+            std::unordered_set<const Item*> visited;
+            std::vector<Item*> stack = u.own;
+            for (Item* f : stack) visited.insert(f);
+            for (std::size_t i = 0; i < stack.size(); i++) {
+                auto fn_it = fns_.find(stack[i]);
+                if (fn_it == fns_.end()) continue;
+                const Uses& us = fn_it->second.uses;
+                for (const Type* t : us.drops) note_g(gk_drop, t);
+                for (const Type* t : us.copies) note_g(gk_copy, t);
+                for (const Type* t : us.eqs) note_g(gk_eq, t);
+                for (const Type* t : us.shows) note_g(gk_show, t);
+                for (const Type* t : us.hashes) note_g(gk_hash, t);
+                for (const Type* t : us.cmps) note_g(gk_cmp, t);
+                for (const DynTable* d : us.dyns) {
+                    if (!is_copy(d->t)) {
+                        note_g(gk_drop, d->t);
+                        note_g(gk_copy, d->t);
+                    }
+                }
+                for (const Type* t : us.sorts) {
+                    if (has_cmp_glue(t)) note_g(gk_cmp, t);
+                }
+                for (const Type* t : us.heaps) {
+                    if (!is_copy(t->elem)) note_g(gk_drop, t->elem);
+                    if (has_cmp_glue(t->elem)) note_g(gk_cmp, t->elem);
+                }
+                for (const Type* t : us.slot_maps) {
+                    if (!is_copy(t->elem)) {
+                        note_g(gk_drop, t->elem);
+                        note_g(gk_copy, t->elem);
+                    }
+                }
+                for (const Type* t : us.tables) {
+                    const Type* k = table_key(t);
+                    if (t->table == TableKind::sorted) {
+                        if (has_cmp_glue(k)) note_g(gk_cmp, k);
+                        if (!is_copy(k)) { note_g(gk_drop, k); note_g(gk_copy, k); }
+                        if (t->kind == TypeKind::map && !is_copy(t->elem)) { note_g(gk_drop, t->elem); note_g(gk_copy, t->elem); }
+                    } else {
+                        note_g(gk_table, t);
+                        if (own_table(t) && hash_glue(k)) note_g(gk_hash, k);
+                        if (eq_glue(k)) note_g(gk_eq, k);
+                        if (t->table == TableKind::java && prog_.java_ordered.count(k) && has_cmp_glue(k)) note_g(gk_cmp, k);
+                        if (!is_copy(k)) note_g(gk_drop, k);
+                        if (t->kind == TypeKind::map && !is_copy(t->elem)) note_g(gk_drop, t->elem);
+                        if (!is_copy(slot_type(t))) note_g(gk_drop, slot_type(t));
+                    }
+                }
+                for (Item* g : us.fns) {
+                    if (!g->is_extern && !owner_unit.count(g) && (g->is_closure || g->origin || g->module->builtin)) {
+                        if (visited.insert(g).second) stack.push_back(g);
+                    }
+                }
+            }
+        }
+        std::vector<const Type*> shared_glue_list[gk_count];
+        for (int gk = 0; gk < gk_count; gk++) shared_glue_[gk].clear();
+        // Pre-seed cached shared glue so dirty units emit 1-line `extern` prototypes linking
+        // against cached `__cx_glue*.o` instead of duplicate definitions.
+        if (inc && !incr->cached_shared_glue.empty()) {
+            for (const Type* t : prog_.type_order) {
+                for (int gk = 0; gk < gk_count; gk++) {
+                    if (is_shareable_glue(t, gk) && incr->cached_shared_glue.count(glue_name(t, gk))) {
+                        shared_glue_[gk].insert(t);
+                    }
+                }
+            }
+        }
+        auto add_shared_glue = [&](int gk, const Type* t) {
+            if (!t || !is_shareable_glue(t, gk)) return;
+            // Only types in prog_.type_order have generated glue (primitives live in calx_rt.h).
+            switch (t->kind) {
+                case TypeKind::struct_: case TypeKind::enum_: case TypeKind::array: case TypeKind::optional:
+                case TypeKind::tuple: case TypeKind::list: case TypeKind::deque: case TypeKind::map: case TypeKind::set:
+                case TypeKind::dyn: case TypeKind::slot_map: break;
+                default: return;
+            }
+            if (shared_glue_[gk].insert(t).second) shared_glue_list[gk].push_back(t);
+        };
+        for (const Type* t : prog_.type_order) {
+            for (int gk = 0; gk < gk_count; gk++) {
+                auto it = glue_uses[gk].find(t);
+                if (it != glue_uses[gk].end() && it->second >= 2) add_shared_glue(gk, t);
+            }
+        }
+        // Transitive closure of shared glue so a shared `cx_drop_Server` calls `extern cx_drop_World`
+        // rather than re-emitting 1,700 transitive drops in its own glue shard.
+        std::size_t gi[gk_count] = {};
+        for (;;) {
+            bool progress = false;
+            while (gi[gk_drop] < shared_glue_list[gk_drop].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_drop][gi[gk_drop]++];
+                if (t->kind == TypeKind::slot_map) {
+                    if (!is_copy(t->elem)) { add_shared_glue(gk_drop, t->elem); add_shared_glue(gk_copy, t->elem); }
+                } else if (is_table(t) && t->table == TableKind::sorted) {
+                    const Type* k = table_key(t);
+                    if (has_cmp_glue(k)) add_shared_glue(gk_cmp, k);
+                    if (!is_copy(k)) { add_shared_glue(gk_drop, k); add_shared_glue(gk_copy, k); }
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) { add_shared_glue(gk_drop, t->elem); add_shared_glue(gk_copy, t->elem); }
+                } else if (is_table(t)) {
+                    const Type* st = slot_type(t);
+                    if (!is_copy(st)) add_shared_glue(gk_drop, st);
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) add_shared_glue(gk_drop, t->elem);
+                } else {
+                    for (const Type* x : held(t)) if (!is_copy(x)) add_shared_glue(gk_drop, x);
+                }
+            }
+            while (gi[gk_copy] < shared_glue_list[gk_copy].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_copy][gi[gk_copy]++];
+                if (t->kind == TypeKind::slot_map) {
+                    if (!is_copy(t->elem)) { add_shared_glue(gk_drop, t->elem); add_shared_glue(gk_copy, t->elem); }
+                } else if (is_table(t) && t->table == TableKind::sorted) {
+                    const Type* k = table_key(t);
+                    if (has_cmp_glue(k)) add_shared_glue(gk_cmp, k);
+                    if (!is_copy(k)) { add_shared_glue(gk_drop, k); add_shared_glue(gk_copy, k); }
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) { add_shared_glue(gk_drop, t->elem); add_shared_glue(gk_copy, t->elem); }
+                } else if (is_table(t)) {
+                    const Type* st = slot_type(t);
+                    if (!is_copy(st)) add_shared_glue(gk_copy, st);
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) add_shared_glue(gk_copy, t->elem);
+                } else {
+                    for (const Type* x : held(t)) if (!is_copy(x)) add_shared_glue(gk_copy, x);
+                }
+            }
+            while (gi[gk_eq] < shared_glue_list[gk_eq].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_eq][gi[gk_eq]++];
+                if (!hand(t, prop_equal)) {
+                    for (const Type* x : held(t)) {
+                        while (x->kind == TypeKind::optional) x = x->elem;
+                        if (eq_glue(x)) add_shared_glue(gk_eq, x);
+                    }
+                }
+            }
+            while (gi[gk_show] < shared_glue_list[gk_show].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_show][gi[gk_show]++];
+                if (!hand(t, prop_display)) {
+                    for (const Type* x : held(t)) if (show_glue(x)) add_shared_glue(gk_show, x);
+                }
+            }
+            while (gi[gk_cmp] < shared_glue_list[gk_cmp].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_cmp][gi[gk_cmp]++];
+                if (!hand(t, prop_order)) {
+                    for (const Type* x : held(t)) if (has_cmp_glue(x)) add_shared_glue(gk_cmp, x);
+                }
+            }
+            while (gi[gk_hash] < shared_glue_list[gk_hash].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_hash][gi[gk_hash]++];
+                if (!hand(t, prop_hash)) {
+                    for (const Type* x : held(t)) if (hash_glue(x)) add_shared_glue(gk_hash, x);
+                }
+            }
+            while (gi[gk_table] < shared_glue_list[gk_table].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_table][gi[gk_table]++];
+                const Type* k = table_key(t);
+                if (own_table(t) && hash_glue(k)) add_shared_glue(gk_hash, k);
+                if (eq_glue(k)) add_shared_glue(gk_eq, k);
+                if (t->table == TableKind::java && prog_.java_ordered.count(k) && has_cmp_glue(k)) add_shared_glue(gk_cmp, k);
+                if (!is_copy(k)) add_shared_glue(gk_drop, k);
+                if (t->kind == TypeKind::map && !is_copy(t->elem)) add_shared_glue(gk_drop, t->elem);
+                if (!is_copy(slot_type(t))) add_shared_glue(gk_drop, slot_type(t));
+            }
+            if (!progress) break;
+        }
+        std::size_t total_shared_glue = 0;
+        for (int gk = 0; gk < gk_count; gk++) total_shared_glue += shared_glue_list[gk].size();
+        if (total_shared_glue > 0) {
+            std::size_t glk = inc                        ? 1
+                              : total_shared_glue <= 64  ? 1
+                              : total_shared_glue <= 256 ? 4
+                                                         : 8;
+            std::size_t base = units.size();
+            for (std::size_t s = 0; s < glk; s++) {
+                UnitSpec u;
+                u.file_name = inc ? "__cx_inc_glue.c"
+                                  : (glk == 1 ? "__cx_glue.c" : "__cx_glue__s" + std::to_string(s) + ".c");
+                u.owner_tag = inc ? "__inc_glue__" : "__glue__";
+                units.push_back(std::move(u));
+            }
+            for (int gk = 0; gk < gk_count; gk++) {
+                for (const Type* t : shared_glue_list[gk]) {
+                    std::string gn = glue_name(t, gk);
+                    std::size_t s = glk == 1 ? 0 : static_cast<std::size_t>(fnv1a(gn) % glk);
+                    units[base + s].own_glue[gk].push_back(t);
+                    if (incr) incr->out_shared_glue.push_back(std::move(gn));
+                }
+            }
+        }
+
+        std::vector<Plan> plans(units.size());
+        std::vector<bool> plan_used(units.size(), false);
+        auto build_plan = [&](Emitter& em, std::size_t uid) {
+            const UnitSpec& u = units[uid];
+            bool any_own_glue = false;
+            for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !u.own_glue[gk].empty();
+            if (u.own.empty() && !u.has_main && !u.has_exports && !any_own_glue) return;
             Plan p;
-            p.module = m;
-            p.has_main = m == main_module && (prog_.main || opt_.tests);
-            p.has_exports = m == main_module && opt_.library && !prog_.exports.empty();
+            p.module = u.module;
+            p.file_name = u.file_name;
+            p.owner_tag = u.owner_tag;
+            p.has_main = u.has_main;
+            p.has_exports = u.has_exports;
+            p.sharded = u.sharded;
+            p.is_main_mod = u.is_main_mod;
+            for (int gk = 0; gk < gk_count; gk++) p.own_glue[gk] = u.own_glue[gk];
             std::unordered_set<const Item*> seen;
             auto take = [&](Item* g) {
                 if (!seen.insert(g).second) return;
                 if (g->is_extern) {
                     p.c_fns.push_back(g);
-                } else if (g->origin || g->is_closure || g->module == m || g->module->builtin) {
-                    // `std.core`'s functions, as `Error`'s, are copied into each file that uses one,
-                    // as instances are, so a program that uses none compiles none (CLX-95).
+                    return;
+                }
+                auto ow = owner_unit.find(g);
+                if (ow != owner_unit.end()) {
+                    if (ow->second == uid) {
+                        p.defs.push_back(g);
+                    } else {
+                        p.externs.push_back(g);
+                    }
+                    return;
+                }
+                if (g->is_closure || g->origin || g->module->builtin) {
                     p.defs.push_back(g);
                 } else {
                     p.externs.push_back(g);
-                    external.insert(g);
                 }
             };
-            for (Item* f : prog_.fns) {
-                if (f->module == m && !f->origin && !f->is_closure && !m->builtin && seen.insert(f).second) p.defs.push_back(f);
+            for (Item* f : u.own) {
+                if (seen.insert(f).second) p.defs.push_back(f);
             }
             if (p.has_exports) {
                 for (const Program::Export& x : prog_.exports) take(x.fn);
+            }
+            if (p.has_main) {
+                if (opt_.tests) {
+                    for (Item* t : prog_.tests) take(t);
+                } else if (prog_.main) {
+                    take(prog_.main);
+                }
             }
             // The glue calls what a type writes for itself (D102), which can need more functions
             // and more glue, until nothing new turns up.
@@ -109,119 +716,128 @@ public:
                 for (; done < p.defs.size(); done++) {
                     for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
                 }
-                if (p.defs.empty() && !p.has_main && !p.has_exports) break;  // types and constants go where they're used
-                gather(p);
+                if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) break;
+                em.gather(p);
                 std::size_t defs = p.defs.size(), externs = p.externs.size();
                 for (int prop = 0; prop < kProps; prop++) {
                     for (const Type* t : p.glue[prop]) {
-                        if (Item* h = hand(t, prop)) take(h);
+                        if (Item* h = em.hand(t, prop)) take(h);
                     }
                 }
-                // A `@handle` struct's drop glue calls its `drop` (CLX-332).
-                for (const Type* t : closure(p.all.types)) {
+                // A `@handle` struct's drop glue calls its `drop` (CLX-332), only where drop is defined here.
+                for (const Type* t : p.local_drops) {
                     if (t->kind == TypeKind::struct_ && t->item->drop_fn) take(t->item->drop_fn);
                 }
                 if (p.defs.size() == defs && p.externs.size() == externs) break;
             }
-            plans.push_back(std::move(p));
-        }
-
-        std::vector<CFile> files;
-        std::unordered_set<const Item*> embedded;  // the embedded constants some file reads
-        for (const Plan& p : plans) {
-            bool has_main = p.has_main;
-            if (p.defs.empty() && !has_main && !p.has_exports) continue;
-            const Uses& all = p.all;
-            printed_ = std::unordered_set<const Type*>(all.names.begin(), all.names.end());
-            equated_ = std::unordered_set<const Type*>(p.glue[prop_equal].begin(), p.glue[prop_equal].end());
-            shown_ = std::unordered_set<const Type*>(all.shows.begin(), all.shows.end());
-            hashed_ = std::unordered_set<const Type*>(p.glue[prop_hash].begin(), p.glue[prop_hash].end());
-            compared_ = std::unordered_set<const Type*>(all.cmps.begin(), all.cmps.end());
-            sorted_ = all.sorts;
-            sort_bys_ = all.sort_bys;
-
-            // Room for the functions' text and some for the rest up front, rather than growing a
-            // file of a few MB step by step (CLX-240).
-            std::size_t room = std::size_t{1} << 16;
-            for (Item* f : p.defs) {
-                const FnOut& o = fns_.at(f);
-                room += o.helpers.size() + o.directive.size() + 2 * o.sig.size() + o.body.size() + 64;
+            plans[uid] = std::move(p);
+            plan_used[uid] = true;
+        };
+        unsigned plan_threads = units.size() >= 8 ? std::min<unsigned>(static_cast<unsigned>(units.size()), max_threads) : 1;
+        if (plan_threads <= 1) {
+            for (std::size_t uid = 0; uid < units.size(); uid++) build_plan(*this, uid);
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(plan_threads);
+            for (unsigned t = 0; t < plan_threads; t++) {
+                workers.emplace_back([&] {
+                    Emitter w(prog_, sources_, names_, opt_, *shared_);
+                    for (;;) {
+                        std::size_t uid = next.fetch_add(1, std::memory_order_relaxed);
+                        if (uid >= units.size()) break;
+                        build_plan(w, uid);
+                    }
+                });
             }
-            out_.clear();
-            out_.reserve(room);
-            out_ += "// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n";
-            std::vector<const Type*> order = emit_types(all.types);
-            for (const Item* c : prog_.consts) {
-                if (!all.has(c)) continue;
-                out_ += consts_.at(c).text;
+            for (auto& w : workers) w.join();
+        }
+        std::unordered_set<const Item*> external;  // functions another file calls
+        for (std::size_t uid = 0; uid < units.size(); uid++) {
+            if (!plan_used[uid]) continue;
+            for (Item* g : plans[uid].externs) external.insert(g);
+        }
+        double plan_ms = since(t2);
+        auto t3 = now();
+
+        std::vector<const Plan*> active_plans;
+        std::vector<std::string> active_owners;
+        active_plans.reserve(plans.size());
+        active_owners.reserve(plans.size());
+        std::unordered_set<const Item*> embedded;  // the embedded constants some file reads
+        for (std::size_t pi = 0; pi < plans.size(); pi++) {
+            const Plan& p = plans[pi];
+            bool any_own_glue = false;
+            for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !p.own_glue[gk].empty();
+            if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) continue;
+            active_plans.push_back(&p);
+            active_owners.push_back(p.owner_tag);
+            for (const Item* c : p.all.consts) {
                 if (!c->embed_file.empty()) embedded.insert(c);
             }
-            if (!all.consts.empty()) out_ += "\n";
-            for (Item* f : p.c_fns) out_ += c_declaration(f);
-            for (Item* f : p.externs) out_ += fns_.at(f).sig + ";\n";
-            for (Item* f : p.defs) out_ += linkage(f, external) + fns_.at(f).sig + ";\n";
-            for (Item* f : p.externs) {
-                if (f->export_c) out_ += export_c_declaration(f);
-            }
-            for (Item* f : p.defs) {
-                if (f->export_c) out_ += export_c_declaration(f);
-            }
-            out_ += "\n";
-            // After the functions' declarations, as a type's glue can call what it writes for itself.
-            out_ += kNoDebugPush;
-            emit_glue(order);
-            for (const DynTable* d : all.dyns) out_ += dyn_table_text(*d);
-            out_ += kNoDebugPop;
-            for (Item* f : p.defs) {
-                const FnOut& o = fns_.at(f);
-                // `main` stays a function of its own, so a stack trace from a release build still
-                // shows it rather than C's `main`, which it's called from once.
-                const char* keep = f == prog_.main ? "__attribute__((noinline)) " : "";
-                out_ += o.helpers;
-                out_ += o.directive;
-                out_ += keep;
-                out_ += linkage(f, external);
-                out_ += o.sig;
-                out_ += o.body;
-                if (f->export_c && !f->origin) out_ += export_c_definition(f);
-            }
-            // C can call this program's functions on threads of its own (CLX-333).
-            const char* foreign = prog_.c_exports.empty() ? "" : "cx_foreign_threads();\n    ";
-            if (has_main && opt_.tests) {
-                // CLX-87: `calx test` runs this program once for each test, naming it with a first
-                // argument the runtime takes out. Without one, it lists its tests.
-                out_ += "int main(int argc, char** argv) {\n    cx_i64 cx_which = cx_test_start(argc, argv);\n    " +
-                        std::string(foreign) + "switch (cx_which) {\n";
-                for (std::size_t i = 0; i < prog_.tests.size(); i++) {
-                    out_ += "    case " + std::to_string(i) + ": {\n    " + call_entry(prog_.tests[i]) + "break;\n    }\n";
-                }
-                out_ += "    default:\n";
-                for (const Item* t : prog_.tests) {
-                    out_ += "        cx_print_str(" + str_const(names_.text(t->name)) + ");\n        cx_print_newline();\n";
-                }
-                out_ += "        break;\n    }\n    return cx_finish();\n}\n";
-            } else if (has_main) {
-                out_ += "int main(int argc, char** argv) {\n    cx_start(argc, argv);\n    " + std::string(foreign) +
-                        call_entry(prog_.main) + "return cx_finish();\n}\n";
-            }
-            if (p.has_exports) out_ += exports();
-            files.push_back({std::string(p.module->prefix) + ".c", std::move(out_)});
-            out_.clear();
         }
-        // Each embedded file the program reads, before the modules' files, so the main module's
-        // stays last.
+        std::vector<CFile> files(active_plans.size());
+        unsigned asm_threads = active_plans.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(active_plans.size()), max_threads) : 1;
+        if (asm_threads <= 1) {
+            for (std::size_t i = 0; i < active_plans.size(); i++) {
+                files[i] = assemble_plan_impl(*active_plans[i], external);
+            }
+        } else {
+            parallel_ = true;
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(asm_threads);
+            for (unsigned t = 0; t < asm_threads; t++) {
+                workers.emplace_back([&] {
+                    Emitter w(prog_, sources_, names_, opt_, *shared_);
+                    for (;;) {
+                        std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= active_plans.size()) break;
+                        files[i] = w.assemble_plan_impl(*active_plans[i], external);
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            parallel_ = false;
+        }
+        // Group embedded files per module (so `std.text.ucd`'s 13 tiny tables become one asm TU
+        // instead of 13 separate clang spawns), placed before module files so main stays last.
         std::vector<CFile> embeds;
+        std::vector<std::string> embed_owners;
+        std::vector<std::string> embed_mod_order;
+        std::unordered_map<std::string, std::vector<const Item*>> embeds_by_mod;
         for (const Item* c : prog_.consts) {
-            if (embedded.count(c)) embeds.push_back(embed_c(c));
+            if (!embedded.count(c)) continue;
+            std::string mk(c->module->prefix);
+            if (!embeds_by_mod.count(mk)) embed_mod_order.push_back(mk);
+            embeds_by_mod[mk].push_back(c);
+        }
+        for (const std::string& mk : embed_mod_order) {
+            if (inc && incr->cached_embeds.count(mk)) continue;
+            CFile ef = embed_group_c(mk, embeds_by_mod[mk]);
+            if (incr) incr->out_embed_consts[ef.name] = mk;
+            embeds.push_back(std::move(ef));
+            embed_owners.emplace_back("__embed__");
         }
         files.insert(files.begin(), std::make_move_iterator(embeds.begin()), std::make_move_iterator(embeds.end()));
+        if (incr) {
+            incr->out_unit_owner = std::move(embed_owners);
+            incr->out_unit_owner.insert(incr->out_unit_owner.end(), active_owners.begin(), active_owners.end());
+        }
+        double assemble_ms = since(t3);
+        if (detail) {
+            std::fprintf(stderr, "  [emit] fns: %.1f ms (%zu), consts: %.1f ms, plans: %.1f ms, assemble: %.1f ms (%zu files)\n",
+                         fn_ms, prog_.fns.size(), const_ms, plan_ms, assemble_ms, files.size());
+        }
         return files;
     }
 
 private:
+    struct Plan;
     // The C that calls `f`, a `main` or a test, which takes nothing and returns nothing, though it
-    // can fail: then it shows its error on standard error, and the program exits with status 1.
-    std::string call_entry(const Item* f) {
+    // can fail: then it shows its error on standard error, and exits with status 1 (or returns 1
+    // from `cx_run_test_one` when `in_test` is true).
+    std::string call_entry(const Item* f, bool in_test = false) {
         const Type* rt = f->result_type;
         if (!rt->is_result) return std::string(f->c_name) + "();\n    ";
         std::string e = "r.u.v1." + variant_field(rt, 1, 0);
@@ -230,7 +846,11 @@ private:
         out += "    if (r.tag != 0) {\n        cx_out_to was = cx_err_begin();\n        cx_print_str(" + str_const("error: ") +
                ");\n        " + show_value(et, e) + "\n        cx_print_newline();\n        cx_err_end(was);\n";
         if (!is_copy(et)) out += "        " + drop_fn(et) + "(&" + e + ");\n";
-        out += "        cx_exit_status(1);\n        int status = cx_finish();\n        return status ? status : 1;\n    }\n    ";
+        if (in_test) {
+            out += "        return 1;\n    }\n    ";
+        } else {
+            out += "        cx_exit_status(1);\n        int status = cx_finish();\n        return status ? status : 1;\n    }\n    ";
+        }
         return out;
     }
 
@@ -247,21 +867,30 @@ private:
     // What a function's or constant's C names, so each file can declare exactly that.
     struct Uses {
         std::vector<const Type*> types;    // structs, enums, arrays, optionals and tuples
+        std::vector<const Type*> fwd_types; // types only named behind a pointer (e.g. extern view params)
         std::vector<Item*> fns;            // the functions it calls
         std::vector<const Item*> consts;   // the constants it reads that C defines
-        std::vector<const Type*> names;    // the enums whose variant names it prints
-        std::vector<const Type*> eqs;      // the types it compares with a function of their own
-        std::vector<const Type*> shows;    // the types it prints with a function of their own
-        std::vector<const Type*> cmps;     // the types it orders with a function of their own
-        std::vector<const Type*> hashes;   // the types a hand-written `hash` adds with a function of their own
-        std::vector<const Type*> sorts;    // the element types of the lists it sorts
-        std::vector<const void*> sort_bys; // the closures, or the function types, `sort_by` calls (CLX-98)
-        std::vector<const DynTable*> dyns; // the tables of the `dyn`s it makes (CLX-72)
+        std::vector<const Type*> names;     // the enums whose variant names it prints
+        std::vector<const Type*> eqs;       // the types it compares with a function of their own
+        std::vector<const Type*> shows;     // the types it prints with a function of their own
+        std::vector<const Type*> cmps;      // the types it orders with a function of their own
+        std::vector<const Type*> hashes;    // the types a hand-written `hash` adds with a function of their own
+        std::vector<const Type*> sorts;     // the element types of the lists it sorts
+        std::vector<const void*> sort_bys;  // the closures, or the function types, `sort_by` calls (CLX-98)
+        std::vector<const DynTable*> dyns;  // the tables of the `dyn`s it makes (CLX-72)
+        std::vector<const Type*> drops;     // the owning types it actually drops
+        std::vector<const Type*> copies;    // the owning types it actually copies
+        std::vector<const Type*> tables;    // the map/set types whose table functions it calls
+        std::vector<const Type*> heaps;     // the priority queue types whose heap functions it calls
+        std::vector<const Type*> slot_maps; // the slot map types whose slot_map functions it calls
         std::unordered_set<const void*> seen;
 
         bool has(const void* p) const { return seen.count(p) != 0; }
         void add_type(const Type* t) {
             if (seen.insert(t).second) types.push_back(t);
+        }
+        void add_fwd_type(const Type* t) {
+            if (seen.insert(reinterpret_cast<const char*>(t) + 13).second) fwd_types.push_back(t);
         }
         void add_fn(Item* f) {
             if (seen.insert(f).second) fns.push_back(f);
@@ -289,6 +918,22 @@ private:
         void add_hash(const Type* t) {
             if (seen.insert(reinterpret_cast<const char*>(t) + 7).second) hashes.push_back(t);
         }
+        void add_drop(const Type* t) {
+            static_assert(sizeof(Type) >= 16);
+            if (seen.insert(reinterpret_cast<const char*>(t) + 8).second) drops.push_back(t);
+        }
+        void add_copy(const Type* t) {
+            if (seen.insert(reinterpret_cast<const char*>(t) + 9).second) copies.push_back(t);
+        }
+        void add_table(const Type* t) {
+            if (seen.insert(reinterpret_cast<const char*>(t) + 10).second) tables.push_back(t);
+        }
+        void add_heap(const Type* t) {
+            if (seen.insert(reinterpret_cast<const char*>(t) + 11).second) heaps.push_back(t);
+        }
+        void add_slots(const Type* t) {
+            if (seen.insert(reinterpret_cast<const char*>(t) + 12).second) slot_maps.push_back(t);
+        }
         void add_sort_by(const void* k) {
             if (seen.insert(static_cast<const char*>(k) + 6).second) sort_bys.push_back(k);
         }
@@ -297,6 +942,7 @@ private:
         }
         void merge(const Uses& o) {
             for (const Type* t : o.types) add_type(t);
+            for (const Type* t : o.fwd_types) add_fwd_type(t);
             for (Item* f : o.fns) add_fn(f);
             for (const Item* c : o.consts) add_const(c);
             for (const Type* t : o.names) add_name(t);
@@ -307,29 +953,162 @@ private:
             for (const void* k : o.sort_bys) add_sort_by(k);
             for (const Type* t : o.hashes) add_hash(t);
             for (const DynTable* d : o.dyns) add_dyn(d);
+            for (const Type* t : o.drops) add_drop(t);
+            for (const Type* t : o.copies) add_copy(t);
+            for (const Type* t : o.tables) add_table(t);
+            for (const Type* t : o.heaps) add_heap(t);
+            for (const Type* t : o.slot_maps) add_slots(t);
         }
     };
 
     struct Plan {
         Module* module = nullptr;
+        std::string file_name;
+        std::string owner_tag;
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
+        bool sharded = false;
+        bool is_main_mod = false;
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
         std::vector<Item*> externs;  // written in another module, and called from here
         std::vector<Item*> c_fns;    // C functions called from here
         Uses all;                    // what they use, and the glue that takes
-        std::vector<const Type*> glue[kProps];  // by `Property`, the types with glue, which may call `hand`
+        std::vector<const Type*> own_glue[gk_count];   // shared glue owned (defined non-static) by this unit
+        std::vector<const Type*> local_drops;          // drops defined locally in this unit (may call @handle drop_fn)
+        std::vector<const Type*> glue[kProps];  // by `Property`, locally-defined glue which may call `hand`
     };
 
-    // Everything a file's functions use, and the glue that takes: comparing or showing a type
-    // compares or shows what it holds, and a map's or a set's functions hash and compare its keys.
+    CFile assemble_plan_impl(const Plan& p, const std::unordered_set<const Item*>& external) {
+        bool has_main = p.has_main;
+        const Uses& all = p.all;
+        printed_ = std::unordered_set<const Type*>(all.names.begin(), all.names.end());
+        dropped_ = std::unordered_set<const Type*>(all.drops.begin(), all.drops.end());
+        copied_ = std::unordered_set<const Type*>(all.copies.begin(), all.copies.end());
+        tables_used_ = std::unordered_set<const Type*>(all.tables.begin(), all.tables.end());
+        heaps_used_ = std::unordered_set<const Type*>(all.heaps.begin(), all.heaps.end());
+        slots_used_ = std::unordered_set<const Type*>(all.slot_maps.begin(), all.slot_maps.end());
+        equated_ = std::unordered_set<const Type*>(all.eqs.begin(), all.eqs.end());
+        shown_ = std::unordered_set<const Type*>(all.shows.begin(), all.shows.end());
+        hashed_ = std::unordered_set<const Type*>(all.hashes.begin(), all.hashes.end());
+        compared_ = std::unordered_set<const Type*>(all.cmps.begin(), all.cmps.end());
+        for (int gk = 0; gk < gk_count; gk++) {
+            own_glue_set_[gk] = std::unordered_set<const Type*>(p.own_glue[gk].begin(), p.own_glue[gk].end());
+        }
+        sorted_ = all.sorts;
+        sort_bys_ = all.sort_bys;
+        tmp_ = 0;
+        uses_ = nullptr;
+
+        // Room for the functions' text and some for the rest up front, rather than growing a
+        // file of a few MB step by step (CLX-240).
+        std::size_t room = std::size_t{1} << 16;
+        for (Item* f : p.defs) {
+            const FnOut& o = fns_.at(f);
+            room += o.helpers.size() + o.directive.size() + 2 * o.sig.size() + o.body.size() + 64;
+        }
+        out_.clear();
+        out_.reserve(room);
+        out_ += p.owner_tag == "__glue__" || p.owner_tag == "__inc_glue__"
+                    ? "// Generated by calx (glue). Do not edit.\n#include \"calx_rt.h\"\n\n"
+                    : "// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n";
+        std::vector<const Type*> order = emit_types(all);
+        for (const Item* c : prog_.consts) {
+            if (!all.has(c)) continue;
+            out_ += consts_.at(c).text;
+        }
+        if (!all.consts.empty()) out_ += "\n";
+        for (Item* f : p.c_fns) out_ += c_declaration(f);
+        for (Item* f : p.externs) {
+            out_ += extern_signature(f) + ";\n";
+        }
+        for (Item* f : p.defs) out_ += linkage(f, p, external) + fns_.at(f).sig + ";\n";
+        for (Item* f : p.externs) {
+            if (f->export_c) out_ += export_c_declaration(f);
+        }
+        for (Item* f : p.defs) {
+            if (f->export_c) out_ += export_c_declaration(f);
+        }
+        out_ += "\n";
+        // After the functions' declarations, as a type's glue can call what it writes for itself.
+        out_ += kNoDebugPush;
+        emit_glue(order);
+        for (const DynTable* d : all.dyns) out_ += dyn_table_text(*d);
+        out_ += kNoDebugPop;
+        for (Item* f : p.defs) {
+            const FnOut& o = fns_.at(f);
+            // `main` stays a function of its own, so a stack trace from a release build still
+            // shows it rather than C's `main`, which it's called from once.
+            const char* keep = f == prog_.main ? "__attribute__((noinline)) " : "";
+            out_ += o.helpers;
+            out_ += o.directive;
+            out_ += keep;
+            out_ += linkage(f, p, external);
+            out_ += o.sig;
+            out_ += o.body;
+            if (f->export_c && !f->origin) out_ += export_c_definition(f);
+        }
+        // C can call this program's functions on threads of its own (CLX-333).
+        const char* foreign = prog_.c_exports.empty() ? "" : "cx_foreign_threads();\n    ";
+        if (has_main && opt_.tests) {
+            // CLX-87: `calx test` runs tests either one per process (`--calx-test=N`) or in a
+            // persistent worker loop (`--calx-test-worker=R,W`). Without an arg, it lists its tests.
+            out_ += "static int cx_run_test_one(cx_i64 cx_which) {\n    switch (cx_which) {\n";
+            for (std::size_t i = 0; i < prog_.tests.size(); i++) {
+                out_ += "    case " + std::to_string(i) + ": {\n    " + call_entry(prog_.tests[i], true) + "return 0;\n    }\n";
+            }
+            out_ += "    default:\n";
+            for (const Item* t : prog_.tests) {
+                out_ += "        cx_print_str(" + str_const(names_.text(t->name)) + ");\n        cx_print_newline();\n";
+            }
+            out_ += "        return 0;\n    }\n}\n";
+            out_ += "int main(int argc, char** argv) {\n    cx_i64 cx_which = cx_test_start(argc, argv);\n    " +
+                    std::string(foreign) +
+                    "if (cx_which == -2) {\n        for (;;) {\n            cx_i64 cx_next = cx_test_worker_next();\n"
+                    "            if (cx_next < 0) break;\n            int cx_st = cx_run_test_one(cx_next);\n"
+                    "            if (cx_test_worker_done(cx_st)) return 0;\n        }\n        return cx_finish();\n    }\n"
+                    "    int cx_st = cx_run_test_one(cx_which);\n    if (cx_st != 0) {\n        cx_exit_status(cx_st);\n"
+                    "        int status = cx_finish();\n        return status ? status : cx_st;\n    }\n"
+                    "    return cx_finish();\n}\n";
+        } else if (has_main) {
+            out_ += "int main(int argc, char** argv) {\n    cx_start(argc, argv);\n    " + std::string(foreign) +
+                    call_entry(prog_.main) + "return cx_finish();\n}\n";
+        }
+        if (p.has_exports) out_ += exports();
+        CFile res{p.file_name, std::move(out_)};
+        out_.clear();
+        return res;
+    }
+
+    // Everything a file's functions use, and only the glue they actually reach.
     void gather(Plan& p) {
         Uses all;
+        std::unordered_set<const Type*> own_g[gk_count];
+        for (int gk = 0; gk < gk_count; gk++) {
+            own_g[gk].insert(p.own_glue[gk].begin(), p.own_glue[gk].end());
+        }
+        auto is_local_glue = [&](const Type* t, int gk) {
+            return own_g[gk].count(t) != 0 || !shared_glue_[gk].count(t);
+        };
+        for (const Type* t : p.own_glue[gk_drop]) all.add_drop(t);
+        for (const Type* t : p.own_glue[gk_copy]) all.add_copy(t);
+        for (const Type* t : p.own_glue[gk_eq]) all.add_eq(t);
+        for (const Type* t : p.own_glue[gk_show]) all.add_show(t);
+        for (const Type* t : p.own_glue[gk_hash]) all.add_hash(t);
+        for (const Type* t : p.own_glue[gk_cmp]) all.add_cmp(t);
+        for (const Type* t : p.own_glue[gk_table]) all.add_table(t);
         for (Item* f : p.defs) {
             all.merge(fns_.at(f).sig_uses);
             all.merge(fns_.at(f).uses);
         }
-        for (Item* f : p.externs) all.merge(fns_.at(f).sig_uses);
+        // An extern prototype's `view` / `mut` parameters are pointers (`const T*` / `T*`) and only
+        // need a forward declaration of `T`, not its struct body or element types.
+        for (Item* f : p.externs) {
+            all.add_type(f->result_type);
+            for (const Param& q : f->params) {
+                if (q.local->is_view) all.add_fwd_type(q.local->type);
+                else all.add_type(q.local->type);
+            }
+        }
         // A C function's declaration names its types, such as the `extern "C" fn` `qsort` takes,
         // which nothing else in the file may (CLX-333).
         for (Item* f : p.c_fns) {
@@ -350,75 +1129,185 @@ private:
                 all.add_type(rt);
                 if (show_glue(rt->args[1])) all.add_show(rt->args[1]);
                 else if (rt->args[1]->kind == TypeKind::enum_) all.add_name(rt->args[1]);
+                if (!is_copy(rt->args[1])) all.add_drop(rt->args[1]);
             }
         }
-        for (std::size_t i = 0; i < all.eqs.size(); i++) {
-            for (const Type* x : held(all.eqs[i])) {
-                if (eq_glue(x)) all.add_eq(x);
+        for (const DynTable* d : all.dyns) {
+            all.add_type(d->dyn);
+            all.add_type(d->t);
+            if (!is_copy(d->t)) {
+                all.add_drop(d->t);
+                all.add_copy(d->t);
             }
         }
-        for (std::size_t i = 0; i < all.shows.size(); i++) {
-            for (const Type* x : held(all.shows[i])) {
-                if (show_glue(x)) all.add_show(x);
-                else if (x->kind == TypeKind::enum_) all.add_name(x);
-            }
-        }
-        // A Java table's tree bins order its keys, when they have `Order` (D105), and a sorted
-        // table's always do (D112).
-        for (const Type* x : closure(all.types)) {
-            // A queue's elements are ordered as it goes (D113).
-            if (x->heap && has_cmp_glue(x->elem)) all.add_cmp(x->elem);
-            if (!is_table(x) || !has_cmp_glue(table_key(x))) continue;
-            if ((x->table == TableKind::java && prog_.java_ordered.count(table_key(x))) || x->table == TableKind::sorted) {
-                all.add_cmp(table_key(x));
-            }
-        }
-        // Ordering a type orders what it holds, and sorting a list orders its elements. A type
-        // whose `Order` is written by hand orders what it holds only as its `cmp` does, which the
-        // function's own uses gather: what it holds may have no order at all, such as a map.
         for (const Type* t : all.sorts) {
             if (has_cmp_glue(t)) all.add_cmp(t);
         }
-        for (std::size_t i = 0; i < all.cmps.size(); i++) {
-            if (hand(all.cmps[i], prop_order)) continue;
-            for (const Type* x : held(all.cmps[i])) {
-                if (has_cmp_glue(x)) all.add_cmp(x);
+
+        // Fixed-point closure over exact glue uses; extern shared glue stops expansion here.
+        std::vector<const Type*> local_drops, local_eqs, local_shows, local_cmps, local_hashes;
+        std::size_t i_drop = 0, i_copy = 0, i_table = 0, i_heap = 0, i_slot = 0;
+        std::size_t i_eq = 0, i_show = 0, i_cmp = 0, i_hash = 0;
+        for (;;) {
+            bool progress = false;
+            while (i_drop < all.drops.size()) {
+                progress = true;
+                const Type* t = all.drops[i_drop++];
+                if (!is_local_glue(t, gk_drop)) continue;
+                all.add_type(t);
+                local_drops.push_back(t);
+                if (t->kind == TypeKind::slot_map) {
+                    all.add_slots(t);
+                } else if (is_table(t) && t->table == TableKind::sorted) {
+                    all.add_table(t);
+                } else if (is_table(t)) {
+                    const Type* st = slot_type(t);
+                    if (!is_copy(st)) all.add_drop(st);
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) all.add_drop(t->elem);
+                } else {
+                    for (const Type* x : held(t)) {
+                        if (!is_copy(x)) all.add_drop(x);
+                    }
+                }
             }
+            while (i_copy < all.copies.size()) {
+                progress = true;
+                const Type* t = all.copies[i_copy++];
+                all.add_type(t);
+                if (!is_local_glue(t, gk_copy)) continue;
+                if (t->kind == TypeKind::slot_map) {
+                    all.add_slots(t);
+                } else if (is_table(t) && t->table == TableKind::sorted) {
+                    all.add_table(t);
+                } else if (is_table(t)) {
+                    const Type* st = slot_type(t);
+                    if (!is_copy(st)) all.add_copy(st);
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) all.add_copy(t->elem);
+                } else {
+                    for (const Type* x : held(t)) {
+                        if (!is_copy(x)) all.add_copy(x);
+                    }
+                }
+            }
+            while (i_table < all.tables.size()) {
+                progress = true;
+                const Type* t = all.tables[i_table++];
+                all.add_type(t);
+                const Type* k = table_key(t);
+                if (t->table == TableKind::sorted) {
+                    if (has_cmp_glue(k)) all.add_cmp(k);
+                    if (!is_copy(k)) {
+                        all.add_drop(k);
+                        all.add_copy(k);
+                    }
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) {
+                        all.add_drop(t->elem);
+                        all.add_copy(t->elem);
+                    }
+                } else if (!is_local_glue(t, gk_table)) {
+                    if (eq_glue(k)) all.add_eq(k);
+                    if (own_table(t) && inline_put(t)) {
+                        if (hash_glue(k)) all.add_hash(k);
+                        if (!is_copy(k)) all.add_drop(k);
+                        if (t->kind == TypeKind::map && !is_copy(t->elem)) all.add_drop(t->elem);
+                    }
+                } else {
+                    if (own_table(t) && hash_glue(k)) all.add_hash(k);
+                    if (eq_glue(k)) all.add_eq(k);
+                    if (t->table == TableKind::java && prog_.java_ordered.count(k) && has_cmp_glue(k)) all.add_cmp(k);
+                    if (!is_copy(k)) all.add_drop(k);
+                    if (t->kind == TypeKind::map && !is_copy(t->elem)) all.add_drop(t->elem);
+                    const Type* st = slot_type(t);
+                    if (!is_copy(st)) all.add_drop(st);
+                }
+            }
+            while (i_heap < all.heaps.size()) {
+                progress = true;
+                const Type* t = all.heaps[i_heap++];
+                all.add_type(t);
+                if (!is_copy(t->elem)) all.add_drop(t->elem);
+                if (has_cmp_glue(t->elem)) all.add_cmp(t->elem);
+            }
+            while (i_slot < all.slot_maps.size()) {
+                progress = true;
+                const Type* t = all.slot_maps[i_slot++];
+                all.add_type(t);
+                if (!is_copy(t->elem)) {
+                    all.add_drop(t->elem);
+                    all.add_copy(t->elem);
+                }
+            }
+            while (i_eq < all.eqs.size()) {
+                progress = true;
+                const Type* t = all.eqs[i_eq++];
+                all.add_type(t);
+                if (!is_local_glue(t, gk_eq)) continue;
+                local_eqs.push_back(t);
+                if (is_table(t)) all.add_table(t);
+                if (t->kind == TypeKind::slot_map) all.add_slots(t);
+                if (!hand(t, prop_equal)) {
+                    for (const Type* x : held(t)) {
+                        if (eq_glue(x)) all.add_eq(x);
+                    }
+                }
+            }
+            while (i_show < all.shows.size()) {
+                progress = true;
+                const Type* t = all.shows[i_show++];
+                all.add_type(t);
+                if (!is_local_glue(t, gk_show)) continue;
+                local_shows.push_back(t);
+                if (is_table(t) && t->table == TableKind::sorted) all.add_table(t);
+                if (t->kind == TypeKind::slot_map) all.add_slots(t);
+                if (!hand(t, prop_display)) {
+                    for (const Type* x : held(t)) {
+                        if (show_glue(x)) all.add_show(x);
+                        else if (x->kind == TypeKind::enum_) all.add_name(x);
+                    }
+                }
+            }
+            while (i_cmp < all.cmps.size()) {
+                progress = true;
+                const Type* t = all.cmps[i_cmp++];
+                all.add_type(t);
+                if (!is_local_glue(t, gk_cmp)) continue;
+                local_cmps.push_back(t);
+                if (!hand(t, prop_order)) {
+                    for (const Type* x : held(t)) {
+                        if (has_cmp_glue(x)) all.add_cmp(x);
+                    }
+                }
+            }
+            while (i_hash < all.hashes.size()) {
+                progress = true;
+                const Type* t = all.hashes[i_hash++];
+                all.add_type(t);
+                if (!is_local_glue(t, gk_hash)) continue;
+                local_hashes.push_back(t);
+                if (hand(t, prop_hash)) {
+                    if (prog_.hasher) all.add_type(prog_.hasher);
+                } else {
+                    for (const Type* x : held(t)) {
+                        if (hash_glue(x)) all.add_hash(x);
+                    }
+                }
+            }
+            if (!progress) break;
         }
         for (const Type* t : all.names) all.add_type(t);
-        for (const Type* t : all.eqs) all.add_type(t);
-        for (const Type* t : all.shows) all.add_type(t);
-        for (const Type* t : all.cmps) all.add_type(t);
-        std::unordered_set<const Type*> eqs(all.eqs.begin(), all.eqs.end()), hashes;
-        std::vector<const Type*> eq_order(all.eqs.begin(), all.eqs.end()), hash_order;
-        // A type that writes its own `eq` or `hash` compares or hashes what it holds in that
-        // function, whose calls are found with the rest, so its glue reaches nothing it holds: an
-        // enum that holds a set of itself would reach the set, which has no hash glue.
-        std::function<void(const Type*, bool)> reach = [&](const Type* x, bool hash) {
-            if (!(hash ? hash_glue(x) : eq_glue(x)) || !(hash ? hashes : eqs).insert(x).second) return;
-            (hash ? hash_order : eq_order).push_back(x);
-            if (hand(x, hash ? prop_hash : prop_equal)) return;
-            for (const Type* h : held(x)) reach(h, hash);
-        };
-        // Java's and fastutil's tables hash their keys with `java_hash`, which a struct or an enum
-        // writes, and which a list of them calls for each element.
         std::vector<const Type*> java_order;
         std::unordered_set<const Type*> java_seen;
-        for (const Type* x : closure(all.types)) {
-            if (!is_table(x)) continue;
-            if (own_table(x)) reach(table_key(x), true);
-            reach(table_key(x), false);
+        for (const Type* x : all.tables) {
             if (own_table(x) || x->table == TableKind::sorted) continue;
             const Type* k = table_key(x);
             while (k->kind == TypeKind::list) k = k->elem;
             if (hand(k, prop_java_hash) && java_seen.insert(k).second) java_order.push_back(k);
         }
-        // What a hand-written `hash` adds with `h.add` is hashed with its own glue too.
-        for (const Type* t : all.hashes) reach(t, true);
-        p.glue[prop_equal] = std::move(eq_order);
-        p.glue[prop_display] = all.shows;
-        p.glue[prop_hash] = std::move(hash_order);
-        p.glue[prop_order] = all.cmps;
+        p.local_drops = std::move(local_drops);
+        p.glue[prop_equal] = std::move(local_eqs);
+        p.glue[prop_display] = std::move(local_shows);
+        p.glue[prop_hash] = std::move(local_hashes);
+        p.glue[prop_order] = std::move(local_cmps);
         p.glue[prop_java_hash] = std::move(java_order);
         p.all = std::move(all);
     }
@@ -549,10 +1438,21 @@ private:
         return "(" + t + ")" + bits;
     }
 
-    // Written functions are `static` unless another file calls them, which lets clang inline and
-    // drop them freely. Instances are always `static`: each file has its own copy.
-    static std::string linkage(const Item* f, const std::unordered_set<const Item*>& external) {
-        return f->origin || !external.count(f) ? "static " : "";
+    // Functions are `static` unless another unit calls them now or could call them on an
+    // incremental rebuild without recompiling this unit (a sharded module's helpers, or another
+    // module's `pub` / interface / drop functions). Keeping private functions in unsharded entry
+    // units `static` lets clang inline and drop them without leaving dead-stripped external
+    // symbols that break Apple dsymutil's inlined-frame DWARF on macOS.
+    static std::string linkage(const Item* f, const Plan& p, const std::unordered_set<const Item*>& external) {
+        if (external.count(f) || f->exported || f->export_c) return "";
+        if (!f->is_closure && !f->origin && !f->module->builtin) {
+            if (p.sharded) return "";
+            if (!p.is_main_mod && (f->is_pub || f->interface_item != nullptr ||
+                                   (f->impl_type && f->impl_type->item && f->impl_type->item->drop_fn == f))) {
+                return "";
+            }
+        }
+        return "static ";
     }
 
     // --- names and types ---------------------------------------------------------------------
@@ -736,59 +1636,147 @@ private:
         return std::string(t->name);
     }
 
-    // Every type the program uses, each after the types it holds. An optional is its value and a
-    // flag, a tuple a struct of `f0`, `f1`..., and an enum with data a tag and a union of its
-    // variants' values. An enum without data is its tag.
-    std::vector<const Type*> emit_types(const std::vector<const Type*>& used) {
-        std::vector<const Type*> reached = closure(used);
-        std::unordered_set<const Type*> need(reached.begin(), reached.end());
-        std::vector<const Type*> order;
-        for (const Type* t : prog_.type_order) {
-            if (need.count(t)) order.push_back(t);
+    // Every type the file uses, emitting full `struct` definitions only for types needed complete
+    // and forward `typedef struct T T;` across pointer barriers (`List`, `Map`, `Deque`, `Box`,
+    // `Pointer`, `fn`, `dyn`) so untouched nested types don't bloat every shard.
+    static bool is_named_type(const Type* t) {
+        switch (t->kind) {
+            case TypeKind::struct_: case TypeKind::enum_: case TypeKind::array: case TypeKind::optional:
+            case TypeKind::tuple: case TypeKind::list: case TypeKind::deque: case TypeKind::map: case TypeKind::set:
+            case TypeKind::fn_: case TypeKind::dyn: case TypeKind::slot_map: return true;
+            default: return false;
         }
-        emit_type_defs(order);
-        return order;
     }
 
-    // The types in `used`, and those they hold, each once, in the order they're first reached. What
-    // is emitted from them follows that order, never where the types are in memory, so the same
-    // program gives the same C every time (CLX-495).
-    static std::vector<const Type*> closure(const std::vector<const Type*>& used) {
-        std::unordered_set<const Type*> need;
-        std::vector<const Type*> order;
-        std::function<void(const Type*)> close = [&](const Type* t) {
-            switch (t->kind) {
-                case TypeKind::struct_: case TypeKind::enum_: case TypeKind::array: case TypeKind::optional:
-                case TypeKind::tuple: case TypeKind::list: case TypeKind::deque: case TypeKind::map: case TypeKind::set:
-                case TypeKind::fn_: case TypeKind::dyn: case TypeKind::slot_map: break;
-                default: return;
+    std::vector<const Type*> emit_types(const Uses& all) {
+        std::unordered_set<const Type*> forward, complete, direct;
+        std::function<void(const Type*)> add_fwd = [&](const Type* t) {
+            if (!t) return;
+            if (t->kind == TypeKind::pointer) {
+                add_fwd(t->elem);
+                return;
             }
-            if (!need.insert(t).second) return;
-            order.push_back(t);
-            switch (t->kind) {
-                case TypeKind::struct_: for (const FieldDecl& f : t->item->fields) close(f.resolved); break;
-                case TypeKind::enum_:
-                    for (const VariantDecl& v : t->item->variants) for (const Type* x : v.types) close(x);
-                    break;
-                case TypeKind::array: case TypeKind::optional: case TypeKind::list: case TypeKind::deque: case TypeKind::set:
-                case TypeKind::slot_map: close(t->elem); break;
-                case TypeKind::map:
-                    close(t->key);
-                    close(t->elem);
-                    close(t->entry);
-                    break;
-                case TypeKind::fn_:
-                    for (const Type* e : t->elems) close(e);
-                    close(t->elem);
-                    break;
-                default: for (const Type* e : t->elems) close(e); break;
+            if (!is_named_type(t)) return;
+            if (!forward.insert(t).second) return;
+            if (t->kind == TypeKind::fn_) {
+                for (const Type* e : t->elems) add_fwd(e);
+                add_fwd(t->elem);
             }
         };
-        for (const Type* t : used) close(t);
+        std::function<void(const Type*)> add_complete = [&](const Type* t) {
+            if (!t) return;
+            if (t->kind == TypeKind::pointer) {
+                add_fwd(t->elem);
+                return;
+            }
+            if (!is_named_type(t)) return;
+            add_fwd(t);
+            if (!complete.insert(t).second) return;
+            switch (t->kind) {
+                case TypeKind::struct_:
+                    for (const FieldDecl& f : t->item->fields) add_complete(f.resolved);
+                    break;
+                case TypeKind::enum_:
+                    for (const VariantDecl& v : t->item->variants) for (const Type* x : v.types) add_complete(x);
+                    break;
+                case TypeKind::array:
+                case TypeKind::optional:
+                    add_complete(t->elem);
+                    break;
+                case TypeKind::tuple:
+                    for (const Type* e : t->elems) add_complete(e);
+                    break;
+                case TypeKind::list:
+                case TypeKind::deque:
+                    add_fwd(t->elem);
+                    break;
+                case TypeKind::map:
+                case TypeKind::set:
+                    if (t->table == TableKind::fastutil) add_fwd(slot_type(t));
+                    break;
+                case TypeKind::fn_:
+                    for (const Type* e : t->elems) add_fwd(e);
+                    add_fwd(t->elem);
+                    break;
+                default: break;
+            }
+        };
+        auto add_direct = [&](const Type* t) {
+            if (!t) return;
+            if (t->kind == TypeKind::pointer) {
+                add_fwd(t->elem);
+                return;
+            }
+            if (!is_named_type(t)) return;
+            add_complete(t);
+            if (!direct.insert(t).second) return;
+            switch (t->kind) {
+                case TypeKind::list:
+                case TypeKind::deque:
+                case TypeKind::slot_map:
+                case TypeKind::set:
+                    add_complete(t->elem);
+                    break;
+                case TypeKind::map:
+                    add_complete(t->key);
+                    add_complete(t->elem);
+                    add_complete(t->entry);
+                    break;
+                case TypeKind::dyn:
+                    for (const Type* ft : t->elems) {
+                        add_complete(ft->elem);
+                        for (const Type* e : ft->elems) add_complete(e);
+                    }
+                    break;
+                default: break;
+            }
+        };
+        for (const Type* t : all.fwd_types) add_fwd(t);
+        for (const Type* t : all.types) add_direct(t);
+        for (const Type* t : all.tables) add_direct(t);
+        for (const Type* t : all.heaps) add_direct(t);
+        for (const Type* t : all.slot_maps) add_direct(t);
+        for (const Type* t : all.sorts) add_direct(t);
+        for (const DynTable* d : all.dyns) {
+            add_direct(d->dyn);
+            add_direct(d->t);
+        }
+        for (const Type* t : all.drops) {
+            if (!shared_glue_[gk_drop].count(t) || own_glue_set_[gk_drop].count(t)) add_direct(t);
+            else add_fwd(t);
+        }
+        for (const Type* t : all.copies) {
+            if (!shared_glue_[gk_copy].count(t) || own_glue_set_[gk_copy].count(t)) add_direct(t);
+            else add_complete(t);
+        }
+        for (const Type* t : all.eqs) {
+            if (!shared_glue_[gk_eq].count(t) || own_glue_set_[gk_eq].count(t)) add_direct(t);
+            else add_complete(t);
+        }
+        for (const Type* t : all.shows) {
+            if (!shared_glue_[gk_show].count(t) || own_glue_set_[gk_show].count(t)) add_direct(t);
+            else add_complete(t);
+        }
+        for (const Type* t : all.hashes) {
+            if (!shared_glue_[gk_hash].count(t) || own_glue_set_[gk_hash].count(t)) add_direct(t);
+            else add_complete(t);
+        }
+        for (const Type* t : all.cmps) {
+            if (!shared_glue_[gk_cmp].count(t) || own_glue_set_[gk_cmp].count(t)) add_direct(t);
+            else add_complete(t);
+        }
+        for (const Type* t : all.names) add_complete(t);
+
+        std::vector<const Type*> order;
+        for (const Type* t : prog_.type_order) {
+            if (forward.count(t)) order.push_back(t);
+        }
+        emit_type_defs(order, complete, direct);
         return order;
     }
 
-    void emit_type_defs(const std::vector<const Type*>& order) {
+    void emit_type_defs(const std::vector<const Type*>& order, const std::unordered_set<const Type*>& complete,
+                        const std::unordered_set<const Type*>& direct) {
         // Each is declared first, so a list can point to any of them.
         for (const Type* t : order) {
             if (t->kind == TypeKind::fn_) continue;
@@ -811,6 +1799,7 @@ private:
             out_ += "typedef " + ctype(t->elem) + " (*" + ctype(t) + ")(" + (ps.empty() ? std::string("void") : ps) + ");\n";
         }
         for (const Type* t : order) {
+            if (!complete.count(t)) continue;
             switch (t->kind) {
                 case TypeKind::array:
                     out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v[" + std::to_string(t->length) + "]; };\n";
@@ -896,16 +1885,21 @@ private:
                 default: break;
             }
         }
-        // A Java table's nodes hold its keys and values, so they come once every type is whole.
+        // A Java table's nodes and a String-keyed own map's `_kv` slots hold their values, so they
+        // come once every directly-used type is complete (CLX-316).
         for (const Type* t : order) {
+            if (!direct.count(t)) continue;
             if (is_table(t) && t->table == TableKind::java) {
                 out_ += "struct " + jnode(t) + " { cx_i32 hash; cx_i32 next; " + ctype(slot_type(t)) + " v; };\n";
+            } else if (t->kind == TypeKind::map && own_table(t) && skey(t)) {
+                std::string s = slot_ctype(t);
+                out_ += "typedef struct " + s + " { cx_skey f0; " + ctype(t->elem) + " f1; } " + s + ";\n";
             }
         }
         // A `dyn`'s table: drop, which frees the value too, copy, which makes a new one, then
         // each method, which takes the value's address first (CLX-72).
         for (const Type* t : order) {
-            if (t->kind != TypeKind::dyn) continue;
+            if (t->kind != TypeKind::dyn || !direct.count(t)) continue;
             out_ += "struct " + ctype(t) + "_vt { void (*drop)(void*); void* (*copy)(const void*);";
             for (std::size_t k = 0; k < t->elems.size(); k++) {
                 const Type* ft = t->elems[k];
@@ -942,48 +1936,71 @@ private:
     static std::string no_debug(const std::string& text) { return kNoDebugPush + text + kNoDebugPop; }
 
     void emit_glue(const std::vector<const Type*>& order) {
-        std::vector<const Type*> owning, eqs, shows, hashes, cmps, tables, heaps, slot_maps;
+        std::vector<const Type*> drops, copies, eqs, shows, hashes, cmps, tables, heaps, slot_maps;
         for (const Type* t : order) {
-            if (t->heap) heaps.push_back(t);
-            if (t->kind == TypeKind::slot_map) slot_maps.push_back(t);
-            if (!is_copy(t)) owning.push_back(t);
+            if (t->heap && heaps_used_.count(t)) heaps.push_back(t);
+            if (t->kind == TypeKind::slot_map && slots_used_.count(t)) slot_maps.push_back(t);
+            if (!is_copy(t) && dropped_.count(t)) drops.push_back(t);
+            if (!is_copy(t) && copied_.count(t)) copies.push_back(t);
             if (equated_.count(t)) eqs.push_back(t);
             if (shown_.count(t)) shows.push_back(t);
             if (hashed_.count(t)) hashes.push_back(t);
             if (compared_.count(t)) cmps.push_back(t);
-            if (is_table(t)) tables.push_back(t);
+            if (is_table(t) && tables_used_.count(t)) tables.push_back(t);
         }
-        if (owning.empty() && eqs.empty() && shows.empty() && cmps.empty() && tables.empty() && heaps.empty() && sorted_.empty() &&
-            sort_bys_.empty() && slot_maps.empty()) {
+        if (drops.empty() && copies.empty() && eqs.empty() && shows.empty() && hashes.empty() && cmps.empty() &&
+            tables.empty() && heaps.empty() && sorted_.empty() && sort_bys_.empty() && slot_maps.empty()) {
             return;
         }
-        for (const Type* t : owning) {
+        auto is_shared_ext = [&](const Type* t, int gk) { return shared_glue_[gk].count(t) && !own_glue_set_[gk].count(t); };
+        auto glue_link = [&](const Type* t, int gk) -> const char* {
+            if (!shared_glue_[gk].count(t)) return "static inline ";
+            return own_glue_set_[gk].count(t) ? "" : "extern ";
+        };
+        for (const Type* t : drops) {
             std::string c = ctype(t);
-            out_ += "static inline void " + drop_fn(t) + "(" + c + "* p);\n";
-            out_ += "static inline " + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
+            out_ += std::string(glue_link(t, gk_drop)) + "void " + drop_fn(t) + "(" + c + "* p);\n";
         }
-        for (const Type* t : eqs) out_ += "static inline cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
-        for (const Type* t : shows) out_ += "static inline void " + show_fn(t) + "(" + ctype(t) + " v);\n";
-        for (const Type* t : hashes) out_ += "static inline cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
-        for (const Type* t : cmps) out_ += "static inline int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
-        for (const Type* t : tables) out_ += table_decls(t);
+        for (const Type* t : copies) {
+            std::string c = ctype(t);
+            out_ += std::string(glue_link(t, gk_copy)) + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
+        }
+        for (const Type* t : eqs) out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+        for (const Type* t : shows) out_ += std::string(glue_link(t, gk_show)) + "void " + show_fn(t) + "(" + ctype(t) + " v);\n";
+        for (const Type* t : hashes) out_ += std::string(glue_link(t, gk_hash)) + "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
+        for (const Type* t : cmps) out_ += std::string(glue_link(t, gk_cmp)) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+        auto table_link = [&](const Type* t) -> const char* {
+            if (!shared_glue_[gk_table].count(t)) return "static ";
+            return own_glue_set_[gk_table].count(t) ? "" : "extern ";
+        };
+        for (const Type* t : tables) out_ += table_decls(t, table_link(t));
         for (const Type* t : heaps) out_ += heap_decls(t);
         for (const Type* t : slot_maps) out_ += slots_decls(t);
-        for (const Type* t : owning) {
-            out_ += "static inline void " + drop_fn(t) + "(" + ctype(t) + "* p) {\n" + drop_body(t) + "}\n";
-            out_ += "static inline " + ctype(t) + " " + copy_fn(t) + "(const " + ctype(t) + "* p) {\n" + copy_body(t) + "}\n";
+        for (const Type* t : drops) {
+            if (is_shared_ext(t, gk_drop)) continue;
+            out_ += std::string(glue_link(t, gk_drop)) + "void " + drop_fn(t) + "(" + ctype(t) + "* p) {\n" + drop_body(t) + "}\n";
+        }
+        for (const Type* t : copies) {
+            if (is_shared_ext(t, gk_copy)) continue;
+            out_ += std::string(glue_link(t, gk_copy)) + ctype(t) + " " + copy_fn(t) + "(const " + ctype(t) + "* p) {\n" + copy_body(t) + "}\n";
         }
         for (const Type* t : eqs) {
-            out_ += "static inline cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
+            if (is_shared_ext(t, gk_eq)) continue;
+            out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
         }
-        for (const Type* t : shows) out_ += "static inline void " + show_fn(t) + "(" + ctype(t) + " v) {\n" + show_body(t) + "}\n";
+        for (const Type* t : shows) {
+            if (is_shared_ext(t, gk_show)) continue;
+            out_ += std::string(glue_link(t, gk_show)) + "void " + show_fn(t) + "(" + ctype(t) + " v) {\n" + show_body(t) + "}\n";
+        }
         for (const Type* t : hashes) {
-            out_ += "static inline cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v) {\n" + hash_body(t) + "}\n";
+            if (is_shared_ext(t, gk_hash)) continue;
+            out_ += std::string(glue_link(t, gk_hash)) + "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v) {\n" + hash_body(t) + "}\n";
         }
         for (const Type* t : cmps) {
-            out_ += "static inline int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
+            if (is_shared_ext(t, gk_cmp)) continue;
+            out_ += std::string(glue_link(t, gk_cmp)) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
         }
-        for (const Type* t : tables) out_ += table_bodies(t);
+        for (const Type* t : tables) out_ += table_bodies(t, table_link(t), is_shared_ext(t, gk_table));
         for (const Type* t : sorted_) out_ += sort_bodies(t);
         for (const void* k : sort_bys_) out_ += sort_by_bodies_.at(k);
     }
@@ -1332,7 +2349,7 @@ private:
     }
     // Whether a table is Calx's own, which hashes its keys with `Hash`: a `Map` or a `Set`, or a
     // linked one (D109).
-    static bool own_table(const Type* t) { return t->table == TableKind::native || t->table == TableKind::linked; }
+    static bool own_table(const Type* t) { return is_table(t) && (t->table == TableKind::native || t->table == TableKind::linked); }
     // A Java table's node: a hash, the next node in its bin, and a slot.
     std::string jnode(const Type* t) const { return ctype(t) + "_node"; }
     // What a table's keys are: a map's keys, or a set's values.
@@ -1439,10 +2456,12 @@ private:
     }
     std::string table_fn(const char* what, const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_table(t);
         return std::string("cx_") + what + "_" + part(t);
     }
     std::string hash_fn(const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_hash(t);
         return "cx_hash_" + part(t);
     }
 
@@ -1551,6 +2570,7 @@ private:
     std::string heap_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_heap(t);
         Type* et = t->elem;
         std::string l = ctype(t), el = ctype(et), p = tmp(), v = tmp(), r = tmp(), i = tmp();
         std::string head = "({ " + l + "* " + p + " = " + address(recv) + "; ";
@@ -1597,6 +2617,7 @@ private:
     std::string slots_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_slots(t);
         Type* et = t->elem;
         std::string m = ctype(t), el = ctype(et), p = tmp(), v = tmp(), r = tmp(), f = tmp();
         auto arg = [&](std::size_t k) { return value(e->args[k].value, e->args[k].value->type); };
@@ -1684,6 +2705,7 @@ private:
     std::string sorted_method(Expr* e) {
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
+        if (uses_) uses_->add_table(t);
         bool map = t->kind == TypeKind::map;
         Type* k = table_key(t);
         std::string tc = ctype(t), lf = sorted_leaf(t), p = tmp(), key = tmp(), r = tmp();
@@ -1739,21 +2761,21 @@ private:
     // built in the slot. Reading NBT's compounds took a tenth less time (CLX-230).
     static bool inline_put(const Type* t) { return t->kind == TypeKind::map && is_view_type(t->elem); }
 
-    std::string table_decls(const Type* t) {
+    std::string table_decls(const Type* t, const char* link = "static ") {
         if (t->table == TableKind::sorted) return sorted_decls(t);
-        if (t->table == TableKind::fastutil) return otable_decls(t);
-        if (t->table == TableKind::java) return jtable_decls(t);
+        if (t->table == TableKind::fastutil) return otable_decls(t, link);
+        if (t->table == TableKind::java) return jtable_decls(t, link);
         bool map = t->kind == TypeKind::map;
-        // A map keyed by String: its slot, the key and the value (CLX-316).
-        std::string kv = skey(t) && map ? "typedef struct $S { cx_skey f0; $V f1; } $S;\n" : "";
-        return fill(kv + std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n"
-                                "static void $grow($T* m, cx_usize buckets);\n") +
-                        (map ? std::string(inline_put(t) ? "CX_INLINE" : "static inline") + " void $put($T* m, $K k, $V v);\n"
-                             : "static inline void $put($T* m, $K k);\n") +
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
+        return fill(std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n") +
+                        lk + "void $grow($T* m, cx_usize buckets);\n" +
+                        (map ? std::string(inline_put(t) ? "CX_INLINE " : inl_lk) + "void $put($T* m, $K k, $V v);\n"
+                             : inl_lk + "void $put($T* m, $K k);\n") +
                         (t->table != TableKind::linked ? ""
-                         : map                         ? "static void $putend($T* m, $K k, $V v, cx_bool front);\n"
-                                                       : "static void $putend($T* m, $K k, cx_bool front);\n") +
-                        "static void $clear($T* m);\nstatic void $reserve($T* m, cx_usize n);\n",
+                         : map                         ? lk + "void $putend($T* m, $K k, $V v, cx_bool front);\n"
+                                                       : lk + "void $putend($T* m, $K k, cx_bool front);\n") +
+                        lk + "void $clear($T* m);\n" + lk + "void $reserve($T* m, cx_usize n);\n",
                     table_names(t));
     }
 
@@ -1765,10 +2787,12 @@ private:
     // slots in order, as for any table, since following the list would miss the cache at every
     // key: each key's old links go with it, and its new slot is left in its old links' place, so a
     // second pass can turn each old neighbour into its new slot.
-    std::string table_bodies(const Type* t) {
+    std::string table_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
         if (t->table == TableKind::sorted) return "";
-        if (t->table == TableKind::fastutil) return otable_bodies(t);
-        if (t->table == TableKind::java) return jtable_bodies(t);
+        if (t->table == TableKind::fastutil) return otable_bodies(t, link, ext_only);
+        if (t->table == TableKind::java) return jtable_bodies(t, link, ext_only);
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map, linked = t->table == TableKind::linked;
         const Type* k = table_key(t);
         bool sk = skey(t);
@@ -1814,9 +2838,9 @@ private:
         // `$put`, and a linked table's `$putend`, which puts a key at the front or the back,
         // moving it there if it's in the table already.
         auto put_fn = [&](bool end) {
-            std::string s = end            ? "static void $putend($T* m, $params, cx_bool front) {\n"
+            std::string s = end             ? lk + "void $putend($T* m, $params, cx_bool front) {\n"
                             : inline_put(t) ? "CX_INLINE void $put($T* m, $params) {\n"
-                                            : "static inline void $put($T* m, $params) {\n";
+                                            : inl_lk + "void $put($T* m, $params) {\n";
             s += R"(    cx_u64 h = $hash;
     cx_u8 tag = cx_table_tag(h);
 $probeput    cx_usize pos = (cx_usize)h & m->mask, stride = 0, i = CX_NOT_FOUND;
@@ -1865,7 +2889,7 @@ $replace)";
             {"$growlist", linked ? "    cx_u32* link = cx_lk_links(ctrl, mask);\n    link[0] = link[1] = 0;\n" : ""},
             {"$clearlist", linked ? "    cx_u32* link = cx_lk_links(m->ctrl, m->mask);\n    link[0] = link[1] = 0;\n" : ""},
         });
-        return fill(R"(CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h) {
+        std::string find_src = R"(CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h) {
     cx_u8 tag = cx_table_tag(h);
 $probe    cx_usize pos = (cx_usize)h & m->mask, stride = 0;
     for (;;) {
@@ -1879,7 +2903,11 @@ $probe    cx_usize pos = (cx_usize)h & m->mask, stride = 0;
         pos = (pos + stride) & m->mask;
     }
 }
-static __attribute__((noinline)) void $grow($T* m, cx_usize buckets) {
+)";
+        if (ext_only) {
+            return fill(find_src + (inline_put(t) ? put_fn(false) : std::string()), names);
+        }
+        return fill(find_src + lk + R"(__attribute__((noinline)) void $grow($T* m, cx_usize buckets) {
 $growhead    cx_u8* ctrl = cx_table_alloc(buckets, sizeof($S), $xnew);
     cx_usize mask = buckets - 1;
 $growlist    if (m->mask) {
@@ -1889,13 +2917,13 @@ $moveall        cx_table_free(m->ctrl, m->mask + 1, sizeof($S), $xold);
     m->mask = mask;
     m->growth = cx_table_capacity(buckets) - m->len;
 }
-)" + put_fn(false) + (linked ? put_fn(true) : std::string()) + R"(static void $clear($T* m) {
+)" + put_fn(false) + (linked ? put_fn(true) : std::string()) + lk + R"(void $clear($T* m) {
     if (!m->mask) return;
 $dropall    __builtin_memset(m->ctrl, CX_CTRL_EMPTY, m->mask + 1 + CX_GROUP);
     m->len = 0;
     m->growth = cx_table_capacity(m->mask + 1);
 $clearlist}
-static void $reserve($T* m, cx_usize n) {
+)" + lk + R"(void $reserve($T* m, cx_usize n) {
     if (n <= m->growth) return;
     cx_usize b = cx_table_buckets_for(m->len + n);
     if (m->mask && b < m->mask + 1) b = m->mask + 1;
@@ -1918,15 +2946,17 @@ static void $reserve($T* m, cx_usize n) {
         };
     }
 
-    std::string jtable_decls(const Type* t) {
+    std::string jtable_decls(const Type* t, const char* link = "static ") {
         bool map = t->kind == TypeKind::map;
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         std::string s;
-        if (prog_.java_ordered.count(table_key(t))) s += "static int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
-        s += "static cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
+        if (prog_.java_ordered.count(table_key(t))) s += lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
+        s += lk + "cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
              "CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h);\n";
-        s += map ? "static inline void $put($T* m, $K k, $V v);\nstatic inline cx_bool $cia($T* m, $K k, $V v);\n"
-                 : "static inline void $put($T* m, $K k);\n";
-        s += "static inline cx_i32 $take($T* m, $KL k, cx_i32 h);\nstatic void $clear($T* m);\n";
+        s += map ? inl_lk + "void $put($T* m, $K k, $V v);\n" + inl_lk + "cx_bool $cia($T* m, $K k, $V v);\n"
+                 : inl_lk + "void $put($T* m, $K k);\n";
+        s += inl_lk + "cx_i32 $take($T* m, $KL k, cx_i32 h);\n" + lk + "void $clear($T* m);\n";
         return fill(s, jtable_names(t));
     }
 
@@ -1935,7 +2965,9 @@ static void $reserve($T* m, cx_usize n) {
     // of its list, which becomes a tree with its ninth; `cia`, Java's `computeIfAbsent`, adds one
     // at the front. What doesn't depend on the key's type, growing and the trees, is the
     // runtime's, in calx_jtable.c.
-    std::string jtable_bodies(const Type* t) {
+    std::string jtable_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map;
         const Type* k = table_key(t);
         const Type* slot = slot_type(t);
@@ -1963,7 +2995,7 @@ static void $reserve($T* m, cx_usize n) {
             std::string a = slot_key(t, "nd[a].v"), b = slot_key(t, "nd[b].v");
             std::string cmp_ab = text ? "cx_jt_str_order(" + (k->kind == TypeKind::string ? "cx_sv(" + a + "), cx_sv(" + b + ")" : a + ", " + b) + ")"
                                       : compare(k, a, b);
-            order_fn = "static int $order(const void* nodes, cx_i32 a, cx_i32 b) {\n    const $N* nd = (const $N*)nodes;\n    return " +
+            order_fn = lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b) {\n    const $N* nd = (const $N*)nodes;\n    return " +
                        cmp_ab + ";\n}\n";
             std::string kp = key_at("p");
             std::string cmp_kp = text ? "cx_jt_str_order(k, " + (k->kind == TypeKind::string ? "cx_sv(" + kp + ")" : kp) + ")"
@@ -1979,7 +3011,18 @@ static void $reserve($T* m, cx_usize n) {
             {"$replace", replace}, {"$dropboth", drop_both}, {"$dropall", drop_all},
             {"$params", map ? "$K k, $V v" : "$K k"}, {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
         });
-        std::string s = R"($orderfn static cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k) {
+        std::string find_src = R"(CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
+    if (!m->cap) return -1;
+    cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
+    if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
+    for (cx_i32 i = head - 1; i >= 0; i = m->nodes[i].next) {
+        if (m->nodes[i].hash == h && $eqi) return i;
+    }
+    return -1;
+}
+)";
+        if (ext_only) return fill(find_src, names);
+        std::string s = "$orderfn " + lk + R"(cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k) {
     while (p >= 0) {
         cx_i32 ph = m->nodes[p].hash;
         if (ph > h) p = m->tree[p].left;
@@ -1996,16 +3039,7 @@ $orderstep            // The same hash, and keys nothing orders: it could be on 
     }
     return -1;
 }
-CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
-    if (!m->cap) return -1;
-    cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
-    if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
-    for (cx_i32 i = head - 1; i >= 0; i = m->nodes[i].next) {
-        if (m->nodes[i].hash == h && $eqi) return i;
-    }
-    return -1;
-}
-static inline void $put($T* m, $params) {
+)" + find_src + inl_lk + R"(void $put($T* m, $params) {
     cx_i32 h = $hash;
     if (__builtin_expect(!m->cap, 0)) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
@@ -2041,7 +3075,7 @@ $replace            return;
     if (++m->len > m->thr) cx_jt_resize(&m->t, sizeof($N), $ORD);
 }
 )";
-        if (map) s += R"(static inline cx_bool $cia($T* m, $K k, $V v) {
+        if (map) s += inl_lk + R"(cx_bool $cia($T* m, $K k, $V v) {
     cx_i32 h = $hash;
     if (m->len > m->thr || !m->cap) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
@@ -2070,7 +3104,7 @@ $dropboth                return 0;
     return 1;
 }
 )";
-        s += R"(static inline cx_i32 $take($T* m, $KL k, cx_i32 h) {
+        s += inl_lk + R"(cx_i32 $take($T* m, $KL k, cx_i32 h) {
     if (!m->cap) return -1;
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b];
@@ -2094,7 +3128,7 @@ $dropboth                return 0;
     }
     return -1;
 }
-static void $clear($T* m) {
+)" + lk + R"(void $clear($T* m) {
 $dropall    cx_jt_clear(&m->t);
 }
 )";
@@ -2165,14 +3199,16 @@ $dropall    cx_jt_clear(&m->t);
         };
     }
 
-    std::string otable_decls(const Type* t) {
+    std::string otable_decls(const Type* t, const char* link = "static ") {
         bool map = t->kind == TypeKind::map;
-        return fill(std::string("CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n"
-                                "static void $alloc($T* m);\nstatic void $rehash($T* m, cx_u32 nn);\n") +
-                        (map ? "static inline void $put($T* m, $K k, $V v);\n" : "static inline void $put($T* m, $K k);\n") +
-                        "static void $shift($T* m, cx_u32 pos);\nstatic inline cx_bool $take($T* m, $KL k, cx_u32 h, $S* out);\n"
-                        "static void $clear($T* m);\nstatic void $reserve($T* m, cx_usize c);\nstatic void $trim($T* m);\n"
-                        "static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at);\n",
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
+        return fill(std::string("CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n") +
+                        lk + "void $alloc($T* m);\n" + lk + "void $rehash($T* m, cx_u32 nn);\n" +
+                        (map ? inl_lk + "void $put($T* m, $K k, $V v);\n" : inl_lk + "void $put($T* m, $K k);\n") +
+                        lk + "void $shift($T* m, cx_u32 pos);\n" + inl_lk + "cx_bool $take($T* m, $KL k, cx_u32 h, $S* out);\n" +
+                        lk + "void $clear($T* m);\n" + lk + "void $reserve($T* m, cx_usize c);\n" + lk + "void $trim($T* m);\n" +
+                        lk + "cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at);\n",
                     otable_names(t));
     }
 
@@ -2183,7 +3219,9 @@ $dropall    cx_jt_clear(&m->t);
     // fastutil's does, so each key lands where it would in fastutil's table. Integer keys mark
     // empty slots with 0 and keep the key 0 in slot `n`; other keys have a word per slot, which
     // keeps the 30 bits of the hash that place them, so rehashing never hashes a key again.
-    std::string otable_bodies(const Type* t) {
+    std::string otable_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map;
         bool ints = int_keys(t);
         const Type* k = table_key(t);
@@ -2220,12 +3258,12 @@ $dropall    cx_jt_clear(&m->t);
             {"$dropn", drop_at("m->slots[m->n]", "            ")}, {"$dropout", drop_at("out", "        ")},
             {"$droppos", drop_at("m->slots[pos]", "        ")},
         });
-        std::string tail = R"(static void $reserve($T* m, cx_usize c) {
+        std::string tail = lk + R"(void $reserve($T* m, cx_usize c) {
     cx_oh_ready(&m->h);
     cx_u32 need = cx_oh_reserve_size(&m->h, c);
     if (need > m->n) $rehash(m, need);
 }
-static void $trim($T* m) {
+)" + lk + R"(void $trim($T* m) {
     cx_oh_ready(&m->h);
     cx_u32 l = cx_oh_trim_size(&m->h);
     if (l) $rehash(m, l);
@@ -2243,7 +3281,7 @@ static void $trim($T* m) {
         std::string wrap_alloc = "                if (!wtag) {\n                    wtag = (cx_u32*)cx_alloc(count * sizeof(cx_u32));\n"
                                  "                    wkey = ($K*)cx_alloc(count * sizeof($K));\n";
         std::string wrap_free = "    if (wtag) {\n        cx_free(wtag, count * sizeof(cx_u32));\n        cx_free(wkey, count * sizeof($K));\n";
-        std::string rmark_int = R"(static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
+        std::string rmark_int = lk + R"(cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
     if (__builtin_expect(count != m->len, 0)) cx_panic_key_marks(count, m->len, at);
     if (!count) return 0;
     cx_usize* order = (cx_usize*)cx_alloc(count * sizeof(cx_usize));
@@ -2301,7 +3339,7 @@ $dropout    }
     return order;
 }
 )";
-        std::string rmark_other = R"(static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
+        std::string rmark_other = lk + R"(cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
     if (__builtin_expect(count != m->len, 0)) cx_panic_key_marks(count, m->len, at);
     if (!count) return 0;
     cx_usize* order = (cx_usize*)cx_alloc(count * sizeof(cx_usize));
@@ -2363,7 +3401,7 @@ $droppos        m->len--;
         // Taking a key out, then halving a table that's a quarter full.
         std::string shrink = "    if (m->n > m->min_n && m->len < m->max_fill / 4 && m->n > 16) $rehash(m, m->n / 2);\n    return 1;\n}\n";
         if (ints) {
-            return fill(R"(CX_INLINE cx_i64 $find(const $T* m, $K k, cx_u32 h) {
+            std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $K k, cx_u32 h) {
     if (__builtin_expect(k == 0, 0)) return m->zero ? (cx_i64)m->n : -1;
     if (__builtin_expect(!m->slots, 0)) return -1;
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -2372,13 +3410,15 @@ $droppos        m->len--;
         if (c == k) return pos;
     }
 }
-static __attribute__((noinline)) void $alloc($T* m) {
+)";
+            if (ext_only) return fill(find_src, names);
+            return fill(find_src + lk + R"(__attribute__((noinline)) void $alloc($T* m) {
     cx_oh_ready(&m->h);
     cx_usize size = ((cx_usize)m->n + 1) * sizeof($S);
     m->slots = ($S*)cx_alloc(size);
     __builtin_memset(m->slots, 0, size);
 }
-static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
+)" + lk + R"(__attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     cx_u32 mask = nn - 1;
     if (m->slots) {
         $S* old = m->slots;
@@ -2401,7 +3441,7 @@ static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     m->mask = mask;
     m->max_fill = cx_oh_max_fill(nn, m->f);
 }
-static inline void $put($T* m, $params) {
+)" + inl_lk + R"(void $put($T* m, $params) {
     if (__builtin_expect(!m->slots, 0)) $alloc(m);
     cx_u32 pos;
     if (__builtin_expect(k == 0, 0)) {
@@ -2422,7 +3462,7 @@ $replace16                return;
     m->slots[pos] = $new;
     if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
-static void $shift($T* m, cx_u32 pos) {
+)" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
         cx_u32 last = pos;
         pos = (last + 1) & m->mask;
@@ -2439,14 +3479,14 @@ static void $shift($T* m, cx_u32 pos) {
         m->slots[last] = m->slots[pos];
     }
 }
-static inline cx_bool $take($T* m, $K k, cx_u32 h, $S* out) {
+)" + inl_lk + R"(cx_bool $take($T* m, $K k, cx_u32 h, $S* out) {
     cx_i64 i = $find(m, k, h);
     if (i < 0) return 0;
     *out = m->slots[i];
     m->len--;
     if ((cx_u32)i == m->n) m->zero = 0;
     else $shift(m, (cx_u32)i);
-)" + shrink + R"(static void $clear($T* m) {
+)" + shrink + lk + R"(void $clear($T* m) {
     if (!m->len) return;
 $dropall    m->len = 0;
     m->zero = 0;
@@ -2454,7 +3494,7 @@ $dropall    m->len = 0;
 }
 )" + rmark_int + tail, names);
         }
-        return fill(R"(CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
+        std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
     if (__builtin_expect(!m->slots, 0)) return -1;
     cx_u32 tag = cx_oh_tag(h);
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -2463,7 +3503,9 @@ $dropall    m->len = 0;
         if (c == tag && $eqlook) return pos;
     }
 }
-static __attribute__((noinline)) void $alloc($T* m) {
+)";
+        if (ext_only) return fill(find_src, names);
+        return fill(find_src + lk + R"(__attribute__((noinline)) void $alloc($T* m) {
     cx_oh_ready(&m->h);
     cx_usize size = ((cx_usize)m->n + 1) * sizeof($S);
     m->slots = ($S*)cx_alloc(size);
@@ -2471,7 +3513,7 @@ static __attribute__((noinline)) void $alloc($T* m) {
     m->hash = (cx_u32*)cx_alloc((cx_usize)m->n * sizeof(cx_u32));
     __builtin_memset(m->hash, 0, (cx_usize)m->n * sizeof(cx_u32));
 }
-static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
+)" + lk + R"(__attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     cx_u32 mask = nn - 1;
     if (m->slots) {
         $S* old = m->slots;
@@ -2499,7 +3541,7 @@ static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     m->mask = mask;
     m->max_fill = cx_oh_max_fill(nn, m->f);
 }
-static inline void $put($T* m, $params) {
+)" + inl_lk + R"(void $put($T* m, $params) {
     if (__builtin_expect(!m->slots, 0)) $alloc(m);
     cx_u32 h = $mixk, tag = cx_oh_tag(h), pos;
     for (pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -2513,7 +3555,7 @@ $replace16                return;
     m->slots[pos] = $new;
     if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
-static void $shift($T* m, cx_u32 pos) {
+)" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
         cx_u32 last = pos, c;
         pos = (last + 1) & m->mask;
@@ -2531,13 +3573,13 @@ static void $shift($T* m, cx_u32 pos) {
         m->slots[last] = m->slots[pos];
     }
 }
-static inline cx_bool $take($T* m, $KL k, cx_u32 h, $S* out) {
+)" + inl_lk + R"(cx_bool $take($T* m, $KL k, cx_u32 h, $S* out) {
     cx_i64 i = $find(m, k, h);
     if (i < 0) return 0;
     *out = m->slots[i];
     m->len--;
     $shift(m, (cx_u32)i);
-)" + shrink + R"(static void $clear($T* m) {
+)" + shrink + lk + R"(void $clear($T* m) {
     if (!m->len) return;
 $dropall    m->len = 0;
     __builtin_memset(m->hash, 0, (cx_usize)m->n * sizeof(cx_u32));
@@ -2915,10 +3957,12 @@ $dropall    m->len = 0;
 
     std::string drop_fn(const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_drop(t);
         return "cx_drop_" + part(t);
     }
     std::string copy_fn(const Type* t) const {
         (void)ctype(t);
+        if (uses_) uses_->add_copy(t);
         return "cx_copy_" + part(t);
     }
     std::string show_fn(const Type* t) const {
@@ -3261,21 +4305,24 @@ $dropall    m->len = 0;
     // bytes, which the assembler reads with `.incbin`, as clang 18 has no `#embed`. Its size and
     // time are in the assembly, so its text, and the object and ThinLTO's code cached for it,
     // change when the file does.
-    static CFile embed_c(const Item* c) {
-        std::string name(c->c_name), path(c->embed_file), size = std::to_string(c->embed_size);
-        std::string stamp = "# " + path + ": " + size + " bytes, modified " + std::to_string(c->embed_time) + "\\n";
-        std::string s = "// Generated by calx. Do not edit.\n// The bytes of " + path + ", for `embed`.\n#ifdef _WIN32\n";
-        s += "__asm__(\".section .rdata$" + name + ",\\\"dr\\\",discard," + name + "\\n.p2align 4\\n.globl " + name + "\\n" + stamp +
-             name + ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#elif defined(__APPLE__)\n";
-        // Mach-O names C's symbols with a `_` before them, and has no `#` comments on Arm64, so the
-        // size and time are local symbols there (CLX-279).
-        s += "__asm__(\".section __TEXT,__const\\n.p2align 4\\n.globl _" + name + "\\n.private_extern _" + name + "\\n.set L" + name +
-             "_bytes, " + size + "\\n.set L" + name + "_time, " + std::to_string(c->embed_time) + "\\n_" + name +
-             ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#else\n";
-        s += "__asm__(\".pushsection .rodata." + name + ",\\\"a\\\",@progbits\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name +
-             "\\n.type " + name + ",@object\\n" + stamp + name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " +
-             size + "\\n.popsection\\n\");\n#endif\n";
-        return {"embed_" + name + ".c", s};
+    static CFile embed_group_c(const std::string& mod_prefix, const std::vector<const Item*>& cs) {
+        std::string s = "// Generated by calx (embed). Do not edit.\n";
+        for (const Item* c : cs) {
+            std::string name(c->c_name), path(c->embed_file), size = std::to_string(c->embed_size);
+            std::string stamp = "# " + path + ": " + size + " bytes, modified " + std::to_string(c->embed_time) + "\\n";
+            s += "// The bytes of " + path + ", for `embed`.\n#ifdef _WIN32\n";
+            s += "__asm__(\".section .rdata$" + name + ",\\\"dr\\\",discard," + name + "\\n.p2align 4\\n.globl " + name + "\\n" + stamp +
+                 name + ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#elif defined(__APPLE__)\n";
+            // Mach-O names C's symbols with a `_` before them, and has no `#` comments on Arm64, so the
+            // size and time are local symbols there (CLX-279).
+            s += "__asm__(\".section __TEXT,__const\\n.p2align 4\\n.globl _" + name + "\\n.private_extern _" + name + "\\n.set L" + name +
+                 "_bytes, " + size + "\\n.set L" + name + "_time, " + std::to_string(c->embed_time) + "\\n_" + name +
+                 ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#else\n";
+            s += "__asm__(\".pushsection .rodata." + name + ",\\\"a\\\",@progbits\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name +
+                 "\\n.type " + name + ",@object\\n" + stamp + name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " +
+                 size + "\\n.popsection\\n\");\n#endif\n";
+        }
+        return {"embed_" + mod_prefix + ".c", s};
     }
 
     // A constant's value as a C initializer: an array is its elements in braces, as the struct
@@ -3347,6 +4394,25 @@ $dropall    m->len = 0;
         return ctype(t);
     }
 
+    std::string extern_signature(const Item* f) const {
+        std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
+                        ctype(f->result_type) + " " + std::string(f->c_name) + "(";
+        bool env = f->is_closure && !f->plain;
+        if (env) s += "const void* const*" + std::string(f->params.empty() ? "" : ", ");
+        if (f->params.empty() && !env) s += "void";
+        for (std::size_t i = 0; i < f->params.size(); i++) {
+            const Local* l = f->params[i].local;
+            if (i) s += ", ";
+            if (l->is_view) s += (l->mode == ParamMode::mut ? "" : "const ") + ctype(l->type) + "* restrict";
+            else s += ctype(l->type);
+        }
+        if (f->track_caller) {
+            if (f->params.empty()) s.resize(s.size() - 4);  // no `void`
+            s += std::string(f->params.empty() ? "" : ", ") + "const char*";
+        }
+        return s + ")";
+    }
+
     std::string signature(const Item* f) {
         // `-> never` (CLX-153): clang then knows that code after a call isn't reached.
         std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
@@ -3376,32 +4442,38 @@ $dropall    m->len = 0;
 
     // --- output ------------------------------------------------------------------------------
 
+    void emit_line_directive_if_needed() {
+        if (!opt_.line_directives || want_file_ == kNoFile) return;
+        if (emitted_file_ == want_file_ && emitted_line_ == want_line_) return;
+        if (emitted_file_ != want_file_) {
+            out_ += "#line " + std::to_string(want_line_) + " " + c_string_literal(abs_path(want_file_)) + "\n";
+        } else {
+            out_ += "#line " + std::to_string(want_line_) + "\n";
+        }
+        emitted_file_ = want_file_;
+        emitted_line_ = want_line_;
+    }
+
     void line(const std::string& s) {
+        emit_line_directive_if_needed();
         out_.append(static_cast<std::size_t>(indent_) * 4, ' ');
         out_ += s;
         out_ += '\n';
-        // `#line N` names only the line after it, so each C line is followed by it again, and a
-        // statement of several C lines, or one with a temporary declared before it, is all on N.
-        out_ += last_directive_;
+        if (emitted_line_ != 0) {
+            if (s.find('\n') == std::string::npos) emitted_line_++;
+            else emitted_line_ = 0;  // multi-line captured snippet may have moved C's line counter
+        }
     }
 
-    // `#line`. A function's first one names its file, and the rest in that file give just the
-    // line, which keeps the C small. Text can be emitted out of order, so once any directive
-    // names another file, every later one names its file again.
+    // `#line`. Records the desired Calx source line; emitted lazily before the next C line only
+    // when C's natural line counter wouldn't already land on it.
     void directive(Span s) {
         if (!opt_.line_directives) return;
         auto [ln, col] = sources_.file(s.file).position(s.begin);
         (void)col;
-        if (s.file == line_file_ && !line_files_mixed_) {
-            last_directive_ = "#line " + std::to_string(ln) + "\n";
-            out_ += last_directive_;
-            return;
-        }
-        if (line_file_ != kNoFile && s.file != line_file_) line_files_mixed_ = true;
-        line_file_ = s.file;
-        std::string named = "#line " + std::to_string(ln) + " " + c_string_literal(abs_path(s.file)) + "\n";
-        last_directive_ = line_files_mixed_ ? named : "#line " + std::to_string(ln) + "\n";
-        out_ += named;
+        if (want_file_ != kNoFile && s.file != want_file_) line_files_mixed_ = true;
+        want_file_ = s.file;
+        want_line_ = ln;
     }
 
     const std::string& abs_path(std::uint32_t file) {
@@ -3438,7 +4510,9 @@ $dropall    m->len = 0;
     std::string capture(const std::function<void()>& body) {
         std::string saved;
         saved.swap(out_);
+        emitted_line_ = 0;
         body();
+        emitted_line_ = 0;
         saved.swap(out_);
         return saved;
     }
@@ -3454,14 +4528,18 @@ $dropall    m->len = 0;
         hidden_names_.clear();
         helpers_.clear();
         out_.clear();
-        line_file_ = kNoFile;
+        emitted_file_ = kNoFile;
+        emitted_line_ = 0;
+        want_file_ = kNoFile;
+        want_line_ = 0;
         line_files_mixed_ = false;
-        last_directive_.clear();
         directive(f->name_span);
+        emit_line_directive_if_needed();
         // Copied out rather than swapped, so `out_` keeps the room the biggest function so far
         // needed, and each function's text is one allocation of its size (CLX-240).
         o.directive = out_;
         out_.clear();
+        if (emitted_line_ != 0) emitted_line_++;  // signature + ` {\n` is one C line
         uses_ = &o.sig_uses;
         o.sig = signature(f);
         uses_ = &o.uses;
@@ -3480,21 +4558,26 @@ $dropall    m->len = 0;
         copies_.clear();
         copying_ = false;
         loop_depth_ = 0;
+        std::string views_line;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
             std::vector<std::string> paths = copied(f, p.local);
             if (paths.empty()) {
-                line("CX_VIEW(" + local_name(p.local) + ");");
+                if (!views_line.empty()) views_line += ' ';
+                views_line += "CX_VIEW(" + local_name(p.local) + ");";
                 continue;
+            }
+            if (!views_line.empty()) {
+                line(views_line);
+                views_line.clear();
             }
             // The view's name points at the caller's value, and at the copy while a loop runs
             // (CLX-162).
             std::string v = local_name(p.local), t = ctype(p.local->type);
-            line("CX_VIEW(cx_in_" + v + ");");
-            line(t + " cx_cp_" + v + ";");
-            line(t + "* " + v + " = cx_in_" + v + ";");
+            line("CX_VIEW(cx_in_" + v + "); " + t + " cx_cp_" + v + "; " + t + "* " + v + " = cx_in_" + v + ";");
             copies_.push_back({p.local, v, std::move(paths)});
         }
+        if (!views_line.empty()) line(views_line);
         // A closure's captures, as pointers to the code around it's locals (CLX-98). Those it
         // changes, passed to an `FnMut` bound, are pointers to values it can write (CLX-161): no
         // other argument of the call can reach them (D48), so they're `restrict` too.
@@ -3852,6 +4935,8 @@ $dropall    m->len = 0;
     // from nothing every time (CLX-240).
     void full(const std::function<void()>& body) {
         frames_.emplace_back();
+        std::uint32_t saved_want_file = want_file_;
+        std::uint32_t saved_want_line = want_line_;
         std::size_t at = out_.size();
         body();
         Frame f = std::move(frames_.back());
@@ -3860,6 +4945,12 @@ $dropall    m->len = 0;
         std::string decls = capture([&] {
             for (const auto& [name, t] : f.temps) line(ctype(t) + " " + name + " = " + zero(t) + ";");
         });
+        // Inserting temp declarations before `body()` shifts C's line counter down, so restore
+        // `body()`'s source line if `body()` didn't already begin with its own `#line`.
+        if (opt_.line_directives && saved_want_file != kNoFile &&
+            (out_.size() <= at || out_.compare(at, 6, "#line ") != 0)) {
+            decls += "#line " + std::to_string(saved_want_line) + "\n";
+        }
         out_.insert(at, decls);
         for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
     }
@@ -4312,6 +5403,7 @@ $dropall    m->len = 0;
                 indent_++;
                 bins = true;
             } else if (is_table(at) && at->table == TableKind::sorted) {
+                if (uses_) uses_->add_table(at);
                 // In key order, along the leaves, from where a range starts and until it ends (D112).
                 std::string lf = sorted_leaf(at), l = tmp(), from = tmp(), lo = tmp(), hi = tmp();
                 Expr* r = s->range_of;
@@ -4362,6 +5454,7 @@ $dropall    m->len = 0;
                 line("cx_usize " + i + " = " + g + " + (cx_usize)__builtin_ctz(" + bits + ");");
                 bins = true;
             } else if (at->kind == TypeKind::slot_map) {
+                if (uses_) uses_->add_slots(at);
                 // Slot by slot, past the free ones, whose generations are even (CLX-69).
                 elem_at = arr + "->ptr[" + i + "].v";
                 line("for (cx_usize " + i + " = 0; " + i + " < " + arr + "->len; " + i + "++) {");
@@ -4466,6 +5559,7 @@ $dropall    m->len = 0;
         // values, by slot or by Java's bin, as the table has them (CLX-71). An iteration with a free
         // slot or an empty bin does nothing.
         bool slots = elements && it->type->kind == TypeKind::slot_map;
+        if (slots && uses_) uses_->add_slots(it->type);
         bool table = elements && is_table(it->type);
         std::string at_type = !elements ? std::string()
                               : slots   ? "struct " + ctype(it->type) + "_slot"
@@ -4498,12 +5592,16 @@ $dropall    m->len = 0;
         std::vector<Frame> outer_frames = std::move(frames_);
         frames_.clear();
         int outer_indent = indent_;
-        std::uint32_t outer_file = line_file_;
+        std::uint32_t outer_emitted_file = emitted_file_;
+        std::uint32_t outer_emitted_line = emitted_line_;
+        std::uint32_t outer_want_file = want_file_;
+        std::uint32_t outer_want_line = want_line_;
         bool outer_mixed = line_files_mixed_;
-        std::string outer_directive = std::move(last_directive_);
-        line_file_ = kNoFile;
+        emitted_file_ = kNoFile;
+        emitted_line_ = 0;
+        want_file_ = kNoFile;
+        want_line_ = 0;
         line_files_mixed_ = false;
-        last_directive_.clear();
         bool outer_par = in_par_body_;
         in_par_body_ = true;
         std::string fn_text = capture([&] {
@@ -4583,9 +5681,11 @@ $dropall    m->len = 0;
         helpers_ += fn_text + "\n";
         frames_ = std::move(outer_frames);
         indent_ = outer_indent;
-        line_file_ = outer_file;
+        emitted_file_ = outer_emitted_file;
+        emitted_line_ = outer_emitted_line;
+        want_file_ = outer_want_file;
+        want_line_ = outer_want_line;
         line_files_mixed_ = outer_mixed;
-        last_directive_ = std::move(outer_directive);
 
         std::string inits;
         for (const Cap& cap : caps) {
@@ -5347,6 +6447,8 @@ $dropall    m->len = 0;
     // The table for the value `e`, which becomes a `dyn`, noted for its function's file.
     const DynTable& dyn_table(Expr* e) {
         auto key = std::make_pair(static_cast<const Type*>(e->to_dyn), static_cast<const Type*>(e->type));
+        std::unique_lock<std::mutex> lock(dyn_mu_, std::defer_lock);
+        if (parallel_) lock.lock();
         std::unique_ptr<DynTable>& d = dyn_tables_[key];
         if (!d) {
             d = std::make_unique<DynTable>();
@@ -5357,13 +6459,15 @@ $dropall    m->len = 0;
             d->name = name;
             for (int i = 2; !dyn_names_.insert(d->name).second; i++) d->name = name + "_" + std::to_string(i);
         }
+        const DynTable* ptr = d.get();
+        if (parallel_) lock.unlock();
         (void)ctype(e->type);
         (void)ctype(e->to_dyn);
         if (uses_) {
-            uses_->add_dyn(d.get());
-            for (Item* f : d->fns) uses_->add_fn(f);
+            uses_->add_dyn(ptr);
+            for (Item* f : ptr->fns) uses_->add_fn(f);
         }
-        return *d;
+        return *ptr;
     }
 
     // `e` as a `dyn` that owns it: the value, moved to the heap, and its type's table.
@@ -5600,6 +6704,7 @@ $dropall    m->len = 0;
     std::string find_pointer(Expr* e) {
         Type* at = e->lhs->type;
         if (at->kind == TypeKind::slot_map) {
+            if (uses_) uses_->add_slots(at);
             std::string b = tmp();
             return "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_find(" + b + ", " +
                    value(e->rhs, e->rhs->type) + "); })";
@@ -5608,7 +6713,10 @@ $dropall    m->len = 0;
         std::string b = tmp(), k = tmp(), i = tmp();
         std::string head = "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k +
                            " = " + lookup_value(e->rhs, at) + "; ";
-        if (at->table == TableKind::sorted) return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
+        if (at->table == TableKind::sorted) {
+            if (uses_) uses_->add_table(at);
+            return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
+        }
         std::string found = table_fn("find", at) + "(" + b + ", " + k + ", " + lookup_hash(at, k) + ")";
         if (at->table == TableKind::fastutil) {
             return head + "cx_i64 " + i + " = " + found + "; " + i + " < 0 ? (" + vp + ")0 : (" + vp + ")&" + b + "->slots[" + i + "].f1; })";
@@ -5631,12 +6739,14 @@ $dropall    m->len = 0;
 
     std::string place_or_value(Expr* e) {
         if (e->kind == ExprKind::field) {
+            if (uses_) uses_->add_type(e->lhs->type);
             std::string base = is_place(e->lhs) ? place(e->lhs) : "(" + expr(e->lhs) + ")";
             return base + member(e->lhs->type, e->field_index);
         }
         // index
         Type* at = e->lhs->type;
         if (at->kind == TypeKind::map && at->table == TableKind::sorted) {
+            if (uses_) uses_->add_table(at);
             std::string b = tmp(), k = tmp(), v = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
                    lookup_value(e->rhs, at) + "; " + ctype(at->elem) + "* " + v + " = " + ctype(at) + "_at(" + b + ", " + k +
@@ -5665,6 +6775,7 @@ $dropall    m->len = 0;
                    location(e->rhs->span) + "); &" + own_slot(at, b + "->", i) + ".f1; }))";
         }
         if (at->kind == TypeKind::slot_map) {
+            if (uses_) uses_->add_slots(at);
             // The map is found first, then the handle. A handle whose value was removed panics.
             std::string b = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_at(" + b + ", " +
@@ -5679,12 +6790,14 @@ $dropall    m->len = 0;
                    "->cap ? " + i + " - " + b + "->cap : " + i + "]; }))";
         }
         if (e->box_value) {
+            if (uses_) uses_->add_type(at);
             // A box's one value, which is always there.
             if (is_place(e->lhs) && !place_has_effects(e->lhs)) return place(e->lhs) + ".ptr[0]";
             std::string b = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; &" + b + "->ptr[0]; }))";
         }
         if (at->kind == TypeKind::list) {
+            if (uses_) uses_->add_type(at);
             std::string loc = location(e->rhs->span);
             if (is_place(e->lhs) && !place_has_effects(e->lhs) && !effects(e->rhs)) {
                 std::string b = place(e->lhs);
@@ -6037,9 +7150,12 @@ $dropall    m->len = 0;
                         call_given(ft, fv, {a("cx_sb")}) + "; " + less(kt, "cx_ka", "cx_kb") + "; })";
         }
         if (uses_) uses_->add_sort_by(key);
-        sort_by_bodies_[key] = "#define CX_SORT_STABLE\n#define CX_SORT_ENV\n#define CX_SORT_T " + ctype(et) + "\n#define CX_SORT_NAME " +
-                               name + "\n#define CX_SORT_LESS(cx_sa, cx_sb) " + less_text + "\n#define CX_SORT_STATIC\n" +
-                               no_debug("#include \"calx_sort.h\"\n");
+        std::string body = "#define CX_SORT_STABLE\n#define CX_SORT_ENV\n#define CX_SORT_T " + ctype(et) + "\n#define CX_SORT_NAME " +
+                           name + "\n#define CX_SORT_LESS(cx_sa, cx_sb) " + less_text + "\n#define CX_SORT_STATIC\n" +
+                           no_debug("#include \"calx_sort.h\"\n");
+        std::unique_lock<std::mutex> lock(sort_by_mu_, std::defer_lock);
+        if (parallel_) lock.lock();
+        sort_by_bodies_[key] = std::move(body);
         return name;
     }
 
@@ -6831,6 +7947,85 @@ $dropall    m->len = 0;
 
     // `[a, b]` and `[x; n]` as a list. The elements are worked out in order, straight into the
     // memory the list owns.
+    // Returns a C compile-time constant initializer for `e` of exact type `want`, or false if `e`
+    // needs runtime evaluation. Used to lower large constant list literals to `static const` + memcpy.
+    bool const_list_elem(Expr* e, Type* want, std::string& out) {
+        if (!e || !want || e->type != want) return false;
+        if (e->has_bits) {
+            out = is_float(want) ? float_const(want, e->const_bits) : int_const(want, e->const_bits);
+            return true;
+        }
+        switch (e->kind) {
+            case ExprKind::string_lit: {
+                if (!e->interpolations.empty()) return false;
+                std::string txt = literal_text(e);
+                if (want->kind == TypeKind::string) {
+                    out = "{(cx_u8*)" + c_string_literal(txt) + ", " + std::to_string(txt.size()) + ", 0}";
+                    return true;
+                }
+                if (want->kind == TypeKind::str) {
+                    out = "{(const cx_u8*)" + c_string_literal(txt) + ", " + std::to_string(txt.size()) + "}";
+                    return true;
+                }
+                return false;
+            }
+            case ExprKind::none_lit:
+                if (uses_) uses_->add_type(want);
+                out = "{0}";
+                return true;
+            case ExprKind::call: {
+                if (e->call != CallKind::some || want->kind != TypeKind::optional || e->args.size() != 1) return false;
+                std::string inner;
+                if (!const_list_elem(e->args[0].value, want->elem, inner)) return false;
+                if (uses_) uses_->add_type(want);
+                out = "{ .v = " + inner + ", .has = 1 }";
+                return true;
+            }
+            case ExprKind::tuple: {
+                if (want->kind != TypeKind::tuple || e->elems.size() != want->elems.size() || e->elems.empty()) return false;
+                std::string s = "{";
+                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                    std::string el;
+                    if (!const_list_elem(e->elems[i], want->elems[i], el)) return false;
+                    if (i) s += ", ";
+                    s += el;
+                }
+                out = s + "}";
+                return true;
+            }
+            case ExprKind::array_lit: {
+                if (want->kind != TypeKind::array || e->repeat || e->elems.size() != want->length) return false;
+                std::string s = "{{";
+                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                    std::string el;
+                    if (!const_list_elem(e->elems[i], want->elem, el)) return false;
+                    if (i) s += ", ";
+                    s += el;
+                }
+                out = s + "}}";
+                return true;
+            }
+            case ExprKind::struct_lit: {
+                if (e->ref == Ref::variant || want->kind != TypeKind::struct_ || !want->item) return false;
+                Item* st = want->item;
+                if (e->elems.size() != st->fields.size()) return false;
+                std::string s = "{";
+                for (std::size_t i = 0; i < st->fields.size(); i++) {
+                    Expr* fv = e->elems[i] ? e->elems[i] : st->fields[i].default_value;
+                    std::string el;
+                    if (!const_list_elem(fv, st->fields[i].resolved, el)) return false;
+                    if (i) s += ", ";
+                    s += "." + ident(st->fields[i].name) + " = " + el;
+                }
+                if (uses_) uses_->add_type(want);
+                out = s + "}";
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
     std::string list_literal(Expr* e) {
         Type* t = e->type;
         std::string l = ctype(t), el = ctype(t->elem);
@@ -6847,6 +8042,33 @@ $dropall    m->len = 0;
             return "({ char* " + b + " = (char*)cx_alloc(" + SHARED_HEAD + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
                    "* " + p + " = (" + el + "*)(" + b + " + " + SHARED_HEAD + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
                    l + "){ " + p + ", 1, 1 }; })";
+        }
+        // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
+        // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
+        if (t->kind == TypeKind::list && e->elems.size() >= 16) {
+            std::vector<std::string> items;
+            items.reserve(e->elems.size());
+            bool all_const = true;
+            for (Expr* x : e->elems) {
+                std::string cv;
+                if (!const_list_elem(x, t->elem, cv)) {
+                    all_const = false;
+                    break;
+                }
+                items.push_back(std::move(cv));
+            }
+            if (all_const) {
+                if (uses_) uses_->add_type(t->elem);
+                std::string arr = tmp(), p = tmp(), n = std::to_string(e->elems.size());
+                std::string s = "({ static const " + el + " " + arr + "[" + n + "] = {\n";
+                for (std::size_t k = 0; k < items.size(); k++) {
+                    if (k) s += (k % 8 == 0) ? ",\n" : ", ";
+                    s += items[k];
+                }
+                s += "\n}; " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + arr + ")); __builtin_memcpy(" + p + ", " + arr +
+                     ", sizeof(" + arr + ")); (" + l + "){ " + p + ", " + n + ", " + n + " }; })";
+                return s;
+            }
         }
         std::string p = tmp(), n = std::to_string(e->elems.size());
         std::string s = "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
@@ -7702,10 +8924,53 @@ $dropall    m->len = 0;
         return "0";
     }
 
+    struct SharedEmit {
+        std::unordered_map<std::uint32_t, std::string> abs_paths;
+        std::unordered_map<const Item*, FnOut> fns;
+        std::unordered_map<const Item*, ConstOut> consts;
+        std::unordered_set<const Type*> shared_glue[gk_count];
+        std::unordered_map<const void*, std::string> sort_by_bodies;
+        std::mutex sort_by_mu;
+        std::unordered_map<const Type*, std::string> compound_names;
+        std::unordered_set<std::string> compound_used;
+        std::map<std::pair<const Type*, const Type*>, std::unique_ptr<DynTable>> dyn_tables;
+        std::unordered_set<std::string> dyn_names;
+        std::mutex dyn_mu;
+        bool parallel = false;
+    };
+
+    Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt,
+            std::unique_ptr<SharedEmit> owned)
+        : Emitter(prog, sources, names, opt, *owned) {
+        owned_shared_ = std::move(owned);
+    }
+
+    Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt,
+            SharedEmit& shared)
+        : prog_(prog),
+          sources_(sources),
+          names_(names),
+          opt_(opt),
+          shared_(&shared),
+          abs_paths_(shared.abs_paths),
+          fns_(shared.fns),
+          consts_(shared.consts),
+          shared_glue_(shared.shared_glue),
+          sort_by_bodies_(shared.sort_by_bodies),
+          sort_by_mu_(shared.sort_by_mu),
+          compound_names_(shared.compound_names),
+          compound_used_(shared.compound_used),
+          dyn_tables_(shared.dyn_tables),
+          dyn_names_(shared.dyn_names),
+          dyn_mu_(shared.dyn_mu),
+          parallel_(shared.parallel) {}
+
     const Program& prog_;
     const Sources& sources_;
     const Names& names_;
     EmitOptions opt_;
+    std::unique_ptr<SharedEmit> owned_shared_;
+    SharedEmit* shared_;
     std::string out_;
     int indent_ = 0;
     std::uint32_t tmp_ = 0;
@@ -7720,40 +8985,53 @@ $dropall    m->len = 0;
     std::vector<Copy> copies_;  // the function's copied `mut` views, copied around each outer loop
     bool copying_ = false;      // emitting a loop that works on the copies, which are written back as it ends
     int loop_depth_ = 0;        // the loops around what's being emitted
-    std::unordered_map<std::uint32_t, std::string> abs_paths_;
-    std::unordered_map<const Item*, FnOut> fns_;
-    std::unordered_map<const Item*, ConstOut> consts_;
+    std::unordered_map<std::uint32_t, std::string>& abs_paths_;
+    std::unordered_map<const Item*, FnOut>& fns_;
+    std::unordered_map<const Item*, ConstOut>& consts_;
     Uses* uses_ = nullptr;  // where ctype and the rest note what's named, while emitting one function
-    std::unordered_set<const Type*> printed_;  // the enums whose names the file being written prints
-    std::unordered_set<const Type*> equated_;  // the types it compares with a function of their own
+    std::unordered_set<const Type*> printed_;     // the enums whose names the file being written prints
+    std::unordered_set<const Type*> dropped_;     // the owning types the file being written drops
+    std::unordered_set<const Type*> copied_;      // the owning types the file being written copies
+    std::unordered_set<const Type*> tables_used_; // the map/set types whose table functions are called
+    std::unordered_set<const Type*> heaps_used_;  // the heap types whose functions are called
+    std::unordered_set<const Type*> slots_used_;  // the slot_map types whose functions are called
+    std::unordered_set<const Type*> equated_;     // the types it compares with a function of their own
     std::unordered_set<const Type*> shown_;    // the types it prints with a function of their own
     std::unordered_set<const Type*> hashed_;   // the types its maps and sets hash with a function of their own
     std::unordered_set<const Type*> compared_; // the types it orders with a function of their own
+    std::unordered_set<const Type*> (&shared_glue_)[gk_count];    // glue emitted once in shared units
+    std::unordered_set<const Type*> own_glue_set_[gk_count];   // shared glue owned by the file being written
     std::vector<const Type*> sorted_;          // the element types of the lists it sorts
     std::vector<const void*> sort_bys_;        // the closures and function types its `sort_by` calls use
-    std::unordered_map<const void*, std::string> sort_by_bodies_;  // and their sorts, by `sort_by_fn`
-    mutable std::unordered_map<const Type*, std::string> compound_names_;
+    std::unordered_map<const void*, std::string>& sort_by_bodies_;  // and their sorts, by `sort_by_fn`
+    std::mutex& sort_by_mu_;
+    std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
-    std::uint32_t line_file_ = kNoFile;  // the file the function's `#line` directives are in
+    std::uint32_t emitted_file_ = kNoFile;
+    std::uint32_t emitted_line_ = 0;
+    std::uint32_t want_file_ = kNoFile;
+    std::uint32_t want_line_ = 0;
     bool line_files_mixed_ = false;
-    std::string last_directive_;  // the last `#line`, which `line` repeats after each C line
     std::vector<Frame> frames_;                                 // the statements being emitted, innermost last
     std::unordered_map<std::uint32_t, std::size_t> loop_frames_;  // a loop's id: how many frames are outside it
     std::pair<const Expr*, std::string> stack_parts_;           // a `let`'s split and the buffer for its parts (CLX-314)
-    mutable std::unordered_set<std::string> compound_used_;
-    std::map<std::pair<const Type*, const Type*>, std::unique_ptr<DynTable>> dyn_tables_;  // by `dyn` and type
-    std::unordered_set<std::string> dyn_names_;
+    std::unordered_set<std::string>& compound_used_;
+    std::map<std::pair<const Type*, const Type*>, std::unique_ptr<DynTable>>& dyn_tables_;  // by `dyn` and type
+    std::unordered_set<std::string>& dyn_names_;
+    std::mutex& dyn_mu_;
+    bool& parallel_;
     mutable std::unordered_map<const Local*, std::vector<std::string>> copied_memo_;  // `copied`'s answers
 };
 
 }  // namespace
 
-std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options) {
+std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
+                          IncrementalEmit* incr) {
     Emitter e(program, sources, names, options);
-    return e.run();
+    return e.run(incr);
 }
 
 namespace {

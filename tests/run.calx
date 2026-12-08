@@ -223,8 +223,10 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
     let lines = source.lines()
     var starts: List<(usize, String)> = []
     for i in 0..lines.len() {
-        if let c = p.file.captures(lines[i]) {
-            starts.push((i, c.get(1) ?? String()))
+        if lines[i].contains("//") {
+            if let c = p.file.captures(lines[i]) {
+                starts.push((i, c.get(1) ?? String()))
+            }
         }
     }
     for k in 0..starts.len() {
@@ -240,6 +242,9 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
         t.files.push((starts[k].1.copy(), text))
     }
     for i in 0..lines.len() {
+        if not lines[i].contains("//") {
+            continue
+        }
         if let c = p.expect.captures(lines[i]) {
             let kind = c.get(1) ?? String()
             let raw = c.get(2) ?? String()
@@ -568,15 +573,17 @@ fn main() {
                 check.push(source.copy())
                 job.main_cmd = cmds.len()
                 cmds.push(calx_cmd(calx.copy(), root.copy(), check))
-                var json_words: List<String> = ["check"]
-                json_words.extend(lib_flag)
-                json_words.push("--json")
-                json_words.push("--stdin")
-                json_words.push(source.copy())
-                // The main file's text, as an editor would send it, from what was read already.
-                let text = if t.files.is_empty() { t.source.copy() } else { t.files[0].1.copy() }
-                job.json_cmd = cmds.len()
-                cmds.push(calx_cmd(calx.copy(), root.copy(), json_words).input(text.to_bytes()))
+                if not t.errors.is_empty() {
+                    var json_words: List<String> = ["check"]
+                    json_words.extend(lib_flag)
+                    json_words.push("--json")
+                    json_words.push("--stdin")
+                    json_words.push(source.copy())
+                    // The main file's text, as an editor would send it, from what was read already.
+                    let text = if t.files.is_empty() { t.source.copy() } else { t.files[0].1.copy() }
+                    job.json_cmd = cmds.len()
+                    cmds.push(calx_cmd(calx.copy(), root.copy(), json_words).input(text.to_bytes()))
+                }
             } else {
                 for name in t.libs {
                     let lib_source = path.join(path.parent_dir(source.copy()) ?? String("."), name.copy())

@@ -175,6 +175,7 @@ public:
         } else if (!run_attributes(request, answer)) {
             return false;
         }
+        if (opt_.answer_file) *opt_.answer_file = saved;
         return apply(answer);
     }
 
@@ -901,6 +902,7 @@ private:
             std::size_t next = output.find(mark, at);
             std::string printed = output.substr(at, next == std::string::npos ? std::string::npos : next - at);
             if (!printed.empty()) {
+                if (opt_.printed) *opt_.printed = true;
                 const Use& u = uses_[i < uses_.size() ? i : uses_.size() - 1];
                 const SourceFile& f = sources_.file(u.attr->span.file);
                 term::quiet();
@@ -1005,7 +1007,35 @@ private:
                 for (Item* m : it->members) m->generated = true;
                 if (it->kind == ItemKind::import && !keep_import(u.module, into, it)) continue;
                 into.push_back(it);
+                if (opt_.generated_by_module) {
+                    std::string& gbuf = (*opt_.generated_by_module)[u.module];
+                    if (it->kind == ItemKind::import) {
+                        gbuf += "import " + dotted(it->import_path.parts);
+                        if (!it->import_names.empty()) {
+                            gbuf += ".{";
+                            for (std::size_t ni = 0; ni < it->import_names.size(); ni++) {
+                                if (ni) gbuf += ", ";
+                                gbuf += text(it->import_names[ni].name);
+                                if (it->import_names[ni].alias) {
+                                    gbuf += " as ";
+                                    gbuf += text(it->import_names[ni].alias);
+                                }
+                            }
+                            gbuf += "}";
+                        } else if (it->import_alias) {
+                            gbuf += " as ";
+                            gbuf += text(it->import_alias);
+                        }
+                        gbuf += "\n";
+                    } else if (it->span.begin < it->span.end && it->span.end <= code.size()) {
+                        gbuf.append(code.data() + it->span.begin, it->span.end - it->span.begin);
+                        if (!gbuf.empty() && gbuf.back() != '\n') gbuf += '\n';
+                    }
+                }
             }
+        }
+        if (opt_.closure_modules) {
+            for (Module* m : closure_) opt_.closure_modules->insert(m);
         }
         for (Module* m : order) loader_.add_items(m, added[m]);
         return !ctx_.diags.has_errors();

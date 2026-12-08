@@ -1,7 +1,10 @@
 #include "moves.h"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -49,10 +52,10 @@ public:
         closure_ = f->is_closure;
         // A closure's captures are the code around it's, which it only reads, where they are
         // (CLX-98): it can't move them, and doesn't drop them. That code's own pass is done.
-        std::vector<std::pair<Local*, bool>> owned;
+        // Tracked locally in `captured_` instead of mutating `l->owns` so sibling closures can be
+        // checked in parallel without data races.
         for (Local* l : f->captures) {
-            owned.push_back({l, l->owns});
-            l->owns = false;
+            captured_.insert(l);
             view_of_[l] = ViewOf::capture;
         }
         // The scan finds every local that's moved anywhere, which decides which patterns take
@@ -61,10 +64,10 @@ public:
         body(f);
         scan_ = false;
         body(f);
-        for (auto [l, was] : owned) l->owns = was;
     }
 
 private:
+    bool owns_local(const Local* l) const { return l->owns && !captured_.count(l); }
     bool closure_ = false;  // whether the function is a closure's, whose parameters can't be `own`
     enum : std::uint8_t { live = 0, moved = 1, maybe = 2 };
 
@@ -225,7 +228,7 @@ private:
         for (std::size_t s = scopes_.size(); s-- > from;) {
             for (auto it = scopes_[s].rbegin(); it != scopes_[s].rend(); ++it) {
                 Local* l = *it;
-                if (!l->owns || copyable(l->type)) continue;
+                if (!owns_local(l) || copyable(l->type)) continue;
                 std::uint8_t x = get(l);
                 if (x == moved) continue;
                 if (x == maybe) l->clear_on_move = true;
@@ -302,7 +305,7 @@ private:
                                         "from; pass it on as a view or `mut`, or make a `List` of it with `to_list()`");
             return;
         }
-        if (!l->owns) {
+        if (!owns_local(l)) {
             cant_move(e, l);
             return;
         }
@@ -643,7 +646,7 @@ private:
             bind(p, false, nullptr, "");
             return;
         }
-        bool whole = root && is_local_name(v) && root->owns;
+        bool whole = root && is_local_name(v) && owns_local(root);
         if (s->consumes && s->is_var && !whole && !hidden) {
             // A `var` changes, so it can't be a view, and this value can't be taken apart.
             std::string at = place_text(v);
@@ -999,7 +1002,7 @@ private:
             check_change(l, t->span);
             if (!copyable(l->type)) {
                 // A `mut` parameter always holds the caller's value.
-                std::uint8_t x = l->owns ? get(l) : live;
+                std::uint8_t x = owns_local(l) ? get(l) : live;
                 s->drop_old = x != moved;
                 if (x == maybe) l->clear_on_move = true;
             }
@@ -1411,9 +1414,9 @@ private:
             bool keyed = k == TypeKind::map || k == TypeKind::slot_map;
             error(e->span, std::string("can't move ") + (keyed ? "a value" : "an element") + " out of " +
                                q(place_text(base)) + how + copy_hint(e->type));
-        } else if (!w.fields_only || !l->owns) {
+        } else if (!w.fields_only || !owns_local(l)) {
             error(e->span, "can't move " + q(place_text(e)) + " out of " + q(r) +
-                               (l->owns ? "" : ", a view of the caller's value") + "; move a copy with " +
+                               (owns_local(l) ? "" : ", a view of the caller's value") + "; move a copy with " +
                                q(place_text(e) + ".copy()") + copy_hint(e->type));
         } else if (const Borrow* b = borrowed(l, &w.path)) {
             if (b->closure) {
@@ -1652,7 +1655,7 @@ private:
             }
         }
         State start = st_;
-        bool whole = root && is_local_name(v) && root->owns;
+        bool whole = root && is_local_name(v) && owns_local(root);
         e->let_consumes = e->let_consumes && (whole || hidden);
         scopes_.emplace_back();
         if (e->let_consumes) take(whole ? root : hidden, v->span);
@@ -1716,7 +1719,7 @@ private:
                 declare(hidden);
             }
         }
-        bool whole = root && is_local_name(v) && root->owns;
+        bool whole = root && is_local_name(v) && owns_local(root);
         State start = st_;
         State out = dead_state();
         for (MatchArm& a : e->arms) {
@@ -1753,6 +1756,7 @@ private:
     std::vector<Borrow> borrows_;
     std::vector<std::size_t> borrow_scopes_;  // for each borrow made by a name, its scope's depth
     std::unordered_set<const Local*> moved_any_;
+    std::unordered_set<const Local*> captured_;
     std::unordered_map<const Local*, ViewOf> view_of_;
     std::unordered_map<const Local*, std::string> part_of_;
     std::unordered_map<const Local*, std::string> found_;  // views of a value `m.find(k)` found: the map
@@ -1786,6 +1790,50 @@ private:
 void check_moves(MoveContext ctx, Item* fn, bool report) {
     if (!fn->body) return;
     Pass(ctx, report).run(fn);
+}
+
+void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources) {
+    if (fns.empty()) return;
+    unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    if (nthreads <= 1) {
+        for (auto [fn, report] : fns) {
+            if (fn->body) Pass(ctx, report).run(fn);
+        }
+        return;
+    }
+    struct WorkerOut {
+        Arena arena;
+        std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
+    };
+    std::vector<std::unique_ptr<WorkerOut>> outs(nthreads);
+    for (unsigned t = 0; t < nthreads; t++) outs[t] = std::make_unique<WorkerOut>();
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (unsigned t = 0; t < nthreads; t++) {
+        workers.emplace_back([&, t] {
+            WorkerOut& wo = *outs[t];
+            for (;;) {
+                std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= fns.size()) break;
+                Item* fn = fns[i].first;
+                if (!fn->body) continue;
+                auto local_diags = std::make_unique<Diagnostics>(sources);
+                Pass({ctx.names, wo.arena, *local_diags}, fns[i].second).run(fn);
+                if (!local_diags->all().empty()) wo.diags.emplace_back(i, std::move(local_diags));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> all_diags;
+    for (auto& wo : outs) {
+        ctx.arena.adopt(std::move(wo->arena));
+        for (auto& entry : wo->diags) all_diags.push_back(std::move(entry));
+    }
+    if (!all_diags.empty()) {
+        std::sort(all_diags.begin(), all_diags.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& [idx, d] : all_diags) ctx.diags.adopt(std::move(*d));
+    }
 }
 
 }  // namespace calx

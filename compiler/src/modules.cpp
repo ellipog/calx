@@ -2,9 +2,12 @@
 #include "toolchain.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -253,6 +256,7 @@ public:
                 }
             }
         }
+        preload(m);
         visit(m);
         return order_;
     }
@@ -272,6 +276,7 @@ public:
         state_.clear();
         stack_.clear();
         order_.push_back(core);
+        preload(main_);
         visit(main_);
     }
 
@@ -371,6 +376,162 @@ private:
         return pkg + "." + dotted(rel);
     }
 
+    // Breadth-first wave preloader: reads, line-indexes, lexes, and parses newly discovered
+    // modules in parallel across cores, then hands them to `find` so DFS module order and
+    // diagnostics remain identical to serial loading.
+    void preload(Module* root) {
+        struct LoadJob {
+            std::string name;
+            std::string file_path;
+            std::size_t pkg = 0;
+            std::uint32_t file_id = 0;
+            std::unique_ptr<SourceFile> sf;
+            Module* mod = nullptr;
+            std::unique_ptr<Arena> arena;
+            std::unique_ptr<Diagnostics> diags;
+        };
+        std::unordered_set<std::string> queued;
+        std::vector<std::pair<Module*, std::size_t>> frontier = {{root, package_of(root)}};
+        std::unordered_set<Module*> scanned;
+        scanned.insert(root);
+        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
+        while (!frontier.empty()) {
+            std::vector<LoadJob> batch;
+            for (std::size_t fi = 0; fi < frontier.size(); fi++) {
+                Module* from = frontier[fi].first;
+                std::size_t pkg = frontier[fi].second;
+                for (Item* imp : from->items) {
+                    if (imp->kind != ItemKind::import) continue;
+                    if (imp->imported) {
+                        if (scanned.insert(imp->imported).second) {
+                            frontier.push_back({imp->imported, package_of(imp->imported)});
+                        }
+                        continue;
+                    }
+                    const Slice<Name>& parts = imp->import_path.parts;
+                    if (parts.empty()) continue;
+                    std::string written = dotted(parts);
+                    bool is_std = text(parts[0]) == "std";
+                    std::string first(text(parts[0]));
+                    std::size_t target = pkg;
+                    std::vector<Name> rel(parts.begin(), parts.end());
+                    bool conflict = false;
+                    if (!is_std && packages_.any()) {
+                        const Package& here = packages_.packages[pkg];
+                        int dep = -1;
+                        if (auto d = here.deps.find(first); d != here.deps.end()) dep = static_cast<int>(d->second);
+                        else if (package_options_.any && pkg == 0) dep = packages_.find(first);
+                        if (dep > 0) {
+                            if (local(pkg, parts[0])) {
+                                conflict = true;
+                            } else {
+                                target = static_cast<std::size_t>(dep);
+                                rel.erase(rel.begin());
+                                if (rel.empty()) rel.push_back(parts[0]);
+                            }
+                        }
+                    }
+                    if (conflict) continue;
+                    std::string name = is_std ? written : whole_name(target, rel);
+                    if (by_name_.count(name) || preloaded_.count(name)) continue;
+                    if (is_std && home_.empty()) continue;
+                    fs::path base = is_std ? fs::path(home_) : base_of(target);
+                    if (!exact_case(base, rel)) continue;
+                    if (!queued.insert(name).second) continue;
+                    fs::path file = base;
+                    for (Name p : rel) file /= std::string(text(p));
+                    file += ".calx";
+                    LoadJob job;
+                    job.name = std::move(name);
+                    job.file_path = file.generic_string();
+                    job.pkg = is_std ? 0 : target;
+                    batch.push_back(std::move(job));
+                }
+            }
+            if (batch.empty()) break;
+
+            // Wave step 1: read files and build line tables in parallel.
+            unsigned io_threads = batch.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(batch.size()), max_threads) : 1;
+            if (io_threads <= 1) {
+                for (LoadJob& j : batch) {
+                    std::string buf;
+                    if (read_file(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
+                }
+            } else {
+                std::atomic<std::size_t> next{0};
+                std::vector<std::thread> workers;
+                workers.reserve(io_threads);
+                for (unsigned t = 0; t < io_threads; t++) {
+                    workers.emplace_back([&] {
+                        for (;;) {
+                            std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= batch.size()) break;
+                            std::string buf;
+                            if (read_file(batch[i].file_path, buf)) {
+                                batch[i].sf = std::make_unique<SourceFile>(batch[i].file_path, std::move(buf));
+                            }
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            }
+
+            // Register successfully read files into Sources in deterministic batch order.
+            std::vector<std::size_t> ready;
+            ready.reserve(batch.size());
+            for (std::size_t i = 0; i < batch.size(); i++) {
+                if (!batch[i].sf) continue;
+                batch[i].file_id = sources_.adopt_loaded(std::move(batch[i].sf));
+                ready.push_back(i);
+            }
+            if (ready.empty()) break;
+
+            // Wave step 2: lex and parse ready files in parallel into per-file arenas, largest first.
+            std::sort(ready.begin(), ready.end(), [&](std::size_t a, std::size_t b) {
+                return sources_.file(batch[a].file_id).text.size() > sources_.file(batch[b].file_id).text.size();
+            });
+            unsigned pthreads = ready.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(ready.size()), max_threads) : 1;
+            if (pthreads <= 1) {
+                for (std::size_t idx : ready) {
+                    LoadJob& j = batch[idx];
+                    j.arena = std::make_unique<Arena>();
+                    j.diags = std::make_unique<Diagnostics>(sources_);
+                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                }
+            } else {
+                ctx_.names.set_parallel(true);
+                std::atomic<std::size_t> next{0};
+                std::vector<std::thread> workers;
+                workers.reserve(pthreads);
+                for (unsigned t = 0; t < pthreads; t++) {
+                    workers.emplace_back([&] {
+                        for (;;) {
+                            std::size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= ready.size()) break;
+                            LoadJob& j = batch[ready[k]];
+                            j.arena = std::make_unique<Arena>();
+                            j.diags = std::make_unique<Diagnostics>(sources_);
+                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                ctx_.names.set_parallel(false);
+            }
+
+            std::vector<std::pair<Module*, std::size_t>> next_frontier;
+            next_frontier.reserve(ready.size());
+            for (std::size_t idx : ready) {
+                LoadJob& j = batch[idx];
+                if (!j.mod) continue;
+                ctx_.arena.adopt(std::move(*j.arena));
+                next_frontier.push_back({j.mod, j.pkg});
+                preloaded_.emplace(j.name, Preloaded{j.file_id, j.mod, std::move(j.diags)});
+            }
+            frontier = std::move(next_frontier);
+        }
+    }
+
     Module* find(Item* imp, Module* from) {
         const Slice<Name>& parts = imp->import_path.parts;
         std::string written = dotted(parts);
@@ -407,7 +568,16 @@ private:
         fs::path file = base;
         for (Name p : rel) file /= std::string(text(p));
         file += ".calx";
-        std::uint32_t id = exact_case(base, rel) ? sources_.load(file.generic_string()) : 0;
+        std::uint32_t id = 0;
+        Module* m = nullptr;
+        if (auto pit = preloaded_.find(name); pit != preloaded_.end()) {
+            id = pit->second.id;
+            m = pit->second.mod;
+            if (pit->second.diags) ctx_.diags.adopt(std::move(*pit->second.diags));
+            preloaded_.erase(pit);
+        } else {
+            id = exact_case(base, rel) ? sources_.load(file.generic_string()) : 0;
+        }
         if (id == 0 && is_std) {
             ctx_.diags.error(imp->import_path.span, "the standard library has no module " + q(name));
             by_name_[name] = nullptr;
@@ -433,7 +603,7 @@ private:
             by_name_[name] = nullptr;
             return nullptr;
         }
-        Module* m = parse_file(ctx_, id);
+        if (!m) m = parse_file(ctx_, id);
         std::string in_package = target == 0 ? "" : " of the package " + q(packages_.packages[target].name);
         std::string rel_name = dotted(rel);
         // A module in a folder says so, so that any file can be checked by itself, as editors
@@ -517,7 +687,13 @@ private:
     Sources& sources_;
     std::string home_, home_error_;
     fs::path root_;
+    struct Preloaded {
+        std::uint32_t id = 0;
+        Module* mod = nullptr;
+        std::unique_ptr<Diagnostics> diags;
+    };
     std::unordered_map<std::string, Module*> by_name_;
+    std::unordered_map<std::string, Preloaded> preloaded_;
     mutable std::unordered_map<std::string, std::unordered_set<std::string>> listings_;  // each folder's names
     std::unordered_map<Module*, int> state_;  // 1 while visiting, 2 once done
     std::vector<Module*> stack_;
@@ -552,6 +728,8 @@ void ModuleLoader::use_packages(const PackageOptions& options) { impl_->use_pack
 const PackageSet& ModuleLoader::packages() const { return impl_->packages(); }
 
 std::string ModuleLoader::packages_from() const { return impl_->packages_from(); }
+
+std::string_view core_module_source() { return kCore; }
 
 std::vector<Module*> load_program(ParseContext ctx, Sources& sources, std::uint32_t main_file, const std::string& home,
                                   const std::string& home_error, const PackageOptions& packages) {

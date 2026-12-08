@@ -32,7 +32,7 @@ constexpr std::int64_t kMinute = 60 * 1'000'000'000LL;
 // keeps anything used in the last 10 minutes (kCacheGrace), and marking it is another call.
 constexpr std::int64_t kMarkAfter = 5 * kMinute;
 
-constexpr std::string_view kHeader = "calx-record 1";
+constexpr std::string_view kHeader = "calx-record 2";
 
 bool plain_line(const std::string& s) { return s.find('\n') == std::string::npos && s.find('\r') == std::string::npos; }
 
@@ -136,6 +136,8 @@ bool load_record(const std::string& path, BuildRecord& r) {
         if (kind == "end") {
             ended = true;
             break;
+        } else if (kind == "check") {
+            r.check_only = true;
         } else if (kind == "exe") {
             r.exe = std::string(arg);
         } else if (kind == "test") {
@@ -145,6 +147,8 @@ bool load_record(const std::string& path, BuildRecord& r) {
             if (!number(arg, size) || !number(arg, time)) return false;
             Stamp s = stamp_of(std::string(arg));
             if (!s.ok || s.size != static_cast<std::uint64_t>(size) || s.time != time) return false;
+        } else if (kind == "cache") {
+            if (!stamp_of(std::string(arg)).ok) return false;
         } else if (kind == "dir") {
             std::int64_t time;
             if (!number(arg, time)) return false;
@@ -158,7 +162,9 @@ bool load_record(const std::string& path, BuildRecord& r) {
             return false;
         }
     }
-    if (!ended || r.exe.empty()) return false;
+    if (!ended) return false;
+    if (r.check_only) return true;
+    if (r.exe.empty()) return false;
     Stamp exe = stamp_of(r.exe);
     if (!exe.ok) return false;
     if (exe.time < stamp_now() - kMarkAfter) {
@@ -172,8 +178,12 @@ void save_record(const std::string& path, const BuildRecord& r, std::int64_t sta
     std::int64_t latest = start - kRacy;
     std::string text(kHeader);
     text += '\n';
-    if (r.exe.empty() || !plain_line(r.exe)) return;
-    text += "exe " + r.exe + "\n";
+    if (r.check_only) {
+        text += "check\n";
+    } else {
+        if (r.exe.empty() || !plain_line(r.exe)) return;
+        text += "exe " + r.exe + "\n";
+    }
     for (const std::string& t : r.tests) {
         if (!plain_line(t)) return;
         text += "test " + t + "\n";
@@ -182,6 +192,10 @@ void save_record(const std::string& path, const BuildRecord& r, std::int64_t sta
         Stamp s = stamp_of(f);
         if (!s.ok || s.time > latest || !plain_line(f)) return;
         text += "file " + std::to_string(s.size) + " " + std::to_string(s.time) + " " + f + "\n";
+    }
+    for (const std::string& f : r.cache_files) {
+        if (!stamp_of(f).ok || !plain_line(f)) return;
+        text += "cache " + f + "\n";
     }
     for (const std::string& f : r.folders) {
         Stamp s = stamp_of(f);
@@ -201,8 +215,17 @@ void save_record(const std::string& path, const BuildRecord& r, std::int64_t sta
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (!write_file_atomic(path, text)) return;
-    // Each is a few KB, so the cache keeps those of the last 1024 builds.
-    trim_cache(dir.string(), 1024, std::uintmax_t{64} << 20);
+    // Each is a few KB, so the cache keeps those of the last 1024 builds, trimmed at most every 30s.
+    fs::path mark = dir / ".trimmed";
+    auto now = fs::file_time_type::clock::now();
+    std::error_code tec;
+    auto last = fs::last_write_time(mark, tec);
+    if (tec) {
+        write_file_atomic(mark.string(), "");
+    } else if (now - last >= std::chrono::seconds(30)) {
+        fs::last_write_time(mark, now, tec);
+        trim_cache(dir.string(), 1024, std::uintmax_t{64} << 20);
+    }
 }
 
 }  // namespace calx
