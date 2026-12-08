@@ -1,10 +1,14 @@
 // Shared basics: the arena every compiler structure lives in, interned names, and source spans.
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
@@ -21,6 +25,22 @@ public:
     Arena() = default;
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
+
+    // Takes ownership of every block allocated in `other`, keeping all pointers into it valid.
+    void adopt(Arena&& other) {
+        if (other.blocks_.empty()) return;
+        if (blocks_.empty()) {
+            blocks_ = std::move(other.blocks_);
+            used_ = other.used_;
+            capacity_ = other.capacity_;
+        } else {
+            blocks_.insert(blocks_.begin(), std::make_move_iterator(other.blocks_.begin()),
+                           std::make_move_iterator(other.blocks_.end()));
+        }
+        other.blocks_.clear();
+        other.used_ = 0;
+        other.capacity_ = 0;
+    }
 
     void* allocate(std::size_t size, std::size_t align) {
         std::size_t at = (used_ + align - 1) & ~(align - 1);
@@ -45,11 +65,23 @@ public:
 
     // A copy of `items` in the arena, as a span that lives as long as the arena.
     template <typename T>
+    std::pair<T*, std::size_t> copy(const T* items, std::size_t count) {
+        if (count == 0) return {nullptr, 0};
+        T* out = static_cast<T*>(allocate(sizeof(T) * count, alignof(T)));
+        for (std::size_t i = 0; i < count; i++) new (out + i) T(items[i]);
+        return {out, count};
+    }
+
+    template <typename T>
     std::pair<T*, std::size_t> copy(const std::vector<T>& items) {
-        if (items.empty()) return {nullptr, 0};
-        T* out = static_cast<T*>(allocate(sizeof(T) * items.size(), alignof(T)));
-        for (std::size_t i = 0; i < items.size(); i++) new (out + i) T(items[i]);
-        return {out, items.size()};
+        return copy(items.data(), items.size());
+    }
+
+    template <typename T>
+    std::pair<T*, std::size_t> make_slice(T item) {
+        T* out = static_cast<T*>(allocate(sizeof(T), alignof(T)));
+        new (out) T(std::move(item));
+        return {out, 1};
     }
 
     std::string_view copy(std::string_view s) {
@@ -90,24 +122,69 @@ struct Name {
 
 class Names {
 public:
-    Names() { text_.push_back({}); }
+    Names() {
+        for (auto& c : chunks_) c.store(nullptr, std::memory_order_relaxed);
+        auto first = std::make_unique<std::string_view[]>(kChunkSize);
+        first[0] = {};
+        chunks_[0].store(first.get(), std::memory_order_release);
+        chunk_owner_.push_back(std::move(first));
+    }
+    Names(const Names&) = delete;
+    Names& operator=(const Names&) = delete;
+
+    // Enables locking on `intern` while multiple threads lex/parse concurrently.
+    void set_parallel(bool on) { parallel_ = on; }
 
     Name intern(std::string_view s) {
-        auto it = ids_.find(s);
-        if (it != ids_.end()) return Name{it->second};
+        std::size_t h = 14695981039346656037ull;
+        for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        Shard& sh = shards_[h & (kShards - 1)];
+        std::unique_lock<std::mutex> lock(sh.mu, std::defer_lock);
+        if (parallel_) lock.lock();
+        auto it = sh.ids.find(s);
+        if (it != sh.ids.end()) return Name{it->second};
+        std::unique_lock<std::mutex> alock(alloc_mu_, std::defer_lock);
+        if (parallel_) alock.lock();
         std::string_view owned = arena_.copy(s);
-        auto id = static_cast<std::uint32_t>(text_.size());
-        text_.push_back(owned);
-        ids_.emplace(owned, id);
+        std::uint32_t id = count_++;
+        std::size_t ci = id >> kChunkBits;
+        std::size_t si = id & (kChunkSize - 1);
+        std::string_view* chunk = chunks_[ci].load(std::memory_order_relaxed);
+        if (!chunk) {
+            auto fresh = std::make_unique<std::string_view[]>(kChunkSize);
+            chunk = fresh.get();
+            chunk_owner_.push_back(std::move(fresh));
+            chunk[si] = owned;
+            chunks_[ci].store(chunk, std::memory_order_release);
+        } else {
+            chunk[si] = owned;
+        }
+        if (parallel_) alock.unlock();
+        sh.ids.emplace(owned, id);
         return Name{id};
     }
 
-    std::string_view text(Name n) const { return text_[n.id]; }
+    std::string_view text(Name n) const {
+        const std::string_view* chunk = chunks_[n.id >> kChunkBits].load(std::memory_order_acquire);
+        return chunk[n.id & (kChunkSize - 1)];
+    }
 
 private:
+    static constexpr std::size_t kShards = 64;
+    static constexpr std::size_t kChunkBits = 12;
+    static constexpr std::size_t kChunkSize = std::size_t{1} << kChunkBits;
+    static constexpr std::size_t kMaxChunks = 1024;  // up to 4M unique names
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<std::string_view, std::uint32_t> ids;
+    };
+    bool parallel_ = false;
+    std::mutex alloc_mu_;
     Arena arena_;
-    std::vector<std::string_view> text_;
-    std::unordered_map<std::string_view, std::uint32_t> ids_;
+    std::uint32_t count_ = 1;
+    std::array<std::atomic<std::string_view*>, kMaxChunks> chunks_;
+    std::vector<std::unique_ptr<std::string_view[]>> chunk_owner_;
+    std::array<Shard, kShards> shards_;
 };
 
 // A byte range in one source file.

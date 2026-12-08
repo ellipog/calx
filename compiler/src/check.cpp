@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -101,13 +103,22 @@ public:
         n_underscore_ = ctx.names.intern("_");
         n_Self_ = ctx.names.intern("Self");
         for (const char* b : {"print", "println", "eprint", "eprintln", "panic", "assert"}) {
-            builtin_names_.push_back(ctx.names.intern(b));
+            Name n = ctx.names.intern(b);
+            builtin_names_.push_back(n);
+            builtin_name_set_.insert(n);
         }
         for (const char* b : {"some", "ok", "err", "List", "Box", "Shared", "Deque", "SlotMap", "Handle", "PriorityQueue", "Arena", "ArenaList", "Map", "Set", "JavaHashMap", "JavaHashSet", "OpenHashMap", "OpenHashSet", "LinkedMap", "LinkedSet", "SortedMap", "SortedSet", "Copy", "Send", "Sender", "Receiver", "Thread",
                               "Library", "Equal", "Display",
                               "Hash", "Order", "Ordering", "Hasher", "From", "JavaHash", "Iterator", "Add", "Sub", "Mul", "Div", "Rem",
                               "Neg"}) {
-            reserved_names_.push_back(ctx.names.intern(b));
+            Name n = ctx.names.intern(b);
+            reserved_names_.push_back(n);
+            builtin_name_set_.insert(n);
+        }
+        for (const char* p : {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "char", "rune", "str", "String"}) {
+            Name n = ctx.names.intern(p);
+            builtin_name_set_.insert(n);
+            prim_by_name_.emplace(n, T.primitive(p));
         }
         {
             const char* ifaces[kOperators] = {"Add", "Sub", "Mul", "Div", "Rem", "Neg"};
@@ -172,6 +183,10 @@ public:
     }
 
     void run(const std::vector<Module*>& modules, bool need_main, bool library, bool c_library) {
+        bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+        auto tc0 = now();
         prog_.modules = modules;
         for (Module* m : modules) {
             auto scope = std::make_unique<Scope>();
@@ -189,6 +204,8 @@ public:
             resolve_imports(m);
             qualify_module(m);
         }
+        double t_collect = since(tc0);
+        auto tc1 = now();
         // Bounds are checked once every impl is known, since a type's fields can need one, and so
         // can a bound's own arguments, as in `T: From<Wrapper<U>>`.
         defer_bounds_ = true;
@@ -232,11 +249,15 @@ public:
         check_attribute_uses();
         for (Item* f : externs_) check_extern(f);
         for (Item* c : consts_) check_const(c);
+        double t_decls = since(tc1);
+        auto tc2 = now();
         for (Item* f : all_fns_) {
             std::size_t before = ctx_.diags.error_count();
             check_fn(f);
             if (!f->type_params.empty() && ctx_.diags.error_count() != before) failed_generics_.insert(f);
         }
+        double t_fns = since(tc2);
+        auto tc3 = now();
         // Each use of a generic function with real types makes an instance, checked here, which
         // can need more instances. A definition with errors has had them reported once, so its
         // instances aren't checked again.
@@ -257,6 +278,8 @@ public:
             check_fn(f);
         }
         instance_mode_ = false;
+        double t_inst = since(tc3);
+        auto tc4 = now();
         for (Item* c : closure_items_) prog_.fns.push_back(c);
         for (std::size_t i = 0; i < T.compounds().size(); i++) {
             Type* t = T.compounds()[i];
@@ -269,16 +292,26 @@ public:
             }
         }
         check_unused_items();
+        double t_post = since(tc4);
+        auto tc5 = now();
         // Ownership follows the types, so it waits for a program without type errors, as Rust's
         // borrow checker does. An instance's errors were its definition's (D76).
         if (ctx_.diags.error_count() == 0) {
             MoveContext mc{ctx_.names, ctx_.arena, ctx_.diags};
-            for (Item* f : all_fns_) check_moves(mc, f, true);
+            std::vector<std::pair<Item*, bool>> fn_jobs;
+            fn_jobs.reserve(all_fns_.size() + pending_fns_.size());
+            for (Item* f : all_fns_) fn_jobs.emplace_back(f, true);
             for (Item* f : pending_fns_) {
-                if (!f->isolate) check_moves(mc, f, false);
+                if (!f->isolate) fn_jobs.emplace_back(f, false);
             }
+            check_moves_all(mc, fn_jobs, ctx_.sources);
             // A closure's, after the code around it's, whose locals it reads (CLX-98).
-            for (auto [c, report] : closure_moves_) check_moves(mc, c, report);
+            check_moves_all(mc, closure_moves_, ctx_.sources);
+        }
+        double t_moves = since(tc5);
+        if (detail) {
+            std::fprintf(stderr, "  [check] collect: %.1f ms, decls: %.1f ms, fns: %.1f ms (%zu), inst: %.1f ms (%zu), post: %.1f ms, moves: %.1f ms\n",
+                         t_collect, t_decls, t_fns, all_fns_.size(), t_inst, pending_fns_.size(), t_post, t_moves);
         }
         find_main(modules.back(), need_main && !library && !c_library);
         if (c_library) {
@@ -303,12 +336,62 @@ public:
     }
 
 private:
-    // What each generic parameter stands for, in one use.
-    using Subst = std::unordered_map<Type*, Type*>;
+    // What each generic parameter stands for, in one use. Stored inline for up to 8 parameters
+    // to avoid heap allocations on every method lookup and generic call.
+    struct SmallSubst {
+        using Pair = std::pair<Type*, Type*>;
+        static constexpr std::size_t kInline = 8;
+        Pair buf_[kInline];
+        std::size_t n_;
+        std::vector<Pair> extra_;
+
+        SmallSubst() : n_(0) {}
+        SmallSubst(std::initializer_list<Pair> init) : n_(0) {
+            for (const Pair& p : init) emplace(p.first, p.second);
+        }
+        bool empty() const { return n_ == 0 && extra_.empty(); }
+        std::size_t size() const { return extra_.empty() ? n_ : extra_.size(); }
+        Pair* begin() { return extra_.empty() ? buf_ : extra_.data(); }
+        Pair* end() { return begin() + size(); }
+        const Pair* begin() const { return extra_.empty() ? buf_ : extra_.data(); }
+        const Pair* end() const { return begin() + size(); }
+        Pair* find(Type* k) {
+            Pair* p = begin();
+            Pair* e = p + size();
+            for (; p != e; ++p) if (p->first == k) return p;
+            return e;
+        }
+        const Pair* find(Type* k) const {
+            const Pair* p = begin();
+            const Pair* e = p + size();
+            for (; p != e; ++p) if (p->first == k) return p;
+            return e;
+        }
+        std::size_t count(Type* k) const { return find(k) != end() ? 1 : 0; }
+        Type* at(Type* k) const { return find(k)->second; }
+        std::pair<Pair*, bool> emplace(Type* k, Type* v) {
+            if (Pair* it = find(k); it != end()) return {it, false};
+            if (extra_.empty()) {
+                if (n_ < kInline) {
+                    buf_[n_] = {k, v};
+                    return {&buf_[n_++], true};
+                }
+                extra_.assign(buf_, buf_ + n_);
+            }
+            extra_.emplace_back(k, v);
+            return {&extra_.back(), true};
+        }
+        Type*& operator[](Type* k) {
+            if (Pair* it = find(k); it != end()) return it->second;
+            return emplace(k, nullptr).first->second;
+        }
+    };
+    using Subst = SmallSubst;
 
     // A module's names: what it declares, and what it imports (D73).
     struct Scope {
         Module* module = nullptr;
+        bool has_generated_imports = false;
         std::unordered_map<Name, Item*> items;
         struct Import {
             Item* item;
@@ -613,6 +696,7 @@ private:
             note(imp.span, "it's imported here");
             return;
         }
+        if (it->generated) here->has_generated_imports = true;
         here->modules.emplace(local, Scope::ModuleImport{it->imported, local_span, it->generated, it->generated});
     }
 
@@ -689,6 +773,7 @@ private:
                     here->failed.insert(local);
                     continue;
                 }
+                if (it->generated) here->has_generated_imports = true;
                 here->imports.emplace(local, Scope::Import{target, local_span, it->generated, it->generated});
             }
         }
@@ -986,10 +1071,13 @@ private:
         return ctx_.arena.copy(s);
     }
 
+    Type* primitive_name(Name n) const {
+        auto it = prim_by_name_.find(n);
+        return it == prim_by_name_.end() ? nullptr : it->second;
+    }
+
     bool is_builtin_name(Name n) const {
-        for (Name b : builtin_names_) if (b == n) return true;
-        for (Name b : reserved_names_) if (b == n) return true;
-        return T.primitive(text(n)) != nullptr;
+        return builtin_name_set_.count(n) != 0;
     }
 
     void declare_item(Item* it) {
@@ -2218,7 +2306,7 @@ private:
         } else if (Type* p = env_type(b)) {
             base = p;
             instance = p->kind != TypeKind::param;
-        } else if (Type* prim = T.primitive(text(b))) {
+        } else if (Type* prim = primitive_name(b)) {
             base = prim;
         } else if (Item* it = find_item(b); it && is_type_item(it) && it->type_params.empty()) {
             base = it->declared;
@@ -2602,7 +2690,7 @@ private:
                 Type* n = env_type(a->path.parts[0]);
                 if (n && (n->length_param || n->kind == TypeKind::length)) return n;
                 Item* it = n ? nullptr : find_item(a->path.parts[0]);
-                if (n || T.primitive(text(a->path.parts[0])) || (it && (is_type_item(it) || it->kind == ItemKind::interface))) {
+                if (n || primitive_name(a->path.parts[0]) || (it && (is_type_item(it) || it->kind == ItemKind::interface))) {
                     error(a->span, q(p->name) + " is a length, a `usize`, so it takes a number or a constant, as in " +
                                        q("<8>") + ", not the type " + q(span_source(a->span)));
                     return T.error;
@@ -2920,8 +3008,10 @@ private:
             auto f = info->members.find(n);
             if (f == info->members.end()) continue;
             Subst s;
-            if (!identity && (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s))) {
-                continue;
+            if (!identity && !(info->impl->type_params.empty() && info->self == t)) {
+                if (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s)) {
+                    continue;
+                }
             }
             info->used = true;
             take(f->second, std::move(s), nullptr);
@@ -2929,16 +3019,21 @@ private:
         if (m.fn || m.konst || identity) return m;
         for (ImplInfo* info : found->second) {
             if (!info->iface || (only && iface_root(info->iface) != iface_root(only)) || !visible(iface_root(info->iface))) continue;
-            Subst s;
-            if (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s)) continue;
+            // Check whether this impl or interface even defines `n` before unifying and checking bounds.
             Item* x = nullptr;
+            bool is_default = false;
             if (auto f = info->members.find(n); f != info->members.end()) {
                 x = f->second;
             } else if (Item* d = interface_member(info->iface, n); d && d->kind == ItemKind::fn && d->body) {
                 x = d;  // the interface's default, for this `Self`
-                s = iface_subst(subst_iface(info->iface, s), t);
+                is_default = true;
             }
             if (!x) continue;
+            Subst s;
+            if (!(info->impl->type_params.empty() && info->self == t)) {
+                if (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s)) continue;
+            }
+            if (is_default) s = iface_subst(subst_iface(info->iface, s), t);
             info->used = true;
             take(x, std::move(s), info->iface);
         }
@@ -3199,12 +3294,18 @@ private:
 
     // Deep copies of a body, for an instance to check on its own. The checker's results are left
     // out, since the instance gets its own.
+    template <typename T, typename Fn>
+    Slice<T> clone_slice(const Slice<T>& xs, Fn&& fn) {
+        if (xs.empty()) return {};
+        T* out = static_cast<T*>(ctx_.arena.allocate(sizeof(T) * xs.size(), alignof(T)));
+        for (std::size_t i = 0; i < xs.size(); i++) new (out + i) T(fn(xs[i]));
+        return Slice<T>({out, xs.size()});
+    }
+
     Block* clone(const Block* b) {
         if (!b) return nullptr;
         Block* c = ctx_.arena.make<Block>(*b);
-        std::vector<Stmt*> ss;
-        for (Stmt* x : b->stmts) ss.push_back(clone(x));
-        c->stmts = ctx_.arena.copy(ss);
+        c->stmts = clone_slice(b->stmts, [&](Stmt* x) { return clone(x); });
         c->tail = clone(b->tail);
         return c;
     }
@@ -3212,8 +3313,9 @@ private:
     Stmt* clone(const Stmt* s) {
         if (!s) return nullptr;
         Stmt* c = ctx_.arena.make<Stmt>(*s);
+        bool reset_for = s->kind == StmtKind::for_ && s->written != nullptr;
         c->pattern = clone(s->pattern);
-        c->value = clone(s->value);
+        c->value = reset_for ? clone(s->written) : clone(s->value);
         c->target = clone(s->target);
         c->else_ = clone(s->else_);
         c->else_block = clone(s->else_block);
@@ -3224,10 +3326,9 @@ private:
         c->let_unwraps = false;
         c->loop_id = 0;
         c->elem_type = nullptr;
-        if (s->kind == StmtKind::for_ && s->written) {
+        if (reset_for) {
             // The loop as written, which the instance takes apart again: what the definition
             // found, such as the range of `m.range(a..b)`, has the definition's types.
-            c->value = clone(s->written);
             c->written = nullptr;
             c->text_iter = BMethod::none;
             c->text_sep = nullptr;
@@ -3247,15 +3348,12 @@ private:
     Pattern* clone(const Pattern* p) {
         if (!p) return nullptr;
         Pattern* c = ctx_.arena.make<Pattern>(*p);
-        std::vector<Pattern*> es;
-        for (Pattern* x : p->elems) es.push_back(clone(x));
-        c->elems = ctx_.arena.copy(es);
-        std::vector<FieldPattern> fs(p->fields.begin(), p->fields.end());
-        for (FieldPattern& f : fs) {
+        c->elems = clone_slice(p->elems, [&](Pattern* x) { return clone(x); });
+        c->fields = clone_slice(p->fields, [&](FieldPattern f) {
             f.pattern = clone(f.pattern);
             f.index = 0;
-        }
-        c->fields = ctx_.arena.copy(fs);
+            return f;
+        });
         c->value = clone(p->value);
         c->end = clone(p->end);
         c->type = nullptr;
@@ -3265,25 +3363,49 @@ private:
     }
 
     Slice<Expr*> clone(const Slice<Expr*>& xs) {
-        std::vector<Expr*> out;
-        for (Expr* x : xs) out.push_back(clone(x));
-        return ctx_.arena.copy(out);
+        return clone_slice(xs, [&](Expr* x) { return clone(x); });
     }
 
     Expr* clone(const Expr* e) {
         if (!e) return nullptr;
         Expr* c = ctx_.arena.make<Expr>(*e);
+        // Fast path for common leaf expressions that carry no child AST nodes.
+        switch (e->kind) {
+            case ExprKind::int_lit: case ExprKind::float_lit: case ExprKind::char_lit:
+            case ExprKind::bool_lit: case ExprKind::none_lit: case ExprKind::self:
+            case ExprKind::name:
+                c->type = nullptr;
+                c->ref = Ref::none;
+                c->local = nullptr;
+                c->item = nullptr;
+                c->named_type = nullptr;
+                c->call = CallKind::none;
+                c->builtin = Builtin::none;
+                c->conv = Conv::none;
+                c->prim = PrimMethod::none;
+                c->field_index = 0;
+                c->ordered_args = {};
+                c->is_const = c->has_bits = false;
+                c->const_bits = 0;
+                c->is_nan_const = false;
+                c->loop_id = 0;
+                c->let_unwraps = false;
+                return c;
+            default: break;
+        }
         c->interpolations = clone(e->interpolations);
         c->lhs = clone(e->lhs);
         c->rhs = clone(e->rhs);
         c->callee = clone(e->callee);
         c->trailing = clone(e->trailing);
-        std::vector<Arg> args(e->args.begin(), e->args.end());
-        for (Arg& a : args) a.value = clone(a.value);
-        c->args = ctx_.arena.copy(args);
-        std::vector<FieldInit> fields(e->fields.begin(), e->fields.end());
-        for (FieldInit& f : fields) f.value = clone(f.value);
-        c->fields = ctx_.arena.copy(fields);
+        c->args = clone_slice(e->args, [&](Arg a) {
+            a.value = clone(a.value);
+            return a;
+        });
+        c->fields = clone_slice(e->fields, [&](FieldInit f) {
+            f.value = clone(f.value);
+            return f;
+        });
         // A struct literal's `elems` are its field values, which the checker fills in again.
         c->elems = e->kind == ExprKind::struct_lit ? Slice<Expr*>{} : clone(e->elems);
         c->repeat = clone(e->repeat);
@@ -3292,19 +3414,17 @@ private:
         c->let_pattern = clone(e->let_pattern);
         c->else_ = clone(e->else_);
         c->scrutinee = clone(e->scrutinee);
-        std::vector<MatchArm> arms(e->arms.begin(), e->arms.end());
-        for (MatchArm& a : arms) {
+        c->arms = clone_slice(e->arms, [&](MatchArm a) {
             a.pattern = clone(a.pattern);
             a.guard = clone(a.guard);
             a.body = clone(a.body);
-        }
-        c->arms = ctx_.arena.copy(arms);
-        std::vector<Param> params(e->params.begin(), e->params.end());
-        for (Param& p : params) {
+            return a;
+        });
+        c->params = clone_slice(e->params, [&](Param p) {
             p.local = nullptr;
             p.default_value = clone(p.default_value);
-        }
-        c->params = ctx_.arena.copy(params);
+            return p;
+        });
         c->body = clone(e->body);
         c->type = nullptr;
         c->ref = Ref::none;
@@ -3782,7 +3902,7 @@ private:
                                    "`fn die(why: String) -> never`");
                     return T.error;
                 }
-                Type* r = T.primitive(text(n));
+                Type* r = primitive_name(n);
                 if (!r) {
                     Item* it = n == n_Self_ && current_impl_type_ ? nullptr : find_item(n);
                     if (n == n_Self_ && current_impl_type_) {
@@ -4540,6 +4660,7 @@ private:
     // Whether the module has `n` only through an import an attribute's code wrote, which the
     // module's own code can't see written anywhere.
     bool generated_name(Name n) const {
+        if (!scope_->has_generated_imports) return false;
         if (scope_->items.count(n)) return false;
         auto imp = scope_->imports.find(n);
         auto mod = scope_->modules.find(n);
@@ -4557,6 +4678,10 @@ private:
     // No shadowing (D63): a new local can't take a name that's already visible.
     void declare(Local* l) {
         if (l->name == n_underscore_) return;
+        if (instance_mode_) {
+            visible_.push_back(l);
+            return;
+        }
         bool hides = may_hide_module_name(l->span, l->name);
         // After a shadowing error, the hidden name counts as used, so it gets no second error.
         if (Local* prev = find_local(l->name)) {
@@ -6747,7 +6872,7 @@ private:
             r.type = r.item->declared;
             return r;
         }
-        if (Type* t = T.primitive(text(n))) {
+        if (Type* t = primitive_name(n)) {
             r.kind = NameKind::type;
             r.type = t;
             return r;
@@ -7051,7 +7176,7 @@ private:
         for (std::size_t i = 0; i < n; i++) {
             if (!is_mut[i] || !ordered[i]) continue;
             const Local* root = nullptr;
-            std::vector<std::uint32_t> path;
+            SmallPath path;
             if (!place_path(ordered[i], root, path)) continue;
             for (std::size_t j = 0; j < n; j++) {
                 if (j == i || !ordered[j]) continue;
@@ -9611,15 +9736,13 @@ private:
             !env_type(n_Library_)) {
             return library_static(e);
         }
-        if (callee->kind == ExprKind::field && !callee->is_tuple_index && callee->lhs->kind == ExprKind::name &&
-            !e->only_interface) {
-            Resolved r = resolve_name(callee->lhs->path.parts[0]);
-            if (r.kind == NameKind::item && r.item->kind == ItemKind::interface) return interface_call(e, r.item);
-        }
         if (callee->kind == ExprKind::field && !callee->is_tuple_index) {
-            // `T.something(...)`: a conversion or a static function.
+            // Single `resolve_name` for interface calls (`I.m(...)`) and static/type calls (`T.m(...)`).
             if (callee->lhs->kind == ExprKind::name) {
                 Resolved r = resolve_name(callee->lhs->path.parts[0]);
+                if (!e->only_interface && r.kind == NameKind::item && r.item->kind == ItemKind::interface) {
+                    return interface_call(e, r.item);
+                }
                 if (names_a_type(r)) {
                     Type* t = type_of_name(callee->lhs, r);
                     if (is_bad(t)) {
@@ -10317,7 +10440,27 @@ private:
     // A place such as `a.b[i].c` as its root and its steps from there, outermost first: a field's
     // index, or kIndexStep for `[i]`. False if the expression isn't a place.
     static constexpr std::uint32_t kIndexStep = 0xFFFFFFFF;
-    static bool place_path(const Expr* e, const Local*& root, std::vector<std::uint32_t>& path) {
+    struct SmallPath {
+        static constexpr std::size_t kInline = 16;
+        std::uint32_t buf[kInline];
+        std::size_t n = 0;
+        std::vector<std::uint32_t> extra;
+        void clear() { n = 0; extra.clear(); }
+        std::size_t size() const { return extra.empty() ? n : extra.size(); }
+        std::uint32_t operator[](std::size_t i) const { return extra.empty() ? buf[i] : extra[i]; }
+        void push_back(std::uint32_t v) {
+            if (extra.empty()) {
+                if (n < kInline) { buf[n++] = v; return; }
+                extra.assign(buf, buf + n);
+            }
+            extra.push_back(v);
+        }
+        void reverse() {
+            if (extra.empty()) std::reverse(buf, buf + n);
+            else std::reverse(extra.begin(), extra.end());
+        }
+    };
+    static bool place_path(const Expr* e, const Local*& root, SmallPath& path) {
         path.clear();
         while (e->kind == ExprKind::field || e->kind == ExprKind::index) {
             path.push_back(e->kind == ExprKind::index ? kIndexStep : e->field_index);
@@ -10325,13 +10468,13 @@ private:
         }
         if ((e->kind != ExprKind::name && e->kind != ExprKind::self) || e->ref != Ref::local) return false;
         root = e->local;
-        std::reverse(path.begin(), path.end());
+        path.reverse();
         return true;
     }
 
     // Whether two places with the same root can be the same memory, or one part of the other:
     // only a different field at some step keeps them apart.
-    static bool overlap(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b) {
+    static bool overlap(const SmallPath& a, const SmallPath& b) {
         for (std::size_t k = 0; k < a.size() && k < b.size(); k++) {
             if (a[k] != b[k] && a[k] != kIndexStep && b[k] != kIndexStep) return false;
         }
@@ -10340,18 +10483,22 @@ private:
 
     // Whether the expression reads or writes the local anywhere. With `part`, only uses of the
     // local that can reach that place count, so `a.x` doesn't touch `a.y`.
-    static bool mentions(const Expr* e, const Local* l, const std::vector<std::uint32_t>* part = nullptr) {
+    static bool mentions(const Expr* e, const Local* l, const SmallPath* part = nullptr) {
         if (!e) return false;
         if (part && (e->kind == ExprKind::field || e->kind == ExprKind::index)) {
-            const Local* root = nullptr;
-            std::vector<std::uint32_t> path;
-            if (place_path(e, root, path) && root == l) {
-                if (overlap(*part, path)) return true;
-                // A separate part, but its indexes are expressions of their own.
-                for (const Expr* x = e; x->kind == ExprKind::field || x->kind == ExprKind::index; x = x->lhs) {
-                    if (x->kind == ExprKind::index && mentions(x->rhs, l, part)) return true;
+            const Expr* base = e->lhs;
+            while (base->kind == ExprKind::field || base->kind == ExprKind::index) base = base->lhs;
+            if ((base->kind == ExprKind::name || base->kind == ExprKind::self) && base->ref == Ref::local && base->local == l) {
+                const Local* root = nullptr;
+                SmallPath path;
+                if (place_path(e, root, path)) {
+                    if (overlap(*part, path)) return true;
+                    // A separate part, but its indexes are expressions of their own.
+                    for (const Expr* x = e; x->kind == ExprKind::field || x->kind == ExprKind::index; x = x->lhs) {
+                        if (x->kind == ExprKind::index && mentions(x->rhs, l, part)) return true;
+                    }
+                    return false;
                 }
-                return false;
             }
         }
         if ((e->kind == ExprKind::name || e->kind == ExprKind::self) && e->local == l) return true;
@@ -10366,7 +10513,7 @@ private:
         return false;
     }
 
-    static bool mentions(const Block* b, const Local* l, const std::vector<std::uint32_t>* part = nullptr) {
+    static bool mentions(const Block* b, const Local* l, const SmallPath* part = nullptr) {
         if (!b) return false;
         for (const Stmt* s : b->stmts) {
             if (mentions(s->value, l, part) || mentions(s->target, l, part) || mentions(s->else_, l, part) ||
@@ -13496,6 +13643,8 @@ private:
     Type* try_expected_ = nullptr; // a generic call learns its types from (CLX-269)
     Expr* str_view_ok_ = nullptr;  // the argument that may be a `str` for a `String` it only looks at (CLX-141)
     std::vector<Name> builtin_names_, reserved_names_;
+    std::unordered_set<Name> builtin_name_set_;
+    std::unordered_map<Name, Type*> prim_by_name_;
     std::unordered_map<const Module*, std::unique_ptr<Scope>> scopes_;
     Scope* scope_ = nullptr;  // the module being worked on
     std::vector<Item*> structs_, enums_, consts_, impls_, all_fns_, externs_;

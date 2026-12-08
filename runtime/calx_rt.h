@@ -95,8 +95,12 @@ CX_FN(void, cx_start, (int argc, char** argv));
 CX_FN(int, cx_finish, (void));
 /* The status a `main` that failed ends with, 1, for what runs as the program ends (std.signal). */
 CX_FN(void, cx_exit_status, (int code));
-/* A test program's start, for `calx test`: `cx_start`, then the test it's asked to run, or -1. */
+/* A test program's start, for `calx test`: `cx_start`, then the test it's asked to run, -1 to
+ * list tests, or -2 when running as a persistent batched worker. */
 CX_FN(cx_i64, cx_test_start, (int argc, char** argv));
+CX_FN(cx_i64, cx_test_worker_next, (void));
+CX_FN(int, cx_test_worker_done, (int status));
+CX_FN(void, cx_test_dirty, (void));
 /* What every `@export_c` function starts with: a check that the runtime is running, which ends
  * the process, saying so, when it isn't (CLX-333). And what a program whose functions C can call
  * does as it starts, since C can call them on threads of its own. */

@@ -64,6 +64,12 @@ std::uint32_t Sources::add(std::string path, std::string text) {
     return static_cast<std::uint32_t>(files_.size());
 }
 
+std::uint32_t Sources::adopt_loaded(std::unique_ptr<SourceFile> sf) {
+    loaded_.push_back(sf->path);
+    files_.push_back(std::move(sf));
+    return static_cast<std::uint32_t>(files_.size());
+}
+
 std::uint32_t Sources::add_generated(std::string path, std::string text, Span at, std::string why) {
     std::uint32_t id = add(std::move(path), std::move(text));
     generated_ = true;
@@ -86,6 +92,13 @@ void Diagnostics::add(Severity severity, Span span, std::string message) {
 
 void Diagnostics::note(Span span, std::string message) {
     if (!list_.empty()) list_.back().notes.emplace_back(span, std::move(message));
+}
+
+void Diagnostics::adopt(Diagnostics&& other) {
+    errors_ += other.errors_;
+    for (Diagnostic& d : other.list_) list_.push_back(std::move(d));
+    other.list_.clear();
+    other.errors_ = 0;
 }
 
 // The colour a severity's label and caret are in.

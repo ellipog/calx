@@ -175,6 +175,7 @@ public:
         } else if (!run_attributes(request, answer)) {
             return false;
         }
+        if (opt_.answer_file) *opt_.answer_file = saved;
         return apply(answer);
     }
 
@@ -901,6 +902,7 @@ private:
             std::size_t next = output.find(mark, at);
             std::string printed = output.substr(at, next == std::string::npos ? std::string::npos : next - at);
             if (!printed.empty()) {
+                if (opt_.printed) *opt_.printed = true;
                 const Use& u = uses_[i < uses_.size() ? i : uses_.size() - 1];
                 const SourceFile& f = sources_.file(u.attr->span.file);
                 term::quiet();

@@ -30,7 +30,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/fs.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -1076,6 +1080,9 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
     struct Running {
         Proc proc;
         int slot;
+#ifdef __linux__
+        int pidfd = -1;
+#endif
     };
     Slots slots;
     std::vector<Running> running;
@@ -1097,36 +1104,88 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
                 result = -1;
                 continue;
             }
+#ifdef __linux__
+            int pfd = -1;
+#ifdef SYS_pidfd_open
+            pfd = static_cast<int>(syscall(SYS_pidfd_open, h, 0));
+#endif
+            running.push_back({h, slot, pfd});
+#else
             running.push_back({h, slot});
+#endif
         }
         if (running.empty()) continue;
-        // The first of them to end.
-        std::size_t done = 0;
+        // Wait for one or more children to finish.
 #ifdef _WIN32
+        std::size_t done = 0;
         std::vector<HANDLE> hs;
         for (const Running& r : running) hs.push_back(r.proc);
         DWORD w = WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), FALSE, INFINITE);
         if (w < WAIT_OBJECT_0 + hs.size()) done = w - WAIT_OBJECT_0;
         int status = finish(running[done].proc);
-#else
-        // waitpid for any child could take one another thread waits for, as `calx test`'s do.
-        int status = 0;
-        for (bool found = false; !found;) {
-            for (std::size_t i = 0; i < running.size() && !found; i++) {
-                int st = 0;
-                pid_t got = waitpid(running[i].proc, &st, WNOHANG);
-                if (got == running[i].proc || (got < 0 && errno != EINTR)) {
-                    found = true;
-                    done = i;
-                    status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
-                }
-            }
-            if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-#endif
         if (status != 0 && result == 0) result = status;
         slots.give(running[done].slot);
         running.erase(running.begin() + static_cast<std::ptrdiff_t>(done));
+#else
+        bool reaped_any = false;
+#ifdef __linux__
+        bool all_pidfd = true;
+        for (const Running& r : running) {
+            if (r.pidfd < 0) {
+                all_pidfd = false;
+                break;
+            }
+        }
+        if (all_pidfd) {
+            std::vector<struct pollfd> pfds(running.size());
+            for (std::size_t i = 0; i < running.size(); i++) {
+                pfds[i].fd = running[i].pidfd;
+                pfds[i].events = POLLIN;
+                pfds[i].revents = 0;
+            }
+            int pr = 0;
+            do {
+                pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
+            } while (pr < 0 && errno == EINTR);
+            if (pr > 0) {
+                for (std::size_t i = running.size(); i-- > 0;) {
+                    if (pfds[i].revents == 0) continue;
+                    int st = 0;
+                    pid_t got;
+                    do {
+                        got = waitpid(running[i].proc, &st, 0);
+                    } while (got < 0 && errno == EINTR);
+                    int status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+                    if (status != 0 && result == 0) result = status;
+                    ::close(running[i].pidfd);
+                    slots.give(running[i].slot);
+                    running.erase(running.begin() + static_cast<std::ptrdiff_t>(i));
+                    reaped_any = true;
+                }
+            }
+        }
+#endif
+        if (!reaped_any) {
+            // waitpid for any child could take one another thread waits for, as `calx test`'s do.
+            for (bool found = false; !found;) {
+                for (std::size_t i = running.size(); i-- > 0;) {
+                    int st = 0;
+                    pid_t got = waitpid(running[i].proc, &st, WNOHANG);
+                    if (got == running[i].proc || (got < 0 && errno != EINTR)) {
+                        found = true;
+                        int status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+                        if (status != 0 && result == 0) result = status;
+#ifdef __linux__
+                        if (running[i].pidfd >= 0) ::close(running[i].pidfd);
+#endif
+                        slots.give(running[i].slot);
+                        running.erase(running.begin() + static_cast<std::ptrdiff_t>(i));
+                    }
+                }
+                if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+#endif
     }
     return result;
 }
@@ -1545,6 +1604,28 @@ constexpr std::uintmax_t kObjectBytes = 256u << 20;
 // the same bytes, as it does, since the name is the hash of the library the header was made with.
 // One that differs, left by a build of a calx that wrote it otherwise, is replaced, again a few
 // times while another build has it open.
+bool write_file_direct(const std::string& path, std::string_view data) {
+#ifdef _WIN32
+    return write_file_atomic(path, std::string(data));
+#else
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    const char* p = data.data();
+    std::size_t left = data.size();
+    while (left > 0) {
+        ssize_t n = ::write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        p += n;
+        left -= static_cast<std::size_t>(n);
+    }
+    return ::close(fd) == 0;
+#endif
+}
+
 bool write_cache_file(const std::string& path, const std::string& data) {
     std::string there;
     if (read_file(path, there) && there == data) return true;
@@ -1922,6 +2003,31 @@ bool place_build(const std::string& built, const std::string& out, std::string& 
         if (!put((dwarf / fs::path(out).filename()).string(), built + ".dwarf")) return false;
     }
 #endif
+#ifdef __linux__
+    // Copy-on-write clone (btrfs/xfs) onto a temp file and atomic rename: instant even for 76 MB
+    // debug binaries, avoids reading both files in same_file, and succeeds even if `out` is running.
+    {
+        int src_fd = ::open(built.c_str(), O_RDONLY | O_CLOEXEC);
+        if (src_fd >= 0) {
+            struct stat st;
+            if (::fstat(src_fd, &st) == 0) {
+                std::string tmp = out + ".tmp" + unique_stamp();
+                int dst_fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 0777);
+                if (dst_fd >= 0) {
+                    bool cloned = ::ioctl(dst_fd, FICLONE, src_fd) == 0;
+                    if (cloned) ::fchmod(dst_fd, st.st_mode & 0777);
+                    ::close(dst_fd);
+                    if (cloned && ::rename(tmp.c_str(), out.c_str()) == 0) {
+                        ::close(src_fd);
+                        return true;
+                    }
+                    ::unlink(tmp.c_str());
+                }
+            }
+            ::close(src_fd);
+        }
+    }
+#endif
     if (same_file(out, built)) {
         fs::last_write_time(long_path(out), fs::file_time_type::clock::now(), ec);
         return true;
@@ -2100,6 +2206,8 @@ void RunPath::started() {
 
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking) {
+    bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+    auto tb0 = std::chrono::steady_clock::now();
     BuildResult r;
     // The processor a release build counts on, in its compile and its link, and so in every key.
     const std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
@@ -2122,25 +2230,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // Any file may include the sort's template, the sorted tables' (D112), the queues' (D113) or the
     // slot maps' (CLX-69), so the keys cover them as they cover the header.
-    // A library takes the runtime's functions from the program that opens it, and a program that
-    // opens libraries has every one of them to give (D123).
-    std::vector<std::string> c_sources = c_sources_in;
-    bool opens = false;
-    for (const std::string& c : c_sources) opens = opens || (!library && c.find("cx_lib_") != std::string::npos);
-    if (library || opens) {
-        RuntimeApi api;
-        if (!runtime_api(tc, rt_h, api)) {
-            std::fprintf(stderr, "calx: can't read the runtime's functions in %s\n", runtime.string().c_str());
-            return r;
-        }
-        c_sources.push_back(library ? library_attach_c(api) : runtime_table_c(api));
-    }
-    rt_h += sort_h;
-    rt_h += btree_h;
-    rt_h += heap_h;
-    rt_h += slots_h;
+    std::vector<std::string> extra_sources;
+    extra_sources.reserve(2);
+    std::vector<std::string_view> c_sources;
+    c_sources.reserve(c_sources_in.size() + 2);
+    for (const std::string& c : c_sources_in) c_sources.push_back(c);
+    std::string rt_h_all = rt_h + sort_h + btree_h + heap_h + slots_h;
     // The headers' 160 KB are in every file's key, hashed once here rather than again for each.
-    const std::string rt_hash = hash_hex({"runtime-header", rt_h});
+    const std::string rt_hash = hash_hex({"runtime-header", rt_h_all});
     // Java's semantics hold in every mode: wrapping, no contraction (D63, CALX_SPEC.md).
     // Line tables in both modes, so debuggers and profilers show Calx lines through `#line`.
     // They don't change the generated code.
@@ -2244,13 +2341,71 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // the tables that change the case of text (D117), the hashes, crypto, zlib, lz4 and HTTP (D118),
     // threads and their queues (D121), files, the text methods, and printing floats, with its
     // table of powers of ten.
-    // Which parts a program calls is found from the runtime's names in its C: each `cx_` and the
-    // name after it, with the `(` that follows if one does, gathered in one pass. A search of all
-    // the C for each part's names took a program that uses std.regex 24 ms of every build.
+    // Scan all module C sources in parallel once for:
+    //  - `cx_lib_` (whether the program opens dynamic libraries)
+    //  - `"cx_build_id"` (whether it asks for std.build.build_id)
+    //  - `cx_` runtime identifiers (which optional runtime parts to link)
+    //  - per-file cache keys and content hashes (for build_id)
+    std::size_t base_n = c_sources.size();
+    std::vector<std::string> base_keys(base_n);
+    std::vector<std::string> base_content_hashes(base_n);
+    std::atomic<bool> opens_flag{false};
+    std::atomic<bool> wants_id_flag{false};
+    auto scan_one = [&](std::size_t i, std::unordered_set<std::string_view>& local_used) {
+        std::string_view s = c_sources[i];
+        base_keys[i] = hash_hex({"module", s, rt_hash, flag_text, tc.identity});
+        base_content_hashes[i] = hash_hex({s});
+        if (!library && !opens_flag.load(std::memory_order_relaxed) && s.find("cx_lib_") != std::string_view::npos) {
+            opens_flag.store(true, std::memory_order_relaxed);
+        }
+        if (!wants_id_flag.load(std::memory_order_relaxed) && s.find("\"cx_build_id\"") != std::string_view::npos) {
+            wants_id_flag.store(true, std::memory_order_relaxed);
+        }
+        for (std::size_t at = s.find("cx_"); at != std::string_view::npos; at = s.find("cx_", at + 3)) {
+            std::size_t e = at + 3;
+            while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '_')) e++;
+            if (e < s.size() && s[e] == '(') e++;
+            local_used.insert(s.substr(at, e - at));
+        }
+    };
     std::unordered_set<std::string_view> used;
-    for (const std::string& c : c_sources) {
-        std::string_view s = c;
-        for (std::size_t at = s.find("cx_"); at != std::string_view::npos; at = s.find("cx_", at + 1)) {
+    unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    if (nthreads <= 1) {
+        for (std::size_t i = 0; i < base_n; i++) scan_one(i, used);
+    } else {
+        std::vector<std::unordered_set<std::string_view>> per_thread(nthreads);
+        std::atomic<std::size_t> next_idx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads);
+        for (unsigned t = 0; t < nthreads; t++) {
+            workers.emplace_back([&, t] {
+                auto& lu = per_thread[t];
+                for (;;) {
+                    std::size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= base_n) break;
+                    scan_one(i, lu);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        for (auto& lu : per_thread) used.insert(lu.begin(), lu.end());
+    }
+    bool opens = opens_flag.load(std::memory_order_relaxed);
+    bool wants_id = wants_id_flag.load(std::memory_order_relaxed);
+    // A library takes the runtime's functions from the program that opens it, and a program that
+    // opens libraries has every one of them to give (D123).
+    if (library || opens) {
+        RuntimeApi api;
+        if (!runtime_api(tc, rt_h, api)) {
+            std::fprintf(stderr, "calx: can't read the runtime's functions in %s\n", runtime.string().c_str());
+            return r;
+        }
+        extra_sources.push_back(library ? library_attach_c(api) : runtime_table_c(api));
+        c_sources.push_back(extra_sources.back());
+        std::string_view s = c_sources.back();
+        base_keys.push_back(hash_hex({"module", s, rt_hash, flag_text, tc.identity}));
+        base_content_hashes.push_back(hash_hex({s}));
+        for (std::size_t at = s.find("cx_"); at != std::string_view::npos; at = s.find("cx_", at + 3)) {
             std::size_t e = at + 3;
             while (e < s.size() && (std::isalnum(static_cast<unsigned char>(s[e])) || s[e] == '_')) e++;
             if (e < s.size() && s[e] == '(') e++;
@@ -2483,21 +2638,22 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // debug and release and changes exactly when the program's code does. Only that small file
     // is compiled again when it changes. It's declared with the asm label std's call has, as the
     // runtime's functions are, so on macOS ThinLTO sees the one function (CLX-279).
-    bool wants_id = false;
-    for (const std::string& c : c_sources) wants_id = wants_id || c.find("\"cx_build_id\"") != std::string::npos;
     if (wants_id) {
-        std::vector<std::string_view> id_parts = {"build-id", rt_h, rt_c, alloc_c};
+        std::vector<std::string_view> id_parts = {"build-id", rt_h_all, rt_c, alloc_c};
         for (const std::string& t : part_texts) id_parts.push_back(t);
-        for (const std::string& c : c_sources) id_parts.push_back(c);
-        c_sources.push_back("// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n"
-                            "const cx_u8* cx_build_id(void) __asm__(CX_SYMBOL(\"cx_build_id\"));\n"
-                            "const cx_u8* cx_build_id(void) { return (const cx_u8*)\"" +
-                            hash_hex(id_parts) + "\"; }\n");
+        for (const std::string& h : base_content_hashes) id_parts.push_back(h);
+        extra_sources.push_back("// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n"
+                                "const cx_u8* cx_build_id(void) __asm__(CX_SYMBOL(\"cx_build_id\"));\n"
+                                "const cx_u8* cx_build_id(void) { return (const cx_u8*)\"" +
+                                hash_hex(id_parts) + "\"; }\n");
+        c_sources.push_back(extra_sources.back());
+        base_keys.push_back(hash_hex({"module", c_sources.back(), rt_hash, flag_text, tc.identity}));
     }
-    for (const std::string& c : c_sources) {
-        keys.push_back(hash_hex({"module", c, rt_hash, flag_text, tc.identity}));
-        objs.push_back((fs::path(obj_dir) / (keys.back() + ".o")).string());
-        all_keys += " " + keys.back();
+    keys = std::move(base_keys);
+    objs.reserve(keys.size());
+    for (const std::string& k : keys) {
+        objs.push_back((fs::path(obj_dir) / (k + ".o")).string());
+        all_keys += " " + k;
     }
 
     std::vector<std::string> link_flags;
@@ -2668,20 +2824,27 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     if (file_exists(r.exe)) {
         touch(r.exe);
+        if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (exe hit)\n", ms_since(tb0));
         r.ok = true;
         r.reused = true;
         return r;
     }
+    double prep_ms = ms_since(tb0);
+    if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (%zu c files)\n", prep_ms, c_sources.size());
 
     auto t0 = std::chrono::steady_clock::now();
     // Compiles every object that isn't in the cache, and marks the rest as just used. It runs again
     // when the link finds one gone: another build's `trim` can read an object's time before this
     // build marks it, and delete it after.
     auto make_objects = [&]() -> bool {
-        std::vector<std::vector<std::string>> compiles;
+        struct CompileJob {
+            std::vector<std::string> cmd;
+            std::size_t weight = 0;
+        };
+        std::vector<CompileJob> jobs;
         std::vector<std::pair<std::string, std::string>> renames;
         auto compile = [&](const std::string& src_path, const std::string& obj, const std::vector<std::string>& extra,
-                           const std::vector<std::string>* own_flags = nullptr) {
+                           const std::vector<std::string>* own_flags = nullptr, std::size_t weight = 0) {
             std::string temp = obj + ".tmp" + unique_stamp();
             std::vector<std::string> cmd = {tc.clang, "-c"};
             const std::vector<std::string>& base = own_flags ? *own_flags : flags;
@@ -2691,7 +2854,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             cmd.push_back(src_path);
             cmd.push_back("-o");
             cmd.push_back(temp);
-            compiles.push_back(cmd);
+            jobs.push_back({std::move(cmd), weight});
             renames.push_back({temp, obj});
         };
         bool runtime_too = false;
@@ -2700,23 +2863,25 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::vector<const Vendored*> vendored_now, vendored_wait;
         std::vector<CompileLockGuard> vendored_guards(vendored.size());
         if (!library) {  // a library links none of the runtime
+            constexpr std::size_t kVendoredWeight = ~std::size_t{0};
+            constexpr std::size_t kRuntimeWeight = kVendoredWeight - 1;
             if (file_exists(rt_obj)) {
                 touch(rt_obj);
             } else {
-                compile((runtime / "calx_rt.c").string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"});
+                compile((runtime / "calx_rt.c").string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
                 runtime_too = true;
             }
             if (file_exists(alloc_obj)) touch(alloc_obj);
-            else compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"});
+            else compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
             for (const auto& [file, obj] : parts) {
                 if (file_exists(obj)) {
                     touch(obj);
                 } else if (file == "calx_http.c" && tc.target.os == Os::ios) {
                     // On iOS, HTTP is URLSession's and WebSockets' connections Network.framework's,
                     // so that part is Objective-C, which links its frameworks itself (CLX-410).
-                    compile((runtime / file).string(), obj, {"-D_CRT_SECURE_NO_WARNINGS", "-x", "objective-c"});
+                    compile((runtime / file).string(), obj, {"-D_CRT_SECURE_NO_WARNINGS", "-x", "objective-c"}, nullptr, kRuntimeWeight);
                 } else {
-                    compile((runtime / file).string(), obj, {"-D_CRT_SECURE_NO_WARNINGS"});
+                    compile((runtime / file).string(), obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
                 }
             }
             for (std::size_t i = 0; i < vendored.size(); i++) {
@@ -2736,7 +2901,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                         if (stderr_is_terminal() && !term::err().live) {
                             std::fprintf(stderr, "calx: compiling %s, once (%s)\n", v.name, v.time);
                         }
-                        compile(v.src.string(), v.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &v.flags);
+                        compile(v.src.string(), v.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &v.flags, kVendoredWeight);
                     }
                 } else {
                     vendored_wait.push_back(&v);
@@ -2769,20 +2934,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             compile(s->path, obj, extra, &foreign_flags);
             foreign_count++;
         }
-        // Each build writes its C under a name of its own: two builds that need the same module, such
-        // as a std one, would otherwise share the file, and one could delete it while the other's
-        // clang is still to read it.
-        // Precompile calx_rt.h once per header path/mtime and flag set so cold module compiles don't
-        // re-parse the 132 KB runtime header on every file.
-        std::vector<std::string> pch_extra;
-        bool need_module_compile = false;
+        // Determine which module objects are missing (in parallel when many), then build PCH if needed.
+        std::vector<std::size_t> missing;
         for (std::size_t i = 0; i < c_sources.size(); i++) {
-            if (!file_exists(objs[i])) {
-                need_module_compile = true;
-                break;
-            }
+            if (file_exists(objs[i])) touch(objs[i]);
+            else missing.push_back(i);
         }
-        if (need_module_compile) {
+        std::vector<std::string> pch_extra;
+        if (!missing.empty()) {
             std::error_code pch_ec;
             fs::path hdr = runtime / "calx_rt.h";
             auto h_size = fs::file_size(hdr, pch_ec);
@@ -2810,21 +2969,53 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 }
             }
         }
+        auto tw0 = std::chrono::steady_clock::now();
         std::string c_stamp = unique_stamp();
-        std::vector<std::string> c_paths;
-        for (std::size_t i = 0; i < c_sources.size(); i++) {
-            if (file_exists(objs[i])) {
-                touch(objs[i]);
-                continue;
-            }
-            std::string c_path = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
-            if (!write_file_atomic(c_path, c_sources[i])) {
-                std::fprintf(stderr, "calx: can't write %s\n", c_path.c_str());
-                return false;
-            }
-            c_paths.push_back(c_path);
-            compile(c_path, objs[i], pch_extra);
+        std::vector<std::string> c_paths(missing.size());
+        for (std::size_t k = 0; k < missing.size(); k++) {
+            std::size_t i = missing[k];
+            c_paths[k] = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
+            compile(c_paths[k], objs[i], pch_extra, nullptr, c_sources[i].size());
         }
+        std::atomic<bool> write_failed{false};
+        std::string failed_path;
+        unsigned wthreads = missing.size() >= 16 ? std::min<unsigned>(static_cast<unsigned>(missing.size()), std::min(8u, std::max(1u, std::thread::hardware_concurrency()))) : 1;
+        if (wthreads <= 1) {
+            for (std::size_t k = 0; k < missing.size(); k++) {
+                if (!write_file_direct(c_paths[k], c_sources[missing[k]])) {
+                    write_failed = true;
+                    failed_path = c_paths[k];
+                    break;
+                }
+            }
+        } else {
+            std::atomic<std::size_t> wnext{0};
+            std::vector<std::thread> wworkers;
+            wworkers.reserve(wthreads);
+            for (unsigned t = 0; t < wthreads; t++) {
+                wworkers.emplace_back([&] {
+                    for (;;) {
+                        std::size_t k = wnext.fetch_add(1, std::memory_order_relaxed);
+                        if (k >= missing.size() || write_failed.load(std::memory_order_relaxed)) break;
+                        if (!write_file_direct(c_paths[k], c_sources[missing[k]])) {
+                            if (!write_failed.exchange(true)) failed_path = c_paths[k];
+                            break;
+                        }
+                    }
+                });
+            }
+            for (auto& w : wworkers) w.join();
+        }
+        if (write_failed) {
+            std::fprintf(stderr, "calx: can't write %s\n", failed_path.c_str());
+            return false;
+        }
+        double write_c_ms = ms_since(tw0);
+        // LPT scheduling: start the largest compile jobs first so no single big shard sits at the tail.
+        std::stable_sort(jobs.begin(), jobs.end(), [](const CompileJob& a, const CompileJob& b) { return a.weight > b.weight; });
+        std::vector<std::vector<std::string>> compiles;
+        compiles.reserve(jobs.size());
+        for (CompileJob& j : jobs) compiles.push_back(std::move(j.cmd));
         if (verbose) {
             for (const auto& c : compiles) {
                 for (const std::string& a : c) std::fprintf(stderr, "%s ", a.c_str());
@@ -2840,7 +3031,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                        : foreign_count > 0 && n == 0
                            ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
                            : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
+            auto tc0 = std::chrono::steady_clock::now();
             int status = run_parallel(compiles);
+            double clang_only_ms = ms_since(tc0);
+            if (detail) {
+                std::fprintf(stderr, "  [build] write_c: %.1f ms (%zu files), clang_parallel: %.1f ms (%zu jobs)\n",
+                             write_c_ms, c_paths.size(), clang_only_ms, compiles.size());
+            }
             std::error_code ec;
             if (status != 0 && foreign_count > 0) {
                 for (auto& [temp, obj] : renames) fs::remove(temp, ec);

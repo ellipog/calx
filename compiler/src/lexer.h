@@ -73,18 +73,18 @@ struct StringPart {
 
 struct Token {
     Tok kind = Tok::eof;
-    Span span;
+    // True if whitespace or a comment came between the previous token and this one.
+    bool space_before = false;
+    bool overflow = false;        // the digits don't fit in 64 bits
     // For identifiers, the name. For a prefix string, the prefix.
     Name name;
+    Span span;
     // For int, float and char literals: the digits without underscores or suffix, and the suffix.
     std::string_view digits;
     std::string_view suffix;
     std::uint64_t int_value = 0;  // ints (radix applied) and chars (the code point)
-    bool overflow = false;        // the digits don't fit in 64 bits
     // For string literals, the parts in order.
     Slice<StringPart> parts;
-    // True if whitespace or a comment came between the previous token and this one.
-    bool space_before = false;
 };
 
 // Lexes a whole file, or a span of it (an interpolated expression). Errors are reported through

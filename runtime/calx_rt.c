@@ -786,9 +786,54 @@ cx_usize cx_script_len(void) { return script.len; }
 /* A test program's start, for `calx test` (CLX-87): `cx_start`, then the number of the test to
  * run, which `calx test` gives as the first argument, `--calx-test=N`. That's taken out of the
  * arguments, so a test sees them as a program run by itself would. -1 when there's none, and the
- * program lists its tests. */
+ * program lists its tests. -2 when running as a persistent worker (`--calx-test-worker=R,W`). */
+static int test_in_fd = -1;
+static int test_out_fd = -1;
+static cx_usize test_live_before = 0;
+static cx_u64 test_t0_ns = 0;
+static int test_dirty_flag = 0;
+
+void cx_test_dirty(void) { __atomic_store_n(&test_dirty_flag, 1, __ATOMIC_RELAXED); }
+
+static cx_u64 test_monotonic_ns(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (cx_u64)ts.tv_sec * 1000000000ull + (cx_u64)ts.tv_nsec;
+#endif
+}
+
 cx_i64 cx_test_start(int argc, char** argv) {
     cx_start(argc, argv);
+#if !defined(_WIN32)
+    static const char wflag[] = "--calx-test-worker=";
+    const cx_usize wn = sizeof wflag - 1;
+    if (arg_count >= 2 && args[1].len > wn && memcmp(args[1].ptr, wflag, wn) == 0) {
+        int rfd = 0, wfd = 0;
+        cx_usize i = wn;
+        int ok = 1;
+        if (i >= args[1].len || args[1].ptr[i] < '0' || args[1].ptr[i] > '9') ok = 0;
+        while (ok && i < args[1].len && args[1].ptr[i] >= '0' && args[1].ptr[i] <= '9') {
+            rfd = rfd * 10 + (args[1].ptr[i++] - '0');
+            if (rfd > 100000) ok = 0;
+        }
+        if (ok && (i >= args[1].len || args[1].ptr[i++] != ',')) ok = 0;
+        if (ok && (i >= args[1].len || args[1].ptr[i] < '0' || args[1].ptr[i] > '9')) ok = 0;
+        while (ok && i < args[1].len && args[1].ptr[i] >= '0' && args[1].ptr[i] <= '9') {
+            wfd = wfd * 10 + (args[1].ptr[i++] - '0');
+            if (wfd > 100000) ok = 0;
+        }
+        if (ok && i == args[1].len) {
+            test_in_fd = rfd;
+            test_out_fd = wfd;
+            memmove(&args[1], &args[2], (arg_count - 2) * sizeof(arg_text));
+            arg_count--;
+            return -2;
+        }
+    }
+#endif
     static const char flag[] = "--calx-test=";
     const cx_usize n = sizeof flag - 1;
     if (arg_count < 2 || args[1].len <= n || memcmp(args[1].ptr, flag, n) != 0) return -1;
@@ -801,6 +846,79 @@ cx_i64 cx_test_start(int argc, char** argv) {
     memmove(&args[1], &args[2], (arg_count - 2) * sizeof(arg_text));
     arg_count--;
     return which;
+}
+
+cx_i64 cx_test_worker_next(void) {
+#if defined(_WIN32)
+    return -1;
+#else
+    if (test_in_fd < 0) return -1;
+    cx_i64 idx = -1;
+    char* p = (char*)&idx;
+    size_t got = 0;
+    while (got < sizeof idx) {
+        ssize_t n = read(test_in_fd, p + got, sizeof idx - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    __atomic_store_n(&test_dirty_flag, 0, __ATOMIC_RELAXED);
+    exit_status = 0;
+    test_live_before = cx_alloc_live();
+    test_t0_ns = test_monotonic_ns();
+    return idx;
+#endif
+}
+
+int cx_test_worker_done(int status) {
+#if defined(_WIN32)
+    (void)status;
+    return 1;
+#else
+    flush_out();
+    fflush(stdout);
+    fflush(stderr);
+    double elapsed_ms = (double)(test_monotonic_ns() - test_t0_ns) / 1e6;
+    if (status == 0 && exit_status != 0) status = exit_status;
+    int dirty = __atomic_load_n(&test_dirty_flag, __ATOMIC_RELAXED);
+#ifdef CX_DEBUG
+    if (status == 0) {
+        cx_usize live_now = cx_alloc_live();
+        if (live_now > test_live_before) {
+            cx_usize leaked = live_now - test_live_before;
+            fprintf(stderr, "calx: %llu allocation%s never freed; this is a bug in calx, please report it\n",
+                    (unsigned long long)leaked, leaked == 1 ? " was" : "s were");
+            if (!cx_alloc_report()) fputs("calx: run it with CALX_LEAKS=1 to see where each was allocated\n", stderr);
+            fflush(stderr);
+            status = 102;
+            dirty = 1;
+        }
+    }
+#endif
+    int recycle = (dirty || status != 0) ? 1 : 0;
+    struct {
+        int32_t status;
+        int32_t recycle;
+        double ms;
+    } rep;
+    rep.status = (int32_t)status;
+    rep.recycle = (int32_t)recycle;
+    rep.ms = elapsed_ms;
+    const char* p = (const char*)&rep;
+    size_t sent = 0;
+    while (sent < sizeof rep) {
+        ssize_t n = write(test_out_fd, p + sent, sizeof rep - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        sent += (size_t)n;
+    }
+    return recycle;
+#endif
 }
 
 /* Declared by std/env.calx. Argument 0 is the program's name. */
@@ -3233,6 +3351,7 @@ static int pipe_cloexec(int fds[2]) {
 /* Declared by std/panic.calx: the program's hook is coming, with `deadline_ms` to end the program
  * from its first panic on. */
 void cx_panic_hook_arm(cx_u32 deadline_ms) {
+    cx_test_dirty();
 #ifdef CX_STATICLIB
     (void)deadline_ms;
     cx_panic_text("std.panic", "a static library's panics go to its host, through `calx_on_panic`, so it can't have `on_panic`");

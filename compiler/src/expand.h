@@ -22,6 +22,8 @@ struct ExpandOptions {
     bool json = false;     // print errors in the attributes' own code as JSON lines
     bool color = false;
     std::vector<Expansion>* shown = nullptr;  // filled in with what each use generated
+    std::string* answer_file = nullptr;       // cached expansion file path, for BuildRecord
+    bool* printed = nullptr;                  // true if an attribute printed to stderr during this run
 };
 
 // Runs the attributes the modules use, which libraries define as Calx functions marked

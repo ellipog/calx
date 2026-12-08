@@ -38,7 +38,15 @@
 #define isatty _isatty
 #define fileno _fileno
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+extern char** environ;
 #endif
 
 using namespace calx;
@@ -360,7 +368,16 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     }
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::path(cache_dir()) / "tests" / unique_stamp();
-    std::filesystem::create_directories(dir, ec);
+    bool need_dir = true;
+#if !defined(_WIN32) && defined(__linux__)
+    bool use_batched = chosen.size() > 4;
+    if (use_batched) need_dir = false;
+#elif !defined(_WIN32)
+    bool use_batched = chosen.size() > 4;
+#else
+    bool use_batched = false;
+#endif
+    if (need_dir) std::filesystem::create_directories(dir, ec);
     struct Result {
         bool done = false;
         int status = 0;
@@ -371,7 +388,186 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     std::mutex mu;
     std::condition_variable ready;
     std::atomic<std::size_t> next{0};
-    auto work = [&] {
+    auto work = [&](std::size_t worker_id) {
+#ifndef _WIN32
+        if (use_batched) {
+            auto make_cloexec_pipe = [](int fds[2]) -> bool {
+#ifdef __linux__
+                if (::pipe2(fds, O_CLOEXEC) != 0) return false;
+#else
+                if (::pipe(fds) != 0) return false;
+                ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#endif
+                // Keep both ends >= 5 so posix_spawn dup2 to fixed fds 3 and 4 always clears FD_CLOEXEC.
+                for (int j = 0; j < 2; j++) {
+                    if (fds[j] < 5) {
+                        int nfd = ::fcntl(fds[j], F_DUPFD_CLOEXEC, 5);
+                        ::close(fds[j]);
+                        if (nfd < 0) {
+                            ::close(fds[1 - j]);
+                            return false;
+                        }
+                        fds[j] = nfd;
+                    }
+                }
+                return true;
+            };
+            auto read_all_fd = [](int fd) -> std::string {
+                std::string out;
+                ::lseek(fd, 0, SEEK_SET);
+                char buf[4096];
+                for (;;) {
+                    ssize_t n = ::read(fd, buf, sizeof buf);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    out.append(buf, static_cast<std::size_t>(n));
+                }
+                return out;
+            };
+            int out_fd = -1;
+#ifdef __linux__
+            out_fd = ::memfd_create("calx-test", MFD_CLOEXEC);
+#endif
+            if (out_fd < 0) {
+                std::error_code de;
+                std::filesystem::create_directories(dir, de);
+                std::string p = (dir / ("w" + std::to_string(worker_id) + ".txt")).string();
+                out_fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (out_fd >= 0) ::unlink(p.c_str());
+            }
+            if (out_fd >= 0 && out_fd < 5) {
+                int nfd = ::fcntl(out_fd, F_DUPFD_CLOEXEC, 5);
+                ::close(out_fd);
+                out_fd = nfd;
+            }
+            if (out_fd >= 0) {
+                pid_t pid = -1;
+                int req_w = -1, rep_r = -1;
+                auto stop_worker = [&]() -> int {
+                    int status = 0;
+                    if (req_w >= 0) { ::close(req_w); req_w = -1; }
+                    if (rep_r >= 0) { ::close(rep_r); rep_r = -1; }
+                    if (pid > 0) {
+                        int st = 0;
+                        pid_t got;
+                        do { got = ::waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+                        status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+                        pid = -1;
+                    }
+                    return status;
+                };
+                auto start_worker = [&]() -> bool {
+                    int req[2], rep[2];
+                    if (!make_cloexec_pipe(req)) return false;
+                    if (!make_cloexec_pipe(rep)) {
+                        ::close(req[0]); ::close(req[1]);
+                        return false;
+                    }
+                    posix_spawn_file_actions_t fa;
+                    posix_spawn_file_actions_init(&fa);
+                    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+                    posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
+                    posix_spawn_file_actions_adddup2(&fa, out_fd, 2);
+                    posix_spawn_file_actions_adddup2(&fa, req[0], 3);
+                    posix_spawn_file_actions_adddup2(&fa, rep[1], 4);
+                    std::string arg1 = "--calx-test-worker=3,4";
+                    char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(arg1.c_str()), nullptr};
+                    pid_t child = -1;
+                    int rc = ::posix_spawn(&child, exe.c_str(), &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+                    ::close(req[0]);
+                    ::close(rep[1]);
+                    if (rc != 0) {
+                        ::close(req[1]);
+                        ::close(rep[0]);
+                        return false;
+                    }
+                    pid = child;
+                    req_w = req[1];
+                    rep_r = rep[0];
+                    return true;
+                };
+                for (;;) {
+                    std::size_t k = next++;
+                    if (k >= chosen.size()) break;
+                    if (pid <= 0 && !start_worker()) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = Result{true, -1, {}, 0};
+                        ready.notify_all();
+                        continue;
+                    }
+                    (void)::ftruncate(out_fd, 0);
+                    (void)::lseek(out_fd, 0, SEEK_SET);
+                    auto started = std::chrono::steady_clock::now();
+                    std::int64_t idx = static_cast<std::int64_t>(chosen[k]);
+                    const char* wp = reinterpret_cast<const char*>(&idx);
+                    std::size_t wleft = sizeof idx;
+                    bool write_ok = true;
+                    while (wleft > 0) {
+                        ssize_t n = ::write(req_w, wp, wleft);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            write_ok = false;
+                            break;
+                        }
+                        wp += n;
+                        wleft -= static_cast<std::size_t>(n);
+                    }
+                    struct Reply {
+                        std::int32_t status;
+                        std::int32_t recycle;
+                        double ms;
+                    } rep{};
+                    bool read_ok = write_ok;
+                    if (read_ok) {
+                        char* rp = reinterpret_cast<char*>(&rep);
+                        std::size_t rleft = sizeof rep;
+                        while (rleft > 0) {
+                            ssize_t n = ::read(rep_r, rp, rleft);
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                read_ok = false;
+                                break;
+                            }
+                            if (n == 0) {
+                                read_ok = false;
+                                break;
+                            }
+                            rp += n;
+                            rleft -= static_cast<std::size_t>(n);
+                        }
+                    }
+                    double took = ms(started);
+                    Result res;
+                    res.done = true;
+                    if (read_ok) {
+                        res.status = rep.status;
+                        res.ms = rep.ms;
+                        if (rep.status != 0) res.output = read_all_fd(out_fd);
+                        if (rep.recycle != 0) (void)stop_worker();
+                    } else {
+                        int st = stop_worker();
+                        res.status = st != 0 ? st : 1;
+                        res.ms = took;
+                        res.output = read_all_fd(out_fd);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = std::move(res);
+                    }
+                    ready.notify_all();
+                }
+                (void)stop_worker();
+                ::close(out_fd);
+                return;
+            }
+        }
+#endif
+        (void)worker_id;
         for (;;) {
             std::size_t k = next++;
             if (k >= chosen.size()) return;
@@ -391,9 +587,10 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
         }
     };
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    std::size_t workers = std::min<std::size_t>(cores, chosen.size());
+    std::size_t workers = use_batched ? std::min<std::size_t>(cores, std::max<std::size_t>(1, (chosen.size() + 3) / 4))
+                                      : std::min<std::size_t>(cores, chosen.size());
     std::vector<std::thread> pool;
-    for (std::size_t w = 0; w < workers; w++) pool.emplace_back(work);
+    for (std::size_t w = 0; w < workers; w++) pool.emplace_back(work, w);
     // In a terminal, `✓ name` and `✗ name` with how long each took, the names in a column and
     // the times lined up after them, and while a test takes a while, a status line naming it over
     // a bar of how many have finished.
@@ -480,17 +677,23 @@ struct Front {
     Program program;
     bool expanded = true;
     std::vector<Expansion> shown;
+    std::string expand_answer;
+    bool expand_printed = false;
 
     // Reads `file` and the modules it imports, runs their attributes, since what they generate is
     // checked with the rest (D124), and checks the program.
     // A file's imports can name the packages its calx.toml lists; `calx eval`'s code and `calx
     // serve`'s program have none.
     void check(std::uint32_t file, const Options& opt, bool color, bool packages = false) {
+        bool detail = opt.timings && std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
+        auto t0 = std::chrono::steady_clock::now();
         loader = std::make_unique<ModuleLoader>(pc, sources, home, home_error);
         PackageOptions po;
         po.enabled = packages;
         loader->use_packages(po);
         loader->load(file);
+        double load_ms = ms(t0);
+        auto t1 = std::chrono::steady_clock::now();
         if (!diags.has_errors()) {
             ExpandOptions xo;
             xo.home = home;
@@ -499,12 +702,21 @@ struct Front {
             xo.json = opt.json;
             xo.color = color;
             if (opt.command == "expand") xo.shown = &shown;
+            xo.answer_file = &expand_answer;
+            xo.printed = &expand_printed;
             expanded = expand_attributes(pc, sources, *loader, xo);
         }
+        double expand_ms = ms(t1);
+        auto t2 = std::chrono::steady_clock::now();
         std::vector<Module*> modules = loader->modules();
         if (!diags.has_errors() && expanded && opt.command != "expand") {
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program,
                           opt.command != "check" && opt.command != "test", opt.library, opt.staticlib);
+        }
+        double check_ms = ms(t2);
+        if (detail) {
+            std::fprintf(stderr, "  [front] load: %.1f ms, expand: %.1f ms, check: %.1f ms (%zu modules)\n",
+                         load_ms, expand_ms, check_ms, modules.size());
         }
     }
 
@@ -810,7 +1022,7 @@ std::string record_for(const Options& opt) {
                                     std::to_string(me.time),
                                     cwd,
                                     opt.input,
-                                    opt.command == "test" ? "test" : "program",
+                                    opt.command == "check" ? "check" : opt.command == "test" ? "test" : "program",
                                     opt.library ? "library" : opt.staticlib ? "staticlib" : "",
                                     opt.line_directives ? "lines" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
@@ -1104,11 +1316,21 @@ int main(int argc, char** argv) {
     // program it made, which is still in the cache, without reading or checking anything.
     std::int64_t started = stamp_now();
     std::string record;
-    if ((opt.command == "run" || opt.command == "build" || opt.command == "test") && !opt.stdin_text && !opt.json &&
-        !opt.xcframework) {
+    if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
+        !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);
         BuildRecord found;
         if (!record.empty() && load_record(record, found)) {
+            if (opt.command == "check") {
+                double check_ms = ms(t0);
+                if (opt.timings) std::fprintf(stderr, "check: %.1f ms (cached)\n", check_ms);
+                if (!opt.json && term::err().color) {
+                    const term::Caps& c = term::err();
+                    std::fprintf(stderr, "%s No errors in %s %s\n", term::tick(c).c_str(), term::accent(c, opt.input).c_str(),
+                                 term::dim(c, term::duration(check_ms / 1000.0)).c_str());
+                }
+                return 0;
+            }
             if (opt.timings) std::fprintf(stderr, "nothing changed: reused the cached program (%.1f ms)\n", ms(t0));
             opt.library_folders = found.library_folders;
             return finish(opt, serve, found.exe, found.tests, t0, true);
@@ -1191,9 +1413,31 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (opt.command == "check") {
+        if (!record.empty() && !front->expand_printed && (!sources.any_generated() || !front->expand_answer.empty()) &&
+            diags.all().empty()) {
+            BuildRecord made;
+            made.check_only = true;
+            for (const std::string& f : sources.loaded()) made.files.push_back(absolute_path(f));
+            for (const std::string& d : front->loader->folders()) made.folders.push_back(absolute_path(d));
+            const PackageSet& packages = front->loader->packages();
+            for (const std::string& f : packages.missing) made.missing.push_back(absolute_path(f));
+            for (const std::string& f : packages.written) made.files.push_back(absolute_path(f));
+            if (packages.any() && !file_exists(packages.lock)) made.missing.push_back(absolute_path(packages.lock));
+            for (const Module* m : program.modules) {
+                for (const Item* c : m->items) {
+                    if (!c->embed_file.empty()) made.files.emplace_back(c->embed_file);
+                }
+            }
+            if (!front->expand_answer.empty()) made.cache_files.push_back(absolute_path(front->expand_answer));
+            for (std::vector<std::string>* v : {&made.files, &made.folders}) {
+                std::sort(v->begin(), v->end());
+                v->erase(std::unique(v->begin(), v->end()), v->end());
+            }
+            save_record(record, made, started);
+        }
         if (opt.timings) std::fprintf(stderr, "check: %.1f ms\n", front_ms);
         // In a terminal, a word that it's fine; nothing otherwise, as before.
-        if (color) {
+        if (color && !opt.json) {
             const term::Caps& c = term::err();
             std::fprintf(stderr, "%s No errors in %s %s\n", term::tick(c).c_str(), term::accent(c, opt.input).c_str(),
                          term::dim(c, term::duration(front_ms / 1000.0)).c_str());
@@ -1252,10 +1496,10 @@ int main(int argc, char** argv) {
     // beside the library, as a build found unchanged does too.
     std::string header = opt.staticlib ? c_header(program, names, staticlib_stem(opt)) : std::string();
     // What the build read, for its record: each source file, each folder an import looked
-    // through, and each file a constant embeds. Code an attribute generated comes from a program
-    // the build ran, so a build with any keeps no record.
+    // through, each file a constant embeds, and any cached attribute expansion answer.
     BuildRecord made;
-    if (!record.empty() && !sources.any_generated() && diags.all().empty()) {
+    if (!record.empty() && !front->expand_printed && (!sources.any_generated() || !front->expand_answer.empty()) &&
+        diags.all().empty()) {
         for (const std::string& f : sources.loaded()) made.files.push_back(absolute_path(f));
         for (const std::string& d : front->loader->folders()) made.folders.push_back(absolute_path(d));
         // Each place a calx.toml was looked for and wasn't, since one added there would be the
@@ -1270,6 +1514,7 @@ int main(int argc, char** argv) {
                 if (!c->embed_file.empty()) made.files.emplace_back(c->embed_file);
             }
         }
+        if (!front->expand_answer.empty()) made.cache_files.push_back(absolute_path(front->expand_answer));
         made.tests = tests;
     } else {
         record.clear();

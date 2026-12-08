@@ -27,16 +27,80 @@ const char* tok_text(Tok t) {
 
 namespace {
 
-struct Keyword {
-    std::string_view text;
-    Tok kind;
-};
-
-constexpr Keyword kKeywords[] = {
-#define X(name, text) {text, Tok::name},
-    CALX_KEYWORDS(X)
-#undef X
-};
+// Fast length + first-char keyword lookup (replaces 37-way linear scan on every identifier).
+Tok lookup_keyword(std::string_view s) {
+    switch (s.size()) {
+        case 2:
+            if (s == "if") return Tok::kw_if;
+            if (s == "in") return Tok::kw_in;
+            if (s == "fn") return Tok::kw_fn;
+            if (s == "or") return Tok::kw_or;
+            return Tok::ident;
+        case 3:
+            switch (s[0]) {
+                case 'a': return s == "and" ? Tok::kw_and : Tok::ident;
+                case 'd': return s == "dyn" ? Tok::kw_dyn : Tok::ident;
+                case 'f': return s == "for" ? Tok::kw_for : Tok::ident;
+                case 'l': return s == "let" ? Tok::kw_let : Tok::ident;
+                case 'm': return s == "mut" ? Tok::kw_mut : Tok::ident;
+                case 'n': return s == "not" ? Tok::kw_not : Tok::ident;
+                case 'o': return s == "own" ? Tok::kw_own : Tok::ident;
+                case 'p': return s == "pub" ? Tok::kw_pub : Tok::ident;
+                case 't': return s == "try" ? Tok::kw_try : Tok::ident;
+                case 'v': return s == "var" ? Tok::kw_var : Tok::ident;
+                default: return Tok::ident;
+            }
+        case 4:
+            switch (s[0]) {
+                case 'e':
+                    if (s == "else") return Tok::kw_else;
+                    if (s == "enum") return Tok::kw_enum;
+                    return Tok::ident;
+                case 'f': return s == "fail" ? Tok::kw_fail : Tok::ident;
+                case 'i': return s == "impl" ? Tok::kw_impl : Tok::ident;
+                case 'l': return s == "loop" ? Tok::kw_loop : Tok::ident;
+                case 'n': return s == "none" ? Tok::kw_none : Tok::ident;
+                case 's': return s == "self" ? Tok::kw_self : Tok::ident;
+                case 't':
+                    if (s == "true") return Tok::kw_true;
+                    if (s == "type") return Tok::kw_type;
+                    return Tok::ident;
+                default: return Tok::ident;
+            }
+        case 5:
+            switch (s[0]) {
+                case 'b': return s == "break" ? Tok::kw_break : Tok::ident;
+                case 'c': return s == "const" ? Tok::kw_const : Tok::ident;
+                case 'f': return s == "false" ? Tok::kw_false : Tok::ident;
+                case 'm': return s == "match" ? Tok::kw_match : Tok::ident;
+                case 'w': return s == "while" ? Tok::kw_while : Tok::ident;
+                default: return Tok::ident;
+            }
+        case 6:
+            switch (s[0]) {
+                case 'e': return s == "extern" ? Tok::kw_extern : Tok::ident;
+                case 'i': return s == "import" ? Tok::kw_import : Tok::ident;
+                case 'm': return s == "module" ? Tok::kw_module : Tok::ident;
+                case 'r': return s == "return" ? Tok::kw_return : Tok::ident;
+                case 's': return s == "struct" ? Tok::kw_struct : Tok::ident;
+                case 'u': return s == "unsafe" ? Tok::kw_unsafe : Tok::ident;
+                default: return Tok::ident;
+            }
+        case 8:
+            switch (s[0]) {
+                case 'c':
+                    if (s == "continue") return Tok::kw_continue;
+                    if (s == "checkout") return Tok::kw_checkout;
+                    return Tok::ident;
+                case 'p': return s == "parallel" ? Tok::kw_parallel : Tok::ident;
+                default: return Tok::ident;
+            }
+        case 9:
+            return s == "interface" ? Tok::kw_interface : Tok::ident;
+        default:
+            return Tok::ident;
+    }
+}
 
 bool is_ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
 bool is_ident_char(char c) { return is_ident_start(c) || (c >= '0' && c <= '9'); }
@@ -191,11 +255,10 @@ private:
                 lex_byte(start);
                 return;
             }
-            for (const Keyword& k : kKeywords) {
-                if (k.text == text) {
-                    push(k.kind, start, pos_);
-                    return;
-                }
+            Tok kw = lookup_keyword(text);
+            if (kw != Tok::ident) {
+                push(kw, start, pos_);
+                return;
             }
             push(Tok::ident, start, pos_).name = names_.intern(text);
             return;
@@ -338,14 +401,42 @@ private:
             radix = (r == 'x' || r == 'X') ? 16 : (r == 'b' || r == 'B') ? 2 : 8;
             pos_ += 2;
         }
-        std::string digits;
+        std::uint32_t digits_start = pos_;
+        bool clean = true;  // no underscores or uppercase 'E', so `src_` holds the exact digits
+        char buf[64];
+        std::size_t buf_len = 0;
+        std::string overflow_digits;
+        auto push_ch = [&](char ch) {
+            if (overflow_digits.empty()) {
+                if (buf_len < sizeof buf) {
+                    buf[buf_len++] = ch;
+                } else {
+                    overflow_digits.assign(buf, buf_len);
+                    overflow_digits += ch;
+                }
+            } else {
+                overflow_digits += ch;
+            }
+        };
+        auto copy_prefix_if_clean = [&]() {
+            if (!clean) return;
+            clean = false;
+            std::uint32_t n = pos_ - digits_start;
+            if (n <= sizeof buf) {
+                std::memcpy(buf, src_.data() + digits_start, n);
+                buf_len = n;
+            } else {
+                overflow_digits.assign(src_.data() + digits_start, n);
+            }
+        };
         auto take_digits = [&](int base) {
             while (pos_ < end_) {
                 char c = src_[pos_];
                 if (c == '_') {
+                    copy_prefix_if_clean();
                     pos_++;
                 } else if (digit_value(c) < base) {
-                    digits += c;
+                    if (!clean) push_ch(c);
                     pos_++;
                 } else {
                     break;
@@ -359,33 +450,41 @@ private:
         bool after_dot = !out_.empty() && out_.back().kind == Tok::dot && !out_.back().space_before;
         if (radix == 10 && !after_dot && peek() == '.' && is_digit(peek(1))) {
             is_float = true;
-            digits += '.';
+            if (!clean) push_ch('.');
             pos_++;
             take_digits(10);
         }
         if (radix == 10 && !after_dot && (peek() == 'e' || peek() == 'E') &&
             (is_digit(peek(1)) || ((peek(1) == '+' || peek(1) == '-') && is_digit(peek(2))))) {
             is_float = true;
-            digits += 'e';
+            if (peek() == 'E') copy_prefix_if_clean();
+            if (!clean) push_ch('e');
             pos_++;
-            if (peek() == '+' || peek() == '-') digits += src_[pos_++];
+            if (peek() == '+' || peek() == '-') {
+                char sign = src_[pos_++];
+                if (!clean) push_ch(sign);
+            }
             take_digits(10);
         }
+        std::uint32_t digits_end = pos_;
         std::uint32_t suffix_start = pos_;
         while (pos_ < end_ && is_ident_char(src_[pos_])) pos_++;
         std::string_view suffix = std::string_view(src_).substr(suffix_start, pos_ - suffix_start);
         if (suffix == "f32" || suffix == "f64") is_float = radix == 10 ? true : is_float;
 
         Token& t = push(is_float ? Tok::float_lit : Tok::int_lit, start, pos_);
-        t.digits = arena_.copy(digits);
+        std::string_view dview = clean ? std::string_view(src_).substr(digits_start, digits_end - digits_start)
+                                       : overflow_digits.empty() ? arena_.copy(std::string_view(buf, buf_len))
+                                                                 : arena_.copy(overflow_digits);
+        t.digits = dview;
         t.suffix = suffix;
-        if (digits.empty()) {
+        if (dview.empty()) {
             diags_.error(t.span, "a number needs at least one digit");
             return;
         }
         if (!is_float) {
             std::uint64_t v = 0;
-            for (char c : digits) {
+            for (char c : dview) {
                 auto d = static_cast<std::uint64_t>(digit_value(c));
                 if (v > (UINT64_MAX - d) / static_cast<std::uint64_t>(radix)) t.overflow = true;
                 v = v * static_cast<std::uint64_t>(radix) + d;
@@ -512,8 +611,31 @@ private:
     // expressions are kept as spans and parsed later.
     void lex_string(std::uint32_t start, Name prefix) {
         pos_++;  // the quote
+        // Fast path: plain string with no escapes, braces, or newlines (most literals).
+        std::uint32_t scan = pos_;
+        while (scan < end_) {
+            char c = src_[scan];
+            if (c == '"' || c == '\\' || c == '{' || c == '}' || c == '\n') break;
+            scan++;
+        }
+        if (scan < end_ && src_[scan] == '"') {
+            std::string_view plain = std::string_view(src_).substr(pos_, scan - pos_);
+            pos_ = scan + 1;
+            Token& t = push(Tok::string_lit, start, pos_);
+            t.name = prefix;
+            if (!plain.empty()) {
+                StringPart p;
+                p.text = plain;
+                t.parts = arena_.make_slice(p);
+            }
+            return;
+        }
         std::vector<StringPart> parts;
         std::string text;
+        if (scan > pos_) {
+            text.assign(src_.data() + pos_, scan - pos_);
+            pos_ = scan;
+        }
         auto flush_text = [&] {
             if (!text.empty()) {
                 StringPart p;
