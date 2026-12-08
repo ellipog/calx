@@ -2246,9 +2246,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Each function and each piece of data in a section of its own, so the link drops what nothing
     // reaches. A plain `char` is signed everywhere, as on x86, where Arm Linux makes it unsigned
     // (CLX-274).
-    std::vector<std::string> flags = {"-std=gnu17",       "-fwrapv",          "-ffp-contract=off",
-                                      "-fno-math-errno",  "-w",               "-gline-tables-only",
-                                      "-gno-column-info", "-ffunction-sections", "-fdata-sections",
+    std::vector<std::string> flags = {"-std=gnu17", "-fwrapv",          "-ffp-contract=off", "-fno-math-errno",
+                                      "-w",         "-gline-tables-only", "-ffunction-sections", "-fdata-sections",
                                       "-fsigned-char"};
 #ifndef _WIN32
     // A function whose frame is bigger than a page touches each page of it in turn, so a stack

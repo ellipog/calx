@@ -203,6 +203,8 @@ public:
             std::string owner_tag;
             bool has_main = false;
             bool has_exports = false;
+            bool sharded = false;
+            bool is_main_mod = false;
             std::vector<Item*> own;
             std::vector<const Type*> own_glue[gk_count];
         };
@@ -287,6 +289,7 @@ public:
                 u.owner_tag = std::string(m->prefix);
                 u.has_main = has_main;
                 u.has_exports = has_exports;
+                u.is_main_mod = is_main;
                 if (own) {
                     u.own = *own;
                     for (Item* f : u.own) owner_unit[f] = idx;
@@ -303,6 +306,8 @@ public:
                     u.owner_tag = std::string(m->prefix);
                     u.has_main = has_main && s == 0;
                     u.has_exports = has_exports && s == 0;
+                    u.sharded = true;
+                    u.is_main_mod = is_main;
                     units.push_back(std::move(u));
                 }
                 if (own) {
@@ -667,6 +672,8 @@ public:
             p.owner_tag = u.owner_tag;
             p.has_main = u.has_main;
             p.has_exports = u.has_exports;
+            p.sharded = u.sharded;
+            p.is_main_mod = u.is_main_mod;
             for (int gk = 0; gk < gk_count; gk++) p.own_glue[gk] = u.own_glue[gk];
             std::unordered_set<const Item*> seen;
             auto take = [&](Item* g) {
@@ -960,6 +967,8 @@ private:
         std::string owner_tag;
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
+        bool sharded = false;
+        bool is_main_mod = false;
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
         std::vector<Item*> externs;  // written in another module, and called from here
         std::vector<Item*> c_fns;    // C functions called from here
@@ -1012,7 +1021,7 @@ private:
         for (Item* f : p.externs) {
             out_ += extern_signature(f) + ";\n";
         }
-        for (Item* f : p.defs) out_ += linkage(f, external) + fns_.at(f).sig + ";\n";
+        for (Item* f : p.defs) out_ += linkage(f, p, external) + fns_.at(f).sig + ";\n";
         for (Item* f : p.externs) {
             if (f->export_c) out_ += export_c_declaration(f);
         }
@@ -1033,7 +1042,7 @@ private:
             out_ += o.helpers;
             out_ += o.directive;
             out_ += keep;
-            out_ += linkage(f, external);
+            out_ += linkage(f, p, external);
             out_ += o.sig;
             out_ += o.body;
             if (f->export_c && !f->origin) out_ += export_c_definition(f);
@@ -1429,10 +1438,21 @@ private:
         return "(" + t + ")" + bits;
     }
 
-    // Functions are `static` unless another file calls them, which lets clang inline and drop them freely.
-    static std::string linkage(const Item* f, const std::unordered_set<const Item*>& external) {
-        if (!f->is_closure && !f->origin && !f->module->builtin) return "";
-        return !external.count(f) ? "static " : "";
+    // Functions are `static` unless another unit calls them now or could call them on an
+    // incremental rebuild without recompiling this unit (a sharded module's helpers, or another
+    // module's `pub` / interface / drop functions). Keeping private functions in unsharded entry
+    // units `static` lets clang inline and drop them without leaving dead-stripped external
+    // symbols that break Apple dsymutil's inlined-frame DWARF on macOS.
+    static std::string linkage(const Item* f, const Plan& p, const std::unordered_set<const Item*>& external) {
+        if (external.count(f) || f->exported || f->export_c) return "";
+        if (!f->is_closure && !f->origin && !f->module->builtin) {
+            if (p.sharded) return "";
+            if (!p.is_main_mod && (f->is_pub || f->interface_item != nullptr ||
+                                   (f->impl_type && f->impl_type->item && f->impl_type->item->drop_fn == f))) {
+                return "";
+            }
+        }
+        return "static ";
     }
 
     // --- names and types ---------------------------------------------------------------------
