@@ -70,7 +70,7 @@ std::string c_string_literal(std::string_view s) {
 
 class Emitter {
 public:
-    enum GlueKind : int { gk_drop = 0, gk_copy = 1, gk_eq = 2, gk_show = 3, gk_hash = 4, gk_cmp = 5, gk_count = 6 };
+    enum GlueKind : int { gk_drop = 0, gk_copy = 1, gk_eq = 2, gk_show = 3, gk_hash = 4, gk_cmp = 5, gk_table = 6, gk_count = 7 };
 
     Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt)
         : Emitter(prog, sources, names, opt, std::make_unique<SharedEmit>()) {}
@@ -85,18 +85,20 @@ public:
     }
 
     // Stable power-of-2 shard count from emitted body bytes so small edits don't reshuffle buckets.
-    static std::size_t shard_count(std::size_t fn_count, std::size_t body_bytes) {
-        if (fn_count < 16 || body_bytes <= (256u << 10)) return 1;
-        if (body_bytes <= (1u << 20)) return 4;
-        if (body_bytes <= (2u << 20)) return 8;
-        if (body_bytes <= (5u << 20)) return 16;
-        if (body_bytes <= (10u << 20)) return 32;
-        return 64;
+    std::size_t shard_count(std::size_t fn_count, std::size_t body_bytes, bool small_prog = false) const {
+        if (opt_.tests && fn_count >= 64) return 4;
+        std::size_t min_bytes = small_prog ? (192u << 10) : (512u << 10);
+        if (fn_count < 16 || body_bytes <= min_bytes) return 1;
+        if (body_bytes <= (2u << 20)) return 4;
+        if (body_bytes <= (6u << 20)) return 8;
+        if (body_bytes <= (12u << 20)) return 16;
+        return 32;
     }
 
     // Whether outlining this glue function into a shared unit pays off (keeps tiny 1-line
     // primitive List/Optional drop/copy inline everywhere).
     static bool is_shareable_glue(const Type* t, int gk) {
+        if (gk == gk_table) return is_table(t) && t->table != TableKind::sorted;
         if (gk == gk_drop || gk == gk_copy) {
             if (is_copy(t)) return false;
             if ((t->kind == TypeKind::list && !t->shared && !t->arena_list) || t->kind == TypeKind::optional) {
@@ -116,6 +118,7 @@ public:
             case gk_show: return "cx_show_" + part(t);
             case gk_hash: return "cx_hash_" + part(t);
             case gk_cmp: return "cx_cmp_" + part(t);
+            case gk_table: return "cx_table_" + part(t);
             default: return {};
         }
     }
@@ -207,6 +210,14 @@ public:
         std::unordered_map<const Item*, std::size_t> owner_unit;
         constexpr std::size_t kExternalCached = SIZE_MAX;
         Module* main_module = prog_.modules.empty() ? nullptr : prog_.modules.back();
+        struct SmallMod {
+            Module* m;
+            const std::vector<Item*>* own;
+            std::size_t body_bytes;
+        };
+        std::vector<SmallMod> small_mods;
+        std::size_t small_total_bytes = 0;
+        std::unordered_map<std::string, std::size_t> inc_grp_uid;
         for (Module* m : prog_.modules) {
             if (m->builtin) continue;
             if (inc && !incr->dirty_modules.count(m)) continue;
@@ -216,22 +227,59 @@ public:
             auto it = mod_fns.find(m);
             const std::vector<Item*>* own = it != mod_fns.end() ? &it->second : nullptr;
             if ((!own || own->empty()) && !has_main && !has_exports) continue;
-            auto ds_it = inc ? incr->dirty_shards.find(m) : incr->dirty_shards.end();
             std::size_t k = 1;
+            std::size_t body_bytes = 0;
             const std::unordered_set<std::size_t>* only_shards = nullptr;
-            if (ds_it != incr->dirty_shards.end()) {
-                k = ds_it->second.first;
-                only_shards = &ds_it->second.second;
-            } else if (own) {
-                std::size_t body_bytes = 0;
+            bool has_dirty_shards = false;
+            if (inc) {
+                auto ds_it = incr->dirty_shards.find(m);
+                if (ds_it != incr->dirty_shards.end()) {
+                    k = ds_it->second.first;
+                    only_shards = &ds_it->second.second;
+                    has_dirty_shards = true;
+                }
+            }
+            if (!has_dirty_shards && own) {
                 for (Item* f : *own) {
                     const FnOut& o = fns_.at(f);
                     body_bytes += o.body.size() + o.helpers.size();
                 }
-                k = shard_count(own->size(), body_bytes);
+                k = shard_count(own->size(), body_bytes, prog_.modules.size() < 48);
             }
             if (incr) incr->out_mod_shards[std::string(m->prefix)] = k;
             if (k == 1) {
+                if (inc) {
+                    auto mg = incr->mod_groups.find(m);
+                    if (mg != incr->mod_groups.end() && !has_main && !has_exports) {
+                        const std::string& gfile = mg->second;
+                        auto gi = inc_grp_uid.find(gfile);
+                        std::size_t uid = 0;
+                        if (gi == inc_grp_uid.end()) {
+                            uid = units.size();
+                            UnitSpec u;
+                            u.file_name = gfile;
+                            std::string stem = gfile.size() > 2 ? gfile.substr(0, gfile.size() - 2) : gfile;
+                            if (stem.compare(0, 5, "__cx_") == 0) stem = "__" + stem.substr(5);
+                            u.owner_tag = stem;
+                            units.push_back(std::move(u));
+                            inc_grp_uid[gfile] = uid;
+                        } else {
+                            uid = gi->second;
+                        }
+                        if (own) {
+                            for (Item* f : *own) {
+                                units[uid].own.push_back(f);
+                                owner_unit[f] = uid;
+                            }
+                        }
+                        incr->out_group_members[units[uid].owner_tag].push_back(std::string(m->prefix));
+                        continue;
+                    }
+                } else if (!has_main && !has_exports && own && body_bytes < (256u << 10)) {
+                    small_mods.push_back({m, own, body_bytes});
+                    small_total_bytes += body_bytes;
+                    continue;
+                }
                 std::size_t idx = units.size();
                 UnitSpec u;
                 u.module = m;
@@ -265,6 +313,42 @@ public:
                         units[shard_uid[s]].own.push_back(f);
                         owner_unit[f] = shard_uid[s];
                     }
+                }
+            }
+        }
+        // Group small unsharded modules deterministically on large projects (> 48 modules) to
+        // eliminate hundreds of redundant clang spawns and repeated typedef/struct headers without
+        // hurting parallelism on small/medium scripts.
+        if (!small_mods.empty()) {
+            if (small_mods.size() >= 48) {
+                std::size_t by_bytes = (small_total_bytes + (256u << 10) - 1) / (256u << 10);
+                std::size_t g_count = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                std::size_t base = units.size();
+                for (std::size_t g = 0; g < g_count; g++) {
+                    UnitSpec u;
+                    u.file_name = "__cx_grp_" + std::to_string(g) + ".c";
+                    u.owner_tag = "__grp_" + std::to_string(g);
+                    units.push_back(std::move(u));
+                }
+                for (const SmallMod& sm : small_mods) {
+                    std::size_t g = static_cast<std::size_t>(fnv1a(sm.m->prefix) % g_count);
+                    std::size_t uid = base + g;
+                    for (Item* f : *sm.own) {
+                        units[uid].own.push_back(f);
+                        owner_unit[f] = uid;
+                    }
+                    if (incr) incr->out_group_members[units[uid].owner_tag].push_back(std::string(sm.m->prefix));
+                }
+            } else {
+                for (const SmallMod& sm : small_mods) {
+                    std::size_t idx = units.size();
+                    UnitSpec u;
+                    u.module = sm.m;
+                    u.file_name = std::string(sm.m->prefix) + ".c";
+                    u.owner_tag = std::string(sm.m->prefix);
+                    u.own = *sm.own;
+                    for (Item* f : u.own) owner_unit[f] = idx;
+                    units.push_back(std::move(u));
                 }
             }
         }
@@ -345,13 +429,11 @@ public:
             }
         }
         if (!shared_gens.empty()) {
-            std::size_t gk = inc                          ? 1
+            std::size_t gk = inc                            ? 1
                              : shared_bytes <= (512u << 10) ? 1
                              : shared_bytes <= (2u << 20)   ? 4
                              : shared_bytes <= (4u << 20)   ? 8
-                             : shared_bytes <= (8u << 20)   ? 16
-                             : shared_bytes <= (24u << 20)  ? 32
-                                                            : 64;
+                                                            : 16;
             std::size_t base = units.size();
             for (std::size_t s = 0; s < gk; s++) {
                 UnitSpec u;
@@ -416,6 +498,7 @@ public:
                         if (!is_copy(k)) { note_g(gk_drop, k); note_g(gk_copy, k); }
                         if (t->kind == TypeKind::map && !is_copy(t->elem)) { note_g(gk_drop, t->elem); note_g(gk_copy, t->elem); }
                     } else {
+                        note_g(gk_table, t);
                         if (own_table(t) && hash_glue(k)) note_g(gk_hash, k);
                         if (eq_glue(k)) note_g(gk_eq, k);
                         if (t->table == TableKind::java && prog_.java_ordered.count(k) && has_cmp_glue(k)) note_g(gk_cmp, k);
@@ -533,16 +616,26 @@ public:
                     for (const Type* x : held(t)) if (hash_glue(x)) add_shared_glue(gk_hash, x);
                 }
             }
+            while (gi[gk_table] < shared_glue_list[gk_table].size()) {
+                progress = true;
+                const Type* t = shared_glue_list[gk_table][gi[gk_table]++];
+                const Type* k = table_key(t);
+                if (own_table(t) && hash_glue(k)) add_shared_glue(gk_hash, k);
+                if (eq_glue(k)) add_shared_glue(gk_eq, k);
+                if (t->table == TableKind::java && prog_.java_ordered.count(k) && has_cmp_glue(k)) add_shared_glue(gk_cmp, k);
+                if (!is_copy(k)) add_shared_glue(gk_drop, k);
+                if (t->kind == TypeKind::map && !is_copy(t->elem)) add_shared_glue(gk_drop, t->elem);
+                if (!is_copy(slot_type(t))) add_shared_glue(gk_drop, slot_type(t));
+            }
             if (!progress) break;
         }
         std::size_t total_shared_glue = 0;
         for (int gk = 0; gk < gk_count; gk++) total_shared_glue += shared_glue_list[gk].size();
         if (total_shared_glue > 0) {
-            std::size_t glk = inc                       ? 1
-                              : total_shared_glue <= 64 ? 1
+            std::size_t glk = inc                        ? 1
+                              : total_shared_glue <= 64  ? 1
                               : total_shared_glue <= 256 ? 4
-                              : total_shared_glue <= 1024 ? 8
-                                                          : 16;
+                                                         : 8;
             std::size_t base = units.size();
             for (std::size_t s = 0; s < glk; s++) {
                 UnitSpec u;
@@ -561,13 +654,13 @@ public:
             }
         }
 
-        std::vector<Plan> plans;
-        std::unordered_set<const Item*> external;  // functions another file calls
-        for (std::size_t uid = 0; uid < units.size(); uid++) {
+        std::vector<Plan> plans(units.size());
+        std::vector<bool> plan_used(units.size(), false);
+        auto build_plan = [&](Emitter& em, std::size_t uid) {
             const UnitSpec& u = units[uid];
             bool any_own_glue = false;
             for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !u.own_glue[gk].empty();
-            if (u.own.empty() && !u.has_main && !u.has_exports && !any_own_glue) continue;
+            if (u.own.empty() && !u.has_main && !u.has_exports && !any_own_glue) return;
             Plan p;
             p.module = u.module;
             p.file_name = u.file_name;
@@ -588,7 +681,6 @@ public:
                         p.defs.push_back(g);
                     } else {
                         p.externs.push_back(g);
-                        external.insert(g);
                     }
                     return;
                 }
@@ -596,7 +688,6 @@ public:
                     p.defs.push_back(g);
                 } else {
                     p.externs.push_back(g);
-                    external.insert(g);
                 }
             };
             for (Item* f : u.own) {
@@ -619,11 +710,11 @@ public:
                     for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
                 }
                 if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) break;
-                gather(p);
+                em.gather(p);
                 std::size_t defs = p.defs.size(), externs = p.externs.size();
                 for (int prop = 0; prop < kProps; prop++) {
                     for (const Type* t : p.glue[prop]) {
-                        if (Item* h = hand(t, prop)) take(h);
+                        if (Item* h = em.hand(t, prop)) take(h);
                     }
                 }
                 // A `@handle` struct's drop glue calls its `drop` (CLX-332), only where drop is defined here.
@@ -632,7 +723,32 @@ public:
                 }
                 if (p.defs.size() == defs && p.externs.size() == externs) break;
             }
-            plans.push_back(std::move(p));
+            plans[uid] = std::move(p);
+            plan_used[uid] = true;
+        };
+        unsigned plan_threads = units.size() >= 8 ? std::min<unsigned>(static_cast<unsigned>(units.size()), max_threads) : 1;
+        if (plan_threads <= 1) {
+            for (std::size_t uid = 0; uid < units.size(); uid++) build_plan(*this, uid);
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(plan_threads);
+            for (unsigned t = 0; t < plan_threads; t++) {
+                workers.emplace_back([&] {
+                    Emitter w(prog_, sources_, names_, opt_, *shared_);
+                    for (;;) {
+                        std::size_t uid = next.fetch_add(1, std::memory_order_relaxed);
+                        if (uid >= units.size()) break;
+                        build_plan(w, uid);
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+        }
+        std::unordered_set<const Item*> external;  // functions another file calls
+        for (std::size_t uid = 0; uid < units.size(); uid++) {
+            if (!plan_used[uid]) continue;
+            for (Item* g : plans[uid].externs) external.insert(g);
         }
         double plan_ms = since(t2);
         auto t3 = now();
@@ -677,15 +793,22 @@ public:
             for (auto& w : workers) w.join();
             parallel_ = false;
         }
-        // Each embedded file the program reads, before the modules' files, so the main module's
-        // stays last.
+        // Group embedded files per module (so `std.text.ucd`'s 13 tiny tables become one asm TU
+        // instead of 13 separate clang spawns), placed before module files so main stays last.
         std::vector<CFile> embeds;
         std::vector<std::string> embed_owners;
+        std::vector<std::string> embed_mod_order;
+        std::unordered_map<std::string, std::vector<const Item*>> embeds_by_mod;
         for (const Item* c : prog_.consts) {
             if (!embedded.count(c)) continue;
-            if (inc && incr->cached_embeds.count(std::string(c->c_name))) continue;
-            CFile ef = embed_c(c);
-            if (incr) incr->out_embed_consts[ef.name] = std::string(c->c_name);
+            std::string mk(c->module->prefix);
+            if (!embeds_by_mod.count(mk)) embed_mod_order.push_back(mk);
+            embeds_by_mod[mk].push_back(c);
+        }
+        for (const std::string& mk : embed_mod_order) {
+            if (inc && incr->cached_embeds.count(mk)) continue;
+            CFile ef = embed_group_c(mk, embeds_by_mod[mk]);
+            if (incr) incr->out_embed_consts[ef.name] = mk;
             embeds.push_back(std::move(ef));
             embed_owners.emplace_back("__embed__");
         }
@@ -876,7 +999,9 @@ private:
         }
         out_.clear();
         out_.reserve(room);
-        out_ += "// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n";
+        out_ += p.owner_tag == "__glue__" || p.owner_tag == "__inc_glue__"
+                    ? "// Generated by calx (glue). Do not edit.\n#include \"calx_rt.h\"\n\n"
+                    : "// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n";
         std::vector<const Type*> order = emit_types(all);
         for (const Item* c : prog_.consts) {
             if (!all.has(c)) continue;
@@ -885,8 +1010,7 @@ private:
         if (!all.consts.empty()) out_ += "\n";
         for (Item* f : p.c_fns) out_ += c_declaration(f);
         for (Item* f : p.externs) {
-            auto it = fns_.find(f);
-            out_ += (it != fns_.end() ? it->second.sig : signature(f)) + ";\n";
+            out_ += extern_signature(f) + ";\n";
         }
         for (Item* f : p.defs) out_ += linkage(f, external) + fns_.at(f).sig + ";\n";
         for (Item* f : p.externs) {
@@ -962,6 +1086,7 @@ private:
         for (const Type* t : p.own_glue[gk_show]) all.add_show(t);
         for (const Type* t : p.own_glue[gk_hash]) all.add_hash(t);
         for (const Type* t : p.own_glue[gk_cmp]) all.add_cmp(t);
+        for (const Type* t : p.own_glue[gk_table]) all.add_table(t);
         for (Item* f : p.defs) {
             all.merge(fns_.at(f).sig_uses);
             all.merge(fns_.at(f).uses);
@@ -1069,6 +1194,13 @@ private:
                     if (t->kind == TypeKind::map && !is_copy(t->elem)) {
                         all.add_drop(t->elem);
                         all.add_copy(t->elem);
+                    }
+                } else if (!is_local_glue(t, gk_table)) {
+                    if (eq_glue(k)) all.add_eq(k);
+                    if (own_table(t) && inline_put(t)) {
+                        if (hash_glue(k)) all.add_hash(k);
+                        if (!is_copy(k)) all.add_drop(k);
+                        if (t->kind == TypeKind::map && !is_copy(t->elem)) all.add_drop(t->elem);
                     }
                 } else {
                     if (own_table(t) && hash_glue(k)) all.add_hash(k);
@@ -1739,7 +1871,7 @@ private:
             if (!direct.count(t)) continue;
             if (is_table(t) && t->table == TableKind::java) {
                 out_ += "struct " + jnode(t) + " { cx_i32 hash; cx_i32 next; " + ctype(slot_type(t)) + " v; };\n";
-            } else if (own_table(t) && skey(t) && t->kind == TypeKind::map) {
+            } else if (t->kind == TypeKind::map && own_table(t) && skey(t)) {
                 std::string s = slot_ctype(t);
                 out_ += "typedef struct " + s + " { cx_skey f0; " + ctype(t->elem) + " f1; } " + s + ";\n";
             }
@@ -1817,7 +1949,11 @@ private:
         for (const Type* t : shows) out_ += std::string(glue_link(t, gk_show)) + "void " + show_fn(t) + "(" + ctype(t) + " v);\n";
         for (const Type* t : hashes) out_ += std::string(glue_link(t, gk_hash)) + "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
         for (const Type* t : cmps) out_ += std::string(glue_link(t, gk_cmp)) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
-        for (const Type* t : tables) out_ += table_decls(t);
+        auto table_link = [&](const Type* t) -> const char* {
+            if (!shared_glue_[gk_table].count(t)) return "static ";
+            return own_glue_set_[gk_table].count(t) ? "" : "extern ";
+        };
+        for (const Type* t : tables) out_ += table_decls(t, table_link(t));
         for (const Type* t : heaps) out_ += heap_decls(t);
         for (const Type* t : slot_maps) out_ += slots_decls(t);
         for (const Type* t : drops) {
@@ -1844,7 +1980,7 @@ private:
             if (is_shared_ext(t, gk_cmp)) continue;
             out_ += std::string(glue_link(t, gk_cmp)) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + cmp_body(t) + "}\n";
         }
-        for (const Type* t : tables) out_ += table_bodies(t);
+        for (const Type* t : tables) out_ += table_bodies(t, table_link(t), is_shared_ext(t, gk_table));
         for (const Type* t : sorted_) out_ += sort_bodies(t);
         for (const void* k : sort_bys_) out_ += sort_by_bodies_.at(k);
     }
@@ -2193,7 +2329,7 @@ private:
     }
     // Whether a table is Calx's own, which hashes its keys with `Hash`: a `Map` or a `Set`, or a
     // linked one (D109).
-    static bool own_table(const Type* t) { return t->table == TableKind::native || t->table == TableKind::linked; }
+    static bool own_table(const Type* t) { return is_table(t) && (t->table == TableKind::native || t->table == TableKind::linked); }
     // A Java table's node: a hash, the next node in its bin, and a slot.
     std::string jnode(const Type* t) const { return ctype(t) + "_node"; }
     // What a table's keys are: a map's keys, or a set's values.
@@ -2605,19 +2741,21 @@ private:
     // built in the slot. Reading NBT's compounds took a tenth less time (CLX-230).
     static bool inline_put(const Type* t) { return t->kind == TypeKind::map && is_view_type(t->elem); }
 
-    std::string table_decls(const Type* t) {
+    std::string table_decls(const Type* t, const char* link = "static ") {
         if (t->table == TableKind::sorted) return sorted_decls(t);
-        if (t->table == TableKind::fastutil) return otable_decls(t);
-        if (t->table == TableKind::java) return jtable_decls(t);
+        if (t->table == TableKind::fastutil) return otable_decls(t, link);
+        if (t->table == TableKind::java) return jtable_decls(t, link);
         bool map = t->kind == TypeKind::map;
-        return fill(std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n"
-                                "static void $grow($T* m, cx_usize buckets);\n") +
-                        (map ? std::string(inline_put(t) ? "CX_INLINE" : "static inline") + " void $put($T* m, $K k, $V v);\n"
-                             : "static inline void $put($T* m, $K k);\n") +
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
+        return fill(std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n") +
+                        lk + "void $grow($T* m, cx_usize buckets);\n" +
+                        (map ? std::string(inline_put(t) ? "CX_INLINE " : inl_lk) + "void $put($T* m, $K k, $V v);\n"
+                             : inl_lk + "void $put($T* m, $K k);\n") +
                         (t->table != TableKind::linked ? ""
-                         : map                         ? "static void $putend($T* m, $K k, $V v, cx_bool front);\n"
-                                                       : "static void $putend($T* m, $K k, cx_bool front);\n") +
-                        "static void $clear($T* m);\nstatic void $reserve($T* m, cx_usize n);\n",
+                         : map                         ? lk + "void $putend($T* m, $K k, $V v, cx_bool front);\n"
+                                                       : lk + "void $putend($T* m, $K k, cx_bool front);\n") +
+                        lk + "void $clear($T* m);\n" + lk + "void $reserve($T* m, cx_usize n);\n",
                     table_names(t));
     }
 
@@ -2629,10 +2767,12 @@ private:
     // slots in order, as for any table, since following the list would miss the cache at every
     // key: each key's old links go with it, and its new slot is left in its old links' place, so a
     // second pass can turn each old neighbour into its new slot.
-    std::string table_bodies(const Type* t) {
+    std::string table_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
         if (t->table == TableKind::sorted) return "";
-        if (t->table == TableKind::fastutil) return otable_bodies(t);
-        if (t->table == TableKind::java) return jtable_bodies(t);
+        if (t->table == TableKind::fastutil) return otable_bodies(t, link, ext_only);
+        if (t->table == TableKind::java) return jtable_bodies(t, link, ext_only);
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map, linked = t->table == TableKind::linked;
         const Type* k = table_key(t);
         bool sk = skey(t);
@@ -2678,9 +2818,9 @@ private:
         // `$put`, and a linked table's `$putend`, which puts a key at the front or the back,
         // moving it there if it's in the table already.
         auto put_fn = [&](bool end) {
-            std::string s = end            ? "static void $putend($T* m, $params, cx_bool front) {\n"
+            std::string s = end             ? lk + "void $putend($T* m, $params, cx_bool front) {\n"
                             : inline_put(t) ? "CX_INLINE void $put($T* m, $params) {\n"
-                                            : "static inline void $put($T* m, $params) {\n";
+                                            : inl_lk + "void $put($T* m, $params) {\n";
             s += R"(    cx_u64 h = $hash;
     cx_u8 tag = cx_table_tag(h);
 $probeput    cx_usize pos = (cx_usize)h & m->mask, stride = 0, i = CX_NOT_FOUND;
@@ -2729,7 +2869,7 @@ $replace)";
             {"$growlist", linked ? "    cx_u32* link = cx_lk_links(ctrl, mask);\n    link[0] = link[1] = 0;\n" : ""},
             {"$clearlist", linked ? "    cx_u32* link = cx_lk_links(m->ctrl, m->mask);\n    link[0] = link[1] = 0;\n" : ""},
         });
-        return fill(R"(CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h) {
+        std::string find_src = R"(CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h) {
     cx_u8 tag = cx_table_tag(h);
 $probe    cx_usize pos = (cx_usize)h & m->mask, stride = 0;
     for (;;) {
@@ -2743,7 +2883,11 @@ $probe    cx_usize pos = (cx_usize)h & m->mask, stride = 0;
         pos = (pos + stride) & m->mask;
     }
 }
-static __attribute__((noinline)) void $grow($T* m, cx_usize buckets) {
+)";
+        if (ext_only) {
+            return fill(find_src + (inline_put(t) ? put_fn(false) : std::string()), names);
+        }
+        return fill(find_src + lk + R"(__attribute__((noinline)) void $grow($T* m, cx_usize buckets) {
 $growhead    cx_u8* ctrl = cx_table_alloc(buckets, sizeof($S), $xnew);
     cx_usize mask = buckets - 1;
 $growlist    if (m->mask) {
@@ -2753,13 +2897,13 @@ $moveall        cx_table_free(m->ctrl, m->mask + 1, sizeof($S), $xold);
     m->mask = mask;
     m->growth = cx_table_capacity(buckets) - m->len;
 }
-)" + put_fn(false) + (linked ? put_fn(true) : std::string()) + R"(static void $clear($T* m) {
+)" + put_fn(false) + (linked ? put_fn(true) : std::string()) + lk + R"(void $clear($T* m) {
     if (!m->mask) return;
 $dropall    __builtin_memset(m->ctrl, CX_CTRL_EMPTY, m->mask + 1 + CX_GROUP);
     m->len = 0;
     m->growth = cx_table_capacity(m->mask + 1);
 $clearlist}
-static void $reserve($T* m, cx_usize n) {
+)" + lk + R"(void $reserve($T* m, cx_usize n) {
     if (n <= m->growth) return;
     cx_usize b = cx_table_buckets_for(m->len + n);
     if (m->mask && b < m->mask + 1) b = m->mask + 1;
@@ -2782,15 +2926,17 @@ static void $reserve($T* m, cx_usize n) {
         };
     }
 
-    std::string jtable_decls(const Type* t) {
+    std::string jtable_decls(const Type* t, const char* link = "static ") {
         bool map = t->kind == TypeKind::map;
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         std::string s;
-        if (prog_.java_ordered.count(table_key(t))) s += "static int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
-        s += "static cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
+        if (prog_.java_ordered.count(table_key(t))) s += lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
+        s += lk + "cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
              "CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h);\n";
-        s += map ? "static inline void $put($T* m, $K k, $V v);\nstatic inline cx_bool $cia($T* m, $K k, $V v);\n"
-                 : "static inline void $put($T* m, $K k);\n";
-        s += "static inline cx_i32 $take($T* m, $KL k, cx_i32 h);\nstatic void $clear($T* m);\n";
+        s += map ? inl_lk + "void $put($T* m, $K k, $V v);\n" + inl_lk + "cx_bool $cia($T* m, $K k, $V v);\n"
+                 : inl_lk + "void $put($T* m, $K k);\n";
+        s += inl_lk + "cx_i32 $take($T* m, $KL k, cx_i32 h);\n" + lk + "void $clear($T* m);\n";
         return fill(s, jtable_names(t));
     }
 
@@ -2799,7 +2945,9 @@ static void $reserve($T* m, cx_usize n) {
     // of its list, which becomes a tree with its ninth; `cia`, Java's `computeIfAbsent`, adds one
     // at the front. What doesn't depend on the key's type, growing and the trees, is the
     // runtime's, in calx_jtable.c.
-    std::string jtable_bodies(const Type* t) {
+    std::string jtable_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map;
         const Type* k = table_key(t);
         const Type* slot = slot_type(t);
@@ -2827,7 +2975,7 @@ static void $reserve($T* m, cx_usize n) {
             std::string a = slot_key(t, "nd[a].v"), b = slot_key(t, "nd[b].v");
             std::string cmp_ab = text ? "cx_jt_str_order(" + (k->kind == TypeKind::string ? "cx_sv(" + a + "), cx_sv(" + b + ")" : a + ", " + b) + ")"
                                       : compare(k, a, b);
-            order_fn = "static int $order(const void* nodes, cx_i32 a, cx_i32 b) {\n    const $N* nd = (const $N*)nodes;\n    return " +
+            order_fn = lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b) {\n    const $N* nd = (const $N*)nodes;\n    return " +
                        cmp_ab + ";\n}\n";
             std::string kp = key_at("p");
             std::string cmp_kp = text ? "cx_jt_str_order(k, " + (k->kind == TypeKind::string ? "cx_sv(" + kp + ")" : kp) + ")"
@@ -2843,7 +2991,18 @@ static void $reserve($T* m, cx_usize n) {
             {"$replace", replace}, {"$dropboth", drop_both}, {"$dropall", drop_all},
             {"$params", map ? "$K k, $V v" : "$K k"}, {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
         });
-        std::string s = R"($orderfn static cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k) {
+        std::string find_src = R"(CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
+    if (!m->cap) return -1;
+    cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
+    if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
+    for (cx_i32 i = head - 1; i >= 0; i = m->nodes[i].next) {
+        if (m->nodes[i].hash == h && $eqi) return i;
+    }
+    return -1;
+}
+)";
+        if (ext_only) return fill(find_src, names);
+        std::string s = "$orderfn " + lk + R"(cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k) {
     while (p >= 0) {
         cx_i32 ph = m->nodes[p].hash;
         if (ph > h) p = m->tree[p].left;
@@ -2860,16 +3019,7 @@ $orderstep            // The same hash, and keys nothing orders: it could be on 
     }
     return -1;
 }
-CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
-    if (!m->cap) return -1;
-    cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
-    if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
-    for (cx_i32 i = head - 1; i >= 0; i = m->nodes[i].next) {
-        if (m->nodes[i].hash == h && $eqi) return i;
-    }
-    return -1;
-}
-static inline void $put($T* m, $params) {
+)" + find_src + inl_lk + R"(void $put($T* m, $params) {
     cx_i32 h = $hash;
     if (__builtin_expect(!m->cap, 0)) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
@@ -2905,7 +3055,7 @@ $replace            return;
     if (++m->len > m->thr) cx_jt_resize(&m->t, sizeof($N), $ORD);
 }
 )";
-        if (map) s += R"(static inline cx_bool $cia($T* m, $K k, $V v) {
+        if (map) s += inl_lk + R"(cx_bool $cia($T* m, $K k, $V v) {
     cx_i32 h = $hash;
     if (m->len > m->thr || !m->cap) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
@@ -2934,7 +3084,7 @@ $dropboth                return 0;
     return 1;
 }
 )";
-        s += R"(static inline cx_i32 $take($T* m, $KL k, cx_i32 h) {
+        s += inl_lk + R"(cx_i32 $take($T* m, $KL k, cx_i32 h) {
     if (!m->cap) return -1;
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b];
@@ -2958,7 +3108,7 @@ $dropboth                return 0;
     }
     return -1;
 }
-static void $clear($T* m) {
+)" + lk + R"(void $clear($T* m) {
 $dropall    cx_jt_clear(&m->t);
 }
 )";
@@ -3029,14 +3179,16 @@ $dropall    cx_jt_clear(&m->t);
         };
     }
 
-    std::string otable_decls(const Type* t) {
+    std::string otable_decls(const Type* t, const char* link = "static ") {
         bool map = t->kind == TypeKind::map;
-        return fill(std::string("CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n"
-                                "static void $alloc($T* m);\nstatic void $rehash($T* m, cx_u32 nn);\n") +
-                        (map ? "static inline void $put($T* m, $K k, $V v);\n" : "static inline void $put($T* m, $K k);\n") +
-                        "static void $shift($T* m, cx_u32 pos);\nstatic inline cx_bool $take($T* m, $KL k, cx_u32 h, $S* out);\n"
-                        "static void $clear($T* m);\nstatic void $reserve($T* m, cx_usize c);\nstatic void $trim($T* m);\n"
-                        "static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at);\n",
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
+        return fill(std::string("CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n") +
+                        lk + "void $alloc($T* m);\n" + lk + "void $rehash($T* m, cx_u32 nn);\n" +
+                        (map ? inl_lk + "void $put($T* m, $K k, $V v);\n" : inl_lk + "void $put($T* m, $K k);\n") +
+                        lk + "void $shift($T* m, cx_u32 pos);\n" + inl_lk + "cx_bool $take($T* m, $KL k, cx_u32 h, $S* out);\n" +
+                        lk + "void $clear($T* m);\n" + lk + "void $reserve($T* m, cx_usize c);\n" + lk + "void $trim($T* m);\n" +
+                        lk + "cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at);\n",
                     otable_names(t));
     }
 
@@ -3047,7 +3199,9 @@ $dropall    cx_jt_clear(&m->t);
     // fastutil's does, so each key lands where it would in fastutil's table. Integer keys mark
     // empty slots with 0 and keep the key 0 in slot `n`; other keys have a word per slot, which
     // keeps the 30 bits of the hash that place them, so rehashing never hashes a key again.
-    std::string otable_bodies(const Type* t) {
+    std::string otable_bodies(const Type* t, const char* link = "static ", bool ext_only = false) {
+        std::string lk(link);
+        std::string inl_lk = lk == "static " ? "static inline " : lk;
         bool map = t->kind == TypeKind::map;
         bool ints = int_keys(t);
         const Type* k = table_key(t);
@@ -3084,12 +3238,12 @@ $dropall    cx_jt_clear(&m->t);
             {"$dropn", drop_at("m->slots[m->n]", "            ")}, {"$dropout", drop_at("out", "        ")},
             {"$droppos", drop_at("m->slots[pos]", "        ")},
         });
-        std::string tail = R"(static void $reserve($T* m, cx_usize c) {
+        std::string tail = lk + R"(void $reserve($T* m, cx_usize c) {
     cx_oh_ready(&m->h);
     cx_u32 need = cx_oh_reserve_size(&m->h, c);
     if (need > m->n) $rehash(m, need);
 }
-static void $trim($T* m) {
+)" + lk + R"(void $trim($T* m) {
     cx_oh_ready(&m->h);
     cx_u32 l = cx_oh_trim_size(&m->h);
     if (l) $rehash(m, l);
@@ -3107,7 +3261,7 @@ static void $trim($T* m) {
         std::string wrap_alloc = "                if (!wtag) {\n                    wtag = (cx_u32*)cx_alloc(count * sizeof(cx_u32));\n"
                                  "                    wkey = ($K*)cx_alloc(count * sizeof($K));\n";
         std::string wrap_free = "    if (wtag) {\n        cx_free(wtag, count * sizeof(cx_u32));\n        cx_free(wkey, count * sizeof($K));\n";
-        std::string rmark_int = R"(static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
+        std::string rmark_int = lk + R"(cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
     if (__builtin_expect(count != m->len, 0)) cx_panic_key_marks(count, m->len, at);
     if (!count) return 0;
     cx_usize* order = (cx_usize*)cx_alloc(count * sizeof(cx_usize));
@@ -3165,7 +3319,7 @@ $dropout    }
     return order;
 }
 )";
-        std::string rmark_other = R"(static cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
+        std::string rmark_other = lk + R"(cx_usize* $rmark($T* m, const cx_bool* marks, cx_usize count, const char* at) {
     if (__builtin_expect(count != m->len, 0)) cx_panic_key_marks(count, m->len, at);
     if (!count) return 0;
     cx_usize* order = (cx_usize*)cx_alloc(count * sizeof(cx_usize));
@@ -3227,7 +3381,7 @@ $droppos        m->len--;
         // Taking a key out, then halving a table that's a quarter full.
         std::string shrink = "    if (m->n > m->min_n && m->len < m->max_fill / 4 && m->n > 16) $rehash(m, m->n / 2);\n    return 1;\n}\n";
         if (ints) {
-            return fill(R"(CX_INLINE cx_i64 $find(const $T* m, $K k, cx_u32 h) {
+            std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $K k, cx_u32 h) {
     if (__builtin_expect(k == 0, 0)) return m->zero ? (cx_i64)m->n : -1;
     if (__builtin_expect(!m->slots, 0)) return -1;
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -3236,13 +3390,15 @@ $droppos        m->len--;
         if (c == k) return pos;
     }
 }
-static __attribute__((noinline)) void $alloc($T* m) {
+)";
+            if (ext_only) return fill(find_src, names);
+            return fill(find_src + lk + R"(__attribute__((noinline)) void $alloc($T* m) {
     cx_oh_ready(&m->h);
     cx_usize size = ((cx_usize)m->n + 1) * sizeof($S);
     m->slots = ($S*)cx_alloc(size);
     __builtin_memset(m->slots, 0, size);
 }
-static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
+)" + lk + R"(__attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     cx_u32 mask = nn - 1;
     if (m->slots) {
         $S* old = m->slots;
@@ -3265,7 +3421,7 @@ static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     m->mask = mask;
     m->max_fill = cx_oh_max_fill(nn, m->f);
 }
-static inline void $put($T* m, $params) {
+)" + inl_lk + R"(void $put($T* m, $params) {
     if (__builtin_expect(!m->slots, 0)) $alloc(m);
     cx_u32 pos;
     if (__builtin_expect(k == 0, 0)) {
@@ -3286,7 +3442,7 @@ $replace16                return;
     m->slots[pos] = $new;
     if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
-static void $shift($T* m, cx_u32 pos) {
+)" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
         cx_u32 last = pos;
         pos = (last + 1) & m->mask;
@@ -3303,14 +3459,14 @@ static void $shift($T* m, cx_u32 pos) {
         m->slots[last] = m->slots[pos];
     }
 }
-static inline cx_bool $take($T* m, $K k, cx_u32 h, $S* out) {
+)" + inl_lk + R"(cx_bool $take($T* m, $K k, cx_u32 h, $S* out) {
     cx_i64 i = $find(m, k, h);
     if (i < 0) return 0;
     *out = m->slots[i];
     m->len--;
     if ((cx_u32)i == m->n) m->zero = 0;
     else $shift(m, (cx_u32)i);
-)" + shrink + R"(static void $clear($T* m) {
+)" + shrink + lk + R"(void $clear($T* m) {
     if (!m->len) return;
 $dropall    m->len = 0;
     m->zero = 0;
@@ -3318,7 +3474,7 @@ $dropall    m->len = 0;
 }
 )" + rmark_int + tail, names);
         }
-        return fill(R"(CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
+        std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
     if (__builtin_expect(!m->slots, 0)) return -1;
     cx_u32 tag = cx_oh_tag(h);
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -3327,7 +3483,9 @@ $dropall    m->len = 0;
         if (c == tag && $eqlook) return pos;
     }
 }
-static __attribute__((noinline)) void $alloc($T* m) {
+)";
+        if (ext_only) return fill(find_src, names);
+        return fill(find_src + lk + R"(__attribute__((noinline)) void $alloc($T* m) {
     cx_oh_ready(&m->h);
     cx_usize size = ((cx_usize)m->n + 1) * sizeof($S);
     m->slots = ($S*)cx_alloc(size);
@@ -3335,7 +3493,7 @@ static __attribute__((noinline)) void $alloc($T* m) {
     m->hash = (cx_u32*)cx_alloc((cx_usize)m->n * sizeof(cx_u32));
     __builtin_memset(m->hash, 0, (cx_usize)m->n * sizeof(cx_u32));
 }
-static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
+)" + lk + R"(__attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     cx_u32 mask = nn - 1;
     if (m->slots) {
         $S* old = m->slots;
@@ -3363,7 +3521,7 @@ static __attribute__((noinline)) void $rehash($T* m, cx_u32 nn) {
     m->mask = mask;
     m->max_fill = cx_oh_max_fill(nn, m->f);
 }
-static inline void $put($T* m, $params) {
+)" + inl_lk + R"(void $put($T* m, $params) {
     if (__builtin_expect(!m->slots, 0)) $alloc(m);
     cx_u32 h = $mixk, tag = cx_oh_tag(h), pos;
     for (pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -3377,7 +3535,7 @@ $replace16                return;
     m->slots[pos] = $new;
     if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
-static void $shift($T* m, cx_u32 pos) {
+)" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
         cx_u32 last = pos, c;
         pos = (last + 1) & m->mask;
@@ -3395,13 +3553,13 @@ static void $shift($T* m, cx_u32 pos) {
         m->slots[last] = m->slots[pos];
     }
 }
-static inline cx_bool $take($T* m, $KL k, cx_u32 h, $S* out) {
+)" + inl_lk + R"(cx_bool $take($T* m, $KL k, cx_u32 h, $S* out) {
     cx_i64 i = $find(m, k, h);
     if (i < 0) return 0;
     *out = m->slots[i];
     m->len--;
     $shift(m, (cx_u32)i);
-)" + shrink + R"(static void $clear($T* m) {
+)" + shrink + lk + R"(void $clear($T* m) {
     if (!m->len) return;
 $dropall    m->len = 0;
     __builtin_memset(m->hash, 0, (cx_usize)m->n * sizeof(cx_u32));
@@ -4127,21 +4285,24 @@ $dropall    m->len = 0;
     // bytes, which the assembler reads with `.incbin`, as clang 18 has no `#embed`. Its size and
     // time are in the assembly, so its text, and the object and ThinLTO's code cached for it,
     // change when the file does.
-    static CFile embed_c(const Item* c) {
-        std::string name(c->c_name), path(c->embed_file), size = std::to_string(c->embed_size);
-        std::string stamp = "# " + path + ": " + size + " bytes, modified " + std::to_string(c->embed_time) + "\\n";
-        std::string s = "// Generated by calx. Do not edit.\n// The bytes of " + path + ", for `embed`.\n#ifdef _WIN32\n";
-        s += "__asm__(\".section .rdata$" + name + ",\\\"dr\\\",discard," + name + "\\n.p2align 4\\n.globl " + name + "\\n" + stamp +
-             name + ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#elif defined(__APPLE__)\n";
-        // Mach-O names C's symbols with a `_` before them, and has no `#` comments on Arm64, so the
-        // size and time are local symbols there (CLX-279).
-        s += "__asm__(\".section __TEXT,__const\\n.p2align 4\\n.globl _" + name + "\\n.private_extern _" + name + "\\n.set L" + name +
-             "_bytes, " + size + "\\n.set L" + name + "_time, " + std::to_string(c->embed_time) + "\\n_" + name +
-             ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#else\n";
-        s += "__asm__(\".pushsection .rodata." + name + ",\\\"a\\\",@progbits\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name +
-             "\\n.type " + name + ",@object\\n" + stamp + name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " +
-             size + "\\n.popsection\\n\");\n#endif\n";
-        return {"embed_" + name + ".c", s};
+    static CFile embed_group_c(const std::string& mod_prefix, const std::vector<const Item*>& cs) {
+        std::string s = "// Generated by calx (embed). Do not edit.\n";
+        for (const Item* c : cs) {
+            std::string name(c->c_name), path(c->embed_file), size = std::to_string(c->embed_size);
+            std::string stamp = "# " + path + ": " + size + " bytes, modified " + std::to_string(c->embed_time) + "\\n";
+            s += "// The bytes of " + path + ", for `embed`.\n#ifdef _WIN32\n";
+            s += "__asm__(\".section .rdata$" + name + ",\\\"dr\\\",discard," + name + "\\n.p2align 4\\n.globl " + name + "\\n" + stamp +
+                 name + ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#elif defined(__APPLE__)\n";
+            // Mach-O names C's symbols with a `_` before them, and has no `#` comments on Arm64, so the
+            // size and time are local symbols there (CLX-279).
+            s += "__asm__(\".section __TEXT,__const\\n.p2align 4\\n.globl _" + name + "\\n.private_extern _" + name + "\\n.set L" + name +
+                 "_bytes, " + size + "\\n.set L" + name + "_time, " + std::to_string(c->embed_time) + "\\n_" + name +
+                 ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#else\n";
+            s += "__asm__(\".pushsection .rodata." + name + ",\\\"a\\\",@progbits\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name +
+                 "\\n.type " + name + ",@object\\n" + stamp + name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " +
+                 size + "\\n.popsection\\n\");\n#endif\n";
+        }
+        return {"embed_" + mod_prefix + ".c", s};
     }
 
     // A constant's value as a C initializer: an array is its elements in braces, as the struct
@@ -4213,6 +4374,25 @@ $dropall    m->len = 0;
         return ctype(t);
     }
 
+    std::string extern_signature(const Item* f) const {
+        std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
+                        ctype(f->result_type) + " " + std::string(f->c_name) + "(";
+        bool env = f->is_closure && !f->plain;
+        if (env) s += "const void* const*" + std::string(f->params.empty() ? "" : ", ");
+        if (f->params.empty() && !env) s += "void";
+        for (std::size_t i = 0; i < f->params.size(); i++) {
+            const Local* l = f->params[i].local;
+            if (i) s += ", ";
+            if (l->is_view) s += (l->mode == ParamMode::mut ? "" : "const ") + ctype(l->type) + "* restrict";
+            else s += ctype(l->type);
+        }
+        if (f->track_caller) {
+            if (f->params.empty()) s.resize(s.size() - 4);  // no `void`
+            s += std::string(f->params.empty() ? "" : ", ") + "const char*";
+        }
+        return s + ")";
+    }
+
     std::string signature(const Item* f) {
         // `-> never` (CLX-153): clang then knows that code after a call isn't reached.
         std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
@@ -4245,8 +4425,7 @@ $dropall    m->len = 0;
     void emit_line_directive_if_needed() {
         if (!opt_.line_directives || want_file_ == kNoFile) return;
         if (emitted_file_ == want_file_ && emitted_line_ == want_line_) return;
-        if (emitted_file_ != want_file_ || line_files_mixed_) {
-            if (emitted_file_ != kNoFile && emitted_file_ != want_file_) line_files_mixed_ = true;
+        if (emitted_file_ != want_file_) {
             out_ += "#line " + std::to_string(want_line_) + " " + c_string_literal(abs_path(want_file_)) + "\n";
         } else {
             out_ += "#line " + std::to_string(want_line_) + "\n";
@@ -4359,21 +4538,26 @@ $dropall    m->len = 0;
         copies_.clear();
         copying_ = false;
         loop_depth_ = 0;
+        std::string views_line;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
             std::vector<std::string> paths = copied(f, p.local);
             if (paths.empty()) {
-                line("CX_VIEW(" + local_name(p.local) + ");");
+                if (!views_line.empty()) views_line += ' ';
+                views_line += "CX_VIEW(" + local_name(p.local) + ");";
                 continue;
+            }
+            if (!views_line.empty()) {
+                line(views_line);
+                views_line.clear();
             }
             // The view's name points at the caller's value, and at the copy while a loop runs
             // (CLX-162).
             std::string v = local_name(p.local), t = ctype(p.local->type);
-            line("CX_VIEW(cx_in_" + v + ");");
-            line(t + " cx_cp_" + v + ";");
-            line(t + "* " + v + " = cx_in_" + v + ";");
+            line("CX_VIEW(cx_in_" + v + "); " + t + " cx_cp_" + v + "; " + t + "* " + v + " = cx_in_" + v + ";");
             copies_.push_back({p.local, v, std::move(paths)});
         }
+        if (!views_line.empty()) line(views_line);
         // A closure's captures, as pointers to the code around it's locals (CLX-98). Those it
         // changes, passed to an `FnMut` bound, are pointers to values it can write (CLX-161): no
         // other argument of the call can reach them (D48), so they're `restrict` too.
@@ -7743,6 +7927,85 @@ $dropall    m->len = 0;
 
     // `[a, b]` and `[x; n]` as a list. The elements are worked out in order, straight into the
     // memory the list owns.
+    // Returns a C compile-time constant initializer for `e` of exact type `want`, or false if `e`
+    // needs runtime evaluation. Used to lower large constant list literals to `static const` + memcpy.
+    bool const_list_elem(Expr* e, Type* want, std::string& out) {
+        if (!e || !want || e->type != want) return false;
+        if (e->has_bits) {
+            out = is_float(want) ? float_const(want, e->const_bits) : int_const(want, e->const_bits);
+            return true;
+        }
+        switch (e->kind) {
+            case ExprKind::string_lit: {
+                if (!e->interpolations.empty()) return false;
+                std::string txt = literal_text(e);
+                if (want->kind == TypeKind::string) {
+                    out = "{(cx_u8*)" + c_string_literal(txt) + ", " + std::to_string(txt.size()) + ", 0}";
+                    return true;
+                }
+                if (want->kind == TypeKind::str) {
+                    out = "{(const cx_u8*)" + c_string_literal(txt) + ", " + std::to_string(txt.size()) + "}";
+                    return true;
+                }
+                return false;
+            }
+            case ExprKind::none_lit:
+                if (uses_) uses_->add_type(want);
+                out = "{0}";
+                return true;
+            case ExprKind::call: {
+                if (e->call != CallKind::some || want->kind != TypeKind::optional || e->args.size() != 1) return false;
+                std::string inner;
+                if (!const_list_elem(e->args[0].value, want->elem, inner)) return false;
+                if (uses_) uses_->add_type(want);
+                out = "{ .v = " + inner + ", .has = 1 }";
+                return true;
+            }
+            case ExprKind::tuple: {
+                if (want->kind != TypeKind::tuple || e->elems.size() != want->elems.size() || e->elems.empty()) return false;
+                std::string s = "{";
+                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                    std::string el;
+                    if (!const_list_elem(e->elems[i], want->elems[i], el)) return false;
+                    if (i) s += ", ";
+                    s += el;
+                }
+                out = s + "}";
+                return true;
+            }
+            case ExprKind::array_lit: {
+                if (want->kind != TypeKind::array || e->repeat || e->elems.size() != want->length) return false;
+                std::string s = "{{";
+                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                    std::string el;
+                    if (!const_list_elem(e->elems[i], want->elem, el)) return false;
+                    if (i) s += ", ";
+                    s += el;
+                }
+                out = s + "}}";
+                return true;
+            }
+            case ExprKind::struct_lit: {
+                if (e->ref == Ref::variant || want->kind != TypeKind::struct_ || !want->item) return false;
+                Item* st = want->item;
+                if (e->elems.size() != st->fields.size()) return false;
+                std::string s = "{";
+                for (std::size_t i = 0; i < st->fields.size(); i++) {
+                    Expr* fv = e->elems[i] ? e->elems[i] : st->fields[i].default_value;
+                    std::string el;
+                    if (!const_list_elem(fv, st->fields[i].resolved, el)) return false;
+                    if (i) s += ", ";
+                    s += "." + ident(st->fields[i].name) + " = " + el;
+                }
+                if (uses_) uses_->add_type(want);
+                out = s + "}";
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
     std::string list_literal(Expr* e) {
         Type* t = e->type;
         std::string l = ctype(t), el = ctype(t->elem);
@@ -7759,6 +8022,33 @@ $dropall    m->len = 0;
             return "({ char* " + b + " = (char*)cx_alloc(" + SHARED_HEAD + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
                    "* " + p + " = (" + el + "*)(" + b + " + " + SHARED_HEAD + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
                    l + "){ " + p + ", 1, 1 }; })";
+        }
+        // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
+        // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
+        if (t->kind == TypeKind::list && e->elems.size() >= 16) {
+            std::vector<std::string> items;
+            items.reserve(e->elems.size());
+            bool all_const = true;
+            for (Expr* x : e->elems) {
+                std::string cv;
+                if (!const_list_elem(x, t->elem, cv)) {
+                    all_const = false;
+                    break;
+                }
+                items.push_back(std::move(cv));
+            }
+            if (all_const) {
+                if (uses_) uses_->add_type(t->elem);
+                std::string arr = tmp(), p = tmp(), n = std::to_string(e->elems.size());
+                std::string s = "({ static const " + el + " " + arr + "[" + n + "] = {\n";
+                for (std::size_t k = 0; k < items.size(); k++) {
+                    if (k) s += (k % 8 == 0) ? ",\n" : ", ";
+                    s += items[k];
+                }
+                s += "\n}; " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + arr + ")); __builtin_memcpy(" + p + ", " + arr +
+                     ", sizeof(" + arr + ")); (" + l + "){ " + p + ", " + n + ", " + n + " }; })";
+                return s;
+            }
         }
         std::string p = tmp(), n = std::to_string(e->elems.size());
         std::string s = "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";

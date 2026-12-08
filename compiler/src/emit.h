@@ -26,6 +26,8 @@ struct IncrementalEmit {
     std::unordered_set<const Module*> dirty_modules;
     // For Tier 2 partial sharded modules: maps module -> (fixed shard count k, dirty shard indices).
     std::unordered_map<const Module*, std::pair<std::size_t, std::unordered_set<std::size_t>>> dirty_shards;
+    // For grouped small modules: maps dirty module -> group CFile name (e.g. "__cx_grp_3.c").
+    std::unordered_map<const Module*, std::string> mod_groups;
     std::unordered_set<std::string> cached_shared_gens;
     std::unordered_set<std::string> cached_shared_glue;
     std::unordered_set<std::string> cached_embeds;
@@ -35,8 +37,9 @@ struct IncrementalEmit {
     std::unordered_map<std::string, std::size_t> out_mod_shards;   // module prefix -> shard count
     std::unordered_map<std::string, std::size_t> out_fn_shards;    // fn c_name -> shard idx
     // For each emitted CFile (parallel to returned vector): owner tag
-    // (module prefix for module units, "__gen__", "__glue__", "__inc_gen__", "__inc_glue__", "__embed__").
+    // (module prefix for module units, "__grp_<g>", "__gen__", "__glue__", "__inc_gen__", "__inc_glue__", "__embed__").
     std::vector<std::string> out_unit_owner;
+    std::unordered_map<std::string, std::vector<std::string>> out_group_members;  // "__grp_<g>" -> member prefixes
     std::unordered_map<std::string, std::string> out_embed_consts; // embed CFile name -> const c_name
 };
 

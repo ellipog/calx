@@ -720,7 +720,9 @@ struct Front {
         if (!diags.has_errors() && expanded && opt.command != "expand") {
             if (capture_incr) {
                 for (const Module* m : modules) {
-                    if (!m->builtin && m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) {
+                    if (m->builtin || m->file == 0) continue;
+                    bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                    if (!is_std && sources.file(m->file).text.size() > kLargeModuleBytes) {
                         incr_check.capture_used_refs_for.insert(m);
                     }
                 }
@@ -1569,13 +1571,26 @@ int main(int argc, char** argv) {
             }
             save_record(record, made, started);
             if (!incr_path.empty() && !opt.stdin_text) {
-                IncrManifest built_m = build_incr_manifest(
-                    program, sources, names, true, started,
-                    front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
-                    front->attr_closure_mods, front->generated_by_mod,
-                    watched, made.folders, made.missing, {}, front->incr_check,
-                    nullptr, nullptr, nullptr, os_name(opt.target.os));
-                save_incr_manifest(incr_path, built_m);
+                std::size_t user_mods = 0, real_mods = 0;
+                bool any_large = false;
+                for (const Module* m : program.modules) {
+                    if (m->builtin) continue;
+                    real_mods++;
+                    bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                    if (!is_std) {
+                        user_mods++;
+                        if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
+                    }
+                }
+                if (user_mods >= 2 || any_large || real_mods >= 32) {
+                    IncrManifest built_m = build_incr_manifest(
+                        program, sources, names, true, started,
+                        front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
+                        front->attr_closure_mods, front->generated_by_mod,
+                        watched, made.folders, made.missing, {}, front->incr_check,
+                        nullptr, nullptr, nullptr, os_name(opt.target.os));
+                    save_incr_manifest(incr_path, built_m);
+                }
             }
         }
         if (opt.timings) std::fprintf(stderr, "check: %.1f ms\n", front_ms);
@@ -1827,13 +1842,26 @@ int main(int argc, char** argv) {
                                           inc_modules, started, front->incr_check, &incr_emit, &files, &b,
                                           os_name(opt.target.os));
         } else if (!record.empty()) {
-            IncrManifest built_m = build_incr_manifest(
-                program, sources, names, false, started,
-                front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
-                front->attr_closure_mods, front->generated_by_mod,
-                watched_non_mod, made.folders, made.missing, made.library_folders,
-                front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
-            save_incr_manifest(incr_path, built_m);
+            std::size_t user_mods = 0, real_mods = 0;
+            bool any_large = false;
+            for (const Module* m : program.modules) {
+                if (m->builtin) continue;
+                real_mods++;
+                bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                if (!is_std) {
+                    user_mods++;
+                    if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
+                }
+            }
+            if (user_mods >= 2 || any_large || real_mods >= 32) {
+                IncrManifest built_m = build_incr_manifest(
+                    program, sources, names, false, started,
+                    front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
+                    front->attr_closure_mods, front->generated_by_mod,
+                    watched_non_mod, made.folders, made.missing, made.library_folders,
+                    front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
+                save_incr_manifest(incr_path, built_m);
+            }
         }
     }
     // The checked program isn't needed past here, and is left for the system to free as the

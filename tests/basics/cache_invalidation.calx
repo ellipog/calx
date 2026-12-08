@@ -168,11 +168,12 @@ fn main() {
     let has_secret = b3.err.contains("secret_helper")
     println("b3 {b3.ok} {has_secret}")    // out: b3 false true
 
-    // 3. Flag and environment changes: each must have its own cache entry (no stale reuse).
+    // 3. Flag and environment changes: each must have its own cache entry (no stale reuse),
+    // and switching LTO on/off after an edit must never reuse a stale binary from the other mode.
     let flag_dir = "{dir}{s}flags"
     make_dir_all(flag_dir.copy())!
     let flag_f = "{flag_dir}{s}main.calx"
-    write_text(flag_f.copy(), "fn main() \{\n    println(\"ok\")\n\}\n")!
+    write_text(flag_f.copy(), "fn main() \{\n    println(\"ok-v1\")\n\}\n")!
     age(flag_f.copy(), 60)
     age(flag_dir.copy(), 60)
     let f_dbg1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
@@ -183,6 +184,15 @@ fn main() {
     let f_rel_nolto2 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
     let f_rel_lto = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
     println("f {f_dbg1.how} {f_dbg2.how} {f_noline.how} {f_prof.how} {f_rel_nolto.how} {f_rel_nolto2.how} {f_rel_lto.how}")    // out: f built reused built built built reused built
+
+    // Edit source to v2, rebuild with LTO=1, then switch back to LTO=0: must NOT run stale v1.
+    write_text(flag_f.copy(), "fn main() \{\n    println(\"ok-v2\")\n\}\n")!
+    age(flag_f.copy(), 50)
+    let fl1 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
+    let fl2 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let fl3 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "0")])
+    let fl4 = run_calx(exe.copy(), ["run", "--release", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [("CALX_LTO", "1")])
+    println("fl {fl1.how} {fl1.out} | {fl2.how} {fl2.out} | {fl3.how} {fl3.out} | {fl4.how} {fl4.out}")    // out: fl built ok-v2 | built ok-v2 | reused ok-v2 | reused ok-v2
 
     // 4. Dependency changes: calx.toml path dependency edits and redirecting calx.toml itself.
     let dep1_dir = "{dir}{s}dep_v1"
@@ -245,6 +255,37 @@ fn main() {
     let v3 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
     let v4 = run_calx(calx_copy.copy(), ["run", "main.calx", "--timings"], flag_dir.copy(), cache.copy(), [])
     println("v {v1.how} {v2.how} {v3.how} {v3.incr} {v4.how}")    // out: v built reused built false reused
+
+    // 6. Grouped small modules (>= 48 modules packed into __cx_grp_*.c): body edit re-emits
+    // the group incrementally without losing siblings, and a breaking signature fails.
+    let grp_dir = "{dir}{s}grp_mods"
+    make_dir_all(grp_dir.copy())!
+    var imports = String()
+    var sum_expr = String("0")
+    for i in 0..52 {
+        let mf = "{grp_dir}{s}m{i}.calx"
+        write_text(mf.copy(), "pub fn v_{i}() -> i32 \{\n    return 1\n\}\n")!
+        age(mf, 60)
+        imports = "{imports}import m{i}.\{v_{i}\}\n"
+        sum_expr = "{sum_expr} + v_{i}()"
+    }
+    let grp_main = "{grp_dir}{s}main.calx"
+    write_text(grp_main.copy(), "{imports}\nfn main() \{\n    println(\"g:\{{sum_expr}\}\")\n\}\n")!
+    age(grp_main.copy(), 60)
+    age(grp_dir.copy(), 60)
+    let g1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g1 {g1.ok} {g1.how} {g1.incr} {g1.out}")    // out: g1 true built false g:52
+
+    let m7 = "{grp_dir}{s}m7.calx"
+    write_text(m7.copy(), "pub fn v_7() -> i32 \{\n    return 101\n\}\n")!
+    age(m7.copy(), 50)
+    let g2 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g2 {g2.ok} {g2.how} {g2.incr} {g2.out}")    // out: g2 true built true g:152
+
+    write_text(m7.copy(), "pub fn v_7(x: i32) -> i32 \{\n    return x\n\}\n")!
+    age(m7.copy(), 40)
+    let g3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
+    println("g3 {g3.ok}")    // out: g3 false
 
     remove_dir_all(dir)!
 }

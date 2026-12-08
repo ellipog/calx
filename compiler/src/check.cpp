@@ -14009,8 +14009,15 @@ private:
     }
 
     void capture_used_refs() {
+        std::vector<Module*> target_mods;
         for (Module* mod : prog_.modules) {
-            if (!S_.incr->capture_used_refs_for.count(mod)) continue;
+            if (S_.incr->capture_used_refs_for.count(mod)) target_mods.push_back(mod);
+        }
+        if (target_mods.empty()) return;
+        std::vector<std::vector<std::pair<std::string, std::vector<std::string>>>> per_mod(target_mods.size());
+        auto run_mod = [&](std::size_t mi) {
+            Module* mod = target_mods[mi];
+            auto& out_pairs = per_mod[mi];
             Scope* sc = scopes_.at(mod).get();
             std::unordered_set<Name> interesting;
             for (const auto& [n, _] : sc->imports) interesting.insert(n);
@@ -14083,7 +14090,7 @@ private:
                 walk_block(walk_block, walk_expr, f->body);
                 std::vector<std::string> out(refs.begin(), refs.end());
                 std::sort(out.begin(), out.end());
-                S_.incr->fn_used_refs.emplace(std::string(f->c_name), std::move(out));
+                out_pairs.emplace_back(std::string(f->c_name), std::move(out));
             };
             for (Item* it : mod->items) {
                 if (it->kind == ItemKind::fn) collect_fn(it);
@@ -14093,6 +14100,27 @@ private:
                     }
                 }
             }
+        };
+        unsigned nt = target_mods.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(target_mods.size()), std::max(1u, std::thread::hardware_concurrency())) : 1;
+        if (nt <= 1) {
+            for (std::size_t i = 0; i < target_mods.size(); i++) run_mod(i);
+        } else {
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(nt);
+            for (unsigned w = 0; w < nt; w++) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= target_mods.size()) break;
+                        run_mod(i);
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+        }
+        for (auto& vec : per_mod) {
+            for (auto& [k, v] : vec) S_.incr->fn_used_refs.emplace(std::move(k), std::move(v));
         }
     }
 

@@ -653,9 +653,10 @@ bool save_incr_manifest(const std::string& path, const IncrManifest& m, bool wri
     auto now = fs::file_time_type::clock::now();
     std::error_code tec;
     auto last = fs::last_write_time(mark, tec);
-    if (tec || now - last >= std::chrono::seconds(30)) {
-        if (tec) write_file_atomic(mark.string(), "");
-        else fs::last_write_time(mark, now, tec);
+    if (tec) {
+        write_file_atomic(mark.string(), "");
+    } else if (now - last >= std::chrono::seconds(30)) {
+        fs::last_write_time(mark, now, tec);
         trim_cache(p.parent_path().string(), 128, std::uintmax_t{256} << 20);
     }
     return true;
@@ -821,6 +822,11 @@ IncrManifest build_incr_manifest(
                 if (ei != incr_emit->out_embed_consts.end()) {
                     m.embed_units.emplace_back(ei->second, std::move(u));
                 }
+            } else if (owner.compare(0, 6, "__grp_") == 0) {
+                auto gi = incr_emit->out_group_members.find(owner);
+                if (gi != incr_emit->out_group_members.end()) {
+                    for (const std::string& mp : gi->second) units_by_prefix[mp].push_back(u);
+                }
             } else {
                 units_by_prefix[owner].push_back(std::move(u));
             }
@@ -883,7 +889,8 @@ IncrManifest build_incr_manifest(
         if (auto ui = units_by_prefix.find(im.prefix); ui != units_by_prefix.end()) {
             im.units = std::move(ui->second);
         }
-        if (sf.text.size() > kLargeModuleBytes) {
+        bool is_std = !mod->name.parts.empty() && names.text(mod->name.parts[0]) == "std";
+        if (!is_std && sf.text.size() > kLargeModuleBytes) {
             im.fn_entries.reserve(skipped.size());
             for (const SkippedBody& b : skipped) {
                 IncrFnEntry fe;
@@ -1140,22 +1147,52 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
     // Soundness guard for build mode: if any declaration changed and shared generic/glue `.o`
     // units exist, fall back to full build so no shared glue/generic has stale struct layouts.
     if (!check_only && any_decl_changed && !manifest.shared_units.empty()) return fail("decl changed with shared units");
+
+    // In build mode, if a dirty module belongs to a grouped small-module unit (`__cx_grp_N.c`),
+    // mark all sibling modules in that same group dirty so the group re-emits completely.
+    if (!check_only) {
+        std::unordered_set<std::string> dirty_groups;
+        for (std::size_t idx : plan.dirty_set) {
+            for (const IncrUnit& u : manifest.modules[idx].units) {
+                if (u.name.compare(0, 9, "__cx_grp_") == 0) dirty_groups.insert(u.name);
+            }
+        }
+        if (!dirty_groups.empty()) {
+            for (std::size_t j = 0; j < n; j++) {
+                for (const IncrUnit& u : manifest.modules[j].units) {
+                    if (dirty_groups.count(u.name)) {
+                        plan.dirty_set.insert(j);
+                        plan.partial.erase(j);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // If more than half of the modules are full-dirty, a full build is faster and refreshes everything.
     if ((plan.dirty_set.size() - plan.partial.size()) * 2 > n) return fail("too many dirty modules");
 
     // 5. For build mode, verify all reused `.o` files still exist on disk.
     if (!check_only) {
+        std::unordered_set<std::string> seen_prebuilt_objs;
+        auto add_prebuilt = [&](const IncrUnit& u) {
+            if (seen_prebuilt_objs.insert(u.obj_path).second) {
+                plan.prebuilt_units.push_back({u.obj_path, u.content_hash, u.rt_mask});
+            }
+        };
         for (const IncrUnit& su : manifest.shared_units) {
             if (!file_exists(su.obj_path)) return plan;
-            plan.prebuilt_units.push_back({su.obj_path, su.content_hash, su.rt_mask});
+            add_prebuilt(su);
         }
         for (const std::string& gn : manifest.shared_gen_names) plan.cached_shared_gens.insert(gn);
         for (const std::string& gl : manifest.shared_glue_names) plan.cached_shared_glue.insert(gl);
         for (const auto& [cn, eu] : manifest.embed_units) {
             if (!file_exists(eu.obj_path)) return plan;
-            plan.prebuilt_units.push_back({eu.obj_path, eu.content_hash, eu.rt_mask});
+            add_prebuilt(eu);
             plan.cached_embeds.insert(cn);
         }
+        std::unordered_set<std::string> missing_groups;
         for (std::size_t i = 0; i < n; i++) {
             const IncrModule& mod = manifest.modules[i];
             if (!plan.dirty_set.count(i)) {
@@ -1163,22 +1200,21 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
                 for (const IncrUnit& u : mod.units) {
                     if (!file_exists(u.obj_path)) {
                         all_present = false;
+                        if (u.name.compare(0, 9, "__cx_grp_") == 0) missing_groups.insert(u.name);
                         break;
                     }
                 }
                 if (!all_present) {
                     plan.dirty_set.insert(i);
                 } else {
-                    for (const IncrUnit& u : mod.units) {
-                        plan.prebuilt_units.push_back({u.obj_path, u.content_hash, u.rt_mask});
-                    }
+                    for (const IncrUnit& u : mod.units) add_prebuilt(u);
                     for (const std::string& l : mod.linked_libs) plan.clean_linked_libs.push_back(l);
                     for (const std::string& fw : mod.linked_frameworks) plan.clean_linked_frameworks.push_back(fw);
                 }
             } else if (auto pit = plan.partial.find(i); pit != plan.partial.end() && pit->second.is_partial) {
                 // Verify all clean shards of the partial module exist.
                 bool clean_shards_ok = true;
-                std::vector<PrebuiltUnit> shard_prebuilt;
+                std::vector<IncrUnit> shard_prebuilt;
                 for (const IncrUnit& u : mod.units) {
                     // Shard file name is `<prefix>__s<idx>.c`.
                     auto pos = u.name.rfind("__s");
@@ -1192,12 +1228,23 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
                         clean_shards_ok = false;
                         break;
                     }
-                    shard_prebuilt.push_back({u.obj_path, u.content_hash, u.rt_mask});
+                    shard_prebuilt.push_back(u);
                 }
                 if (!clean_shards_ok) {
                     plan.partial.erase(pit);
                 } else {
-                    plan.prebuilt_units.insert(plan.prebuilt_units.end(), shard_prebuilt.begin(), shard_prebuilt.end());
+                    for (const IncrUnit& u : shard_prebuilt) add_prebuilt(u);
+                }
+            }
+        }
+        if (!missing_groups.empty()) {
+            for (std::size_t j = 0; j < n; j++) {
+                for (const IncrUnit& u : manifest.modules[j].units) {
+                    if (missing_groups.count(u.name)) {
+                        plan.dirty_set.insert(j);
+                        plan.partial.erase(j);
+                        break;
+                    }
                 }
             }
         }
@@ -1381,6 +1428,9 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             out_incr_emit->dirty_modules.insert(mods[idx]);
             if (auto pit = plan.partial.find(idx); pit != plan.partial.end() && pit->second.is_partial) {
                 out_incr_emit->dirty_shards[mods[idx]] = {manifest.modules[idx].shard_count, pit->second.dirty_shards};
+            } else if (manifest.modules[idx].units.size() == 1 &&
+                       manifest.modules[idx].units[0].name.compare(0, 9, "__cx_grp_") == 0) {
+                out_incr_emit->mod_groups[mods[idx]] = manifest.modules[idx].units[0].name;
             }
         }
         out_incr_emit->cached_shared_gens = plan.cached_shared_gens;
@@ -1428,6 +1478,11 @@ void update_and_save_incr_manifest(
                 auto ei = incr_emit->out_embed_consts.find((*c_files)[i].name);
                 if (ei != incr_emit->out_embed_consts.end()) {
                     manifest.embed_units.emplace_back(ei->second, std::move(u));
+                }
+            } else if (owner.compare(0, 6, "__grp_") == 0) {
+                auto gi = incr_emit->out_group_members.find(owner);
+                if (gi != incr_emit->out_group_members.end()) {
+                    for (const std::string& mp : gi->second) new_units_by_prefix[mp].push_back(u);
                 }
             } else {
                 new_units_by_prefix[owner].push_back(std::move(u));
@@ -1496,7 +1551,8 @@ void update_and_save_incr_manifest(
                 }
             }
             const SourceFile& sf = sources.file(mod->file);
-            if (sf.text.size() > kLargeModuleBytes) {
+            bool is_std = !mod->name.parts.empty() && names.text(mod->name.parts[0]) == "std";
+        if (!is_std && sf.text.size() > kLargeModuleBytes) {
                 std::vector<SkippedBody> skipped = collect_non_generic_bodies(mod);
                 im.fn_entries.clear();
                 im.fn_entries.reserve(skipped.size());

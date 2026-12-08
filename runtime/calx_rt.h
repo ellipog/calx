@@ -27,9 +27,15 @@ typedef struct {
 } cx_str;
 
 /* The runtime's inline functions have no debug information of their own, so code inlined from
- * them takes the Calx line it was called from, which is what debuggers and stack traces show. */
+ * them takes the Calx line it was called from, which is what debuggers and stack traces show.
+ * In debug builds, letting clang avoid always-inlining every helper cuts compile time ~15%
+ * without losing line info. */
+#ifdef CX_DEBUG
+#define CX_INLINE static inline __attribute__((nodebug))
+#else
 #define CX_INLINE static inline __attribute__((always_inline, nodebug))
-#define CX_COLD __attribute__((cold, noreturn))
+#endif
+#define CX_COLD __attribute__((cold, noreturn, noinline))
 
 /* What a thread spinning on a lock or a flag runs between looks, so its core lets the other
  * thread on it run and draws less power: x86's pause; and isb on Arm, as Rust's spin_loop runs,
@@ -212,13 +218,13 @@ CX_INLINE cx_str cx_caller_str(const char* at) {
 /* Writes Calx frames of the calling thread's stack through `text`, a line each, in calx_trace.c:
  * all of them (`mode` 0), or for a panic in a `parallel for`, the part of them this thread has
  * (1 to 3, which `cx_trace_write` explains). */
-__attribute__((cold)) CX_FN(void, cx_trace_write, (void (*text)(const char*), int mode, int ending));
+__attribute__((cold, noinline)) CX_FN(void, cx_trace_write, (void (*text)(const char*), int mode, int ending));
 /* Writes the Calx frames of a stack taken earlier, `n` return addresses with the innermost first,
  * as `cx_trace_write` writes a thread's own. Called in the runtime only. */
-__attribute__((cold)) void cx_trace_frames(void (*text)(const char*), void* const* frames, int n);
+__attribute__((cold, noinline)) void cx_trace_frames(void (*text)(const char*), void* const* frames, int n);
 /* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
  * the runtime only. */
-__attribute__((cold)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
+__attribute__((cold, noinline)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
 #ifdef _WIN32
 /* Up to `max` return addresses of the calling thread's stack into `frames`, the innermost first,
  * from its caller's caller on after skipping `skip`: Windows' RtlCaptureStackBackTrace, or on Arm64
@@ -276,7 +282,7 @@ CX_FN(cx_usize, cx_alloc_trim, (void));
  * call given the address of a field of a list in a local kept the list in memory, where a store
  * to an element might change it, so its pointer, length and capacity were read back after each
  * one (D158). A length is never past its capacity, so `*cap - len` doesn't wrap. */
-__attribute__((cold)) CX_FN(void*, cx_grow_to, (void* ptr, cx_usize* cap, cx_usize len, cx_usize extra, cx_usize size));
+__attribute__((cold, noinline)) CX_FN(void*, cx_grow_to, (void* ptr, cx_usize* cap, cx_usize len, cx_usize extra, cx_usize size));
 CX_COLD CX_FN(void, cx_panic_capacity, (void));
 CX_INLINE void* cx_grow(void* ptr, cx_usize* cap, cx_usize len, cx_usize extra, cx_usize size) {
     if (__builtin_expect(extra <= *cap - len, 1)) return ptr;
@@ -288,7 +294,7 @@ CX_INLINE void* cx_grow(void* ptr, cx_usize* cap, cx_usize len, cx_usize extra, 
 /* Room for `extra` more in a deque's ring, which runs from `*head` round its buffer: grown as a
  * list's is, then with the run that wrapped moved so the ring is whole again (D110). The growing
  * is out of line and given copies, as `cx_grow`'s is (D158). */
-__attribute__((cold)) CX_FN(void*, cx_deque_grow_to, (void* ptr, cx_usize* head, cx_usize* cap, cx_usize len, cx_usize extra,
+__attribute__((cold, noinline)) CX_FN(void*, cx_deque_grow_to, (void* ptr, cx_usize* head, cx_usize* cap, cx_usize len, cx_usize extra,
                                                     cx_usize size));
 CX_INLINE void* cx_deque_grow(void* ptr, cx_usize* head, cx_usize* cap, cx_usize len, cx_usize extra, cx_usize size) {
     if (__builtin_expect(extra <= *cap - len, 1)) return ptr;
@@ -644,7 +650,7 @@ CX_FN(cx_String, cx_string_interned, (cx_str s));
  * doesn't own its bytes, so it comes here for any push, and they're copied into a buffer of its
  * own. Only the check for room is inline, and the call is given copies, so a string in a local
  * stays in registers (D160). */
-__attribute__((cold)) CX_FN(cx_u8*, cx_string_grow_to, (cx_u8* ptr, cx_usize* cap, cx_usize len, cx_usize extra));
+__attribute__((cold, noinline)) CX_FN(cx_u8*, cx_string_grow_to, (cx_u8* ptr, cx_usize* cap, cx_usize len, cx_usize extra));
 /* Adds a rune when there's no room for 4 bytes, given copies, as `cx_string_grow_to` is. */
 CX_FN(cx_u8*, cx_string_push_rune_to, (cx_u8* ptr, cx_usize* cap, cx_usize* len, cx_rune r));
 CX_INLINE void cx_string_push_bytes(cx_String* s, const cx_u8* p, cx_usize n) {

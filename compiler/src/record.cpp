@@ -220,9 +220,10 @@ void save_record(const std::string& path, const BuildRecord& r, std::int64_t sta
     auto now = fs::file_time_type::clock::now();
     std::error_code tec;
     auto last = fs::last_write_time(mark, tec);
-    if (tec || now - last >= std::chrono::seconds(30)) {
-        if (tec) write_file_atomic(mark.string(), "");
-        else fs::last_write_time(mark, now, tec);
+    if (tec) {
+        write_file_atomic(mark.string(), "");
+    } else if (now - last >= std::chrono::seconds(30)) {
+        fs::last_write_time(mark, now, tec);
         trim_cache(dir.string(), 1024, std::uintmax_t{64} << 20);
     }
 }
