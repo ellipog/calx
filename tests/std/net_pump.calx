@@ -1,0 +1,61 @@
+// std.net: pump takes in what has arrived without a poll, so read finds it, and holds the events
+// for the next poll, which returns them at once (CLX-582).
+import std.net.{Net, Event}
+import std.thread
+
+fn main() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+
+    // The server's side of the connection, from a poll, and the client's open.
+    var s = client
+    var accepted = false
+    var open = false
+    while not accepted or not open {
+        net.poll(10000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => {
+                    s = c
+                    accepted = true
+                },
+                Event.Connected(_) => open = true,
+                _ => {},
+            }
+        }
+    }
+
+    // Bytes the client sends reach read after pumps alone, with no poll between.
+    net.write(client, [1, 2, 3])
+    net.flush()
+    var got = List<u8>()
+    var pumps = 0
+    while got.len() < 3 and pumps < 1000 {
+        net.pump()
+        pumps += 1
+        _ = net.read(s, mut got)
+        if got.len() < 3 {
+            unsafe { thread.sleep(1000000) }
+        }
+    }
+    println("{got}")    // out: [1, 2, 3]
+
+    // The pumps held the Received for the poll, once however many pumps saw bytes, and the
+    // poll returns it without waiting out its time.
+    net.poll(10000, mut events)
+    var received = 0
+    for e in events {
+        match e {
+            Event.Received(c) => if c == s { received += 1 },
+            _ => {},
+        }
+    }
+    println("{received}")    // out: 1
+
+    // A pump with nothing arrived holds nothing.
+    net.pump()
+    net.poll(0, mut events)
+    println("{events.len()}")    // out: 0
+}
