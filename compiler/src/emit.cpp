@@ -5967,17 +5967,35 @@ $dropall    m->len = 0;
         return c;
     }
 
+    // True when `e` is a side-effect-free field chain rooted in an immutable `read` view parameter
+    // (such as `self`), whose memory stays live and unchanged for the whole function call.
+    static bool is_immutable_read_place(const Expr* e) {
+        while (e) {
+            if (e->kind == ExprKind::field && e->ref != Ref::variant) {
+                e = e->lhs;
+            } else if (e->kind == ExprKind::name || e->kind == ExprKind::self) {
+                return e->local && e->local->is_view && e->local->mode == ParamMode::read;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
     // Declares the names a match binds. With `views`, the value matched is in a place that outlives
     // them: a name that owns nothing and isn't `Copy` is a view, which the ownership pass keeps the
     // place from changing or moving under, so it points at its part where it is, as a loop's
     // element does (CLX-197), rather than copying it. An `Entity` of 14 KB was copied twice for
-    // each one a scan over a list of them looked at (CLX-508).
-    void bind(const Match& m, bool views = false) {
+    // each one a scan over a list of them looked at (CLX-508). With `copy_views`, the matched
+    // place is rooted in an immutable `read` parameter, so large `Copy` (> 32 B) read-only fields
+    // are also viewed through `const T*` instead of copied onto the stack (CLX-595).
+    void bind(const Match& m, bool views = false, bool copy_views = false) {
         for (const auto& [l, v] : m.binds) {
             // `match mut place`'s names point at their parts, where they are (CLX-233).
             if (l->is_part_view) {
                 line(ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
-            } else if (views && !l->owns && !l->is_var && !is_copy(l->type) && is_view_type(l->type)) {
+            } else if (views && !l->is_var && is_view_type(l->type) &&
+                       ((!l->owns && !is_copy(l->type)) || (copy_views && is_copy(l->type) && approx_bytes(l->type) > 32))) {
                 l->is_view = true;
                 l->mode = ParamMode::read;
                 line("const " + ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
@@ -6099,7 +6117,8 @@ $dropall    m->len = 0;
         std::string end = "cx_brk" + std::to_string(e->loop_id);
         line("{");
         indent_++;
-        std::string at = e->by_mut ? part_place(e->scrutinee) : scrutinee(e->scrutinee, guards, e->hidden);
+        bool copy_views = !e->by_mut && !e->hidden && is_immutable_read_place(e->scrutinee) && !place_has_effects(e->scrutinee);
+        std::string at = e->by_mut ? part_place(e->scrutinee) : scrutinee(e->scrutinee, guards && !copy_views, e->hidden);
         for (std::size_t i = 0; i < e->arms.size(); i++) {
             const MatchArm& arm = e->arms[i];
             bool last = i + 1 == e->arms.size();
@@ -6108,7 +6127,7 @@ $dropall    m->len = 0;
             directive(arm.pattern->span);
             line(last && !arm.guard ? "{" : "if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true);
+            bind(m, true, copy_views);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
