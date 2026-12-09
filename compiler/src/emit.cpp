@@ -4290,6 +4290,7 @@ $dropall    m->len = 0;
 
     ConstOut emit_const(Item* c) {
         ConstOut o;
+        fn_ = nullptr;
         uses_ = &o.uses;
         if (!c->embed_file.empty()) {
             // An embedded file's bytes are defined once, in a file of their own (CLX-238).
@@ -6711,7 +6712,12 @@ $dropall    m->len = 0;
             case ExprKind::array_lit:
                 return e->type->kind == TypeKind::list || e->type->kind == TypeKind::deque ? list_literal(e) : array_literal(e);
             case ExprKind::tuple: return e->elems.empty() ? "" : tuple_literal(e);  // `()` is nothing
-            case ExprKind::none_lit: return "((" + ctype(e->type) + "){0})";
+            case ExprKind::none_lit:
+                if (fn_ && approx_bytes(e->type) > 16) {
+                    std::string r = tmp();
+                    return "({ " + ctype(e->type) + " " + r + "; " + r + ".has = 0; " + r + "; })";
+                }
+                return "((" + ctype(e->type) + "){0})";
             case ExprKind::unwrap: return is_place(e) && !e->lhs->moves ? place(e) : unwrap(e);
             case ExprKind::try_: return try_value(e);
             case ExprKind::optional_field: return optional_field(e);
@@ -7367,8 +7373,27 @@ $dropall    m->len = 0;
         return wrap(decls, out + " })");
     }
 
-    // A variant of an enum with data, from its values in order.
+    // A variant of an enum with data, from its values in order. Inside functions, skip
+    // zero-initializing the inactive union tail when the enum is larger than this variant (CLX-601).
     std::string variant_value(const Type* t, std::uint32_t i, const std::vector<std::string>& values) {
+        if (fn_ && t->has_data) {
+            std::size_t total = approx_bytes(t);
+            if (total > 16) {
+                const VariantDecl& vd = t->item->variants[i];
+                std::size_t vsize = 0;
+                for (const Type* ft : vd.types) vsize += approx_bytes(ft);
+                if (total > vsize + 8) {
+                    std::string r = tmp();
+                    std::string s = "({ " + ctype(t) + " " + r + "; " + r + ".tag = " + int_const(t->repr, vd.tag) + "; ";
+                    for (std::size_t k = 0; k < values.size(); k++) {
+                        if (!values[k].empty()) {
+                            s += r + ".u.v" + std::to_string(i) + "." + variant_field(t, i, k) + " = " + values[k] + "; ";
+                        }
+                    }
+                    return s + r + "; })";
+                }
+            }
+        }
         std::string s = "((" + ctype(t) + "){ .tag = " + int_const(t->repr, t->item->variants[i].tag);
         if (!values.empty()) {
             s += ", .u.v" + std::to_string(i) + " = {";
