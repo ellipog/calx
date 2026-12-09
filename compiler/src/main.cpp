@@ -1609,6 +1609,7 @@ int main(int argc, char** argv) {
     eo.library = opt.library;
     eo.tests = opt.command == "test";
     eo.staticlib = opt.staticlib;
+    eo.release = opt.mode == BuildMode::release;
     bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
     std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
     double emit_ms = ms(t1);
