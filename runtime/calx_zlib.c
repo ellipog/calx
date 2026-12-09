@@ -44,7 +44,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include "calx_rt.h"
 
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
@@ -1050,7 +1057,7 @@ typedef struct {
     cx_u32* head;
     cx_u32* prev;
     cx_u32* head3;    /* the lazy levels' last position with each three bytes' hash */
-    cx_u32 hbits, h3bits, wmask;
+    cx_u32 hbits, h3bits, wmask, base;
     cx_u32* syms;     /* a literal's byte, or 1 << 24 | distance << 8 | (length - 3) */
     cx_u32 nsyms;
     cx_u32 block;     /* the first input byte of the current block */
@@ -1077,8 +1084,8 @@ static inline cx_u32 match_len(const cx_u8* a, const cx_u8* b, cx_u32 max) {
 }
 
 /* The longest match for the position at `pos` longer than `best`, trying up to `chain` earlier
- * positions from `cand` back. Sets *dist when it finds one. */
-static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 cand, cx_u32 best, cx_u32* dist, cx_u32 chain, cx_u32 nice) {
+ * positions from `raw_cand` (epoch-offset by `D->base`) back. Sets *dist when it finds one. */
+static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 raw_cand, cx_u32 best, cx_u32* dist, cx_u32 chain, cx_u32 nice) {
     const cx_u8* in = D->in;
     const cx_u8* cur = in + pos;
     cx_u32 max = D->n - pos < MAX_MATCH ? D->n - pos : MAX_MATCH;
@@ -1086,10 +1093,12 @@ static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 cand, cx_u32 
     if (best >= max) return best;
     const cx_u32* prev = D->prev;
     cx_u32 wmask = D->wmask;
+    cx_u32 base = D->base;
     cx_u32 cur0 = load32(cur);
     cx_u32 cur_end = load32(cur + best - 3);
-    cx_u32 limit = pos > WSIZE ? pos - WSIZE : 0;
-    while (cand >= limit && chain--) {
+    cx_u32 min_raw = pos > WSIZE ? base + (pos - WSIZE) : base;
+    while (raw_cand >= min_raw && chain--) {
+        cx_u32 cand = raw_cand - base;
         const cx_u8* m = in + cand;
         /* The byte at `best` has to match for the match to be longer, and the first four for it
          * to be one at all: both are checked with one load before comparing the rest. */
@@ -1103,8 +1112,8 @@ static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 cand, cx_u32 
             }
         }
         cx_u32 next = prev[cand & wmask];
-        if (next >= cand) break;
-        cand = next;
+        if (next >= raw_cand) break;
+        raw_cand = next;
     }
     return best;
 }
@@ -1130,12 +1139,12 @@ static inline cx_u32 rep_match(const deflater* D, cx_u32 pos) {
 static inline void insert(deflater* D, cx_u32 pos) {
     cx_u32 h = hash4(D->in + pos, D->hbits);
     D->prev[pos & D->wmask] = D->head[h];
-    D->head[h] = pos;
+    D->head[h] = pos + D->base;
 }
 
 /* `insert`, and into the table of three-byte matches, for the lazy levels. */
 static inline void insert_both(deflater* D, cx_u32 pos) {
-    D->head3[hash3(D->in + pos, D->h3bits)] = pos;
+    D->head3[hash3(D->in + pos, D->h3bits)] = pos + D->base;
     insert(D, pos);
 }
 
@@ -1420,14 +1429,14 @@ static inline void emit_match(deflater* D, cx_u32 pos, cx_u32 len, cx_u32 dist) 
 }
 
 static void deflate_greedy(deflater* D, const level_cfg* c) {
-    cx_u32 n = D->n, pos = 0;
+    cx_u32 n = D->n, pos = 0, base = D->base;
     while (pos < n) {
         cx_u32 len = 0, dist = 0;
         if (pos + MIN_MATCH <= n) {
-            cx_u32 h = hash4(D->in + pos, D->hbits), cand = D->head[h];
-            D->prev[pos & D->wmask] = cand;
-            D->head[h] = pos;
-            if (cand < pos) len = longest(D, pos, cand, MIN_MATCH - 1, &dist, c->chain, c->nice);
+            cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
+            D->prev[pos & D->wmask] = raw;
+            D->head[h] = pos + base;
+            if ((cx_u32)(raw - base) < pos) len = longest(D, pos, raw, MIN_MATCH - 1, &dist, c->chain, c->nice);
         }
         if (len >= MIN_MATCH) {
             emit_match(D, pos, len, dist);
@@ -1474,26 +1483,28 @@ static inline int log2_of(cx_u32 v) { return 31 - __builtin_clz(v); }
  * until the next position has nothing better, then the match is taken and its other positions
  * go in the tables. */
 static void deflate_lazy(deflater* D, const level_cfg* c) {
-    cx_u32 n = D->n, pos = 0, depth = c->chain, nice = c->nice, max_lazy = c->max_lazy;
+    cx_u32 n = D->n, pos = 0, base = D->base, depth = c->chain, nice = c->nice, max_lazy = c->max_lazy;
     cx_u32 half = depth > 1 ? depth >> 1 : 1;
     cx_u32 quarter = half > 1 ? half >> 1 : 1;
     while (pos < n) {
         if (block_should_end(D, pos)) flush_block(D, pos, 0);
         cx_u32 len = 0, dist = 0;
         if (pos + MIN_MATCH <= n) {
-            cx_u32 h3 = hash3(D->in + pos, D->h3bits), c3 = D->head3[h3];
-            D->head3[h3] = pos;
-            cx_u32 h = hash4(D->in + pos, D->hbits), cand = D->head[h];
-            D->prev[pos & D->wmask] = cand;
-            D->head[h] = pos;
+            cx_u32 cur_raw = pos + base;
+            cx_u32 h3 = hash3(D->in + pos, D->h3bits), raw3 = D->head3[h3];
+            D->head3[h3] = cur_raw;
+            cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
+            D->prev[pos & D->wmask] = raw;
+            D->head[h] = cur_raw;
             cx_u32 rl = rep_match(D, pos);
-            if (cand < pos && rl < nice) {
-                cx_u32 got = longest(D, pos, cand, MIN_MATCH - 1, &dist, depth, nice);
+            if ((cx_u32)(raw - base) < pos && rl < nice) {
+                cx_u32 got = longest(D, pos, raw, MIN_MATCH - 1, &dist, depth, nice);
                 if (got >= MIN_MATCH) len = got;
             }
             cx_u32 take = (rl >= MIN_MATCH) & (rl > len);
             len = take ? rl : len;
             dist = take ? D->rep : dist;
+            cx_u32 c3 = raw3 - base;
             if (!len && c3 < pos && pos - c3 <= FAR3 && load32(D->in + c3) << 8 == load32(D->in + pos) << 8)
                 len = 3, dist = pos - c3;
         }
@@ -1505,15 +1516,16 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         cx_u32 next = pos + 1;
         while (len < max_lazy && next + MIN_MATCH <= n) {
             cx_u32 at = next++;
-            D->head3[hash3(D->in + at, D->h3bits)] = at;
-            cx_u32 h = hash4(D->in + at, D->hbits), cand = D->head[h];
-            D->prev[at & D->wmask] = cand;
-            D->head[h] = at;
+            cx_u32 at_raw = at + base;
+            D->head3[hash3(D->in + at, D->h3bits)] = at_raw;
+            cx_u32 h = hash4(D->in + at, D->hbits), raw = D->head[h];
+            D->prev[at & D->wmask] = raw;
+            D->head[h] = at_raw;
             cx_u32 floor = len > MIN_MATCH ? len - 1 : MIN_MATCH - 1, next_len = 0, next_dist = 0;
             cx_u32 rl = rep_match(D, at);
-            if (cand < at && rl < nice) {
+            if ((cx_u32)(raw - base) < at && rl < nice) {
                 cx_u32 lazy_depth = len >= 8 ? quarter : half;
-                cx_u32 got = longest(D, at, cand, floor, &next_dist, lazy_depth, nice);
+                cx_u32 got = longest(D, at, raw, floor, &next_dist, lazy_depth, nice);
                 if (got > floor) next_len = got;
             }
             cx_u32 take = (rl > floor) & (rl > next_len);
@@ -1549,6 +1561,51 @@ cx_usize cx_deflate_bound(cx_usize n, cx_u32 format) {
     return n + 6 * (n / 65535 + 1) + 6 * (n / BLOCK_SYMS + 2) + wrap + 16;
 }
 
+/* Per-thread reusable deflate scratch for inputs <= 256 KiB (hbits <= 15): eliminates per-call
+ * large-block allocator contention and per-call memset of head/head3 via a monotonic 32-bit epoch. */
+#define TLS_DEF_MAX 262144u
+typedef struct {
+    cx_u32 head[1u << 15];
+    cx_u32 prev[WSIZE];
+    cx_u32 syms[BLOCK_SYMS];
+    cx_u32 head3[1u << H3BITS];
+    cx_u32 epoch;
+} deflate_tls;
+
+static _Thread_local deflate_tls* tls_def;
+static cx_u32 tls_def_ready;
+#ifdef _WIN32
+static DWORD tls_def_fls = FLS_OUT_OF_INDEXES;
+static VOID WINAPI deflate_tls_free(PVOID p) { free(p); }
+static void tls_def_init(void) { tls_def_fls = FlsAlloc(deflate_tls_free); }
+#elif defined(__APPLE__)
+extern void _tlv_atexit(void (*fn)(void*), void* arg);
+static void deflate_tls_free(void* p) { free(p); }
+static void tls_def_init(void) {}
+#else
+static pthread_key_t tls_def_key;
+static void deflate_tls_free(void* p) { free(p); }
+static void tls_def_init(void) { pthread_key_create(&tls_def_key, deflate_tls_free); }
+#endif
+
+static deflate_tls* deflate_tls_get(void) {
+    deflate_tls* tl = tls_def;
+    if (tl) return tl;
+    once(&tls_def_ready, tls_def_init);
+    tl = (deflate_tls*)calloc(1, sizeof(deflate_tls));
+    if (!tl) return NULL;
+    tl->epoch = 1;
+    tls_def = tl;
+#ifdef _WIN32
+    if (tls_def_fls != FLS_OUT_OF_INDEXES) FlsSetValue(tls_def_fls, tl);
+#elif defined(__APPLE__)
+    _tlv_atexit(deflate_tls_free, tl);
+#else
+    pthread_setspecific(tls_def_key, tl);
+#endif
+    return tl;
+}
+
 /* Deflates in[0..n), n below 2^32, at `level` 0 to 9, into `out`, which has room for
  * cx_deflate_bound(n, format) bytes. Returns how many it wrote. */
 cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx_u8* out) {
@@ -1573,25 +1630,44 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
         put_stored(&D, 0, (cx_u32)n, 1);
     } else {
         cx_u32 hbits = 8;
-        cx_u32 max_hbits = n <= 49152 ? 14 : 15;
+        cx_u32 max_hbits = n <= 49152u ? 14 : 15;
         while (hbits < max_hbits && (1u << hbits) < n) hbits++;
         cx_u32 h3bits = hbits < H3BITS ? hbits : H3BITS;
         cx_u32 wsize = n < WSIZE ? (1u << hbits < WSIZE ? 1u << hbits : WSIZE) : WSIZE;
         cx_u32 nsyms = n < BLOCK_SYMS ? (cx_u32)n + 1 : BLOCK_SYMS;
         cx_u32 lazy = level >= LAZY_FROM, n3 = lazy ? 1u << h3bits : 0;
-        cx_usize mem_size = ((cx_usize)(1u << hbits) + wsize + nsyms + n3) * sizeof(cx_u32);
-        void* mem = cx_alloc(mem_size);
-        D.head = (cx_u32*)mem;
-        D.prev = D.head + (1u << hbits);
-        D.syms = D.prev + wsize;
-        D.head3 = D.syms + nsyms;
-        D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
-        memset(D.head, 0, (cx_usize)(1u << hbits) * sizeof(cx_u32));
-        memset(D.head3, 0, (cx_usize)n3 * sizeof(cx_u32));
+        deflate_tls* tl = n <= TLS_DEF_MAX ? deflate_tls_get() : NULL;
+        void* mem = NULL;
+        cx_usize mem_size = 0;
+        if (tl) {
+            if (tl->epoch > 0xFFFFFFFFu - ((cx_u32)n + 2u)) {
+                memset(tl->head, 0, sizeof tl->head);
+                memset(tl->head3, 0, sizeof tl->head3);
+                tl->epoch = 1;
+            }
+            D.base = tl->epoch;
+            tl->epoch += (cx_u32)n + 1u;
+            D.head = tl->head;
+            D.prev = tl->prev;
+            D.syms = tl->syms;
+            D.head3 = tl->head3;
+            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
+        } else {
+            mem_size = ((cx_usize)(1u << hbits) + wsize + nsyms + n3) * sizeof(cx_u32);
+            mem = cx_alloc(mem_size);
+            D.base = 1;
+            D.head = (cx_u32*)mem;
+            D.prev = D.head + (1u << hbits);
+            D.syms = D.prev + wsize;
+            D.head3 = D.syms + nsyms;
+            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
+            memset(D.head, 0, (cx_usize)(1u << hbits) * sizeof(cx_u32));
+            memset(D.head3, 0, (cx_usize)n3 * sizeof(cx_u32));
+        }
         if (lazy) deflate_lazy(&D, &levels[level]);
         else deflate_greedy(&D, &levels[level]);
         flush_block(&D, (cx_u32)n, 1);
-        cx_free(mem, mem_size);
+        if (mem) cx_free(mem, mem_size);
     }
     put_align(&D.w);
     o = D.w.p;
