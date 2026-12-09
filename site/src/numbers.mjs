@@ -90,6 +90,36 @@ export function buildTimes() {
 	return list;
 }
 
+/** The large-codebase build and test table: Calcite (703,332 lines, 454 modules), `calx test` and
+ *  `tests/run.calx`, read from README.md along with its intro and follow-up note. */
+export function largeBuilds() {
+	const all = blocks();
+	const at = tableAt(all, /^\| *\| Cold \| 1-line edit \| Unchanged/, 'large-codebase build');
+	const prose = all[at - 1];
+	const note = all[at + 1] ?? '';
+	const list = rows(all[at]).map(([label, cold, edit, unchanged]) => ({
+		label,
+		command: label.match(/^(?:calx (?:build --release|\w+)|tests\/run\.calx --help)/)?.[0] ?? '',
+		cold,
+		edit,
+		unchanged,
+	}));
+	if (list.length < 4 || list.some((r) => !/\d m?s$/.test(r.cold)))
+		throw new Error("README.md's large-codebase build table isn't label, Cold, 1-line edit, Unchanged");
+	const pick = (re, what) => {
+		const m = prose.match(re);
+		if (!m) throw new Error(`README.md's large-codebase build paragraph doesn't give ${what}`);
+		return m[1];
+	};
+	return {
+		rows: list,
+		commit: pick(/commit `([0-9a-f]+)`/i, 'the commit'),
+		lines: pick(/\(([\d,]+) lines/i, 'the line count'),
+		modules: pick(/lines, ([\d,]+) modules\)/i, 'the module count'),
+		note: note.replace(/`([^`]+)`/g, '$1'),
+	};
+}
+
 /** The scripting benchmarks' table: each benchmark's summed best times in Calx, Rust and Python on
  *  each platform, as written ("6.50 ms") and as numbers. A row with no label is the platform below
  *  the one before it. */

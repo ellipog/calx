@@ -12,7 +12,7 @@ import Scoreboard from '../components/Scoreboard.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 import SuiteChart from '../components/SuiteChart.astro';
 import { GITHUB } from '../markdown.mjs';
-import { SUITE_LANGS, SUITE_OSES, dx, scripting, suite, tally, tickLoop, versus } from '../numbers.mjs';
+import { SUITE_LANGS, SUITE_OSES, dx, largeBuilds, scripting, suite, tally, tickLoop, versus } from '../numbers.mjs';
 import { DOCS } from '../paths.mjs';
 import { pageTitle } from '../seo.mjs';
 
@@ -76,7 +76,8 @@ const systems = SUITE_OSES.map((os) => {
 });
 const programs = systems[0].programs;
 
-// The scripting benchmarks and the tick loop, from the README's tables.
+// The large-codebase build times, scripting benchmarks and the tick loop, from the README's tables.
+const large = largeBuilds();
 const scripts = scripting();
 const tick = tickLoop();
 const tickOs = (platform: string) => (platform.startsWith('Windows') ? 'windows' : 'linux');
@@ -223,6 +224,42 @@ const SECTIONS = [
 					</p>
 				</div>
 				<BuildChart />
+				<div class="card large-card">
+					<div class="lc-head">
+						<h3>Calcite ({large.lines} lines, {large.modules} modules) and <code>calx test</code></h3>
+						<span>Intel Core i9-13900K, Linux, commit {large.commit}</span>
+					</div>
+					<table class="mini">
+						<thead>
+							<tr>
+								<th>Command</th>
+								<th>Cold</th>
+								<th>1-line edit</th>
+								<th>Unchanged</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								large.rows.map((r) => (
+									<tr>
+										<td>
+											{r.command && <code>{r.command}</code>}
+											{r.label.slice(r.command.length)}
+										</td>
+										<td>{r.cold}</td>
+										<td class={r.edit !== '—' ? 'calx' : undefined}>{r.edit}</td>
+										<td class={r.unchanged !== '—' ? 'calx' : undefined}>{r.unchanged}</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+					<p class="lc-note">{large.note}</p>
+					<div class="lc-links">
+						<a class="more" href={`${BENCH}#a-larger-codebase-calcite-and-calx-test`}>Before and after, with speedups</a>
+						<a class="more" href="/reference/command/#fast-builds">How builds stay fast</a>
+					</div>
+				</div>
 			</section>
 
 			<section id="more" class="block">
@@ -580,6 +617,17 @@ const SECTIONS = [
 	}
 
 	/* ---------- the other benchmarks ---------- */
+	.large-card {
+		margin-top: 24px;
+		display: flex;
+		flex-direction: column;
+		gap: 16px;
+	}
+	.lc-links {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 20px;
+	}
 	.more-grid {
 		display: grid;
 		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);

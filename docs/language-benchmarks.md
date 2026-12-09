@@ -299,6 +299,33 @@ On Ubuntu 26.04 in WSL2, 5 rounds, with the compiler, its runtime and its librar
 - **Sizes.** Go programs carry its runtime and their symbol tables, 2.2 to 2.6 MB. Calx programs carry their runtime too: hello is 181 KB on Windows, 70 KB more than C's there, and 95 KB on Linux, where C's is 6 KB since it uses the system's C library as it is. Rust's 64-module program comes out smallest on Windows, 154 KB, as LTO inlines most of it; on Linux it's 447 KB.
 - **Starting** a compiled hello takes 3.5 to 5 ms on Windows, most of it the system making a process, since C's, which does nothing else, takes 3.5. On Linux it takes 0.3 to 0.9 ms. Calx's takes 3% longer than C's on Windows and 0.08 ms longer on Linux. Python takes 17 and 7 ms, as it starts its interpreter.
 
+The 64-module tables above were recorded before the incremental stub frontend, module sharding, selective ThinLTO hybrid and batched test workers landed in commit `2477f71`.
+
+### A larger codebase: Calcite and `calx test`
+
+Measured on the same Intel Core i9-13900K (Linux, commit `2477f71`) against a snapshot of [Calcite](https://github.com/ellipog/calcite) (703,332 lines, 454 modules), `calx test` on 200 tests, and the `@cli` test runner (`tests/run.calx --help`):
+
+| Benchmark | Before (`5127b53`) | After (`2477f71`) | Speedup |
+| --- | --- | --- | --- |
+| Calcite `calx check`, cold | 1,697 ms | **611 ms** | 2.8× |
+| Calcite `calx check`, unchanged | 1,490 ms | **2.2 ms** | 677× |
+| Calcite `calx check`, 1-line edit (`calcite.calx`) | 1,697 ms | **100 ms** | 16.9× |
+| Calcite `calx check`, 1-line edit (`server/network.calx`) | 1,697 ms | **132 ms** | 12.9× |
+| Calcite debug `calx build`, cold | 16.5 s | **3.19 s** (2.97 s low load) | 5.2× |
+| Calcite debug `calx build`, unchanged | 3.09 s | **2.8 ms** | 1,105× |
+| Calcite debug `calx build`, 1-line edit (`calcite.calx`) | 3.84 s | **255 ms** | 15.1× |
+| Calcite debug `calx build`, 1-line edit (`server/network.calx`) | 19.1 s | **459 ms** | 41.7× |
+| Calcite `--release` ThinLTO, cold (link) | 37.3 s (28.7 s) | **13.1 s** (**477 ms**) | 2.8× (link 60×) |
+| Calcite `--release` ThinLTO, unchanged | 3.0 ms | **2.5 ms** | — |
+| Calcite `--release` ThinLTO, 1-line edit (`calcite.calx`) | 4.05 s (2.91 s link) | **341 ms** (**66 ms** link) | 11.9× |
+| Calcite `--release` ThinLTO, 1-line edit (`server/network.calx`) | 11.8 s (10.2 s link) | **1.19 s** (**74 ms** link) | 9.9× |
+| Calcite `--release` `CALX_LTO=0`, cold | 14.5 s | **12.0 s** | 1.2× |
+| Calcite `--release` `CALX_LTO=0`, 1-line edit (`calcite.calx` / `server/network.calx`) | 1.38 s / 2.52 s | **337 ms** / **1.18 s** | 4.1× / 2.1× |
+| `calx test`, 200 tests (cold / warm) | 103 ms / 9.0 ms | **52 ms** / **3.1 ms** | 2.0× / 2.9× |
+| `tests/run.calx --help` (`@cli`, cold / unchanged) | 362 ms / 61 ms | **291 ms** / **2.2 ms** | 1.2× / 27.8× |
+
+Release rows compare against Round 1 of the same series, when `--release` timings were first added; debug, check and test rows compare against commit `5127b53`. [Fast builds](reference/command.md#fast-builds) describes the changes behind each drop.
+
 ## What isn't measured here
 
 - **Other languages.** Java, C# and Zig aren't here. Java 25 is installed on the machine these ran on, but no Java versions are written yet; there's no .NET SDK or Zig there.

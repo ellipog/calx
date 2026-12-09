@@ -9,7 +9,7 @@ import Scoreboard from '../components/Scoreboard.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 import { docsIndex } from '../docs-index.mjs';
 import { errorOf, fences } from '../examples.mjs';
-import { buildTimes, suite } from '../numbers.mjs';
+import { largeBuilds, suite } from '../numbers.mjs';
 import { ABOUT, LANGUAGE, homeData } from '../seo.mjs';
 
 // parallel.md: its first example, the C that example compiles to (the page's first two C blocks),
@@ -35,7 +35,7 @@ function exampleIn(page: string, has: string) {
 const mathExample = exampleIn('reference/floats.md', '{0.1 + 0.2}');
 const ownershipExample = exampleIn('reference/ownership.md', 'was moved');
 const strictExample = exampleIn('reference/strictness.md', 'value is unused');
-const builds = buildTimes().map((r) => ({ ...r, command: r.label.match(/^calx \w+/)?.[0] ?? '' }));
+const builds = largeBuilds();
 const programs = suite().groups.reduce((n, g) => n + g.rows.length, 0);
 
 // For search engines: the title says what Calx is in the words people search with, and the
@@ -117,27 +117,31 @@ const description = ABOUT;
 				</div>
 				<div class="promise">
 					<h3>Fast to build</h3>
-					<p>Measured on the same machine as the benchmarks below.</p>
+					<p>
+						On <a href="https://github.com/ellipog/calcite">Calcite</a> ({builds.lines} lines, {builds.modules} modules) and{' '}
+						<code>calx test</code>, on an i9-13900K (Linux).
+					</p>
 					<table class="times">
 						<thead>
-							<tr><th><span class="sr-only">Build</span></th><th>Windows</th><th>Linux</th></tr>
+							<tr><th><span class="sr-only">Command</span></th><th>Cold</th><th>1-line edit</th><th>Unchanged</th></tr>
 						</thead>
 						<tbody>
 							{
-								builds.map((r) => (
+								builds.rows.map((r) => (
 									<tr>
 										<td>
 											{r.command && <code>{r.command}</code>}
 											{r.label.slice(r.command.length)}
 										</td>
-										<td>{r.windows}</td>
-										<td>{r.linux}</td>
+										<td>{r.cold}</td>
+										<td>{r.edit}</td>
+										<td>{r.unchanged}</td>
 									</tr>
 								))
 							}
 						</tbody>
 					</table>
-					<a class="more" href="/reference/command/">The calx command</a>
+					<a class="more" href="/reference/command/#fast-builds">The calx command</a>
 				</div>
 			</div>
 		</section>
