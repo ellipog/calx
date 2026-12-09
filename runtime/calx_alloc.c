@@ -659,7 +659,7 @@ static cx_usize trim_class(unsigned c, int with_holes) {
      * back some of their system pages. */
     cx_usize list_bytes = pages((cx_usize)most * sizeof(cx_u32));
     cx_u32* seen = (cx_u32*)os_alloc(list_bytes);
-    cx_u32* part = (cx_u32*)os_alloc(list_bytes);
+    cx_u32* part = with_holes ? (cx_u32*)os_alloc(list_bytes) : NULL;
     cx_u32 nseen = 0, going = 0, parts = 0;
     /* For each page in `part`, from `slot` by its number: which of its blocks are free, a bit
      * each, and which of its system pages go. */
@@ -783,7 +783,7 @@ static cx_usize trim_class(unsigned c, int with_holes) {
         os_free(free_bits, bits_bytes);
         os_free(gone, gone_bytes);
     }
-    os_free(part, list_bytes);
+    if (part) os_free(part, list_bytes);
     os_free(seen, list_bytes);
     return ((cx_usize)going << PAGE_SHIFT) + holed;
 }
@@ -792,6 +792,8 @@ static cx_usize trim_class(unsigned c, int with_holes) {
  * whose shared lists hold the most, if that's at least 16 MiB. */
 #define TRIM_EVERY 1024
 #define TRIM_AT ((cx_usize)16 << 20)
+
+static cx_u32 trimming_now = 0;
 
 static void trim_some(void) {
     unsigned most = 0;
@@ -815,8 +817,11 @@ static void new_page(heap* h, unsigned c) {
     seal(h, c);
     if (__atomic_add_fetch(&taken_since_trim, 1, __ATOMIC_RELAXED) >= TRIM_EVERY) {
         __atomic_store_n(&taken_since_trim, 0, __ATOMIC_RELAXED);
-        trim_some();
-        purge_now();
+        if (!__atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL)) {
+            trim_some();
+            purge_now();
+            __atomic_store_n(&trimming_now, 0, __ATOMIC_RELEASE);
+        }
     }
     cx_u32 n;
     cx_u8* p = take_page(c, &n);
