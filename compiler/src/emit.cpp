@@ -6713,7 +6713,7 @@ $dropall    m->len = 0;
                 return e->type->kind == TypeKind::list || e->type->kind == TypeKind::deque ? list_literal(e) : array_literal(e);
             case ExprKind::tuple: return e->elems.empty() ? "" : tuple_literal(e);  // `()` is nothing
             case ExprKind::none_lit:
-                if (fn_ && approx_bytes(e->type) > 16) {
+                if (opt_.release && fn_ && approx_bytes(e->type) > 16) {
                     std::string r = tmp();
                     return "({ " + ctype(e->type) + " " + r + "; " + r + ".has = 0; " + r + "; })";
                 }
@@ -7376,7 +7376,7 @@ $dropall    m->len = 0;
     // A variant of an enum with data, from its values in order. Inside functions, skip
     // zero-initializing the inactive union tail when the enum is larger than this variant (CLX-601).
     std::string variant_value(const Type* t, std::uint32_t i, const std::vector<std::string>& values) {
-        if (fn_ && t->has_data) {
+        if (opt_.release && fn_ && t->has_data) {
             std::size_t total = approx_bytes(t);
             if (total > 16) {
                 const VariantDecl& vd = t->item->variants[i];

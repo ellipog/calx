@@ -17,6 +17,7 @@ struct EmitOptions {
     bool library = false;         // a library, which takes the program's runtime and lists its exports (D123)
     bool tests = false;           // `calx test`: a `main` that runs the test it's asked for (CLX-87)
     bool staticlib = false;       // a static library, whose `@export_c` functions catch its panics (CLX-407)
+    bool release = false;         // release build: enable statement-expression codegen that relies on -O2 stack coloring (CLX-604)
 };
 
 // Incremental emission controls and captured unit metadata.
