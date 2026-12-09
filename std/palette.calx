@@ -74,12 +74,31 @@ impl BitStorage {
     /// as the values take. Panics as `new` does.
     @track_caller
     pub fn from_longs(bits: i32, size: usize, longs: own List<i64>) -> BitStorage ! Error {
-        var storage = BitStorage.new(bits, size)
-        if longs.len() != storage.data.len() {
-            fail Error.Length { got: longs.len(), expected: storage.data.len() }
+        if bits < 0 or bits > 32 {
+            panic("a value can't take {bits} bits; it takes 0 to 32")
         }
-        storage.data = longs
-        return storage
+        if size > MAX_SIZE {
+            panic("{size} values are more than a BitStorage holds, {MAX_SIZE}")
+        }
+        if bits == 0 {
+            if not longs.is_empty() {
+                fail Error.Length { got: longs.len(), expected: 0 }
+            }
+            return BitStorage { width: 0, count: u32.wrap(size), per_long: 0, divide_mul: 0, mask: 0, data: longs }
+        }
+        let per_long = usize.wrap(64 / bits)
+        let expected = (size + per_long - 1) / per_long
+        if longs.len() != expected {
+            fail Error.Length { got: longs.len(), expected: expected }
+        }
+        return BitStorage {
+            width: u8.wrap(bits),
+            count: u32.wrap(size),
+            per_long: u8.wrap(per_long),
+            divide_mul: u32.wrap((1u64 << 32) / u64(per_long) + 1),
+            mask: u32.wrap((1i64 << bits) - 1),
+            data: longs,
+        }
     }
 
     /// How many bits each value takes.
@@ -166,24 +185,69 @@ impl BitStorage {
         }
     }
 
+    /// Writes every value in order into `out`, reusing its capacity when large enough.
+    pub fn values_into(self, out: mut List<u32>) {
+        let count = usize(self.count)
+        if out.len() < count {
+            out.reserve(count - out.len())
+        }
+        if self.width == 0 {
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0usize..count {
+                    op.add(i).write(0u32)
+                }
+                out.set_len(count)
+            }
+            return
+        }
+        let width = i32(self.width)
+        let per_long = usize(self.per_long)
+        let mask = i64(self.mask)
+        let nlongs = self.data.len()
+        unsafe {
+            let dp = self.data.as_ptr()
+            let op = out.as_mut_ptr()
+            if width == 4 and (count & 15usize) == 0usize {
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    for j in 0usize..16usize {
+                        op.add(i + j).write(u32.wrap(x & 15))
+                        x = x >>> 4
+                    }
+                    i += 16usize
+                }
+            } else if width == 8 and (count & 7usize) == 0usize {
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    for j in 0usize..8usize {
+                        op.add(i + j).write(u32.wrap(x & 255))
+                        x = x >>> 8
+                    }
+                    i += 8usize
+                }
+            } else {
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    let end = (i + per_long).min(count)
+                    while i < end {
+                        op.add(i).write(u32.wrap(x & mask))
+                        x = x >>> width
+                        i += 1usize
+                    }
+                }
+            }
+            out.set_len(count)
+        }
+    }
+
     /// Every value, in order.
     pub fn values(self) -> List<u32> {
-        if self.width == 0 {
-            return [0u32; usize(self.count)]
-        }
-        let count = usize(self.count)
         var out = List<u32>()
-        out.reserve(count)
-        for w in self.data {
-            var x = w
-            for _ in 0usize..usize(self.per_long) {
-                if out.len() == count {
-                    return out
-                }
-                out.push(u32.wrap(x & i64(self.mask)))
-                x = x >>> i32(self.width)
-            }
-        }
+        self.values_into(mut out)
         return out
     }
 
@@ -792,6 +856,62 @@ impl PalettedContainer {
         }
     }
 
+    /// Writes every registry value in index order (`(y * edge + z) * edge + x`) into `out`,
+    /// reusing its capacity when large enough.
+    pub fn values_into(self, out: mut List<u32>) {
+        let n = self.storage.len()
+        if self.global {
+            self.storage.values_into(mut out)
+            return
+        }
+        if out.len() < n {
+            out.reserve(n - out.len())
+        }
+        let width = i32(self.storage.width)
+        if width == 0 {
+            let v = self.palette.entries[0]
+            unsafe {
+                let op = out.as_mut_ptr()
+                for i in 0usize..n {
+                    op.add(i).write(v)
+                }
+                out.set_len(n)
+            }
+            return
+        }
+        let per_long = usize(self.storage.per_long)
+        let mask = i64(self.storage.mask)
+        let nlongs = self.storage.data.len()
+        unsafe {
+            let dp = self.storage.data.as_ptr()
+            let pp = self.palette.entries.as_ptr()
+            let op = out.as_mut_ptr()
+            if width == 4 and (n & 15usize) == 0usize {
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    for j in 0usize..16usize {
+                        op.add(i + j).write(pp.add(usize.wrap(x & 15)).read())
+                        x = x >>> 4
+                    }
+                    i += 16usize
+                }
+            } else {
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    let end = (i + per_long).min(n)
+                    while i < end {
+                        op.add(i).write(pp.add(usize.wrap(x & mask)).read())
+                        x = x >>> width
+                        i += 1usize
+                    }
+                }
+            }
+            out.set_len(n)
+        }
+    }
+
     /// The container as vanilla's `pack` saves it: a palette of the values that are there, in
     /// the order they first appear, and the values as indices into it in the bits a palette of
     /// that size takes on disk, which for more entries than an indexed palette holds are the
@@ -821,63 +941,108 @@ impl PalettedContainer {
         // gives the bits, then to pack them (CLX-132).
         let entries = self.palette.entries.len()
         var palette = Palette.new(self.storage.bits())
-        var remap: List<u32> = [u32.MAX; entries]
+        var remap_stack: [u32; 256] = [u32.MAX; 256]
+        var remap_heap = List<u32>()
+        let use_stack = entries <= 256usize
+        if not use_stack {
+            remap_heap = [u32.MAX; entries]
+        }
         let width = i32(self.storage.width)
+        var identity = true
         if width == 0 {
-            remap[0] = palette.add(self.palette.entries[0])
+            let mapped = palette.add(self.palette.entries[0])
+            if use_stack { remap_stack[0] = mapped } else { remap_heap[0] = mapped }
         } else {
             let mask = i64(self.storage.mask)
             let each = usize(self.storage.per_long)
+            let nlongs = self.storage.data.len()
             var left = entries
             var i: usize = 0
             var k: usize = 0
-            while k < self.storage.data.len() and left > 0 {
-                var x = self.storage.data[k]
-                let end = (i + each).min(n)
-                while i < end {
-                    let old = usize.wrap(x & mask)
-                    if remap[old] == u32.MAX {
-                        remap[old] = palette.find_or_add(self.palette.entries[old])
-                        left -= 1
+            unsafe {
+                let dp = self.storage.data.as_ptr()
+                let rp = if use_stack { remap_stack.as_mut_ptr() } else { remap_heap.as_mut_ptr() }
+                while k < nlongs and left > 0 {
+                    var x = dp.add(k).read()
+                    let end = (i + each).min(n)
+                    while i < end {
+                        let old = usize.wrap(x & mask)
+                        if rp.add(old).read() == u32.MAX {
+                            let mapped = palette.find_or_add(self.palette.entries[old])
+                            rp.add(old).write(mapped)
+                            if usize(mapped) != old {
+                                identity = false
+                            }
+                            left -= 1
+                        }
+                        x = x >>> width
+                        i += 1
                     }
-                    x = x >>> width
-                    i += 1
+                    k += 1
                 }
-                k += 1
             }
         }
         let stored = self.strategy.config(ceil_log2(palette.entries.len())).stored
         if stored == 0 {
             return Packed { palette: palette.entries, data: none }
         }
+        if identity and stored == width and (64 % stored) == 0 and (n % usize(self.storage.per_long)) == 0 {
+            // Every referenced palette index maps to itself at the same bit width with no unused
+            // high bits in any long, so `self.storage.data` is already bit-for-bit identical.
+            return Packed { palette: palette.entries, data: some(self.storage.data.copy()) }
+        }
         let mask = i64(self.storage.mask)
         let each = usize(self.storage.per_long)
         let per = usize.wrap(64 / stored)
+        let out_n = (n + per - 1) / per
         var out = List<i64>()
-        out.reserve((n + per - 1) / per)
-        var w: i64 = 0
-        var shift = 0
-        var put: usize = 0
-        var i: usize = 0
-        for long in self.storage.data {
-            var x = long
-            let end = (i + each).min(n)
-            while i < end {
-                w |= i64(remap[usize.wrap(x & mask)]) << shift
-                shift += stored
-                put += 1
-                if put == per {
-                    out.push(w)
-                    w = 0
-                    shift = 0
-                    put = 0
+        out.reserve(out_n)
+        let nlongs = self.storage.data.len()
+        unsafe {
+            let dp = self.storage.data.as_ptr()
+            let rp = if use_stack { remap_stack.as_ptr() } else { remap_heap.as_ptr() }
+            let op = out.as_mut_ptr()
+            if width == 4 and stored == 4 and (n & 15usize) == 0usize {
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    var w: i64 = 0
+                    for j in 0usize..16usize {
+                        w |= i64(rp.add(usize.wrap(x & 15)).read()) << i32.wrap(j << 2)
+                        x = x >>> 4
+                    }
+                    op.add(k).write(w)
                 }
-                x = x >>> width
-                i += 1
+                out.set_len(out_n)
+            } else {
+                var w: i64 = 0
+                var shift = 0
+                var put: usize = 0
+                var oi: usize = 0
+                var i: usize = 0
+                for k in 0usize..nlongs {
+                    var x = dp.add(k).read()
+                    let end = (i + each).min(n)
+                    while i < end {
+                        w |= i64(rp.add(usize.wrap(x & mask)).read()) << shift
+                        shift += stored
+                        put += 1
+                        if put == per {
+                            op.add(oi).write(w)
+                            oi += 1
+                            w = 0
+                            shift = 0
+                            put = 0
+                        }
+                        x = x >>> width
+                        i += 1
+                    }
+                }
+                if put > 0 {
+                    op.add(oi).write(w)
+                    oi += 1
+                }
+                out.set_len(oi)
             }
-        }
-        if put > 0 {
-            out.push(w)
         }
         return Packed { palette: palette.entries, data: some(out) }
     }
@@ -909,18 +1074,42 @@ impl PalettedContainer {
         }
         let data = p.data.take() else fail Error.MissingData
         let stored = try BitStorage.from_longs(config.stored, n, data)
-        let values = stored.values()
-        for i in 0usize..n {
-            if usize(values[i]) >= count {
-                fail Error.Index { at: i, index: values[i] }
-            }
-        }
         if not config.global {
+            // Validate indices directly from the packed longs without allocating a temporary list.
+            let max_possible = 1usize << usize.wrap(config.stored)
+            if count < max_possible {
+                let width = i32(stored.width)
+                let per_long = usize(stored.per_long)
+                let mask = i64(stored.mask)
+                let nlongs = stored.data.len()
+                unsafe {
+                    let dp = stored.data.as_ptr()
+                    var i: usize = 0
+                    for k in 0usize..nlongs {
+                        var x = dp.add(k).read()
+                        let end = (i + per_long).min(n)
+                        while i < end {
+                            let idx = u32.wrap(x & mask)
+                            if usize(idx) >= count {
+                                fail Error.Index { at: i, index: idx }
+                            }
+                            x = x >>> width
+                            i += 1usize
+                        }
+                    }
+                }
+            }
             var palette = Palette.new(config.memory)
             for v in p.palette {
                 _ = palette.add(v)
             }
             return PalettedContainer { strategy: strategy, global: false, palette: palette, storage: stored }
+        }
+        let values = stored.values()
+        for i in 0usize..n {
+            if usize(values[i]) >= count {
+                fail Error.Index { at: i, index: values[i] }
+            }
         }
         var storage = BitStorage.new(config.memory, n)
         for i in 0usize..n {

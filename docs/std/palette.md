@@ -63,6 +63,7 @@ fn main() {
 | `c.get_and_set(x, y, z, value: u32) -> u32`, `c.get_and_set_at(i, value) -> u32` | Sets a value, and gives the one it replaced |
 | `c.bits() -> i32` | How many bits each value takes now |
 | `c.map_into(table: List<u8>, out: mut List<u8>)` | Each value's byte in `table`, written over `out` in index order: `out[i]` is `table[c.get_at(i)]`. Each palette entry is looked up once, and with a 4-bit palette each byte of indices gives two bytes at once, so reading a whole section this way is much faster than `get_at` at each index. Panics unless `table` has an entry for each value that's there |
+| `c.values_into(out: mut List<u32>)` | Writes every registry value in index order into `out`, reusing its capacity |
 | `c.counts() -> List<(u32, usize)>` | Each value that's there and how many times, as Minecraft's `count` gives them: the palette's order, or by ID with no palette. Sections count their blocks and fluids with it. It counts straight from the longs, with no list of the values made |
 | `c.write(out: mut List<u8>)` | Adds the container to `out` as `PalettedContainer.write` sends it |
 | `c.write_aligned(out: mut List<u8>)` | As `write`, but a list of 5 to 7 bits a value is sent at 8, a byte a value, where the strategy's lists go up to 8 bits, as block states' do. A client reads a list of any of 5 to 8 bits and gets the same values, and a byte a value deflates smaller: on a real join's chunks, the packets come 4% smaller |
@@ -110,7 +111,7 @@ A palette of one entry ignores any longs, as Minecraft does. Where an entry appe
 | `s.bits() -> i32`, `s.len() -> usize` | The bits each value takes, and how many there are |
 | `s.get(i: usize) -> u32`, `s.set(i: usize, v: u32)`, `s.get_and_set(i, v) -> u32` | One value. Panics unless `i` is below `len()` and `v` fits in the bits |
 | `s.fill(v: u32)` | Sets every value to `v`, as Minecraft's `fill`, which spreads `v` by doubling: when the bits don't divide 64, the bits above each long's last value hold the low bits of one more `v` |
-| `s.values() -> List<u32>` | Every value, in order |
+| `s.values() -> List<u32>`, `s.values_into(out: mut List<u32>)` | Every value, in order, into a new list or reusing `out`'s capacity |
 | `s.longs() -> List<i64>`, `s.into_longs(own s) -> List<i64>` | The longs, copied or moved out |
 
 - Finding a value's long divides by a multiply and a shift, as Minecraft does, with no division. That's exact for indices below 2^26, hence the limit on `size`.
