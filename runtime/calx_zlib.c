@@ -1008,7 +1008,7 @@ typedef struct {
 } level_cfg;
 static const level_cfg levels[10] = {
     {0, 0, 0}, {2, 16, 0}, {6, 32, 0}, {16, 64, 0}, {4, 12, 8},
-    {8, 24, 12}, {16, 64, 16}, {35, 130, 32}, {150, 258, 64}, {300, 258, 258},
+    {8, 24, 12}, {12, 48, 12}, {35, 130, 32}, {150, 258, 64}, {300, 258, 258},
 };
 #define LAZY_FROM 4
 
@@ -1095,8 +1095,30 @@ static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 raw_cand, cx_
     cx_u32 wmask = D->wmask;
     cx_u32 base = D->base;
     cx_u32 cur0 = load32(cur);
-    cx_u32 cur_end = load32(cur + best - 3);
     cx_u32 min_raw = pos > WSIZE ? base + (pos - WSIZE) : base;
+    if (best == MIN_MATCH - 1) {
+        /* Initial search for the first >= 4-byte match: avoid redundant second load32(m). */
+        while (raw_cand >= min_raw && chain--) {
+            cx_u32 cand = raw_cand - base;
+            const cx_u8* m = in + cand;
+            if (load32(m) == cur0) {
+                cx_u32 len = match_len(m, cur, max);
+                best = len;
+                *dist = pos - cand;
+                if (len >= nice) return best;
+                cx_u32 next = prev[cand & wmask];
+                if (next >= raw_cand) return best;
+                raw_cand = next;
+                goto have_match;
+            }
+            cx_u32 next = prev[cand & wmask];
+            if (next >= raw_cand) return best;
+            raw_cand = next;
+        }
+        return best;
+    }
+have_match:;
+    cx_u32 cur_end = load32(cur + best - 3);
     while (raw_cand >= min_raw && chain--) {
         cx_u32 cand = raw_cand - base;
         const cx_u8* m = in + cand;
@@ -1290,6 +1312,10 @@ static void put_symbols(deflater* D, const cx_u16* lcode, const cx_u8* llen, con
     cx_u8* wp = D->w.p;
     cx_u64 bits = D->w.bits;
     cx_u32 bn = D->w.n;
+    store64(wp, bits);
+    wp += bn >> 3;
+    bits >>= bn & ~7u;
+    bn &= 7u;
     const cx_u32* syms = D->syms;
     cx_u32 nsyms = D->nsyms;
     for (cx_u32 i = 0; i < nsyms; i++) {
@@ -1297,42 +1323,44 @@ static void put_symbols(deflater* D, const cx_u16* lcode, const cx_u8* llen, con
         if (s < 256) {
             bits |= (cx_u64)lcode[s] << bn;
             bn += llen[s];
-            if (bn >= 32) {
+            if (bn >= 48) {
                 store64(wp, bits);
-                wp += 4;
-                bits >>= 32;
-                bn -= 32;
+                wp += bn >> 3;
+                bits >>= bn & ~7u;
+                bn &= 7u;
             }
             continue;
+        }
+        if (bn > 15) {
+            store64(wp, bits);
+            wp += bn >> 3;
+            bits >>= bn & ~7u;
+            bn &= 7u;
         }
         cx_u32 l3 = s & 255, dist = s >> 8 & 0xffff;
         cx_u32 lc = len_code[l3], ls = 257 + lc;
         bits |= (lcode[ls] | (cx_u64)(l3 + 3 - len_base[lc]) << llen[ls]) << bn;
         bn += llen[ls] + len_extra[lc];
-        if (bn >= 32) {
-            store64(wp, bits);
-            wp += 4;
-            bits >>= 32;
-            bn -= 32;
-        }
         cx_u32 dc = dist_code(dist);
         bits |= (dcode[dc] | (cx_u64)(dist - dist_base[dc]) << dlen[dc]) << bn;
         bn += dlen[dc] + dist_extra[dc];
-        if (bn >= 32) {
-            store64(wp, bits);
-            wp += 4;
-            bits >>= 32;
-            bn -= 32;
-        }
+        store64(wp, bits);
+        wp += bn >> 3;
+        bits >>= bn & ~7u;
+        bn &= 7u;
+    }
+    if (bn > 48) {
+        store64(wp, bits);
+        wp += bn >> 3;
+        bits >>= bn & ~7u;
+        bn &= 7u;
     }
     bits |= (cx_u64)lcode[256] << bn;
     bn += llen[256];
-    if (bn >= 32) {
-        store64(wp, bits);
-        wp += 4;
-        bits >>= 32;
-        bn -= 32;
-    }
+    store64(wp, bits);
+    wp += bn >> 3;
+    bits >>= bn & ~7u;
+    bn &= 7u;
     D->w.p = wp;
     D->w.bits = bits;
     D->w.n = bn;
@@ -1517,12 +1545,12 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         while (len < max_lazy && next + MIN_MATCH <= n) {
             cx_u32 at = next++;
             cx_u32 at_raw = at + base;
-            D->head3[hash3(D->in + at, D->h3bits)] = at_raw;
+            if (len < 8 || depth >= 128) D->head3[hash3(D->in + at, D->h3bits)] = at_raw;
             cx_u32 h = hash4(D->in + at, D->hbits), raw = D->head[h];
             D->prev[at & D->wmask] = raw;
             D->head[h] = at_raw;
             cx_u32 floor = len > MIN_MATCH ? len - 1 : MIN_MATCH - 1, next_len = 0, next_dist = 0;
-            cx_u32 rl = rep_match(D, at);
+            cx_u32 rl = (len < 8 || depth >= 128) ? rep_match(D, at) : 0;
             if ((cx_u32)(raw - base) < at && rl < nice) {
                 cx_u32 lazy_depth = len >= 8 ? quarter : half;
                 cx_u32 got = longest(D, at, raw, floor, &next_dist, lazy_depth, nice);
@@ -1539,16 +1567,18 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         cx_u32 stop = pos + len;
         cx_u32 end_ins = stop;
         if (end_ins + MIN_MATCH > n) end_ins = n >= MIN_MATCH ? n - MIN_MATCH + 1 : 0;
-        /* Skip middle inserts on long matches (zero/repeat runs) to cut hash work and keep
-         * chains short, matching zlib-ng / libdeflate's max-insert heuristic. */
-        if (len <= 32 || depth >= 128) {
+        /* Skip head3 writes and middle inserts on non-max levels to cut hash work and keep chains
+         * short, matching zlib-ng / libdeflate's max-insert heuristic. */
+        if (depth >= 128) {
             for (cx_u32 p = next; p < end_ins; p++) insert_both(D, p);
+        } else if (len <= 32) {
+            for (cx_u32 p = next; p < end_ins; p++) insert(D, p);
         } else {
             cx_u32 head_end = next + 4 < end_ins ? next + 4 : end_ins;
-            for (cx_u32 p = next; p < head_end; p++) insert_both(D, p);
+            for (cx_u32 p = next; p < head_end; p++) insert(D, p);
             cx_u32 tail_start = end_ins > 4 ? end_ins - 4 : head_end;
             if (tail_start < head_end) tail_start = head_end;
-            for (cx_u32 p = tail_start; p < end_ins; p++) insert_both(D, p);
+            for (cx_u32 p = tail_start; p < end_ins; p++) insert(D, p);
         }
         pos = stop;
     }
