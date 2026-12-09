@@ -1057,7 +1057,7 @@ typedef struct {
     cx_u32* head;
     cx_u32* prev;
     cx_u32* head3;    /* the lazy levels' last position with each three bytes' hash */
-    cx_u32 hbits, wmask, base;
+    cx_u32 hbits, h3bits, wmask, base;
     cx_u32* syms;     /* a literal's byte, or 1 << 24 | distance << 8 | (length - 3) */
     cx_u32 nsyms;
     cx_u32 block;     /* the first input byte of the current block */
@@ -1070,7 +1070,7 @@ typedef struct {
 } deflater;
 
 static inline cx_u32 hash4(const cx_u8* p, cx_u32 bits) { return (load32(p) * 0x9E3779B1u) >> (32 - bits); }
-static inline cx_u32 hash3(const cx_u8* p) { return ((load32(p) << 8) * 0x9E3779B1u) >> (32 - H3BITS); }
+static inline cx_u32 hash3(const cx_u8* p, cx_u32 bits) { return ((load32(p) << 8) * 0x9E3779B1u) >> (32 - bits); }
 
 static inline cx_u32 match_len(const cx_u8* a, const cx_u8* b, cx_u32 max) {
     cx_u32 len = 0;
@@ -1144,7 +1144,7 @@ static inline void insert(deflater* D, cx_u32 pos) {
 
 /* `insert`, and into the table of three-byte matches, for the lazy levels. */
 static inline void insert_both(deflater* D, cx_u32 pos) {
-    D->head3[hash3(D->in + pos)] = pos + D->base;
+    D->head3[hash3(D->in + pos, D->h3bits)] = pos + D->base;
     insert(D, pos);
 }
 
@@ -1155,30 +1155,35 @@ static inline void insert_both(deflater* D, cx_u32 pos) {
  * go to the leaves in order, the longest to the rarest. At least two symbols get codes, so the
  * code is complete. */
 static void code_lengths(const cx_u32* freq, int n, int limit, cx_u8* lens) {
-    cx_u32 leaf[288], tmp[288];
+    cx_u32 buf_a[288], buf_b[288];
     int m = 0;
     for (int s = 0; s < n; s++) {
         lens[s] = 0;
-        if (freq[s]) leaf[m++] = freq[s] << 9 | (cx_u32)s;
+        if (freq[s]) buf_a[m++] = freq[s] << 9 | (cx_u32)s;
     }
     if (m < 2) {
         /* One symbol or none: give two a one-bit code. */
-        int a = m ? (int)(leaf[0] & 511) : 0;
+        int a = m ? (int)(buf_a[0] & 511) : 0;
         lens[a] = 1;
         lens[a == 0 ? 1 : 0] = 1;
         return;
     }
-    /* Sort by frequency, then symbol: a merge sort, bottom up. */
+    /* Sort by frequency, then symbol: bottom-up merge sort ping-ponging buffers without memcpy. */
+    cx_u32* src = buf_a;
+    cx_u32* dst = buf_b;
     for (int width = 1; width < m; width *= 2) {
         for (int lo = 0; lo < m; lo += 2 * width) {
             int mid = lo + width < m ? lo + width : m, hi = lo + 2 * width < m ? lo + 2 * width : m;
             int i = lo, j = mid, k = lo;
-            while (i < mid && j < hi) tmp[k++] = leaf[i] <= leaf[j] ? leaf[i++] : leaf[j++];
-            while (i < mid) tmp[k++] = leaf[i++];
-            while (j < hi) tmp[k++] = leaf[j++];
+            while (i < mid && j < hi) dst[k++] = src[i] <= src[j] ? src[i++] : src[j++];
+            while (i < mid) dst[k++] = src[i++];
+            while (j < hi) dst[k++] = src[j++];
         }
-        memcpy(leaf, tmp, (size_t)m * sizeof leaf[0]);
+        cx_u32* sw = src;
+        src = dst;
+        dst = sw;
     }
+    cx_u32* leaf = src;
     /* Nodes 0..m-1 are the leaves, m..2m-2 the inner nodes. */
     cx_u32 weight[576];
     cx_u16 parent[576];
@@ -1486,7 +1491,7 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         cx_u32 len = 0, dist = 0;
         if (pos + MIN_MATCH <= n) {
             cx_u32 cur_raw = pos + base;
-            cx_u32 h3 = hash3(D->in + pos), raw3 = D->head3[h3];
+            cx_u32 h3 = hash3(D->in + pos, D->h3bits), raw3 = D->head3[h3];
             D->head3[h3] = cur_raw;
             cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
             D->prev[pos & D->wmask] = raw;
@@ -1512,7 +1517,7 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         while (len < max_lazy && next + MIN_MATCH <= n) {
             cx_u32 at = next++;
             cx_u32 at_raw = at + base;
-            D->head3[hash3(D->in + at)] = at_raw;
+            D->head3[hash3(D->in + at, D->h3bits)] = at_raw;
             cx_u32 h = hash4(D->in + at, D->hbits), raw = D->head[h];
             D->prev[at & D->wmask] = raw;
             D->head[h] = at_raw;
@@ -1627,9 +1632,10 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
         cx_u32 hbits = 8;
         cx_u32 max_hbits = n <= 49152u ? 14 : 15;
         while (hbits < max_hbits && (1u << hbits) < n) hbits++;
+        cx_u32 h3bits = hbits < H3BITS ? hbits : H3BITS;
         cx_u32 wsize = n < WSIZE ? (1u << hbits < WSIZE ? 1u << hbits : WSIZE) : WSIZE;
         cx_u32 nsyms = n < BLOCK_SYMS ? (cx_u32)n + 1 : BLOCK_SYMS;
-        cx_u32 lazy = level >= LAZY_FROM, n3 = lazy ? 1u << H3BITS : 0;
+        cx_u32 lazy = level >= LAZY_FROM, n3 = lazy ? 1u << h3bits : 0;
         deflate_tls* tl = n <= TLS_DEF_MAX ? deflate_tls_get() : NULL;
         void* mem = NULL;
         cx_usize mem_size = 0;
@@ -1645,7 +1651,7 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
             D.prev = tl->prev;
             D.syms = tl->syms;
             D.head3 = tl->head3;
-            D.hbits = hbits, D.wmask = wsize - 1;
+            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
         } else {
             mem_size = ((cx_usize)(1u << hbits) + wsize + nsyms + n3) * sizeof(cx_u32);
             mem = cx_alloc(mem_size);
@@ -1654,7 +1660,7 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
             D.prev = D.head + (1u << hbits);
             D.syms = D.prev + wsize;
             D.head3 = D.syms + nsyms;
-            D.hbits = hbits, D.wmask = wsize - 1;
+            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
             memset(D.head, 0, (cx_usize)(1u << hbits) * sizeof(cx_u32));
             memset(D.head3, 0, (cx_usize)n3 * sizeof(cx_u32));
         }
