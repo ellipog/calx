@@ -1,0 +1,37 @@
+// Large Copy structs iterated with `for x in xs` are viewed in place without copying each pass.
+
+struct Big {
+    a: [u64; 16]
+    tag: u64
+}
+
+fn sum_big(b: Big) -> u64 {
+    var s: u64 = b.tag
+    for i in 0usize..16 {
+        s += b.a[i]
+    }
+    return s
+}
+
+fn main() {
+    var items = List<Big>()
+    for k in 0u64..8 {
+        var arr: [u64; 16] = [0u64; 16]
+        for j in 0usize..16 {
+            arr[j] = k * 100 + u64(j)
+        }
+        items.push(Big { a: arr, tag: k + 1 })
+    }
+    var total: u64 = 0
+    for b in items {
+        total += sum_big(b)
+    }
+    println("{total}")    // out: 45796
+
+    let arr2: [Big; 2] = [items[0], items[7]]
+    var t2: u64 = 0
+    for b in arr2 {
+        t2 += b.a[15] + b.tag
+    }
+    println("{t2}")    // out: 739
+}

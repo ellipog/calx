@@ -5175,6 +5175,46 @@ $dropall    m->len = 0;
         line("{ " + ctype(v->type) + " " + t + " = " + value(v, v->type) + "; " + drop_fn(v->type) + "(&" + t + "); }");
     }
 
+    // Conservative lower-bound size estimate in bytes for deciding when a read-only `Copy`
+    // element in `for x in xs` should be viewed through a `const T*` instead of copied each pass.
+    static std::size_t approx_bytes(const Type* t, int depth = 0) {
+        if (!t || depth > 6) return 0;
+        switch (t->kind) {
+            case TypeKind::bool_: case TypeKind::char_: return 1;
+            case TypeKind::rune: return 4;
+            case TypeKind::int_: case TypeKind::float_: return t->is_usize ? 8 : (t->bits ? t->bits / 8 : 8);
+            case TypeKind::pointer: case TypeKind::fn_: case TypeKind::handle: return 8;
+            case TypeKind::str: return 16;
+            case TypeKind::array: return t->length * approx_bytes(t->elem, depth + 1);
+            case TypeKind::tuple: {
+                std::size_t sum = 0;
+                for (const Type* e : t->elems) sum += approx_bytes(e, depth + 1);
+                return sum;
+            }
+            case TypeKind::optional: return 8 + approx_bytes(t->elem, depth + 1);
+            case TypeKind::struct_: {
+                if (!t->item) return 0;
+                std::size_t sum = 0;
+                for (const FieldDecl& f : t->item->fields) {
+                    sum += approx_bytes(f.resolved, depth + 1);
+                    if (sum > 64) return sum;
+                }
+                return sum;
+            }
+            case TypeKind::enum_: {
+                if (!t->item || !t->has_data) return 4;
+                std::size_t best = 0;
+                for (const VariantDecl& v : t->item->variants) {
+                    std::size_t vs = 0;
+                    for (const Type* x : v.types) vs += approx_bytes(x, depth + 1);
+                    if (vs > best) best = vs;
+                }
+                return 8 + best;
+            }
+            default: return 24;
+        }
+    }
+
     void for_loop(Stmt* s) {
         std::string id = std::to_string(s->loop_id);
         Type* elem = s->elem_type;
@@ -5512,12 +5552,12 @@ $dropall    m->len = 0;
             // (CLX-316).
             if (s->map_values) elem_at = map_value_at(at, elem_at);
             else if (is_table(at)) elem_at = slot_value(at, elem_at);
-            // An element that owns memory is a view in the body, which can't change the list it's
-            // in, so the name points at it where it is rather than copying it each pass, as a
-            // view parameter does: a struct of several fields copied to the stack each pass cost a
-            // tree walk a third of its time (CLX-197).
-            bool in_place = !var.empty() && !s->iter_mut && !s->zip_with && !s->enumerate && !is_copy(elem) &&
-                            is_view_type(elem) &&
+            // An element that owns memory (or is a large `Copy` aggregate > 32 bytes) is a view in
+            // the body, which can't change the collection it's in (moves.cpp borrows `root` for the
+            // whole loop), so the name points at it where it is rather than copying it each pass.
+            bool in_place = !var.empty() && !s->iter_mut && !s->zip_with && !s->enumerate &&
+                            (!s->local || !s->local->is_var) && is_view_type(elem) &&
+                            (!is_copy(elem) || approx_bytes(elem) > 32) &&
                             (at->kind == TypeKind::list || at->kind == TypeKind::array || at->kind == TypeKind::deque ||
                              at->kind == TypeKind::slot_map || s->map_values);
             if (!var.empty() && s->iter_mut) {
