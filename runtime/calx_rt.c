@@ -1939,7 +1939,8 @@ static void* grow_keeping(void* ptr, cx_usize* cap, cx_usize len, cx_usize extra
     if (need <= old) return ptr;
     cx_usize n = old <= max / 2 ? old * 2 : max;
     if (n < need) n = need;
-    if (n < 4 && max >= 4) n = 4;
+    cx_usize min_cap = size > 0 && size < 4 ? (16 / size) : 4;
+    if (n < min_cap && max >= min_cap) n = min_cap;
     *cap = n;
     return cx_realloc_keep(ptr, old * size, n * size, (whole ? old : len) * size);
 }
