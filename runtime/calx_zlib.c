@@ -1078,24 +1078,30 @@ static inline cx_u32 match_len(const cx_u8* a, const cx_u8* b, cx_u32 max) {
 /* The longest match for the position at `pos` longer than `best`, trying up to `chain` earlier
  * positions from `cand` back. Sets *dist when it finds one. */
 static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 cand, cx_u32 best, cx_u32* dist, cx_u32 chain, cx_u32 nice) {
-    const cx_u8* cur = D->in + pos;
+    const cx_u8* in = D->in;
+    const cx_u8* cur = in + pos;
     cx_u32 max = D->n - pos < MAX_MATCH ? D->n - pos : MAX_MATCH;
     if (nice > max) nice = max;
     if (best >= max) return best;
+    const cx_u32* prev = D->prev;
+    cx_u32 wmask = D->wmask;
+    cx_u32 cur0 = load32(cur);
+    cx_u32 cur_end = load32(cur + best - 3);
     cx_u32 limit = pos > WSIZE ? pos - WSIZE : 0;
     while (cand >= limit && chain--) {
-        const cx_u8* m = D->in + cand;
+        const cx_u8* m = in + cand;
         /* The byte at `best` has to match for the match to be longer, and the first four for it
          * to be one at all: both are checked with one load before comparing the rest. */
-        if (load32(m + best - 3) == load32(cur + best - 3) && load32(m) == load32(cur)) {
+        if (load32(m + best - 3) == cur_end && load32(m) == cur0) {
             cx_u32 len = match_len(m, cur, max);
             if (len > best) {
                 best = len;
                 *dist = pos - cand;
                 if (len >= nice) break;
+                cur_end = load32(cur + best - 3);
             }
         }
-        cx_u32 next = D->prev[cand & D->wmask];
+        cx_u32 next = prev[cand & wmask];
         if (next >= cand) break;
         cand = next;
     }
@@ -1266,21 +1272,55 @@ static void put_stored(deflater* D, cx_u32 from, cx_u32 to, int last) {
 }
 
 static void put_symbols(deflater* D, const cx_u16* lcode, const cx_u8* llen, const cx_u16* dcode, const cx_u8* dlen) {
-    bitout w = D->w;
-    for (cx_u32 i = 0; i < D->nsyms; i++) {
-        cx_u32 s = D->syms[i];
+    cx_u8* wp = D->w.p;
+    cx_u64 bits = D->w.bits;
+    cx_u32 bn = D->w.n;
+    const cx_u32* syms = D->syms;
+    cx_u32 nsyms = D->nsyms;
+    for (cx_u32 i = 0; i < nsyms; i++) {
+        cx_u32 s = syms[i];
         if (s < 256) {
-            put(&w, lcode[s], llen[s]);
+            bits |= (cx_u64)lcode[s] << bn;
+            bn += llen[s];
+            if (bn >= 32) {
+                store64(wp, bits);
+                wp += 4;
+                bits >>= 32;
+                bn -= 32;
+            }
             continue;
         }
         cx_u32 l3 = s & 255, dist = s >> 8 & 0xffff;
         cx_u32 lc = len_code[l3], ls = 257 + lc;
-        put(&w, lcode[ls] | (cx_u64)(l3 + 3 - len_base[lc]) << llen[ls], llen[ls] + len_extra[lc]);
+        bits |= (lcode[ls] | (cx_u64)(l3 + 3 - len_base[lc]) << llen[ls]) << bn;
+        bn += llen[ls] + len_extra[lc];
+        if (bn >= 32) {
+            store64(wp, bits);
+            wp += 4;
+            bits >>= 32;
+            bn -= 32;
+        }
         cx_u32 dc = dist_code(dist);
-        put(&w, dcode[dc] | (cx_u64)(dist - dist_base[dc]) << dlen[dc], dlen[dc] + dist_extra[dc]);
+        bits |= (dcode[dc] | (cx_u64)(dist - dist_base[dc]) << dlen[dc]) << bn;
+        bn += dlen[dc] + dist_extra[dc];
+        if (bn >= 32) {
+            store64(wp, bits);
+            wp += 4;
+            bits >>= 32;
+            bn -= 32;
+        }
     }
-    put(&w, lcode[256], llen[256]);
-    D->w = w;
+    bits |= (cx_u64)lcode[256] << bn;
+    bn += llen[256];
+    if (bn >= 32) {
+        store64(wp, bits);
+        wp += 4;
+        bits >>= 32;
+        bn -= 32;
+    }
+    D->w.p = wp;
+    D->w.bits = bits;
+    D->w.n = bn;
 }
 
 /* Writes the symbols so far as one block covering in[D->block..to), in whichever of the three
@@ -1477,7 +1517,19 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         }
         emit_match(D, pos, len, dist);
         cx_u32 stop = pos + len;
-        for (cx_u32 p = next; p < stop && p + MIN_MATCH <= n; p++) insert_both(D, p);
+        cx_u32 end_ins = stop;
+        if (end_ins + MIN_MATCH > n) end_ins = n >= MIN_MATCH ? n - MIN_MATCH + 1 : 0;
+        /* Skip middle inserts on long matches (zero/repeat runs) to cut hash work and keep
+         * chains short, matching zlib-ng / libdeflate's max-insert heuristic. */
+        if (len <= 48 || depth >= 128) {
+            for (cx_u32 p = next; p < end_ins; p++) insert_both(D, p);
+        } else {
+            cx_u32 head_end = next + 4 < end_ins ? next + 4 : end_ins;
+            for (cx_u32 p = next; p < head_end; p++) insert_both(D, p);
+            cx_u32 tail_start = end_ins > 4 ? end_ins - 4 : head_end;
+            if (tail_start < head_end) tail_start = head_end;
+            for (cx_u32 p = tail_start; p < end_ins; p++) insert_both(D, p);
+        }
         pos = stop;
     }
 }
