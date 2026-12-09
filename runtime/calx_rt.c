@@ -5450,3 +5450,30 @@ void cx_pool_close(cx_u64 pool) {
     }
     par_aligned_free(p);
 }
+
+/* Out-of-line cold helpers for Java's saturating float-to-integer casts: keeps hot loops on x86
+ * down to cvttsd2si + cmp + je without inlining NaN/Inf range checks at every call site. */
+cx_i32 cx_f64_to_i32_clamp(cx_f64 d) {
+    if (d != d) return 0;
+    if (d >= 2147483647.0) return 2147483647;
+    if (d <= -2147483648.0) return -2147483647 - 1;
+    return (cx_i32)d;
+}
+cx_i64 cx_f64_to_i64_clamp(cx_f64 d) {
+    if (d != d) return 0;
+    if (d >= 9223372036854775807.0) return 9223372036854775807LL;
+    if (d <= -9223372036854775808.0) return -9223372036854775807LL - 1;
+    return (cx_i64)d;
+}
+cx_i32 cx_f32_to_i32_clamp(cx_f32 f) {
+    if (f != f) return 0;
+    if (f >= 2147483648.0f) return 2147483647;
+    if (f <= -2147483648.0f) return -2147483647 - 1;
+    return (cx_i32)f;
+}
+cx_i64 cx_f32_to_i64_clamp(cx_f32 f) {
+    if (f != f) return 0;
+    if (f >= 9223372036854775808.0f) return 9223372036854775807LL;
+    if (f <= -9223372036854775808.0f) return -9223372036854775807LL - 1;
+    return (cx_i64)f;
+}
