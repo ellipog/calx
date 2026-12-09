@@ -11,9 +11,10 @@ These are our benchmarks, and we wrote every version ourselves, so they say how 
 
 ## The benchmarks
 
-- **[Language benchmarks](language-benchmarks.md)** time Calx against C, Rust, Go and Python on 25 programs: the Benchmarks Game's classic compute, programs shaped like real work, such as JSON, CSV, sorting, hash maps and compression, and parallel loops on every processor. They also time how long each language takes to build a program, from scratch and after an edit, and to start one. Start here.
+- **[Language benchmarks](language-benchmarks.md)** time Calx against C, Rust, Go and Python on 25 programs: the Benchmarks Game's classic compute, programs shaped like real work, such as JSON, CSV, sorting, hash maps and compression, and parallel loops on every processor. They also time how long each language takes to build a program, from scratch and after an edit, and to start one, plus [large-codebase build and test times](language-benchmarks.md#a-larger-codebase-calcite-and-calx-test) on Calcite (703,332 lines, 454 modules). Start here.
 - **[Scripting benchmarks](scripting-benchmarks.md)** time what scripts do, taking text apart, writing numbers, JSON, walking a tree of files and starting up, in Calx, Rust and Python, with the CPU time and memory each used.
 - **[Tick-loop benchmark](benchmarks.md)** is a fixed simulation, the shape of a game server's tick, written in Calx and in Rust with the same algorithms. CI runs it on every push and checks its checksum.
+- **[Fast builds](reference/command.md#fast-builds)** explains the incremental stub frontend, module sharding, selective ThinLTO linking and batched test workers behind the build and `calx test` numbers.
 
 ## Where Calx is slower
 

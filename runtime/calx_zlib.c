@@ -997,10 +997,11 @@ leave:
 /* How hard each level looks: how many earlier positions it tries and the length that's good
  * enough to stop at. From LAZY_FROM on, it looks at the next position before taking a match. */
 typedef struct {
-    cx_u16 chain, nice;
+    cx_u16 chain, nice, max_lazy;
 } level_cfg;
 static const level_cfg levels[10] = {
-    {0, 0}, {2, 16}, {6, 32}, {16, 64}, {4, 12}, {8, 24}, {20, 65}, {35, 130}, {150, 258}, {300, 258},
+    {0, 0, 0}, {2, 16, 0}, {6, 32, 0}, {16, 64, 0}, {4, 12, 8},
+    {8, 24, 12}, {16, 64, 16}, {35, 130, 32}, {150, 258, 64}, {300, 258, 258},
 };
 #define LAZY_FROM 4
 
@@ -1473,8 +1474,9 @@ static inline int log2_of(cx_u32 v) { return 31 - __builtin_clz(v); }
  * until the next position has nothing better, then the match is taken and its other positions
  * go in the tables. */
 static void deflate_lazy(deflater* D, const level_cfg* c) {
-    cx_u32 n = D->n, pos = 0, depth = c->chain, nice = c->nice;
+    cx_u32 n = D->n, pos = 0, depth = c->chain, nice = c->nice, max_lazy = c->max_lazy;
     cx_u32 half = depth > 1 ? depth >> 1 : 1;
+    cx_u32 quarter = half > 1 ? half >> 1 : 1;
     while (pos < n) {
         if (block_should_end(D, pos)) flush_block(D, pos, 0);
         cx_u32 len = 0, dist = 0;
@@ -1501,7 +1503,7 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         }
         /* The match starts at `pos`; `next` is the first position not yet in the tables. */
         cx_u32 next = pos + 1;
-        while (len < nice && next + MIN_MATCH <= n) {
+        while (len < max_lazy && next + MIN_MATCH <= n) {
             cx_u32 at = next++;
             D->head3[hash3(D->in + at, D->h3bits)] = at;
             cx_u32 h = hash4(D->in + at, D->hbits), cand = D->head[h];
@@ -1510,7 +1512,8 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
             cx_u32 floor = len > MIN_MATCH ? len - 1 : MIN_MATCH - 1, next_len = 0, next_dist = 0;
             cx_u32 rl = rep_match(D, at);
             if (cand < at && rl < nice) {
-                cx_u32 got = longest(D, at, cand, floor, &next_dist, half, nice);
+                cx_u32 lazy_depth = len >= 8 ? quarter : half;
+                cx_u32 got = longest(D, at, cand, floor, &next_dist, lazy_depth, nice);
                 if (got > floor) next_len = got;
             }
             cx_u32 take = (rl > floor) & (rl > next_len);
@@ -1526,7 +1529,7 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
         if (end_ins + MIN_MATCH > n) end_ins = n >= MIN_MATCH ? n - MIN_MATCH + 1 : 0;
         /* Skip middle inserts on long matches (zero/repeat runs) to cut hash work and keep
          * chains short, matching zlib-ng / libdeflate's max-insert heuristic. */
-        if (len <= 48 || depth >= 128) {
+        if (len <= 32 || depth >= 128) {
             for (cx_u32 p = next; p < end_ins; p++) insert_both(D, p);
         } else {
             cx_u32 head_end = next + 4 < end_ins ? next + 4 : end_ins;
@@ -1570,9 +1573,10 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
         put_stored(&D, 0, (cx_u32)n, 1);
     } else {
         cx_u32 hbits = 8;
-        while (hbits < 15 && (1u << hbits) < n) hbits++;
+        cx_u32 max_hbits = n <= 49152 ? 14 : 15;
+        while (hbits < max_hbits && (1u << hbits) < n) hbits++;
         cx_u32 h3bits = hbits < H3BITS ? hbits : H3BITS;
-        cx_u32 wsize = 1u << hbits < WSIZE ? 1u << hbits : WSIZE;
+        cx_u32 wsize = n < WSIZE ? (1u << hbits < WSIZE ? 1u << hbits : WSIZE) : WSIZE;
         cx_u32 nsyms = n < BLOCK_SYMS ? (cx_u32)n + 1 : BLOCK_SYMS;
         cx_u32 lazy = level >= LAZY_FROM, n3 = lazy ? 1u << h3bits : 0;
         cx_usize mem_size = ((cx_usize)(1u << hbits) + wsize + nsyms + n3) * sizeof(cx_u32);
