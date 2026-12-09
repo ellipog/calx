@@ -962,8 +962,20 @@ impl PalettedContainer {
             unsafe {
                 let dp = self.storage.data.as_ptr()
                 let rp = if use_stack { remap_stack.as_mut_ptr() } else { remap_heap.as_mut_ptr() }
+                var has_prev = false
+                var prev_x: i64 = 0
                 while k < nlongs and left > 0 {
                     var x = dp.add(k).read()
+                    let full = i + each <= n
+                    if has_prev and full and x == prev_x {
+                        i += each
+                        k += 1
+                        continue
+                    }
+                    if full {
+                        has_prev = true
+                        prev_x = x
+                    }
                     let end = (i + each).min(n)
                     while i < end {
                         let old = usize.wrap(x & mask)
@@ -986,10 +998,34 @@ impl PalettedContainer {
         if stored == 0 {
             return Packed { palette: palette.entries, data: none }
         }
-        if identity and stored == width and (64 % stored) == 0 and (n % usize(self.storage.per_long)) == 0 {
-            // Every referenced palette index maps to itself at the same bit width with no unused
-            // high bits in any long, so `self.storage.data` is already bit-for-bit identical.
-            return Packed { palette: palette.entries, data: some(self.storage.data.copy()) }
+        if identity and stored == width {
+            let each = usize(self.storage.per_long)
+            if (64 % stored) == 0 and (n % each) == 0 {
+                // Every referenced palette index maps to itself at the same bit width with no unused
+                // high bits in any long, so `self.storage.data` is already bit-for-bit identical.
+                return Packed { palette: palette.entries, data: some(self.storage.data.copy()) }
+            }
+            let used_bits = i32.wrap(each) * stored
+            let hi_mask = if used_bits >= 64 { 0u64 } else { u64.MAX << u64.wrap(used_bits) }
+            let nlongs = self.storage.data.len()
+            let full_longs = n / each
+            var dirty: u64 = 0u64
+            unsafe {
+                let dp = self.storage.data.as_ptr()
+                if hi_mask != 0u64 {
+                    for k in 0usize..full_longs {
+                        dirty |= u64.wrap(dp.add(k).read()) & hi_mask
+                    }
+                }
+                if full_longs < nlongs {
+                    let rem_bits = i32.wrap(n - full_longs * each) * stored
+                    let tail_mask = if rem_bits >= 64 { 0u64 } else { u64.MAX << u64.wrap(rem_bits) }
+                    dirty |= u64.wrap(dp.add(full_longs).read()) & tail_mask
+                }
+            }
+            if dirty == 0u64 {
+                return Packed { palette: palette.entries, data: some(self.storage.data.copy()) }
+            }
         }
         let mask = i64(self.storage.mask)
         let each = usize(self.storage.per_long)
@@ -1003,14 +1039,25 @@ impl PalettedContainer {
             let rp = if use_stack { remap_stack.as_ptr() } else { remap_heap.as_ptr() }
             let op = out.as_mut_ptr()
             if width == 4 and stored == 4 and (n & 15usize) == 0usize {
+                var has_last = false
+                var last_in: i64 = 0
+                var last_out: i64 = 0
                 for k in 0usize..nlongs {
                     var x = dp.add(k).read()
+                    if has_last and x == last_in {
+                        op.add(k).write(last_out)
+                        continue
+                    }
+                    let orig = x
                     var w: i64 = 0
                     for j in 0usize..16usize {
                         w |= i64(rp.add(usize.wrap(x & 15)).read()) << i32.wrap(j << 2)
                         x = x >>> 4
                     }
                     op.add(k).write(w)
+                    has_last = true
+                    last_in = orig
+                    last_out = w
                 }
                 out.set_len(out_n)
             } else {
@@ -1082,22 +1129,44 @@ impl PalettedContainer {
                 let per_long = usize(stored.per_long)
                 let mask = i64(stored.mask)
                 let nlongs = stored.data.len()
-                unsafe {
-                    let dp = stored.data.as_ptr()
-                    var i: usize = 0
-                    for k in 0usize..nlongs {
-                        var x = dp.add(k).read()
-                        let end = (i + per_long).min(n)
-                        while i < end {
-                            let idx = u32.wrap(x & mask)
-                            if usize(idx) >= count {
-                                fail Error.Index { at: i, index: idx }
+                var need_scan = true
+                if width == 4 and (n & 15usize) == 0usize {
+                    // Branchless SWAR check of all 16 4-bit nibbles per word: adding (16 - count)
+                    // to each nibble sets bit 4 (0x10) iff any nibble >= count.
+                    let bias = u64(16usize - count) * 0x0101010101010101u64
+                    var bad: u64 = 0u64
+                    unsafe {
+                        let dp = stored.data.as_ptr()
+                        for k in 0usize..nlongs {
+                            let u = u64.wrap(dp.add(k).read())
+                            let lo = u & 0x0F0F0F0F0F0F0F0Fu64
+                            let hi = (u >> 4) & 0x0F0F0F0F0F0F0F0Fu64
+                            bad = bad | ((lo + bias) | (hi + bias))
+                        }
+                    }
+                    need_scan = (bad & 0x1010101010101010u64) != 0u64
+                }
+                if need_scan {
+                    unsafe {
+                        let dp = stored.data.as_ptr()
+                        var i: usize = 0
+                        for k in 0usize..nlongs {
+                            var x = dp.add(k).read()
+                            let end = (i + per_long).min(n)
+                            while i < end {
+                                let idx = u32.wrap(x & mask)
+                                if usize(idx) >= count {
+                                    fail Error.Index { at: i, index: idx }
+                                }
+                                x = x >>> width
+                                i += 1usize
                             }
-                            x = x >>> width
-                            i += 1usize
                         }
                     }
                 }
+            }
+            if config.memory <= 4 {
+                return PalettedContainer { strategy: strategy, global: false, palette: Palette { entries: p.palette, slots: [], shift: 0 }, storage: stored }
             }
             var palette = Palette.new(config.memory)
             for v in p.palette {
