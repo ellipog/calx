@@ -89,6 +89,8 @@ Every run printed the same checksum as the Rust reference. D89 lists the compile
 
 An empty cache means the runtime is built too. The generated program goes in the temp folder, so under WSL it's on Linux's own file system: through `/mnt/c`, reading the 65 files took most of a 420 ms check.
 
+On a larger real codebase — a snapshot of [Calcite](https://github.com/ellipog/calcite) (703,332 lines, 454 modules) on the same i9-13900K under Linux at commit `2477f71` — `calx check` takes 611 ms cold, 100 ms after a one-line edit (`calcite.calx`; 132 ms in `server/network.calx`) and 2.2 ms unchanged; debug `calx build` takes 3.19 s cold (2.97 s low load), 255 ms after a one-line edit (`459 ms` in `server/network.calx`) and 2.8 ms unchanged; release `calx build --release` (ThinLTO) takes 13.1 s cold (477 ms link), 341 ms after a one-line edit (66 ms link; 1.19 s / 74 ms link in `server/network.calx`) and 2.5 ms unchanged; `calx test` runs 200 tests in 52 ms cold and 3.1 ms warm; and `tests/run.calx --help` (`@cli`) takes 291 ms cold and 2.2 ms unchanged.
+
 CI runs both scripts on every push, on GitHub's shared runners. There the times are only a rough guide, but the tick benchmark's checksum must still match.
 
 ## Math functions

@@ -14,7 +14,7 @@ What sets it apart:
 - **Memory-safe by default.** Ownership is checked at compile time and costs nothing at run time: no garbage collector, no reference counts. Unchecked code is opt-in, inside `unsafe`.
 - **Deterministic parallelism.** `parallel for` runs a loop's iterations across every core, and the compiler checks that no iteration touches what another one changes. A program prints the same output with one thread or many. Region actors come next.
 - **Strict by default.** No implicit conversions, no dropped values, no unused names and no shadowing. Each mistake gets an error that says what to write instead.
-- **Fast to build.** `calx run` on a small program takes about 0.3 s from an empty cache and under 25 ms when nothing changed.
+- **Fast to build.** On [Calcite](https://github.com/ellipog/calcite) (703,000 lines, 454 modules), `calx check` takes 0.61 s cold, 100 ms after a one-line edit and 2.2 ms unchanged; a debug rebuild takes 255 ms, a release ThinLTO rebuild 341 ms (66 ms link), and `calx test` runs 200 tests in 52 ms cold and 3.1 ms warm.
 
 Status: Calcite's Phases 0 to 5 have passed their gates, the compiler's core, the protocol, and chunks, storage, regions and world generation among them, and Phase 6, simulation, is under way. The compiler builds integers, floats, arrays, structs, enums, tuples, optionals, type aliases, `match`, generics, interfaces, modules, `String`, `List`, `Map` and `Set`, error values (`T ! E`, `fail`, `try`), closures, `unsafe` code with C functions, `parallel for`, libraries a program opens while it runs, for plugins, and attributes that libraries define in Calx, which generate code while the program compiles. They give Java's results on every platform. The standard library has:
 
@@ -55,7 +55,20 @@ On the [scripting benchmarks](docs/scripting-benchmarks.md), against Rust and Py
 | The smallest program, run | Windows 11 | **7.27 ms** | 7.74 ms | 22.5 ms |
 | | Linux (WSL2) | **0.31 ms** | 0.32 ms | 6.27 ms |
 
-Build times on the same machine:
+Build and test times on the same i9-13900K (Linux, commit `2477f71`), measured on a snapshot of [Calcite](https://github.com/ellipog/calcite) (703,332 lines, 454 modules), `calx test` on 200 tests, and the `@cli` test runner (`tests/run.calx --help`):
+
+| | Cold | 1-line edit | Unchanged |
+| --- | --- | --- | --- |
+| `calx check` | 611 ms | 100 ms | 2.2 ms |
+| `calx build` (debug) | 3.19 s | 255 ms | 2.8 ms |
+| `calx build --release` (ThinLTO) | 13.1 s | 341 ms | 2.5 ms |
+| Release ThinLTO link | 477 ms | 66 ms | — |
+| `calx test` (200 tests) | 52 ms | — | 3.1 ms |
+| `tests/run.calx --help` (`@cli`) | 291 ms | — | 2.2 ms |
+
+On Calcite's largest module (`server/network.calx`), a one-line edit takes 132 ms to check, 459 ms in debug, and 1.19 s in release (74 ms ThinLTO link). With `CALX_LTO=0`, a release build takes 12.0 s cold and 337 ms after a one-line edit.
+
+Earlier cross-platform build times on the generated 64-module program (9,900 lines), recorded before the incremental frontend, module sharding and selective ThinLTO landed in `2477f71`:
 
 | | Windows 11 | Linux (WSL2) |
 | --- | --- | --- |
