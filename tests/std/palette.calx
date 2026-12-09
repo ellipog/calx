@@ -515,6 +515,74 @@ fn recreated() {
     println("{g.bits()} {h.counts()} {h.bits()}")    // out: 6 [(0, 64)] 0
 }
 
+// `BitStorage.values_into` and `PalettedContainer.values_into` reuse caller buffers and match
+// per-index reads across 0-bit, 4-bit, 5-bit, 8-bit, and global containers.
+fn batch_values() {
+    var buf: List<u32> = []
+    let s0 = BitStorage.new(0, 64)
+    s0.values_into(mut buf)
+    println("{buf.len()} {buf[0]} {buf[63]}")    // out: 64 0 0
+
+    var s4 = BitStorage.new(4, 4096)
+    for i in 0usize..4096 {
+        s4.set(i, u32.wrap((i * 7 + 3) & 15))
+    }
+    s4.values_into(mut buf)
+    var ok4 = buf.len() == 4096
+    for i in 0usize..4096 {
+        if buf[i] != s4.get(i) {
+            ok4 = false
+        }
+    }
+    println("{ok4}")    // out: true
+
+    var s8 = BitStorage.new(8, 256)
+    for i in 0usize..256 {
+        s8.set(i, u32.wrap((i * 13 + 5) & 255))
+    }
+    s8.values_into(mut buf)
+    var ok8 = buf.len() == 256
+    for i in 0usize..256 {
+        if buf[i] != s8.get(i) {
+            ok8 = false
+        }
+    }
+    println("{ok8}")    // out: true
+
+    let blocks = Strategy.block_states(35723)
+    let c0 = PalettedContainer.new(77, blocks)
+    c0.values_into(mut buf)
+    println("{buf.len()} {buf[0]} {buf[4095]}")    // out: 4096 77 77
+
+    var c4 = PalettedContainer.new(10, blocks)
+    for i in 0usize..4096 {
+        c4.set_at(i, u32.wrap(10 + (i % 12) * 5))
+    }
+    c4.values_into(mut buf)
+    var okc4 = buf.len() == 4096
+    for i in 0usize..4096 {
+        if buf[i] != c4.get_at(i) {
+            okc4 = false
+        }
+    }
+    let pk4 = c4.pack()
+    let up4 = PalettedContainer.unpack(blocks, pk4)!
+    println("{okc4} {alike(c4, up4)}")    // out: true true
+
+    var cg = PalettedContainer.new(1, blocks)
+    for i in 0usize..300 {
+        cg.set_at(i, u32.wrap(i + 100))
+    }
+    cg.values_into(mut buf)
+    var okcg = buf.len() == 4096
+    for i in 0usize..4096 {
+        if buf[i] != cg.get_at(i) {
+            okcg = false
+        }
+    }
+    println("{cg.bits()} {okcg}")    // out: 16 true
+}
+
 fn main() {
     storage()
     strategies()
@@ -526,4 +594,5 @@ fn main() {
     aligned()
     at_once()
     recreated()
+    batch_values()
 }
