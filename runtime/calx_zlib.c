@@ -1429,10 +1429,9 @@ static void deflate_greedy(deflater* D, const level_cfg* c) {
         cx_u32 len = 0, dist = 0;
         if (pos + MIN_MATCH <= n) {
             cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
-            cx_u32 cur_raw = pos + base;
             D->prev[pos & D->wmask] = raw;
-            D->head[h] = cur_raw;
-            if (raw >= base && raw < cur_raw) len = longest(D, pos, raw, MIN_MATCH - 1, &dist, c->chain, c->nice);
+            D->head[h] = pos + base;
+            if ((cx_u32)(raw - base) < pos) len = longest(D, pos, raw, MIN_MATCH - 1, &dist, c->chain, c->nice);
         }
         if (len >= MIN_MATCH) {
             emit_match(D, pos, len, dist);
@@ -1493,16 +1492,16 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
             D->prev[pos & D->wmask] = raw;
             D->head[h] = cur_raw;
             cx_u32 rl = rep_match(D, pos);
-            if (raw >= base && raw < cur_raw && rl < nice) {
+            if ((cx_u32)(raw - base) < pos && rl < nice) {
                 cx_u32 got = longest(D, pos, raw, MIN_MATCH - 1, &dist, depth, nice);
                 if (got >= MIN_MATCH) len = got;
             }
             cx_u32 take = (rl >= MIN_MATCH) & (rl > len);
             len = take ? rl : len;
             dist = take ? D->rep : dist;
-            if (!len && raw3 >= base && raw3 < cur_raw && cur_raw - raw3 <= FAR3 &&
-                load32(D->in + (raw3 - base)) << 8 == load32(D->in + pos) << 8)
-                len = 3, dist = cur_raw - raw3;
+            cx_u32 c3 = raw3 - base;
+            if (!len && c3 < pos && pos - c3 <= FAR3 && load32(D->in + c3) << 8 == load32(D->in + pos) << 8)
+                len = 3, dist = pos - c3;
         }
         if (!len) {
             emit_literal(D, pos++);
@@ -1519,7 +1518,7 @@ static void deflate_lazy(deflater* D, const level_cfg* c) {
             D->head[h] = at_raw;
             cx_u32 floor = len > MIN_MATCH ? len - 1 : MIN_MATCH - 1, next_len = 0, next_dist = 0;
             cx_u32 rl = rep_match(D, at);
-            if (raw >= base && raw < at_raw && rl < nice) {
+            if ((cx_u32)(raw - base) < at && rl < nice) {
                 cx_u32 lazy_depth = len >= 8 ? quarter : half;
                 cx_u32 got = longest(D, at, raw, floor, &next_dist, lazy_depth, nice);
                 if (got > floor) next_len = got;
@@ -1557,11 +1556,11 @@ cx_usize cx_deflate_bound(cx_usize n, cx_u32 format) {
     return n + 6 * (n / 65535 + 1) + 6 * (n / BLOCK_SYMS + 2) + wrap + 16;
 }
 
-/* Per-thread reusable deflate scratch for inputs <= 48 KiB (hbits <= 14): eliminates per-call
+/* Per-thread reusable deflate scratch for inputs <= 256 KiB (hbits <= 15): eliminates per-call
  * large-block allocator contention and per-call memset of head/head3 via a monotonic 32-bit epoch. */
-#define TLS_DEF_MAX 49152u
+#define TLS_DEF_MAX 262144u
 typedef struct {
-    cx_u32 head[1u << 14];
+    cx_u32 head[1u << 15];
     cx_u32 prev[WSIZE];
     cx_u32 syms[BLOCK_SYMS];
     cx_u32 head3[1u << H3BITS];
@@ -1626,7 +1625,7 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
         put_stored(&D, 0, (cx_u32)n, 1);
     } else {
         cx_u32 hbits = 8;
-        cx_u32 max_hbits = n <= TLS_DEF_MAX ? 14 : 15;
+        cx_u32 max_hbits = n <= 49152u ? 14 : 15;
         while (hbits < max_hbits && (1u << hbits) < n) hbits++;
         cx_u32 wsize = n < WSIZE ? (1u << hbits < WSIZE ? 1u << hbits : WSIZE) : WSIZE;
         cx_u32 nsyms = n < BLOCK_SYMS ? (cx_u32)n + 1 : BLOCK_SYMS;
