@@ -464,7 +464,8 @@ cx_usize cx_host_span;
 _Thread_local cx_usize cx_host_limit;
 
 static inline int host_owns(const void* p) {
-    return (uintptr_t)p - __atomic_load_n(&cx_host_lo, __ATOMIC_RELAXED) < __atomic_load_n(&cx_host_span, __ATOMIC_RELAXED);
+    cx_usize span = __atomic_load_n(&cx_host_span, __ATOMIC_ACQUIRE);
+    return span && (uintptr_t)p - __atomic_load_n(&cx_host_lo, __ATOMIC_RELAXED) < span;
 }
 
 static __attribute__((cold, noinline)) void host_full(void) { cx_panic_plugin_full(cx_host_limit); }

@@ -253,7 +253,8 @@ __attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
  * its `calx_plugin_info` gave, so its calls count their ticks from this thread's fuel, check its
  * stack floor, allocate in its plugin heap and give their panics to its catch (calx_rt.c, "plugins
  * bound to their host"). 0 when it's bound; 1 for a descriptor whose version this runtime can't
- * read; 2 for a plugin built without `bind`; 3 when the plugin refused, as one already started. */
+ * read; 2 for a plugin built without `bind`; 3 when the plugin refused, as one already started;
+ * 4 when the plugin can't use this runtime's host table. */
 CX_FN(cx_i32, cx_plugin_bind, (const void* descriptor));
 #ifdef CX_PLUGIN
 /* In a plugin library (CLX-623): its `cx_ph_cur` while a call of its host's runs it inside one of
@@ -306,6 +307,12 @@ __attribute__((cold, noinline)) void cx_trace_frames(void (*text)(const char*), 
 /* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
  * the runtime only. */
 __attribute__((cold, noinline)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
+/* Whether `pc` is inside the compiler's stack-probe helper (`__chkstk` / `___chkstk_darwin`),
+ * called from a function's prologue when its frame is bigger than a page. Called in the runtime
+ * only. */
+__attribute__((cold, noinline)) int cx_trace_is_chkstk(__UINTPTR_TYPE__ pc);
+#endif
 #ifdef _WIN32
 /* Up to `max` return addresses of the calling thread's stack into `frames`, the innermost first,
  * from its caller's caller on after skipping `skip`: Windows' RtlCaptureStackBackTrace, or on Arm64

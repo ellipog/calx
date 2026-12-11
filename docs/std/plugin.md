@@ -242,9 +242,8 @@ fn spin(n: i64) -> i64 {
 
 The test suite builds `spin.calx` with `calx build --plugin` and passes its path as the program's first argument.
 
-- `bind` fails for a library that isn't a Calx plugin, one a calx from before CLX-623 built, which has no `bind`, and one that's started already.
+- `bind` fails for a library that isn't a Calx plugin, one a calx from before CLX-623 built, which has no `bind`, one that can't use this runtime's host table, and one that's started already.
 - Outside the program's plugin calls and `isolate`, the library runs on its own heap, and a panic in it stops it until it's started again, as it would [unbound](../reference/embedding.md#panics). It still counts its ticks against the thread's fuel.
-- A function of the program's that the library calls back, through an SDK module, mustn't panic out of that call, since the jump would go past the library's frames without putting its state back. Catch it inside the callback with `isolate`.
 - What the library does on threads of its own isn't part of any call. Inside a call it can't start one, as the program's code can't.
 - A host that isn't Calx can bind the library to a `calx_host` table of its own, [declared in the plugin's header](../reference/embedding.md#binding-a-plugin-to-its-host), to give its calls a budget.
 
@@ -297,9 +296,9 @@ The compiler writes each instance of `Heap.run`, `Instance.start` and `Instance.
 | `cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what)` | Its bytes in use (0), blocks in use (1), bytes taken from the system (2), most bytes in use at once (3), and limit (4) |
 | `cx_usize cx_plugin_memory(cx_u32 what)` | The bytes every heap has taken from the system (0), and how many heaps there are (1) |
 | `void cx_fuel_set(cx_i64 fuel)`, `cx_i64 cx_fuel_left(void)` | Give this thread `fuel` ticks, or no limit for a negative `fuel`, and read what's left, or -1 for no limit |
-| `cx_i32 cx_plugin_bind(const void* descriptor)` | Binds the plugin library whose `calx_plugin_info` gave `descriptor` to this runtime: 0 when it's bound, 1 for a descriptor of another version, 2 for a library without `bind`, and 3 when the library refused, as one already started |
+| `cx_i32 cx_plugin_bind(const void* descriptor)` | Binds the plugin library whose `calx_plugin_info` gave `descriptor` to this runtime: 0 when it's bound, 1 for a descriptor of another version, 2 for a library without `bind`, 3 when the library refused, as one already started, and 4 when it can't use this runtime's host table |
 
-A bound plugin library calls the program's runtime through a table of its functions, which each of its `@export_c` calls uses as it starts and ends. Its own `cx_fuel` and `cx_stack_floor` take the thread's for the call, so its ticks cost what they do in the program, and what it spent comes off the thread's as it returns. Inside a plugin heap, its allocations are the program's, in the heap, and it frees a block in the program's heaps there. A panic in it comes back to a point the call marks with `setjmp` as it starts, where the library's state is put back; the program copies the panic's text, and `longjmp`s to its own point, past the library's C frame. No thread-local variable crosses between the two, so it works the same for a `.so`, a `.dylib` and a Windows DLL.
+A bound plugin library calls the program's runtime through a table of its functions, which each of its `@export_c` calls uses as it starts and ends. Its own `cx_fuel` and `cx_stack_floor` take the thread's for the call, so its ticks cost what they do in the program, and what it spent comes off the thread's as it returns. Inside a plugin heap, its allocations are the program's, in the heap, and it frees a block in the program's heaps there. A panic in it comes back to a point the call marks with `setjmp` as it starts, where the library's state is put back; the program copies the panic's text, and `longjmp`s to its own point, past the library's C frame. Each active call also gives the program an `abandon` callback and saves its state off the C stack, so if the program jumps past a call (such as on a stack overflow or a panic in a host callback), it calls `abandon` to put the library's state back. No thread-local variable crosses between the two, so it works the same for a `.so`, a `.dylib` and a Windows DLL.
 
 ## In other languages
 

@@ -477,7 +477,7 @@ static CX_COLD void overflow_panic(void) {
 
 /* Whether `isolate` can catch a stack that overflowed at the instruction `pc` (see "catching
  * panics" below). */
-static void catch_overflow(uintptr_t pc);
+static void catch_overflow(uintptr_t pc, void* context);
 #ifdef __APPLE__
 static int catch_return(void* context);
 #endif
@@ -486,9 +486,9 @@ static int catch_return(void* context);
 static LONG WINAPI overflow_handler(EXCEPTION_POINTERS* e) {
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
 #if defined(_M_ARM64) || defined(__aarch64__)
-        catch_overflow((uintptr_t)e->ContextRecord->Pc);
+        catch_overflow((uintptr_t)e->ContextRecord->Pc, e->ContextRecord);
 #else
-        catch_overflow((uintptr_t)e->ContextRecord->Rip);
+        catch_overflow((uintptr_t)e->ContextRecord->Rip, e->ContextRecord);
 #endif
         overflow_panic();
     }
@@ -544,7 +544,7 @@ static uintptr_t fault_pc(void* context) {
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
     if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
-        catch_overflow(fault_pc(context));
+        catch_overflow(fault_pc(context), context);
 #ifdef __APPLE__
         /* Caught on macOS: the handler returns to the jump, as Darwin needs (see `catch_return`). */
         if (catch_return(context)) return;
@@ -4724,13 +4724,17 @@ cx_bool cx_thread_stopping(void) {
 #define LIB_LONGJMP(b) _longjmp(b, 1)
 #endif
 
-/* Where a panic on this thread comes back to, innermost first, with what the thread's runtime
- * state was there, which is put back as it does. */
-typedef struct lib_catch {
-    jmp_buf jb;
-    struct lib_catch* outer;
-    int kind;         /* `CATCH_ISOLATE` and the rest, declared before `par_help_once` */
-    const char* name; /* the `@export_c` function's, or null */
+/* Active bound plugin calls on this thread, innermost last, so a jump past one calls its
+ * `abandon` to put its state back (CLX-623). Past the limit, `host_plug_overflow` counts
+ * untracked calls, and no catch may jump past them. */
+#define HOST_PLUG_MAX 64
+static _Thread_local void (*host_plugs[HOST_PLUG_MAX])(void);
+static _Thread_local cx_u32 host_plug_depth;
+static _Thread_local cx_u32 host_plug_overflow;
+
+/* The thread's runtime state saved at a catch point or bound plugin call, and put back when a
+ * panic jumps back to it or unwinds past it. */
+typedef struct {
     cx_String* fmt_to;
     int to_stderr, par_buffered, par_depth, par_owner, par_ending, crit;
     par_job* par_cur;
@@ -4750,6 +4754,19 @@ typedef struct lib_catch {
     int ph_copying_reset;
     cx_i64 fuel_given;
     cx_usize stack_floor;
+    /* Bound plugin calls active on this thread at the point (CLX-623). */
+    cx_u32 host_plug_depth;
+    cx_u32 host_plug_overflow;
+} lib_state;
+
+/* Where a panic on this thread comes back to, innermost first, with what the thread's runtime
+ * state was there, which is put back as it does. */
+typedef struct lib_catch {
+    jmp_buf jb;
+    struct lib_catch* outer;
+    int kind;         /* `CATCH_ISOLATE` and the rest, declared before `par_help_once` */
+    const char* name; /* the `@export_c` function's, or null */
+    lib_state state;
 } lib_catch;
 
 /* Whether a point catches as `isolate` does: its own, or a plugin's call's. */
@@ -4806,13 +4823,15 @@ static void lib_trace_begin(void) { panic_cap->part = 2; }
  * or outside one if it's in none, so a panic here comes back to it. */
 static int catch_here(void) {
     lib_catch* k = lib_top;
-    return k && catch_isolating(k) && k->par_cur == par_cur && (!par_cur || k->par_chunk == par_chunk);
+    return k && catch_isolating(k) && k->state.host_plug_overflow == host_plug_overflow &&
+           k->state.par_cur == par_cur && (!par_cur || k->state.par_chunk == par_chunk);
 }
 
 /* Whether a point on this thread takes a panic now, in a program: `isolate`'s, where it is or at
  * the end of the loops it's around. */
 static int catch_takes(void) {
     if (catch_off || !lib_top) return 0;
+    if (lib_top->state.host_plug_overflow < host_plug_overflow) return 0;
     if (par_cur) return par_cur->caught || catch_here();
     return catch_isolating(lib_top);
 }
@@ -4828,18 +4847,65 @@ static int catch_job(void) {
 #endif
 }
 
+#ifndef CX_STATICLIB
+/* Whether the faulting instruction `pc` is in code compiled from Calx, or in the compiler's
+ * stack-probe helper (`__chkstk` / `___chkstk_darwin`) called from a Calx function's prologue. */
+static int overflow_is_calx(uintptr_t pc, void* context) {
+    if (!pc) return 0;
+    if (cx_trace_calx_pc(pc)) return 1;
+#if defined(_WIN32)
+    if (context && cx_trace_is_chkstk(pc)) {
+        CONTEXT c = *(CONTEXT*)context;
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, &base, NULL);
+        uintptr_t caller = 0;
+        if (fn) {
+            void* data;
+            DWORD64 frame;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, (DWORD64)pc, fn, &c, &data, &frame, NULL);
+#if defined(_M_ARM64) || defined(__aarch64__)
+            if (c.Pc) caller = (uintptr_t)c.Pc - 1;
+#else
+            if (c.Rip) caller = (uintptr_t)c.Rip - 1;
+#endif
+        }
+#if defined(_M_ARM64) || defined(__aarch64__)
+        else if (c.Lr) {
+            caller = (uintptr_t)c.Lr - 1;
+        }
+#endif
+        if (caller) return cx_trace_calx_pc(caller);
+    }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    if (context && cx_trace_is_chkstk(pc)) {
+        ucontext_t* u = (ucontext_t*)context;
+#ifdef __darwin_arm_thread_state64_get_lr
+        uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(u->uc_mcontext->__ss);
+#else
+        uintptr_t lr = (uintptr_t)u->uc_mcontext->__ss.__lr;
+#endif
+        if (lr >= 4) return cx_trace_calx_pc(lr - 4);
+    }
+#else
+    (void)context;
+#endif
+    return 0;
+}
+#endif
+
 /* A stack overflowed at `pc`, in the handler: the panic is caught if `isolate` would take it, no
  * lock of the runtime's is held, and the instruction is in code compiled from Calx, by its line.
  * Otherwise it ends the program, as it does outside `isolate`. */
-static void catch_overflow(uintptr_t pc) {
+static void catch_overflow(uintptr_t pc, void* context) {
 #ifndef CX_STATICLIB
-    if (catch_takes() && !cx_crit_depth && pc && cx_trace_calx_pc(pc)) {
+    if (catch_takes() && !cx_crit_depth && overflow_is_calx(pc, context)) {
         catch_signal = 1;
         return;
     }
     catch_off = 1;
 #else
     (void)pc;
+    (void)context;
 #endif
 }
 
@@ -5055,7 +5121,7 @@ static CX_COLD void lib_finish(void) {
         else if (p && (p->kind == CATCH_HOST || p->kind == CATCH_LIBRARY)) {
             lib_top = k = p;
             fuel_ran_out = 0;
-            plug_out_of_fuel = 1;
+            if (p->kind == CATCH_HOST) plug_out_of_fuel = 1;
         }
 #endif
         else fuel_ran_out = 0;
@@ -5064,13 +5130,16 @@ static CX_COLD void lib_finish(void) {
     /* With one of the runtime's locks held, the lock would stay held, so the library's own point
      * takes it, which stops the library. */
     while (k && catch_isolating(k) && cx_crit_depth) k = k->outer;
+    if (k && k->state.host_plug_overflow < host_plug_overflow) {
+        lib_deliver(c, k->name, 1);
+    }
 #ifdef CX_PLUGIN
     /* A panic the program the library is bound to catches: kept for `plug_call`, which gives it
      * to the program from the point, and the library goes on (CLX-623). */
     if (k && k->kind == CATCH_HOST && !cx_crit_depth) {
         lib_top = k;
         plug_forward = c;
-        if (!k->heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+        if (!k->state.heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
         lib_jump();
     }
 #endif
@@ -5081,7 +5150,9 @@ static CX_COLD void lib_finish(void) {
         lib_jump();
     }
 #else
-    if (!k || !catch_isolating(k)) lib_give_up(c->at, c->message);
+    if (!k || !catch_isolating(k) || k->state.host_plug_overflow < host_plug_overflow) {
+        lib_give_up(c->at, c->message);
+    }
 #endif
     catch_utf8(c->at, strlen(c->at));
     catch_utf8(c->message, c->message_len);
@@ -5090,7 +5161,7 @@ static CX_COLD void lib_finish(void) {
     catch_caught = c;
     /* What the code made since the point is left allocated, unless it was all in a plugin's heap,
      * which is reset or freed as a whole. */
-    if (!k->heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    if (!k->state.heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
     lib_jump();
 }
 
@@ -5110,80 +5181,95 @@ static CX_COLD void catch_fatal_end(void) {
     _Exit(101);
 }
 
+static void lib_save(lib_state* s) {
+    s->fmt_to = fmt_to;
+    s->to_stderr = to_stderr;
+    s->par_buffered = par_buffered;
+    s->par_depth = par_depth;
+    s->par_owner = par_owner;
+    s->par_ending = par_ending;
+    s->crit = cx_crit_depth;
+    s->par_cur = par_cur;
+    s->par_chunk = par_chunk;
+    s->par_home = par_home;
+    s->par_taken = par_taken;
+    s->par_slot = par_slot;
+#ifdef CX_STATICLIB
+    s->run = lib_my_run;
+#endif
+    s->ctx_outer = my_ctx.outer;
+    s->ctx_outer_depth = my_ctx.outer_depth;
+    s->ctx_depth = my_ctx.depth;
+    s->heap = cx_ph_cur;
+    s->ph_copying = ph_copying;
+    s->ph_copying_reset = ph_copying_reset;
+    s->fuel_given = fuel_given;
+    s->stack_floor = cx_stack_floor;
+    s->host_plug_depth = host_plug_depth;
+    s->host_plug_overflow = host_plug_overflow;
+}
+
+static void lib_restore(const lib_state* s) {
+    /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
+     * catches the next overflow is put back. */
+    if (catch_signal) {
+        catch_signal = 0;
+#ifdef _WIN32
+        _resetstkoflw();
+#else
+        sigset_t sigs;
+        sigemptyset(&sigs);
+        sigaddset(&sigs, SIGSEGV);
+        sigaddset(&sigs, SIGBUS);
+        pthread_sigmask(SIG_UNBLOCK, &sigs, NULL);
+#endif
+    }
+    my_ctx.outer = s->ctx_outer;
+    my_ctx.outer_depth = s->ctx_outer_depth;
+    my_ctx.depth = s->ctx_depth;
+    cx_ph_cur = s->heap;
+    if (ph_copying && ph_copying != s->ph_copying) cx_ph_leave(ph_copying, ph_copying_reset);
+    ph_copying = s->ph_copying;
+    ph_copying_reset = s->ph_copying_reset;
+    if (fuel_disarmed) {
+        cx_fuel = fuel_saved;
+        fuel_disarmed = 0;
+    }
+    fuel_given = s->fuel_given;
+    cx_stack_floor = s->stack_floor;
+    /* A program's pool the panicking loop ran on is free again. */
+    if (par_taken && par_taken != s->par_taken) par_give(par_taken);
+    fmt_to = s->fmt_to;
+    to_stderr = s->to_stderr;
+    par_buffered = s->par_buffered;
+    par_depth = s->par_depth;
+    par_owner = s->par_owner;
+    par_ending = s->par_ending;
+    cx_crit_depth = s->crit;
+    par_cur = s->par_cur;
+    par_chunk = s->par_chunk;
+    par_home = s->par_home;
+    par_taken = s->par_taken;
+    par_slot = s->par_slot;
+#ifdef CX_STATICLIB
+    lib_my_run = s->run;
+#endif
+    host_plug_overflow = s->host_plug_overflow;
+    while (host_plug_depth > s->host_plug_depth) {
+        void (*abandon)(void) = host_plugs[--host_plug_depth];
+        if (abandon) abandon();
+    }
+}
+
 /* Runs `run(args)`, coming back here if it panics: 1 if it returned, 0 if it panicked. */
 static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
     lib_catch k;
     k.outer = lib_top;
     k.kind = kind;
     k.name = name;
-    k.fmt_to = fmt_to;
-    k.to_stderr = to_stderr;
-    k.par_buffered = par_buffered;
-    k.par_depth = par_depth;
-    k.par_owner = par_owner;
-    k.par_ending = par_ending;
-    k.crit = cx_crit_depth;
-    k.par_cur = par_cur;
-    k.par_chunk = par_chunk;
-    k.par_home = par_home;
-    k.par_taken = par_taken;
-    k.par_slot = par_slot;
-#ifdef CX_STATICLIB
-    k.run = lib_my_run;
-#endif
-    k.ctx_outer = my_ctx.outer;
-    k.ctx_outer_depth = my_ctx.outer_depth;
-    k.ctx_depth = my_ctx.depth;
-    k.heap = cx_ph_cur;
-    k.ph_copying = ph_copying;
-    k.ph_copying_reset = ph_copying_reset;
-    k.fuel_given = fuel_given;
-    k.stack_floor = cx_stack_floor;
+    lib_save(&k.state);
     if (LIB_SETJMP(k.jb)) {
-        /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
-         * catches the next overflow is put back. */
-        if (catch_signal) {
-            catch_signal = 0;
-#ifdef _WIN32
-            _resetstkoflw();
-#else
-            sigset_t s;
-            sigemptyset(&s);
-            sigaddset(&s, SIGSEGV);
-            sigaddset(&s, SIGBUS);
-            pthread_sigmask(SIG_UNBLOCK, &s, NULL);
-#endif
-        }
-        my_ctx.outer = k.ctx_outer;
-        my_ctx.outer_depth = k.ctx_outer_depth;
-        my_ctx.depth = k.ctx_depth;
-        cx_ph_cur = k.heap;
-        if (ph_copying && ph_copying != k.ph_copying) cx_ph_leave(ph_copying, ph_copying_reset);
-        ph_copying = k.ph_copying;
-        ph_copying_reset = k.ph_copying_reset;
-        if (fuel_disarmed) {
-            cx_fuel = fuel_saved;
-            fuel_disarmed = 0;
-        }
-        fuel_given = k.fuel_given;
-        cx_stack_floor = k.stack_floor;
-        /* A program's pool the panicking loop ran on is free again. */
-        if (par_taken && par_taken != k.par_taken) par_give(par_taken);
-        fmt_to = k.fmt_to;
-        to_stderr = k.to_stderr;
-        par_buffered = k.par_buffered;
-        par_depth = k.par_depth;
-        par_owner = k.par_owner;
-        par_ending = k.par_ending;
-        cx_crit_depth = k.crit;
-        par_cur = k.par_cur;
-        par_chunk = k.par_chunk;
-        par_home = k.par_home;
-        par_taken = k.par_taken;
-        par_slot = k.par_slot;
-#ifdef CX_STATICLIB
-        lib_my_run = k.run;
-#endif
+        lib_restore(&k.state);
         return 0;
     }
     lib_top = &k;
@@ -5262,9 +5348,12 @@ cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) 
  * - inside the program's plugin heap, sets its own `cx_ph_cur` to CX_PH_HOST, so every allocation
  *   it makes is the program's, in that heap (`heap_alloc`), and a block in the program's heaps is
  *   freed or grown there (`heap_free`, `heap_realloc`, calx_alloc.c), which a panic's reset frees
- *   with the rest. A heap that's full gives null rather than panicking, and the library panics, in
- *   its own runtime: a panic of the program's would jump past the library's frames, whose state
- *   nothing puts back;
+ *   with the rest. A heap that's full gives null rather than panicking, and the library panics in
+ *   its own runtime, keeping its stack trace and context;
+ * - gives the program an `abandon` callback in `enter` and keeps its saved state off the C stack
+ *   (`plug_saved`), so if the program jumps past an active call (from a stack overflow in a large
+ *   frame or a panic in a host callback), `lib_restore` calls each skipped call's `abandon`,
+ *   innermost first, to put the library's thread state back;
  * - when the program would catch a panic, marks a CATCH_HOST point, where a panic in the library,
  *   or its fuel running out, comes back with its text. The library's state is put back there, so
  *   it goes on rather than stopping, and the text goes to the program with `take_panic`, which
@@ -5281,13 +5370,14 @@ cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) 
 
 typedef struct {
     cx_i64 fuel;            /* what the thread has left, CX_FUEL_NONE without a budget */
-    cx_i64 fuel_given;      /* the budget it's from, for the panic's message, or -1 */
+    cx_i64 fuel_given;      /* the budget it's from, or -1 for no budget (the counter never stops it) */
     cx_usize stack_floor;   /* where no function built with `--fuel` may start below, or 0 */
     cx_usize heap_lo;       /* the range every plugin heap of the program's is in */
     cx_usize heap_span;
     cx_usize heap_limit;    /* the bytes the heap holds at most */
-    cx_u8 heap;             /* 1 inside a plugin heap of the program's: allocate with `heap_alloc` */
-    cx_u8 catching;         /* 1 when `take_panic` takes a panic */
+    cx_bool heap;           /* 1 inside a plugin heap of the program's: allocate with `heap_alloc` */
+    cx_bool catching;       /* 1 when `take_panic` takes a panic */
+    void (*abandon)(void);  /* set by the plugin before `enter`; call if unwinding past the call */
 } host_call;
 
 typedef struct {
@@ -5296,6 +5386,7 @@ typedef struct {
     cx_u32 values;
     cx_i64 value[4];
 } host_frame;
+_Static_assert(CTX_VALUES == 4, "host_frame.value matches CTX_VALUES");
 
 typedef struct {
     const char* location;
@@ -5341,10 +5432,15 @@ static void host_enter(host_call* c) {
     /* This is a plugin library itself, in its host's heap, whose range isn't the one given. */
     if (cx_ph_cur == CX_PH_HOST) c->heap = 0;
 #endif
-    c->catching = !panic_cap && !cx_crit_depth && catch_takes();
+    int tracked = c->abandon && !host_plug_overflow && host_plug_depth < HOST_PLUG_MAX;
+    if (tracked) host_plugs[host_plug_depth++] = c->abandon;
+    else host_plug_overflow++;
+    c->catching = tracked && !panic_cap && !cx_crit_depth && catch_takes();
 }
 
 static void host_spend(cx_i64 ticks) {
+    if (host_plug_overflow) host_plug_overflow--;
+    else if (host_plug_depth) host_plug_depth--;
     if (ticks > 0) cx_fuel = cx_fuel > ticks ? cx_fuel - ticks : 0;
 }
 
@@ -5403,31 +5499,72 @@ cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
     if (!d || d->abi_version != 1) return 1;
     if (d->struct_size < sizeof(plugin_desc) || !d->bind) return 2;
-    return d->bind(&host_rt) ? 0 : 3;
+    cx_i32 r = d->bind(&host_rt);
+    if (r > 0) return 0;
+    return r < 0 ? 4 : 3;
 }
 
 #ifdef CX_PLUGIN
 /* The program this library is bound to, or null. */
 static const host_table* plug_host;
 
+/* Saved state for each active bound call on this thread, kept off the C stack so the host can
+ * restore it through `plug_abandon` if a stack overflow or callback panic jumps past `plug_call`
+ * (CLX-623). */
+#define PLUG_SAVED_MAX 64
+typedef struct {
+    lib_state state;
+    lib_catch* top;
+    cx_i64 fuel;
+    int fuel_disarmed;
+    cx_i64 fuel_saved;
+    int fuel_ran_out;
+    cx_usize host_limit;
+    panic_capture* panic_cap;
+    panic_capture* plug_forward;
+    int plug_out_of_fuel;
+    int in_host_heap;
+} plug_rec;
+
+static _Thread_local plug_rec plug_saved[PLUG_SAVED_MAX];
+static _Thread_local cx_u32 plug_saved_depth;
+
+static void plug_abandon(void) {
+    if (!plug_saved_depth) return;
+    plug_rec r = plug_saved[--plug_saved_depth];
+    if (!r.in_host_heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    if (panic_cap && panic_cap != r.panic_cap) free(panic_cap);
+    panic_cap = r.panic_cap;
+    if (plug_forward && plug_forward != r.plug_forward) free(plug_forward);
+    plug_forward = r.plug_forward;
+    plug_out_of_fuel = r.plug_out_of_fuel;
+    fuel_ran_out = r.fuel_ran_out;
+    lib_top = r.top;
+    lib_restore(&r.state);
+    cx_fuel = r.fuel;
+    fuel_disarmed = r.fuel_disarmed;
+    fuel_saved = r.fuel_saved;
+    cx_host_limit = r.host_limit;
+}
+
 /* `bind` in this library's descriptor: 1 when `host`'s table is this library's host's from now on,
- * or with null, when it has none; 0 when the table is of a version this library can't use, or the
- * library is running, as calls already in it would see the change halfway. */
+ * or with null, when it has none; 0 when the library is running, as calls already in it would see
+ * the change halfway; -1 when the table is of a version, size or shape this library can't use. */
 cx_i32 cx_plugin_take_host(const void* host) {
     const host_table* h = (const host_table*)host;
-    if (h && (h->abi_version != HOST_ABI || h->struct_size < sizeof(host_table))) return 0;
+    if (h && (h->abi_version != HOST_ABI || h->struct_size < sizeof(host_table) || !h->enter || !h->spend)) return -1;
     while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
     int ok = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE) != 1;
     if (ok) {
-        if (h) {
-            cx_host_alloc = h->heap_alloc;
-            cx_host_free = h->heap_free;
-            cx_host_realloc = h->heap_realloc;
-        }
+        __atomic_store_n(&cx_host_span, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&cx_host_lo, 0, __ATOMIC_RELAXED);
+        cx_host_alloc = h ? h->heap_alloc : NULL;
+        cx_host_free = h ? h->heap_free : NULL;
+        cx_host_realloc = h ? h->heap_realloc : NULL;
         __atomic_store_n(&plug_host, h, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&init_lock, 0, __ATOMIC_RELEASE);
-    return ok;
+    return ok ? 1 : 0;
 }
 
 /* An `@export_c` call from the program this library is bound to: `run(args)` on the program
@@ -5435,35 +5572,64 @@ cx_i32 cx_plugin_take_host(const void* host) {
  * program would catch given to it. `run_was` is the run to put back. 1 if `run` returned, and 0 if
  * it panicked and the library heard of it, as `cx_staticlib_call` gives. */
 static int plug_call(const host_table* host, const char* name, void (*run)(void*), void* args, cx_u32 run_was) {
+    int tracked = plug_saved_depth < PLUG_SAVED_MAX;
     host_call hc;
     memset(&hc, 0, sizeof hc);
+    if (tracked) hc.abandon = plug_abandon;
     host->enter(&hc);
-    cx_i64 fuel_was = cx_fuel, given_was = fuel_given;
-    cx_usize floor_was = cx_stack_floor;
-    void* heap_was = cx_ph_cur;
-    cx_usize limit_was = cx_host_limit;
-    cx_fuel = hc.fuel < 0 ? 0 : hc.fuel;
+    plug_rec saved;
+    lib_save(&saved.state);
+    saved.state.run = run_was;
+    saved.top = lib_top;
+    saved.fuel = cx_fuel;
+    saved.fuel_disarmed = fuel_disarmed;
+    saved.fuel_saved = fuel_saved;
+    saved.fuel_ran_out = fuel_ran_out;
+    saved.host_limit = cx_host_limit;
+    saved.panic_cap = panic_cap;
+    saved.plug_forward = plug_forward;
+    saved.plug_out_of_fuel = plug_out_of_fuel;
+    cx_i64 start_fuel = hc.fuel < 0 ? 0 : hc.fuel;
+    cx_fuel = start_fuel;
     fuel_given = hc.fuel_given;
     if (hc.stack_floor > cx_stack_floor) cx_stack_floor = hc.stack_floor;
-    if (hc.heap && !cx_ph_cur) {
-        __atomic_store_n(&cx_host_lo, (__UINTPTR_TYPE__)hc.heap_lo, __ATOMIC_RELAXED);
-        __atomic_store_n(&cx_host_span, hc.heap_span, __ATOMIC_RELAXED);
-        cx_host_limit = hc.heap_limit;
-        cx_ph_cur = CX_PH_HOST;
+    int can_heap = host->heap_alloc && host->heap_free && host->heap_realloc;
+    if (hc.heap && can_heap) {
+        if (hc.heap_span != __atomic_load_n(&cx_host_span, __ATOMIC_RELAXED) ||
+            (__UINTPTR_TYPE__)hc.heap_lo != __atomic_load_n(&cx_host_lo, __ATOMIC_RELAXED)) {
+            if (hc.heap_span) {
+                __atomic_store_n(&cx_host_lo, (__UINTPTR_TYPE__)hc.heap_lo, __ATOMIC_RELAXED);
+                __atomic_store_n(&cx_host_span, hc.heap_span, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&cx_host_span, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&cx_host_lo, 0, __ATOMIC_RELAXED);
+            }
+        }
+        if (!cx_ph_cur || cx_ph_cur == CX_PH_HOST) {
+            cx_host_limit = hc.heap_limit;
+            cx_ph_cur = CX_PH_HOST;
+        }
     }
-    int ok = lib_run(hc.catching ? CATCH_HOST : CATCH_LIBRARY, name, run, args);
-    cx_i64 spent = (hc.fuel < 0 ? 0 : hc.fuel) - cx_fuel;
-    cx_fuel = fuel_was;
-    fuel_given = given_was;
-    cx_stack_floor = floor_was;
-    cx_ph_cur = heap_was;
-    cx_host_limit = limit_was;
-    lib_my_run = run_was;
-    host->spend(spent);
-    int out_of_fuel = plug_out_of_fuel;
+    saved.in_host_heap = cx_ph_cur != NULL;
+    if (tracked) plug_saved[plug_saved_depth++] = saved;
     plug_out_of_fuel = 0;
-    panic_capture* c = plug_forward;
     plug_forward = 0;
+    int can_catch = host->take_panic && host->raise;
+    int ok = lib_run(hc.catching && can_catch ? CATCH_HOST : CATCH_LIBRARY, name, run, args);
+    cx_i64 left = cx_fuel < 0 ? 0 : cx_fuel;
+    cx_i64 spent = start_fuel > left ? start_fuel - left : 0;
+    if (tracked) plug_saved_depth--;
+    cx_fuel = saved.fuel;
+    fuel_given = saved.state.fuel_given;
+    cx_stack_floor = saved.state.stack_floor;
+    cx_ph_cur = saved.state.heap;
+    cx_host_limit = saved.host_limit;
+    lib_my_run = run_was;
+    int out_of_fuel = plug_out_of_fuel;
+    plug_out_of_fuel = saved.plug_out_of_fuel;
+    panic_capture* c = plug_forward;
+    plug_forward = saved.plug_forward;
+    host->spend(spent);
     if (!c) return ok;
     host_frame frames[CTX_LIST];
     for (cx_u32 i = 0; i < c->context.n; i++) {
@@ -5477,6 +5643,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     if (host->take_panic(&p)) {
         free(c);
         host->raise();
+        return 0;
     }
     /* The program didn't take it after all, so the library hears of it, as it would unbound. */
     lib_deliver(c, name, 0);

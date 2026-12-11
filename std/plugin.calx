@@ -170,6 +170,7 @@ pub unsafe fn bind(lib: CLibrary) ! String {
         0 => return,
         1 => fail "its `calx_plugin_info` is of a version this runtime can't read",
         2 => fail "it was built by a calx that couldn't bind a plugin to its host; build it again",
+        4 => fail "it can't use this host's runtime table; build it with a matching calx",
         _ => fail "it refused, as it's started already; bind it before its `calx_init`",
     }
 }

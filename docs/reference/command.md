@@ -17,7 +17,7 @@ calx build --release --cpu x86-64-v2 hello.calx   # for a processor without AVX2
 calx build --lib plugin.calx   # build a library, which a program opens while it runs
 calx build --staticlib core.calx  # build a static library, which a C, C++, Rust or Swift program links
 calx build --cdylib core.calx     # build a C-ABI shared library (.so, .dll + .lib, .dylib) and header
-calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only and --fuel by default) with metadata
+calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only by default, always with --fuel) with metadata
 calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone, from a Mac
 calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly module (plugin.wasm)
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links

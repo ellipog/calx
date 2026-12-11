@@ -117,7 +117,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
-          {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` and `--fuel` by default) with `calx_plugin_info` metadata"},
+          {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default, always with `--fuel`) with `calx_plugin_info` metadata"},
           {"--safe-only", "", "forbid `unsafe` and `extern` outside `std` and blessed SDK glue modules"},
           {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
@@ -217,8 +217,8 @@ int usage(bool asked = false) {
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
         "  --cdylib    build a C-ABI shared library (.so, .dll + .lib, .dylib) and its C header\n"
-        "  --plugin    build a standalone C-ABI plugin (--safe-only and --fuel by default) with\n"
-        "              calx_plugin_info\n"
+        "  --plugin    build a standalone C-ABI plugin (--safe-only by default, always with --fuel)\n"
+        "              with calx_plugin_info\n"
         "  --safe-only forbid unsafe and extern outside std and blessed SDK glue modules\n"
         "  --allow-unsafe\n"
         "              permit unsafe and extern in a --plugin build, stamping trusted_required = true\n"
