@@ -1,0 +1,92 @@
+import std.sqlite.{Cancellation, Database, SqliteError, Value}
+import std.thread.{Task, sleep}
+
+struct Stop {
+    signal: Cancellation
+}
+
+impl Task for Stop {
+    fn run(own self) {
+        unsafe { sleep(5000000) }
+        self.signal.cancel()
+    }
+}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:", restricted: true)
+    let sql = String("WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<?) SELECT sum(x) FROM seq")
+    let stmt = try db.prepare(sql.copy())
+    try stmt.bind_int(1, 10000000)
+    // The connection keeps the budget even after the signal is dropped.
+    _ = try db.set_progress(instructions: 5000)
+    match stmt.step() {
+        ok(_) => println("ran past budget"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    try stmt.bind_int(1, 1000)
+    println("{try stmt.rows()}")    // out: [[500500]]
+    stmt.finish()
+
+    let signal = try db.set_progress()
+    let worker = unsafe { Thread.spawn(Stop { signal: signal }) }
+    match db.query(sql.copy(), [Value.Int(10000000)]) {
+        ok(_) => println("not cancelled"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    worker.join()
+    println("{try db.query(sql.copy(), [Value.Int(10)])}")    // out: [[55]]
+
+    let stale = try db.set_progress(instructions: 1)
+    let current = try db.set_progress()
+    stale.cancel()
+    println("{try db.query(sql.copy(), [Value.Int(1000)])}")    // out: [[500500]]
+    current.cancel()
+    let other = try Database.open(":memory:")
+    println("{try other.query_one("SELECT 1")}")    // out: some([1])
+    try other.close()
+    match db.execute("SELECT 1") {
+        ok(_) => println("missed pre-cancel"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    _ = try db.set_progress(timeout_ms: 1)
+    match db.execute(sql.copy(), [Value.Int(10000000)]) {
+        ok(_) => println("missed timeout"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    _ = try db.set_progress(instructions: 1000)
+    match db.execute_script("SELECT 1; WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<1000000) SELECT sum(x) FROM seq") {
+        ok => println("unbounded script"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    let detached = try db.set_progress(instructions: 1)
+    db.clear_progress()
+    detached.cancel()
+    println("{try db.query(sql, [Value.Int(100)])}")    // out: [[5050]]
+
+    // Interrupt at different points in the transaction execute_many manages itself.
+    _ = try db.execute("CREATE TABLE t(x)")
+    for budget in 1..40 {
+        _ = try db.set_progress(instructions: u64.wrap(budget))
+        if let err(e) = db.execute_many("INSERT INTO t VALUES(?)", [[Value.Int(1)], [Value.Int(2)]]) {
+            if e.code != 9 {
+                fail e
+            }
+        }
+        db.clear_progress()
+        if db.in_transaction() {
+            println("transaction left open at {budget}")
+            try db.rollback()
+        }
+    }
+
+    let late = try db.prepare("SELECT 1")
+    let last = try db.set_progress()
+    try db.close()
+    last.cancel()
+    match late.step() {
+        ok(_) => println("ran after close"),
+        err(e) => println("{e.code}"),    // out: 21
+    }
+    late.finish()
+    last.cancel()
+}

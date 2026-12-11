@@ -13,6 +13,10 @@ import std.text.utf8.{decode_lossy_unicode}
 extern "C" {
     fn cx_sqlite_open(path: *const u8, n: usize, read_only: bool, no_follow: bool, restricted: bool) -> i64
     fn cx_sqlite_close(c: i64) -> i32
+    fn cx_sqlite_progress(c: i64, instructions: u64, timeout_ms: u32) -> i64
+    fn cx_sqlite_clear_progress(c: i64)
+    fn cx_sqlite_cancel(token: i64)
+    fn cx_sqlite_token_drop(token: i64)
     fn cx_sqlite_error_code(c: i64) -> i32
     fn cx_sqlite_error_len(c: i64) -> usize
     fn cx_sqlite_error_copy(c: i64, out: *u8)
@@ -147,6 +151,26 @@ pub fn version() -> String {
 
 // --- the database --------------------------------------------------------------------------------
 
+/// A cancellation signal for one installation of `Database.set_progress`. It can move to
+/// another thread. Dropping it doesn't remove the connection's limits.
+@handle
+pub struct Cancellation {
+    token: i64
+}
+
+unsafe impl Send for Cancellation {}
+
+impl Cancellation {
+    /// Requests interruption at the next progress check. Has no effect after replacement or close.
+    pub fn cancel(self) {
+        unsafe { cx_sqlite_cancel(self.token) }
+    }
+
+    fn drop(mut self) {
+        unsafe { cx_sqlite_token_drop(self.token) }
+    }
+}
+
 /// An open database. It's a [handle](../reference/ownership.md#handles), so it can't be copied,
 /// and it's open until `close`, or until the program ends.
 @handle
@@ -169,6 +193,21 @@ impl Database {
     /// `no_follow` and `restricted` work as for `open`.
     pub fn open_read(path: String, no_follow: bool = false, restricted: bool = false) -> Database ! SqliteError {
         return try connect(path, true, no_follow, restricted)
+    }
+
+    /// Replaces the connection's progress handler. Zero disables that limit. The budget spans
+    /// statements until interrupted, cleared or replaced. Interruption gives code 9.
+    pub fn set_progress(self, instructions: u64 = 0, timeout_ms: u32 = 0) -> Cancellation ! SqliteError {
+        let token = unsafe { cx_sqlite_progress(self.conn, instructions, timeout_ms) }
+        if token == 0 {
+            fail SqliteError { code: 7, message: String("out of memory") }
+        }
+        return Cancellation { token }
+    }
+
+    /// Removes the limits and disconnects the last cancellation signal.
+    pub fn clear_progress(self) {
+        unsafe { cx_sqlite_clear_progress(self.conn) }
     }
 
     /// Runs one statement of SQL, with `params` for its `?`s in order, and gives the number of
@@ -195,24 +234,31 @@ impl Database {
     /// gives the number of rows changed in all. Outside a transaction it begins one and commits it
     /// at the end, so the rows are written together, and if one fails, none are.
     pub fn execute_many(self, sql: String, rows: List<List<Value>>) -> usize ! SqliteError {
-        let own_transaction = not self.in_transaction()
-        if own_transaction {
-            _ = try self.execute(String("BEGIN"))
+        if self.in_transaction() {
+            return try self.run_rows(sql, rows)
         }
-        match self.run_rows(sql, rows) {
-            ok(n) => {
-                if own_transaction {
-                    _ = try self.execute(String("COMMIT"))
-                }
-                return n
-            },
+        match self.run_transaction(sql, rows) {
+            ok(n) => return n,
             err(e) => {
-                if own_transaction and self.in_transaction() {
-                    if let err(_) = self.execute(String("ROLLBACK")) {}
+                // SQLite can report interruption during BEGIN or COMMIT too. If cleanup
+                // itself was interrupted, the handler is now disarmed, so retry once.
+                if self.in_transaction() {
+                    if let err(cleanup) = self.rollback() {
+                        if cleanup.code == 9 and self.in_transaction() {
+                            if let err(_) = self.rollback() {}
+                        }
+                    }
                 }
                 fail e
             },
         }
+    }
+
+    fn run_transaction(self, sql: String, rows: List<List<Value>>) -> usize ! SqliteError {
+        try self.begin()
+        let n = try self.run_rows(sql, rows)
+        try self.commit()
+        return n
     }
 
     fn run_rows(self, sql: String, rows: List<List<Value>>) -> usize ! SqliteError {

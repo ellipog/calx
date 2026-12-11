@@ -85,7 +85,31 @@ fn main() ! SqliteError {
 }
 ```
 
-It differs from Python's `sqlite3` in these places:
+## Cancelling work
+
+`db.set_progress(instructions: 50000, timeout_ms: 500)` starts a connection-wide budget and gives a `Cancellation` handle. Either limit can be omitted or zero for no limit. With neither limit, only `cancel()` interrupts work. The handle can move to another thread, not the database or its statements.
+
+```calx
+import std.sqlite.{Database, SqliteError, Value}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:")
+    _ = try db.set_progress(instructions: 5000)
+    let sql = String("WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<?) SELECT sum(x) FROM seq")
+    match db.query_one(sql, [Value.Int(1000000)]) {
+        ok(row) => println("{row}"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    db.clear_progress()
+    try db.close()
+}
+```
+
+The budget covers preparation and execution, including scripts, cached statements and successive calls to `step`. It lasts until `clear_progress()`, another `set_progress`, close or an interruption (`SqliteError.code` 9, `SQLITE_INTERRUPT`). Clear it after a successful query or other error if the next query shouldn't share it. Dropping the handle leaves the limits in place. Calling `cancel()` on an old handle never affects a new budget, even after close.
+
+SQLite checks progress cooperatively. The instruction limit counts approximate VM steps, not rows. Cancellation and elapsed time since installation are checked before preparation and execution and about every 1,000 steps during long queries. They don't interrupt a lock wait, a single slow operation or result copying. An interruption doesn't guarantee that a write hasn't taken effect. Check `in_transaction()` before rolling back.
+
+## Differences from Python
 
 - **Each statement is its own transaction** unless it's between `begin` and `commit`, as with Python 3.12's `autocommit=True`. Python's default opens a transaction before an `INSERT`, `UPDATE` or `DELETE` and waits for a `commit`, so a script that forgets it loses its changes. A program that writes many rows one at a time puts them between `begin` and `commit`, which is much faster, since SQLite then waits for the disk once instead of once a row. `execute_many` does that by itself.
 - **Strings are in single quotes.** SQLite is built as its authors advise, so `"name"` is always a column's name. Where there's no column with that name, it's an error, where SQLite's default reads it as the string `'name'`.

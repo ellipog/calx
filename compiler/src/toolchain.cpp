@@ -2765,7 +2765,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // SQLite, under std.sqlite (CLX-108), is its amalgamation: 9.6 MB of C that takes clang 12 s to
     // optimize. -O2, as SQLite advises, with its recommended options
     // (https://sqlite.org/compile.html#rcmd): strings only in single quotes, no memory statistics,
-    // and no deprecated, shared-cache, progress or extension-loading code. Then the full-text
+    // and no deprecated, shared-cache or extension-loading code. Then the full-text
     // search, R-tree and math functions Python's builds have, and multi-thread mode, since a
     // connection is only ever used by one thread at a time.
     if (parts_ok && !wasm && has_part(rt_sqlite)) {
@@ -2775,7 +2775,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                                       {"-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=2", "-DSQLITE_DEFAULT_MEMSTATUS=0",
                                        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1", "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
                                        "-DSQLITE_MAX_EXPR_DEPTH=0", "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
-                                       "-DSQLITE_OMIT_PROGRESS_CALLBACK", "-DSQLITE_OMIT_SHARED_CACHE",
+                                       "-DSQLITE_OMIT_SHARED_CACHE",
                                        "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_USE_ALLOCA", "-DSQLITE_ENABLE_FTS5",
                                        "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_MATH_FUNCTIONS"});
     }
