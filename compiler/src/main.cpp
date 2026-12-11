@@ -117,7 +117,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
-          {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default) with `calx_plugin_info` metadata"},
+          {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default, always with `--fuel`) with `calx_plugin_info` metadata"},
           {"--safe-only", "", "forbid `unsafe` and `extern` outside `std` and blessed SDK glue modules"},
           {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
@@ -217,7 +217,8 @@ int usage(bool asked = false) {
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
         "  --cdylib    build a C-ABI shared library (.so, .dll + .lib, .dylib) and its C header\n"
-        "  --plugin    build a standalone C-ABI plugin (--safe-only by default) with calx_plugin_info\n"
+        "  --plugin    build a standalone C-ABI plugin (--safe-only by default, always with --fuel)\n"
+        "              with calx_plugin_info\n"
         "  --safe-only forbid unsafe and extern outside std and blessed SDK glue modules\n"
         "  --allow-unsafe\n"
         "              permit unsafe and extern in a --plugin build, stamping trusted_required = true\n"
@@ -1416,13 +1417,13 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
-    if (opt.fuel && (opt.library || opt.staticlib || opt.cdylib || opt.plugin)) {
+    if (opt.fuel && (opt.library || opt.staticlib || opt.cdylib)) {
         // A `--lib` library reaches the program's runtime through pointers, and the fuel counter
-        // is a thread-local variable, which can't be shared across that boundary. The others have
-        // runtimes of their own, whose counters a host's std.plugin call doesn't set (CLX-6,
-        // CLX-623).
-        std::fprintf(stderr, "calx: --fuel can't build a library yet, whose ticks would need the program's thread-local fuel "
-                             "counter; build the program with --fuel, and run the plugin's code with std.plugin\n");
+        // is a thread-local variable, which can't be shared across that boundary. A static or
+        // shared library has a runtime of its own, whose counter no host sets. A plugin's is bound
+        // to its host's through its descriptor (CLX-6, CLX-623).
+        std::fprintf(stderr, "calx: --fuel is for programs and `--plugin`, whose runtime takes its host's fuel when the host "
+                             "binds it; build the library with `--plugin` to count its ticks against a host's std.plugin budget\n");
         return 2;
     }
     if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
@@ -1473,6 +1474,9 @@ int main(int argc, char** argv) {
                              "--fuel, and limit the module's time from its host\n");
         return 2;
     }
+    // A plugin always counts its ticks, so a host's std.plugin budget stops it as it would the
+    // host's own code once the host binds it (CLX-623). `--fuel` with `--plugin` says it again.
+    if (opt.plugin) opt.fuel = true;
     // An XCFramework holds a static library for each kind of iOS, built here in turn, so it names
     // its own targets, and takes Xcode, so a Mac (CLX-408).
     if (opt.xcframework) {

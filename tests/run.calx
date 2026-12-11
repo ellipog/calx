@@ -41,6 +41,9 @@
 // - `// lib: NAME.calx` builds that file of the test, or that file next to it, with
 //   `calx build --lib` in the same mode, before the program runs. The path of each library it built,
 //   in order, goes to the program as its first arguments, before those `// args:` gives (D123).
+// - `// plugin: NAME.calx` builds that file the same way with `calx build --plugin`, for a host that
+//   opens it with std.c's `CLibrary` and binds it with std.plugin's `bind` (CLX-623). Its path goes
+//   to the program in order with the libraries'.
 // - `// kind: library` checks a test that expects errors as a library, with `calx check --lib`, and
 //   `// kind: staticlib`, `cdylib`, `plugin`, `plugin-unsafe` or `safe-only` checks it with the
 //   matching flag; library kinds have no `main` to run, so checking is all that's done with them.
@@ -183,7 +186,7 @@ struct Patterns {
 
 fn patterns() -> Patterns {
     return Patterns {
-        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|kind|flags|firewall|needs|simulator|mode):(.*)$")!,
+        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|plugin|kind|flags|firewall|needs|simulator|mode):(.*)$")!,
         file: Regex.new("^// file: (\\S+)\\s*$")!,
         diag: Regex.new("^(.*?):(\\d+):(\\d+): error: (.*)$")!,
         panic_line: Regex.new("^panic at (.*?):(\\d+):(\\d+): (.*)$")!,
@@ -209,6 +212,7 @@ struct Test {
     args: List<String>
     status: i32
     libs: List<String>            // files to build as libraries first
+    lib_plugin: List<bool>        // whether each of `libs` is built with `--plugin`, not `--lib`
     kind: String                  // what it's checked as: "library", "staticlib" or empty for a program
     flags: List<String>           // options it's built with, such as `--fuel`
     firewall: String?             // why it listens on every address
@@ -221,7 +225,7 @@ struct Test {
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, files: [],
+        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -263,8 +267,9 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
                 t.args.push(text)
             } else if kind == "status" {
                 t.status = i32.parse(text.trim()) ?? 0
-            } else if kind == "lib" {
+            } else if kind == "lib" or kind == "plugin" {
                 t.libs.push(text.trim())
+                t.lib_plugin.push(kind == "plugin")
             } else if kind == "flags" {
                 for word in text.split_whitespace() {
                     t.flags.push(word.copy())
@@ -612,7 +617,8 @@ fn main() {
                     cmds.push(calx_cmd(calx.copy(), root.copy(), json_words).input(text.to_bytes()))
                 }
             } else {
-                for name in t.libs {
+                for k in 0..t.libs.len() {
+                    let name = t.libs[k].copy()
                     let lib_source = path.join(path.parent_dir(source.copy()) ?? String("."), name.copy())
                     let stem = path.file_stem(name.copy()) ?? name.copy()
                     let lib_out = "{dir}/libs/{stem}{if windows { ".dll" } else if env.os() == "macos" { ".dylib" } else { ".so" }}"
@@ -620,7 +626,7 @@ fn main() {
                     if job.release {
                         words.push("--release")
                     }
-                    words.push("--lib")
+                    words.push(if t.lib_plugin[k] { "--plugin" } else { "--lib" })
                     words.push(lib_source)
                     words.push("-o")
                     words.push(lib_out.copy())

@@ -299,6 +299,7 @@ int cx_trace_calx_pc(uintptr_t pc) {
 
 typedef DWORD(WINAPI* set_options_fn)(DWORD);
 typedef BOOL(WINAPI* initialize_fn)(HANDLE, PCWSTR, BOOL);
+typedef BOOL(WINAPI* refresh_fn)(HANDLE);
 typedef BOOL(WINAPI* search_fn)(HANDLE, PCWSTR);
 typedef BOOL(WINAPI* from_addr_fn)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFOW);
 typedef BOOL(WINAPI* line_fn)(HANDLE, DWORD64, PDWORD, PIMAGEHLP_LINEW64);
@@ -387,6 +388,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     if (!dbghelp) goto done;
     set_options_fn set_options = (set_options_fn)(void*)GetProcAddress(dbghelp, "SymSetOptions");
     initialize_fn initialize = (initialize_fn)(void*)GetProcAddress(dbghelp, "SymInitializeW");
+    refresh_fn refresh = (refresh_fn)(void*)GetProcAddress(dbghelp, "SymRefreshModuleList");
     search_fn set_search = (search_fn)(void*)GetProcAddress(dbghelp, "SymSetSearchPathW");
     from_addr_fn from_addr = (from_addr_fn)(void*)GetProcAddress(dbghelp, "SymFromAddrW");
     line_fn line_of = (line_fn)(void*)GetProcAddress(dbghelp, "SymGetLineFromAddrW64");
@@ -398,10 +400,22 @@ static void name_frames(found* f, void* const* frames, int n) {
     if (!set_options || !initialize || !from_addr || !line_of) goto done;
     HANDLE process = GetCurrentProcess();
     set_options(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
-    /* Once a process: a panic in a `parallel for` takes a trace on more than one thread. */
+    /* Once a process: a panic in a `parallel for` takes a trace on more than one thread, and a
+     * plugin DLL carries its own copy of this file while dbghelp's state is process-wide. When
+     * another module already initialized dbghelp, `SymInitializeW` fails with
+     * ERROR_INVALID_PARAMETER; refresh the module list so DLLs loaded since then are known. */
     static int ready;
-    if (!ready && !initialize(process, NULL, TRUE)) goto done;
-    ready = 1;
+    int refreshed = 0;
+    if (!ready) {
+        if (!initialize(process, NULL, TRUE)) {
+            if (GetLastError() != ERROR_INVALID_PARAMETER) goto done;
+            if (refresh) {
+                refresh(process);
+                refreshed = 1;
+            }
+        }
+        ready = 1;
+    }
     /* Set before any symbols load, which deferred loading leaves until a frame needs them. */
     static wchar_t folders[8192];
     module_folders(frames, (USHORT)n, folders, sizeof folders / sizeof folders[0]);
@@ -440,7 +454,16 @@ static void name_frames(found* f, void* const* frames, int n) {
         /* The function the call is in, first, to know whether it's shown. */
         symbol outer;
         clear_symbol(&outer);
-        if (!from_addr(process, at, &offset, &outer.info)) continue;
+        if (!from_addr(process, at, &offset, &outer.info)) {
+            if (!refreshed && refresh) {
+                refresh(process);
+                refreshed = 1;
+                clear_symbol(&outer);
+                if (!from_addr(process, at, &offset, &outer.info)) continue;
+            } else {
+                continue;
+            }
+        }
         char outer_name[768];
         utf8_path(outer.info.Name, outer_name, sizeof outer_name);
         if (!keep_call(f, outer_name)) continue;
@@ -466,6 +489,21 @@ static void name_frames(found* f, void* const* frames, int n) {
 done:
     CX_CRIT_LEAVE();
     ReleaseSRWLockExclusive(&trace_lock);
+}
+
+int cx_trace_is_chkstk(uintptr_t pc) {
+    found f;
+    f.n = 0;
+    f.cwd[0] = 0;
+    f.split[0] = 0;
+    f.list = malloc(MAX_FOUND * sizeof *f.list);
+    if (!f.list) return 0;
+    void* frames[1] = {(void*)(pc + 1)};
+    name_frames(&f, frames, 1);
+    int yes = f.n > 0 && (strcmp(f.list[0].c_name, "__chkstk") == 0 || strcmp(f.list[0].c_name, "_chkstk") == 0 ||
+                          strcmp(f.list[0].c_name, "__chkstk_ms") == 0 || strcmp(f.list[0].c_name, "___chkstk_ms") == 0);
+    free(f.list);
+    return yes;
 }
 
 #else
@@ -1385,6 +1423,14 @@ static void name_frames(found* f, void* const* frames, int n) {
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
 }
+
+#if defined(__aarch64__)
+int cx_trace_is_chkstk(uintptr_t pc) {
+    Dl_info info;
+    if (!dladdr((const void*)pc, &info) || !info.dli_sname) return 0;
+    return strcmp(info.dli_sname, "__chkstk_darwin") == 0 || strcmp(info.dli_sname, "___chkstk_darwin") == 0;
+}
+#endif
 
 #else
 

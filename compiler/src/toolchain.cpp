@@ -2390,6 +2390,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (cdylib) {
         flags.push_back("-DCX_STATICLIB");
         flags.push_back("-DCX_CDYLIB");
+        // CLX-623: a plugin's runtime can be bound to the program that opens it, whose fuel, stack
+        // floor, plugin heap and catch its calls then use.
+        if (kind == BuildKind::plugin) flags.push_back("-DCX_PLUGIN");
 #ifndef _WIN32
         // Only `@export_c` functions, `calx_init`/`calx_shutdown`/panic hooks, and `calx_plugin_info`
         // are exported; hiding everything else keeps multiple loaded libraries' runtimes isolated.
