@@ -148,6 +148,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 74. [std.opus](std/opus.md): the Opus codec, as Python's `opuslib` gives it, with libopus built in: packets decoded and encoded in SILK, CELT and hybrid, packet-loss concealment and in-band FEC, and Ogg Opus files, voice notes and recordings, read and written, a packet at a time too
 75. [std.ogg](std/ogg.md): Ogg files, the container of Opus, Vorbis and FLAC: pages read and written with their CRCs, and the packets they carry put back together, as libogg does it
 76. [std.crypto.dave](std/crypto-dave.md): Discord's audio and video end-to-end encryption, DAVE protocol version 1: the MLS session with the voice gateway over its binary opcodes, each sender's key ratchet, and the frame encryptor and decryptor, as Discord's libdave has them
+77. [std.plugin](std/plugin.md): plugin code run in a heap of its own, with a budget of ticks in code built with `--fuel`, so a call that panics, runs out of memory or runs too long stops alone, every block it allocated is freed, and the program and its other threads go on, as Wasmtime's fuel and a WASM instance's memory do
 
 ### Java compatibility
 

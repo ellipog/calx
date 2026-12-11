@@ -44,6 +44,8 @@
 // - `// kind: library` checks a test that expects errors as a library, with `calx check --lib`, and
 //   `// kind: staticlib`, `cdylib`, `plugin`, `plugin-unsafe` or `safe-only` checks it with the
 //   matching flag; library kinds have no `main` to run, so checking is all that's done with them.
+// - `// flags: OPTIONS` builds and checks the test with those options too, such as `--fuel`,
+//   separated by spaces.
 // - `// firewall: TEXT` marks a test that listens on every address, not just loopback, which makes
 //   Windows' firewall ask the person at the desktop whether to allow it, each time the program is
 //   new, as every build's is. On Windows such a test runs only in CI, whose runners don't ask, and
@@ -181,7 +183,7 @@ struct Patterns {
 
 fn patterns() -> Patterns {
     return Patterns {
-        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|kind|firewall|needs|simulator|mode):(.*)$")!,
+        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|kind|flags|firewall|needs|simulator|mode):(.*)$")!,
         file: Regex.new("^// file: (\\S+)\\s*$")!,
         diag: Regex.new("^(.*?):(\\d+):(\\d+): error: (.*)$")!,
         panic_line: Regex.new("^panic at (.*?):(\\d+):(\\d+): (.*)$")!,
@@ -208,6 +210,7 @@ struct Test {
     status: i32
     libs: List<String>            // files to build as libraries first
     kind: String                  // what it's checked as: "library", "staticlib" or empty for a program
+    flags: List<String>           // options it's built with, such as `--fuel`
     firewall: String?             // why it listens on every address
     needs: List<String>           // programs it runs that Calx doesn't need, such as `rustc`
     simulator: String?            // what it runs on the iOS simulator
@@ -218,7 +221,7 @@ struct Test {
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], kind: String(), firewall: none, needs: [], simulator: none, once: false, files: [],
+        stdin: [], args: [], status: 0, libs: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -262,6 +265,10 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
                 t.status = i32.parse(text.trim()) ?? 0
             } else if kind == "lib" {
                 t.libs.push(text.trim())
+            } else if kind == "flags" {
+                for word in text.split_whitespace() {
+                    t.flags.push(word.copy())
+                }
             } else if kind == "kind" {
                 t.kind = text.trim()
             } else if kind == "simulator" {
@@ -565,7 +572,7 @@ fn main() {
                 test: ti, release: modes[mi] == "release", dir: dir.copy(), source: source.copy(), libs: [], lib_cmds: [],
                 build_cmd: none, prog: String(), stdin_text: String(), main_cmd: 0, run_cmds: [], json_cmd: 0, problems: [], sim: false,
             }
-            let lib_flag: List<String> = if t.kind == "library" {
+            var lib_flag: List<String> = if t.kind == "library" {
                 ["--lib"]
             } else if t.kind == "staticlib" {
                 ["--staticlib"]
@@ -581,6 +588,9 @@ fn main() {
                 ["--target", "wasm32"]
             } else {
                 []
+            }
+            for flag in t.flags {
+                lib_flag.push(flag.copy())
             }
             let check_only_kind = t.kind == "staticlib" or t.kind == "cdylib" or t.kind == "plugin" or t.kind == "plugin-unsafe" or t.kind == "wasm32"
             // Library and wasm32 check kinds have no native `main` to run, so they're checked, for no errors if none are expected.
@@ -630,6 +640,9 @@ fn main() {
                     if job.release {
                         bwords.push("--release")
                     }
+                    for flag in t.flags {
+                        bwords.push(flag.copy())
+                    }
                     bwords.push(source.copy())
                     bwords.push("-o")
                     bwords.push(prog.copy())
@@ -641,6 +654,9 @@ fn main() {
                     var words: List<String> = ["run"]
                     if job.release {
                         words.push("--release")
+                    }
+                    for flag in t.flags {
+                        words.push(flag.copy())
                     }
                     words.push(source.copy())
                     if not t.args.is_empty() or not job.libs.is_empty() {

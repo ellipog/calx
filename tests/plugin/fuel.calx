@@ -1,0 +1,279 @@
+// flags: --fuel
+// std.plugin's budgets (CLX-6): built with `--fuel`, a plugin's call that loops or recurses
+// forever runs out of ticks, or reaches the end of the stack it's given, and stops with a panic,
+// its heap reset, so everything it allocated is freed. An `isolate` inside the call can't catch
+// the budget running out. The leak check of a debug build finds nothing left.
+
+import std.panic.{isolate}
+import std.plugin.{Heap, Stop, memory}
+
+extern "C" {
+    fn cx_fuel_set(fuel: i64)
+    fn cx_fuel_left() -> i64
+}
+
+// A loop that never ends, allocating as it goes.
+fn spin() -> usize {
+    var names = List<String>()
+    var i: u64 = 0
+    loop {
+        i += 1
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+
+// Recursion that never ends, allocating in each frame.
+fn recurse(n: i64) -> i64 {
+    var junk = List<i64>()
+    junk.push(n)
+    return recurse(n + 1) + junk[0]
+}
+
+fn count(n: u64) -> u64 {
+    var total: u64 = 0
+    for i in 0..n {
+        total += i
+    }
+    return total
+}
+
+// The same sums, with a `break` that never happens, so each turn ticks as it ends, where
+// `count`'s loop, which nothing can leave early, is charged its turns as it starts.
+fn count_ticked(n: u64) -> u64 {
+    var total: u64 = 0
+    for i in 0..n {
+        if i > n {
+            break
+        }
+        total += i
+    }
+    return total
+}
+
+fn sum_list(xs: List<u64>) -> u64 {
+    var total: u64 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn sum_list_ticked(xs: List<u64>) -> u64 {
+    var total: u64 = 0
+    for x in xs {
+        if x > 5000 {
+            break
+        }
+        total += x
+    }
+    return total
+}
+
+// The least fuel `f` runs in, from 1000 to 1100.
+fn least<F: Fn() -> u64>(h: Heap, f: F) -> i64 {
+    for fuel in 1000i64..1100 {
+        if let ok(_) = h.run(f, fuel: fuel) {
+            return fuel
+        }
+    }
+    return -1
+}
+
+fn why(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => "panicked at {p.location}: {p.message}",
+        Stop.OutOfFuel(p) => "out of fuel: {p.message}",
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+// A charged loop over more than `i64.MAX` turns that panics on its first turn: with no budget it
+// must reach the panic rather than running out of fuel.
+fn huge_range() -> i64 {
+    var total: i64 = 0
+    for i in i64.MIN..10i64 {
+        total += i
+        panic("first turn")
+    }
+    return total
+}
+
+// A type whose `Display` loops, formatted inside a `panic` message with a small budget.
+struct Loud {
+    n: u64
+}
+
+impl Display for Loud {
+    fn show(self) {
+        var total: u64 = 0
+        for i in 0..self.n {
+            total += i
+        }
+        print("{total}")
+    }
+}
+
+fn panic_loud() -> i64 {
+    let x = Loud { n: 5000 }
+    panic("loud {x}")
+}
+
+fn bad_step() -> i64 ! String {
+    fail String("bad step")
+}
+
+// An outer `for` whose body has an inner `for` with a `try` inside `step_by`: the outer loop can
+// exit early, so it must not be charged all its turns up front.
+fn step_try() -> i64 ! String {
+    var total: i64 = 0
+    for i in 0i64..10000 {
+        for j in (0i64..10).step_by(try bad_step()) {
+            total += i + j
+        }
+    }
+    return total
+}
+
+fn run_step_try() -> String {
+    return match step_try() {
+        ok(v) => "unexpected ok: {v}",
+        err(msg) => "step err: {msg}",
+    }
+}
+
+fn main() {
+    let h = Heap.new()
+    var stopped = 0
+    for round in 0..100 {
+        if let err(e) = h.run(spin, fuel: 50000) {
+            if round == 0 {
+                println(why(e))    // out: out of fuel: the code ran past its budget of 50000 ticks
+            }
+            stopped += 1
+        }
+        if let err(e) = h.run(|| recurse(0), fuel: 20000) {
+            if round == 0 {
+                println(why(e))    // out: out of fuel: the code ran past its budget of 20000 ticks
+            }
+            stopped += 1
+        }
+    }
+    println("{stopped} stopped, {h.used()} bytes left")    // out: 200 stopped, 0 bytes left
+
+    // With no budget, recursion stops where the stack a plugin's call can use ends.
+    if let err(e) = h.run(|| recurse(0)) {
+        println(why(e))    // out: panicked at <stack>: the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack
+    }
+
+    // `isolate` inside the call doesn't catch the budget running out.
+    if let err(e) = h.run(|| {
+        match isolate(spin) {
+            ok(n) => n,
+            err(_) => 0usize,
+        }
+    }, fuel: 1000) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 1000 ticks
+    }
+
+    // A call within its budget runs as it would without one.
+    println("{h.run(|| count(1000), fuel: 2000)!}")    // out: 499500
+    if let err(e) = h.run(|| count(1000), fuel: 900) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 900 ticks
+    }
+    println("{h.run(|| count(1000))!}")    // out: 499500
+
+    // A loop charged as it starts runs out at the count ticking each turn would.
+    let a = least(h, || count(1000))
+    let b = least(h, || count_ticked(1000))
+    println("{a == b} {a > 1000}")    // out: true true
+    var xs = List<u64>()
+    for i in 0u64..1000 {
+        xs.push(i)
+    }
+    let c = least(h, || sum_list(xs))
+    let d = least(h, || sum_list_ticked(xs))
+    println("{c == d} {c == a}")    // out: true true
+
+    // With no budget, a charged loop over more than `i64.MAX` turns doesn't run out of fuel.
+    if let err(Stop.Panicked(p)) = h.run(huge_range) {
+        println(p.message)    // out: first turn
+    }
+    if let err(e) = h.run(huge_range, fuel: 1000) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 1000 ticks
+    }
+
+    // Formatting a caught panic's message with a looping `Display` doesn't kill the process.
+    if let err(Stop.Panicked(p)) = h.run(panic_loud, fuel: 500) {
+        println(p.message)    // out: loud 12497500
+    }
+
+    // A `try` inside a `for` adaptor keeps the outer loop from charging all its turns up front.
+    match h.run(run_step_try, fuel: 500) {
+        ok(msg) => println(msg),    // out: step err: bad step
+        err(e) => println("unexpected stop: {why(e)}"),
+    }
+
+    // Running out of a thread's budget inside `isolate` leaves 0 ticks left, not unlimited.
+    unsafe {
+        cx_fuel_set(100)
+    }
+    match isolate(spin) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(p) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{p.location} {left} {p.message}")    // out: <budget> 0 the code ran past its budget of 100 ticks
+        }
+    }
+
+    // A plugin call with a tighter budget deducts what it spent from the outer thread's budget.
+    unsafe {
+        cx_fuel_set(500)
+    }
+    match h.run(spin, fuel: 100) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(e) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{why(e)} left={left > 0 and left <= 400}")    // out: out of fuel: the code ran past its budget of 100 ticks left=true
+        }
+    }
+
+    // A plugin call that spends the outer thread's entire budget leaves 0 ticks left.
+    unsafe {
+        cx_fuel_set(100)
+    }
+    match h.run(spin, fuel: 500) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(e) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{why(e)} left={left}")    // out: out of fuel: the code ran past its budget of 100 ticks left=0
+        }
+    }
+    println("{memory().1} heap")    // out: 1 heap
+}

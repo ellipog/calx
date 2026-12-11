@@ -13,6 +13,7 @@ import std.log // error: `std.log` isn't available when targeting `wasm32`
 import std.image.jpeg // error: `std.image.jpeg` isn't available when targeting `wasm32`
 import std.opus // error: `std.opus` isn't available when targeting `wasm32`
 import std.panic as panics // error: `std.panic` isn't available when targeting `wasm32`
+import std.plugin as plugins // error: `std.plugin` isn't available when targeting `wasm32`
 
 @export_c("noop")
 fn noop() -> i32 {

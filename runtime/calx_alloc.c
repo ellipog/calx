@@ -60,6 +60,352 @@
 /* Blocks this big or bigger can't be asked for: no buffer is bigger than half the address space. */
 #define TOO_BIG (((cx_usize)-1 >> 1) + 1)
 
+#define SMALL_MAX 32768
+#define CLASSES 40
+#define LARGE_CLASSES 192
+
+/* --- sizes ------------------------------------------------------------------------------ */
+
+/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16 to 128 in steps of 16, then for
+ * each doubling from 2^b, four steps of 2^(b - 2). */
+static inline unsigned small_class(cx_usize n) {
+    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) : 0;
+    unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
+    return 8u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
+}
+
+static const cx_u32 sizes[CLASSES] = {
+    16,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
+    448,  512,  640,  768,  896,  1024,  1280,  1536,  1792,  2048,  2560,  3072,  3584,  4096,
+    5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
+};
+
+static inline cx_usize class_size(unsigned c) { return sizes[c]; }
+
+/* The same steps for blocks over 32 KiB, which are multiples of 8 KiB. */
+static inline unsigned large_class(cx_usize n) {
+    unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
+    return (b - 15u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
+}
+
+static inline cx_usize large_size(unsigned c) {
+    unsigned b = 15 + c / 4, step = c % 4;
+    return ((cx_usize)1 << b) + ((cx_usize)(step + 1) << (b - 2));
+}
+
+#include <stdint.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
+/* Panics a plugin's heap gives, in calx_rt.c: full at its limit of `limit` bytes. */
+CX_COLD void cx_panic_plugin_full(cx_usize limit);
+CX_COLD void cx_panic_text(const char* at, const char* message);
+
+/* --- plugin heaps (CLX-74) ------------------------------------------------------------------
+ * Each plugin instance allocates from a heap of its own, which the host makes, so stopping the
+ * instance, or a panic in it, frees all of its memory at once (CALX_SPEC.md, "Arenas and plugin
+ * memory"). While a thread runs a plugin's call (`cx_plugin_call`, in calx_rt.c) its `cx_ph_cur`
+ * is the heap, and every cx_alloc on it takes from that heap; outside one, cx_alloc is the
+ * program's as always.
+ *
+ * The heaps share one range of addresses, reserved at the first heap and never given back, cut
+ * into PH_SLOTS slots of PH_SLOT bytes, one for each heap. So a block's heap is where it is in
+ * the range: cx_free and cx_realloc tell a heap's block from the program's with one compare,
+ * whichever thread frees it and whether or not a plugin's call is running, and a heap's header
+ * is at the start of its slot. A block of the program's stays the program's when a plugin's
+ * call grows it, as runtime buffers that grow while a plugin prints must.
+ *
+ * In its slot, a heap cuts blocks from the front, in the program's 40 small sizes and its big
+ * sizes above 32 KiB, and keeps a list of freed blocks of each size, so a heap that lives long,
+ * as a global instance's does, takes back what it frees; a block freed at the front goes back to
+ * it. Its memory is committed PH_STEP at a time as the front moves, up to the limit it was made
+ * with, past which an allocation panics, as running out of memory does, which the plugin's call
+ * catches. Resetting a heap forgets every block, keeps the first PH_KEEP bytes committed for the
+ * next call, and gives the rest back to the system; freeing it gives back the whole slot. Either
+ * way nothing it held is left: no block of a heap is ever in the program's own lists.
+ *
+ * A heap is used by one thread at a time, the one running its call, so it takes no lock; only
+ * taking and giving back a slot does. Inside a plugin's call, a `parallel for` runs on that
+ * thread alone, and starting a thread or sending on a queue made outside the heap panics (in
+ * calx_rt.c and calx_thread.c), so no other thread is given a block that a reset would free. */
+
+#if defined(CX_IOS)
+/* An app on iOS has far less address space to reserve: 32 heaps of 64 MiB. */
+#define PH_SLOT_SHIFT 26
+#define PH_SLOTS 32
+#else
+/* 1024 heaps of up to 1 GiB, in 1 TiB of addresses, which costs nothing until it's used. */
+#define PH_SLOT_SHIFT 30
+#define PH_SLOTS 1024
+#endif
+#define PH_SLOT ((cx_usize)1 << PH_SLOT_SHIFT)
+#define PH_SPAN ((cx_usize)PH_SLOTS << PH_SLOT_SHIFT)
+#define PH_STEP ((cx_usize)1 << 20)
+#define PH_KEEP ((cx_usize)1 << 20)
+/* The header's room: blocks start this far into the slot, aligned for any of them. */
+#define PH_HEAD ((cx_usize)4096)
+#define PH_MAGIC 0x50484541u
+
+typedef struct {
+    cx_u32 magic;
+    cx_u32 slot;
+    int busy;         /* 1 while a call, reset or free is using this heap */
+    cx_u8* base;      /* the slot, where this header is */
+    cx_u8* bump;      /* where the next new block is cut */
+    cx_u8* committed; /* the end of what's committed */
+    cx_u8* end;       /* the end of what it may use: base + its limit */
+    cx_usize live, blocks, peak;
+    void* small[CLASSES];
+    void* large[LARGE_CLASSES];
+} cx_ph;
+
+/* The heap this thread's allocations take from, or null. calx_rt.c sets it around a plugin's call. */
+_Thread_local void* cx_ph_cur;
+
+/* The first address of the range; until it's reserved, the top PH_SPAN bytes of the address space,
+ * where no block can be, so the compare below is never true. */
+static uintptr_t ph_lo = (uintptr_t)0 - (uintptr_t)PH_SPAN;
+static int ph_lock;
+static cx_u8 ph_slots[PH_SLOTS];
+static cx_usize ph_heaps, ph_bytes; /* heaps not yet freed, and the bytes they have committed */
+
+static inline int ph_owns(const void* p) { return (uintptr_t)p - __atomic_load_n(&ph_lo, __ATOMIC_RELAXED) < PH_SPAN; }
+
+static inline cx_ph* ph_of(const void* p) {
+    uintptr_t lo = __atomic_load_n(&ph_lo, __ATOMIC_RELAXED);
+    return (cx_ph*)(lo + ((((uintptr_t)p - lo) >> PH_SLOT_SHIFT) << PH_SLOT_SHIFT));
+}
+
+static void ph_take(void) {
+    while (__atomic_exchange_n(&ph_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
+    CX_CRIT_ENTER();
+}
+
+static void ph_give(void) {
+    CX_CRIT_LEAVE();
+    __atomic_store_n(&ph_lock, 0, __ATOMIC_RELEASE);
+}
+
+#ifdef _WIN32
+static cx_u8* ph_reserve(void) { return (cx_u8*)VirtualAlloc(NULL, PH_SPAN, MEM_RESERVE, PAGE_NOACCESS); }
+static int ph_commit_os(cx_u8* p, cx_usize n) { return VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE) != NULL; }
+static void ph_release_os(cx_u8* p, cx_usize n) { VirtualFree(p, n, MEM_DECOMMIT); }
+#else
+static cx_u8* ph_reserve(void) {
+    void* p = mmap(NULL, PH_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : (cx_u8*)p;
+}
+static int ph_commit_os(cx_u8* p, cx_usize n) { return mprotect(p, n, PROT_READ | PROT_WRITE) == 0; }
+/* Mapped again over itself, unreadable: its pages go back to the system at once, on Linux and
+ * macOS alike, and the addresses stay reserved. */
+static void ph_release_os(cx_u8* p, cx_usize n) {
+    (void)mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+}
+#endif
+
+/* Commits up to `want`, PH_STEP at a time, or panics as out of memory. */
+static __attribute__((cold, noinline)) void ph_commit(cx_ph* h, cx_u8* want) {
+    cx_usize more = (cx_usize)(want - h->committed);
+    more = (more + PH_STEP - 1) & ~(PH_STEP - 1);
+    if (more > (cx_usize)(h->end - h->committed)) more = (cx_usize)(h->end - h->committed);
+    if (!ph_commit_os(h->committed, more)) cx_panic_capacity();
+    __atomic_store_n(&h->committed, h->committed + more, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&ph_bytes, more, __ATOMIC_RELAXED);
+}
+
+/* A block of `span` bytes from the front, when the heap has no freed one of its size. */
+static void* ph_bump(cx_ph* h, cx_usize span) {
+    if (span > (cx_usize)(h->end - h->bump)) cx_panic_plugin_full((cx_usize)(h->end - h->base));
+    cx_u8* p = h->bump;
+    if (p + span > h->committed) ph_commit(h, p + span);
+    h->bump = p + span;
+    return p;
+}
+
+static inline cx_usize ph_span(cx_usize n) { return n <= SMALL_MAX ? class_size(small_class(n)) : large_size(large_class(n)); }
+
+static inline void** ph_list(cx_ph* h, cx_usize n) {
+    return n <= SMALL_MAX ? &h->small[small_class(n)] : &h->large[large_class(n)];
+}
+
+static void* ph_alloc(cx_ph* h, cx_usize n) {
+    /* Too big for any heap's slot, so too big for its sizes' arithmetic too. */
+    if (n > PH_SLOT) cx_panic_plugin_full((cx_usize)(h->end - h->base));
+    cx_usize span = ph_span(n);
+    void** list = ph_list(h, n);
+    void* p = *list;
+    if (p) {
+        *list = *(void**)p;
+    } else {
+        p = ph_bump(h, span);
+    }
+    cx_usize live = h->live + span;
+    __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, h->blocks + 1, __ATOMIC_RELAXED);
+    if (live > h->peak) __atomic_store_n(&h->peak, live, __ATOMIC_RELAXED);
+    return p;
+}
+
+static void ph_free(cx_ph* h, void* p, cx_usize n) {
+    cx_usize span = ph_span(n);
+    __atomic_store_n(&h->live, h->live - span, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, h->blocks - 1, __ATOMIC_RELAXED);
+    if ((cx_u8*)p + span == h->bump) {
+        h->bump = (cx_u8*)p;
+        return;
+    }
+    void** list = ph_list(h, n);
+    *(void**)p = *list;
+    *list = p;
+}
+
+static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    cx_usize was = ph_span(old);
+    if (n <= PH_SLOT) {
+        cx_usize span = ph_span(n);
+        if (span == was) return p;
+        /* The block at the front grows or shrinks where it is. */
+        if ((cx_u8*)p + was == h->bump && span <= (cx_usize)(h->end - (cx_u8*)p)) {
+            if ((cx_u8*)p + span > h->committed) ph_commit(h, (cx_u8*)p + span);
+            h->bump = (cx_u8*)p + span;
+            cx_usize live = h->live - was + span;
+            __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
+            if (live > h->peak) __atomic_store_n(&h->peak, live, __ATOMIC_RELAXED);
+            return p;
+        }
+    }
+    void* q = ph_alloc(h, n);
+    cx_usize most = old < n ? old : n;
+    memcpy(q, p, keep < most ? keep : most);
+    ph_free(h, p, old);
+    return q;
+}
+
+/* Forgets every block, and gives back what's committed past the first PH_KEEP bytes. */
+static void ph_clear(cx_ph* h) {
+    memset(h->small, 0, sizeof h->small);
+    memset(h->large, 0, sizeof h->large);
+    h->bump = h->base + PH_HEAD;
+    __atomic_store_n(&h->live, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, 0, __ATOMIC_RELAXED);
+    cx_u8* keep = h->base + PH_KEEP;
+    if (h->committed > keep) {
+        ph_release_os(keep, (cx_usize)(h->committed - keep));
+        __atomic_fetch_sub(&ph_bytes, (cx_usize)(h->committed - keep), __ATOMIC_RELAXED);
+        __atomic_store_n(&h->committed, keep, __ATOMIC_RELAXED);
+    }
+}
+
+cx_u64 cx_plugin_heap_new(cx_usize limit) {
+    if (limit == 0 || limit > PH_SLOT) limit = PH_SLOT;
+    if (limit < PH_KEEP) limit = PH_KEEP;
+    limit = (limit + PH_STEP - 1) & ~(PH_STEP - 1);
+    ph_take();
+    if (__atomic_load_n(&ph_lo, __ATOMIC_RELAXED) == (uintptr_t)0 - (uintptr_t)PH_SPAN) {
+        cx_u8* r = ph_reserve();
+        if (!r) {
+            ph_give();
+            return 0;
+        }
+        __atomic_store_n(&ph_lo, (uintptr_t)r, __ATOMIC_RELEASE);
+    }
+    cx_u32 slot = PH_SLOTS;
+    for (cx_u32 i = 0; i < PH_SLOTS; i++) {
+        if (!ph_slots[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == PH_SLOTS) {
+        ph_give();
+        return 0;
+    }
+    ph_slots[slot] = 1;
+    __atomic_fetch_add(&ph_heaps, 1, __ATOMIC_RELAXED);
+    ph_give();
+    cx_u8* base = (cx_u8*)ph_lo + ((cx_usize)slot << PH_SLOT_SHIFT);
+    if (!ph_commit_os(base, PH_KEEP)) {
+        ph_take();
+        ph_slots[slot] = 0;
+        __atomic_fetch_sub(&ph_heaps, 1, __ATOMIC_RELAXED);
+        ph_give();
+        return 0;
+    }
+    __atomic_fetch_add(&ph_bytes, PH_KEEP, __ATOMIC_RELAXED);
+    cx_ph* h = (cx_ph*)base;
+    memset(h, 0, sizeof *h);
+    h->magic = PH_MAGIC;
+    h->slot = slot;
+    h->base = base;
+    h->bump = base + PH_HEAD;
+    h->committed = base + PH_KEEP;
+    h->end = base + limit;
+    return (cx_u64)(uintptr_t)h;
+}
+
+/* Claims `heap` for a plugin's call, giving 0 if another call, reset or free is already using it. */
+int cx_ph_enter(cx_u64 heap) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    return !__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE);
+}
+
+/* Finishes a plugin's call on `heap`, resetting it first when `reset` is set. */
+void cx_ph_leave(cx_u64 heap, int reset) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    if (reset) ph_clear(h);
+    __atomic_store_n(&h->busy, 0, __ATOMIC_RELEASE);
+}
+
+void cx_plugin_heap_reset(cx_u64 heap) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    if (!h) return;
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
+        cx_panic_text("<plugin>", "a plugin's heap can't be reset while its call is running");
+    }
+    ph_clear(h);
+    __atomic_store_n(&h->busy, 0, __ATOMIC_RELEASE);
+}
+
+void cx_plugin_heap_free(cx_u64 heap) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    if (!h) return;
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
+        cx_panic_text("<plugin>", "a plugin's heap can't be freed while its call is running");
+    }
+    cx_u32 slot = h->slot;
+    cx_usize committed = (cx_usize)(h->committed - h->base);
+    ph_release_os(h->base, committed);
+    __atomic_fetch_sub(&ph_bytes, committed, __ATOMIC_RELAXED);
+    ph_take();
+    ph_slots[slot] = 0;
+    __atomic_fetch_sub(&ph_heaps, 1, __ATOMIC_RELAXED);
+    ph_give();
+}
+
+cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what) {
+    const cx_ph* h = (const cx_ph*)(uintptr_t)heap;
+    if (!h) return 0;
+    switch (what) {
+    case 0: return __atomic_load_n(&h->live, __ATOMIC_RELAXED);
+    case 1: return __atomic_load_n(&h->blocks, __ATOMIC_RELAXED);
+    case 2: return (cx_usize)(__atomic_load_n(&h->committed, __ATOMIC_RELAXED) - h->base);
+    case 3: return __atomic_load_n(&h->peak, __ATOMIC_RELAXED);
+    default: return (cx_usize)(h->end - h->base);
+    }
+}
+
+/* What every heap holds, the program's: 0 the bytes they have committed, 1 how many there are. */
+cx_usize cx_plugin_memory(cx_u32 what) {
+    return what ? __atomic_load_n(&ph_heaps, __ATOMIC_RELAXED) : __atomic_load_n(&ph_bytes, __ATOMIC_RELAXED);
+}
+
+/* For calx_rt.c and calx_thread.c: whether `p` is in the heap this thread's call runs in. */
+int cx_ph_mine(const void* p) { return cx_ph_cur && ph_owns(p) && ph_of(p) == (cx_ph*)cx_ph_cur; }
+
 #ifdef CX_MALLOC
 
 typedef struct {
@@ -225,6 +571,7 @@ int cx_alloc_report(void) {
 }
 
 void* cx_alloc(cx_usize size) {
+    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_alloc((cx_ph*)cx_ph_cur, size);
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
     if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
@@ -244,6 +591,7 @@ void* cx_alloc(cx_usize size) {
 
 void* cx_realloc(void* p, cx_usize old, cx_usize size) {
     if (!p) return cx_alloc(size);
+    if (ph_owns(p)) return ph_realloc(ph_of(p), p, old, size, old);
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
     if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
@@ -260,12 +608,16 @@ void* cx_realloc(void* p, cx_usize old, cx_usize size) {
 
 /* realloc decides what it copies. */
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize size, cx_usize keep) {
-    (void)keep;
+    if (p && ph_owns(p)) return ph_realloc(ph_of(p), p, old, size, keep);
     return cx_realloc(p, old, size);
 }
 
 void cx_free(void* p, cx_usize size) {
     if (!p) return;
+    if (ph_owns(p)) {
+        ph_free(ph_of(p), p, size);
+        return;
+    }
     block_head* h = head_of(p, size);
     h->state = FREED;
     __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
@@ -297,14 +649,11 @@ void cx_alloc_idle(void) {}
 #include <unistd.h>
 #endif
 
-#define SMALL_MAX 32768
-#define CLASSES 40
 /* Small blocks' pages, and the most of them the reserved range holds: 16 GiB. */
 #define PAGE_SHIFT 16
 #define PAGE ((cx_usize)1 << PAGE_SHIFT)
 #define ARENA_PAGES ((cx_u32)1 << 18)
 #define NO_PAGE 0xFFFFFFFFu
-#define LARGE_CLASSES 192
 /* Blocks bigger than this aren't rounded up or cached: a quarter more of 64 MiB is too much to
  * commit for nothing, and such blocks are rarely freed and made again. */
 #define HUGE_BLOCK ((cx_usize)64 << 20)
@@ -367,35 +716,6 @@ static void lock(int* l) {
 static void unlock(int* l) {
     CX_CRIT_LEAVE();
     __atomic_store_n(l, 0, __ATOMIC_RELEASE);
-}
-
-/* --- sizes ------------------------------------------------------------------------------ */
-
-/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16 to 128 in steps of 16, then for
- * each doubling from 2^b, four steps of 2^(b - 2). */
-static inline unsigned small_class(cx_usize n) {
-    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) : 0;
-    unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
-    return 8u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
-}
-
-static const cx_u32 sizes[CLASSES] = {
-    16,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
-    448,  512,  640,  768,  896,  1024,  1280,  1536,  1792,  2048,  2560,  3072,  3584,  4096,
-    5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
-};
-
-static inline cx_usize class_size(unsigned c) { return sizes[c]; }
-
-/* The same steps for blocks over 32 KiB, which are multiples of 8 KiB. */
-static inline unsigned large_class(cx_usize n) {
-    unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
-    return (b - 15u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
-}
-
-static inline cx_usize large_size(unsigned c) {
-    unsigned b = 15 + c / 4, step = c % 4;
-    return ((cx_usize)1 << b) + ((cx_usize)(step + 1) << (b - 2));
 }
 
 static inline cx_usize pages(cx_usize n) { return (n + OS_PAGE - 1) & ~(OS_PAGE - 1); }
@@ -1328,7 +1648,8 @@ static cx_usize trim_large(void) {
 
 /* --- the interface ---------------------------------------------------------------------- */
 
-void* cx_alloc(cx_usize n) {
+/* A block of the program's, whether or not a plugin's call is running. */
+static inline void* own_alloc(cx_usize n) {
     if (n <= SMALL_MAX) {
         unsigned c = small_class(n);
         heap* h = &tls;
@@ -1344,8 +1665,17 @@ void* cx_alloc(cx_usize n) {
     return large_alloc(n);
 }
 
+void* cx_alloc(cx_usize n) {
+    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_alloc((cx_ph*)cx_ph_cur, n);
+    return own_alloc(n);
+}
+
 void cx_free(void* p, cx_usize n) {
     if (!p) return;
+    if (__builtin_expect(ph_owns(p), 0)) {
+        ph_free(ph_of(p), p, n);
+        return;
+    }
     if (n <= SMALL_MAX) {
         unsigned c = small_class(n);
         heap* h = &tls;
@@ -1362,6 +1692,7 @@ void* cx_realloc(void* p, cx_usize old, cx_usize n) { return cx_realloc_keep(p, 
  * copies what it holds, not the room. */
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_alloc(n);
+    if (__builtin_expect(ph_owns(p), 0)) return ph_realloc(ph_of(p), p, old, n, keep);
     /* A block of the same size class already fits. */
     if (old <= SMALL_MAX && n <= SMALL_MAX) {
         if (small_class(old) == small_class(n)) return p;
@@ -1369,7 +1700,7 @@ void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
         if (large_class(old) == large_class(n)) return p;
     }
     if (old > SMALL_MAX && n > old) return large_grow(p, old, n, keep);
-    void* q = cx_alloc(n);
+    void* q = own_alloc(n);
     const cx_usize most = old < n ? old : n;
     memcpy(q, p, keep < most ? keep : most);
     cx_free(p, old);

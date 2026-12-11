@@ -222,6 +222,52 @@ extern _Thread_local int cx_crit_depth;
  * `CX_FN`: on macOS that gives it the label Calx's call has, without which ThinLTO dropped its
  * definition and the test didn't link (CLX-279, CLX-539). */
 CX_COLD CX_FN(void, cx_panic_capacity_held, (void));
+/* Plugin heaps (CLX-74), which std.plugin wraps, and which a host that isn't Calx can call as they
+ * are. `cx_plugin_heap_new` makes a heap that holds up to `limit` bytes, 0 for the
+ * most a heap can, and gives 0 when no more can be made. `cx_plugin_call` runs `run(arg)` with
+ * every allocation on this thread taken from `heap`, under a catch, as `cx_isolate` does, with
+ * `fuel` ticks to run in, or no limit for a negative `fuel` (CLX-6): 1 if it returned, and 0 if it
+ * panicked or ran out of fuel, when the panic is kept for `cx_panic_caught` and the heap has been
+ * reset, so nothing the call made is left. `cx_plugin_heap_reset` forgets every block of a heap,
+ * and `cx_plugin_heap_free` gives the whole heap back. `cx_plugin_heap_info` gives its bytes in
+ * use (0), its blocks in use (1), its bytes committed (2), the most bytes in use at once (3), and
+ * its limit (4); `cx_plugin_memory` the bytes every heap has committed (0) and how many heaps
+ * there are (1). */
+CX_FN(cx_u64, cx_plugin_heap_new, (cx_usize limit));
+CX_FN(void, cx_plugin_heap_reset, (cx_u64 heap));
+CX_FN(void, cx_plugin_heap_free, (cx_u64 heap));
+CX_FN(cx_usize, cx_plugin_heap_info, (cx_u64 heap, cx_u32 what));
+CX_FN(cx_usize, cx_plugin_memory, (cx_u32 what));
+CX_FN(cx_bool, cx_plugin_call, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg));
+CX_FN(cx_bool, cx_plugin_call_out, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset));
+/* Tick budgets (CLX-6). A build with `--fuel` counts a tick at each pass of a loop and each call
+ * of a function, from this thread's `cx_fuel`, and panics at `<budget>` when it runs out, which a
+ * plugin's call catches. `cx_fuel_set` gives this thread `fuel` ticks, or no limit for a negative
+ * `fuel`, the default; `cx_fuel_left` gives what's left, or -1 for no limit. A build without
+ * `--fuel` counts nothing. */
+CX_FN(void, cx_fuel_set, (cx_i64 fuel));
+CX_FN(cx_i64, cx_fuel_left, (void));
+__attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
+/* A function built with `--fuel` checks the stack as it starts too: inside a plugin's call,
+ * `cx_stack_floor` is 512 KiB above the end of the thread's stack, and a call below it panics at
+ * `<stack>`, in Calx code, so the runtime's C a plugin calls always has room, and a plugin's
+ * recursion is caught wherever it would have overflowed. Outside a call it's 0. */
+CX_COLD CX_FN(void, cx_stack_out, (void));
+#define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
+#ifndef CX_LIBRARY
+extern _Thread_local cx_i64 cx_fuel;
+#define CX_FUEL_TICK() (__builtin_expect(--cx_fuel < 0, 0) ? cx_fuel_out() : (void)0)
+/* `n` ticks at once, for a loop whose turns are known as it starts: out of fuel exactly when `n`
+ * ticks one by one would be. `cx_fuel` is never below 0 outside `cx_fuel_out`. */
+#define CX_FUEL_CHARGE(n) \
+    (__builtin_expect((cx_u64)(n) > (cx_u64)cx_fuel, 0) ? cx_fuel_out() : (void)(cx_fuel -= (cx_i64)(n)))
+extern _Thread_local cx_usize cx_stack_floor;
+#define CX_FUEL_ENTER()                                                                                  \
+    do {                                                                                                 \
+        CX_FUEL_TICK();                                                                                  \
+        if (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0)) cx_stack_out(); \
+    } while (0)
+#endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for
  * `caller()` (CLX-175). Panics print only the place, up to the zero. */

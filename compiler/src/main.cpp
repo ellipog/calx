@@ -122,6 +122,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
+          {"--fuel", "", "count a tick at each turn of a loop and each function entered, for std.plugin's budgets"},
           {"-o", "PATH", "where build and emit-c write"},
           {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
           {"-L", "FOLDER", "a folder to look for C libraries in, which `calx run` finds them in as the program starts too"},
@@ -225,6 +226,8 @@ int usage(bool asked = false) {
         "  --xcframework\n"
         "            build a static library for an iPhone and the iOS simulator, in an XCFramework\n"
         "            with its header, for an Xcode project to link (on a Mac with Xcode)\n"
+        "  --fuel      count a tick at each turn of a loop and each function entered, so a plugin's\n"
+        "            call stops when its budget of ticks runs out (std.plugin)\n"
         "  -o PATH     where build and emit-c write\n"
         "  --timings   print how long each step took\n"
         "  --verbose   print the clang commands\n"
@@ -253,6 +256,7 @@ struct Options {
     bool allow_unsafe = false;  // `--allow-unsafe`, opt-in for trusted `--plugin` builds
     std::vector<std::string> allow_unsafe_modules;  // `--allow-unsafe-module MOD`
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
+    bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
     bool timings = false;
     bool verbose = false;
     bool line_directives = true;
@@ -370,6 +374,8 @@ int direct_run(int argc, char** argv, Options& opt) {
         std::string a = argv[i];
         if (a == "--release") {
             opt.mode = BuildMode::release;
+        } else if (a == "--fuel") {
+            opt.fuel = true;
         } else if (a == "--timings") {
             opt.timings = true;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
@@ -1126,6 +1132,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     opt.library ? "library" : opt.staticlib ? "staticlib" : opt.cdylib ? "cdylib" : opt.plugin ? "plugin" : "",
                                     opt.effective_safe_only() ? "safe-only" : opt.allow_unsafe ? "allow-unsafe" : "",
                                     opt.line_directives ? "lines" : "",
+                                    opt.fuel ? "fuel" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
                                     opt.cpu,
                                     target_name(opt.target),
@@ -1331,6 +1338,8 @@ int main(int argc, char** argv) {
             opt.staticlib = true;
         } else if (a == "--staticlib") {
             opt.staticlib = true;
+        } else if (a == "--fuel") {
+            opt.fuel = true;
         } else if (a == "--cdylib") {
             opt.cdylib = true;
         } else if (a == "--plugin") {
@@ -1407,6 +1416,15 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
+    if (opt.fuel && (opt.library || opt.staticlib || opt.cdylib || opt.plugin)) {
+        // A `--lib` library reaches the program's runtime through pointers, and the fuel counter
+        // is a thread-local variable, which can't be shared across that boundary. The others have
+        // runtimes of their own, whose counters a host's std.plugin call doesn't set (CLX-6,
+        // CLX-623).
+        std::fprintf(stderr, "calx: --fuel can't build a library yet, whose ticks would need the program's thread-local fuel "
+                             "counter; build the program with --fuel, and run the plugin's code with std.plugin\n");
+        return 2;
+    }
     if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
         std::fprintf(stderr, "calx: a static library doesn't run by itself; build it with `calx build --staticlib`, and link it "
                              "into a program\n");
@@ -1447,6 +1465,12 @@ int main(int argc, char** argv) {
         const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
         std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
                      flag);
+        return 2;
+    }
+    // The wasm32 runtime has no fuel counter, stack floor or std.plugin calls to stop a run with.
+    if (opt.fuel && is_wasm(opt.target)) {
+        std::fprintf(stderr, "calx: --fuel can't build for wasm32, whose runtime has no std.plugin calls to stop; leave out "
+                             "--fuel, and limit the module's time from its host\n");
         return 2;
     }
     // An XCFramework holds a static library for each kind of iOS, built here in turn, so it names
@@ -1739,6 +1763,7 @@ int main(int argc, char** argv) {
     eo.staticlib = opt.is_clib();
     eo.plugin = opt.plugin;
     eo.release = opt.mode == BuildMode::release;
+    eo.fuel = opt.fuel;
     eo.wasm32 = is_wasm(opt.target);
     eo.calx_version = CALX_VERSION;
     eo.plugin_name = info.name;

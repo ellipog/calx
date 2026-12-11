@@ -1,0 +1,230 @@
+---
+title: std.plugin
+description: Run a plugin's code in a heap of its own, with a budget of ticks, so a call that panics or runs too long stops alone and everything it allocated is freed.
+---
+
+# `std.plugin`
+
+A plugin's call runs in a heap of its own. While it runs, every allocation on its thread comes from that heap. When it panics, the panic comes back as an error, as [`isolate`](panic.md#catching-a-panic) gives it, and the heap is reset: every block the call made is freed at once, without dropping a value, so nothing it left half changed is read or freed again. The program and its other threads go on (CLX-74). Code built with `--fuel` also counts ticks, so a call that loops or recurses for good runs out of its budget and stops the same way (CLX-6).
+
+```calx
+import std.plugin.{Heap}
+
+struct Entity {
+    name: String
+    tags: List<String>
+}
+
+// A handler with a bug: it reads one past the end of what it made.
+fn handle(n: usize) -> usize {
+    var es = List<Entity>()
+    for i in 0..n {
+        es.push(Entity { name: "e{i}", tags: ["a{i}", "b{i}"] })
+    }
+    return es[n].tags.len()
+}
+
+fn main() {
+    let h = Heap.new()
+    let n: usize = 3
+    match h.run(|| handle(n)) {
+        ok(tags) => println("{tags} tags"),
+        err(e) => println("{e}"),    // out: panicked: index 3 is out of bounds for length 3
+    }
+    println("{h.used()} bytes left")    // out: 0 bytes left
+
+    let names = h.run(|| {
+        var out = List<String>()
+        for i in 0..3 {
+            out.push("n{i}")
+        }
+        out
+    })!
+    println("{names}")    // out: [n0, n1, n2]
+}
+```
+
+## Items
+
+| Item | Does |
+| --- | --- |
+| `Heap.new(limit: usize = 0) -> Heap` | A heap that holds up to `limit` bytes, rounded up to a MiB, or 1 GiB, the most a heap can, for 0. Its memory is taken from the system as it's used. Panics when 1024 heaps are in use |
+| `h.run(f: F, fuel: i64 = -1) -> O ! Stop` | Runs `f` in the heap with `fuel` ticks and gives back a copy of what it gives, made outside the heap. The heap is reset after each call, so each one starts with it empty |
+| `h.used() -> usize`, `h.peak() -> usize`, `h.limit() -> usize` | The bytes its blocks hold now, the most they've held at once, and the bytes it can hold |
+| `Instance.start(init: F, limit: usize = 0, fuel: i64 = -1) -> Instance<S> ! Stop` | A plugin that keeps state `S`, made by `init` in a heap of its own, whose calls each get `fuel` ticks ([below](#instances)) |
+| `inst.call(input: I, f: fn(mut S, I) -> O) -> O ! Stop` | Runs `f` on the state and `input` in the instance's heap, and gives back a copy of what it gives |
+| `inst.stopped() -> bool`, `inst.used() -> usize` | Whether a call stopped it, and the bytes its heap's blocks hold |
+| `Stop` | Why a call gave no result: `Panicked(Panic)`, `OutOfFuel(Panic)`, or `Stopped`, for an instance that had stopped already. It shows as `panicked: MESSAGE`, `out of fuel: MESSAGE` or `stopped` |
+| `memory() -> (usize, usize)` | The bytes all plugin heaps have taken from the system, and how many heaps there are |
+
+Dropping a `Heap` or an `Instance` frees its heap and gives its range back. `f` and `init` are closures that only read what they capture, with no `unsafe`, or functions ([below](#what-it-refuses)).
+
+A heap that's full panics at `<memory>`, as `the plugin's heap is full: it holds 1 MiB`, and the call gives that as `Stop.Panicked`, so one plugin can't take the program's memory.
+
+## Instances
+
+An `Instance` keeps a plugin's state in its heap from one call to the next. A call that panics or runs out of fuel stops it: its heap is reset, its state is gone, and later calls give `Stop.Stopped`. Other instances go on.
+
+```calx
+import std.plugin.{Instance, Stop}
+
+struct Scores {
+    names: List<String>
+    points: List<i64>
+}
+
+fn add(s: mut Scores, name: String) -> i64 {
+    s.names.push(name.copy())
+    s.points.push(i64.wrap(name.len()))
+    var total: i64 = 0
+    for p in s.points {
+        total += p
+    }
+    return total
+}
+
+fn cheat(s: mut Scores, at: usize) -> i64 {
+    s.points[at] = 100
+    return s.points[at]
+}
+
+fn main() {
+    var a = Instance.start(|| Scores { names: [], points: [] })!
+    var b = Instance.start(|| Scores { names: [], points: [] })!
+    println("{a.call(String("ann"), add)!}")    // out: 3
+    println("{a.call(String("bob"), add)!}")    // out: 6
+    if let err(e) = a.call(12, cheat) {
+        println("{e}")    // out: panicked: index 12 is out of bounds for length 2
+    }
+    println("{a.stopped()} {a.used()}")    // out: true 0
+    if let err(Stop.Stopped) = a.call(String("cy"), add) {
+        println("a has stopped")    // out: a has stopped
+    }
+    println("{b.call(String("dee"), add)!}")    // out: 3
+}
+```
+
+- `f` is a function, not a closure, so all it can change is the state. What it keeps in the state is made in the heap, as a copy of what it read from `input`.
+- What `start` and `call` give back is copied out of the heap, as `run`'s is, so it's the program's.
+- `Instance.start` gives `Stop` when `init` panics, and its heap is freed.
+
+## Fuel
+
+A program built with [`--fuel`](../reference/command.md#options) counts a tick at the end of each pass of a loop and at the start of each function. A call's `fuel` is how many ticks it may run. One that runs out panics at `<budget>`, as `the code ran past its budget of 50000 ticks`, and the call gives `Stop.OutOfFuel`, with its heap reset.
+
+```calx
+// flags: --fuel
+import std.plugin.{Heap, Stop}
+
+fn spin() -> usize {
+    var names = List<String>()
+    var i: u64 = 0
+    loop {
+        i += 1
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+
+fn count(n: u64) -> u64 {
+    var total: u64 = 0
+    for i in 0..n {
+        total += i
+    }
+    return total
+}
+
+fn main() {
+    let h = Heap.new()
+    if let err(Stop.OutOfFuel(p)) = h.run(spin, fuel: 50000) {
+        println(p.message)    // out: the code ran past its budget of 50000 ticks
+    }
+    println("{h.used()} bytes left")    // out: 0 bytes left
+    println("{h.run(|| count(1000), fuel: 2000)!}")    // out: 499500
+}
+```
+
+(`// flags: --fuel` builds this page's example with `--fuel`, for the docs' tests.)
+
+- A `fuel` of -1 gives the call no budget of its own: it runs on what its thread has, which is no limit unless a host gave the thread a budget. A call inside another call gets the smaller of its own budget and what's left of the outer one, and what it spends comes off the outer one.
+- Code inside the call can't catch `<budget>`: an `isolate` inside it doesn't, so the call's own catch always gets it.
+- A `for` over a range, a list or an array, with no `break`, `continue`, `return`, `fail` or `try` in it, is charged all its turns as it starts, which keeps the loop as fast as it is without `--fuel`. It runs out at the same count as one tick a turn would, only before its first turn rather than during the last.
+- The runtime's C, such as its allocator, counts no ticks of its own, however long a call into it runs.
+- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`, and `--fuel` isn't supported with the library modes (`--lib`, `--staticlib`, `--cdylib`, `--plugin`) yet.
+
+### The stack
+
+In a build with `--fuel`, each function checks the stack as it starts too. Inside a plugin's call, one that would start within 512 KiB of the end of the thread's stack panics at `<stack>` instead, as `the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack`. So a plugin's recursion is caught in Calx code wherever it would have overflowed, and the runtime's C it calls always has room. Without `--fuel`, a stack that overflows in Calx code is caught as `isolate` catches it, and one that overflows in the runtime's C, such as in the allocator, ends the program.
+
+### Cost
+
+Release builds on x86-64 Linux:
+
+| Loop | Without `--fuel` | With `--fuel` |
+| --- | --- | --- |
+| Collatz steps for 1 to 3 000 000, a `while` loop that ticks each turn | 350 ms | 336 ms |
+| `xs[i] = xs[i] * 3 + r` over 4096 elements, 200 000 times, a `for` loop charged as it starts | 55 ms | 58 ms |
+| `fib(36)`, a tick and a stack check in each of its 48 million calls | 27 ms | 50 ms |
+
+A tick is a decrement and a branch on a thread-local counter, which costs little next to a loop's own work. A `for` loop that would tick each turn instead couldn't be turned into vector instructions, which is why such a loop is charged as it starts. A function's tick and stack check cost about half a nanosecond a call, which shows in a tiny function called millions of times.
+
+## What it refuses
+
+What a call can reach is only memory, so resetting its heap is enough to undo it. The checker refuses what could hold onto something else, and the runtime refuses the rest:
+
+- `f` and `init` follow [`isolate`](panic.md#what-it-refuses)'s rules: a closure only reads what it captures, and can't use `unsafe`, even inside an `unsafe` block around the call, since its pointers could keep memory the heap frees.
+- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
+- A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver`, an `Arena`, an `ArenaList` or a `dyn` value.
+- A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
+- Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
+
+```calx
+import std.plugin.{Heap}
+
+fn main() {
+    let h = Heap.new()
+    let names: Shared<List<String>> = Shared([String("a")])
+    let n = h.run(|| names.copy().value.len())!    // error: a closure given to a plugin's call can't read `names`
+    println("{n}")
+}
+```
+
+### What it doesn't catch
+
+These end the program, as they do under `isolate`:
+
+- **A panic with one of the runtime's locks held**, such as its allocator's. The lock would stay held. Only running out of memory inside the runtime can panic there.
+- **A stack that overflows outside Calx code**, in a build without `--fuel` ([above](#the-stack)).
+- **A panic while a panic is being written.**
+
+What a call wrote to a file, a socket or standard output stays written. Handles a call makes itself (files, sockets, processes, or a `Heap` made inside the call) aren't closed when the call panics, since the reset doesn't run drops, so a plugin's call shouldn't hold them.
+
+## Memory
+
+- The heaps share one range the program reserves the first time it makes one, 1 GiB for each of up to 1024, and take memory from the system for it as they're used. Resetting a heap gives back all it took past its first MiB.
+- A debug build still checks at the end that everything was freed, after any number of plugin panics. A heap the program never dropped counts as memory that wasn't.
+
+## In C
+
+The compiler writes each instance of `Heap.run`, `Instance.start` and `Instance.call` itself. What it's given goes into a struct on the stack, and the runtime's `cx_plugin_call` runs a function of the instance's under the same catch as [`isolate`](panic.md#in-c): a `setjmp`, the thread's runtime state saved, and a panic written into a buffer and `longjmp`ed back. Then the call copies what `f` gave out of the heap and resets it. The runtime's functions, declared in `calx_rt.h`, are C functions a host can call as they are:
+
+| Function | Does |
+| --- | --- |
+| `cx_u64 cx_plugin_heap_new(cx_usize limit)` | Makes a heap of up to `limit` bytes, 0 for 1 GiB. Gives 0 when no more can be made |
+| `cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg)` | Runs `run(arg)` with every allocation on the thread taken from `heap`, and `fuel` ticks, or the thread's own for a negative `fuel`. Gives 1 if it returned, or 0 if it panicked or ran out, with the heap reset and the panic kept for `cx_panic_caught` |
+| `void cx_plugin_heap_reset(cx_u64 heap)` | Forgets every block in the heap and gives its memory back |
+| `void cx_plugin_heap_free(cx_u64 heap)` | Frees the heap and its range |
+| `cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what)` | Its bytes in use (0), blocks in use (1), bytes taken from the system (2), most bytes in use at once (3), and limit (4) |
+| `cx_usize cx_plugin_memory(cx_u32 what)` | The bytes every heap has taken from the system (0), and how many heaps there are (1) |
+| `void cx_fuel_set(cx_i64 fuel)`, `cx_i64 cx_fuel_left(void)` | Give this thread `fuel` ticks, or no limit for a negative `fuel`, and read what's left, or -1 for no limit |
+
+## In other languages
+
+| | Calx |
+| --- | --- |
+| Wasmtime's fuel, `Store::set_fuel` | `fuel` on `Heap.run` and `Instance.start`, in code built with `--fuel` |
+| A WASM instance's linear memory, freed with the instance | A `Heap`, reset after each `run`, or an `Instance`'s, freed when it stops |
+| Lua's `pcall` with a memory limit in `lua_Alloc` and a count hook | `Heap.run` with a `limit` and `fuel` |
+| Python's `try: ... except Exception:` around a plugin, with `resource.setrlimit` | `Heap.run`, for one call, without limiting the whole process |

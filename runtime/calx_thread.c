@@ -60,6 +60,11 @@ struct cx_queue {
 #define IDLE_NS 2000000000ull
 void cx_alloc_idle(void);
 
+/* The plugin heap this thread's call runs in, or null, and whether a block is in it (calx_alloc.c,
+ * CLX-74). */
+extern _Thread_local void* cx_ph_cur;
+int cx_ph_mine(const void* p);
+
 #ifdef _WIN32
 static void q_lock(cx_queue* q) {
     AcquireSRWLockExclusive(&q->lock);
@@ -152,13 +157,25 @@ static void q_wait_until(cx_queue* q, int limited, cx_u64 limit) {
     }
 }
 
+/* A plugin's call uses only queues it made, in its heap: a message sent to one made outside would
+ * hold blocks its heap's reset frees, one taken from it blocks of the program's that a panic would
+ * leak, and an end made of it a count of the program's queue that a panic would never give back
+ * (CLX-74). */
+static void q_mine(const cx_queue* q, const char* at) {
+    if (__builtin_expect(cx_ph_cur != NULL, 0) && !cx_ph_mine(q)) {
+        cx_panic_text(at, "a plugin's call can't use a queue made outside it, whose messages would outlive its heap; "
+                          "give back what it would send");
+    }
+}
+
 /* Which message came first would depend on the threads, one thread or many, so it's the same
  * panic either way. */
-static void q_check(const char* at) {
+static void q_check(const cx_queue* q, const char* at) {
     if (cx_in_parallel()) {
         cx_panic_text(at, "a queue can't be used inside a `parallel for`, since the order of the iterations' "
                           "messages would depend on timing");
     }
+    q_mine(q, at);
 }
 
 static unsigned char* slot(cx_queue* q, cx_usize i) {
@@ -204,6 +221,7 @@ cx_Receiver cx_queue_new(cx_usize size, void (*drop)(void*)) {
 
 cx_Sender cx_queue_sender(const cx_Receiver* r) {
     cx_queue* q = r->q;
+    q_mine(q, "std.thread");
     q_lock(q);
     q->senders++;
     q_unlock(q);
@@ -212,6 +230,7 @@ cx_Sender cx_queue_sender(const cx_Receiver* r) {
 
 cx_Sender cx_queue_share_sender(const cx_Sender* s) {
     cx_queue* q = s->q;
+    q_mine(q, "std.thread");
     q_lock(q);
     q->senders++;
     q_unlock(q);
@@ -220,6 +239,7 @@ cx_Sender cx_queue_share_sender(const cx_Sender* s) {
 
 cx_Receiver cx_queue_share_receiver(const cx_Receiver* r) {
     cx_queue* q = r->q;
+    q_mine(q, "std.thread");
     q_lock(q);
     q->receivers++;
     q_unlock(q);
@@ -227,7 +247,7 @@ cx_Receiver cx_queue_share_receiver(const cx_Receiver* r) {
 }
 
 void cx_queue_send(const cx_Sender* s, void* message, const char* at) {
-    q_check(at);
+    q_check(s->q, at);
     cx_queue* q = s->q;
     q_lock(q);
     if (!q->receivers) {
@@ -259,7 +279,7 @@ static void take(cx_queue* q, void* out) {
 }
 
 cx_bool cx_queue_next(const cx_Receiver* r, void* out, const char* at) {
-    q_check(at);
+    q_check(r->q, at);
     cx_queue* q = r->q;
     q_lock(q);
     cx_bool got = q->len != 0;
@@ -323,7 +343,7 @@ static void q_waited(q_waiter* w) {
 #endif
 
 cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
-    q_check(at);
+    q_check(r->q, at);
     cx_queue* q = r->q;
 #ifdef CX_STATICLIB
     q_waiter me;
@@ -342,7 +362,7 @@ cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
 
 /* As `cx_queue_wait`, but for at most `ns`: no message then is none, as a closed queue's is. */
 cx_bool cx_queue_wait_for(const cx_Receiver* r, void* out, cx_u64 ns, const char* at) {
-    q_check(at);
+    q_check(r->q, at);
     cx_queue* q = r->q;
 #ifdef CX_STATICLIB
     q_waiter me;
@@ -442,6 +462,8 @@ static void* thread_main(void* p) {
 
 cx_Thread cx_thread_spawn(void (*run)(void*), void* task) {
     cx_test_dirty();
+    /* Its task, and what the thread makes from it, would outlive the heap (CLX-74). */
+    if (cx_ph_cur) cx_panic_text("std.thread", "a plugin's call can't start a thread, which would outlive its heap");
     thread_start* s = (thread_start*)cx_alloc(sizeof *s);
     s->run = run;
     s->task = task;

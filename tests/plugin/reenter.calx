@@ -1,0 +1,74 @@
+// One plugin heap runs one call at a time (re-entry panics cleanly instead of corrupting the
+// heap), and a plugin call inside `Display.show` doesn't allocate the program's formatted string
+// in the plugin heap.
+
+import std.plugin.{Heap, Stop, memory}
+
+struct ShowInPlugin {
+    h: Heap
+}
+
+impl Display for ShowInPlugin {
+    fn show(self) {
+        let s = self.h.run(|| {
+            println("from plugin")
+            String("shown")
+        })!
+        print("{s}")
+    }
+}
+
+struct PrintOnlyInPlugin {
+    h: Heap
+}
+
+impl Display for PrintOnlyInPlugin {
+    fn show(self) {
+        self.h.run(|| {
+            println("only plugin")
+        })!
+    }
+}
+
+fn main() {
+    let h = Heap.new()
+
+    // Direct re-entry on the same heap panics cleanly and resets the outer call.
+    if let err(Stop.Panicked(p)) = h.run(|| {
+        var keep = List<String>()
+        keep.push(String("outer"))
+        _ = h.run(|| keep.len())!
+        keep.len()
+    }) {
+        println(p.message)    // out: a plugin's heap can run one call at a time; this one is already running a call
+    }
+    println("after direct: {h.used()} {h.run(|| 7i64)!}")    // out: after direct: 0 7
+
+    // Indirect re-entry (h1 -> h2 -> h1) leaves h1's live blocks intact when h2 catches the error.
+    let h2 = Heap.new()
+    let indirect = h.run(|| {
+        var keep = List<String>()
+        keep.push(String("still alive"))
+        let inner = match h2.run(|| {
+            _ = h.run(|| 1i64)!
+            String("never")
+        }) {
+            ok(s) => s,
+            err(Stop.Panicked(p)) => p.message.copy(),
+            err(_) => String("other"),
+        }
+        "{keep[0]} | {inner}"
+    })!
+    println(indirect)    // out: still alive | a plugin's heap can run one call at a time; this one is already running a call
+    println("after indirect: {h.used()} {h2.used()}")    // out: after indirect: 0 0
+
+    // A plugin call inside `Display.show` writes its own `print` to stdout, not into `fmt_to`.
+    let w = ShowInPlugin { h: Heap.new() }
+    let text = "{w}"    // out: from plugin
+    println(text)    // out: shown
+
+    let p = PrintOnlyInPlugin { h: Heap.new() }
+    let empty = "{p}"    // out: only plugin
+    println("empty len: {empty.len()}")    // out: empty len: 0
+    println("{memory().1} heaps")    // out: 4 heaps
+}
