@@ -273,6 +273,7 @@ struct SharedCheck {
     std::vector<Type*> pending_defaults;
     bool defaults_ready = false;
     bool defer_bounds = false;
+    Target target = kHost;
     std::unordered_map<std::tuple<Type*, Item*, Item*>, Type*, ProjKeyHash> projections;
 
     SharedCheck(CheckContext c, Program& p) : ctx(c), prog(p) {}
@@ -416,9 +417,10 @@ public:
     }
 
     void run(const std::vector<Module*>& modules, bool need_main, bool library, bool c_library,
-             IncrementalCheck* incr = nullptr) {
+             IncrementalCheck* incr = nullptr, Target target = kHost) {
         S_.incr = incr;
         S_.incremental = incr && incr->incremental;
+        S_.target = target;
         bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto now = [] { return std::chrono::steady_clock::now(); };
         auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
@@ -953,7 +955,15 @@ public:
             std::fprintf(stderr, "  [check] collect: %.1f ms, decls: %.1f ms, fns: %.1f ms (%zu), inst: %.1f ms (%zu), post: %.1f ms, moves: %.1f ms\n",
                          t_collect, t_decls, t_fns, all_fns_.size(), t_inst, pending_fns_.size(), t_post, t_moves);
         }
-        find_main(modules.back(), need_main && !library && !c_library);
+        bool wasm = is_wasm(S_.target);
+        find_main(modules.back(), need_main && !library && !c_library && !wasm);
+        if (wasm) {
+            check_wasm_restrictions(modules);
+            if (need_main && !prog_.main && prog_.c_exports.empty()) {
+                error(Span{modules.back()->file, 0, 0},
+                      "a `wasm32` build needs `fn main()` or at least one function marked `@export_c`");
+            }
+        }
         if (c_library) {
             // CLX-334: a static library's code runs when its host calls what it exports to C.
             if (prog_.main) {
@@ -1832,6 +1842,10 @@ private:
                 check_link(it, a);
                 continue;
             }
+            if (name == "import_module") {
+                check_import_module(it, a);
+                continue;
+            }
             if (name == "handle") {
                 if (!a.args.empty()) {
                     error(a.span, "`@handle` takes no arguments");
@@ -1988,6 +2002,9 @@ private:
                         if (member->kind != ItemKind::fn) {
                             error(member->span, "an `extern` block holds only C functions");
                             continue;
+                        }
+                        if (member->import_module.empty() && !it->import_module.empty()) {
+                            member->import_module = it->import_module;
                         }
                         collect_extern(member);
                     }
@@ -4575,6 +4592,52 @@ private:
         prog_.links.push_back(link);
     }
 
+    // CLX-7: `@import_module("calcite_v1")` or `@import_module("calcite_v1", "host_log")` on an
+    // `extern "C"` block or C function: the WebAssembly module (and optional import name) to
+    // import from when targeting `wasm32`. Ignored on native targets so the same plugin source
+    // compiles both ways.
+    void check_import_module(Item* it, const Attribute& a) {
+        bool c_fn = it->kind == ItemKind::fn && it->is_extern;
+        if (it->kind != ItemKind::extern_block && !c_fn) {
+            error(a.span, "`@import_module` goes on an `extern \"C\"` block or a C function, naming its WebAssembly import module");
+            return;
+        }
+        if (!it->import_module.empty()) {
+            error(a.span, "`@import_module` is already set here");
+            return;
+        }
+        auto plain = [](const Expr* e) {
+            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal.parts.size() <= 1;
+        };
+        if (a.args.empty() || a.args.size() > 2 || a.args[0].name || !plain(a.args[0].value)) {
+            error(a.span, "`@import_module` takes the WebAssembly module name as a string literal, such as "
+                          "`@import_module(\"calcite_v1\")`, and on a function an optional import name as a second string");
+            return;
+        }
+        std::string_view mod = a.args[0].value->literal.parts.empty() ? std::string_view() : a.args[0].value->literal.parts[0].text;
+        if (mod.empty()) {
+            error(a.args[0].span, "a WebAssembly import module name can't be empty");
+            return;
+        }
+        if (a.args.size() == 2) {
+            if (!c_fn) {
+                error(a.args[1].span, "an import symbol name goes on an individual `extern \"C\" fn`, not an `extern` block");
+                return;
+            }
+            if (a.args[1].name || !plain(a.args[1].value)) {
+                error(a.args[1].span, "the second argument to `@import_module` must be a plain string literal naming the imported function");
+                return;
+            }
+            std::string_view sym = a.args[1].value->literal.parts.empty() ? std::string_view() : a.args[1].value->literal.parts[0].text;
+            if (sym.empty()) {
+                error(a.args[1].span, "a WebAssembly import function name can't be empty");
+                return;
+            }
+            it->import_name = sym;
+        }
+        it->import_module = mod;
+    }
+
     // `@export_c`'s arguments: the name C calls it by, as a plain string literal, then `on_panic:`
     // and what it gives back when the static library panics inside it, each one optional.
     bool export_c_args(const Attribute& a) const {
@@ -4655,6 +4718,51 @@ private:
             error(f->name_span, "C function " + q(text(f->name)) + " is declared differently in " +
                                     q(module_name(pos->second->module)));
             note(pos->second->name_span, "that declaration is here");
+        }
+        // CLX-7: optional wasm32 host hooks (`calx_panic`, `calx_write`, `calx_random`).
+        // Marked used on every target so the same plugin source compiles for both native and wasm32.
+        bool is_std = f->module && !f->module->name.parts.empty() && text(f->module->name.parts[0]) == "std";
+        if (!is_std) {
+            std::string_view fn_name = text(f->name);
+            auto is_const_u8_ptr = [](const Type* t) { return t && t->kind == TypeKind::pointer && t->is_const && t->elem && t->elem->kind == TypeKind::int_ && !t->elem->is_signed && t->elem->bits == 8; };
+            auto is_mut_u8_ptr = [](const Type* t) { return t && t->kind == TypeKind::pointer && !t->is_const && t->elem && t->elem->kind == TypeKind::int_ && !t->elem->is_signed && t->elem->bits == 8; };
+            if (fn_name == "calx_panic") {
+                bool ok = f->result_type && f->result_type->kind == TypeKind::unit && f->params.size() == 4 &&
+                          f->params[0].local && is_const_u8_ptr(f->params[0].local->type) &&
+                          f->params[1].local && f->params[1].local->type == T.usize &&
+                          f->params[2].local && is_const_u8_ptr(f->params[2].local->type) &&
+                          f->params[3].local && f->params[3].local->type == T.usize;
+                if (ok) {
+                    f->used = true;
+                    prog_.wasm_panic_import = f;
+                } else if (is_wasm(S_.target)) {
+                    f->used = true;
+                    error(f->name_span, "`calx_panic` must have signature `fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)`");
+                }
+            } else if (fn_name == "calx_write") {
+                bool ok = f->result_type && f->result_type->kind == TypeKind::unit && f->params.size() == 3 &&
+                          f->params[0].local && f->params[0].local->type == T.u32 &&
+                          f->params[1].local && is_const_u8_ptr(f->params[1].local->type) &&
+                          f->params[2].local && f->params[2].local->type == T.usize;
+                if (ok) {
+                    f->used = true;
+                    prog_.wasm_write_import = f;
+                } else if (is_wasm(S_.target)) {
+                    f->used = true;
+                    error(f->name_span, "`calx_write` must have signature `fn calx_write(stream: u32, ptr: *const u8, len: usize)`");
+                }
+            } else if (fn_name == "calx_random") {
+                bool ok = f->result_type && f->result_type->kind == TypeKind::unit && f->params.size() == 2 &&
+                          f->params[0].local && is_mut_u8_ptr(f->params[0].local->type) &&
+                          f->params[1].local && f->params[1].local->type == T.usize;
+                if (ok) {
+                    f->used = true;
+                    prog_.wasm_random_import = f;
+                } else if (is_wasm(S_.target)) {
+                    f->used = true;
+                    error(f->name_span, "`calx_random` must have signature `fn calx_random(ptr: *u8, len: usize)`");
+                }
+            }
         }
     }
 
@@ -14194,7 +14302,7 @@ private:
             // Counted in the receiver's own width, as Java's numberOfTrailingZeros,
             // numberOfLeadingZeros and bitCount are, so 0 has as many zeros as the type has bits.
             if (lhs->has_bits) {
-                int width = recv->bits;
+                int width = recv->is_usize ? (is_wasm(S_.target) ? 32 : 64) : recv->bits;
                 std::uint64_t v = width < 64 ? lhs->const_bits & ((std::uint64_t{1} << width) - 1) : lhs->const_bits;
                 std::uint64_t n = 0;
                 if (pm == PrimMethod::count_ones) {
@@ -14464,10 +14572,13 @@ private:
         }
         for (const auto& [m, scope] : scopes_) {
             if (m->is_stub) continue;
+            bool wasm = is_wasm(S_.target);
             for (const auto& [n, imp] : scope->imports) {
+                if (wasm && imp.item && imp.item->module && !wasm_os_module_reason(module_name(imp.item->module)).empty()) continue;
                 if (!imp.used) error(imp.span, q(text(n)) + " is imported but never used");
             }
             for (const auto& [n, imp] : scope->modules) {
+                if (wasm && imp.module && !wasm_os_module_reason(module_name(imp.module)).empty()) continue;
                 if (!imp.used) error(imp.span, q(text(n)) + " is imported but never used");
             }
         }
@@ -14782,6 +14893,131 @@ private:
 
     // `calx check` takes a library too, so only a program must have a `main`. One that's there
     // is checked either way, so an editor shows what's wrong with it.
+    // CLX-7: reject OS-only standard library modules and built-in OS types when targeting wasm32.
+    // Direct imports in user modules fail immediately; transitive calls through dual-purpose
+    // std modules (such as `std.nbt.read_file` or `std.hash.sha256_file` calling `std.fs`) fail
+    // at the call site while leaving pure-computation parts (`std.nbt.encode`, `std.hash.sha256`)
+    // usable on wasm32.
+    static std::string_view wasm_os_module_reason(std::string_view mod) {
+        if (mod == "std.fs") return "WebAssembly modules have no filesystem access";
+        if (mod == "std.net" || mod.rfind("std.net.", 0) == 0) return "WebAssembly modules have no direct network socket access";
+        if (mod == "std.process") return "WebAssembly modules can't spawn OS processes";
+        if (mod == "std.thread") return "WebAssembly modules have no OS threads";
+        if (mod == "std.http" || mod.rfind("std.http.", 0) == 0) return "WebAssembly modules have no direct network access";
+        if (mod == "std.signal") return "WebAssembly modules have no OS signals";
+        if (mod == "std.keyring") return "WebAssembly modules have no OS keyring";
+        if (mod == "std.c") return "WebAssembly modules can't open native dynamic libraries";
+        if (mod == "std.sqlite") return "SQLite isn't available when targeting `wasm32`";
+        if (mod == "std.nbt.region") return "region files use `std.fs`, which isn't available when targeting `wasm32`";
+        return {};
+    }
+
+    void check_wasm_restrictions(const std::vector<Module*>& modules) {
+        auto is_std_mod = [&](const Module* m) {
+            return !m || m->builtin || (!m->name.parts.empty() && text(m->name.parts[0]) == "std");
+        };
+        // 1. Reject direct imports of OS-only modules from non-std modules.
+        for (const Module* m : modules) {
+            if (is_std_mod(m)) continue;
+            for (const Item* it : m->items) {
+                if (it->kind != ItemKind::import || !it->imported) continue;
+                std::string mn = module_name(it->imported);
+                std::string_view why = wasm_os_module_reason(mn);
+                if (!why.empty()) {
+                    error(it->span, q(mn) + " isn't available when targeting `wasm32`: " + std::string(why));
+                }
+            }
+        }
+        // 2. Build direct call edges for all functions with bodies and find std functions that
+        //    transitively reach an OS-only module.
+        std::unordered_map<const Item*, std::vector<const Item*>> callees;
+        std::unordered_map<const Item*, std::string> os_dep;
+        auto collect_body = [&](const Item* f, auto&& on_expr) {
+            if (!f->body) return;
+            struct Walker {
+                decltype(on_expr)& fn;
+                void expr(Expr* e) {
+                    if (!e) return;
+                    fn(e);
+                    each_child(e, [this](Expr* c) { expr(c); }, [this](Block* b) { block(b); });
+                }
+                void block(Block* b) {
+                    if (!b) return;
+                    for (Stmt* s : b->stmts) {
+                        if (s->iter_next) expr(s->iter_next);
+                    }
+                    each_child(b, [this](Expr* c) { expr(c); }, [this](Block* cb) { block(cb); });
+                }
+            } w{on_expr};
+            w.block(f->body);
+        };
+        for (const Item* f : prog_.fns) {
+            if (!f->body) continue;
+            std::string mn = f->module ? module_name(f->module) : std::string();
+            if (!wasm_os_module_reason(mn).empty()) os_dep[f] = mn;
+            std::vector<const Item*>& out = callees[f];
+            collect_body(f, [&](Expr* e) {
+                if (e->item && e->item->kind == ItemKind::fn) out.push_back(e->item);
+                for (Item* df : e->dyn_fns) if (df) out.push_back(df);
+                if (e->type && e->type->kind == TypeKind::closure && e->type->item) out.push_back(e->type->item);
+            });
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& [f, cs] : callees) {
+                if (os_dep.count(f)) continue;
+                for (const Item* g : cs) {
+                    auto it = os_dep.find(g);
+                    if (it != os_dep.end()) {
+                        os_dep[f] = it->second;
+                        changed = true;
+                        break;
+                    }
+                    if (g->is_extern && g->module) {
+                        std::string gmn = module_name(g->module);
+                        if (!wasm_os_module_reason(gmn).empty()) {
+                            os_dep[f] = gmn;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Reject built-in OS types and transitive calls into OS-only modules from user code.
+        for (const Item* f : prog_.fns) {
+            if (!f->body || is_std_mod(f->module)) continue;
+            collect_body(f, [&](Expr* e) {
+                if (e->type) {
+                    switch (e->type->kind) {
+                        case TypeKind::thread:
+                            error(e->span, "`Thread` isn't available when targeting `wasm32`: WebAssembly modules have no OS threads");
+                            return;
+                        case TypeKind::library:
+                            error(e->span, "`Library` isn't available when targeting `wasm32`: WebAssembly modules can't open native libraries");
+                            return;
+                        case TypeKind::sender:
+                        case TypeKind::receiver:
+                            error(e->span, "`Sender` and `Receiver` aren't available when targeting `wasm32`: WebAssembly modules have no OS threads");
+                            return;
+                        default: break;
+                    }
+                }
+                if (e->kind == ExprKind::call && e->item && e->item->kind == ItemKind::fn && is_std_mod(e->item->module)) {
+                    auto it = os_dep.find(e->item);
+                    if (it != os_dep.end()) {
+                        std::string fn_mod = module_name(e->item->module);
+                        if (fn_mod != it->second) {
+                            error(e->span, q(fn_mod + "." + std::string(text(e->item->name))) + " uses " + q(it->second) +
+                                               ", which isn't available when targeting `wasm32`");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     void find_main(Module* m, bool need_main) {
         auto& items = scopes_.at(m)->items;
         auto it = items.find(ctx_.names.intern("main"));
@@ -14953,10 +15189,10 @@ private:
 }  // namespace
 
 void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main, bool library,
-                   bool c_library, IncrementalCheck* incr) {
+                   bool c_library, IncrementalCheck* incr, Target target) {
     SharedCheck shared(ctx, program);
     Checker c(shared, ctx, true);
-    c.run(modules, need_main, library, c_library, incr);
+    c.run(modules, need_main, library, c_library, incr, target);
 }
 
 LinkedLibraries linked_libraries(const Program& program, std::string_view os) {

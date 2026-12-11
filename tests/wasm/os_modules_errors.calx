@@ -1,0 +1,11 @@
+// CLX-7: OS-only standard library modules are rejected at compile time when targeting wasm32.
+// kind: wasm32
+import std.fs // error: `std.fs` isn't available when targeting `wasm32`
+import std.net // error: `std.net` isn't available when targeting `wasm32`
+import std.process // error: `std.process` isn't available when targeting `wasm32`
+import std.thread // error: `std.thread` isn't available when targeting `wasm32`
+
+@export_c("noop")
+fn noop() -> i32 {
+    return 0
+}

@@ -1,0 +1,298 @@
+// CLX-7: end-to-end wasm32 compilation and execution covering linear-memory allocation,
+// collections, stdlib (nbt, json, toml, math, java.math, hash, bytes, random, zlib, env),
+// 32-bit usize, structs/enums, host imports (`@import_module`), `@export_c` exports,
+// and panic traps with host panic reporting, in both debug and release modes.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn check_wasm_header(bytes: List<u8>) -> bool {
+    return bytes.len() >= 8 and bytes[0] == 0x00 and bytes[1] == 0x61 and bytes[2] == 0x73 and bytes[3] == 0x6D and bytes[4] == 0x01 and bytes[5] == 0x00 and bytes[6] == 0x00 and bytes[7] == 0x00
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--target", "wasm32"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let out = "out/{mode}/plugin.wasm"
+        words.push("plugin.calx")
+        words.push("-o")
+        words.push(out.copy())
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("build {mode} failed: {built}")
+            continue
+        }
+        let wasm_bytes = read(join(dir.copy(), out.copy()))!
+        println("{mode} magic={check_wasm_header(wasm_bytes)}")
+        println(run(String("node"), [String("runner.js"), out], dir.copy()))
+    }
+    // out: debug magic=true
+    // out: imports=calcite_v1.calx_panic,calcite_v1.calx_random,calcite_v1.calx_write,calcite_v1.host_add,calcite_v1.renamed_mul
+    // out: exports=memory,run_all,trigger_panic
+    // out: run_all=42
+    // out: stdout=wasm32 runtime ok
+    // out: panic=true msg=index 5 out of bounds for length 2 loc_ends=plugin.calx:254:15
+    // out: release magic=true
+    // out: imports=calcite_v1.calx_panic,calcite_v1.calx_random,calcite_v1.calx_write,calcite_v1.host_add,calcite_v1.renamed_mul
+    // out: exports=memory,run_all,trigger_panic
+    // out: run_all=42
+    // out: stdout=wasm32 runtime ok
+    // out: panic=true msg=index 5 out of bounds for length 2 loc_ends=plugin.calx:254:15
+}
+
+// file: plugin.calx
+import std.bytes.{base64, from_base64, hex, put_u32_be, u32_be}
+import std.env.{arch, os}
+import std.hash.{Algorithm, blake2b, hmac_sha256, md5, sha1, sha256}
+import std.java.math as jmath
+import std.json
+import std.math
+import std.nbt.{decode_any, encode_any, parse_snbt}
+import std.random.{Random}
+import std.toml
+import std.zlib
+
+@import_module("calcite_v1")
+extern "C" {
+    fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)
+    fn calx_write(stream: u32, ptr: *const u8, len: usize)
+    fn calx_random(ptr: *u8, len: usize)
+    fn host_add(a: i32, b: i32) -> i32
+}
+
+@import_module("calcite_v1", "renamed_mul")
+extern "C" fn host_mul(a: i32, b: i32) -> i32
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+enum Shape {
+    Circle(f64)
+    Rect(i32, i32)
+}
+
+@export_c("run_all")
+fn run_all() -> i32 {
+    // 1. Host imports (block-level and symbol-renamed)
+    let sum = unsafe { host_add(19, 23) }
+    assert(sum == 42)
+    assert(unsafe { host_mul(6, 7) } == 42)
+
+    // 2. Target environment, 32-bit usize, pointer size, and numeric semantics
+    assert(os() == "wasm")
+    assert(arch() == "wasm32")
+    let u: usize = 1
+    assert(u.leading_zeros() == 31)
+    assert(u.rotate_left(31) == 0x80000000)
+    let big: u64 = 5000000000
+    assert(usize.try_from(big) == none)
+    assert(usize.try_from(42u64) == some(42usize))
+    assert((5.5 % 2.0 - 1.5).abs() < 1e-12)
+    assert((-5.5 % 2.0 + 1.5).abs() < 1e-12)
+    assert((2.0f64.mul_add(3.0, 4.0) - 10.0).abs() < 1e-12)
+    assert((1.5f32.mul_add(2.0f32, 0.25f32) - 3.25f32).abs() < 1e-6f32)
+    assert(i32.MIN.wrapping_sub(1) == i32.MAX)
+
+    // 3. Linear-memory allocator: small, large (> 32 KiB), memory.grow, free/reuse, Arena
+    var big_buf: List<u8> = []
+    for i in 0..100000 {
+        big_buf.push(u8.wrap(i))
+    }
+    assert(big_buf.len() == 100000 and big_buf[99999] == u8.wrap(99999))
+    var arena = Arena(4096)
+    {
+        var alist = arena.list<i32>()
+        for i in 0..200 {
+            alist.push(i * i)
+        }
+        assert(alist[199] == 199 * 199)
+    }
+    arena.reset()
+
+    // 4. Collections: List, Deque, PriorityQueue, Map, SortedMap, LinkedMap, SlotMap, JavaHashMap, OpenHashMap
+    var xs: List<i32> = [3, 1, 4, 1, 5, 9]
+    xs.sort()
+    assert("{xs}" == "[1, 1, 3, 4, 5, 9]")
+
+    var dq: Deque<i32> = Deque()
+    dq.push_last(2)
+    dq.push_first(1)
+    dq.push_last(3)
+    assert(dq.pop_first() == some(1) and dq.pop_last() == some(3) and dq.len() == 1)
+
+    var pq: PriorityQueue<i32> = PriorityQueue()
+    pq.push(30)
+    pq.push(10)
+    pq.push(20)
+    assert(pq.pop() == some(10) and pq.pop() == some(20) and pq.pop() == some(30))
+
+    var m: Map<String, i32> = Map()
+    m.insert("short", 1)
+    m.insert("a_much_longer_string_key_past_15_bytes", 2)
+    assert(m["short"] == 1 and m["a_much_longer_string_key_past_15_bytes"] == 2)
+
+    var sm: SortedMap<i32, String> = SortedMap()
+    sm.insert(30, "thirty")
+    sm.insert(10, "ten")
+    sm.insert(20, "twenty")
+    var order: List<i32> = []
+    for (k, _) in sm {
+        order.push(k)
+    }
+    assert("{order}" == "[10, 20, 30]")
+
+    var lm: LinkedMap<String, i32> = LinkedMap()
+    lm.insert("b", 2)
+    lm.insert("a", 1)
+    lm.insert("c", 3)
+    var lkeys: List<String> = []
+    for (k, _) in lm {
+        lkeys.push(k.copy())
+    }
+    assert("{lkeys}" == "[b, a, c]")
+
+    var slots: SlotMap<Point> = SlotMap()
+    let h1 = slots.insert(Point { x: 7, y: 8 })
+    let h2 = slots.insert(Point { x: 9, y: 10 })
+    _ = slots.remove(h1)
+    assert(slots.get(h1) == none)
+    assert(slots[h2].x == 9 and slots[h2].y == 10)
+
+    var jm: JavaHashMap<String, i32> = JavaHashMap()
+    jm.insert("one", 1)
+    jm.insert("two", 2)
+    assert(jm["one"] == 1 and jm["two"] == 2)
+
+    var om: OpenHashMap<i64, i32> = OpenHashMap()
+    om.insert(100, 10)
+    om.insert(200, 20)
+    assert(om[100] == 10 and om[200] == 20)
+
+    // 5. Structs, enums, formatting, and parallel for (sequential on wasm32)
+    let sh = Shape.Circle(2.5)
+    let area = match sh {
+        Circle(r) => math.PI * r * r,
+        Rect(w, h) => f64(w * h),
+    }
+    assert("{area:.2}" == "19.63")
+    assert("{42:06x}" == "00002a")
+    var pvals: List<i32> = [0; 16]
+    parallel for i in 0usize..16 {
+        pvals[i] = i32.wrap(i) * 3
+    }
+    assert(pvals[15] == 45)
+
+    // 6. Math + java.math + hash + bytes + zlib + random
+    assert((math.sin(1.0) - jmath.sin(1.0)).abs() < 1e-12)
+    assert((math.exp(1.0) - math.E).abs() < 1e-12)
+    assert(hex(sha256("abc".to_bytes())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(hex(md5("abc".to_bytes())) == "900150983cd24fb0d6963f7d28e17f72")
+    assert(hex(sha1("abc".to_bytes())) == "a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert(hmac_sha256("k".to_bytes(), "v".to_bytes()).len() == Algorithm.Sha256.len())
+    assert(blake2b("abc".to_bytes(), 32).len() == 32)
+
+    let b64 = base64("calx-wasm".to_bytes())
+    assert(String.from_utf8(from_base64(b64)!)! == "calx-wasm")
+    var eb: List<u8> = []
+    put_u32_be(mut eb, 0x12345678)
+    assert(u32_be(eb, 0) == 0x12345678)
+
+    let raw = "hello zlib on wasm32! hello zlib on wasm32!".to_bytes()
+    let compressed = zlib.compress(raw, zlib.Format.Gzip, 6)
+    assert(zlib.decompress(compressed, zlib.Format.Gzip, 1024)! == raw)
+
+    var rng = Random.new(12345)
+    let r1 = rng.next_u64()
+    var rng2 = Random.new(12345)
+    assert(r1 == rng2.next_u64())
+    var sys_rng = Random.system()
+    assert(sys_rng.next_u64() != 0)
+
+    // 7. JSON, TOML, NBT
+    let j = json.parse("\{\"name\":\"calcite\",\"n\":42,\"ok\":true\}")!
+    assert("{j}" == "\{\"name\":\"calcite\",\"n\":42,\"ok\":true\}")
+
+    let t = toml.parse("title = \"plugin\"\nport = 25565\n")!
+    assert(toml.write(t).contains("25565"))
+
+    let tag = parse_snbt("\{name:\"stone\",count:64,vals:[I;1,2,3]\}")!
+    var encoded: List<u8> = []
+    encode_any(tag, mut encoded)
+    var at: usize = 0
+    let decoded = decode_any(encoded, mut at)!
+    assert("{decoded}".contains("stone"))
+
+    println("wasm32 runtime ok")
+    return sum
+}
+
+@export_c("trigger_panic")
+fn trigger_panic() -> i32 {
+    let xs: List<i32> = [10, 20]
+    return xs[5]
+}
+
+// file: runner.js
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[2]);
+const mod = new WebAssembly.Module(bytes);
+const imports = WebAssembly.Module.imports(mod).map((i) => `${i.module}.${i.name}`).sort();
+const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
+console.log(`imports=${imports.join(",")}`);
+console.log(`exports=${exportsList.join(",")}`);
+let stdout = "";
+let panicMsg = "";
+let panicLoc = "";
+let inst;
+inst = new WebAssembly.Instance(mod, {
+  calcite_v1: {
+    host_add: (a, b) => a + b,
+    renamed_mul: (a, b) => a * b,
+    calx_write: (_stream, ptr, len) => {
+      const mem = new Uint8Array(inst.exports.memory.buffer);
+      stdout += new TextDecoder().decode(mem.subarray(ptr, ptr + len));
+    },
+    calx_random: (ptr, len) => {
+      const mem = new Uint8Array(inst.exports.memory.buffer);
+      for (let i = 0; i < len; i++) mem[ptr + i] = (i * 37 + 11) & 0xff;
+    },
+    calx_panic: (mp, ml, lp, ll) => {
+      const mem = new Uint8Array(inst.exports.memory.buffer);
+      const dec = new TextDecoder();
+      panicMsg = dec.decode(mem.subarray(mp, mp + ml));
+      panicLoc = dec.decode(mem.subarray(lp, lp + ll));
+    },
+  },
+});
+console.log(`run_all=${inst.exports.run_all()}`);
+console.log(`stdout=${stdout.trimEnd()}`);
+let trapped = false;
+try {
+  inst.exports.trigger_panic();
+} catch (_) {
+  trapped = true;
+}
+const tail = panicLoc.split(/[\\/]/).pop();
+console.log(`panic=${trapped} msg=${panicMsg} loc_ends=${tail}`);

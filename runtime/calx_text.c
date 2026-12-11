@@ -9,7 +9,9 @@
  * U+001F too. Java's `strip` takes those as well, and keeps U+0085, U+00A0, U+2007 and U+202F. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
 

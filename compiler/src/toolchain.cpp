@@ -669,6 +669,28 @@ bool find_toolchain(Toolchain& tc, std::string& error) {
     }
 #endif
     tc.lld = !tc.lld_path.empty();
+    if (is_wasm(tc.target)) {
+        auto find_wasm_tool = [&](const char* name) -> std::string {
+            fs::path p = dir / (std::string(name) + kExe);
+            if (plain_file(p)) return p.string();
+            std::error_code cec;
+            fs::path real_dir = fs::canonical(clang_path, cec).parent_path();
+            if (!cec && real_dir != dir) {
+                fs::path rp = real_dir / (std::string(name) + kExe);
+                if (plain_file(rp)) return rp.string();
+            }
+            return find_on_path(name);
+        };
+        tc.wasm_ld = find_wasm_tool("wasm-ld");
+        if (tc.wasm_ld.empty()) {
+            tc.wasm_ld = find_wasm_tool("lld");
+            tc.wasm_ld_is_lld = !tc.wasm_ld.empty();
+        }
+        if (tc.wasm_ld.empty()) {
+            error = "can't find wasm-ld (from LLVM's lld) to link wasm32; install lld or put wasm-ld on PATH";
+            return false;
+        }
+    }
     auto size = fs::file_size(clang_path, ec);
     // A long long, as libc++ counts file times in a 128-bit integer to_string has no form for.
     auto time = static_cast<long long>(fs::last_write_time(clang_path, ec).time_since_epoch().count());
@@ -1578,6 +1600,30 @@ bool link_program(const Toolchain& tc, const std::vector<std::string>& inputs, c
     return by_driver();
 }
 
+bool link_wasm(const Toolchain& tc, const std::vector<std::string>& inputs, const std::string& output,
+               const std::vector<std::string>& link_flags, bool verbose) {
+    for (const std::string& in : inputs) {
+        if (!file_exists(in)) return false;
+    }
+    std::vector<std::string> cmd = {tc.wasm_ld};
+    if (tc.wasm_ld_is_lld) {
+        cmd.push_back("-flavor");
+        cmd.push_back("wasm");
+    }
+    cmd.insert(cmd.end(), link_flags.begin(), link_flags.end());
+    cmd.insert(cmd.end(), inputs.begin(), inputs.end());
+    cmd.push_back("-o");
+    cmd.push_back(output);
+    if (verbose) print_command(cmd);
+    std::string rsp = output + ".rsp";
+    std::error_code ec;
+    std::vector<std::string> fit = fit_command(cmd, rsp);
+    int status = run_process(fit);
+    if (fit != cmd) fs::remove(rsp, ec);
+    if (status < 0) std::fprintf(stderr, "calx: couldn't start %s to link wasm32\n", tc.wasm_ld.c_str());
+    return status == 0;
+}
+
 // What the cache keeps (D64). On Windows a debug program and its PDB take under 1 MB, and a
 // release one about 7 MB, mostly the static C runtime's debug info.
 constexpr std::size_t kKeepPrograms = 64;
@@ -2213,6 +2259,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     BuildResult r;
     // The processor a release build counts on, in its compile and its link, and so in every key.
     const std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
+    bool wasm = is_wasm(tc.target);
     bool library = kind == BuildKind::library;
     // CLX-334: a static library carries its own runtime, as a program does, and is archived rather
     // than linked; its host links it, with its own linker.
@@ -2224,7 +2271,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         return read_file(file.string(), text);
     };
     std::string rt_h, rt_c, sort_h, btree_h, heap_h, slots_h;
-    if (!read_runtime(runtime / "calx_rt.h", rt_h) || !read_runtime(runtime / "calx_rt.c", rt_c) ||
+    const char* rt_file = wasm ? "calx_wasm.c" : "calx_rt.c";
+    if (!read_runtime(runtime / "calx_rt.h", rt_h) || !read_runtime(runtime / rt_file, rt_c) ||
         !read_runtime(runtime / "calx_sort.h", sort_h) || !read_runtime(runtime / "calx_btree.h", btree_h) ||
         !read_runtime(runtime / "calx_heap.h", heap_h) || !read_runtime(runtime / "calx_slots.h", slots_h)) {
         std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
@@ -2248,62 +2296,76 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // (CLX-274).
     std::vector<std::string> flags = {"-std=gnu17", "-fwrapv",          "-ffp-contract=off", "-fno-math-errno",
                                       "-fno-trapping-math",
-                                      "-w",         "-gline-tables-only", "-ffunction-sections", "-fdata-sections",
+                                      "-w",         "-ffunction-sections", "-fdata-sections",
                                       "-fsigned-char"};
+    if (wasm) {
+        flags.push_back(clang_target_flag(tc.target));
+        flags.push_back("-ffreestanding");
+        flags.push_back("-fvisibility=hidden");
+        if (mode == BuildMode::debug) {
+            flags.push_back("-O0");
+            flags.push_back("-DCX_DEBUG");
+        } else {
+            flags.push_back("-O3");
+            if (!march.empty()) flags.push_back(march);
+        }
+    } else {
+        flags.push_back("-gline-tables-only");
 #ifndef _WIN32
-    // A function whose frame is bigger than a page touches each page of it in turn, so a stack
-    // that overflows always reaches the page kept below it and panics, never stepping over it
-    // into other memory. Windows' code does this already, through __chkstk.
-    flags.push_back("-fstack-clash-protection");
+        // A function whose frame is bigger than a page touches each page of it in turn, so a stack
+        // that overflows always reaches the page kept below it and panics, never stepping over it
+        // into other memory. Windows' code does this already, through __chkstk.
+        flags.push_back("-fstack-clash-protection");
 #ifdef __APPLE__
-    // DWARF 5, which the runtime's trace reader takes, where clang for macOS may write 4; set as
-    // the default, since -gdwarf-5 would also make the debug info full. The SDK, which LLVM's own
-    // clang needs told, and the first macOS for Apple Silicon, 11, so a program runs on every one.
-    // For iOS, clang's target names the oldest iOS it runs on, kIosMin, and the SDK is Xcode's
-    // for an iPhone or the simulator (CLX-408).
-    flags.push_back("-fdebug-default-version=5");
-    if (tc.target.os == Os::ios) flags.push_back(clang_target_flag(tc.target));
-    else flags.push_back("-mmacosx-version-min=11.0");
-    if (!tc.sdk.empty()) {
-        flags.push_back("-isysroot");
-        flags.push_back(tc.sdk);
-    }
+        // DWARF 5, which the runtime's trace reader takes, where clang for macOS may write 4; set as
+        // the default, since -gdwarf-5 would also make the debug info full. The SDK, which LLVM's own
+        // clang needs told, and the first macOS for Apple Silicon, 11, so a program runs on every one.
+        // For iOS, clang's target names the oldest iOS it runs on, kIosMin, and the SDK is Xcode's
+        // for an iPhone or the simulator (CLX-408).
+        flags.push_back("-fdebug-default-version=5");
+        if (tc.target.os == Os::ios) flags.push_back(clang_target_flag(tc.target));
+        else flags.push_back("-mmacosx-version-min=11.0");
+        if (!tc.sdk.empty()) {
+            flags.push_back("-isysroot");
+            flags.push_back(tc.sdk);
+        }
 #endif
 #else
-    // With mingw-w64's headers and libraries beside it, clang builds for them, whatever its own
-    // default target: LLVM's release builds for Visual Studio's unless told, and loads the
-    // configuration beside it named for the target. It writes DWARF unless asked for CodeView,
-    // which the PDB holds and dbghelp reads for stack traces, as with Visual Studio's.
-    if (tc.mingw && !staticlib) {
-        flags.push_back(kMingwTarget);
-        flags.push_back("-gcodeview");
-    }
-    // A static library is for a host that links with Visual Studio's linker, as Rust's MSVC
-    // target and Visual Studio's own projects do, so it's built for Visual Studio's C runtime even
-    // by llvm-mingw's clang, whose own objects that linker can't take, and with its headers. It's
-    // the DLL C runtime in both modes, /MD, which such a host links by default (CLX-334).
-    if (tc.mingw && staticlib) flags.push_back(msvc_target_flag(kHost.arch));
-    bool dll_crt = staticlib || (!tc.mingw && mode == BuildMode::debug);
+        // With mingw-w64's headers and libraries beside it, clang builds for them, whatever its own
+        // default target: LLVM's release builds for Visual Studio's unless told, and loads the
+        // configuration beside it named for the target. It writes DWARF unless asked for CodeView,
+        // which the PDB holds and dbghelp reads for stack traces, as with Visual Studio's.
+        if (tc.mingw && !staticlib) {
+            flags.push_back(kMingwTarget);
+            flags.push_back("-gcodeview");
+        }
+        // A static library is for a host that links with Visual Studio's linker, as Rust's MSVC
+        // target and Visual Studio's own projects do, so it's built for Visual Studio's C runtime even
+        // by llvm-mingw's clang, whose own objects that linker can't take, and with its headers. It's
+        // the DLL C runtime in both modes, /MD, which such a host links by default (CLX-334).
+        if (tc.mingw && staticlib) flags.push_back(msvc_target_flag(kHost.arch));
+        bool dll_crt = staticlib || (!tc.mingw && mode == BuildMode::debug);
 #endif
-    if (mode == BuildMode::debug) {
-        flags.push_back("-O0");
-        flags.push_back("-DCX_DEBUG");  // the runtime checks that everything allocated is freed
-    } else {
-        flags.push_back("-O3");
-        flags.push_back(march);
-    }
+        if (mode == BuildMode::debug) {
+            flags.push_back("-O0");
+            flags.push_back("-DCX_DEBUG");  // the runtime checks that everything allocated is freed
+        } else {
+            flags.push_back("-O3");
+            if (!march.empty()) flags.push_back(march);
+        }
 #ifdef _WIN32
-    // The DLL C runtime in a debug build: linking the static one copies its debug info into
-    // every PDB, which doubles the link time. Release builds link it statically, so they run
-    // anywhere. With mingw every build uses the UCRT's DLL, which every Windows from 10 on has.
-    if (dll_crt) flags.push_back("-fms-runtime-lib=dll");
+        // The DLL C runtime in a debug build: linking the static one copies its debug info into
+        // every PDB, which doubles the link time. Release builds link it statically, so they run
+        // anywhere. With mingw every build uses the UCRT's DLL, which every Windows from 10 on has.
+        if (dll_crt) flags.push_back("-fms-runtime-lib=dll");
 #endif
-    // `CALX_PROFILE=1` keeps every function's frame pointer, so a sampling profiler such as perf
-    // walks the stack from its samples without unwind tables. It costs a register, so it's off.
-    // The flags are part of every cache key, so such a build never mixes with another.
-    if (env("CALX_PROFILE") == "1") {
-        flags.push_back("-fno-omit-frame-pointer");
-        flags.push_back("-mno-omit-leaf-frame-pointer");
+        // `CALX_PROFILE=1` keeps every function's frame pointer, so a sampling profiler such as perf
+        // walks the stack from its samples without unwind tables. It costs a register, so it's off.
+        // The flags are part of every cache key, so such a build never mixes with another.
+        if (env("CALX_PROFILE") == "1") {
+            flags.push_back("-fno-omit-frame-pointer");
+            flags.push_back("-mno-omit-leaf-frame-pointer");
+        }
     }
     // Release builds compile each file to LLVM bitcode, and optimize the program as a whole when
     // it links (ThinLTO), so a small function inlines into every module that calls it, as it would
@@ -2312,7 +2374,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // machine code, kept in the object cache, so a build that finds all its files there only
     // links, where ThinLTO makes the machine code again in every link.
     // A static library's objects are machine code, whatever linker its host has.
-    bool lto = mode == BuildMode::release && tc.lld && env("CALX_LTO") != "0" && !staticlib;
+    bool lto = !wasm && mode == BuildMode::release && tc.lld && env("CALX_LTO") != "0" && !staticlib;
     if (lto) flags.push_back("-flto=thin");
     if (library) {
         flags.push_back("-DCX_LIBRARY");
@@ -2586,12 +2648,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         return true;
     };
     // Stack traces are in every program, since any can panic, in a file of their own since they
-    // read debug information, which the rest of the runtime never does.
-    bool parts_ok = part("calx_trace.c");
-    if (parts_ok && opens) parts_ok = part("calx_lib.c");
+    // read debug information, which the rest of the runtime never does. On wasm32 the freestanding
+    // runtime handles panics directly without DWARF stack unwinding.
+    bool parts_ok = wasm ? true : part("calx_trace.c");
+    if (parts_ok && !wasm && opens) parts_ok = part("calx_lib.c");
     // Loading a shared library, which `Library` does and std.c's `CLibrary` (CLX-477).
-    if (parts_ok && has_part(rt_clib)) parts_ok = part("calx_clib.c");
-    if (parts_ok && has_part(rt_net)) parts_ok = part("calx_net.c");
+    if (parts_ok && !wasm && has_part(rt_clib)) parts_ok = part("calx_clib.c");
+    if (parts_ok && !wasm && has_part(rt_net)) parts_ok = part("calx_net.c");
     if (parts_ok && has_part(rt_jtable)) parts_ok = part("calx_jtable.c");
     if (parts_ok && has_part(rt_ohtable)) parts_ok = part("calx_ohtable.c");
     if (parts_ok && has_part(rt_case)) parts_ok = part("calx_case.c");
@@ -2599,29 +2662,29 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && has_part(rt_fparse)) parts_ok = part("calx_fparse.c");
     if (parts_ok && has_part(rt_format)) parts_ok = part("calx_format.c");
     if (parts_ok && has_part(rt_text)) parts_ok = part("calx_text.c");
-    if (parts_ok && has_part(rt_tls)) parts_ok = part("calx_tls.c");
+    if (parts_ok && !wasm && has_part(rt_tls)) parts_ok = part("calx_tls.c");
     if (parts_ok && has_part(rt_digest)) parts_ok = part("calx_digest.c");
-    if (parts_ok && has_part(rt_crypto)) parts_ok = part("calx_crypto.c");
-    if (parts_ok && has_part(rt_argon2)) parts_ok = part("calx_argon2.c");
-    if (parts_ok && has_part(rt_ed25519)) parts_ok = part("calx_ed25519.c");
-    if (parts_ok && has_part(rt_p256)) parts_ok = part("calx_p256.c");
-    if (parts_ok && has_part(rt_aead)) parts_ok = part("calx_aead.c");
+    if (parts_ok && !wasm && has_part(rt_crypto)) parts_ok = part("calx_crypto.c");
+    if (parts_ok && !wasm && has_part(rt_argon2)) parts_ok = part("calx_argon2.c");
+    if (parts_ok && !wasm && has_part(rt_ed25519)) parts_ok = part("calx_ed25519.c");
+    if (parts_ok && !wasm && has_part(rt_p256)) parts_ok = part("calx_p256.c");
+    if (parts_ok && !wasm && has_part(rt_aead)) parts_ok = part("calx_aead.c");
     if (parts_ok && has_part(rt_zlib)) parts_ok = part("calx_zlib.c");
-    if (parts_ok && has_part(rt_http)) parts_ok = part("calx_http.c");
-    if (parts_ok && has_part(rt_keyring)) parts_ok = part("calx_keyring.c");
+    if (parts_ok && !wasm && has_part(rt_http)) parts_ok = part("calx_http.c");
+    if (parts_ok && !wasm && has_part(rt_keyring)) parts_ok = part("calx_keyring.c");
     if (parts_ok && has_part(rt_lz4)) parts_ok = part("calx_lz4.c");
-    if (parts_ok && has_part(rt_log)) parts_ok = part("calx_log.c");
-    if (parts_ok && has_part(rt_xz)) parts_ok = part("calx_xz.c");
-    if (parts_ok && has_part(rt_xzenc)) parts_ok = part("calx_xzenc.c");
-    if (parts_ok && has_part(rt_zstd)) parts_ok = part("calx_zstd.c");
-    if (parts_ok && has_part(rt_zstdenc)) parts_ok = part("calx_zstdenc.c");
-    if (parts_ok && has_part(rt_bz2)) parts_ok = part("calx_bz2.c");
-    if (parts_ok && has_part(rt_bz2enc)) parts_ok = part("calx_bz2enc.c");
-    if (parts_ok && has_part(rt_jpeg)) parts_ok = part("calx_jpeg.c");
-    if (parts_ok && has_part(rt_fs)) parts_ok = part("calx_fs.c");
-    if (parts_ok && has_part(rt_proc)) parts_ok = part("calx_proc.c");
-    if (parts_ok && has_part(rt_signal)) parts_ok = part("calx_signal.c");
-    if (parts_ok && has_part(rt_thread)) parts_ok = part("calx_thread.c", true);
+    if (parts_ok && !wasm && has_part(rt_log)) parts_ok = part("calx_log.c");
+    if (parts_ok && !wasm && has_part(rt_xz)) parts_ok = part("calx_xz.c");
+    if (parts_ok && !wasm && has_part(rt_xzenc)) parts_ok = part("calx_xzenc.c");
+    if (parts_ok && !wasm && has_part(rt_zstd)) parts_ok = part("calx_zstd.c");
+    if (parts_ok && !wasm && has_part(rt_zstdenc)) parts_ok = part("calx_zstdenc.c");
+    if (parts_ok && !wasm && has_part(rt_bz2)) parts_ok = part("calx_bz2.c");
+    if (parts_ok && !wasm && has_part(rt_bz2enc)) parts_ok = part("calx_bz2enc.c");
+    if (parts_ok && !wasm && has_part(rt_jpeg)) parts_ok = part("calx_jpeg.c");
+    if (parts_ok && !wasm && has_part(rt_fs)) parts_ok = part("calx_fs.c");
+    if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
+    if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
+    if (parts_ok && !wasm && has_part(rt_thread)) parts_ok = part("calx_thread.c", true);
     if (parts_ok && has_part(rt_sort)) parts_ok = part("calx_sort.c");
     // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to
     // optimize. So each is compiled once for each build mode, always with -O2, and never with
@@ -2689,7 +2752,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // and no deprecated, shared-cache, progress or extension-loading code. Then the full-text
     // search, R-tree and math functions Python's builds have, and multi-thread mode, since a
     // connection is only ever used by one thread at a time.
-    if (parts_ok && has_part(rt_sqlite)) {
+    if (parts_ok && !wasm && has_part(rt_sqlite)) {
         parts_ok = part("calx_sqlite.c");
         fs::path src = runtime / "sqlite" / "sqlite3.c";
         parts_ok = parts_ok && vendor("sqlite", "SQLite for std.sqlite", "about 15 seconds", src, {src},
@@ -2702,7 +2765,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // libopus, under std.opus (CLX-575), is runtime/opus/libopus.c, which includes the rest of the
     // folder's C and sets how it's built. Its headers are found where its build system puts them.
-    if (parts_ok && has_part(rt_opus)) {
+    if (parts_ok && !wasm && has_part(rt_opus)) {
         parts_ok = part("calx_opus.c");
         fs::path dir = runtime / "opus";
         std::vector<fs::path> files;
@@ -2720,15 +2783,18 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
         return r;
     }
-    // The allocator is a file of its own, linked into every program (D95).
-    std::string alloc_c;
-    if (!read_runtime(runtime / "calx_alloc.c", alloc_c)) {
-        std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
-        return r;
+    // The allocator is a file of its own, linked into every program (D95). On wasm32 the
+    // linear-memory allocator lives inside calx_wasm.c.
+    std::string alloc_c, alloc_obj;
+    if (!wasm) {
+        if (!read_runtime(runtime / "calx_alloc.c", alloc_c)) {
+            std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
+            return r;
+        }
+        std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_c, flag_text, tc.identity});
+        alloc_obj = (fs::path(obj_dir) / (alloc_key + ".o")).string();
+        all_keys += " " + alloc_key;
     }
-    std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_c, flag_text, tc.identity});
-    std::string alloc_obj = (fs::path(obj_dir) / (alloc_key + ".o")).string();
-    all_keys += " " + alloc_key;
     // CLX-371: the C, C++ and Objective-C packages list, compiled with the build's target, mode,
     // processor and debug info, but as C is otherwise compiled, without the semantics the
     // generated C counts on, and each cached under a hash of its text, its options and the
@@ -2815,6 +2881,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
 
     std::vector<std::string> link_flags;
+    std::string library_stamps;
+    if (wasm) {
+        link_flags = {"--no-entry", "--gc-sections", "--allow-undefined", "--stack-first", "-z", "stack-size=1048576"};
+        if (mode == BuildMode::release) link_flags.push_back("--strip-all");
+    } else {
 #ifdef _WIN32
     if (tc.mingw) link_flags.push_back(kMingwTarget);
 #endif
@@ -2873,7 +2944,6 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // then where the linker looks itself. A static library's host links them. A shared library
     // beside the program, or beside a library, is found as it starts, on every system, as
     // Windows finds a DLL.
-    std::string library_stamps;
     if (!staticlib && (linking.any() || !linking.folders.empty())) {
         for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
         for (const std::string& lib : linking.libraries) link_flags.push_back("-l" + lib);
@@ -2963,6 +3033,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
 #endif
     }
+    }
     // For Windows a program or library carries a version resource and a manifest, as Visual
     // Studio's builds do, without which Windows Defender's models took some for malware
     // (CLX-414). They're a `.res` file, which lld links as it would an object, kept in the cache
@@ -3039,11 +3110,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             if (file_exists(rt_obj)) {
                 touch(rt_obj);
             } else {
-                compile((runtime / "calx_rt.c").string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+                compile((runtime / rt_file).string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
                 runtime_too = true;
             }
-            if (file_exists(alloc_obj)) touch(alloc_obj);
-            else compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+            if (!wasm) {
+                if (file_exists(alloc_obj)) touch(alloc_obj);
+                else compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+            }
             for (const RtPart& rp : parts) {
                 const std::vector<std::string>* pflags = rp.native ? &native_flags : nullptr;
                 if (file_exists(rp.obj)) {
@@ -3311,7 +3384,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     if (!library) {
         inputs.push_back(rt_obj);
-        inputs.push_back(alloc_obj);
+        if (!wasm) inputs.push_back(alloc_obj);
         for (const RtPart& rp : parts) inputs.push_back(rp.obj);
         for (const Vendored& v : vendored) inputs.push_back(v.obj);
     }
@@ -3319,7 +3392,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (!res_obj.empty()) inputs.push_back(res_obj);
     term::step(staticlib ? "Making the static library" : lto ? "Linking, and optimizing across modules" : "Linking");
     auto put_together = [&]() {
-        return staticlib ? archive_objects(tc, inputs, temp_exe, verbose) : link_program(tc, inputs, temp_exe, link_flags, verbose);
+        return staticlib ? archive_objects(tc, inputs, temp_exe, verbose)
+               : wasm    ? link_wasm(tc, inputs, temp_exe, link_flags, verbose)
+                         : link_program(tc, inputs, temp_exe, link_flags, verbose);
     };
     bool linked = put_together();
     if (!linked && std::any_of(inputs.begin(), inputs.end(), [](const std::string& f) { return !file_exists(f); })) {
@@ -3346,7 +3421,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // It goes in first, so a program in the cache always has its file. Without dsymutil, traces
     // name no lines.
     // A static library's objects keep their own, for the host's link to gather.
-    if (!staticlib && !tc.dsymutil.empty()) {
+    if (!staticlib && !wasm && !tc.dsymutil.empty()) {
         std::vector<std::string> gather = {tc.dsymutil, "--flat", "-o", temp_exe + ".dwarf", temp_exe};
         if (verbose) print_command(gather);
         if (run_to_file(gather, temp_exe + ".log") == 0) place_new(temp_exe + ".dwarf", r.exe + ".dwarf");

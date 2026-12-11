@@ -8,6 +8,7 @@
 
 #include "ast.h"
 #include "source.h"
+#include "target.h"
 #include "types.h"
 
 namespace calx {
@@ -61,6 +62,11 @@ struct Program {
         std::string_view os;     // "" for every system
     };
     std::vector<Link> links;
+    // CLX-7: optional host imports on wasm32 (`calx_panic`, `calx_write`, `calx_random`), hooked
+    // into the freestanding wasm32 runtime when declared.
+    Item* wasm_panic_import = nullptr;
+    Item* wasm_write_import = nullptr;
+    Item* wasm_random_import = nullptr;
 };
 
 // CLX-331: the libraries and frameworks a program's `@link`s name for `os`, in the order the
@@ -87,6 +93,7 @@ struct IncrementalCheck {
 // must have `fn main()`. A `library` has none, and exports at least one function (D123), as a
 // `c_library` does with `@export_c` (CLX-334). Errors go to `ctx.diags`.
 void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main,
-                   bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr);
+                   bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr,
+                   Target target = kHost);
 
 }  // namespace calx

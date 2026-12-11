@@ -191,8 +191,48 @@ public:
         auto t2 = now();
 
         // Group each non-builtin module's own written functions (excluding generic instances and closures).
+        // On wasm32, keep only functions reachable from entry points (`main` and `@export_c`) so
+        // unused OS-backed helpers in dual-purpose std modules (such as `std.nbt.read_file` or
+        // `std.hash.sha256_file`) aren't emitted and don't pull in OS runtime parts.
+        std::unordered_set<const Item*> wasm_reachable;
+        if (opt_.wasm32) {
+            std::vector<Item*> work;
+            std::unordered_set<const Type*> seen_types;
+            auto mark_fn = [&](Item* g) {
+                if (!g || g->is_extern) return;
+                if (fns_.count(g) && wasm_reachable.insert(g).second) work.push_back(g);
+            };
+            auto mark_type = [&](auto& self, const Type* t) -> void {
+                if (!t || !seen_types.insert(t).second) return;
+                for (int prop = 0; prop < kProps; prop++) {
+                    if (Item* h = hand(t, prop)) mark_fn(h);
+                }
+                if (t->kind == TypeKind::struct_ && t->item && t->item->drop_fn) mark_fn(t->item->drop_fn);
+                for (const Type* x : held(t)) self(self, x);
+                if (t->kind == TypeKind::optional && t->elem) self(self, t->elem);
+                if (t->kind == TypeKind::pointer && t->elem) self(self, t->elem);
+            };
+            if (prog_.main) mark_fn(prog_.main);
+            for (Item* f : prog_.c_exports) mark_fn(f);
+            for (std::size_t wi = 0; wi < work.size(); wi++) {
+                const Uses& u = fns_.at(work[wi]).uses;
+                for (Item* g : u.fns) mark_fn(g);
+                for (const Type* t : u.types) mark_type(mark_type, t);
+                for (const DynTable* d : u.dyns) {
+                    for (Item* g : d->fns) mark_fn(g);
+                }
+                for (const Item* c : u.consts) {
+                    auto ci = consts_.find(c);
+                    if (ci != consts_.end()) {
+                        for (Item* g : ci->second.uses.fns) mark_fn(g);
+                        for (const Type* t : ci->second.uses.types) mark_type(mark_type, t);
+                    }
+                }
+            }
+        }
         std::unordered_map<Module*, std::vector<Item*>> mod_fns;
         for (Item* f : to_emit) {
+            if (opt_.wasm32 && !wasm_reachable.count(f)) continue;
             if (!f->origin && !f->is_closure && !f->module->builtin) mod_fns[f->module].push_back(f);
         }
 
@@ -203,6 +243,7 @@ public:
             std::string owner_tag;
             bool has_main = false;
             bool has_exports = false;
+            bool has_wasm_hooks = false;
             bool sharded = false;
             bool is_main_mod = false;
             std::vector<Item*> own;
@@ -226,9 +267,11 @@ public:
             bool is_main = m == main_module;
             bool has_main = is_main && (prog_.main || opt_.tests);
             bool has_exports = is_main && opt_.library && !prog_.exports.empty();
+            bool has_wasm_hooks = is_main && opt_.wasm32 &&
+                                  (prog_.wasm_panic_import || prog_.wasm_write_import || prog_.wasm_random_import);
             auto it = mod_fns.find(m);
             const std::vector<Item*>* own = it != mod_fns.end() ? &it->second : nullptr;
-            if ((!own || own->empty()) && !has_main && !has_exports) continue;
+            if ((!own || own->empty()) && !has_main && !has_exports && !has_wasm_hooks) continue;
             std::size_t k = 1;
             std::size_t body_bytes = 0;
             const std::unordered_set<std::size_t>* only_shards = nullptr;
@@ -277,7 +320,7 @@ public:
                         incr->out_group_members[units[uid].owner_tag].push_back(std::string(m->prefix));
                         continue;
                     }
-                } else if (!has_main && !has_exports && own && body_bytes < (256u << 10)) {
+                } else if (!has_main && !has_exports && !has_wasm_hooks && own && body_bytes < (256u << 10)) {
                     small_mods.push_back({m, own, body_bytes});
                     small_total_bytes += body_bytes;
                     continue;
@@ -289,6 +332,7 @@ public:
                 u.owner_tag = std::string(m->prefix);
                 u.has_main = has_main;
                 u.has_exports = has_exports;
+                u.has_wasm_hooks = has_wasm_hooks;
                 u.is_main_mod = is_main;
                 if (own) {
                     u.own = *own;
@@ -306,6 +350,7 @@ public:
                     u.owner_tag = std::string(m->prefix);
                     u.has_main = has_main && s == 0;
                     u.has_exports = has_exports && s == 0;
+                    u.has_wasm_hooks = has_wasm_hooks && s == 0;
                     u.sharded = true;
                     u.is_main_mod = is_main;
                     units.push_back(std::move(u));
@@ -665,13 +710,14 @@ public:
             const UnitSpec& u = units[uid];
             bool any_own_glue = false;
             for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !u.own_glue[gk].empty();
-            if (u.own.empty() && !u.has_main && !u.has_exports && !any_own_glue) return;
+            if (u.own.empty() && !u.has_main && !u.has_exports && !u.has_wasm_hooks && !any_own_glue) return;
             Plan p;
             p.module = u.module;
             p.file_name = u.file_name;
             p.owner_tag = u.owner_tag;
             p.has_main = u.has_main;
             p.has_exports = u.has_exports;
+            p.has_wasm_hooks = u.has_wasm_hooks;
             p.sharded = u.sharded;
             p.is_main_mod = u.is_main_mod;
             for (int gk = 0; gk < gk_count; gk++) p.own_glue[gk] = u.own_glue[gk];
@@ -710,13 +756,18 @@ public:
                     take(prog_.main);
                 }
             }
+            if (p.has_wasm_hooks) {
+                if (prog_.wasm_panic_import) take(prog_.wasm_panic_import);
+                if (prog_.wasm_write_import) take(prog_.wasm_write_import);
+                if (prog_.wasm_random_import) take(prog_.wasm_random_import);
+            }
             // The glue calls what a type writes for itself (D102), which can need more functions
             // and more glue, until nothing new turns up.
             for (std::size_t done = 0;;) {
                 for (; done < p.defs.size(); done++) {
                     for (Item* g : fns_.at(p.defs[done]).uses.fns) take(g);
                 }
-                if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) break;
+                if (p.defs.empty() && !p.has_main && !p.has_exports && !p.has_wasm_hooks && !any_own_glue) break;
                 em.gather(p);
                 std::size_t defs = p.defs.size(), externs = p.externs.size();
                 for (int prop = 0; prop < kProps; prop++) {
@@ -769,7 +820,7 @@ public:
             const Plan& p = plans[pi];
             bool any_own_glue = false;
             for (int gk = 0; gk < gk_count; gk++) any_own_glue = any_own_glue || !p.own_glue[gk].empty();
-            if (p.defs.empty() && !p.has_main && !p.has_exports && !any_own_glue) continue;
+            if (p.defs.empty() && !p.has_main && !p.has_exports && !p.has_wasm_hooks && !any_own_glue) continue;
             active_plans.push_back(&p);
             active_owners.push_back(p.owner_tag);
             for (const Item* c : p.all.consts) {
@@ -967,6 +1018,7 @@ private:
         std::string owner_tag;
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
+        bool has_wasm_hooks = false; // CLX-7: wasm32 optional host hook overrides (`calx_panic`, `calx_write`, `calx_random`)
         bool sharded = false;
         bool is_main_mod = false;
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
@@ -1069,9 +1121,26 @@ private:
                     "    int cx_st = cx_run_test_one(cx_which);\n    if (cx_st != 0) {\n        cx_exit_status(cx_st);\n"
                     "        int status = cx_finish();\n        return status ? status : cx_st;\n    }\n"
                     "    return cx_finish();\n}\n";
+        } else if (has_main && opt_.wasm32) {
+            out_ += "__attribute__((export_name(\"main\"), visibility(\"default\"))) int cx_wasm_main(void) {\n    cx_start(0, 0);\n    " +
+                    call_entry(prog_.main) + "return cx_finish();\n}\n";
         } else if (has_main) {
             out_ += "int main(int argc, char** argv) {\n    cx_start(argc, argv);\n    " + std::string(foreign) +
                     call_entry(prog_.main) + "return cx_finish();\n}\n";
+        }
+        if (p.has_wasm_hooks) {
+            if (prog_.wasm_panic_import) {
+                out_ += "void cx_wasm_panic_hook(const cx_u8* msg, cx_usize msg_len, const cx_u8* loc, cx_usize loc_len) {\n    " +
+                        std::string(prog_.wasm_panic_import->c_name) + "(msg, msg_len, loc, loc_len);\n}\n";
+            }
+            if (prog_.wasm_write_import) {
+                out_ += "void cx_wasm_write_hook(cx_u32 stream, const cx_u8* ptr, cx_usize len) {\n    " +
+                        std::string(prog_.wasm_write_import->c_name) + "(stream, ptr, len);\n}\n";
+            }
+            if (prog_.wasm_random_import) {
+                out_ += "void cx_wasm_random_hook(cx_u8* ptr, cx_usize len) {\n    " +
+                        std::string(prog_.wasm_random_import->c_name) + "(ptr, len);\n}\n";
+            }
         }
         if (p.has_exports) out_ += exports();
         CFile res{p.file_name, std::move(out_)};
@@ -1353,13 +1422,20 @@ private:
         if (opt_.library && text(f->name).substr(0, 3) == "cx_") {
             return "#define " + std::string(f->c_name) + " " + std::string(text(f->name)) + "\n";
         }
-        std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") + "extern " +
-                        ctype(f->result_type) + " " + std::string(f->c_name) + "(";
+        std::string attrs;
+        if (f->result_type->kind == TypeKind::never) attrs += "__attribute__((noreturn)) ";
+        if (opt_.wasm32 && !f->import_module.empty()) {
+            std::string imp_name = f->import_name.empty() ? std::string(text(f->name)) : std::string(f->import_name);
+            attrs += "__attribute__((import_module(" + c_string_literal(f->import_module) + "), import_name(" +
+                     c_string_literal(imp_name) + "))) ";
+        }
+        std::string s = attrs + "extern " + ctype(f->result_type) + " " + std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < f->params.size(); i++) {
             if (i) s += ", ";
             s += ctype(f->params[i].local->type);
         }
         if (f->params.empty()) s += "void";
+        if (opt_.wasm32 && !f->import_module.empty()) return s + ");\n";
         return s + ") __asm__(CX_SYMBOL(\"" + std::string(text(f->name)) + "\"));\n";
     }
 
@@ -1369,7 +1445,10 @@ private:
     std::string export_c_name(const Item* f) const { return "cx_xc_" + std::string(f->export_name); }
 
     std::string export_c_head(const Item* f) const {
-        std::string s = "CX_EXPORT_C " + ctype(f->result_type) + " " + export_c_name(f) + "(";
+        std::string attr = opt_.wasm32
+            ? "__attribute__((export_name(" + c_string_literal(f->export_name) + "), visibility(\"default\"))) "
+            : "CX_EXPORT_C ";
+        std::string s = attr + ctype(f->result_type) + " " + export_c_name(f) + "(";
         for (std::size_t i = 0; i < f->params.size(); i++) {
             if (i) s += ", ";
             s += ctype(f->params[i].local->type) + " cx_a" + std::to_string(i);
@@ -1379,6 +1458,7 @@ private:
     }
 
     std::string export_c_declaration(const Item* f) const {
+        if (opt_.wasm32) return export_c_head(f) + ";\n";
         return export_c_head(f) + " __asm__(CX_SYMBOL(\"" + std::string(f->export_name) + "\"));\n";
     }
 
@@ -1388,6 +1468,9 @@ private:
         std::string call = std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < f->params.size(); i++) call += (i ? ", cx_a" : "cx_a") + std::to_string(i);
         call += ")";
+        if (opt_.wasm32) {
+            return export_c_head(f) + " {\n    " + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
+        }
         return export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    " +
                (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
     }
@@ -1619,9 +1702,12 @@ private:
         return "cx_name__" + std::string(t->item->c_name);
     }
 
+    // The target bit width of an integer or float type (`usize` is 32 bits on wasm32, 64 bits elsewhere).
+    int bits_of(const Type* t) const { return t->is_usize ? (opt_.wasm32 ? 32 : 64) : t->bits; }
     // The unsigned type arithmetic on `t` happens in, so overflow wraps (D63's integer rules).
-    static const char* wide_unsigned(const Type* t) { return t->bits == 64 ? "cx_u64" : "cx_u32"; }
+    static const char* wide_unsigned(const Type* t) { return t->is_usize ? "cx_usize" : t->bits == 64 ? "cx_u64" : "cx_u32"; }
     static const char* unsigned_of(const Type* t) {
+        if (t->is_usize) return "cx_usize";
         switch (t->bits) {
             case 8: return "cx_u8";
             case 16: return "cx_u16";
@@ -2134,7 +2220,7 @@ private:
         for (const auto& [m, x] : parts) {
             std::pair<unsigned, bool> w;
             switch (x->kind) {
-                case TypeKind::int_: w = {x->bits, x->is_signed}; break;
+                case TypeKind::int_: w = {static_cast<unsigned>(bits_of(x)), x->is_signed}; break;
                 case TypeKind::char_: w = {16, false}; break;
                 case TypeKind::rune: w = {32, false}; break;
                 case TypeKind::bool_: w = {1, false}; break;
@@ -2416,7 +2502,7 @@ private:
     // have it. With `lookup`, `k` is what a lookup has: a `String` key's is a `str`.
     std::string open_hash(const Type* t, const std::string& k, bool lookup) {
         const Type* key = table_key(t);
-        if (int_keys(t)) return key->kind == TypeKind::int_ && key->bits == 64 ? "cx_oh_mix64((cx_u64)(" + k + "))" : "cx_oh_mix32((cx_i32)(" + k + "))";
+        if (int_keys(t)) return key->kind == TypeKind::int_ && bits_of(key) == 64 ? "cx_oh_mix64((cx_u64)(" + k + "))" : "cx_oh_mix32((cx_i32)(" + k + "))";
         return "cx_oh_mix32(" + (lookup && str_key(t) ? "cx_str_java_hash(" + k + ")" : java_hash_of(key, k)) + ")";
     }
     // The order a Java table's tree bins sort by: its keys' `Order`, or none (D105).
@@ -2433,7 +2519,7 @@ private:
         switch (t->kind) {
             case TypeKind::bool_: return "((" + v + ") ? 1231 : 1237)";
             case TypeKind::int_:
-                if (t->bits == 64) return "cx_java_long_hash((cx_u64)(" + v + "))";
+                if (bits_of(t) == 64) return "cx_java_long_hash((cx_u64)(" + v + "))";
                 return "((cx_i32)(" + v + "))";
             case TypeKind::char_: case TypeKind::rune: return "((cx_i32)(" + v + "))";
             case TypeKind::float_: return std::string(t->bits == 32 ? "cx_java_float_hash(" : "cx_java_double_hash(") + v + ")";
@@ -4318,7 +4404,9 @@ $dropall    m->len = 0;
             // size and time are local symbols there (CLX-279).
             s += "__asm__(\".section __TEXT,__const\\n.p2align 4\\n.globl _" + name + "\\n.private_extern _" + name + "\\n.set L" + name +
                  "_bytes, " + size + "\\n.set L" + name + "_time, " + std::to_string(c->embed_time) + "\\n_" + name +
-                 ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#else\n";
+                 ":\\n.incbin \\\"" + path + "\\\"\\n.text\\n\");\n#elif defined(__wasm__)\n";
+            s += "__asm__(\".section .rodata." + name + ",\\\"\\\",@\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name + "\\n" + stamp +
+                 name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " + size + "\\n\");\n#else\n";
             s += "__asm__(\".pushsection .rodata." + name + ",\\\"a\\\",@progbits\\n.p2align 4\\n.globl " + name + "\\n.hidden " + name +
                  "\\n.type " + name + ",@object\\n" + stamp + name + ":\\n.incbin \\\"" + path + "\\\"\\n.size " + name + ", " +
                  size + "\\n.popsection\\n\");\n#endif\n";
@@ -7524,14 +7612,15 @@ $dropall    m->len = 0;
                (ne ? "!(" + eq + ")" : eq) + "; })";
     }
 
-    // An integral type's values: from -neg to pos. `usize` is 64 bits in C on every target so far.
+    // An integral type's values: from -neg to pos. `usize` is 32 bits on wasm32 and 64 bits elsewhere.
     struct Bounds {
         std::uint64_t neg, pos;
     };
-    static Bounds bounds(const Type* t) {
+    Bounds bounds(const Type* t) const {
         if (t->kind == TypeKind::char_) return {0, 0xFFFF};
         if (t->kind == TypeKind::rune) return {0, 0x10FFFF};
-        if (t->is_usize || (!t->is_signed && t->bits == 64)) return {0, UINT64_MAX};
+        if (t->is_usize) return {0, opt_.wasm32 ? 0xFFFFFFFFu : UINT64_MAX};
+        if (!t->is_signed && t->bits == 64) return {0, UINT64_MAX};
         if (t->is_signed) return {std::uint64_t{1} << (t->bits - 1), (std::uint64_t{1} << (t->bits - 1)) - 1};
         return {0, (std::uint64_t{1} << t->bits) - 1};
     }
@@ -7845,7 +7934,7 @@ $dropall    m->len = 0;
             case PrimMethod::rotate_left:
             case PrimMethod::rotate_right: {
                 // Java's rotations, which take the count modulo the width.
-                std::string bits = std::to_string(t->bits);
+                std::string bits = std::to_string(bits_of(t));
                 std::string fn = std::string(e->prim == PrimMethod::rotate_left ? "__builtin_rotateleft" : "__builtin_rotateright") + bits;
                 r = "((" + ctype(t) + ")" + fn + "((" + unsigned_of(t) + ")" + v[0] + ", (cx_u32)" + v[1] + "))";
                 break;
@@ -7855,7 +7944,7 @@ $dropall    m->len = 0;
             case PrimMethod::count_ones: {
                 // In the receiver's width, as Java counts them: 0 has as many zeros as the type
                 // has bits, which clang makes one tzcnt or lzcnt where the target has it.
-                int bits = t->bits;
+                int bits = bits_of(t);
                 std::string u = "((" + std::string(bits == 64 ? "cx_u64" : "cx_u32") + ")(" + unsigned_of(t) + ")" + v[0] + ")";
                 std::string w = std::to_string(bits), z = tmp();
                 if (e->prim == PrimMethod::count_ones) {

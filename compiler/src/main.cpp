@@ -113,7 +113,7 @@ const std::vector<HelpGroup>& help_groups() {
         {"options",
          {{"--release", "", "optimize; the default, a debug build, builds fastest"},
           {"--cpu", "LEVEL", "the processor a release build counts on: `x86-64-v2` for one without AVX2"},
-          {"--target", "TARGET", "the system to build for, such as `aarch64-ios` from a Mac; the default is this one"},
+          {"--target", "TARGET", "the system to build for, such as `wasm32` or `aarch64-ios` from a Mac; the default is this one"},
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
@@ -207,7 +207,7 @@ int usage(bool asked = false) {
         "            default) or x86-64-v4 on x86; armv8-a or armv8.2-a (the default) on Arm\n"
         "            Linux and Windows. CALX_CPU says the same\n"
         "  --target TARGET\n"
-        "            the system to build for: this one, or from a Mac aarch64-ios and aarch64-ios-sim\n"
+        "            the system to build for: this one, wasm32, or from a Mac aarch64-ios and aarch64-ios-sim\n"
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
         "  --xcframework\n"
@@ -729,7 +729,7 @@ struct Front {
             }
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program,
                           opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
-                          capture_incr ? &incr_check : nullptr);
+                          capture_incr ? &incr_check : nullptr, opt.target);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -1128,9 +1128,7 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
             } else if (opt.staticlib) {
                 out = staticlib_name(opt.target, out);
             } else {
-#ifdef _WIN32
-                out += ".exe";
-#endif
+                out += exe_suffix(opt.target.os);
             }
         }
         std::string why;
@@ -1289,7 +1287,7 @@ int main(int argc, char** argv) {
     // The processor level a release build counts on (CLX-381): `--cpu`, or CALX_CPU, or the
     // default. A debug build counts on nothing past the architecture whatever it says, but a level
     // the target hasn't is an error in either, so a typo isn't found only in the release build.
-    if (!opt.cpu_given) {
+    if (!opt.cpu_given && !is_wasm(opt.target)) {
         const char* v = std::getenv("CALX_CPU");
         opt.cpu = v ? v : "";
     }
@@ -1329,6 +1327,11 @@ int main(int argc, char** argv) {
     if (opt.library && opt.target.os == Os::ios) {
         std::fprintf(stderr, "calx: iOS doesn't let a program open a library it didn't come with; build a static library with "
                              "`--staticlib` and link it into the app\n");
+        return 2;
+    }
+    if ((opt.library || opt.staticlib) && is_wasm(opt.target)) {
+        std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
+                     opt.library ? "--lib" : "--staticlib");
         return 2;
     }
     // An XCFramework holds a static library for each kind of iOS, built here in turn, so it names
@@ -1377,7 +1380,7 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    bool incr_eligible = !serve && !opt.xcframework &&
+    bool incr_eligible = !serve && !opt.xcframework && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
@@ -1418,7 +1421,7 @@ int main(int argc, char** argv) {
                         check_program(CheckContext{front->sources, front->names, front->arena, front->diags, front->types},
                                       inc_modules, front->program,
                                       opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
-                                      &front->incr_check);
+                                      &front->incr_check, opt.target);
                     }
                     double chk_ms = ms(ti2);
                     bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
@@ -1610,6 +1613,7 @@ int main(int argc, char** argv) {
     eo.tests = opt.command == "test";
     eo.staticlib = opt.staticlib;
     eo.release = opt.mode == BuildMode::release;
+    eo.wasm32 = is_wasm(opt.target);
     bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
     std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
     double emit_ms = ms(t1);

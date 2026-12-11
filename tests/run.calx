@@ -565,9 +565,9 @@ fn main() {
                 test: ti, release: modes[mi] == "release", dir: dir.copy(), source: source.copy(), libs: [], lib_cmds: [],
                 build_cmd: none, prog: String(), stdin_text: String(), main_cmd: 0, run_cmds: [], json_cmd: 0, problems: [], sim: false,
             }
-            let lib_flag: List<String> = if t.kind == "library" { ["--lib"] } else if t.kind == "staticlib" { ["--staticlib"] } else { [] }
-            // A static library has no `main` to run, so it's checked, for no errors if none are expected.
-            if not t.errors.is_empty() or t.kind == "staticlib" {
+            let lib_flag: List<String> = if t.kind == "library" { ["--lib"] } else if t.kind == "staticlib" { ["--staticlib"] } else if t.kind == "wasm32" { ["--target", "wasm32"] } else { [] }
+            // A static library or wasm32 check test has no native `main` to run, so it's checked, for no errors if none are expected.
+            if not t.errors.is_empty() or t.kind == "staticlib" or t.kind == "wasm32" {
                 var check: List<String> = ["check"]
                 check.extend(lib_flag)
                 check.push(source.copy())

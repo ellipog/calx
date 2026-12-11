@@ -169,6 +169,7 @@ jobs:
             ln -sf "$llvm/bin/clang" "$bin/clang"
             ln -sf "$llvm/bin/clang++" "$bin/clang++"
             ln -sf "$llvm/bin/ld.lld" "$bin/ld.lld"
+            if [ -x "$llvm/bin/wasm-ld" ]; then ln -sf "$llvm/bin/wasm-ld" "$bin/wasm-ld"; fi
             if ! command -v ninja > /dev/null; then
               zip=ninja-linux.zip
               sum=6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255

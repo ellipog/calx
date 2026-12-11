@@ -44,6 +44,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -51,6 +52,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1602,6 +1604,17 @@ typedef struct {
     cx_u32 epoch;
 } deflate_tls;
 
+#ifdef __wasm__
+static deflate_tls wasm_def;
+static int wasm_def_ready;
+static deflate_tls* deflate_tls_get(void) {
+    if (!wasm_def_ready) {
+        wasm_def.epoch = 1;
+        wasm_def_ready = 1;
+    }
+    return &wasm_def;
+}
+#else
 static _Thread_local deflate_tls* tls_def;
 static cx_u32 tls_def_ready;
 #ifdef _WIN32
@@ -1635,6 +1648,7 @@ static deflate_tls* deflate_tls_get(void) {
 #endif
     return tl;
 }
+#endif
 
 /* Deflates in[0..n), n below 2^32, at `level` 0 to 9, into `out`, which has room for
  * cx_deflate_bound(n, format) bytes. Returns how many it wrote. */
