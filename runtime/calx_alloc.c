@@ -207,21 +207,37 @@ static void ph_release_os(cx_u8* p, cx_usize n) {
 }
 #endif
 
-/* Commits up to `want`, PH_STEP at a time, or panics as out of memory. */
-static __attribute__((cold, noinline)) void ph_commit(cx_ph* h, cx_u8* want) {
+/* Set while a plugin library bound to this program allocates in one of its heaps (CLX-623): a
+ * heap that can't give the block gives null then, and the library panics in its own runtime,
+ * where its catch puts its state back, rather than this program panicking on the library's stack,
+ * past frames whose state nothing would put back. */
+static _Thread_local int ph_trying;
+
+/* A heap that can't give a block: full at its limit, or with `oom`, the system out of memory.
+ * Panics, or gives null to a plugin library's allocation. */
+static __attribute__((cold, noinline)) void* ph_short(cx_ph* h, int oom) {
+    if (ph_trying) return NULL;
+    if (oom) cx_panic_capacity();
+    cx_panic_plugin_full((cx_usize)(h->end - h->base));
+    return NULL;
+}
+
+/* Commits up to `want`, PH_STEP at a time: 1, or 0 when the system has no memory for it. */
+static __attribute__((cold, noinline)) int ph_commit(cx_ph* h, cx_u8* want) {
     cx_usize more = (cx_usize)(want - h->committed);
     more = (more + PH_STEP - 1) & ~(PH_STEP - 1);
     if (more > (cx_usize)(h->end - h->committed)) more = (cx_usize)(h->end - h->committed);
-    if (!ph_commit_os(h->committed, more)) cx_panic_capacity();
+    if (!ph_commit_os(h->committed, more)) return 0;
     __atomic_store_n(&h->committed, h->committed + more, __ATOMIC_RELAXED);
     __atomic_fetch_add(&ph_bytes, more, __ATOMIC_RELAXED);
+    return 1;
 }
 
 /* A block of `span` bytes from the front, when the heap has no freed one of its size. */
 static void* ph_bump(cx_ph* h, cx_usize span) {
-    if (span > (cx_usize)(h->end - h->bump)) cx_panic_plugin_full((cx_usize)(h->end - h->base));
+    if (span > (cx_usize)(h->end - h->bump)) return ph_short(h, 0);
     cx_u8* p = h->bump;
-    if (p + span > h->committed) ph_commit(h, p + span);
+    if (p + span > h->committed && !ph_commit(h, p + span)) return ph_short(h, 1);
     h->bump = p + span;
     return p;
 }
@@ -234,7 +250,7 @@ static inline void** ph_list(cx_ph* h, cx_usize n) {
 
 static void* ph_alloc(cx_ph* h, cx_usize n) {
     /* Too big for any heap's slot, so too big for its sizes' arithmetic too. */
-    if (n > PH_SLOT) cx_panic_plugin_full((cx_usize)(h->end - h->base));
+    if (n > PH_SLOT) return ph_short(h, 0);
     cx_usize span = ph_span(n);
     void** list = ph_list(h, n);
     void* p = *list;
@@ -242,6 +258,7 @@ static void* ph_alloc(cx_ph* h, cx_usize n) {
         *list = *(void**)p;
     } else {
         p = ph_bump(h, span);
+        if (!p) return NULL;
     }
     cx_usize live = h->live + span;
     __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
@@ -270,7 +287,7 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
         if (span == was) return p;
         /* The block at the front grows or shrinks where it is. */
         if ((cx_u8*)p + was == h->bump && span <= (cx_usize)(h->end - (cx_u8*)p)) {
-            if ((cx_u8*)p + span > h->committed) ph_commit(h, (cx_u8*)p + span);
+            if ((cx_u8*)p + span > h->committed && !ph_commit(h, (cx_u8*)p + span)) return ph_short(h, 1);
             h->bump = (cx_u8*)p + span;
             cx_usize live = h->live - was + span;
             __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
@@ -279,6 +296,7 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
         }
     }
     void* q = ph_alloc(h, n);
+    if (!q) return NULL;
     cx_usize most = old < n ? old : n;
     memcpy(q, p, keep < most ? keep : most);
     ph_free(h, p, old);
@@ -403,8 +421,92 @@ cx_usize cx_plugin_memory(cx_u32 what) {
     return what ? __atomic_load_n(&ph_heaps, __ATOMIC_RELAXED) : __atomic_load_n(&ph_bytes, __ATOMIC_RELAXED);
 }
 
+/* For calx_rt.c, for a plugin library bound to this program (CLX-623): where every heap is, which
+ * the library frees its blocks in by, and the limit of the one this thread's call is in. */
+void cx_ph_range(cx_usize* lo, cx_usize* span, cx_usize* limit) {
+    *lo = (cx_usize)__atomic_load_n(&ph_lo, __ATOMIC_RELAXED);
+    *span = PH_SPAN;
+    void* h = cx_ph_cur;
+#ifdef CX_PLUGIN
+    if (h == CX_PH_HOST) h = NULL;
+#endif
+    *limit = h ? cx_plugin_heap_info((cx_u64)(uintptr_t)h, 4) : 0;
+}
+
+/* And how it allocates in the heap: as cx_alloc and cx_realloc_keep, but null for a block the heap
+ * can't give, for the library to panic over. */
+void* cx_ph_lend(cx_usize n) {
+    ph_trying = 1;
+    void* p = cx_alloc(n);
+    ph_trying = 0;
+    return p;
+}
+
+void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    ph_trying = 1;
+    void* q = cx_realloc_keep(p, old, n, keep);
+    ph_trying = 0;
+    return q;
+}
+
+#ifdef CX_PLUGIN
+/* A plugin library's allocations inside its host's plugin heap (CLX-623): while a call of the
+ * host's runs the library in one, its `cx_ph_cur` is CX_PH_HOST, and every cx_alloc is the host's.
+ * A block is the host's by where it is, as a heap's own is, so cx_free and cx_realloc give it back
+ * to the host whichever call frees it. The range is the host's, set by calx_rt.c as such a call
+ * starts; until then it's empty, so the compare is never true. A block the host's heap can't give
+ * panics here, as the heap's limit, `cx_host_limit`, says. */
+void* (*cx_host_alloc)(cx_usize n);
+void (*cx_host_free)(void* p, cx_usize n);
+void* (*cx_host_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
+__UINTPTR_TYPE__ cx_host_lo;
+cx_usize cx_host_span;
+_Thread_local cx_usize cx_host_limit;
+
+static inline int host_owns(const void* p) {
+    return (uintptr_t)p - __atomic_load_n(&cx_host_lo, __ATOMIC_RELAXED) < __atomic_load_n(&cx_host_span, __ATOMIC_RELAXED);
+}
+
+static __attribute__((cold, noinline)) void host_full(void) { cx_panic_plugin_full(cx_host_limit); }
+
+static inline void* host_got(void* p) {
+    if (__builtin_expect(!p, 0)) host_full();
+    return p;
+}
+#endif
+
 /* For calx_rt.c and calx_thread.c: whether `p` is in the heap this thread's call runs in. */
-int cx_ph_mine(const void* p) { return cx_ph_cur && ph_owns(p) && ph_of(p) == (cx_ph*)cx_ph_cur; }
+int cx_ph_mine(const void* p) {
+#ifdef CX_PLUGIN
+    if (cx_ph_cur == CX_PH_HOST) return host_owns(p);
+#endif
+    return cx_ph_cur && ph_owns(p) && ph_of(p) == (cx_ph*)cx_ph_cur;
+}
+
+/* A block from the heap this thread's call runs in: one of its own, or in a plugin library, its
+ * host's (CLX-623). */
+static inline void* ph_cur_alloc(cx_usize n) {
+#ifdef CX_PLUGIN
+    if (cx_ph_cur == CX_PH_HOST) return host_got(cx_host_alloc(n));
+#endif
+    return ph_alloc((cx_ph*)cx_ph_cur, n);
+}
+
+/* Frees or grows `p` if it's a heap's block, or in a plugin library its host's, giving 1; 0 for
+ * a block of the program's own. */
+static inline int ph_free_any(void* p, cx_usize n) {
+    if (__builtin_expect(ph_owns(p), 0)) {
+        ph_free(ph_of(p), p, n);
+        return 1;
+    }
+#ifdef CX_PLUGIN
+    if (__builtin_expect(host_owns(p), 0)) {
+        cx_host_free(p, n);
+        return 1;
+    }
+#endif
+    return 0;
+}
 
 #ifdef CX_MALLOC
 
@@ -571,7 +673,7 @@ int cx_alloc_report(void) {
 }
 
 void* cx_alloc(cx_usize size) {
-    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_alloc((cx_ph*)cx_ph_cur, size);
+    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(size);
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
     if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
@@ -592,6 +694,9 @@ void* cx_alloc(cx_usize size) {
 void* cx_realloc(void* p, cx_usize old, cx_usize size) {
     if (!p) return cx_alloc(size);
     if (ph_owns(p)) return ph_realloc(ph_of(p), p, old, size, old);
+#ifdef CX_PLUGIN
+    if (host_owns(p)) return host_got(cx_host_realloc(p, old, size, old));
+#endif
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
     if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
@@ -609,15 +714,15 @@ void* cx_realloc(void* p, cx_usize old, cx_usize size) {
 /* realloc decides what it copies. */
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize size, cx_usize keep) {
     if (p && ph_owns(p)) return ph_realloc(ph_of(p), p, old, size, keep);
+#ifdef CX_PLUGIN
+    if (p && host_owns(p)) return host_got(cx_host_realloc(p, old, size, keep));
+#endif
     return cx_realloc(p, old, size);
 }
 
 void cx_free(void* p, cx_usize size) {
     if (!p) return;
-    if (ph_owns(p)) {
-        ph_free(ph_of(p), p, size);
-        return;
-    }
+    if (ph_free_any(p, size)) return;
     block_head* h = head_of(p, size);
     h->state = FREED;
     __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
@@ -1666,16 +1771,13 @@ static inline void* own_alloc(cx_usize n) {
 }
 
 void* cx_alloc(cx_usize n) {
-    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_alloc((cx_ph*)cx_ph_cur, n);
+    if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(n);
     return own_alloc(n);
 }
 
 void cx_free(void* p, cx_usize n) {
     if (!p) return;
-    if (__builtin_expect(ph_owns(p), 0)) {
-        ph_free(ph_of(p), p, n);
-        return;
-    }
+    if (ph_free_any(p, n)) return;
     if (n <= SMALL_MAX) {
         unsigned c = small_class(n);
         heap* h = &tls;
@@ -1693,6 +1795,9 @@ void* cx_realloc(void* p, cx_usize old, cx_usize n) { return cx_realloc_keep(p, 
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_alloc(n);
     if (__builtin_expect(ph_owns(p), 0)) return ph_realloc(ph_of(p), p, old, n, keep);
+#ifdef CX_PLUGIN
+    if (__builtin_expect(host_owns(p), 0)) return host_got(cx_host_realloc(p, old, n, keep));
+#endif
     /* A block of the same size class already fits. */
     if (old <= SMALL_MAX && n <= SMALL_MAX) {
         if (small_class(old) == small_class(n)) return p;

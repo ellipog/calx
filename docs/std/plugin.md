@@ -5,7 +5,7 @@ description: Run a plugin's code in a heap of its own, with a budget of ticks, s
 
 # `std.plugin`
 
-A plugin's call runs in a heap of its own. While it runs, every allocation on its thread comes from that heap. When it panics, the panic comes back as an error, as [`isolate`](panic.md#catching-a-panic) gives it, and the heap is reset: every block the call made is freed at once, without dropping a value, so nothing it left half changed is read or freed again. The program and its other threads go on (CLX-74). Code built with `--fuel` also counts ticks, so a call that loops or recurses for good runs out of its budget and stops the same way (CLX-6).
+A plugin's call runs in a heap of its own. While it runs, every allocation on its thread comes from that heap. When it panics, the panic comes back as an error, as [`isolate`](panic.md#catching-a-panic) gives it, and the heap is reset: every block the call made is freed at once, without dropping a value, so nothing it left half changed is read or freed again. The program and its other threads go on (CLX-74). Code built with `--fuel` also counts ticks, so a call that loops or recurses for good runs out of its budget and stops the same way (CLX-6). A [plugin library](#plugin-libraries), which `calx build --plugin` builds, runs the same way inside a call once the program binds it (CLX-623).
 
 ```calx
 import std.plugin.{Heap}
@@ -56,6 +56,7 @@ fn main() {
 | `inst.stopped() -> bool`, `inst.used() -> usize` | Whether a call stopped it, and the bytes its heap's blocks hold |
 | `Stop` | Why a call gave no result: `Panicked(Panic)`, `OutOfFuel(Panic)`, or `Stopped`, for an instance that had stopped already. It shows as `panicked: MESSAGE`, `out of fuel: MESSAGE` or `stopped` |
 | `memory() -> (usize, usize)` | The bytes all plugin heaps have taken from the system, and how many heaps there are |
+| `unsafe { bind(lib) } ! String` | Gives the plugin library `lib`, a `CLibrary`, this program's runtime, before its `calx_init` ([below](#plugin-libraries)) |
 
 Dropping a `Heap` or an `Instance` frees its heap and gives its range back. `f` and `init` are closures that only read what they capture, with no `unsafe`, or functions ([below](#what-it-refuses)).
 
@@ -152,7 +153,7 @@ fn main() {
 - Code inside the call can't catch `<budget>`: an `isolate` inside it doesn't, so the call's own catch always gets it.
 - A `for` over a range, a list or an array, with no `break`, `continue`, `return`, `fail` or `try` in it, is charged all its turns as it starts, which keeps the loop as fast as it is without `--fuel`. It runs out at the same count as one tick a turn would, only before its first turn rather than during the last.
 - The runtime's C, such as its allocator, counts no ticks of its own, however long a call into it runs.
-- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`, and `--fuel` isn't supported with the library modes (`--lib`, `--staticlib`, `--cdylib`, `--plugin`) yet.
+- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`. A plugin library is always built with it; `--lib`, `--staticlib` and `--cdylib` don't take it.
 
 ### The stack
 
@@ -169,6 +170,83 @@ Release builds on x86-64 Linux:
 | `fib(36)`, a tick and a stack check in each of its 48 million calls | 27 ms | 50 ms |
 
 A tick is a decrement and a branch on a thread-local counter, which costs little next to a loop's own work. A `for` loop that would tick each turn instead couldn't be turned into vector instructions, which is why such a loop is charged as it starts. A function's tick and stack check cost about half a nanosecond a call, which shows in a tiny function called millions of times.
+
+A [plugin library](#plugin-libraries) always ticks. In a shared library, each function also looks up where its thread's counter is as it starts, which costs more in calls than in loops. The same code built with `--cdylib`, which doesn't tick, and with `--plugin`, called inside `Heap.run` by a program that bound it:
+
+| Loop | `--cdylib` | `--plugin` |
+| --- | --- | --- |
+| Collatz steps for 1 to 3 000 000, a `while` loop that ticks each turn | 321 ms | 409 ms |
+| `fib(36)` | 25 ms | 60 ms |
+
+## Plugin libraries
+
+A library [`calx build --plugin`](../reference/embedding.md#standalone-plugins-plugin) built is built with `--fuel`, and has a runtime of its own. `bind` gives it this program's, through the `bind` in the descriptor its `calx_plugin_info` gives, before the library's `calx_init`. Then a call into it made inside `Heap.run` or an `Instance`'s call runs as the program's own code would there:
+
+- Its ticks come off the call's fuel, so `fuel` limits it, and a loop in it that never ends runs out. An `isolate` in the library can't catch that.
+- Its functions check the call's stack, so its recursion stops at `<stack>`.
+- What it allocates is in the call's heap, so the heap's limit holds, and a reset frees it.
+- When it panics or runs out of fuel, the call gives `Stop`, with the library's trace and context, then the program's, and the library goes on.
+
+```calx
+// plugin: spin.calx
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{args}
+import std.plugin.{Heap, Stop, bind}
+
+// The call into C, which needs `unsafe`, so a plugin's call makes it through a function.
+fn call(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn main() {
+    let lib = unsafe { CLibrary.open(args()[0].copy())! }
+    unsafe { bind(lib)! }
+    let start = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let sum = unsafe { lib.symbol("sum").to_fn<extern "C" fn(i64) -> i64>() }
+    let spin = unsafe { lib.symbol("spin").to_fn<extern "C" fn(i64) -> i64>() }
+    unsafe { start() }
+    let h = Heap.new()
+    println("{h.run(|| call(sum, 1000), fuel: 2000)!}")    // out: 499500
+    if let err(Stop.OutOfFuel(p)) = h.run(|| call(spin, 0), fuel: 50000) {
+        println(p.message)    // out: the code ran past its budget of 50000 ticks
+    }
+    println("{h.used()} bytes left")    // out: 0 bytes left
+}
+
+// file: spin.calx
+@export_c
+fn sum(n: i64) -> i64 {
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        total += i
+        i += 1
+    }
+    return total
+}
+
+@export_c(on_panic: -1)
+fn spin(n: i64) -> i64 {
+    var names = List<String>()
+    var i = n
+    loop {
+        i += 1
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+```
+
+The test suite builds `spin.calx` with `calx build --plugin` and passes its path as the program's first argument.
+
+- `bind` fails for a library that isn't a Calx plugin, one a calx from before CLX-623 built, which has no `bind`, and one that's started already.
+- Outside the program's plugin calls and `isolate`, the library runs on its own heap, and a panic in it stops it until it's started again, as it would [unbound](../reference/embedding.md#panics). It still counts its ticks against the thread's fuel.
+- A function of the program's that the library calls back, through an SDK module, mustn't panic out of that call, since the jump would go past the library's frames without putting its state back. Catch it inside the callback with `isolate`.
+- What the library does on threads of its own isn't part of any call. Inside a call it can't start one, as the program's code can't.
+- A host that isn't Calx can bind the library to a `calx_host` table of its own, [declared in the plugin's header](../reference/embedding.md#binding-a-plugin-to-its-host), to give its calls a budget.
 
 ## What it refuses
 
@@ -219,6 +297,9 @@ The compiler writes each instance of `Heap.run`, `Instance.start` and `Instance.
 | `cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what)` | Its bytes in use (0), blocks in use (1), bytes taken from the system (2), most bytes in use at once (3), and limit (4) |
 | `cx_usize cx_plugin_memory(cx_u32 what)` | The bytes every heap has taken from the system (0), and how many heaps there are (1) |
 | `void cx_fuel_set(cx_i64 fuel)`, `cx_i64 cx_fuel_left(void)` | Give this thread `fuel` ticks, or no limit for a negative `fuel`, and read what's left, or -1 for no limit |
+| `cx_i32 cx_plugin_bind(const void* descriptor)` | Binds the plugin library whose `calx_plugin_info` gave `descriptor` to this runtime: 0 when it's bound, 1 for a descriptor of another version, 2 for a library without `bind`, and 3 when the library refused, as one already started |
+
+A bound plugin library calls the program's runtime through a table of its functions, which each of its `@export_c` calls uses as it starts and ends. Its own `cx_fuel` and `cx_stack_floor` take the thread's for the call, so its ticks cost what they do in the program, and what it spent comes off the thread's as it returns. Inside a plugin heap, its allocations are the program's, in the heap, and it frees a block in the program's heaps there. A panic in it comes back to a point the call marks with `setjmp` as it starts, where the library's state is put back; the program copies the panic's text, and `longjmp`s to its own point, past the library's C frame. No thread-local variable crosses between the two, so it works the same for a `.so`, a `.dylib` and a Windows DLL.
 
 ## In other languages
 

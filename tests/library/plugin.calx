@@ -1,7 +1,8 @@
 // CLX-620: `--plugin` builds standalone C-ABI shared libraries with `--safe-only` by default,
 // blessed SDK ABI glue modules (via `--allow-unsafe-module` and `calx.toml`), `--allow-unsafe`
 // opt-in, and the exported `calx_plugin_info` descriptor (`trusted_required`, `abi_version`,
-// `calx_version`, `name`, `version`, and exported symbol table).
+// `calx_version`, `name`, `version`, and exported symbol table), and since CLX-623 `fuel`, which
+// `--plugin` always sets, and the `bind` a host gives its runtime through.
 // mode: once
 // file: main.calx
 import std.c.{CLibrary}
@@ -56,6 +57,8 @@ fn inspect_from_calx(path: String) -> String {
     var abi_version: u32 = 0
     var struct_size: u32 = 0
     var trusted = false
+    var fuel = false
+    var bind = false
     var calx_ver = String()
     var name = String()
     var ver = String()
@@ -68,6 +71,8 @@ fn inspect_from_calx(path: String) -> String {
         abi_version = info.cast<u32>().read()
         struct_size = info.add(4).cast<u32>().read()
         trusted = info.add(8).read() != 0
+        fuel = info.add(9).read() != 0
+        bind = not info.add(56).cast<*const u8>().read().is_null()
         calx_ver = cstr(info.add(16).cast<*const u8>().read())
         name = cstr(info.add(24).cast<*const u8>().read())
         ver = cstr(info.add(32).cast<*const u8>().read())
@@ -86,7 +91,7 @@ fn inspect_from_calx(path: String) -> String {
         lib.close()
     }
     let joined = sym_names.join(",")
-    return "abi={abi_version} size={struct_size} trusted={trusted} ver_ok={not calx_ver.is_empty()} name={name} pver={ver} syms={sym_count}:{joined} match={all_addrs_match}"
+    return "abi={abi_version} size={struct_size} trusted={trusted} fuel={fuel} bind={bind} ver_ok={not calx_ver.is_empty()} name={name} pver={ver} syms={sym_count}:{joined} match={all_addrs_match}"
 }
 
 fn main() {
@@ -192,16 +197,16 @@ fn main() {
         ], dir.copy()))
     }
     // out: debug safe hdr: true true
-    // out: debug safe calx: abi=1 size=56 trusted=false ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
-    // out: debug sdk calx: abi=1 size=56 trusted=false ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
-    // out: debug pkg calx: abi=1 size=56 trusted=false ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
-    // out: debug trusted calx: abi=1 size=56 trusted=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: debug safe calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: debug sdk calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: debug pkg calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: debug trusted calx: abi=1 size=64 trusted=true fuel=true bind=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
     // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
     // out: release safe hdr: true true
-    // out: release safe calx: abi=1 size=56 trusted=false ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
-    // out: release sdk calx: abi=1 size=56 trusted=false ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
-    // out: release pkg calx: abi=1 size=56 trusted=false ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
-    // out: release trusted calx: abi=1 size=56 trusted=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: release safe calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: release sdk calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: release pkg calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: release trusted calx: abi=1 size=64 trusted=true fuel=true bind=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
     // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
 }
 

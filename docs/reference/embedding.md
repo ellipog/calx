@@ -12,7 +12,7 @@ calx build --staticlib core.calx                 # core.lib and core.h, or libco
 calx build --staticlib --release core.calx -o out/libcore.a
 calx check --staticlib core.calx
 calx build --cdylib core.calx                    # core.dll + core.lib, libcore.so, or libcore.dylib, plus core.h
-calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and myplugin.h (--safe-only by default)
+calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and myplugin.h (--safe-only and --fuel by default)
 calx build --plugin --allow-unsafe myplugin.calx # permits unsafe/extern and stamps trusted_required = true
 ```
 
@@ -374,8 +374,9 @@ fn plugin_score(bonus: i32) -> i32 {
 
 - **`--safe-only` is on by default.** A `--plugin` build forbids `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern` declarations, raw pointer types (`*T`, `*const T`), and `extern "C" fn` / `unsafe fn` types outside `std` and explicitly blessed SDK ABI glue modules.
 - **Blessing SDK ABI glue modules.** Pass `--allow-unsafe-module MOD` (repeatable; matches `MOD` and `MOD.*`) or list modules in the main package's `calx.toml` under `[package]` as `allow_unsafe_modules = ["sdk.abi"]`. Code in `std` and blessed modules can use `unsafe` and `extern` without setting `trusted_required`.
+- **`--fuel` is on by default.** A plugin counts a tick at each turn of a loop and each function it enters, and checks its stack, as a program built with [`--fuel`](command.md#options) does. Bound to a host ([below](#binding-a-plugin-to-its-host)), its calls count against the host's budget. Unbound, it has no budget, so the ticks only cost time.
 - **Trusted plugins (`--allow-unsafe`).** Passing `--allow-unsafe` with `--plugin` lifts the `--safe-only` restriction so the plugin's own code can use `unsafe` and `extern`. If any non-`std`, non-blessed module uses `unsafe`, `extern`, or raw pointer types, the compiler stamps `trusted_required = true` into the binary's descriptor.
-- **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, and look up exported `@export_c` symbols:
+- **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, see that it counts ticks (`fuel`), and look up exported `@export_c` symbols. `bind`, after `symbols`, is there when `struct_size` covers it, in plugins a calx with CLX-623 built:
 
 ```c
 #define CALX_PLUGIN_ABI_VERSION 1u
@@ -389,16 +390,59 @@ typedef struct calx_plugin_descriptor {
     uint32_t abi_version;
     uint32_t struct_size;
     bool trusted_required;
-    uint8_t reserved[7];
+    bool fuel;
+    uint8_t reserved[6];
     const char* calx_version;
     const char* name;
     const char* version;
     size_t symbol_count;
     const calx_plugin_symbol* symbols;
+    int32_t (*bind)(const calx_host* host);
 } calx_plugin_descriptor;
 
 const calx_plugin_descriptor* calx_plugin_info(void);
 ```
+
+### Binding a plugin to its host
+
+A plugin has a runtime of its own, so on its own its ticks, its stack check, its allocations and its panics are its own. A thread-local variable can't cross a shared library's boundary, and a Windows DLL can't import one from the program at all, so the host gives the plugin its runtime as a table of functions instead, through `bind`, before `calx_init()` (CLX-623). A Calx host calls std.plugin's [`bind`](../std/plugin.md#plugin-libraries), which gives its own runtime's table, so a call into the plugin inside its `Heap.run` or `Instance` call counts against the call's fuel, checks its stack, allocates in its heap, and gives its panic to the call as `Stop`, while the plugin goes on. `bind` gives 1 when it bound the plugin, or 0 when the table is of a version it can't use, or the plugin is running; `bind(NULL)` unbinds it.
+
+A host in another language can give a table of its own, which the plugin's header declares:
+
+```c
+#define CALX_HOST_ABI_VERSION 1u
+
+typedef struct calx_host_call {
+    int64_t fuel;          /* the ticks the thread has left, INT64_MAX for no budget */
+    int64_t fuel_given;    /* the budget they're from, for the panic's message, or -1 */
+    uintptr_t stack_floor; /* no Calx function starts below this address, or 0 */
+    uintptr_t heap_lo;     /* the host's plugin heaps are the heap_span bytes from heap_lo */
+    size_t heap_span;
+    size_t heap_limit;     /* the bytes the heap holds at most */
+    bool heap;             /* the call is in a heap of the host's: allocate with heap_alloc */
+    bool catching;         /* take_panic takes a panic */
+} calx_host_call;
+
+typedef struct calx_host {
+    uint32_t abi_version; /* CALX_HOST_ABI_VERSION */
+    uint32_t struct_size; /* sizeof(calx_host) */
+    void (*enter)(calx_host_call* call);
+    void (*spend)(int64_t ticks);
+    void* (*heap_alloc)(size_t n);
+    void (*heap_free)(void* p, size_t n);
+    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);
+    bool (*take_panic)(const calx_host_panic* panic);
+    void (*raise)(void);
+} calx_host;
+```
+
+- Each `@export_c` call calls `enter` as it starts, and the plugin's own counter and stack floor take what it gives for the call. As it returns, it gives what it spent to `spend`. A call that runs out panics at `<budget>`, as `the code ran past its budget of N ticks`, with `fuel_given` as N, and an `isolate` in the plugin can't catch it.
+- With `heap` set, the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. Without it, they're never called, and can be NULL.
+- With `catching` set, a panic in the call comes back to the call's start, where the plugin's state is put back, and goes to `take_panic`, a `calx_host_panic` with its message, location, trace and context, valid during the call. When `take_panic` gives true, the plugin calls `raise`, which mustn't return: Calx's own jumps to the host's point with `longjmp`, past the plugin's C frame for the call, and the plugin goes on. When it gives false, or without `catching`, the call returns its `on_panic` value and the plugin stops, as an unbound one does.
+
+A function of the host's that the plugin calls back, as an SDK module's `extern "C" fn` can, mustn't panic out of that call, since the jump would go past the plugin's frames without putting its state back. A Calx host catches it inside the callback, with `isolate`.
+
+A C host that only gives budgets fills in `enter` and `spend`, gives `take_panic` that returns false, and leaves the rest NULL. The test suite's [`tests/plugin/bind.calx`](../../tests/plugin/bind.calx) has such a host, and a Calx one.
 
 ## How it's built
 

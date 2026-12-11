@@ -1,0 +1,498 @@
+// CLX-623: a library `calx build --plugin` built counts ticks (`--plugin` implies `--fuel`), and
+// std.plugin's `bind` gives it its host's runtime. A Calx host opens it with std.c's `CLibrary`,
+// binds it and calls it inside `Heap.run` and `Instance` calls: each call is charged its ticks
+// exactly, a runaway loop runs out of the call's fuel, deep recursion reaches the call's stack
+// floor, and a panic or a full heap comes back as `Stop`, with the heap reset, while the host and
+// the library go on. Outside the host's calls a panic stops the library as before, and it starts
+// again. The library is shut down and unloaded with nothing leaked, in debug and release builds.
+// A C host binds a `calx_host` table of its own, from the generated header, to give the library a
+// budget.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn fails_with(exe: String, args: List<String>, dir: String, text: str) -> bool {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => return not o.status.success() and o.error_text().contains(text),
+        err(_) => return false,
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let ext = match os() {
+        "windows" => ".dll",
+        "macos" => ".dylib",
+        _ => ".so",
+    }
+    let exe = if windows { ".exe" } else { "" }
+
+    // `--fuel` is what `--plugin` builds with anyway, and is refused for the other library kinds.
+    let given = run(calx.copy(), ["check", "--plugin", "--fuel", "fuel_plugin.calx"], dir.copy())
+    let cdylib = fails_with(calx.copy(), ["check", "--cdylib", "--fuel", "fuel_plugin.calx"], dir.copy(), "build the library with `--plugin`")
+    let wasm = fails_with(calx.copy(), ["build", "--plugin", "--target", "wasm32", "fuel_plugin.calx"], dir.copy(), "leave out `--plugin`")
+    println("options: {given.is_empty()} {cdylib} {wasm}")
+    // out: options: true true true
+    let c = run(calx.copy(), ["emit-c", "--plugin", "fuel_plugin.calx"], dir.copy())
+    println("ticks: {c.contains("CX_FUEL_ENTER();")} {c.contains("CX_FUEL_TICK();")}")
+    // out: ticks: true true
+
+    for mode in ["debug", "release"] {
+        var common: List<String> = ["build"]
+        if mode == "release" {
+            common.push("--release")
+        }
+        let plugin = "out/{mode}/fuel_plugin{ext}"
+        var p = common.copy()
+        p.extend(["--plugin", "fuel_plugin.calx", "-o", plugin.copy()])
+        let built = run(calx.copy(), p, dir.copy())
+        if not built.is_empty() {
+            println("{mode} plugin: {built}")
+            continue
+        }
+        let host = "out/{mode}/host{exe}"
+        var h = common.copy()
+        h.extend(["host.calx", "-o", host.copy()])
+        let host_built = run(calx.copy(), h, dir.copy())
+        if not host_built.is_empty() {
+            println("{mode} host: {host_built}")
+            continue
+        }
+        println("{mode}:")
+        println(run(join(dir.copy(), host), [join(dir.copy(), plugin.copy())], dir.copy()))
+
+        let c_host = "out/{mode}/c_host{exe}"
+        var cc: List<String> = ["c_host.c", "-I", "out/{mode}", "-o", c_host.copy()]
+        if os() == "linux" {
+            cc.push("-ldl")
+        }
+        let compiled = run(clang.copy(), cc, dir.copy())
+        if not compiled.is_empty() {
+            println("{mode} C host: {compiled}")
+            continue
+        }
+        println(run(join(dir.copy(), c_host), [join(dir.copy(), plugin)], dir.copy()))
+    }
+    // out: debug:
+    // out: work: 4950, 101 ticks
+    // out: least fuel: 101
+    // out: spin 0: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: spin 1: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: spin 2: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: still running: 45
+    // out: recurse: panicked at <stack>: the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack
+    // out: recurse trace: true
+    // out: boom: index 5 is out of bounds for length 2, in the plugin: true
+    // out: heap after panics: 0 bytes
+    // out: sneaky: out of fuel: the code ran past its budget of 3000 ticks
+    // out: caught: -9
+    // out: context: entity 5 | host frame
+    // out: isolate: index 3 is out of bounds for length 2
+    // out: nested: 4950 -1
+    // out: strings: 1000, in the host's heap: true, 0 bytes left
+    // out: full: the plugin's heap is full: it holds 1 MiB
+    // out: full: the plugin's heap is full: it holds 1 MiB
+    // out: small after: 10, 0 bytes left
+    // out: instance: 0 1
+    // out: instance boom: index 3 is out of bounds for length 2
+    // out: instance stopped: true 0
+    // out: rebind: it refused, as it's started already; bind it before its `calx_init`
+    // out: not a plugin: it isn't a Calx plugin: it has no `calx_plugin_info`
+    // out: outside: -1 true
+    // out: after it stopped: 0
+    // out: shutdown: 101
+    // out: started again: 45
+    // out: shutdown: 0
+    // out: unloaded: (0, 0)
+    // out: C host: bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101
+    // out: release:
+    // out: work: 4950, 101 ticks
+    // out: least fuel: 101
+    // out: spin 0: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: spin 1: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: spin 2: out of fuel: the code ran past its budget of 50000 ticks, 0 bytes left
+    // out: still running: 45
+    // out: recurse: panicked at <stack>: the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack
+    // out: recurse trace: true
+    // out: boom: index 5 is out of bounds for length 2, in the plugin: true
+    // out: heap after panics: 0 bytes
+    // out: sneaky: out of fuel: the code ran past its budget of 3000 ticks
+    // out: caught: -9
+    // out: context: entity 5 | host frame
+    // out: isolate: index 3 is out of bounds for length 2
+    // out: nested: 4950 -1
+    // out: strings: 1000, in the host's heap: true, 0 bytes left
+    // out: full: the plugin's heap is full: it holds 1 MiB
+    // out: full: the plugin's heap is full: it holds 1 MiB
+    // out: small after: 10, 0 bytes left
+    // out: instance: 0 1
+    // out: instance boom: index 3 is out of bounds for length 2
+    // out: instance stopped: true 0
+    // out: rebind: it refused, as it's started already; bind it before its `calx_init`
+    // out: not a plugin: it isn't a Calx plugin: it has no `calx_plugin_info`
+    // out: outside: -1 true
+    // out: after it stopped: 0
+    // out: shutdown: 101
+    // out: started again: 45
+    // out: shutdown: 0
+    // out: unloaded: (0, 0)
+    // out: C host: bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101
+}
+
+// file: fuel_plugin.calx
+import std.panic.{isolate, pop_context, push_context_values}
+
+/// The sum of 0 to `n` - 1, a tick a turn, and one for the call.
+@export_c
+fn work(n: i64) -> i64 {
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        total += i
+        i += 1
+    }
+    return total
+}
+
+/// A loop that never ends, allocating as it goes.
+@export_c(on_panic: -1)
+fn spin(n: i64) -> i64 {
+    var names = List<String>()
+    var i = n
+    loop {
+        i += 1
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+
+fn deep(n: i64) -> i64 {
+    var junk = List<i64>()
+    junk.push(n)
+    return deep(n + 1) + junk[0]
+}
+
+/// Recursion that never ends.
+@export_c(on_panic: -1)
+fn recurse(n: i64) -> i64 {
+    return deep(n)
+}
+
+@export_c(on_panic: -1)
+fn boom(n: i64) -> i64 {
+    let xs: List<i64> = [1, 2]
+    return xs[usize.wrap(n)]
+}
+
+fn forever() -> i64 {
+    var i: i64 = 0
+    loop {
+        i += 1
+        if i < 0 {
+            return i
+        }
+    }
+}
+
+/// An `isolate` in the plugin doesn't catch the host's budget running out.
+@export_c(on_panic: -1)
+fn sneaky(n: i64) -> i64 {
+    match isolate(forever) {
+        ok(v) => return v + n,
+        err(_) => return -7,
+    }
+}
+
+/// But it catches the plugin's own panics.
+@export_c(on_panic: -1)
+fn caught(n: i64) -> i64 {
+    match isolate(|| boom(n)) {
+        ok(v) => return v,
+        err(_) => return -9,
+    }
+}
+
+@export_c(on_panic: -1)
+fn with_context(n: i64) -> i64 {
+    push_context_values("entity", [n])
+    let v = boom(n)
+    pop_context()
+    return v
+}
+
+@export_c(on_panic: -1)
+fn strings(n: i64) -> i64 {
+    var xs = List<String>()
+    for i in 0..n {
+        xs.push("string number {i}")
+    }
+    return i64.wrap(xs.len())
+}
+
+// file: host.calx
+import std.c.{CLibrary}
+import std.env.{args, os}
+import std.panic.{isolate, pop_context, push_context}
+import std.plugin.{Heap, Instance, Stop, bind, memory}
+
+extern "C" {
+    fn cx_fuel_left() -> i64
+}
+
+@export_c
+fn quiet(ctx: *u8, p: *const u8) {
+    _ = unsafe { ctx.is_null() and p.is_null() }
+}
+
+// What a plugin call needs, and can't do itself: the call into C.
+fn call(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn left() -> i64 {
+    return unsafe { cx_fuel_left() }
+}
+
+fn why(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => p.message.copy(),
+        Stop.OutOfFuel(p) => "out of fuel: {p.message}",
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+struct Count {
+    n: i64
+}
+
+fn bump(s: mut Count, f: extern "C" fn(i64) -> i64) -> i64 {
+    s.n += 1
+    return call(f, s.n)
+}
+
+fn find(lib: CLibrary, name: String) -> extern "C" fn(i64) -> i64 {
+    return unsafe { lib.symbol(name).to_fn<extern "C" fn(i64) -> i64>() }
+}
+
+// Calls inside the host's plugin calls, with their heaps dropped at the end.
+fn inside(lib: CLibrary) {
+    let work = find(lib, "work")
+    let spin = find(lib, "spin")
+    let recurse = find(lib, "recurse")
+    let boom = find(lib, "boom")
+    let h = Heap.new()
+    let (sum, ticks) = h.run(|| {
+        let before = left()
+        let v = call(work, 100)
+        (v, before - left())
+    }, fuel: 100000)!
+    println("work: {sum}, {ticks} ticks")
+    for fuel in 95i64..110 {
+        if let ok(_) = h.run(|| call(work, 100), fuel: fuel) {
+            println("least fuel: {fuel}")
+            break
+        }
+    }
+    for round in 0..3 {
+        if let err(e) = h.run(|| call(spin, 0), fuel: 50000) {
+            println("spin {round}: {why(e)}, {h.used()} bytes left")
+        }
+    }
+    println("still running: {h.run(|| call(work, 10))!}")
+    if let err(Stop.Panicked(p)) = h.run(|| call(recurse, 0)) {
+        println("recurse: panicked at {p.location}: {p.message}")
+        println("recurse trace: {p.trace.contains("fuel_plugin.deep(fuel_plugin.calx:")}")
+    }
+    if let err(Stop.Panicked(p)) = h.run(|| call(boom, 5)) {
+        println("boom: {p.message}, in the plugin: {p.location.starts_with("fuel_plugin.calx:")}")
+    }
+    println("heap after panics: {h.used()} bytes")
+    let sneaky = find(lib, "sneaky")
+    let caught = find(lib, "caught")
+    let with_context = find(lib, "with_context")
+    if let err(e) = h.run(|| call(sneaky, 1), fuel: 3000) {
+        println("sneaky: {why(e)}")
+    }
+    println("caught: {h.run(|| call(caught, 5))!}")
+    push_context("host frame")
+    if let err(Stop.Panicked(p)) = h.run(|| call(with_context, 5)) {
+        var lines = List<String>()
+        for frame in p.context {
+            lines.push("{frame}")
+        }
+        println("context: {lines.join(" | ")}")
+    }
+    pop_context()
+    if let err(p) = isolate(|| call(boom, 3)) {
+        println("isolate: {p.message}")
+    }
+    let nested = h.run(|| {
+        let inner = Heap.new()
+        let a = match inner.run(|| call(work, 100), fuel: 1000) {
+            ok(v) => v,
+            err(_) => -1,
+        }
+        let b = match inner.run(|| call(work, 100), fuel: 1000) {
+            ok(v) => v,
+            err(_) => -1,
+        }
+        "{a} {b}"
+    }, fuel: 150)!
+    println("nested: {nested}")
+    let strings = find(lib, "strings")
+    let fresh = Heap.new()
+    let made = fresh.run(|| call(strings, 1000))!
+    println("strings: {made}, in the host's heap: {fresh.peak() > 20000}, {fresh.used()} bytes left")
+    let small = Heap.new(limit: 1 << 20)
+    for _ in 0..2 {
+        if let err(e) = small.run(|| call(strings, 1000000)) {
+            println("full: {why(e)}")
+        }
+    }
+    println("small after: {small.run(|| call(strings, 10))!}, {small.used()} bytes left")
+    var inst = Instance.start(|| Count { n: 0 }, fuel: 1000)!
+    let first = inst.call(work, bump)!
+    let second = inst.call(work, bump)!
+    println("instance: {first} {second}")
+    if let err(e) = inst.call(boom, bump) {
+        println("instance boom: {why(e)}")
+    }
+    println("instance stopped: {inst.stopped()} {inst.used()}")
+}
+
+fn main() {
+    let path = args()[0].copy()
+    let lib = unsafe { CLibrary.open(path)! }
+    unsafe { bind(lib)! }
+    let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let on_panic = unsafe { lib.symbol("calx_on_panic").to_fn<extern "C" fn(extern "C" fn(*u8, *const u8), *u8)>() }
+    let panicked = unsafe { lib.symbol("calx_panicked").to_fn<extern "C" fn() -> *const u8>() }
+    unsafe {
+        var dummy = List<u8>()
+        on_panic(quiet, dummy.as_mut_ptr())
+        init()
+    }
+    inside(lib)
+    if let err(e) = unsafe { bind(lib) } {
+        println("rebind: {e}")
+    }
+    let libc_name = match os() {
+        "windows" => "ucrtbase.dll",
+        "macos" => "libSystem.dylib",
+        _ => "libc.so.6",
+    }
+    let libc = unsafe { CLibrary.open(libc_name)! }
+    if let err(e) = unsafe { bind(libc) } {
+        println("not a plugin: {e}")
+    }
+    unsafe { libc.close() }
+    // Outside the host's calls, a panic stops the library, as a C host's would.
+    let boom = find(lib, "boom")
+    let work = find(lib, "work")
+    println("outside: {call(boom, 9)} {not unsafe { panicked().is_null() }}")
+    println("after it stopped: {call(work, 10)}")
+    println("shutdown: {unsafe { shutdown() }}")
+    unsafe { init() }
+    println("started again: {call(work, 10)}")
+    println("shutdown: {unsafe { shutdown() }}")
+    unsafe { lib.close() }
+    println("unloaded: {memory()}")
+}
+
+// file: c_host.c
+#include <stdio.h>
+#include <stdint.h>
+#include "fuel_plugin.h"
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE dl_handle;
+static dl_handle dl_open(const char* p) { return LoadLibraryA(p); }
+static void* dl_sym(dl_handle h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void dl_close(dl_handle h) { FreeLibrary(h); }
+#else
+#include <dlfcn.h>
+typedef void* dl_handle;
+static dl_handle dl_open(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* dl_sym(dl_handle h, const char* n) { return dlsym(h, n); }
+static void dl_close(dl_handle h) { dlclose(h); }
+#endif
+
+/* The budget each call into the plugin gets, and what's left of it. */
+static int64_t budget, left;
+
+static void enter(calx_host_call* c) {
+    c->fuel = left;
+    c->fuel_given = budget;
+    c->stack_floor = 0;
+    c->heap_lo = 0;
+    c->heap_span = 0;
+    c->heap_limit = 0;
+    c->heap = false;
+    c->catching = false;
+}
+
+static void spend(int64_t ticks) { left -= ticks; }
+
+static bool take_panic(const calx_host_panic* p) {
+    (void)p;
+    return false;
+}
+
+static void jump_back(void) {}
+
+static void quiet_hook(void* ctx, const calx_panic* p) {
+    (void)ctx;
+    (void)p;
+}
+
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, take_panic, jump_back};
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    dl_handle h = dl_open(argv[1]);
+    if (!h) return 10;
+    const calx_plugin_descriptor* (*info)(void) = (const calx_plugin_descriptor* (*)(void))dl_sym(h, "calx_plugin_info");
+    const calx_plugin_descriptor* d = info();
+    if (d->struct_size < sizeof(calx_plugin_descriptor) || !d->fuel || !d->bind) return 11;
+    void (*init)(void) = (void (*)(void))dl_sym(h, "calx_init");
+    int (*shut)(void) = (int (*)(void))dl_sym(h, "calx_shutdown");
+    void (*hook)(void (*)(void*, const calx_panic*), void*) =
+        (void (*)(void (*)(void*, const calx_panic*), void*))dl_sym(h, "calx_on_panic");
+    const calx_panic* (*panicked)(void) = (const calx_panic* (*)(void))dl_sym(h, "calx_panicked");
+    int64_t (*work_fn)(int64_t) = (int64_t (*)(int64_t))dl_sym(h, "work");
+    int64_t (*spin_fn)(int64_t) = (int64_t (*)(int64_t))dl_sym(h, "spin");
+    int bound = d->bind(&host);
+    hook(quiet_hook, NULL);
+    init();
+    int refused = !d->bind(&host);
+    budget = left = 1000;
+    int64_t w = work_fn(100);
+    int64_t spent = budget - left;
+    budget = left = 5000;
+    int64_t s = spin_fn(0);
+    const calx_panic* p = panicked();
+    printf("C host: bound=%d refused=%d work=%lld spent=%lld spin=%lld at=%s message=%s", bound, refused, (long long)w,
+           (long long)spent, (long long)s, p ? p->location : "none", p ? p->message : "none");
+    printf(" shutdown=%d\n", shut());
+    dl_close(h);
+    return 0;
+}

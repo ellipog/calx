@@ -22,7 +22,7 @@ Everything in the [reference](README.md#reference) and the [standard library](RE
 - The `calx` command, with cached builds that redo only what changed, and the [VS Code extension](reference/editors.md).
 - Windows and Linux on x64 and Arm64, and macOS on Apple Silicon, each with its own release, its own toolchain, and one command that installs it ([Install Calx](guide/install.md)). On Arm the runtime uses Arm's own instructions where it has fast paths for x86: SHA, AES, CRC32 and PMULL, and NEON for text search, compression and JPEG.
 - **WebAssembly (`--target wasm32`)**: freestanding `.wasm` modules built from the same source as native C-ABI plugins, with 32-bit `usize`, a linear-memory runtime for collections and pure standard library modules (`std.nbt`, `std.json`, `std.toml`, `std.math`, `std.java.math`, `std.hash`, `std.bytes`, `std.random`, `std.zlib`), `@import_module` for host imports, `@export_c` exports, compile-time rejection of OS-only modules, and optional host panic reporting before trapping ([targets](reference/command.md#targets)).
-- **Plugins that fail alone** ([std.plugin](std/plugin.md)): a plugin's call runs in a heap of its own, and a panic stops only that plugin and frees all its memory. In code built with `--fuel`, a call that runs too long is stopped the same way.
+- **Plugins that fail alone** ([std.plugin](std/plugin.md)): a plugin's call runs in a heap of its own, and a panic stops only that plugin and frees all its memory. In code built with `--fuel`, a call that runs too long is stopped the same way, and so is one into a plugin library `--plugin` built, once the program binds it.
 
 ## Later
 

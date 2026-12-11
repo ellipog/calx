@@ -248,6 +248,27 @@ CX_FN(cx_bool, cx_plugin_call_out, (cx_u64 heap, cx_i64 fuel, void (*run)(void*)
 CX_FN(void, cx_fuel_set, (cx_i64 fuel));
 CX_FN(cx_i64, cx_fuel_left, (void));
 __attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
+/* Plugin libraries bound to this program (CLX-623). A library `calx build --plugin` built has a
+ * runtime of its own; `cx_plugin_bind` gives it this one's, through the `bind` of the descriptor
+ * its `calx_plugin_info` gave, so its calls count their ticks from this thread's fuel, check its
+ * stack floor, allocate in its plugin heap and give their panics to its catch (calx_rt.c, "plugins
+ * bound to their host"). 0 when it's bound; 1 for a descriptor whose version this runtime can't
+ * read; 2 for a plugin built without `bind`; 3 when the plugin refused, as one already started. */
+CX_FN(cx_i32, cx_plugin_bind, (const void* descriptor));
+#ifdef CX_PLUGIN
+/* In a plugin library (CLX-623): its `cx_ph_cur` while a call of its host's runs it inside one of
+ * the host's plugin heaps. cx_alloc then takes from the host's allocator, through `cx_host_alloc`,
+ * and cx_free and cx_realloc give a block in the host's heaps, `cx_host_lo` and the `cx_host_span`
+ * bytes after it, back there. A block the heap can't give panics as one full at `cx_host_limit`
+ * bytes. Called in the runtime only. */
+#define CX_PH_HOST ((void*)1)
+extern void* (*cx_host_alloc)(cx_usize n);
+extern void (*cx_host_free)(void* p, cx_usize n);
+extern void* (*cx_host_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
+extern __UINTPTR_TYPE__ cx_host_lo;
+extern cx_usize cx_host_span;
+extern _Thread_local cx_usize cx_host_limit;
+#endif
 /* A function built with `--fuel` checks the stack as it starts too: inside a plugin's call,
  * `cx_stack_floor` is 512 KiB above the end of the thread's stack, and a call below it panics at
  * `<stack>`, in Calx code, so the runtime's C a plugin calls always has room, and a plugin's

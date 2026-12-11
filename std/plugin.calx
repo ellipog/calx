@@ -16,8 +16,13 @@
 /// enters, in code built with `--fuel`. A call that runs out ends as a panic at `<budget>`, which
 /// code inside it can't catch, so a runaway loop or recursion stops. A call with fuel of -1 has no
 /// budget of its own.
+///
+/// A plugin library, which `calx build --plugin` builds, has a runtime of its own. `bind` gives it
+/// this program's, so its calls inside a plugin's call count their ticks against the call's fuel,
+/// allocate in its heap and end it as the program's own code would when they panic (CLX-623).
 module std.plugin
 
+import std.c.{CLibrary}
 import std.panic.{Panic}
 
 extern "C" {
@@ -25,6 +30,7 @@ extern "C" {
     fn cx_plugin_heap_free(heap: u64)
     fn cx_plugin_heap_info(heap: u64, what: u32) -> usize
     fn cx_plugin_memory(what: u32) -> usize
+    fn cx_plugin_bind(descriptor: *const u8) -> i32
 }
 
 /// Why a plugin's call gave no result.
@@ -143,6 +149,29 @@ impl<S> Instance<S> {
 /// `(bytes, heaps)`. A program that frees each heap it made ends with `(0, 0)`.
 pub fn memory() -> (usize, usize) {
     return unsafe { (cx_plugin_memory(0), cx_plugin_memory(1)) }
+}
+
+/// Binds the plugin library `lib`, which `calx build --plugin` built, to this program's runtime,
+/// before the library's `calx_init`. From then on, a call into it made inside `Heap.run` or an
+/// `Instance`'s call counts its ticks against that call's fuel, checks its stack, allocates in its
+/// heap, and when it panics or runs out of fuel, ends the call with `Stop` as the program's own
+/// code would, and the library goes on. Fails, saying why, for a library that isn't a Calx plugin
+/// this runtime can bind, or one that's started already. It's `unsafe`, since it runs the
+/// library's code.
+pub unsafe fn bind(lib: CLibrary) ! String {
+    if not lib.has("calx_plugin_info") {
+        fail "it isn't a Calx plugin: it has no `calx_plugin_info`"
+    }
+    let got = unsafe {
+        let info = lib.symbol("calx_plugin_info").to_fn<extern "C" fn() -> *const u8>()
+        cx_plugin_bind(info())
+    }
+    match got {
+        0 => return,
+        1 => fail "its `calx_plugin_info` is of a version this runtime can't read",
+        2 => fail "it was built by a calx that couldn't bind a plugin to its host; build it again",
+        _ => fail "it refused, as it's started already; bind it before its `calx_init`",
+    }
 }
 
 // Why a call stopped, from the panic it ended with: out of fuel when it's at `<budget>`.
