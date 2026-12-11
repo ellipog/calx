@@ -1,0 +1,147 @@
+# Automatically re-runs `ci` jobs that GitHub cancelled before any hosted runner acquired them
+# (actions/runner-images#15291: ~15 min queue timeout, 0 steps, runner_id 0, annotation
+# "The job was not acquired by Runner of type hosted even after multiple attempts").
+# Real test failures, timed-out jobs that ran steps, manual cancellations, and superseded runs
+# are never retried. No repository code is checked out, so fork pull requests cannot run code here.
+name: rerun-unacquired
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run ID to check
+        required: true
+        type: string
+      dry_run:
+        description: Print the decision without re-running
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: rerun-unacquired-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: rerun unacquired jobs
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      ((github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
+       github.event.workflow_run.run_attempt < 5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Re-run jobs cancelled before runner acquisition
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          EVENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt || '' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          MAX_ATTEMPTS: "5"
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be numeric"; exit 1; }
+
+          api="repos/$GH_REPO/actions"
+          run=$(gh api "$api/runs/$RUN_ID")
+          status=$(jq -r '.status // ""' <<< "$run")
+          conclusion=$(jq -r '.conclusion // ""' <<< "$run")
+          attempt=$(jq -r '.run_attempt // 0' <<< "$run")
+          workflow_id=$(jq -r '.workflow_id // ""' <<< "$run")
+          event=$(jq -r '.event // ""' <<< "$run")
+          head_branch=$(jq -r '.head_branch // ""' <<< "$run")
+          head_repo=$(jq -r '.head_repository.full_name // ""' <<< "$run")
+          head_sha=$(jq -r '.head_sha // ""' <<< "$run")
+          path=$(jq -r '.path // ""' <<< "$run")
+          pr_number=$(jq -r '.pull_requests[0].number // ""' <<< "$run")
+
+          echo "run=$RUN_ID path=$path event=$event repo=$head_repo branch=$head_branch sha=${head_sha:0:7} status=$status conclusion=$conclusion attempt=$attempt"
+
+          if [ "$path" != ".github/workflows/ci.yml" ]; then
+            echo "skip: workflow is $path, not .github/workflows/ci.yml"
+            exit 0
+          fi
+          if [ "$status" != "completed" ]; then
+            echo "skip: run status is $status"
+            exit 0
+          fi
+          if [ "$conclusion" != "failure" ] && [ "$conclusion" != "cancelled" ]; then
+            echo "skip: run conclusion is $conclusion"
+            exit 0
+          fi
+          if [ -z "$head_repo" ]; then
+            echo "skip: head repository no longer exists"
+            exit 0
+          fi
+          if [ -n "$EVENT_ATTEMPT" ] && [ "$attempt" != "$EVENT_ATTEMPT" ]; then
+            echo "skip: run already moved from attempt $EVENT_ATTEMPT to $attempt"
+            exit 0
+          fi
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::warning::run $RUN_ID reached $attempt attempts without acquiring all hosted runners"
+            exit 0
+          fi
+
+          if [ "$event" = "pull_request" ] && [ -n "$pr_number" ]; then
+            pr=$(gh api "repos/$GH_REPO/pulls/$pr_number")
+            pr_state=$(jq -r '.state // ""' <<< "$pr")
+            pr_sha=$(jq -r '.head.sha // ""' <<< "$pr")
+            if [ "$pr_state" != "open" ] || [ "$pr_sha" != "$head_sha" ]; then
+              echo "skip: PR #$pr_number is $pr_state at ${pr_sha:0:7}, not open at ${head_sha:0:7}"
+              exit 0
+            fi
+          fi
+
+          newest=$(gh api -X GET "$api/workflows/$workflow_id/runs" \
+            -f branch="$head_branch" -f event="$event" -F per_page=20 \
+            | jq -r --arg repo "$head_repo" '([.workflow_runs[] | select((.head_repository.full_name // "") == $repo)][0] // empty) | "\(.id) \(.run_attempt) \(.status)"')
+          if [ "$newest" != "$RUN_ID $attempt completed" ]; then
+            echo "skip: newest run for $event@$head_repo:$head_branch is '$newest', not '$RUN_ID $attempt completed'"
+            exit 0
+          fi
+
+          jobs_json=$(gh api --paginate "$api/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -s '[.[].jobs[]]')
+          unacquired=()
+          while IFS=$'\t' read -r job_id job_name job_conclusion runner_id step_count; do
+            [ -n "$job_id" ] || continue
+            if [ "$job_conclusion" = "cancelled" ] && [ "$runner_id" = "0" ] && [ "$step_count" = "0" ]; then
+              notes=$(gh api "repos/$GH_REPO/check-runs/$job_id/annotations?per_page=100" --jq '.[].message // empty')
+              if grep -Fq "was not acquired by Runner" <<< "$notes"; then
+                echo "unacquired: $job_name ($job_id)"
+                unacquired+=("$job_id")
+                continue
+              fi
+            fi
+            if [ "$job_name" = "ci" ] && [ "$job_conclusion" = "failure" ]; then
+              continue
+            fi
+            echo "skip: job '$job_name' ($job_id) ended $job_conclusion (runner_id=$runner_id, steps=$step_count)"
+            exit 0
+          done < <(jq -r '.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | [.id, .name, (.conclusion // ""), (.runner_id // 0), (.steps | length)] | @tsv' <<< "$jobs_json")
+
+          if [ "${#unacquired[@]}" -eq 0 ]; then
+            echo "skip: no job was cancelled before acquiring a hosted runner"
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: would re-run ${#unacquired[@]} unacquired job(s) of run $RUN_ID (attempt $attempt of $MAX_ATTEMPTS)"
+            exit 0
+          fi
+
+          if [ "${#unacquired[@]}" -eq 1 ]; then
+            gh api -X POST "$api/jobs/${unacquired[0]}/rerun"
+          else
+            gh api -X POST "$api/runs/$RUN_ID/rerun-failed-jobs"
+          fi
+          echo "::notice::re-ran ${#unacquired[@]} unacquired job(s) of run $RUN_ID (was attempt $attempt)"
