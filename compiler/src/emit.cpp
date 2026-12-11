@@ -9124,7 +9124,7 @@ std::string c_quote(std::string_view text) {
         else if (c == '\t') s += "\\t";
         else if (c < 0x20 || c >= 0x7f) {
             char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", c);
+            std::snprintf(buf, sizeof buf, "\\%03o", c);
             s += buf;
         } else {
             s += static_cast<char>(c);

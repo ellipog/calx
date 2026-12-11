@@ -120,24 +120,26 @@ fn main() {
         }
         println(run(join(dir.copy(), host_exe), [join(dir.copy(), lib_rel)], dir.copy()))
 
-        // On Linux and macOS, also link directly against -lcore to verify SONAME / install_name.
-        if not windows {
-            let linked_exe = "out/{mode}/host_linked"
-            var lcc: List<String> = ["host_linked.c", "-I", "out/{mode}", "-L", "out/{mode}", "-lcore", "-o", linked_exe.copy()]
+        // Link directly against the shared library to verify SONAME / install_name / Windows .lib.
+        let linked_exe = "out/{mode}/host_linked{if windows { ".exe" } else { "" }}"
+        var lcc: List<String> = ["host_linked.c", "-I", "out/{mode}"]
+        if windows {
+            lcc.push("out/{mode}/core.lib")
+        } else {
+            lcc.extend(["-L", "out/{mode}", "-lcore"])
             if os() == "macos" {
                 lcc.push("-Wl,-rpath,@loader_path")
             } else {
                 lcc.push("-Wl,-rpath,$ORIGIN")
             }
-            let lbuilt = run(clang.copy(), lcc, dir.copy())
-            if not lbuilt.is_empty() {
-                println("linking {mode} C host: {lbuilt}")
-                continue
-            }
-            println(run(join(dir.copy(), linked_exe), [], dir.copy()))
-        } else {
-            println("linked C host: 55 0")
         }
+        lcc.extend(["-o", linked_exe.copy()])
+        let lbuilt = run(clang.copy(), lcc, dir.copy())
+        if not lbuilt.is_empty() {
+            println("linking {mode} C host: {lbuilt}")
+            continue
+        }
+        println(run(join(dir.copy(), linked_exe), [], dir.copy()))
     }
     // out: debug header: true true true true
     // out: debug clib: 42 42 8 true -1 true 12 101 15 0 0

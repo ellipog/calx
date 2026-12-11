@@ -1090,7 +1090,7 @@ std::string clib_stem(const Options& opt) {
     fs::path name = fs::path(opt.output).filename();
     std::string stem = name.stem().string();
     std::string ext = name.extension().string();
-    if ((ext == ".a" || ext == ".so" || ext == ".dylib") && stem.size() > 3 && stem.compare(0, 3, "lib") == 0) {
+    if (!opt.plugin && (ext == ".a" || ext == ".so" || ext == ".dylib") && stem.size() > 3 && stem.compare(0, 3, "lib") == 0) {
         stem = stem.substr(3);
     }
     return stem;
