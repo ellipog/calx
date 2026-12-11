@@ -5,7 +5,7 @@ description: The fixed simulation workload Calx's speed is measured on, how it's
 
 # Tick-loop benchmark
 
-This is the workload behind every Calx-against-Rust number on the site and in the README. It's a small, synthetic simulation modeled on one tick of a Minecraft server: packed block storage, entity physics in doubles, hash maps, and messages between regions of the world. It isn't a server and loads no game data. It's one workload, of one kind, so it says how Calx does on work shaped like this, not on every program.
+This is the workload behind the tick-loop numbers on the site and in the README. It's a small, synthetic simulation modeled on one tick of a Minecraft server: packed block storage, entity physics in doubles, hash maps, and messages between regions of the world. It isn't a server and loads no game data. It's one workload, of one kind, so it says how Calx does on work shaped like this, not on every program.
 
 There are two versions, one in Calx and one in Rust. Both implement exactly the algorithms on this page, and they must print the same checksum, or the run doesn't count. We wrote the Rust version ourselves, in [`bench/rust`](../bench/rust), as idiomatic, safe Rust that follows this page as closely as the Calx version does. If you can make it faster without changing what it computes, please send a pull request: the numbers will change with it.
 
@@ -102,7 +102,7 @@ The Calx and Rust versions must print the same checksum, with any thread count. 
 - **Same algorithms.** The Rust version follows this page as closely as the Calx one does, including a hand-written Java-compatible `HashMap` (Rust's standard map iterates in a different order) and Java's `Random`. Calx's map is its built-in [`JavaHashMap`](reference/java-maps.md) (D105), which keeps the same rules.
 - **Idiomatic, safe Rust.** No `unsafe`, bounds checks left in, `std` threads or a small work-stealing pool equivalent to Calx's runtime, and wrapping arithmetic where Java wraps.
 - **Same optimization level.** Rust: `--release` with `lto = "thin"`, `codegen-units = 1` and `panic = "abort"`. Calx: its release mode, clang `-O3` on the emitted C, `-ffp-contract=off`. (This said `-O2` at first (D89). Rust's `--release` is `opt-level = 3`, so `-O3` is the same level, and `-O2` had held Calx a level below.) Both target `x86-64-v3`, so neither gets wider instructions than the other.
-- **Same toolchain generation.** The clang Calx uses and the LLVM inside rustc are both recorded. If they're far apart, that's noted with the result.
+- **Toolchain versions recorded.** The clang Calx uses and the LLVM inside rustc are both recorded with each run; the current numbers compare Calx on clang 23 (LLVM 23) against rustc 1.91.1 (LLVM 21.1).
 
 ## Precise rules
 

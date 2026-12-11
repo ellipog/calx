@@ -95,7 +95,7 @@ const systems = SUITE_OSES.map((os) => {
 									<div class={`c c-${c.kind}`} data-tip={c.tip} tabindex="0">
 										<span class="vs">vs {OTHERS[i].name}</span>
 										{c.kind === 'none' ? (
-											<span class="t">—</span>
+											<span class="t">-</span>
 										) : (
 											<>
 												<span class="t">{c.text}</span>
@@ -113,7 +113,8 @@ const systems = SUITE_OSES.map((os) => {
 				<div class="suite-foot">
 					<span>
 						{s.system}: median of {s.rounds} runs on an {s.cpu}, single-threaded programs pinned to performance cores. clang{' '}
-						{s.versions.clang}, rustc {s.versions.rustc}, Go {s.versions.go}, Python {s.versions.python}.{' '}
+						{s.versions.clang}, rustc {s.versions.rustc}, Go {s.versions.go}, Python {s.versions.python}. Calx and C build with
+						the same clang flags; each language uses standard or default libraries.{' '}
 						<a href={`${page}#how-its-measured`}>How it's measured</a>
 						{' · '}
 						<a href={`${GITHUB}/tree/main/bench/suite`}>The programs</a>
@@ -137,7 +138,7 @@ const systems = SUITE_OSES.map((os) => {
 										<tr>
 											<td>{g.id === 'parallel' ? `${r.title}, ${s.threads} threads` : r.title}</td>
 											{SUITE_LANGS.map((l) => (
-												<td>{r.ms[l.id] === undefined ? '—' : fmt(r.ms[l.id])}</td>
+												<td>{r.ms[l.id] === undefined ? '-' : fmt(r.ms[l.id])}</td>
 											))}
 										</tr>
 									))

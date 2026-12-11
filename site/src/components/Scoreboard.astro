@@ -82,6 +82,11 @@ const systems = SUITE_OSES.map((os) => {
 			</div>
 		))
 	}
+	<p class="score-foot">
+		Raw compute loops match C (same C backend and clang flags). Wins over C, Rust and Go come from Calx's custom
+		allocator, runtime and standard library (hash maps, sort, <code>std.json</code>, <code>std.csv</code>,{' '}
+		<code>std.regex</code>, string views) compared against libc and default libraries.
+	</p>
 	<div class="tip" hidden></div>
 </div>
 
@@ -239,6 +244,14 @@ const systems = SUITE_OSES.map((os) => {
 	}
 	.mean span {
 		font-size: 12.5px;
+		color: var(--ink-3);
+	}
+	.score-foot {
+		margin: 20px 0 0;
+		padding-top: 16px;
+		border-top: 1px solid var(--line);
+		font-size: 13.5px;
+		line-height: 1.55;
 		color: var(--ink-3);
 	}
 	.tip {
