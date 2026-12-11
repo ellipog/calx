@@ -1424,10 +1424,22 @@ private:
         }
         std::string attrs;
         if (f->result_type->kind == TypeKind::never) attrs += "__attribute__((noreturn)) ";
-        if (opt_.wasm32 && !f->import_module.empty()) {
-            std::string imp_name = f->import_name.empty() ? std::string(text(f->name)) : std::string(f->import_name);
-            attrs += "__attribute__((import_module(" + c_string_literal(f->import_module) + "), import_name(" +
-                     c_string_literal(imp_name) + "))) ";
+        bool wasm_import = false;
+        if (opt_.wasm32) {
+            std::string_view fname = text(f->name);
+            bool is_std = !f->module || f->module->builtin ||
+                          (!f->module->name.parts.empty() && text(f->module->name.parts[0]) == "std");
+            bool is_freestanding_c = fname == "memcpy" || fname == "memmove" || fname == "memset" ||
+                                     fname == "memcmp" || fname == "memchr" || fname == "strlen";
+            if (!f->import_module.empty()) {
+                wasm_import = true;
+                std::string imp_name = f->import_name.empty() ? std::string(fname) : std::string(f->import_name);
+                attrs += "__attribute__((import_module(" + c_string_literal(f->import_module) + "), import_name(" +
+                         c_string_literal(imp_name) + "))) ";
+            } else if (!is_std && !is_freestanding_c) {
+                wasm_import = true;
+                attrs += "__attribute__((import_module(\"env\"), import_name(" + c_string_literal(fname) + "))) ";
+            }
         }
         std::string s = attrs + "extern " + ctype(f->result_type) + " " + std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < f->params.size(); i++) {
@@ -1435,7 +1447,7 @@ private:
             s += ctype(f->params[i].local->type);
         }
         if (f->params.empty()) s += "void";
-        if (opt_.wasm32 && !f->import_module.empty()) return s + ");\n";
+        if (wasm_import) return s + ");\n";
         return s + ") __asm__(CX_SYMBOL(\"" + std::string(text(f->name)) + "\"));\n";
     }
 

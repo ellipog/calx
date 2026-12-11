@@ -8470,13 +8470,22 @@ private:
         return t->bits == 64 ? INT64_MIN : -(std::int64_t{1} << (t->bits - 1));
     }
 
+    int int_bits(const Type* t) const { return t->is_usize ? (is_wasm(S_.target) ? 32 : 64) : t->bits; }
+
+    std::uint64_t int_max(const Type* t) const {
+        int b = int_bits(t);
+        if (t->is_signed) return (std::uint64_t{1} << (b - 1)) - 1;
+        return b == 64 ? UINT64_MAX : (std::uint64_t{1} << b) - 1;
+    }
+
     // Stores an integer constant, wrapped to the type's width.
     void set_int(Expr* e, const Type* t, std::uint64_t bits) {
         e->is_const = e->has_bits = true;
-        if (t->bits < 64) {
-            std::uint64_t mask = (std::uint64_t{1} << t->bits) - 1;
+        int b = int_bits(t);
+        if (b < 64) {
+            std::uint64_t mask = (std::uint64_t{1} << b) - 1;
             bits &= mask;
-            if (t->is_signed && (bits >> (t->bits - 1)) & 1) bits |= ~mask;
+            if (t->is_signed && (bits >> (b - 1)) & 1) bits |= ~mask;
         }
         e->const_bits = bits;
     }
@@ -8656,8 +8665,9 @@ private:
             if (rhs->has_bits) {
                 auto n = static_cast<std::int64_t>(rhs->const_bits);
                 bool negative = rt->is_signed && n < 0;
-                if (negative || rhs->const_bits >= lt->bits) {
-                    error(rhs->span, "a constant shift count must be from 0 to " + std::to_string(lt->bits - 1) +
+                unsigned bits = static_cast<unsigned>(int_bits(lt));
+                if (negative || rhs->const_bits >= bits) {
+                    error(rhs->span, "a constant shift count must be from 0 to " + std::to_string(bits - 1) +
                                          " for " + name_of(lt) + ", since Java would mask it silently");
                     return T.error;
                 }
@@ -8730,7 +8740,7 @@ private:
                 case Op::bit_xor: r = a ^ b; break;
                 default: return;
             }
-            if (!overflow && r > source_range(t).pos) overflow = true;
+            if (!overflow && r > int_max(t)) overflow = true;
         }
         if (overflow) {
             if (op == Op::div) {
@@ -8747,7 +8757,8 @@ private:
 
     void fold_shift(Expr* e, Type* t, Op op, unsigned n) {
         std::uint64_t a = e->lhs->const_bits;
-        std::uint64_t mask = t->bits == 64 ? UINT64_MAX : (std::uint64_t{1} << t->bits) - 1;
+        int b = int_bits(t);
+        std::uint64_t mask = b == 64 ? UINT64_MAX : (std::uint64_t{1} << b) - 1;
         std::uint64_t r;
         if (op == Op::shl) r = a << n;
         else if (op == Op::ushr || !t->is_signed) r = (a & mask) >> n;
@@ -14302,7 +14313,7 @@ private:
             // Counted in the receiver's own width, as Java's numberOfTrailingZeros,
             // numberOfLeadingZeros and bitCount are, so 0 has as many zeros as the type has bits.
             if (lhs->has_bits) {
-                int width = recv->is_usize ? (is_wasm(S_.target) ? 32 : 64) : recv->bits;
+                int width = int_bits(recv);
                 std::uint64_t v = width < 64 ? lhs->const_bits & ((std::uint64_t{1} << width) - 1) : lhs->const_bits;
                 std::uint64_t n = 0;
                 if (pm == PrimMethod::count_ones) {
@@ -14909,6 +14920,15 @@ private:
         if (mod == "std.c") return "WebAssembly modules can't open native dynamic libraries";
         if (mod == "std.sqlite") return "SQLite isn't available when targeting `wasm32`";
         if (mod == "std.nbt.region") return "region files use `std.fs`, which isn't available when targeting `wasm32`";
+        if (mod == "std.term") return "WebAssembly modules have no terminal";
+        if (mod == "std.log") return "the logging runtime isn't available when targeting `wasm32`";
+        if (mod == "std.crypto" || mod.rfind("std.crypto.", 0) == 0) return "the native cryptography runtime isn't available when targeting `wasm32`";
+        if (mod == "std.zstd") return "zstd compression isn't available when targeting `wasm32`";
+        if (mod == "std.xz") return "xz compression isn't available when targeting `wasm32`";
+        if (mod == "std.bz2") return "bzip2 compression isn't available when targeting `wasm32`";
+        if (mod == "std.image.jpeg") return "JPEG encoding and decoding aren't available when targeting `wasm32`";
+        if (mod == "std.opus") return "libopus isn't available when targeting `wasm32`";
+        if (mod == "std.panic") return "panic hooks and isolation aren't available when targeting `wasm32`";
         return {};
     }
 
@@ -14978,6 +14998,11 @@ private:
                         std::string gmn = module_name(g->module);
                         if (!wasm_os_module_reason(gmn).empty()) {
                             os_dep[f] = gmn;
+                            changed = true;
+                            break;
+                        }
+                        if (is_std_mod(g->module) && text(g->name).rfind("cx_term_", 0) == 0) {
+                            os_dep[f] = "std.term";
                             changed = true;
                             break;
                         }

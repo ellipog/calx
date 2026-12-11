@@ -2883,7 +2883,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::vector<std::string> link_flags;
     std::string library_stamps;
     if (wasm) {
-        link_flags = {"--no-entry", "--gc-sections", "--allow-undefined", "--stack-first", "-z", "stack-size=1048576"};
+        link_flags = {"--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576"};
         if (mode == BuildMode::release) link_flags.push_back("--strip-all");
     } else {
 #ifdef _WIN32

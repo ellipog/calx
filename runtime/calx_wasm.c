@@ -1293,18 +1293,30 @@ cx_usize cx_bytes_skip_starters(const cx_u8* hay, cx_usize len, cx_usize from, c
     return (cx_usize)(p - hay);
 }
 
+#define RX_ONES 0x0101010101010101ull
+#define RX_HIGHS 0x8080808080808080ull
+#define RX_HAS_ZERO(v) (((v) - RX_ONES) & ~(v) & RX_HIGHS)
 cx_usize cx_rx_skip(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* set, cx_u32 count, cx_u32 bytes) {
-    for (cx_usize i = from; i < len; i++) {
-        cx_u8 b = hay[i];
-        if (bytes == 32) {
-            if (set[b >> 3] & (1u << (b & 7))) return i;
-        } else {
-            for (cx_u32 j = 0; j < count; j++) {
-                if (b == set[j]) return i;
-            }
+    if (from >= len) return len;
+    const cx_u8* p = hay + from;
+    const cx_u8* end = hay + len;
+    if (count == 1) {
+        const cx_u8* q = (const cx_u8*)memchr(p, (int)(bytes & 0xFF), (cx_usize)(end - p));
+        return q ? (cx_usize)(q - hay) : len;
+    }
+    if (count == 2 || count == 3) {
+        cx_u64 a = RX_ONES * (bytes & 0xFF);
+        cx_u64 b = RX_ONES * ((bytes >> 8) & 0xFF);
+        cx_u64 c = count == 3 ? RX_ONES * ((bytes >> 16) & 0xFF) : b;
+        while (end - p >= 8) {
+            cx_u64 w;
+            memcpy(&w, p, 8);
+            if (RX_HAS_ZERO(w ^ a) | RX_HAS_ZERO(w ^ b) | RX_HAS_ZERO(w ^ c)) break;
+            p += 8;
         }
     }
-    return len;
+    while (p < end && !set[*p]) p++;
+    return (cx_usize)(p - hay);
 }
 
 cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* grams, cx_u32 count, cx_u32 k) {

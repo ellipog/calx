@@ -1,0 +1,12 @@
+// CLX-7: `usize` constant folding and shift-count validation use 32-bit width on wasm32.
+// kind: wasm32
+const A: usize = 4000000000
+const B: usize = A + A // error: this constant expression overflows `usize`
+
+@export_c("bad_shifts")
+fn bad_shifts(x: usize) -> usize {
+    let s1 = x << 32 // error: a constant shift count must be from 0 to 31 for `usize`
+    let s2 = x >> 32 // error: a constant shift count must be from 0 to 31 for `usize`
+    let s3 = 1usize << 32 // error: a constant shift count must be from 0 to 31 for `usize`
+    return s1 + s2 + s3 + B
+}

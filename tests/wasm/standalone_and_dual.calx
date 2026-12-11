@@ -66,7 +66,15 @@ fn main() {
         }
     }
 
-    // 3. Diagnostics: missing entry point and `--lib`/`--staticlib` with `--target wasm32`.
+    // 3. Plain `extern "C"` import without `@import_module` imports cleanly from `"env"`.
+    let ebuilt = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("env_import.calx"), String("-o"), String("out/env_import.wasm")], dir.copy())
+    if not ebuilt.is_empty() {
+        println("env_import build failed: {ebuilt}")
+    } else {
+        println(run(String("node"), [String("run_env_import.js"), String("out/env_import.wasm")], dir.copy()))
+    }
+
+    // 4. Diagnostics: missing entry point and `--lib`/`--staticlib` with `--target wasm32`.
     let no_entry = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("no_entry.calx")], dir.copy())
     println("no_entry={no_entry.contains("needs `fn main()` or at least one function marked `@export_c`")}")
     let bad_lib = run(calx, [String("build"), String("--lib"), String("--target"), String("wasm32"), String("shared_plugin.calx")], dir)
@@ -75,6 +83,7 @@ fn main() {
     // out: standalone imports=0 main=0 trapped=true
     // out: wasm_dual=107
     // out: native_dual=107
+    // out: env_imports=env.plain_host_add env_sum=42
     // out: no_entry=true
     // out: bad_lib=true
 }
@@ -148,3 +157,22 @@ int main(void) {
 pub fn helper(x: i32) -> i32 {
     return x + 1
 }
+
+// file: env_import.calx
+extern "C" fn plain_host_add(a: i32, b: i32) -> i32
+
+@export_c("call_env")
+fn call_env(x: i32) -> i32 {
+    return unsafe { plain_host_add(x, 12) }
+}
+
+// file: run_env_import.js
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imports = WebAssembly.Module.imports(mod).map((i) => `${i.module}.${i.name}`).sort();
+const inst = new WebAssembly.Instance(mod, {
+  env: {
+    plain_host_add: (a, b) => a + b,
+  },
+});
+console.log(`env_imports=${imports.join(",")} env_sum=${inst.exports.call_env(30)}`);
