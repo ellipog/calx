@@ -8,7 +8,9 @@
  * its own unless it's longer than the stack buffer. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 static int utf8_put(cx_u8* b, cx_u32 c) {
     if (c < 0x80) {

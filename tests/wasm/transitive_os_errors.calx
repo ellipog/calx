@@ -1,0 +1,20 @@
+// CLX-7: calling OS-backed helpers in dual-purpose std modules (like `std.nbt` or `std.hash`)
+// or using built-in OS types (`Thread`, `Library`, `Receiver`) is rejected when targeting wasm32,
+// while pure functions in those modules remain usable.
+// kind: wasm32
+import std.hash.{Algorithm, file_digest, sha256}
+import std.io.{Lines}
+import std.nbt.{NbtFile, decode_any}
+
+@export_c("bad_calls")
+fn bad_calls() -> i32 {
+    _ = sha256("ok".to_bytes())
+    var at: usize = 0
+    _ = decode_any([0u8], mut at)!
+    _ = NbtFile.open("level.dat")! // error: `std.nbt.open` uses `std.fs`, which isn't available when targeting `wasm32`
+    _ = file_digest(Algorithm.Sha256, "a.bin")! // error: `std.hash.file_digest` uses `std.fs`, which isn't available when targeting `wasm32`
+    var lines = Lines()
+    _ = lines.next() // error: `std.io.next` uses `std.term`, which isn't available when targeting `wasm32`
+    let _rx = Receiver<i32>() // error: `Sender` and `Receiver` aren't available when targeting `wasm32`
+    return 0
+}

@@ -1,0 +1,26 @@
+// CLX-7: `@import_module` and wasm32 host hook signature checks.
+// kind: wasm32
+@import_module("calcite_v1") // error: `@import_module` goes on an `extern "C"` block or a C function
+fn not_extern() -> i32 {
+    return 0
+}
+
+@import_module("") // error: a WebAssembly import module name can't be empty
+extern "C" fn empty_mod()
+
+@import_module("calcite_v1", "sym") // error: an import symbol name goes on an individual `extern "C" fn`, not an `extern` block
+extern "C" {
+    fn in_block()
+}
+
+@import_module("calcite_v1")
+extern "C" fn calx_panic(msg: *const u8) // error: `calx_panic` must have signature
+
+@export_c("use_all")
+fn use_all() -> i32 {
+    unsafe {
+        empty_mod()
+        in_block()
+    }
+    return not_extern()
+}

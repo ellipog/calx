@@ -578,6 +578,11 @@ struct Item {
     // `@export_c(on_panic: -1)`: what it gives C back when the static library panics inside it, a
     // constant of its result type, rather than the result type's zero (CLX-407).
     Expr* export_on_panic = nullptr;
+    // `@import_module("calcite_v1")` or `@import_module("calcite_v1", "log")` on an `extern "C"`
+    // block or C function: the WebAssembly import module (and optional import name) when targeting
+    // `wasm32`; ignored on native targets so the same source builds both ways (CLX-7).
+    std::string_view import_module;
+    std::string_view import_name;
     // A `@handle` struct's `fn drop(mut self)`, which runs when a value of it is dropped (CLX-332).
     Item* drop_fn = nullptr;
     // A struct with `unsafe impl Send for S {}`: it's `Send` though its fields hold pointers, since

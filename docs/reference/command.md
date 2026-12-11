@@ -19,6 +19,7 @@ calx build --staticlib core.calx  # build a static library, which a C, C++, Rust
 calx build --cdylib core.calx     # build a C-ABI shared library (.so, .dll + .lib, .dylib) and header
 calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only by default) with metadata
 calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone, from a Mac
+calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly module (plugin.wasm)
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
 calx eval "1 << 20"           # run code given on the command line, and print its value
@@ -45,7 +46,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | --- | --- |
 | `--release` | Optimize. Without it, programs build in debug mode, which builds fastest |
 | `--cpu LEVEL` | The processor a release build counts on: `x86-64-v2` for one without AVX2, and the others [below](#processor-levels). `--cpu=LEVEL` is the same |
-| `--target TARGET` | The system to build for: the machine calx runs on by default, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
+| `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
 | `-o PATH` | Where `build` writes the executable, or `emit-c` the C: a file for one module, a folder for several. Folders on the way are made if they aren't there. `build` defaults to the file's name in the current folder |
 | `-l NAME` | Link the C library NAME, as an [`@link`](unsafe.md#linking-a-c-library) does: `-l mpv` for libmpv. `-lNAME` is the same |
 | `-L FOLDER` | Look for C libraries in FOLDER too. `calx run`, `calx test` and `calx eval` start the program so it finds them there as well. `-LFOLDER` is the same |
@@ -326,6 +327,7 @@ calx build --release --cpu x86-64-v2 server.calx
 | Arm Linux and Windows | `armv8-a`, any Arm64 processor, the Raspberry Pi 4's too; and `armv8.2-a`, the default |
 | macOS, and the iOS simulator | `apple-m1`, the default |
 | iOS | `apple-a12`, the default, which every iPhone that runs iOS 18 has |
+| WebAssembly (`wasm32`) | `generic` (the default) or `mvp` |
 
 The program gives the same output at every level. Where the runtime has AVX2 code, either it asks the processor as the program runs, as the hashes, Adler-32 and the CRCs do, so a build for an older level still takes it on a processor that has it, or it has SSE2 code that a build without AVX2 takes, as `find`, zstd's encoder and JPEG's writer do, which are slower there. A level is part of every key in the [object cache](#fast-builds), so builds for two levels never share a compiled file. A level another target has, such as `x86-64-v2` on Arm64, is an error, as is one that isn't a level, and so is either in `CALX_CPU`. A debug build counts on nothing past the architecture, whatever the level, but still checks it. `--verbose` shows the `-march` the build passes, and `calx doctor` the level release builds count on.
 
@@ -336,6 +338,8 @@ A program built for `x86-64-v4` runs only on processors with AVX-512. The runtim
 A target is the system and processor a build is for. Without `--target`, calx builds for the machine it runs on. `--target` names another, by its Calx name or by the triple Rust and LLVM give it, and `--target=NAME` is the same (CLX-409):
 
 ```sh
+calx build --target wasm32 plugin.calx                     # freestanding .wasm module, from any host
+calx check --target wasm32 plugin.calx                     # check against wasm32 rules without linking
 calx build --staticlib --target aarch64-ios core.calx      # for an iPhone, from a Mac
 calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulator
 ```
@@ -349,10 +353,21 @@ calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulat
 | `aarch64-macos` | `aarch64-apple-darwin`, `arm64-apple-macos` | a Mac with Apple Silicon |
 | `aarch64-ios` | `aarch64-apple-ios`, `arm64-apple-ios` | a Mac with Xcode |
 | `aarch64-ios-sim` | `aarch64-apple-ios-sim`, `arm64-apple-ios-simulator` | a Mac with Xcode |
+| `wasm32` | `wasm32-unknown-unknown` | any host with clang and `wasm-ld` |
 
-Every calx builds for the machine it runs on, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
+Every calx builds for the machine it runs on and for `wasm32`, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other native system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
 
 What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
+
+### WebAssembly (`wasm32`)
+
+`calx build --target wasm32` compiles C with `clang --target=wasm32-unknown-unknown -ffreestanding` and links with `wasm-ld` (`--no-entry`, `--gc-sections`, `--stack-first`) into a standalone `.wasm` module. Leave out `--lib` and `--staticlib`: the `.wasm` file is the module itself.
+
+- **Entry points and exports.** A `wasm32` build needs `fn main()`, at least one function marked `@export_c`, or both. Each `@export_c("name")` function is exported under that name, and `fn main()` is exported as `main() -> i32`. Linear memory is exported as `memory`.
+- **Host imports from the same source.** `@import_module("calcite_v1")` on an `extern "C"` block or function sets the WebAssembly import module; on an individual function, a second string sets the import symbol name (`@import_module("calcite_v1", "log")`). An `extern "C"` function without `@import_module` imports from `"env"` under its own name. On native targets `@import_module` is ignored, so the same plugin source compiles to both native C-ABI (`--staticlib`) and `wasm32`.
+- **Runtime and standard library.** `usize` and pointers are 32 bits. A freestanding linear-memory runtime (`memory.grow` with segregated free lists) supports strings, formatting, `Arena`, `List`, `Deque`, `PriorityQueue`, `Map`, `SortedMap`, `LinkedMap`, `SlotMap`, `JavaHashMap`, `OpenHashMap`, `std.nbt`, `std.json`, `std.toml`, `std.math`, `std.java.math`, `std.hash`, `std.bytes`, `std.random`, `std.regex`, `std.zlib`, `std.lz4` and `std.env` (`os()` is `"wasm"`, `arch()` is `"wasm32"`). `parallel for` runs sequentially.
+- **Unsupported modules.** `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.signal`, `std.keyring`, `std.c`, `std.sqlite`, `std.nbt.region`, `std.term`, `std.log`, `std.crypto`, `std.zstd`, `std.xz`, `std.bz2`, `std.image.jpeg`, `std.opus`, `std.panic` and built-in OS types (`Thread`, `Library`, `Sender`, `Receiver`) are rejected at compile time when targeting `wasm32`, including transitive calls such as `std.nbt.NbtFile.open`, `std.hash.file_digest` or `std.io.Lines.next`.
+- **Panics and optional host hooks.** Panics trap with WebAssembly `unreachable`. If the module declares `extern "C" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)` (with or without `@import_module`), the runtime calls it with the UTF-8 message and source location immediately before trapping. Optional `calx_write(stream: u32, ptr: *const u8, len: usize)` receives `print`/`eprint` output, and optional `calx_random(ptr: *u8, len: usize)` backs `std.random.Random.system()`. Modules that declare none of them carry zero extra imports.
 
 ## Windows programs
 

@@ -113,7 +113,7 @@ const std::vector<HelpGroup>& help_groups() {
         {"options",
          {{"--release", "", "optimize; the default, a debug build, builds fastest"},
           {"--cpu", "LEVEL", "the processor a release build counts on: `x86-64-v2` for one without AVX2"},
-          {"--target", "TARGET", "the system to build for, such as `aarch64-ios` from a Mac; the default is this one"},
+          {"--target", "TARGET", "the system to build for, such as `wasm32` or `aarch64-ios` from a Mac; the default is this one"},
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
@@ -212,7 +212,7 @@ int usage(bool asked = false) {
         "            default) or x86-64-v4 on x86; armv8-a or armv8.2-a (the default) on Arm\n"
         "            Linux and Windows. CALX_CPU says the same\n"
         "  --target TARGET\n"
-        "            the system to build for: this one, or from a Mac aarch64-ios and aarch64-ios-sim\n"
+        "            the system to build for: this one, wasm32, or from a Mac aarch64-ios and aarch64-ios-sim\n"
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
         "  --cdylib    build a C-ABI shared library (.so, .dll + .lib, .dylib) and its C header\n"
@@ -288,6 +288,7 @@ CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
     co.safe_only = opt.effective_safe_only();
     co.allow_unsafe_modules = opt.allow_unsafe_modules;
+    co.target = opt.target;
     if (packages && packages->any()) {
         for (const std::string& m : packages->packages[0].allow_unsafe_modules) {
             co.allow_unsafe_modules.push_back(m);
@@ -1074,9 +1075,7 @@ std::string build_output_path(const Options& opt) {
     } else if (opt.cdylib) {
         out = cdylib_name(opt.target, out);
     } else {
-#ifdef _WIN32
-        out += ".exe";
-#endif
+        out += exe_suffix(opt.target.os);
     }
     return out;
 }
@@ -1380,7 +1379,7 @@ int main(int argc, char** argv) {
     // The processor level a release build counts on (CLX-381): `--cpu`, or CALX_CPU, or the
     // default. A debug build counts on nothing past the architecture whatever it says, but a level
     // the target hasn't is an error in either, so a typo isn't found only in the release build.
-    if (!opt.cpu_given) {
+    if (!opt.cpu_given && !is_wasm(opt.target)) {
         const char* v = std::getenv("CALX_CPU");
         opt.cpu = v ? v : "";
     }
@@ -1444,6 +1443,12 @@ int main(int argc, char** argv) {
                              "`--staticlib` and link it into the app\n");
         return 2;
     }
+    if ((opt.library || opt.staticlib || opt.cdylib || opt.plugin) && is_wasm(opt.target)) {
+        const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
+        std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
+                     flag);
+        return 2;
+    }
     // An XCFramework holds a static library for each kind of iOS, built here in turn, so it names
     // its own targets, and takes Xcode, so a Mac (CLX-408).
     if (opt.xcframework) {
@@ -1490,7 +1495,7 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() &&
+    bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
@@ -1734,6 +1739,7 @@ int main(int argc, char** argv) {
     eo.staticlib = opt.is_clib();
     eo.plugin = opt.plugin;
     eo.release = opt.mode == BuildMode::release;
+    eo.wasm32 = is_wasm(opt.target);
     eo.calx_version = CALX_VERSION;
     eo.plugin_name = info.name;
     eo.plugin_version = info.version;

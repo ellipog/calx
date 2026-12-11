@@ -65,7 +65,7 @@ fn main() {
 
     // A name that isn't a target, and none at all.
     println(refused(calx.copy(), ["build", "--target", "riscv64-linux", "hello.calx"], dir.copy()))
-    // out: calx: `riscv64-linux` isn't a target; the targets are x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, aarch64-macos, aarch64-ios and aarch64-ios-sim, or the triples Rust gives them, such as aarch64-apple-ios [exited with status 2]
+    // out: calx: `riscv64-linux` isn't a target; the targets are x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, aarch64-macos, aarch64-ios, aarch64-ios-sim and wasm32, or the triples Rust gives them, such as wasm32-unknown-unknown [exited with status 2]
     println(refused(calx.copy(), ["build", "hello.calx", "--target"], dir.copy()))
     // out: calx: --target takes the system to build for, such as `--target aarch64-ios` [exited with status 2]
 

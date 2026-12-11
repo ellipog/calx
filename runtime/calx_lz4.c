@@ -15,8 +15,10 @@
  * only, the last 5 bytes are always literals, and the compressor starts no match in the last 12. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 static inline cx_u32 load32(const cx_u8* p) {
     cx_u32 v;
@@ -398,14 +400,13 @@ cx_i32 cx_lz4_decode(const cx_u8* in, cx_usize n, cx_usize* state, cx_u8* out, c
                 state[2] = rest_len(in, n, at);
                 return 1;
             }
-            cx_u8* aside = malloc(olen);
-            if (!aside) cx_panic_capacity();
+            cx_u8* aside = (cx_u8*)cx_alloc(olen);
             cx_i32 s = block_to(h + HEADER, method, clen, avail, olen, check, aside);
             if (s == 0) {
                 memcpy(out + len, aside, end - len);
                 state[1] = end;
             }
-            free(aside);
+            cx_free(aside, olen);
             return s == 0 ? 2 : s;
         }
         cx_i32 s = block_to(h + HEADER, method, clen, avail, olen, check, out + len);

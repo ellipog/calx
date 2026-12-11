@@ -27,6 +27,9 @@ struct Toolchain {
     bool lld = false;     // whether lld is next to it, or on PATH
     std::string lld_path;    // where, or ""
     std::string lld_beside;  // where it would be next to clang
+    // For wasm32: wasm-ld (or lld invoked with `-flavor wasm`), found beside clang or on PATH.
+    std::string wasm_ld;
+    bool wasm_ld_is_lld = false;
     // On Windows, whether clang targets mingw-w64 and the UCRT, as the toolchain a release carries
     // does (llvm-mingw's layout), rather than Visual Studio's C runtime and the Windows SDK.
     bool mingw = false;

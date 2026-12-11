@@ -8,6 +8,7 @@
 
 #include "ast.h"
 #include "source.h"
+#include "target.h"
 #include "types.h"
 
 namespace calx {
@@ -61,6 +62,11 @@ struct Program {
         std::string_view os;     // "" for every system
     };
     std::vector<Link> links;
+    // CLX-7: optional host imports on wasm32 (`calx_panic`, `calx_write`, `calx_random`), hooked
+    // into the freestanding wasm32 runtime when declared.
+    Item* wasm_panic_import = nullptr;
+    Item* wasm_write_import = nullptr;
+    Item* wasm_random_import = nullptr;
     // CLX-620: true if any non-`std`, non-blessed module used `unsafe`, `extern`, or raw pointer types.
     bool uses_unsafe = false;
 };
@@ -93,6 +99,7 @@ struct CheckOptions {
     const char* c_library_kind = "static library";  // for diagnostics: "static library", "shared library", or "plugin"
     bool safe_only = false;       // `--safe-only` (default for `--plugin`): forbid `unsafe`/`extern` outside `std` and blessed modules
     std::vector<std::string> allow_unsafe_modules;  // blessed SDK ABI glue module names or prefixes
+    Target target = kHost;        // `--target`: target OS and architecture (CLX-7)
 };
 
 // Checks a program: its modules, from `load_program`, as one. With `need_main`, the main module
@@ -102,11 +109,13 @@ void check_program(CheckContext ctx, const std::vector<Module*>& modules, Progra
                    IncrementalCheck* incr = nullptr);
 
 inline void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main,
-                          bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr) {
+                          bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr,
+                          Target target = kHost) {
     CheckOptions opt;
     opt.need_main = need_main;
     opt.library = library;
     opt.c_library = c_library;
+    opt.target = target;
     check_program(ctx, modules, program, opt, incr);
 }
 
