@@ -44,6 +44,19 @@ fn count(s: i64, by: i64) -> i64 {
     return s * by
 }
 
+fn show(s: Scores, who: String) {
+    println("{who}: {s.points.get(who) ?? 0}")
+}
+
+struct Pos {
+    x: i32
+    y: i32
+}
+
+fn dist(p: Pos, to: Pos) -> i32 {
+    return (p.x - to.x).abs() + (p.y - to.y).abs()
+}
+
 fn empty() -> Scores {
     return Scores { names: [], points: Map<String, i64>() }
 }
@@ -70,8 +83,13 @@ fn main() {
     println("{a.used() == used}")    // out: true
     println("{a.read(String("="), report)!} {a.read(1, name_at)!}")    // out: [ann=20, bob=10] bob
 
+    a.read(String("bob"), show)!    // out: bob: 10
+    println("{a.read(String("ann"), |s: Scores, who: String| s.names.len() + who.len())!}")    // out: 5
+
     var n = Instance.start(|| 7i64)!
     println("{n.read(6i64, count)!}")    // out: 42
+    var p = Instance.start(|| Pos { x: 1, y: 2 })!
+    println("{p.read(Pos { x: 4, y: -2 }, dist)!}")    // out: 7
 
     _ = b.call(String("dee"), add)!
     match a.read(2, past_end) {
@@ -86,8 +104,8 @@ fn main() {
         println("a has stopped")    // out: a has stopped
     }
     println("{b.read(String("dee"), points)!}")    // out: 10
-    println("{memory().1} heaps")    // out: 3 heaps
+    println("{memory().1} heaps")    // out: 4 heaps
 
     let (lines, name) = outlive()
-    println("{memory().1} heaps, {lines} {name}")    // out: 3 heaps, [eve:10] eve
+    println("{memory().1} heaps, {lines} {name}")    // out: 4 heaps, [eve:10] eve
 }

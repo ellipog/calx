@@ -5,6 +5,10 @@
 
 import std.plugin.{Instance}
 
+extern "C" {
+    fn cx_fuel_left() -> i64
+}
+
 struct Counts {
     xs: List<i64>
 }
@@ -74,4 +78,10 @@ fn main() {
     _ = inst.read(1, grow)!
     let k: i64 = 3
     _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + k)!    // error: this closure reads `k`, so it can't be a `fn(...)`
+    let names: Shared<List<String>> = Shared([String("a")])
+    _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + i64.wrap(names.value.len()))!    // error: this closure reads `names`, so it can't be a `fn(...)`
+    _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
+    unsafe {
+        _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + cx_fuel_left())!    // error: `cx_fuel_left` is a C function, so calling it needs `unsafe`
+    }
 }
