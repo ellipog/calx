@@ -55,9 +55,10 @@ jobs:
   # Nothing here needs Python: the compiler is built with CMake and Ninja, and the test runner,
   # the benchmarks and the VS Code packager are Calx programs it runs (CLX-104).
   #
-  # Linux and Windows split their tests in three (tests/run.calx --shard); macOS splits its
-  # non-simulator tests in two, while the dedicated `ios` job runs the iOS simulator tests beside
-  # them so macOS shards never wait on a simulator boot. The compiler's objects come from ccache,
+  # Linux and Windows split their tests in three (tests/run.calx --shard); macOS runs its
+  # non-simulator tests in one job, while the dedicated `ios` job runs the iOS simulator tests
+  # beside it so macOS tests never wait on a simulator boot and concurrent macOS runner demand
+  # stays within GitHub's hosted capacity (CLX-608). The compiler's objects come from ccache,
   # and each part's build cache from the last run of main, pruned to entries used in that run so
   # dead objects never accumulate past GitHub's 10 GB cache limit.
   test:
@@ -123,18 +124,13 @@ jobs:
             shard: 3
             shards: 3
           # macOS on Apple Silicon (CLX-277 to CLX-280), with Apple's clang and the image's SDK.
-          # Non-simulator tests run in two shards here; the `ios` job runs the simulator tests on
-          # the third macOS runner slot so these shards never wait on a simulator boot.
+          # Non-simulator tests run in one job here while the `ios` job runs the simulator tests
+          # in parallel, keeping PRs at 2 macOS runners and pushes to main at 3 (CLX-608).
           - os: xcode-27
             calx: build/compiler/macos/calx
             developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
             shard: 1
-            shards: 2
-          - os: xcode-27
-            calx: build/compiler/macos/calx
-            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
-            shard: 2
-            shards: 2
+            shards: 1
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     env:
@@ -320,7 +316,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/calx-cache
           key: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-${{ github.run_id }}
-          restore-keys: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-
+          restore-keys: |
+            calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-
+            calx-tests-v2-${{ matrix.os }}-
       - name: Toolchain
         shell: bash
         run: |
@@ -358,7 +356,7 @@ jobs:
       - name: Tests
         id: tests
         shell: bash
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           # A test that fails is run once more, alone; it must pass then, and is named as flaky.
           extra=()
@@ -447,7 +445,7 @@ jobs:
         run: '"$CALX_BIN" run --release tests/run.calx -- --modes release --repeat 20 --work-dir "$PWD/build/test-work" tests/parallel tests/thread'
       # Verifies 1-thread vs 4-thread agreement and the full 200+1000 tick checksum with ThinLTO on.
       - name: Tick benchmark
-        if: matrix.shard == 2
+        if: matrix.shard == 2 || matrix.shards == 1
         shell: bash
         env:
           CALX_LTO: 1
@@ -455,7 +453,7 @@ jobs:
           "$CALX_BIN" run bench/run.calx -- calx --threads 1,4 --runs 1 --warmup 20 --ticks 100
           "$CALX_BIN" run bench/run.calx -- calx --threads 4 --runs 1
       - name: Build times
-        if: matrix.shard == 2
+        if: matrix.shard == 2 || matrix.shards == 1
         shell: bash
         env:
           CALX_LTO: 1
