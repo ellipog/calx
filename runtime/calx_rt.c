@@ -5,6 +5,7 @@
 #endif
 #include "calx_rt.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4728,9 +4729,44 @@ cx_bool cx_thread_stopping(void) {
  * `abandon` to put its state back (CLX-623). Past the limit, `host_plug_overflow` counts
  * untracked calls, and no catch may jump past them. */
 #define HOST_PLUG_MAX 64
-static _Thread_local void (*host_plugs[HOST_PLUG_MAX])(void);
+typedef struct {
+    void (*abandon)(void);
+    void* outer_heap;
+    void* heap;
+    cx_i64* meter;
+    cx_i64 initial, accounted;
+} host_activation;
+static _Thread_local host_activation host_plugs[HOST_PLUG_MAX];
 static _Thread_local cx_u32 host_plug_depth;
 static _Thread_local cx_u32 host_plug_overflow;
+
+#ifndef CX_STATICLIB
+/* Only a program's annotated C entry point switches heaps. Keep the stack floor and
+ * budget armed. The plugin normally reports ticks only on return, so reconcile its
+ * live counter here before the callback can make another metered call. */
+void* cx_callback_enter(void) {
+    if (!host_plug_depth && !host_plug_overflow) return NULL;
+    if (host_plug_overflow) cx_panic_text("<plugin>", "too many nested plugin calls for a host callback");
+    host_activation* a = &host_plugs[host_plug_depth - 1];
+    if (!cx_ph_cur || cx_ph_cur != a->heap) return NULL;
+    if (fuel_given >= 0) {
+        if (!a->meter) cx_panic_text("<plugin>", "rebuild the plugin to use metered host callbacks");
+        if (*a->meter < cx_fuel) cx_fuel = *a->meter;
+    }
+    cx_ph_cur = NULL;
+    return a->heap;
+}
+
+void cx_callback_leave(void* heap) {
+    if (!heap) return;
+    cx_ph_cur = heap;
+    host_activation* a = &host_plugs[host_plug_depth - 1];
+    if (fuel_given >= 0) {
+        *a->meter = cx_fuel;
+        a->accounted = a->initial - cx_fuel;
+    }
+}
+#endif
 
 /* The thread's runtime state saved at a catch point or bound plugin call, and put back when a
  * panic jumps back to it or unwinds past it. */
@@ -5256,8 +5292,9 @@ static void lib_restore(const lib_state* s) {
 #endif
     host_plug_overflow = s->host_plug_overflow;
     while (host_plug_depth > s->host_plug_depth) {
-        void (*abandon)(void) = host_plugs[--host_plug_depth];
-        if (abandon) abandon();
+        host_activation* a = &host_plugs[--host_plug_depth];
+        if (a->meter && *a->meter >= 0 && *a->meter < cx_fuel) cx_fuel = *a->meter;
+        a->abandon();
     }
 }
 
@@ -5406,6 +5443,7 @@ typedef struct {
     void* (*heap_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
     cx_bool (*take_panic)(const host_panic* panic);
     void (*raise)(void);
+    void (*meter)(cx_i64* fuel);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -5423,6 +5461,14 @@ typedef struct {
 } plugin_desc;
 
 static void host_enter(host_call* c) {
+    int tracked = c->abandon && !host_plug_overflow && host_plug_depth < HOST_PLUG_MAX;
+    void* outer = cx_ph_cur;
+    /* A callback calling a bound export directly lends it the suspended heap,
+     * never program memory. An explicit nested Heap.run already has its own. */
+    if (!outer && host_plug_depth && host_plugs[host_plug_depth - 1].heap) {
+        if (!tracked) cx_panic_text("<plugin>", "too many nested plugin calls in a host callback");
+        cx_ph_cur = host_plugs[host_plug_depth - 1].heap;
+    }
     c->fuel = cx_fuel;
     c->fuel_given = fuel_given;
     c->stack_floor = cx_stack_floor;
@@ -5432,15 +5478,22 @@ static void host_enter(host_call* c) {
     /* This is a plugin library itself, in its host's heap, whose range isn't the one given. */
     if (cx_ph_cur == CX_PH_HOST) c->heap = 0;
 #endif
-    int tracked = c->abandon && !host_plug_overflow && host_plug_depth < HOST_PLUG_MAX;
-    if (tracked) host_plugs[host_plug_depth++] = c->abandon;
+    if (tracked) host_plugs[host_plug_depth++] = (host_activation){c->abandon, outer, cx_ph_cur, NULL, cx_fuel, 0};
     else host_plug_overflow++;
     c->catching = tracked && !panic_cap && !cx_crit_depth && catch_takes();
 }
 
+static void host_meter(cx_i64* fuel) {
+    if (!host_plug_overflow && host_plug_depth) host_plugs[host_plug_depth - 1].meter = fuel;
+}
+
 static void host_spend(cx_i64 ticks) {
     if (host_plug_overflow) host_plug_overflow--;
-    else if (host_plug_depth) host_plug_depth--;
+    else if (host_plug_depth) {
+        host_activation* a = &host_plugs[--host_plug_depth];
+        cx_ph_cur = a->outer_heap;
+        ticks -= a->accounted;
+    }
     if (ticks > 0) cx_fuel = cx_fuel > ticks ? cx_fuel - ticks : 0;
 }
 
@@ -5493,7 +5546,7 @@ static CX_COLD void host_raise(void) {
 
 static const host_table host_rt = {HOST_ABI,    (cx_u32)sizeof(host_table), host_enter,      host_spend,
                                    cx_ph_lend,  cx_free,                    cx_ph_relend,    host_take_panic,
-                                   host_raise};
+                                   host_raise,  host_meter};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -5552,7 +5605,7 @@ static void plug_abandon(void) {
  * the change halfway; -1 when the table is of a version, size or shape this library can't use. */
 cx_i32 cx_plugin_take_host(const void* host) {
     const host_table* h = (const host_table*)host;
-    if (h && (h->abi_version != HOST_ABI || h->struct_size < sizeof(host_table) || !h->enter || !h->spend)) return -1;
+    if (h && (h->abi_version != HOST_ABI || h->struct_size < offsetof(host_table, meter) || !h->enter || !h->spend)) return -1;
     while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
     int ok = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE) != 1;
     if (ok) {
@@ -5591,6 +5644,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.plug_out_of_fuel = plug_out_of_fuel;
     cx_i64 start_fuel = hc.fuel < 0 ? 0 : hc.fuel;
     cx_fuel = start_fuel;
+    if (host->struct_size >= sizeof(host_table) && host->meter) host->meter(&cx_fuel);
     fuel_given = hc.fuel_given;
     if (hc.stack_floor > cx_stack_floor) cx_stack_floor = hc.stack_floor;
     int can_heap = host->heap_alloc && host->heap_free && host->heap_realloc;

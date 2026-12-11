@@ -125,6 +125,8 @@ CX_FN(void, cx_test_dirty, (void));
  * the process, saying so, when it isn't (CLX-333). And what a program whose functions C can call
  * does as it starts, since C can call them on threads of its own. */
 CX_FN(void, cx_export_enter, (const char* name));
+CX_FN(void*, cx_callback_enter, (void));
+CX_FN(void, cx_callback_leave, (void* heap));
 CX_FN(void, cx_foreign_threads, (void));
 #ifdef CX_STATICLIB
 /* In a static library, what each `@export_c` function calls its Calx function through instead:

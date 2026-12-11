@@ -298,6 +298,16 @@ The test suite builds `spin.calx` with `calx build --plugin` and passes its path
 - What the library does on threads of its own isn't part of any call. Inside a call it can't start one, as the program's code can't.
 - A host that isn't Calx can bind the library to a `calx_host` table of its own, [declared in the plugin's header](../reference/embedding.md#binding-a-plugin-to-its-host), to give its calls a budget.
 
+## Host callbacks
+
+A native program can mark a callback `@export_c(host: true)` (CLX-631). When a bound plugin calls it through its C address inside `Heap.run` or an `Instance` call, the callback allocates in the program's heap. For example, it can copy a message from a plugin pointer into an initially empty list owned by the program. The bytes survive the plugin heap's reset. Don't keep the pointer itself. Growing an existing plugin block doesn't move it into the program's heap.
+
+Only the C entry point switches heaps. A direct Calx call, an ordinary `@export_c` and a call outside a bound plugin keep their usual heap. The checker rejects `host: true` in libraries, including `--plugin` even with `--allow-unsafe`, and on wasm32.
+
+The stack limit and fuel budget stay in force. A host built with `--fuel` charges its own ticks too. Calling a bound plugin back uses the suspended plugin heap, or the inner heap if the host starts a new call. Both spend the remaining ticks. Rebuild older plugins before using a metered host callback: without the live counter the call panics rather than giving a nested call a fresh budget.
+
+On return the plugin resumes in its heap. On panic the enclosing catch restores its own heap. As with `isolate`, a panic doesn't undo host changes or free program allocations the callback abandoned. Bound the amount you copy and validate plugin input before changing host state.
+
 ## What it refuses
 
 What a call can reach is only memory, so resetting its heap is enough to undo it. The checker refuses what could hold onto something else, and the runtime refuses the rest:
@@ -349,7 +359,7 @@ The compiler writes each instance of `Heap.run`, `Instance.start`, `Instance.cal
 | `void cx_fuel_set(cx_i64 fuel)`, `cx_i64 cx_fuel_left(void)` | Give this thread `fuel` ticks, or no limit for a negative `fuel`, and read what's left, or -1 for no limit |
 | `cx_i32 cx_plugin_bind(const void* descriptor)` | Binds the plugin library whose `calx_plugin_info` gave `descriptor` to this runtime: 0 when it's bound, 1 for a descriptor of another version, 2 for a library without `bind`, 3 when the library refused, as one already started, and 4 when it can't use this runtime's host table |
 
-A bound plugin library calls the program's runtime through a table of its functions, which each of its `@export_c` calls uses as it starts and ends. Its own `cx_fuel` and `cx_stack_floor` take the thread's for the call, so its ticks cost what they do in the program, and what it spent comes off the thread's as it returns. Inside a plugin heap, its allocations are the program's, in the heap, and it frees a block in the program's heaps there. A panic in it comes back to a point the call marks with `setjmp` as it starts, where the library's state is put back; the program copies the panic's text, and `longjmp`s to its own point, past the library's C frame. Each active call also gives the program an `abandon` callback and saves its state off the C stack, so if the program jumps past a call (such as on a stack overflow or a panic in a host callback), it calls `abandon` to put the library's state back. No thread-local variable crosses between the two, so it works the same for a `.so`, a `.dylib` and a Windows DLL.
+A bound plugin library calls the program's runtime through a table of its functions, which each of its `@export_c` calls uses as it starts and ends. Its own `cx_fuel` and `cx_stack_floor` take the thread's for the call. The optional `meter` entry lets a host callback reconcile the counters before a nested call. On return only ticks not yet charged come off the thread's budget. Inside a plugin heap, its allocations are the program's, in the heap, and it frees a block in the program's heaps there. A panic in it comes back to a point the call marks with `setjmp` as it starts, where the library's state is put back; the program copies the panic's text, and `longjmp`s to its own point, past the library's C frame. Each active call also gives the program an `abandon` callback and saves its state off the C stack, so if the program jumps past a call (such as on a stack overflow or a panic in a host callback), it calls `abandon` to put the library's state back.
 
 ## In other languages
 

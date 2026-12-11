@@ -83,8 +83,17 @@ fn main() {
             continue
         }
         println("{mode}:")
-        println(run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin), String("heap")], dir.copy()))
+        println(run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("heap")], dir.copy()))
         println(run(join(dir.copy(), host), [join(dir.copy(), plugin.copy()), String(""), String("extra")], dir.copy()))
+        let counted = "out/{mode}/counted{exe}"
+        var m = common.copy()
+        m.extend(["--fuel", "host.calx", "-o", counted.copy()])
+        let compiled_host = run(calx.copy(), m, dir.copy())
+        if not compiled_host.is_empty() {
+            println("{mode} counted: {compiled_host}")
+            continue
+        }
+        println(run(join(dir.copy(), counted), [join(dir.copy(), cb_plugin), String(""), String("counted")], dir.copy()))
 
         let c_host = "out/{mode}/c_host{exe}"
         var cc: List<String> = ["c_host.c", "-I", "out/{mode}", "-o", c_host.copy()]
@@ -125,6 +134,8 @@ fn main() {
     // out: instance: 0 1
     // out: instance boom: index 3 is out of bounds for length 2
     // out: instance stopped: true 0
+    // out: retained: hello from plugin, 0 bytes left
+    // out: callback ticks: true true true
     // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
     // out: after callback: 10 20 0 bytes left, context 0
     // out: cb shutdown: 0
@@ -139,6 +150,7 @@ fn main() {
     // out: started again: 45
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
     // out: release:
     // out: work: 4950, 101 ticks
@@ -167,6 +179,8 @@ fn main() {
     // out: instance: 0 1
     // out: instance boom: index 3 is out of bounds for length 2
     // out: instance stopped: true 0
+    // out: retained: hello from plugin, 0 bytes left
+    // out: callback ticks: true true true
     // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
     // out: after callback: 10 20 0 bytes left, context 0
     // out: cb shutdown: 0
@@ -181,6 +195,7 @@ fn main() {
     // out: started again: 45
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
 }
 
@@ -315,6 +330,30 @@ fn strings(n: i64) -> i64 {
 // file: cb_plugin.calx
 import std.panic.{pop_context, push_context}
 
+extern "C" fn cx_ph_mine(p: *const u8) -> i32
+
+@export_c
+fn deliver(cb: extern "C" fn(i64, *const u8, usize) -> i32, addr: i64) -> i32 {
+    let message = String("hello from plugin")
+    return unsafe { cb(addr, message.as_ptr(), message.len()) }
+}
+
+@export_c
+fn metered(cb: extern "C" fn(i64) -> i64, addr: i64) -> i64 {
+    let value = unsafe { cb(addr) }
+    let bytes: List<u8> = [1, 2]
+    if unsafe { cx_ph_mine(bytes.as_ptr()) } != 1 {
+        return -1
+    }
+    return value
+}
+
+@export_c
+fn in_heap(n: i64) -> i64 {
+    let bytes: List<u8> = [1, 2]
+    return if unsafe { cx_ph_mine(bytes.as_ptr()) } == 1 { n } else { -1 }
+}
+
 /// Calls a host callback after allocating and pushing panic context.
 @export_c(on_panic: -1)
 fn call_host(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
@@ -349,6 +388,53 @@ import std.plugin.{Heap, Instance, Stop, bind, memory}
 
 extern "C" {
     fn cx_fuel_left() -> i64
+    fn cx_ph_mine(p: *const u8) -> i32
+}
+
+struct Log {
+    bytes: List<u8>
+}
+
+@export_c(host: true)
+fn counted(n: i64) -> i64 {
+    var sum = 0i64
+    for i in 0..n {
+        sum += i
+    }
+    return sum
+}
+
+@export_c(host: true)
+fn reenter(addr: i64) -> i64 {
+    let cell = [addr]
+    let f = unsafe { cell.as_ptr().cast<extern "C" fn(i64) -> i64>().read() }
+    let before = left()
+    let direct = call(f, 5)
+    let inner = Heap.new()
+    let nested = inner.run(|| call(f, 7), fuel: 100)!
+    let bytes: List<u8> = [1]
+    if unsafe { cx_ph_mine(bytes.as_ptr()) } != 0 or left() != before - 2 {
+        return -1
+    }
+    return direct + nested
+}
+
+@export_c(host: true)
+fn retain(addr: i64, data: *const u8, len: usize) -> i32 {
+    unsafe {
+        let cell = [addr]
+        var log = cell.as_ptr().cast<*Log>().read().to_box()
+        for i in 0..len {
+            log.value.bytes.push(data.add(i).read())
+        }
+        let borrowed = cx_ph_mine(log.value.bytes.as_ptr())
+        _ = log.into_ptr()
+        return borrowed
+    }
+}
+
+fn send(f: extern "C" fn(extern "C" fn(i64, *const u8, usize) -> i32, i64) -> i32, addr: i64) -> i32 {
+    return unsafe { f(retain, addr) }
 }
 
 @export_c
@@ -356,9 +442,9 @@ fn quiet(ctx: *u8, p: *const u8) {
     _ = unsafe { ctx.is_null() and p.is_null() }
 }
 
-@export_c
+@export_c(host: true)
 fn host_cb_boom(n: i64) -> i64 {
-    let xs: List<i64> = [10, 20]
+    let xs = [10i64, 20]
     return xs[usize.wrap(n)]
 }
 
@@ -378,6 +464,10 @@ fn call_cb(f: extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64, cb: extern "
 
 fn left() -> i64 {
     return unsafe { cx_fuel_left() }
+}
+
+fn mine(bytes: List<u8>) -> bool {
+    return unsafe { cx_ph_mine(bytes.as_ptr()) == 1 }
 }
 
 fn why(e: Stop) -> String {
@@ -513,6 +603,38 @@ fn inside(lib: CLibrary, cb_path: String) {
     let cb_strings = find(cb_lib, "cb_strings")
     let cb_boom = find(cb_lib, "cb_boom")
     unsafe { cb_init() }
+    unsafe {
+        let deliver = cb_lib.symbol("deliver").to_fn<extern "C" fn(extern "C" fn(i64, *const u8, usize) -> i32, i64) -> i32>()
+        let ptr = Box(Log { bytes: [] }).into_ptr()
+        let addr = i64.wrap(ptr.addr())
+        let result = h.run(|| send(deliver, addr), fuel: 100)!
+        if result == 0 {
+            let log = ptr.to_box()
+            let text = String.from_utf8(log.value.bytes.copy())!
+            println("retained: {text}, {h.used()} bytes left")
+        } else {
+            println("retained in reset heap")
+        }
+    }
+    let metered = unsafe { cb_lib.symbol("metered").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let target = unsafe { i64.wrap(cb_lib.symbol("in_heap").addr()) }
+    let (value, remaining) = h.run(|| {
+        let v = call_cb(metered, reenter, target)
+        (v, left())
+    }, fuel: 3)!
+    let limited = match h.run(|| call_cb(metered, reenter, target), fuel: 1) {
+        err(Stop.OutOfFuel(_)) => true,
+        _ => false,
+    }
+    let after = h.run(|| {
+        let panicked = match isolate(|| call_cb(metered, host_cb_boom, 5)) {
+            err(_) => true,
+            ok(_) => false,
+        }
+        let bytes: List<u8> = [1]
+        panicked and left() == 8 and mine(bytes)
+    }, fuel: 9)!
+    println("callback ticks: {value == 12 and remaining == 0} {limited} {after}")
     if let err(Stop.Panicked(p)) = h.run(|| call_cb(call_host, host_cb_boom, 5)) {
         println("callback panic: {p.message}, {h.used()} bytes left")
     }
@@ -541,6 +663,18 @@ fn main() {
         var dummy = List<u8>()
         on_panic(quiet, dummy.as_mut_ptr())
         init()
+    }
+    if mode == "counted" {
+        let f = unsafe { lib.symbol("metered").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+        let h = Heap.new()
+        let limited = match h.run(|| call_cb(f, counted, 10000), fuel: 100) {
+            err(Stop.OutOfFuel(_)) => true,
+            _ => false,
+        }
+        let value = h.run(|| call_cb(f, counted, 10), fuel: 100)!
+        println("counted callback: {limited} {value} {unsafe { shutdown() }}")
+        unsafe { lib.close() }
+        return
     }
     if mode == "heap" {
         inside(lib, cb_path)
@@ -580,6 +714,7 @@ fn main() {
 }
 
 // file: c_host.c
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include "fuel_plugin.h"
@@ -619,7 +754,7 @@ static void quiet_hook(void* ctx, const calx_panic* p) {
     (void)p;
 }
 
-static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL};
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, NULL};
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -660,7 +795,9 @@ int main(int argc, char** argv) {
     int64_t uw = work_fn(100);
     int64_t uspent = budget - left;
     int ushut = shut();
-    int rebind = d->bind(&host);
+    calx_host legacy = host;
+    legacy.struct_size = offsetof(calx_host, meter);
+    int rebind = d->bind(&legacy);
     init();
     budget = left = 1000;
     int64_t rw = work_fn(100);

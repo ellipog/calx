@@ -1489,8 +1489,11 @@ private:
         if (opt_.wasm32) {
             return export_c_head(f) + " {\n    " + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
         }
-        return export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    " +
-               (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
+        std::string head = export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    ";
+        if (!f->export_host) return head + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
+        return head + "void* cx_heap = cx_callback_enter();\n    " +
+               (unit ? "" : ctype(f->result_type) + " cx_result = ") + call + ";\n    cx_callback_leave(cx_heap);\n" +
+               (unit ? "" : "    return cx_result;\n") + "}\n";
     }
 
     // CLX-407: in a static library, the Calx function runs inside `cx_staticlib_call`, which
@@ -9581,6 +9584,7 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);\n"
              "    bool (*take_panic)(const calx_host_panic* panic);\n"
              "    void (*raise)(void);\n"
+             "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"

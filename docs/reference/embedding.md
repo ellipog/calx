@@ -434,12 +434,15 @@ typedef struct calx_host {
     void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);
     bool (*take_panic)(const calx_host_panic* panic);
     void (*raise)(void);
+    void (*meter)(int64_t* fuel);
 } calx_host;
 ```
 
 - Each `@export_c` call sets `abandon` and calls `enter` as it starts, and the plugin's own counter and stack floor take what it gives for the call. As it returns, it gives what it spent to `spend`. A call that runs out panics at `<budget>`, as `the code ran past its budget of N ticks`, with `fuel_given` as N, and an `isolate` in the plugin can't catch it. If the host jumps past an active call without `spend` running (such as from a signal handler or a callback that panics), it calls the call's `abandon`, innermost first, to put the plugin's thread state back.
 - With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. Without it, they're never called, and can be NULL.
 - With `catching` set (and both `take_panic` and `raise` non-NULL), a panic in the call comes back to the call's start, where the plugin's state is put back, and goes to `take_panic`, a `calx_host_panic` with its message, location, trace and context, valid during the call. When `take_panic` gives true, the plugin calls `raise`, which mustn't return: Calx's own jumps to the host's point with `longjmp`, past the plugin's C frame for the call, and the plugin goes on. When it gives false, or without `catching`, the call returns its `on_panic` value and the plugin stops, as an unbound one does.
+
+The optional `meter` field is read only if `struct_size` covers it. The plugin calls it after `enter` with the address of this thread's live tick counter. Use it only on this thread during a callback, never after `spend` or `abandon`. A [Calx host callback](../std/plugin.md#host-callbacks) reads it before running and writes back the remaining ticks before returning.
 
 A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL. The test suite's [`tests/plugin/bind.calx`](../../tests/plugin/bind.calx) has such a host, and a Calx one.
 

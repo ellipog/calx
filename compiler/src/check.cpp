@@ -2001,11 +2001,19 @@ private:
                 } else if (!export_c_args(a)) {
                     error(a.span, "`@export_c` takes the name C calls it by, as a string literal, such as `@export_c(\"app_start\")`, "
                                   "or nothing for the function's own name, then `on_panic:` and what it gives back when it "
-                                  "panics, such as `@export_c(on_panic: -1)`");
+                                  "panics, such as `@export_c(on_panic: -1)`, or `host: true` for a program's plugin callback");
                 } else {
                     it->export_c = true;
                     const Arg* named = !a.args.empty() && !a.args[0].name ? &a.args[0] : nullptr;
-                    if (!a.args.empty() && a.args[a.args.size() - 1].name) it->export_on_panic = a.args[a.args.size() - 1].value;
+                    if (!a.args.empty() && a.args[a.args.size() - 1].name) {
+                        const Arg& arg = a.args[a.args.size() - 1];
+                        if (text(arg.name) == "host") {
+                            it->export_host = true;
+                            if (S_.check_opt.c_library || S_.check_opt.library || is_wasm(S_.target)) {
+                                error(arg.span, "`host: true` is only for a native program, not a library or plugin; use `@export_c`");
+                            }
+                        } else it->export_on_panic = arg.value;
+                    }
                     it->export_name = named ? named->value->literal.parts[0].text : text(it->name);
                     std::string_view n = it->export_name;
                     bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
@@ -4861,7 +4869,11 @@ private:
             if (e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() != 1) return false;
             i++;
         }
-        if (i < a.args.size() && a.args[i].name && text(a.args[i].name) == "on_panic") i++;
+        if (i < a.args.size() && a.args[i].name) {
+            const Arg& arg = a.args[i];
+            if (text(arg.name) == "on_panic" ||
+                (text(arg.name) == "host" && arg.value->kind == ExprKind::bool_lit && arg.value->bool_value)) i++;
+        }
         return i == a.args.size();
     }
 
