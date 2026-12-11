@@ -3653,6 +3653,32 @@ private:
         return m;
     }
 
+    // How many types `t` is made of: one, and the types it holds. A type that grows itself, as
+    // `S<S<T>>` does, makes each instance's types bigger, so this count is what stops it, at 64,
+    // as a function's instances are stopped by their depth. Counting the types rather than the
+    // depth also stops one that doubles, as `S<(T, T)>` does, before it is too big to make.
+    static std::uint64_t type_count(const Type* t) {
+        std::uint64_t n = 1;
+        switch (t->kind) {
+            case TypeKind::struct_: case TypeKind::enum_:
+                for (Type* a : t->args) n += type_count(a);
+                return n;
+            case TypeKind::optional: case TypeKind::array: case TypeKind::list: case TypeKind::deque:
+            case TypeKind::slot_map: case TypeKind::handle: case TypeKind::sender: case TypeKind::receiver:
+            case TypeKind::set:
+                return n + type_count(t->elem);
+            case TypeKind::map:
+                return n + type_count(t->key) + type_count(t->elem);
+            case TypeKind::tuple:
+                for (Type* e : t->elems) n += type_count(e);
+                return n;
+            case TypeKind::fn_:
+                for (Type* e : t->elems) n += type_count(e);
+                return n + type_count(t->elem);
+            default: return n;
+        }
+    }
+
     std::string mangle(const Type* t) const {
         switch (t->kind) {
             case TypeKind::struct_: case TypeKind::enum_: {
@@ -3760,6 +3786,16 @@ private:
         Arena& alloc = S_.parallel ? S_.shared_arena : ctx_.arena;
         auto key = std::make_pair(g, args);
         if (auto it = type_instances_.find(key); it != type_instances_.end()) return it->second;
+        // A type that grows itself, as `struct S<T> { x: S<S<T>> }` does, makes a new instance
+        // for each bigger type, which makes another, so a type argument past 64 types stops it.
+        std::uint64_t biggest = 0;
+        for (Type* a : args) biggest = std::max(biggest, type_count(a));
+        if (biggest > 64) {
+            if (deep_reported_.insert(g).second) {
+                error(g->name_span, "the instances of " + q(text(g->name)) + " never end: each one needs another, with bigger types");
+            }
+            return T.error;
+        }
         std::string name = std::string(text(g->name)) + "<";
         for (std::size_t i = 0; i < args.size(); i++) {
             if (i) name += ", ";
@@ -14633,6 +14669,8 @@ private:
     std::unordered_set<std::string>& c_names_;
     std::unordered_set<std::string>& prefixes_;
     std::unordered_set<Item*>& failed_generics_;
+    // The generic types whose instances were reported as never ending.
+    std::unordered_set<const Item*> deep_reported_;
     std::vector<Item*>& closure_items_;  // the closures that are emitted, in the order they were checked (CLX-98)
     // Every closure, for the ownership pass, and whether its errors are reported: an instance's
     // were its definition's.

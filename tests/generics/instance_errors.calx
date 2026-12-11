@@ -1,0 +1,10 @@
+// A generic type that holds itself as a bigger type: its instances would never end, so they are
+// stopped, as a function's endless instances are.
+
+struct S<T> { x: S<S<T>> }      // error: the instances of `S` never end
+struct L<T> { x: L<List<T>> }   // error: the instances of `L` never end
+
+fn main() {
+    let _s: S<i32>? = none
+    let _l: L<i32>? = none
+}
