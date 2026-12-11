@@ -17,6 +17,7 @@ fn main() ! SqliteError {
     let db = try Database.open(path.copy(), no_follow: os() != "windows", restricted: true)
     try db.execute_script("CREATE TABLE t(x); INSERT INTO t VALUES (7)")
     deny(db, "ATTACH ? AS other", [Value.Text(other.copy())])    // out: 23
+    deny(db, "VACUUM")    // out: 23
     deny(db, "VACUUM INTO ?", [Value.Text(other.copy())])    // out: 23
     println("{exists(other.copy())}")    // out: false
     deny(db, "DETACH other")    // out: 23

@@ -150,7 +150,7 @@ static int restricted_sql(void* data, int action, const char* a, const char* b, 
     (void)db;
     (void)source;
     switch (action) {
-        case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM INTO. */
+        case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM and VACUUM INTO. */
         case SQLITE_DETACH:
         case SQLITE_PRAGMA:
         case SQLITE_CREATE_VTABLE:
@@ -499,15 +499,31 @@ cx_i32 cx_sqlite_exec(cx_i64 h, const cx_u8* sql, cx_usize n) {
     if (interrupted(c)) return SQLITE_INTERRUPT;
     char* z = terminated(c, sql, n, "the SQL has a NUL byte in it");
     if (!z) return c->code;
-    char* message = NULL;
-    int rc = sqlite3_exec(c->db, z, NULL, NULL, &message);
-    free(z);
-    if (rc != SQLITE_OK) {
-        fail_with(c, sqlite3_extended_errcode(c->db), message ? message : sqlite3_errstr(rc));
-        sqlite3_free(message);
-        return rc;
+    int rc = SQLITE_OK;
+    if (!c->limit) {
+        rc = sqlite3_exec(c->db, z, NULL, NULL, NULL);
+    } else {
+        /* SQLite starts its progress counter over for each statement. A script of short
+         * statements may never reach the callback, so check before preparing and running each. */
+        const char* next = z;
+        while (*next && !interrupted(c)) {
+            sqlite3_stmt* st = NULL;
+            rc = sqlite3_prepare_v2(c->db, next, -1, &st, &next);
+            if (rc != SQLITE_OK) break;
+            if (!st) continue; /* comments or empty statements */
+            if (interrupted(c)) {
+                sqlite3_finalize(st);
+                break;
+            }
+            while (sqlite3_step(st) == SQLITE_ROW) {
+            }
+            rc = sqlite3_finalize(st); /* Also reports any error from step. */
+            if (rc != SQLITE_OK) break;
+        }
     }
-    return 0;
+    free(z);
+    if (rc != SQLITE_OK) fail_db(c, rc);
+    return c->code;
 }
 
 cx_i64 cx_sqlite_last_insert_id(cx_i64 h) { return sqlite3_last_insert_rowid(CONN(h)->db); }

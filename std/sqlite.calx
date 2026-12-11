@@ -184,6 +184,7 @@ impl Database {
     /// closed. Waits up to 5 seconds for another connection's lock, as Python does by default.
     /// `no_follow` refuses symlinks (unsupported on Windows). `restricted` denies ATTACH,
     /// DETACH, pragmas and virtual table creation or removal for the life of the connection.
+    /// This also blocks VACUUM and VACUUM INTO, which use ATTACH internally.
     pub fn open(path: String, no_follow: bool = false, restricted: bool = false) -> Database ! SqliteError {
         return try connect(path, false, no_follow, restricted)
     }

@@ -58,6 +58,22 @@ fn main() ! SqliteError {
         ok => println("unbounded script"),
         err(e) => println("{e.code}"),    // out: 9
     }
+    // Each statement finishes before SQLite's first progress callback.
+    let script = "SELECT 1;".repeat(100000)
+    _ = try db.set_progress(timeout_ms: 5)
+    match db.execute_script(script) {
+        ok => println("missed script timeout"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    println("{try db.query_one("SELECT 2")}")    // out: some([2])
+
+    _ = try db.set_progress()
+    try db.execute_script("; CREATE TABLE s(x UNIQUE); INSERT INTO s VALUES (';'); -- end\n;")
+    match db.execute_script("SELECT * FROM s; INSERT INTO s VALUES (';'); DELETE FROM s") {
+        ok => println("missed script error"),
+        err(e) => println("{e.code}: {e.message}"),    // out: 2067: UNIQUE constraint failed: s.x
+    }
+    println("{try db.query_one("SELECT count(*) FROM s")}")    // out: some([1])
     let detached = try db.set_progress(instructions: 1)
     db.clear_progress()
     detached.cancel()
