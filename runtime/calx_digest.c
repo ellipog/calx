@@ -17,7 +17,9 @@
  * in and out of a struct here and need no alignment. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>

@@ -2121,7 +2121,7 @@ cx_String cx_string_from(cx_str s) {
 cx_skey cx_skey_long(cx_String s) {
     if (s.len >> 56) cx_panic_capacity();
     cx_skey k;
-    if ((cx_i64)s.cap > 0) {
+    if ((cx_isize)s.cap > 0) {
         k.h.ptr = s.cap == s.len ? s.ptr : (cx_u8*)cx_realloc(s.ptr, s.cap, s.len);
     } else {
         k.h.ptr = (cx_u8*)cx_alloc(s.len);

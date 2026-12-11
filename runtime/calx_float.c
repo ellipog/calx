@@ -39,7 +39,9 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 typedef unsigned __int128 u128;
 typedef struct {

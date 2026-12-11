@@ -9,8 +9,8 @@ namespace calx {
 // the machine it runs on unless `--target` names another it can build for from there (CLX-409),
 // so what the toolchain passes for a build comes from here rather than from the compiler's own
 // #ifdefs, which are about the system the compiler itself calls (CLX-273).
-enum class Os { windows, linux, macos, ios };
-enum class Arch { x86_64, aarch64 };
+enum class Os { windows, linux, macos, ios, wasm };
+enum class Arch { x86_64, aarch64, wasm32 };
 
 struct Target {
     Os os;
@@ -51,23 +51,28 @@ inline constexpr Target kHost = host_target();
 // Whether the target is one of Apple's, whose clang takes `-mcpu=` for a processor level and whose
 // objects are Mach-O.
 constexpr bool apple(Target t) { return t.os == Os::macos || t.os == Os::ios; }
+constexpr bool is_wasm(Target t) { return t.os == Os::wasm || t.arch == Arch::wasm32; }
 
-// `windows`, `linux`, `macos` or `ios`, as Rust's `std::env::consts::OS` names them, and
+// `windows`, `linux`, `macos`, `ios` or `wasm`, as Rust's `std::env::consts::OS` names them, and
 // std.env.os().
 constexpr const char* os_name(Os os) {
-    return os == Os::windows ? "windows" : os == Os::macos ? "macos" : os == Os::ios ? "ios" : "linux";
+    return os == Os::windows ? "windows" : os == Os::macos ? "macos" : os == Os::ios ? "ios" : os == Os::wasm ? "wasm" : "linux";
 }
 
-// `x86_64` or `aarch64`, as Rust's `std::env::consts::ARCH` names them, and std.env.arch().
-constexpr const char* arch_name(Arch arch) { return arch == Arch::x86_64 ? "x86_64" : "aarch64"; }
+// `x86_64`, `aarch64` or `wasm32`, as Rust's `std::env::consts::ARCH` names them, and std.env.arch().
+constexpr const char* arch_name(Arch arch) {
+    return arch == Arch::x86_64 ? "x86_64" : arch == Arch::wasm32 ? "wasm32" : "aarch64";
+}
 
-// `x86_64-windows` or `aarch64-ios-sim`, as CALX_SPEC.md names the targets.
+// `x86_64-windows`, `aarch64-ios-sim` or `wasm32`, as CALX_SPEC.md names the targets.
 inline std::string target_name(Target t) {
+    if (is_wasm(t)) return "wasm32";
     return std::string(arch_name(t.arch)) + "-" + os_name(t.os) + (t.simulator ? "-sim" : "");
 }
 
-// `Windows, x64` or `iOS Simulator, Arm64`, for people: `calx version` and `calx doctor`.
+// `Windows, x64`, `iOS Simulator, Arm64` or `WebAssembly, wasm32`, for people: `calx version` and `calx doctor`.
 inline std::string target_label(Target t) {
+    if (is_wasm(t)) return "WebAssembly, wasm32";
     std::string os = t.os == Os::windows ? "Windows" : t.os == Os::macos ? "macOS" : t.os == Os::ios ? "iOS" : "Linux";
     if (t.simulator) os += " Simulator";
     return os + (t.arch == Arch::x86_64 ? ", x64" : ", Arm64");
@@ -83,6 +88,7 @@ inline constexpr const char* kIosMin = "18.0";
 // Visual Studio's (CLX-409).
 inline std::string clang_target_flag(Target t) {
     if (t == kHost) return "";
+    if (is_wasm(t)) return "--target=wasm32-unknown-unknown";
     if (t.os == Os::ios) return std::string("--target=arm64-apple-ios") + kIosMin + (t.simulator ? "-simulator" : "");
     return "";
 }
@@ -105,20 +111,21 @@ inline const TargetName* target_names() {
         {"aarch64-apple-ios", {Os::ios, Arch::aarch64}},       {"arm64-apple-ios", {Os::ios, Arch::aarch64}},
         {"aarch64-ios-sim", {Os::ios, Arch::aarch64, true}},   {"aarch64-apple-ios-sim", {Os::ios, Arch::aarch64, true}},
         {"arm64-apple-ios-simulator", {Os::ios, Arch::aarch64, true}},
+        {"wasm32", {Os::wasm, Arch::wasm32}},                  {"wasm32-unknown-unknown", {Os::wasm, Arch::wasm32}},
         {nullptr, {Os::linux, Arch::x86_64}},
     };
     return names;
 }
 
 // Whether a calx on `host` builds for `t`, and if not, why not (CLX-409): every host builds for
-// itself, and a Mac builds for iOS too, with Xcode's SDKs. Building for another system or
-// processor than the host's needs that system's C library and SDK, which a Mac has for iOS and
-// nothing has yet for the rest.
+// itself and for wasm32 (CLX-7), and a Mac builds for iOS too, with Xcode's SDKs. Building for
+// another system or processor than the host's needs that system's C library and SDK, which a Mac
+// has for iOS and nothing has yet for the rest.
 inline bool can_build(Target host, Target t, std::string& why) {
-    if (t == host) return true;
+    if (t == host || is_wasm(t)) return true;
     if (t.os == Os::ios && host.os == Os::macos) return true;
     why = "this calx runs on " + target_name(host) + ", and builds for " + target_name(host) +
-          (host.os == Os::macos ? ", aarch64-ios and aarch64-ios-sim" : "") + "; building for " + target_name(t) +
+          (host.os == Os::macos ? ", aarch64-ios, aarch64-ios-sim and wasm32" : " and wasm32") + "; building for " + target_name(t) +
           " from here isn't supported yet, so build on " + (t.os == Os::ios ? "a Mac" : "that system");
     return false;
 }
@@ -132,7 +139,7 @@ inline bool parse_target(const std::string& name, Target& t, std::string& why) {
         }
     }
     why = "`" + name + "` isn't a target; the targets are x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, "
-          "aarch64-macos, aarch64-ios and aarch64-ios-sim, or the triples Rust gives them, such as aarch64-apple-ios";
+          "aarch64-macos, aarch64-ios, aarch64-ios-sim and wasm32, or the triples Rust gives them, such as wasm32-unknown-unknown";
     return false;
 }
 
@@ -142,14 +149,16 @@ inline bool parse_target(const std::string& name, Target& t, std::string& why) {
 // which Graviton 2, Ampere Altra, the Raspberry Pi 5 and every Snapdragon laptop have. Debug
 // builds count on nothing past the architecture, so they run anywhere.
 constexpr const char* release_cpu_flag(Target t) {
-    return t.arch == Arch::x86_64                ? "-march=x86-64-v3"
+    return is_wasm(t)                            ? ""
+           : t.arch == Arch::x86_64              ? "-march=x86-64-v3"
            : t.os == Os::ios && !t.simulator     ? "-mcpu=apple-a12"
            : apple(t)                            ? "-mcpu=apple-m1"
                                                  : "-march=armv8.2-a";
 }
 
-// The default level's name, as `--cpu` takes it: `x86-64-v3`, `apple-m1`, `apple-a12` or `armv8.2-a`.
+// The default level's name, as `--cpu` takes it: `x86-64-v3`, `apple-m1`, `apple-a12`, `armv8.2-a` or `generic`.
 inline std::string default_cpu(Target t) {
+    if (is_wasm(t)) return "generic";
     std::string flag = release_cpu_flag(t);
     return flag.substr(flag.find('=') + 1);
 }
@@ -166,7 +175,8 @@ inline const char* const* cpu_levels(Target t) {
     static const char* const arm[] = {"armv8-a", "armv8.2-a", nullptr};
     static const char* const mac[] = {"apple-m1", nullptr};
     static const char* const iphone[] = {"apple-a12", nullptr};
-    return t.arch == Arch::x86_64 ? x86 : t.os == Os::ios && !t.simulator ? iphone : apple(t) ? mac : arm;
+    static const char* const wasm[] = {"generic", "mvp", nullptr};
+    return is_wasm(t) ? wasm : t.arch == Arch::x86_64 ? x86 : t.os == Os::ios && !t.simulator ? iphone : apple(t) ? mac : arm;
 }
 
 // clang's flag for the level `cpu` names, "" taking the default, or "" with the reason in `error`
@@ -175,7 +185,7 @@ inline std::string cpu_flag(Target t, const std::string& cpu, std::string& error
     if (cpu.empty()) return release_cpu_flag(t);
     std::string list;
     for (const char* const* l = cpu_levels(t); *l; l++) {
-        if (cpu == *l) return (apple(t) ? "-mcpu=" : "-march=") + cpu;
+        if (cpu == *l) return (apple(t) || is_wasm(t) ? "-mcpu=" : "-march=") + cpu;
         list += std::string(list.empty() ? "" : l[1] ? ", " : " or ") + *l;
     }
     bool x86_level = cpu.rfind("x86-64", 0) == 0;
@@ -202,7 +212,7 @@ constexpr const char* msvc_target_flag(Arch arch) {
 }
 
 // What a program's and a library's file names end in.
-constexpr const char* exe_suffix(Os os) { return os == Os::windows ? ".exe" : ""; }
-constexpr const char* lib_suffix(Os os) { return os == Os::windows ? ".dll" : os == Os::macos ? ".dylib" : ".so"; }
+constexpr const char* exe_suffix(Os os) { return os == Os::wasm ? ".wasm" : os == Os::windows ? ".exe" : ""; }
+constexpr const char* lib_suffix(Os os) { return os == Os::wasm ? ".wasm" : os == Os::windows ? ".dll" : os == Os::macos ? ".dylib" : ".so"; }
 
 }  // namespace calx

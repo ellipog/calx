@@ -1,0 +1,21 @@
+// CLX-7: OS-only and unsupported standard library modules are rejected at compile time when targeting wasm32.
+// kind: wasm32
+import std.fs // error: `std.fs` isn't available when targeting `wasm32`
+import std.net // error: `std.net` isn't available when targeting `wasm32`
+import std.process // error: `std.process` isn't available when targeting `wasm32`
+import std.thread // error: `std.thread` isn't available when targeting `wasm32`
+import std.xz // error: `std.xz` isn't available when targeting `wasm32`
+import std.zstd // error: `std.zstd` isn't available when targeting `wasm32`
+import std.bz2 // error: `std.bz2` isn't available when targeting `wasm32`
+import std.crypto // error: `std.crypto` isn't available when targeting `wasm32`
+import std.term // error: `std.term` isn't available when targeting `wasm32`
+import std.log // error: `std.log` isn't available when targeting `wasm32`
+import std.image.jpeg // error: `std.image.jpeg` isn't available when targeting `wasm32`
+import std.opus // error: `std.opus` isn't available when targeting `wasm32`
+import std.panic as panics // error: `std.panic` isn't available when targeting `wasm32`
+import std.plugin as plugins // error: `std.plugin` isn't available when targeting `wasm32`
+
+@export_c("noop")
+fn noop() -> i32 {
+    return 0
+}

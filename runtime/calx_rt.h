@@ -15,11 +15,25 @@ typedef __UINT16_TYPE__ cx_u16;
 typedef __UINT32_TYPE__ cx_u32;
 typedef __UINT64_TYPE__ cx_u64;
 typedef __SIZE_TYPE__ cx_usize;
+typedef __PTRDIFF_TYPE__ cx_isize;
 typedef _Bool cx_bool;
 typedef cx_u16 cx_char;
 typedef cx_u32 cx_rune;
 typedef float cx_f32;
 typedef double cx_f64;
+
+#ifdef __wasm__
+#ifndef NULL
+#define NULL ((void*)0)
+#endif
+typedef cx_usize size_t;
+void* memcpy(void* dst, const void* src, cx_usize n);
+void* memmove(void* dst, const void* src, cx_usize n);
+void* memset(void* dst, int c, cx_usize n);
+int memcmp(const void* a, const void* b, cx_usize n);
+void* memchr(const void* s, int c, cx_usize n);
+cx_usize strlen(const char* s);
+#endif
 
 typedef struct {
     const cx_u8* ptr;
@@ -564,7 +578,7 @@ CX_FN(void, cx_sort_total_f64, (cx_f64* v, cx_usize n, cx_bool descending));
 /* The capacity of a `String` that views bytes it doesn't own, which aren't a literal's: a part a
  * loop over `split` or `lines` gives. It's never freed, and `copy` copies it, where a capacity of 0,
  * a literal's, is shared. Only the top bit is set, so a drop's test costs what it did. */
-#define CX_VIEW_CAP ((cx_usize)1 << 63)
+#define CX_VIEW_CAP ((cx_usize)1 << (sizeof(cx_usize) * 8 - 1))
 /* A `str` passed for a `String` parameter that's only looked at (CLX-141): a view of its bytes,
  * since a `str` can be a part of memory something else owns. */
 CX_INLINE cx_String cx_str_view(cx_str s) {
@@ -572,7 +586,7 @@ CX_INLINE cx_String cx_str_view(cx_str s) {
     return v;
 }
 CX_INLINE void cx_drop_String(cx_String* s) {
-    if ((cx_i64)s->cap > 0) cx_free(s->ptr, s->cap);
+    if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
 /* A `String` that owns a copy of the bytes. */
@@ -581,7 +595,7 @@ CX_FN(cx_String, cx_string_from, (cx_str s));
  * bytes are copied into a string of its own, so it can outlive the text too; one that owns its
  * bytes, or a literal's, moves as it is. */
 CX_INLINE cx_String cx_string_owned(cx_String s) {
-    return (cx_i64)s.cap < 0 ? cx_string_from(cx_sv(s)) : s;
+    return (cx_isize)s.cap < 0 ? cx_string_from(cx_sv(s)) : s;
 }
 /* A part, `v`, of such a var, whose capacity is `cap`, given back to it: a view where the var is a
  * view or a literal, whose bytes outlast it, and a copy where it owns them, as the assignment frees
@@ -591,7 +605,7 @@ CX_INLINE cx_String cx_string_part_of(cx_str v, cx_usize cap) {
         cx_String lit = {(cx_u8*)v.ptr, v.len, 0};
         return lit;
     }
-    return (cx_i64)cap < 0 ? cx_str_view(v) : cx_string_from(v);
+    return (cx_isize)cap < 0 ? cx_str_view(v) : cx_string_from(v);
 }
 
 /* A `String` key as a `Map` or `Set` keeps it in its slot, in 16 bytes (CLX-316). A key of up to
@@ -602,12 +616,16 @@ CX_INLINE cx_String cx_string_part_of(cx_str v, cx_usize cap) {
 typedef union {
     struct {
         cx_u8* ptr;
-        cx_usize len;
+#if __SIZEOF_POINTER__ == 4
+        cx_u32 _pad;
+#endif
+        cx_u64 len;
     } h;
     cx_u8 b[16];
     cx_u64 w[2];
 } cx_skey;
-_Static_assert(sizeof(cx_usize) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "cx_skey's last byte is its length's top byte");
+_Static_assert(sizeof(cx_skey) == 16 && __builtin_offsetof(cx_skey, h.len) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+               "cx_skey's last byte is its length's top byte");
 #define CX_SKEY_SHORT 15
 CX_INLINE cx_bool cx_skey_short(const cx_skey* k) { return (k->b[15] & 0x80) != 0; }
 /* The key `s` would be, to look for: a short one in place, and a long one pointing at `s`'s own
@@ -618,7 +636,10 @@ CX_INLINE cx_skey cx_skey_probe(cx_str s) {
     const cx_u8* p = s.ptr;
     if (n > CX_SKEY_SHORT) {
         k.h.ptr = (cx_u8*)p;
-        k.h.len = n;
+#if __SIZEOF_POINTER__ == 4
+        k.h._pad = 0;
+#endif
+        k.h.len = (cx_u64)n;
         return k;
     }
     cx_u64 lo = 0, hi = 0;
@@ -645,7 +666,7 @@ CX_INLINE cx_skey cx_skey_probe(cx_str s) {
 CX_INLINE cx_bool cx_skey_eq(const cx_skey* k, const cx_skey* q) {
     if (k->w[1] != q->w[1]) return 0;
     if (cx_skey_short(q)) return k->w[0] == q->w[0];
-    return __builtin_memcmp(k->h.ptr, q->h.ptr, q->h.len) == 0;
+    return __builtin_memcmp(k->h.ptr, q->h.ptr, (cx_usize)q->h.len) == 0;
 }
 /* The key's text, where it is: in the key for a short one. */
 CX_INLINE cx_str cx_skey_str(const cx_skey* k) {
@@ -655,7 +676,7 @@ CX_INLINE cx_str cx_skey_str(const cx_skey* k) {
         s.len = k->b[15] & 0x7f;
     } else {
         s.ptr = k->h.ptr;
-        s.len = k->h.len;
+        s.len = (cx_usize)k->h.len;
     }
     return s;
 }
@@ -672,20 +693,25 @@ CX_INLINE cx_skey cx_skey_own(cx_String s) {
     return k;
 }
 CX_INLINE void cx_drop_skey(cx_skey* k) {
-    if (!cx_skey_short(k)) cx_free(k->h.ptr, k->h.len);
+    if (!cx_skey_short(k)) cx_free(k->h.ptr, (cx_usize)k->h.len);
 }
 CX_INLINE cx_skey cx_copy_skey(const cx_skey* k) {
     if (cx_skey_short(k)) return *k;
     cx_skey r;
-    r.h.ptr = (cx_u8*)cx_alloc(k->h.len);
-    __builtin_memcpy(r.h.ptr, k->h.ptr, k->h.len);
-    r.h.len = k->h.len;
+    cx_usize n = (cx_usize)k->h.len;
+    r.h.ptr = (cx_u8*)cx_alloc(n);
+    __builtin_memcpy(r.h.ptr, k->h.ptr, n);
+#if __SIZEOF_POINTER__ == 4
+    r.h._pad = 0;
+#endif
+    r.h.len = n;
     return r;
 }
 /* The key as a `String` of its own, for one taken out of its table, which then drops nothing. */
 CX_INLINE cx_String cx_skey_take(const cx_skey* k) {
     if (cx_skey_short(k)) return cx_string_from(cx_skey_str(k));
-    cx_String s = {k->h.ptr, k->h.len, k->h.len};
+    cx_usize n = (cx_usize)k->h.len;
+    cx_String s = {k->h.ptr, n, n};
     return s;
 }
 /* `s.interned()`: a `String` with a capacity of 0, as a literal's, sharing one copy of a short

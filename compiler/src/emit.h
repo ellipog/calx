@@ -20,6 +20,7 @@ struct EmitOptions {
     bool plugin = false;          // a standalone C-ABI plugin exporting `calx_plugin_info` (CLX-620)
     bool release = false;         // release build: enable statement-expression codegen that relies on -O2 stack coloring (CLX-604)
     bool fuel = false;            // `--fuel`: a tick at each loop turn and function entry, for std.plugin (CLX-6)
+    bool wasm32 = false;          // wasm32 target: 32-bit usize, WASM import/export attributes, freestanding hooks (CLX-7)
     std::string calx_version;     // compiler version string stamped into `calx_plugin_info`
     std::string plugin_name;      // package or file name stamped into `calx_plugin_info`
     std::string plugin_version;   // package version (or "") stamped into `calx_plugin_info`

@@ -1,0 +1,178 @@
+// CLX-7: (1) standalone wasm32 module with zero imports and `fn main()`,
+// (2) compiling the exact same plugin source to both native C-ABI (`--staticlib`) and `wasm32`,
+// and (3) CLI diagnostics for missing entry points and unsupported flags with `--target wasm32`.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{arch, os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+
+    // 1. Standalone wasm32 with zero host imports: exports `main` and `boom`, traps cleanly.
+    let sbuilt = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("standalone.calx"), String("-o"), String("out/standalone.wasm")], dir.copy())
+    if not sbuilt.is_empty() {
+        println("standalone build failed: {sbuilt}")
+    } else {
+        println(run(String("node"), [String("run_standalone.js"), String("out/standalone.wasm")], dir.copy()))
+    }
+
+    // 2. Exact same plugin source built as BOTH native `--staticlib` AND `--target wasm32`.
+    let wbuilt = run(calx.copy(), [String("build"), String("--release"), String("--target"), String("wasm32"), String("shared_plugin.calx"), String("-o"), String("out/shared_plugin.wasm")], dir.copy())
+    if not wbuilt.is_empty() {
+        println("wasm dual build failed: {wbuilt}")
+    } else {
+        println(run(String("node"), [String("run_dual.js"), String("out/shared_plugin.wasm")], dir.copy()))
+    }
+
+    let lib_out = if windows { "out/shared_plugin.lib" } else { "out/libshared_plugin.a" }
+    let nbuilt = run(calx.copy(), [String("build"), String("--staticlib"), String("shared_plugin.calx"), String("-o"), String(lib_out)], dir.copy())
+    if not nbuilt.is_empty() {
+        println("native dual build failed: {nbuilt}")
+    } else {
+        var cc: List<String> = [String("host.c"), String("-I"), String("out"), String(lib_out), String("-o"), "out/host{if windows { ".exe" } else { "" }}"]
+        if windows {
+            cc.push("--target={if arch() == "aarch64" { "aarch64" } else { "x86_64" }}-pc-windows-msvc")
+            cc.push("-fms-runtime-lib=dll")
+            cc.push("-fuse-ld=link")
+            cc.push("-Wl,-nodefaultlib:libcmt")
+        } else if os() == "linux" {
+            for lib in ["-lm", "-lpthread", "-ldl"] {
+                cc.push(String(lib))
+            }
+        }
+        let linked = run(clang, cc, dir.copy())
+        if not linked.is_empty() {
+            println("native host link failed: {linked}")
+        } else {
+            let host = join(dir.copy(), "out/host{if windows { ".exe" } else { "" }}")
+            println(run(host, [], dir.copy()))
+        }
+    }
+
+    // 3. Plain `extern "C"` import without `@import_module` imports cleanly from `"env"`.
+    let ebuilt = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("env_import.calx"), String("-o"), String("out/env_import.wasm")], dir.copy())
+    if not ebuilt.is_empty() {
+        println("env_import build failed: {ebuilt}")
+    } else {
+        println(run(String("node"), [String("run_env_import.js"), String("out/env_import.wasm")], dir.copy()))
+    }
+
+    // 4. Diagnostics: missing entry point and `--lib`/`--staticlib` with `--target wasm32`.
+    let no_entry = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("no_entry.calx")], dir.copy())
+    println("no_entry={no_entry.contains("needs `fn main()` or at least one function marked `@export_c`")}")
+    let bad_lib = run(calx, [String("build"), String("--lib"), String("--target"), String("wasm32"), String("shared_plugin.calx")], dir)
+    println("bad_lib={bad_lib.contains("leave out `--lib`")}")
+
+    // out: standalone imports=0 main=0 trapped=true
+    // out: wasm_dual=107
+    // out: native_dual=107
+    // out: env_imports=env.plain_host_add env_sum=42
+    // out: no_entry=true
+    // out: bad_lib=true
+}
+
+// file: standalone.calx
+fn main() {
+    var xs: List<i32> = [1, 2, 3]
+    xs.push(4)
+    assert(xs.len() == 4)
+}
+
+@export_c("boom")
+fn boom() {
+    panic("standalone trap")
+}
+
+// file: run_standalone.js
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imports = WebAssembly.Module.imports(mod);
+const inst = new WebAssembly.Instance(mod);
+const rc = inst.exports.main();
+let trapped = false;
+try {
+  inst.exports.boom();
+} catch (_) {
+  trapped = true;
+}
+console.log(`standalone imports=${imports.length} main=${rc} trapped=${trapped}`);
+
+// file: shared_plugin.calx
+@import_module("calcite_v1")
+extern "C" {
+    fn host_bonus(x: i32) -> i32
+}
+
+@export_c("plugin_compute")
+fn plugin_compute(n: i32) -> i32 {
+    var acc: i32 = 0
+    for i in 1..=n {
+        acc += i
+    }
+    return acc + unsafe { host_bonus(n) }
+}
+
+// file: run_dual.js
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const inst = new WebAssembly.Instance(mod, {
+  calcite_v1: {
+    host_bonus: (x) => x * 5 + 2,
+  },
+});
+console.log(`wasm_dual=${inst.exports.plugin_compute(10)}`);
+
+// file: host.c
+#include <stdio.h>
+#include <stdint.h>
+#include "shared_plugin.h"
+
+int32_t host_bonus(int32_t x) { return x * 5 + 2; }
+
+int main(void) {
+    calx_init();
+    printf("native_dual=%d\n", (int)plugin_compute(10));
+    calx_shutdown();
+    return 0;
+}
+
+// file: no_entry.calx
+pub fn helper(x: i32) -> i32 {
+    return x + 1
+}
+
+// file: env_import.calx
+extern "C" fn plain_host_add(a: i32, b: i32) -> i32
+
+@export_c("call_env")
+fn call_env(x: i32) -> i32 {
+    return unsafe { plain_host_add(x, 12) }
+}
+
+// file: run_env_import.js
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imports = WebAssembly.Module.imports(mod).map((i) => `${i.module}.${i.name}`).sort();
+const inst = new WebAssembly.Instance(mod, {
+  env: {
+    plain_host_add: (a, b) => a + b,
+  },
+});
+console.log(`env_imports=${imports.join(",")} env_sum=${inst.exports.call_env(30)}`);

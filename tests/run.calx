@@ -584,14 +584,16 @@ fn main() {
                 ["--plugin", "--allow-unsafe"]
             } else if t.kind == "safe-only" {
                 ["--safe-only"]
+            } else if t.kind == "wasm32" {
+                ["--target", "wasm32"]
             } else {
                 []
             }
             for flag in t.flags {
                 lib_flag.push(flag.copy())
             }
-            let check_only_kind = t.kind == "staticlib" or t.kind == "cdylib" or t.kind == "plugin" or t.kind == "plugin-unsafe"
-            // Library kinds have no `main` to run, so they're checked, for no errors if none are expected.
+            let check_only_kind = t.kind == "staticlib" or t.kind == "cdylib" or t.kind == "plugin" or t.kind == "plugin-unsafe" or t.kind == "wasm32"
+            // Library and wasm32 check kinds have no native `main` to run, so they're checked, for no errors if none are expected.
             if not t.errors.is_empty() or check_only_kind {
                 var check: List<String> = ["check"]
                 check.extend(lib_flag)
