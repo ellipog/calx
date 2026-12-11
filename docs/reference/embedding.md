@@ -436,6 +436,7 @@ typedef struct calx_host {
     void (*raise)(void);
     void (*reserved)(void); /* leave NULL */
     void (*meter)(int64_t* fuel);
+    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);
 } calx_host;
 ```
 
@@ -443,7 +444,7 @@ typedef struct calx_host {
 - With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. Without it, they're never called, and can be NULL.
 - With `catching` set (and both `take_panic` and `raise` non-NULL), a panic in the call comes back to the call's start, where the plugin's state is put back, and goes to `take_panic`, a `calx_host_panic` with its message, location, trace and context, valid during the call. When `take_panic` gives true, the plugin calls `raise`, which mustn't return: Calx's own jumps to the host's point with `longjmp`, past the plugin's C frame for the call, and the plugin goes on. When it gives false, or without `catching`, the call returns its `on_panic` value and the plugin stops, as an unbound one does.
 
-The optional `meter` field is read only if `struct_size` covers it. The plugin calls it after `enter` with the address of this thread's live tick counter. Use it only on this thread during a callback, never after `spend` or `abandon`. A [Calx host callback](../std/plugin.md#host-callbacks) reads it before running and writes back the remaining ticks before returning.
+The plugin calls `meter` and `scope` after `enter` if `struct_size` covers each field and it isn't NULL. `meter` gives the address of this thread's live tick counter. `scope` gives the addresses of the ticks set aside by tighter plugin-local calls and the current budget (`-1` for unlimited). Use these pointers only on this thread during a callback, never after `spend` or `abandon`. Both ordinary and [host callbacks](../std/plugin.md#host-callbacks) spend the live counter. The ticks set aside count toward the outer balance but aren't available to the callback.
 
 A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL. The test suite's [`tests/plugin/bind.calx`](../../tests/plugin/bind.calx) has such a host, and a Calx one.
 

@@ -1490,9 +1490,8 @@ private:
             return export_c_head(f) + " {\n    " + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
         }
         std::string head = export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    ";
-        if (!f->export_host) return head + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
-        return head + "void* cx_heap = cx_callback_enter();\n    " +
-               (unit ? "" : ctype(f->result_type) + " cx_result = ") + call + ";\n    cx_callback_leave(cx_heap);\n" +
+        return head + "int cx_activation = cx_callback_enter(" + (f->export_host ? "1" : "0") + ");\n    " +
+               (unit ? "" : ctype(f->result_type) + " cx_result = ") + call + ";\n    cx_callback_leave(cx_activation);\n" +
                (unit ? "" : "    return cx_result;\n") + "}\n";
     }
 
@@ -9586,6 +9585,7 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    void (*raise)(void);\n"
              "    void (*reserved)(void); /* leave NULL */\n"
              "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
+             "    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"

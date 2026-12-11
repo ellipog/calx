@@ -150,6 +150,10 @@ _Thread_local int cx_crit_depth;
 /* The plugin heap this thread's allocations take from, or null, and whether a block is in it
  * (calx_alloc.c, CLX-74). */
 extern _Thread_local void* cx_ph_cur;
+#ifdef CX_PLUGIN
+extern _Thread_local cx_u64 cx_ph_owner;
+void cx_ph_abandon(void* before);
+#endif
 int cx_ph_mine(const void* p);
 int cx_ph_enter(cx_u64 heap);
 void cx_ph_leave(cx_u64 heap, int reset);
@@ -161,6 +165,10 @@ void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
 static _Thread_local cx_i64 fuel_given = -1;
+#ifdef CX_PLUGIN
+/* Ticks withheld by tighter plugin-local calls, relative to the bound export. */
+static _Thread_local cx_i64 fuel_reserved;
+#endif
 static _Thread_local int fuel_ran_out;
 static _Thread_local int fuel_disarmed;
 static _Thread_local cx_i64 fuel_saved;
@@ -4734,37 +4742,71 @@ typedef struct {
     void* outer_heap;
     void* heap;
     cx_i64* meter;
-    cx_i64 initial, accounted;
+    const cx_i64* reserved_ticks;
+    const cx_i64* budget;
+    cx_i64 initial, given, accounted;
+    int callback;
 } host_activation;
 static _Thread_local host_activation host_plugs[HOST_PLUG_MAX];
 static _Thread_local cx_u32 host_plug_depth;
 static _Thread_local cx_u32 host_plug_overflow;
 
-#ifndef CX_STATICLIB
-/* Only a program's annotated C entry point switches heaps. Keep the stack floor and
- * budget armed. The plugin normally reports ticks only on return, so reconcile its
- * live counter here before the callback can make another metered call. */
-void* cx_callback_enter(void) {
-    if (!host_plug_depth && !host_plug_overflow) return NULL;
-    if (host_plug_overflow) cx_panic_text("<plugin>", "too many nested plugin calls for a host callback");
-    host_activation* a = &host_plugs[host_plug_depth - 1];
-    if (!cx_ph_cur || cx_ph_cur != a->heap) return NULL;
-    if (fuel_given >= 0) {
-        if (!a->meter) cx_panic_text("<plugin>", "rebuild the plugin to use metered host callbacks");
-        if (*a->meter < cx_fuel) cx_fuel = *a->meter;
-    }
-    cx_ph_cur = NULL;
-    return a->heap;
+/* Convert the current local balance back to the bound export's balance. */
+static cx_i64 activation_left(const host_activation* a, cx_i64 local) {
+    if (a->given < 0) return CX_FUEL_NONE;
+    cx_i64 held = a->reserved_ticks ? *a->reserved_ticks : 0;
+    cx_i64 limit = a->initial - a->accounted;
+    return local >= limit - held ? limit : local + held;
 }
 
-void cx_callback_leave(void* heap) {
-    if (!heap) return;
-    cx_ph_cur = heap;
-    host_activation* a = &host_plugs[host_plug_depth - 1];
-    if (fuel_given >= 0) {
-        *a->meter = cx_fuel;
-        a->accounted = a->initial - cx_fuel;
+#ifndef CX_STATICLIB
+enum { CALLBACK_NONE, CALLBACK_HEAP_ONLY, CALLBACK_ACTIVE };
+
+/* Every C callback spends the plugin's live balance, even if it keeps the plugin
+ * heap. Otherwise ordinary and host callbacks can spend the same ticks twice. */
+int cx_callback_enter(cx_bool host) {
+    if (!host_plug_depth && !host_plug_overflow) return CALLBACK_NONE;
+    if (host_plug_overflow) {
+        if (!host) return CALLBACK_NONE;
+        cx_panic_text("<plugin>", "too many nested plugin calls for a host callback");
     }
+    host_activation* a = &host_plugs[host_plug_depth - 1];
+    if (cx_ph_cur != a->heap) return CALLBACK_NONE;
+    if (a->callback) {
+        /* A host callback reached through another C wrapper already shares its
+         * counter. Only the heap needs switching for this inner wrapper. */
+        if (!host || !cx_ph_cur) return CALLBACK_NONE;
+        cx_ph_cur = NULL;
+        return CALLBACK_HEAP_ONLY;
+    }
+    if (a->meter && a->budget) {
+        if (*a->budget >= 0) {
+            fuel_given = *a->budget;
+            /* Deduct independent host work since the last handoff, not the
+             * ticks already reflected in both counters. */
+            cx_i64 host_spent = a->given < 0 ? 0 : a->initial - a->accounted - cx_fuel;
+            if (host_spent < 0) host_spent = 0;
+            cx_fuel = *a->meter > host_spent ? *a->meter - host_spent : 0;
+        }
+    } else if (fuel_given >= 0) {
+        if (host) cx_panic_text("<plugin>", "rebuild the plugin to use metered host callbacks");
+        return CALLBACK_NONE;
+    }
+    a->callback = 1;
+    if (host) cx_ph_cur = NULL;
+    return CALLBACK_ACTIVE;
+}
+
+void cx_callback_leave(int activation) {
+    if (activation == CALLBACK_NONE) return;
+    host_activation* a = &host_plugs[host_plug_depth - 1];
+    cx_ph_cur = a->heap;
+    if (activation == CALLBACK_HEAP_ONLY) return;
+    a->callback = 0;
+    if (a->meter && a->budget && *a->budget >= 0) *a->meter = cx_fuel;
+    fuel_given = a->given;
+    cx_fuel = activation_left(a, cx_fuel);
+    if (a->given >= 0) a->accounted = a->initial - cx_fuel;
 }
 #endif
 
@@ -4780,6 +4822,9 @@ typedef struct {
     cx_u32 par_slot;
 #ifdef CX_STATICLIB
     cx_u32 run;
+#endif
+#ifdef CX_PLUGIN
+    cx_i64 fuel_reserved;
 #endif
     /* std.panic's context, which a panic leaves as it was. */
     const ctx_stack* ctx_outer;
@@ -5240,6 +5285,9 @@ static void lib_save(lib_state* s) {
     s->ph_copying = ph_copying;
     s->ph_copying_reset = ph_copying_reset;
     s->fuel_given = fuel_given;
+#ifdef CX_PLUGIN
+    s->fuel_reserved = fuel_reserved;
+#endif
     s->stack_floor = cx_stack_floor;
     s->host_plug_depth = host_plug_depth;
     s->host_plug_overflow = host_plug_overflow;
@@ -5272,6 +5320,9 @@ static void lib_restore(const lib_state* s) {
         fuel_disarmed = 0;
     }
     fuel_given = s->fuel_given;
+#ifdef CX_PLUGIN
+    fuel_reserved = s->fuel_reserved;
+#endif
     cx_stack_floor = s->stack_floor;
     /* A program's pool the panicking loop ran on is free again. */
     if (par_taken && par_taken != s->par_taken) par_give(par_taken);
@@ -5293,7 +5344,11 @@ static void lib_restore(const lib_state* s) {
     host_plug_overflow = s->host_plug_overflow;
     while (host_plug_depth > s->host_plug_depth) {
         host_activation* a = &host_plugs[--host_plug_depth];
-        if (a->meter && *a->meter >= 0 && *a->meter < cx_fuel) cx_fuel = *a->meter;
+        if (a->callback) cx_fuel = activation_left(a, cx_fuel);
+        else if (a->meter && *a->meter >= 0) {
+            cx_i64 left = activation_left(a, *a->meter);
+            if (left < cx_fuel) cx_fuel = left;
+        }
         a->abandon();
     }
 }
@@ -5333,6 +5388,10 @@ cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     cx_i64 outer = cx_fuel, outer_given = fuel_given;
     int tighter = fuel >= 0 && (outer_given < 0 || fuel < outer);
     cx_i64 budget = tighter ? fuel : outer;
+#ifdef CX_PLUGIN
+    cx_i64 reserved_was = fuel_reserved;
+    if (tighter && outer_given >= 0) fuel_reserved += outer - budget;
+#endif
     cx_fuel = budget;
     if (tighter) fuel_given = fuel;
     cx_usize floor_was = cx_stack_floor, end = stack_end();
@@ -5343,13 +5402,15 @@ cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     fmt_to = fmt_was;
     cx_stack_floor = floor_was;
     cx_i64 spent = budget - cx_fuel;
-    if (fuel_ran_out) {
-        fuel_ran_out = 0;
-        spent = budget;
-    }
+    /* Exhaustion zeroes the active counter. A callback unwinding from a
+     * tighter plugin-local call may already have restored the outer reserve. */
+    fuel_ran_out = 0;
     if (spent < 0) spent = 0;
     cx_fuel = outer_given < 0 ? CX_FUEL_NONE : (outer > spent ? outer - spent : 0);
     fuel_given = outer_given;
+#ifdef CX_PLUGIN
+    fuel_reserved = reserved_was;
+#endif
     if (ok && copy) {
         cx_u64 copying_was = ph_copying;
         int reset_was = ph_copying_reset;
@@ -5445,6 +5506,7 @@ typedef struct {
     void (*raise)(void);
     void (*reserved)(void); /* Keep the CLX-635 host table position free. */
     void (*meter)(cx_i64* fuel);
+    void (*scope)(const cx_i64* reserved_ticks, const cx_i64* budget);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -5479,13 +5541,21 @@ static void host_enter(host_call* c) {
     /* This is a plugin library itself, in its host's heap, whose range isn't the one given. */
     if (cx_ph_cur == CX_PH_HOST) c->heap = 0;
 #endif
-    if (tracked) host_plugs[host_plug_depth++] = (host_activation){c->abandon, outer, cx_ph_cur, NULL, cx_fuel, 0};
+    if (tracked) host_plugs[host_plug_depth++] = (host_activation){
+        .abandon = c->abandon, .outer_heap = outer, .heap = cx_ph_cur, .initial = cx_fuel, .given = fuel_given};
     else host_plug_overflow++;
     c->catching = tracked && !panic_cap && !cx_crit_depth && catch_takes();
 }
 
 static void host_meter(cx_i64* fuel) {
     if (!host_plug_overflow && host_plug_depth) host_plugs[host_plug_depth - 1].meter = fuel;
+}
+
+static void host_scope(const cx_i64* reserved_ticks, const cx_i64* budget) {
+    if (host_plug_overflow || !host_plug_depth) return;
+    host_activation* a = &host_plugs[host_plug_depth - 1];
+    a->reserved_ticks = reserved_ticks;
+    a->budget = budget;
 }
 
 static void host_spend(cx_i64 ticks) {
@@ -5547,7 +5617,7 @@ static CX_COLD void host_raise(void) {
 
 static const host_table host_rt = {HOST_ABI,    (cx_u32)sizeof(host_table), host_enter,      host_spend,
                                    cx_ph_lend,  cx_free,                    cx_ph_relend,    host_take_panic,
-                                   host_raise,  NULL,                       host_meter};
+                                   host_raise,  NULL,                       host_meter,      host_scope};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -5574,6 +5644,7 @@ typedef struct {
     cx_i64 fuel_saved;
     int fuel_ran_out;
     cx_usize host_limit;
+    cx_u64 heap_owner;
     panic_capture* panic_cap;
     panic_capture* plug_forward;
     int plug_out_of_fuel;
@@ -5594,6 +5665,8 @@ static void plug_abandon(void) {
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
     lib_top = r.top;
+    cx_ph_abandon(r.state.heap);
+    cx_ph_owner = r.heap_owner;
     lib_restore(&r.state);
     cx_fuel = r.fuel;
     fuel_disarmed = r.fuel_disarmed;
@@ -5640,13 +5713,17 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.fuel_saved = fuel_saved;
     saved.fuel_ran_out = fuel_ran_out;
     saved.host_limit = cx_host_limit;
+    saved.heap_owner = cx_ph_owner;
+    cx_ph_owner = 0;
     saved.panic_cap = panic_cap;
     saved.plug_forward = plug_forward;
     saved.plug_out_of_fuel = plug_out_of_fuel;
     cx_i64 start_fuel = hc.fuel < 0 ? 0 : hc.fuel;
     cx_fuel = start_fuel;
-    if (host->struct_size >= sizeof(host_table) && host->meter) host->meter(&cx_fuel);
     fuel_given = hc.fuel_given;
+    fuel_reserved = 0;
+    if (host->struct_size >= offsetof(host_table, scope) && host->meter) host->meter(&cx_fuel);
+    if (host->struct_size >= sizeof(host_table) && host->scope) host->scope(&fuel_reserved, &fuel_given);
     if (hc.stack_floor > cx_stack_floor) cx_stack_floor = hc.stack_floor;
     int can_heap = host->heap_alloc && host->heap_free && host->heap_realloc;
     if (hc.heap && can_heap) {
@@ -5676,9 +5753,11 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     if (tracked) plug_saved_depth--;
     cx_fuel = saved.fuel;
     fuel_given = saved.state.fuel_given;
+    fuel_reserved = saved.state.fuel_reserved;
     cx_stack_floor = saved.state.stack_floor;
     cx_ph_cur = saved.state.heap;
     cx_host_limit = saved.host_limit;
+    cx_ph_owner = saved.heap_owner;
     lib_my_run = run_was;
     int out_of_fuel = plug_out_of_fuel;
     plug_out_of_fuel = saved.plug_out_of_fuel;

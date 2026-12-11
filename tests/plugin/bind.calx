@@ -150,6 +150,8 @@ fn main() {
     // out: started again: 45
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: callback budgets: true true true
+    // out: local exhausted: true 453 0
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
     // out: release:
@@ -195,6 +197,8 @@ fn main() {
     // out: started again: 45
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: callback budgets: true true true
+    // out: local exhausted: true 453 0
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
 }
@@ -329,6 +333,13 @@ fn strings(n: i64) -> i64 {
 
 // file: cb_plugin.calx
 import std.panic.{pop_context, push_context}
+import std.plugin.{Heap, memory}
+
+@export_c
+fn local_heaps(n: i64) -> i64 {
+    let (_, heaps) = memory()
+    return i64.wrap(heaps) + n
+}
 
 extern "C" fn cx_ph_mine(p: *const u8) -> i32
 
@@ -339,6 +350,25 @@ fn deliver(table: *const usize, addr: i64) -> i32 {
         let cb = table.add(1).cast<extern "C" fn(i64, *const u8, usize) -> i32>().read()
         return cb(addr, message.as_ptr(), message.len())
     }
+}
+
+@export_c
+fn mixed(ordinary: extern "C" fn(i64) -> i64, host: extern "C" fn(i64) -> i64) -> i64 {
+    var sum = 0i64
+    for i in 0i64..35 {
+        sum += i
+    }
+    return unsafe { sum + ordinary(35) + host(35) }
+}
+
+fn invoke(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { cb(n) }
+}
+
+@export_c
+fn local_budget(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    let inner = Heap.new()
+    return inner.run(|| invoke(cb, n), fuel: 40)!
 }
 
 @export_c
@@ -391,11 +421,21 @@ import std.plugin.{Heap, Instance, Stop, bind, memory}
 
 extern "C" {
     fn cx_fuel_left() -> i64
+    fn cx_fuel_set(budget: i64)
     fn cx_ph_mine(p: *const u8) -> i32
 }
 
 struct Log {
     bytes: List<u8>
+}
+
+@export_c
+fn ordinary(n: i64) -> i64 {
+    return counted(n)
+}
+
+fn call_mixed(f: extern "C" fn(extern "C" fn(i64) -> i64, extern "C" fn(i64) -> i64) -> i64) -> i64 {
+    return unsafe { f(ordinary, counted) }
 }
 
 @export_c(host: true)
@@ -672,11 +712,43 @@ fn main() {
     if mode == "counted" {
         let f = unsafe { lib.symbol("metered").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
         let h = Heap.new()
+        let mixed = unsafe { lib.symbol("mixed").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, extern "C" fn(i64) -> i64) -> i64>() }
+        let local = unsafe { lib.symbol("local_budget").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+        let stopped = match h.run(|| call_mixed(mixed), fuel: 100) {
+            err(Stop.OutOfFuel(_)) => true,
+            _ => false,
+        }
+        let total = h.run(|| call_mixed(mixed), fuel: 120)!
+        let (a, b) = h.run(|| {
+            let first = call_cb(local, counted, 10)
+            let second = call_cb(local, ordinary, 10)
+            (first, second)
+        }, fuel: 100)!
+        let delta = h.run(|| {
+            let start = left()
+            _ = call_cb(local, counted, 10)
+            let middle = left()
+            _ = call_cb(local, ordinary, 10)
+            let end = left()
+            (middle - end) - (start - middle)
+        }, fuel: 500)!
+        println("callback budgets: {stopped and total == 1785} {a == 45 and b == 45} {delta == 1}")
         let limited = match h.run(|| call_cb(f, counted, 10000), fuel: 100) {
             err(Stop.OutOfFuel(_)) => true,
             _ => false,
         }
         let value = h.run(|| call_cb(f, counted, 10), fuel: 100)!
+        // Exhausting the plugin's 40 ticks costs 40 plus seven call ticks, not
+        // the host's whole 200. The jump skips the local Heap's normal drop.
+        let heaps = find(lib, "local_heaps")
+        unsafe { cx_fuel_set(500) }
+        let exhausted = match h.run(|| call_cb(local, counted, 1000), fuel: 200) {
+            err(Stop.OutOfFuel(_)) => true,
+            _ => false,
+        }
+        let balance = left()
+        unsafe { cx_fuel_set(-1) }
+        println("local exhausted: {exhausted} {balance} {call(heaps, 0)}")
         println("counted callback: {limited} {value} {unsafe { shutdown() }}")
         unsafe { lib.close() }
         return
@@ -759,7 +831,7 @@ static void quiet_hook(void* ctx, const calx_panic* p) {
     (void)p;
 }
 
-static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;

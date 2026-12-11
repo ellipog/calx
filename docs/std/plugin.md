@@ -304,7 +304,7 @@ A native program can mark a callback `@export_c(host: true)` (CLX-631). When a b
 
 Only the C entry point switches heaps. A direct Calx call, an ordinary `@export_c` and a call outside a bound plugin keep their usual heap. The checker rejects `host: true` in libraries, including `--plugin` even with `--allow-unsafe`, and on wasm32.
 
-The stack limit and fuel budget stay in force. A host built with `--fuel` charges its own ticks too. Calling a bound plugin back uses the suspended plugin heap, or the inner heap if the host starts a new call. Both spend the remaining ticks. Rebuild older plugins before using a metered host callback: without the live counter the call panics rather than giving a nested call a fresh budget.
+The stack limit and fuel budget stay in force. A host built with `--fuel` charges its own ticks for both ordinary and `host: true` callbacks. If the plugin starts a tighter `Heap.run`, the callback shares that smaller budget. Only ticks actually spent come off the outer balance. Calling a bound plugin back uses the suspended plugin heap, or the inner heap if the host starts a new call. Rebuild older plugins before using a metered host callback: without the live counter and its scope the call panics rather than giving a nested call a fresh budget.
 
 On return the plugin resumes in its heap. On panic the enclosing catch restores its own heap. As with `isolate`, a panic doesn't undo host changes or free program allocations the callback abandoned. Bound the amount you copy and validate plugin input before changing host state.
 
