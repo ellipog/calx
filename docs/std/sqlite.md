@@ -44,8 +44,8 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 
 | Method | Does |
 | --- | --- |
-| `Database.open(path)` | Opens the file, making it if nothing is there. `:memory:` is a new database in memory. Python's `sqlite3.connect` |
-| `Database.open_read(path)` | Opens the file only to read. It fails if nothing is there, and so does SQL that would change it |
+| `Database.open(path, no_follow = false, restricted = false)` | Opens the file, making it if nothing is there. `:memory:` is a new database in memory. Python's `sqlite3.connect` |
+| `Database.open_read(path, no_follow = false, restricted = false)` | Opens the file only to read. It fails if nothing is there, and so does SQL that would change it |
 | `db.execute(sql, params = [])` | Runs one statement, with `params` for its `?`s in order. Gives the rows an `INSERT`, `UPDATE` or `DELETE` changed, or 0 for any other statement, as Python's `rowcount` does |
 | `db.execute_many(sql, rows)` | Runs one statement once for each list of values, as `executemany` does, and gives the rows changed in all. Outside a transaction it makes one of its own, so if a row fails, none are written |
 | `db.execute_script(sql)` | Runs every statement in `sql`, as `executescript` does, for a schema or a dump |
@@ -58,6 +58,11 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 | `db.last_insert_id()` | The rowid of the last row an `INSERT` added, Python's `lastrowid` |
 | `db.close()` | Closes it, rolling back a transaction left open |
 | `version()` | The SQLite that's built in, `3.54.1`, Python's `sqlite3.sqlite_version` |
+
+`Database.open(path, no_follow: true, restricted: true)` combines two independent controls:
+
+- `no_follow` passes `SQLITE_OPEN_NOFOLLOW` for the database path. On Windows the bundled SQLite filesystem layer can't enforce it, so the open fails with code 14. Use a trusted directory and check journal, WAL and shared memory paths separately. This doesn't confine paths to a directory.
+- `restricted` keeps temporary tables in memory and installs a fixed SQLite authorizer before any caller SQL runs. It denies `ATTACH` (including the internal attach for `VACUUM INTO`), `DETACH`, all pragmas, and creating or dropping virtual tables. A denial gives code 23 (`SQLITE_AUTH`). The same rules apply to scripts and prepared statements. They don't limit reads or changes to ordinary tables, CPU, memory or result size.
 
 `Database` is a [handle](../reference/ownership.md#handles): it can't be copied, and it's open until `close` or until the program ends. A failure is a `SqliteError`, with SQLite's extended result `code` and its `message`, which is what Python's exception says. Calls that can't run fail too: SQL with more than one statement in `execute`, as Python refuses it, or the wrong number of values for the parameters.
 

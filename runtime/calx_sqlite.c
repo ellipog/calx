@@ -80,11 +80,29 @@ static char* terminated(conn* c, const cx_u8* p, size_t n, const char* what) {
     return z;
 }
 
+static int restricted_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
+    (void)data;
+    (void)a;
+    (void)b;
+    (void)db;
+    (void)source;
+    switch (action) {
+        case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM INTO. */
+        case SQLITE_DETACH:
+        case SQLITE_PRAGMA:
+        case SQLITE_CREATE_VTABLE:
+        case SQLITE_DROP_VTABLE:
+            return SQLITE_DENY;
+        default:
+            return SQLITE_OK;
+    }
+}
+
 /* Opens the database at `path`, made if it isn't there unless `read_only`, as Python's
  * sqlite3.connect opens it, waiting up to 5 seconds for another connection's lock as its default
  * timeout does. A failed open gives a closed conn holding the error, which cx_sqlite_close frees;
  * 0 only if there's no memory for one. */
-cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_i32 read_only) {
+cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool no_follow, cx_bool restricted) {
     conn* c = (conn*)calloc(1, sizeof(conn));
     if (!c) return 0;
     char* z = terminated(c, path, n, "the path has a NUL byte in it");
@@ -93,8 +111,23 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_i32 read_only) {
         return (cx_i64)(intptr_t)c;
     }
     int flags = read_only ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if (no_follow) {
+#ifdef _WIN32
+        /* The Windows VFS doesn't report SQLITE_OK_SYMLINK to SQLite's pager. */
+        free(z);
+        fail_with(c, SQLITE_CANTOPEN, "SQLite no-follow opens are unavailable on Windows");
+        c->closed = 1;
+        return (cx_i64)(intptr_t)c;
+#else
+        flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    }
     int rc = sqlite3_open_v2(z, &c->db, flags, NULL);
     free(z);
+    if (rc == SQLITE_OK && restricted) {
+        rc = sqlite3_exec(c->db, "PRAGMA temp_store=MEMORY", NULL, NULL, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, restricted_sql, NULL);
+    }
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         sqlite3_close_v2(c->db);

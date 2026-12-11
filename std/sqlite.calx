@@ -11,7 +11,7 @@ module std.sqlite
 import std.text.utf8.{decode_lossy_unicode}
 
 extern "C" {
-    fn cx_sqlite_open(path: *const u8, n: usize, read_only: i32) -> i64
+    fn cx_sqlite_open(path: *const u8, n: usize, read_only: bool, no_follow: bool, restricted: bool) -> i64
     fn cx_sqlite_close(c: i64) -> i32
     fn cx_sqlite_error_code(c: i64) -> i32
     fn cx_sqlite_error_len(c: i64) -> usize
@@ -158,14 +158,17 @@ impl Database {
     /// Opens the database file at `path`, making it if nothing is there, as Python's
     /// `sqlite3.connect` does. `:memory:` is a database in memory, new and empty, gone when it's
     /// closed. Waits up to 5 seconds for another connection's lock, as Python does by default.
-    pub fn open(path: String) -> Database ! SqliteError {
-        return try connect(path, 0)
+    /// `no_follow` refuses symlinks (unsupported on Windows). `restricted` denies ATTACH,
+    /// DETACH, pragmas and virtual table creation or removal for the life of the connection.
+    pub fn open(path: String, no_follow: bool = false, restricted: bool = false) -> Database ! SqliteError {
+        return try connect(path, false, no_follow, restricted)
     }
 
     /// Opens the database file at `path` only to read. It fails if nothing is there, and so does
     /// SQL that would change it.
-    pub fn open_read(path: String) -> Database ! SqliteError {
-        return try connect(path, 1)
+    /// `no_follow` and `restricted` work as for `open`.
+    pub fn open_read(path: String, no_follow: bool = false, restricted: bool = false) -> Database ! SqliteError {
+        return try connect(path, true, no_follow, restricted)
     }
 
     /// Runs one statement of SQL, with `params` for its `?`s in order, and gives the number of
@@ -380,8 +383,8 @@ impl Database {
     }
 }
 
-fn connect(path: String, read_only: i32) -> Database ! SqliteError {
-    let c = unsafe { cx_sqlite_open(path.as_ptr(), path.len(), read_only) }
+fn connect(path: String, read_only: bool, no_follow: bool, restricted: bool) -> Database ! SqliteError {
+    let c = unsafe { cx_sqlite_open(path.as_ptr(), path.len(), read_only, no_follow, restricted) }
     if c == 0 {
         fail SqliteError { code: 7, message: String("out of memory") }
     }

@@ -1612,7 +1612,7 @@ CX_FN(cx_u64, cx_zse_finalize, (const cx_u8* content, cx_u64 cn, const cx_u8* sa
  * extended result code and a copy of its message in the connection, for `cx_sqlite_error_code`,
  * `cx_sqlite_error_len` and `cx_sqlite_error_copy`. Text and bytes come out as a length, then a
  * copy into room that long. */
-CX_FN(cx_i64, cx_sqlite_open, (const cx_u8* path, cx_usize n, cx_i32 read_only));
+CX_FN(cx_i64, cx_sqlite_open, (const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool no_follow, cx_bool restricted));
 CX_FN(cx_i32, cx_sqlite_close, (cx_i64 h));
 CX_FN(cx_i32, cx_sqlite_error_code, (cx_i64 h));
 CX_FN(cx_usize, cx_sqlite_error_len, (cx_i64 h));

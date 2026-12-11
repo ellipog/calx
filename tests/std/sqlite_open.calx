@@ -1,0 +1,48 @@
+import std.env.{os}
+import std.fs.{exists, real_path, remove_dir_all, temp_dir}
+import std.process.{Command}
+import std.sqlite.{Database, SqliteError, Value}
+
+fn deny(db: Database, sql: String, params: List<Value> = []) {
+    match db.execute(sql, params) {
+        ok(_) => println("allowed {sql}"),
+        err(e) => println("{e.code}"),
+    }
+}
+
+fn main() ! SqliteError {
+    let dir = real_path(temp_dir()!)!
+    let path = "{dir}/main.db"
+    let other = "{dir}/other.db"
+    let db = try Database.open(path.copy(), no_follow: os() != "windows", restricted: true)
+    try db.execute_script("CREATE TABLE t(x); INSERT INTO t VALUES (7)")
+    deny(db, "ATTACH ? AS other", [Value.Text(other.copy())])    // out: 23
+    deny(db, "VACUUM INTO ?", [Value.Text(other.copy())])    // out: 23
+    println("{exists(other.copy())}")    // out: false
+    deny(db, "DETACH other")    // out: 23
+    deny(db, "PRAGMA main.writable_schema=ON")    // out: 23
+    deny(db, "PRAGMA temp_store_directory='.'")    // out: 23
+    deny(db, "CREATE VIRTUAL TABLE search USING fts5(x)")    // out: 23
+    match db.execute_script("SELECT 1; PRAGMA journal_mode=OFF") {
+        ok => println("allowed script"),
+        err(e) => println("{e.code}"),    // out: 23
+    }
+    println("{try db.query_one("SELECT x FROM t")}")    // out: some([7])
+    try db.close()
+
+    let ordinary = try Database.open(":memory:")
+    try ordinary.execute_script("PRAGMA foreign_keys=ON; ATTACH ':memory:' AS other; DETACH other")
+    try ordinary.close()
+    let link = if os() == "windows" { path.copy() } else { "{dir}/link.db" }
+    if os() != "windows" {
+        Command.new("ln").args(["-s", path.copy(), link.copy()]).run()!
+    }
+    let reader = try Database.open_read(link.copy())
+    println("{try reader.query_one("SELECT x FROM t")}")    // out: some([7])
+    try reader.close()
+    match Database.open_read(link, no_follow: true) {
+        ok(d) => try d.close(),
+        err(e) => println("{e.code & 255}"),    // out: 14
+    }
+    remove_dir_all(dir)!
+}
