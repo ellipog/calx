@@ -1169,15 +1169,15 @@ private:
         }
     }
 
-    // `std.plugin` (CLX-74): its `enter`, `enter_mut` and `enter_copy`, whose instances the
-    // emitter runs as a plugin's call, in the heap they're given, `stop_of`, which makes the error
-    // they give, and the methods that take what the program gives a plugin, `Heap.run`,
-    // `Instance.start` and `Instance.call`, whose types are checked where they're called
-    // (`plugin_types_ok`).
+    // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy` and `enter_read`, whose
+    // instances the emitter runs as a plugin's call, in the heap they're given, `stop_of`, which
+    // makes the error they give, and the methods that take what the program gives a plugin,
+    // `Heap.run`, `Instance.start`, `Instance.call` and `Instance.read`, whose types are checked
+    // where they're called (`plugin_types_ok`).
     void find_plugin(Module* m) {
         Scope* scope = scopes_.at(m).get();
-        const char* names[] = {"enter", "enter_mut", "enter_copy"};
-        for (std::uint8_t k = 0; k < 3; k++) {
+        const char* names[] = {"enter", "enter_mut", "enter_copy", "enter_read"};
+        for (std::uint8_t k = 0; k < 4; k++) {
             auto it = scope->items.find(ctx_.names.intern(names[k]));
             if (it != scope->items.end() && it->second->kind == ItemKind::fn) it->second->isolate = k + 4;
         }
@@ -1190,7 +1190,7 @@ private:
             if (it->kind != ItemKind::impl) continue;
             for (Item* f : it->members) {
                 std::string_view n = text(f->name);
-                if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call")) f->plugin_entry = true;
+                if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call" || n == "read")) f->plugin_entry = true;
             }
         }
     }
@@ -5988,8 +5988,10 @@ private:
                     error(l->span, "parameter " + q(n) + " is never used; name it " + q("_" + std::string(n)) +
                                        " if that's intended");
                 }
-            } else if (l->mode == ParamMode::mut && !l->mutated && !is_bad(l->type)) {
-                // With its type wrong, what changes it wasn't checked.
+            } else if (l->mode == ParamMode::mut && !l->mutated && !is_bad(l->type) && !(fn_ && fn_->isolate == 7)) {
+                // With its type wrong, what changes it wasn't checked. std.plugin's `enter_read`,
+                // whose body the emitter writes, empties the box its `mut` state is in when the
+                // call panics (CLX-625).
                 error(l->span, "parameter " + q(n) + " is `mut` but never changed; take it without `mut`");
             }
             return;
@@ -10715,7 +10717,7 @@ private:
     // The closures being checked, innermost last.
     std::vector<ClosureCtx> closures_;
     // What the next closure checked is given to: std.panic's `isolate` (1) or `isolate_unsafe` (3),
-    // or a plugin's call, std.plugin's `Heap.run` or `Instance.start` (4, CLX-74).
+    // or a plugin's call, std.plugin's `Heap.run`, `Instance.start` or `Instance.read` (4, CLX-74).
     std::uint8_t isolate_next_ = 0;
 
     // Whether a closure being checked is given to `isolate` or a plugin's call, which can't use
@@ -10854,8 +10856,9 @@ private:
         std::vector<Local*> changed = std::move(closures_.back().changed);
         closures_.pop_back();
         // Given to a plugin's call, it can't read a `Shared`, a `dyn`, an `Arena`, an `ArenaList`
-        // or an end of a queue (CLX-74).
-        if (isolate == 4) {
+        // or an end of a queue (CLX-74). A plain `fn(...)` that captures is refused below, which is
+        // enough.
+        if (isolate == 4 && !(fn_value && !caps.empty())) {
             std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
             if (S_.parallel) lock.lock();
             std::vector<const Item*> seen_cl;
@@ -11669,7 +11672,10 @@ private:
                 Expr* saved_view = str_view_ok_;
                 if (p.mode == ParamMode::read && want == T.string) str_view_ok_ = a.value;
                 if (!generic && p.type) expect_written(a.value, p.type);
+                // A closure given as `Instance.read`'s `fn(S, I) -> O` is a plugin's call too (CLX-625).
+                if (f->plugin_entry && a.value->kind == ExprKind::closure) isolate_next_ = 4;
                 Type* got = generic ? check_inferred(a.value, want, s, vars) : check(a.value, want);
+                isolate_next_ = 0;
                 str_view_ok_ = saved_view;
                 if (is_bad(got)) bad_arg = true;
             }

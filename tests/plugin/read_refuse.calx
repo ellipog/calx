@@ -1,0 +1,87 @@
+// What std.plugin's `Instance.read` refuses (CLX-625): what it's given and gives back follows
+// `call`'s rules, so nothing that points into the plugin's heap, or holds memory or a count
+// outside it, gets in or out, and the function it runs can't change the state. `read_escape.calx`
+// has what it can't give back of the state's own.
+
+import std.plugin.{Instance}
+
+extern "C" {
+    fn cx_fuel_left() -> i64
+}
+
+struct Counts {
+    xs: List<i64>
+}
+
+struct ArenaHolder {
+    arena: Arena
+}
+
+fn with_arena(s: Counts, a: Arena) -> i64 {
+    var xs = a.list<i64>()
+    xs.push(s.xs[0])
+    return i64.wrap(xs.len())
+}
+
+fn with_holder(s: Counts, h: ArenaHolder) -> i64 {
+    var xs = h.arena.list<i64>()
+    xs.push(s.xs[0])
+    return i64.wrap(xs.len())
+}
+
+fn share(s: Counts, at: usize) -> Shared<List<i64>> {
+    return Shared([s.xs[at]])
+}
+
+fn sender_of(s: Counts, r: Receiver<i64>) -> Sender<i64> {
+    _ = s
+    return r.sender()
+}
+
+interface Sized {
+    fn size(self) -> usize
+}
+
+impl Sized for Counts {
+    fn size(self) -> usize {
+        return self.xs.len()
+    }
+}
+
+fn as_dyn(s: Counts, _: i64) -> dyn Sized {
+    return s.copy()
+}
+
+fn bump(s: mut Counts, by: i64) -> i64 {
+    s.xs.push(by)
+    return by
+}
+
+fn peek(s: Counts, at: usize) -> i64 {
+    return s.xs[at]
+}
+
+fn grow(s: Counts, by: i64) -> i64 {
+    s.xs.push(by)    // error: parameter `s` can't be changed
+    return by
+}
+
+fn main() {
+    var inst = Instance.start(|| Counts { xs: [1, 2] })!
+    _ = inst.read(Arena(), with_arena)!    // error: `read` can't be given `Arena`
+    _ = inst.read(ArenaHolder { arena: Arena() }, with_holder)!    // error: `read` can't be given `ArenaHolder`, which holds `Arena`
+    _ = inst.read(0, share)!    // error: `read` can't be given `Shared<List<i64>>`
+    _ = inst.read(Receiver<i64>(), sender_of)!    // error: `read` can't be given `Receiver<i64>`
+    _ = inst.read(0, as_dyn)!    // error: `read` can't be given `dyn Sized`
+    _ = inst.read(1, bump)!    // error: expected `fn(Counts, I) -> O`
+    _ = inst.call(0, peek)!    // error: expected `fn(mut Counts, I) -> O`
+    _ = inst.read(1, grow)!
+    let k: i64 = 3
+    _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + k)!    // error: this closure reads `k`, so it can't be a `fn(...)`
+    let names: Shared<List<String>> = Shared([String("a")])
+    _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + i64.wrap(names.value.len()))!    // error: this closure reads `names`, so it can't be a `fn(...)`
+    _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
+    unsafe {
+        _ = inst.read(0, |s: Counts, at: usize| s.xs[at] + cx_fuel_left())!    // error: `cx_fuel_left` is a C function, so calling it needs `unsafe`
+    }
+}

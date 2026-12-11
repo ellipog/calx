@@ -53,6 +53,7 @@ fn main() {
 | `h.used() -> usize`, `h.peak() -> usize`, `h.limit() -> usize` | The bytes its blocks hold now, the most they've held at once, and the bytes it can hold |
 | `Instance.start(init: F, limit: usize = 0, fuel: i64 = -1) -> Instance<S> ! Stop` | A plugin that keeps state `S`, made by `init` in a heap of its own, whose calls each get `fuel` ticks ([below](#instances)) |
 | `inst.call(input: I, f: fn(mut S, I) -> O) -> O ! Stop` | Runs `f` on the state and `input` in the instance's heap, and gives back a copy of what it gives |
+| `inst.read(input: I, f: fn(S, I) -> O) -> O ! Stop` | The same, for an `f` that only reads the state ([below](#reading-the-state)) |
 | `inst.stopped() -> bool`, `inst.used() -> usize` | Whether a call stopped it, and the bytes its heap's blocks hold |
 | `Stop` | Why a call gave no result: `Panicked(Panic)`, `OutOfFuel(Panic)`, or `Stopped`, for an instance that had stopped already. It shows as `panicked: MESSAGE`, `out of fuel: MESSAGE` or `stopped` |
 | `memory() -> (usize, usize)` | The bytes all plugin heaps have taken from the system, and how many heaps there are |
@@ -106,8 +107,58 @@ fn main() {
 ```
 
 - `f` is a function, not a closure, so all it can change is the state. What it keeps in the state is made in the heap, as a copy of what it read from `input`.
-- What `start` and `call` give back is copied out of the heap, as `run`'s is, so it's the program's.
+- What `start`, `call` and `read` give back is copied out of the heap, as `run`'s is, so it's the program's.
 - `Instance.start` gives `Stop` when `init` panics, and its heap is freed.
+
+### Reading the state
+
+`read` runs a function that takes the state without `mut`, so it can't change it:
+
+```calx
+import std.plugin.{Instance, Stop}
+
+struct Scores {
+    names: List<String>
+    points: List<i64>
+}
+
+fn add(s: mut Scores, name: String) -> usize {
+    s.names.push(name.copy())
+    s.points.push(i64.wrap(name.len()))
+    return s.names.len()
+}
+
+fn points(s: Scores, name: String) -> i64 {
+    for i in 0..s.names.len() {
+        if s.names[i] == name {
+            return s.points[i]
+        }
+    }
+    return -1
+}
+
+fn name_at(s: Scores, at: usize) -> String {
+    return s.names[at].copy()
+}
+
+fn main() {
+    var a = Instance.start(|| Scores { names: [], points: [] })!
+    _ = a.call(String("ann"), add)!
+    _ = a.call(String("bobby"), add)!
+    println("{a.read(String("bobby"), points)!}")    // out: 5
+    println("{a.read(1, name_at)!}")    // out: bobby
+    if let err(e) = a.read(7, name_at) {
+        println("{e}")    // out: panicked: index 7 is out of bounds for length 2
+    }
+    if let err(Stop.Stopped) = a.read(String("ann"), points) {
+        println("a has stopped")    // out: a has stopped
+    }
+}
+```
+
+- A read runs in the instance's heap with its fuel, as a call does, and what it allocates there is freed when it returns.
+- `read` still takes the instance as `mut`: a read that panics or runs out of fuel resets the heap the state is in, so it stops the instance as a call would.
+- `f` can only give back a copy of what it read from the state, such as `s.names[at].copy()`, which is copied out of the heap. The checker refuses `return s.names[at]`, as it does for any view.
 
 ## Fuel
 
@@ -252,7 +303,7 @@ The test suite builds `spin.calx` with `calx build --plugin` and passes its path
 What a call can reach is only memory, so resetting its heap is enough to undo it. The checker refuses what could hold onto something else, and the runtime refuses the rest:
 
 - `f` and `init` follow [`isolate`](panic.md#what-it-refuses)'s rules: a closure only reads what it captures, and can't use `unsafe`, even inside an `unsafe` block around the call, since its pointers could keep memory the heap frees.
-- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
+- What a call or a read is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
 - A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver`, an `Arena`, an `ArenaList` or a `dyn` value.
 - A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
 - Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
@@ -285,7 +336,7 @@ What a call wrote to a file, a socket or standard output stays written. Handles 
 
 ## In C
 
-The compiler writes each instance of `Heap.run`, `Instance.start` and `Instance.call` itself. What it's given goes into a struct on the stack, and the runtime's `cx_plugin_call` runs a function of the instance's under the same catch as [`isolate`](panic.md#in-c): a `setjmp`, the thread's runtime state saved, and a panic written into a buffer and `longjmp`ed back. Then the call copies what `f` gave out of the heap and resets it. The runtime's functions, declared in `calx_rt.h`, are C functions a host can call as they are:
+The compiler writes each instance of `Heap.run`, `Instance.start`, `Instance.call` and `Instance.read` itself. What it's given goes into a struct on the stack, and the runtime's `cx_plugin_call` runs a function of the instance's under the same catch as [`isolate`](panic.md#in-c): a `setjmp`, the thread's runtime state saved, and a panic written into a buffer and `longjmp`ed back. Then the call copies what `f` gave out of the heap and resets it. The runtime's functions, declared in `calx_rt.h`, are C functions a host can call as they are:
 
 | Function | Does |
 | --- | --- |

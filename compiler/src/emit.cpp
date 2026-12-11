@@ -4743,11 +4743,13 @@ $dropall    m->len = 0;
     // it. `enter_copy` gives a copy, made outside the heap, drops what the function gave, and resets
     // the heap, and `enter_mut` gives the function the instance's state, the value in its box, as a
     // `mut` view, gives back a copy of what it gave too, and when the call panics, empties the box
-    // without dropping it, as its memory went with the heap, and marks the instance stopped. Here,
-    // where the result can be `()`, rather than in std.plugin, which couldn't name nothing.
+    // without dropping it, as its memory went with the heap, and marks the instance stopped.
+    // `enter_read` (7) does the same, but gives the function the state as it takes a read
+    // parameter, its address for a view type (CLX-625). Here, where the result can be `()`, rather
+    // than in std.plugin, which couldn't name nothing.
     void isolate_body(Item* f) {
         int kind = f->isolate;
-        bool owned = kind == 2, plugin = kind >= 4, state = kind == 5;
+        bool owned = kind == 2, plugin = kind >= 4, state = kind == 5 || kind == 7;
         const Local* fl = f->params[owned ? 1 : state ? 5 : plugin ? 2 : 0].local;
         const Local* in = owned ? f->params[0].local : nullptr;
         const Local* sl = state ? f->params[2].local : nullptr;   // `mut Box<S>`
@@ -4769,7 +4771,7 @@ $dropall    m->len = 0;
         std::vector<std::string> args;
         if (in) args.push_back("cx_k->in");
         if (sl) {
-            args.push_back("&cx_k->s->ptr[0]");
+            args.push_back(kind == 7 ? given(fl->type->elems[0], "cx_k->s->ptr[0]") : "&cx_k->s->ptr[0]");
             args.push_back("cx_k->r");
         }
         std::string call = call_given(fl->type, "cx_k->f", args);
