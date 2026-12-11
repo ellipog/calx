@@ -267,6 +267,7 @@ struct SharedCheck {
     std::unordered_set<std::string> c_names;
     std::unordered_set<std::string> prefixes;
     std::unordered_set<Item*> failed_generics;
+    std::unordered_set<const Item*> deep_reported;
     std::vector<Item*> closure_items;
     std::vector<std::pair<Item*, bool>> closure_moves;
     std::vector<Type*> pending_defaults;
@@ -325,6 +326,7 @@ public:
           unfilled_(s.unfilled), pending_fns_(s.pending_fns),
           deferred_bounds_(s.deferred_bounds), deferred_keys_(s.deferred_keys),
           c_names_(s.c_names), prefixes_(s.prefixes), failed_generics_(s.failed_generics),
+          deep_reported_(s.deep_reported),
           closure_items_(s.closure_items), closure_moves_(s.closure_moves),
           pending_defaults_(s.pending_defaults), defaults_ready_(s.defaults_ready),
           defer_bounds_(s.defer_bounds), projections_(s.projections) {
@@ -2039,7 +2041,10 @@ private:
     // An instance's copies of the defaults. Its generic struct's defaults were checked first, so a
     // struct with errors has them reported once.
     void check_instance_defaults(Type* t) {
-        if (failed_generics_.count(t->generic)) return;
+        if (failed_generics_.count(t->generic) || deep_reported_.count(t->generic)) return;
+        bool pushed = filling_.empty() || filling_.back() != t;
+        if (pushed) filling_.push_back(t);
+        struct Pop { std::vector<Type*>& v; bool on; ~Pop() { if (on) v.pop_back(); } } pop{filling_, pushed};
         InModule in(*this, t->item);
         std::size_t mark = push_env(t->item);
         for (FieldDecl& f : t->item->fields) {
@@ -2150,7 +2155,8 @@ private:
         fill_unfilled(en);
     }
 
-    static std::uint32_t find_variant(const Type* t, Name n) {
+    std::uint32_t find_variant(const Type* t, Name n) {
+        ensure_filled(t);
         for (std::uint32_t i = 0; i < t->item->variants.size(); i++) {
             if (t->item->variants[i].name == n) return i;
         }
@@ -2158,9 +2164,10 @@ private:
     }
 
     std::string variant_text(const Type* t, std::uint32_t i) const {
-        if (t->is_result) return std::string(text(t->item->variants[i].name));  // `ok` and `err`, written alone
+        const Item* en = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+        if (t->is_result) return std::string(text(en->variants[i].name));  // `ok` and `err`, written alone
         std::string_view owner = t->generic && t->item == t->generic ? text(t->generic->name) : t->name;
-        return std::string(owner) + "." + std::string(text(t->item->variants[i].name));
+        return std::string(owner) + "." + std::string(text(en->variants[i].name));
     }
 
     // An interface's functions are generic over `Self`. One with a body is a default, which is
@@ -2531,6 +2538,7 @@ private:
             m->impl_type = t;
             m->c_name = c_name({owner, text(m->name)});
             if (t->kind == TypeKind::struct_) {
+                ensure_filled(t);
                 for (const FieldDecl& f : t->item->fields) {
                     if (f.name == m->name) {
                         error(m->name_span, q(text(m->name)) + " is both a field and a method of " + name_of(t));
@@ -3653,30 +3661,223 @@ private:
         return m;
     }
 
-    // How many types `t` is made of: one, and the types it holds. A type that grows itself, as
-    // `S<S<T>>` does, makes each instance's types bigger, so this count is what stops it, at 64,
-    // as a function's instances are stopped by their depth. Counting the types rather than the
-    // depth also stops one that doubles, as `S<(T, T)>` does, before it is too big to make.
-    static std::uint64_t type_count(const Type* t) {
+    // How many type nodes `t` is made of (as a tree, memoized over interned `Type*` nodes so
+    // alias-built DAGs stay linear in distinct types), saturating at `kMaxTypeCount`.
+    static constexpr std::uint64_t kMaxTypeCount = std::uint64_t{1} << 50;
+
+    static std::uint64_t type_count(const Type* t, std::unordered_map<const Type*, std::uint64_t>& memo) {
+        if (!t) return 0;
+        if (auto it = memo.find(t); it != memo.end()) return it->second;
         std::uint64_t n = 1;
+        auto add = [&](const Type* x) {
+            std::uint64_t c = type_count(x, memo);
+            n = c >= kMaxTypeCount - n ? kMaxTypeCount : n + c;
+        };
         switch (t->kind) {
             case TypeKind::struct_: case TypeKind::enum_:
-                for (Type* a : t->args) n += type_count(a);
-                return n;
+                for (Type* a : t->args) add(a);
+                break;
             case TypeKind::optional: case TypeKind::array: case TypeKind::list: case TypeKind::deque:
             case TypeKind::slot_map: case TypeKind::handle: case TypeKind::sender: case TypeKind::receiver:
-            case TypeKind::set:
-                return n + type_count(t->elem);
+            case TypeKind::set: case TypeKind::pointer:
+                add(t->elem);
+                break;
             case TypeKind::map:
-                return n + type_count(t->key) + type_count(t->elem);
+                add(t->key);
+                add(t->elem);
+                break;
             case TypeKind::tuple:
-                for (Type* e : t->elems) n += type_count(e);
-                return n;
+                for (Type* e : t->elems) add(e);
+                break;
             case TypeKind::fn_:
-                for (Type* e : t->elems) n += type_count(e);
-                return n + type_count(t->elem);
-            default: return n;
+                for (Type* e : t->elems) add(e);
+                add(t->elem);
+                break;
+            case TypeKind::closure:
+                add(t->call);
+                break;
+            case TypeKind::dyn:
+                for (Type* a : t->item->type_args) add(a);
+                break;
+            case TypeKind::param:
+                if (t->assoc_base) {
+                    add(t->assoc_base);
+                    if (t->item) {
+                        for (Type* a : t->item->type_args) add(a);
+                    }
+                }
+                break;
+            default: break;
         }
+        memo.emplace(t, n);
+        return n;
+    }
+
+    // Whether `t` mentions an unresolved associated-type projection (`T.Item`), whose concrete
+    // chain may still terminate once `T` is a real type.
+    static bool has_projection(const Type* t, std::unordered_set<const Type*>& seen) {
+        if (!t || !t->open || !seen.insert(t).second) return false;
+        switch (t->kind) {
+            case TypeKind::param:
+                return t->assoc_base != nullptr;
+            case TypeKind::struct_: case TypeKind::enum_:
+                for (Type* a : t->args) if (has_projection(a, seen)) return true;
+                return false;
+            case TypeKind::optional: case TypeKind::array: case TypeKind::list: case TypeKind::deque:
+            case TypeKind::slot_map: case TypeKind::handle: case TypeKind::sender: case TypeKind::receiver:
+            case TypeKind::set: case TypeKind::pointer:
+                return has_projection(t->elem, seen);
+            case TypeKind::map:
+                return has_projection(t->key, seen) || has_projection(t->elem, seen);
+            case TypeKind::tuple:
+                for (Type* e : t->elems) if (has_projection(e, seen)) return true;
+                return false;
+            case TypeKind::fn_:
+                for (Type* e : t->elems) if (has_projection(e, seen)) return true;
+                return has_projection(t->elem, seen);
+            case TypeKind::closure:
+                return has_projection(t->call, seen);
+            case TypeKind::dyn:
+                for (Type* a : t->item->type_args) if (has_projection(a, seen)) return true;
+                return false;
+            default: return false;
+        }
+    }
+
+    template <typename Range>
+    static bool args_have_projection(const Range& args) {
+        for (const Type* a : args) {
+            if (!a->open) continue;
+            std::unordered_set<const Type*> seen;
+            for (const Type* x : args) {
+                if (has_projection(x, seen)) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Whether asking for `g<args>` while filling instances of `g` is growing without end.
+    // Tracks the largest argument size across active frames of `g` on `filling_` and counts each
+    // new strict maximum (`growths`). A non-recursive use (`count == 0`), a bounded-size chain
+    // (`growths == 0`, such as a finite Peano chain `N70 -> ... -> N0`), or a single jump to a
+    // large fixed type (`growths == 1`, such as `Jump<P8192<U>, i32>` or `S2 -> S1 -> Big`) all
+    // pass. Past that, `g` stops once it has grown 64 times (catching linear growth such as
+    // `S<S<T>>`, `dyn I<T>` or `unsafe fn(*T)`), or once it has grown at least twice and this
+    // step adds more than 64 nodes (stopping doubling types such as `S<(T, T)>` or `S<P128<T>>`
+    // before they get too big to build). `count >= 1024` is a stack safety cap.
+    bool endless_type_instance(const Item* g, const std::vector<Type*>& args) const {
+        std::uint32_t count = 0;
+        for (const Type* active : filling_) {
+            if (active->generic == g) count++;
+        }
+        if (count == 0) return false;
+        if (count >= 1024) return true;
+        std::unordered_map<const Type*, std::uint64_t> memo;
+        auto max_size = [&](const auto& xs) {
+            std::uint64_t m = 0;
+            for (const Type* x : xs) m = std::max(m, type_count(x, memo));
+            return m;
+        };
+        std::uint64_t max_so_far = 0;
+        std::uint32_t growths = 0;
+        bool first = true;
+        for (const Type* active : filling_) {
+            if (active->generic != g) continue;
+            std::uint64_t sz = max_size(active->args);
+            if (first) {
+                max_so_far = sz;
+                first = false;
+            } else if (sz > max_so_far) {
+                max_so_far = sz;
+                growths++;
+            }
+        }
+        std::uint64_t cur = max_size(args);
+        if (cur <= max_so_far) return false;
+        growths++;
+        if (growths >= 64) return true;
+        return growths >= 2 && (cur == kMaxTypeCount || cur - max_so_far > 64);
+    }
+
+    // Fills a lazy open-projection instance's fields or variants on demand, synchronized under
+    // `S_.type_inst_mu` when checking in parallel.
+    void ensure_filled(const Type* t) {
+        if (!t || !t->generic || !t->open) return;
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel) lock.lock();
+        if (t->item->resolved || !t->generic->resolved) return;
+        fill_instance(const_cast<Type*>(t));
+    }
+
+    bool is_filled(const Type* t) const {
+        if (!t || !t->generic || !t->open) return true;
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel) lock.lock();
+        return t->item->resolved;
+    }
+
+    // Fills up to one lazy open-projection layer per generic type on the active walk path (caller
+    // holds `S_.type_inst_mu` when `S_.parallel`), so `is_copy`, `is_send` and `handle_inside`
+    // see substituted `T.Item` fields without expanding an open chain forever.
+    void ensure_filled_shallow(const Type* t, std::unordered_set<const Type*>& seen,
+                               std::vector<const Item*>& active_generics) {
+        if (!t || !t->open || !seen.insert(t).second) return;
+        switch (t->kind) {
+            case TypeKind::array: case TypeKind::optional: case TypeKind::list: case TypeKind::deque:
+            case TypeKind::set: case TypeKind::slot_map:
+                ensure_filled_shallow(t->elem, seen, active_generics);
+                return;
+            case TypeKind::map:
+                ensure_filled_shallow(t->key, seen, active_generics);
+                ensure_filled_shallow(t->elem, seen, active_generics);
+                return;
+            case TypeKind::tuple:
+                for (const Type* e : t->elems) ensure_filled_shallow(e, seen, active_generics);
+                return;
+            case TypeKind::struct_:
+            case TypeKind::enum_: {
+                bool pushed = false;
+                if (t->generic && !t->item->resolved) {
+                    if (std::find(active_generics.begin(), active_generics.end(), t->generic) != active_generics.end()) return;
+                    if (t->generic->resolved) fill_instance(const_cast<Type*>(t));
+                    active_generics.push_back(t->generic);
+                    pushed = true;
+                }
+                struct Pop { std::vector<const Item*>& v; bool on; ~Pop() { if (on) v.pop_back(); } } pop{active_generics, pushed};
+                if (t->kind == TypeKind::struct_) {
+                    for (const FieldDecl& f : t->item->fields) {
+                        if (f.resolved) ensure_filled_shallow(f.resolved, seen, active_generics);
+                    }
+                } else {
+                    for (const VariantDecl& v : t->item->variants) {
+                        for (const Type* x : v.types) ensure_filled_shallow(x, seen, active_generics);
+                    }
+                }
+                return;
+            }
+            default: return;
+        }
+    }
+
+    bool is_copy(const Type* t) {
+        if (!t || !t->open) return calx::is_copy(t);
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel) lock.lock();
+        std::unordered_set<const Type*> seen;
+        std::vector<const Item*> active_generics;
+        ensure_filled_shallow(t, seen, active_generics);
+        return calx::is_copy(t);
+    }
+
+    bool is_send(const Type* t) {
+        if (!t || !t->open) return calx::is_send(t);
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel) lock.lock();
+        std::unordered_set<const Type*> seen;
+        std::vector<const Item*> active_generics;
+        ensure_filled_shallow(t, seen, active_generics);
+        return calx::is_send(t);
     }
 
     std::string mangle(const Type* t) const {
@@ -3786,15 +3987,22 @@ private:
         Arena& alloc = S_.parallel ? S_.shared_arena : ctx_.arena;
         auto key = std::make_pair(g, args);
         if (auto it = type_instances_.find(key); it != type_instances_.end()) return it->second;
+        if (deep_reported_.count(g)) return T.error;
         // A type that grows itself, as `struct S<T> { x: S<S<T>> }` does, makes a new instance
-        // for each bigger type, which makes another, so a type argument past 64 types stops it.
-        std::uint64_t biggest = 0;
-        for (Type* a : args) biggest = std::max(biggest, type_count(a));
-        if (biggest > 64) {
-            if (deep_reported_.insert(g).second) {
-                error(g->name_span, "the instances of " + q(text(g->name)) + " never end: each one needs another, with bigger types");
+        // for each bigger type, which makes another; stop it while its own instances are on the stack.
+        // An open argument holding an unresolved `T.Item` may still terminate once `T` is concrete,
+        // so create the instance now and fill its fields lazily when a field or variant is read.
+        bool defer_fill = false;
+        for (const Type* active : filling_) {
+            if (active->generic != g) continue;
+            if (args_have_projection(args)) {
+                defer_fill = true;
+            } else if (endless_type_instance(g, args)) {
+                deep_reported_.insert(g);
+                ctx_.diags.error(g->name_span, "the instances of " + q(text(g->name)) + " never end: each one needs another, with bigger types");
+                return T.error;
             }
-            return T.error;
+            break;
         }
         std::string name = std::string(text(g->name)) + "<";
         for (std::size_t i = 0; i < args.size(); i++) {
@@ -3835,12 +4043,21 @@ private:
             if (g->kind == ItemKind::struct_) resolve_fields(g);
             else resolve_enum(g);
         }
-        if (g->resolved) fill_instance(t);
-        else unfilled_[g].push_back(t);
+        if (g->resolved) {
+            if (g->kind == ItemKind::enum_) {
+                t->has_data = g->declared->has_data;
+                t->repr = g->declared->repr;
+            }
+            if (!defer_fill) fill_instance(t);
+        } else {
+            unfilled_[g].push_back(t);
+        }
         return t;
     }
 
     void fill_instance(Type* t) {
+        filling_.push_back(t);
+        struct Pop { std::vector<Type*>& v; ~Pop() { v.pop_back(); } } pop{filling_};
         Arena& alloc = S_.parallel ? S_.shared_arena : ctx_.arena;
         Item* g = t->generic;
         Item* it = t->item;
@@ -3884,7 +4101,17 @@ private:
         if (it == unfilled_.end()) return;
         std::vector<Type*> ts = std::move(it->second);
         unfilled_.erase(it);
-        for (Type* t : ts) fill_instance(t);
+        bool pushed = g->declared && g->declared->generic == g;
+        if (pushed) filling_.push_back(g->declared);
+        struct Pop { std::vector<Type*>& v; bool on; ~Pop() { if (on) v.pop_back(); } } pop{filling_, pushed};
+        for (Type* t : ts) {
+            if (g->kind == ItemKind::enum_) {
+                t->has_data = g->declared->has_data;
+                t->repr = g->declared->repr;
+            }
+            if (t->open && args_have_projection(t->args)) continue;
+            fill_instance(t);
+        }
     }
 
     // Substitutes `f`'s already-checked parameter and result types into an instance `it`,
@@ -7406,11 +7633,19 @@ private:
         Derived& d = derived_[prop];
         auto it = d.known.find(t);
         if (it != d.known.end()) return it->second;
+        if (t->generic && t->open) {
+            std::uint32_t active_g = 0;
+            for (const Type* x : d.active) active_g += x->generic == t->generic;
+            if (active_g < 2) ensure_filled(t);
+            else if (!is_filled(t)) return true;
+        }
         // A type that holds itself, through a list, has the property while it's worked out. If it
         // turns out not to, what was worked out meanwhile may have leaned on that, so it's forgotten.
         std::size_t mark = d.order.size();
         d.known[t] = true;
         d.order.push_back(t);
+        d.active.push_back(t);
+        struct Pop { std::vector<const Type*>& v; ~Pop() { v.pop_back(); } } pop{d.active};
         bool ok = true;
         if (t->kind == TypeKind::struct_) {
             for (const FieldDecl& f : t->item->fields) {
@@ -7573,6 +7808,7 @@ private:
                 return nullptr;
             case TypeKind::struct_:
                 if (prop == p_hash && hand(t, p_equal)) return t;
+                if (!is_filled(t)) return nullptr;
                 for (const FieldDecl& f : t->item->fields) {
                     if (!f.resolved) continue;
                     if (const Type* x = lacking_part(f.resolved, prop, seen)) return x;
@@ -7580,6 +7816,7 @@ private:
                 return nullptr;
             case TypeKind::enum_:
                 if (prop == p_hash && hand(t, p_equal)) return t;
+                if (!is_filled(t)) return nullptr;
                 for (const VariantDecl& v : t->item->variants) {
                     for (const Type* e : v.types) {
                         if (const Type* x = lacking_part(e, prop, seen)) return x;
@@ -8490,9 +8727,11 @@ private:
             e->kind = ExprKind::index;
             e->rhs = zero;
             e->box_value = true;
+            ensure_filled(base->elem);
             return base->elem;
         }
         if (base->kind == TypeKind::struct_) {
+            ensure_filled(base);
             Item* s = base->item;
             for (std::uint32_t i = 0; i < s->fields.size(); i++) {
                 if (s->fields[i].name == e->member) {
@@ -8947,6 +9186,7 @@ private:
                 return T.error;
             }
         }
+        ensure_filled(t);
         Item* s = t->item;
         use_item(s->origin ? s->origin : s);
         // `Pair { a: 1, b: "x" }`: the types come from the fields, or from where the value goes.
@@ -9033,6 +9273,7 @@ private:
 
     // `Shape.Rect { w: 1.0, h: 2.0 }`: like a struct literal, against the variant's fields.
     Type* record_literal(Expr* e, Type* t, std::uint32_t vi, Type* expected) {
+        ensure_filled(t);
         use_item(t->item->origin ? t->item->origin : t->item);
         bool infer = is_identity(t);
         Subst sub;
@@ -9551,6 +9792,7 @@ private:
     }
 
     bool check_variant_pattern(Pattern* p, Type* t, std::uint32_t i) {
+        ensure_filled(t);
         p->variant = i;
         const VariantDecl& v = t->item->variants[i];
         if (v.has_fields) {
@@ -9610,6 +9852,7 @@ private:
                 bind_names(p);
                 return false;
             }
+            ensure_filled(t);
             fields = t->item->fields;
             what = t->name;
         } else {
@@ -9902,6 +10145,7 @@ private:
             return false;
         }
         Type* t = types[0];
+        ensure_filled(t);
         std::vector<Type*> rest(types.begin() + 1, types.end());
         Row qrest(q.begin() + 1, q.end());
         DPat* h = q[0];
@@ -10649,6 +10893,7 @@ private:
                         error(callee->span, name_of(recv) + " has no method " + q(text(callee->member)));
                         return T.error;
                     }
+                    ensure_filled(recv);
                     for (const FieldDecl& f : recv->item->fields) {
                         if (f.name == callee->member) {
                             bool fn = f.resolved && f.resolved->kind == TypeKind::fn_;
@@ -10825,6 +11070,7 @@ private:
     }
 
     Type* variant_call(Expr* e, Type* t, std::uint32_t i, Type* expected) {
+        ensure_filled(t);
         use_item(t->item->origin ? t->item->origin : t->item);
         const VariantDecl& v = t->item->variants[i];
         e->call = CallKind::variant;
@@ -11525,6 +11771,7 @@ private:
             }
             t = expected;
         }
+        ensure_filled(t);
         Item* s = t->item;
         use_item(s->origin ? s->origin : s);
         e->call = CallKind::construct;
@@ -12062,6 +12309,13 @@ private:
     // goes into them, so types that hold each other through lists take one path down rather than
     // one for each way.
     const Type* handle_inside(const Type* t) {
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel && t && t->open) lock.lock();
+        if (t && t->open) {
+            std::unordered_set<const Type*> seen_t;
+            std::vector<const Item*> active_g;
+            ensure_filled_shallow(t, seen_t, active_g);
+        }
         std::vector<const Item*> seen;
         return handle_inside(t, 0, seen);
     }
@@ -12069,6 +12323,11 @@ private:
     const Type* handle_inside(const Type* t, int depth, std::vector<const Item*>& seen) {
         if (depth > 64) return nullptr;
         if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
+            if (!t->item->resolved && t->generic) {
+                for (const Item* p : seen) {
+                    if (p == t->generic || p->origin == t->generic) return nullptr;
+                }
+            }
             if (std::find(seen.begin(), seen.end(), t->item) != seen.end()) return nullptr;
             seen.push_back(t->item);
         }
@@ -12088,20 +12347,24 @@ private:
                     if (const Type* h = handle_inside(e, depth + 1, seen)) return h;
                 }
                 return nullptr;
-            case TypeKind::struct_:
+            case TypeKind::struct_: {
                 if (t->item->is_handle) return t;
-                for (const FieldDecl& f : t->item->fields) {
+                const Item* s = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+                for (const FieldDecl& f : s->fields) {
                     if (!f.resolved) continue;
                     if (const Type* h = handle_inside(f.resolved, depth + 1, seen)) return h;
                 }
                 return nullptr;
-            case TypeKind::enum_:
-                for (const VariantDecl& v : t->item->variants) {
+            }
+            case TypeKind::enum_: {
+                const Item* en = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+                for (const VariantDecl& v : en->variants) {
                     for (const Type* x : v.types) {
                         if (const Type* h = handle_inside(x, depth + 1, seen)) return h;
                     }
                 }
                 return nullptr;
+            }
             default: return nullptr;
         }
     }
@@ -14552,6 +14815,7 @@ private:
     struct Derived {
         std::unordered_map<const Type*, bool> known;
         std::vector<const Type*> order;
+        std::vector<const Type*> active;
     };
     Derived derived_[kProps];
     std::unordered_map<std::pair<const Type*, int>, Item*, HandKeyHash> local_hand_;
@@ -14670,7 +14934,9 @@ private:
     std::unordered_set<std::string>& prefixes_;
     std::unordered_set<Item*>& failed_generics_;
     // The generic types whose instances were reported as never ending.
-    std::unordered_set<const Item*> deep_reported_;
+    std::unordered_set<const Item*>& deep_reported_;
+    // Instances currently active in `fill_unfilled`, `fill_instance` or `check_instance_defaults`.
+    std::vector<Type*> filling_;
     std::vector<Item*>& closure_items_;  // the closures that are emitted, in the order they were checked (CLX-98)
     // Every closure, for the ownership pass, and whether its errors are reported: an instance's
     // were its definition's.

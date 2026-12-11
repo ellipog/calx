@@ -1,10 +1,117 @@
 // A generic type that holds itself as a bigger type: its instances would never end, so they are
 // stopped, as a function's endless instances are.
+// file: main.calx
+import remote.{Remote}
 
-struct S<T> { x: S<S<T>> }      // error: the instances of `S` never end
-struct L<T> { x: L<List<T>> }   // error: the instances of `L` never end
+struct S<T> { x: S<S<T>> }                              // error: the instances of `S` never end
+struct L<T> { x: L<List<T>> }                           // error: the instances of `L` never end
+enum E<T> { A(Box<E<E<T>>>), B }                        // error: the instances of `E` never end
+struct D<T> { x: Box<D<(T, T)>> }                       // error: the instances of `D` never end
+struct Branch<T> {                                      // error: the instances of `Branch` never end
+    a: Box<Branch<List<T>>>
+    b: Box<Branch<T?>>
+}
+
+struct MutA<T> { x: Box<MutB<T>> }                      // error: the instances of `MutA` never end
+struct MutB<T> { x: Box<MutA<List<T>>> }
+
+// Non-recursive helpers (`Wrap`, `Result`) aren't blamed when a recursive type grows through them.
+struct Wrap<T> { x: T }
+struct Holder<T> { x: Box<Holder<Wrap<Wrap<T>>>> }      // error: the instances of `Holder` never end
+struct FnGrow<T> { x: Box<FnGrow<fn() -> (T, T) ! i32>> } // error: the instances of `FnGrow` never end
+
+interface I<T> { fn f(self) -> T }
+struct DynGrow<T> { x: Box<DynGrow<dyn I<T>>> }         // error: the instances of `DynGrow` never end
+
+struct MapGrow<T> { x: Box<MapGrow<Map<str, T>>> }      // error: the instances of `MapGrow` never end
+struct SetGrow<T> { x: Box<SetGrow<Set<Handle<T>>>> }   // error: the instances of `SetGrow` never end
+struct HandleGrow<T> { x: Box<HandleGrow<Handle<T>>> }  // error: the instances of `HandleGrow` never end
+
+interface Chain { type Item: Chain }
+struct GrowLink<T> { v: T? = none }
+impl<T> Chain for GrowLink<T> { type Item = GrowLink<List<T>> }
+struct AssocGrow<T: Chain> { x: Box<AssocGrow<T.Item>>? = none } // error: the instances of `AssocGrow` never end
+
+struct PtrGrow<T> { x: PtrGrow<unsafe fn(*T)> }         // error: the instances of `PtrGrow` never end
+
+interface HasVal { const VAL: i32 }
+struct DefGrow<T> {                                     // error: the instances of `DefGrow` never end
+    v: T? = none
+    x: i32 = DefGrow<List<T>>.VAL
+}
+impl<T> HasVal for DefGrow<T> { const VAL: i32 = 1 }
+
+// Lazy open-projection instances still check errors at any depth in uncalled generic functions.
+pub interface Nat {
+    type Pred: Nat
+    fn value(self) -> i32
+}
+pub struct Count<T: Nat> {
+    v: T
+    next: Box<Count<T.Pred>>? = none
+}
+pub fn deep_bad<T: Nat>(c: Count<T>) {
+    if let a = c.next {
+        if let b = a.value.next {
+            if let d = b.value.next {
+                if let e = d.value.next {
+                    if let f = e.value.next {
+                        let _s: str = f.value.v.value() // error: expected `str`, found `i32`
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct Zero { n: i32 }
+impl Nat for Zero {
+    type Pred = Zero
+    fn value(self) -> i32 { return self.n }
+}
+pub fn concrete_eq() -> bool {
+    let a = Count { v: Zero { n: 0 } }
+    let b = Count { v: Zero { n: 0 } }
+    return a == b
+}
+pub fn bad_eq1<U: Nat + Equal>(c: Count<U>) -> bool {
+    if let a = c.next {
+        return a.value == a.value                       // error: can't be compared with `==`
+    }
+    return false
+}
+pub fn bad_eq2<U: Nat + Equal>(c: Count<U>) -> bool {
+    if let a = c.next {
+        return a.value == a.value                       // error: can't be compared with `==`
+    }
+    return false
+}
+pub fn bad_eq3<U: Nat + Equal>(c: Count<U>) -> bool {
+    if let a = c.next {
+        return a.value == a.value                       // error: can't be compared with `==`
+    }
+    return false
+}
 
 fn main() {
     let _s: S<i32>? = none
+    let _s2: S<i64>? = none
     let _l: L<i32>? = none
+    let _e: E<i32>? = none
+    let _d: D<i32>? = none
+    let _b: Branch<i32>? = none
+    let _m: MutA<i32>? = none
+    let _h: Holder<i32>? = none
+    let _f: FnGrow<i32>? = none
+    let _g: DynGrow<i32>? = none
+    let _mp: MapGrow<i32>? = none
+    let _st: SetGrow<i32>? = none
+    let _hd: HandleGrow<i32>? = none
+    let _a: AssocGrow<GrowLink<i32>>? = none
+    let _p: PtrGrow<i32>? = none
+    let _k: DefGrow<i32>? = none
+    let _r: Remote<i32>? = none
 }
+
+// file: remote.calx
+pub struct Remote<T> { x: Box<Remote<List<T>>> }        // error: the instances of `Remote` never end
