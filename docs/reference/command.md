@@ -49,6 +49,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `-L FOLDER` | Look for C libraries in FOLDER too. `calx run`, `calx test` and `calx eval` start the program so it finds them there as well. `-LFOLDER` is the same |
 | `--lib` | Build or check a [library](libraries.md): a `.dll` or `.so` with the functions marked `@export`, which a program opens while it runs. `calx run` doesn't take it |
 | `--staticlib` | Build or check a [static library](embedding.md): a `.lib` on Windows or a `.a` elsewhere, with the runtime and the functions marked `@export_c`, which a program in another language links, and a C header for them beside it. Only `build`, `check` and `emit-c` take it |
+| `--fuel` | Count a tick at the end of each pass of a loop and the start of each function, so a [plugin's call](../std/plugin.md#fuel) stops when its budget runs out, and check the stack inside one. A build without it counts nothing. `--lib` doesn't take it yet |
 | `--xcframework` | Build a static library for an iPhone and one for the iOS simulator, and put them in an [XCFramework](embedding.md#ios-and-swift) with the header and a module map, for an Xcode project or a Swift package to link. It takes a Mac with Xcode, and `build` and `check` take it |
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |

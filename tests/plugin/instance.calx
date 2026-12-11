@@ -1,0 +1,73 @@
+// std.plugin's `Instance` (CLX-74): a plugin's state lasts in a heap of its own from one call to
+// the next. A call that panics stops it, its heap is reset, and later calls give `Stop.Stopped`,
+// while other instances go on. When the instances are dropped, their heaps are freed with them.
+
+import std.plugin.{Instance, Stop, memory}
+
+struct Scores {
+    names: List<String>
+    points: Map<String, i64>
+    asked: i64
+}
+
+fn score(s: mut Scores, who: String) -> i64 {
+    if who == "cheat" {
+        let at = s.names.len() + 10
+        return i64.wrap(s.names[at].len())
+    }
+    if not s.points.contains(who) {
+        s.names.push(who.copy())
+        s.points.insert(who.copy(), 0)
+    }
+    s.points[who] += 10
+    return s.points[who]
+}
+
+fn total(s: mut Scores, times: i64) -> i64 {
+    s.asked += times
+    var t: i64 = 0
+    for name in s.names {
+        t += s.points[name]
+    }
+    return t
+}
+
+fn empty() -> Scores {
+    return Scores { names: [], points: Map<String, i64>(), asked: 0 }
+}
+
+fn main() {
+    var a = Instance.start(empty)!
+    var b = Instance.start(empty)!
+    for who in ["ann", "bob", "ann"] {
+        println("{a.call(String(who), score)!}")
+    }
+    // out: 10
+    // out: 10
+    // out: 20
+    println("{b.call(String("cy"), score)!}")    // out: 10
+    println("{a.call(1i64, total)!} {a.used() > 0}")    // out: 30 true
+
+    match a.call(String("cheat"), score) {
+        ok(n) => println("{n}"),
+        err(e) => println("{e}"),    // out: panicked: index 12 is out of bounds for length 2
+    }
+    println("{a.stopped()} {a.used()}")    // out: true 0
+    match a.call(String("ann"), score) {
+        ok(n) => println("{n}"),
+        err(Stop.Stopped) => println("a has stopped"),    // out: a has stopped
+        err(e) => println("{e}"),
+    }
+    println("{b.call(String("cy"), score)!}")    // out: 20
+
+    let start: usize = 3
+    if let err(e) = Instance<Scores>.start(|| {
+        var s = empty()
+        s.names.push(String("x"))
+        _ = s.names[start]
+        s
+    }) {
+        println("{e}")    // out: panicked: index 3 is out of bounds for length 1
+    }
+    println("{memory().1} heaps")    // out: 2 heaps
+}

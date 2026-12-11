@@ -1,0 +1,155 @@
+// std.plugin (CLX-74): a plugin's call that panics, out of bounds, dividing by zero, with `panic`
+// or with a stack that overflows, comes back as an error with the panic's place, trace, thread and
+// context, and its heap is reset, so everything it allocated is freed. The program calls it again
+// hundreds of times, and a debug build's leak check, which ends the program with status 102 when a
+// block is never freed, still finds none.
+
+import std.panic.{context, pop_context, push_context, push_context_values}
+import std.plugin.{Heap, Stop, memory}
+
+struct Entity {
+    name: String
+    tags: List<String>
+}
+
+// Allocates, then reads past the end of what it made.
+fn read_past(n: usize) -> usize {
+    var es = List<Entity>()
+    for i in 0..n {
+        es.push(Entity { name: "e{i}", tags: ["a{i}", "b{i}"] })
+    }
+    return es[n].tags.len()
+}
+
+fn divide(a: i64, b: i64) -> i64 {
+    var parts = List<String>()
+    parts.push("{a} / {b}")
+    return a / b + i64.wrap(parts.len())
+}
+
+// Each frame holds an array the frame below changes, so a release build can't make it a loop.
+fn deep(n: u64, above: mut [u64; 64]) -> u64 {
+    above[usize.wrap(n % 64)] += 1
+    if n == 0 {
+        return above[0]
+    }
+    var mine = [n; 64]
+    let below = deep(n - 1, mut mine)
+    return below + mine[usize.wrap(n % 64)] % 7
+}
+
+fn overflow() -> u64 {
+    var start = [1u64; 64]
+    return deep(100000000, mut start)
+}
+
+fn refuse(at: usize) {
+    let s = "e{at}"
+    if s.len() > 0 {
+        panic("gave nothing: {s}")
+    }
+}
+
+fn kind(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => p.message.copy(),
+        Stop.OutOfFuel(p) => "fuel: {p.message}",
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+fn main() {
+    let h = Heap.new()
+    let zero: i64 = 0
+    var caught = 0
+    for round in 0..200 {
+        let n = usize.wrap(round % 7) + 1
+        if let err(e) = h.run(|| read_past(n)) {
+            if round == 0 {
+                println(kind(e))    // out: index 1 is out of bounds for length 1
+            }
+            caught += 1
+        }
+        if let err(e) = h.run(|| divide(7, zero)) {
+            if round == 0 {
+                println(kind(e))    // out: division by zero
+            }
+            caught += 1
+        }
+        if let err(e) = h.run(|| {
+            let s = "round {round}"
+            if s.len() > 0 {
+                panic("plugin says no: {s}")
+            }
+            s
+        }) {
+            if round == 0 {
+                println(kind(e))    // out: plugin says no: round 0
+            }
+            caught += 1
+        }
+        if h.used() != 0 {
+            println("round {round} left {h.used()} bytes")
+        }
+    }
+    println("{caught} panics caught")    // out: 600 panics caught
+
+    // Stacks that overflow, in Calx code, twice in a row.
+    var overflows = 0
+    for _ in 0..2 {
+        if let err(Stop.Panicked(p)) = h.run(overflow) {
+            if p.location == "<stack>" {
+                overflows += 1
+            }
+        }
+    }
+    println("{overflows} overflows caught")    // out: 2 overflows caught
+
+    // The error is the panic as `isolate` gives it: its place, trace, thread and context, and the
+    // frames pushed inside are popped as it comes back.
+    push_context_values("plugin", [3])
+    let at: usize = 9
+    if let err(Stop.Panicked(p)) = h.run(|| {
+        push_context("loading")
+        read_past(at)
+    }) {
+        println("{p.location.ends_with("heap_panics.calx:21:15")}")    // out: true
+        println("{p.trace.contains("heap_panics.read_past")}")    // out: true
+        println("{p.thread}: {p.context.len()} frames, {p.context[0]}, {p.context[1]}")    // out: main: 2 frames, loading, plugin 3
+    }
+    println("{context().len()} frame left")    // out: 1 frame left
+    pop_context()
+
+    // A call that returns gives a copy made outside the heap, which is empty again after.
+    let names = h.run(|| {
+        var out = List<String>()
+        for i in 0..3 {
+            out.push("n{i}")
+        }
+        out
+    })!
+    println("{names} {h.used()}")    // out: [n0, n1, n2] 0
+    println("{h.run(|| divide(9, 3))!}")    // out: 4
+    // A call that gives nothing back.
+    h.run(|| {
+        let s = "e{at}"
+        _ = s.len()
+    })!
+    if let err(e) = h.run(|| refuse(at)) {
+        println(kind(e))    // out: gave nothing: e9
+    }
+    println("peak {h.peak() > 0}, limit {h.limit() >> 20} MiB")    // out: peak true, limit 1024 MiB
+
+    let small = Heap.new(limit: 1 << 20)
+    if let err(e) = small.run(|| {
+        var big = List<u8>()
+        for _ in 0..(4 << 20) {
+            big.push(1)
+        }
+        big.len()
+    }) {
+        println(kind(e))    // out: the plugin's heap is full: it holds 1 MiB
+    }
+    println("{small.run(|| divide(1, 1))!}")    // out: 2
+    println("{memory().1} heaps")    // out: 2 heaps
+}

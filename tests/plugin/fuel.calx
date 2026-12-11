@@ -1,0 +1,141 @@
+// flags: --fuel
+// std.plugin's budgets (CLX-6): built with `--fuel`, a plugin's call that loops or recurses
+// forever runs out of ticks, or reaches the end of the stack it's given, and stops with a panic,
+// its heap reset, so everything it allocated is freed. An `isolate` inside the call can't catch
+// the budget running out. The leak check of a debug build finds nothing left.
+
+import std.panic.{isolate}
+import std.plugin.{Heap, Stop, memory}
+
+// A loop that never ends, allocating as it goes.
+fn spin() -> usize {
+    var names = List<String>()
+    var i: u64 = 0
+    loop {
+        i += 1
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+
+// Recursion that never ends, allocating in each frame.
+fn recurse(n: i64) -> i64 {
+    var junk = List<i64>()
+    junk.push(n)
+    return recurse(n + 1) + junk[0]
+}
+
+fn count(n: u64) -> u64 {
+    var total: u64 = 0
+    for i in 0..n {
+        total += i
+    }
+    return total
+}
+
+// The same sums, with a `break` that never happens, so each turn ticks as it ends, where
+// `count`'s loop, which nothing can leave early, is charged its turns as it starts.
+fn count_ticked(n: u64) -> u64 {
+    var total: u64 = 0
+    for i in 0..n {
+        if i > n {
+            break
+        }
+        total += i
+    }
+    return total
+}
+
+fn sum_list(xs: List<u64>) -> u64 {
+    var total: u64 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn sum_list_ticked(xs: List<u64>) -> u64 {
+    var total: u64 = 0
+    for x in xs {
+        if x > 5000 {
+            break
+        }
+        total += x
+    }
+    return total
+}
+
+// The least fuel `f` runs in, from 1000 to 1100.
+fn least<F: Fn() -> u64>(h: Heap, f: F) -> i64 {
+    for fuel in 1000i64..1100 {
+        if let ok(_) = h.run(f, fuel: fuel) {
+            return fuel
+        }
+    }
+    return -1
+}
+
+fn why(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => "panicked at {p.location}: {p.message}",
+        Stop.OutOfFuel(p) => "out of fuel: {p.message}",
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+fn main() {
+    let h = Heap.new()
+    var stopped = 0
+    for round in 0..100 {
+        if let err(e) = h.run(spin, fuel: 50000) {
+            if round == 0 {
+                println(why(e))    // out: out of fuel: the code ran past its budget of 50000 ticks
+            }
+            stopped += 1
+        }
+        if let err(e) = h.run(|| recurse(0), fuel: 20000) {
+            if round == 0 {
+                println(why(e))    // out: out of fuel: the code ran past its budget of 20000 ticks
+            }
+            stopped += 1
+        }
+    }
+    println("{stopped} stopped, {h.used()} bytes left")    // out: 200 stopped, 0 bytes left
+
+    // With no budget, recursion stops where the stack a plugin's call can use ends.
+    if let err(e) = h.run(|| recurse(0)) {
+        println(why(e))    // out: panicked at <stack>: the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack
+    }
+
+    // `isolate` inside the call doesn't catch the budget running out.
+    if let err(e) = h.run(|| {
+        match isolate(spin) {
+            ok(n) => n,
+            err(_) => 0usize,
+        }
+    }, fuel: 1000) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 1000 ticks
+    }
+
+    // A call within its budget runs as it would without one.
+    println("{h.run(|| count(1000), fuel: 2000)!}")    // out: 499500
+    if let err(e) = h.run(|| count(1000), fuel: 900) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 900 ticks
+    }
+    println("{h.run(|| count(1000))!}")    // out: 499500
+
+    // A loop charged as it starts runs out at the count ticking each turn would.
+    let a = least(h, || count(1000))
+    let b = least(h, || count_ticked(1000))
+    println("{a == b} {a > 1000}")    // out: true true
+    var xs = List<u64>()
+    for i in 0u64..1000 {
+        xs.push(i)
+    }
+    let c = least(h, || sum_list(xs))
+    let d = least(h, || sum_list_ticked(xs))
+    println("{c == d} {c == a}")    // out: true true
+    println("{memory().1} heap")    // out: 1 heap
+}

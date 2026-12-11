@@ -117,6 +117,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
+          {"--fuel", "", "count a tick at each turn of a loop and each function entered, for std.plugin's budgets"},
           {"-o", "PATH", "where build and emit-c write"},
           {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
           {"-L", "FOLDER", "a folder to look for C libraries in, which `calx run` finds them in as the program starts too"},
@@ -213,6 +214,8 @@ int usage(bool asked = false) {
         "  --xcframework\n"
         "            build a static library for an iPhone and the iOS simulator, in an XCFramework\n"
         "            with its header, for an Xcode project to link (on a Mac with Xcode)\n"
+        "  --fuel      count a tick at each turn of a loop and each function entered, so a plugin's\n"
+        "            call stops when its budget of ticks runs out (std.plugin)\n"
         "  -o PATH     where build and emit-c write\n"
         "  --timings   print how long each step took\n"
         "  --verbose   print the clang commands\n"
@@ -236,6 +239,7 @@ struct Options {
     bool library = false;
     bool staticlib = false;  // `--staticlib`, for a host that isn't Calx (CLX-334)
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
+    bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
     bool timings = false;
     bool verbose = false;
     bool line_directives = true;
@@ -319,6 +323,8 @@ int direct_run(int argc, char** argv, Options& opt) {
         std::string a = argv[i];
         if (a == "--release") {
             opt.mode = BuildMode::release;
+        } else if (a == "--fuel") {
+            opt.fuel = true;
         } else if (a == "--timings") {
             opt.timings = true;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
@@ -1043,6 +1049,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     opt.command == "check" ? "check" : opt.command == "test" ? "test" : "program",
                                     opt.library ? "library" : opt.staticlib ? "staticlib" : "",
                                     opt.line_directives ? "lines" : "",
+                                    opt.fuel ? "fuel" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
                                     opt.cpu,
                                     target_name(opt.target),
@@ -1251,6 +1258,8 @@ int main(int argc, char** argv) {
             opt.staticlib = true;
         } else if (a == "--staticlib") {
             opt.staticlib = true;
+        } else if (a == "--fuel") {
+            opt.fuel = true;
         } else if (a == "--timings") {
             opt.timings = true;
         } else if (a == "--verbose") {
@@ -1310,6 +1319,13 @@ int main(int argc, char** argv) {
     }
     if (opt.staticlib && opt.library) {
         std::fprintf(stderr, "calx: --lib builds a library Calx programs open, and --staticlib one other programs link; pick one\n");
+        return 2;
+    }
+    if (opt.fuel && opt.library) {
+        // A library reaches the program's runtime through pointers, and the fuel counter is a
+        // thread-local variable, which can't be shared across that boundary (CLX-6).
+        std::fprintf(stderr, "calx: --fuel can't build a library yet, whose ticks would need the program's thread-local fuel "
+                             "counter; build the program with --fuel, and run the plugin's code with std.plugin\n");
         return 2;
     }
     if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
@@ -1610,6 +1626,7 @@ int main(int argc, char** argv) {
     eo.tests = opt.command == "test";
     eo.staticlib = opt.staticlib;
     eo.release = opt.mode == BuildMode::release;
+    eo.fuel = opt.fuel;
     bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
     std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
     double emit_ms = ms(t1);

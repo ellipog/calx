@@ -146,6 +146,17 @@ static pthread_mutex_t out_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* The runtime's locks this thread holds (see "catching panics" below). */
 _Thread_local int cx_crit_depth;
+/* The plugin heap this thread's allocations take from, or null, and whether a block is in it
+ * (calx_alloc.c, CLX-74). */
+extern _Thread_local void* cx_ph_cur;
+int cx_ph_mine(const void* p);
+/* Tick budgets (CLX-6): the ticks this thread has left, which code built with `--fuel` counts
+ * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
+ * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
+#define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
+_Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
+static _Thread_local cx_i64 fuel_given = -1;
+static _Thread_local int fuel_ran_out;
 /* This thread holds `out_mutex`, so a panic that ends the program can't write standard output. */
 static _Thread_local int out_held;
 
@@ -1310,7 +1321,8 @@ static int catch_ever;
 static cx_usize leak_count(void) {
     if (__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) return 0;
-    return cx_alloc_live();
+    /* A plugin's heap the program never freed counts as one, whatever it holds (CLX-74). */
+    return cx_alloc_live() + cx_plugin_memory(1);
 }
 #endif
 
@@ -3631,6 +3643,69 @@ void cx_panic_capacity(void) {
     cx_panic_end();
 }
 
+/* A plugin's heap is full (calx_alloc.c, CLX-74). */
+CX_COLD void cx_panic_plugin_full(cx_usize limit);
+void cx_panic_plugin_full(cx_usize limit) {
+    char text[96];
+    snprintf(text, sizeof text, "the plugin's heap is full: it holds %llu MiB", (unsigned long long)(limit >> 20));
+    cx_panic_begin("<memory>");
+    panic_text(text);
+    cx_panic_end();
+}
+
+/* --- tick budgets (CLX-6) ------------------------------------------------------------------
+ * A build with `--fuel` counts a tick down from `cx_fuel` at the end of each pass of a loop and at
+ * the start of each function, so code that runs for good, a loop that never ends or calls that
+ * never stop, runs out. Without a budget, `cx_fuel` starts at the largest `i64`, which no program
+ * counts down to. A host gives a thread a budget with `cx_fuel_set`, or a plugin's call one with
+ * `cx_plugin_call`, and running out panics at `<budget>`, which the plugin's call catches. */
+
+void cx_fuel_set(cx_i64 fuel) {
+    cx_fuel = fuel < 0 ? CX_FUEL_NONE : fuel;
+    fuel_given = fuel < 0 ? -1 : fuel;
+}
+
+cx_i64 cx_fuel_left(void) {
+    if (fuel_given < 0) return -1;
+    return cx_fuel < 0 ? 0 : cx_fuel;
+}
+
+void cx_fuel_out(void) {
+    char text[96];
+    snprintf(text, sizeof text, "the code ran past its budget of %lld ticks", (long long)fuel_given);
+    /* Unlimited while the panic is written and caught, which can run code built with `--fuel`;
+     * the plugin's call puts back what's left outside it. */
+    cx_fuel = CX_FUEL_NONE;
+    fuel_given = -1;
+    fuel_ran_out = 1;
+    cx_panic_begin("<budget>");
+    panic_text(text);
+    cx_panic_end();
+}
+
+/* The stack a plugin's call leaves for the runtime's C below the last function built with `--fuel`
+ * (CLX-74): more than the panic itself takes, and on Windows more than the end the system holds
+ * back for it. */
+#define CX_PLUGIN_STACK_ROOM ((cx_usize)512 << 10)
+
+_Thread_local cx_usize cx_stack_floor;
+
+void cx_stack_out(void) {
+    cx_panic_text("<stack>", "the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's "
+                             "stack");
+}
+
+/* The lowest address of this thread's stack, or 0 where it isn't known. */
+static cx_usize stack_end(void) {
+#ifdef _WIN32
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return (cx_usize)low;
+#else
+    return (cx_usize)stack_low;
+#endif
+}
+
 void cx_panic_order(const char* at) {
     cx_panic_begin(at);
     panic_text("`sort` found an `Order` that contradicts itself, such as one where a < b and b < a");
@@ -4223,9 +4298,9 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args);
 static void lib_help_turn(void* j);
 static int catch_job(void);
 /* What a catch point is for (see "catching panics" below): `isolate`'s call; a static library's
- * `@export_c` call or thread, which the host hears of; a `parallel for` worker's turn; or a
- * thread's turn helping an inner loop. */
-enum { CATCH_ISOLATE, CATCH_LIBRARY, CATCH_WORKER, CATCH_HELPER };
+ * `@export_c` call or thread, which the host hears of; a `parallel for` worker's turn; a
+ * thread's turn helping an inner loop; or a plugin's call, in a heap of its own (CLX-74). */
+enum { CATCH_ISOLATE, CATCH_LIBRARY, CATCH_WORKER, CATCH_HELPER, CATCH_PLUGIN };
 
 /* Runs chunks of every open inner job of `p` once. Returns whether there were any. */
 static int par_help_once(par_pool* p) {
@@ -4584,6 +4659,13 @@ cx_bool cx_thread_stopping(void) {
  *   and it's left allocated rather than dropped, since dropping a half-written value could free
  *   memory twice. Nothing outside is stopped, and the call gives the panic back as an error, in the
  *   shape the program's hook is given one (see "std.panic: a program's hook" above).
+ * - A plugin's call, `cx_plugin_call` (CLX-74), catches as `isolate` does, but runs with every
+ *   allocation on the thread taken from the plugin's heap (`cx_ph_cur`, calx_alloc.c), and resets
+ *   the heap when it panics. So what the call made is freed after all, every block of it at once,
+ *   with no value dropped, and a debug build's leak check still counts the program's blocks, as
+ *   the call left none of them. A point saves the heap the thread was in and puts it back. Fuel
+ *   that runs out (`cx_fuel_out`) goes past any `isolate` inside the call to the call's own point,
+ *   so code can't catch its budget running out and go on without one.
  * - A panic with one of the runtime's locks held, `cx_crit_depth`, would leave the lock held for
  *   good, so `isolate` doesn't catch it, and the program ends. So does a stack that overflows
  *   anywhere but in code compiled from Calx: in the runtime's C, or the system's, a lock may be
@@ -4640,7 +4722,12 @@ typedef struct lib_catch {
     /* std.panic's context, which a panic leaves as it was. */
     const ctx_stack* ctx_outer;
     cx_u32 ctx_outer_depth, ctx_depth;
+    /* The plugin heap the thread was in (CLX-74). */
+    void* heap;
 } lib_catch;
+
+/* Whether a point catches as `isolate` does: its own, or a plugin's call's. */
+static inline int catch_isolating(const lib_catch* k) { return k->kind == CATCH_ISOLATE || k->kind == CATCH_PLUGIN; }
 
 static _Thread_local lib_catch* lib_top;
 /* The panic `isolate` last caught on this thread, until std.panic has taken it. */
@@ -4674,7 +4761,7 @@ static void lib_trace_begin(void) { panic_cap->part = 2; }
  * or outside one if it's in none, so a panic here comes back to it. */
 static int catch_here(void) {
     lib_catch* k = lib_top;
-    return k && k->kind == CATCH_ISOLATE && k->par_cur == par_cur && (!par_cur || k->par_chunk == par_chunk);
+    return k && catch_isolating(k) && k->par_cur == par_cur && (!par_cur || k->par_chunk == par_chunk);
 }
 
 /* Whether a point on this thread takes a panic now, in a program: `isolate`'s, where it is or at
@@ -4682,7 +4769,7 @@ static int catch_here(void) {
 static int catch_takes(void) {
     if (catch_off || !lib_top) return 0;
     if (par_cur) return par_cur->caught || catch_here();
-    return lib_top->kind == CATCH_ISOLATE;
+    return catch_isolating(lib_top);
 }
 
 /* Whether a job opened now has its panics caught: always in a static library; in a program when
@@ -4911,25 +4998,35 @@ static CX_COLD void lib_finish(void) {
     panic_capture* c = panic_cap;
     panic_cap = 0;
     lib_catch* k = lib_top;
+    /* Fuel that ran out goes to the plugin's call that was given it, past any `isolate` inside, or
+     * to the innermost point when there's none (CLX-6). */
+    if (fuel_ran_out) {
+        lib_catch* p = k;
+        while (p && p->kind == CATCH_ISOLATE) p = p->outer;
+        if (p && p->kind == CATCH_PLUGIN) lib_top = k = p;
+        else fuel_ran_out = 0;
+    }
 #ifdef CX_STATICLIB
     /* With one of the runtime's locks held, the lock would stay held, so the library's own point
      * takes it, which stops the library. */
-    while (k && k->kind == CATCH_ISOLATE && cx_crit_depth) k = k->outer;
-    if (!k || k->kind != CATCH_ISOLATE) {
+    while (k && catch_isolating(k) && cx_crit_depth) k = k->outer;
+    if (!k || !catch_isolating(k)) {
         lib_top = k;
         lib_deliver(c, k ? k->name : NULL, !k);
         free(c);
         lib_jump();
     }
 #else
-    if (!k || k->kind != CATCH_ISOLATE) lib_give_up(c->at, c->message);
+    if (!k || !catch_isolating(k)) lib_give_up(c->at, c->message);
 #endif
     catch_utf8(c->at, strlen(c->at));
     catch_utf8(c->message, c->message_len);
     catch_utf8(c->trace, c->trace_len);
     free(catch_caught);
     catch_caught = c;
-    __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    /* What the code made since the point is left allocated, unless it was all in a plugin's heap,
+     * which is reset or freed as a whole. */
+    if (!k->heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
     lib_jump();
 }
 
@@ -4973,6 +5070,7 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
     k.ctx_outer = my_ctx.outer;
     k.ctx_outer_depth = my_ctx.outer_depth;
     k.ctx_depth = my_ctx.depth;
+    k.heap = cx_ph_cur;
     if (LIB_SETJMP(k.jb)) {
         /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
          * catches the next overflow is put back. */
@@ -4991,6 +5089,7 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
         my_ctx.outer = k.ctx_outer;
         my_ctx.outer_depth = k.ctx_outer_depth;
         my_ctx.depth = k.ctx_depth;
+        cx_ph_cur = k.heap;
         /* A program's pool the panicking loop ran on is free again. */
         if (par_taken && par_taken != k.par_taken) par_give(par_taken);
         fmt_to = k.fmt_to;
@@ -5017,6 +5116,34 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
 }
 
 cx_bool cx_isolate(void (*run)(void*), void* arg) { return (cx_bool)lib_run(CATCH_ISOLATE, NULL, run, arg); }
+
+/* A plugin's call (CLX-74, CLX-6): `run(arg)` in `heap`, with a budget of `fuel` ticks, or the
+ * thread's own when `fuel` is negative or more than it has left, so a call inside another's can't
+ * outlast it. What the call spends comes off what the thread had. A panic, or fuel that ran out,
+ * resets the heap, so all the call made is freed, and the call gives 0. */
+cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) {
+    if (!heap) cx_panic_text("<plugin>", "a plugin's call was given no heap");
+    void* was = cx_ph_cur;
+    cx_i64 outer = cx_fuel, outer_given = fuel_given;
+    cx_i64 budget = fuel >= 0 && fuel < outer ? fuel : outer;
+    cx_fuel = budget;
+    if (budget != outer) fuel_given = fuel;
+    cx_usize floor_was = cx_stack_floor, end = stack_end();
+    if (end && end + CX_PLUGIN_STACK_ROOM > floor_was) cx_stack_floor = end + CX_PLUGIN_STACK_ROOM;
+    cx_ph_cur = (void*)(uintptr_t)heap;
+    int ok = lib_run(CATCH_PLUGIN, NULL, run, arg);
+    cx_ph_cur = was;
+    cx_stack_floor = floor_was;
+    cx_i64 spent = budget - cx_fuel;
+    if (fuel_ran_out) {
+        fuel_ran_out = 0;
+        spent = budget;
+    }
+    cx_fuel = outer == CX_FUEL_NONE ? CX_FUEL_NONE : outer - spent;
+    fuel_given = outer_given;
+    if (!ok) cx_plugin_heap_reset(heap);
+    return (cx_bool)ok;
+}
 
 /* Declared by std/panic.calx: the panic `isolate` last caught on this thread, by `part`, as the
  * hook's is (`cx_panic_got`): 0 its message, 1 where it was, 2 its trace, 3 the thread's name. Its
@@ -5363,8 +5490,21 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
 /* Never inlined, and it calls on rather than jumping, so its frame stays on the stack and a stack
  * trace finds where a loop starts. A loop inside a chunk runs on the chunk's pool, and one inside
  * a loop this thread runs alone on that loop's. */
+/* Inside a plugin's call, every iteration runs on the call's thread, so each allocation is from its
+ * heap and is counted against its fuel, and no other thread holds a block its heap's reset frees
+ * (CLX-74). The result is the same, as it is on one thread (D21). */
+static void par_in_plugin(cx_u64 n, par_body body, void* ctx) {
+    par_depth++;
+    body(ctx, 0, n);
+    par_depth--;
+}
+
 __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     if (n == 0) return;
+    if (__builtin_expect(cx_ph_cur != NULL, 0)) {
+        par_in_plugin(n, body, ctx);
+        return;
+    }
     par_pool* p = par_cur ? par_cur->pool : par_home ? par_home : &par_main;
     /* The main pool is the main thread's, so a thread `Thread.spawn` started runs its loops alone,
      * unless it runs one on a pool of the program's. */
@@ -5399,7 +5539,7 @@ static void par_give(par_pool* p) {
  * finds where the loop starts. */
 __attribute__((noinline, disable_tail_calls)) void cx_parallel_on(cx_u64 pool, cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     if (n == 0) return;
-    if (par_cur || par_home) {
+    if (par_cur || par_home || cx_ph_cur) {
         cx_parallel(n, body, ctx);
         return;
     }

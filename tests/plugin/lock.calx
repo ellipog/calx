@@ -1,0 +1,27 @@
+// A panic with one of the runtime's locks held isn't caught by a plugin's call either, since the
+// lock would stay held and the next thread to take it would wait for good: it ends the program
+// (CLX-74). The runtime's own out-of-memory panic for one is called here, as it would be if memory
+// ran out while a lock was held.
+
+import std.plugin.{Heap}
+
+extern "C" {
+    fn cx_panic_capacity_held()
+}
+
+fn held() -> i32 {
+    unsafe {
+        cx_panic_capacity_held()
+    }
+    return 0
+}
+
+fn main() {
+    let h = Heap.new()
+    println("before")    // out: before
+    if let ok(_) = h.run(held) {
+        println("never")
+    }
+}
+
+// panic: <memory>: out of memory

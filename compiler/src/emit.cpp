@@ -4559,6 +4559,9 @@ $dropall    m->len = 0;
         copies_.clear();
         copying_ = false;
         loop_depth_ = 0;
+        // A tick as the function starts, so recursion runs out of fuel too (CLX-6), and a check of
+        // the stack inside a plugin's call (CLX-74).
+        if (opt_.fuel) line("CX_FUEL_ENTER();");
         std::string views_line;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
@@ -4613,24 +4616,54 @@ $dropall    m->len = 0;
         return o;
     }
 
+    // With `--fuel`, a tick: one turn of a loop, written where `continue` goes, or a function
+    // entered. `CX_FUEL_TICK` takes one from the thread's fuel and panics when it's gone, which
+    // std.plugin's calls catch (CLX-6). Without it, nothing is written, so the code is as fast as
+    // before.
+    void fuel_tick() {
+        if (opt_.fuel) line("CX_FUEL_TICK();");
+    }
+
     // An instance of std.panic's `isolate`, `isolate_owned` or `isolate_unsafe` (CLX-535): what it
     // was given goes into a struct on the stack, a function of its own calls the closure or the
     // function there and keeps what it gives back, and the runtime runs that under a catch. A panic
     // comes back to `cx_isolate`, which gives 0, and leaves what the call made, and the input it
     // owned, where they are: nothing here drops them. The error is std.panic's `caught()`.
+    //
+    // std.plugin's `enter` (4), `enter_mut` (5) and `enter_copy` (6) are written the same way, but
+    // call `cx_plugin_call`, which runs the function in the plugin's heap, with its fuel, and
+    // resets the heap when it panics (CLX-74). Their error is std.plugin's `stop_of(caught())`, a
+    // `Stop`. `enter` gives back what the function gave, in the heap, for the `Instance` that keeps
+    // it. `enter_copy` gives a copy, made outside the heap, drops what the function gave, and resets
+    // the heap, and `enter_mut` gives the function the instance's state, the value in its box, as a
+    // `mut` view, gives back a copy of what it gave too, and when the call panics, empties the box
+    // without dropping it, as its memory went with the heap, and marks the instance stopped. Here,
+    // where the result can be `()`, rather than in std.plugin, which couldn't name nothing.
     void isolate_body(Item* f) {
-        bool owned = f->isolate == 2;
-        const Local* fl = f->params[owned ? 1 : 0].local;
+        int kind = f->isolate;
+        bool owned = kind == 2, plugin = kind >= 4, state = kind == 5;
+        const Local* fl = f->params[owned ? 1 : state ? 5 : plugin ? 2 : 0].local;
         const Local* in = owned ? f->params[0].local : nullptr;
+        const Local* sl = state ? f->params[2].local : nullptr;   // `mut Box<S>`
+        const Local* stl = state ? f->params[3].local : nullptr;  // `mut bool`
+        const Local* rl = state ? f->params[4].local : nullptr;   // what the call reads
         Type* rt = f->result_type;
         const VariantDecl& okv = rt->item->variants[0];
         const Type* ot = okv.types.empty() ? nullptr : okv.types[0];
         std::string name = "cx_iso_" + std::string(f->c_name), st = "struct " + name;
+        auto as_param = [&](const Local* l) {
+            return l->is_view ? (l->mode == ParamMode::mut ? "" : "const ") + ctype(l->type) + "*" : ctype(l->type);
+        };
         std::string fields = " " + ctype(fl->type) + " f;";
         if (in) fields += " " + ctype(in->type) + " in;";
+        if (sl) fields += " " + as_param(sl) + " s; " + as_param(rl) + " r;";
         if (ot) fields += " " + ctype(ot) + " out;";
         std::vector<std::string> args;
         if (in) args.push_back("cx_k->in");
+        if (sl) {
+            args.push_back("&cx_k->s->ptr[0]");
+            args.push_back("cx_k->r");
+        }
         std::string call = call_given(fl->type, "cx_k->f", args);
         helpers_ += st + " {" + fields + " };\n";
         helpers_ += "static void " + name + "_run(void* cx_p) {\n    " + st + "* cx_k = (" + st + "*)cx_p;\n    " +
@@ -4638,12 +4671,41 @@ $dropall    m->len = 0;
         line(st + " cx_k;");
         line("cx_k.f = " + local_name(fl) + ";");
         if (in) line("cx_k.in = " + local_name(in) + ";");
-        std::vector<std::string> ok_values;
-        if (ot) ok_values.push_back("cx_k.out");
-        line("if (cx_isolate(" + name + "_run, &cx_k)) return " + variant_value(rt, 0, ok_values) + ";");
+        if (sl) {
+            line("cx_k.s = " + local_name(sl) + ";");
+            line("cx_k.r = " + local_name(rl) + ";");
+        }
         Item* caught = prog_.panic_caught;
         if (uses_) uses_->add_fn(caught);
-        line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
+        if (!plugin) {
+            std::vector<std::string> ok_values;
+            if (ot) ok_values.push_back("cx_k.out");
+            line("if (cx_isolate(" + name + "_run, &cx_k)) return " + variant_value(rt, 0, ok_values) + ";");
+            line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
+            return;
+        }
+        std::string heap = local_name(f->params[0].local);
+        line("if (cx_plugin_call(" + heap + ", " + local_name(f->params[1].local) + ", " + name + "_run, &cx_k)) {");
+        indent_++;
+        std::vector<std::string> ok_values;
+        if (ot && kind != 4 && !is_copy(ot)) {
+            line(ctype(ot) + " cx_o = " + copy_fn(ot) + "(&cx_k.out);");
+            line(drop_fn(ot) + "(&cx_k.out);");
+            ok_values.push_back("cx_o");
+        } else if (ot) {
+            ok_values.push_back("cx_k.out");
+        }
+        if (kind == 6) line("cx_plugin_heap_reset(" + heap + ");");
+        line("return " + variant_value(rt, 0, ok_values) + ";");
+        indent_--;
+        line("}");
+        if (sl) {
+            line("__builtin_memset(" + local_name(sl) + ", 0, sizeof *" + local_name(sl) + ");");
+            line("*" + local_name(stl) + " = 1;");
+        }
+        Item* stopped = prog_.plugin_stopped;
+        if (uses_) uses_->add_fn(stopped);
+        line("return " + variant_value(rt, 1, {std::string(stopped->c_name) + "(" + std::string(caught->c_name) + "())"}) + ";");
     }
 
     // What `f` copies of its `mut` view `l` into a local, which its loops work on, each written
@@ -5082,6 +5144,7 @@ $dropall    m->len = 0;
                 loop_frames_[s->loop_id] = frames_.size();
                 in_loop([&] { stmts(s->body, false); });
                 line("cx_cont" + id + ":;");
+                fuel_tick();
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
@@ -5101,9 +5164,16 @@ $dropall    m->len = 0;
             return;
         }
         Type* rt = fn_->result_type;
+        // `return f()` in a generic instance whose result is `()`: the call runs, and the
+        // function returns nothing.
+        Expr* given = s->value;
+        if (given && s->kind == StmtKind::return_ && given->type->kind == TypeKind::unit) {
+            full([&] { expr_stmt(given); });
+            given = nullptr;
+        }
         frames_.emplace_back();
         std::string body = capture([&] {
-            if (!s->value && !rt->is_result) {
+            if (!given && !rt->is_result) {
                 exit_drops(0, s->drops);
                 write_back();
                 line("return;");
@@ -5114,17 +5184,17 @@ $dropall    m->len = 0;
                 if (rt->is_result) {
                     std::uint32_t i = s->kind == StmtKind::fail ? 1 : 0;
                     std::vector<std::string> parts;
-                    if (s->value && s->convert) {
+                    if (given && s->convert) {
                         // `fail "text"` in a function that fails with `Error` (CLX-95).
                         if (uses_) uses_->add_fn(s->convert);
-                        std::string x = value(s->value, s->value->type);
+                        std::string x = value(given, given->type);
                         parts.push_back(call_hand(s->convert, {x.c_str()}));
-                    } else if (s->value) {
-                        parts.push_back(value(s->value, rt->item->variants[i].types[0]));
+                    } else if (given) {
+                        parts.push_back(value(given, rt->item->variants[i].types[0]));
                     }
                     v = variant_value(rt, i, parts);
                 } else {
-                    v = value(s->value, rt);
+                    v = value(given, rt);
                 }
                 // The value is worked out before a copied view is written back, since it can
                 // change the copy.
@@ -5233,8 +5303,15 @@ $dropall    m->len = 0;
             count = tmp();
             line("cx_usize " + count + " = 0;");
         }
+        // With `--fuel`, a loop that goes a number of turns known as it starts, which nothing in
+        // its body can leave early, is charged them all then, rather than a tick a turn, which
+        // would keep clang from vectorizing it. It runs out at the same count, only before the
+        // first turn rather than during the last (CLX-6).
+        bool charge = opt_.fuel && !may_exit(s->body);
+        bool charged = false;
         auto cont = [&] {
             line("cx_cont" + id + ":;");
+            if (!charged) fuel_tick();
             if (s->enumerate == 1) line(count + "++;");
         };
         // Binds the pattern to `item`, the element's value, which may have effects to run when
@@ -5277,6 +5354,10 @@ $dropall    m->len = 0;
             std::string from_lo = diff(k, lo);
             if (s->enumerate == 2) count = "(cx_usize)" + (s->step ? "(" + from_lo + " / (" + ut + ")" + st + ")" : from_lo);
             std::string go = it->inclusive ? lo + " <= " + hi : lo + " < " + hi;
+            if (charge && !s->step && !it->inclusive) {
+                line("if (" + lo + " < " + hi + ") CX_FUEL_CHARGE(" + diff(hi, lo) + ");");
+                charged = true;
+            }
             if (!s->rev && !s->step && !it->inclusive) {
                 line(ct + " " + k + " = " + lo + ";");
                 line("for (; " + k + " < " + hi + "; " + k + "++) {");
@@ -5540,6 +5621,10 @@ $dropall    m->len = 0;
                     line("if (" + n2 + " < " + n + ") " + n + " = " + n2 + ";");
                     elem_at = "((" + ctype(item_t) + "){ " + elem_at + ", " + arr2 + (zlist ? "->ptr[" : "->v[") + i + "] })";
                 }
+                if (charge) {
+                    line("CX_FUEL_CHARGE(" + n + ");");
+                    charged = true;
+                }
                 if (s->rev) {
                     line("for (cx_usize " + i + " = " + n + "; " + i + "-- > 0;) {");
                 } else {
@@ -5708,6 +5793,7 @@ $dropall    m->len = 0;
             }
             stmts(s->body, false);
             line("cx_cont" + id + ":;");
+            fuel_tick();
             if (bin) {
                 indent_ = 2;
                 line("}");
@@ -5824,6 +5910,7 @@ $dropall    m->len = 0;
                 loop_frames_[e->loop_id] = frames_.size();
                 in_loop([&] { stmts(e->block, false); });
                 line("cx_cont" + id + ":;");
+                fuel_tick();
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
@@ -7754,6 +7841,7 @@ $dropall    m->len = 0;
             loop_frames_[e->loop_id] = frames_.size();
             in_loop([&] { stmts(e->block, false); });
             line("cx_cont" + id + ":;");
+            fuel_tick();
             indent_--;
             line("}");
             line("cx_brk" + id + ":;");

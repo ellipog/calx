@@ -450,6 +450,8 @@ public:
                 std::string mn = module_name(m);
                 if (mn == "std.panic") {
                     find_panic(m);
+                } else if (mn == "std.plugin") {
+                    find_plugin(m);
                 } else if (mn == "std.pool") {
                     auto& items = scopes_.at(m)->items;
                     if (auto it = items.find(n_Pool_); it != items.end() && it->second->kind == ItemKind::struct_) {
@@ -1147,6 +1149,99 @@ private:
             caught->second->used = true;
             prog_.panic_caught = caught->second;
         }
+    }
+
+    // `std.plugin` (CLX-74): its `enter`, `enter_mut` and `enter_copy`, whose instances the
+    // emitter runs as a plugin's call, in the heap they're given, `stop_of`, which makes the error
+    // they give, and the methods that take what the program gives a plugin, `Heap.run`,
+    // `Instance.start` and `Instance.call`, whose types are checked where they're called
+    // (`plugin_types_ok`).
+    void find_plugin(Module* m) {
+        Scope* scope = scopes_.at(m).get();
+        const char* names[] = {"enter", "enter_mut", "enter_copy"};
+        for (std::uint8_t k = 0; k < 3; k++) {
+            auto it = scope->items.find(ctx_.names.intern(names[k]));
+            if (it != scope->items.end() && it->second->kind == ItemKind::fn) it->second->isolate = k + 4;
+        }
+        auto stopped = scope->items.find(ctx_.names.intern("stop_of"));
+        if (stopped != scope->items.end() && stopped->second->kind == ItemKind::fn) {
+            stopped->second->used = true;
+            prog_.plugin_stopped = stopped->second;
+        }
+        for (Item* it : m->items) {
+            if (it->kind != ItemKind::impl) continue;
+            for (Item* f : it->members) {
+                std::string_view n = text(f->name);
+                if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call")) f->plugin_entry = true;
+            }
+        }
+    }
+
+    // What in `t` a plugin's state or result can't hold, or null (CLX-74): memory or a count that
+    // isn't in the plugin's heap, which its reset would leave behind or point into: a `Shared`, an
+    // end of a queue, a thread, a library, a `@handle` struct or a pointer.
+    const Type* plugin_escape(const Type* t, int depth, std::vector<const Item*>& seen) {
+        if (depth > 64) return nullptr;
+        if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
+            if (std::find(seen.begin(), seen.end(), t->item) != seen.end()) return nullptr;
+            seen.push_back(t->item);
+        }
+        switch (t->kind) {
+            case TypeKind::pointer: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
+            case TypeKind::library:
+                return t;
+            case TypeKind::list:
+                if (t->shared) return t;
+                return plugin_escape(t->elem, depth + 1, seen);
+            case TypeKind::optional: case TypeKind::array: case TypeKind::deque: case TypeKind::set: case TypeKind::slot_map:
+                return plugin_escape(t->elem, depth + 1, seen);
+            case TypeKind::map:
+                if (const Type* h = plugin_escape(t->key, depth + 1, seen)) return h;
+                return plugin_escape(t->elem, depth + 1, seen);
+            case TypeKind::tuple:
+                for (const Type* e : t->elems) {
+                    if (const Type* h = plugin_escape(e, depth + 1, seen)) return h;
+                }
+                return nullptr;
+            case TypeKind::struct_: {
+                if (t->item->is_handle) return t;
+                for (const FieldDecl& f : t->item->fields) {
+                    if (f.resolved) {
+                        if (const Type* h = plugin_escape(f.resolved, depth + 1, seen)) return h;
+                    }
+                }
+                return nullptr;
+            }
+            case TypeKind::enum_:
+                for (const VariantDecl& v : t->item->variants) {
+                    for (const Type* x : v.types) {
+                        if (const Type* h = plugin_escape(x, depth + 1, seen)) return h;
+                    }
+                }
+                return nullptr;
+            default: return nullptr;
+        }
+    }
+
+    // Whether the types a call of std.plugin's `f` is given, `args`, can be a plugin's state or
+    // result; reports the first that can't at `at`.
+    bool plugin_types_ok(const Item* f, const std::vector<Type*>& args, Span at) {
+        std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+        if (S_.parallel) lock.lock();
+        for (const Type* a : args) {
+            if (a->kind == TypeKind::closure || a->kind == TypeKind::fn_) continue;
+            std::vector<const Item*> seen;
+            const Type* h = plugin_escape(a, 0, seen);
+            if (!h) continue;
+            error(at, q(text(f->name)) + " can't be given " + name_of(a) + (h == a ? "" : ", which holds " + name_of(h)) +
+                          ": what a plugin keeps or gives back is only memory, which is copied out of its heap or freed with "
+                          "it, and " + (h->kind == TypeKind::list ? "a `Shared` counts its owners outside it"
+                                        : h->kind == TypeKind::pointer ? "a pointer could point into it once it's freed"
+                                        : h->kind == TypeKind::struct_ ? "a `@handle` struct stands for something of the system's"
+                                                                       : "it would outlive the heap"));
+            return false;
+        }
+        return true;
     }
 
     // `std.core`'s `Error` as a type, the error any error converts into (CLX-95).
@@ -4416,6 +4511,12 @@ private:
         });
         // A struct literal's `elems` are its field values, which the checker fills in again.
         c->elems = e->kind == ExprKind::struct_lit ? Slice<Expr*>{} : clone(e->elems, a);
+        // `Box(v)` and `Shared(v)`, which `box_call` made a list of one, are calls again, so a
+        // generic function's instance checks them as its definition did.
+        if (e->kind == ExprKind::array_lit && e->callee) {
+            c->kind = ExprKind::call;
+            c->elems = {};
+        }
         c->repeat = clone(e->repeat, a);
         c->block = clone(e->block, a);
         c->cond = clone(e->cond, a);
@@ -6453,7 +6554,10 @@ private:
             return;
         }
         if (want->kind == TypeKind::unit) {
-            check(s->value, nullptr);
+            Type* got = check(s->value, nullptr);
+            // An instance of a generic function whose result is `()` gives back what a call of the
+            // same type gives, nothing, as `return f()` does for a closure that gives nothing.
+            if (fn_->origin && (got->kind == TypeKind::unit || is_bad(got))) return;
             error(s->value->span, "function " + q(text(fn_->name)) + " doesn't return a value");
             return;
         }
@@ -7142,10 +7246,15 @@ private:
     Type* check_unsafe(Expr* e, Type* expected, bool stmt) {
         Span kw{e->span.file, e->span.begin, e->span.begin + 6};
         BlockUse use = stmt ? BlockUse::stmt : BlockUse::value;
-        if (in_isolate()) {
-            error(kw, "a closure given to `isolate` can't use `unsafe`, whose pointers could change what's outside it and "
-                      "leave it half changed if the closure panics; call `isolate_unsafe`, in `unsafe`, for code that leaves "
-                      "what it changes whole wherever it could panic");
+        if (std::uint8_t iso = in_isolate()) {
+            if (iso == 4) {
+                error(kw, "a plugin's call can't use `unsafe`, whose pointers could keep memory its heap frees, or change "
+                          "what's outside it and leave it half changed if the call panics");
+            } else {
+                error(kw, "a closure given to `isolate` can't use `unsafe`, whose pointers could change what's outside it "
+                          "and leave it half changed if the closure panics; call `isolate_unsafe`, in `unsafe`, for code "
+                          "that leaves what it changes whole wherever it could panic");
+            }
             unsafe_depth_++;
             Type* t = check_block(e->block, expected, use);
             unsafe_depth_--;
@@ -8148,6 +8257,7 @@ private:
         bool open = false;
         for (Type* a : args) open = open || a->open;
         if (!open) {
+            if (f->plugin_entry && !plugin_types_ok(f, args, e->span)) return T.error;
             Item* inst = in_interface(f) ? impl_fn(f, args, e->span) : instance_fn(f, args, e->span);
             if (!inst) return T.error;
             e->item = inst;
@@ -10345,16 +10455,18 @@ private:
 
     // The closures being checked, innermost last.
     std::vector<ClosureCtx> closures_;
-    // What the next closure checked is given to: std.panic's `isolate` (1) or `isolate_unsafe` (3).
+    // What the next closure checked is given to: std.panic's `isolate` (1) or `isolate_unsafe` (3),
+    // or a plugin's call, std.plugin's `Heap.run` or `Instance.start` (4, CLX-74).
     std::uint8_t isolate_next_ = 0;
 
-    // Whether a closure being checked is given to `isolate`, which can't use `unsafe`: from the
-    // innermost out to the first that isn't inside it (CLX-535).
-    bool in_isolate() const {
+    // Whether a closure being checked is given to `isolate` or a plugin's call, which can't use
+    // `unsafe`: from the innermost out to the first that isn't inside it (CLX-535). Gives what it's
+    // given to, or 0.
+    std::uint8_t in_isolate() const {
         for (std::size_t k = closures_.size(); k-- > 0;) {
-            if (closures_[k].isolate == 1) return true;
+            if (closures_[k].isolate == 1 || closures_[k].isolate == 4) return closures_[k].isolate;
         }
-        return false;
+        return 0;
     }
 
     // Whether `l`, captured, is captured by a closure given to `isolate` or `isolate_unsafe`.
@@ -10463,7 +10575,7 @@ private:
         // Given to `isolate`, it can't use `unsafe`, so an `unsafe` around the call doesn't reach
         // inside it (CLX-535).
         int outer_unsafe = unsafe_depth_;
-        if (isolate == 1) unsafe_depth_ = 0;
+        if (isolate == 1 || isolate == 4) unsafe_depth_ = 0;
         push_scope();
         for (Param& p : it->params) declare(p.local);
         // One that gives nothing back is a statement, as a function's body is, so it can end
@@ -10475,6 +10587,23 @@ private:
         std::vector<Local*> caps = std::move(closures_.back().captures);
         std::vector<Local*> changed = std::move(closures_.back().changed);
         closures_.pop_back();
+        // Given to a plugin's call, it can't read a `Shared` or an end of a queue, whose copy
+        // inside would count an owner outside the heap that a panic never gives back (CLX-74).
+        if (isolate == 4) {
+            for (Local* l : caps) {
+                if (is_bad(l->type) || l->type->open) continue;
+                std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+                if (S_.parallel) lock.lock();
+                std::vector<const Item*> seen;
+                const Type* h = plugin_escape(l->type, 0, seen);
+                if (!h || (h->kind != TypeKind::list && h->kind != TypeKind::sender && h->kind != TypeKind::receiver)) continue;
+                error(e->span, "a closure given to a plugin's call can't read " + q(text(l->name)) + ", " +
+                                   (h == l->type ? "a " + name_of(h) : "which holds " + name_of(h)) +
+                                   ": a copy of it made inside would count an owner outside the plugin's heap, which a "
+                                   "panic would never give back; give the plugin what it needs as plain values");
+                break;
+            }
+        }
         it->changes = ctx_.arena.copy(changed);
         // A closure inside this one reads what it captures through this one's captures.
         for (Local* l : caps) note_capture(l);
@@ -11308,6 +11437,7 @@ private:
             if (v->kind == ExprKind::closure) {
                 // Given to `isolate`, it's checked for what it may do there (CLX-535).
                 if (f->isolate == 1 || f->isolate == 3) isolate_next_ = f->isolate;
+                if (f->plugin_entry) isolate_next_ = 4;
                 if (is_bad(call_closure(v, want, s, vars, bad_arg))) bad_arg = true;
                 isolate_next_ = 0;
                 continue;
@@ -11372,6 +11502,7 @@ private:
         for (Type* a : args) open = open || a->open;
         // Inside a generic definition the call is only checked; its instance comes with the caller's.
         if (!open) {
+            if (f->plugin_entry && !plugin_types_ok(f, args, e->span)) return T.error;
             Item* inst = in_interface(f) ? impl_fn(f, args, e->span) : instance_fn(f, args, e->span);
             if (!inst) return T.error;
             e->item = inst;

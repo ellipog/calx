@@ -568,9 +568,14 @@ struct Item {
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
-    // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), and their instances,
-    // whose bodies the emitter writes: the function runs under a catch (CLX-535).
+    // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`
+    // (4), `enter_mut` (5) or `enter_copy` (6), and their instances, whose bodies the emitter
+    // writes: the function runs under a catch (CLX-535), or as a plugin's call, in its heap (CLX-74).
     std::uint8_t isolate = 0;
+    // std.plugin's `Heap.run`, `Instance.start` and `Instance.call`: a closure given to one is
+    // checked as one given to a plugin's call, and the types a call gives it are checked for what
+    // a plugin can keep or give back (CLX-74).
+    bool plugin_entry = false;
     // `@export_c` or `@export_c("name")`: a function C calls, by `export_name`, with the C ABI,
     // as a library's entry point or a callback (CLX-333, CLX-334).
     bool export_c = false;

@@ -246,6 +246,7 @@ These end the program as they would without `isolate`:
 ### What it leaves
 
 - What the code inside allocated, and the input `isolate_owned` gave it, stay allocated, since dropping a value a panic left half written isn't safe. A caught panic is still a bug, so this is bounded: a program that catches one on every packet should count them and stop after a few. A debug build doesn't check for leaks at the end once `isolate` has caught a panic.
+- To have what the code made freed instead, run it as a plugin's call, with [`std.plugin`](plugin.md): its allocations come from a heap of its own, which is reset when it panics, and a debug build's leak check stays on.
 - What was written to a file, a socket or standard output stays written.
 - A `Sender` the input held is never dropped, so its queue's receivers never see it close. Code that's isolated gives back results rather than sending them.
 
@@ -255,6 +256,7 @@ These end the program as they would without `isolate`:
 - A `parallel for` inside gives its panic back to `isolate` once the iterations before it have run, as it does to a program outside, and the loop's threads are ready for the next loop. An `isolate` inside an iteration catches that iteration's panic alone, and the loop goes on.
 - Calls nest: a panic comes back to the innermost `isolate` around it.
 - In a [static library](../reference/embedding.md#panics), a panic `isolate` catches doesn't stop the library or reach the host's hook.
+- Inside a plugin's call built with `--fuel`, running out of fuel isn't caught by an `isolate` in the call, only by the call itself ([fuel](plugin.md#fuel)).
 
 ### Cost
 

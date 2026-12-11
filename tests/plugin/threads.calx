@@ -1,0 +1,85 @@
+// A plugin's call and the program's threads (CLX-74). Another thread keeps running while plugins
+// panic on this one. A call can't start a thread, which would outlive its heap: it panics, which
+// the call gives back. A `parallel for` inside a call runs on the call's thread, with the same
+// result.
+
+import std.plugin.{Heap, Stop}
+import std.thread.{Task}
+
+struct Counter {
+    jobs: Receiver<i64>
+    out: Sender<i64>
+}
+
+impl Task for Counter {
+    fn run(own self) {
+        var jobs = self.jobs
+        var out = self.out
+        var total: i64 = 0
+        while let n = jobs.wait() {
+            total += n
+        }
+        out.send(total)
+    }
+}
+
+struct Idle {}
+
+impl Task for Idle {
+    fn run(own self) {}
+}
+
+fn start_thread() -> i32 {
+    unsafe {
+        Thread.spawn(Idle {}).join()
+    }
+    return 1
+}
+
+fn squares(n: usize) -> i64 {
+    var out: List<i64> = []
+    for _ in 0..n {
+        out.push(0)
+    }
+    parallel for k in 0..n {
+        out[k] = i64.wrap(k * k)
+    }
+    var total: i64 = 0
+    for x in out {
+        total += x
+    }
+    return total
+}
+
+fn message(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => p.message.copy(),
+        Stop.OutOfFuel(p) => p.message.copy(),
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+fn main() {
+    let jobs = Receiver<i64>()
+    var results = Receiver<i64>()
+    var to = jobs.sender()
+    let t = unsafe { Thread.spawn(Counter { jobs: jobs, out: results.sender() }) }
+    let h = Heap.new()
+    let at: usize = 5
+    let none_here: List<i64> = []
+    for i in 0i64..100 {
+        to.send(i)
+        if let ok(_) = h.run(|| none_here[at]) {
+            println("never")
+        }
+    }
+    to.close()
+    t.join()
+    println("{results.wait()}")    // out: some(4950)
+
+    if let err(e) = h.run(start_thread) {
+        println(message(e))    // out: a plugin's call can't start a thread, which would outlive its heap
+    }
+    println("{h.run(|| squares(1000))!} {squares(1000)}")    // out: 332833500 332833500
+    println("{h.used()}")    // out: 0
+}

@@ -1,0 +1,180 @@
+/// Plugins: code the program runs in a heap of its own, with a budget of ticks, so a plugin that
+/// panics or runs too long stops alone, and everything it allocated is freed (CLX-74, CLX-6).
+///
+/// A `Heap` is a range of memory the program reserves for a plugin. While a plugin's call runs,
+/// every allocation on its thread comes from that heap, and a block the program made, if the call
+/// grows it, stays the program's. When the call panics, the panic comes back as an error, as
+/// std.panic's `isolate` gives it, and the heap is reset: every block the call made is freed at
+/// once, without dropping a value, so nothing it left half changed is read or freed again. The
+/// program, and its other threads, go on.
+///
+/// `Heap.run` is for a call that keeps nothing: what it gives back is copied out of the heap, and
+/// the heap is reset after every call. An `Instance` keeps a plugin's state in a heap of its own
+/// from one call to the next, until a call panics, which stops it.
+///
+/// A call's fuel is how many ticks it may run: one for each turn of a loop and each function it
+/// enters, in code built with `--fuel`. A call that runs out ends as a panic at `<budget>`, which
+/// code inside it can't catch, so a runaway loop or recursion stops. A call with fuel of -1 has no
+/// budget of its own.
+module std.plugin
+
+import std.panic.{Panic}
+
+extern "C" {
+    fn cx_plugin_heap_new(limit: usize) -> u64
+    fn cx_plugin_heap_free(heap: u64)
+    fn cx_plugin_heap_info(heap: u64, what: u32) -> usize
+    fn cx_plugin_memory(what: u32) -> usize
+}
+
+/// Why a plugin's call gave no result.
+pub enum Stop {
+    /// It panicked. Its heap was reset, and an `Instance` stops.
+    Panicked(Panic)
+    /// It ran out of fuel: a panic at `<budget>`. Its heap was reset, and an `Instance` stops.
+    OutOfFuel(Panic)
+    /// The `Instance` had stopped already, so it wasn't called.
+    Stopped
+}
+
+/// `panicked: MESSAGE`, `out of fuel: MESSAGE`, or `stopped`.
+impl Display for Stop {
+    fn show(self) {
+        match self {
+            Stop.Panicked(p) => print("panicked: {p.message}"),
+            Stop.OutOfFuel(p) => print("out of fuel: {p.message}"),
+            Stop.Stopped => print("stopped"),
+        }
+    }
+}
+
+/// A heap of a plugin's own. Dropping it frees what it holds and gives its range back.
+@handle
+pub struct Heap {
+    id: u64
+}
+
+impl Heap {
+    /// A heap that holds up to `limit` bytes, rounded up to a MiB, or the most a heap can, 1 GiB,
+    /// for 0. Its memory is taken from the system as it's used. Panics when 1024 heaps are in use
+    /// already, or when the system can't reserve their range.
+    @track_caller
+    pub fn new(limit: usize = 0) -> Heap {
+        let id = unsafe { cx_plugin_heap_new(limit) }
+        if id == 0 {
+            panic("can't make a plugin's heap: 1024 are in use, or the system wouldn't reserve their memory")
+        }
+        return Heap { id: id }
+    }
+
+    /// Runs `f` in the heap, with `fuel` ticks (-1 for no budget of its own), and gives back a copy
+    /// of what it gives, made outside the heap, or why it stopped. The heap is reset after, so
+    /// each call starts with it empty. `f` is a closure that only reads what it captures, with no
+    /// `unsafe`, or a function.
+    pub fn run<O, F: Fn() -> O>(self, f: F, fuel: i64 = -1) -> O ! Stop {
+        return try enter_copy(self.id, fuel, f)
+    }
+
+    /// The bytes its blocks hold now.
+    pub fn used(self) -> usize {
+        return unsafe { cx_plugin_heap_info(self.id, 0) }
+    }
+
+    /// The most bytes its blocks have held at once since it was made.
+    pub fn peak(self) -> usize {
+        return unsafe { cx_plugin_heap_info(self.id, 3) }
+    }
+
+    /// The bytes it can hold.
+    pub fn limit(self) -> usize {
+        return unsafe { cx_plugin_heap_info(self.id, 4) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            cx_plugin_heap_free(self.id)
+        }
+    }
+}
+
+/// A plugin that keeps state `S` in a heap of its own from one call to the next. A call that
+/// panics or runs out of fuel stops it: its heap is reset, its state is gone, and later calls give
+/// `Stop.Stopped`. Dropping it frees its heap.
+pub struct Instance<S> {
+    // In the heap. Once the instance has stopped, an empty box, which drops nothing.
+    state: Box<S>
+    heap: Heap
+    fuel: i64
+    ended: bool
+}
+
+impl<S> Instance<S> {
+    /// Makes the state with `init`, in a heap of up to `limit` bytes (0 for 1 GiB), and gives each
+    /// call `fuel` ticks (-1 for no budget of their own), as `init` is given. `init` is a closure
+    /// that only reads what it captures, with no `unsafe`, or a function.
+    pub fn start<F: Fn() -> S>(init: F, limit: usize = 0, fuel: i64 = -1) -> Instance<S> ! Stop {
+        let heap = Heap.new(limit)
+        let state = try enter(heap.id, fuel, || Box(init()))
+        return Instance { state: state, heap: heap, fuel: fuel, ended: false }
+    }
+
+    /// Runs `f` on the state and `input`, which it only reads, in the instance's heap, and gives
+    /// back a copy of what it gives, made outside the heap, or why it stopped. A value `f` keeps in
+    /// the state is made in the heap, as a copy of what it read.
+    pub fn call<I, O>(mut self, input: I, f: fn(mut S, I) -> O) -> O ! Stop {
+        if self.ended {
+            fail Stop.Stopped
+        }
+        return try enter_mut(self.heap.id, self.fuel, mut self.state, mut self.ended, input, f)
+    }
+
+    /// Whether a call stopped it.
+    pub fn stopped(self) -> bool {
+        return self.ended
+    }
+
+    /// The bytes its heap's blocks hold now.
+    pub fn used(self) -> usize {
+        return self.heap.used()
+    }
+}
+
+/// The bytes all plugin heaps have taken from the system, and how many heaps there are, as
+/// `(bytes, heaps)`. A program that frees each heap it made ends with `(0, 0)`.
+pub fn memory() -> (usize, usize) {
+    return unsafe { (cx_plugin_memory(0), cx_plugin_memory(1)) }
+}
+
+// Why a call stopped, from the panic it ended with: out of fuel when it's at `<budget>`.
+fn stop_of(p: own Panic) -> Stop {
+    if p.location == "<budget>" {
+        return Stop.OutOfFuel(p)
+    }
+    return Stop.Panicked(p)
+}
+
+// The compiler writes the bodies of these three's instances, which run `f` in `heap` as a
+// plugin's call, with `fuel` (CLX-74). These bodies only say what they give back.
+
+// Gives what `f` gives, in the heap.
+fn enter<O, F: Fn() -> O>(heap: u64, fuel: i64, f: F) -> O ! Stop {
+    _ = heap
+    _ = fuel
+    return f()
+}
+
+// Gives a copy of what `f` gives, made outside the heap, and resets the heap.
+fn enter_copy<O, F: Fn() -> O>(heap: u64, fuel: i64, f: F) -> O ! Stop {
+    _ = heap
+    _ = fuel
+    return f()
+}
+
+// Gives a copy of what `f(state.value, input)` gives, made outside the heap. When it panics, the
+// box is left empty, without dropping what it held, and `ended` is set.
+fn enter_mut<S, I, O>(heap: u64, fuel: i64, state: mut Box<S>, ended: mut bool, input: I, f: fn(mut S, I) -> O) -> O ! Stop {
+    _ = heap
+    _ = fuel
+    ended = false
+    return f(mut state.value, input)
+}

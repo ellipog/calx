@@ -36,6 +36,7 @@ struct Program {
     const Type* hasher = nullptr;  // `std.core`'s `Hasher`, what a hand-written `hash` adds to
     Item* caller_from = nullptr;   // `std.core`'s, which makes `caller()`'s `Caller` (CLX-175)
     Item* panic_caught = nullptr;  // `std.panic`'s `caught`, which makes the `Panic` `isolate` gives (CLX-535)
+    Item* plugin_stopped = nullptr;  // `std.plugin`'s `stop_of`, which makes the `Stop` a plugin's call gives (CLX-74)
     // The keys of `JavaHashMap` and `JavaHashSet` with `Order`, which a tree bin sorts by (D105).
     std::unordered_set<const Type*> java_ordered;
     Item* main = nullptr;
