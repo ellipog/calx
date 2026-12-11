@@ -9,14 +9,14 @@ Website and docs: **[calxlang.com](https://calxlang.com)**
 
 What sets it apart:
 
-- **Faster than Rust.** On the tick-loop benchmark, which uses the same algorithms and gives the same checksum as its Rust reference, Calx takes about 0.7× Rust's time per tick, with one thread or 24, on Windows and Linux.
+- **Fast to run.** Raw compute loops match C built with the same clang flags, while Calx's custom allocator, runtime and standard library drive its leads in the [language benchmarks](#performance). On the [tick-loop benchmark](docs/benchmarks.md) (a fixed game-server simulation with the same algorithms and checksum), Calx takes about 0.7× its safe-Rust reference's time per tick, with one thread or 24, on Windows and Linux.
 - **Deterministic math.** Integers and floats give the same bits on every platform. The rules match Java's, so code ported from Java gives the same results.
 - **Memory-safe by default.** Ownership is checked at compile time and costs nothing at run time: no garbage collector, no reference counts. Unchecked code is opt-in, inside `unsafe`.
-- **Deterministic parallelism.** `parallel for` runs a loop's iterations across every core, and the compiler checks that no iteration touches what another one changes. A program prints the same output with one thread or many. Region actors come next.
+- **Deterministic parallelism.** `parallel for` runs a loop's iterations across every core, and the compiler checks that no iteration touches what another one changes. A program prints the same output with one thread or many, and `std.mail` delivers messages between actors in a fixed order at each barrier.
 - **Strict by default.** No implicit conversions, no dropped values, no unused names and no shadowing. Each mistake gets an error that says what to write instead.
 - **Fast to build.** On [Calcite](https://github.com/ellipog/calcite) (703,000 lines, 454 modules), `calx check` takes 0.61 s cold, 100 ms after a one-line edit and 2.2 ms unchanged; a debug rebuild takes 255 ms, a release ThinLTO rebuild 341 ms (66 ms link), and `calx test` runs 200 tests in 52 ms cold and 3.1 ms warm.
 
-Status: Calcite's Phases 0 to 5 have passed their gates, the compiler's core, the protocol, and chunks, storage, regions and world generation among them, and Phase 6, simulation, is under way. The compiler builds integers, floats, arrays, structs, enums, tuples, optionals, type aliases, `match`, generics, interfaces, modules, `String`, `List`, `Map` and `Set`, error values (`T ! E`, `fail`, `try`), closures, `unsafe` code with C functions, `parallel for`, libraries a program opens while it runs, for plugins, and attributes that libraries define in Calx, which generate code while the program compiles. They give Java's results on every platform. The standard library has:
+Status: Calcite's Phases 0 to 6 have passed their gates (the compiler's core, the protocol, chunks, storage, regions, world generation and simulation), with Phase 7 (the plugin host) and Phase 8 (benchmarks and own servers) next. The compiler builds integers, floats, arrays, structs, enums, tuples, optionals, type aliases, `match`, generics, interfaces, modules, `String`, `List`, `Map` and `Set`, error values (`T ! E`, `fail`, `try`), closures, `unsafe` code with C functions, `parallel for`, libraries a program opens while it runs, for plugins, and attributes that libraries define in Calx, which generate code while the program compiles. They give Java's results on every platform. The standard library has:
 
 - **Files, processes and the terminal:** `std.fs`, `std.path`, `std.process`, `std.signal`, `std.env`, `std.io`, `std.term`, `std.cli`, `std.shell` and `std.log`.
 - **Text and data:** `std.json`, `std.yaml`, `std.toml`, `std.ini`, `std.csv`, `std.xml`, `std.html`, `std.sqlite`, `std.regex`, `std.textwrap`, `std.diff`, `std.unicode`, `std.url` and `std.uuid`.
@@ -29,16 +29,18 @@ The [reference](docs/README.md#reference) lists what's built.
 
 ## Performance
 
-On the [language benchmarks](docs/language-benchmarks.md), Calx against C, Rust, Go and Python on 25 programs, from the Benchmarks Game to JSON, CSV, compression and parallel loops, each written in each language with the same algorithm and measured on an i9-13900K: how many programs Calx took less time on, how many came within 5% either way, and how many took it longer. The parallel loops count on every processor.
+On our 25 [language benchmarks](docs/language-benchmarks.md) (Benchmarks Game compute, JSON, CSV, sorting, hash maps, allocation, compression and parallel loops, measured on an i9-13900K), each language implements the same algorithm using its standard or common default libraries and must print identical output (C sits out the 6 benchmarks libc doesn't cover; Python sits out PNG and parallel loops). Counts show how many programs Calx ran faster on, within 5% (even), or slower on, with parallel loops counted on all 32 threads:
 
-| Calx against | Windows 11 | Linux (WSL2) |
-| --- | --- | --- |
-| C | 15 faster, 4 even | 12 faster, 7 even |
-| Rust | 19 faster, 5 even, 1 slower | 17 faster, 6 even, 2 slower |
-| Go | 19 faster, 3 even, 3 slower | 17 faster, 4 even, 4 slower |
-| Python | 21 faster | 21 faster |
+| Calx against | Programs | Windows 11 | Linux (WSL2) |
+| --- | --- | --- | --- |
+| C | 19 | 15 faster, 4 even | 12 faster, 7 even |
+| Rust | 25 | 19 faster, 5 even, 1 slower | 17 faster, 6 even, 2 slower |
+| Go | 25 | 19 faster, 3 even, 3 slower | 17 faster, 4 even, 4 slower |
+| Python | 21 | 21 faster | 21 faster |
 
-The page has every median, the memory each program held, why Calx is slower where it is, and how long each language takes to build a program and to start one. [calxlang.com/performance](https://calxlang.com/performance/) draws them, for either system.
+Raw compute loops (n-body, spectral-norm, mandelbrot) match C, since Calx compiles through C at the same clang flags (`-O3 -march=x86-64-v3 -flto=thin`). The wins over C, Rust and Go come from Calx's custom allocator, runtime and standard library (hash maps, sort, `std.json`, `std.csv`, `std.regex`, `std.bigint`, `std.image.png`, string views) compared against libc and default libraries (such as system `malloc`, `qsort`, per-benchmark C maps, Rust's default SipHash maps and `serde_json`).
+
+The [language benchmarks page](docs/language-benchmarks.md) has every median, peak memory, why Calx is slower where it is, and build and startup times. [calxlang.com/performance](https://calxlang.com/performance/) draws them for either system, and all 25 programs are in [`bench/suite`](bench/suite).
 
 On the [scripting benchmarks](docs/scripting-benchmarks.md), against Rust and Python on the same machine, each figure is the best times of a benchmark's steps added up, from 5 runs. The page has each step, and the CPU time and memory each program used:
 
@@ -62,9 +64,9 @@ Build and test times on the same i9-13900K (Linux, commit `2477f71`), measured o
 | `calx check` | 611 ms | 100 ms | 2.2 ms |
 | `calx build` (debug) | 3.19 s | 255 ms | 2.8 ms |
 | `calx build --release` (ThinLTO) | 13.1 s | 341 ms | 2.5 ms |
-| Release ThinLTO link | 477 ms | 66 ms | — |
-| `calx test` (200 tests) | 52 ms | — | 3.1 ms |
-| `tests/run.calx --help` (`@cli`) | 291 ms | — | 2.2 ms |
+| Release ThinLTO link | 477 ms | 66 ms | - |
+| `calx test` (200 tests) | 52 ms | - | 3.1 ms |
+| `tests/run.calx --help` (`@cli`) | 291 ms | - | 2.2 ms |
 
 On Calcite's largest module (`server/network.calx`), a one-line edit takes 132 ms to check, 459 ms in debug, and 1.19 s in release (74 ms ThinLTO link). With `CALX_LTO=0`, a release build takes 12.0 s cold and 337 ms after a one-line edit.
 
@@ -78,7 +80,7 @@ Earlier cross-platform build times on the generated 64-module program (9,900 lin
 | `calx run` of a small program, empty cache | 274 ms | 302 ms |
 | `calx run` of it again, nothing changed | 16 ms | 21 ms |
 
-Milliseconds per tick on the [tick-loop benchmark](docs/benchmarks.md), a fixed simulation written in Calx and in Rust with the same algorithms, measured on an i9-13900K. Each figure is the median of 10 runs of 1,000 ticks. The Rust reference was built with rustc 1.91.1, and Calx with clang 23.
+Milliseconds per tick on the [tick-loop benchmark](docs/benchmarks.md), a fixed game-server simulation written in safe Calx and safe std-only Rust with the same algorithms and checksum, measured on an i9-13900K. Each figure is the median of 10 runs of 1,000 ticks. The Rust reference was built with rustc 1.91.1 (LLVM 21.1), and Calx with clang 23.
 
 | Platform | Calx, 1 worker | Rust, 1 worker | Calx, 24 workers | Rust, 24 workers |
 | --- | --- | --- | --- | --- |

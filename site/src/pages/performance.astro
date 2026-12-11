@@ -96,12 +96,11 @@ const SECTIONS = [
 	<main class="perf os-scope">
 		<section class="hero" data-pagefind-body>
 			<div class="wrap">
-				<p class="kicker">Benchmarks</p>
 				<h1>Performance</h1>
 				<p class="lede">
 					Calx timed against C, Rust, Go and Python on {programs} programs, from the Benchmarks Game to JSON, CSV, sorting and
-					parallel loops, and on how long each language takes to build a program and start it. Every language runs the same
-					algorithm and must print the same output, byte for byte. These are our benchmarks, and we wrote every version
+					parallel loops, plus build and startup times. Every language runs the same algorithm with its standard or common
+					default libraries and must print the same output, byte for byte. These are our benchmarks, and we wrote every version
 					ourselves.
 				</p>
 			</div>
@@ -126,7 +125,8 @@ const SECTIONS = [
 								<small> of {s.both}</small>
 							</div>
 							<p>
-								times Calx ran faster than C, Rust or Go, each program against each language. {s.even} more were within 5%.
+								times Calx ran faster than C, Rust or Go using their standard or default libraries, across all pairs. {s.even} more
+								were within 5%.
 							</p>
 						</div>
 						<div class="tile">
@@ -154,8 +154,8 @@ const SECTIONS = [
 				<div class="block-head">
 					<h2>Against each language</h2>
 					<p>
-						How many programs Calx took less time on, how many came within 5% either way, and how many took it longer. Point at a
-						part of a bar for its programs.
+						How many programs Calx took less time on, came within 5% of, or took longer on, against each language's standard or
+						default libraries. Point at a part of a bar for its programs.
 					</p>
 				</div>
 				<div class="card"><Scoreboard /></div>
@@ -247,8 +247,8 @@ const SECTIONS = [
 											{r.label.slice(r.command.length)}
 										</td>
 										<td>{r.cold}</td>
-										<td class={r.edit !== '—' ? 'calx' : undefined}>{r.edit}</td>
-										<td class={r.unchanged !== '—' ? 'calx' : undefined}>{r.unchanged}</td>
+										<td class={r.edit !== '-' ? 'calx' : undefined}>{r.edit}</td>
+										<td class={r.unchanged !== '-' ? 'calx' : undefined}>{r.unchanged}</td>
 									</tr>
 								))
 							}
@@ -305,7 +305,7 @@ const SECTIONS = [
 					<a class="card link-card" href="/benchmarks/">
 						<div class="lc-head">
 							<h3>Tick-loop benchmark</h3>
-							<span>A fixed simulation, the shape of a game server's tick, in Calx and in Rust</span>
+							<span>A fixed game-server simulation with the same algorithms and checksum, in safe Calx and safe std-only Rust</span>
 						</div>
 						{
 							tick.platforms.map((p) => (
@@ -346,8 +346,10 @@ const SECTIONS = [
 							pinned to its performance cores, and a run taken while the rest of the machine was busy is run again.
 						</li>
 						<li>
-							<b>Same CPU level.</b> Every compiled language builds for x86-64-v3, with AVX2, at its usual release settings. Each uses
-							its standard library, or the package its programs usually reach for where it has none.
+							<b>Same compiler flags and CPU level.</b> Calx compiles to C built with clang at the same flags used for C
+							(<code>-O3 -march=x86-64-v3 -flto=thin</code>), and Rust and Go target x86-64-v3 at their release settings. Each uses
+							its standard library, or the package its programs usually reach for where it has none (C sits out the 6 benchmarks libc
+							doesn't cover).
 						</li>
 						<li>
 							<b>Medians.</b> Each figure is the median wall time of several runs, each a fresh process timed from outside.
@@ -410,13 +412,6 @@ const SECTIONS = [
 	/* ---------- the top ---------- */
 	.hero {
 		padding: 64px 0 28px;
-	}
-	.kicker {
-		font: 600 13px var(--f-body);
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
-		color: var(--amber-ink);
-		margin: 0 0 10px;
 	}
 	h1 {
 		font: 600 clamp(44px, 6vw, 68px)/1.02 var(--f-head);

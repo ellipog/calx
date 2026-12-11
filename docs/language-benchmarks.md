@@ -21,7 +21,7 @@ How many programs Calx took less time on than each language, how many came withi
 | Python | 21 | 21 faster | 21 faster |
 
 - **Loops over numbers are even with C.** Calx compiles through C that clang builds at C's flags, so n-body, spectral-norm and mandelbrot come within about 1% of C, and within 9% of Rust either way.
-- **Most of Calx's wins are its runtime and library.** Its allocator, hash maps, sort, `std.json`, `std.csv`, `std.regex`, `std.bigint` and `std.image.png` are written for these jobs. Binary-trees and many small objects take C and Rust 2.1 to 5.4 times as long on the Windows heap, and 1.2 to 4.5 times with glibc's on Linux. Hash maps take the others 1.9 to 2.8 times as long with their default hashes, and JSON takes serde_json 34 to 63% longer. Text parts a program only looks at, as word count's words and the log's fields, are views into the text, not copies, and a String key of 15 bytes or fewer is kept in its table's slot.
+- **Most of Calx's wins are its runtime and library.** Its allocator, hash maps, sort, `std.json`, `std.csv`, `std.regex`, `std.bigint` and `std.image.png` are written for these jobs, compared here against C's libc (`malloc`, `qsort`, `snprintf`) and per-benchmark C hash maps (C sits out the 6 programs libc doesn't cover), Rust's std and common crates, and Go's standard library. Binary-trees and many small objects take C and Rust 2.1 to 5.4 times as long on the Windows heap, and 1.2 to 4.5 times with glibc's on Linux. Hash maps take the others 1.9 to 2.8 times as long with their default hashes, and JSON takes serde_json 34 to 63% longer. Text parts a program only looks at, as word count's words and the log's fields, are views into the text, not copies, and a String key of 15 bytes or fewer is kept in its table's slot. C or Rust with a tuned allocator or custom library would narrow or close those gaps.
 - **The losses, and why.**
   - n-body goes to Rust, by 7 to 9%, which is how LLVM's vectorizer packs the loop in each version.
   - Compression goes to Go, whose compressors write bigger files.
@@ -72,8 +72,8 @@ On Windows 11:
 | fasta, n = 2.5 million | **198 ms**, 3.9 MB | 209 ms, 3.8 MB | 216 ms, 4.2 MB | 245 ms, 5.5 MB | 3,592 ms, 11 MB |
 | k-nucleotide, fasta n = 1 million | **146 ms**, 28 MB | 168 ms, 22 MB | 341 ms, 26 MB | 403 ms, 42 MB | 3,496 ms, 29 MB |
 | reverse-complement, fasta n = 1 million | **22.8 ms**, 19 MB | 29.8 ms, 18 MB | 27.6 ms, 19 MB | 32.0 ms, 26 MB | 79.0 ms, 32 MB |
-| regex-redux, fasta n = 1 million | **103 ms**, 46 MB | — | 135 ms, 53 MB | 3,803 ms, 64 MB | 1,430 ms, 100 MB |
-| pidigits, 10,000 digits | **581 ms**, 6.4 MB | — | 5,106 ms, 8.6 MB | 877 ms, 47 MB | 2,197 ms, 12 MB |
+| regex-redux, fasta n = 1 million | **103 ms**, 46 MB | - | 135 ms, 53 MB | 3,803 ms, 64 MB | 1,430 ms, 100 MB |
+| pidigits, 10,000 digits | **581 ms**, 6.4 MB | - | 5,106 ms, 8.6 MB | 877 ms, 47 MB | 2,197 ms, 12 MB |
 
 On Ubuntu 26.04 in WSL2:
 
@@ -87,8 +87,8 @@ On Ubuntu 26.04 in WSL2:
 | fasta, n = 2.5 million | **202 ms**, 2.2 MB | 224 ms, 2.1 MB | 218 ms, 2.2 MB | 248 ms, 2.1 MB | 2,219 ms, 9.9 MB |
 | k-nucleotide, fasta n = 1 million | **157 ms**, 25 MB | 176 ms, 23 MB | 343 ms, 25 MB | 412 ms, 39 MB | 2,568 ms, 31 MB |
 | reverse-complement, fasta n = 1 million | 16.3 ms, 17 MB | **15.8 ms**, 16 MB | 17.6 ms, 16 MB | 18.5 ms, 20 MB | 75.7 ms, 30 MB |
-| regex-redux, fasta n = 1 million | **97.3 ms**, 43 MB | — | 139 ms, 52 MB | 3,871 ms, 60 MB | 1,268 ms, 102 MB |
-| pidigits, 10,000 digits | **569 ms**, 4.6 MB | — | 3,533 ms, 2.9 MB | 868 ms, 8.8 MB | 1,900 ms, 9.7 MB |
+| regex-redux, fasta n = 1 million | **97.3 ms**, 43 MB | - | 139 ms, 52 MB | 3,871 ms, 60 MB | 1,268 ms, 102 MB |
+| pidigits, 10,000 digits | **569 ms**, 4.6 MB | - | 3,533 ms, 2.9 MB | 868 ms, 8.8 MB | 1,900 ms, 9.7 MB |
 
 A program that does nothing peaks at 2.1 to 2.2 MB on Linux, as the runner measures it, so that much there is a program that holds next to nothing.
 
@@ -108,7 +108,7 @@ On Windows 11:
 
 | Benchmark | Calx | C | Rust | Go | Python |
 | --- | --- | --- | --- | --- | --- |
-| JSON: 200,000 records parsed, written, read typed | **216 ms**, 293 MB | — | 352 ms, 424 MB | 824 ms, 444 MB | 1,171 ms, 460 MB |
+| JSON: 200,000 records parsed, written, read typed | **216 ms**, 293 MB | - | 352 ms, 424 MB | 824 ms, 444 MB | 1,171 ms, 460 MB |
 | CSV report: a million rows summed by group | **89.1 ms**, 40 MB | 236 ms, 40 MB | 165 ms, 5.2 MB | 185 ms, 12 MB | 800 ms, 12 MB |
 | Log analysis: a million access-log lines | **149 ms**, 130 MB | 257 ms, 125 MB | 542 ms, 139 MB | 425 ms, 228 MB | 1,462 ms, 36 MB |
 | Word count: 5 million words | **114 ms**, 95 MB | 167 ms, 50 MB | 210 ms, 89 MB | 457 ms, 472 MB | 998 ms, 380 MB |
@@ -117,15 +117,15 @@ On Windows 11:
 | Many small objects: 4M records | **132 ms**, 52 MB | 712 ms, 55 MB | 590 ms, 57 MB | 555 ms, 88 MB | 6,450 ms, 162 MB |
 | Building and splitting text: a million lines | **90.6 ms**, 79 MB | 200 ms, 89 MB | 172 ms, 89 MB | 300 ms, 181 MB | 663 ms, 210 MB |
 | Files: 2,000 written, read and removed | **5,585 ms**, 4.1 MB | 6,067 ms, 4.0 MB | 6,086 ms, 4.3 MB | 6,347 ms, 12 MB | 6,366 ms, 13 MB |
-| Compression: gzip, zstd and xz round trips | 1,102 ms, 101 MB | — | 1,731 ms, 92 MB | **321 ms**, 115 MB | 1,209 ms, 117 MB |
-| Hashing: SHA-256 and CRC-32 of 270 MB | 107 ms, 18 MB | — | **105 ms**, 18 MB | 108 ms, 21 MB | 131 ms, 28 MB |
-| PNG: a 2,048 by 2,048 image encoded and decoded | **238 ms**, 53 MB | — | 705 ms, 33 MB | 304 ms, 63 MB | — |
+| Compression: gzip, zstd and xz round trips | 1,102 ms, 101 MB | - | 1,731 ms, 92 MB | **321 ms**, 115 MB | 1,209 ms, 117 MB |
+| Hashing: SHA-256 and CRC-32 of 270 MB | 107 ms, 18 MB | - | **105 ms**, 18 MB | 108 ms, 21 MB | 131 ms, 28 MB |
+| PNG: a 2,048 by 2,048 image encoded and decoded | **238 ms**, 53 MB | - | 705 ms, 33 MB | 304 ms, 63 MB | - |
 
 On Ubuntu 26.04 in WSL2:
 
 | Benchmark | Calx | C | Rust | Go | Python |
 | --- | --- | --- | --- | --- | --- |
-| JSON: 200,000 records parsed, written, read typed | **240 ms**, 291 MB | — | 322 ms, 451 MB | 858 ms, 452 MB | 800 ms, 459 MB |
+| JSON: 200,000 records parsed, written, read typed | **240 ms**, 291 MB | - | 322 ms, 451 MB | 858 ms, 452 MB | 800 ms, 459 MB |
 | CSV report: a million rows summed by group | **79.4 ms**, 38 MB | 166 ms, 38 MB | 104 ms, 2.2 MB | 162 ms, 7.3 MB | 558 ms, 10 MB |
 | Log analysis: a million access-log lines | **159 ms**, 128 MB | 239 ms, 122 MB | 516 ms, 137 MB | 429 ms, 222 MB | 1,160 ms, 34 MB |
 | Word count: 5 million words | **129 ms**, 93 MB | 178 ms, 48 MB | 238 ms, 87 MB | 515 ms, 466 MB | 985 ms, 364 MB |
@@ -134,9 +134,9 @@ On Ubuntu 26.04 in WSL2:
 | Many small objects: 4M records | **146 ms**, 50 MB | 652 ms, 57 MB | 462 ms, 57 MB | 568 ms, 74 MB | 3,881 ms, 158 MB |
 | Building and splitting text: a million lines | **106 ms**, 76 MB | 125 ms, 76 MB | 128 ms, 76 MB | 319 ms, 178 MB | 583 ms, 205 MB |
 | Files: 2,000 written, read and removed | 19.9 ms, 2.4 MB | 20.2 ms, 2.1 MB | **19.7 ms**, 2.2 MB | 31.4 ms, 6.8 MB | 64.6 ms, 9.6 MB |
-| Compression: gzip, zstd and xz round trips | 1,146 ms, 100 MB | — | 1,571 ms, 94 MB | **353 ms**, 111 MB | 1,378 ms, 128 MB |
-| Hashing: SHA-256 and CRC-32 of 270 MB | 106 ms, 16 MB | — | **104 ms**, 16 MB | 109 ms, 16 MB | 148 ms, 29 MB |
-| PNG: a 2,048 by 2,048 image encoded and decoded | **241 ms**, 51 MB | — | 705 ms, 31 MB | 305 ms, 58 MB | — |
+| Compression: gzip, zstd and xz round trips | 1,146 ms, 100 MB | - | 1,571 ms, 94 MB | **353 ms**, 111 MB | 1,378 ms, 128 MB |
+| Hashing: SHA-256 and CRC-32 of 270 MB | 106 ms, 16 MB | - | **104 ms**, 16 MB | 109 ms, 16 MB | 148 ms, 29 MB |
+| PNG: a 2,048 by 2,048 image encoded and decoded | **241 ms**, 51 MB | - | 705 ms, 31 MB | 305 ms, 58 MB | - |
 
 - **JSON** parses 200,000 records into a tree, writes the tree back as text, and reads that into typed records. Calx's `std.json` takes 61% of serde_json's time on Windows and 75% on Linux, and holds 31 to 35% less memory. Its objects are `LinkedMap<String, Json>`, whose keys of 15 bytes or fewer are kept in the table's slots (CLX-316). Go's `encoding/json` works by reflection and takes 3.6 to 3.8 times as long as Calx, longer than Python's on Linux.
 - **CSV** reads a million rows with each language's CSV reader, some fields quoted, and sums them by group. Calx's `std.csv` takes about half the time of Rust's csv crate and Go's `encoding/csv` on Windows, each reading into one reused row, and on Linux 76% of Rust's and half of Go's. But it reads from text in memory, so it holds the whole 40 MB file, where they stream it in 2 to 12 MB. C reads its fields by hand, a byte at a time; on Windows about a third of its time goes to the C runtime's `snprintf` and `strtod`.
@@ -158,7 +158,7 @@ The compressed sizes, in bytes, of the 17 MB log, and of its first 4 MiB for xz:
 | gzip, level 6 | 2,024,744 | 1,926,701 | 2,219,112 | 2,054,481 |
 | zstd, level 3 | 2,479,533 | 2,493,814 | 2,504,046 | 2,471,087 |
 | xz, preset 6 | 442,284 | 437,936 | 602,856 | 437,936 |
-| PNG, the 12 MB image | 4,326,572 | 4,372,602 | 4,495,405 | — |
+| PNG, the 12 MB image | 4,326,572 | 4,372,602 | 4,495,405 | - |
 
 ## Parallel loops
 
@@ -316,7 +316,7 @@ Measured on the same Intel Core i9-13900K (Linux, commit `2477f71`) against a sn
 | Calcite debug `calx build`, 1-line edit (`calcite.calx`) | 3.84 s | **255 ms** | 15.1× |
 | Calcite debug `calx build`, 1-line edit (`server/network.calx`) | 19.1 s | **459 ms** | 41.7× |
 | Calcite `--release` ThinLTO, cold (link) | 37.3 s (28.7 s) | **13.1 s** (**477 ms**) | 2.8× (link 60×) |
-| Calcite `--release` ThinLTO, unchanged | 3.0 ms | **2.5 ms** | — |
+| Calcite `--release` ThinLTO, unchanged | 3.0 ms | **2.5 ms** | - |
 | Calcite `--release` ThinLTO, 1-line edit (`calcite.calx`) | 4.05 s (2.91 s link) | **341 ms** (**66 ms** link) | 11.9× |
 | Calcite `--release` ThinLTO, 1-line edit (`server/network.calx`) | 11.8 s (10.2 s link) | **1.19 s** (**74 ms** link) | 9.9× |
 | Calcite `--release` `CALX_LTO=0`, cold | 14.5 s | **12.0 s** | 1.2× |
