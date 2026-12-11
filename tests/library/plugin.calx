@@ -1,0 +1,372 @@
+// CLX-620: `--plugin` builds standalone C-ABI shared libraries with `--safe-only` by default,
+// blessed SDK ABI glue modules (via `--allow-unsafe-module` and `calx.toml`), `--allow-unsafe`
+// opt-in, and the exported `calx_plugin_info` descriptor (`trusted_required`, `abi_version`,
+// `calx_version`, `name`, `version`, and exported symbol table).
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.fs.{read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn status_code(exe: String, args: List<String>, dir: String) -> (bool, String) {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => return (o.status.success(), "{o.text()}{o.error_text()}".trim_end()),
+        err(e) => return (false, "can't run {exe}: {e}"),
+    }
+}
+
+fn lib_ext() -> str {
+    return match os() {
+        "windows" => ".dll",
+        "macos" => ".dylib",
+        _ => ".so",
+    }
+}
+
+/// Reads a NUL-terminated C string at `p` into a Calx String.
+unsafe fn cstr(p: *const u8) -> String {
+    var bytes = List<u8>()
+    var i: usize = 0
+    loop {
+        let b = unsafe { p.add(i).read() }
+        if b == 0 {
+            break
+        }
+        bytes.push(b)
+        i += 1
+    }
+    return String.from_utf8(bytes) ?? String("?")
+}
+
+/// Inspects `calx_plugin_info()` before `calx_init()` directly from Calx via `std.c.CLibrary`.
+fn inspect_from_calx(path: String) -> String {
+    let lib = unsafe { CLibrary.open(path)! }
+    var abi_version: u32 = 0
+    var struct_size: u32 = 0
+    var trusted = false
+    var calx_ver = String()
+    var name = String()
+    var ver = String()
+    var sym_count: usize = 0
+    var sym_names = List<String>()
+    var all_addrs_match = true
+    unsafe {
+        let get_info = lib.symbol("calx_plugin_info").to_fn<extern "C" fn() -> *const u8>()
+        let info = get_info()
+        abi_version = info.cast<u32>().read()
+        struct_size = info.add(4).cast<u32>().read()
+        trusted = info.add(8).read() != 0
+        calx_ver = cstr(info.add(16).cast<*const u8>().read())
+        name = cstr(info.add(24).cast<*const u8>().read())
+        ver = cstr(info.add(32).cast<*const u8>().read())
+        sym_count = info.add(40).cast<usize>().read()
+        let syms_ptr = info.add(48).cast<*const u8>().read()
+        for i in 0..sym_count {
+            let entry = syms_ptr.add(i * 16)
+            let sname = cstr(entry.cast<*const u8>().read())
+            let saddr = entry.add(8).cast<*const u8>().read()
+            let dlsym_addr = lib.symbol(sname.copy())
+            if saddr.addr() != dlsym_addr.addr() {
+                all_addrs_match = false
+            }
+            sym_names.push(sname)
+        }
+        lib.close()
+    }
+    let joined = sym_names.join(",")
+    return "abi={abi_version} size={struct_size} trusted={trusted} ver_ok={not calx_ver.is_empty()} name={name} pver={ver} syms={sym_count}:{joined} match={all_addrs_match}"
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let ext = lib_ext()
+    let windows = os() == "windows"
+
+    // 1. CLI flag validation checks.
+    let (bad1_ok, bad1_msg) = status_code(calx.copy(), ["check", "--plugin", "--safe-only", "--allow-unsafe", "safe_plugin.calx"], dir.copy())
+    let (bad2_ok, bad2_msg) = status_code(calx.copy(), ["check", "--allow-unsafe", "safe_plugin.calx"], dir.copy())
+    let (bad3_ok, bad3_msg) = status_code(calx.copy(), ["check", "--cdylib", "--plugin", "safe_plugin.calx"], dir.copy())
+    println("cli checks: {not bad1_ok and bad1_msg.contains("pick one")} {not bad2_ok and bad2_msg.contains("--plugin")} {not bad3_ok and bad3_msg.contains("pick one")}")
+    // out: cli checks: true true true
+
+    // 2. Trusted plugin MUST fail without `--allow-unsafe`.
+    let (fail_trusted_ok, fail_trusted_msg) = status_code(calx.copy(), ["build", "--plugin", "trusted_plugin.calx", "-o", "out/nope{ext}"], dir.copy())
+    println("trusted rejected by default: {not fail_trusted_ok and fail_trusted_msg.contains("--safe-only")}")
+    // out: trusted rejected by default: true
+
+    // 3. SDK plugin MUST fail without blessing `sdk.abi`.
+    let (fail_sdk_ok, fail_sdk_msg) = status_code(calx.copy(), ["build", "--plugin", "sdk_plugin.calx", "-o", "out/nope2{ext}"], dir.copy())
+    println("unblessed sdk rejected: {not fail_sdk_ok and fail_sdk_msg.contains("--allow-unsafe-module sdk.abi")}")
+    // out: unblessed sdk rejected: true
+
+    // 4. Plugin using `unsafe` in its own module STILL fails even when `sdk.abi` is blessed,
+    // and `--allow-unsafe-module sdk.abi` matches `sdk.abi` (and `sdk.abi.*`) but not `sdk.abi2`.
+    let (fail_mix_ok, fail_mix_msg) = status_code(calx.copy(), ["check", "--plugin", "--allow-unsafe-module", "sdk.abi", "bad_sdk_plugin.calx"], dir.copy())
+    let (prefix_ok, _) = status_code(calx.copy(), ["check", "--plugin", "--allow-unsafe-module=sdk", "sdk_plugin.calx"], dir.copy())
+    println("unsafe plugin with blessed sdk rejected: {not fail_mix_ok and fail_mix_msg.contains("--safe-only")} {prefix_ok}")
+    // out: unsafe plugin with blessed sdk rejected: true true
+
+    // 5. Compile C host once to inspect descriptors and invoke plugins via C header.
+    let host_exe = "out/host{if windows { ".exe" } else { "" }}"
+    // First build safe_plugin in debug to generate out/debug/safe_plugin.h for host.c.
+    for mode in ["debug", "release"] {
+        var common: List<String> = ["build", "--plugin"]
+        if mode == "release" {
+            common.push("--release")
+        }
+
+        // 5a. Pure safe plugin (uses std.json internally, no user unsafe -> trusted_required = false).
+        let safe_out = "out/{mode}/safe_plugin{ext}"
+        var w_safe = common.copy()
+        w_safe.extend(["safe_plugin.calx", "-o", safe_out.copy()])
+        let b_safe = run(calx.copy(), w_safe, dir.copy())
+        if not b_safe.is_empty() {
+            println("safe build ({mode}) failed: {b_safe}")
+            continue
+        }
+        let safe_hdr = read_text(join(dir.copy(), "out/{mode}/safe_plugin.h"))! ?? String()
+        println("{mode} safe hdr: {safe_hdr.contains("CALX_PLUGIN_ABI_VERSION")} {safe_hdr.contains("calx_plugin_info(void);")}")
+        println("{mode} safe calx: {inspect_from_calx(join(dir.copy(), safe_out.copy()))}")
+
+        // 5b. Safe plugin with blessed SDK ABI glue via `--allow-unsafe-module sdk.abi` (trusted_required = false).
+        let sdk_out = "out/{mode}/sdk_plugin{ext}"
+        var w_sdk = common.copy()
+        w_sdk.extend(["--allow-unsafe-module", "sdk.abi", "sdk_plugin.calx", "-o", sdk_out.copy()])
+        let b_sdk = run(calx.copy(), w_sdk, dir.copy())
+        if not b_sdk.is_empty() {
+            println("sdk build ({mode}) failed: {b_sdk}")
+            continue
+        }
+        println("{mode} sdk calx: {inspect_from_calx(join(dir.copy(), sdk_out.copy()))}")
+
+        // 5c. Package plugin with `calx.toml` `allow_unsafe_modules = ["glue"]` (trusted_required = false, name/version stamped).
+        let pkg_out = "out/{mode}/pkg_plugin{ext}"
+        var w_pkg = common.copy()
+        w_pkg.extend(["pkg/main_plugin.calx", "-o", pkg_out.copy()])
+        let b_pkg = run(calx.copy(), w_pkg, dir.copy())
+        if not b_pkg.is_empty() {
+            println("pkg build ({mode}) failed: {b_pkg}")
+            continue
+        }
+        println("{mode} pkg calx: {inspect_from_calx(join(dir.copy(), pkg_out.copy()))}")
+
+        // 5d. Trusted plugin with `--allow-unsafe` (trusted_required = true).
+        let trusted_out = "out/{mode}/trusted_plugin{ext}"
+        var w_trusted = common.copy()
+        w_trusted.extend(["--allow-unsafe", "trusted_plugin.calx", "-o", trusted_out.copy()])
+        let b_trusted = run(calx.copy(), w_trusted, dir.copy())
+        if not b_trusted.is_empty() {
+            println("trusted build ({mode}) failed: {b_trusted}")
+            continue
+        }
+        println("{mode} trusted calx: {inspect_from_calx(join(dir.copy(), trusted_out.copy()))}")
+
+        // 5e. Run C host against safe_plugin, sdk_plugin (with host vtable callback!), and trusted_plugin.
+        var cc: List<String> = ["host.c", "-I", "out/{mode}", "-o", host_exe.copy()]
+        if os() == "linux" {
+            cc.push("-ldl")
+        }
+        let compiled = run(clang.copy(), cc, dir.copy())
+        if not compiled.is_empty() {
+            println("host compile ({mode}) failed: {compiled}")
+            continue
+        }
+        println(run(join(dir.copy(), host_exe.copy()), [
+            join(dir.copy(), safe_out),
+            join(dir.copy(), sdk_out),
+            join(dir.copy(), trusted_out),
+        ], dir.copy()))
+    }
+    // out: debug safe hdr: true true
+    // out: debug safe calx: abi=1 size=56 trusted=false ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: debug sdk calx: abi=1 size=56 trusted=false ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: debug pkg calx: abi=1 size=56 trusted=false ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: debug trusted calx: abi=1 size=56 trusted=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
+    // out: release safe hdr: true true
+    // out: release safe calx: abi=1 size=56 trusted=false ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: release sdk calx: abi=1 size=56 trusted=false ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: release pkg calx: abi=1 size=56 trusted=false ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: release trusted calx: abi=1 size=56 trusted=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
+}
+
+// file: safe_plugin.calx
+import std.json
+import std.json.{Json}
+
+@export_c
+fn plugin_score(x: i32) -> i32 {
+    // Uses std.json (which uses unsafe internally, allowed because `std` is trusted).
+    if let ok(Json.Int(n)) = json.parse("40") {
+        return i32.wrap(n) + x
+    }
+    return 0
+}
+
+@export_c(on_panic: -1)
+fn plugin_boom(index: usize) -> i32 {
+    let items: List<i32> = [1, 2]
+    return items[index]
+}
+
+// file: sdk/abi.calx
+module sdk.abi
+
+/// Blessed SDK ABI glue: receives a host-supplied C function pointer (`calcite_v1` style)
+/// and exposes a safe wrapper to the plugin.
+@export_c
+fn plugin_run_vtable(host_fn: extern "C" fn(i32) -> i32, x: i32) -> i32 {
+    return unsafe { host_fn(x * 2) }
+}
+
+pub fn scale(x: i32) -> i32 {
+    return x * 2
+}
+
+// file: sdk_plugin.calx
+import sdk.abi.{scale}
+
+@export_c
+fn plugin_double(x: i32) -> i32 {
+    return scale(x)
+}
+
+// file: bad_sdk_plugin.calx
+import sdk.abi.{scale}
+
+@export_c
+fn bad_entry(x: i32) -> i32 {
+    let v = scale(x)
+    let xs: List<i32> = [v]
+    return unsafe { xs.as_ptr().read() }
+}
+
+// file: trusted_plugin.calx
+extern "C" fn abs(x: i32) -> i32
+
+@export_c
+fn trusted_abs(x: i32) -> i32 {
+    return unsafe { abs(x) }
+}
+
+// file: pkg/calx.toml
+[package]
+name = "demo_plugin"
+version = "1.2.3"
+allow_unsafe_modules = ["glue"]
+
+// file: pkg/glue.calx
+module glue
+
+extern "C" fn abs(x: i32) -> i32
+
+pub fn safe_abs(x: i32) -> i32 {
+    return unsafe { abs(x) }
+}
+
+// file: pkg/main_plugin.calx
+import glue.{safe_abs}
+
+@export_c
+fn pkg_compute(x: i32) -> i32 {
+    return safe_abs(x)
+}
+
+// file: host.c
+#include <stdio.h>
+#include <stdint.h>
+#include "safe_plugin.h"
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE dl_handle;
+static dl_handle dl_open(const char* p) { return LoadLibraryA(p); }
+static void* dl_sym(dl_handle h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void dl_close(dl_handle h) { FreeLibrary(h); }
+#else
+#include <dlfcn.h>
+typedef void* dl_handle;
+static dl_handle dl_open(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* dl_sym(dl_handle h, const char* n) { return dlsym(h, n); }
+static void dl_close(dl_handle h) { dlclose(h); }
+#endif
+
+static void quiet_hook(void* ctx, const calx_panic* p) {
+    (void)ctx;
+    (void)p;
+}
+
+static int32_t host_callback(int32_t x) {
+    return x + 4;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;
+
+    // 1. Safe plugin: inspect before calx_init, verify trusted_required == false, run, trigger panic.
+    dl_handle h1 = dl_open(argv[1]);
+    if (!h1) return 10;
+    const calx_plugin_descriptor* (*info1)(void) = (const calx_plugin_descriptor* (*)(void))dl_sym(h1, "calx_plugin_info");
+    const calx_plugin_descriptor* d1 = info1();
+    if (d1->abi_version != CALX_PLUGIN_ABI_VERSION || d1->struct_size != sizeof(calx_plugin_descriptor) || d1->trusted_required) return 11;
+    void (*init1)(void) = (void (*)(void))dl_sym(h1, "calx_init");
+    int (*shut1)(void) = (int (*)(void))dl_sym(h1, "calx_shutdown");
+    void (*hook1)(void (*)(void*, const calx_panic*), void*) =
+        (void (*)(void (*)(void*, const calx_panic*), void*))dl_sym(h1, "calx_on_panic");
+    int32_t (*score1)(int32_t) = (int32_t (*)(int32_t))d1->symbols[0].addr;
+    int32_t (*boom1)(size_t) = (int32_t (*)(size_t))d1->symbols[1].addr;
+    hook1(quiet_hook, NULL);
+    init1();
+    int32_t score = score1(2);
+    int32_t boom = boom1(9);
+    if (shut1() != 101) return 12;
+    dl_close(h1);
+
+    // 2. SDK plugin: trusted_required == false, receives host function pointer.
+    dl_handle h2 = dl_open(argv[2]);
+    if (!h2) return 20;
+    const calx_plugin_descriptor* (*info2)(void) = (const calx_plugin_descriptor* (*)(void))dl_sym(h2, "calx_plugin_info");
+    const calx_plugin_descriptor* d2 = info2();
+    if (d2->trusted_required || d2->symbol_count != 2) return 21;
+    void (*init2)(void) = (void (*)(void))dl_sym(h2, "calx_init");
+    int (*shut2)(void) = (int (*)(void))dl_sym(h2, "calx_shutdown");
+    int32_t (*run_vt)(int32_t (*)(int32_t), int32_t) = (int32_t (*)(int32_t (*)(int32_t), int32_t))d2->symbols[0].addr;
+    init2();
+    int32_t vt_res = run_vt(&host_callback, 40);
+    if (shut2() != 0) return 22;
+    dl_close(h2);
+
+    // 3. Trusted plugin: inspect BEFORE calx_init -> trusted_required == true.
+    // Untrusted policy refuses it; trusted policy initializes and calls it.
+    dl_handle h3 = dl_open(argv[3]);
+    if (!h3) return 30;
+    const calx_plugin_descriptor* (*info3)(void) = (const calx_plugin_descriptor* (*)(void))dl_sym(h3, "calx_plugin_info");
+    const calx_plugin_descriptor* d3 = info3();
+    int refused = d3->trusted_required ? 1 : 0;
+    void (*init3)(void) = (void (*)(void))dl_sym(h3, "calx_init");
+    int (*shut3)(void) = (int (*)(void))dl_sym(h3, "calx_shutdown");
+    int32_t (*tabs3)(int32_t) = (int32_t (*)(int32_t))d3->symbols[0].addr;
+    init3();
+    int32_t abs_res = tabs3(-99);
+    if (shut3() != 0) return 31;
+    dl_close(h3);
+
+    printf("C host: safe_score=%d safe_panic=%d sdk_vtable=%d trusted_refused=%d trusted_abs=%d\n",
+           score, boom, vt_res, refused, abs_res);
+    return 0;
+}

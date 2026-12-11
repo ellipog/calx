@@ -16,8 +16,12 @@ struct EmitOptions {
     bool line_directives = true;  // `#line`, so debuggers and profilers show Calx lines (P3.10)
     bool library = false;         // a library, which takes the program's runtime and lists its exports (D123)
     bool tests = false;           // `calx test`: a `main` that runs the test it's asked for (CLX-87)
-    bool staticlib = false;       // a static library, whose `@export_c` functions catch its panics (CLX-407)
+    bool staticlib = false;       // a static or C-ABI shared library, whose `@export_c` functions catch its panics (CLX-407)
+    bool plugin = false;          // a standalone C-ABI plugin exporting `calx_plugin_info` (CLX-620)
     bool release = false;         // release build: enable statement-expression codegen that relies on -O2 stack coloring (CLX-604)
+    std::string calx_version;     // compiler version string stamped into `calx_plugin_info`
+    std::string plugin_name;      // package or file name stamped into `calx_plugin_info`
+    std::string plugin_version;   // package version (or "") stamped into `calx_plugin_info`
 };
 
 // Incremental emission controls and captured unit metadata.
@@ -54,8 +58,11 @@ struct CFile {
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                           IncrementalEmit* incr = nullptr);
 
-// CLX-334: the C header of a static library named `name`, which declares `calx_init`,
-// `calx_shutdown` and each function the program exports with `@export_c`, in C's own types.
-std::string c_header(const Program& program, const Names& names, const std::string& name);
+// CLX-334, CLX-390, CLX-620: the C header of a static library, C-ABI shared library, or plugin
+// named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)
+// `calx_plugin_info`, and each function the program exports with `@export_c`, in C's own types.
+enum class CHeaderKind { staticlib, cdylib, plugin };
+std::string c_header(const Program& program, const Names& names, const std::string& name,
+                     CHeaderKind kind = CHeaderKind::staticlib);
 
 }  // namespace calx
