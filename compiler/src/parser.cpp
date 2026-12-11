@@ -133,6 +133,7 @@ public:
             next();
             m->name = path();
             end_line();
+            if (at(Tok::doc_comment)) doc = docs();
         }
         std::vector<Item*> items;
         while (!at(Tok::eof)) {

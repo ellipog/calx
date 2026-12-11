@@ -2253,7 +2253,7 @@ void RunPath::started() {
 
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
-                          const std::vector<PrebuiltUnit>& prebuilt) {
+                          const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname) {
     bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
     auto tb0 = std::chrono::steady_clock::now();
     BuildResult r;
@@ -2264,6 +2264,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // CLX-334: a static library carries its own runtime, as a program does, and is archived rather
     // than linked; its host links it, with its own linker.
     bool staticlib = kind == BuildKind::staticlib;
+    // CLX-390, CLX-620: a C-ABI shared library or standalone plugin carries its own runtime,
+    // catches panics like a static library, and links into a `.so` / `.dll` / `.dylib`.
+    bool cdylib = kind == BuildKind::cdylib || kind == BuildKind::plugin;
     fs::path runtime = fs::path(tc.home) / "runtime";
     // Each of the runtime's files the keys hold, which a build's record names (CLX-242).
     auto read_runtime = [&](const fs::path& file, std::string& text) {
@@ -2380,6 +2383,16 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         flags.push_back("-DCX_LIBRARY");
 #ifndef _WIN32
         // Only `cx_library` is for the system to find.
+        flags.push_back("-fPIC");
+        flags.push_back("-fvisibility=hidden");
+#endif
+    }
+    if (cdylib) {
+        flags.push_back("-DCX_STATICLIB");
+        flags.push_back("-DCX_CDYLIB");
+#ifndef _WIN32
+        // Only `@export_c` functions, `calx_init`/`calx_shutdown`/panic hooks, and `calx_plugin_info`
+        // are exported; hiding everything else keeps multiple loaded libraries' runtimes isolated.
         flags.push_back("-fPIC");
         flags.push_back("-fvisibility=hidden");
 #endif
@@ -2890,19 +2903,27 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (tc.mingw) link_flags.push_back(kMingwTarget);
 #endif
     if (tc.lld) link_flags.push_back("-fuse-ld=lld");
-    if (library) {
+    if (library || cdylib) {
         link_flags.push_back("-shared");
 #ifdef _WIN32
-        // Nothing links against it: programs open it. mingw's lld writes no import library unless
-        // asked.
-        if (!tc.mingw) link_flags.push_back("-Wl,/noimplib");
+        // Nothing links against a `--lib` at link time: programs open it. mingw's lld writes no
+        // import library unless asked.
+        if (library && !tc.mingw) link_flags.push_back("-Wl,/noimplib");
+#elif defined(__APPLE__)
+        if (cdylib && !soname.empty()) link_flags.push_back("-Wl,-install_name,@rpath/" + soname);
+#else
+        if (cdylib) {
+            if (!soname.empty()) link_flags.push_back("-Wl,-soname," + soname);
+            link_flags.push_back("-lpthread");
+            link_flags.push_back("-ldl");
+        }
 #endif
     }
 #ifdef _WIN32
     // The main thread's stack is 8 MiB, as Linux and macOS give it and as the runtime gives every
     // thread it starts, so a program recurses as deep on every system (D135). Windows' is 1 MiB
     // unless the program says. It's address space, taken as memory only as the stack grows.
-    if (!library) link_flags.push_back(tc.mingw ? "-Wl,--stack,8388608" : "-Wl,/STACK:8388608");
+    if (!library && !cdylib) link_flags.push_back(tc.mingw ? "-Wl,--stack,8388608" : "-Wl,/STACK:8388608");
     link_flags.push_back("-g");  // writes the PDB that holds the line tables
     if (tc.mingw) {
         // A PDB beside the image, named for it, as Visual Studio's linker writes, and the sections
@@ -2911,7 +2932,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // otherwise keep in sections named like `/4`, with a symbol table for their names, which
         // no program of Visual Studio's has and Windows Defender's models count against one
         // (CLX-414). Stack traces read the PDB, which keeps everything.
-        link_flags.push_back("-Wl,--pdb=");
+        if (!cdylib) link_flags.push_back("-Wl,--pdb=");
         link_flags.push_back("-Wl,--strip-all");
         link_flags.push_back("-Wl,--gc-sections");
         // The system libraries the runtime's parts use, which Visual Studio's linker takes from the
@@ -3040,14 +3061,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // under its own hash; the same info always gives the same bytes.
     std::string res_text, res_obj;
     if (!staticlib && tc.target.os == Os::windows) {
-        res_text = windows_resources(info, library);
+        res_text = windows_resources(info, library || cdylib);
         std::string res_key = hash_hex({"resources", res_text});
         res_obj = (fs::path(obj_dir) / (res_key + ".res")).string();
         all_keys += " " + res_key;
     }
     std::string link_text;
     for (const std::string& f : link_flags) link_text += f + " ";
-    std::string exe_key = hash_hex({"exe", all_keys, link_text, staticlib ? "staticlib" : "", tc.identity, library_stamps});
+    const char* kind_tag = staticlib ? "staticlib" : kind == BuildKind::cdylib ? "cdylib" : kind == BuildKind::plugin ? "plugin" : "";
+    std::string exe_key = hash_hex({"exe", all_keys, link_text, kind_tag, cdylib ? soname : std::string(), tc.identity, library_stamps});
     if (lto) {
         // ThinLTO runs a job for each logical processor, as clang does for the files. lld's
         // default is one for each physical core, which on a runner with two threads to a core
@@ -3062,10 +3084,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         link_flags.push_back("--thinlto-jobs=" + jobs);
 #endif
     }
-    const char* suffix = staticlib ? staticlib_suffix(tc.target) : library ? library_suffix(tc.target) : exe_suffix(tc.target.os);
+    const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
-    if (file_exists(r.exe)) {
+    bool cache_hit = file_exists(r.exe);
+#ifdef _WIN32
+    if (cache_hit && cdylib) cache_hit = file_exists(fs::path(r.exe).replace_extension(".lib").string());
+#endif
+    if (cache_hit) {
         touch(r.exe);
+#ifdef _WIN32
+        if (cdylib) touch(fs::path(r.exe).replace_extension(".lib").string());
+#endif
         if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (exe hit)\n", ms_since(tb0));
         r.ok = true;
         r.reused = true;
@@ -3377,6 +3406,32 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Windows the PDB keeps the unique name, which the executable records, so debuggers find it.
     std::string stamp = unique_stamp();
     std::string temp_exe = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + suffix)).string();
+#ifdef _WIN32
+    fs::path temp_cdylib_dir;
+    std::string temp_implib, final_implib, temp_pdb;
+    if (cdylib) {
+        // Link under a unique folder using the output DLL's own filename so both the PE export
+        // directory and the `.lib` import library record that filename rather than a cache hash.
+        std::string dll_name = soname.empty() ? (exe_key + ".dll") : soname;
+        temp_cdylib_dir = fs::path(tc.cache) / "bin" / (exe_key + "." + stamp);
+        make_dirs(long_path(temp_cdylib_dir.string()));
+        temp_exe = (temp_cdylib_dir / dll_name).string();
+        temp_implib = (temp_cdylib_dir / fs::path(dll_name).replace_extension(".lib")).string();
+        final_implib = fs::path(r.exe).replace_extension(".lib").string();
+        temp_pdb = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + ".pdb")).string();
+        if (tc.mingw) {
+            link_flags.push_back("-Xlinker");
+            link_flags.push_back("--pdb=" + temp_pdb);
+            link_flags.push_back("-Xlinker");
+            link_flags.push_back("--out-implib=" + temp_implib);
+        } else {
+            link_flags.push_back("-Xlinker");
+            link_flags.push_back("/PDB:" + temp_pdb);
+            link_flags.push_back("-Xlinker");
+            link_flags.push_back("/implib:" + temp_implib);
+        }
+    }
+#endif
     std::vector<std::string> inputs = objs;
     for (const PrebuiltUnit& pu : prebuilt) {
         touch(pu.obj_path);
@@ -3401,6 +3456,12 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         linked = make_objects() && put_together();
     }
     if (!linked) {
+#ifdef _WIN32
+        if (!temp_cdylib_dir.empty()) {
+            std::error_code rm_ec;
+            fs::remove_all(long_path(temp_cdylib_dir.string()), rm_ec);
+        }
+#endif
         if (!staticlib && linking.any()) {
             std::string names;
             for (const std::string& lib : linking.libraries) names += (names.empty() ? "" : ", ") + lib;
@@ -3435,12 +3496,21 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // being copied out or archived into a host's link right now.
     Placed placed = place_new(temp_exe, r.exe);
     if (placed == Placed::failed) {
+#ifdef _WIN32
+        if (!temp_cdylib_dir.empty()) fs::remove_all(long_path(temp_cdylib_dir.string()), ec);
+#endif
         std::fprintf(stderr, "calx: can't write %s\n", r.exe.c_str());
         return r;
     }
 #ifdef _WIN32
-    // The PDB of a program that lost names nothing that's kept.
-    if (placed == Placed::already_there) fs::remove(long_path(fs::path(temp_exe).replace_extension(".pdb").string()), ec);
+    if (cdylib) {
+        if (file_exists(temp_implib)) place_new(temp_implib, final_implib);
+        if (placed == Placed::already_there && !temp_pdb.empty()) fs::remove(long_path(temp_pdb), ec);
+        if (!temp_cdylib_dir.empty()) fs::remove_all(long_path(temp_cdylib_dir.string()), ec);
+    } else if (placed == Placed::already_there) {
+        // The PDB of a program that lost names nothing that's kept.
+        fs::remove(long_path(fs::path(temp_exe).replace_extension(".pdb").string()), ec);
+    }
 #endif
     r.link_ms = ms_since(t1);
     r.ok = true;

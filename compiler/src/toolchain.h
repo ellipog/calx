@@ -14,10 +14,10 @@ namespace calx {
 
 enum class BuildMode { debug, release };
 
-// A program, a library a program opens while it runs (D123), or a static library, with its own
-// runtime, for a host that isn't Calx to link, which calls the functions it exports with
-// `@export_c` (CLX-334).
-enum class BuildKind { program, library, staticlib };
+// A program, a library a program opens while it runs (D123), a static library (CLX-334), a C-ABI
+// shared library (CLX-390), or a standalone C-ABI plugin (CLX-620), each with its own runtime and
+// `@export_c` exports.
+enum class BuildKind { program, library, staticlib, cdylib, plugin };
 
 struct Toolchain {
     // What it builds for: the host, or what `--target` named, which find_toolchain checks it can
@@ -198,7 +198,8 @@ void add_library_folders(const std::vector<std::string>& folders);
 // starts, on every system, as Windows finds a DLL (CLX-331); a static library's host links them.
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
-                          const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {});
+                          const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {},
+                          const std::string& soname = "");
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.
@@ -224,6 +225,10 @@ const char* library_suffix(Target t);
 // the name `calx build --staticlib` gives one built from `stem`: `stem.lib`, or `libstem.a`.
 const char* staticlib_suffix(Target t);
 std::string staticlib_name(Target t, const std::string& stem);
+
+// CLX-390: the default file name `calx build --cdylib` gives one built from `stem`: `stem.dll`,
+// `libstem.dylib`, or `libstem.so`.
+std::string cdylib_name(Target t, const std::string& stem);
 
 // Puts `objects` in the static library `output`, with the first archiver it finds: on Windows
 // llvm-lib or lld, beside clang or on PATH, or Visual Studio's lib.exe; on macOS libtool; and

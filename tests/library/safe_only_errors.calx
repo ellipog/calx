@@ -1,0 +1,26 @@
+// kind: safe-only
+// CLX-620: `--safe-only` rejects `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern`, raw
+// pointer types, and `extern "C" fn` / `unsafe fn` types outside `std` and blessed modules.
+
+extern "C" fn abs(x: i32) -> i32    // error: `extern` isn't allowed in `--safe-only` builds
+
+extern "C" {    // error: `extern` isn't allowed in `--safe-only` builds
+    fn labs(x: i64) -> i64
+}
+
+unsafe fn helper(p: *const u8) -> usize {    // error: `unsafe fn` isn't allowed in `--safe-only` builds
+    return unsafe { p.addr() }    // error: `unsafe` isn't allowed in `--safe-only` builds
+}
+
+struct Holder {
+    raw: *u8    // error: a raw pointer type isn't allowed in `--safe-only` builds
+    cb: extern "C" fn(i32) -> i32    // error: an `extern "C" fn` type isn't allowed in `--safe-only` builds
+}
+
+unsafe impl Send for Holder {}    // error: `unsafe impl` isn't allowed in `--safe-only` builds
+
+fn main() {
+    let xs: List<i32> = [1, 2, 3]
+    let n = unsafe { xs.as_ptr().read() }    // error: `unsafe` isn't allowed in `--safe-only` builds
+    println("{n}")
+}

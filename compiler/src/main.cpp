@@ -116,6 +116,11 @@ const std::vector<HelpGroup>& help_groups() {
           {"--target", "TARGET", "the system to build for, such as `wasm32` or `aarch64-ios` from a Mac; the default is this one"},
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
+          {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
+          {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default) with `calx_plugin_info` metadata"},
+          {"--safe-only", "", "forbid `unsafe` and `extern` outside `std` and blessed SDK glue modules"},
+          {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
+          {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
           {"-o", "PATH", "where build and emit-c write"},
           {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
@@ -210,6 +215,13 @@ int usage(bool asked = false) {
         "            the system to build for: this one, wasm32, or from a Mac aarch64-ios and aarch64-ios-sim\n"
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
+        "  --cdylib    build a C-ABI shared library (.so, .dll + .lib, .dylib) and its C header\n"
+        "  --plugin    build a standalone C-ABI plugin (--safe-only by default) with calx_plugin_info\n"
+        "  --safe-only forbid unsafe and extern outside std and blessed SDK glue modules\n"
+        "  --allow-unsafe\n"
+        "              permit unsafe and extern in a --plugin build, stamping trusted_required = true\n"
+        "  --allow-unsafe-module MOD\n"
+        "              bless module MOD (or prefix) to use unsafe/extern under --safe-only\n"
         "  --xcframework\n"
         "            build a static library for an iPhone and the iOS simulator, in an XCFramework\n"
         "            with its header, for an Xcode project to link (on a Mac with Xcode)\n"
@@ -235,6 +247,11 @@ struct Options {
     bool target_given = false;
     bool library = false;
     bool staticlib = false;  // `--staticlib`, for a host that isn't Calx (CLX-334)
+    bool cdylib = false;     // `--cdylib`, C-ABI shared library (CLX-390)
+    bool plugin = false;     // `--plugin`, standalone C-ABI plugin with metadata descriptor (CLX-620)
+    bool safe_only = false;  // `--safe-only`, forbid `unsafe`/`extern` outside `std` and blessed modules
+    bool allow_unsafe = false;  // `--allow-unsafe`, opt-in for trusted `--plugin` builds
+    std::vector<std::string> allow_unsafe_modules;  // `--allow-unsafe-module MOD`
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
     bool timings = false;
     bool verbose = false;
@@ -244,7 +261,41 @@ struct Options {
     // CLX-331: `-l NAME`, C libraries to link, and `-L FOLDER`, where to look for them, absolute.
     std::vector<std::string> libraries;
     std::vector<std::string> library_folders;
+
+    bool is_clib() const { return staticlib || cdylib || plugin; }
+    bool effective_safe_only() const { return safe_only || (plugin && !allow_unsafe); }
 };
+
+int allow_unsafe_module_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    std::string v;
+    if (a.rfind("--allow-unsafe-module=", 0) == 0) v = a.substr(22);
+    else if (a != "--allow-unsafe-module") return 0;
+    else v = i + 1 < argc ? argv[++i] : "";
+    if (v.empty() || v[0] == '-') {
+        std::fprintf(stderr, "calx: --allow-unsafe-module takes a module name or prefix, such as `--allow-unsafe-module sdk.abi`\n");
+        return 2;
+    }
+    opt.allow_unsafe_modules.push_back(std::move(v));
+    return 1;
+}
+
+CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
+    CheckOptions co;
+    co.need_main = opt.command != "check" && opt.command != "test";
+    co.library = opt.library;
+    co.c_library = opt.is_clib();
+    co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
+    co.safe_only = opt.effective_safe_only();
+    co.allow_unsafe_modules = opt.allow_unsafe_modules;
+    co.target = opt.target;
+    if (packages && packages->any()) {
+        for (const std::string& m : packages->packages[0].allow_unsafe_modules) {
+            co.allow_unsafe_modules.push_back(m);
+        }
+    }
+    return co;
+}
 
 // `-l NAME` or `-lNAME`, and `-L FOLDER` or `-LFOLDER`, at `argv[i]`, put in `opt` (CLX-331): 1 if it
 // was one, 0 if it's something else, and 2, the status to stop with, if it names nothing.
@@ -727,9 +778,9 @@ struct Front {
                     }
                 }
             }
-            check_program(CheckContext{sources, names, arena, diags, types}, modules, program,
-                          opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
-                          capture_incr ? &incr_check : nullptr, opt.target);
+            CheckOptions co = check_options_for(opt, &loader->packages());
+            check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
+                          capture_incr ? &incr_check : nullptr);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -1013,6 +1064,37 @@ int serve_options(const std::vector<std::string>& rest, Options& opt) {
     return -1;
 }
 
+// CLX-334, CLX-390, CLX-620: the default output path for `calx build` when `-o` isn't given.
+std::string build_output_path(const Options& opt) {
+    if (!opt.output.empty()) return opt.output;
+    std::string out = std::filesystem::path(opt.input).stem().string();
+    if (opt.library || opt.plugin) {
+        out += library_suffix(opt.target);
+    } else if (opt.staticlib) {
+        out = staticlib_name(opt.target, out);
+    } else if (opt.cdylib) {
+        out = cdylib_name(opt.target, out);
+    } else {
+        out += exe_suffix(opt.target.os);
+    }
+    return out;
+}
+
+// CLX-334, CLX-390, CLX-620: a C-ABI library's stem, which names its header and the header's guard:
+// the output's file name without its suffix, or without `lib` too for `.a`/`.so`/`.dylib`, or else
+// the input's stem.
+std::string clib_stem(const Options& opt) {
+    namespace fs = std::filesystem;
+    if (opt.output.empty()) return fs::path(opt.input).stem().string();
+    fs::path name = fs::path(opt.output).filename();
+    std::string stem = name.stem().string();
+    std::string ext = name.extension().string();
+    if (!opt.plugin && (ext == ".a" || ext == ".so" || ext == ".dylib") && stem.size() > 3 && stem.compare(0, 3, "lib") == 0) {
+        stem = stem.substr(3);
+    }
+    return stem;
+}
+
 // Where the record is kept of what a `run`, `build` or `test` of the input read (CLX-242), under a
 // key of everything else that decides what it builds: this compiler, the folder it runs in, the
 // path as given, which panics show, the command and options, the Calx home, the cache, and the
@@ -1041,7 +1123,8 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     cwd,
                                     opt.input,
                                     opt.command == "check" ? "check" : opt.command == "test" ? "test" : "program",
-                                    opt.library ? "library" : opt.staticlib ? "staticlib" : "",
+                                    opt.library ? "library" : opt.staticlib ? "staticlib" : opt.cdylib ? "cdylib" : opt.plugin ? "plugin" : "",
+                                    opt.effective_safe_only() ? "safe-only" : opt.allow_unsafe ? "allow-unsafe" : "",
                                     opt.line_directives ? "lines" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
                                     opt.cpu,
@@ -1053,6 +1136,8 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("CALX_LTO"),
                                     env("CALX_CPU"),
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
+    if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());
+    for (const std::string& m : opt.allow_unsafe_modules) key.push_back("--allow-unsafe-module=" + m);
     for (const std::string& l : opt.libraries) key.push_back("-l" + l);
     for (const std::string& f : opt.library_folders) key.push_back("-L" + f);
     return key;
@@ -1072,17 +1157,6 @@ std::string incr_manifest_for(const Options& opt) {
     if (key.empty()) return {};
     std::vector<std::string_view> parts(key.begin(), key.end());
     return incr_manifest_path(cache_dir(), parts);
-}
-
-// CLX-334: a static library's name, which names its header and the header's guard: the output's
-// file name without its suffix, or without `lib` too for a `.a`, or else the input's stem.
-std::string staticlib_stem(const Options& opt) {
-    namespace fs = std::filesystem;
-    if (opt.output.empty()) return fs::path(opt.input).stem().string();
-    fs::path name = fs::path(opt.output).filename();
-    std::string stem = name.stem().string();
-    if (name.extension() == ".a" && stem.size() > 3 && stem.compare(0, 3, "lib") == 0) stem = stem.substr(3);
-    return stem;
 }
 
 // Says the program `exe` couldn't start, and why, when there's more to say: on Windows, that an
@@ -1120,27 +1194,31 @@ RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
 int finish(const Options& opt, bool serve, const std::string& exe, const std::vector<std::string>& tests,
            std::chrono::steady_clock::time_point t0, bool reused) {
     if (opt.command == "build") {
-        std::string out = opt.output;
-        if (out.empty()) {
-            out = std::filesystem::path(opt.input).stem().string();
-            if (opt.library) {
-                out += library_suffix(opt.target);
-            } else if (opt.staticlib) {
-                out = staticlib_name(opt.target, out);
-            } else {
-                out += exe_suffix(opt.target.os);
-            }
-        }
+        std::string out = build_output_path(opt);
         std::string why;
         if (!place_build(exe, out, why)) {
             std::fprintf(stderr, "calx: %s\n", why.c_str());
             return 1;
         }
-        // A static library's header goes beside it, named for it: `app.h` for `app.lib` or
-        // `libapp.a` (CLX-334).
+#ifdef _WIN32
+        // CLX-390, CLX-620: on Windows, place the DLL's import library beside it (`core.lib` beside `core.dll`).
+        if (opt.cdylib || opt.plugin) {
+            std::string implib_src = std::filesystem::path(exe).replace_extension(".lib").string();
+            if (file_exists(implib_src)) {
+                std::string implib_dst = std::filesystem::path(out).replace_extension(".lib").string();
+                std::string lib_why;
+                if (!place_build(implib_src, implib_dst, lib_why)) {
+                    std::fprintf(stderr, "calx: %s\n", lib_why.c_str());
+                    return 1;
+                }
+            }
+        }
+#endif
+        // A C-ABI library's header goes beside it, named for it: `app.h` for `app.lib`, `libapp.a`,
+        // `app.dll`, `libapp.so`, or `libapp.dylib` (CLX-334, CLX-390, CLX-620).
         std::string header;
-        if (opt.staticlib) {
-            header = (std::filesystem::path(out).parent_path() / (staticlib_stem(opt) + ".h")).string();
+        if (opt.is_clib()) {
+            header = (std::filesystem::path(out).parent_path() / (clib_stem(opt) + ".h")).string();
             std::string text, there;
             if (!read_file(exe + ".h", text)) {
                 std::fprintf(stderr, "calx: can't read %s.h\n", exe.c_str());
@@ -1155,7 +1233,11 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
         const term::Caps& c = term::err();
         if (c.color) {
             std::string what = std::string(opt.mode == BuildMode::release ? "release" : "debug") +
-                               (opt.library ? " library" : opt.staticlib ? " static library, with " + header : "");
+                               (opt.library     ? " library"
+                                : opt.staticlib ? " static library, with " + header
+                                : opt.cdylib    ? " shared library, with " + header
+                                : opt.plugin    ? " plugin, with " + header
+                                                : "");
             std::string how = (reused ? "unchanged, " : "in ") + term::duration(ms(t0) / 1000.0);
             std::error_code size_ec;
             double bytes = static_cast<double>(std::filesystem::file_size(out, size_ec));
@@ -1249,6 +1331,16 @@ int main(int argc, char** argv) {
             opt.staticlib = true;
         } else if (a == "--staticlib") {
             opt.staticlib = true;
+        } else if (a == "--cdylib") {
+            opt.cdylib = true;
+        } else if (a == "--plugin") {
+            opt.plugin = true;
+        } else if (a == "--safe-only") {
+            opt.safe_only = true;
+        } else if (a == "--allow-unsafe") {
+            opt.allow_unsafe = true;
+        } else if (int got = allow_unsafe_module_option(argc, argv, i, opt)) {
+            if (got == 2) return 2;
         } else if (a == "--timings") {
             opt.timings = true;
         } else if (a == "--verbose") {
@@ -1306,13 +1398,35 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: a library doesn't run by itself; build it with `calx build --lib`, and open it from a program\n");
         return 2;
     }
-    if (opt.staticlib && opt.library) {
-        std::fprintf(stderr, "calx: --lib builds a library Calx programs open, and --staticlib one other programs link; pick one\n");
+    int lib_kinds = (opt.library ? 1 : 0) + (opt.staticlib ? 1 : 0) + (opt.cdylib ? 1 : 0) + (opt.plugin ? 1 : 0);
+    if (lib_kinds > 1) {
+        if (opt.staticlib && opt.library && lib_kinds == 2) {
+            std::fprintf(stderr, "calx: --lib builds a library Calx programs open, and --staticlib one other programs link; pick one\n");
+        } else {
+            std::fprintf(stderr, "calx: --lib, --staticlib, --cdylib and --plugin build different kinds of libraries; pick one\n");
+        }
         return 2;
     }
     if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
         std::fprintf(stderr, "calx: a static library doesn't run by itself; build it with `calx build --staticlib`, and link it "
                              "into a program\n");
+        return 2;
+    }
+    if (opt.cdylib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+        std::fprintf(stderr, "calx: a shared library doesn't run by itself; build it with `calx build --cdylib`, and load or link it "
+                             "from a program\n");
+        return 2;
+    }
+    if (opt.plugin && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+        std::fprintf(stderr, "calx: a plugin doesn't run by itself; build it with `calx build --plugin`, and load it from a host\n");
+        return 2;
+    }
+    if (opt.safe_only && opt.allow_unsafe) {
+        std::fprintf(stderr, "calx: --safe-only forbids `unsafe` and `extern`, and --allow-unsafe permits them; pick one\n");
+        return 2;
+    }
+    if (opt.allow_unsafe && !opt.plugin) {
+        std::fprintf(stderr, "calx: --allow-unsafe is for `--plugin` builds, which enforce `--safe-only` by default\n");
         return 2;
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
@@ -1324,14 +1438,15 @@ int main(int argc, char** argv) {
     }
     // iOS opens no library a program didn't come with, so a program there has every one linked in:
     // a static library, for the app's Xcode project to link (CLX-408).
-    if (opt.library && opt.target.os == Os::ios) {
+    if ((opt.library || opt.cdylib || opt.plugin) && opt.target.os == Os::ios) {
         std::fprintf(stderr, "calx: iOS doesn't let a program open a library it didn't come with; build a static library with "
                              "`--staticlib` and link it into the app\n");
         return 2;
     }
-    if ((opt.library || opt.staticlib) && is_wasm(opt.target)) {
+    if ((opt.library || opt.staticlib || opt.cdylib || opt.plugin) && is_wasm(opt.target)) {
+        const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
         std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
-                     opt.library ? "--lib" : "--staticlib");
+                     flag);
         return 2;
     }
     // An XCFramework holds a static library for each kind of iOS, built here in turn, so it names
@@ -1380,7 +1495,7 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    bool incr_eligible = !serve && !opt.xcframework && !is_wasm(opt.target) &&
+    bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
@@ -1418,10 +1533,9 @@ int main(int argc, char** argv) {
                 if (loaded) {
                     auto ti2 = std::chrono::steady_clock::now();
                     if (!front->diags.has_errors()) {
+                        CheckOptions co = check_options_for(opt, nullptr);
                         check_program(CheckContext{front->sources, front->names, front->arena, front->diags, front->types},
-                                      inc_modules, front->program,
-                                      opt.command != "check" && opt.command != "test", opt.library, opt.staticlib,
-                                      &front->incr_check, opt.target);
+                                      inc_modules, front->program, co, &front->incr_check);
                     }
                     double chk_ms = ms(ti2);
                     bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
@@ -1606,14 +1720,29 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // What a Windows program says it is, in its version resource (CLX-414), and what a `--plugin`
+    // stamps into `calx_plugin_info` (CLX-620): its package's name and version from calx.toml, or
+    // else its file's name.
+    ProgramInfo info;
+    if (!used_incr && front->loader && front->loader->packages().any()) {
+        const Package& p = front->loader->packages().packages[0];
+        info = {p.name, p.version, p.description, p.company, p.copyright};
+    } else {
+        info.name = opt.is_clib() ? clib_stem(opt) : std::filesystem::path(opt.input).stem().string();
+    }
+
     auto t1 = std::chrono::steady_clock::now();
     EmitOptions eo;
     eo.line_directives = opt.line_directives;
     eo.library = opt.library;
     eo.tests = opt.command == "test";
-    eo.staticlib = opt.staticlib;
+    eo.staticlib = opt.is_clib();
+    eo.plugin = opt.plugin;
     eo.release = opt.mode == BuildMode::release;
     eo.wasm32 = is_wasm(opt.target);
+    eo.calx_version = CALX_VERSION;
+    eo.plugin_name = info.name;
+    eo.plugin_version = info.version;
     bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
     std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
     double emit_ms = ms(t1);
@@ -1656,9 +1785,10 @@ int main(int argc, char** argv) {
     }
     std::vector<std::string> c_sources;
     for (CFile& f : files) c_sources.push_back(std::move(f.text));
-    // CLX-334: a static library's C header, kept beside it in the cache, which `finish` puts
-    // beside the library, as a build found unchanged does too.
-    std::string header = opt.staticlib ? c_header(program, names, staticlib_stem(opt)) : std::string();
+    // CLX-334, CLX-390, CLX-620: a C-ABI library's C header, kept beside it in the cache, which
+    // `finish` puts beside the library, as a build found unchanged does too.
+    CHeaderKind header_kind = opt.plugin ? CHeaderKind::plugin : opt.cdylib ? CHeaderKind::cdylib : CHeaderKind::staticlib;
+    std::string header = opt.is_clib() ? c_header(program, names, clib_stem(opt), header_kind) : std::string();
     // What the build read, for its record: each source file, each folder an import looked
     // through, each file a constant embeds, and any cached attribute expansion answer.
     BuildRecord made;
@@ -1710,15 +1840,6 @@ int main(int argc, char** argv) {
         made.tests = tests;
     } else {
         record.clear();
-    }
-    // What a Windows program says it is, in its version resource (CLX-414): its package's name,
-    // version and the rest calx.toml gives, or else its file's name.
-    ProgramInfo info;
-    if (!used_incr && front->loader && front->loader->packages().any()) {
-        const Package& p = front->loader->packages().packages[0];
-        info = {p.name, p.version, p.description, p.company, p.copyright};
-    } else {
-        info.name = opt.staticlib ? staticlib_stem(opt) : std::filesystem::path(opt.input).stem().string();
     }
     // CLX-331: the C libraries the program links, from its `@link`s and `-l`, and where `-L` says
     // to look for them.
@@ -1784,24 +1905,29 @@ int main(int argc, char** argv) {
         }
         std::string out = opt.output.empty() ? std::filesystem::path(opt.input).stem().string() + ".xcframework" : opt.output;
         term::step("Making the XCFramework");
-        bool made = make_xcframework(tc, built[0], built[1], header, staticlib_stem(opt), out, opt.verbose);
+        bool made = make_xcframework(tc, built[0], built[1], header, clib_stem(opt), out, opt.verbose);
         building.reset();
         if (!made) return 1;
         const term::Caps& c = term::err();
         if (c.color) {
             std::string what = std::string(opt.mode == BuildMode::release ? "release" : "debug") +
-                               " static libraries for aarch64-ios and aarch64-ios-sim, with " + staticlib_stem(opt) + ".h";
+                               " static libraries for aarch64-ios and aarch64-ios-sim, with " + clib_stem(opt) + ".h";
             std::fprintf(stderr, "%s Built %s  %s\n", term::tick(c).c_str(), term::accent(c, out).c_str(),
                          term::dim(c, what + " \xC2\xB7 " + (reused ? "unchanged, " : "in ") + term::duration(ms(t0) / 1000.0)).c_str());
         }
         return 0;
     }
-    BuildKind kind = opt.library ? BuildKind::library : opt.staticlib ? BuildKind::staticlib : BuildKind::program;
+    BuildKind kind = opt.library     ? BuildKind::library
+                     : opt.staticlib ? BuildKind::staticlib
+                     : opt.cdylib    ? BuildKind::cdylib
+                     : opt.plugin    ? BuildKind::plugin
+                                     : BuildKind::program;
+    std::string soname = (opt.cdylib || opt.plugin) ? std::filesystem::path(build_output_path(opt)).filename().string() : std::string();
     BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking,
-                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{});
+                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname);
     building.reset();
     if (!b.ok) return 1;
-    if (opt.staticlib) {
+    if (opt.is_clib()) {
         if (!write_cache_file(b.exe + ".h", header)) {
             std::fprintf(stderr, "calx: can't write %s.h\n", b.exe.c_str());
             return 1;

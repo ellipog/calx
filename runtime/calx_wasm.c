@@ -299,7 +299,7 @@ double fma(double a, double b, double c) {
         return a * b + c;
     }
     if (ec == 0 && mc == 0) {
-        return a * b + c;
+        return a * b;
     }
 
     int sa = (int)(ua >> 63), sb = (int)(ub >> 63), sc = (int)(uc >> 63);
@@ -437,18 +437,15 @@ double fma(double a, double b, double c) {
 }
 
 float fmaf(float a, float b, float c) {
-    /* For f32, double has 53 bits of significand while a * b has at most 48 bits, so `double(a) * double(b)`
-     * is exact. Performing `fma((double)a, (double)b, (double)c)` with round-to-odd adjustment would avoid
-     * double rounding; simplest exact method is to check the halfway case from `fma((double)a, (double)b, (double)c)`. */
+    /* `double(a) * double(b)` is exact (<= 48 bits in 53-bit significand). Compute exact Knuth
+     * TwoSum (r, e) of ab + c, then round r to odd when e != 0 so the final cast to float is
+     * single-rounded for every normal and subnormal f32 (Boldo & Melquiond). */
     double ab = (double)a * (double)b;
-    double r = fma((double)a, (double)b, (double)c);
+    double r = ab + (double)c;
     cx_u64 ur = f64_bits(r);
-    /* Only a double whose bottom 29 bits are 0x10000000 (exact f32 halfway) could double-round. */
-    if ((ur & 0x1FFFFFFFull) == 0x10000000ull && ((ur >> 52) & 0x7FFu) != 0x7FFu) {
-        /* Determine exact error e = (ab + c) - r via TwoSum (exact since ab and c are exact doubles). */
-        double s = ab + (double)c;
-        double v = s - ab;
-        double e = (ab - (s - v)) + ((double)c - v);
+    if (((ur >> 52) & 0x7FFu) != 0x7FFu && (ur & ~((cx_u64)1 << 63)) != 0 && (ur & 1ull) == 0) {
+        double v = r - ab;
+        double e = (ab - (r - v)) + ((double)c - v);
         if (e != 0.0) {
             if ((e > 0.0) == (r > 0.0)) ur++;
             else ur--;
