@@ -31,6 +31,15 @@ struct DynHolder {
     item: dyn Named
 }
 
+struct ArenaHolder {
+    arena: Arena
+}
+
+struct HeapThenArena {
+    heap: Heap
+    arena: Arena
+}
+
 fn shared() -> Shared<List<String>> {
     return Shared(["a"])
 }
@@ -42,6 +51,24 @@ fn sender() -> Sender<i32> {
 
 fn dyn_val() -> dyn Named {
     return Holder { names: Shared([String("d")]) }
+}
+
+fn make_arena() -> Arena {
+    return Arena()
+}
+
+fn use_arena_input(s: mut i64, a: Arena) -> i64 {
+    var xs = a.list<i64>()
+    xs.push(s)
+    s += i64.wrap(xs.len())
+    return s
+}
+
+fn use_arena_holder_input(s: mut i64, h: ArenaHolder) -> i64 {
+    var xs = h.arena.list<i64>()
+    xs.push(s)
+    s += i64.wrap(xs.len())
+    return s
 }
 
 fn wrap<O, F: Fn() -> O>(h: Heap, f: F) -> O ! Stop {
@@ -77,4 +104,23 @@ fn main() {
     _ = wrap(h, || names.copy().value.len())!    // error: a closure given to a plugin's call can't read `names`
     _ = wrap(h, || d.count())!    // error: a closure given to a plugin's call can't read `d`
     _ = wrap_nested(h, || unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
+
+    // `Arena` and `ArenaList`: return, state, `Instance.call` input and closure capture.
+    _ = h.run(make_arena)!    // error: `run` can't be given `Arena`
+    _ = Instance.start(|| Arena())!    // error: `start` can't be given `Arena`
+    _ = Instance.start(|| ArenaHolder { arena: Arena() })!    // error: `start` can't be given `ArenaHolder`, which holds `Arena`
+    var inst = Instance.start(|| 0i64)!
+    let a = Arena()
+    _ = inst.call(a, use_arena_input)!    // error: `call` can't be given `Arena`
+    let ah = ArenaHolder { arena: Arena() }
+    _ = inst.call(ah, use_arena_holder_input)!    // error: `call` can't be given `ArenaHolder`, which holds `Arena`
+    _ = h.run(|| { var xs = a.list<i32>(); xs.push(1); xs.len() })!    // error: a closure given to a plugin's call can't read `a`
+    _ = Instance.start(|| { var xs = a.list<i32>(); xs.push(1); xs.len() })!    // error: a closure given to a plugin's call can't read `a`
+    _ = wrap(h, || { var xs = a.list<i32>(); xs.push(1); xs.len() })!    // error: a closure given to a plugin's call can't read `a`
+    let mixed_arena = HeapThenArena { heap: Heap.new(), arena: Arena() }
+    _ = h.run(|| mixed_arena.arena.used())!    // error: a closure given to a plugin's call can't read `mixed_arena`
+    var xs = a.list<i32>()
+    xs.push(1)
+    _ = h.run(|| xs.len())!    // error: a closure given to a plugin's call can't read `xs`
+    _ = wrap(h, || xs.len())!    // error: a closure given to a plugin's call can't read `xs`
 }

@@ -4688,7 +4688,14 @@ $dropall    m->len = 0;
             std::vector<std::string> ok_values;
             if (ot) ok_values.push_back("cx_k.out");
             line("if (cx_isolate(" + name + "_run, &cx_k)) return " + variant_value(rt, 0, ok_values) + ";");
-            line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
+            if (opt_.fuel) {
+                line("cx_i64 cx_fuel_was = cx_fuel; cx_fuel = CX_FUEL_NONE;");
+                line(ctype(caught->result_type) + " cx_caught = " + std::string(caught->c_name) + "();");
+                line("cx_fuel = cx_fuel_was;");
+                line("return " + variant_value(rt, 1, {"cx_caught"}) + ";");
+            } else {
+                line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
+            }
             return;
         }
         std::string heap = local_name(f->params[0].local);
@@ -4712,7 +4719,15 @@ $dropall    m->len = 0;
         }
         Item* stopped = prog_.plugin_stopped;
         if (uses_) uses_->add_fn(stopped);
-        line("return " + variant_value(rt, 1, {std::string(stopped->c_name) + "(" + std::string(caught->c_name) + "())"}) + ";");
+        if (opt_.fuel) {
+            line("cx_i64 cx_fuel_was = cx_fuel; cx_fuel = CX_FUEL_NONE;");
+            line(ctype(stopped->result_type) + " cx_stop = " + std::string(stopped->c_name) + "(" +
+                 std::string(caught->c_name) + "());");
+            line("cx_fuel = cx_fuel_was;");
+            line("return " + variant_value(rt, 1, {"cx_stop"}) + ";");
+        } else {
+            line("return " + variant_value(rt, 1, {std::string(stopped->c_name) + "(" + std::string(caught->c_name) + "())"}) + ";");
+        }
     }
 
     // What `f` copies of its `mut` view `l` into a local, which its loops work on, each written

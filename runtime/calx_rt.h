@@ -239,6 +239,7 @@ __attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
  * `<stack>`, in Calx code, so the runtime's C a plugin calls always has room, and a plugin's
  * recursion is caught wherever it would have overflowed. Outside a call it's 0. */
 CX_COLD CX_FN(void, cx_stack_out, (void));
+#define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
 #ifndef CX_LIBRARY
 extern _Thread_local cx_i64 cx_fuel;
 #define CX_FUEL_TICK() (__builtin_expect(--cx_fuel < 0, 0) ? cx_fuel_out() : (void)0)

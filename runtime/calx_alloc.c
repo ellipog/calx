@@ -213,7 +213,7 @@ static __attribute__((cold, noinline)) void ph_commit(cx_ph* h, cx_u8* want) {
     more = (more + PH_STEP - 1) & ~(PH_STEP - 1);
     if (more > (cx_usize)(h->end - h->committed)) more = (cx_usize)(h->end - h->committed);
     if (!ph_commit_os(h->committed, more)) cx_panic_capacity();
-    h->committed += more;
+    __atomic_store_n(&h->committed, h->committed + more, __ATOMIC_RELAXED);
     __atomic_fetch_add(&ph_bytes, more, __ATOMIC_RELAXED);
 }
 
@@ -243,16 +243,17 @@ static void* ph_alloc(cx_ph* h, cx_usize n) {
     } else {
         p = ph_bump(h, span);
     }
-    h->live += span;
-    h->blocks++;
-    if (h->live > h->peak) h->peak = h->live;
+    cx_usize live = h->live + span;
+    __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, h->blocks + 1, __ATOMIC_RELAXED);
+    if (live > h->peak) __atomic_store_n(&h->peak, live, __ATOMIC_RELAXED);
     return p;
 }
 
 static void ph_free(cx_ph* h, void* p, cx_usize n) {
     cx_usize span = ph_span(n);
-    h->live -= span;
-    h->blocks--;
+    __atomic_store_n(&h->live, h->live - span, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, h->blocks - 1, __ATOMIC_RELAXED);
     if ((cx_u8*)p + span == h->bump) {
         h->bump = (cx_u8*)p;
         return;
@@ -271,8 +272,9 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
         if ((cx_u8*)p + was == h->bump && span <= (cx_usize)(h->end - (cx_u8*)p)) {
             if ((cx_u8*)p + span > h->committed) ph_commit(h, (cx_u8*)p + span);
             h->bump = (cx_u8*)p + span;
-            h->live = h->live - was + span;
-            if (h->live > h->peak) h->peak = h->live;
+            cx_usize live = h->live - was + span;
+            __atomic_store_n(&h->live, live, __ATOMIC_RELAXED);
+            if (live > h->peak) __atomic_store_n(&h->peak, live, __ATOMIC_RELAXED);
             return p;
         }
     }
@@ -288,13 +290,13 @@ static void ph_clear(cx_ph* h) {
     memset(h->small, 0, sizeof h->small);
     memset(h->large, 0, sizeof h->large);
     h->bump = h->base + PH_HEAD;
-    h->live = 0;
-    h->blocks = 0;
+    __atomic_store_n(&h->live, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->blocks, 0, __ATOMIC_RELAXED);
     cx_u8* keep = h->base + PH_KEEP;
     if (h->committed > keep) {
         ph_release_os(keep, (cx_usize)(h->committed - keep));
         __atomic_fetch_sub(&ph_bytes, (cx_usize)(h->committed - keep), __ATOMIC_RELAXED);
-        h->committed = keep;
+        __atomic_store_n(&h->committed, keep, __ATOMIC_RELAXED);
     }
 }
 
@@ -388,10 +390,10 @@ cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what) {
     const cx_ph* h = (const cx_ph*)(uintptr_t)heap;
     if (!h) return 0;
     switch (what) {
-    case 0: return h->live;
-    case 1: return h->blocks;
-    case 2: return (cx_usize)(h->committed - h->base);
-    case 3: return h->peak;
+    case 0: return __atomic_load_n(&h->live, __ATOMIC_RELAXED);
+    case 1: return __atomic_load_n(&h->blocks, __ATOMIC_RELAXED);
+    case 2: return (cx_usize)(__atomic_load_n(&h->committed, __ATOMIC_RELAXED) - h->base);
+    case 3: return __atomic_load_n(&h->peak, __ATOMIC_RELAXED);
     default: return (cx_usize)(h->end - h->base);
     }
 }

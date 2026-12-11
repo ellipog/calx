@@ -175,8 +175,8 @@ A tick is a decrement and a branch on a thread-local counter, which costs little
 What a call can reach is only memory, so resetting its heap is enough to undo it. The checker refuses what could hold onto something else, and the runtime refuses the rest:
 
 - `f` and `init` follow [`isolate`](panic.md#what-it-refuses)'s rules: a closure only reads what it captures, and can't use `unsafe`, even inside an `unsafe` block around the call, since its pointers could keep memory the heap frees.
-- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
-- A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver` or a `dyn` value.
+- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
+- A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver`, an `Arena`, an `ArenaList` or a `dyn` value.
 - A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
 - Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
 

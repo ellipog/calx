@@ -7,6 +7,11 @@
 import std.panic.{isolate}
 import std.plugin.{Heap, Stop, memory}
 
+extern "C" {
+    fn cx_fuel_set(fuel: i64)
+    fn cx_fuel_left() -> i64
+}
+
 // A loop that never ends, allocating as it goes.
 fn spin() -> usize {
     var names = List<String>()
@@ -209,6 +214,66 @@ fn main() {
     match h.run(run_step_try, fuel: 500) {
         ok(msg) => println(msg),    // out: step err: bad step
         err(e) => println("unexpected stop: {why(e)}"),
+    }
+
+    // Running out of a thread's budget inside `isolate` leaves 0 ticks left, not unlimited.
+    unsafe {
+        cx_fuel_set(100)
+    }
+    match isolate(spin) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(p) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{p.location} {left} {p.message}")    // out: <budget> 0 the code ran past its budget of 100 ticks
+        }
+    }
+
+    // A plugin call with a tighter budget deducts what it spent from the outer thread's budget.
+    unsafe {
+        cx_fuel_set(500)
+    }
+    match h.run(spin, fuel: 100) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(e) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{why(e)} left={left > 0 and left <= 400}")    // out: out of fuel: the code ran past its budget of 100 ticks left=true
+        }
+    }
+
+    // A plugin call that spends the outer thread's entire budget leaves 0 ticks left.
+    unsafe {
+        cx_fuel_set(100)
+    }
+    match h.run(spin, fuel: 500) {
+        ok(_) => {
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("unexpected ok")
+        }
+        err(e) => {
+            let left = unsafe { cx_fuel_left() }
+            unsafe {
+                cx_fuel_set(-1)
+            }
+            println("{why(e)} left={left}")    // out: out of fuel: the code ran past its budget of 100 ticks left=0
+        }
     }
     println("{memory().1} heap")    // out: 1 heap
 }

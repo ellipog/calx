@@ -155,7 +155,6 @@ void cx_ph_leave(cx_u64 heap, int reset);
 /* Tick budgets (CLX-6): the ticks this thread has left, which code built with `--fuel` counts
  * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
-#define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
 static _Thread_local cx_i64 fuel_given = -1;
 static _Thread_local int fuel_ran_out;
@@ -3686,10 +3685,9 @@ void cx_fuel_out(void) {
     }
     char text[96];
     snprintf(text, sizeof text, "the code ran past its budget of %lld ticks", (long long)fuel_given);
-    /* Unlimited while the panic is written and caught, which can run code built with `--fuel`;
-     * the plugin's call puts back what's left outside it. */
-    cx_fuel = CX_FUEL_NONE;
-    fuel_given = -1;
+    /* Mark the budget spent before `cx_panic_begin`, so `lib_panic_begin` saves 0 for `isolate`
+     * to restore and disarms fuel (as the uncaught path does) while the panic is written. */
+    cx_fuel = 0;
     fuel_ran_out = 1;
     cx_panic_begin("<budget>");
     panic_text(text);

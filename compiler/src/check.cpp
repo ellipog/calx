@@ -1187,9 +1187,10 @@ private:
 
     // What in `t` a plugin's state or result can't hold, or null (CLX-74): memory or a count that
     // isn't in the plugin's heap, which its reset would leave behind or point into: a `Shared`, an
-    // end of a queue, a thread, a library, a `dyn` value, a `@handle` struct or a pointer. With
-    // `capture_only`, looks only for what a closure given to a plugin's call can't read: `Shared`,
-    // `Sender`, `Receiver` and `dyn`, walking past other kinds instead of stopping on them.
+    // end of a queue, a thread, a library, a `dyn` value, an `Arena`, an `ArenaList`, a `@handle`
+    // struct or a pointer. With `capture_only`, looks only for what a closure given to a plugin's
+    // call can't read: `Shared`, `Sender`, `Receiver`, `dyn`, `Arena` and `ArenaList`, walking past
+    // other kinds instead of stopping on them.
     const Type* plugin_escape(const Type* t, int depth, std::vector<const Item*>& seen, bool capture_only = false) {
         if (depth > 64) return nullptr;
         if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
@@ -1197,12 +1198,12 @@ private:
             seen.push_back(t->item);
         }
         switch (t->kind) {
-            case TypeKind::sender: case TypeKind::receiver: case TypeKind::dyn:
+            case TypeKind::sender: case TypeKind::receiver: case TypeKind::dyn: case TypeKind::arena:
                 return t;
             case TypeKind::pointer: case TypeKind::thread: case TypeKind::library:
                 return capture_only ? nullptr : t;
             case TypeKind::list:
-                if (t->shared) return t;
+                if (t->shared || t->arena_list) return t;
                 return plugin_escape(t->elem, depth + 1, seen, capture_only);
             case TypeKind::optional: case TypeKind::array: case TypeKind::deque: case TypeKind::set: case TypeKind::slot_map:
                 return plugin_escape(t->elem, depth + 1, seen, capture_only);
@@ -1249,10 +1250,18 @@ private:
             error(at, "a closure given to a plugin's call can't read " + q(text(l->name)) + ", " +
                           (h == l->type ? a_type(h) : "which holds " + name_of(h)) +
                           (h->kind == TypeKind::dyn
-                               ? ": what's behind a `dyn` value isn't known at compile time and could hold a `Shared` or "
-                                 "a queue; give the plugin what it needs as plain values"
-                               : ": a copy of it made inside would count an owner outside the plugin's heap, which a "
-                                 "panic would never give back; give the plugin what it needs as plain values"));
+                               ? ": what's behind a `dyn` value isn't known at compile time and could hold a `Shared`, "
+                                 "a queue or an `Arena`; give the plugin what it needs as plain values"
+                               : h->kind == TypeKind::arena
+                                   ? ": lists made from an outer `Arena` inside the call would take chunks from the "
+                                     "plugin's heap, which a reset would free; make an `Arena` inside the call, or give "
+                                     "the plugin what it needs as plain values"
+                                   : h->arena_list
+                                       ? ": it holds a pointer to an outer `Arena`; copy it with `to_list()` first, or "
+                                         "give the plugin what it needs as plain values"
+                                       : ": a copy of it made inside would count an owner outside the plugin's heap, "
+                                         "which a panic would never give back; give the plugin what it needs as plain "
+                                         "values"));
             return false;
         }
         return true;
@@ -1292,7 +1301,9 @@ private:
             if (!h) continue;
             error(at, q(text(f->name)) + " can't be given " + name_of(a) + (h == a ? "" : ", which holds " + name_of(h)) +
                           ": what a plugin keeps or gives back is only memory, which is copied out of its heap or freed with "
-                          "it, and " + (h->kind == TypeKind::list ? "a `Shared` counts its owners outside it"
+                          "it, and " + (h->shared ? "a `Shared` counts its owners outside it"
+                                        : h->arena_list ? "an `ArenaList` is tied to an `Arena` outside it"
+                                        : h->kind == TypeKind::arena ? "an `Arena` could take chunks from the plugin's heap and keep them past its reset"
                                         : h->kind == TypeKind::pointer ? "a pointer could point into it once it's freed"
                                         : h->kind == TypeKind::struct_ ? "a `@handle` struct stands for something of the system's"
                                         : h->kind == TypeKind::dyn ? "what's behind a `dyn` value isn't known at compile time"
@@ -10723,8 +10734,8 @@ private:
         std::vector<Local*> caps = std::move(closures_.back().captures);
         std::vector<Local*> changed = std::move(closures_.back().changed);
         closures_.pop_back();
-        // Given to a plugin's call, it can't read a `Shared`, a `dyn` or an end of a queue, whose
-        // copy inside would count an owner outside the heap that a panic never gives back (CLX-74).
+        // Given to a plugin's call, it can't read a `Shared`, a `dyn`, an `Arena`, an `ArenaList`
+        // or an end of a queue (CLX-74).
         if (isolate == 4) {
             std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
             if (S_.parallel) lock.lock();
