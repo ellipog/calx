@@ -486,29 +486,43 @@ namespace {
 // component took minutes.
 // The first few are kept in place, since most walks see few and `is_copy` is asked often.
 struct Seen {
-    const void* first[16];
+    const Item* first[16];
     int n = 0;
-    std::vector<const void*> rest;
+    std::vector<const Item*> rest;
 
     // False if `t` was gone into already.
     bool enter(const Type* t) {
-        const void* item = t->item;
+        const Item* item = t->item;
         for (int i = 0; i < n; i++) {
             if (first[i] == item) return false;
         }
-        for (const void* p : rest) {
+        for (const Item* p : rest) {
             if (p == item) return false;
         }
         if (n < 16) first[n++] = item;
         else rest.push_back(item);
         return true;
     }
+
+    bool has_generic(const Item* g) const {
+        if (!g) return false;
+        for (int i = 0; i < n; i++) {
+            if (first[i] == g || first[i]->origin == g) return true;
+        }
+        for (const Item* p : rest) {
+            if (p == g || p->origin == g) return true;
+        }
+        return false;
+    }
 };
 
 // A struct that holds itself is an error found later; the depth stops the walk before then.
 bool copy_walk(const Type* t, int depth, Seen& seen) {
     if (depth > 64) return true;
-    if ((t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) && !seen.enter(t)) return true;
+    if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
+        if (!t->item->resolved && seen.has_generic(t->generic)) return true;
+        if (!seen.enter(t)) return true;
+    }
     switch (t->kind) {
         case TypeKind::string: case TypeKind::list: case TypeKind::deque: case TypeKind::map: case TypeKind::set:
         case TypeKind::arena: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
@@ -520,27 +534,34 @@ bool copy_walk(const Type* t, int depth, Seen& seen) {
                 if (!copy_walk(e, depth + 1, seen)) return false;
             }
             return true;
-        case TypeKind::struct_:
+        case TypeKind::struct_: {
             // A handle stands for something of the system's, so copying its bytes would make two.
             if (t->item->is_handle) return false;
-            for (const FieldDecl& f : t->item->fields) {
+            const Item* s = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+            for (const FieldDecl& f : s->fields) {
                 if (f.resolved && !copy_walk(f.resolved, depth + 1, seen)) return false;
             }
             return true;
-        case TypeKind::enum_:
-            for (const VariantDecl& v : t->item->variants) {
+        }
+        case TypeKind::enum_: {
+            const Item* en = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+            for (const VariantDecl& v : en->variants) {
                 for (const Type* x : v.types) {
                     if (!copy_walk(x, depth + 1, seen)) return false;
                 }
             }
             return true;
+        }
         default: return true;
     }
 }
 
 bool send_walk(const Type* t, int depth, Seen& seen) {
     if (depth > 64) return true;
-    if ((t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) && !seen.enter(t)) return true;
+    if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
+        if (!t->item->resolved && seen.has_generic(t->generic)) return true;
+        if (!seen.enter(t)) return true;
+    }
     if (t->has_pointer || t->scoped) return false;
     switch (t->kind) {
         case TypeKind::pointer: return false;
@@ -556,20 +577,24 @@ bool send_walk(const Type* t, int depth, Seen& seen) {
                 if (!send_walk(e, depth + 1, seen)) return false;
             }
             return true;
-        case TypeKind::struct_:
+        case TypeKind::struct_: {
             // `unsafe impl Send for S {}` (CLX-333): the code vouches for what its pointers point at.
             if (t->item->send_vouched) return true;
-            for (const FieldDecl& f : t->item->fields) {
+            const Item* s = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+            for (const FieldDecl& f : s->fields) {
                 if (f.resolved && !send_walk(f.resolved, depth + 1, seen)) return false;
             }
             return true;
-        case TypeKind::enum_:
-            for (const VariantDecl& v : t->item->variants) {
+        }
+        case TypeKind::enum_: {
+            const Item* en = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
+            for (const VariantDecl& v : en->variants) {
                 for (const Type* x : v.types) {
                     if (!send_walk(x, depth + 1, seen)) return false;
                 }
             }
             return true;
+        }
         default: return true;
     }
 }

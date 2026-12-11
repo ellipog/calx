@@ -417,7 +417,7 @@ Besides the type errors any code can have, these are errors (D70, D71):
 - A parameter that's never used, as in `fn f<T>() -> i32`, or an impl parameter missing from the impl's type, as in `impl<T> Square`.
 - The wrong number of types, as in `Pair<i32>`, or types given to something that isn't generic, as in `p.get<i32>()`.
 - A generic type written without its types where nothing works them out, as in `let p: Pair = ...`.
-- Copies that never end. A function that calls itself with a bigger type, as in `grow(some(x), n - 1)` inside `grow<T>`, would need endless copies.
+- Copies that never end. A function that calls itself with a bigger type, as in `grow(some(x), n - 1)` inside `grow<T>`, would need endless copies, and so would a struct or enum that holds itself as a bigger type, as in `struct S<T> { x: S<S<T>> }`.
 
 An error in a generic definition is reported once, where it's written, and its uses aren't checked again. An error that only some types have, such as a constant index that's out of bounds with one type's `T.sides`, is reported with a note saying which use needed that copy.
 

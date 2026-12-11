@@ -51,6 +51,96 @@ fn right_of<T>(t: own Tree<T>) -> T {
     }
 }
 
+struct Wrap<T> {
+    x: T
+}
+
+// Finite recursive generic types and large (>64 type nodes) non-recursive generic arguments.
+type P2<T> = Pair<T, T>
+type P4<T> = Pair<P2<T>, P2<T>>
+type P8<T> = Pair<P4<T>, P4<T>>
+type P16<T> = Pair<P8<T>, P8<T>>
+type P32<T> = Pair<P16<T>, P16<T>>
+type P64<T> = Pair<P32<T>, P32<T>>
+type P128<T> = Pair<P64<T>, P64<T>>
+type P256<T> = Pair<P128<T>, P128<T>>
+type P512<T> = Pair<P256<T>, P256<T>>
+type P1024<T> = Pair<P512<T>, P512<T>>
+type P2048<T> = Pair<P1024<T>, P1024<T>>
+type P4096<T> = Pair<P2048<T>, P2048<T>>
+type P8192<T> = Pair<P4096<T>, P4096<T>>
+type Big = Pair<P32<i32>, i32>
+
+struct Flip<A, B> {
+    v: A
+    next: Box<Flip<B, A>>? = none
+}
+
+struct Shift<A, B, C> {
+    v: A
+    tag: C? = none
+    next: Box<Shift<B, i32, Pair<Big, A>>>? = none
+}
+
+struct Jump<T, U> {
+    v: T? = none
+    a: Box<Jump<P8192<U>, i32>>? = none
+}
+
+interface Nat {
+    type Pred: Nat + Send
+    fn value(self) -> i32
+}
+
+struct Z { n: i32 = 0 }
+struct S1 { n: i32 = 1 }
+struct S2 { n: i32 = 2 }
+
+impl Nat for Z {
+    type Pred = Z
+    fn value(self) -> i32 { return 0 }
+}
+
+impl Nat for S1 {
+    type Pred = Z
+    fn value(self) -> i32 { return 1 }
+}
+
+impl Nat for S2 {
+    type Pred = S1
+    fn value(self) -> i32 { return 2 }
+}
+
+struct Count<T: Nat> {
+    v: T
+    next: Box<Count<T.Pred>>? = none
+}
+
+struct NeedSend<T: Send> {
+    v: T
+}
+
+fn read_send_count<U: Nat + Send>(x: NeedSend<Count<U>>) -> i32 {
+    return x.v.v.value()
+}
+
+// Finite concrete associated-type chain that jumps to a >64-node type at step 2.
+interface Step { type Next: Step }
+struct Step2 { id: i32 }
+struct Step1 { id: i32 }
+struct BigEnd<T> { v: T? = none }
+impl Step for Step2 { type Next = Step1 }
+impl Step for Step1 { type Next = BigEnd<P64<i32>> }
+impl<T> Step for BigEnd<T> { type Next = BigEnd<T> }
+struct Walk<T: Step> {
+    v: T? = none
+    next: Box<Walk<T.Next>>? = none
+}
+
+fn big_result() -> Big ! i32 {
+    fail 7
+}
+
 fn main() {
     let p = Pair { a: 1, b: "one" }
     let q = p.swap()
@@ -78,4 +168,25 @@ fn main() {
     println("{left_or(e, 0)} {left_or(f, 0)} {left_or(g, -1)}")    // out: 5 0 -1
     let leaf: Tree<str> = Tree.Leaf("leaf")
     println("{right_of(Tree.Node { left: 1.5, right: 2.5 })} {right_of(leaf)}") // out: 2.5 leaf
+
+    let _w: Wrap<Big>? = none
+    let _fl: Flip<Big, i32>? = none
+    let _jp: Jump<u8, u8>? = none
+    let _wk: Walk<Step2>? = none
+    let _sh = Shift<i32, str, bool> { v: 9 }
+    let ct = Count {
+        v: S2 {},
+        next: some(Box(Count {
+            v: S1 {},
+            next: some(Box(Count { v: Z {} })),
+        })),
+    }
+    let tail = if let n1 = ct.next {
+        if let n2 = n1.value.next { n1.value.v.value() * 10 + n2.value.v.value() } else { -1 }
+    } else { -1 }
+    let sc = read_send_count(NeedSend { v: Count { v: S2 {} } })
+    match big_result() {
+        ok(_) => println("ok"),
+        err(code) => println("{_sh.v} {code} {ct.v.value()} {tail} {sc}"),      // out: 9 7 2 10 2
+    }
 }
