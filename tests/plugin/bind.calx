@@ -110,6 +110,7 @@ fn main() {
     // out: big frame: <stack> 0 bytes left
     // out: after big frame: 10 20 0 bytes left
     // out: boom: index 5 is out of bounds for length 2, in the plugin: true
+    // out: plugin trace: true
     // out: host trace: true
     // out: plugin trace again: true
     // out: heap after panics: 0 bytes
@@ -151,6 +152,7 @@ fn main() {
     // out: big frame: <stack> 0 bytes left
     // out: after big frame: 10 20 0 bytes left
     // out: boom: index 5 is out of bounds for length 2, in the plugin: true
+    // out: plugin trace: true
     // out: host trace: true
     // out: plugin trace again: true
     // out: heap after panics: 0 bytes
@@ -250,6 +252,19 @@ fn big_frame(n: i64) -> i64 {
 fn boom(n: i64) -> i64 {
     let xs: List<i64> = [1, 2]
     return xs[usize.wrap(n)]
+}
+
+fn dig(n: i64, idx: i64, xs: List<i64>) -> i64 {
+    if n <= 0 {
+        return xs[usize.wrap(idx)]
+    }
+    return dig(n - 1, idx, xs) * 2 + 1
+}
+
+@export_c(on_panic: -1)
+fn boom_deep(n: i64) -> i64 {
+    let xs: List<i64> = [1, 2]
+    return dig(n, n, xs)
 }
 
 fn forever() -> i64 {
@@ -394,6 +409,7 @@ fn inside(lib: CLibrary, cb_path: String) {
     let recurse = find(lib, "recurse")
     let big_frame = find(lib, "big_frame")
     let boom = find(lib, "boom")
+    let boom_deep = find(lib, "boom_deep")
     let strings = find(lib, "strings")
     let h = Heap.new()
     let (sum, ticks) = h.run(|| {
@@ -429,11 +445,14 @@ fn inside(lib: CLibrary, cb_path: String) {
     if let err(Stop.Panicked(p)) = h.run(|| call(boom, 5)) {
         println("boom: {p.message}, in the plugin: {p.location.starts_with("fuel_plugin.calx:")}")
     }
+    if let err(Stop.Panicked(p)) = h.run(|| call(boom_deep, 5)) {
+        println("plugin trace: {p.trace.contains("fuel_plugin.dig(fuel_plugin.calx:")}")
+    }
     if let err(Stop.Panicked(p)) = h.run(|| host_boom(5)) {
         println("host trace: {p.trace.contains("host.host_boom(host.calx:")}")
     }
-    if let err(Stop.Panicked(p)) = h.run(|| call(boom, 5)) {
-        println("plugin trace again: {p.trace.contains("fuel_plugin.boom(fuel_plugin.calx:")}")
+    if let err(Stop.Panicked(p)) = h.run(|| call(boom_deep, 5)) {
+        println("plugin trace again: {p.trace.contains("fuel_plugin.dig(fuel_plugin.calx:")}")
     }
     println("heap after panics: {h.used()} bytes")
     let sneaky = find(lib, "sneaky")
