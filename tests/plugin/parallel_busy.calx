@@ -1,0 +1,41 @@
+// Concurrent calls on the same plugin heap from `parallel for` panic cleanly instead of racing on
+// its unlocked allocator, leaving no leaks and the heap usable afterwards.
+
+import std.panic.{isolate}
+import std.plugin.{Heap, memory}
+import std.pool.{Pool}
+import std.thread.{sleep}
+
+extern "C" {
+    fn cx_alloc_live() -> usize
+}
+
+fn slow_work() -> u64 {
+    var xs = List<String>()
+    for i in 0u64..100 {
+        xs.push("item {i}")
+    }
+    unsafe {
+        sleep(20_000_000)
+    }
+    return u64(xs.len())
+}
+
+fn check_parallel() {
+    let h = Heap.new()
+    let pool = Pool.new(4)
+    if let err(p) = isolate(|| {
+        parallel(pool) for _ in 0..8 {
+            _ = h.run(slow_work)!
+        }
+    }) {
+        println(p.message)    // out: a plugin's heap can run one call at a time; this one is already running a call
+    }
+    pool.close()
+    println("after parallel: {h.used()} {h.run(|| 9i64)!}")    // out: after parallel: 0 9
+}
+
+fn main() {
+    check_parallel()
+    println("leaks: {unsafe { cx_alloc_live() }} {memory().1}")    // out: leaks: 0 0
+}

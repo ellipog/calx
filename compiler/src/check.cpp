@@ -1187,35 +1187,38 @@ private:
 
     // What in `t` a plugin's state or result can't hold, or null (CLX-74): memory or a count that
     // isn't in the plugin's heap, which its reset would leave behind or point into: a `Shared`, an
-    // end of a queue, a thread, a library, a `@handle` struct or a pointer.
-    const Type* plugin_escape(const Type* t, int depth, std::vector<const Item*>& seen) {
+    // end of a queue, a thread, a library, a `dyn` value, a `@handle` struct or a pointer. With
+    // `capture_only`, looks only for what a closure given to a plugin's call can't read: `Shared`,
+    // `Sender`, `Receiver` and `dyn`, walking past other kinds instead of stopping on them.
+    const Type* plugin_escape(const Type* t, int depth, std::vector<const Item*>& seen, bool capture_only = false) {
         if (depth > 64) return nullptr;
         if (t->kind == TypeKind::struct_ || t->kind == TypeKind::enum_) {
             if (std::find(seen.begin(), seen.end(), t->item) != seen.end()) return nullptr;
             seen.push_back(t->item);
         }
         switch (t->kind) {
-            case TypeKind::pointer: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
-            case TypeKind::library:
+            case TypeKind::sender: case TypeKind::receiver: case TypeKind::dyn:
                 return t;
+            case TypeKind::pointer: case TypeKind::thread: case TypeKind::library:
+                return capture_only ? nullptr : t;
             case TypeKind::list:
                 if (t->shared) return t;
-                return plugin_escape(t->elem, depth + 1, seen);
+                return plugin_escape(t->elem, depth + 1, seen, capture_only);
             case TypeKind::optional: case TypeKind::array: case TypeKind::deque: case TypeKind::set: case TypeKind::slot_map:
-                return plugin_escape(t->elem, depth + 1, seen);
+                return plugin_escape(t->elem, depth + 1, seen, capture_only);
             case TypeKind::map:
-                if (const Type* h = plugin_escape(t->key, depth + 1, seen)) return h;
-                return plugin_escape(t->elem, depth + 1, seen);
+                if (const Type* h = plugin_escape(t->key, depth + 1, seen, capture_only)) return h;
+                return plugin_escape(t->elem, depth + 1, seen, capture_only);
             case TypeKind::tuple:
                 for (const Type* e : t->elems) {
-                    if (const Type* h = plugin_escape(e, depth + 1, seen)) return h;
+                    if (const Type* h = plugin_escape(e, depth + 1, seen, capture_only)) return h;
                 }
                 return nullptr;
             case TypeKind::struct_: {
-                if (t->item->is_handle) return t;
+                if (!capture_only && t->item->is_handle) return t;
                 for (const FieldDecl& f : t->item->fields) {
                     if (f.resolved) {
-                        if (const Type* h = plugin_escape(f.resolved, depth + 1, seen)) return h;
+                        if (const Type* h = plugin_escape(f.resolved, depth + 1, seen, capture_only)) return h;
                     }
                 }
                 return nullptr;
@@ -1223,7 +1226,7 @@ private:
             case TypeKind::enum_:
                 for (const VariantDecl& v : t->item->variants) {
                     for (const Type* x : v.types) {
-                        if (const Type* h = plugin_escape(x, depth + 1, seen)) return h;
+                        if (const Type* h = plugin_escape(x, depth + 1, seen, capture_only)) return h;
                     }
                 }
                 return nullptr;
@@ -1231,13 +1234,59 @@ private:
         }
     }
 
+    // Checks a closure's captures (and any captured closures) against std.plugin's rules (CLX-74).
+    // Caller holds `S_.type_inst_mu` when `S_.parallel`.
+    bool plugin_captures_ok(Span at, const std::vector<Local*>& caps, std::vector<const Item*>& seen_cl) {
+        for (Local* l : caps) {
+            if (is_bad(l->type) || l->type->open) continue;
+            if (l->type->kind == TypeKind::closure) {
+                if (!plugin_closure_ok(l->type->item, seen_cl)) return false;
+                continue;
+            }
+            std::vector<const Item*> seen;
+            const Type* h = plugin_escape(l->type, 0, seen, true);
+            if (!h) continue;
+            error(at, "a closure given to a plugin's call can't read " + q(text(l->name)) + ", " +
+                          (h == l->type ? a_type(h) : "which holds " + name_of(h)) +
+                          (h->kind == TypeKind::dyn
+                               ? ": what's behind a `dyn` value isn't known at compile time and could hold a `Shared` or "
+                                 "a queue; give the plugin what it needs as plain values"
+                               : ": a copy of it made inside would count an owner outside the plugin's heap, which a "
+                                 "panic would never give back; give the plugin what it needs as plain values"));
+            return false;
+        }
+        return true;
+    }
+
+    // Checks a closure passed to a plugin entry point, including through a generic helper.
+    // Caller holds `S_.type_inst_mu` when `S_.parallel`.
+    bool plugin_closure_ok(const Item* cl, std::vector<const Item*>& seen_cl) {
+        if (!cl || cl->plugin_checked) return true;
+        if (std::find(seen_cl.begin(), seen_cl.end(), cl) != seen_cl.end()) return true;
+        seen_cl.push_back(cl);
+        const_cast<Item*>(cl)->plugin_checked = true;
+        if (cl->uses_unsafe) {
+            error(cl->span, "a plugin's call can't use `unsafe`, whose pointers could keep memory its heap frees, or "
+                            "change what's outside it and leave it half changed if the call panics");
+            return false;
+        }
+        std::vector<Local*> caps(cl->captures.begin(), cl->captures.end());
+        return plugin_captures_ok(cl->span, caps, seen_cl);
+    }
+
     // Whether the types a call of std.plugin's `f` is given, `args`, can be a plugin's state or
-    // result; reports the first that can't at `at`.
+    // result, and any closure among them obeys the plugin closure rules; reports the first that
+    // can't at `at`.
     bool plugin_types_ok(const Item* f, const std::vector<Type*>& args, Span at) {
         std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
         if (S_.parallel) lock.lock();
         for (const Type* a : args) {
-            if (a->kind == TypeKind::closure || a->kind == TypeKind::fn_) continue;
+            if (a->kind == TypeKind::fn_) continue;
+            if (a->kind == TypeKind::closure) {
+                std::vector<const Item*> seen_cl;
+                if (!plugin_closure_ok(a->item, seen_cl)) return false;
+                continue;
+            }
             std::vector<const Item*> seen;
             const Type* h = plugin_escape(a, 0, seen);
             if (!h) continue;
@@ -1246,7 +1295,8 @@ private:
                           "it, and " + (h->kind == TypeKind::list ? "a `Shared` counts its owners outside it"
                                         : h->kind == TypeKind::pointer ? "a pointer could point into it once it's freed"
                                         : h->kind == TypeKind::struct_ ? "a `@handle` struct stands for something of the system's"
-                                                                       : "it would outlive the heap"));
+                                        : h->kind == TypeKind::dyn ? "what's behind a `dyn` value isn't known at compile time"
+                                                                   : "it would outlive the heap"));
             return false;
         }
         return true;
@@ -7314,6 +7364,7 @@ private:
     // `unsafe { }`: a block where pointers and C functions can be used. One that uses neither, or
     // that's already inside another, is an error, so every `unsafe` marks something unsafe.
     Type* check_unsafe(Expr* e, Type* expected, bool stmt) {
+        for (ClosureCtx& c : closures_) c.item->uses_unsafe = true;
         Span kw{e->span.file, e->span.begin, e->span.begin + 6};
         BlockUse use = stmt ? BlockUse::stmt : BlockUse::value;
         if (!note_unsafe_use(kw, "`unsafe`")) {
@@ -10653,6 +10704,8 @@ private:
         // Given to `isolate`, it can't use `unsafe`, so an `unsafe` around the call doesn't reach
         // inside it (CLX-535).
         int outer_unsafe = unsafe_depth_;
+        bool outer_unsafe_used = unsafe_used_;
+        unsafe_used_ = false;
         if (isolate == 1 || isolate == 4) unsafe_depth_ = 0;
         push_scope();
         for (Param& p : it->params) declare(p.local);
@@ -10660,27 +10713,24 @@ private:
         // with an `if` that has no `else`.
         Type* body = result && result->kind == TypeKind::unit ? check_expr_stmt(e->body, false) : check(e->body, result);
         pop_scope();
+        if (unsafe_used_) {
+            it->uses_unsafe = true;
+            for (ClosureCtx& c : closures_) c.item->uses_unsafe = true;
+        }
+        unsafe_used_ = outer_unsafe_used || it->uses_unsafe;
         unsafe_depth_ = outer_unsafe;
         loops_.swap(outer_loops);
         std::vector<Local*> caps = std::move(closures_.back().captures);
         std::vector<Local*> changed = std::move(closures_.back().changed);
         closures_.pop_back();
-        // Given to a plugin's call, it can't read a `Shared` or an end of a queue, whose copy
-        // inside would count an owner outside the heap that a panic never gives back (CLX-74).
+        // Given to a plugin's call, it can't read a `Shared`, a `dyn` or an end of a queue, whose
+        // copy inside would count an owner outside the heap that a panic never gives back (CLX-74).
         if (isolate == 4) {
-            for (Local* l : caps) {
-                if (is_bad(l->type) || l->type->open) continue;
-                std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
-                if (S_.parallel) lock.lock();
-                std::vector<const Item*> seen;
-                const Type* h = plugin_escape(l->type, 0, seen);
-                if (!h || (h->kind != TypeKind::list && h->kind != TypeKind::sender && h->kind != TypeKind::receiver)) continue;
-                error(e->span, "a closure given to a plugin's call can't read " + q(text(l->name)) + ", " +
-                                   (h == l->type ? "a " + name_of(h) : "which holds " + name_of(h)) +
-                                   ": a copy of it made inside would count an owner outside the plugin's heap, which a "
-                                   "panic would never give back; give the plugin what it needs as plain values");
-                break;
-            }
+            std::unique_lock<std::recursive_mutex> lock(S_.type_inst_mu, std::defer_lock);
+            if (S_.parallel) lock.lock();
+            std::vector<const Item*> seen_cl;
+            plugin_captures_ok(e->span, caps, seen_cl);
+            it->plugin_checked = true;
         }
         it->changes = ctx_.arena.copy(changed);
         // A closure inside this one reads what it captures through this one's captures.

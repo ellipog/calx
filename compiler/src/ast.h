@@ -595,6 +595,8 @@ struct Item {
     // (`changes`, CLX-161).
     bool is_closure = false;
     bool plain = false;
+    bool uses_unsafe = false;
+    bool plugin_checked = false;
     Slice<Local*> captures;
     Slice<Local*> changes;
     std::string_view abi;
@@ -677,7 +679,7 @@ void each_child(Expr* e, FE&& fe, FB&& fb) {
 template <class FE, class FB>
 void each_child(Block* b, FE&& fe, FB&& fb) {
     for (Stmt* s : b->stmts) {
-        for (Expr* x : {s->value, s->target, s->else_, s->cond, s->pool}) {
+        for (Expr* x : {s->value, s->target, s->else_, s->cond, s->pool, s->step, s->zip_with, s->range_of, s->text_sep}) {
             if (x) fe(x);
         }
         if (s->else_block) fb(s->else_block);

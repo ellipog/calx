@@ -4654,10 +4654,12 @@ $dropall    m->len = 0;
         auto as_param = [&](const Local* l) {
             return l->is_view ? (l->mode == ParamMode::mut ? "" : "const ") + ctype(l->type) + "*" : ctype(l->type);
         };
+        bool copy_out = plugin && ot && kind != 4 && !is_copy(ot);
         std::string fields = " " + ctype(fl->type) + " f;";
         if (in) fields += " " + ctype(in->type) + " in;";
         if (sl) fields += " " + as_param(sl) + " s; " + as_param(rl) + " r;";
         if (ot) fields += " " + ctype(ot) + " out;";
+        if (copy_out) fields += " " + ctype(ot) + " res;";
         std::vector<std::string> args;
         if (in) args.push_back("cx_k->in");
         if (sl) {
@@ -4668,6 +4670,11 @@ $dropall    m->len = 0;
         helpers_ += st + " {" + fields + " };\n";
         helpers_ += "static void " + name + "_run(void* cx_p) {\n    " + st + "* cx_k = (" + st + "*)cx_p;\n    " +
                     (ot ? "cx_k->out = " : "") + call + ";\n}\n\n";
+        if (copy_out) {
+            helpers_ += "static void " + name + "_copy(void* cx_p) {\n    " + st + "* cx_k = (" + st +
+                        "*)cx_p;\n    cx_k->res = " + copy_fn(ot) + "(&cx_k->out);\n    " + drop_fn(ot) +
+                        "(&cx_k->out);\n}\n\n";
+        }
         line(st + " cx_k;");
         line("cx_k.f = " + local_name(fl) + ";");
         if (in) line("cx_k.in = " + local_name(in) + ";");
@@ -4685,17 +4692,17 @@ $dropall    m->len = 0;
             return;
         }
         std::string heap = local_name(f->params[0].local);
-        line("if (cx_plugin_call(" + heap + ", " + local_name(f->params[1].local) + ", " + name + "_run, &cx_k)) {");
+        std::string fuel = local_name(f->params[1].local);
+        if (copy_out || kind == 6) {
+            line("if (cx_plugin_call_out(" + heap + ", " + fuel + ", " + name + "_run, " +
+                 (copy_out ? name + "_copy" : std::string("0")) + ", &cx_k, " + (kind == 6 ? "1" : "0") + ")) {");
+        } else {
+            line("if (cx_plugin_call(" + heap + ", " + fuel + ", " + name + "_run, &cx_k)) {");
+        }
         indent_++;
         std::vector<std::string> ok_values;
-        if (ot && kind != 4 && !is_copy(ot)) {
-            line(ctype(ot) + " cx_o = " + copy_fn(ot) + "(&cx_k.out);");
-            line(drop_fn(ot) + "(&cx_k.out);");
-            ok_values.push_back("cx_o");
-        } else if (ot) {
-            ok_values.push_back("cx_k.out");
-        }
-        if (kind == 6) line("cx_plugin_heap_reset(" + heap + ");");
+        if (copy_out) ok_values.push_back("cx_k.res");
+        else if (ot) ok_values.push_back("cx_k.out");
         line("return " + variant_value(rt, 0, ok_values) + ";");
         indent_--;
         line("}");
@@ -4798,8 +4805,6 @@ $dropall    m->len = 0;
     void view_use(Block* b, const Local* l, ViewUse& u) const {
         for (Stmt* s : b->stmts) {
             if (s->kind == StmtKind::while_ || s->kind == StmtKind::for_) u.loop = true;
-            if (s->range_of) view_use(s->range_of, l, u);  // `m.range(a..b)`, which `each_child` leaves out
-            if (s->text_sep) view_use(s->text_sep, l, u);  // and the `sep` of `s.split(sep)`
         }
         each_child(b, [&](Expr* x) { view_use(x, l, u); }, [&](Block* c) { view_use(c, l, u); });
     }

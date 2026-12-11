@@ -153,6 +153,7 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
 typedef struct {
     cx_u32 magic;
     cx_u32 slot;
+    int busy;         /* 1 while a call, reset or free is using this heap */
     cx_u8* base;      /* the slot, where this header is */
     cx_u8* bump;      /* where the next new block is cut */
     cx_u8* committed; /* the end of what's committed */
@@ -322,13 +323,13 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
         return 0;
     }
     ph_slots[slot] = 1;
-    ph_heaps++;
+    __atomic_fetch_add(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
     cx_u8* base = (cx_u8*)ph_lo + ((cx_usize)slot << PH_SLOT_SHIFT);
     if (!ph_commit_os(base, PH_KEEP)) {
         ph_take();
         ph_slots[slot] = 0;
-        ph_heaps--;
+        __atomic_fetch_sub(&ph_heaps, 1, __ATOMIC_RELAXED);
         ph_give();
         return 0;
     }
@@ -344,22 +345,42 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
     return (cx_u64)(uintptr_t)h;
 }
 
+/* Claims `heap` for a plugin's call, giving 0 if another call, reset or free is already using it. */
+int cx_ph_enter(cx_u64 heap) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    return !__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE);
+}
+
+/* Finishes a plugin's call on `heap`, resetting it first when `reset` is set. */
+void cx_ph_leave(cx_u64 heap, int reset) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    if (reset) ph_clear(h);
+    __atomic_store_n(&h->busy, 0, __ATOMIC_RELEASE);
+}
+
 void cx_plugin_heap_reset(cx_u64 heap) {
     cx_ph* h = (cx_ph*)(uintptr_t)heap;
-    if (h) ph_clear(h);
+    if (!h) return;
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
+        cx_panic_text("<plugin>", "a plugin's heap can't be reset while its call is running");
+    }
+    ph_clear(h);
+    __atomic_store_n(&h->busy, 0, __ATOMIC_RELEASE);
 }
 
 void cx_plugin_heap_free(cx_u64 heap) {
     cx_ph* h = (cx_ph*)(uintptr_t)heap;
     if (!h) return;
-    if (cx_ph_cur == h) cx_panic_text("<plugin>", "a plugin's heap can't be freed while its call is running");
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
+        cx_panic_text("<plugin>", "a plugin's heap can't be freed while its call is running");
+    }
     cx_u32 slot = h->slot;
     cx_usize committed = (cx_usize)(h->committed - h->base);
     ph_release_os(h->base, committed);
     __atomic_fetch_sub(&ph_bytes, committed, __ATOMIC_RELAXED);
     ph_take();
     ph_slots[slot] = 0;
-    ph_heaps--;
+    __atomic_fetch_sub(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
 }
 

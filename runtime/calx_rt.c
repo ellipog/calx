@@ -150,6 +150,8 @@ _Thread_local int cx_crit_depth;
  * (calx_alloc.c, CLX-74). */
 extern _Thread_local void* cx_ph_cur;
 int cx_ph_mine(const void* p);
+int cx_ph_enter(cx_u64 heap);
+void cx_ph_leave(cx_u64 heap, int reset);
 /* Tick budgets (CLX-6): the ticks this thread has left, which code built with `--fuel` counts
  * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
@@ -157,6 +159,8 @@ int cx_ph_mine(const void* p);
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
 static _Thread_local cx_i64 fuel_given = -1;
 static _Thread_local int fuel_ran_out;
+static _Thread_local int fuel_disarmed;
+static _Thread_local cx_i64 fuel_saved;
 /* This thread holds `out_mutex`, so a panic that ends the program can't write standard output. */
 static _Thread_local int out_held;
 
@@ -3531,6 +3535,9 @@ void cx_panic_begin(const char* at) {
         return;
     }
     fmt_to = 0;
+    cx_fuel = CX_FUEL_NONE;
+    fuel_given = -1;
+    cx_stack_floor = 0;
 #ifndef CX_STATICLIB
     int hooked = __atomic_load_n(&hook_armed, __ATOMIC_ACQUIRE);
 #endif
@@ -3671,6 +3678,12 @@ cx_i64 cx_fuel_left(void) {
 }
 
 void cx_fuel_out(void) {
+    if (fuel_given < 0) {
+        /* No budget is set: a charged loop of more than `i64::MAX` turns, or a program whose
+         * counter reached 0, refills and goes on. */
+        cx_fuel = CX_FUEL_NONE;
+        return;
+    }
     char text[96];
     snprintf(text, sizeof text, "the code ran past its budget of %lld ticks", (long long)fuel_given);
     /* Unlimited while the panic is written and caught, which can run code built with `--fuel`;
@@ -4722,14 +4735,22 @@ typedef struct lib_catch {
     /* std.panic's context, which a panic leaves as it was. */
     const ctx_stack* ctx_outer;
     cx_u32 ctx_outer_depth, ctx_depth;
-    /* The plugin heap the thread was in (CLX-74). */
+    /* The plugin heap the thread was in, and its fuel and stack floor (CLX-74, CLX-6). */
     void* heap;
+    cx_u64 ph_copying;
+    int ph_copying_reset;
+    cx_i64 fuel_given;
+    cx_usize stack_floor;
 } lib_catch;
 
 /* Whether a point catches as `isolate` does: its own, or a plugin's call's. */
 static inline int catch_isolating(const lib_catch* k) { return k->kind == CATCH_ISOLATE || k->kind == CATCH_PLUGIN; }
 
 static _Thread_local lib_catch* lib_top;
+/* The plugin heap whose result is being copied out after its call returned, so a panic during the
+ * copy still resets and releases it. */
+static _Thread_local cx_u64 ph_copying;
+static _Thread_local int ph_copying_reset;
 /* The panic `isolate` last caught on this thread, until std.panic has taken it. */
 static _Thread_local panic_capture* catch_caught;
 /* The panic being written came from a stack that overflowed, whose handler's signal is still
@@ -4750,6 +4771,15 @@ static void lib_panic_begin(const char* at) {
         /* Something the first panic's message called panicked too. */
         lib_give_up(at, "it panicked while it was saying why it panicked");
     }
+    /* Disarm fuel and the stack floor while the panic's message is formatted, so a `Display.show`
+     * built with `--fuel` can't re-enter the panic path; `lib_run` restores them when it catches. */
+    if (!fuel_disarmed) {
+        fuel_saved = cx_fuel;
+        fuel_disarmed = 1;
+    }
+    cx_fuel = CX_FUEL_NONE;
+    fuel_given = -1;
+    cx_stack_floor = 0;
     panic_cap = cap_new(at);
     if (!panic_cap) lib_give_up(at, "out of memory, as the panic was caught");
     panic_cap->quiet = 1;
@@ -5071,6 +5101,10 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
     k.ctx_outer_depth = my_ctx.outer_depth;
     k.ctx_depth = my_ctx.depth;
     k.heap = cx_ph_cur;
+    k.ph_copying = ph_copying;
+    k.ph_copying_reset = ph_copying_reset;
+    k.fuel_given = fuel_given;
+    k.stack_floor = cx_stack_floor;
     if (LIB_SETJMP(k.jb)) {
         /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
          * catches the next overflow is put back. */
@@ -5090,6 +5124,15 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
         my_ctx.outer_depth = k.ctx_outer_depth;
         my_ctx.depth = k.ctx_depth;
         cx_ph_cur = k.heap;
+        if (ph_copying && ph_copying != k.ph_copying) cx_ph_leave(ph_copying, ph_copying_reset);
+        ph_copying = k.ph_copying;
+        ph_copying_reset = k.ph_copying_reset;
+        if (fuel_disarmed) {
+            cx_fuel = fuel_saved;
+            fuel_disarmed = 0;
+        }
+        fuel_given = k.fuel_given;
+        cx_stack_floor = k.stack_floor;
         /* A program's pool the panicking loop ran on is free again. */
         if (par_taken && par_taken != k.par_taken) par_give(par_taken);
         fmt_to = k.fmt_to;
@@ -5119,30 +5162,52 @@ cx_bool cx_isolate(void (*run)(void*), void* arg) { return (cx_bool)lib_run(CATC
 
 /* A plugin's call (CLX-74, CLX-6): `run(arg)` in `heap`, with a budget of `fuel` ticks, or the
  * thread's own when `fuel` is negative or more than it has left, so a call inside another's can't
- * outlast it. What the call spends comes off what the thread had. A panic, or fuel that ran out,
- * resets the heap, so all the call made is freed, and the call gives 0. */
-cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) {
+ * outlast it. What the call spends comes off what the thread had. When `copy` is given and the
+ * call returns, `copy(arg)` copies its result into the outer memory while `heap` is still held;
+ * `reset` or a panic resets `heap` before releasing it. */
+cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset) {
     if (!heap) cx_panic_text("<plugin>", "a plugin's call was given no heap");
+    if (!cx_ph_enter(heap)) {
+        cx_panic_text("<plugin>", "a plugin's heap can run one call at a time; this one is already running a call");
+    }
     void* was = cx_ph_cur;
+    cx_String* fmt_was = fmt_to;
+    fmt_to = 0;
     cx_i64 outer = cx_fuel, outer_given = fuel_given;
-    cx_i64 budget = fuel >= 0 && fuel < outer ? fuel : outer;
+    int tighter = fuel >= 0 && (outer_given < 0 || fuel < outer);
+    cx_i64 budget = tighter ? fuel : outer;
     cx_fuel = budget;
-    if (budget != outer) fuel_given = fuel;
+    if (tighter) fuel_given = fuel;
     cx_usize floor_was = cx_stack_floor, end = stack_end();
     if (end && end + CX_PLUGIN_STACK_ROOM > floor_was) cx_stack_floor = end + CX_PLUGIN_STACK_ROOM;
     cx_ph_cur = (void*)(uintptr_t)heap;
     int ok = lib_run(CATCH_PLUGIN, NULL, run, arg);
     cx_ph_cur = was;
+    fmt_to = fmt_was;
     cx_stack_floor = floor_was;
     cx_i64 spent = budget - cx_fuel;
     if (fuel_ran_out) {
         fuel_ran_out = 0;
         spent = budget;
     }
-    cx_fuel = outer == CX_FUEL_NONE ? CX_FUEL_NONE : outer - spent;
+    if (spent < 0) spent = 0;
+    cx_fuel = outer_given < 0 ? CX_FUEL_NONE : (outer > spent ? outer - spent : 0);
     fuel_given = outer_given;
-    if (!ok) cx_plugin_heap_reset(heap);
+    if (ok && copy) {
+        cx_u64 copying_was = ph_copying;
+        int reset_was = ph_copying_reset;
+        ph_copying = heap;
+        ph_copying_reset = reset ? 1 : 0;
+        copy(arg);
+        ph_copying = copying_was;
+        ph_copying_reset = reset_was;
+    }
+    cx_ph_leave(heap, !ok || reset);
     return (cx_bool)ok;
+}
+
+cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) {
+    return cx_plugin_call_out(heap, fuel, run, NULL, arg, 0);
 }
 
 /* Declared by std/panic.calx: the panic `isolate` last caught on this thread, by `part`, as the

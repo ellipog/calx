@@ -2,14 +2,33 @@
 // a `Shared` or an end of a queue, and what a plugin keeps or gives back can't hold memory or a
 // count outside its heap.
 
-import std.plugin.{Heap, Instance}
+import std.plugin.{Heap, Instance, Stop}
 
 extern "C" {
     fn cx_fuel_left() -> i64
 }
 
+interface Named {
+    fn count(self) -> usize
+}
+
 struct Holder {
     names: Shared<List<String>>
+}
+
+impl Named for Holder {
+    fn count(self) -> usize {
+        return self.names.value.len()
+    }
+}
+
+struct HeapThenShared {
+    heap: Heap
+    names: Shared<List<String>>
+}
+
+struct DynHolder {
+    item: dyn Named
 }
 
 fn shared() -> Shared<List<String>> {
@@ -21,14 +40,41 @@ fn sender() -> Sender<i32> {
     return r.sender()
 }
 
+fn dyn_val() -> dyn Named {
+    return Holder { names: Shared([String("d")]) }
+}
+
+fn wrap<O, F: Fn() -> O>(h: Heap, f: F) -> O ! Stop {
+    return try h.run(f)
+}
+
+fn wrap_nested<O, F: Fn() -> O>(h: Heap, f: F) -> O ! Stop {
+    return try h.run(|| f())
+}
+
 fn main() {
     let h = Heap.new()
     _ = h.run(|| unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
     _ = h.run(shared)!    // error: `run` can't be given `Shared<List<String>>`
     _ = h.run(sender)!    // error: `run` can't be given `Sender<i32>`: what a plugin keeps
+    _ = h.run(dyn_val)!    // error: `run` can't be given `dyn Named`
     _ = Instance.start(|| Holder { names: Shared([String("b")]) })!    // error: `start` can't be given `Holder`, which holds `Shared<List<String>>`
+    _ = Instance.start(|| DynHolder { item: Holder { names: Shared([String("e")]) } })!    // error: `start` can't be given `DynHolder`, which holds `dyn Named`
     let names: Shared<List<String>> = Shared([String("c")])
     _ = h.run(|| names.copy().value.len())!    // error: a closure given to a plugin's call can't read `names`
     let r = Receiver<i32>()
     h.run(|| r.sender().close())!    // error: a closure given to a plugin's call can't read `r`
+    let d: dyn Named = Holder { names: Shared([String("f")]) }
+    _ = h.run(|| d.count())!    // error: a closure given to a plugin's call can't read `d`
+    let mixed = HeapThenShared { heap: Heap.new(), names: Shared([String("g")]) }
+    _ = h.run(|| mixed.names.copy().value.len())!    // error: a closure given to a plugin's call can't read `mixed`
+    let pair = (Heap.new(), r.sender())
+    h.run(|| pair.1.close())!    // error: a closure given to a plugin's call can't read `pair`
+    _ = wrap(h, || unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
+    unsafe {
+        _ = wrap(h, || cx_fuel_left())!    // error: a plugin's call can't use `unsafe`
+    }
+    _ = wrap(h, || names.copy().value.len())!    // error: a closure given to a plugin's call can't read `names`
+    _ = wrap(h, || d.count())!    // error: a closure given to a plugin's call can't read `d`
+    _ = wrap_nested(h, || unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
 }

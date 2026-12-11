@@ -225,6 +225,7 @@ CX_FN(void, cx_plugin_heap_free, (cx_u64 heap));
 CX_FN(cx_usize, cx_plugin_heap_info, (cx_u64 heap, cx_u32 what));
 CX_FN(cx_usize, cx_plugin_memory, (cx_u32 what));
 CX_FN(cx_bool, cx_plugin_call, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg));
+CX_FN(cx_bool, cx_plugin_call_out, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset));
 /* Tick budgets (CLX-6). A build with `--fuel` counts a tick at each pass of a loop and each call
  * of a function, from this thread's `cx_fuel`, and panics at `<budget>` when it runs out, which a
  * plugin's call catches. `cx_fuel_set` gives this thread `fuel` ticks, or no limit for a negative
@@ -232,7 +233,7 @@ CX_FN(cx_bool, cx_plugin_call, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), vo
  * `--fuel` counts nothing. */
 CX_FN(void, cx_fuel_set, (cx_i64 fuel));
 CX_FN(cx_i64, cx_fuel_left, (void));
-CX_COLD CX_FN(void, cx_fuel_out, (void));
+__attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
 /* A function built with `--fuel` checks the stack as it starts too: inside a plugin's call,
  * `cx_stack_floor` is 512 KiB above the end of the thread's stack, and a call below it panics at
  * `<stack>`, in Calx code, so the runtime's C a plugin calls always has room, and a plugin's

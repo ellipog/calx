@@ -152,7 +152,7 @@ fn main() {
 - Code inside the call can't catch `<budget>`: an `isolate` inside it doesn't, so the call's own catch always gets it.
 - A `for` over a range, a list or an array, with no `break`, `continue`, `return`, `fail` or `try` in it, is charged all its turns as it starts, which keeps the loop as fast as it is without `--fuel`. It runs out at the same count as one tick a turn would, only before its first turn rather than during the last.
 - The runtime's C, such as its allocator, counts no ticks of its own, however long a call into it runs.
-- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`, and a `--lib` library can't be built with it yet.
+- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`, and `--fuel` isn't supported with the library modes (`--lib`, `--staticlib`, `--cdylib`, `--plugin`) yet.
 
 ### The stack
 
@@ -175,8 +175,9 @@ A tick is a decrement and a branch on a thread-local counter, which costs little
 What a call can reach is only memory, so resetting its heap is enough to undo it. The checker refuses what could hold onto something else, and the runtime refuses the rest:
 
 - `f` and `init` follow [`isolate`](panic.md#what-it-refuses)'s rules: a closure only reads what it captures, and can't use `unsafe`, even inside an `unsafe` block around the call, since its pointers could keep memory the heap frees.
-- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, a `Shared` value, or a type marked `@handle`, such as a `Heap`.
-- A closure can't read a captured value that holds a `Shared`, a `Sender` or a `Receiver`.
+- What a call is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
+- A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver` or a `dyn` value.
+- A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
 - Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
 
 ```calx
@@ -198,7 +199,7 @@ These end the program, as they do under `isolate`:
 - **A stack that overflows outside Calx code**, in a build without `--fuel` ([above](#the-stack)).
 - **A panic while a panic is being written.**
 
-What a call wrote to a file, a socket or standard output stays written.
+What a call wrote to a file, a socket or standard output stays written. Handles a call makes itself (files, sockets, processes, or a `Heap` made inside the call) aren't closed when the call panics, since the reset doesn't run drops, so a plugin's call shouldn't hold them.
 
 ## Memory
 

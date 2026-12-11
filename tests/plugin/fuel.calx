@@ -85,6 +85,60 @@ fn why(e: Stop) -> String {
     }
 }
 
+// A charged loop over more than `i64.MAX` turns that panics on its first turn: with no budget it
+// must reach the panic rather than running out of fuel.
+fn huge_range() -> i64 {
+    var total: i64 = 0
+    for i in i64.MIN..10i64 {
+        total += i
+        panic("first turn")
+    }
+    return total
+}
+
+// A type whose `Display` loops, formatted inside a `panic` message with a small budget.
+struct Loud {
+    n: u64
+}
+
+impl Display for Loud {
+    fn show(self) {
+        var total: u64 = 0
+        for i in 0..self.n {
+            total += i
+        }
+        print("{total}")
+    }
+}
+
+fn panic_loud() -> i64 {
+    let x = Loud { n: 5000 }
+    panic("loud {x}")
+}
+
+fn bad_step() -> i64 ! String {
+    fail String("bad step")
+}
+
+// An outer `for` whose body has an inner `for` with a `try` inside `step_by`: the outer loop can
+// exit early, so it must not be charged all its turns up front.
+fn step_try() -> i64 ! String {
+    var total: i64 = 0
+    for i in 0i64..10000 {
+        for j in (0i64..10).step_by(try bad_step()) {
+            total += i + j
+        }
+    }
+    return total
+}
+
+fn run_step_try() -> String {
+    return match step_try() {
+        ok(v) => "unexpected ok: {v}",
+        err(msg) => "step err: {msg}",
+    }
+}
+
 fn main() {
     let h = Heap.new()
     var stopped = 0
@@ -137,5 +191,24 @@ fn main() {
     let c = least(h, || sum_list(xs))
     let d = least(h, || sum_list_ticked(xs))
     println("{c == d} {c == a}")    // out: true true
+
+    // With no budget, a charged loop over more than `i64.MAX` turns doesn't run out of fuel.
+    if let err(Stop.Panicked(p)) = h.run(huge_range) {
+        println(p.message)    // out: first turn
+    }
+    if let err(e) = h.run(huge_range, fuel: 1000) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 1000 ticks
+    }
+
+    // Formatting a caught panic's message with a looping `Display` doesn't kill the process.
+    if let err(Stop.Panicked(p)) = h.run(panic_loud, fuel: 500) {
+        println(p.message)    // out: loud 12497500
+    }
+
+    // A `try` inside a `for` adaptor keeps the outer loop from charging all its turns up front.
+    match h.run(run_step_try, fuel: 500) {
+        ok(msg) => println(msg),    // out: step err: bad step
+        err(e) => println("unexpected stop: {why(e)}"),
+    }
     println("{memory().1} heap")    // out: 1 heap
 }
