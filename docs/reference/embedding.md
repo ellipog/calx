@@ -434,6 +434,7 @@ typedef struct calx_host {
     void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);
     bool (*take_panic)(const calx_host_panic* panic);
     void (*raise)(void);
+    void (*reserved)(void); /* leave NULL */
     void (*meter)(int64_t* fuel);
 } calx_host;
 ```

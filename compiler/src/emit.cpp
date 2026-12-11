@@ -9584,6 +9584,7 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);\n"
              "    bool (*take_panic)(const calx_host_panic* panic);\n"
              "    void (*raise)(void);\n"
+             "    void (*reserved)(void); /* leave NULL */\n"
              "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"

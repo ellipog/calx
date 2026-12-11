@@ -5443,6 +5443,7 @@ typedef struct {
     void* (*heap_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
     cx_bool (*take_panic)(const host_panic* panic);
     void (*raise)(void);
+    void (*reserved)(void); /* Keep the CLX-635 host table position free. */
     void (*meter)(cx_i64* fuel);
 } host_table;
 
@@ -5546,7 +5547,7 @@ static CX_COLD void host_raise(void) {
 
 static const host_table host_rt = {HOST_ABI,    (cx_u32)sizeof(host_table), host_enter,      host_spend,
                                    cx_ph_lend,  cx_free,                    cx_ph_relend,    host_take_panic,
-                                   host_raise,  host_meter};
+                                   host_raise,  NULL,                       host_meter};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -5605,7 +5606,7 @@ static void plug_abandon(void) {
  * the change halfway; -1 when the table is of a version, size or shape this library can't use. */
 cx_i32 cx_plugin_take_host(const void* host) {
     const host_table* h = (const host_table*)host;
-    if (h && (h->abi_version != HOST_ABI || h->struct_size < offsetof(host_table, meter) || !h->enter || !h->spend)) return -1;
+    if (h && (h->abi_version != HOST_ABI || h->struct_size < offsetof(host_table, reserved) || !h->enter || !h->spend)) return -1;
     while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
     int ok = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE) != 1;
     if (ok) {

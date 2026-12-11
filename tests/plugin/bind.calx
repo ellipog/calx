@@ -759,7 +759,7 @@ static void quiet_hook(void* ctx, const calx_panic* p) {
     (void)p;
 }
 
-static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, NULL};
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -801,7 +801,7 @@ int main(int argc, char** argv) {
     int64_t uspent = budget - left;
     int ushut = shut();
     calx_host legacy = host;
-    legacy.struct_size = offsetof(calx_host, meter);
+    legacy.struct_size = offsetof(calx_host, reserved);
     int rebind = d->bind(&legacy);
     init();
     budget = left = 1000;
