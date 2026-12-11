@@ -1,0 +1,10 @@
+// kind: cdylib
+// CLX-390: a cdylib has no `main`.
+
+@export_c
+fn api() -> i32 {
+    return 1
+}
+
+fn main() { // error: a shared library has no `main`
+}

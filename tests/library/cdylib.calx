@@ -1,0 +1,243 @@
+// CLX-390: `calx build --cdylib` builds a C-ABI shared library (`.so`, `.dll` + `.lib`, `.dylib`)
+// with its own embedded runtime and generated C header. Tests dynamic loading via `std.c.CLibrary`,
+// panic catching and re-initialization, two independent cdylibs loaded at once, and a C host that
+// includes the generated header and loads the library dynamically.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.fs.{exists, read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn cdylib_file(name: str) -> String {
+    return match os() {
+        "windows" => "{name}.dll",
+        "macos" => "lib{name}.dylib",
+        _ => "lib{name}.so",
+    }
+}
+
+@export_c
+fn quiet_panic_hook(ctx: *u8, p: *const u8) {
+    _ = unsafe { ctx.is_null() and p.is_null() }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+
+    // Default output name when `-o` is omitted.
+    let def_built = run(calx.copy(), ["build", "--cdylib", "other.calx"], dir.copy())
+    if not def_built.is_empty() {
+        println("default build failed: {def_built}")
+        return
+    }
+    let def_lib = join(dir.copy(), cdylib_file("other"))
+    let def_hdr = join(dir.copy(), "other.h")
+    let def_imp_ok = if windows { exists(join(dir.copy(), "other.lib")) } else { true }
+    println("default files: {exists(def_lib.copy())} {exists(def_hdr)} {def_imp_ok}")
+    // out: default files: true true true
+
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--cdylib"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let lib_rel = "out/{mode}/{cdylib_file("core")}"
+        words.extend(["core.calx", "-o", lib_rel.copy()])
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("building {mode} cdylib: {built}")
+            continue
+        }
+        let header = read_text(join(dir.copy(), "out/{mode}/core.h"))! ?? String()
+        let imp_ok = if windows { exists(join(dir.copy(), "out/{mode}/core.lib")) } else { true }
+        println("{mode} header: {header.contains("calx build --cdylib")} {header.contains("void calx_init(void);")} {header.contains("int64_t core_add(int64_t a, int64_t b);")} {imp_ok}")
+
+        // Load dynamically via std.c.CLibrary alongside `other` to verify isolated runtimes.
+        let lib = unsafe { CLibrary.open(join(dir.copy(), lib_rel.copy()))! }
+        let lib2 = unsafe { CLibrary.open(def_lib.copy())! }
+        let init1 = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+        let shutdown1 = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+        let on_panic1 = unsafe { lib.symbol("calx_on_panic").to_fn<extern "C" fn(extern "C" fn(*u8, *const u8), *u8)>() }
+        let add1 = unsafe { lib.symbol("core_add").to_fn<extern "C" fn(i64, i64) -> i64>() }
+        let pick1 = unsafe { lib.symbol("core_pick").to_fn<extern "C" fn(usize) -> i64>() }
+        let panicked1 = unsafe { lib.symbol("calx_panicked").to_fn<extern "C" fn() -> *const u8>() }
+        let init2 = unsafe { lib2.symbol("calx_init").to_fn<extern "C" fn()>() }
+        let shutdown2 = unsafe { lib2.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+        let mul2 = unsafe { lib2.symbol("other_mul").to_fn<extern "C" fn(i64, i64) -> i64>() }
+
+        unsafe {
+            var dummy = List<u8>()
+            on_panic1(quiet_panic_hook, dummy.as_mut_ptr())
+            init1()
+            init2()
+        }
+        let sum = unsafe { add1(19, 23) }
+        let prod = unsafe { mul2(6, 7) }
+        let ok_pick = unsafe { pick1(1) }
+        let no_panic = unsafe { panicked1().is_null() }
+        // Trigger a panic in `core`, verify `on_panic: -1`, `calx_panicked() != NULL`,
+        // and that `other` is unaffected.
+        let bad_pick = unsafe { pick1(9) }
+        let did_panic = not unsafe { panicked1().is_null() }
+        let prod_after = unsafe { mul2(3, 4) }
+        let st_panic = unsafe { shutdown1() }
+        // Re-initialize `core` after panic and verify it works again.
+        unsafe { init1() }
+        let recovered = unsafe { pick1(2) }
+        let st_ok1 = unsafe { shutdown1() }
+        let st_ok2 = unsafe { shutdown2() }
+        unsafe {
+            lib2.close()
+            lib.close()
+        }
+        println("{mode} clib: {sum} {prod} {ok_pick} {no_panic} {bad_pick} {did_panic} {prod_after} {st_panic} {recovered} {st_ok1} {st_ok2}")
+
+        // Also compile and run a C host that includes core.h and opens the shared library dynamically.
+        let host_exe = "out/{mode}/host{if windows { ".exe" } else { "" }}"
+        var cc: List<String> = ["host.c", "-I", "out/{mode}", "-o", host_exe.copy()]
+        if os() == "linux" {
+            cc.push("-ldl")
+        }
+        let compiled = run(clang.copy(), cc, dir.copy())
+        if not compiled.is_empty() {
+            println("compiling {mode} C host: {compiled}")
+            continue
+        }
+        println(run(join(dir.copy(), host_exe), [join(dir.copy(), lib_rel)], dir.copy()))
+
+        // Link directly against the shared library to verify SONAME / install_name / Windows .lib.
+        let linked_exe = "out/{mode}/host_linked{if windows { ".exe" } else { "" }}"
+        var lcc: List<String> = ["host_linked.c", "-I", "out/{mode}"]
+        if windows {
+            lcc.push("out/{mode}/core.lib")
+        } else {
+            lcc.extend(["-L", "out/{mode}", "-lcore"])
+            if os() == "macos" {
+                lcc.push("-Wl,-rpath,@loader_path")
+            } else {
+                lcc.push("-Wl,-rpath,$ORIGIN")
+            }
+        }
+        lcc.extend(["-o", linked_exe.copy()])
+        let lbuilt = run(clang.copy(), lcc, dir.copy())
+        if not lbuilt.is_empty() {
+            println("linking {mode} C host: {lbuilt}")
+            continue
+        }
+        println(run(join(dir.copy(), linked_exe), [], dir.copy()))
+    }
+    // out: debug header: true true true true
+    // out: debug clib: 42 42 8 true -1 true 12 101 15 0 0
+    // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
+    // out: linked C host: 55 0
+    // out: release header: true true true true
+    // out: release clib: 42 42 8 true -1 true 12 101 15 0 0
+    // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
+    // out: linked C host: 55 0
+}
+
+// file: core.calx
+/// Adds two integers.
+@export_c
+fn core_add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+/// Picks an item from a fixed list, or returns -1 on panic.
+@export_c(on_panic: -1)
+fn core_pick(index: usize) -> i64 {
+    let items: List<i64> = [4, 8, 15]
+    return items[index]
+}
+
+// file: other.calx
+/// Multiplies two integers in a second independent cdylib.
+@export_c
+fn other_mul(a: i64, b: i64) -> i64 {
+    return a * b
+}
+
+// file: host.c
+#include <stdio.h>
+#include "core.h"
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE dl_handle;
+static dl_handle dl_open(const char* p) { return LoadLibraryA(p); }
+static void* dl_sym(dl_handle h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void dl_close(dl_handle h) { FreeLibrary(h); }
+#else
+#include <dlfcn.h>
+typedef void* dl_handle;
+static dl_handle dl_open(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* dl_sym(dl_handle h, const char* n) { return dlsym(h, n); }
+static void dl_close(dl_handle h) { dlclose(h); }
+#endif
+
+static void quiet_hook(void* ctx, const calx_panic* p) {
+    (void)ctx;
+    (void)p;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    dl_handle h = dl_open(argv[1]);
+    if (!h) {
+        fprintf(stderr, "dl_open failed\n");
+        return 1;
+    }
+    void (*init_fn)(void) = (void (*)(void))dl_sym(h, "calx_init");
+    int (*shutdown_fn)(void) = (int (*)(void))dl_sym(h, "calx_shutdown");
+    void (*on_panic_fn)(void (*)(void*, const calx_panic*), void*) =
+        (void (*)(void (*)(void*, const calx_panic*), void*))dl_sym(h, "calx_on_panic");
+    const calx_panic* (*panicked_fn)(void) = (const calx_panic* (*)(void))dl_sym(h, "calx_panicked");
+    int64_t (*add_fn)(int64_t, int64_t) = (int64_t (*)(int64_t, int64_t))dl_sym(h, "core_add");
+    int64_t (*pick_fn)(size_t) = (int64_t (*)(size_t))dl_sym(h, "core_pick");
+    if (!init_fn || !shutdown_fn || !on_panic_fn || !panicked_fn || !add_fn || !pick_fn) {
+        fprintf(stderr, "missing symbol\n");
+        dl_close(h);
+        return 1;
+    }
+    on_panic_fn(quiet_hook, NULL);
+    init_fn();
+    int64_t sum = add_fn(37, 63);
+    int64_t p0 = pick_fn(0);
+    int64_t pbad = pick_fn(99);
+    int did_panic = panicked_fn() != NULL ? 1 : 0;
+    int st1 = shutdown_fn();
+    init_fn();
+    int64_t p2 = pick_fn(2);
+    int st2 = shutdown_fn();
+    dl_close(h);
+    printf("C host: add=%lld pick=%lld panic=%lld panicked=%d shutdown=%d recovered=%lld final=%d\n",
+           (long long)sum, (long long)p0, (long long)pbad, did_panic, st1, (long long)p2, st2);
+    return 0;
+}
+
+// file: host_linked.c
+#include <stdio.h>
+#include "core.h"
+
+int main(void) {
+    calx_init();
+    int64_t sum = core_add(20, 35);
+    int st = calx_shutdown();
+    printf("linked C host: %lld %d\n", (long long)sum, st);
+    return 0;
+}

@@ -20,6 +20,10 @@ std::string staticlib_name(Target t, const std::string& stem) {
     return t.os == Os::windows ? stem + ".lib" : "lib" + stem + ".a";
 }
 
+std::string cdylib_name(Target t, const std::string& stem) {
+    return t.os == Os::windows ? stem + ".dll" : t.os == Os::macos ? "lib" + stem + ".dylib" : "lib" + stem + ".so";
+}
+
 namespace {
 
 // `name`, with `.exe` on Windows, beside clang, or else on PATH, or "".
