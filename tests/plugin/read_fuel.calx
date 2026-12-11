@@ -1,0 +1,104 @@
+// flags: --fuel
+// std.plugin's `Instance.read` with a budget (CLX-625): each read gets the instance's fuel, as a
+// call does, and what it spends comes off a thread's budget around it. One that runs out stops
+// the instance, its heap reset, and an `isolate` inside it can't catch that.
+
+import std.panic.{isolate}
+import std.plugin.{Instance, Stop, memory}
+
+extern "C" {
+    fn cx_fuel_set(fuel: i64)
+    fn cx_fuel_left() -> i64
+}
+
+struct Counts {
+    xs: List<u64>
+}
+
+fn sum_to(s: Counts, n: usize) -> u64 {
+    var total: u64 = 0
+    var i: usize = 0
+    while i < n {
+        total += s.xs[i % s.xs.len()]
+        i += 1
+    }
+    return total
+}
+
+fn spin(s: Counts, _: u64) -> u64 {
+    var names = List<String>()
+    var i: u64 = 0
+    loop {
+        i += s.xs[0]
+        names.push("name {i}")
+        if names.len() > 1000 {
+            names.clear()
+        }
+    }
+}
+
+fn spin_isolated(s: Counts, n: u64) -> u64 {
+    return match isolate(|| spin(s, n)) {
+        ok(v) => v,
+        err(_) => 0u64,
+    }
+}
+
+fn why(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => "panicked at {p.location}: {p.message}",
+        Stop.OutOfFuel(p) => "out of fuel: {p.message}",
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+fn counts() -> Counts {
+    var xs = List<u64>()
+    for i in 0u64..10 {
+        xs.push(i)
+    }
+    return Counts { xs: xs }
+}
+
+fn main() {
+    var a = Instance.start(counts, fuel: 2000)!
+    println("{a.read(1000, sum_to)!}")    // out: 4500
+    if let err(e) = a.read(5000, sum_to) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 2000 ticks
+    }
+    println("{a.stopped()} {a.used()}")    // out: true 0
+    if let err(e) = a.read(10, sum_to) {
+        println(why(e))    // out: stopped
+    }
+
+    var b = Instance.start(counts, fuel: 50000)!
+    for round in 0..50 {
+        _ = round
+        _ = b.read(100, sum_to)!
+    }
+    if let err(e) = b.read(1, spin_isolated) {
+        println(why(e))    // out: out of fuel: the code ran past its budget of 50000 ticks
+    }
+    println("{b.stopped()} {b.used()}")    // out: true 0
+
+    // A read with no budget of its own spends the thread's, and one that runs out of it leaves 0.
+    var c = Instance.start(counts)!
+    unsafe {
+        cx_fuel_set(100000)
+    }
+    let got = c.read(1000, sum_to)!
+    let left = unsafe { cx_fuel_left() }
+    if let err(e) = c.read(1, spin) {
+        let after = unsafe { cx_fuel_left() }
+        unsafe {
+            cx_fuel_set(-1)
+        }
+        println("{got} {left > 90000 and left < 100000} {why(e)} {after}")    // out: 4500 true out of fuel: the code ran past its budget of 100000 ticks 0
+    } else {
+        unsafe {
+            cx_fuel_set(-1)
+        }
+        println("unexpected ok")
+    }
+    println("{memory().1} heaps")    // out: 3 heaps
+}

@@ -134,6 +134,16 @@ impl<S> Instance<S> {
         return try enter_mut(self.heap.id, self.fuel, mut self.state, mut self.ended, input, f)
     }
 
+    /// Runs `f` on the state and `input`, which it only reads, as `call` does, for a function
+    /// that doesn't change the state. It takes the instance as `mut` all the same, since a call
+    /// that panics or runs out of fuel resets the heap the state is in, and stops it.
+    pub fn read<I, O>(mut self, input: I, f: fn(S, I) -> O) -> O ! Stop {
+        if self.ended {
+            fail Stop.Stopped
+        }
+        return try enter_read(self.heap.id, self.fuel, mut self.state, mut self.ended, input, f)
+    }
+
     /// Whether a call stopped it.
     pub fn stopped(self) -> bool {
         return self.ended
@@ -183,7 +193,7 @@ fn stop_of(p: own Panic) -> Stop {
     return Stop.Panicked(p)
 }
 
-// The compiler writes the bodies of these three's instances, which run `f` in `heap` as a
+// The compiler writes the bodies of these four's instances, which run `f` in `heap` as a
 // plugin's call, with `fuel` (CLX-74). These bodies only say what they give back.
 
 // Gives what `f` gives, in the heap.
@@ -207,4 +217,12 @@ fn enter_mut<S, I, O>(heap: u64, fuel: i64, state: mut Box<S>, ended: mut bool, 
     _ = fuel
     ended = false
     return f(mut state.value, input)
+}
+
+// As `enter_mut`, for a function that only reads the state (CLX-625).
+fn enter_read<S, I, O>(heap: u64, fuel: i64, state: mut Box<S>, ended: mut bool, input: I, f: fn(S, I) -> O) -> O ! Stop {
+    _ = heap
+    _ = fuel
+    ended = false
+    return f(state.value, input)
 }

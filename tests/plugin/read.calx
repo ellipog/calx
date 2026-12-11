@@ -1,0 +1,93 @@
+// std.plugin's `Instance.read` (CLX-625): a function that only reads a plugin's state runs in the
+// instance's heap as `call` does, and what it gives back is copied out, so it outlives the
+// instance. One that panics stops the instance, its heap reset, and later calls give
+// `Stop.Stopped`, while other instances go on. A debug build's leak check finds nothing left.
+
+import std.plugin.{Instance, Stop, memory}
+
+struct Scores {
+    names: List<String>
+    points: Map<String, i64>
+}
+
+fn add(s: mut Scores, who: String) -> i64 {
+    if not s.points.contains(who) {
+        s.names.push(who.copy())
+        s.points.insert(who.copy(), 0)
+    }
+    s.points[who] += 10
+    return s.points[who]
+}
+
+fn points(s: Scores, who: String) -> i64 {
+    return s.points.get(who) ?? -1
+}
+
+// Allocates in the heap as it reads, and gives back a value that holds memory.
+fn report(s: Scores, sep: String) -> List<String> {
+    var out = List<String>()
+    for name in s.names {
+        out.push("{name}{sep}{s.points[name]}")
+    }
+    return out
+}
+
+fn name_at(s: Scores, at: usize) -> String {
+    return s.names[at].copy()
+}
+
+fn past_end(s: Scores, at: usize) -> usize {
+    return s.names[s.names.len() + at].len()
+}
+
+fn count(s: i64, by: i64) -> i64 {
+    return s * by
+}
+
+fn empty() -> Scores {
+    return Scores { names: [], points: Map<String, i64>() }
+}
+
+// What `read` gives back is the program's: it's still there once the instance and its heap are
+// gone.
+fn outlive() -> (List<String>, String) {
+    var a = Instance.start(empty)!
+    _ = a.call(String("eve"), add)!
+    return (a.read(String(":"), report)!, a.read(0, name_at)!)
+}
+
+fn main() {
+    var a = Instance.start(empty)!
+    var b = Instance.start(empty)!
+    _ = a.call(String("ann"), add)!
+    _ = a.call(String("bob"), add)!
+    _ = a.call(String("ann"), add)!
+    println("{a.read(String("ann"), points)!} {a.read(String("cy"), points)!}")    // out: 20 -1
+    let used = a.used()
+    for _ in 0..100 {
+        _ = a.read(String("="), report)!
+    }
+    println("{a.used() == used}")    // out: true
+    println("{a.read(String("="), report)!} {a.read(1, name_at)!}")    // out: [ann=20, bob=10] bob
+
+    var n = Instance.start(|| 7i64)!
+    println("{n.read(6i64, count)!}")    // out: 42
+
+    _ = b.call(String("dee"), add)!
+    match a.read(2, past_end) {
+        ok(len) => println("{len}"),
+        err(e) => println("{e}"),    // out: panicked: index 4 is out of bounds for length 2
+    }
+    println("{a.stopped()} {a.used()}")    // out: true 0
+    if let err(Stop.Stopped) = a.read(String("ann"), points) {
+        println("a has stopped")    // out: a has stopped
+    }
+    if let err(Stop.Stopped) = a.call(String("ann"), add) {
+        println("a has stopped")    // out: a has stopped
+    }
+    println("{b.read(String("dee"), points)!}")    // out: 10
+    println("{memory().1} heaps")    // out: 3 heaps
+
+    let (lines, name) = outlive()
+    println("{memory().1} heaps, {lines} {name}")    // out: 3 heaps, [eve:10] eve
+}

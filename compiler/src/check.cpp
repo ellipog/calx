@@ -1169,15 +1169,15 @@ private:
         }
     }
 
-    // `std.plugin` (CLX-74): its `enter`, `enter_mut` and `enter_copy`, whose instances the
-    // emitter runs as a plugin's call, in the heap they're given, `stop_of`, which makes the error
-    // they give, and the methods that take what the program gives a plugin, `Heap.run`,
-    // `Instance.start` and `Instance.call`, whose types are checked where they're called
-    // (`plugin_types_ok`).
+    // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy` and `enter_read`, whose
+    // instances the emitter runs as a plugin's call, in the heap they're given, `stop_of`, which
+    // makes the error they give, and the methods that take what the program gives a plugin,
+    // `Heap.run`, `Instance.start`, `Instance.call` and `Instance.read`, whose types are checked
+    // where they're called (`plugin_types_ok`).
     void find_plugin(Module* m) {
         Scope* scope = scopes_.at(m).get();
-        const char* names[] = {"enter", "enter_mut", "enter_copy"};
-        for (std::uint8_t k = 0; k < 3; k++) {
+        const char* names[] = {"enter", "enter_mut", "enter_copy", "enter_read"};
+        for (std::uint8_t k = 0; k < 4; k++) {
             auto it = scope->items.find(ctx_.names.intern(names[k]));
             if (it != scope->items.end() && it->second->kind == ItemKind::fn) it->second->isolate = k + 4;
         }
@@ -1190,7 +1190,7 @@ private:
             if (it->kind != ItemKind::impl) continue;
             for (Item* f : it->members) {
                 std::string_view n = text(f->name);
-                if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call")) f->plugin_entry = true;
+                if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call" || n == "read")) f->plugin_entry = true;
             }
         }
     }
@@ -5978,6 +5978,9 @@ private:
             if (fn_ && fn_->interface_item) return;
             // So is a `@handle` struct's `fn drop(mut self)` (CLX-332).
             if (fn_ && fn_->impl_type && fn_->impl_type->kind == TypeKind::struct_ && fn_->impl_type->item->drop_fn == fn_) return;
+            // And std.plugin's `enter_read`, whose body the emitter writes, and which empties the
+            // box its `mut` state is in when the call panics (CLX-625).
+            if (fn_ && fn_->isolate == 7) return;
             // One whose type is an error has an error already, such as a closure's parameter that
             // isn't wanted.
             if (!l->used && !l->mutated && !starts_with_underscore(n) && !is_bad(l->type)) {

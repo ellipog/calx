@@ -1,0 +1,27 @@
+// What a function std.plugin's `Instance.read` runs gives back can't be the state's own memory,
+// which is in the plugin's heap (CLX-625): it reads the state as a view, so it can only give back
+// a copy, which the call copies out of the heap.
+
+import std.plugin.{Instance}
+
+struct Names {
+    names: List<String>
+    lists: List<List<i64>>
+}
+
+fn all(s: Names, _: i64) -> List<String> {
+    return s.names    // error: can't move `s.names` out of `s`, a view of the caller's value
+}
+
+fn name_at(s: Names, at: usize) -> String {
+    return s.names[at]    // error: can't move an element out of `s.names`
+}
+
+fn list_at(s: Names, at: usize) -> List<i64> {
+    return s.lists[at]    // error: can't move an element out of `s.lists`
+}
+
+fn main() {
+    var inst = Instance.start(|| Names { names: [String("a")], lists: [[1]] })!
+    println("{inst.read(0, all)!} {inst.read(0, name_at)!} {inst.read(0, list_at)!}")
+}
