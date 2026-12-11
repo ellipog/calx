@@ -1,0 +1,7 @@
+// error: a shared library exports at least one function to C: mark it `@export_c`
+// kind: cdylib
+// CLX-390: a cdylib needs at least one `@export_c` function.
+
+pub fn helper() -> i32 {
+    return 1
+}

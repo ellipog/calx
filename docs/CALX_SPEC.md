@@ -198,12 +198,9 @@ fn tick_all(r: mut Region) {
 
 ### `unsafe`
 
-Built: `unsafe` blocks, `unsafe fn`, raw pointers and their methods, and calling C functions ([Unsafe code and C functions](reference/unsafe.md)). Still to build:
+Built: `unsafe` blocks, `unsafe fn`, raw pointers and their methods, calling C functions ([Unsafe code and C functions](reference/unsafe.md)), `--safe-only` enforcement forbidding `unsafe` and `extern` outside `std` and blessed SDK ABI glue modules (`--allow-unsafe-module` / `calx.toml` `allow_unsafe_modules`), and `--plugin` metadata stamping (`calx_plugin_info` with `trusted_required`, `abi_version`, `calx_version` and symbol table, CLX-620). A host inspects `calx_plugin_info()` before calling `calx_init()` and refuses untrusted plugins with `trusted_required = true` (D15, D23). That check protects against mistakes, not against a hostile binary: a native plugin is machine code, so trusting it is trusting whoever built it. WASM is the sandbox for code nobody vouches for. Still to build:
 
 - Unchecked indexing and reinterpreting bytes inside `unsafe`, and pointers inside other types.
-- It's allowed only in modules the build marks trusted: Calcite core and trusted plugins.
-- The compiler records in every binary whether it contains `unsafe` or `extern`. Calcite refuses to load a native plugin that does unless the server config trusts it (D15).
-- That check protects against mistakes, not against a hostile binary: a native plugin is machine code, so trusting it is trusting whoever built it. WASM is the sandbox for code nobody vouches for.
 
 ### Arenas and plugin memory
 
@@ -344,14 +341,15 @@ Built:
 - `extern "C" fn(...) -> T`, the type of a C function's address, which Calx calls, passes to C, and makes from an address C gave with `p.to_fn<F>()` ([C function values](reference/unsafe.md#c-function-values), CLX-333).
 - `@export_c("name")` exports a Calx function with the C ABI, for C code to call, on any thread, the runtime's or not; one called before the runtime starts is refused ([calling Calx from C](reference/unsafe.md#calling-calx-from-c), CLX-333). A Calx plugin doesn't need it: [`@export`](reference/libraries.md) exports a function with Calx's own ABI, whose type the host checks when it finds it (D123). `Box.into_ptr` and `to_box` give C a Calx value to hold, and `unsafe impl Send` vouches for a struct's pointers going to another thread.
 - [std.c](std/c.md)'s `CLibrary` opens a C library while the program runs, from a path or by the name the system finds it under, gives the address of a function in it for `to_fn`, and closes it, in programs and static libraries, on Windows, Linux and macOS; iOS refuses a library the app downloaded, and the error says so (CLX-477).
-- `calx build --staticlib`: a `.lib` or `.a` with the runtime and the `@export_c` functions, a C header for them, and `calx_init` and `calx_shutdown`, which a C, C++, Rust or Swift program links ([static libraries](reference/embedding.md), CLX-334). A panic in one comes back to the host, from the call it happened in with `@export_c(on_panic: ...)`'s value, through `calx_on_panic` and `calx_panicked`, and stops the library until `calx_init` starts it again; its threads are told ([panics](reference/embedding.md#panics), CLX-407).
+- `calx build --staticlib`: a `.lib` or `.a` with the runtime and the `@export_c` functions, a C header for them, and `calx_init` and `calx_shutdown`, which a C, C++, Rust or Swift program links ([C libraries and plugins](reference/embedding.md), CLX-334). A panic in one comes back to the host, from the call it happened in with `@export_c(on_panic: ...)`'s value, through `calx_on_panic` and `calx_panicked`, and stops the library until `calx_init` starts it again; its threads are told ([panics](reference/embedding.md#panics), CLX-407).
+- `calx build --cdylib`: the same C-ABI library as a shared library (`.so`, `.dll` + `.lib`, `.dylib`) with hidden internal symbols and a generated C header ([shared libraries](reference/embedding.md#shared-libraries-cdylib), CLX-390).
+- `calx build --plugin`: a standalone C-ABI plugin built on `--cdylib`, enforcing `--safe-only` by default (with blessed SDK ABI glue opt-in via `--allow-unsafe-module` or `calx.toml`) and exporting `calx_plugin_info` with `trusted_required` metadata ([standalone plugins](reference/embedding.md#standalone-plugins-plugin), CLX-620).
 - `calx build --xcframework`: such a library for an iPhone and for the iOS simulator, in an XCFramework with a module map, which an Xcode project or a Swift package links, built on a Mac with Xcode ([iOS and Swift](reference/embedding.md#ios-and-swift), CLX-408).
 
 Still to build:
 
 - C's own type names are in `std.c`: `c.int`, `c.size_t`, and `CStr` for C strings.
-- `--cdylib`: the same C as a shared library.
-- `extern` is allowed only in trusted modules, the same rule as `unsafe`. A WASM build has no `extern` except the host's imports.
+- A WASM build has no `extern` except the host's imports.
 - Struct layout follows C's rules for `@repr(c)` structs. Other structs' layout is the compiler's choice.
 
 ## Codegen hooks

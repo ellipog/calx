@@ -1331,7 +1331,7 @@ static cx_usize leak_count(void) {
  * empty, and the handlers for a stack that overflows, since the host's own, such as Rust's,
  * are for the process. Calling it again while the runtime runs does nothing; calling it after
  * `calx_shutdown`, or after a panic stopped the library, starts it again. */
-void calx_init(void) {
+CX_EXPORT_C void calx_init(void) {
     while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) {
 #ifdef _WIN32
         Sleep(0);
@@ -1365,7 +1365,7 @@ void calx_init(void) {
  * checks that everything Calx allocated was freed, as a program's end does, and gives 102 if not,
  * having said so; otherwise it gives 0. After a panic it gives 101, as a program that panicked
  * ends with, and doesn't check (CLX-407). */
-int calx_shutdown(void) {
+CX_EXPORT_C int calx_shutdown(void) {
     int state = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE);
     if (state != 1 && state != 3) return 0;
 #ifdef CX_STATICLIB
@@ -5230,7 +5230,7 @@ static void lib_help_turn(void* j) { (void)par_claim((par_job*)j, 0, 0); }
 
 #ifdef CX_STATICLIB
 /* The host's: its hook, which may be null, for every panic from now on. */
-void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx) {
+CX_EXPORT_C void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx) {
     lib_lock_take();
     lib_hook = hook;
     lib_hook_ctx = ctx;
@@ -5238,7 +5238,7 @@ void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx) 
 }
 
 /* The host's: the panic that stopped the library, or null, until the next `calx_init`. */
-const calx_panic* calx_panicked(void) { return __atomic_load_n(&lib_has_first, __ATOMIC_ACQUIRE) ? &lib_first : NULL; }
+CX_EXPORT_C const calx_panic* calx_panicked(void) { return __atomic_load_n(&lib_has_first, __ATOMIC_ACQUIRE) ? &lib_first : NULL; }
 #endif
 
 /* Declared by std/pool.calx. */

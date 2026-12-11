@@ -1,16 +1,19 @@
 ---
-title: Static libraries
-description: Building Calx into a C, C++, Rust or Swift program with calx build --staticlib - the functions it exports with @export_c, the header made for them, calx_init and calx_shutdown, panics the host hears of, linking on each platform, and threads.
+title: C libraries and plugins
+description: Building Calx into a C, C++, Rust or Swift program with calx build --staticlib, --cdylib and --plugin - the functions it exports with @export_c, generated headers, calx_init and calx_shutdown, panics, plugin descriptors and --safe-only.
 ---
 
-# Static libraries
+# C libraries and plugins
 
-`calx build --staticlib` builds Calx code into a static library, a `.lib` on Windows and a `.a` elsewhere, which a program in another language links into itself, as it would one written in C (CLX-334). The library carries the Calx runtime with it, and exports the functions marked [`@export_c`](unsafe.md#calling-calx-from-c), with C types. A header for them is made beside it. It's how an app written in Rust, Swift or C++ keeps its core in Calx, the way a Rust crate is built with `crate-type = ["staticlib"]`.
+`calx build --staticlib` builds Calx code into a static library, a `.lib` on Windows and a `.a` elsewhere, which a program in another language links into itself, as it would one written in C (CLX-334). `calx build --cdylib` builds the same C-ABI library as a shared library, a `.so` on Linux, `.dll` and `.lib` import library on Windows, or `.dylib` on macOS (CLX-390). `calx build --plugin` builds a standalone C-ABI plugin on top of `--cdylib`, enforcing `--safe-only` by default and exporting a `calx_plugin_info` descriptor (CLX-620). Each carries the Calx runtime with it, exports the functions marked [`@export_c`](unsafe.md#calling-calx-from-c) with C types, and writes a C header beside it.
 
 ```sh
 calx build --staticlib core.calx                 # core.lib and core.h, or libcore.a and core.h
 calx build --staticlib --release core.calx -o out/libcore.a
 calx check --staticlib core.calx
+calx build --cdylib core.calx                    # core.dll + core.lib, libcore.so, or libcore.dylib, plus core.h
+calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and myplugin.h (--safe-only by default)
+calx build --plugin --allow-unsafe myplugin.calx # permits unsafe/extern and stamps trusted_required = true
 ```
 
 A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`. Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
@@ -326,9 +329,80 @@ What's different on iOS:
 
 `calx build --target aarch64-ios-sim` builds a program too, which `xcrun simctl spawn booted ./program` runs on a simulator that's started, for trying code there without an app. A program for an iPhone needs an app around it, and its signing, to run, so for an iPhone a static library is what's built.
 
+## Shared libraries (`--cdylib`)
+
+`calx build --cdylib` builds a C-ABI shared library (`.so` on Linux, `.dll` and `.lib` import library on Windows, `.dylib` on macOS) with its own embedded runtime and a generated C header beside it (CLX-390). A host opens it at run time with `dlopen`, `LoadLibrary` or [`std.c.CLibrary`](../std/c.md), or links against it (`-lcore` on Linux and macOS, `core.lib` on Windows).
+
+```calx
+// kind: cdylib
+/// Adds two 64-bit integers.
+@export_c
+fn math_add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+/// Returns the `index`th element, or -1 on panic.
+@export_c(on_panic: -1)
+fn math_pick(index: usize) -> i64 {
+    let items: List<i64> = [4, 8, 15]
+    return items[index]
+}
+```
+
+- Only `calx_init`, `calx_shutdown`, `calx_on_panic`, `calx_panicked` and the library's `@export_c` functions are exported; all internal runtime and Calx symbols are hidden, so two loaded `--cdylib` libraries keep isolated runtimes and do not collide.
+- Startup (`calx_init`), shutdown (`calx_shutdown`) and panic catching (`calx_on_panic`, `calx_panicked`, `on_panic:`) behave identically to `--staticlib`.
+- Unlike `--lib`, a `--cdylib` carries its own runtime and links its own `@link` and `[c]` dependencies, so a host does not need to match the compiler build version that built it.
+
+## Standalone plugins (`--plugin`)
+
+`calx build --plugin` builds on `--cdylib` to emit a standalone C-ABI plugin shared library independent of the host's Calx compiler build version (CLX-620).
+
+```calx
+// kind: plugin
+import std.json
+import std.json.{Json}
+
+/// Computes a score without using `unsafe` or `extern`.
+@export_c
+fn plugin_score(bonus: i32) -> i32 {
+    if let ok(Json.Int(base)) = json.parse("40") {
+        return i32.wrap(base) + bonus
+    }
+    return bonus
+}
+```
+
+- **`--safe-only` is on by default.** A `--plugin` build forbids `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern` declarations, raw pointer types (`*T`, `*const T`), and `extern "C" fn` / `unsafe fn` types outside `std` and explicitly blessed SDK ABI glue modules.
+- **Blessing SDK ABI glue modules.** Pass `--allow-unsafe-module MOD` (repeatable; matches `MOD` and `MOD.*`) or list modules in the main package's `calx.toml` under `[package]` as `allow_unsafe_modules = ["sdk.abi"]`. Code in `std` and blessed modules can use `unsafe` and `extern` without setting `trusted_required`.
+- **Trusted plugins (`--allow-unsafe`).** Passing `--allow-unsafe` with `--plugin` lifts the `--safe-only` restriction so the plugin's own code can use `unsafe` and `extern`. If any non-`std`, non-blessed module uses `unsafe`, `extern`, or raw pointer types, the compiler stamps `trusted_required = true` into the binary's descriptor.
+- **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, and look up exported `@export_c` symbols:
+
+```c
+#define CALX_PLUGIN_ABI_VERSION 1u
+
+typedef struct calx_plugin_symbol {
+    const char* name;
+    void* addr;
+} calx_plugin_symbol;
+
+typedef struct calx_plugin_descriptor {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    bool trusted_required;
+    uint8_t reserved[7];
+    const char* calx_version;
+    const char* name;
+    const char* version;
+    size_t symbol_count;
+    const calx_plugin_symbol* symbols;
+} calx_plugin_descriptor;
+
+const calx_plugin_descriptor* calx_plugin_info(void);
+```
+
 ## How it's built
 
-- The library is built from the same C as a program, with the runtime's parts the code uses, and archived with `llvm-lib` on Windows, `libtool` on macOS and for iOS, and `llvm-ar` or `ar` on Linux. An XCFramework is two such libraries, built one after the other from the same C. `--verbose` prints the commands.
-- A release build isn't built with link-time optimization, since the host's linker, not clang's, links it. On Linux and macOS the code is position-independent, as a Rust or Swift host's executables are.
+- A static library is built from the same C as a program, with the runtime's parts the code uses, and archived with `llvm-lib` on Windows, `libtool` on macOS and for iOS, and `llvm-ar` or `ar` on Linux. An XCFramework is two such libraries, built one after the other from the same C. `--verbose` prints the commands.
+- A static library's release build isn't built with link-time optimization, since the host's linker, not clang's, links it. On Linux and macOS the code is position-independent, as a Rust or Swift host's executables are.
+- A `--cdylib` or `--plugin` is linked directly by Calx's linker (`-shared`) with `-fvisibility=hidden` on Unix and `__declspec(dllexport)` on Windows, with ThinLTO in release builds when lld is available, a clean `SONAME` / `@rpath` install name, and an import library `.lib` beside `.dll` on Windows.
 - Each `@export_c` function is a small C function of the name it's exported as, which checks that the runtime has started and calls the Calx function through `cx_staticlib_call`. That marks the place a panic comes back to with `setjmp`, and a panic writes its message and trace for the host, rather than to standard error, then goes back there with `longjmp`, past the Calx calls in between, so no C++ or Rust frame is unwound. Each thread the library starts has such a place where it starts, and each thread that helps with `parallel for` loops one where it takes its part of a loop. Every other name in the library starts with `cx_` or `calx_`, so it doesn't meet the host's.
-- `--cdylib`, a shared library with the same C, isn't built yet.

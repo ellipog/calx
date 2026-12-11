@@ -1605,17 +1605,43 @@ typedef struct {
 static _Thread_local deflate_tls* tls_def;
 static cx_u32 tls_def_ready;
 #ifdef _WIN32
+static int tls_def_exiting;
 static DWORD tls_def_fls = FLS_OUT_OF_INDEXES;
-static VOID WINAPI deflate_tls_free(PVOID p) { free(p); }
-static void tls_def_init(void) { tls_def_fls = FlsAlloc(deflate_tls_free); }
+static VOID WINAPI deflate_tls_free(PVOID p) {
+    if (!p || __atomic_load_n(&tls_def_exiting, __ATOMIC_ACQUIRE)) return;
+    free(p);
+}
+static void tls_def_exit(void) {
+    __atomic_store_n(&tls_def_exiting, 1, __ATOMIC_RELEASE);
+    DWORD idx = __atomic_exchange_n(&tls_def_fls, FLS_OUT_OF_INDEXES, __ATOMIC_ACQ_REL);
+    if (idx != FLS_OUT_OF_INDEXES) FlsFree(idx);
+}
+static void tls_def_init(void) {
+    atexit(tls_def_exit);
+    __atomic_store_n(&tls_def_fls, FlsAlloc(deflate_tls_free), __ATOMIC_RELEASE);
+}
 #elif defined(__APPLE__)
 extern void _tlv_atexit(void (*fn)(void*), void* arg);
 static void deflate_tls_free(void* p) { free(p); }
 static void tls_def_init(void) {}
 #else
+static int tls_def_exiting;
 static pthread_key_t tls_def_key;
-static void deflate_tls_free(void* p) { free(p); }
-static void tls_def_init(void) { pthread_key_create(&tls_def_key, deflate_tls_free); }
+static int tls_def_key_ready;
+static void deflate_tls_free(void* p) {
+    if (!p || __atomic_load_n(&tls_def_exiting, __ATOMIC_ACQUIRE)) return;
+    free(p);
+}
+static void tls_def_exit(void) {
+    __atomic_store_n(&tls_def_exiting, 1, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&tls_def_key_ready, 0, __ATOMIC_ACQ_REL)) pthread_key_delete(tls_def_key);
+}
+static void tls_def_init(void) {
+    atexit(tls_def_exit);
+    if (pthread_key_create(&tls_def_key, deflate_tls_free) == 0) {
+        __atomic_store_n(&tls_def_key_ready, 1, __ATOMIC_RELEASE);
+    }
+}
 #endif
 
 static deflate_tls* deflate_tls_get(void) {
@@ -1627,11 +1653,12 @@ static deflate_tls* deflate_tls_get(void) {
     tl->epoch = 1;
     tls_def = tl;
 #ifdef _WIN32
-    if (tls_def_fls != FLS_OUT_OF_INDEXES) FlsSetValue(tls_def_fls, tl);
+    DWORD idx = __atomic_load_n(&tls_def_fls, __ATOMIC_ACQUIRE);
+    if (idx != FLS_OUT_OF_INDEXES) FlsSetValue(idx, tl);
 #elif defined(__APPLE__)
     _tlv_atexit(deflate_tls_free, tl);
 #else
-    pthread_setspecific(tls_def_key, tl);
+    if (__atomic_load_n(&tls_def_key_ready, __ATOMIC_ACQUIRE)) pthread_setspecific(tls_def_key, tl);
 #endif
     return tl;
 }

@@ -391,7 +391,7 @@ const Command kCommands[] = {
     {"help", "list the commands"},
 };
 
-const char* const kBuildOptions = "--release --cpu --target --lib --staticlib --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
+const char* const kBuildOptions = "--release --cpu --target --lib --staticlib --cdylib --plugin --safe-only --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
 const char* const kShells = "bash zsh fish powershell";
@@ -447,7 +447,7 @@ std::string zsh() {
     std::string commands;
     for (const Command& c : kCommands) commands += std::string("        '") + c.name + ":" + c.about + "'\n";
     std::string options;
-    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--lib[build a library]", "--staticlib[build a static library]", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
+    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--lib[build a library]", "--staticlib[build a static library]", "--cdylib[build a C-ABI shared library]", "--plugin[build a standalone C-ABI plugin]", "--safe-only[forbid unsafe and extern]", "--allow-unsafe[permit unsafe in a plugin build]", "--allow-unsafe-module[bless an SDK ABI glue module]:module:", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
                           "--verbose[print the clang commands]", "--no-line[leave #line directives out]", "--json[print errors as JSON]",
                           "--stdin[read the text from standard input]"}) {
         options += " '" + o + "'";
@@ -484,9 +484,10 @@ std::string fish() {
     const char* builds = "check build run test emit-c expand";
     out += std::string("complete -c calx -n '__fish_use_subcommand' -a '(__fish_complete_suffix .calx)'\n");
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -a '(__fish_complete_suffix .calx)'\n";
-    for (const char* o : {"release", "lib", "staticlib", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {
+    for (const char* o : {"release", "lib", "staticlib", "cdylib", "plugin", "safe-only", "allow-unsafe", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l " + o + "\n";
     }
+    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l allow-unsafe-module -r -d 'bless an SDK ABI glue module'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s o -r -F\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s l -r -d 'a C library to link'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s L -r -a '(__fish_complete_directories)' -d 'a folder of C libraries'\n";

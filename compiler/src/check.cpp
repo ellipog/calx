@@ -274,6 +274,8 @@ struct SharedCheck {
     bool defaults_ready = false;
     bool defer_bounds = false;
     std::unordered_map<std::tuple<Type*, Item*, Item*>, Type*, ProjKeyHash> projections;
+    CheckOptions check_opt;
+    std::atomic<bool> uses_unsafe{false};
 
     SharedCheck(CheckContext c, Program& p) : ctx(c), prog(p) {}
 };
@@ -415,10 +417,14 @@ public:
         n_err_ = ctx.names.intern("err");
     }
 
-    void run(const std::vector<Module*>& modules, bool need_main, bool library, bool c_library,
-             IncrementalCheck* incr = nullptr) {
+    void run(const std::vector<Module*>& modules, const CheckOptions& opt, IncrementalCheck* incr = nullptr) {
+        S_.check_opt = opt;
+        S_.uses_unsafe.store(false, std::memory_order_relaxed);
         S_.incr = incr;
         S_.incremental = incr && incr->incremental;
+        bool need_main = opt.need_main;
+        bool library = opt.library;
+        bool c_library = opt.c_library;
         bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto now = [] { return std::chrono::steady_clock::now(); };
         auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
@@ -955,15 +961,17 @@ public:
             std::fprintf(stderr, "  [check] collect: %.1f ms, decls: %.1f ms, fns: %.1f ms (%zu), inst: %.1f ms (%zu), post: %.1f ms, moves: %.1f ms\n",
                          t_collect, t_decls, t_fns, all_fns_.size(), t_inst, pending_fns_.size(), t_post, t_moves);
         }
+        prog_.uses_unsafe = S_.uses_unsafe.load(std::memory_order_relaxed);
         find_main(modules.back(), need_main && !library && !c_library);
         if (c_library) {
-            // CLX-334: a static library's code runs when its host calls what it exports to C.
+            // CLX-334, CLX-390, CLX-620: a C-ABI library's code runs when its host calls what it exports to C.
+            std::string kind = opt.c_library_kind ? opt.c_library_kind : "static library";
             if (prog_.main) {
-                error(prog_.main->name_span, "a static library has no `main`: its host calls the functions it exports with "
+                error(prog_.main->name_span, "a " + kind + " has no `main`: its host calls the functions it exports with "
                                              "`@export_c`");
             } else if (prog_.c_exports.empty()) {
                 error(Span{modules.back()->file, 0, 0},
-                      "a static library exports at least one function to C: mark it `@export_c`");
+                      "a " + kind + " exports at least one function to C: mark it `@export_c`");
             }
         }
         if (library) {
@@ -1298,6 +1306,44 @@ private:
             s += text(m->name.parts[i]);
         }
         return s;
+    }
+
+    bool is_std_module(const Module* m) const {
+        if (!m) return false;
+        if (m->builtin) return true;
+        return !m->name.parts.empty() && text(m->name.parts[0]) == "std";
+    }
+
+    bool module_allows_unsafe(const Module* m) const {
+        if (!m) return false;
+        if (is_std_module(m)) return true;
+        if (S_.check_opt.allow_unsafe_modules.empty()) return false;
+        std::string name = module_name(m);
+        for (const std::string& allowed : S_.check_opt.allow_unsafe_modules) {
+            if (name == allowed) return true;
+            if (name.size() > allowed.size() && name.compare(0, allowed.size(), allowed) == 0 && name[allowed.size()] == '.') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // CLX-620: tracks use of `unsafe`, `extern`, or raw pointers outside `std` and blessed SDK
+    // glue modules, and rejects them when `--safe-only` is active. Returns false if rejected.
+    bool note_unsafe_use(Span sp, const std::string& what) {
+        const Module* m = scope_ ? scope_->module : nullptr;
+        if (module_allows_unsafe(m)) return true;
+        S_.uses_unsafe.store(true, std::memory_order_relaxed);
+        if (S_.check_opt.safe_only) {
+            if (safe_only_suppress_ > 0) return false;
+            std::string mod = m ? module_name(m) : std::string();
+            std::string hint = mod.empty()
+                ? "; pass `--allow-unsafe` for a trusted plugin"
+                : "; pass `--allow-unsafe` for a trusted plugin, or `--allow-unsafe-module " + mod + "` if this module is SDK ABI glue";
+            error(sp, what + " isn't allowed in `--safe-only` builds" + hint);
+            return false;
+        }
+        return true;
     }
 
     // Whether code in the module being worked on can see `it`: it's `pub`, or it's here.
@@ -2078,7 +2124,9 @@ private:
                     }
                     aliases_.push_back(it);
                     break;
-                case ItemKind::extern_block:
+                case ItemKind::extern_block: {
+                    bool rejected = !note_unsafe_use(it->span, "`extern`");
+                    if (rejected) safe_only_suppress_++;
                     for (Item* member : it->members) {
                         if (member->kind != ItemKind::fn) {
                             error(member->span, "an `extern` block holds only C functions");
@@ -2086,7 +2134,9 @@ private:
                         }
                         collect_extern(member);
                     }
+                    if (rejected) safe_only_suppress_--;
                     break;
+                }
                 case ItemKind::attribute_block: not_yet(it->span, "attribute blocks"); break;
             }
         }
@@ -2436,6 +2486,7 @@ private:
             error(impl->span, name_of(t) + " is already vouched for as `Send`");
             return true;
         }
+        note_unsafe_use(impl->span, "`unsafe impl`");
         t->item->send_vouched = true;
         use_item(t->item);
         return true;
@@ -4576,6 +4627,7 @@ private:
 
     // `extern "C" fn`: a function written in C, called by its C name.
     void collect_extern(Item* it) {
+        if (!note_unsafe_use(it->span, "`extern`")) it->used = true;
         if (it->abi != "C") error(it->span, "the only foreign ABI is \"C\"");
         if (!it->generics.empty()) error(it->generics[0].span, "a C function can't be generic");
         if (it->body) error(it->name_span, "an `extern` function is written in C, so it has no body");
@@ -5125,6 +5177,9 @@ private:
                 }
                 // D122: a plain function as a value. Its parameters are written as a function's are,
                 // with their modes, and pointers go only to and from an `unsafe fn`.
+                bool fn_rejected = (t->c_abi || t->is_unsafe) &&
+                                   !note_unsafe_use(t->span, t->c_abi ? "an `extern \"C\" fn` type" : "an `unsafe fn` type");
+                if (fn_rejected) safe_only_suppress_++;
                 std::vector<Type*> params;
                 std::vector<std::uint8_t> modes;
                 bool bad = false;
@@ -5139,6 +5194,7 @@ private:
                     modes.push_back(static_cast<std::uint8_t>(t->modes[i]));
                 }
                 Type* result = t->inner ? resolve_type(t->inner, t->is_unsafe) : T.unit;
+                if (fn_rejected) safe_only_suppress_--;
                 if (t->inner && result->kind == TypeKind::unit) {
                     error(t->inner->span, "leave out `-> ()`: a function without `->` returns nothing");
                 }
@@ -5183,12 +5239,15 @@ private:
                 return T.fn_of(params, modes, result, t->is_unsafe, t->c_abi);
             }
             case TypeExprKind::pointer: {
-                if (!pointer_ok) {
+                bool ptr_rejected = !note_unsafe_use(t->span, "a raw pointer type");
+                if (!pointer_ok && !ptr_rejected) {
                     error(t->span, "a pointer can only be the type of a variable in `unsafe` code, a struct's field, or a "
                                    "parameter or result of a C function, an `unsafe fn` or an `@export_c` function");
                     return T.error;
                 }
+                if (ptr_rejected) safe_only_suppress_++;
                 Type* inner = resolve_type(t->inner, true);
+                if (ptr_rejected) safe_only_suppress_--;
                 if (is_bad(inner)) return T.error;
                 if (inner->kind == TypeKind::unit || inner->kind == TypeKind::never) {
                     error(t->inner->span, "a pointer can't point to " + name_of(inner) + "; point to a `u8`");
@@ -5377,6 +5436,16 @@ private:
         if (f->checked_signature) return;
         f->checked_signature = true;
         InModule in(*this, f);
+        bool sig_suppress = false;
+        if (!f->origin) {
+            if (f->is_extern) {
+                sig_suppress = S_.check_opt.safe_only && !module_allows_unsafe(scope_->module);
+            } else if (f->is_unsafe) {
+                sig_suppress = !note_unsafe_use(f->name_span, "`unsafe fn`");
+                if (sig_suppress) f->used = true;
+            }
+        }
+        if (sig_suppress) safe_only_suppress_++;
         Type* saved_impl = current_impl_type_;
         std::size_t mark = push_env(f);
         current_impl_type_ = f->impl_type;
@@ -5431,6 +5500,7 @@ private:
         if (f->error) f->result_type = fails_with(f, f->result_type);
         pop_env(mark);
         current_impl_type_ = saved_impl;
+        if (sig_suppress) safe_only_suppress_--;
     }
 
     // `-> never`: a function that never returns, as `panic` doesn't (CLX-153). Calls to it have
@@ -7246,6 +7316,14 @@ private:
     Type* check_unsafe(Expr* e, Type* expected, bool stmt) {
         Span kw{e->span.file, e->span.begin, e->span.begin + 6};
         BlockUse use = stmt ? BlockUse::stmt : BlockUse::value;
+        if (!note_unsafe_use(kw, "`unsafe`")) {
+            safe_only_suppress_++;
+            unsafe_depth_++;
+            Type* t = check_block(e->block, expected, use);
+            unsafe_depth_--;
+            safe_only_suppress_--;
+            return t;
+        }
         if (std::uint8_t iso = in_isolate()) {
             if (iso == 4) {
                 error(kw, "a plugin's call can't use `unsafe`, whose pointers could keep memory its heap frees, or change "
@@ -15019,6 +15097,7 @@ private:
     std::unordered_map<std::string_view, Item*>& export_c_names_;  // `@export_c` functions by the name C calls (CLX-333)
     int unsafe_depth_ = 0;
     bool unsafe_used_ = false;  // the `unsafe` block being checked has done something unsafe
+    int safe_only_suppress_ = 0;
     std::unordered_map<Item*, bool>& checking_consts_;
     Item* current_item_ = nullptr;
     Type* current_impl_type_ = nullptr;
@@ -15083,11 +15162,11 @@ private:
 
 }  // namespace
 
-void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main, bool library,
-                   bool c_library, IncrementalCheck* incr) {
+void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, const CheckOptions& options,
+                   IncrementalCheck* incr) {
     SharedCheck shared(ctx, program);
     Checker c(shared, ctx, true);
-    c.run(modules, need_main, library, c_library, incr);
+    c.run(modules, options, incr);
 }
 
 LinkedLibraries linked_libraries(const Program& program, std::string_view os) {

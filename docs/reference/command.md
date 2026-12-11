@@ -16,6 +16,8 @@ calx build --release hello.calx
 calx build --release --cpu x86-64-v2 hello.calx   # for a processor without AVX2
 calx build --lib plugin.calx   # build a library, which a program opens while it runs
 calx build --staticlib core.calx  # build a static library, which a C, C++, Rust or Swift program links
+calx build --cdylib core.calx     # build a C-ABI shared library (.so, .dll + .lib, .dylib) and header
+calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only by default) with metadata
 calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone, from a Mac
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
@@ -49,7 +51,12 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `-L FOLDER` | Look for C libraries in FOLDER too. `calx run`, `calx test` and `calx eval` start the program so it finds them there as well. `-LFOLDER` is the same |
 | `--lib` | Build or check a [library](libraries.md): a `.dll` or `.so` with the functions marked `@export`, which a program opens while it runs. `calx run` doesn't take it |
 | `--staticlib` | Build or check a [static library](embedding.md): a `.lib` on Windows or a `.a` elsewhere, with the runtime and the functions marked `@export_c`, which a program in another language links, and a C header for them beside it. Only `build`, `check` and `emit-c` take it |
-| `--fuel` | Count a tick at the end of each pass of a loop and the start of each function, so a [plugin's call](../std/plugin.md#fuel) stops when its budget runs out, and check the stack inside one. A build without it counts nothing. `--lib` doesn't take it yet |
+| `--cdylib` | Build or check a [C-ABI shared library](embedding.md#shared-libraries-cdylib): a `.so` on Linux, `.dll` and `.lib` import library on Windows, or `.dylib` on macOS, with its own runtime, `@export_c` exports and a C header beside it. Only `build`, `check` and `emit-c` take it |
+| `--plugin` | Build or check a [standalone C-ABI plugin](embedding.md#standalone-plugins-plugin) on top of `--cdylib`: enforces `--safe-only` by default and exports `calx_plugin_info` metadata (`abi_version`, `trusted_required`, `calx_version`, symbol table). Only `build`, `check` and `emit-c` take it |
+| `--safe-only` | Forbid `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern`, raw pointer types and `extern "C" fn` / `unsafe fn` types outside `std` and blessed SDK glue modules |
+| `--allow-unsafe` | Permit `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true` into `calx_plugin_info` when non-`std`, non-blessed code uses them |
+| `--allow-unsafe-module MOD` | Bless module `MOD` (or any submodule `MOD.*`) as SDK ABI glue allowed to use `unsafe` and `extern` under `--safe-only`. Repeatable; `--allow-unsafe-module=MOD` is the same. A package's `calx.toml` can list the same under `[package]` as `allow_unsafe_modules = [...]` |
+| `--fuel` | Count a tick at the end of each pass of a loop and the start of each function, so a [plugin's call](../std/plugin.md#fuel) stops when its budget runs out, and check the stack inside one. A build without it counts nothing. The library modes don't take it yet |
 | `--xcframework` | Build a static library for an iPhone and one for the iOS simulator, and put them in an [XCFramework](embedding.md#ios-and-swift) with the header and a module map, for an Xcode project or a Swift package to link. It takes a Mac with Xcode, and `build` and `check` take it |
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |

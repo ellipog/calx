@@ -16,7 +16,7 @@ Everything in the [reference](README.md#reference) and the [standard library](RE
 - The types: integers and floats with defined results on every platform, structs, enums, tuples, optionals, error values, generics, and interfaces, with operators, indexing, associated types, and `dyn` values of any type that has one.
 - Memory safety without a garbage collector: ownership, views, arenas, `Box<T>` and `Shared<T>`, with `unsafe` code and C functions for what the checker can't see.
 - `parallel for` over ranges, lists, slot maps and maps, on the main pool or one the program makes, whose capture check gives the same result with any number of threads, and messages between actors, delivered in a fixed order.
-- Modules, libraries that a program opens while it runs, and attributes that libraries write in Calx, which generate code while the program compiles.
+- Modules, libraries that a program opens while it runs, C-ABI static and shared libraries (`--staticlib`, `--cdylib`), standalone plugins (`--plugin` with `--safe-only` enforcement and `calx_plugin_info` metadata), and attributes that libraries write in Calx, which generate code while the program compiles.
 - Lists, deques, priority queues, maps and sets, the [Java-compatible](README.md#java-compatibility) hash tables, and slot maps, whose handles say when a value is gone instead of reading freed memory.
 - Standard library modules for input and output, files, the network, threads, time, math, hashing, compression and the terminal.
 - The `calx` command, with cached builds that redo only what changed, and the [VS Code extension](reference/editors.md).

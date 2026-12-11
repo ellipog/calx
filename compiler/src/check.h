@@ -62,6 +62,8 @@ struct Program {
         std::string_view os;     // "" for every system
     };
     std::vector<Link> links;
+    // CLX-620: true if any non-`std`, non-blessed module used `unsafe`, `extern`, or raw pointer types.
+    bool uses_unsafe = false;
 };
 
 // CLX-331: the libraries and frameworks a program's `@link`s name for `os`, in the order the
@@ -84,10 +86,29 @@ struct IncrementalCheck {
     std::unordered_map<std::string, std::vector<std::string>> fn_used_refs;
 };
 
+// Checking rules for the program kind and safety policy.
+struct CheckOptions {
+    bool need_main = true;
+    bool library = false;         // `--lib`: Calx library (`@export`)
+    bool c_library = false;       // `--staticlib`, `--cdylib`, `--plugin`: C-ABI library (`@export_c`)
+    const char* c_library_kind = "static library";  // for diagnostics: "static library", "shared library", or "plugin"
+    bool safe_only = false;       // `--safe-only` (default for `--plugin`): forbid `unsafe`/`extern` outside `std` and blessed modules
+    std::vector<std::string> allow_unsafe_modules;  // blessed SDK ABI glue module names or prefixes
+};
+
 // Checks a program: its modules, from `load_program`, as one. With `need_main`, the main module
 // must have `fn main()`. A `library` has none, and exports at least one function (D123), as a
-// `c_library` does with `@export_c` (CLX-334). Errors go to `ctx.diags`.
-void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main,
-                   bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr);
+// `c_library` does with `@export_c` (CLX-334, CLX-390, CLX-620). Errors go to `ctx.diags`.
+void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, const CheckOptions& options,
+                   IncrementalCheck* incr = nullptr);
+
+inline void check_program(CheckContext ctx, const std::vector<Module*>& modules, Program& program, bool need_main,
+                          bool library = false, bool c_library = false, IncrementalCheck* incr = nullptr) {
+    CheckOptions opt;
+    opt.need_main = need_main;
+    opt.library = library;
+    opt.c_library = c_library;
+    check_program(ctx, modules, program, opt, incr);
+}
 
 }  // namespace calx

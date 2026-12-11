@@ -1140,12 +1140,8 @@ static void give_back(heap* h) {
 /* Set as the process exits: a thread that ends then gives nothing back. */
 static int exiting;
 
-static void note_exit(void) {
-    __atomic_store_n(&exiting, 1, __ATOMIC_RELEASE);
-}
-
 #ifdef _WIN32
-static DWORD fls_index;
+static DWORD fls_index = FLS_OUT_OF_INDEXES;
 /* As the process exits, Windows kills its other threads wherever they are, maybe holding a shared
  * list's lock, then runs this for the thread exiting it: giving back would take that lock and
  * spin forever. What it would give back goes with the process, so it gives back nothing once
@@ -1166,14 +1162,27 @@ static void NTAPI thread_ends(void* h) {
  * goes with the process, as on Linux, where it doesn't run at all. */
 extern void _tlv_atexit(void (*fn)(void*), void* arg);
 static void thread_ends(void* h) {
-    if (h && !pthread_main_np()) give_back((heap*)h);
+    if (h && !pthread_main_np() && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) give_back((heap*)h);
 }
 #else
 static pthread_key_t key;
+static int key_ready;
 static void thread_ends(void* h) {
-    if (h) give_back((heap*)h);
+    if (!h || __atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) return;
+    give_back((heap*)h);
 }
 #endif
+
+static void note_exit(void) {
+    __atomic_store_n(&exiting, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    DWORD idx = __atomic_exchange_n(&fls_index, FLS_OUT_OF_INDEXES, __ATOMIC_ACQ_REL);
+    if (idx != FLS_OUT_OF_INDEXES) FlsFree(idx);
+#elif !defined(__APPLE__)
+    if (__atomic_exchange_n(&key_ready, 0, __ATOMIC_ACQ_REL)) pthread_key_delete(key);
+#endif
+}
+
 static int ready_lock, ready;
 
 static void know(heap* h) {
@@ -1185,20 +1194,23 @@ static void know(heap* h) {
 #ifdef _WIN32
             HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
             if (ntdll) shutting_down = (shutdown_check)(void*)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
-            fls_index = FlsAlloc(thread_ends);
+            __atomic_store_n(&fls_index, FlsAlloc(thread_ends), __ATOMIC_RELEASE);
 #elif !defined(__APPLE__)
-            pthread_key_create(&key, thread_ends);
+            if (pthread_key_create(&key, thread_ends) == 0) {
+                __atomic_store_n(&key_ready, 1, __ATOMIC_RELEASE);
+            }
 #endif
             __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
         }
         unlock(&ready_lock);
     }
 #ifdef _WIN32
-    if (fls_index != FLS_OUT_OF_INDEXES) FlsSetValue(fls_index, h);
+    DWORD idx = __atomic_load_n(&fls_index, __ATOMIC_ACQUIRE);
+    if (idx != FLS_OUT_OF_INDEXES) FlsSetValue(idx, h);
 #elif defined(__APPLE__)
     _tlv_atexit(thread_ends, h);
 #else
-    pthread_setspecific(key, h);
+    if (__atomic_load_n(&key_ready, __ATOMIC_ACQUIRE)) pthread_setspecific(key, h);
 #endif
 }
 

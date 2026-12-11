@@ -45,7 +45,24 @@ fn main() {
 }
 ```
 
-Which modules may use `unsafe` and `extern` isn't enforced yet. The rule, that only a program's own code and the plugins it trusts may, comes with plugin loading (D15, D23).
+## Safe-only builds (`--safe-only`)
+
+`--safe-only` forbids `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern` declarations, raw pointer types (`*T`, `*const T`) and `extern "C" fn` / `unsafe fn` types outside `std` and explicitly blessed SDK ABI glue modules (CLX-620). Standalone plugin builds (`calx build --plugin`) enforce `--safe-only` by default (D15, D23).
+
+```calx
+// kind: safe-only
+extern "C" fn abs(x: i32) -> i32    // error: `extern` isn't allowed in `--safe-only` builds
+
+fn main() {
+    let xs: List<i32> = [1, 2, 3]
+    let n = unsafe { xs.as_ptr().read() }    // error: `unsafe` isn't allowed in `--safe-only` builds
+    println("{n}")
+}
+```
+
+- `std` modules are always allowed to use `unsafe` internally behind their safe APIs.
+- SDK ABI glue modules can be blessed with `--allow-unsafe-module MOD` (matching `MOD` and `MOD.*`) or in the main package's `calx.toml` with `allow_unsafe_modules = ["sdk.abi"]` under `[package]`.
+- A trusted plugin can opt in with `calx build --plugin --allow-unsafe`, which stamps `trusted_required = true` into the binary's `calx_plugin_info` descriptor so a host can inspect the binary before initializing it ([standalone plugins](embedding.md#standalone-plugins-plugin)).
 
 ## `unsafe` functions
 

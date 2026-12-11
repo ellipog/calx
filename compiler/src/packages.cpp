@@ -155,6 +155,7 @@ struct Manifest {
     std::uint32_t file = 0;
     std::string name, version;
     std::string description, company, copyright;  // optional, for a Windows program's version resource
+    std::vector<std::string> allow_unsafe_modules;  // optional, blessed SDK ABI glue modules (CLX-620)
     Span name_at;
     std::vector<DepSpec> deps;
     CBuild c;
@@ -474,6 +475,7 @@ public:
         p.description = main.m.description;
         p.company = main.m.company;
         p.copyright = main.m.copyright;
+        p.allow_unsafe_modules = main.m.allow_unsafe_modules;
         p.c = main.m.c;
         p.c_os = main.m.c_os;
         p.dir = display(dir);
@@ -567,9 +569,23 @@ private:
                 } else {
                     (k == "description" ? m.description : k == "company" ? m.company : m.copyright) = v.string;
                 }
+            } else if (k == "allow_unsafe_modules") {
+                // CLX-620: SDK ABI glue modules blessed to use `unsafe` / `extern` under `--safe-only`.
+                if (v.kind != toml::Kind::array) {
+                    diags_.error(span(id, v), std::string("`allow_unsafe_modules` is a list of module names, as `allow_unsafe_modules = [\"sdk.abi\"]`, not ") +
+                                                  toml::kind_name(v.kind));
+                } else {
+                    for (const toml::Value& x : v.items) {
+                        if (x.kind != toml::Kind::string || x.string.empty()) {
+                            diags_.error(span(id, x), "`allow_unsafe_modules` holds non-empty module names, in quotes");
+                        } else {
+                            m.allow_unsafe_modules.push_back(x.string);
+                        }
+                    }
+                }
             } else {
                 diags_.error(key_span(id, v), "[package] has no " + q(k) +
-                                                  "; it has `name` and `version`, and may have `description`, `company` and `copyright`");
+                                                  "; it has `name` and `version`, and may have `description`, `company`, `copyright` and `allow_unsafe_modules`");
             }
         }
         Span header = package->end > package->begin ? span(id, *package) : top;
