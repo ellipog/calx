@@ -109,6 +109,8 @@ fn main() {
     _ = unsafe { Thread.spawn(Job { ctx: c }) }    // error: isn't `Send`
     let f: extern "C" fn(i32) -> i32 = callback
     _ = f(1)                                  // error: calling it needs `unsafe`
+    _ = f.addr()                              // error: taking a C function's address needs `unsafe`
+    _ = plain.addr()                          // error: has no method `addr`
     let g: extern "C" fn(i32) -> i32 = plain  // error: `plain` is a Calx function
     let h: extern "C" fn(i32) -> i32 = |x| x  // error: a closure can't be
     let a: extern "C" fn(i32) -> i32 = abs
@@ -119,6 +121,9 @@ fn main() {
     _ = id
     _ = Window { id: 3 }.id + Plain { id: 4 }.id
     unsafe {
+        _ = f.addr(1)                         // error: `addr` takes no arguments
+        _ = f.addr<u8>()                      // error: `addr` isn't generic
+        _ = f.read()                          // error: has no method `read`
         _ = c.p.to_fn<fn(i32) -> i32>()       // error: `to_fn` makes a C function's address
         _ = c.p.to_box()                      // error: `to_box` takes back what `into_ptr` gave
         _ = c.p.cast()                        // error: `cast` takes one generic argument

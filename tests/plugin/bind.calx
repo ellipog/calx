@@ -333,9 +333,12 @@ import std.panic.{pop_context, push_context}
 extern "C" fn cx_ph_mine(p: *const u8) -> i32
 
 @export_c
-fn deliver(cb: extern "C" fn(i64, *const u8, usize) -> i32, addr: i64) -> i32 {
+fn deliver(table: *const usize, addr: i64) -> i32 {
     let message = String("hello from plugin")
-    return unsafe { cb(addr, message.as_ptr(), message.len()) }
+    unsafe {
+        let cb = table.add(1).cast<extern "C" fn(i64, *const u8, usize) -> i32>().read()
+        return cb(addr, message.as_ptr(), message.len())
+    }
 }
 
 @export_c
@@ -433,8 +436,8 @@ fn retain(addr: i64, data: *const u8, len: usize) -> i32 {
     }
 }
 
-fn send(f: extern "C" fn(extern "C" fn(i64, *const u8, usize) -> i32, i64) -> i32, addr: i64) -> i32 {
-    return unsafe { f(retain, addr) }
+fn send(f: extern "C" fn(*const usize, i64) -> i32, table: List<usize>, addr: i64) -> i32 {
+    return unsafe { f(table.as_ptr(), addr) }
 }
 
 @export_c
@@ -604,10 +607,12 @@ fn inside(lib: CLibrary, cb_path: String) {
     let cb_boom = find(cb_lib, "cb_boom")
     unsafe { cb_init() }
     unsafe {
-        let deliver = cb_lib.symbol("deliver").to_fn<extern "C" fn(extern "C" fn(i64, *const u8, usize) -> i32, i64) -> i32>()
+        let deliver = cb_lib.symbol("deliver").to_fn<extern "C" fn(*const usize, i64) -> i32>()
+        let cb: extern "C" fn(i64, *const u8, usize) -> i32 = retain
+        let table: List<usize> = [1, cb.addr()]
         let ptr = Box(Log { bytes: [] }).into_ptr()
         let addr = i64.wrap(ptr.addr())
-        let result = h.run(|| send(deliver, addr), fuel: 100)!
+        let result = h.run(|| send(deliver, table, addr), fuel: 100)!
         if result == 0 {
             let log = ptr.to_box()
             let text = String.from_utf8(log.value.bytes.copy())!
@@ -617,7 +622,7 @@ fn inside(lib: CLibrary, cb_path: String) {
         }
     }
     let metered = unsafe { cb_lib.symbol("metered").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
-    let target = unsafe { i64.wrap(cb_lib.symbol("in_heap").addr()) }
+    let target = unsafe { i64.wrap(find(cb_lib, "in_heap").addr()) }
     let (value, remaining) = h.run(|| {
         let v = call_cb(metered, reenter, target)
         (v, left())

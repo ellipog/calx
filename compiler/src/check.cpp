@@ -11241,6 +11241,15 @@ private:
             if (recv->kind == TypeKind::dyn && callee->member != n_copy_) return dyn_call(e, recv, expected);
             // `p.cast<T>()` and `p.to_fn<F>()` (CLX-332, CLX-333).
             if (recv->kind == TypeKind::pointer && callee->member != n_copy_) return pointer_method(e, recv);
+            if (recv->kind == TypeKind::fn_ && recv->c_abi && text(callee->member) == "addr" && !e->only_interface) {
+                if (unsafe_depth_ == 0) {
+                    error(callee->span, "taking a C function's address needs `unsafe`; write `unsafe { f.addr() }`");
+                    check_args(e);
+                    return T.error;
+                }
+                unsafe_used_ = true;
+                return pointer_method(e, recv);
+            }
             if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
                 error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
@@ -14366,8 +14375,7 @@ private:
         return T.optional_of(r);
     }
 
-    // The methods of `*T` and `*const T`, which only `unsafe` code can call, since the receiver
-    // is a pointer.
+    // Pointer methods, including `addr` on an `extern "C" fn`. The caller checks `unsafe`.
     Type* pointer_method(Expr* e, Type* recv) {
         std::string_view m = text(e->callee->member);
         e->call = CallKind::builtin_method;

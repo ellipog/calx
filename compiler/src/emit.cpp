@@ -8841,6 +8841,7 @@ $dropall    m->len = 0;
                 default: return "0";
             }
         }
+        if (e->bmethod == BMethod::ptr_addr) return "((cx_usize)" + expr(recv) + ")";
         if (t->kind == TypeKind::pointer) {
             std::string pt = ctype(t);
             switch (e->bmethod) {
@@ -8856,7 +8857,6 @@ $dropall    m->len = 0;
                            "; " + p + " + " + n + "; })";
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
-                case BMethod::ptr_addr: return "((cx_usize)" + expr(recv) + ")";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.
                 case BMethod::ptr_to_box: return "((" + ctype(e->type) + "){" + expr(recv) + ", 1, 1})";
                 case BMethod::ptr_cast: case BMethod::ptr_to_fn: return "((" + ctype(e->type) + ")(void*)" + expr(recv) + ")";

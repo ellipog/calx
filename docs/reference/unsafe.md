@@ -240,6 +240,8 @@ A program that links a shared library finds it as it starts in the folders the s
 
 `extern "C" fn(params) -> T` is the type of a C function's address, C's `T (*)(params)` (CLX-333). Its parameters and result are C types, as a C function's are. A value of it is a C function, which a C function takes to call back, such as `qsort`'s comparison; an [`@export_c`](#calling-calx-from-c) function, which C can call; or an address C gave, with `p.to_fn<F>()`. Calling one is calling C, so it needs `unsafe`.
 
+For an `extern "C" fn` value `f`, `unsafe { f.addr() }` gives its address as a `usize` (CLX-632). For an `@export_c` function this is the C entry point, not the Calx function. An ordinary Calx `fn` has no `addr`. Keep the library loaded while using an address from it, and call through exactly the original signature.
+
 ```calx
 extern "C" {
     fn qsort(base: *u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32)
