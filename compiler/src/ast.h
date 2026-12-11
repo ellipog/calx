@@ -569,11 +569,11 @@ struct Item {
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
     // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`
-    // (4), `enter_mut` (5), `enter_copy` (6) or `enter_read` (7), and their instances, whose bodies
+    // (4), `enter_mut` (5), `enter_copy` (6), `enter_read` (7) or `enter_slots` (8), whose bodies
     // the emitter writes: the function runs under a catch (CLX-535), or as a plugin's call, in its
     // heap (CLX-74).
     std::uint8_t isolate = 0;
-    // std.plugin's `Heap.run`, `Instance.start`, `Instance.call` and `Instance.read`: a closure
+    // std.plugin's `Heap.run`, `Slots.start/run` and `Instance.start/call/read`: a closure
     // given to one is checked as one given to a plugin's call, and the types a call gives it are
     // checked for what a plugin can keep or give back (CLX-74).
     bool plugin_entry = false;

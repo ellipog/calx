@@ -434,6 +434,7 @@ typedef struct calx_host {
     void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);
     bool (*take_panic)(const calx_host_panic* panic);
     void (*raise)(void);
+    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);
 } calx_host;
 ```
 
@@ -441,7 +442,7 @@ typedef struct calx_host {
 - With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. Without it, they're never called, and can be NULL.
 - With `catching` set (and both `take_panic` and `raise` non-NULL), a panic in the call comes back to the call's start, where the plugin's state is put back, and goes to `take_panic`, a `calx_host_panic` with its message, location, trace and context, valid during the call. When `take_panic` gives true, the plugin calls `raise`, which mustn't return: Calx's own jumps to the host's point with `longjmp`, past the plugin's C frame for the call, and the plugin goes on. When it gives false, or without `catching`, the call returns its `on_panic` value and the plugin stops, as an unbound one does.
 
-A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL. The test suite's [`tests/plugin/bind.calx`](../../tests/plugin/bind.calx) has such a host, and a Calx one.
+The optional `registration` function serves [integer handle slots](../std/plugin.md#registration-slots) for the instance the host is calling. When `struct_size` ends before this field or the function is NULL, `set` gives false and `get` gives none. A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL.
 
 ## How it's built
 

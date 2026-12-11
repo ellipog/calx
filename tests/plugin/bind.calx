@@ -186,6 +186,12 @@ fn main() {
 
 // file: fuel_plugin.calx
 import std.panic.{isolate, pop_context, push_context_values}
+import std.registration.{get, set}
+
+@export_c
+fn probe_slots() -> i64 {
+    return if set(0, 42) { get(0) ?? -2 } else { -1 }
+}
 
 /// The sum of 0 to `n` - 1, a tick a turn, and one for the call.
 @export_c
@@ -619,7 +625,11 @@ static void quiet_hook(void* ctx, const calx_panic* p) {
     (void)p;
 }
 
-static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL};
+static int64_t probe(uint32_t op, uint32_t index, int64_t value) {
+    return op == 2 ? 42 : 1;
+}
+
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, probe};
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -635,6 +645,15 @@ int main(int argc, char** argv) {
     const calx_panic* (*panicked)(void) = (const calx_panic* (*)(void))dl_sym(h, "calx_panicked");
     int64_t (*work_fn)(int64_t) = (int64_t (*)(int64_t))dl_sym(h, "work");
     int64_t (*spin_fn)(int64_t) = (int64_t (*)(int64_t))dl_sym(h, "spin");
+    int64_t (*slots)(void) = (int64_t (*)(void))dl_sym(h, "probe_slots");
+    calx_host legacy = host;
+    legacy.struct_size = offsetof(calx_host, registration);
+    if (d->bind(&legacy) != 1) return 12;
+    init();
+    budget = left = 1000;
+    if (slots() != -1 || shut() != 0) return 13;
+    legacy.struct_size--;
+    if (d->bind(&legacy) != -1) return 14;
     calx_host bad_ver = host;
     bad_ver.abi_version = 99;
     calx_host bad_null = host;
@@ -646,6 +665,8 @@ int main(int argc, char** argv) {
     init();
     int refused = !d->bind(&host);
     budget = left = 1000;
+    if (slots() != 42) return 15;
+    budget = left = 1000;
     int64_t w = work_fn(100);
     int64_t spent = budget - left;
     budget = left = 5000;
@@ -656,6 +677,7 @@ int main(int argc, char** argv) {
     printf(" shutdown=%d", shut());
     int unbind = d->bind(NULL);
     init();
+    if (slots() != -1) return 16;
     budget = left = 1000;
     int64_t uw = work_fn(100);
     int64_t uspent = budget - left;

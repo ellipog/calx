@@ -2,7 +2,7 @@
 // a `Shared` or an end of a queue, and what a plugin keeps or gives back can't hold memory or a
 // count outside its heap.
 
-import std.plugin.{Heap, Instance, Stop}
+import std.plugin.{Heap, Instance, Slots, Stop}
 
 extern "C" {
     fn cx_fuel_left() -> i64
@@ -81,6 +81,9 @@ fn wrap_nested<O, F: Fn() -> O>(h: Heap, f: F) -> O ! Stop {
 
 fn main() {
     let h = Heap.new()
+    _ = Slots.start(h, || unsafe { cx_fuel_left() > 0 })!    // error: a plugin's call can't use `unsafe`
+    let slots = Slots.start(h, || true)!!
+    _ = slots.run(h, sender)!    // error: `run` can't be given `Sender<i32>`
     _ = h.run(|| unsafe { cx_fuel_left() })!    // error: a plugin's call can't use `unsafe`
     _ = h.run(shared)!    // error: `run` can't be given `Shared<List<String>>`
     _ = h.run(sender)!    // error: `run` can't be given `Sender<i32>`: what a plugin keeps

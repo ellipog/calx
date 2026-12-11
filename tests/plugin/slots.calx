@@ -1,0 +1,116 @@
+// The same bound exports serve two instances concurrently, then a replacement for the first.
+// plugin: callbacks.calx
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{args}
+import std.plugin.{Heap, Slots, Stop, bind, memory, registration}
+import std.pool.{Pool}
+
+type Callback = extern "C" fn(i64) -> i64
+
+fn invoke(f: Callback, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn exercise(load: Callback, read: Callback) {
+    let h = Heap.new()
+    assert(invoke(read, 0) == -1)
+    assert(invoke(load, 99) == 0)
+    if let err(Stop.OutOfFuel(_)) = Slots.start(h, || invoke(load, -4) == 1, fuel: 200) {
+        assert(invoke(read, 0) == -1)
+    } else {
+        panic("load budget was not enforced")
+    }
+    if let _ = Slots.start(h, || invoke(load, -2) == 1)! {
+        panic("published a rejected load")
+    }
+    if let err(Stop.Panicked(_)) = Slots.start(h, || invoke(load, -3) == 1) {
+        assert(invoke(read, 0) == -1)
+    } else {
+        panic("load panic was not caught")
+    }
+    let b = Slots.start(h, || invoke(load, 42) == 1)!!
+    {
+        let a = Slots.start(h, || invoke(load, 0) == 1)!!
+        let pool = Pool.new(4)
+        parallel(pool) for i in 0i64..128 {
+            let local = Heap.new()
+            assert(a.run(local, || invoke(read, i))! == i)
+            assert(b.run(local, || invoke(read, i))! == 42 + i)
+            assert(invoke(read, i) == -1)
+        }
+        pool.close()
+        assert(a.run(h, || invoke(load, 55))! == 0)
+        assert(a.run(h, || invoke(read, 1))! == 1)
+        if let err(Stop.Panicked(_)) = a.run(h, || invoke(read, -3)) {
+            assert(invoke(read, 0) == -1)
+        } else {
+            panic("callback panic was not caught")
+        }
+        assert(a.run(h, || invoke(read, 2))! == 2)
+    }
+    let fresh = Slots.start(h, || invoke(load, 77) == 1)!!
+    assert(fresh.run(h, || invoke(read, 1))! == 78)
+    assert(fresh.run(h, || "event {invoke(read, 1)}")! == "event 78")
+    assert(b.run(h, || invoke(read, 1))! == 43)
+    assert(h.used() == 0)
+    // The host adapter for a wasm engine uses the same scope, including nested calls.
+    let other = Heap.new()
+    assert(b.run(h, || {
+        assert(registration(0, 5, 1) == 0)
+        assert(other.run(|| registration(1, 0, 0))! == 0)
+        assert(fresh.run(other, || registration(2, 0, 0))! == 77)
+        registration(2, 0, 0)
+    })! == 42)
+    assert(registration(1, 0, 0) == 0)
+}
+
+fn main() {
+    let lib = unsafe { CLibrary.open(args()[0].copy())! }
+    unsafe { bind(lib)! }
+    let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let load = unsafe { lib.symbol("load_handles").to_fn<Callback>() }
+    let read = unsafe { lib.symbol("on_event").to_fn<Callback>() }
+    for _ in 0..2 {
+        unsafe { init() }
+        exercise(load, read)
+        assert(memory().1 == 0)
+        assert(unsafe { shutdown() } == 0)
+    }
+    println("ok")    // out: ok
+}
+
+// file: callbacks.calx
+import std.registration.{get, set}
+
+@export_c
+fn load_handles(id: i64) -> i64 {
+    if not set(0, id) {
+        return 0
+    }
+    assert(not set(0, 123))
+    assert(set(255, -9000000000))
+    assert(not set(256, 123))
+    assert((get(0) ?? -1) == id)
+    if id == -3 {
+        panic("bad load")
+    }
+    if id == -4 {
+        loop {}
+    }
+    return if id == -2 { 0 } else { 1 }
+}
+
+@export_c
+fn on_event(n: i64) -> i64 {
+    assert(not set(1, n))
+    if n == -3 {
+        panic("bad callback")
+    }
+    if let id = get(0) {
+        assert((get(255) ?? 0) == -9000000000)
+        return id + n
+    }
+    return -1
+}
