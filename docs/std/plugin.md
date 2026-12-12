@@ -51,6 +51,8 @@ fn main() {
 | `Heap.new(limit: usize = 0) -> Heap` | A heap that holds up to `limit` bytes, rounded up to a MiB, or 1 GiB, the most a heap can, for 0. Its memory is taken from the system as it's used. Panics when 1024 heaps are in use |
 | `h.run(f: F, fuel: i64 = -1) -> O ! Stop` | Runs `f` in the heap with `fuel` ticks and gives back a copy of what it gives, made outside the heap. The heap is reset after each call, so each one starts with it empty |
 | `h.used() -> usize`, `h.peak() -> usize`, `h.limit() -> usize` | The bytes its blocks hold now, the most they've held at once, and the bytes it can hold |
+| `Slots.start(heap: Heap, f: F, fuel: i64 = -1) -> Slots? ! Stop` | Runs a load function that returns `bool`. Only `true` publishes the [registration slots](#registration-slots) |
+| `slots.run(heap: Heap, f: F, fuel: i64 = -1) -> O ! Stop` | Like `heap.run`, with read-only access to the loaded instance's slots |
 | `Instance.start(init: F, limit: usize = 0, fuel: i64 = -1) -> Instance<S> ! Stop` | A plugin that keeps state `S`, made by `init` in a heap of its own, whose calls each get `fuel` ticks ([below](#instances)) |
 | `inst.call(input: I, f: fn(mut S, I) -> O) -> O ! Stop` | Runs `f` on the state and `input` in the instance's heap, and gives back a copy of what it gives |
 | `inst.read(input: I, f: fn(S, I) -> O) -> O ! Stop` | The same, for an `f` that only reads the state ([below](#reading-the-state)) |
@@ -297,6 +299,65 @@ The test suite builds `spin.calx` with `calx build --plugin` and passes its path
 - Outside the program's plugin calls and `isolate`, the library runs on its own heap, and a panic in it stops it until it's started again, as it would [unbound](../reference/embedding.md#panics). It still counts its ticks against the thread's fuel.
 - What the library does on threads of its own isn't part of any call. Inside a call it can't start one, as the program's code can't.
 - A host that isn't Calx can bind the library to a `calx_host` table of its own, [declared in the plugin's header](../reference/embedding.md#binding-a-plugin-to-its-host), to give its calls a budget.
+
+## Registration slots
+
+When a host assigns an integer handle at load time, an `@export_c` callback can read it later without a state parameter. The plugin imports `std.registration`, not `std.plugin`, so the same code builds with `--plugin` and `--target wasm32 --safe-only`.
+
+```calx
+// plugin: events.calx
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{args}
+import std.plugin.{Heap, Slots, bind}
+
+fn call(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn main() {
+    let lib = unsafe { CLibrary.open(args()[0].copy())! }
+    unsafe { bind(lib)! }
+    let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let load = unsafe { lib.symbol("load_event").to_fn<extern "C" fn(i64) -> i64>() }
+    let event = unsafe { lib.symbol("on_event").to_fn<extern "C" fn(i64) -> i64>() }
+    let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    unsafe { init() }
+    let heap = Heap.new()
+    if let slots = Slots.start(heap, || call(load, 42) == 1)! {
+        println("{slots.run(heap, || call(event, 42))!}")    // out: 1
+    }
+    assert(unsafe { shutdown() } == 0)
+}
+
+// file: events.calx
+import std.registration.{get, set}
+
+@export_c
+fn load_event(handle: i64) -> i64 {
+    return if set(0, handle) { 1 } else { 0 }
+}
+
+@export_c
+fn on_event(handle: i64) -> i64 {
+    if let registered = get(0) {
+        return if registered == handle { 1 } else { 0 }
+    }
+    return 0
+}
+```
+
+- `set(index: u32, value: i64) -> bool` accepts each index from 0 through 255 once during load. It returns false for duplicates, later writes, invalid indices and calls without a registration scope.
+- `get(index: u32) -> i64?` reads during load and callbacks. An unset or invalid index, or no current instance, gives `none`. Zero and negative handles are valid.
+- Call `Slots.start` once per logical instance, even for two loads of one library. A false result gives `none`. A panic or exhausted budget gives `Stop`. Neither publishes partial registrations.
+- Keep the returned `Slots` with the instance. Concurrent `slots.run` calls borrow it and each need a separate `Heap`. A callback panic resets its heap, not the slots. A nested `Heap.run` sees no slots. Returning or panicking restores the outer scope.
+- On unload, stop dispatching, wait for callbacks to finish and drop the instance's `Slots`. Start again with a fresh table on reload. The table belongs to the host, not the library or its `calx_shutdown`. It needs no filesystem or persistence permission.
+
+### Host adapters
+
+Native plugins use the optional [`calx_host.registration`](../reference/embedding.md#binding-a-plugin-to-its-host) callback through `bind`. A wasm32 module that uses slots imports `calx.registration(i32, i32, i64) -> i64`. A Calx host can forward it to `std.plugin.registration(op: u32, index: u32, value: i64) -> i64` on the calling thread inside `Slots.start` or `slots.run`.
+
+Other hosts implement the same operations: `0` sets a slot and returns 1 on success, `1` returns 1 if present, and `2` reads its value. Return 0 for all other cases. Check the index and load phase in the host, not just the guest. Only the load call may initialize slots. Discard them on rejection or trap. Give each concurrent wasm worker its own store with the same frozen table or a copy of it. Do not call one store concurrently.
 
 ## What it refuses
 

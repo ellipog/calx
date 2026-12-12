@@ -240,6 +240,11 @@ CX_FN(cx_usize, cx_plugin_heap_info, (cx_u64 heap, cx_u32 what));
 CX_FN(cx_usize, cx_plugin_memory, (cx_u32 what));
 CX_FN(cx_bool, cx_plugin_call, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg));
 CX_FN(cx_bool, cx_plugin_call_out, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset));
+/* As call_out with reset, borrowing 260 words (4 presence masks and 256 handles). During load
+ * the caller supplies fresh, zeroed, writable storage. Subsequent calls only read it. */
+CX_FN(cx_bool, cx_plugin_call_slots, (cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg,
+                                     const cx_i64* words, cx_bool loading));
+CX_FN(cx_i64, cx_registration, (cx_u32 op, cx_u32 index, cx_i64 value));
 /* Tick budgets (CLX-6). A build with `--fuel` counts a tick at each pass of a loop and each call
  * of a function, from this thread's `cx_fuel`, and panics at `<budget>` when it runs out, which a
  * plugin's call catches. `cx_fuel_set` gives this thread `fuel` ticks, or no limit for a negative

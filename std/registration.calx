@@ -1,0 +1,18 @@
+/// Integer handles assigned while the host loads this plugin instance.
+module std.registration
+
+@import_module("calx", "registration")
+extern "C" fn cx_registration(op: u32, index: u32, value: i64) -> i64
+
+/// Sets a slot once during load. Returns false outside load, for a duplicate or for an index past 255.
+pub fn set(index: u32, value: i64) -> bool {
+    return index < 256 and unsafe { cx_registration(0, index, value) != 0 }
+}
+
+/// Reads a handle during load or a callback, or none for an unset slot or no current instance.
+pub fn get(index: u32) -> i64? {
+    if index >= 256 or unsafe { cx_registration(1, index, 0) == 0 } {
+        return none
+    }
+    return some(unsafe { cx_registration(2, index, 0) })
+}

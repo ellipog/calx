@@ -5280,12 +5280,35 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
 
 cx_bool cx_isolate(void (*run)(void*), void* arg) { return (cx_bool)lib_run(CATCH_ISOLATE, NULL, run, arg); }
 
+/* The host owns the table. Borrow it only around run, never during copy-out or a nested call. */
+typedef struct {
+    const cx_i64* words;
+    cx_bool loading;
+} registration_scope;
+static _Thread_local registration_scope registration;
+
+static cx_i64 host_registration(cx_u32 op, cx_u32 index, cx_i64 value) {
+    const cx_i64* words = registration.words;
+    if (!words || index >= 256) return 0;
+    cx_u64 bit = (cx_u64)1 << (index % 64);
+    cx_bool present = ((cx_u64)words[index / 64] & bit) != 0;
+    if (op == 1) return present;
+    if (op == 2) return present ? words[4 + index] : 0;
+    if (op != 0 || !registration.loading || present) return 0;
+    /* Only Slots.start supplies a mutable, unpublished table. */
+    cx_i64* writable = (cx_i64*)words;
+    writable[4 + index] = value;
+    writable[index / 64] |= (cx_i64)bit;
+    return 1;
+}
+
 /* A plugin's call (CLX-74, CLX-6): `run(arg)` in `heap`, with a budget of `fuel` ticks, or the
  * thread's own when `fuel` is negative or more than it has left, so a call inside another's can't
  * outlast it. What the call spends comes off what the thread had. When `copy` is given and the
  * call returns, `copy(arg)` copies its result into the outer memory while `heap` is still held;
  * `reset` or a panic resets `heap` before releasing it. */
-cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset) {
+static cx_bool plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset,
+                           registration_scope scope) {
     if (!heap) cx_panic_text("<plugin>", "a plugin's call was given no heap");
     if (!cx_ph_enter(heap)) {
         cx_panic_text("<plugin>", "a plugin's heap can run one call at a time; this one is already running a call");
@@ -5301,7 +5324,10 @@ cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     cx_usize floor_was = cx_stack_floor, end = stack_end();
     if (end && end + CX_PLUGIN_STACK_ROOM > floor_was) cx_stack_floor = end + CX_PLUGIN_STACK_ROOM;
     cx_ph_cur = (void*)(uintptr_t)heap;
+    registration_scope previous = registration;
+    registration = scope;
     int ok = lib_run(CATCH_PLUGIN, NULL, run, arg);
+    registration = previous;
     cx_ph_cur = was;
     fmt_to = fmt_was;
     cx_stack_floor = floor_was;
@@ -5324,6 +5350,15 @@ cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     }
     cx_ph_leave(heap, !ok || reset);
     return (cx_bool)ok;
+}
+
+cx_bool cx_plugin_call_slots(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg,
+                             const cx_i64* words, cx_bool loading) {
+    return plugin_call(heap, fuel, run, copy, arg, 1, (registration_scope){words, loading});
+}
+
+cx_bool cx_plugin_call_out(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*copy)(void*), void* arg, cx_bool reset) {
+    return plugin_call(heap, fuel, run, copy, arg, reset, (registration_scope){0});
 }
 
 cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg) {
@@ -5406,6 +5441,7 @@ typedef struct {
     void* (*heap_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
     cx_bool (*take_panic)(const host_panic* panic);
     void (*raise)(void);
+    cx_i64 (*registration)(cx_u32 op, cx_u32 index, cx_i64 value);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -5493,7 +5529,7 @@ static CX_COLD void host_raise(void) {
 
 static const host_table host_rt = {HOST_ABI,    (cx_u32)sizeof(host_table), host_enter,      host_spend,
                                    cx_ph_lend,  cx_free,                    cx_ph_relend,    host_take_panic,
-                                   host_raise};
+                                   host_raise, host_registration};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -5552,7 +5588,8 @@ static void plug_abandon(void) {
  * the change halfway; -1 when the table is of a version, size or shape this library can't use. */
 cx_i32 cx_plugin_take_host(const void* host) {
     const host_table* h = (const host_table*)host;
-    if (h && (h->abi_version != HOST_ABI || h->struct_size < sizeof(host_table) || !h->enter || !h->spend)) return -1;
+    if (h && (h->abi_version != HOST_ABI || h->struct_size < __builtin_offsetof(host_table, registration) ||
+              !h->enter || !h->spend)) return -1;
     while (__atomic_exchange_n(&init_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
     int ok = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE) != 1;
     if (ok) {
@@ -5651,6 +5688,16 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     return 0;
 }
 #endif
+
+cx_i64 cx_registration(cx_u32 op, cx_u32 index, cx_i64 value) {
+#ifdef CX_PLUGIN
+    const host_table* h = __atomic_load_n(&plug_host, __ATOMIC_ACQUIRE);
+    if (!h || h->struct_size < sizeof(host_table) || !h->registration) return 0;
+    return h->registration(op, index, value);
+#else
+    return host_registration(op, index, value);
+#endif
+}
 
 /* Declared by std/panic.calx: the panic `isolate` last caught on this thread, by `part`, as the
  * hook's is (`cx_panic_got`): 0 its message, 1 where it was, 2 its trace, 3 the thread's name. Its

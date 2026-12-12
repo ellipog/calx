@@ -1169,15 +1169,15 @@ private:
         }
     }
 
-    // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy` and `enter_read`, whose
+    // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy`, `enter_read` and `enter_slots`, whose
     // instances the emitter runs as a plugin's call, in the heap they're given, `stop_of`, which
     // makes the error they give, and the methods that take what the program gives a plugin,
-    // `Heap.run`, `Instance.start`, `Instance.call` and `Instance.read`, whose types are checked
+    // `Heap.run`, `Slots.start`, `Slots.run`, `Instance.start`, `Instance.call` and `Instance.read`, checked
     // where they're called (`plugin_types_ok`).
     void find_plugin(Module* m) {
         Scope* scope = scopes_.at(m).get();
-        const char* names[] = {"enter", "enter_mut", "enter_copy", "enter_read"};
-        for (std::uint8_t k = 0; k < 4; k++) {
+        const char* names[] = {"enter", "enter_mut", "enter_copy", "enter_read", "enter_slots"};
+        for (std::uint8_t k = 0; k < std::size(names); k++) {
             auto it = scope->items.find(ctx_.names.intern(names[k]));
             if (it != scope->items.end() && it->second->kind == ItemKind::fn) it->second->isolate = k + 4;
         }
