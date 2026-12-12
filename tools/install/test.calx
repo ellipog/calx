@@ -109,6 +109,10 @@ fn cases(updater: String, dir: String) ! String {
     let none_out = try expect_fail("install script {GONE}", outs[5])
     try says(none_out, GONE)
     println("ok: CALX_VERSION={GONE} with the install script says there's none")
+    if os() == "windows" {
+        _ = try call(Command.new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/install/test-path.ps1", "{dir}/install-1/bin"]))
+        println("ok: Windows user PATH and calx discovery after install and reinstall")
+    }
 }
 
 fn expect_ok(what: String, out: Output) -> String ! String {
