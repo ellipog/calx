@@ -1,0 +1,65 @@
+// A temporary file failure isn't a clang failure (CLX-645).
+// mode: once
+import std.env.{args, os, variable}
+import std.fs.{list, remove_dir_all, rename, separator, temp_dir, write_text}
+import std.process.{Command, current_exe, exit}
+
+fn doctor(tmp: String, hide_output: bool = false) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    var cmd = Command.new(exe).arg("doctor").env("CALX_CC", current_exe())
+    cmd = cmd.env("CALX_TEST_HIDE_OUTPUT", if hide_output { tmp.copy() } else { String("") })
+    if os() == "windows" {
+        cmd = cmd.env("TMP", tmp.copy()).env("TEMP", tmp.copy())
+    } else {
+        cmd = cmd.env("TMPDIR", tmp.copy())
+    }
+    let result = cmd.output()!
+    assert(not result.status.success(), result.text())
+    return result.text()
+}
+
+fn main() {
+    if args().join(" ") == "--version" {
+        // On Unix the open output can be renamed before doctor reads it, even as root.
+        let tmp = variable("CALX_TEST_HIDE_OUTPUT") ?? String("")
+        if not tmp.is_empty() {
+            for name in list(tmp)! {
+                if name.starts_with("calx-doctor-") {
+                    rename("{tmp}/{name}/out.txt", "{tmp}/{name}/hidden.txt")!
+                }
+            }
+            println("clang version 23")
+            return
+        }
+        eprintln("test compiler failed")
+        exit(7)
+    }
+
+    // A regular file can't hold a scratch directory, even when running as root.
+    let dir = temp_dir()!
+    let blocked = "{dir}{separator()}file"
+    write_text(blocked, "not a directory")!
+    let failed = doctor(blocked)
+    assert(failed.contains("temporary directory"), failed)
+    assert(failed.contains(if os() == "windows" { "TMP" } else { "TMPDIR" }), failed)
+    assert(not failed.contains("doesn't run") and not failed.contains("update --toolchain"), failed)
+    assert(not failed.contains("test compiler failed"), failed)
+
+    // On Linux, also exercise a valid directory that rejects creation of the probe folder.
+    if os() == "linux" {
+        let denied = doctor("/proc/self")
+        assert(denied.contains("can't create temporary directory /proc/self/"), denied)
+        assert(not denied.contains("doesn't run"), denied)
+    }
+
+    let probe = doctor(dir)
+    assert(probe.contains("--version exited with status 7: test compiler failed"), probe)
+    if os() != "windows" {
+        let unreadable = doctor(dir, true)
+        assert(unreadable.contains("can't read temporary file") and unreadable.contains("out.txt"), unreadable)
+        assert(unreadable.contains("TMPDIR"), unreadable)
+        assert(not unreadable.contains("--version") and not unreadable.contains("build a program"), unreadable)
+    }
+    remove_dir_all(dir)!
+    println("ok")    // out: ok
+}
