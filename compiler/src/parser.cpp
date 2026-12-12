@@ -1691,7 +1691,17 @@ private:
                 }
                 case Tok::lbrace: {
                     // `Path { field: value }`: a struct literal, where one is allowed.
-                    if (no_struct_ || !is_path_expr(e)) return e;
+                    if (no_struct_) {
+                        // A bare name might start a statement or match arm, but `field:` can't.
+                        std::size_t i = 1;
+                        while (peek(i).kind == Tok::newline) i++;
+                        if (peek(i).kind == Tok::ident && peek(i + 1).kind == Tok::colon && is_path_expr(e)) {
+                            fail(peek().span, "`{` starts the block here; wrap the struct literal in parentheses "
+                                              "or bind it to a name first");
+                        }
+                        return e;
+                    }
+                    if (!is_path_expr(e)) return e;
                     e = struct_literal(e);
                     break;
                 }

@@ -1,0 +1,30 @@
+struct P {
+    x: i32
+}
+
+impl P {
+    fn get(self) -> i32? {
+        return some(self.x)
+    }
+}
+
+fn ready(p: P) -> bool {
+    return p.x > 0
+}
+
+fn main() {
+    if let v = (P { x: 1 }).get() {
+        println("{v}")    // out: 1
+    }
+    let p = P { x: 2 }
+    let enabled = ready(p)
+    if enabled {
+        println("{p.x}")    // out: 2
+    }
+    if ready(P { x: 3 }) {
+        println("nested")    // out: nested
+    }
+    match p {
+        P { x: n } => println("{n}")    // out: 2
+    }
+}

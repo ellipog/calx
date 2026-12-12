@@ -1,0 +1,36 @@
+// A field initializer distinguishes a literal from a block or match arm (CLX-630).
+struct P {
+    x: i32
+}
+
+impl P {
+    fn get(self) -> i32? {
+        return some(self.x)
+    }
+}
+
+fn main() {
+    if let v = P { x: 1 }.get() {    // error: `{` starts the block here; wrap the struct literal in parentheses or bind it to a name first
+        println("{v}")
+    }
+    if let err(e) = GlobalCtx { token: token }.event_subscribe(event) {    // error: wrap the struct literal in parentheses
+        println("{e}")
+    }
+    if flag { enabled: true }.enabled {    // error: wrap the struct literal in parentheses
+    }
+    while P { x: 1 }.x > 0 {    // error: wrap the struct literal in parentheses
+    }
+    while let v = P {    // error: wrap the struct literal in parentheses
+        x: 1
+    }.get() {
+        println("{v}")
+    }
+    match sdk.P { x: 1 }.get() {    // error: wrap the struct literal in parentheses
+        _ => 0
+    }
+    for v in Items { values: [1] }.values {    // error: wrap the struct literal in parentheses
+        println("{v}")
+    }
+    let p = P { x: 1 }
+    if ready() { x: 1 }    // error: expected the end of the line, found `:`
+}
