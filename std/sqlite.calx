@@ -38,7 +38,7 @@ extern "C" {
     fn cx_sqlite_clear(s: i64)
     fn cx_sqlite_column_count(s: i64) -> i32
     fn cx_sqlite_column_type(s: i64, col: i32) -> i32
-    fn cx_sqlite_column_bytes(s: i64, col: i32) -> usize
+    fn cx_sqlite_column_bytes(c: i64, s: i64, col: i32) -> i32
     fn cx_sqlite_column_int(s: i64, col: i32) -> i64
     fn cx_sqlite_column_real(s: i64, col: i32) -> f64
     fn cx_sqlite_column_text_len(s: i64, col: i32) -> usize
@@ -785,13 +785,18 @@ impl Statement {
     }
 
     /// The byte count of UTF-8 text or a blob, without copying it into Calx or decoding
-    /// it. Numbers and `NULL` give 0. Call before converting the cell.
+    /// it. Numbers and `NULL` give 0. Fails if SQLite runs out of memory converting
+    /// text to UTF-8. Call before converting the cell.
     @track_caller
-    pub fn column_bytes(self, col: usize) -> usize {
+    pub fn column_bytes(self, col: usize) -> usize ! SqliteError {
         let at = self.check(col)
         let kind = column_type(self.stmt, at)
         if kind == ColumnType.Text or kind == ColumnType.Blob {
-            return unsafe { cx_sqlite_column_bytes(self.stmt, at) }
+            let n = unsafe { cx_sqlite_column_bytes(self.conn, self.stmt, at) }
+            if n < 0 {
+                fail error(self.conn)
+            }
+            return usize.wrap(n)
         }
         return 0
     }

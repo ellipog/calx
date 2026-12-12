@@ -4,16 +4,16 @@ fn main() {
     let db = Database.open(":memory:")!
     let st = db.prepare("SELECT NULL, 42, 1.5, '', x'', char(233), CAST(x'4100FF42' AS TEXT), x'00FF', zeroblob(16777216)")!
     println("{st.step()!}")    // out: true
-    println("{st.column_type(0) == ColumnType.Null} {st.column_bytes(0)}")    // out: true 0
-    println("{st.column_type(1) == ColumnType.Int} {st.column_bytes(1)}")    // out: true 0
-    println("{st.column_type(2) == ColumnType.Real} {st.column_bytes(2)}")    // out: true 0
-    println("{st.column_type(3) == ColumnType.Text} {st.column_bytes(3)}")    // out: true 0
-    println("{st.column_type(4) == ColumnType.Blob} {st.column_bytes(4)}")    // out: true 0
-    println("{st.column_bytes(5)} {st.blob(5)}")    // out: 2 [195, 169]
-    println("{st.column_type(6) == ColumnType.Text} {st.column_bytes(6)} {st.blob(6)}")    // out: true 4 [65, 0, 255, 66]
-    println("{st.column_type(7) == ColumnType.Blob} {st.column_bytes(7)} {st.blob(7)}")    // out: true 2 [0, 255]
+    println("{st.column_type(0) == ColumnType.Null} {st.column_bytes(0)!}")    // out: true 0
+    println("{st.column_type(1) == ColumnType.Int} {st.column_bytes(1)!}")    // out: true 0
+    println("{st.column_type(2) == ColumnType.Real} {st.column_bytes(2)!}")    // out: true 0
+    println("{st.column_type(3) == ColumnType.Text} {st.column_bytes(3)!}")    // out: true 0
+    println("{st.column_type(4) == ColumnType.Blob} {st.column_bytes(4)!}")    // out: true 0
+    println("{st.column_bytes(5)!} {st.blob(5)}")    // out: 2 [195, 169]
+    println("{st.column_type(6) == ColumnType.Text} {st.column_bytes(6)!} {st.blob(6)}")    // out: true 4 [65, 0, 255, 66]
+    println("{st.column_type(7) == ColumnType.Blob} {st.column_bytes(7)!} {st.blob(7)}")    // out: true 2 [0, 255]
     // Reject the large cell without fetching it.
-    println("{st.column_type(8) == ColumnType.Blob} {st.column_bytes(8)}")    // out: true 16777216
+    println("{st.column_type(8) == ColumnType.Blob} {st.column_bytes(8)!}")    // out: true 16777216
     st.finish()
     db.close()!
 }

@@ -1,0 +1,32 @@
+import std.sqlite.{Database, SqliteError}
+
+extern "C" {
+    fn cx_sqlite_enable_memstatus() -> i32
+    fn sqlite3_hard_heap_limit64(limit: i64) -> i64
+}
+
+fn main() ! SqliteError {
+    println("{unsafe { cx_sqlite_enable_memstatus() }}")    // out: 0
+    let db = try Database.open(":memory:")
+    try db.execute_script("PRAGMA encoding='UTF-16le'; CREATE TABLE t(s TEXT)")
+    let put = try db.prepare("INSERT INTO t VALUES (?)")
+    // Large enough that the UTF-8 conversion can't use SQLite's lookaside buffer.
+    try put.bind_text(1, "x".repeat(8192))
+    _ = try put.run()
+    put.finish()
+    let st = try db.prepare("SELECT '', s, zeroblob(16777216) FROM t")
+    println("{try st.step()}")    // out: true
+    println("{try st.column_bytes(0)} {try st.column_bytes(1)}")    // out: 0 8192
+    st.reset()
+    println("{try st.step()}")    // out: true
+    // Only the conversion should need an allocation, not measuring the zeroblob.
+    let previous = unsafe { sqlite3_hard_heap_limit64(1) }
+    println("{try st.column_bytes(2)}")    // out: 16777216
+    match st.column_bytes(1) {
+        ok(n) => println("unexpected length {n}"),
+        err(e) => println("{e.code} {e.message}"),    // out: 7 out of memory
+    }
+    _ = unsafe { sqlite3_hard_heap_limit64(previous) }
+    st.finish()
+    try db.close()
+}
