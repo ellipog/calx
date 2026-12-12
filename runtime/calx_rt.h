@@ -125,6 +125,8 @@ CX_FN(void, cx_test_dirty, (void));
  * the process, saying so, when it isn't (CLX-333). And what a program whose functions C can call
  * does as it starts, since C can call them on threads of its own. */
 CX_FN(void, cx_export_enter, (const char* name));
+CX_FN(int, cx_callback_enter, (cx_bool host));
+CX_FN(void, cx_callback_leave, (int activation));
 CX_FN(void, cx_foreign_threads, (void));
 #ifdef CX_STATICLIB
 /* In a static library, what each `@export_c` function calls its Calx function through instead:
@@ -268,6 +270,8 @@ CX_FN(cx_i32, cx_plugin_bind, (const void* descriptor));
  * bytes after it, back there. A block the heap can't give panics as one full at `cx_host_limit`
  * bytes. Called in the runtime only. */
 #define CX_PH_HOST ((void*)1)
+/* A bound call that hasn't made a heap yet. Zero means no bound call. */
+#define CX_PH_OWNER_PENDING ((cx_u64)-1)
 extern void* (*cx_host_alloc)(cx_usize n);
 extern void (*cx_host_free)(void* p, cx_usize n);
 extern void* (*cx_host_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);

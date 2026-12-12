@@ -435,14 +435,20 @@ typedef struct calx_host {
     bool (*take_panic)(const calx_host_panic* panic);
     void (*raise)(void);
     int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);
+    void (*meter)(int64_t* fuel);
+    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);
 } calx_host;
 ```
 
 - Each `@export_c` call sets `abandon` and calls `enter` as it starts, and the plugin's own counter and stack floor take what it gives for the call. As it returns, it gives what it spent to `spend`. A call that runs out panics at `<budget>`, as `the code ran past its budget of N ticks`, with `fuel_given` as N, and an `isolate` in the plugin can't catch it. If the host jumps past an active call without `spend` running (such as from a signal handler or a callback that panics), it calls the call's `abandon`, innermost first, to put the plugin's thread state back.
-- With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. Without it, they're never called, and can be NULL.
+- With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. On reentry, leave `heap` clear to keep the suspended call's allocator, or set it to supply a new heap until the call returns or is abandoned. A host that never lends a heap can leave the three functions NULL.
 - With `catching` set (and both `take_panic` and `raise` non-NULL), a panic in the call comes back to the call's start, where the plugin's state is put back, and goes to `take_panic`, a `calx_host_panic` with its message, location, trace and context, valid during the call. When `take_panic` gives true, the plugin calls `raise`, which mustn't return: Calx's own jumps to the host's point with `longjmp`, past the plugin's C frame for the call, and the plugin goes on. When it gives false, or without `catching`, the call returns its `on_panic` value and the plugin stops, as an unbound one does.
 
-The optional `registration` function serves [integer handle slots](../std/plugin.md#registration-slots) for the instance the host is calling. When `struct_size` ends before this field or the function is NULL, `set` gives false and `get` gives none. A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL.
+The optional `registration` function serves [integer handle slots](../std/plugin.md#registration-slots) for the instance the host is calling. When `struct_size` ends before this field or the function is NULL, `set` gives false and `get` gives none.
+
+The plugin calls `meter` and `scope` after `enter` if `struct_size` covers each field and it isn't NULL. `meter` gives the address of this thread's live tick counter. `scope` gives the addresses of the ticks set aside by tighter plugin-local calls and the current budget (`-1` for unlimited). Use these pointers only on this thread during a callback, never after `spend` or `abandon`. Both ordinary and [host callbacks](../std/plugin.md#host-callbacks) spend the live counter. The ticks set aside count toward the outer balance but aren't available to the callback.
+
+A C host that only gives budgets fills in `enter` and `spend` and leaves the rest NULL.
 
 ## How it's built
 

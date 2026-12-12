@@ -1489,8 +1489,10 @@ private:
         if (opt_.wasm32) {
             return export_c_head(f) + " {\n    " + (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
         }
-        return export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    " +
-               (unit ? call + ";\n" : "return " + call + ";\n") + "}\n";
+        std::string head = export_c_head(f) + " {\n    cx_export_enter(" + c_string_literal(f->export_name) + ");\n    ";
+        return head + "int cx_activation = cx_callback_enter(" + (f->export_host ? "1" : "0") + ");\n    " +
+               (unit ? "" : ctype(f->result_type) + " cx_result = ") + call + ";\n    cx_callback_leave(cx_activation);\n" +
+               (unit ? "" : "    return cx_result;\n") + "}\n";
     }
 
     // CLX-407: in a static library, the Calx function runs inside `cx_staticlib_call`, which
@@ -8842,6 +8844,7 @@ $dropall    m->len = 0;
                 default: return "0";
             }
         }
+        if (e->bmethod == BMethod::ptr_addr) return "((cx_usize)" + expr(recv) + ")";
         if (t->kind == TypeKind::pointer) {
             std::string pt = ctype(t);
             switch (e->bmethod) {
@@ -8857,7 +8860,6 @@ $dropall    m->len = 0;
                            "; " + p + " + " + n + "; })";
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
-                case BMethod::ptr_addr: return "((cx_usize)" + expr(recv) + ")";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.
                 case BMethod::ptr_to_box: return "((" + ctype(e->type) + "){" + expr(recv) + ", 1, 1})";
                 case BMethod::ptr_cast: case BMethod::ptr_to_fn: return "((" + ctype(e->type) + ")(void*)" + expr(recv) + ")";
@@ -9587,6 +9589,8 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    void (*raise)(void);\n"
              "    /* Optional: set once during load (0), test presence (1), read (2). */\n"
              "    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);\n"
+             "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
+             "    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"

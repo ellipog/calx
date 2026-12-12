@@ -2001,11 +2001,19 @@ private:
                 } else if (!export_c_args(a)) {
                     error(a.span, "`@export_c` takes the name C calls it by, as a string literal, such as `@export_c(\"app_start\")`, "
                                   "or nothing for the function's own name, then `on_panic:` and what it gives back when it "
-                                  "panics, such as `@export_c(on_panic: -1)`");
+                                  "panics, such as `@export_c(on_panic: -1)`, or `host: true` for a program's plugin callback");
                 } else {
                     it->export_c = true;
                     const Arg* named = !a.args.empty() && !a.args[0].name ? &a.args[0] : nullptr;
-                    if (!a.args.empty() && a.args[a.args.size() - 1].name) it->export_on_panic = a.args[a.args.size() - 1].value;
+                    if (!a.args.empty() && a.args[a.args.size() - 1].name) {
+                        const Arg& arg = a.args[a.args.size() - 1];
+                        if (text(arg.name) == "host") {
+                            it->export_host = true;
+                            if (S_.check_opt.c_library || S_.check_opt.library || is_wasm(S_.target)) {
+                                error(arg.span, "`host: true` is only for a native program, not a library or plugin; use `@export_c`");
+                            }
+                        } else it->export_on_panic = arg.value;
+                    }
                     it->export_name = named ? named->value->literal.parts[0].text : text(it->name);
                     std::string_view n = it->export_name;
                     bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
@@ -4861,7 +4869,11 @@ private:
             if (e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() != 1) return false;
             i++;
         }
-        if (i < a.args.size() && a.args[i].name && text(a.args[i].name) == "on_panic") i++;
+        if (i < a.args.size() && a.args[i].name) {
+            const Arg& arg = a.args[i];
+            if (text(arg.name) == "on_panic" ||
+                (text(arg.name) == "host" && arg.value->kind == ExprKind::bool_lit && arg.value->bool_value)) i++;
+        }
         return i == a.args.size();
     }
 
@@ -11229,6 +11241,15 @@ private:
             if (recv->kind == TypeKind::dyn && callee->member != n_copy_) return dyn_call(e, recv, expected);
             // `p.cast<T>()` and `p.to_fn<F>()` (CLX-332, CLX-333).
             if (recv->kind == TypeKind::pointer && callee->member != n_copy_) return pointer_method(e, recv);
+            if (recv->kind == TypeKind::fn_ && recv->c_abi && text(callee->member) == "addr" && !e->only_interface) {
+                if (unsafe_depth_ == 0) {
+                    error(callee->span, "taking a C function's address needs `unsafe`; write `unsafe { f.addr() }`");
+                    check_args(e);
+                    return T.error;
+                }
+                unsafe_used_ = true;
+                return pointer_method(e, recv);
+            }
             if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
                 error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
@@ -14354,8 +14375,7 @@ private:
         return T.optional_of(r);
     }
 
-    // The methods of `*T` and `*const T`, which only `unsafe` code can call, since the receiver
-    // is a pointer.
+    // Pointer methods, including `addr` on an `extern "C" fn`. The caller checks `unsafe`.
     Type* pointer_method(Expr* e, Type* recv) {
         std::string_view m = text(e->callee->member);
         e->call = CallKind::builtin_method;

@@ -240,6 +240,8 @@ A program that links a shared library finds it as it starts in the folders the s
 
 `extern "C" fn(params) -> T` is the type of a C function's address, C's `T (*)(params)` (CLX-333). Its parameters and result are C types, as a C function's are. A value of it is a C function, which a C function takes to call back, such as `qsort`'s comparison; an [`@export_c`](#calling-calx-from-c) function, which C can call; or an address C gave, with `p.to_fn<F>()`. Calling one is calling C, so it needs `unsafe`.
 
+For an `extern "C" fn` value `f`, `unsafe { f.addr() }` gives its address as a `usize` (CLX-632). For an `@export_c` function this is the C entry point, not the Calx function. An ordinary Calx `fn` has no `addr`. Keep the library loaded while using an address from it, and call through exactly the original signature.
+
 ```calx
 extern "C" {
     fn qsort(base: *u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32)
@@ -336,6 +338,8 @@ fn lib_ratio() -> f64 {
 ```
 
 ### Callbacks on C's threads
+
+In a native program, `@export_c(host: true)` or `@export_c("log_line", host: true)` makes a [host callback](../std/plugin.md#host-callbacks) that allocates in the program's heap when called by a bound plugin.
 
 C can call an `@export_c` function on any thread: one Calx started, the host's own, or a C library's, such as an audio callback. What the runtime keeps for each thread, its allocator's heap and the errors std's calls leave, is made the first time a thread needs it, so a thread Calx didn't start runs Calx as one it did, and output from it takes the same lock as everyone's. What's for the whole process is set up once, by `main` in a program and by `calx_init` in a static library. A call before that, or after `calx_shutdown`, is refused: the runtime says which function C called and ends the process with status 101, rather than run Calx with nothing set up.
 

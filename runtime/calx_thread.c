@@ -60,9 +60,8 @@ struct cx_queue {
 #define IDLE_NS 2000000000ull
 void cx_alloc_idle(void);
 
-/* The plugin heap this thread's call runs in, or null, and whether a block is in it (calx_alloc.c,
- * CLX-74). */
-extern _Thread_local void* cx_ph_cur;
+/* A host callback is still inside the call, even when allocating outside its heap. */
+int cx_in_plugin(void);
 int cx_ph_mine(const void* p);
 
 #ifdef _WIN32
@@ -162,7 +161,7 @@ static void q_wait_until(cx_queue* q, int limited, cx_u64 limit) {
  * leak, and an end made of it a count of the program's queue that a panic would never give back
  * (CLX-74). */
 static void q_mine(const cx_queue* q, const char* at) {
-    if (__builtin_expect(cx_ph_cur != NULL, 0) && !cx_ph_mine(q)) {
+    if (__builtin_expect(cx_in_plugin(), 0) && !cx_ph_mine(q)) {
         cx_panic_text(at, "a plugin's call can't use a queue made outside it, whose messages would outlive its heap; "
                           "give back what it would send");
     }
@@ -463,7 +462,7 @@ static void* thread_main(void* p) {
 cx_Thread cx_thread_spawn(void (*run)(void*), void* task) {
     cx_test_dirty();
     /* Its task, and what the thread makes from it, would outlive the heap (CLX-74). */
-    if (cx_ph_cur) cx_panic_text("std.thread", "a plugin's call can't start a thread, which would outlive its heap");
+    if (cx_in_plugin()) cx_panic_text("std.thread", "a plugin's call can't start a thread, which would outlive its heap");
     thread_start* s = (thread_start*)cx_alloc(sizeof *s);
     s->run = run;
     s->task = task;

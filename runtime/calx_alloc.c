@@ -154,6 +154,10 @@ typedef struct {
     cx_u32 magic;
     cx_u32 slot;
     int busy;         /* 1 while a call, reset or free is using this heap */
+#ifdef CX_PLUGIN
+    void* parent;     /* active plugin-local calls a host jump would skip */
+    cx_u64 owner;     /* bound activation that made this heap, if any */
+#endif
     cx_u8* base;      /* the slot, where this header is */
     cx_u8* bump;      /* where the next new block is cut */
     cx_u8* committed; /* the end of what's committed */
@@ -165,12 +169,23 @@ typedef struct {
 
 /* The heap this thread's allocations take from, or null. calx_rt.c sets it around a plugin's call. */
 _Thread_local void* cx_ph_cur;
+#ifdef CX_PLUGIN
+/* Assigned lazily under ph_lock, even for a bound call without a host heap. */
+_Thread_local cx_u64 cx_ph_owner;
+static cx_u64 ph_next_owner;
+#endif
 
 /* The first address of the range; until it's reserved, the top PH_SPAN bytes of the address space,
  * where no block can be, so the compare below is never true. */
 static uintptr_t ph_lo = (uintptr_t)0 - (uintptr_t)PH_SPAN;
 static int ph_lock;
+#ifdef CX_PLUGIN
+/* Zero is free. Keep the activation id outside the heap so an unwind can
+ * find idle siblings without inspecting unrelated or decommitted heaps. */
+static cx_u64 ph_slots[PH_SLOTS];
+#else
 static cx_u8 ph_slots[PH_SLOTS];
+#endif
 static cx_usize ph_heaps, ph_bytes; /* heaps not yet freed, and the bytes they have committed */
 
 static inline int ph_owns(const void* p) { return (uintptr_t)p - __atomic_load_n(&ph_lo, __ATOMIC_RELAXED) < PH_SPAN; }
@@ -342,7 +357,12 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
         ph_give();
         return 0;
     }
+#ifdef CX_PLUGIN
+    if (cx_ph_owner == CX_PH_OWNER_PENDING) cx_ph_owner = ++ph_next_owner;
+    ph_slots[slot] = cx_ph_owner ? cx_ph_owner : CX_PH_OWNER_PENDING;
+#else
     ph_slots[slot] = 1;
+#endif
     __atomic_fetch_add(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
     cx_u8* base = (cx_u8*)ph_lo + ((cx_usize)slot << PH_SLOT_SHIFT);
@@ -358,6 +378,9 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
     memset(h, 0, sizeof *h);
     h->magic = PH_MAGIC;
     h->slot = slot;
+#ifdef CX_PLUGIN
+    h->owner = cx_ph_owner;
+#endif
     h->base = base;
     h->bump = base + PH_HEAD;
     h->committed = base + PH_KEEP;
@@ -368,7 +391,11 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
 /* Claims `heap` for a plugin's call, giving 0 if another call, reset or free is already using it. */
 int cx_ph_enter(cx_u64 heap) {
     cx_ph* h = (cx_ph*)(uintptr_t)heap;
-    return !__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE);
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) return 0;
+#ifdef CX_PLUGIN
+    h->parent = cx_ph_cur;
+#endif
+    return 1;
 }
 
 /* Finishes a plugin's call on `heap`, resetting it first when `reset` is set. */
@@ -388,14 +415,18 @@ void cx_plugin_heap_reset(cx_u64 heap) {
     __atomic_store_n(&h->busy, 0, __ATOMIC_RELEASE);
 }
 
-void cx_plugin_heap_free(cx_u64 heap) {
-    cx_ph* h = (cx_ph*)(uintptr_t)heap;
-    if (!h) return;
-    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
-        cx_panic_text("<plugin>", "a plugin's heap can't be freed while its call is running");
-    }
+static void ph_release_claimed(cx_ph* h) {
     cx_u32 slot = h->slot;
     cx_usize committed = (cx_usize)(h->committed - h->base);
+#ifdef CX_PLUGIN
+    if (h->owner) {
+        /* Stop advertising this heap before its header becomes inaccessible.
+         * The slot stays occupied until the OS has released the memory. */
+        ph_take();
+        ph_slots[slot] = CX_PH_OWNER_PENDING;
+        ph_give();
+    }
+#endif
     ph_release_os(h->base, committed);
     __atomic_fetch_sub(&ph_bytes, committed, __ATOMIC_RELAXED);
     ph_take();
@@ -403,6 +434,45 @@ void cx_plugin_heap_free(cx_u64 heap) {
     __atomic_fetch_sub(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
 }
+
+void cx_plugin_heap_free(cx_u64 heap) {
+    cx_ph* h = (cx_ph*)(uintptr_t)heap;
+    if (!h) return;
+    if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) {
+        cx_panic_text("<plugin>", "a plugin's heap can't be freed while its call is running");
+    }
+    ph_release_claimed(h);
+}
+
+#ifdef CX_PLUGIN
+/* A host panic jumped past the local Heap.run frames. Release borrowed heaps,
+ * but reclaim only those whose owning activation is being abandoned. */
+void cx_ph_abandon(void* before) {
+    while (cx_ph_cur && cx_ph_cur != CX_PH_HOST && cx_ph_cur != before) {
+        cx_ph* h = cx_ph_cur;
+        cx_ph_cur = h->parent;
+        if (cx_ph_owner && h->owner == cx_ph_owner) ph_release_claimed(h);
+        else cx_ph_leave((cx_u64)(uintptr_t)h, 1);
+    }
+}
+
+/* A jump also skips drops for heaps not on the active chain. After restoring
+ * the copy-out state, claim only idle heaps made by this activation. */
+void cx_ph_reclaim(cx_u64 owner) {
+    if (!owner || owner == CX_PH_OWNER_PENDING) return;
+    uintptr_t lo = __atomic_load_n(&ph_lo, __ATOMIC_RELAXED);
+    ph_take();
+    for (cx_u32 i = 0; i < PH_SLOTS; i++) {
+        if (ph_slots[i] != owner) continue;
+        cx_ph* h = (cx_ph*)(lo + ((cx_usize)i << PH_SLOT_SHIFT));
+        if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) continue;
+        ph_give();
+        ph_release_claimed(h);
+        ph_take();
+    }
+    ph_give();
+}
+#endif
 
 cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what) {
     const cx_ph* h = (const cx_ph*)(uintptr_t)heap;

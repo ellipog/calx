@@ -584,6 +584,7 @@ struct Item {
     // `@export_c(on_panic: -1)`: what it gives C back when the static library panics inside it, a
     // constant of its result type, rather than the result type's zero (CLX-407).
     Expr* export_on_panic = nullptr;
+    bool export_host = false;  // executable callback into the program's heap
     // `@import_module("calcite_v1")` or `@import_module("calcite_v1", "log")` on an `extern "C"`
     // block or C function: the WebAssembly import module (and optional import name) when targeting
     // `wasm32`; ignored on native targets so the same source builds both ways (CLX-7).

@@ -1,0 +1,20 @@
+// CLX-632: a native table holds both an exported callback and a function from C.
+extern "C" fn abs(x: i32) -> i32
+
+@export_c("table_twice")
+fn twice(x: i32) -> i32 {
+    return x * 2
+}
+
+fn main() {
+    let callback: extern "C" fn(i32) -> i32 = twice
+    let magnitude: extern "C" fn(i32) -> i32 = abs
+    let table: List<usize> = unsafe { [callback.addr(), magnitude.addr()] }
+    unsafe {
+        let slots = table.as_ptr().cast<extern "C" fn(i32) -> i32>()
+        let first = slots.read()
+        let second = slots.add(1).read()
+        println("{first(21)} {second(-9)}")    // out: 42 9
+        println("{first.addr() == callback.addr()} {second.addr() == magnitude.addr()}")    // out: true true
+    }
+}
