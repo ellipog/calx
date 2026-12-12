@@ -308,12 +308,19 @@ try {
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }
 
+function Get-CalxUserPath($userPath, $bin) {
+    # Keep even one entry in an array so + appends a directory, not text.
+    $parts = @($userPath -split ';' | Where-Object { $_ })
+    if ($parts -contains $bin) { return $userPath }
+    return ($parts + $bin) -join ';'
+}
+
 $bin = Join-Path $root 'bin'
 if ($env:CALX_NO_MODIFY_PATH -ne '1') {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $parts = @(); if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
-    if ($parts -notcontains $bin) {
-        [Environment]::SetEnvironmentVariable('Path', (($parts + $bin) -join ';'), 'User')
+    $newPath = Get-CalxUserPath $userPath $bin
+    if ($newPath -ne $userPath) {
+        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         if ($styled) { Write-Done "Added $(Accent $bin) to your PATH" } else { Write-Host "Added $bin to your PATH." }
     }
     if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
