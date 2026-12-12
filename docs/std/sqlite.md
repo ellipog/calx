@@ -143,6 +143,8 @@ SQLite checks progress cooperatively. The instruction limit counts approximate V
 | `bind(i, value)`, `bind_all(values)` | Binds a `Value`, or values to all the parameters in order |
 | `parameters()`, `parameter(name)` | How many parameters there are, and the number of the one written `name`, such as `:id` |
 | `step() -> bool` | Runs it to its next row, and gives whether there's one. At the end it's ready to run again, with the same values or new ones |
+| `column_type(col)` | The cell's storage class: `ColumnType.Null`, `.Int`, `.Real`, `.Text` or `.Blob` |
+| `column_bytes(col)` | Byte count as a `usize` for text or a blob, 0 for numbers and `NULL` |
 | `int(col)`, `real(col)`, `text(col)`, `blob(col)` | The column, converted as SQLite converts it: `int` of text is the number it starts with, and `text` of `NULL` is empty |
 | `value(col)`, `is_null(col)`, `row()` | The column as a `Value`, whether it's `NULL`, and the whole row |
 | `columns()`, `column_name(col)`, `column_names()` | How many columns there are, and their names |
@@ -152,6 +154,10 @@ SQLite checks progress cooperatively. The instruction limit counts approximate V
 | `finish()` | Gives it back to the database |
 
 A column past the last panics, since that's a mistake in the program, where SQLite would give `NULL`.
+
+After `step()` returns `true`, check `column_type(col)` first, then `column_bytes(col)`, before reading the cell. SQLite doesn't guarantee the original storage class after a conversion. The type distinguishes `NULL` from empty text and empty blobs even though all three have zero bytes.
+
+Neither check copies the value into Calx. SQLite may still allocate internally. Text counts bytes in SQLite's UTF-8 representation, including embedded NULs and invalid bytes but not the trailing terminator. If the cell fits your byte budget, `blob(col)` copies those bytes unchanged, even for text. Use it to validate UTF-8 yourself: `text(col)` and `value(col)` replace invalid sequences in text.
 
 ```calx
 import std.sqlite.{Database, SqliteError}
