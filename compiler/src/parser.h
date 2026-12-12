@@ -17,6 +17,7 @@ struct ParseContext {
     // If set, where each token the parser takes as a binary operator starts, for `calx fmt`, which
     // spaces `a < b` but not `List<i32>`.
     std::vector<std::uint32_t>* binary_ops = nullptr;
+    bool wasm32 = false;
 };
 
 // A function body skipped during `parse_file_skip_bodies`, with the byte range `[begin, end)`

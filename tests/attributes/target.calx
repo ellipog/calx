@@ -1,0 +1,53 @@
+// An imported attribute keeps its name. Only the selected function runs its generator.
+// file: main.calx
+import gen.{target}
+import selected.{answer}
+
+@target("wasm32")
+fn report() {
+    println("{answer()}")    // out: 42
+}
+
+fn main() {
+    generated()
+}
+
+// file: selected.calx
+import gen.{target as generate}
+import helper.{value as target}
+
+@target("wasm32")
+@generate("inactive")
+fn value() -> i32 {
+    return unknown()
+}
+
+@generate("native")
+@target("native")
+fn value() -> i32 {
+    return target()
+}
+
+pub fn answer() -> i32 {
+    return generated()
+}
+
+// file: helper.calx
+pub fn value() -> i32 {
+    return 42
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn target(decl: FnDecl, label: String) -> Generated {
+    assert(label != "inactive")
+    var g = Generated.new()
+    if label == "native" {
+        g.add("fn generated() -> i32 \{ return {decl.name}() \}")
+    } else {
+        g.add("fn generated() \{ {decl.name}() \}")
+    }
+    return g
+}

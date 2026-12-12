@@ -138,7 +138,7 @@ public:
         std::vector<Item*> items;
         while (!at(Tok::eof)) {
             try {
-                if (Item* it = item(doc)) items.push_back(it);
+                items.push_back(item(doc, true));
             } catch (SyntaxError&) {
                 recover_item();
             }
@@ -146,6 +146,7 @@ public:
             skip_newlines();
             if (at(Tok::doc_comment)) doc = docs();
         }
+        m->has_target = saw_target_;
         m->items = ctx_.arena.copy(items);
         return m;
     }
@@ -447,9 +448,18 @@ private:
         return it;
     }
 
-    Item* item(std::string_view doc) {
+    bool is_target(const Attribute& a) const {
+        return a.name.parts.size() == 1 && ctx_.names.text(a.name.parts[0]) == "target";
+    }
+
+    Item* item(std::string_view doc, bool top_level = false) {
         Span start = peek().span;
         std::vector<Attribute> attrs = attributes();
+        for (const Attribute& a : attrs) {
+            if (ctx_.binary_ops || !is_target(a)) continue;
+            if (!top_level) error(a.span, "`@target` goes on a top-level function, not a member or local function");
+            else saw_target_ = true;
+        }
         if (doc.empty() && at(Tok::doc_comment)) doc = docs();
         bool is_pub = accept(Tok::kw_pub);
         Item* it = nullptr;
@@ -2014,6 +2024,7 @@ private:
     }
 
     ParseContext ctx_;
+    bool saw_target_ = false;
     std::uint32_t file_;
     std::vector<Token> toks_;
     std::vector<SkippedBody>* skipped_ = nullptr;

@@ -158,7 +158,10 @@ public:
             return false;
         }
         std::string self = compiler_hash(tc_);
-        std::vector<std::string_view> parts{"expand-1", self, request};
+        // Requests refer to generators by index. The driver binds each index to its
+        // qualified function, in order, even when two requests have identical bytes.
+        std::string runner = driver();
+        std::vector<std::string_view> parts{"expand-2", self, ctx_.wasm32 ? "wasm32" : "native", runner, request};
         for (Module* m : loader_.modules()) {
             if (!closure_.count(m) || m->builtin) continue;
             const SourceFile& f = sources_.file(m->file);
@@ -172,7 +175,7 @@ public:
         if (read_file(saved, answer)) {
             std::error_code ec;
             fs::last_write_time(saved, fs::file_time_type::clock::now(), ec);  // just used, for the trim
-        } else if (!run_attributes(request, answer)) {
+        } else if (!run_attributes(std::move(runner), request, answer)) {
             return false;
         }
         if (opt_.answer_file) *opt_.answer_file = saved;
@@ -763,7 +766,7 @@ private:
         return s;
     }
 
-    bool run_attributes(const std::string& request, std::string& answer) {
+    bool run_attributes(std::string runner, const std::string& request, std::string& answer) {
         // Built as a program of its own, from the same files, beside the main file so its imports
         // find the same modules.
         Sources sources;
@@ -772,8 +775,9 @@ private:
         Types types(arena);
         Diagnostics diags(sources);
         std::string path = (fs::path(loader_.root()) / "calx_attributes.calx").generic_string();
-        std::uint32_t file = sources.add(path, driver());
-        ParseContext ctx{sources, names, arena, diags};
+        std::uint32_t file = sources.add(path, std::move(runner));
+        // Select the program's source variants, but build and execute the driver on the host.
+        ParseContext ctx{sources, names, arena, diags, nullptr, ctx_.wasm32};
         // With the program's packages, whose modules it imports by their whole names.
         PackageOptions po;
         po.enabled = loader_.packages().any();
@@ -999,6 +1003,7 @@ private:
             std::uint32_t id = sources_.add_generated(path, code, u.attr->span,
                                                       "in the code " + q("@" + attr) + " generated for " + q(text(u.item->name)));
             Module* g = parse_file(ctx_, id);
+            select_targets(ctx_, g);
             if (!g->name.parts.empty()) error(g->name.span, "generated code can't have a `module` line");
             if (!added.count(u.module)) order.push_back(u.module);
             std::vector<Item*>& into = added[u.module];

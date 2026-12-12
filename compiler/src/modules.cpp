@@ -329,6 +329,7 @@ private:
             }
         }
         stack_.pop_back();
+        select_targets(ctx_, m);
         state_[m] = 2;
         order_.push_back(m);
     }
@@ -496,7 +497,7 @@ private:
                     LoadJob& j = batch[idx];
                     j.arena = std::make_unique<Arena>();
                     j.diags = std::make_unique<Diagnostics>(sources_);
-                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
                 }
             } else {
                 ctx_.names.set_parallel(true);
@@ -511,7 +512,7 @@ private:
                             LoadJob& j = batch[ready[k]];
                             j.arena = std::make_unique<Arena>();
                             j.diags = std::make_unique<Diagnostics>(sources_);
-                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
                         }
                     });
                 }
@@ -704,6 +705,54 @@ private:
     std::string packages_from_;
     std::unordered_map<Module*, std::size_t> package_of_;
 };
+
+void select_targets(ParseContext ctx, Module* m) {
+    if (!m->has_target) return;
+    // Only an imported attribute can shadow @target, not a value with the same local name.
+    for (const Item* imp : m->items) {
+        if (!imp->imported) continue;
+        for (const ImportName& n : imp->import_names) {
+            if (ctx.names.text(n.alias ? n.alias : n.name) != "target") continue;
+            for (const Item* fn : imp->imported->items) {
+                if (fn->kind != ItemKind::fn || fn->name != n.name) continue;
+                for (const Attribute& a : fn->attributes) {
+                    if (a.name.parts.size() == 1 && ctx.names.text(a.name.parts[0]) == "attribute") return;
+                }
+            }
+        }
+    }
+    std::size_t count = 0;
+    for (Item* it : m->items) {
+        bool seen = false, active = true;
+        auto& attrs = it->attributes;
+        std::size_t kept = 0;
+        for (const Attribute& a : attrs) {
+            if (a.name.parts.size() != 1 || ctx.names.text(a.name.parts[0]) != "target") {
+                attrs[kept++] = a;
+                continue;
+            }
+            if (it->kind != ItemKind::fn) {
+                ctx.diags.error(a.span, "`@target` goes on a top-level function, including an `extern \"C\" fn`");
+                continue;
+            }
+            if (seen) {
+                ctx.diags.error(a.span, "`@target` is already set on this function");
+                continue;
+            }
+            seen = true;
+            const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
+            if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() != 1 ||
+                (e->literal.parts[0].text != "native" && e->literal.parts[0].text != "wasm32")) {
+                ctx.diags.error(a.span, "use `@target(\"native\")` or `@target(\"wasm32\")`");
+                continue;
+            }
+            active = (e->literal.parts[0].text == "wasm32") == ctx.wasm32;
+        }
+        attrs.count = kept;
+        if (active) m->items[count++] = it;
+    }
+    m->items.count = count;
+}
 
 ModuleLoader::ModuleLoader(ParseContext ctx, Sources& sources, const std::string& home, const std::string& home_error)
     : impl_(std::make_unique<Loader>(ctx, sources, home, home_error)) {}

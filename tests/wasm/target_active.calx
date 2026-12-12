@@ -1,0 +1,15 @@
+// kind: plugin
+@target("wasm32")
+@missing_attribute
+fn inactive() {
+    missing_function()
+}
+
+@target("native")    // error: `extern` isn't allowed in `--safe-only` builds
+extern "C" fn abs(x: i32) -> i32
+
+@target("native")
+@export_c
+fn entry(x: i32) -> i32 {
+    return unsafe { abs(x) }    // error: `unsafe` isn't allowed in `--safe-only` builds
+}

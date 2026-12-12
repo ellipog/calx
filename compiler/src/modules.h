@@ -10,6 +10,9 @@
 
 namespace calx {
 
+// Resolve @target after imports are wired, before expansion and checking.
+void select_targets(ParseContext ctx, Module* m);
+
 class Loader;
 
 // Whether a program's imports can name packages (CLX-370): those its calx.toml lists, found from
