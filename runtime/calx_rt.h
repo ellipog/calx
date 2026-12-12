@@ -265,6 +265,8 @@ CX_FN(cx_i32, cx_plugin_bind, (const void* descriptor));
  * bytes after it, back there. A block the heap can't give panics as one full at `cx_host_limit`
  * bytes. Called in the runtime only. */
 #define CX_PH_HOST ((void*)1)
+/* A bound call that hasn't made a heap yet. Zero means no bound call. */
+#define CX_PH_OWNER_PENDING ((cx_u64)-1)
 extern void* (*cx_host_alloc)(cx_usize n);
 extern void (*cx_host_free)(void* p, cx_usize n);
 extern void* (*cx_host_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);

@@ -4688,7 +4688,8 @@ cx_bool cx_thread_stopping(void) {
  *   allocation on the thread taken from the plugin's heap (`cx_ph_cur`, calx_alloc.c), and resets
  *   the heap when it panics. So what the call made is freed after all, every block of it at once,
  *   with no value dropped, and a debug build's leak check still counts the program's blocks, as
- *   the call left none of them. A point saves the heap the thread was in and puts it back. Fuel
+ *   the call left none of them, unless the jump skipped a host callback allocating outside the
+ *   heap. A point saves the heap the thread was in and puts it back. Fuel
  *   that runs out (`cx_fuel_out`) goes past any `isolate` inside the call to the call's own point,
  *   so code can't catch its budget running out and go on without one.
  * - A panic with one of the runtime's locks held, `cx_crit_depth`, would leave the lock held for
@@ -4750,6 +4751,13 @@ typedef struct {
 static _Thread_local host_activation host_plugs[HOST_PLUG_MAX];
 static _Thread_local cx_u32 host_plug_depth;
 static _Thread_local cx_u32 host_plug_overflow;
+/* Host callbacks switch allocation, not execution. Count switches separately
+ * so a catch knows whether it skipped a frame using program memory. */
+static _Thread_local cx_u32 host_callbacks;
+
+int cx_in_plugin(void) {
+    return cx_ph_cur || host_callbacks || (host_plug_depth && fuel_given >= 0);
+}
 
 /* Convert the current local balance back to the bound export's balance. */
 static cx_i64 activation_left(const host_activation* a, cx_i64 local) {
@@ -4759,8 +4767,7 @@ static cx_i64 activation_left(const host_activation* a, cx_i64 local) {
     return local >= limit - held ? limit : local + held;
 }
 
-#ifndef CX_STATICLIB
-enum { CALLBACK_NONE, CALLBACK_HEAP_ONLY, CALLBACK_ACTIVE };
+enum { CALLBACK_NONE, CALLBACK_HEAP_ONLY, CALLBACK_ACTIVE, CALLBACK_HOST };
 
 /* Every C callback spends the plugin's live balance, even if it keeps the plugin
  * heap. Otherwise ordinary and host callbacks can spend the same ticks twice. */
@@ -4776,6 +4783,7 @@ int cx_callback_enter(cx_bool host) {
         /* A host callback reached through another C wrapper already shares its
          * counter. Only the heap needs switching for this inner wrapper. */
         if (!host || !cx_ph_cur) return CALLBACK_NONE;
+        host_callbacks++;
         cx_ph_cur = NULL;
         return CALLBACK_HEAP_ONLY;
     }
@@ -4793,7 +4801,11 @@ int cx_callback_enter(cx_bool host) {
         return CALLBACK_NONE;
     }
     a->callback = 1;
-    if (host) cx_ph_cur = NULL;
+    if (host && cx_ph_cur) {
+        host_callbacks++;
+        cx_ph_cur = NULL;
+        return CALLBACK_HOST;
+    }
     return CALLBACK_ACTIVE;
 }
 
@@ -4801,6 +4813,7 @@ void cx_callback_leave(int activation) {
     if (activation == CALLBACK_NONE) return;
     host_activation* a = &host_plugs[host_plug_depth - 1];
     cx_ph_cur = a->heap;
+    if (activation == CALLBACK_HOST || activation == CALLBACK_HEAP_ONLY) host_callbacks--;
     if (activation == CALLBACK_HEAP_ONLY) return;
     a->callback = 0;
     if (a->meter && a->budget && *a->budget >= 0) *a->meter = cx_fuel;
@@ -4808,7 +4821,6 @@ void cx_callback_leave(int activation) {
     cx_fuel = activation_left(a, cx_fuel);
     if (a->given >= 0) a->accounted = a->initial - cx_fuel;
 }
-#endif
 
 /* The thread's runtime state saved at a catch point or bound plugin call, and put back when a
  * panic jumps back to it or unwinds past it. */
@@ -4838,6 +4850,7 @@ typedef struct {
     /* Bound plugin calls active on this thread at the point (CLX-623). */
     cx_u32 host_plug_depth;
     cx_u32 host_plug_overflow;
+    cx_u32 host_callbacks;
 } lib_state;
 
 /* Where a panic on this thread comes back to, innermost first, with what the thread's runtime
@@ -5242,7 +5255,9 @@ static CX_COLD void lib_finish(void) {
     catch_caught = c;
     /* What the code made since the point is left allocated, unless it was all in a plugin's heap,
      * which is reset or freed as a whole. */
-    if (!k->state.heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    if (!k->state.heap || host_callbacks > k->state.host_callbacks) {
+        __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    }
     lib_jump();
 }
 
@@ -5291,6 +5306,7 @@ static void lib_save(lib_state* s) {
     s->stack_floor = cx_stack_floor;
     s->host_plug_depth = host_plug_depth;
     s->host_plug_overflow = host_plug_overflow;
+    s->host_callbacks = host_callbacks;
 }
 
 static void lib_restore(const lib_state* s) {
@@ -5342,6 +5358,7 @@ static void lib_restore(const lib_state* s) {
     lib_my_run = s->run;
 #endif
     host_plug_overflow = s->host_plug_overflow;
+    host_callbacks = s->host_callbacks;
     while (host_plug_depth > s->host_plug_depth) {
         host_activation* a = &host_plugs[--host_plug_depth];
         if (a->callback) cx_fuel = activation_left(a, cx_fuel);
@@ -5541,6 +5558,15 @@ static void host_enter(host_call* c) {
     /* This is a plugin library itself, in its host's heap, whose range isn't the one given. */
     if (cx_ph_cur == CX_PH_HOST) c->heap = 0;
 #endif
+    /* The same plugin runtime (its own plug_abandon) already has this heap
+     * installed, possibly under a plugin-local Heap.run. Only lend it a new
+     * heap when the host started another call, not on direct reentry. */
+    for (cx_u32 i = host_plug_depth; c->heap && i; i--) {
+        const host_activation* prior = &host_plugs[i - 1];
+        if (prior->abandon != c->abandon) continue;
+        if (prior->heap == cx_ph_cur) c->heap = 0;
+        break;
+    }
     if (tracked) host_plugs[host_plug_depth++] = (host_activation){
         .abandon = c->abandon, .outer_heap = outer, .heap = cx_ph_cur, .initial = cx_fuel, .given = fuel_given};
     else host_plug_overflow++;
@@ -5714,7 +5740,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.fuel_ran_out = fuel_ran_out;
     saved.host_limit = cx_host_limit;
     saved.heap_owner = cx_ph_owner;
-    cx_ph_owner = 0;
+    cx_ph_owner = CX_PH_OWNER_PENDING;
     saved.panic_cap = panic_cap;
     saved.plug_forward = plug_forward;
     saved.plug_out_of_fuel = plug_out_of_fuel;
@@ -5737,10 +5763,8 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
                 __atomic_store_n(&cx_host_lo, 0, __ATOMIC_RELAXED);
             }
         }
-        if (!cx_ph_cur || cx_ph_cur == CX_PH_HOST) {
-            cx_host_limit = hc.heap_limit;
-            cx_ph_cur = CX_PH_HOST;
-        }
+        cx_host_limit = hc.heap_limit;
+        cx_ph_cur = CX_PH_HOST;
     }
     saved.in_host_heap = cx_ph_cur != NULL;
     if (tracked) plug_saved[plug_saved_depth++] = saved;
@@ -6146,7 +6170,7 @@ static void par_in_plugin(cx_u64 n, par_body body, void* ctx) {
 
 __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     if (n == 0) return;
-    if (__builtin_expect(cx_ph_cur != NULL, 0)) {
+    if (__builtin_expect(cx_in_plugin(), 0)) {
         par_in_plugin(n, body, ctx);
         return;
     }
@@ -6184,7 +6208,7 @@ static void par_give(par_pool* p) {
  * finds where the loop starts. */
 __attribute__((noinline, disable_tail_calls)) void cx_parallel_on(cx_u64 pool, cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     if (n == 0) return;
-    if (par_cur || par_home || cx_ph_cur) {
+    if (par_cur || par_home || cx_in_plugin()) {
         cx_parallel(n, body, ctx);
         return;
     }

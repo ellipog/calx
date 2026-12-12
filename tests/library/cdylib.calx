@@ -74,6 +74,7 @@ fn main() {
         let shutdown1 = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
         let on_panic1 = unsafe { lib.symbol("calx_on_panic").to_fn<extern "C" fn(extern "C" fn(*u8, *const u8), *u8)>() }
         let add1 = unsafe { lib.symbol("core_add").to_fn<extern "C" fn(i64, i64) -> i64>() }
+        let open1 = unsafe { lib.symbol("core_open").to_fn<extern "C" fn() -> bool>() }
         let pick1 = unsafe { lib.symbol("core_pick").to_fn<extern "C" fn(usize) -> i64>() }
         let panicked1 = unsafe { lib.symbol("calx_panicked").to_fn<extern "C" fn() -> *const u8>() }
         let init2 = unsafe { lib2.symbol("calx_init").to_fn<extern "C" fn()>() }
@@ -87,6 +88,7 @@ fn main() {
             init2()
         }
         let sum = unsafe { add1(19, 23) }
+        println("{mode} missing library: {not unsafe { open1() }}")
         let prod = unsafe { mul2(6, 7) }
         let ok_pick = unsafe { pick1(1) }
         let no_panic = unsafe { panicked1().is_null() }
@@ -142,16 +144,27 @@ fn main() {
         println(run(join(dir.copy(), linked_exe), [], dir.copy()))
     }
     // out: debug header: true true true true
+    // out: debug missing library: true
     // out: debug clib: 42 42 8 true -1 true 12 101 15 0 0
     // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
     // out: linked C host: 55 0
     // out: release header: true true true true
+    // out: release missing library: true
     // out: release clib: 42 42 8 true -1 true 12 101 15 0 0
     // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
     // out: linked C host: 55 0
 }
 
 // file: core.calx
+// Library.open makes this C-ABI library link the entire runtime function table.
+@export_c(on_panic: true)
+fn core_open() -> bool {
+    return match unsafe { Library.open("no-such-library.dll") } {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
 /// Adds two integers.
 @export_c
 fn core_add(a: i64, b: i64) -> i64 {

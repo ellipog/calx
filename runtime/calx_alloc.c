@@ -170,7 +170,7 @@ typedef struct {
 /* The heap this thread's allocations take from, or null. calx_rt.c sets it around a plugin's call. */
 _Thread_local void* cx_ph_cur;
 #ifdef CX_PLUGIN
-/* Assigned lazily under ph_lock, so entering a bound export takes no lock. */
+/* Assigned lazily under ph_lock, even for a bound call without a host heap. */
 _Thread_local cx_u64 cx_ph_owner;
 static cx_u64 ph_next_owner;
 #endif
@@ -353,7 +353,7 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
     }
     ph_slots[slot] = 1;
 #ifdef CX_PLUGIN
-    if (cx_ph_cur && !cx_ph_owner) cx_ph_owner = ++ph_next_owner;
+    if (cx_ph_owner == CX_PH_OWNER_PENDING) cx_ph_owner = ++ph_next_owner;
 #endif
     __atomic_fetch_add(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
@@ -371,7 +371,7 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
     h->magic = PH_MAGIC;
     h->slot = slot;
 #ifdef CX_PLUGIN
-    h->owner = cx_ph_cur ? cx_ph_owner : 0;
+    h->owner = cx_ph_owner;
 #endif
     h->base = base;
     h->bump = base + PH_HEAD;

@@ -4,8 +4,8 @@
 // exactly, a runaway loop runs out of the call's fuel, deep recursion reaches the call's stack
 // floor, a large-frame stack overflow or panicking host callback abandons the call cleanly, traces
 // work across host and plugin panics, and a panic or a full heap comes back as `Stop`, with the
-// heap reset, while the host and the library go on. In-heap runs finish with real debug leak checks
-// on both the host and plugins; a separate run covers no-heap `isolate`, rebind, non-plugin and
+// heap reset, while the host and the library go on. Keep panics that abandon program allocations
+// separate from the heap run's debug leak checks. Other runs cover `isolate`, rebind, non-plugin and
 // outside-call panics. A C host binds a `calx_host` table of its own, from the generated header,
 // and checks table validation, `bind(NULL)` unbinding and rebinding.
 // mode: once
@@ -84,7 +84,12 @@ fn main() {
         }
         println("{mode}:")
         println(run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("heap")], dir.copy()))
-        println(run(join(dir.copy(), host), [join(dir.copy(), plugin.copy()), String(""), String("extra")], dir.copy()))
+        if mode == "debug" {
+            let leak = run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("leak")], dir.copy())
+            println("leak check: {leak.ends_with("[exited with status 102]")}")
+        }
+        println(run(join(dir.copy(), host.copy()), [join(dir.copy(), cb_plugin.copy()), String(""), String("panic")], dir.copy()))
+        println(run(join(dir.copy(), host), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("extra")], dir.copy()))
         let counted = "out/{mode}/counted{exe}"
         var m = common.copy()
         m.extend(["--fuel", "host.calx", "-o", counted.copy()])
@@ -135,12 +140,18 @@ fn main() {
     // out: instance boom: index 3 is out of bounds for length 2
     // out: instance stopped: true 0
     // out: retained: hello from plugin, 0 bytes left
-    // out: callback ticks: true true true
-    // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
-    // out: after callback: 10 20 0 bytes left, context 0
+    // out: callback ticks: true
+    // out: local reentry: true true
     // out: cb shutdown: 0
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: leak check: true
+    // out: callback restored: true
+    // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
+    // out: after callback: 10 20 0 bytes left, context 0
+    // out: nested abandon: true true 0
+    // out: panic shutdown: 0
+    // out: isolate heaps: true 0
     // out: isolate: index 3 is out of bounds for length 2
     // out: rebind: it refused, as it's started already; bind it before its `calx_init`
     // out: not a plugin: it isn't a Calx plugin: it has no `calx_plugin_info`
@@ -152,6 +163,7 @@ fn main() {
     // out: unloaded: (0, 0)
     // out: callback budgets: true true true
     // out: local exhausted: true 453 0
+    // out: callback guards: true true true true
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
     // out: release:
@@ -182,12 +194,17 @@ fn main() {
     // out: instance boom: index 3 is out of bounds for length 2
     // out: instance stopped: true 0
     // out: retained: hello from plugin, 0 bytes left
-    // out: callback ticks: true true true
-    // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
-    // out: after callback: 10 20 0 bytes left, context 0
+    // out: callback ticks: true
+    // out: local reentry: true true
     // out: cb shutdown: 0
     // out: shutdown: 0
     // out: unloaded: (0, 0)
+    // out: callback restored: true
+    // out: callback panic: index 5 is out of bounds for length 2, 0 bytes left
+    // out: after callback: 10 20 0 bytes left, context 0
+    // out: nested abandon: true true 0
+    // out: panic shutdown: 0
+    // out: isolate heaps: true 0
     // out: isolate: index 3 is out of bounds for length 2
     // out: rebind: it refused, as it's started already; bind it before its `calx_init`
     // out: not a plugin: it isn't a Calx plugin: it has no `calx_plugin_info`
@@ -199,6 +216,7 @@ fn main() {
     // out: unloaded: (0, 0)
     // out: callback budgets: true true true
     // out: local exhausted: true 453 0
+    // out: callback guards: true true true true
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
 }
@@ -372,6 +390,14 @@ fn local_budget(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
 }
 
 @export_c
+fn reserve_bytes(n: i64) -> i64 {
+    var bytes = List<u8>()
+    bytes.reserve(usize.wrap(n))
+    bytes.push(1)
+    return if unsafe { cx_ph_mine(bytes.as_ptr()) } == 1 { n } else { -1 }
+}
+
+@export_c
 fn metered(cb: extern "C" fn(i64) -> i64, addr: i64) -> i64 {
     let value = unsafe { cb(addr) }
     let bytes: List<u8> = [1, 2]
@@ -418,8 +444,11 @@ import std.c.{CLibrary}
 import std.env.{args, os}
 import std.panic.{isolate, pop_context, push_context}
 import std.plugin.{Heap, Instance, Stop, bind, memory}
+import std.pool.{Pool}
+import std.thread.{Task}
 
 extern "C" {
+    fn cx_alloc(n: usize) -> *u8
     fn cx_fuel_left() -> i64
     fn cx_fuel_set(budget: i64)
     fn cx_ph_mine(p: *const u8) -> i32
@@ -445,6 +474,57 @@ fn counted(n: i64) -> i64 {
         sum += i
     }
     return sum
+}
+
+@export_c(host: true)
+fn parallel_ticks(n: i64) -> i64 {
+    let pool = Pool.new(2)
+    let start = left()
+    parallel(pool) for _ in 0..n {
+        _ = left()
+    }
+    let spent = start - left()
+    pool.close()
+    parallel for _ in 0..n {
+        _ = left()
+    }
+    return spent
+}
+
+struct Idle {}
+
+impl Task for Idle {
+    fn run(own self) {}
+}
+
+@export_c(host: true)
+fn spawn(n: i64) -> i64 {
+    unsafe { Thread.spawn(Idle {}).join() }
+    return n
+}
+
+@export_c(host: true)
+fn queue(n: i64) -> i64 {
+    let receiver = Receiver<i64>()
+    var sender = receiver.sender()
+    sender.send(n)
+    return n
+}
+
+@export_c(host: true)
+fn local_reentry(addr: i64) -> i64 {
+    let cell = [addr]
+    let f = unsafe { cell.as_ptr().cast<extern "C" fn(i64) -> i64>().read() }
+    let large = 2i64 << 20
+    let first = call(f, large)
+    let small = Heap.new(limit: 1 << 20)
+    let value = small.run(|| call(f, 65536))!
+    let full = match small.run(|| call(f, large)) {
+        err(Stop.Panicked(p)) => p.message.contains("it holds 1 MiB"),
+        _ => false,
+    }
+    let last = call(f, large)
+    return if first == large and last == large and value == 65536 and small.peak() >= 65536 and full { 1 } else { 0 }
 }
 
 @export_c(host: true)
@@ -487,8 +567,20 @@ fn quiet(ctx: *u8, p: *const u8) {
 
 @export_c(host: true)
 fn host_cb_boom(n: i64) -> i64 {
-    let xs = [10i64, 20]
+    let xs: List<i64> = [10, 20]
     return xs[usize.wrap(n)]
+}
+
+// The host jump must unwind the reentrant export, not the suspended local heap.
+@export_c(host: true)
+fn nested_abandon(addr: i64) -> i64 {
+    let cell = [addr]
+    let f = unsafe { cell.as_ptr().cast<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>().read() }
+    let inner = Heap.new()
+    if let err(Stop.Panicked(_)) = inner.run(|| call_cb(f, host_cb_boom, 5)) {
+        return call_cb(f, counted, 4)
+    }
+    return -1
 }
 
 fn host_boom(n: i64) -> i64 {
@@ -636,15 +728,11 @@ fn inside(lib: CLibrary, cb_path: String) {
     }
     println("instance stopped: {inst.stopped()} {inst.used()}")
 
-    // A trusted plugin calling a host callback that panics inside `h.run`: the host calls
-    // `abandon`, so the plugin stays usable with its context and allocator state restored.
+    // A trusted plugin calls back into the host, which can re-enter the same plugin.
     let cb_lib = unsafe { CLibrary.open(cb_path)! }
     unsafe { bind(cb_lib)! }
     let cb_init = unsafe { cb_lib.symbol("calx_init").to_fn<extern "C" fn()>() }
     let cb_shutdown = unsafe { cb_lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
-    let call_host = unsafe { cb_lib.symbol("call_host").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
-    let cb_strings = find(cb_lib, "cb_strings")
-    let cb_boom = find(cb_lib, "cb_boom")
     unsafe { cb_init() }
     unsafe {
         let deliver = cb_lib.symbol("deliver").to_fn<extern "C" fn(*const usize, i64) -> i32>()
@@ -667,10 +755,22 @@ fn inside(lib: CLibrary, cb_path: String) {
         let v = call_cb(metered, reenter, target)
         (v, left())
     }, fuel: 3)!
-    let limited = match h.run(|| call_cb(metered, reenter, target), fuel: 1) {
-        err(Stop.OutOfFuel(_)) => true,
-        _ => false,
-    }
+    println("callback ticks: {value == 12 and remaining == 0}")
+    let local = unsafe { cb_lib.symbol("local_budget").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let reserve = unsafe { i64.wrap(find(cb_lib, "reserve_bytes").addr()) }
+    let outer = Heap.new()
+    let result = outer.run(|| call_cb(local, local_reentry, reserve))!
+    println("local reentry: {result == 1} {outer.peak() < 65536}")
+    println("cb shutdown: {unsafe { cb_shutdown() }}")
+    unsafe { cb_lib.close() }
+}
+
+fn callback_panics(cb_lib: CLibrary) {
+    let h = Heap.new()
+    let metered = unsafe { cb_lib.symbol("metered").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let call_host = unsafe { cb_lib.symbol("call_host").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let cb_strings = find(cb_lib, "cb_strings")
+    let cb_boom = find(cb_lib, "cb_boom")
     let after = h.run(|| {
         let panicked = match isolate(|| call_cb(metered, host_cb_boom, 5)) {
             err(_) => true,
@@ -679,7 +779,7 @@ fn inside(lib: CLibrary, cb_path: String) {
         let bytes: List<u8> = [1]
         panicked and left() == 8 and mine(bytes)
     }, fuel: 9)!
-    println("callback ticks: {value == 12 and remaining == 0} {limited} {after}")
+    println("callback restored: {after}")
     if let err(Stop.Panicked(p)) = h.run(|| call_cb(call_host, host_cb_boom, 5)) {
         println("callback panic: {p.message}, {h.used()} bytes left")
     }
@@ -690,8 +790,37 @@ fn inside(lib: CLibrary, cb_path: String) {
         stale_ctx = p.context.len()
     }
     println("after callback: {cb_out} {cb_in} {h.used()} bytes left, context {stale_ctx}")
-    println("cb shutdown: {unsafe { cb_shutdown() }}")
-    unsafe { cb_lib.close() }
+    let target = unsafe { i64.wrap(find(cb_lib, "in_heap").addr()) }
+    let limited = match h.run(|| call_cb(metered, reenter, target), fuel: 1) {
+        err(Stop.OutOfFuel(_)) => true,
+        _ => false,
+    }
+    let local = unsafe { cb_lib.symbol("local_budget").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let addr = unsafe { i64.wrap(metered.addr()) }
+    let result = h.run(|| call_cb(local, nested_abandon, addr))!
+    let heaps = find(cb_lib, "local_heaps")
+    println("nested abandon: {limited} {result == 6} {call(heaps, 0)}")
+}
+
+fn abandon_local(path: String) {
+    let lib = unsafe { CLibrary.open(path)! }
+    unsafe { bind(lib)! }
+    let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let local = unsafe { lib.symbol("local_budget").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
+    let heaps = find(lib, "local_heaps")
+    unsafe { init() }
+    var clean = true
+    for _ in 0..5 {
+        if let ok(_) = isolate(|| call_cb(local, host_cb_boom, 5)) {
+            clean = false
+        }
+        if call(heaps, 0) != 0 {
+            clean = false
+        }
+    }
+    println("isolate heaps: {clean} {unsafe { shutdown() }}")
+    unsafe { lib.close() }
 }
 
 fn main() {
@@ -749,18 +878,45 @@ fn main() {
         let balance = left()
         unsafe { cx_fuel_set(-1) }
         println("local exhausted: {exhausted} {balance} {call(heaps, 0)}")
+        let ticks = h.run(|| call_cb(f, parallel_ticks, 10000), fuel: 50000)!
+        let ran_out = match h.run(|| call_cb(f, parallel_ticks, 10000), fuel: 35000) {
+            err(Stop.OutOfFuel(_)) => true,
+            _ => false,
+        }
+        let blocked = match h.run(|| call_cb(f, spawn, 0), fuel: 100) {
+            err(Stop.Panicked(p)) => p.message.contains("can't start a thread"),
+            _ => false,
+        }
+        let restricted = match h.run(|| call_cb(f, queue, 0), fuel: 100) {
+            err(Stop.Panicked(p)) => p.message.contains("can't use a queue"),
+            _ => false,
+        }
+        _ = spawn(0)
+        _ = queue(0)
+        println("callback guards: {ticks == 20001} {ran_out} {blocked} {restricted}")
         println("counted callback: {limited} {value} {unsafe { shutdown() }}")
         unsafe { lib.close() }
         return
     }
-    if mode == "heap" {
+    if mode == "heap" or mode == "leak" {
         inside(lib, cb_path)
         println("shutdown: {unsafe { shutdown() }}")
         unsafe { lib.close() }
         println("unloaded: {memory()}")
+        // Plugin-only panics must not suppress the host's debug leak check.
+        if mode == "leak" {
+            unsafe { _ = cx_alloc(16) }
+        }
+        return
+    }
+    if mode == "panic" {
+        callback_panics(lib)
+        println("panic shutdown: {unsafe { shutdown() }}")
+        unsafe { lib.close() }
         return
     }
     // Cases that leave allocations behind (`isolate` without a heap, panic outside a host call).
+    abandon_local(cb_path)
     let boom = find(lib, "boom")
     let work = find(lib, "work")
     if let err(p) = isolate(|| call(boom, 3)) {
