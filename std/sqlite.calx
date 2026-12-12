@@ -23,7 +23,7 @@ extern "C" {
     fn cx_sqlite_error_code(c: i64) -> i32
     fn cx_sqlite_error_len(c: i64) -> usize
     fn cx_sqlite_error_copy(c: i64, out: *u8)
-    fn cx_sqlite_prepare(c: i64, sql: *const u8, n: usize) -> i64
+    fn cx_sqlite_prepare(c: i64, sql: *const u8, n: usize, strict: bool) -> i64
     fn cx_sqlite_release(c: i64, s: i64)
     fn cx_sqlite_bind_null(c: i64, s: i64, i: i32) -> i32
     fn cx_sqlite_bind_int(c: i64, s: i64, i: i32, v: i64) -> i32
@@ -443,8 +443,9 @@ impl Database {
 
     /// The statement in `sql`, prepared, to bind values to and step through by hand, which is the
     /// quickest way to run it many times or read many rows. Give it back with `finish`.
-    pub fn prepare(self, sql: String) -> Statement ! SqliteError {
-        let s = try prepare(self.conn, sql)
+    /// With `strict: true`, only whitespace may follow the statement SQLite parsed, not comments.
+    pub fn prepare(self, sql: String, strict: bool = false) -> Statement ! SqliteError {
+        let s = try prepare(self.conn, sql, strict)
         if s == 0 {
             fail SqliteError { code: 21, message: String("the SQL holds no statement") }
         }
@@ -514,8 +515,8 @@ fn error(c: i64) -> SqliteError {
 
 // The statement `sql` holds, from the cache when it ran before, or 0 if it's only space and
 // comments.
-fn prepare(c: i64, sql: String) -> i64 ! SqliteError {
-    let s = unsafe { cx_sqlite_prepare(c, sql.as_ptr(), sql.len()) }
+fn prepare(c: i64, sql: String, strict: bool = false) -> i64 ! SqliteError {
+    let s = unsafe { cx_sqlite_prepare(c, sql.as_ptr(), sql.len(), strict) }
     if s == 0 and unsafe { cx_sqlite_error_code(c) } != 0 {
         fail error(c)
     }

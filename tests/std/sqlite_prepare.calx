@@ -1,0 +1,35 @@
+import std.sqlite.{Database, SqliteError}
+
+fn reject(db: Database, sql: String) {
+    match db.prepare(sql, strict: true) {
+        ok(st) => {
+            st.finish()
+            println("unexpected statement")
+        },
+        err(e) => println("{e.code}: {e}"),
+    }
+}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:")
+    let valid = "SELECT ';' /* ; */ -- ;\n; \t\n\r\u{c}"
+    let first = try db.prepare(valid, strict: true)
+    println("{try first.rows()}")    // out: [[;]]
+    first.finish()
+    println("{try db.query_one(valid)}")    // out: some([;])
+    let inline = try db.prepare("SELECT 1 -- no terminator", strict: true)
+    inline.finish()
+
+    _ = try db.execute("CREATE TABLE t(x)")
+    let sql = "INSERT INTO t VALUES (1); -- note"
+    reject(db, sql)    // out: 21: only whitespace may follow the statement
+    let cached = try db.prepare(sql)
+    cached.finish()
+    reject(db, sql)    // out: 21: only whitespace may follow the statement
+    reject(db, "INSERT INTO t VALUES (2); /* note */")    // out: 21: only whitespace may follow the statement
+    reject(db, "INSERT INTO t VALUES (3); SELECT 1")    // out: 21: the SQL holds more than one statement; execute_script runs several
+    println("{try db.query_one("SELECT count(*) FROM t")}")    // out: some([0])
+    _ = try db.execute(sql)
+    println("{try db.query_one("SELECT x FROM t; /* note */")}")    // out: some([1])
+    try db.close()
+}

@@ -29,6 +29,7 @@ typedef struct {
     cx_u64 hash;
     cx_u64 used; /* when it was last handed out, to evict the least recently used */
     int busy;
+    int tail_comment;
 } entry;
 
 /* Only refs and cancelled cross threads. The token has no pointer back to SQLite. */
@@ -277,17 +278,19 @@ static cx_u64 fnv(const cx_u8* p, size_t n) {
 }
 
 /* Whether only white space and comments are between `s` and `end`, as SQLite reads them. */
-static int only_space(const char* s, const char* end) {
+static int only_space(const char* s, const char* end, int* comment) {
     while (s < end) {
         char ch = *s;
         if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f') {
             s++;
         } else if (ch == '-' && s + 1 < end && s[1] == '-') {
+            *comment = 1;
             while (s < end && *s != '\n') s++;
         } else if (ch == '/' && s + 1 < end && s[1] == '*') {
+            *comment = 1;
             s += 2;
-            while (s + 1 < end && !(s[0] == '*' && s[1] == '/')) s++;
-            s = s + 1 < end ? s + 2 : end; /* a comment that isn't closed runs to the end */
+            while (end - s >= 2 && !(s[0] == '*' && s[1] == '/')) s++;
+            s = end - s >= 2 ? s + 2 : end; /* a comment that isn't closed runs to the end */
         } else {
             return 0;
         }
@@ -298,7 +301,7 @@ static int only_space(const char* s, const char* end) {
 /* The statement `sql` holds, from the cache if it ran before and isn't busy. 0 with no error if
  * it holds only white space and comments, and 0 with one if it doesn't prepare or holds more than
  * one statement, as Python's execute refuses. */
-cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
+cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n, cx_bool strict) {
     conn* c = CONN(h);
     c->code = 0;
     if (closed(c) || interrupted(c)) return 0;
@@ -313,6 +316,10 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
         entry* e = &c->cache[i];
         if (e->busy) continue;
         if (e->stmt && e->hash == hash && e->len == n && memcmp(e->sql, sql, n) == 0) {
+            if (strict && e->tail_comment) {
+                fail_with(c, SQLITE_MISUSE, "only whitespace may follow the statement");
+                return 0;
+            }
             e->busy = 1;
             e->used = c->clock;
             c->out++;
@@ -328,9 +335,15 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
         return 0;
     }
     if (!st) return 0;
-    if (tail && !only_space(tail, (const char*)sql + n)) {
+    int tail_comment = 0;
+    if (tail && !only_space(tail, (const char*)sql + n, &tail_comment)) {
         sqlite3_finalize(st);
         fail_with(c, SQLITE_MISUSE, "the SQL holds more than one statement; execute_script runs several");
+        return 0;
+    }
+    if (strict && tail_comment) {
+        sqlite3_finalize(st);
+        fail_with(c, SQLITE_MISUSE, "only whitespace may follow the statement");
         return 0;
     }
     c->out++;
@@ -348,6 +361,7 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
             spare->hash = hash;
             spare->used = c->clock;
             spare->busy = 1;
+            spare->tail_comment = tail_comment;
         }
     }
     return (cx_i64)(intptr_t)st;
