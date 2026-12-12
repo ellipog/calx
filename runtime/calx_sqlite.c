@@ -504,6 +504,37 @@ cx_i32 cx_sqlite_column_count(cx_i64 s) { return sqlite3_column_count(STMT(s)); 
 /* SQLite's type for the column in the current row: 1 integer, 2 float, 3 text, 4 blob, 5 null. */
 cx_i32 cx_sqlite_column_type(cx_i64 s, cx_i32 col) { return sqlite3_column_type(STMT(s), col); }
 
+/* The hard heap limit in sqlite_column_bytes_oom.calx needs memory tracking before
+ * SQLite starts. sqlite3_config is variadic, so call it from C. */
+cx_i32 cx_sqlite_enable_memstatus(void) {
+    return sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1);
+}
+
+/* Asking for the blob pointer first would expand a zeroblob just to measure it. */
+cx_i32 cx_sqlite_column_bytes(cx_i64 h, cx_i64 s, cx_i32 col) {
+    conn* c = CONN(h);
+    if (closed(c)) return -1;
+    int kind = sqlite3_column_type(STMT(s), col);
+    if (kind != SQLITE_TEXT && kind != SQLITE_BLOB) return 0;
+    sqlite3* db = c->db;
+    /* Successful column reads leave a previous statement's error intact. An empty
+     * script clears it without preparing anything or moving either cursor. */
+    if (sqlite3_errcode(db) == SQLITE_NOMEM) {
+        int rc = sqlite3_exec(db, "", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
+            fail_db(c, rc);
+            return -1;
+        }
+    }
+    int n = sqlite3_column_bytes(STMT(s), col);
+    /* A failed UTF-16 conversion also returns zero. Check before any other SQLite call. */
+    if (n == 0 && sqlite3_errcode(db) == SQLITE_NOMEM) {
+        fail_db(c, SQLITE_NOMEM);
+        return -1;
+    }
+    return n;
+}
+
 cx_i64 cx_sqlite_column_int(cx_i64 s, cx_i32 col) { return sqlite3_column_int64(STMT(s), col); }
 
 cx_f64 cx_sqlite_column_real(cx_i64 s, cx_i32 col) { return sqlite3_column_double(STMT(s), col); }

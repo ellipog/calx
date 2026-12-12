@@ -1650,6 +1650,8 @@ CX_FN(void, cx_sqlite_reset, (cx_i64 s));
 CX_FN(void, cx_sqlite_clear, (cx_i64 s));
 CX_FN(cx_i32, cx_sqlite_column_count, (cx_i64 s));
 CX_FN(cx_i32, cx_sqlite_column_type, (cx_i64 s, cx_i32 col));
+CX_FN(cx_i32, cx_sqlite_column_bytes, (cx_i64 h, cx_i64 s, cx_i32 col));
+CX_FN(cx_i32, cx_sqlite_enable_memstatus, (void));
 CX_FN(cx_i64, cx_sqlite_column_int, (cx_i64 s, cx_i32 col));
 CX_FN(cx_f64, cx_sqlite_column_real, (cx_i64 s, cx_i32 col));
 CX_FN(cx_usize, cx_sqlite_column_text_len, (cx_i64 s, cx_i32 col));

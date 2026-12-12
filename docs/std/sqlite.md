@@ -149,6 +149,8 @@ Function values have no default arguments. If you use `let f = Database.prepare`
 | `bind(i, value)`, `bind_all(values)` | Binds a `Value`, or values to all the parameters in order |
 | `parameters()`, `parameter(name)` | How many parameters there are, and the number of the one written `name`, such as `:id` |
 | `step() -> bool` | Runs it to its next row, and gives whether there's one. At the end it's ready to run again, with the same values or new ones |
+| `column_type(col)` | The cell's storage class: `ColumnType.Null`, `.Int`, `.Real`, `.Text` or `.Blob` |
+| `column_bytes(col) -> usize ! SqliteError` | Byte count for text or a blob, 0 for numbers and `NULL` |
 | `int(col)`, `real(col)`, `text(col)`, `blob(col)` | The column, converted as SQLite converts it: `int` of text is the number it starts with, and `text` of `NULL` is empty |
 | `value(col)`, `is_null(col)`, `row()` | The column as a `Value`, whether it's `NULL`, and the whole row |
 | `columns()`, `column_name(col)`, `column_names()` | How many columns there are, and their names |
@@ -158,6 +160,10 @@ Function values have no default arguments. If you use `let f = Database.prepare`
 | `finish()` | Gives it back to the database |
 
 A column past the last panics, since that's a mistake in the program, where SQLite would give `NULL`.
+
+After `step()` returns `true`, check `column_type(col)` first, then `try statement.column_bytes(col)`, before reading the cell. SQLite doesn't guarantee the original storage class after a conversion. The type distinguishes `NULL` from empty text and empty blobs even though all three have zero bytes.
+
+Neither check copies the value into Calx. If SQLite runs out of memory converting UTF-16 text to UTF-8, `column_bytes` fails with `SQLITE_NOMEM` (7) instead of returning zero. Text counts bytes in SQLite's UTF-8 representation, including embedded NULs and invalid bytes but not the trailing terminator. If the cell fits your byte budget, `blob(col)` copies those bytes unchanged, even for text. Use it to validate UTF-8 yourself: `text(col)` and `value(col)` replace invalid sequences in text.
 
 ```calx
 import std.sqlite.{Database, SqliteError}
@@ -178,10 +184,11 @@ fn main() ! SqliteError {
     let find = try db.prepare(String("SELECT x, kind FROM blocks WHERE kind = :kind ORDER BY x"))
     try find.bind_text(find.parameter(String(":kind")) ?? 1, String("stone"))
     while try find.step() {
-        println("{find.int(0)} {find.text(1)}")
+        let bytes = try find.column_bytes(1)
+        println("{find.int(0)} {find.text(1)} {bytes}")
     }
-    // out: 0 stone
-    // out: 2 stone
+    // out: 0 stone 5
+    // out: 2 stone 5
     find.finish()
 }
 ```

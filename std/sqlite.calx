@@ -38,6 +38,7 @@ extern "C" {
     fn cx_sqlite_clear(s: i64)
     fn cx_sqlite_column_count(s: i64) -> i32
     fn cx_sqlite_column_type(s: i64, col: i32) -> i32
+    fn cx_sqlite_column_bytes(c: i64, s: i64, col: i32) -> i32
     fn cx_sqlite_column_int(s: i64, col: i32) -> i64
     fn cx_sqlite_column_real(s: i64, col: i32) -> f64
     fn cx_sqlite_column_text_len(s: i64, col: i32) -> usize
@@ -54,6 +55,15 @@ extern "C" {
 }
 
 // --- values --------------------------------------------------------------------------------------
+
+/// The SQLite storage class of a result cell, without its value.
+pub enum ColumnType {
+    Null,
+    Int,
+    Real,
+    Text,
+    Blob,
+}
 
 /// A value in a database, of one of SQLite's five kinds, which Python gives as `None`, `int`,
 /// `float`, `str` and `bytes`.
@@ -578,14 +588,24 @@ fn rows_of(c: i64, s: i64) -> List<List<Value>> ! SqliteError {
     }
 }
 
+fn column_type(s: i64, col: i32) -> ColumnType {
+    return match unsafe { cx_sqlite_column_type(s, col) } {
+        1 => ColumnType.Int,
+        2 => ColumnType.Real,
+        3 => ColumnType.Text,
+        4 => ColumnType.Blob,
+        _ => ColumnType.Null,
+    }
+}
+
 // The value of column `col` in the statement's row.
 fn column(s: i64, col: i32) -> Value {
-    return match unsafe { cx_sqlite_column_type(s, col) } {
-        1 => Value.Int(unsafe { cx_sqlite_column_int(s, col) }),
-        2 => Value.Real(unsafe { cx_sqlite_column_real(s, col) }),
-        3 => Value.Text(text(s, col)),
-        4 => Value.Blob(blob(s, col)),
-        _ => Value.Null,
+    return match column_type(s, col) {
+        ColumnType.Int => Value.Int(unsafe { cx_sqlite_column_int(s, col) }),
+        ColumnType.Real => Value.Real(unsafe { cx_sqlite_column_real(s, col) }),
+        ColumnType.Text => Value.Text(text(s, col)),
+        ColumnType.Blob => Value.Blob(blob(s, col)),
+        ColumnType.Null => Value.Null,
     }
 }
 
@@ -757,6 +777,25 @@ impl Statement {
             out.push(self.column_name(col))
         }
         return out
+    }
+
+    /// The current cell's storage class. Check it before any conversion of the cell.
+    @track_caller
+    pub fn column_type(self, col: usize) -> ColumnType {
+        return column_type(self.stmt, self.check(col))
+    }
+
+    /// The byte count of UTF-8 text or a blob, without copying it into Calx or decoding
+    /// it. Numbers and `NULL` give 0. Fails if SQLite runs out of memory converting
+    /// text to UTF-8. Call before converting the cell.
+    @track_caller
+    pub fn column_bytes(self, col: usize) -> usize ! SqliteError {
+        let at = self.check(col)
+        let n = unsafe { cx_sqlite_column_bytes(self.conn, self.stmt, at) }
+        if n < 0 {
+            fail error(self.conn)
+        }
+        return usize.wrap(n)
     }
 
     /// Column `col` of the row `step` reached.
