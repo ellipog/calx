@@ -475,7 +475,17 @@ cx_i32 cx_sqlite_enable_memstatus(void) {
 /* Asking for the blob pointer first would expand a zeroblob just to measure it. */
 cx_i32 cx_sqlite_column_bytes(cx_i64 h, cx_i64 s, cx_i32 col) {
     conn* c = CONN(h);
+    if (closed(c)) return -1;
     sqlite3* db = c->db;
+    /* Successful column reads leave a previous statement's error intact. An empty
+     * script clears it without preparing anything or moving either cursor. */
+    if (sqlite3_errcode(db) == SQLITE_NOMEM) {
+        int rc = sqlite3_exec(db, "", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
+            fail_db(c, rc);
+            return -1;
+        }
+    }
     int n = sqlite3_column_bytes(STMT(s), col);
     /* A failed UTF-16 conversion also returns zero. Check before any other SQLite call. */
     if (n == 0 && sqlite3_errcode(db) == SQLITE_NOMEM) {

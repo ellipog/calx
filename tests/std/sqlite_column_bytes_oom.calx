@@ -14,6 +14,8 @@ fn main() ! SqliteError {
     try put.bind_text(1, "x".repeat(8192))
     _ = try put.run()
     put.finish()
+    let empty = try db.prepare("SELECT x'', ''")
+    println("{try empty.step()}")    // out: true
     let st = try db.prepare("SELECT '', s, zeroblob(16777216) FROM t")
     println("{try st.step()}")    // out: true
     println("{try st.column_bytes(0)} {try st.column_bytes(1)}")    // out: 0 8192
@@ -27,6 +29,13 @@ fn main() ! SqliteError {
         err(e) => println("{e.code} {e.message}"),    // out: 7 out of memory
     }
     _ = unsafe { sqlite3_hard_heap_limit64(previous) }
+    // The failed conversion belongs to st, not the other statement's current row.
+    println("{try empty.column_bytes(0)} {try empty.column_bytes(1)}")    // out: 0 0
     st.finish()
     try db.close()
+    match empty.column_bytes(0) {
+        ok(n) => println("unexpected length {n}"),
+        err(e) => println("{e.code} {e.message}"),    // out: 21 the database is closed
+    }
+    empty.finish()
 }
