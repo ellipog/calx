@@ -476,6 +476,8 @@ cx_i32 cx_sqlite_enable_memstatus(void) {
 cx_i32 cx_sqlite_column_bytes(cx_i64 h, cx_i64 s, cx_i32 col) {
     conn* c = CONN(h);
     if (closed(c)) return -1;
+    int kind = sqlite3_column_type(STMT(s), col);
+    if (kind != SQLITE_TEXT && kind != SQLITE_BLOB) return 0;
     sqlite3* db = c->db;
     /* Successful column reads leave a previous statement's error intact. An empty
      * script clears it without preparing anything or moving either cursor. */

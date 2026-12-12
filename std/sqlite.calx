@@ -790,15 +790,11 @@ impl Statement {
     @track_caller
     pub fn column_bytes(self, col: usize) -> usize ! SqliteError {
         let at = self.check(col)
-        let kind = column_type(self.stmt, at)
-        if kind == ColumnType.Text or kind == ColumnType.Blob {
-            let n = unsafe { cx_sqlite_column_bytes(self.conn, self.stmt, at) }
-            if n < 0 {
-                fail error(self.conn)
-            }
-            return usize.wrap(n)
+        let n = unsafe { cx_sqlite_column_bytes(self.conn, self.stmt, at) }
+        if n < 0 {
+            fail error(self.conn)
         }
-        return 0
+        return usize.wrap(n)
     }
 
     /// Column `col` of the row `step` reached.

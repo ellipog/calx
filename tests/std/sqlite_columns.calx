@@ -14,6 +14,17 @@ fn main() {
     println("{st.column_type(7) == ColumnType.Blob} {st.column_bytes(7)!} {st.blob(7)}")    // out: true 2 [0, 255]
     // Reject the large cell without fetching it.
     println("{st.column_type(8) == ColumnType.Blob} {st.column_bytes(8)!}")    // out: true 16777216
-    st.finish()
     db.close()!
+    // Closing the connection invalidates the byte count for every storage class.
+    for col in 0..st.columns() {
+        match st.column_bytes(col) {
+            ok(n) => panic("unexpected length {n} after close for column {col}"),
+            err(e) => {
+                if e.code != 21 {
+                    panic("unexpected error {e} after close for column {col}")
+                }
+            },
+        }
+    }
+    st.finish()
 }
