@@ -31,6 +31,8 @@ fn main() {
 | --- | --- |
 | `Random.new(seed: u64)` | A generator whose numbers follow from `seed` |
 | `Random.system()` | A generator seeded from the system's generator, as [`std.crypto.random_bytes`](crypto.md) reads it |
+| `r.state() -> [u64; 4]` | A copy of the state without drawing a number |
+| `Random.from_state(words: [u64; 4]) -> Random?` | An independent generator at the next draw, or `none` only if all four words are zero |
 | `r.next_u64()`, `r.next_u32()` | The next 64 or 32 random bits |
 | `r.below(n: u64)` | A number from 0 up to, not including, `n`. It panics when `n` is 0 |
 | `r.range(lo: i64, hi: i64)` | A number from `lo` up to, not including, `hi`, as Python's `randrange(lo, hi)`. It panics unless `lo < hi` |
@@ -49,6 +51,24 @@ fn main() {
 - Each integer in a range is as likely as the others: `below` uses Lemire's method, the high half of a random number times `n` from [`widening_mul`](../reference/integers.md#methods), retried only in the rare case that would favor some results. `float` takes 53 random bits, so its values are evenly spaced, `normal` is Marsaglia's polar method, and `shuffle` and `sample` are Fisher and Yates's.
 - The numbers aren't for keys, tokens or passwords: a few of them are enough to work out the rest. Those come from [`std.crypto.random_bytes`](crypto.md).
 - `Random.system()` is the one thing in the module that differs between runs. A program that should give the same results every time, as Calcite's worlds do, seeds with `Random.new`.
+
+## Resuming a generator
+
+`state()` returns the four `xoshiro256**` words in order `[s0, s1, s2, s3]`. `from_state` uses them directly, without running SplitMix64 again. Neither call allocates.
+
+```calx
+import std.random.{Random}
+
+fn main() {
+    var r = Random.new(42)
+    println("{r.next_u64()}")                            // out: 1546998764402558742
+    let saved = r.state()
+    var resumed = Random.from_state(saved) ?? panic("invalid state")
+    println("{resumed.next_u64() == r.next_u64()}")      // out: true
+}
+```
+
+For exact replay across versions, the generator algorithm, word order and the way each method consumes draws must match. If you persist a snapshot, record the Calx version alongside it. The words alone carry no version information.
 
 ## The generator
 

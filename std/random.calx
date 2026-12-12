@@ -12,8 +12,7 @@ import std.math.{log}
 
 extern "C" fn cx_crypto_random(p: *u8, n: usize)
 
-/// A generator of random numbers. Each method takes the next numbers from it, so the same seed
-/// and the same calls give the same values.
+/// A generator of random numbers. The same seed and the same calls give the same values.
 pub struct Random {
     s0: u64,
     s1: u64,
@@ -57,6 +56,19 @@ impl Random {
             s[0] = 1
         }
         return Random { s0: s[0], s1: s[1], s2: s[2], s3: s[3] }
+    }
+
+    /// The four xoshiro256** words in order, without advancing the generator.
+    pub fn state(self) -> [u64; 4] {
+        return [self.s0, self.s1, self.s2, self.s3]
+    }
+
+    /// Resumes at the next draw, or returns `none` for the all-zero state.
+    pub fn from_state(words: [u64; 4]) -> Random? {
+        if words[0] == 0 and words[1] == 0 and words[2] == 0 and words[3] == 0 {
+            return none
+        }
+        return some(Random { s0: words[0], s1: words[1], s2: words[2], s3: words[3] })
     }
 
     /// The next 64 random bits.

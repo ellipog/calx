@@ -5,7 +5,10 @@ import std.random.{Random}
 fn main() {
     // The first numbers for seed 42, as the reference xoshiro256** with SplitMix64 seeding gives.
     var r = Random.new(42)
+    let initial = r.state()
     println("{r.next_u64()} {r.next_u64()} {r.next_u32()}")  // out: 1546998764402558742 6990951692964543102 2920764210
+    var start = Random.from_state(initial) ?? panic("seed state")
+    assert(start.next_u64() == 1546998764402558742)
 
     // Each face about as often as the others.
     var faces: List<i32> = [0; 6]
@@ -70,6 +73,25 @@ fn main() {
     // The whole range of an `i64`.
     let wide = r.range(i64.MIN, i64.MAX)
     println("{wide < i64.MAX}")                             // out: true
+
+    // Resume twice after mixed draws, leaving the second copy at the snapshot.
+    let saved = r.state()
+    var resumed = Random.from_state(saved) ?? panic("saved state")
+    var other = Random.from_state(saved) ?? panic("second restore")
+    let next = r.next_u64()
+    assert(resumed.next_u64() == next)
+    assert(resumed.range(-9, 17) == r.range(-9, 17))
+    assert(resumed.float() == r.float())
+    for _ in 0..16 {
+        assert(resumed.next_u64() == r.next_u64())
+    }
+    assert(other.next_u64() == next)
+
+    var edge = Random.from_state([0, 1, 0, 0]) ?? panic("one bit set")
+    assert(edge.next_u64() == 5760)
+    let words = edge.state()
+    assert(words[0] == 1 and words[1] == 1 and words[2] == 131072 and words[3] == 1u64 << 45)
+    assert(Random.from_state([0; 4]) == none)
 
     var a = Random.new(7)
     var b = Random.new(7)
