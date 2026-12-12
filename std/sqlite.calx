@@ -13,6 +13,9 @@ import std.text.utf8.{decode_lossy_unicode}
 extern "C" {
     fn cx_sqlite_open(path: *const u8, n: usize, read_only: bool, no_follow: bool, restricted: bool) -> i64
     fn cx_sqlite_close(c: i64) -> i32
+    fn cx_sqlite_limit(c: i64, category: i32, value: i32) -> i32
+    fn cx_sqlite_busy_timeout(c: i64, ms: i32) -> i32
+    fn cx_sqlite_read_only(s: i64) -> bool
     fn cx_sqlite_progress(c: i64, instructions: u64, timeout_ms: u32) -> i64
     fn cx_sqlite_clear_progress(c: i64)
     fn cx_sqlite_cancel(token: i64)
@@ -151,6 +154,29 @@ pub fn version() -> String {
 
 // --- the database --------------------------------------------------------------------------------
 
+/// A per-connection SQLite limit. Lengths count bytes, and `VariableNumber` caps the
+/// largest parameter index, including explicit indices such as `?100`.
+pub enum Limit {
+    Length,
+    SqlLength,
+    Column,
+    VdbeOp,
+    VariableNumber,
+}
+
+impl Limit {
+    // SQLITE_LIMIT_* in sqlite3.h.
+    fn category(self) -> i32 {
+        return match self {
+            Limit.Length => 0,
+            Limit.SqlLength => 1,
+            Limit.Column => 2,
+            Limit.VdbeOp => 5,
+            Limit.VariableNumber => 9,
+        }
+    }
+}
+
 /// A cancellation signal for one installation of `Database.set_progress`. It can move to
 /// another thread. Dropping it doesn't remove the connection's limits.
 @handle
@@ -194,6 +220,30 @@ impl Database {
     /// `no_follow` and `restricted` work as for `open`.
     pub fn open_read(path: String, no_follow: bool = false, restricted: bool = false) -> Database ! SqliteError {
         return try connect(path, true, no_follow, restricted)
+    }
+
+    /// The effective limit, after SQLite clamps it to its supported range.
+    pub fn limit(self, kind: Limit) -> i32 {
+        return unsafe { cx_sqlite_limit(self.conn, kind.category(), -1) }
+    }
+
+    /// Sets a limit and returns its previous value, like Python's `setlimit`.
+    /// Set preparation limits before preparing statements you intend to run.
+    pub fn set_limit(self, kind: Limit, value: i32) -> i32 ! SqliteError {
+        if value < 0 {
+            fail SqliteError { code: 21, message: String("a SQLite limit cannot be negative") }
+        }
+        return unsafe { cx_sqlite_limit(self.conn, kind.category(), value) }
+    }
+
+    /// Waits up to `ms` milliseconds for a lock. Zero disables waiting. The default is 5000.
+    pub fn set_busy_timeout(self, ms: i32) ! SqliteError {
+        if ms < 0 {
+            fail SqliteError { code: 21, message: String("a busy timeout cannot be negative") }
+        }
+        if unsafe { cx_sqlite_busy_timeout(self.conn, ms) } != 0 {
+            fail error(self.conn)
+        }
     }
 
     /// Replaces the connection's progress handler. Zero disables that limit. The budget spans
@@ -573,6 +623,11 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// Whether SQLite rules out direct database writes, without stepping the statement.
+    pub fn is_read_only(self) -> bool {
+        return unsafe { cx_sqlite_read_only(self.stmt) }
+    }
+
     /// How many parameters it has.
     pub fn parameters(self) -> usize {
         return usize.wrap(unsafe { cx_sqlite_parameter_count(self.stmt) })

@@ -1,0 +1,80 @@
+import std.fs.{remove_dir_all, temp_dir}
+import std.sqlite.{Database, Limit, SqliteError, Value}
+import std.time.{Instant}
+
+fn rejected(db: Database, sql: String, params: List<Value> = []) {
+    match db.execute(sql, params) {
+        ok(_) => println("accepted {sql}"),
+        err(e) => println("{e.code}"),
+    }
+}
+
+fn limits() ! SqliteError {
+    let db = try Database.open(":memory:", restricted: true)
+    if let err(e) = db.set_limit(Limit.Length, -1) {
+        println("{e.code}")    // out: 21
+    }
+    let length = try db.set_limit(Limit.Length, 0)
+    println("{db.limit(Limit.Length)}")    // out: 30
+    _ = try db.set_limit(Limit.Length, length)
+    let columns = db.limit(Limit.Column)
+    let held = try db.prepare("SELECT 1, 2")
+    _ = try db.execute("SELECT 3, 4")
+    let previous = try db.set_limit(Limit.Column, 1)
+    println("{previous == columns} {db.limit(Limit.Column)}")    // out: true 1
+    rejected(db, "SELECT 3, 4")    // out: 1
+    println("{try held.step()}")    // out: true
+    held.finish()
+    rejected(db, "SELECT 1, 2")    // out: 1
+    _ = try db.set_limit(Limit.Column, previous)
+    println("{try db.query_one("SELECT 1, 2")}")    // out: some([1, 2])
+
+    _ = try db.set_limit(Limit.VariableNumber, 2)
+    rejected(db, "SELECT ?3", [Value.Null, Value.Null, Value.Null])    // out: 1
+    _ = try db.set_limit(Limit.Length, 32)
+    rejected(db, "SELECT ?", [Value.Text("012345678901234567890123456789012")])    // out: 18
+    _ = try db.set_limit(Limit.SqlLength, 8)
+    rejected(db, "SELECT 12")    // out: 18
+    _ = try db.execute("SELECT 1")
+    _ = try db.set_limit(Limit.VdbeOp, 1)
+    rejected(db, "SELECT 1")    // out: 7
+    try db.close()
+}
+
+fn main() ! SqliteError {
+    try limits()
+    let dir = temp_dir()!
+    let path = "{dir}/locks.db"
+    let db = try Database.open(path.copy())
+    if let err(e) = db.set_busy_timeout(-1) {
+        println("{e.code}")    // out: 21
+    }
+    println("{try db.query_one("PRAGMA busy_timeout")}")    // out: some([5000])
+    try db.execute_script("CREATE TABLE t(x)")
+    let other = try Database.open(path, restricted: true)
+    let read = try other.prepare("SELECT x FROM t")
+    let write = try other.prepare("INSERT INTO t VALUES (1) RETURNING x")
+    println("{read.is_read_only()} {write.is_read_only()}")    // out: true false
+    write.finish()
+    println("{try read.step()}")    // out: false
+    read.finish()
+
+    try db.execute_script("BEGIN IMMEDIATE")
+    try other.set_busy_timeout(100)
+    let start = unsafe { Instant.now() }
+    rejected(other, "INSERT INTO t VALUES (1)")    // out: 5
+    let end = unsafe { Instant.now() }
+    let ns = end.nanos_since(start)
+    println("{ns >= 50000000 and ns < 4000000000}")    // out: true
+    try db.rollback()
+    _ = try other.execute("INSERT INTO t VALUES (1)")
+    let signal = try other.set_progress()
+    try other.set_busy_timeout(0)
+    _ = try other.set_limit(Limit.Column, 10)
+    rejected(other, "PRAGMA busy_timeout")    // out: 23
+    signal.cancel()
+    rejected(other, "SELECT 1")    // out: 9
+    try other.close()
+    try db.close()
+    remove_dir_all(dir)!
+}

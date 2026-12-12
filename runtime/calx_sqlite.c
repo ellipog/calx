@@ -121,7 +121,6 @@ static void fail_db(conn* c, int rc) {
 }
 
 static void free_conn(conn* c) {
-    for (int i = 0; i < CACHE; i++) free(c->cache[i].sql);
     free(c->message);
     free(c);
 }
@@ -203,6 +202,31 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool 
     return (cx_i64)(intptr_t)c;
 }
 
+/* A checked-out statement keeps its owner, but must not re-enter the cache on release
+ * after the connection's preparation limits change. */
+static void clear_cache(conn* c) {
+    for (int i = 0; i < CACHE; i++) {
+        entry* e = &c->cache[i];
+        if (!e->stmt) continue;
+        if (!e->busy) sqlite3_finalize(e->stmt);
+        free(e->sql);
+        memset(e, 0, sizeof *e);
+    }
+}
+
+cx_i32 cx_sqlite_limit(cx_i64 h, cx_i32 category, cx_i32 value) {
+    conn* c = CONN(h);
+    int previous = sqlite3_limit(c->db, category, value);
+    if (value >= 0 && value != previous) clear_cache(c);
+    return previous;
+}
+
+cx_i32 cx_sqlite_busy_timeout(cx_i64 h, cx_i32 ms) {
+    int rc = sqlite3_busy_timeout(CONN(h)->db, ms);
+    if (rc != SQLITE_OK) fail_db(CONN(h), rc);
+    return rc;
+}
+
 /* Finalizes the idle statements and closes the connection, rolling back a transaction left open.
  * The conn itself goes once no statement is out. */
 cx_i32 cx_sqlite_close(cx_i64 h) {
@@ -210,14 +234,7 @@ cx_i32 cx_sqlite_close(cx_i64 h) {
     int rc = SQLITE_OK;
     if (!c->closed) {
         cx_sqlite_clear_progress(h);
-        for (int i = 0; i < CACHE; i++) {
-            entry* e = &c->cache[i];
-            if (e->stmt && !e->busy) {
-                sqlite3_finalize(e->stmt);
-                free(e->sql);
-                memset(e, 0, sizeof *e);
-            }
-        }
+        clear_cache(c);
         rc = sqlite3_close_v2(c->db);
         c->closed = 1;
     }
@@ -339,23 +356,15 @@ void cx_sqlite_release(cx_i64 h, cx_i64 s) {
     conn* c = CONN(h);
     sqlite3_stmt* st = STMT(s);
     c->out--;
-    int cached = 0;
     for (int i = 0; i < CACHE; i++) {
         entry* e = &c->cache[i];
         if (e->stmt != st) continue;
-        cached = 1;
-        if (c->closed) {
-            sqlite3_finalize(st);
-            free(e->sql);
-            memset(e, 0, sizeof *e);
-        } else {
-            sqlite3_reset(st);
-            sqlite3_clear_bindings(st);
-            e->busy = 0;
-        }
-        break;
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        e->busy = 0;
+        return;
     }
-    if (!cached) sqlite3_finalize(st);
+    sqlite3_finalize(st);
     if (c->closed && c->out == 0) free_conn(c);
 }
 
@@ -379,6 +388,8 @@ cx_i32 cx_sqlite_bind_blob(cx_i64 h, cx_i64 s, cx_i32 i, const cx_u8* p, cx_usiz
     if (n == 0) return bound(CONN(h), sqlite3_bind_zeroblob(STMT(s), i, 0));
     return bound(CONN(h), sqlite3_bind_blob64(STMT(s), i, p, n, SQLITE_TRANSIENT));
 }
+
+cx_bool cx_sqlite_read_only(cx_i64 s) { return sqlite3_stmt_readonly(STMT(s)) != 0; }
 
 cx_i32 cx_sqlite_parameter_count(cx_i64 s) { return sqlite3_bind_parameter_count(STMT(s)); }
 
