@@ -1,11 +1,13 @@
 #include "doctor.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -104,12 +106,47 @@ void checking(std::optional<term::Status>& s, const std::string& label) {
 
 bool contains(const std::string& text, const char* what) { return text.find(what) != std::string::npos; }
 
+void temp_failure(const std::string& message) {
+    fail(message, "temp files", message);
+#ifdef _WIN32
+    fix("Check free space and your disk quota, or set TMP and TEMP to a writable folder.");
+#else
+    fix("Check free space and your disk quota, or set TMPDIR to a writable folder.");
+#endif
+}
+
+// Check the write on close too: the directory and empty files can fit even when the data won't.
+bool prepare_file(const fs::path& path, const char* contents) {
+    errno = 0;
+    std::ofstream file(path);
+    if (file) {
+        file << contents;
+        file.close();
+    }
+    if (file) return true;
+    std::error_code ec(errno, std::generic_category());
+    temp_failure("can't write temporary file " + path.string() + (ec ? ": " + ec.message() : ""));
+    return false;
+}
+
 std::string temp_folder() {
     std::error_code ec;
     fs::path base = fs::temp_directory_path(ec);
-    if (ec) base = fs::path(cache_dir());
+    if (ec) {
+        temp_failure("can't locate the temporary directory: " + ec.message());
+        return {};
+    }
     fs::path dir = base / ("calx-doctor-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(dir, ec);
+    if (!fs::create_directory(dir, ec)) {
+        temp_failure("can't create temporary directory " + dir.string() + ": " + (ec ? ec.message() : "already exists"));
+        return {};
+    }
+    // run_to_file reports the same status for a failed redirection and a failed launch.
+    if (!prepare_file(dir / "doctor.calx", "fn main() {\n    println(\"calx works\")\n}\n") ||
+        !prepare_file(dir / "out.txt", "\n")) {
+        fs::remove_all(dir, ec);
+        return {};
+    }
     return dir.string();
 }
 
@@ -117,8 +154,10 @@ std::string temp_folder() {
 int capture(const std::vector<std::string>& argv, const std::string& folder, std::string& out) {
     std::string file = (fs::path(folder) / "out.txt").string();
     int status = run_to_file(argv, file);
-    out.clear();
-    read_file(file, out);
+    if (!read_file(file, out)) {
+        out = "can't read temporary file " + file;
+        return -1;
+    }
     return status;
 }
 
@@ -403,7 +442,7 @@ int run_doctor() {
     if (clang.empty()) {
         fail("no clang: Calx builds programs with it", "clang", "not found: Calx builds programs with it");
         fix(install_clang());
-    } else {
+    } else if (!folder.empty()) {
         std::string out;
         int status;
         {
@@ -411,11 +450,15 @@ int run_doctor() {
             checking(pending, "clang");
             status = capture({clang, "--version"}, folder, out);
         }
-        std::string version = clang_version(first_line(out));
+        std::string banner = first_line(trimmed(out));
+        std::string version = clang_version(banner);
         int major = std::atoi(version.c_str());
-        if (status != 0) {
-            fail("clang at " + clang + " doesn't run", "clang", "doesn't run", clang);
-            fix(install_clang());
+        if (status != 0 || banner.empty()) {
+            std::string message = clang + " --version";
+            if (status == -1) message += " couldn't start or capture output";
+            else message += " exited with status " + std::to_string(status);
+            message += banner.empty() ? " (no output)" : ": " + banner;
+            fail(message, "clang", message);
         } else if (major > 0 && major < 18) {
             fail("clang " + version + " at " + clang + ", but Calx needs LLVM 18 or later", "clang",
                  version + ", but Calx needs LLVM 18 or later", clang);
@@ -423,7 +466,7 @@ int run_doctor() {
         } else {
             std::string which_one = from_env ? " (from CALX_CC)" : bundled ? " (the one Calx carries)" : "";
             std::string target = tc.mingw ? ", building for mingw-w64 and the UCRT" : "";
-            std::string shown = version.empty() ? first_line(out) : version;
+            std::string shown = version.empty() ? banner : version;
             ok("clang " + shown + " at " + clang + which_one + target, "clang",
                shown + term::dim(c, (from_env ? "  from CALX_CC" : bundled ? "  the one Calx carries" : "") +
                                         std::string(tc.mingw ? ", for mingw-w64 and the UCRT" : "")),
@@ -470,7 +513,6 @@ int run_doctor() {
     if (have_clang && !home.empty()) {
         section("builds");
         std::string source = (fs::path(folder) / "doctor.calx").string();
-        write_file_atomic(source, "fn main() {\n    println(\"calx works\")\n}\n");
         for (const char* mode : {"debug", "release"}) {
             std::vector<std::string> argv = {self.string(), "run", source};
             if (std::string(mode) == "release") argv.insert(argv.begin() + 2, "--release");
@@ -538,9 +580,9 @@ int run_doctor() {
     else std::snprintf(shown, sizeof shown, "%s", size);
     ok("build cache in " + cache.string() + ", " + size, "build cache", shown, cache.string());
 #ifdef _WIN32
-    check_defender(cache, folder);
+    if (!folder.empty()) check_defender(cache, folder);
 #endif
-    fs::remove_all(folder, ec);
+    if (!folder.empty()) fs::remove_all(folder, ec);
 
     // Updates.
     if (!CALX_COMMIT[0]) {
