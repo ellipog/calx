@@ -1,0 +1,77 @@
+// flags: --fuel
+// CLX-627: copying a caught panic can itself panic while ticks are suspended.
+
+import std.panic.{isolate}
+import std.plugin.{Heap, Stop}
+
+extern "C" {
+    fn cx_fuel_set(fuel: i64)
+    fn cx_fuel_left() -> i64
+}
+
+fn left() -> i64 {
+    return unsafe { cx_fuel_left() }
+}
+
+fn fail_after_work(message: String) {
+    var sum = 0
+    for i in 0..1000 {
+        sum += i
+    }
+    panic("{message}{sum}")
+}
+
+enum Catch {
+    Plugin,
+    IsolatePanic,
+    IsolateStop,
+}
+
+fn run(inner: Heap, message: String, mode: Catch) -> i64 {
+    // With the heap's 4 KiB header, leave just under 4 KiB for the short heap error.
+    var blocks = List<List<u8>>()
+    blocks.reserve(7)
+    for shift in 13..20 {
+        var block = List<u8>()
+        block.reserve(1usize << shift)
+        blocks.push(block)
+    }
+    let before = left()
+    if mode == Catch.Plugin {
+        isolate(|| fail_after_work(message))!
+    } else if let err(p) = isolate(|| {
+        if mode == Catch.IsolatePanic {
+            isolate(|| fail_after_work(message))!
+        } else {
+            inner.run(|| fail_after_work(message), fuel: 2000)!
+        }
+    }) {
+        if p.location == "<memory>" {
+            return before - left()
+        }
+    }
+    return -1
+}
+
+fn main() {
+    let h = Heap.new(limit: 1 << 20)
+    let inner = Heap.new()
+    let message = "x".repeat(4096)
+    unsafe {
+        cx_fuel_set(10000)
+    }
+    let location = match h.run(|| run(inner, message, Catch.Plugin), fuel: 3000) {
+        err(Stop.Panicked(p)) => p.location.copy(),
+        _ => String("unexpected result"),
+    }
+    let spent = 10000 - left()
+    unsafe {
+        cx_fuel_set(-1)
+    }
+    println("{location} {spent >= 1000 and spent < 1200}")    // out: <memory> true
+    // Allow for call ticks, but not a refund, a drained budget or charging for the error.
+    let a = h.run(|| run(inner, message, Catch.IsolatePanic), fuel: 3000)!
+    let b = h.run(|| run(inner, message, Catch.IsolateStop), fuel: 3000)!
+    println("{a >= 1000 and a < 1100} {b >= 1000 and b < 1100}")    // out: true true
+    println("{h.used()} {inner.used()} {h.run(|| 42, fuel: 100)!}")    // out: 0 0 42
+}

@@ -3679,6 +3679,23 @@ void cx_panic_plugin_full(cx_usize limit) {
  * counts down to. A host gives a thread a budget with `cx_fuel_set`, or a plugin's call one with
  * `cx_plugin_call`, and running out panics at `<budget>`, which the plugin's call catches. */
 
+/* Building a caught Panic or Stop can itself panic, for example on a full plugin heap.
+ * Keep the first balance until either the builder returns or the next catch restores it. */
+void cx_fuel_disarm(void) {
+    if (!fuel_disarmed) {
+        fuel_saved = cx_fuel;
+        fuel_disarmed = 1;
+    }
+    cx_fuel = CX_FUEL_NONE;
+}
+
+void cx_fuel_restore(void) {
+    if (fuel_disarmed) {
+        cx_fuel = fuel_saved;
+        fuel_disarmed = 0;
+    }
+}
+
 void cx_fuel_set(cx_i64 fuel) {
     cx_fuel = fuel < 0 ? CX_FUEL_NONE : fuel;
     fuel_given = fuel < 0 ? -1 : fuel;
@@ -4900,11 +4917,7 @@ static void lib_panic_begin(const char* at) {
     }
     /* Disarm fuel and the stack floor while the panic's message is formatted, so a `Display.show`
      * built with `--fuel` can't re-enter the panic path; `lib_run` restores them when it catches. */
-    if (!fuel_disarmed) {
-        fuel_saved = cx_fuel;
-        fuel_disarmed = 1;
-    }
-    cx_fuel = CX_FUEL_NONE;
+    cx_fuel_disarm();
     fuel_given = -1;
     cx_stack_floor = 0;
     panic_cap = cap_new(at);
@@ -5332,10 +5345,7 @@ static void lib_restore(const lib_state* s) {
     if (ph_copying && ph_copying != s->ph_copying) cx_ph_leave(ph_copying, ph_copying_reset);
     ph_copying = s->ph_copying;
     ph_copying_reset = s->ph_copying_reset;
-    if (fuel_disarmed) {
-        cx_fuel = fuel_saved;
-        fuel_disarmed = 0;
-    }
+    cx_fuel_restore();
     fuel_given = s->fuel_given;
 #ifdef CX_PLUGIN
     fuel_reserved = s->fuel_reserved;
