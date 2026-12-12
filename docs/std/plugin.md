@@ -308,7 +308,9 @@ The stack limit and fuel budget stay in force. A host built with `--fuel` charge
 
 Switching heaps doesn't lift the call's thread restrictions. Both forms of `parallel for` run on the calling thread. `Thread.spawn` and using a queue outside the call's heap still panic.
 
-On return the plugin resumes in its heap. On panic the enclosing catch restores its own heap. As with `isolate`, a panic doesn't undo host changes or free program allocations the callback abandoned. Jumping past such a callback disables the debug leak check for the program, but a panic confined to the plugin heap doesn't. Bound the amount you copy and validate plugin input before changing host state.
+On return the plugin resumes in its heap. On panic the enclosing catch restores its own heap. If the jump skips a bound plugin call, the runtime reclaims that call's local heaps, including idle ones whose drops were skipped. Heaps owned by a suspended outer call stay alive.
+
+As with `isolate`, a panic doesn't undo host changes or free program allocations the callback abandoned. Jumping past such a callback disables the debug leak check for the program, but a panic confined to the plugin heap doesn't. Bound the amount you copy and validate plugin input before changing host state.
 
 ## What it refuses
 

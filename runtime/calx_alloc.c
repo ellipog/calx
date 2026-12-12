@@ -179,7 +179,13 @@ static cx_u64 ph_next_owner;
  * where no block can be, so the compare below is never true. */
 static uintptr_t ph_lo = (uintptr_t)0 - (uintptr_t)PH_SPAN;
 static int ph_lock;
+#ifdef CX_PLUGIN
+/* Zero is free. Keep the activation id outside the heap so an unwind can
+ * find idle siblings without inspecting unrelated or decommitted heaps. */
+static cx_u64 ph_slots[PH_SLOTS];
+#else
 static cx_u8 ph_slots[PH_SLOTS];
+#endif
 static cx_usize ph_heaps, ph_bytes; /* heaps not yet freed, and the bytes they have committed */
 
 static inline int ph_owns(const void* p) { return (uintptr_t)p - __atomic_load_n(&ph_lo, __ATOMIC_RELAXED) < PH_SPAN; }
@@ -351,9 +357,11 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
         ph_give();
         return 0;
     }
-    ph_slots[slot] = 1;
 #ifdef CX_PLUGIN
     if (cx_ph_owner == CX_PH_OWNER_PENDING) cx_ph_owner = ++ph_next_owner;
+    ph_slots[slot] = cx_ph_owner ? cx_ph_owner : CX_PH_OWNER_PENDING;
+#else
+    ph_slots[slot] = 1;
 #endif
     __atomic_fetch_add(&ph_heaps, 1, __ATOMIC_RELAXED);
     ph_give();
@@ -410,6 +418,15 @@ void cx_plugin_heap_reset(cx_u64 heap) {
 static void ph_release_claimed(cx_ph* h) {
     cx_u32 slot = h->slot;
     cx_usize committed = (cx_usize)(h->committed - h->base);
+#ifdef CX_PLUGIN
+    if (h->owner) {
+        /* Stop advertising this heap before its header becomes inaccessible.
+         * The slot stays occupied until the OS has released the memory. */
+        ph_take();
+        ph_slots[slot] = CX_PH_OWNER_PENDING;
+        ph_give();
+    }
+#endif
     ph_release_os(h->base, committed);
     __atomic_fetch_sub(&ph_bytes, committed, __ATOMIC_RELAXED);
     ph_take();
@@ -437,6 +454,23 @@ void cx_ph_abandon(void* before) {
         if (cx_ph_owner && h->owner == cx_ph_owner) ph_release_claimed(h);
         else cx_ph_leave((cx_u64)(uintptr_t)h, 1);
     }
+}
+
+/* A jump also skips drops for heaps not on the active chain. After restoring
+ * the copy-out state, claim only idle heaps made by this activation. */
+void cx_ph_reclaim(cx_u64 owner) {
+    if (!owner || owner == CX_PH_OWNER_PENDING) return;
+    uintptr_t lo = __atomic_load_n(&ph_lo, __ATOMIC_RELAXED);
+    ph_take();
+    for (cx_u32 i = 0; i < PH_SLOTS; i++) {
+        if (ph_slots[i] != owner) continue;
+        cx_ph* h = (cx_ph*)(lo + ((cx_usize)i << PH_SLOT_SHIFT));
+        if (__atomic_exchange_n(&h->busy, 1, __ATOMIC_ACQUIRE)) continue;
+        ph_give();
+        ph_release_claimed(h);
+        ph_take();
+    }
+    ph_give();
 }
 #endif
 

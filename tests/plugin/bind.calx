@@ -162,7 +162,7 @@ fn main() {
     // out: shutdown: 0
     // out: unloaded: (0, 0)
     // out: callback budgets: true true true
-    // out: local exhausted: true 453 0
+    // out: local exhausted: true 452 0
     // out: callback guards: true true true true
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
@@ -215,7 +215,7 @@ fn main() {
     // out: shutdown: 0
     // out: unloaded: (0, 0)
     // out: callback budgets: true true true
-    // out: local exhausted: true 453 0
+    // out: local exhausted: true 452 0
     // out: callback guards: true true true true
     // out: counted callback: true 45 0
     // out: C host: bad=-1/-1 bound=1 refused=1 work=4950 spent=101 spin=-1 at=<budget> message=the code ran past its budget of 5000 ticks shutdown=101 unbind=1 unbound=4950/0/0 rebind=1 rebound=4950/101/0
@@ -385,8 +385,11 @@ fn invoke(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
 
 @export_c
 fn local_budget(cb: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    // A host jump skips both drops, but only inner is on the active chain.
+    let spare = Heap.new()
     let inner = Heap.new()
-    return inner.run(|| invoke(cb, n), fuel: 40)!
+    let value = inner.run(|| invoke(cb, n), fuel: 40)!
+    return value + i64.wrap(spare.used())
 }
 
 @export_c
@@ -796,7 +799,9 @@ fn callback_panics(cb_lib: CLibrary) {
         _ => false,
     }
     let local = unsafe { cb_lib.symbol("local_budget").to_fn<extern "C" fn(extern "C" fn(i64) -> i64, i64) -> i64>() }
-    let addr = unsafe { i64.wrap(metered.addr()) }
+    // Both activations own idle siblings. Unwinding the inner one must not
+    // reclaim the outer one's spare, which it reads after this callback.
+    let addr = unsafe { i64.wrap(local.addr()) }
     let result = h.run(|| call_cb(local, nested_abandon, addr))!
     let heaps = find(cb_lib, "local_heaps")
     println("nested abandon: {limited} {result == 6} {call(heaps, 0)}")
@@ -867,7 +872,7 @@ fn main() {
             _ => false,
         }
         let value = h.run(|| call_cb(f, counted, 10), fuel: 100)!
-        // Exhausting the plugin's 40 ticks costs 40 plus seven call ticks, not
+        // Exhausting the plugin's 40 ticks costs 40 plus eight call ticks, not
         // the host's whole 200. The jump skips the local Heap's normal drop.
         let heaps = find(lib, "local_heaps")
         unsafe { cx_fuel_set(500) }

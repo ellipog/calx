@@ -153,6 +153,7 @@ extern _Thread_local void* cx_ph_cur;
 #ifdef CX_PLUGIN
 extern _Thread_local cx_u64 cx_ph_owner;
 void cx_ph_abandon(void* before);
+void cx_ph_reclaim(cx_u64 owner);
 #endif
 int cx_ph_mine(const void* p);
 int cx_ph_enter(cx_u64 heap);
@@ -5691,9 +5692,11 @@ static void plug_abandon(void) {
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
     lib_top = r.top;
+    cx_u64 abandoned_owner = cx_ph_owner;
     cx_ph_abandon(r.state.heap);
     cx_ph_owner = r.heap_owner;
     lib_restore(&r.state);
+    cx_ph_reclaim(abandoned_owner);
     cx_fuel = r.fuel;
     fuel_disarmed = r.fuel_disarmed;
     fuel_saved = r.fuel_saved;
