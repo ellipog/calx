@@ -31,5 +31,22 @@ fn main() ! SqliteError {
     println("{try db.query_one("SELECT count(*) FROM t")}")    // out: some([0])
     _ = try db.execute(sql)
     println("{try db.query_one("SELECT x FROM t; /* note */")}")    // out: some([1])
+
+    try db.execute_script("PRAGMA temp_store=FILE; CREATE TEMP TABLE saved(x); INSERT INTO saved VALUES (7)")
+    let change = "/* settings */ PRAGMA temp_store=MEMORY; -- note"
+    reject(db, change)    // out: 21: only whitespace may follow the statement
+    reject(db, "PRAGMA temp_store=MEMORY; SELECT 1")    // out: 21: the SQL holds more than one statement; execute_script runs several
+    println("{try db.query_one("SELECT x FROM saved")}")    // out: some([7])
+    let accepted = try db.prepare("PRAGMA temp_store=MEMORY; ", strict: true)
+    accepted.finish()
+    println("{try db.query_one("PRAGMA temp_store")}")    // out: some([2])
+    let f = Database.prepare
+    let ordinary = try f(db, String(change), false)
+    ordinary.finish()
+    reject(db, change)    // out: 21: only whitespace may follow the statement
     try db.close()
+
+    let restricted = try Database.open(":memory:", restricted: true)
+    reject(restricted, change)    // out: 23: not authorized
+    try restricted.close()
 }

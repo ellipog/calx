@@ -139,6 +139,10 @@ SQLite checks progress cooperatively. The instruction limit counts approximate V
 
 `db.prepare(sql, strict: true)` allows only spaces, tabs, line feeds, carriage returns and form feeds after the statement SQLite parsed. For example, `SELECT ';' /* note */;` is valid, but `SELECT 1; -- note` gives code 21 (`SQLITE_MISUSE`), even if the same SQL was cached by a default call. Without a terminating semicolon, SQLite consumes a trailing comment as part of the statement. By default, comments after the terminator are allowed too. Both modes reject a second statement.
 
+Strict preparation checks the tail before applying a `PRAGMA`.
+
+Function values have no default arguments. If you use `let f = Database.prepare`, call `f(db, sql, false)` instead of `f(db, sql)` to keep the default behavior.
+
 | Method | Does |
 | --- | --- |
 | `bind_int(i, v)`, `bind_real(i, v)`, `bind_text(i, v)`, `bind_blob(i, v)`, `bind_null(i)` | Binds a value to parameter `i`. SQLite copies text and bytes |

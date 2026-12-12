@@ -45,6 +45,8 @@ typedef struct {
 typedef struct {
     sqlite3* db;
     progress* limit;
+    int restricted;
+    enum { PRAGMA_NORMAL, PRAGMA_CHECK, PRAGMA_DEFERRED } pragma;
     int closed;
     int out;       /* statements handed out and not given back */
     int code;      /* the last error's extended result code, 0 if the last call didn't fail */
@@ -143,12 +145,20 @@ static char* terminated(conn* c, const cx_u8* p, size_t n, const char* what) {
     return z;
 }
 
-static int restricted_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
-    (void)data;
+static int authorize_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
+    conn* c = data;
     (void)a;
     (void)b;
     (void)db;
     (void)source;
+    if (!c->restricted) {
+        /* Some pragmas take effect during prepare, before SQLite returns the tail. */
+        if (action == SQLITE_PRAGMA && c->pragma != PRAGMA_NORMAL) {
+            c->pragma = PRAGMA_DEFERRED;
+            return SQLITE_IGNORE;
+        }
+        return SQLITE_OK;
+    }
     switch (action) {
         case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM and VACUUM INTO. */
         case SQLITE_DETACH:
@@ -189,8 +199,10 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool 
     free(z);
     if (rc == SQLITE_OK && restricted) {
         rc = sqlite3_exec(c->db, "PRAGMA temp_store=MEMORY", NULL, NULL, NULL);
-        if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, restricted_sql, NULL);
     }
+    /* Replacing an authorizer on each strict prepare would expire cached statements. */
+    c->restricted = restricted;
+    if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, authorize_sql, c);
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         sqlite3_close_v2(c->db);
@@ -329,7 +341,10 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n, cx_bool strict)
     }
     sqlite3_stmt* st = NULL;
     const char* tail = NULL;
+    if (strict) c->pragma = PRAGMA_CHECK;
     int rc = sqlite3_prepare_v3(c->db, (const char*)sql, (int)n, SQLITE_PREPARE_PERSISTENT, &st, &tail);
+    int deferred = c->pragma == PRAGMA_DEFERRED;
+    c->pragma = PRAGMA_NORMAL;
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         return 0;
@@ -345,6 +360,15 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n, cx_bool strict)
         sqlite3_finalize(st);
         fail_with(c, SQLITE_MISUSE, "only whitespace may follow the statement");
         return 0;
+    }
+    if (deferred) {
+        sqlite3_finalize(st);
+        if (interrupted(c)) return 0;
+        rc = sqlite3_prepare_v3(c->db, (const char*)sql, (int)n, SQLITE_PREPARE_PERSISTENT, &st, NULL);
+        if (rc != SQLITE_OK) {
+            fail_db(c, rc);
+            return 0;
+        }
     }
     c->out++;
     if (spare) {
