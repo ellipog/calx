@@ -33,6 +33,14 @@ fn limits() ! SqliteError {
     rejected(db, "SELECT ?3", [Value.Null, Value.Null, Value.Null])    // out: 1
     _ = try db.set_limit(Limit.Length, 32)
     rejected(db, "SELECT ?", [Value.Text("012345678901234567890123456789012")])    // out: 18
+    _ = try db.set_limit(Limit.SqlLength, 7)
+    try db.begin()
+    _ = try db.execute_many("", [[]])
+    println("{db.in_transaction()}")    // out: true
+    try db.commit()
+    if let err(e) = db.execute_many("SELECT 1", [[]]) {
+        println("{e.code} {db.in_transaction()}")    // out: 18 false
+    }
     _ = try db.set_limit(Limit.SqlLength, 8)
     rejected(db, "SELECT 12")    // out: 18
     _ = try db.execute("SELECT 1")
@@ -49,7 +57,14 @@ fn main() ! SqliteError {
     if let err(e) = db.set_busy_timeout(-1) {
         println("{e.code}")    // out: 21
     }
-    println("{try db.query_one("PRAGMA busy_timeout")}")    // out: some([5000])
+    println("{try db.query_one("PRAGMA busy_timeout;")}")    // out: some([5000])
+    let cached = try db.prepare("PRAGMA busy_timeout")
+    cached.finish()
+    let held = try db.prepare("SELECT 1")
+    try db.set_busy_timeout(100)
+    println("{try db.query_one("PRAGMA busy_timeout")}")    // out: some([100])
+    println("{try held.step()}")    // out: true
+    held.finish()
     try db.execute_script("CREATE TABLE t(x)")
     let other = try Database.open(path, restricted: true)
     let read = try other.prepare("SELECT x FROM t")

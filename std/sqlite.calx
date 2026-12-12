@@ -288,18 +288,24 @@ impl Database {
         if self.in_transaction() {
             return try self.run_rows(sql, rows)
         }
+        // The SQL length limit can allow BEGIN but reject ROLLBACK.
+        let undo = try self.prepare("ROLLBACK")
         match self.run_transaction(sql, rows) {
-            ok(n) => return n,
+            ok(n) => {
+                undo.finish()
+                return n
+            },
             err(e) => {
                 // SQLite can report interruption during BEGIN or COMMIT too. If cleanup
                 // itself was interrupted, the handler is now disarmed, so retry once.
                 if self.in_transaction() {
-                    if let err(cleanup) = self.rollback() {
+                    if let err(cleanup) = undo.run() {
                         if cleanup.code == 9 and self.in_transaction() {
-                            if let err(_) = self.rollback() {}
+                            if let err(_) = undo.run() {}
                         }
                     }
                 }
+                undo.finish()
                 fail e
             },
         }

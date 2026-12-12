@@ -203,7 +203,7 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool 
 }
 
 /* A checked-out statement keeps its owner, but must not re-enter the cache on release
- * after the connection's preparation limits change. */
+ * after the connection's settings change. */
 static void clear_cache(conn* c) {
     for (int i = 0; i < CACHE; i++) {
         entry* e = &c->cache[i];
@@ -222,8 +222,11 @@ cx_i32 cx_sqlite_limit(cx_i64 h, cx_i32 category, cx_i32 value) {
 }
 
 cx_i32 cx_sqlite_busy_timeout(cx_i64 h, cx_i32 ms) {
-    int rc = sqlite3_busy_timeout(CONN(h)->db, ms);
-    if (rc != SQLITE_OK) fail_db(CONN(h), rc);
+    conn* c = CONN(h);
+    int rc = sqlite3_busy_timeout(c->db, ms);
+    /* PRAGMA busy_timeout captures the timeout at prepare time. */
+    if (rc == SQLITE_OK) clear_cache(c);
+    else fail_db(c, rc);
     return rc;
 }
 
