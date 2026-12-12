@@ -287,6 +287,8 @@ CX_COLD CX_FN(void, cx_stack_out, (void));
 #define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
 #ifndef CX_LIBRARY
 extern _Thread_local cx_i64 cx_fuel;
+void cx_fuel_disarm(void);
+void cx_fuel_restore(void);
 #define CX_FUEL_TICK() (__builtin_expect(--cx_fuel < 0, 0) ? cx_fuel_out() : (void)0)
 /* `n` ticks at once, for a loop whose turns are known as it starts: out of fuel exactly when `n`
  * ticks one by one would be. `cx_fuel` is never below 0 outside `cx_fuel_out`. */

@@ -4799,9 +4799,9 @@ $dropall    m->len = 0;
             if (ot) ok_values.push_back("cx_k.out");
             line("if (cx_isolate(" + name + "_run, &cx_k)) return " + variant_value(rt, 0, ok_values) + ";");
             if (opt_.fuel) {
-                line("cx_i64 cx_fuel_was = cx_fuel; cx_fuel = CX_FUEL_NONE;");
+                line("cx_fuel_disarm();");
                 line(ctype(caught->result_type) + " cx_caught = " + std::string(caught->c_name) + "();");
-                line("cx_fuel = cx_fuel_was;");
+                line("cx_fuel_restore();");
                 line("return " + variant_value(rt, 1, {"cx_caught"}) + ";");
             } else {
                 line("return " + variant_value(rt, 1, {std::string(caught->c_name) + "()"}) + ";");
@@ -4834,10 +4834,10 @@ $dropall    m->len = 0;
         Item* stopped = prog_.plugin_stopped;
         if (uses_) uses_->add_fn(stopped);
         if (opt_.fuel) {
-            line("cx_i64 cx_fuel_was = cx_fuel; cx_fuel = CX_FUEL_NONE;");
+            line("cx_fuel_disarm();");
             line(ctype(stopped->result_type) + " cx_stop = " + std::string(stopped->c_name) + "(" +
                  std::string(caught->c_name) + "());");
-            line("cx_fuel = cx_fuel_was;");
+            line("cx_fuel_restore();");
             line("return " + variant_value(rt, 1, {"cx_stop"}) + ";");
         } else {
             line("return " + variant_value(rt, 1, {std::string(stopped->c_name) + "(" + std::string(caught->c_name) + "())"}) + ";");
