@@ -31,8 +31,19 @@ typedef struct {
     int busy;
 } entry;
 
+/* Only refs and cancelled cross threads. The token has no pointer back to SQLite. */
+typedef struct {
+    int refs;
+    int cancelled;
+    cx_u64 remaining;
+    cx_u64 started;
+    cx_u64 timeout;
+    unsigned ticks;
+} progress;
+
 typedef struct {
     sqlite3* db;
+    progress* limit;
     int closed;
     int out;       /* statements handed out and not given back */
     int code;      /* the last error's extended result code, 0 if the last call didn't fail */
@@ -44,7 +55,59 @@ typedef struct {
 #define CONN(h) ((conn*)(intptr_t)(h))
 #define STMT(h) ((sqlite3_stmt*)(intptr_t)(h))
 
+void cx_sqlite_cancel(cx_i64 token) {
+    progress* p = (progress*)(intptr_t)token;
+    __atomic_store_n(&p->cancelled, 1, __ATOMIC_RELAXED);
+}
+
+void cx_sqlite_token_drop(cx_i64 token) {
+    progress* p = (progress*)(intptr_t)token;
+    if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) free(p);
+}
+
+static int stopped(progress* p) {
+    return __atomic_load_n(&p->cancelled, __ATOMIC_RELAXED) ||
+           (p->timeout && cx_clock_ns() - p->started >= p->timeout);
+}
+
+static int check_progress(void* data) {
+    progress* p = data;
+    if (p->remaining) {
+        if (--p->remaining == 0) {
+            __atomic_store_n(&p->cancelled, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+        if (++p->ticks < 1000) return 0;
+        p->ticks = 0;
+    }
+    return stopped(p);
+}
+
+void cx_sqlite_clear_progress(cx_i64 h) {
+    conn* c = CONN(h);
+    if (!c->limit) return;
+    sqlite3_progress_handler(c->db, 0, NULL, NULL);
+    cx_sqlite_token_drop((cx_i64)(intptr_t)c->limit);
+    c->limit = NULL;
+}
+
+cx_i64 cx_sqlite_progress(cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms) {
+    conn* c = CONN(h);
+    progress* p = calloc(1, sizeof *p);
+    if (!p) return 0;
+    p->refs = 2; /* Connection and Calx token, released in either order. */
+    p->remaining = instructions;
+    p->timeout = (cx_u64)timeout_ms * 1000000;
+    if (p->timeout) p->started = cx_clock_ns();
+    cx_sqlite_clear_progress(h);
+    c->limit = p;
+    /* Count even short statements in a script, not just multiples of the polling interval. */
+    sqlite3_progress_handler(c->db, instructions ? 1 : 1000, check_progress, p);
+    return (cx_i64)(intptr_t)p;
+}
+
 static void fail_with(conn* c, int code, const char* message) {
+    if (code == SQLITE_INTERRUPT) cx_sqlite_clear_progress((cx_i64)(intptr_t)c);
     free(c->message);
     size_t n = strlen(message);
     c->message = (char*)malloc(n + 1);
@@ -80,11 +143,29 @@ static char* terminated(conn* c, const cx_u8* p, size_t n, const char* what) {
     return z;
 }
 
+static int restricted_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
+    (void)data;
+    (void)a;
+    (void)b;
+    (void)db;
+    (void)source;
+    switch (action) {
+        case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM and VACUUM INTO. */
+        case SQLITE_DETACH:
+        case SQLITE_PRAGMA:
+        case SQLITE_CREATE_VTABLE:
+        case SQLITE_DROP_VTABLE:
+            return SQLITE_DENY;
+        default:
+            return SQLITE_OK;
+    }
+}
+
 /* Opens the database at `path`, made if it isn't there unless `read_only`, as Python's
  * sqlite3.connect opens it, waiting up to 5 seconds for another connection's lock as its default
  * timeout does. A failed open gives a closed conn holding the error, which cx_sqlite_close frees;
  * 0 only if there's no memory for one. */
-cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_i32 read_only) {
+cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool no_follow, cx_bool restricted) {
     conn* c = (conn*)calloc(1, sizeof(conn));
     if (!c) return 0;
     char* z = terminated(c, path, n, "the path has a NUL byte in it");
@@ -93,8 +174,23 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_i32 read_only) {
         return (cx_i64)(intptr_t)c;
     }
     int flags = read_only ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    if (no_follow) {
+#ifdef _WIN32
+        /* The Windows VFS doesn't report SQLITE_OK_SYMLINK to SQLite's pager. */
+        free(z);
+        fail_with(c, SQLITE_CANTOPEN, "SQLite no-follow opens are unavailable on Windows");
+        c->closed = 1;
+        return (cx_i64)(intptr_t)c;
+#else
+        flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    }
     int rc = sqlite3_open_v2(z, &c->db, flags, NULL);
     free(z);
+    if (rc == SQLITE_OK && restricted) {
+        rc = sqlite3_exec(c->db, "PRAGMA temp_store=MEMORY", NULL, NULL, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, restricted_sql, NULL);
+    }
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         sqlite3_close_v2(c->db);
@@ -113,6 +209,7 @@ cx_i32 cx_sqlite_close(cx_i64 h) {
     conn* c = CONN(h);
     int rc = SQLITE_OK;
     if (!c->closed) {
+        cx_sqlite_clear_progress(h);
         for (int i = 0; i < CACHE; i++) {
             entry* e = &c->cache[i];
             if (e->stmt && !e->busy) {
@@ -143,6 +240,13 @@ void cx_sqlite_error_copy(cx_i64 h, cx_u8* out) {
 static int closed(conn* c) {
     if (!c->closed) return 0;
     fail_with(c, SQLITE_MISUSE, "the database is closed");
+    return 1;
+}
+
+/* Also catch cancellation between prepare and step, or before a cache hit. */
+static int interrupted(conn* c) {
+    if (!c->limit || !stopped(c->limit)) return 0;
+    fail_with(c, SQLITE_INTERRUPT, sqlite3_errstr(SQLITE_INTERRUPT));
     return 1;
 }
 
@@ -177,7 +281,7 @@ static int only_space(const char* s, const char* end) {
 cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
     conn* c = CONN(h);
     c->code = 0;
-    if (closed(c)) return 0;
+    if (closed(c) || interrupted(c)) return 0;
     if (n > 1000000000) {
         fail_with(c, SQLITE_TOOBIG, "the SQL is too long");
         return 0;
@@ -298,6 +402,10 @@ cx_i32 cx_sqlite_parameter_index(cx_i64 s, const cx_u8* name, cx_usize n) {
 cx_i32 cx_sqlite_step(cx_i64 h, cx_i64 s) {
     conn* c = CONN(h);
     if (closed(c)) return -1;
+    if (interrupted(c)) {
+        sqlite3_reset(STMT(s));
+        return -1;
+    }
     int rc = sqlite3_step(STMT(s));
     if (rc == SQLITE_ROW) return 1;
     if (rc == SQLITE_DONE) {
@@ -316,6 +424,10 @@ cx_i64 cx_sqlite_run(cx_i64 h, cx_i64 s) {
     conn* c = CONN(h);
     if (closed(c)) return -1;
     sqlite3_stmt* st = STMT(s);
+    if (interrupted(c)) {
+        sqlite3_reset(st);
+        return -1;
+    }
     sqlite3_int64 before = sqlite3_total_changes64(c->db);
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -384,17 +496,34 @@ cx_i32 cx_sqlite_exec(cx_i64 h, const cx_u8* sql, cx_usize n) {
     conn* c = CONN(h);
     c->code = 0;
     if (closed(c)) return SQLITE_MISUSE;
+    if (interrupted(c)) return SQLITE_INTERRUPT;
     char* z = terminated(c, sql, n, "the SQL has a NUL byte in it");
     if (!z) return c->code;
-    char* message = NULL;
-    int rc = sqlite3_exec(c->db, z, NULL, NULL, &message);
-    free(z);
-    if (rc != SQLITE_OK) {
-        fail_with(c, sqlite3_extended_errcode(c->db), message ? message : sqlite3_errstr(rc));
-        sqlite3_free(message);
-        return rc;
+    int rc = SQLITE_OK;
+    if (!c->limit) {
+        rc = sqlite3_exec(c->db, z, NULL, NULL, NULL);
+    } else {
+        /* SQLite starts its progress counter over for each statement. A script of short
+         * statements may never reach the callback, so check before preparing and running each. */
+        const char* next = z;
+        while (*next && !interrupted(c)) {
+            sqlite3_stmt* st = NULL;
+            rc = sqlite3_prepare_v2(c->db, next, -1, &st, &next);
+            if (rc != SQLITE_OK) break;
+            if (!st) continue; /* comments or empty statements */
+            if (interrupted(c)) {
+                sqlite3_finalize(st);
+                break;
+            }
+            while (sqlite3_step(st) == SQLITE_ROW) {
+            }
+            rc = sqlite3_finalize(st); /* Also reports any error from step. */
+            if (rc != SQLITE_OK) break;
+        }
     }
-    return 0;
+    free(z);
+    if (rc != SQLITE_OK) fail_db(c, rc);
+    return c->code;
 }
 
 cx_i64 cx_sqlite_last_insert_id(cx_i64 h) { return sqlite3_last_insert_rowid(CONN(h)->db); }

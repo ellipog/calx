@@ -44,8 +44,8 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 
 | Method | Does |
 | --- | --- |
-| `Database.open(path)` | Opens the file, making it if nothing is there. `:memory:` is a new database in memory. Python's `sqlite3.connect` |
-| `Database.open_read(path)` | Opens the file only to read. It fails if nothing is there, and so does SQL that would change it |
+| `Database.open(path, no_follow = false, restricted = false)` | Opens the file, making it if nothing is there. `:memory:` is a new database in memory. Python's `sqlite3.connect` |
+| `Database.open_read(path, no_follow = false, restricted = false)` | Opens the file only to read. It fails if nothing is there, and so does SQL that would change it |
 | `db.execute(sql, params = [])` | Runs one statement, with `params` for its `?`s in order. Gives the rows an `INSERT`, `UPDATE` or `DELETE` changed, or 0 for any other statement, as Python's `rowcount` does |
 | `db.execute_many(sql, rows)` | Runs one statement once for each list of values, as `executemany` does, and gives the rows changed in all. Outside a transaction it makes one of its own, so if a row fails, none are written |
 | `db.execute_script(sql)` | Runs every statement in `sql`, as `executescript` does, for a schema or a dump |
@@ -58,6 +58,11 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 | `db.last_insert_id()` | The rowid of the last row an `INSERT` added, Python's `lastrowid` |
 | `db.close()` | Closes it, rolling back a transaction left open |
 | `version()` | The SQLite that's built in, `3.54.1`, Python's `sqlite3.sqlite_version` |
+
+`Database.open(path, no_follow: true, restricted: true)` combines two independent controls:
+
+- `no_follow` passes `SQLITE_OPEN_NOFOLLOW` for the database path. On Windows the bundled SQLite filesystem layer can't enforce it, so the open fails with code 14. Use a trusted directory and check journal, WAL and shared memory paths separately. This doesn't confine paths to a directory.
+- `restricted` keeps temporary tables in memory and installs a fixed SQLite authorizer before any caller SQL runs. It denies `ATTACH`, `DETACH`, all pragmas, and creating or dropping virtual tables. This also blocks both `VACUUM` and `VACUUM INTO`, since SQLite uses `ATTACH` internally for both. A denial gives code 23 (`SQLITE_AUTH`). The same rules apply to scripts and prepared statements. They don't limit reads or changes to ordinary tables, CPU, memory or result size.
 
 `Database` is a [handle](../reference/ownership.md#handles): it can't be copied, and it's open until `close` or until the program ends. A failure is a `SqliteError`, with SQLite's extended result `code` and its `message`, which is what Python's exception says. Calls that can't run fail too: SQL with more than one statement in `execute`, as Python refuses it, or the wrong number of values for the parameters.
 
@@ -80,7 +85,31 @@ fn main() ! SqliteError {
 }
 ```
 
-It differs from Python's `sqlite3` in these places:
+## Cancelling work
+
+`db.set_progress(instructions: 50000, timeout_ms: 500)` starts a connection-wide budget and gives a `Cancellation` handle. Either limit can be omitted or zero for no limit. With neither limit, only `cancel()` interrupts work. The handle can move to another thread, not the database or its statements.
+
+```calx
+import std.sqlite.{Database, SqliteError, Value}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:")
+    _ = try db.set_progress(instructions: 5000)
+    let sql = String("WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<?) SELECT sum(x) FROM seq")
+    match db.query_one(sql, [Value.Int(1000000)]) {
+        ok(row) => println("{row}"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    db.clear_progress()
+    try db.close()
+}
+```
+
+The budget covers preparation and execution, including scripts, cached statements and successive calls to `step`. It lasts until `clear_progress()`, another `set_progress`, close or an interruption (`SqliteError.code` 9, `SQLITE_INTERRUPT`). Clear it after a successful query or other error if the next query shouldn't share it. Dropping the handle leaves the limits in place. Calling `cancel()` on an old handle never affects a new budget, even after close.
+
+SQLite checks progress cooperatively. The instruction limit counts approximate VM steps, not rows. Cancellation and elapsed time since installation are checked before preparation and execution and about every 1,000 steps during long queries. They don't interrupt a lock wait, a single slow operation or result copying. An interruption doesn't guarantee that a write hasn't taken effect. Check `in_transaction()` before rolling back.
+
+## Differences from Python
 
 - **Each statement is its own transaction** unless it's between `begin` and `commit`, as with Python 3.12's `autocommit=True`. Python's default opens a transaction before an `INSERT`, `UPDATE` or `DELETE` and waits for a `commit`, so a script that forgets it loses its changes. A program that writes many rows one at a time puts them between `begin` and `commit`, which is much faster, since SQLite then waits for the disk once instead of once a row. `execute_many` does that by itself.
 - **Strings are in single quotes.** SQLite is built as its authors advise, so `"name"` is always a column's name. Where there's no column with that name, it's an error, where SQLite's default reads it as the string `'name'`.
