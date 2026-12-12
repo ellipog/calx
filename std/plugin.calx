@@ -31,6 +31,7 @@ extern "C" {
     fn cx_plugin_heap_info(heap: u64, what: u32) -> usize
     fn cx_plugin_memory(what: u32) -> usize
     fn cx_plugin_bind(descriptor: *const u8) -> i32
+    fn cx_registration(op: u32, index: u32, value: i64) -> i64
 }
 
 /// Why a plugin's call gave no result.
@@ -101,6 +102,33 @@ impl Heap {
             cx_plugin_heap_free(self.id)
         }
     }
+}
+
+/// One plugin instance's registration handles. Keep this value until its last callback returns.
+pub struct Slots {
+    words: List<i64>
+}
+
+impl Slots {
+    /// Runs load with empty slots. Only a successful load publishes them, frozen for callbacks.
+    pub fn start<F: Fn() -> bool>(heap: Heap, f: F, fuel: i64 = -1) -> Slots? ! Stop {
+        // Four presence words followed by 256 handles. Only this call can write the fresh list.
+        var words: List<i64> = [0; 260]
+        if try unsafe { enter_slots(heap.id, fuel, f, words.as_mut_ptr(), true) } {
+            return some(Slots { words: words })
+        }
+        return none
+    }
+
+    /// Like Heap.run, with this instance's slots available read-only. Use one heap per parallel call.
+    pub fn run<O, F: Fn() -> O>(self, heap: Heap, f: F, fuel: i64 = -1) -> O ! Stop {
+        return try unsafe { enter_slots(heap.id, fuel, f, self.words.as_ptr(), false) }
+    }
+}
+
+/// Host implementation of the wasm32 `calx.registration` import, inside Slots.start or Slots.run.
+pub fn registration(op: u32, index: u32, value: i64) -> i64 {
+    return unsafe { cx_registration(op, index, value) }
 }
 
 /// A plugin that keeps state `S` in a heap of its own from one call to the next. A call that
@@ -193,7 +221,7 @@ fn stop_of(p: own Panic) -> Stop {
     return Stop.Panicked(p)
 }
 
-// The compiler writes the bodies of these four's instances, which run `f` in `heap` as a
+// The compiler writes the bodies of these functions' instances, which run `f` in `heap` as a
 // plugin's call, with `fuel` (CLX-74). These bodies only say what they give back.
 
 // Gives what `f` gives, in the heap.
@@ -207,6 +235,17 @@ fn enter<O, F: Fn() -> O>(heap: u64, fuel: i64, f: F) -> O ! Stop {
 fn enter_copy<O, F: Fn() -> O>(heap: u64, fuel: i64, f: F) -> O ! Stop {
     _ = heap
     _ = fuel
+    return f()
+}
+
+// As enter_copy, with a table borrowed for the duration of the call.
+unsafe fn enter_slots<O, F: Fn() -> O>(heap: u64, fuel: i64, f: F, words: *const i64, loading: bool) -> O ! Stop {
+    _ = heap
+    _ = fuel
+    unsafe {
+        _ = words
+    }
+    _ = loading
     return f()
 }
 

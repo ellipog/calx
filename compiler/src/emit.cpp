@@ -4810,7 +4810,11 @@ $dropall    m->len = 0;
         }
         std::string heap = local_name(f->params[0].local);
         std::string fuel = local_name(f->params[1].local);
-        if (copy_out || kind == 6) {
+        if (kind == 8) {
+            line("if (cx_plugin_call_slots(" + heap + ", " + fuel + ", " + name + "_run, " +
+                 (copy_out ? name + "_copy" : std::string("0")) + ", &cx_k, " + local_name(f->params[3].local) +
+                 ", " + local_name(f->params[4].local) + ")) {");
+        } else if (copy_out || kind == 6) {
             line("if (cx_plugin_call_out(" + heap + ", " + fuel + ", " + name + "_run, " +
                  (copy_out ? name + "_copy" : std::string("0")) + ", &cx_k, " + (kind == 6 ? "1" : "0") + ")) {");
         } else {
@@ -9583,7 +9587,8 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);\n"
              "    bool (*take_panic)(const calx_host_panic* panic);\n"
              "    void (*raise)(void);\n"
-             "    void (*reserved)(void); /* leave NULL */\n"
+             "    /* Optional: set once during load (0), test presence (1), read (2). */\n"
+             "    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);\n"
              "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
              "    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n"
              "} calx_host;\n\n"

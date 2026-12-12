@@ -69,7 +69,7 @@ impl Zip {
         var found = false
         let lowest: usize = if n - 22 > 65535 { n - 22 - 65535 } else { 0 }
         loop {
-            if le32(bytes, at) == END and at + 22 + usize(le16(bytes, at + 20)) <= n {
+            if le32(bytes, at) == END and usize(le16(bytes, at + 20)) <= n - at - 22 {
                 found = true
                 break
             }
@@ -84,26 +84,39 @@ impl Zip {
         var count = usize(le16(bytes, at + 10))
         var directory = usize(le32(bytes, at + 16))
         var directory_size = usize(le32(bytes, at + 12))
+        var dir_limit = at
         if count == 0xFFFF or directory == 0xFFFFFFFF or directory_size == 0xFFFFFFFF {
             if at < 20 or le32(bytes, at - 20) != LOCATOR64 {
                 fail String("invalid END header (bad central directory offset)")
             }
-            let end64 = le64(bytes, at - 12)
-            if end64 + 56 > u64(n) or le32(bytes, usize.wrap(end64)) != END64 {
+            let locator = at - 20
+            let end64 = le64(bytes, locator + 8)
+            if locator < 56 or end64 > u64(locator - 56) {
                 fail String("invalid zip64 END header")
             }
             let e = usize.wrap(end64)
+            if le32(bytes, e) != END64 {
+                fail String("invalid zip64 END header")
+            }
+            let end64_size = le64(bytes, e + 4)
+            if end64_size < 44 or end64_size > u64(locator - e - 12) {
+                fail String("invalid zip64 END header")
+            }
             let count64 = le64(bytes, e + 32)
             let size64 = le64(bytes, e + 40)
             let directory64 = le64(bytes, e + 48)
-            if directory64 > u64(n) or size64 > u64(n) or count64 > u64(n) {
+            if directory64 > u64(e) or size64 > u64(e) - directory64 {
                 fail String("invalid END header (bad central directory offset)")
+            }
+            if count64 > size64 / 46 {
+                fail String("invalid END header (bad total entries)")
             }
             count = usize.wrap(count64)
             directory_size = usize.wrap(size64)
             directory = usize.wrap(directory64)
+            dir_limit = e
         }
-        if directory > n or directory_size > n - directory {
+        if directory > dir_limit or directory_size > dir_limit - directory {
             fail String("invalid END header (bad central directory offset)")
         }
         // Each entry takes at least 46 bytes of the directory.
@@ -117,7 +130,7 @@ impl Zip {
         var p = directory
         let end = directory + directory_size
         for _ in 0..count {
-            if p + 46 > end or le32(bytes, p) != CENTRAL {
+            if end - p < 46 or le32(bytes, p) != CENTRAL {
                 fail String("invalid CEN header (bad signature)")
             }
             let flags = le16(bytes, p + 8)
@@ -128,40 +141,42 @@ impl Zip {
             let name_len = usize(le16(bytes, p + 28))
             let extra_len = usize(le16(bytes, p + 30))
             let comment_len = usize(le16(bytes, p + 32))
-            let next = p + 46 + name_len + extra_len + comment_len
-            if next > end {
+            let variable = name_len + extra_len + comment_len
+            if variable > end - p - 46 {
                 fail String("invalid CEN header (bad header size)")
             }
+            let next = p + 46 + variable
             var compressed = u64(le32(bytes, p + 20))
             var size = u64(le32(bytes, p + 24))
             var header = u64(le32(bytes, p + 42))
             // Zip64's extra field holds the sizes and offset too big for 32 bits, in that order.
             var x = p + 46 + name_len
             let x_end = x + extra_len
-            while x + 4 <= x_end {
+            while x_end - x >= 4 {
                 let id = le16(bytes, x)
                 let len = usize(le16(bytes, x + 2))
-                if x + 4 + len > x_end {
+                if len > x_end - x - 4 {
                     break
                 }
+                let f_end = x + 4 + len
                 if id == 1 {
                     var f = x + 4
-                    if size == 0xFFFFFFFF and f + 8 <= x + 4 + len {
+                    if size == 0xFFFFFFFF and f_end - f >= 8 {
                         size = le64(bytes, f)
                         f += 8
                     }
-                    if compressed == 0xFFFFFFFF and f + 8 <= x + 4 + len {
+                    if compressed == 0xFFFFFFFF and f_end - f >= 8 {
                         compressed = le64(bytes, f)
                         f += 8
                     }
-                    if header == 0xFFFFFFFF and f + 8 <= x + 4 + len {
+                    if header == 0xFFFFFFFF and f_end - f >= 8 {
                         header = le64(bytes, f)
                     }
                 }
-                x += 4 + len
+                x = f_end
             }
             // Deflate makes at most about 1,032 bytes of each byte it reads.
-            if header >= u64(n) or compressed > u64(n) or size > compressed * 1032 + 1024 {
+            if header >= u64(n) or compressed > u64(n) or size > compressed * 1032 + 1024 or u64(usize.wrap(size)) != size {
                 fail String("invalid CEN header (bad entry offset)")
             }
             let name = text(bytes, p + 46, name_len) else fail String("invalid CEN header (bad entry name)")
@@ -197,7 +212,7 @@ impl Zip {
             if sig == CENTRAL or sig == END or sig == END64 {
                 break
             }
-            if at + 30 > n or sig != LOCAL {
+            if n - at < 30 or sig != LOCAL {
                 fail "invalid LOC header (bad signature) at {at}"
             }
             let flags = le16(bytes, at + 6)
@@ -211,16 +226,17 @@ impl Zip {
             var size = u64(le32(bytes, at + 22))
             let name_len = usize(le16(bytes, at + 26))
             let extra_len = usize(le16(bytes, at + 28))
-            let start = at + 30 + name_len + extra_len
-            if start > n {
+            let variable = name_len + extra_len
+            if variable > n - at - 30 {
                 fail "invalid LOC header (bad header size) at {at}"
             }
+            let start = at + 30 + variable
             let name = text(bytes, at + 30, name_len) else fail "invalid LOC header (bad entry name) at {at}"
             // A local header's Zip64 field holds both sizes, the whole size first.
             var x = at + 30 + name_len
-            while x + 4 <= start {
+            while start - x >= 4 {
                 let len = usize(le16(bytes, x + 2))
-                if x + 4 + len > start {
+                if len > start - x - 4 {
                     break
                 }
                 if le16(bytes, x) == 1 and len >= 16 and (size == 0xFFFFFFFF or compressed == 0xFFFFFFFF) {
@@ -243,10 +259,10 @@ impl Zip {
                 let used = u64(end - start)
                 let made = u64(inflated.len())
                 // The descriptor's signature is optional, and Zip64 makes its sizes 8 bytes.
-                let d = if le32(bytes, end) == DESCRIPTOR { end + 4 } else { end }
-                if d + 12 <= n and u64(le32(bytes, d + 4)) == used and u64(le32(bytes, d + 8)) == made {
+                let d = if n - end >= 4 and le32(bytes, end) == DESCRIPTOR { end + 4 } else { end }
+                if n - d >= 12 and u64(le32(bytes, d + 4)) == used and u64(le32(bytes, d + 8)) == made {
                     next = d + 12
-                } else if d + 20 <= n and le64(bytes, d + 4) == used and le64(bytes, d + 12) == made {
+                } else if n - d >= 20 and le64(bytes, d + 4) == used and le64(bytes, d + 12) == made {
                     next = d + 20
                 } else {
                     fail "invalid data descriptor in {name}"
@@ -255,7 +271,7 @@ impl Zip {
                 compressed = used
                 size = made
             } else {
-                if compressed > u64(n - start) or size > compressed * 1032 + 1024 {
+                if compressed > u64(n - start) or size > compressed * 1032 + 1024 or u64(usize.wrap(size)) != size {
                     fail "invalid LOC header (bad entry size) in {name}"
                 }
                 next = start + usize.wrap(compressed)
@@ -294,11 +310,15 @@ impl Zip {
         let compressed = self.files[i].compressed
         let method = self.files[i].method
         let n = self.bytes.len()
-        if header + 30 > n or le32(self.bytes, header) != LOCAL {
+        if header > n or n - header < 30 or le32(self.bytes, header) != LOCAL {
             fail "invalid LOC header (bad signature) in {self.files[i].name}"
         }
-        let start = header + 30 + usize(le16(self.bytes, header + 26)) + usize(le16(self.bytes, header + 28))
-        if start > n or compressed > n - start {
+        let variable = usize(le16(self.bytes, header + 26)) + usize(le16(self.bytes, header + 28))
+        if variable > n - header - 30 {
+            fail "invalid LOC header (bad entry size) in {self.files[i].name}"
+        }
+        let start = header + 30 + variable
+        if compressed > n - start {
             fail "invalid LOC header (bad entry size) in {self.files[i].name}"
         }
         var out = List<u8>()
@@ -581,20 +601,23 @@ fn parent_of(path: String) -> String {
 }
 
 fn le16(b: List<u8>, at: usize) -> u16 {
-    if at + 2 > b.len() {
+    if at > b.len() or b.len() - at < 2 {
         return 0
     }
     return u16.wrap(u32(b[at]) | (u32(b[at + 1]) << 8))
 }
 
 fn le32(b: List<u8>, at: usize) -> u32 {
-    if at + 4 > b.len() {
+    if at > b.len() or b.len() - at < 4 {
         return 0
     }
     return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
 }
 
 fn le64(b: List<u8>, at: usize) -> u64 {
+    if at > b.len() or b.len() - at < 8 {
+        return 0
+    }
     return u64(le32(b, at)) | (u64(le32(b, at + 4)) << 32)
 }
 

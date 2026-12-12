@@ -74,6 +74,14 @@ fn main() {
         println(run(String("node"), [String("run_env_import.js"), String("out/env_import.wasm")], dir.copy()))
     }
 
+    // The only import a safe registration callback needs is the host's slot adapter.
+    let slots = run(calx.copy(), ["build", "--safe-only", "--target", "wasm32", "slots.calx", "-o", "out/slots.wasm"], dir.copy())
+    if not slots.is_empty() {
+        println("slots build failed: {slots}")
+    } else {
+        println(run(String("node"), ["slots.js", "out/slots.wasm"], dir.copy()))
+    }
+
     // 4. Diagnostics: missing entry point and `--lib`/`--staticlib` with `--target wasm32`.
     let no_entry = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("no_entry.calx")], dir.copy())
     println("no_entry={no_entry.contains("needs `fn main()` or at least one function marked `@export_c`")}")
@@ -84,8 +92,67 @@ fn main() {
     // out: wasm_dual=107
     // out: native_dual=107
     // out: env_imports=env.plain_host_add env_sum=42
+    // out: slots ok
     // out: no_entry=true
     // out: bad_lib=true
+}
+
+// file: slots.calx
+import std.registration.{get, set}
+
+@export_c
+fn load(id: i64) -> bool {
+    if not set(255, id) {
+        return false
+    }
+    if id == -3 {
+        panic("load failed")
+    }
+    return not set(255, 2) and not set(256, 3)
+}
+
+@export_c
+fn event() -> i64 {
+    assert(not set(0, 13))
+    return get(255) ?? -1
+}
+
+// file: slots.js
+const assert = require("node:assert/strict");
+const {Worker, workerData} = require("node:worker_threads");
+function open(mod, slots, loading) {
+  function registration(op, index, value) {
+    assert(index >= 0 && index < 256);
+    if (op === 1) return BigInt(slots.has(index));
+    if (op === 2) return slots.get(index);
+    if (!loading || slots.has(index)) return 0n;
+    slots.set(index, value);
+    return 1n;
+  }
+  return new WebAssembly.Instance(mod, {calx: {registration}}).exports;
+}
+if (workerData) {
+  const worker = open(workerData.mod, workerData.slots, false);
+  for (let i = 0; i < 1000; ++i) assert.equal(worker.event(), workerData.id);
+} else {
+  const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[2]));
+  assert.deepEqual(WebAssembly.Module.imports(mod), [{module: "calx", name: "registration", kind: "function"}]);
+  assert.throws(() => new WebAssembly.Instance(mod, {calx: {}}), WebAssembly.LinkError);
+  function instance(id) {
+    const slots = new Map();
+    assert.equal(open(mod, slots, true).load(id), 1);
+    new Worker(__filename, {workerData: {mod, slots, id}});
+    return open(mod, slots, false);
+  }
+  assert.throws(() => instance(-3n), WebAssembly.RuntimeError);
+  assert.equal(open(mod, new Map(), false).event(), -1n);
+  const a = instance(-9000000000n);
+  const b = instance(0n);
+  assert.equal(a.load(42n), 0);
+  assert.equal(a.event(), -9000000000n);
+  assert.equal(b.event(), 0n);
+  assert.equal(instance(77n).event(), 77n);
+  console.log("slots ok");
 }
 
 // file: standalone.calx

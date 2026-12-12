@@ -95,6 +95,66 @@ fn main() {
     let m = Zip.open(many.finish())!
     println("{m.len()} {m.name(69999)}")    // out: 70000 m/69999
 
+    // The locator must point to a complete Zip64 END record before the locator itself.
+    for broken in [
+        zip64_end(0xFFFFFFFFFFFFFFFFu64, 44, 0),
+        zip64_end(0xFFFFFFFFFFFFFFC8u64, 44, 0),
+        zip64_end(99, 0, 0),
+        zip64_end(0, 0, 0),
+        zip64_end(1, 44, 0),
+        zip64_end(0, 43, 0),
+        zip64_end(0, 45, 0),
+        zip64_end(0, 0xFFFFFFFFFFFFFFF4u64, 0),
+        zip64_end(0, 44, 1),
+        zip64_end(0, 44, 0xFFFFFFFFFFFFFFFFu64),
+    ] {
+        match Zip.open(broken.copy()) {
+            ok(_) => println("opened"),
+            err(e) => println(e),
+        }
+    }
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid zip64 END header
+    // out: invalid END header (bad central directory offset)
+    // out: invalid END header (bad central directory offset)
+    println("{Zip.open(zip64_end(0, 44, 0))!.len()}")    // out: 0
+
+    // Zip64 markers without a locator, or a directory overlapping END, fail cleanly.
+    var no_locator = Writer.new().finish()
+    no_locator[10] = 0xFF
+    no_locator[11] = 0xFF
+    var overlap_end = Writer.new().finish()
+    overlap_end[16] = 1
+    for broken in [no_locator, overlap_end] {
+        match Zip.open(broken.copy()) {
+            ok(_) => println("opened"),
+            err(e) => println(e),
+        }
+    }
+    // out: invalid END header (bad central directory offset)
+    // out: invalid END header (bad central directory offset)
+
+    // A Zip64 archive with extra fields and an extensible END64 data sector reads back, while
+    // out-of-range Zip64 entry sizes and offsets return parse errors.
+    let z64 = zip64_entry(0, 2)
+    let z64_open = Zip.open(z64.copy())!
+    let z64_walk = Zip.walk(z64.copy())!
+    println("{String.from_utf8(z64_open.read_named("a.txt")!) ?? "?"} {String.from_utf8(z64_walk.read_named("a.txt")!) ?? "?"}")    // out: ok ok
+    match Zip.open(zip64_entry(0xFFFFFFFFFFFFFFFFu64, 2)) {
+        ok(_) => println("opened"),
+        err(e) => println(e),    // out: invalid CEN header (bad entry offset)
+    }
+    match Zip.walk(zip64_entry(0, 0xFFFFFFFFFFFFFFFFu64)) {
+        ok(_) => println("walked"),
+        err(e) => println(e),    // out: invalid LOC header (bad entry size) in a.txt
+    }
+
     // Extracting writes the files, with their modes where the system has them.
     let temp = temp_dir()!
     let dir = "{temp}/calx-zip-test"
@@ -138,6 +198,93 @@ fn main() {
         ok(_) => println("read"),
         err(e) => println(e),    // out: invalid entry CRC in bin/tool
     }
+}
+
+// An empty archive with a controllable locator, END record size and directory offset.
+fn zip64_end(offset: u64, size: u64, directory: u64) -> List<u8> {
+    var out = List<u8>()
+    if size != 0 {
+        put_le(mut out, 0x06064b50, 4)
+        put_le(mut out, size, 8)
+        put_le(mut out, 0x002D002D, 4)
+        put_le(mut out, 0, 32)
+        put_le(mut out, directory, 8)
+    }
+    put_le(mut out, 0x07064b50, 4)
+    put_le(mut out, 0, 4)
+    put_le(mut out, offset, 8)
+    put_le(mut out, 1, 4)
+    put_le(mut out, 0x06054b50, 4)
+    put_le(mut out, 0, 12)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 0, 2)
+    return out
+}
+
+// A one-entry Zip64 archive with extra fields and an 8-byte extensible END64 data sector.
+fn zip64_entry(cen_offset: u64, loc_compressed: u64) -> List<u8> {
+    var out = List<u8>()
+    let data = "ok".to_bytes()
+    let crc = u64(crc32(data))
+    put_le(mut out, 0x04034b50, 4)
+    put_le(mut out, 45, 2)
+    put_le(mut out, 0x0800, 2)
+    put_le(mut out, 0, 2)
+    put_le(mut out, 0x00210000, 4)
+    put_le(mut out, crc, 4)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 5, 2)
+    put_le(mut out, 20, 2)
+    out.extend("a.txt".to_bytes())
+    put_le(mut out, 1, 2)
+    put_le(mut out, 16, 2)
+    put_le(mut out, 2, 8)
+    put_le(mut out, loc_compressed, 8)
+    out.extend(data)
+    let directory = u64(out.len())
+    put_le(mut out, 0x02014b50, 4)
+    put_le(mut out, 0x032D, 2)
+    put_le(mut out, 45, 2)
+    put_le(mut out, 0x0800, 2)
+    put_le(mut out, 0, 2)
+    put_le(mut out, 0x00210000, 4)
+    put_le(mut out, crc, 4)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 5, 2)
+    put_le(mut out, 28, 2)
+    put_le(mut out, 0, 10)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    out.extend("a.txt".to_bytes())
+    put_le(mut out, 1, 2)
+    put_le(mut out, 24, 2)
+    put_le(mut out, 2, 8)
+    put_le(mut out, 2, 8)
+    put_le(mut out, cen_offset, 8)
+    let end64 = u64(out.len())
+    let directory_size = end64 - directory
+    put_le(mut out, 0x06064b50, 4)
+    put_le(mut out, 52, 8)
+    put_le(mut out, 0x002D002D, 4)
+    put_le(mut out, 0, 8)
+    put_le(mut out, 1, 8)
+    put_le(mut out, 1, 8)
+    put_le(mut out, directory_size, 8)
+    put_le(mut out, directory, 8)
+    put_le(mut out, 0, 8)
+    put_le(mut out, 0x07064b50, 4)
+    put_le(mut out, 0, 4)
+    put_le(mut out, end64, 8)
+    put_le(mut out, 1, 4)
+    put_le(mut out, 0x06054b50, 4)
+    put_le(mut out, 0, 4)
+    put_le(mut out, 0xFFFF, 2)
+    put_le(mut out, 0xFFFF, 2)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 0xFFFFFFFF, 4)
+    put_le(mut out, 0, 2)
+    return out
 }
 
 // `v`'s low `n` bytes, little-endian, at the end of `out`.
