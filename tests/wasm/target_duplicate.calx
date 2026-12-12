@@ -1,0 +1,12 @@
+// kind: wasm32
+@target("wasm32")
+@export_c
+fn entry() -> i32 {
+    return 1
+}
+
+@target("wasm32")
+@export_c("other")
+fn entry() -> i32 {    // error: `entry` is already defined
+    return 2
+}

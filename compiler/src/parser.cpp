@@ -138,13 +138,19 @@ public:
         std::vector<Item*> items;
         while (!at(Tok::eof)) {
             try {
-                if (Item* it = item(doc)) items.push_back(it);
+                items.push_back(item(doc, true));
             } catch (SyntaxError&) {
                 recover_item();
             }
             doc = {};
             skip_newlines();
             if (at(Tok::doc_comment)) doc = docs();
+        }
+        // Parse both variants (including deferred bodies), but expose only the selected
+        // declarations to attribute expansion, name lookup and checking. fmt keeps both.
+        if (saw_target_ && !imports_target(items)) {
+            m->has_target = true;
+            std::erase_if(items, [&](Item* it) { return !select_target(it); });
         }
         m->items = ctx_.arena.copy(items);
         return m;
@@ -447,9 +453,58 @@ private:
         return it;
     }
 
-    Item* item(std::string_view doc) {
+    bool is_target(const Attribute& a) const {
+        return a.name.parts.size() == 1 && ctx_.names.text(a.name.parts[0]) == "target";
+    }
+
+    // An explicitly imported library attribute named `target` keeps its old meaning.
+    bool imports_target(const std::vector<Item*>& items) const {
+        for (const Item* it : items) {
+            for (const ImportName& n : it->import_names) {
+                if (ctx_.names.text(n.alias ? n.alias : n.name) == "target") return true;
+            }
+        }
+        return false;
+    }
+
+    bool select_target(Item* it) {
+        bool seen = false, active = true;
+        auto& attrs = it->attributes;
+        std::size_t kept = 0;
+        for (const Attribute& a : attrs) {
+            if (!is_target(a)) {
+                attrs[kept++] = a;
+                continue;
+            }
+            if (it->kind != ItemKind::fn) {
+                error(a.span, "`@target` goes on a top-level function, including an `extern \"C\" fn`");
+                continue;
+            }
+            if (seen) {
+                error(a.span, "`@target` is already set on this function");
+                continue;
+            }
+            seen = true;
+            const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
+            if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() != 1 ||
+                (e->literal.parts[0].text != "native" && e->literal.parts[0].text != "wasm32")) {
+                error(a.span, "use `@target(\"native\")` or `@target(\"wasm32\")`");
+                continue;
+            }
+            active = (e->literal.parts[0].text == "wasm32") == ctx_.wasm32;
+        }
+        attrs.count = kept;
+        return active;
+    }
+
+    Item* item(std::string_view doc, bool top_level = false) {
         Span start = peek().span;
         std::vector<Attribute> attrs = attributes();
+        for (const Attribute& a : attrs) {
+            if (ctx_.binary_ops || !is_target(a)) continue;
+            if (!top_level) error(a.span, "`@target` goes on a top-level function, not a member or local function");
+            else saw_target_ = true;
+        }
         if (doc.empty() && at(Tok::doc_comment)) doc = docs();
         bool is_pub = accept(Tok::kw_pub);
         Item* it = nullptr;
@@ -2004,6 +2059,7 @@ private:
     }
 
     ParseContext ctx_;
+    bool saw_target_ = false;
     std::uint32_t file_;
     std::vector<Token> toks_;
     std::vector<SkippedBody>* skipped_ = nullptr;

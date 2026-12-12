@@ -662,6 +662,7 @@ struct Module {
     std::string_view prefix;  // filled in by the checker: its items' C names start with this
     bool builtin = false;     // `std.core`, which the compiler holds, not a file (D102)
     bool is_stub = false;     // incremental: loaded from cached stripped interface stub
+    bool has_target = false;  // some functions may be absent from the checked tree
 };
 
 // Calls `fe` on each expression directly inside `e`, and `fb` on each block.

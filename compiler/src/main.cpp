@@ -749,6 +749,7 @@ struct Front {
     void check(std::uint32_t file, const Options& opt, bool color, bool packages = false, bool capture_incr = false) {
         bool detail = opt.timings && std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto t0 = std::chrono::steady_clock::now();
+        pc.wasm32 = is_wasm(opt.target);
         loader = std::make_unique<ModuleLoader>(pc, sources, home, home_error);
         PackageOptions po;
         po.enabled = packages;

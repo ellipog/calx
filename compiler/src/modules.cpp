@@ -496,7 +496,7 @@ private:
                     LoadJob& j = batch[idx];
                     j.arena = std::make_unique<Arena>();
                     j.diags = std::make_unique<Diagnostics>(sources_);
-                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
                 }
             } else {
                 ctx_.names.set_parallel(true);
@@ -511,7 +511,7 @@ private:
                             LoadJob& j = batch[ready[k]];
                             j.arena = std::make_unique<Arena>();
                             j.diags = std::make_unique<Diagnostics>(sources_);
-                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags}, j.file_id);
+                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
                         }
                     });
                 }

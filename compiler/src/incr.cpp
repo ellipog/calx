@@ -468,6 +468,8 @@ std::string extract_stub_text(std::string_view src, const std::vector<SkippedBod
 }
 
 bool module_has_library_attrs(const Module* m, const Names& names) {
+    // Like expanded attributes, target selection changes the source-to-body index mapping.
+    if (m->has_target) return true;
     auto check_attrs = [&](const Slice<Attribute>& attrs) {
         for (const Attribute& a : attrs) {
             if (a.name.parts.size() != 1) return true;

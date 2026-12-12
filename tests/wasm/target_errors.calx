@@ -1,0 +1,24 @@
+@target("linux")    // error: use `@target("native")` or `@target("wasm32")`
+fn bad_name() {}
+
+@target(native)    // error: use `@target("native")` or `@target("wasm32")`
+fn bad_arg() {}
+
+@target("wasm32")
+@target("native")    // error: `@target` is already set
+fn twice() {}
+
+@target("native")    // error: `@target` goes on a top-level function
+struct Point {
+    x: i32
+}
+
+extern "C" {
+    @target("wasm32")    // error: `@target` goes on a top-level function
+    fn nested()
+}
+
+fn main() {
+    @target("native")    // error: `@target` goes on a top-level function
+    fn local() {}
+}

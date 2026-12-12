@@ -360,6 +360,35 @@ Every calx builds for the machine it runs on and for `wasm32`, and a Mac builds 
 
 What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
 
+### Target-specific functions
+
+Put `@target("wasm32")` or `@target("native")` on a top-level function, including an individual `extern "C" fn`. `native` means every build target except WebAssembly, including iOS. Without `@target`, a function is present on both. Calx parses and formats both versions but only expands attributes, checks and links the selected one. Imports stay unconditional.
+
+For example, a native build can supply the function that WebAssembly imports from its host:
+
+```calx
+@target("wasm32")
+@import_module("sdk", "add")
+extern "C" fn host_add(x: i32) -> i32
+
+@target("native")
+fn host_add(x: i32) -> i32 {
+    return x + 2
+}
+
+@target("wasm32")
+fn main() {
+    println("{unsafe { host_add(40) }}")
+}
+
+@target("native")
+fn main() {
+    println("{host_add(40)}")    // out: 42
+}
+```
+
+The WebAssembly call still needs `unsafe`. For a safe native `--plugin`, put the `unsafe` call in a WebAssembly-only function and call the native implementation directly from its native counterpart. If a library attribute is imported as `target`, that name still refers to the library attribute.
+
 ### WebAssembly (`wasm32`)
 
 `calx build --target wasm32` compiles C with `clang --target=wasm32-unknown-unknown -ffreestanding` and links with `wasm-ld` (`--no-entry`, `--gc-sections`, `--stack-first`) into a standalone `.wasm` module. Leave out `--lib` and `--staticlib`: the `.wasm` file is the module itself.
