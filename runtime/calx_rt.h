@@ -1623,6 +1623,9 @@ CX_FN(cx_u64, cx_zse_finalize, (const cx_u8* content, cx_u64 cn, const cx_u8* sa
  * copy into room that long. */
 CX_FN(cx_i64, cx_sqlite_open, (const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool no_follow, cx_bool restricted));
 CX_FN(cx_i32, cx_sqlite_close, (cx_i64 h));
+CX_FN(cx_i32, cx_sqlite_limit, (cx_i64 h, cx_i32 category, cx_i32 value));
+CX_FN(cx_i32, cx_sqlite_busy_timeout, (cx_i64 h, cx_i32 ms));
+CX_FN(cx_bool, cx_sqlite_read_only, (cx_i64 s));
 CX_FN(cx_i64, cx_sqlite_progress, (cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms));
 CX_FN(void, cx_sqlite_clear_progress, (cx_i64 h));
 CX_FN(void, cx_sqlite_cancel, (cx_i64 token));

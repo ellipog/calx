@@ -85,6 +85,22 @@ fn main() ! SqliteError {
 }
 ```
 
+## Connection limits
+
+`try db.set_busy_timeout(100)` asks SQLite to wait up to 100 ms for a lock before returning `SQLITE_BUSY` (5). Both open methods default to 5000 ms. Zero disables waiting. SQLite can return busy sooner to avoid deadlock. This timeout is independent of the progress handler, which doesn't run while SQLite sleeps.
+
+Import `Limit` from `std.sqlite`. `try db.set_limit(Limit.Column, 64)` returns the previous `i32` limit, like Python's `setlimit`. `db.limit(Limit.Column)` reads the effective value. SQLite clamps requests to its compiled maximum and enforces a minimum of 30 bytes for `Length`. Negative limits and timeouts fail with code 21.
+
+| Limit | What it bounds |
+| --- | --- |
+| `Limit.Length` | Bytes in a string, blob or encoded row |
+| `Limit.SqlLength` | Bytes of SQL in a statement |
+| `Limit.Column` | Columns in a table or result, and terms in lists such as `ORDER BY` |
+| `Limit.VdbeOp` | Instructions SQLite can allocate for a compiled program. Exceeding it gives `SQLITE_NOMEM` (7), not an interruption |
+| `Limit.VariableNumber` | Highest parameter number, so `?100` needs at least 100 |
+
+Set limits before preparing SQL. Changing a limit clears the statement cache but doesn't recompile statements you already hold. Use `set_progress` to bound instructions executed, including repetitions in a loop.
+
 ## Cancelling work
 
 `db.set_progress(instructions: 50000, timeout_ms: 500)` starts a connection-wide budget and gives a `Cancellation` handle. Either limit can be omitted or zero for no limit. With neither limit, only `cancel()` interrupts work. The handle can move to another thread, not the database or its statements.
@@ -116,6 +132,8 @@ SQLite checks progress cooperatively. The instruction limit counts approximate V
 - **Parameters are given in order.** A statement's `:name`, `@name` and `$name` parameters are numbered in the order they're written, and [`Statement.parameter`](#statements) gives the number for a name.
 
 ## Statements
+
+`statement.is_read_only()` asks SQLite whether the statement makes no direct database changes, without running it. Check before `step`: a `SELECT` is read-only, but `INSERT ... RETURNING` writes even though it returns rows. This isn't authorization. Transaction control and calls to functions with side effects can still be classified as read-only.
 
 `db.prepare(sql)` gives a `Statement`, the quickest way to run SQL many times or to read many rows, since nothing is made for a value it doesn't need. Values are bound to its parameters, numbered from 1 as SQL's `?1` numbers them. `step` runs it to each row in turn, and the column methods read that row, with columns numbered from 0. It's a handle too, given back with `finish`.
 
