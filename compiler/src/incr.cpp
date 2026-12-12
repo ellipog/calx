@@ -1307,7 +1307,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
     };
     std::vector<ParseWorker> workers(nt);
     auto parse_one = [&](std::size_t i, Arena& arena, Diagnostics& d) {
-        ParseContext wctx{sources, ctx.names, arena, d, nullptr};
+        ParseContext wctx{sources, ctx.names, arena, d, nullptr, ctx.wasm32};
         const IncrModule& im = manifest.modules[i];
         auto pit = plan.partial.find(i);
         if (pit != plan.partial.end() && pit->second.is_partial) {
@@ -1329,6 +1329,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             m->is_stub = !plan.dirty_set.count(i);
             if (gen_fids[i] != 0) {
                 Module* gm = parse_file(wctx, gen_fids[i]);
+                select_targets(wctx, gm);
                 std::vector<Item*> combined(m->items.begin(), m->items.end());
                 for (Item* git : gm->items) {
                     git->generated = true;
@@ -1416,6 +1417,8 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             }
         }
     }
+
+    for (Module* m : mods) select_targets(ctx, m);
 
     // 4. Populate IncrementalCheck and IncrementalEmit inputs.
     out_incr_check.incremental = true;

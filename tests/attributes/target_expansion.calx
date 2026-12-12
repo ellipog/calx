@@ -1,0 +1,137 @@
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn expect(file: own String, wasm: bool) {
+    let calx = variable("CALX") ?? String("calx")
+    var cmd = Command.new(calx).dir(parent_dir(script()!)!).args(["emit-c", file])
+    if wasm {
+        cmd = cmd.args(["--target", "wasm32"])
+    }
+    let result = cmd.output()!
+    if not result.status.success() {
+        panic("{result.status}: {result.error_text()}")
+    }
+}
+
+fn main() {
+    // Same declarations and request indices, different generators. Keep the cache warm.
+    expect("swap.calx", false)
+    expect("swap.calx", true)
+    expect("swap.calx", false)
+    expect("alias.calx", false)
+    expect("paired.calx", false)
+    expect("paired.calx", true)
+    expect("paired.calx", false)
+    expect("only.calx", true)
+}
+
+// file: swap.calx
+import gen.{first, second}
+
+@target("native")
+@first
+fn value() {}
+
+@target("wasm32")
+@second
+fn value() {}
+
+@target("native")
+@second
+fn other() {}
+
+@target("wasm32")
+@first
+fn other() {}
+
+@target("native")
+fn main() {
+    first_value()
+    second_other()
+}
+
+@target("wasm32")
+fn main() {
+    second_value()
+    first_other()
+}
+
+// file: alias.calx
+import gen.{second as target, first}
+
+@target
+fn value() {}
+
+@first
+fn other() {}
+
+fn main() {
+    second_value()
+    first_other()
+}
+
+// file: paired.calx
+import gen.{paired}
+
+@paired
+fn value() {}
+
+@target("native")
+fn main() {
+    from_native()
+}
+
+@target("wasm32")
+fn main() {
+    from_wasm()
+}
+
+// file: only.calx
+import gen.{only}
+
+@only
+fn value() {}
+
+fn main() {
+    wasm_only()
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated}
+
+fn generate(decl: FnDecl, name: String) -> Generated {
+    var g = Generated.new()
+    g.add("fn {name}() \{ {decl.name}() \}")
+    return g
+}
+
+@attribute
+pub fn first(decl: FnDecl) -> Generated {
+    return generate(decl, "first_{decl.name}")
+}
+
+@attribute
+pub fn second(decl: FnDecl) -> Generated {
+    return generate(decl, "second_{decl.name}")
+}
+
+@target("native")
+@attribute
+pub fn paired(decl: FnDecl) -> Generated {
+    return generate(decl, "from_native")
+}
+
+@target("wasm32")
+@attribute
+pub fn paired(decl: FnDecl) -> Generated {
+    return generate(decl, "from_wasm")
+}
+
+@target("wasm32")
+@attribute
+pub fn only(decl: FnDecl) -> Generated {
+    return generate(decl, "wasm_only")
+}

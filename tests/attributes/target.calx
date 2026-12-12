@@ -14,6 +14,7 @@ fn main() {
 
 // file: selected.calx
 import gen.{target as generate}
+import helper.{value as target}
 
 @target("wasm32")
 @generate("inactive")
@@ -24,11 +25,16 @@ fn value() -> i32 {
 @generate("native")
 @target("native")
 fn value() -> i32 {
-    return 42
+    return target()
 }
 
 pub fn answer() -> i32 {
     return generated()
+}
+
+// file: helper.calx
+pub fn value() -> i32 {
+    return 42
 }
 
 // file: gen.calx

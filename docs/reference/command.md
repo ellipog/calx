@@ -387,7 +387,9 @@ fn main() {
 }
 ```
 
-The WebAssembly call still needs `unsafe`. For a safe native `--plugin`, put the `unsafe` call in a WebAssembly-only function and call the native implementation directly from its native counterpart. If a library attribute is imported as `target`, that name still refers to the library attribute.
+The WebAssembly call still needs `unsafe`. For a safe native `--plugin`, put the `unsafe` call in a WebAssembly-only function and call the native implementation directly from its native counterpart.
+
+An imported library attribute named or aliased `target` takes precedence over `@target`. An ordinary function imported as `target` does not. Calx selects attribute functions for the program's target but runs them on the machine compiling it.
 
 ### WebAssembly (`wasm32`)
 
