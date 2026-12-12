@@ -137,6 +137,23 @@ fn main() {
     let r8 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
     println("s8 {r8.ok} {r8.how} {r8.incr} {r8.out}")    // out: s8 true built false v4:83
 
+    // Editing only the caller reloads the target-specific helper from its cached stub.
+    let target_dir = "{dir}{s}targets"
+    make_dir_all(target_dir.copy())!
+    let caller = "{target_dir}{s}main.calx"
+    let helper = "{target_dir}{s}helper.calx"
+    write_text(helper.copy(), "@target(\"wasm32\")\npub fn value() -> i32 \{ return 99 \}\n\n@target(\"native\")\npub fn value() -> i32 \{ return 40 \}\n")!
+    write_text(caller.copy(), "import helper.\{value\}\n\nfn main() \{\n    println(\"\{value() + 1\}\")\n\}\n")!
+    for f in [caller.copy(), helper.copy(), target_dir.copy()] {
+        age(f, 60)
+    }
+    let cold = run_calx(exe.copy(), ["run", "main.calx", "--timings"], target_dir.copy(), cache.copy(), [])
+    println("target {cold.ok} {cold.incr} {cold.out}")    // out: target true false 41
+    write_text(caller.copy(), "import helper.\{value\}\n\nfn main() \{\n    println(\"\{value() + 2\}\")\n\}\n")!
+    age(caller.copy(), 50)
+    let warm = run_calx(exe.copy(), ["run", "main.calx", "--timings"], target_dir.copy(), cache.copy(), [])
+    println("target {warm.ok} {warm.incr} {warm.out}")    // out: target true true 42
+
     // 2. Large-file (> 64 KB) Tier 2 partial check: body-only edit uses partial checking and still
     // catches an unused private helper when its last call is removed.
     let big_dir = "{dir}{s}big_mod"
