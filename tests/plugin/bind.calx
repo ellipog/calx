@@ -52,6 +52,10 @@ fn main() {
     let c = run(calx.copy(), ["emit-c", "--plugin", "fuel_plugin.calx"], dir.copy())
     println("ticks: {c.contains("CX_FUEL_ENTER();")} {c.contains("CX_FUEL_TICK();")}")
     // out: ticks: true true
+    let plain = run(calx.copy(), ["emit-c", "host.calx"], dir.copy())
+    let checked = run(calx.copy(), ["emit-c", "--plugin-stack", "host.calx"], dir.copy())
+    assert(not plain.contains("CX_STACK_ENTER();") and not plain.contains("CX_FUEL_ENTER();"))
+    assert(checked.contains("CX_STACK_ENTER();") and not checked.contains("CX_FUEL_"))
 
     for mode in ["debug", "release"] {
         var common: List<String> = ["build"]
@@ -83,13 +87,29 @@ fn main() {
             continue
         }
         println("{mode}:")
-        println(run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("heap")], dir.copy()))
+        let heap_args: List<String> = [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("heap")]
+        let result = run(join(dir.copy(), host.copy()), heap_args.copy(), dir.copy())
+        println(result)
         if mode == "debug" {
             let leak = run(join(dir.copy(), host.copy()), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("leak")], dir.copy())
             println("leak check: {leak.ends_with("[exited with status 102]")}")
         }
         println(run(join(dir.copy(), host.copy()), [join(dir.copy(), cb_plugin.copy()), String(""), String("panic")], dir.copy()))
         println(run(join(dir.copy(), host), [join(dir.copy(), plugin.copy()), join(dir.copy(), cb_plugin.copy()), String("extra")], dir.copy()))
+        // Switch the same source from default to stack-only to metered. Bound
+        // callbacks must still leave the exact same tick balances as the plain host.
+        let stack = "out/{mode}/stack{exe}"
+        var s = common.copy()
+        s.extend(["--plugin-stack", "host.calx", "-o", stack.copy()])
+        let built_stack = run(calx.copy(), s, dir.copy())
+        if not built_stack.is_empty() {
+            println("{mode} stack: {built_stack}")
+            continue
+        }
+        let checked_result = run(join(dir.copy(), stack), heap_args, dir.copy())
+        if checked_result != result {
+            println("{mode} stack: {checked_result}")
+        }
         let counted = "out/{mode}/counted{exe}"
         var m = common.copy()
         m.extend(["--fuel", "host.calx", "-o", counted.copy()])

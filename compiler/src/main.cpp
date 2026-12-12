@@ -123,6 +123,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
           {"--fuel", "", "count a tick at each turn of a loop and each function entered, for std.plugin's budgets"},
+          {"--plugin-stack", "", "check the stack at function entry for std.plugin calls without counting ticks"},
           {"-o", "PATH", "where build and emit-c write"},
           {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
           {"-L", "FOLDER", "a folder to look for C libraries in, which `calx run` finds them in as the program starts too"},
@@ -229,6 +230,8 @@ int usage(bool asked = false) {
         "            with its header, for an Xcode project to link (on a Mac with Xcode)\n"
         "  --fuel      count a tick at each turn of a loop and each function entered, so a plugin's\n"
         "            call stops when its budget of ticks runs out (std.plugin)\n"
+        "  --plugin-stack\n"
+        "            check the stack at function entry for std.plugin calls without counting ticks\n"
         "  -o PATH     where build and emit-c write\n"
         "  --timings   print how long each step took\n"
         "  --verbose   print the clang commands\n"
@@ -258,6 +261,7 @@ struct Options {
     std::vector<std::string> allow_unsafe_modules;  // `--allow-unsafe-module MOD`
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
     bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
+    bool plugin_stack = false;
     bool timings = false;
     bool verbose = false;
     bool line_directives = true;
@@ -377,6 +381,8 @@ int direct_run(int argc, char** argv, Options& opt) {
             opt.mode = BuildMode::release;
         } else if (a == "--fuel") {
             opt.fuel = true;
+        } else if (a == "--plugin-stack") {
+            opt.plugin_stack = true;
         } else if (a == "--timings") {
             opt.timings = true;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
@@ -386,7 +392,7 @@ int direct_run(int argc, char** argv, Options& opt) {
         } else if (int got = link_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
         } else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, -l, -L, --timings and --verbose\n", a.c_str());
+            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, -l, -L, --fuel, --plugin-stack, --timings and --verbose\n", a.c_str());
             return 2;
         } else {
             break;
@@ -1134,7 +1140,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     opt.library ? "library" : opt.staticlib ? "staticlib" : opt.cdylib ? "cdylib" : opt.plugin ? "plugin" : "",
                                     opt.effective_safe_only() ? "safe-only" : opt.allow_unsafe ? "allow-unsafe" : "",
                                     opt.line_directives ? "lines" : "",
-                                    opt.fuel ? "fuel" : "",
+                                    opt.fuel ? "fuel" : opt.plugin_stack ? "plugin-stack" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
                                     opt.cpu,
                                     target_name(opt.target),
@@ -1342,6 +1348,8 @@ int main(int argc, char** argv) {
             opt.staticlib = true;
         } else if (a == "--fuel") {
             opt.fuel = true;
+        } else if (a == "--plugin-stack") {
+            opt.plugin_stack = true;
         } else if (a == "--cdylib") {
             opt.cdylib = true;
         } else if (a == "--plugin") {
@@ -1416,6 +1424,11 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "calx: --lib, --staticlib, --cdylib and --plugin build different kinds of libraries; pick one\n");
         }
+        return 2;
+    }
+    if (opt.plugin_stack && (opt.library || opt.staticlib || opt.cdylib || is_wasm(opt.target))) {
+        std::fprintf(stderr, "calx: --plugin-stack needs a native program's std.plugin stack floor; "
+                             "build the host with --plugin-stack and its plugins with --plugin\n");
         return 2;
     }
     if (opt.fuel && (opt.library || opt.staticlib || opt.cdylib)) {
@@ -1769,6 +1782,7 @@ int main(int argc, char** argv) {
     eo.plugin = opt.plugin;
     eo.release = opt.mode == BuildMode::release;
     eo.fuel = opt.fuel;
+    eo.plugin_stack = opt.plugin_stack;
     eo.wasm32 = is_wasm(opt.target);
     eo.calx_version = CALX_VERSION;
     eo.plugin_name = info.name;

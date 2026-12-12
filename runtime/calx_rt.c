@@ -3724,7 +3724,7 @@ void cx_fuel_out(void) {
     cx_panic_end();
 }
 
-/* The stack a plugin's call leaves for the runtime's C below the last function built with `--fuel`
+/* The stack a plugin's call leaves for the runtime's C with `--plugin-stack` or `--fuel`
  * (CLX-74): more than the panic itself takes, and on Windows more than the end the system holds
  * back for it. */
 #define CX_PLUGIN_STACK_ROOM ((cx_usize)512 << 10)

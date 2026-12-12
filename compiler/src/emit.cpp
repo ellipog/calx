@@ -4670,6 +4670,7 @@ $dropall    m->len = 0;
         // A tick as the function starts, so recursion runs out of fuel too (CLX-6), and a check of
         // the stack inside a plugin's call (CLX-74).
         if (opt_.fuel) line("CX_FUEL_ENTER();");
+        else if (opt_.plugin_stack) line("CX_STACK_ENTER();");
         std::string views_line;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;

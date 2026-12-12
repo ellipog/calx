@@ -279,7 +279,7 @@ extern __UINTPTR_TYPE__ cx_host_lo;
 extern cx_usize cx_host_span;
 extern _Thread_local cx_usize cx_host_limit;
 #endif
-/* A function built with `--fuel` checks the stack as it starts too: inside a plugin's call,
+/* A function built with `--plugin-stack` or `--fuel` checks the stack as it starts: inside a plugin's call,
  * `cx_stack_floor` is 512 KiB above the end of the thread's stack, and a call below it panics at
  * `<stack>`, in Calx code, so the runtime's C a plugin calls always has room, and a plugin's
  * recursion is caught wherever it would have overflowed. Outside a call it's 0. */
@@ -295,11 +295,9 @@ void cx_fuel_restore(void);
 #define CX_FUEL_CHARGE(n) \
     (__builtin_expect((cx_u64)(n) > (cx_u64)cx_fuel, 0) ? cx_fuel_out() : (void)(cx_fuel -= (cx_i64)(n)))
 extern _Thread_local cx_usize cx_stack_floor;
-#define CX_FUEL_ENTER()                                                                                  \
-    do {                                                                                                 \
-        CX_FUEL_TICK();                                                                                  \
-        if (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0)) cx_stack_out(); \
-    } while (0)
+#define CX_STACK_ENTER() \
+    (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
+#define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
 #endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for

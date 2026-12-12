@@ -206,11 +206,15 @@ fn main() {
 - Code inside the call can't catch `<budget>`: an `isolate` inside it doesn't, so the call's own catch always gets it.
 - A `for` over a range, a list or an array, with no `break`, `continue`, `return`, `fail` or `try` in it, is charged all its turns as it starts, which keeps the loop as fast as it is without `--fuel`. It runs out at the same count as one tick a turn would, only before its first turn rather than during the last.
 - The runtime's C, such as its allocator, counts no ticks of its own, however long a call into it runs.
-- Without `--fuel`, nothing counts ticks, so `fuel` doesn't limit a call, and the build is as fast as one that doesn't use `std.plugin`. The ticks are only in the code built with `--fuel`. A plugin library is always built with it; `--lib`, `--staticlib` and `--cdylib` don't take it.
+- Only code built with `--fuel` counts ticks. A plugin library is always built with it, even when the host counts none. `--lib`, `--staticlib` and `--cdylib` don't take it.
 
 ### The stack
 
-In a build with `--fuel`, each function checks the stack as it starts too. Inside a plugin's call, one that would start within 512 KiB of the end of the thread's stack panics at `<stack>` instead, as `the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack`. So a plugin's recursion is caught in Calx code wherever it would have overflowed, and the runtime's C it calls always has room. Without `--fuel`, a stack that overflows in Calx code is caught as `isolate` catches it, and one that overflows in the runtime's C, such as in the allocator, ends the program.
+Build the host with `calx build --plugin-stack host.calx` to leave 512 KiB for the runtime's C without counting ticks. During a plugin call, a Calx function that starts within that reserve panics at `<stack>`. The call returns `Stop.Panicked` and resets its heap. `--fuel` and `--plugin` already include this check.
+
+The check compares the frame address with the thread's stack floor at function entry throughout the host, including indirect calls and callbacks. It costs a comparison even outside plugin calls, where the floor is zero. It doesn't limit loops, check separately compiled C code or catch arbitrary faults. A single large frame can overflow before its entry check runs.
+
+With neither option, the host pays no entry check. A stack overflow in Calx code is caught as `isolate` catches it, but one in the runtime's C, such as in the allocator, ends the program.
 
 ### Cost
 
