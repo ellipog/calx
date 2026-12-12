@@ -210,7 +210,7 @@ fn main() {
 
 ### The stack
 
-Build the host with `calx build --plugin-stack host.calx` to leave 512 KiB for the runtime's C without counting ticks. During a plugin call, a Calx function that starts within that reserve panics at `<stack>`. The call returns `Stop.Panicked` and resets its heap. `--fuel` and `--plugin` already include this check.
+Build the host with `calx build --plugin-stack host.calx` to leave 512 KiB for the runtime's C without counting ticks. During a plugin call, a Calx function that starts within that reserve panics at `<stack>`. If no inner `isolate` catches the panic, the call returns `Stop.Panicked` and resets its heap. `--fuel` and `--plugin` already include this check.
 
 The check compares the frame address with the thread's stack floor at function entry throughout the host, including indirect calls and callbacks. It costs a comparison even outside plugin calls, where the floor is zero. It doesn't limit loops, check separately compiled C code or catch arbitrary faults. A single large frame can overflow before its entry check runs.
 
@@ -403,7 +403,7 @@ fn main() {
 These end the program, as they do under `isolate`:
 
 - **A panic with one of the runtime's locks held**, such as its allocator's. The lock would stay held. Only running out of memory inside the runtime can panic there.
-- **A stack that overflows outside Calx code**, in a build without `--fuel` ([above](#the-stack)).
+- **A stack that overflows outside Calx code.** `--plugin-stack` and `--fuel` [reserve space](#the-stack) for the runtime's C but can't recover from an overflow in C.
 - **A panic while a panic is being written.**
 
 What a call wrote to a file, a socket or standard output stays written. Handles a call makes itself (files, sockets, processes, or a `Heap` made inside the call) aren't closed when the call panics, since the reset doesn't run drops, so a plugin's call shouldn't hold them.
