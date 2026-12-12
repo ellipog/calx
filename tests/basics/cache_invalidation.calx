@@ -154,6 +154,62 @@ fn main() {
     let warm = run_calx(exe.copy(), ["run", "main.calx", "--timings"], target_dir.copy(), cache.copy(), [])
     println("target {warm.ok} {warm.incr} {warm.out}")    // out: target true true 42
 
+    // Both callers share keep<i32>. Each mode needs its own program and, after
+    // editing just one caller, its own incremental manifest (CLX-624).
+    let host = "{dir}{s}host"
+    make_dir_all(host.copy())!
+    let shared = "{host}{s}shared.calx"
+    let entry = "{host}{s}main.calx"
+    let other = "{host}{s}other.calx"
+    write_text(shared.copy(), "pub fn keep<T>(x: own T) -> T \{ return x \}\n")!
+    write_text(entry.copy(), #"
+        import shared.{keep}
+        import other.{value}
+
+        extern "C" {
+            fn cx_fuel_set(n: i64)
+            fn cx_fuel_left() -> i64
+        }
+
+        fn main() {
+            unsafe { cx_fuel_set(100) }
+            let sum = keep(40) + value()
+            let left = unsafe { cx_fuel_left() }
+            unsafe { cx_fuel_set(-1) }
+            println("{sum}:{left}")
+        }
+    "#)!
+    for n in [1, 2] {
+        write_text(other.copy(), "import shared.\{keep\}\npub fn value() -> i32 \{ return keep({n}) \}\n")!
+        if n == 1 {
+            for file in [entry.copy(), shared.copy(), host.copy()] {
+                age(file, 60)
+            }
+        }
+        age(other.copy(), if n == 1 { 60 } else { 50 })
+        for flag in ["", "--plugin-stack", "--fuel"] {
+            var args: List<String> = ["run", "--timings"]
+            if not flag.is_empty() {
+                args.push(String(flag))
+            }
+            args.push("main.calx")
+            let r = run_calx(exe.copy(), args, host.copy(), cache.copy(), [])
+            if not r.ok {
+                eprintln("{flag}: {r.err}")
+            }
+            // Plain and stack-only have identical tick balances. Neither a
+            // build-record hit nor a hit on the linked binary is valid here.
+            let fresh = r.ok and r.how == "built" and not r.err.contains("(exe hit)")
+            println("host {fresh} {r.incr} {r.out}")
+        }
+    }
+    // out: host true false 41:100
+    // out: host true false 41:100
+    // out: host true false 41:97
+    // out: host true true 42:100
+    // out: host true true 42:100
+    // out: host true true 42:97
+
     // 2. Large-file (> 64 KB) Tier 2 partial check: body-only edit uses partial checking and still
     // catches an unused private helper when its last call is removed.
     let big_dir = "{dir}{s}big_mod"

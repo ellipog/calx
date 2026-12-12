@@ -1,0 +1,44 @@
+// flags: --plugin-stack
+// A worker has an 8 MiB stack. Each frame keeps 4 KiB live across the next call,
+// so even in release the bounded recursion reaches the floor (CLX-624).
+
+import std.plugin.{Heap, Stop}
+import std.thread.{Task}
+
+fn descend(n: usize, above: mut [usize; 512]) -> usize {
+    above[n % 512] += 1
+    var items = List<usize>()
+    items.push(n)
+    if n == 0 {
+        return items[0]
+    }
+    var mine = [n; 512]
+    let below = descend(n - 1, mut mine)
+    return below + mine[(n - 1) % 512] + items[0]
+}
+
+fn callback() -> usize {
+    var first = [0usize; 512]
+    return descend(4096, mut first)
+}
+
+fn invoke(h: Heap, f: fn() -> usize) {
+    if let err(Stop.Panicked(p)) = h.run(f, fuel: 0) {
+        println("{p.location}: {p.message}")    // out: <stack>: the calls went deeper than a plugin's call can, within 512 KiB of the end of the thread's stack
+    }
+}
+
+struct Probe {}
+
+impl Task for Probe {
+    fn run(own self) {
+        let h = Heap.new()
+        invoke(h, callback)
+        println("{h.peak() > 0} {h.used()}")    // out: true 0
+        println("{h.run(|| 42, fuel: 0)!}")    // out: 42
+    }
+}
+
+fn main() {
+    unsafe { Thread.spawn(Probe {}).join() }
+}
