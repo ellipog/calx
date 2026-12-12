@@ -29,6 +29,7 @@ typedef struct {
     cx_u64 hash;
     cx_u64 used; /* when it was last handed out, to evict the least recently used */
     int busy;
+    int tail_comment;
 } entry;
 
 /* Only refs and cancelled cross threads. The token has no pointer back to SQLite. */
@@ -44,6 +45,8 @@ typedef struct {
 typedef struct {
     sqlite3* db;
     progress* limit;
+    int restricted;
+    enum { PRAGMA_NORMAL, PRAGMA_CHECK, PRAGMA_DEFERRED } pragma;
     int closed;
     int out;       /* statements handed out and not given back */
     int code;      /* the last error's extended result code, 0 if the last call didn't fail */
@@ -142,12 +145,20 @@ static char* terminated(conn* c, const cx_u8* p, size_t n, const char* what) {
     return z;
 }
 
-static int restricted_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
-    (void)data;
+static int authorize_sql(void* data, int action, const char* a, const char* b, const char* db, const char* source) {
+    conn* c = data;
     (void)a;
     (void)b;
     (void)db;
     (void)source;
+    if (!c->restricted) {
+        /* Some pragmas take effect during prepare, before SQLite returns the tail. */
+        if (action == SQLITE_PRAGMA && c->pragma != PRAGMA_NORMAL) {
+            c->pragma = PRAGMA_DEFERRED;
+            return SQLITE_IGNORE;
+        }
+        return SQLITE_OK;
+    }
     switch (action) {
         case SQLITE_ATTACH: /* Includes SQLite's internal ATTACH for VACUUM and VACUUM INTO. */
         case SQLITE_DETACH:
@@ -188,8 +199,10 @@ cx_i64 cx_sqlite_open(const cx_u8* path, cx_usize n, cx_bool read_only, cx_bool 
     free(z);
     if (rc == SQLITE_OK && restricted) {
         rc = sqlite3_exec(c->db, "PRAGMA temp_store=MEMORY", NULL, NULL, NULL);
-        if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, restricted_sql, NULL);
     }
+    /* Replacing an authorizer on each strict prepare would expire cached statements. */
+    c->restricted = restricted;
+    if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(c->db, authorize_sql, c);
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         sqlite3_close_v2(c->db);
@@ -277,17 +290,19 @@ static cx_u64 fnv(const cx_u8* p, size_t n) {
 }
 
 /* Whether only white space and comments are between `s` and `end`, as SQLite reads them. */
-static int only_space(const char* s, const char* end) {
+static int only_space(const char* s, const char* end, int* comment) {
     while (s < end) {
         char ch = *s;
         if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f') {
             s++;
         } else if (ch == '-' && s + 1 < end && s[1] == '-') {
+            *comment = 1;
             while (s < end && *s != '\n') s++;
         } else if (ch == '/' && s + 1 < end && s[1] == '*') {
+            *comment = 1;
             s += 2;
-            while (s + 1 < end && !(s[0] == '*' && s[1] == '/')) s++;
-            s = s + 1 < end ? s + 2 : end; /* a comment that isn't closed runs to the end */
+            while (end - s >= 2 && !(s[0] == '*' && s[1] == '/')) s++;
+            s = end - s >= 2 ? s + 2 : end; /* a comment that isn't closed runs to the end */
         } else {
             return 0;
         }
@@ -298,7 +313,7 @@ static int only_space(const char* s, const char* end) {
 /* The statement `sql` holds, from the cache if it ran before and isn't busy. 0 with no error if
  * it holds only white space and comments, and 0 with one if it doesn't prepare or holds more than
  * one statement, as Python's execute refuses. */
-cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
+cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n, cx_bool strict) {
     conn* c = CONN(h);
     c->code = 0;
     if (closed(c) || interrupted(c)) return 0;
@@ -313,6 +328,10 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
         entry* e = &c->cache[i];
         if (e->busy) continue;
         if (e->stmt && e->hash == hash && e->len == n && memcmp(e->sql, sql, n) == 0) {
+            if (strict && e->tail_comment) {
+                fail_with(c, SQLITE_MISUSE, "only whitespace may follow the statement");
+                return 0;
+            }
             e->busy = 1;
             e->used = c->clock;
             c->out++;
@@ -322,16 +341,34 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
     }
     sqlite3_stmt* st = NULL;
     const char* tail = NULL;
+    if (strict) c->pragma = PRAGMA_CHECK;
     int rc = sqlite3_prepare_v3(c->db, (const char*)sql, (int)n, SQLITE_PREPARE_PERSISTENT, &st, &tail);
+    int deferred = c->pragma == PRAGMA_DEFERRED;
+    c->pragma = PRAGMA_NORMAL;
     if (rc != SQLITE_OK) {
         fail_db(c, rc);
         return 0;
     }
     if (!st) return 0;
-    if (tail && !only_space(tail, (const char*)sql + n)) {
+    int tail_comment = 0;
+    if (tail && !only_space(tail, (const char*)sql + n, &tail_comment)) {
         sqlite3_finalize(st);
         fail_with(c, SQLITE_MISUSE, "the SQL holds more than one statement; execute_script runs several");
         return 0;
+    }
+    if (strict && tail_comment) {
+        sqlite3_finalize(st);
+        fail_with(c, SQLITE_MISUSE, "only whitespace may follow the statement");
+        return 0;
+    }
+    if (deferred) {
+        sqlite3_finalize(st);
+        if (interrupted(c)) return 0;
+        rc = sqlite3_prepare_v3(c->db, (const char*)sql, (int)n, SQLITE_PREPARE_PERSISTENT, &st, NULL);
+        if (rc != SQLITE_OK) {
+            fail_db(c, rc);
+            return 0;
+        }
     }
     c->out++;
     if (spare) {
@@ -348,6 +385,7 @@ cx_i64 cx_sqlite_prepare(cx_i64 h, const cx_u8* sql, cx_usize n) {
             spare->hash = hash;
             spare->used = c->clock;
             spare->busy = 1;
+            spare->tail_comment = tail_comment;
         }
     }
     return (cx_i64)(intptr_t)st;

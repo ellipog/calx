@@ -52,7 +52,7 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 | `db.query(sql, params = [])` | The rows, each a list of its columns' values. `execute(...).fetchall()` |
 | `db.query_one(sql, params = [])` | The first row, or `none`. `execute(...).fetchone()` |
 | `db.query_records(sql, params = [])` | The rows, each a `LinkedMap` from the columns' names to their values, as `sqlite3.Row` reads them by name |
-| `db.prepare(sql)` | The statement, prepared, to go through by hand ([below](#statements)) |
+| `db.prepare(sql, strict: false)` | The statement, prepared, to go through by hand ([below](#statements)) |
 | `db.begin()`, `db.commit()`, `db.rollback()` | A transaction: what runs between `begin` and `commit` is saved together or not at all |
 | `db.in_transaction()` | Whether one is open, Python's `in_transaction` |
 | `db.last_insert_id()` | The rowid of the last row an `INSERT` added, Python's `lastrowid` |
@@ -136,6 +136,12 @@ SQLite checks progress cooperatively. The instruction limit counts approximate V
 `statement.is_read_only()` asks SQLite whether the statement makes no direct database changes, without running it. Check before `step`: a `SELECT` is read-only, but `INSERT ... RETURNING` writes even though it returns rows. This isn't authorization. Transaction control and calls to functions with side effects can still be classified as read-only.
 
 `db.prepare(sql)` gives a `Statement`, the quickest way to run SQL many times or to read many rows, since nothing is made for a value it doesn't need. Values are bound to its parameters, numbered from 1 as SQL's `?1` numbers them. `step` runs it to each row in turn, and the column methods read that row, with columns numbered from 0. It's a handle too, given back with `finish`.
+
+`db.prepare(sql, strict: true)` allows only spaces, tabs, line feeds, carriage returns and form feeds after the statement SQLite parsed. For example, `SELECT ';' /* note */;` is valid, but `SELECT 1; -- note` gives code 21 (`SQLITE_MISUSE`), even if the same SQL was cached by a default call. Without a terminating semicolon, SQLite consumes a trailing comment as part of the statement. By default, comments after the terminator are allowed too. Both modes reject a second statement.
+
+Strict preparation checks the tail before applying a `PRAGMA`.
+
+Function values have no default arguments. If you use `let f = Database.prepare`, call `f(db, sql, false)` instead of `f(db, sql)` to keep the default behavior.
 
 | Method | Does |
 | --- | --- |

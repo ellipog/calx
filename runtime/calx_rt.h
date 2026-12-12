@@ -1635,7 +1635,7 @@ CX_FN(void, cx_sqlite_token_drop, (cx_i64 token));
 CX_FN(cx_i32, cx_sqlite_error_code, (cx_i64 h));
 CX_FN(cx_usize, cx_sqlite_error_len, (cx_i64 h));
 CX_FN(void, cx_sqlite_error_copy, (cx_i64 h, cx_u8* out));
-CX_FN(cx_i64, cx_sqlite_prepare, (cx_i64 h, const cx_u8* sql, cx_usize n));
+CX_FN(cx_i64, cx_sqlite_prepare, (cx_i64 h, const cx_u8* sql, cx_usize n, cx_bool strict));
 CX_FN(void, cx_sqlite_release, (cx_i64 h, cx_i64 s));
 CX_FN(cx_i32, cx_sqlite_bind_null, (cx_i64 h, cx_i64 s, cx_i32 i));
 CX_FN(cx_i32, cx_sqlite_bind_int, (cx_i64 h, cx_i64 s, cx_i32 i, cx_i64 v));
