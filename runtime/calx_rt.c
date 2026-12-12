@@ -84,6 +84,11 @@ static _Thread_local int par_depth;    /* inside a `parallel for`, even one run 
 static void par_write(int stream, const void* p, size_t n);
 
 #ifdef _WIN32
+#if _WIN32_WINNT < 0x0602
+/* The plugin stack check uses this on every Windows target. MinGW's default
+ * Windows 7 headers omit the declaration introduced in Windows 8. */
+WINBASEAPI VOID WINAPI GetCurrentThreadStackLimits(PULONG_PTR low, PULONG_PTR high);
+#endif
 #if defined(_M_ARM64) || defined(__aarch64__)
 /* Windows on Arm unwinds each frame from its function's table entry, found by address. A call to
  * a function that never returns, such as a panic's, can be a function's last instruction, so its
@@ -91,11 +96,6 @@ static void par_write(int stream, const void* p, size_t n);
  * wrongly and ends the walk (CLX-276): RtlCaptureStackBackTrace gave a panic no Calx frames. So
  * each caller's entry is found at its call, 4 bytes before where it returns to, as debuggers find
  * it. A function with no entry is a leaf, which returns through LR. */
-#if _WIN32_WINNT < 0x0602
-/* mingw-w64's headers aim at Windows 7 unless told otherwise, and declare this only from 8 on.
- * Windows on Arm is 10 or later, so it is always there. */
-WINBASEAPI VOID WINAPI GetCurrentThreadStackLimits(PULONG_PTR low, PULONG_PTR high);
-#endif
 __attribute__((noinline)) int cx_stack_capture(void** frames, int max, int skip) {
     CONTEXT c;
     RtlCaptureContext(&c);
