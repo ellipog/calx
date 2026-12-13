@@ -1138,16 +1138,43 @@ static inline cx_u32 block_span(cx_u32 i, cx_usize size) {
     return (cx_u32)(((2ull << last) - 1) & ~((1ull << first) - 1));
 }
 
-/* Gives back each sealed page of class `c` whose every block is in the shared lists: the lists
- * are counted with the class's lock held, so none of those blocks can be taken meanwhile, and
- * those blocks leave them. A page that still has blocks in use, but whose free blocks fill a
+/* Which classes a trim has the lists of: one trim at a time a class, since it counts on the
+ * pages' `seen` and `holes` as it walks them; and which a trim left to it, for blocks shared
+ * since it took the lists (CLX-606). */
+static int trimming_class[CLASSES];
+static int trim_again[CLASSES];
+
+/* Puts the batches `b` a trim took out of `s` back under those shared since, which threads that
+ * run out take first, as they're newer; past BATCHES, the rest join the oldest. With the lock
+ * held. */
+static void put_back(shared_list* s, batch* b, cx_u32 n, cx_u32 blocks) {
+    if (!n) return;
+    cx_u32 fit = BATCHES - s->n < n ? BATCHES - s->n : n;
+    memmove(&s->b[fit], &s->b[0], (cx_usize)s->n * sizeof(batch));
+    memcpy(&s->b[0], &b[n - fit], (cx_usize)fit * sizeof(batch));
+    s->n += fit;
+    for (cx_u32 i = 0; i < n - fit; i++) {
+        batch* oldest = &s->b[0];
+        *(void**)b[i].last = oldest->head;
+        oldest->head = b[i].head;
+        oldest->count += b[i].count;
+    }
+    __atomic_store_n(&s->count, s->count + blocks, __ATOMIC_RELAXED);
+}
+
+/* Gives back each sealed page of class `c` whose every block is in the shared lists: it takes
+ * the lists out with the class's lock held, so none of those blocks can be taken while it counts
+ * them, and walks them without it, so a thread that shares or runs out meanwhile doesn't wait for
+ * the walk, which with millions of free blocks takes seconds (CLX-606); those blocks leave them,
+ * and the rest go back. A page that still has blocks in use, but whose free blocks fill a
  * system page or more, has its free blocks mapped, and each system page that holds only free
  * blocks, or none, goes back: its blocks leave the lists as holes, which count as free when the
  * rest of the page is (CLX-119). That's only `with_holes`, for a program gone quiet: while it's
- * busy, free blocks are kept for the next ones. Returns the bytes given back. */
-static cx_usize trim_class(unsigned c, int with_holes) {
+ * busy, free blocks are kept for the next ones. One trim at a time a class: see `trim_class`.
+ * Returns the bytes given back. */
+static cx_usize trim_pass(unsigned c, int with_holes) {
     shared_list* s = &shared[c];
-    if (!arena || !__atomic_load_n(&s->count, __ATOMIC_RELAXED)) return 0;
+    if (!__atomic_load_n(&s->count, __ATOMIC_RELAXED)) return 0;
     cx_u32 most = __atomic_load_n(&next_page, __ATOMIC_ACQUIRE);
     if (!most) return 0;
     cx_usize size = class_size(c);
@@ -1165,11 +1192,20 @@ static cx_usize trim_class(unsigned c, int with_holes) {
     cx_usize bits_each = (PAGE / size + 7) / 8;
     cx_usize bits_bytes = 0, gone_bytes = 0;
     cx_usize holed = 0;
+    /* The batches taken out, which only this trim sees till they're put back. */
+    cx_usize taken_bytes = pages(BATCHES * sizeof(batch));
+    batch* taken = (batch*)os_alloc(taken_bytes);
     lock(&s->lock);
+    cx_u32 nb = s->n;
+    cx_u32 total = s->count;
+    if (nb) memcpy(taken, s->b, (cx_usize)nb * sizeof(batch));
+    s->n = 0;
+    __atomic_store_n(&s->count, 0, __ATOMIC_RELAXED);
+    unlock(&s->lock);
     /* Pages taken since `most` was read can have blocks in the lists by now, but are past the end
      * of `seen` and `slot`: they're left as they are, for the next trim (CLX-294). */
-    for (cx_u32 i = 0; i < s->n; i++) {
-        for (void* q = s->b[i].head; q; q = *(void**)q) {
+    for (cx_u32 i = 0; i < nb; i++) {
+        for (void* q = taken[i].head; q; q = *(void**)q) {
             cx_u32 n = page_number(q);
             if (n >= most || __atomic_load_n(&page_of[n].state, __ATOMIC_ACQUIRE) != PAGE_SEALED) continue;
             if (page_of[n].seen++ == 0) seen[nseen++] = n;
@@ -1195,8 +1231,8 @@ static cx_usize trim_class(unsigned c, int with_holes) {
         gone_bytes = pages((cx_usize)parts * sizeof(cx_u32));
         gone = (cx_u32*)os_alloc(gone_bytes);
         for (cx_u32 k = 0; k < parts; k++) slot[part[k]] = k + 1;
-        for (cx_u32 i = 0; i < s->n; i++) {
-            for (void* q = s->b[i].head; q; q = *(void**)q) {
+        for (cx_u32 i = 0; i < nb; i++) {
+            for (void* q = taken[i].head; q; q = *(void**)q) {
                 cx_u32 n = page_number(q);
                 if (n >= most || !slot[n]) continue;
                 cx_u32 b = (cx_u32)((cx_usize)((cx_u8*)q - (arena + ((cx_usize)n << PAGE_SHIFT))) / size);
@@ -1224,12 +1260,13 @@ static cx_usize trim_class(unsigned c, int with_holes) {
         }
     }
     if (going || parts) {
-        cx_u32 kept_batches = 0, total = 0;
-        for (cx_u32 i = 0; i < s->n; i++) {
+        cx_u32 kept_batches = 0;
+        total = 0;
+        for (cx_u32 i = 0; i < nb; i++) {
             void* head = NULL;
             void* tail = NULL;
             cx_u32 count = 0;
-            for (void* q = s->b[i].head; q;) {
+            for (void* q = taken[i].head; q;) {
                 void* next = *(void**)q;
                 cx_u32 n = page_number(q);
                 int keep = n == NO_PAGE || page_of[n].state != PAGE_FREE;
@@ -1247,16 +1284,18 @@ static cx_usize trim_class(unsigned c, int with_holes) {
             }
             if (!count) continue;
             *(void**)tail = NULL;
-            s->b[kept_batches].head = head;
-            s->b[kept_batches].last = tail;
-            s->b[kept_batches].count = count;
+            taken[kept_batches].head = head;
+            taken[kept_batches].last = tail;
+            taken[kept_batches].count = count;
             kept_batches++;
             total += count;
         }
-        s->n = kept_batches;
-        __atomic_store_n(&s->count, total, __ATOMIC_RELAXED);
+        nb = kept_batches;
     }
+    lock(&s->lock);
+    put_back(s, taken, nb, total);
     unlock(&s->lock);
+    os_free(taken, taken_bytes);
     /* What's no longer in any list goes back: whole pages, and runs of system pages. */
     for (cx_u32 i = 0; i < going; i++) give_page(seen[i]);
     for (cx_u32 k = 0; k < parts; k++) {
@@ -1284,6 +1323,34 @@ static cx_usize trim_class(unsigned c, int with_holes) {
     return ((cx_usize)going << PAGE_SHIFT) + holed;
 }
 
+/* At most how many times a trim goes over a class while others leave it blocks. */
+#define TRIM_PASSES 4
+
+/* Trims class `c` (see `trim_pass`), one trim at a time: many threads that go idle together
+ * would each walk the same blocks (CLX-606). Where another trim has the class, it waits for it
+ * where `must`, and otherwise leaves the blocks shared since to it: it says so before it looks,
+ * and the trim looks after it lets the class go, so one of them sees the other. */
+static cx_usize trim_class(unsigned c, int with_holes, int must) {
+    if (!arena || !__atomic_load_n(&shared[c].count, __ATOMIC_RELAXED)) return 0;
+    if (!must) __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
+    while (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+        if (!must) return 0;
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    cx_usize bytes = 0;
+    for (int pass = 1;; pass++) {
+        __atomic_store_n(&trim_again[c], 0, __ATOMIC_SEQ_CST);
+        bytes += trim_pass(c, with_holes);
+        __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
+        if (pass == TRIM_PASSES || !__atomic_load_n(&trim_again[c], __ATOMIC_SEQ_CST)) return bytes;
+        if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return bytes;
+    }
+}
+
 /* How often a thread taking a page trims: after this many pages, 64 MiB, and then only the class
  * whose shared lists hold the most, if that's at least 16 MiB. */
 #define TRIM_EVERY 1024
@@ -1301,7 +1368,7 @@ static void trim_some(void) {
             most = c;
         }
     }
-    if (bytes >= TRIM_AT) (void)trim_class(most, 0);
+    if (bytes >= TRIM_AT) (void)trim_class(most, 0, 0);
 }
 
 static void purge_now(void);
@@ -1889,14 +1956,15 @@ int cx_alloc_report(void) { return 0; }
 /* Gives the system back what freed blocks hold that it can: this thread's free blocks are shared
  * first, then each small class's whole free pages go, with `with_holes` the free system pages of
  * those still in use too, and the big blocks the cache keeps. Free blocks other threads keep for
- * themselves, at most 64 KiB of each size each, stay. Returns the bytes given back. */
-static cx_usize trim_all(int with_holes) {
+ * themselves, at most 64 KiB of each size each, stay. A class another thread is trimming is left
+ * to it, unless `must`. Returns the bytes given back. */
+static cx_usize trim_all(int with_holes, int must) {
     heap* h = &tls;
     for (unsigned c = 0; c < CLASSES; c++) {
         if (h->free[c]) share(h, c);
     }
     cx_usize bytes = 0;
-    for (unsigned c = 0; c < CLASSES; c++) bytes += trim_class(c, with_holes);
+    for (unsigned c = 0; c < CLASSES; c++) bytes += trim_class(c, with_holes, must);
     return bytes + trim_large();
 }
 
@@ -1912,10 +1980,10 @@ void cx_alloc_idle(void) {
         h->bump[c] = h->end[c] = NULL;
         if (h->free[c]) share(h, c);
     }
-    (void)trim_all(0);
+    (void)trim_all(0, 0);
 }
 
 /* `std.memory.trim`: a program gone quiet gives back all it can, holes too (CLX-119). */
-cx_usize cx_alloc_trim(void) { return trim_all(1); }
+cx_usize cx_alloc_trim(void) { return trim_all(1, 1); }
 
 #endif
