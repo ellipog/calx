@@ -1803,8 +1803,117 @@ static cx_u64 cgroup_limit(const char* path) {
     return ok ? (cx_u64)v : 0;
 }
 
-static cx_u64 lower(cx_u64 a, cx_u64 b) { return a && (!b || a < b) ? a : b; }
 #endif
+
+/* The lower of two limits, where 0 is none. */
+static cx_u64 lower(cx_u64 a, cx_u64 b) { return a && (!b || a < b) ? a : b; }
+
+/* A process's cgroup, read from `self`, /proc/self/cgroup or a test's copy of it, into `group`,
+ * which holds `CGROUP_PATH` bytes: with `controller` NULL, cgroup v2's, the line "0::/path", and
+ * otherwise cgroup v1's for that controller, a line "N:a,controller,b:/path". "" where there's
+ * none. */
+#define CGROUP_PATH 512
+static void cgroup_own(const char* self, const char* controller, char* group) {
+    group[0] = 0;
+    FILE* f = fopen(self, "r");
+    if (!f) return;
+    char line[CGROUP_PATH + 128];
+    size_t want = controller ? strlen(controller) : 0;
+    /* A line longer than `line` comes in pieces, and only the first starts a line. */
+    for (int starts = 1; fgets(line, sizeof line, f);) {
+        int first = starts;
+        starts = strchr(line, '\n') != NULL || feof(f);
+        if (!first) continue;
+        char* names = strchr(line, ':');
+        char* path = names ? strchr(names + 1, ':') : NULL;
+        if (!path) continue;
+        names++;
+        int mine = 0;
+        if (!controller) {
+            mine = strncmp(line, "0::", 3) == 0;
+        } else {
+            for (char* at = names; at < path;) {
+                size_t len = strcspn(at, ",:");
+                if (len == want && strncmp(at, controller, want) == 0) mine = 1;
+                at += len + 1;
+            }
+        }
+        if (!mine) continue;
+        /* A group too long to hold is none. */
+        size_t len = strcspn(path + 1, "\r\n");
+        if (starts && len < CGROUP_PATH) {
+            memcpy(group, path + 1, len);
+            group[len] = 0;
+        }
+        break;
+    }
+    fclose(f);
+}
+
+/* Makes `group` its parent, or gives 0 at the top. */
+static int cgroup_parent(char* group) {
+    char* slash = strrchr(group, '/');
+    if (!slash || group[0] == 0 || strcmp(group, "/") == 0) return 0;
+    if (slash == group) strcpy(group, "/");
+    else *slash = 0;
+    return 1;
+}
+
+/* The processors a cgroup's CPU quota comes to, rounded up, or 0 if it has none: v2's "max",
+ * v1's -1, no such file, or one that doesn't say. v2 has the quota and the period in one file,
+ * `cpu.max`, as "400000 100000", and `period` is NULL then; v1 has them in two. */
+static cx_u64 cgroup_quota(const char* quota, const char* period) {
+    FILE* f = fopen(quota, "r");
+    if (!f) return 0;
+    long long q = 0, p = 0;
+    int got = fscanf(f, "%lld %lld", &q, &p);
+    fclose(f);
+    if (period) {
+        f = fopen(period, "r");
+        if (!f) return 0;
+        got = got >= 1 && fscanf(f, "%lld", &p) == 1 ? 2 : 0;
+        fclose(f);
+    }
+    if (got < 2 || q <= 0 || p <= 0) return 0;
+    return (cx_u64)(q / p + (q % p != 0));
+}
+
+/* The processors the CPU quotas of a process's cgroup and those above it come to, rounded up,
+ * the lowest of them, or 0 where none has one. `fs` is where the cgroups are, /sys/fs/cgroup,
+ * and `self` the process's list of its groups, /proc/self/cgroup. In a container the group
+ * listed may be outside what it sees, and the top of what it sees its own, so each group above
+ * is read, up to the top, and those it can't see are no such file. */
+static cx_u64 cgroup_cpus(const char* fs, const char* self) {
+    char group[CGROUP_PATH], quota[CGROUP_PATH + 128], period[CGROUP_PATH + 128];
+    cx_u64 cpus = 0;
+    cgroup_own(self, NULL, group);
+    do {
+        snprintf(quota, sizeof quota, "%s%s/cpu.max", fs, strcmp(group, "/") == 0 ? "" : group);
+        cpus = lower(cgroup_quota(quota, NULL), cpus);
+    } while (cgroup_parent(group));
+    /* cgroup v1, whose cpu controller is often mounted with cpuacct, with "cpu" a link to it. */
+    cgroup_own(self, "cpu", group);
+    do {
+        const char* g = strcmp(group, "/") == 0 ? "" : group;
+        snprintf(quota, sizeof quota, "%s/cpu%s/cpu.cfs_quota_us", fs, g);
+        snprintf(period, sizeof period, "%s/cpu%s/cpu.cfs_period_us", fs, g);
+        cpus = lower(cgroup_quota(quota, period), cpus);
+    } while (cgroup_parent(group));
+    return cpus;
+}
+
+/* For tests/std/process_cgroup.calx: `cgroup_cpus` of the files under a folder of the test's own,
+ * as `fs`, and a list of groups, as `self`. 0 for a path too long. */
+cx_u32 cx_process_cgroup_cpus(const cx_u8* fs, cx_usize fs_n, const cx_u8* self, cx_usize self_n) {
+    char a[CGROUP_PATH], b[CGROUP_PATH];
+    if (fs_n >= sizeof a || self_n >= sizeof b) return 0;
+    memcpy(a, fs, fs_n);
+    a[fs_n] = 0;
+    memcpy(b, self, self_n);
+    b[self_n] = 0;
+    cx_u64 cpus = cgroup_cpus(a, b);
+    return cpus > 0xffffffffu ? 0xffffffffu : (cx_u32)cpus;
+}
 
 /* The memory this process may use: the machine's RAM, or less where a limit says, a job object's
  * on Windows, or the cgroup's on Linux, as a container has, the lowest of its own and its
@@ -1827,32 +1936,13 @@ cx_u64 cx_process_memory_limit(void) {
 #else
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     cx_u64 limit = pages > 0 && page > 0 ? (cx_u64)pages * (cx_u64)page : 0;
-    /* cgroup v2: the process's group is the line "0::/path" of /proc/self/cgroup. */
-    char group[512] = "";
-    FILE* f = fopen("/proc/self/cgroup", "r");
-    if (f) {
-        char line[600];
-        while (fgets(line, sizeof line, f)) {
-            if (strncmp(line, "0::", 3) == 0) {
-                size_t len = strcspn(line + 3, "\n");
-                if (len < sizeof group) {
-                    memcpy(group, line + 3, len);
-                    group[len] = 0;
-                }
-                break;
-            }
-        }
-        fclose(f);
-    }
-    char path[600];
-    for (;;) {
+    char group[CGROUP_PATH];
+    cgroup_own("/proc/self/cgroup", NULL, group);
+    char path[CGROUP_PATH + 128];
+    do {
         snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", strcmp(group, "/") == 0 ? "" : group);
         limit = lower(cgroup_limit(path), limit);
-        char* slash = strrchr(group, '/');
-        if (!slash || group[0] == 0 || strcmp(group, "/") == 0) break;
-        if (slash == group) strcpy(group, "/");
-        else *slash = 0;
-    }
+    } while (cgroup_parent(group));
     /* cgroup v1, which says "no limit" with a very large number. */
     return lower(cgroup_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes"), limit);
 #endif
@@ -1875,7 +1965,12 @@ cx_u64 cx_process_cpu_ns(void) {
 
 /* The processors this process may run on, as `parallel for` counts them: on Windows and Linux,
  * those its affinity allows. A Windows process pinned within its group has a mask of its own;
- * one that isn't may run in every group. */
+ * one that isn't may run in every group. On Linux, no more than its cgroup's CPU quota comes to,
+ * rounded up, the lowest of its own and its parents': a container given 4 processors' time on a
+ * machine with 32 may run on any of them, and is stopped for the rest of each period once its
+ * threads have used that time, so a thread for each of the 32 would spend it in an eighth of the
+ * period (CLX-657). It's read each time, so a quota changed while the program runs counts from
+ * then on. */
 cx_u32 cx_process_processors(void) {
 #ifdef _WIN32
     DWORD_PTR mine, machine;
@@ -1887,6 +1982,8 @@ cx_u32 cx_process_processors(void) {
 #else
     cpu_set_t set;
     long n = sched_getaffinity(0, sizeof set, &set) == 0 ? CPU_COUNT(&set) : sysconf(_SC_NPROCESSORS_ONLN);
+    cx_u64 quota = cgroup_cpus("/sys/fs/cgroup", "/proc/self/cgroup");
+    if (quota && n > 0 && quota < (cx_u64)n) n = (long)quota;
 #endif
     return n > 0 ? (cx_u32)n : 1;
 }

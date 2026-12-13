@@ -2,7 +2,8 @@
 ///
 /// A `parallel for` gives the same result with one thread and with many (D21), so the number
 /// of threads changes only how fast a program runs. By default it's the number of logical
-/// processors the program may run on.
+/// processors the program may run on, as `std.process.processors()` counts them at its first
+/// loop, which on Linux counts a cgroup's CPU quota.
 module std.pool
 
 extern "C" fn cx_set_workers(n: usize)
