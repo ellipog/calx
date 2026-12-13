@@ -1,0 +1,96 @@
+// std.process: the processors a cgroup's CPU quota comes to, as `processors()` counts them on
+// Linux, read from a folder made to look like /sys/fs/cgroup and a list of groups like
+// /proc/self/cgroup (CLX-657). The runtime reads the same files on every system here, so the
+// test runs everywhere.
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{machine_processors, processors}
+
+extern "C" fn cx_process_cgroup_cpus(fs: *const u8, fs_n: usize, self_: *const u8, self_n: usize) -> u32
+
+// What the runtime makes of the files under `root`.
+fn cpus(root: String) -> u32 {
+    let fs = "{root}/sys"
+    let list = "{root}/cgroup"
+    return unsafe { cx_process_cgroup_cpus(fs.as_ptr(), fs.len(), list.as_ptr(), list.len()) }
+}
+
+// Writes `text` to `path` under `root`, making its folders.
+fn put(root: String, folder: String, name: String, text: String) {
+    let dir = "{root}/{folder}"
+    make_dir_all(dir.copy())!
+    write_text("{dir}/{name}", text)!
+}
+
+fn main() {
+    let tmp = temp_dir()!
+
+    // cgroup v2, a container's own namespace: its group is the top of what it sees.
+    let a = "{tmp}/a"
+    put(a.copy(), String("."), String("cgroup"), String("0::/\n"))
+    put(a.copy(), String("sys"), String("cpu.max"), String("400000 100000\n"))
+    println("{cpus(a.copy())}")    // out: 4
+
+    // A list whose last line has no line break, and one whose group is longer than the runtime
+    // holds, which is no group, and so the top's quota.
+    put(a.copy(), String("."), String("cgroup"), String("0::/"))
+    println("{cpus(a.copy())}")    // out: 4
+    put(a.copy(), String("sys/deep"), String("cpu.max"), String("100000 100000\n"))
+    put(a.copy(), String("."), String("cgroup"), "0::/deep/{"x".repeat(700)}\n")
+    println("{cpus(a.copy())}")    // out: 4
+
+    // No quota at all, and then none written.
+    put(a.copy(), String("sys"), String("cpu.max"), String("max 100000\n"))
+    println("{cpus(a.copy())}")    // out: 0
+    put(a.copy(), String("sys"), String("cpu.max"), String("lots\n"))
+    println("{cpus(a.copy())}")    // out: 0
+    put(a.copy(), String("sys"), String("cpu.max"), String("400000 0\n"))
+    println("{cpus(a.copy())}")    // out: 0
+
+    // Rounded up: two and a half processors' time is three, and a twentieth is one.
+    put(a.copy(), String("sys"), String("cpu.max"), String("250000 100000\n"))
+    println("{cpus(a.copy())}")    // out: 3
+    put(a.copy(), String("sys"), String("cpu.max"), String("5000 100000\n"))
+    println("{cpus(a.copy())}")    // out: 1
+
+    // A group of its own under a slice with a quota, and one under that without: the lowest of
+    // each group's and those above it, as systemd-run's CPUQuota= on a scope sets it.
+    let b = "{tmp}/b"
+    put(b.copy(), String("."), String("cgroup"), String("0::/user.slice/run.scope/worker\n"))
+    put(b.copy(), String("sys/user.slice/run.scope/worker"), String("cpu.max"), String("max 100000\n"))
+    put(b.copy(), String("sys/user.slice/run.scope"), String("cpu.max"), String("600000 100000\n"))
+    put(b.copy(), String("sys/user.slice"), String("cpu.max"), String("1200000 100000\n"))
+    println("{cpus(b.copy())}")    // out: 6
+    put(b.copy(), String("sys/user.slice"), String("cpu.max"), String("200000 100000\n"))
+    println("{cpus(b.copy())}")    // out: 2
+
+    // A group listed outside what the container sees: those above it it can't see are no such
+    // file, and the top of what it sees is its own.
+    let c = "{tmp}/c"
+    put(c.copy(), String("."), String("cgroup"), String("0::/system.slice/docker-1a2b.scope\n"))
+    put(c.copy(), String("sys"), String("cpu.max"), String("150000 100000\n"))
+    println("{cpus(c.copy())}")    // out: 2
+
+    // cgroup v1: the cpu controller's group, mounted with cpuacct, and its quota over its period.
+    let d = "{tmp}/d"
+    put(d.copy(), String("."), String("cgroup"), String("12:memory:/x\n4:cpu,cpuacct:/docker/1a2b\n3:cpuset:/docker/1a2b\n"))
+    put(d.copy(), String("sys/cpu/docker/1a2b"), String("cpu.cfs_quota_us"), String("350000\n"))
+    put(d.copy(), String("sys/cpu/docker/1a2b"), String("cpu.cfs_period_us"), String("100000\n"))
+    put(d.copy(), String("sys/cpu"), String("cpu.cfs_quota_us"), String("-1\n"))
+    put(d.copy(), String("sys/cpu"), String("cpu.cfs_period_us"), String("100000\n"))
+    println("{cpus(d.copy())}")    // out: 4
+
+    // v1 with no quota, -1, and the cpuset controller, whose name starts with cpu, isn't it.
+    put(d.copy(), String("sys/cpu/docker/1a2b"), String("cpu.cfs_quota_us"), String("-1\n"))
+    put(d.copy(), String("sys/cpuset/docker/1a2b"), String("cpu.cfs_quota_us"), String("100000\n"))
+    put(d.copy(), String("sys/cpuset/docker/1a2b"), String("cpu.cfs_period_us"), String("100000\n"))
+    println("{cpus(d.copy())}")    // out: 0
+
+    // No such files: no quota.
+    println("{cpus("{tmp}/none")}")    // out: 0
+
+    remove_dir_all(tmp)!
+
+    // This process's count is at least 1 and no more than the machine has.
+    let n = unsafe { processors() }
+    println("{n >= 1 and n <= unsafe { machine_processors() }}")    // out: true
+}

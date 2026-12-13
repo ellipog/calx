@@ -1470,8 +1470,11 @@ pub unsafe fn cpu_time() -> u64 {
     return unsafe { cx_process_cpu_ns() }
 }
 
-/// The processors this process may run on, as `parallel for` counts them: on Linux, those its
-/// affinity allows.
+/// The processors this process may run on, as `parallel for` counts them: on Windows and Linux,
+/// those its affinity allows, and on Linux no more than its cgroup's CPU quota comes to, rounded
+/// up, as a container with a CPU limit has (Docker's `--cpus`, Kubernetes' limits): 3 for a
+/// limit of 2.5 processors. It's read each time, so a limit changed while the program runs
+/// counts from the next call, though `parallel for` counts it once, at its first loop.
 pub unsafe fn processors() -> u32 {
     return unsafe { cx_process_processors() }
 }

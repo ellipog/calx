@@ -242,7 +242,7 @@ A `parallel for` over regions that send each other messages is how Calx runs act
 
 ## The threads
 
-By default, a `parallel for` runs on as many threads as there are logical processors the program may run on, counting the thread that reaches the loop. [`std.pool.set_workers(n)`](../std/pool.md) changes that. On a thread that [`Thread.spawn`](../std/thread.md) started, every `parallel for` runs on that thread alone, unless it names a pool.
+By default, a `parallel for` runs on as many threads as there are logical processors the program may run on, counting the thread that reaches the loop, and on Linux no more than its cgroup's CPU quota comes to, rounded up ([std.process](../std/process.md#this-process)). [`std.pool.set_workers(n)`](../std/pool.md) changes that. On a thread that [`Thread.spawn`](../std/thread.md) started, every `parallel for` runs on that thread alone, unless it names a pool.
 
 ### On a pool of its own
 
