@@ -1,0 +1,181 @@
+// Trims that meet a size another trim has taken out the lists of, which look empty till it puts
+// them back (CLX-606). A size's trim is held there, and the other comes along. A trim the program
+// asks for waits for an idle thread's trim and then makes its own pass, and an idle thread that
+// seals a page while another trim has the size has that trim make another pass for it.
+
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+extern "C" {
+    fn cx_alloc_trim() -> usize
+    fn cx_alloc_idle()
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+// Sizes in two classes, each used here only.
+const SMALL: usize = 1000
+const BIG: usize = 14000
+
+// `n` bytes that say which block they are.
+fn block(n: usize, i: usize) -> List<u8> {
+    var b = List<u8>()
+    b.reserve(n)
+    for k in 0..n {
+        b.push(u8.wrap((i * 7 + k) % 251))
+    }
+    return b
+}
+
+// Whether a trim of the size watched is held, waiting up to 10 seconds for one.
+fn held() -> bool {
+    let from = unsafe { Instant.now() }
+    while unsafe { cx_alloc_trim_test(3, 0) } == 0 {
+        if unsafe { Instant.now() }.secs_since(from) > 10.0 {
+            return false
+        }
+        unsafe { thread.sleep(1000000) }
+    }
+    return true
+}
+
+// Makes blocks, keeps one in 16, frees the rest, and goes idle, which shares them and trims; then
+// checks the ones it kept.
+struct GoesIdle {
+    done: Sender<usize>
+}
+
+impl Task for GoesIdle {
+    fn run(own self) {
+        var kept = List<List<u8>>()
+        var freed = List<List<u8>>()
+        for i in 0..3000usize {
+            if i % 16 == 0 {
+                kept.push(block(SMALL, i))
+            } else {
+                freed.push(block(SMALL, i))
+            }
+        }
+        freed.clear()
+        unsafe { cx_alloc_idle() }
+        for j in 0..kept.len() {
+            if kept[j] != block(SMALL, j * 16) {
+                panic("kept block {j} changed")
+            }
+        }
+        self.done.send(kept.len())
+    }
+}
+
+// Trims, as `std.memory.trim` does, and says how much it gave back.
+struct Trims {
+    done: Sender<usize>
+}
+
+impl Task for Trims {
+    fn run(own self) {
+        self.done.send(unsafe { cx_alloc_trim() })
+    }
+}
+
+// Makes two blocks on a page it's still cutting, sends them away to be freed, and when told, goes
+// idle, which seals the page.
+struct Seals {
+    out: Sender<List<List<u8>>>
+    go: Receiver<i32>
+    idled: Sender<i32>
+}
+
+impl Task for Seals {
+    fn run(own self) {
+        self.out.send([block(BIG, 1), block(BIG, 2)])
+        _ = self.go.wait()
+        unsafe { cx_alloc_idle() }
+        self.idled.send(1)
+    }
+}
+
+// Frees the blocks it's sent and trims.
+struct FreesAndTrims {
+    blocks: Receiver<List<List<u8>>>
+    done: Sender<usize>
+}
+
+impl Task for FreesAndTrims {
+    fn run(own self) {
+        _ = self.blocks.wait()
+        self.done.send(unsafe { cx_alloc_trim() })
+    }
+}
+
+// An idle thread's trim holds the small size with its lists out, and a trim asked for comes along.
+fn asked_waits() {
+    _ = unsafe { cx_alloc_trim_test(1, SMALL) }
+    _ = unsafe { cx_alloc_trim_test(2, 1) }
+    var idle_done = Receiver<usize>()
+    let idler = unsafe { Thread.spawn(GoesIdle { done: idle_done.sender() }) }
+    if not held() {
+        panic("the idle trim never took the lists out")
+    }
+    var trim_done = Receiver<usize>()
+    let trimmer = unsafe { Thread.spawn(Trims { done: trim_done.sender() }) }
+    if let early = unsafe { trim_done.wait_for(300000000) } {
+        panic("the trim asked for passed the size the idle trim had, giving back {early} bytes")
+    }
+    _ = unsafe { cx_alloc_trim_test(2, 0) }
+    let bytes = trim_done.wait() ?? 0
+    let kept = idle_done.wait() ?? 0
+    trimmer.join()
+    idler.join()
+    let passes = unsafe { cx_alloc_trim_test(4, 0) }
+    if passes != 2 {
+        panic("the size had {passes} passes, not the idle trim's and the asked one's")
+    }
+    // The kept blocks' pages give back the system pages between them: about 2 MB.
+    if bytes < 1000000 {
+        panic("the trim asked for gave back {bytes} bytes")
+    }
+    println("asked trim waited, {kept} kept")
+}
+
+// A trim asked for holds the big size with its lists out, and an idle thread seals a page whose
+// blocks are all in them.
+fn sealed_retried() {
+    _ = unsafe { cx_alloc_trim_test(1, BIG) }
+    _ = unsafe { cx_alloc_trim_test(2, 1) }
+    let blocks = Receiver<List<List<u8>>>()
+    let go = Receiver<i32>()
+    var go_to = go.sender()
+    var idled = Receiver<i32>()
+    var trim_done = Receiver<usize>()
+    let sealer = unsafe { Thread.spawn(Seals { out: blocks.sender(), go: go, idled: idled.sender() }) }
+    let trimmer = unsafe { Thread.spawn(FreesAndTrims { blocks: blocks, done: trim_done.sender() }) }
+    if not held() {
+        panic("the trim never took the lists out")
+    }
+    go_to.send(1)
+    _ = idled.wait()
+    _ = unsafe { cx_alloc_trim_test(2, 0) }
+    _ = trim_done.wait()
+    trimmer.join()
+    sealer.join()
+    let passes = unsafe { cx_alloc_trim_test(4, 0) }
+    if passes != 2 {
+        panic("the size had {passes} passes, not one more for the page sealed")
+    }
+    println("sealed page retried")
+}
+
+fn main() {
+    if unsafe { cx_alloc_trim_test(0, 0) } == 1 {
+        sealed_retried()
+        asked_waits()
+        _ = unsafe { cx_alloc_trim_test(1, 0) }
+    } else {
+        // On malloc, nothing is trimmed.
+        println("sealed page retried")
+        println("asked trim waited, 188 kept")
+    }
+    // out: sealed page retried
+    // out: asked trim waited, 188 kept
+}

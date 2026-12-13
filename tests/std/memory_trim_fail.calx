@@ -1,0 +1,70 @@
+// A trim the system has no memory to work in (CLX-606): with each of its scratch allocations
+// failing in turn, it gives back less, or nothing, without a panic, puts the free blocks back as
+// they were, and lets the size go, so the next trim runs and gives back what this one couldn't,
+// and every value kept reads as it was made.
+
+import std.panic.{isolate_unsafe}
+
+extern "C" {
+    fn cx_alloc_trim() -> usize
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+const SIZE: usize = 1000
+
+// `SIZE` bytes that say which block they are.
+fn block(i: usize) -> List<u8> {
+    var b = List<u8>()
+    b.reserve(SIZE)
+    for k in 0..SIZE {
+        b.push(u8.wrap((i * 7 + k) % 251))
+    }
+    return b
+}
+
+fn check(kept: List<List<u8>>, what: String) {
+    for j in 0..kept.len() {
+        if kept[j] != block(j * 16) {
+            panic("{what}: kept block {j} changed")
+        }
+    }
+}
+
+fn main() {
+    let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
+    var runs = 0
+    // A trim takes up to six: the pages it sees, those that may give back system pages, the lists
+    // it takes out, then for those pages their numbers, their free blocks' bits and what goes.
+    for failing in 1usize..7 {
+        _ = unsafe { cx_alloc_trim() }
+        // One block in 16 kept: each page keeps some, and its system pages with none can go.
+        var kept = List<List<u8>>()
+        var freed = List<List<u8>>()
+        for i in 0..3000usize {
+            if i % 16 == 0 {
+                kept.push(block(i))
+            } else {
+                freed.push(block(i))
+            }
+        }
+        freed.clear()
+        _ = unsafe { cx_alloc_trim_test(1, SIZE) }
+        _ = unsafe { cx_alloc_trim_test(5, failing) }
+        let first = match unsafe { isolate_unsafe(|| cx_alloc_trim()) } {
+            ok(n) => n,
+            err(p) => panic("scratch allocation {failing} failing: the trim panicked: {p.message}"),
+        }
+        check(kept, "after the trim that couldn't")
+        _ = unsafe { cx_alloc_trim_test(5, 0) }
+        let second = unsafe { cx_alloc_trim() }
+        check(kept, "after the next trim")
+        // The size's free system pages go in the next trim, about 2 MB of them.
+        if real and second < 1000000 {
+            panic("scratch allocation {failing} failing: the next trim gave back {second} bytes, after {first}")
+        }
+        kept.clear()
+        runs += 1
+    }
+    _ = unsafe { cx_alloc_trim_test(1, 0) }
+    println("{runs}")    // out: 6
+}
