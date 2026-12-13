@@ -97,6 +97,17 @@ fn check(kept: List<Round>, when: String) {
     }
 }
 
+// The bytes the kept rounds' strings hold.
+fn bytes_held(kept: List<Round>) -> usize {
+    var n: usize = 0
+    for round in kept {
+        for s in round.strings {
+            n += s.len()
+        }
+    }
+    return n
+}
+
 fn main() {
     var rounds = Receiver<Round>()
     var done = Receiver<i32>()
@@ -154,11 +165,14 @@ fn main() {
     if checks < 4 or kept.len() < 10 {
         panic("checked {kept.len()} rounds {checks} times")
     }
-    // The kept rounds held about 18 MB, and once they go, the pages they were on hold nothing.
+    // Rounds sent after the last wait go too. Once the kept rounds go, the pages their strings were
+    // on hold nothing, and go: at least half the bytes the strings held, however many were kept.
+    while rounds.next() != none {}
+    let held = bytes_held(kept)
     kept.clear()
     let bytes = unsafe { cx_alloc_trim() }
-    if unsafe { cx_alloc_trim_test(0, 0) } == 1 and bytes < 8000000 {
-        panic("the trim after the kept rounds went gave back {bytes} bytes")
+    if unsafe { cx_alloc_trim_test(0, 0) } == 1 and bytes < held / 2 {
+        panic("the trim after the kept rounds went gave back {bytes} bytes, of the {held} they held")
     }
     println("{finished}")    // out: 12
 }

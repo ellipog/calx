@@ -3,6 +3,8 @@
 // asks for waits for an idle thread's trim and then makes its own pass, and an idle thread that
 // seals a page while another trim has the size has that trim make another pass for it.
 
+import std.c.{CLibrary}
+import std.env.{os}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
@@ -13,9 +15,41 @@ extern "C" {
     fn cx_alloc_trim_test(what: i32, n: usize) -> usize
 }
 
-// Sizes in two classes, each used here only.
+// Sizes in two classes, each used here only. The small one's blocks take 1 KiB each, cut from the
+// allocator's pages of 64 KiB.
 const SMALL: usize = 1000
 const BIG: usize = 14000
+const BLOCK: usize = 1024
+const PAGE: usize = 65536
+// The small blocks the idle thread makes, and those the trim asked for makes and frees, 24 pages.
+const COUNT: usize = 6000
+const OWN: usize = 1536
+
+// The system's pages, which memory goes back to it in, as the allocator reads them: 4 KiB on x86
+// and Windows, 16 KiB on Apple Silicon, and 4, 16 or 64 KiB on Arm Linux; the allocator's own
+// page where the system's is bigger.
+fn system_page() -> usize {
+    let p = if os() == "windows" { windows_page() } else { posix_page() }
+    return if p > PAGE or (p & (p - 1)) != 0 { PAGE } else { p }
+}
+
+fn windows_page() -> usize {
+    let kernel = unsafe { CLibrary.open("kernel32.dll")! }
+    let get_info = unsafe { kernel.symbol("GetSystemInfo").to_fn<extern "C" fn(*u8)>() }
+    // A SYSTEM_INFO, 48 bytes, whose dwPageSize is the u32 at 4.
+    var info = List<u8>()
+    for _ in 0..64 {
+        info.push(0)
+    }
+    unsafe { get_info(info.as_mut_ptr()) }
+    return usize(info[4]) | usize(info[5]) << 8 | usize(info[6]) << 16 | usize(info[7]) << 24
+}
+
+fn posix_page() -> usize {
+    let libc = unsafe { CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })! }
+    let getpagesize = unsafe { libc.symbol("getpagesize").to_fn<extern "C" fn() -> i32>() }
+    return usize.try_from(unsafe { getpagesize() }) ?? PAGE
+}
 
 // `n` bytes that say which block they are.
 fn block(n: usize, i: usize) -> List<u8> {
@@ -39,9 +73,10 @@ fn held() -> bool {
     return true
 }
 
-// Makes blocks, keeps one in 16, frees the rest, and goes idle, which shares them and trims; then
-// checks the ones it kept.
+// Makes blocks, keeps one in `every`, frees the rest, and goes idle, which shares them and trims;
+// then checks the ones it kept.
 struct GoesIdle {
+    every: usize
     done: Sender<usize>
 }
 
@@ -49,8 +84,8 @@ impl Task for GoesIdle {
     fn run(own self) {
         var kept = List<List<u8>>()
         var freed = List<List<u8>>()
-        for i in 0..3000usize {
-            if i % 16 == 0 {
+        for i in 0..COUNT {
+            if i % self.every == 0 {
                 kept.push(block(SMALL, i))
             } else {
                 freed.push(block(SMALL, i))
@@ -59,7 +94,7 @@ impl Task for GoesIdle {
         freed.clear()
         unsafe { cx_alloc_idle() }
         for j in 0..kept.len() {
-            if kept[j] != block(SMALL, j * 16) {
+            if kept[j] != block(SMALL, j * self.every) {
                 panic("kept block {j} changed")
             }
         }
@@ -67,13 +102,21 @@ impl Task for GoesIdle {
     }
 }
 
-// Trims, as `std.memory.trim` does, and says how much it gave back.
+// Makes blocks of the small size and frees them, says so, and trims, as `std.memory.trim` does,
+// and says how much it gave back.
 struct Trims {
+    ready: Sender<i32>
     done: Sender<usize>
 }
 
 impl Task for Trims {
     fn run(own self) {
+        var blocks = List<List<u8>>()
+        for i in 0..OWN {
+            blocks.push(block(SMALL, i))
+        }
+        blocks.clear()
+        self.ready.send(1)
         self.done.send(unsafe { cx_alloc_trim() })
     }
 }
@@ -108,17 +151,24 @@ impl Task for FreesAndTrims {
     }
 }
 
-// An idle thread's trim holds the small size with its lists out, and a trim asked for comes along.
-fn asked_waits() {
+// An idle thread's trim holds the small size with its lists out, and a trim asked for comes along,
+// having freed blocks of its own to the lists meanwhile.
+fn asked_waits(page: usize) {
+    // One block kept in each two system pages' worth, so that between each two kept, a whole
+    // system page holds only free blocks, as in memory_trim_fail.
+    let every = 2 * page / BLOCK
     _ = unsafe { cx_alloc_trim_test(1, SMALL) }
     _ = unsafe { cx_alloc_trim_test(2, 1) }
     var idle_done = Receiver<usize>()
-    let idler = unsafe { Thread.spawn(GoesIdle { done: idle_done.sender() }) }
+    let idler = unsafe { Thread.spawn(GoesIdle { every: every, done: idle_done.sender() }) }
     if not held() {
         panic("the idle trim never took the lists out")
     }
+    var ready = Receiver<i32>()
     var trim_done = Receiver<usize>()
-    let trimmer = unsafe { Thread.spawn(Trims { done: trim_done.sender() }) }
+    let trimmer = unsafe { Thread.spawn(Trims { ready: ready.sender(), done: trim_done.sender() }) }
+    // From just before the trim asked for starts: one that passed the size would be done by then.
+    _ = ready.wait()
     if let early = unsafe { trim_done.wait_for(300000000) } {
         panic("the trim asked for passed the size the idle trim had, giving back {early} bytes")
     }
@@ -131,11 +181,19 @@ fn asked_waits() {
     if passes != 2 {
         panic("the size had {passes} passes, not the idle trim's and the asked one's")
     }
-    // The kept blocks' pages give back the system pages between them: about 2 MB.
-    if bytes < 1000000 {
-        panic("the trim asked for gave back {bytes} bytes")
+    if kept != (COUNT + every - 1) / every {
+        panic("the idle thread kept {kept} blocks")
     }
-    println("asked trim waited, {kept} kept")
+    // The trim asked for gives back the pages of the blocks it freed, all but the one it was still
+    // cutting, and where the system's pages are smaller than the allocator's, the system pages of
+    // free blocks between those the idle thread kept, which the idle trim leaves to it.
+    let freed = (OWN * BLOCK / PAGE - 2) * PAGE
+    let between = if page < PAGE { COUNT / every * page } else { 0 }
+    let wants = freed + between * 3 / 4
+    if bytes < wants {
+        panic("the trim asked for gave back {bytes} bytes, not {wants}")
+    }
+    println("asked trim waited")
 }
 
 // A trim asked for holds the big size with its lists out, and an idle thread seals a page whose
@@ -169,13 +227,13 @@ fn sealed_retried() {
 fn main() {
     if unsafe { cx_alloc_trim_test(0, 0) } == 1 {
         sealed_retried()
-        asked_waits()
+        asked_waits(system_page())
         _ = unsafe { cx_alloc_trim_test(1, 0) }
     } else {
         // On malloc, nothing is trimmed.
         println("sealed page retried")
-        println("asked trim waited, 188 kept")
+        println("asked trim waited")
     }
     // out: sealed page retried
-    // out: asked trim waited, 188 kept
+    // out: asked trim waited
 }
