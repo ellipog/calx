@@ -1,0 +1,178 @@
+// Trims of the same sizes at once (CLX-606): threads that go idle together each trim, while
+// others make, free and share blocks, and trim themselves, and every value kept is still what it
+// was made as, all along; and once they're done and the values go, a trim gives their memory back.
+
+import std.memory.{trim}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+extern "C" {
+    fn cx_alloc_trim() -> usize
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+fn made(seed: u64, k: i32) -> String {
+    var x = seed * 6364136223846793005 + u64.wrap(k) * 1442695040888963407 + 1
+    x = x ^ (x >> 29)
+    let n = usize.wrap((x >> 33) % 2000)
+    var s = String()
+    for _ in 0..n / 16 {
+        s.push_str("abcdefghijklmnop")
+    }
+    s.push_str("{seed}-{k}")
+    return s
+}
+
+// A round of strings, and the seed they were made from.
+struct Round {
+    seed: u64
+    strings: List<String>
+}
+
+// Makes rounds of strings till told to stop, sends every other round to be freed elsewhere, frees
+// the rest itself, and trims every few rounds.
+struct Maker {
+    seed: u64
+    out: Sender<Round>
+    stop: Receiver<i32>
+}
+
+impl Task for Maker {
+    fn run(own self) {
+        var r = 0
+        while self.stop.next() == none {
+            let seed = self.seed + u64.wrap(r)
+            var round = List<String>()
+            for k in 0..300 {
+                round.push(made(seed, k))
+            }
+            if r % 2 == 0 {
+                self.out.send(Round { seed: seed, strings: round })
+            }
+            if r % 16 == 15 {
+                trim()
+            }
+            r += 1
+            unsafe { thread.sleep(5000000) }
+        }
+    }
+}
+
+// Makes and frees many blocks, then waits long enough to go idle, which shares them and trims,
+// as every other idler does at about the same time.
+struct Idler {
+    seed: u64
+    wake: Receiver<i32>
+    done: Sender<i32>
+}
+
+impl Task for Idler {
+    fn run(own self) {
+        for pass in 0..2 {
+            var many = List<String>()
+            for k in 0..20000 {
+                many.push(made(self.seed + u64.wrap(pass), k))
+            }
+            for k in 0..20000 {
+                if many[usize.wrap(k)] != made(self.seed + u64.wrap(pass), k) {
+                    panic("idler {self.seed}: string {k} changed")
+                }
+            }
+            many.clear()
+            _ = self.wake.wait()
+        }
+        self.done.send(1)
+    }
+}
+
+// Each kept string is still what its round's seed made.
+fn check(kept: List<Round>, when: String) {
+    for round in kept {
+        for k in 0..300 {
+            if round.strings[usize.wrap(k)] != made(round.seed, k) {
+                panic("{when}: string {k} of round {round.seed} changed")
+            }
+        }
+    }
+}
+
+// The bytes the kept rounds' strings hold.
+fn bytes_held(kept: List<Round>) -> usize {
+    var n: usize = 0
+    for round in kept {
+        for s in round.strings {
+            n += s.len()
+        }
+    }
+    return n
+}
+
+fn main() {
+    var rounds = Receiver<Round>()
+    var done = Receiver<i32>()
+    var stops = List<Sender<i32>>()
+    var wakes = List<Sender<i32>>()
+    var threads = List<Thread>()
+    for t in 0u64..4 {
+        let stop = Receiver<i32>()
+        stops.push(stop.sender())
+        threads.push(unsafe { Thread.spawn(Maker { seed: t * 7919 + 1, out: rounds.sender(), stop: stop }) })
+    }
+    for t in 0u64..12 {
+        let wake = Receiver<i32>()
+        wakes.push(wake.sender())
+        threads.push(unsafe { Thread.spawn(Idler { seed: t * 104729 + 3, wake: wake, done: done.sender() }) })
+    }
+    // Two waits of the idlers' while the makers go on, each long enough for them all to go idle.
+    // Some rounds are kept, and checked every quarter second as the others go on; the rest are
+    // freed here, on another thread than made them.
+    var kept = List<Round>()
+    var got = 0
+    var checks = 0
+    for _ in 0..2 {
+        let from = unsafe { Instant.now() }
+        var checked = from
+        while unsafe { Instant.now() }.secs_since(from) < 2.6 {
+            if let round = unsafe { rounds.wait_for(50000000) } {
+                got += 1
+                if got % 4 == 0 and kept.len() < 60 {
+                    kept.push(round)
+                }
+            }
+            if unsafe { Instant.now() }.secs_since(checked) >= 0.25 {
+                check(kept, "as the others went on")
+                checks += 1
+                checked = unsafe { Instant.now() }
+            }
+        }
+        for w in mut wakes {
+            w.send(1)
+        }
+    }
+    for s in mut stops {
+        s.send(1)
+    }
+    var finished = 0
+    while finished < 12 {
+        finished += done.wait() ?? 0
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    trim()
+    check(kept, "after the trim")
+    if checks < 4 or kept.len() < 10 {
+        panic("checked {kept.len()} rounds {checks} times")
+    }
+    // Rounds sent after the last wait go too. Once the kept rounds go, the pages their strings were
+    // on hold nothing, and go: at least half the bytes the strings held, however many were kept.
+    while rounds.next() != none {}
+    let held = bytes_held(kept)
+    kept.clear()
+    let bytes = unsafe { cx_alloc_trim() }
+    if unsafe { cx_alloc_trim_test(0, 0) } == 1 and bytes < held / 2 {
+        panic("the trim after the kept rounds went gave back {bytes} bytes, of the {held} they held")
+    }
+    println("{finished}")    // out: 12
+}

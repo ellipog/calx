@@ -1,0 +1,109 @@
+// A trim the system has no memory to work in (CLX-606): with each of its scratch allocations
+// failing in turn, it gives back less, or nothing, without a panic, puts the free blocks back as
+// they were, and lets the size go, so the next trim runs and gives back what this one couldn't,
+// and every value kept reads as it was made.
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.panic.{isolate_unsafe}
+
+extern "C" {
+    fn cx_alloc_trim() -> usize
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+const SIZE: usize = 1000
+// The size's blocks take 1 KiB each, cut from the allocator's pages of 64 KiB.
+const BLOCK: usize = 1024
+const PAGE: usize = 65536
+const COUNT: usize = 6000
+
+// The system's pages, which memory goes back to it in, as the allocator reads them: 4 KiB on x86
+// and Windows, 16 KiB on Apple Silicon, and 4, 16 or 64 KiB on Arm Linux; the allocator's own
+// page where the system's is bigger.
+fn system_page() -> usize {
+    let p = if os() == "windows" { windows_page() } else { posix_page() }
+    return if p > PAGE or (p & (p - 1)) != 0 { PAGE } else { p }
+}
+
+fn windows_page() -> usize {
+    let kernel = unsafe { CLibrary.open("kernel32.dll")! }
+    let get_info = unsafe { kernel.symbol("GetSystemInfo").to_fn<extern "C" fn(*u8)>() }
+    // A SYSTEM_INFO, 48 bytes, whose dwPageSize is the u32 at 4.
+    var info = List<u8>()
+    for _ in 0..64 {
+        info.push(0)
+    }
+    unsafe { get_info(info.as_mut_ptr()) }
+    return usize(info[4]) | usize(info[5]) << 8 | usize(info[6]) << 16 | usize(info[7]) << 24
+}
+
+fn posix_page() -> usize {
+    let libc = unsafe { CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })! }
+    let getpagesize = unsafe { libc.symbol("getpagesize").to_fn<extern "C" fn() -> i32>() }
+    return usize.try_from(unsafe { getpagesize() }) ?? PAGE
+}
+
+// `SIZE` bytes that say which block they are.
+fn block(i: usize) -> List<u8> {
+    var b = List<u8>()
+    b.reserve(SIZE)
+    for k in 0..SIZE {
+        b.push(u8.wrap((i * 7 + k) % 251))
+    }
+    return b
+}
+
+fn check(kept: List<List<u8>>, every: usize, what: String) {
+    for j in 0..kept.len() {
+        if kept[j] != block(j * every) {
+            panic("{what}: kept block {j} changed")
+        }
+    }
+}
+
+fn main() {
+    let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
+    let page = system_page()
+    // One block kept in each two system pages' worth, so that between each two kept, a whole
+    // system page holds only free blocks, whatever the system's page is. Where it's smaller than
+    // the allocator's, every page keeps some blocks, and those system pages go from pages in use;
+    // where it's as big, every other page keeps none, and goes whole. Either way, about 3 MB.
+    let every = 2 * page / BLOCK
+    let gives = COUNT / every * page
+    var runs = 0
+    // A trim takes up to six: the pages it sees, those that may give back system pages, the lists
+    // it takes out, then for those pages their numbers, their free blocks' bits and what goes. The
+    // last three are only for system pages smaller than the allocator's.
+    for failing in 1usize..7 {
+        _ = unsafe { cx_alloc_trim() }
+        var kept = List<List<u8>>()
+        var freed = List<List<u8>>()
+        for i in 0..COUNT {
+            if i % every == 0 {
+                kept.push(block(i))
+            } else {
+                freed.push(block(i))
+            }
+        }
+        freed.clear()
+        _ = unsafe { cx_alloc_trim_test(1, SIZE) }
+        _ = unsafe { cx_alloc_trim_test(5, failing) }
+        let first = match unsafe { isolate_unsafe(|| cx_alloc_trim()) } {
+            ok(n) => n,
+            err(p) => panic("scratch allocation {failing} failing: the trim panicked: {p.message}"),
+        }
+        check(kept, every, "after the trim that couldn't")
+        _ = unsafe { cx_alloc_trim_test(5, 0) }
+        let second = unsafe { cx_alloc_trim() }
+        check(kept, every, "after the next trim")
+        // What the first couldn't give back, the next does, so between them, nearly all of it.
+        if real and first + second < gives * 3 / 4 {
+            panic("scratch allocation {failing} failing: the trims gave back {first} and {second} bytes, of about {gives}")
+        }
+        kept.clear()
+        runs += 1
+    }
+    _ = unsafe { cx_alloc_trim_test(1, 0) }
+    println("{runs}")    // out: 6
+}
