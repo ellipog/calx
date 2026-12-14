@@ -36,16 +36,18 @@ struct Spinner {
 impl Task for Spinner {
     fn run(own self) {
         let s = spin(self.ns)
-        println("spinner: {s.cpu >= self.ns} {s.step < 1000000}")
+        println("spinner: {s.cpu >= self.ns} {s.step < 5000000}")
     }
 }
 
 fn main() {
-    // Spinning runs the clock, never faster than the wall clock, in steps far finer than a
-    // millisecond: Windows' thread times, which step at its 15.6 ms clock tick, would fail this.
+    // Spinning runs the clock, never faster than the wall clock. Its steps between two readings
+    // in a row are the few microseconds a turn takes, now and then more where the system charges
+    // an interrupt to the thread, but under 5 ms: Windows' thread times, which step at its
+    // 15.6 ms clock tick, would fail this.
     let s = spin(20000000)
     println("{s.cpu >= 20000000} {s.cpu <= s.wall + 2000000}")    // out: true true
-    println("{s.step < 1000000}")                                  // out: true
+    println("{s.step < 5000000}")                                  // out: true
 
     // Sleeping leaves it where it was.
     let before = unsafe { ThreadClock.now() }
