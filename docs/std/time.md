@@ -63,7 +63,7 @@ fn main() {
 | `t.nanos_since(earlier: ThreadClock) -> u64` | The nanoseconds the thread ran from `earlier` to `t`, or 0 if `earlier` is later |
 | `t.secs_since(earlier: ThreadClock) -> f64` | The same in seconds |
 
-A reading costs more than an `Instant`'s: on Linux it's a system call, about 120 ns on an i9-13900K's performance cores and 240 ns on its efficiency cores, where an `Instant` takes 10 to 16 ns. Read it around a whole call, not on each turn of a loop.
+A reading costs more than an `Instant`'s: on Linux it's a system call, about 120 ns on an i9-13900K's performance cores and 240 ns on its efficiency cores, where an `Instant` takes 10 to 16 ns. On Windows it's about 120 ns too, and about 24 ns of each reading isn't counted as the thread's, so a loop that does nothing but read it sees it gain only about 0.8 of the time that passes. Read it around a whole call, not on each turn of a loop.
 
 ## The date and time
 
