@@ -5,7 +5,7 @@ description: The head of a plugin library's descriptor, abi_version, struct_size
 
 # `std.plugin.file`
 
-Reads the head of the descriptor a [`calx build --plugin`](../reference/embedding.md#standalone-plugins-plugin) library carries, from the library's file or bytes, without mapping, loading or running it (CLX-662). The head is the same in an ELF, PE, Mach-O or wasm file, so one reader covers every target, and a library built for one platform reads the same on another. Its [layout](../reference/embedding.md#reading-the-descriptor-without-loading-the-plugin) is in the embedding reference.
+Reads the head of the descriptor a [`calx build --plugin`](../reference/embedding.md#standalone-plugins-plugin) library carries, from the library's file or bytes, without mapping, loading or running it (CLX-662). The head's layout doesn't depend on the object format, so one reader covers ELF, PE and Mach-O, the formats `--plugin` builds, and a library built for one platform reads the same on another. Its [layout](../reference/embedding.md#reading-the-descriptor-without-loading-the-plugin) is in the embedding reference.
 
 ```calx
 // plugin: score.calx
@@ -48,6 +48,6 @@ fn score(x: i32) -> i32 {
 | `Unreadable(why)` | what the system said, as `can't read PATH: not found` | `read_head_file` couldn't open or read the file |
 
 - Nothing here maps, loads or calls the library, and nothing it reads can make it panic: every read is checked against the end of the bytes, and anything that isn't a head comes back as a `HeadError`.
-- `read_head` allocates 16 bytes. `read_head_file` allocates a 64 KiB buffer and 32 bytes.
+- Working memory doesn't grow with the input. `read_head` looks through the bytes it's given in place. `read_head_file` reads the file 64 KiB at a time into one buffer it reuses, then reads the 32 bytes of the head, so a file of any size reads in a little over 64 KiB.
 - A library that reads plugin heads itself still holds one head: the module makes its magic as it runs, so the bytes aren't in its code twice.
 - The values say how the library was built, as `calx_plugin_info()` gives them. They guard against mistakes, not against a library made to lie.

@@ -405,7 +405,7 @@ const calx_plugin_descriptor* calx_plugin_info(void);
 
 ### Reading the descriptor without loading the plugin
 
-Calling `calx_plugin_info()` means loading the library, which runs its constructors. So a tool that must never run a library's code, such as one that checks uploaded plugins, reads the descriptor's head from the file instead (CLX-662). Every `--plugin` build puts 32 bytes directly in front of the descriptor, in the same object, so no linker, LTO or `strip` separates them. They're the same bytes in an ELF, PE, Mach-O or wasm file, and a reader finds them by looking for the magic, with no object format to parse. std.plugin.file's [`read_head`](../std/plugin-file.md) reads them from Calx.
+Calling `calx_plugin_info()` means loading the library, which runs its constructors. So a tool that must never run a library's code, such as one that checks uploaded plugins, reads the descriptor's head from the file instead (CLX-662). Every `--plugin` build puts 32 bytes directly in front of the descriptor, in the same object, so no linker, LTO or `strip` separates them. The layout doesn't depend on the object format, so a reader finds the bytes by looking for the magic, with nothing to parse. `--plugin` builds ELF, PE and Mach-O libraries; wasm32 has no `--plugin` build. std.plugin.file's [`read_head`](../std/plugin-file.md) reads them from Calx.
 
 | Offset | Size | Field |
 | --- | --- | --- |
