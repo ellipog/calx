@@ -1,0 +1,161 @@
+// Adaptive spinning and system thread names for parallel pools and spawned threads (CLX-658):
+// sparse loops, back-to-back loops, nested loops, caught panics, pool shutdown, and Linux OS
+// thread names (`/proc/self/task/*/comm`).
+
+import std.fs.{is_dir, list, read_text}
+import std.panic.{isolate}
+import std.pool.{Pool, set_workers}
+import std.thread.{Task, set_name, sleep}
+
+struct Waiter {
+    ready: Sender<bool>
+    stop: Receiver<bool>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        self.ready.send(true)
+        _ = self.stop.wait()
+    }
+}
+
+fn check_os_names() {
+    let task_dir = String("/proc/self/task")
+    if not is_dir(task_dir.copy()) {
+        println("names ok")
+        return
+    }
+    var saw_worker = false
+    var saw_thread = false
+    var caller_count = 0
+    let tids = match list(task_dir) {
+        ok(v) => v,
+        err(_) => List<String>(),
+    }
+    for tid in tids {
+        let comm_path = "/proc/self/task/{tid}/comm"
+        let raw = match read_text(comm_path) {
+            ok(opt) => opt ?? String(""),
+            err(_) => String(""),
+        }
+        let name = raw.trim()
+        if name == "worker 1" {
+            saw_worker = true
+        } else if name == "thread 1" {
+            saw_thread = true
+        } else if name == "caller-main" {
+            caller_count += 1
+        }
+    }
+    if saw_worker and saw_thread and caller_count == 1 {
+        println("names ok")
+    } else {
+        println("names fail worker={saw_worker} thread={saw_thread} caller={caller_count}")
+    }
+}
+
+fn run_flat(xs: mut List<i64>, add: i64) {
+    parallel for i in 0usize..xs.len() {
+        var v = xs[i] + add
+        for _ in 0..200 {
+            v = v * 3 + 1
+            v = v % 1000003
+        }
+        xs[i] = v
+    }
+}
+
+fn run_nested(grid: mut List<List<i64>>) {
+    parallel for row in mut grid {
+        parallel for c in mut row {
+            var v = c + 1
+            for _ in 0..200 {
+                v = v * 5 + 3
+                v = v % 1000003
+            }
+            c = v
+        }
+    }
+}
+
+fn main() {
+    set_name("caller-main")
+    set_workers(4)
+
+    var ready = Receiver<bool>()
+    let stop = Receiver<bool>()
+    var stop_tx = stop.sender()
+    let bg = unsafe { Thread.spawn(Waiter { ready: ready.sender(), stop: stop }) }
+    _ = ready.wait()
+
+    // Sparse non-nested loops (workers sleep on top.word between loops).
+    var xs: List<i64> = [0; 256]
+    run_flat(mut xs, 1)
+    unsafe { sleep(3000000) }
+    run_flat(mut xs, 2)
+    // Back-to-back loops (spin switches up to PAR_SPIN_NS), then sparse again.
+    for k in 0..4 {
+        run_flat(mut xs, i64(k))
+    }
+    unsafe { sleep(3000000) }
+    run_flat(mut xs, 7)
+
+    check_os_names()    // out: names ok
+
+    stop_tx.send(true)
+    bg.join()
+
+    // Nested loop learns site->nested on its first run and keeps helping on later runs.
+    var grid: List<List<i64>> = []
+    for r in 0..4 {
+        var row: List<i64> = []
+        for c in 0..64 {
+            row.push(i64(r * 100 + c))
+        }
+        grid.push(row)
+    }
+    run_nested(mut grid)
+    run_nested(mut grid)
+    var gsum: i64 = 0
+    for row in grid {
+        for c in row {
+            gsum += c
+        }
+    }
+    println("nested {gsum > 0}")    // out: nested true
+
+    // Caught panic in a non-nested loop wakes workers sleeping on top.word so the pool stays usable.
+    let panicked = match isolate(|| {
+        var ys: List<i64> = [0; 64]
+        parallel for i in 0usize..ys.len() {
+            if i == 17 {
+                panic("boom")
+            }
+            ys[i] = i64.wrap(i)
+        }
+        ys[0]
+    }) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    run_flat(mut xs, 11)
+    var xsum: i64 = 0
+    for x in xs {
+        xsum += x
+    }
+    println("panic {panicked} after {xsum > 0}")    // out: panic true after true
+
+    // Custom pool closes cleanly even when workers slept in par_help on top.word.
+    let pool = Pool.new(4)
+    var zs: List<i64> = [0; 128]
+    parallel(pool) for i in 0usize..zs.len() {
+        var v = i64.wrap(i)
+        for _ in 0..200 {
+            v = (v * 7 + 1) % 1000003
+        }
+        zs[i] = v
+    }
+    unsafe { sleep(3000000) }
+    pool.close()
+    println("closed true")    // out: closed true
+}
