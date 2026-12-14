@@ -316,10 +316,13 @@ impl RsaKey {
 }
 
 /// An RSA public key, read from an X.509 SubjectPublicKeyInfo in DER, the bytes Java's
-/// `PublicKey.getEncoded()` gives: a modulus of 512 to 4096 bits and its exponent. It checks
-/// signatures, as Java's `Signature` checks them.
+/// `PublicKey.getEncoded()` gives, or made from a JWK's modulus and exponent: a modulus of 512
+/// to 4096 bits and its exponent. It checks signatures, as Java's `Signature` checks them.
 pub struct RsaPublicKey {
     encoded: List<u8>,
+    // The modulus and exponent, big-endian, each without zeros at its front.
+    n: List<u8>,
+    e: List<u8>,
     // The modulus's length in bytes, and the key set up for its operation, with what Montgomery
     // multiplication needs worked out once.
     bytes: usize,
@@ -327,6 +330,32 @@ pub struct RsaPublicKey {
 }
 
 impl RsaPublicKey {
+    /// The key with `modulus` and `exponent`, big-endian unsigned numbers as a JWK's `n` and `e`
+    /// decode from base64url (RFC 7518 6.3.1), as `cryptography`'s
+    /// `RSAPublicNumbers(e, n).public_key()` makes one, or `none` if either is empty or starts
+    /// with a zero byte, so each key has one form, or the modulus isn't an odd number of 2048 to
+    /// 4096 bits, or the exponent isn't odd and from 3 to less than the modulus. It's stricter
+    /// than `from_der` on purpose: a key passed this way comes from a key set on the network,
+    /// not a Minecraft client. `der()` gives it as X.509 DER, which `from_der` reads back.
+    pub fn from_components(modulus: List<u8>, exponent: List<u8>) -> RsaPublicKey? {
+        if modulus.is_empty() or exponent.is_empty() or modulus[0] == 0 or exponent[0] == 0 {
+            return none
+        }
+        if modulus.len() < 256 or (modulus.len() == 256 and modulus[0] < 0x80) or modulus.len() > 512 {
+            return none
+        }
+        if exponent[exponent.len() - 1] & 1 == 0 or exponent.len() > modulus.len() {
+            return none
+        }
+        var key = der_uint(modulus.copy())
+        key.extend(der_uint(exponent.copy()))
+        var bits: List<u8> = [0]
+        bits.extend(der_tlv(0x30, key))
+        var info = der_tlv(0x30, rsa_algorithm())
+        info.extend(der_tlv(0x03, bits))
+        return RsaPublicKey.from_der(der_tlv(0x30, info))
+    }
+
     /// The key in `der`, or `none` if it isn't an RSA key in DER as `getEncoded()` writes one,
     /// every length and number in its shortest form with nothing after it, or its modulus isn't
     /// an odd number of 512 to 4096 bits, or its exponent isn't from 3 to less than the modulus.
@@ -334,8 +363,7 @@ impl RsaPublicKey {
         var r = Der { bytes: der.copy(), at: 0 }
         let info = r.enter(0x30) else return none
         let algorithm = r.enter(0x30) else return none
-        // rsaEncryption, 1.2.840.113549.1.1.1, with no parameters.
-        let oid: List<u8> = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
+        let oid = rsa_algorithm()
         if algorithm - r.at != oid.len() or not r.next_are(oid) {
             return none
         }
@@ -370,12 +398,24 @@ impl RsaPublicKey {
         if not ready {
             return none
         }
-        return some(RsaPublicKey { encoded: der.copy(), bytes: size, ctx: ctx })
+        return some(RsaPublicKey { encoded: der.copy(), n: modulus, e: exponent, bytes: size, ctx: ctx })
     }
 
     /// The key as X.509 DER, as it was read, which is how Java's `getEncoded()` writes it.
     pub fn der(self) -> List<u8> {
         return self.encoded.copy()
+    }
+
+    /// The modulus, big-endian, with no zero byte at its front, as a JWK's `n` holds it in
+    /// base64url: `size()` bytes.
+    pub fn modulus(self) -> List<u8> {
+        return self.n.copy()
+    }
+
+    /// The public exponent, as `modulus` gives the modulus: `[1, 0, 1]` for 65537, the one
+    /// nearly every key has, which a caller that takes no other compares it with.
+    pub fn exponent(self) -> List<u8> {
+        return self.e.copy()
     }
 
     /// The modulus's length in bytes, which a signature has: 256 for 2048 bits.
@@ -2660,6 +2700,12 @@ fn pkcs1_digest(hash: Algorithm, message: List<u8>, size: usize) -> List<u8>? {
         out[size - digest.len() + i] = digest[i]
     }
     return some(out)
+}
+
+// An X.509 key's algorithm for RSA, inside its SEQUENCE: rsaEncryption, 1.2.840.113549.1.1.1,
+// with no parameters.
+fn rsa_algorithm() -> List<u8> {
+    return [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
 }
 
 // Whether `a` is less than `b`, both big-endian and the same length.
