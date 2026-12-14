@@ -1,0 +1,85 @@
+// Every generic instance that a file other than its own calls keeps external linkage, in every
+// emit. Here 400 modules each call their own instance of one large generic function, so the
+// program's instances pass 256 KiB and each goes to the shared generic file with its one caller
+// in another file. The files are planned on several threads, and each marked its plan as used in
+// a `std::vector<bool>`, where neighbouring flags share a word: one thread's write could undo
+// another's, a plan's calls were then left out of the set of functions other files call, and an
+// instance only it called came out `static`, so the program failed to link with an undefined
+// symbol. It happened in about 1 emit in 20 on a 32-thread machine, so this emits 100 times.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const MODULES: i32 = 400
+
+fn generic_module() -> String {
+    var s = String("pub interface Val \{\n    fn val(self) -> i64\n\}\n\npub fn big<T: Val>(v: T, k: i64) -> i64 \{\n    var s = v.val()\n")
+    for j in 0..40 {
+        s.push_str("    if s % {j + 3} == {j} \{\n        s = s * {j + 7} + k\n    \} else \{\n        s = s - {j + 11}\n    \}\n")
+    }
+    s.push_str("    return s\n\}\n")
+    return s
+}
+
+fn caller_module(i: i32) -> String {
+    return "import gen.\{Val, big\}\n\nstruct P{i} \{\n    x: i64\n\}\n\nimpl Val for P{i} \{\n    fn val(self) -> i64 \{\n        return self.x + {i}\n    \}\n\}\n\npub fn run(k: i64) -> i64 \{\n    return big(P{i} \{ x: k \}, k)\n\}\n"
+}
+
+fn main_module() -> String {
+    var s = String()
+    for i in 0..MODULES {
+        s.push_str("import m{i}.\{run as run{i}\}\n")
+    }
+    s.push_str("\nfn main() \{\n    var t: i64 = 0\n")
+    for i in 0..MODULES {
+        s.push_str("    t += run{i}({i})\n")
+    }
+    s.push_str("    println(\"\{t\}\")\n\}\n")
+    return s
+}
+
+/// How many files the C has, and how many of its instances of `big` are `static` and external.
+fn emit(exe: String, dir: String) -> (usize, i32, i32) {
+    let o = Command.new(exe).args(["emit-c", "--no-line", "main.calx"]).dir(dir).output()!
+    if not o.status.success() {
+        println(o.error_text())
+    }
+    let text = o.text()
+    var files: usize = 0
+    var statics = 0
+    var externals = 0
+    for line in text.lines() {
+        if line.starts_with("// ---- ") {
+            files += 1
+        } else if line.contains(" gen__big__P") and line.ends_with("\{") {
+            if line.starts_with("static ") {
+                statics += 1
+            } else {
+                externals += 1
+            }
+        }
+    }
+    return (files, statics, externals)
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let tmp = temp_dir()!
+    write_text("{tmp}/gen.calx", generic_module())!
+    for i in 0..MODULES {
+        write_text("{tmp}/m{i}.calx", caller_module(i))!
+    }
+    write_text("{tmp}/main.calx", main_module())!
+    let (files, _, externals) = emit(exe.copy(), tmp.copy())
+    println("more than 8 files: {files > 8}, external instances: {externals}")    // out: more than 8 files: true, external instances: 400
+    var bad = 0
+    for _ in 0..100 {
+        let (_, statics, _) = emit(exe.copy(), tmp.copy())
+        if statics > 0 {
+            bad += 1
+        }
+    }
+    println("emits with a static instance another file calls: {bad} of 100")    // out: emits with a static instance another file calls: 0 of 100
+    remove_dir_all(tmp)!
+}

@@ -724,7 +724,7 @@ public:
             pending_defaults_.clear();
         };
 
-        auto run_parallel_batch = [&](const std::vector<Item*>& batch, bool is_inst, std::vector<bool>* failed_flags) {
+        auto run_parallel_batch = [&](const std::vector<Item*>& batch, bool is_inst, std::vector<unsigned char>* failed_flags) {
             unsigned nt = std::min(max_threads, static_cast<unsigned>(std::max<std::size_t>(1, batch.size() / (is_inst ? 2 : 32))));
             struct WorkerOut {
                 Arena arena;
@@ -759,7 +759,7 @@ public:
                             if (is_inst) f->body = wc.clone(f->origin->body);
                             wc.check_fn(f);
                             if (failed_flags && !f->type_params.empty() && d.error_count() != before) {
-                                (*failed_flags)[i] = true;
+                                (*failed_flags)[i] = 1;
                             }
                             if (!d.all().empty()) {
                                 auto saved = std::make_unique<Diagnostics>(std::move(d));
@@ -830,7 +830,9 @@ public:
         }
         if (max_threads > 1 && fns_to_check.size() >= 128) {
             used_parallel = true;
-            std::vector<bool> failed_flags(fns_to_check.size(), false);
+            // Bytes, not `std::vector<bool>`: the checking threads set them at once, and bits in one word
+            // are one memory location, so a write could undo another's.
+            std::vector<unsigned char> failed_flags(fns_to_check.size(), 0);
             run_parallel_batch(fns_to_check, false, &failed_flags);
             for (std::size_t i = 0; i < fns_to_check.size(); i++) {
                 if (failed_flags[i]) failed_generics_.insert(fns_to_check[i]);
