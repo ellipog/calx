@@ -89,7 +89,11 @@ void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why
 }
 
 void* cx_dl_symbol(void* h, const char* name) { return (void*)GetProcAddress((HMODULE)h, name); }
-void cx_dl_unload(void* h) { FreeLibrary((HMODULE)h); }
+void cx_dl_unload(void* h) {
+    cx_panic_trace_before_unload(h);
+    FreeLibrary((HMODULE)h);
+    cx_trace_after_unload(h);
+}
 #else
 void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why) {
     if (memchr(path, 0, len)) {
@@ -125,7 +129,11 @@ void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why
 }
 
 void* cx_dl_symbol(void* h, const char* name) { return dlsym(h, name); }
-void cx_dl_unload(void* h) { dlclose(h); }
+void cx_dl_unload(void* h) {
+    cx_panic_trace_before_unload(h);
+    dlclose(h);
+    cx_trace_after_unload(h);
+}
 #endif
 
 /* Why the last `cx_clib_open` on this thread failed. malloc's, since it can outlive what the

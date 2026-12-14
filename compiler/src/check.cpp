@@ -1169,6 +1169,21 @@ private:
             caught->second->used = true;
             prog_.panic_caught = caught->second;
         }
+        auto panic = scope->items.find(ctx_.names.intern("Panic"));
+        if (panic != scope->items.end() && panic->second->kind == ItemKind::struct_) {
+            bool has_trace = false, has_raw = false;
+            for (std::uint32_t i = 0; i < panic->second->fields.size(); i++) {
+                std::string_view fname = text(panic->second->fields[i].name);
+                if (fname == "trace") {
+                    prog_.panic_trace_field = i;
+                    has_trace = true;
+                } else if (fname == "raw_trace") {
+                    prog_.panic_raw_field = i;
+                    has_raw = true;
+                }
+            }
+            if (has_trace && has_raw) prog_.panic_type = panic->second;
+        }
     }
 
     // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy`, `enter_read` and `enter_slots`, whose
@@ -10261,6 +10276,10 @@ private:
             }
             seen[index] = true;
             f.index = index;
+            if (t->kind == TypeKind::struct_ && !field_visible(t->item, fields[index])) {
+                private_field(f.span, t->item, fields[index]);
+                ok = false;
+            }
             if (!f.pattern) {
                 Pattern* b = ctx_.arena.make<Pattern>();
                 b->kind = PatternKind::binding;
@@ -10273,8 +10292,13 @@ private:
         if (!p->has_rest) {
             for (std::uint32_t i = 0; i < fields.size(); i++) {
                 if (!seen[i]) {
-                    error(p->span, "the pattern leaves out field " + q(text(fields[i].name)) +
-                                       "; match it, or end with `..` to skip the rest");
+                    if (t->kind == TypeKind::struct_ && !field_visible(t->item, fields[i])) {
+                        error(p->span, q(what) + " has a private field, so a pattern matching it outside " +
+                                           q(module_name(t->item->module)) + " must end with `..`");
+                    } else {
+                        error(p->span, "the pattern leaves out field " + q(text(fields[i].name)) +
+                                           "; match it, or end with `..` to skip the rest");
+                    }
                     return false;
                 }
             }

@@ -212,6 +212,39 @@ static int find(const found* f, int from, const char* name) {
     return -1;
 }
 
+static cx_u64 trace_symbolize_count;
+
+cx_u64 cx_trace_symbolize_count(void) {
+    return __atomic_load_n(&trace_symbolize_count, __ATOMIC_RELAXED);
+}
+
+static void show_mode(void (*text)(const char*), const found* f, int mode, int ending) {
+    if (mode == 0) {
+        show_range(text, f, 0, f->n);
+    } else if (mode == 1) {
+        int body = chunk_body(f, 0);
+        show_range(text, f, 0, body >= 0 ? body + 1 : f->n);
+    } else if (mode == 2) {
+        int claim = -1;
+        for (int i = find(f, 0, "par_claim"); i >= 0; i = find(f, i + 1, "par_claim")) claim = i;
+        /* `cx_parallel`, or `cx_parallel_on` for a loop on a pool of the program's. */
+        int loop = find(f, claim >= 0 ? claim : 0, "cx_parallel");
+        int on = find(f, claim >= 0 ? claim : 0, "cx_parallel_on");
+        if (on >= 0 && (loop < 0 || on < loop)) loop = on;
+        if (loop >= 0) show_range(text, f, loop + 1, f->n);
+    } else {
+        int inner = -1;
+        for (int k = 0; k < ending; k++) {
+            inner = find(f, inner + 1, "par_inner");
+            if (inner < 0) break;
+        }
+        if (inner >= 0) {
+            int body = chunk_body(f, inner + 1);
+            show_range(text, f, inner + 1, body >= 0 ? body + 1 : f->n);
+        }
+    }
+}
+
 /* A `parallel for` runs its chunks on whichever threads are free, so no one thread's stack holds
  * a panic's frames from the innermost call out to `main`. Each part comes from the thread that
  * has it, in order, so the trace is the one a single thread would show:
@@ -232,30 +265,21 @@ void cx_trace_write(void (*text)(const char*), int mode, int ending) {
     f.list = malloc(MAX_FOUND * sizeof *f.list);
     if (!f.list) return;
     found_frames(&f);
-    if (mode == 0) {
-        show_range(text, &f, 0, f.n);
-    } else if (mode == 1) {
-        int body = chunk_body(&f, 0);
-        show_range(text, &f, 0, body >= 0 ? body + 1 : f.n);
-    } else if (mode == 2) {
-        int claim = -1;
-        for (int i = find(&f, 0, "par_claim"); i >= 0; i = find(&f, i + 1, "par_claim")) claim = i;
-        /* `cx_parallel`, or `cx_parallel_on` for a loop on a pool of the program's. */
-        int loop = find(&f, claim >= 0 ? claim : 0, "cx_parallel");
-        int on = find(&f, claim >= 0 ? claim : 0, "cx_parallel_on");
-        if (on >= 0 && (loop < 0 || on < loop)) loop = on;
-        if (loop >= 0) show_range(text, &f, loop + 1, f.n);
-    } else {
-        int inner = -1;
-        for (int k = 0; k < ending; k++) {
-            inner = find(&f, inner + 1, "par_inner");
-            if (inner < 0) break;
-        }
-        if (inner >= 0) {
-            int body = chunk_body(&f, inner + 1);
-            show_range(text, &f, inner + 1, body >= 0 ? body + 1 : f.n);
-        }
-    }
+    show_mode(text, &f, mode, ending);
+    free(f.list);
+}
+
+/* Symbolizes return addresses taken earlier with `cx_trace_capture`, using the same `mode` and
+ * `ending` rules as `cx_trace_write`. */
+void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n, int mode, int ending) {
+    found f;
+    f.n = 0;
+    f.cwd[0] = 0;
+    f.split[0] = 0;
+    f.list = malloc(MAX_FOUND * sizeof *f.list);
+    if (!f.list) return;
+    name_frames(&f, frames, n);
+    show_mode(text, &f, mode, ending);
     free(f.list);
 }
 
@@ -373,6 +397,11 @@ static void add(found* f, const symbol* s, const IMAGEHLP_LINEW64* line) {
     frame(f, name, file, line->FileName ? line->LineNumber : 0);
 }
 
+int cx_trace_capture(void** frames, int cap) {
+    if (cap > MAX_FRAMES) cap = MAX_FRAMES;
+    return cx_stack_capture(frames, cap, 0);
+}
+
 static void found_frames(found* f) {
     void* frames[MAX_FRAMES];
     int n = cx_stack_capture(frames, MAX_FRAMES, 0);
@@ -381,7 +410,10 @@ static void found_frames(found* f) {
 
 typedef BOOL(WINAPI* module_fn)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
 
+static int dbghelp_ready;
+
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     AcquireSRWLockExclusive(&trace_lock);
     CX_CRIT_ENTER();
     HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
@@ -404,9 +436,8 @@ static void name_frames(found* f, void* const* frames, int n) {
      * plugin DLL carries its own copy of this file while dbghelp's state is process-wide. When
      * another module already initialized dbghelp, `SymInitializeW` fails with
      * ERROR_INVALID_PARAMETER; refresh the module list so DLLs loaded since then are known. */
-    static int ready;
     int refreshed = 0;
-    if (!ready) {
+    if (!dbghelp_ready) {
         if (!initialize(process, NULL, TRUE)) {
             if (GetLastError() != ERROR_INVALID_PARAMETER) goto done;
             if (refresh) {
@@ -414,7 +445,7 @@ static void name_frames(found* f, void* const* frames, int n) {
                 refreshed = 1;
             }
         }
-        ready = 1;
+        dbghelp_ready = 1;
     }
     /* Set before any symbols load, which deferred loading leaves until a frame needs them. */
     static wchar_t folders[8192];
@@ -506,11 +537,39 @@ int cx_trace_is_chkstk(uintptr_t pc) {
     return yes;
 }
 
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+    HMODULE target = (HMODULE)handle;
+    for (int i = 0; i < n; i++) {
+        if (!frames[i]) continue;
+        uintptr_t ret = (uintptr_t)frames[i] - 1;
+        HMODULE mod = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)ret, &mod) &&
+            mod == target) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void cx_trace_after_unload(void* handle) {
+    (void)handle;
+    AcquireSRWLockExclusive(&trace_lock);
+    if (dbghelp_ready) {
+        HMODULE dbghelp = GetModuleHandleW(L"dbghelp.dll");
+        refresh_fn refresh = dbghelp ? (refresh_fn)(void*)GetProcAddress(dbghelp, "SymRefreshModuleList") : NULL;
+        if (refresh) refresh(GetCurrentProcess());
+    }
+    ReleaseSRWLockExclusive(&trace_lock);
+}
+
 #else
 
 /* Linux and macOS read the DWARF clang writes: on Linux from the ELF file itself, on macOS from
  * the file dsymutil gathers it into beside the program (CLX-278), as its linker leaves it in the
  * objects. The reader is the same; only finding the sections and the load address differ. */
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -518,7 +577,6 @@ int cx_trace_is_chkstk(uintptr_t pc) {
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #else
@@ -1262,6 +1320,11 @@ typedef struct {
 
 #define MAX_OBJECTS 8
 
+int cx_trace_capture(void** frames, int cap) {
+    if (cap > MAX_FRAMES) cap = MAX_FRAMES;
+    return backtrace(frames, cap);
+}
+
 static void found_frames(found* f) {
     void* frames[MAX_FRAMES];
     int n = backtrace(frames, MAX_FRAMES);
@@ -1385,6 +1448,7 @@ static int open_image(object* o, const void* header, const char* path) {
 }
 
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&trace_lock);
     CX_CRIT_ENTER();
     /* Each image is opened once, when a frame is first in it; one with no DWARF file, such as the
@@ -1431,6 +1495,32 @@ int cx_trace_is_chkstk(uintptr_t pc) {
     return strcmp(info.dli_sname, "__chkstk_darwin") == 0 || strcmp(info.dli_sname, "___chkstk_darwin") == 0;
 }
 #endif
+
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+    const void* target = NULL;
+    const char* probes[] = {"calx_plugin_info", "cx_library", "calx_init"};
+    for (size_t k = 0; k < sizeof probes / sizeof probes[0] && !target; k++) {
+        void* sym = dlsym(handle, probes[k]);
+        Dl_info si;
+        if (sym && dladdr(sym, &si) && si.dli_fbase) target = si.dli_fbase;
+    }
+    const void* main_hdr = _dyld_get_image_header(0);
+    for (int i = 0; i < n; i++) {
+        if (!frames[i]) continue;
+        uintptr_t ret = (uintptr_t)frames[i] - 1;
+        Dl_info fi;
+        if (!dladdr((const void*)ret, &fi) || !fi.dli_fbase) continue;
+        if (target) {
+            if (fi.dli_fbase == target) return 1;
+        } else if (fi.dli_fbase != main_hdr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void cx_trace_after_unload(void* handle) { (void)handle; }
 
 #else
 
@@ -1527,6 +1617,7 @@ static int find_object(struct dl_phdr_info* info, size_t size, void* data) {
 }
 
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&trace_lock);
     CX_CRIT_ENTER();
     /* Each object is opened once, when a frame is first in it; one without line tables, such as
@@ -1575,6 +1666,52 @@ static void name_frames(found* f, void* const* frames, int n) {
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
 }
+
+typedef struct {
+    uintptr_t base;
+    const char* name;
+    void* const* frames;
+    int count;
+    int matched;
+} mod_match;
+
+static int check_module_phdr(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    mod_match* m = (mod_match*)data;
+    if ((uintptr_t)info->dlpi_addr != m->base) return 0;
+    if (m->name && info->dlpi_name && strcmp(info->dlpi_name, m->name) != 0) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        uintptr_t sz = (uintptr_t)ph->p_memsz;
+        for (int k = 0; k < m->count; k++) {
+            if (!m->frames[k]) continue;
+            uintptr_t ret = (uintptr_t)m->frames[k] - 1;
+            if (ret >= lo && ret - lo < sz) {
+                m->matched = 1;
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+#if defined(__GLIBC__) || defined(RTLD_DI_LINKMAP)
+    struct link_map* lm = NULL;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || !lm) return 1;
+    mod_match m = {(uintptr_t)lm->l_addr, lm->l_name, frames, n, 0};
+    dl_iterate_phdr(check_module_phdr, &m);
+    return m.matched;
+#else
+    (void)handle;
+    return 1;
+#endif
+}
+
+void cx_trace_after_unload(void* handle) { (void)handle; }
 
 #endif /* __APPLE__ */
 

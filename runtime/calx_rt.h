@@ -213,7 +213,15 @@ CX_FN(cx_bool, cx_isolate, (void (*run)(void*), void* arg));
  * `cx_panic_caught_done` lets it go. Its context is `cx_panic_context_count(2)` and the rest. */
 CX_FN(const cx_u8*, cx_panic_caught, (cx_u32 part));
 CX_FN(cx_usize, cx_panic_caught_len, (cx_u32 part));
+CX_FN(cx_u64, cx_panic_caught_trace, (void));
 CX_FN(void, cx_panic_caught_done, (void));
+CX_FN(const cx_String*, cx_panic_trace_read, (const cx_String* trace, cx_u64 raw));
+CX_FN(cx_String*, cx_panic_trace_mut, (cx_String* trace, cx_u64* raw));
+CX_FN(cx_u64, cx_panic_trace_retain, (cx_u64 raw));
+CX_FN(void, cx_panic_trace_release, (cx_u64 raw));
+CX_FN(cx_u64, cx_trace_symbolize_count, (void));
+void cx_panic_trace_before_unload(void* handle);
+void cx_panic_trace_purge_heap(void* heap);
 /* How many of the runtime's locks this thread holds: `isolate` can't catch a panic then, since the
  * lock would stay held, so the panic ends the program (CLX-535). Called in the runtime only. */
 extern _Thread_local int cx_crit_depth;
@@ -310,6 +318,11 @@ CX_INLINE cx_str cx_caller_str(const char* at) {
  * all of them (`mode` 0), or for a panic in a `parallel for`, the part of them this thread has
  * (1 to 3, which `cx_trace_write` explains). */
 __attribute__((cold, noinline)) CX_FN(void, cx_trace_write, (void (*text)(const char*), int mode, int ending));
+__attribute__((cold, noinline)) int cx_trace_capture(void** frames, int cap);
+__attribute__((cold, noinline)) void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n, int mode,
+                                                           int ending);
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n);
+void cx_trace_after_unload(void* handle);
 /* Writes the Calx frames of a stack taken earlier, `n` return addresses with the innermost first,
  * as `cx_trace_write` writes a thread's own. Called in the runtime only. */
 __attribute__((cold, noinline)) void cx_trace_frames(void (*text)(const char*), void* const* frames, int n);

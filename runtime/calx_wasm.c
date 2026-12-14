@@ -885,7 +885,13 @@ cx_usize cx_panic_caught_len(cx_u32 part) {
     return 0;
 }
 
+cx_u64 cx_panic_caught_trace(void) { return 0; }
 void cx_panic_caught_done(void) {}
+const cx_String* cx_panic_trace_read(const cx_String* trace, cx_u64 raw) { (void)raw; return trace; }
+cx_String* cx_panic_trace_mut(cx_String* trace, cx_u64* raw) { (void)raw; return trace; }
+cx_u64 cx_panic_trace_retain(cx_u64 raw) { (void)raw; return 0; }
+void cx_panic_trace_release(cx_u64 raw) { (void)raw; }
+cx_u64 cx_trace_symbolize_count(void) { return 0; }
 
 void cx_panic_push(const cx_u8* text, cx_usize len, cx_u32 values, cx_i64 a, cx_i64 b, cx_i64 c, cx_i64 d) {
     (void)text;

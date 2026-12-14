@@ -320,6 +320,7 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
 
 /* Forgets every block, and gives back what's committed past the first PH_KEEP bytes. */
 static void ph_clear(cx_ph* h) {
+    cx_panic_trace_purge_heap(h);
     memset(h->small, 0, sizeof h->small);
     memset(h->large, 0, sizeof h->large);
     h->bump = h->base + PH_HEAD;
@@ -416,6 +417,7 @@ void cx_plugin_heap_reset(cx_u64 heap) {
 }
 
 static void ph_release_claimed(cx_ph* h) {
+    cx_panic_trace_purge_heap(h);
     cx_u32 slot = h->slot;
     cx_usize committed = (cx_usize)(h->committed - h->base);
 #ifdef CX_PLUGIN

@@ -1,0 +1,32 @@
+// `Panic.raw_trace` is private to `std.panic` and cannot be read, constructed, or matched in
+// struct patterns outside `std.panic` (including mutable `match mut` patterns).
+import std.panic.{Panic, isolate}
+
+fn main() {
+    var q = match isolate(|| panic("x")) {
+        err(e) => e,
+        ok => panic("y"),
+    }
+    let _r = q.raw_trace    // error: field `raw_trace` of `Panic` is private to `std.panic`
+    let _lit = Panic {
+        message: String("m"),
+        location: String("l"),
+        trace: String(""),
+        thread: String("main"),
+        context: [],
+        raw_trace: 4096,    // error: field `raw_trace` of `Panic` is private to `std.panic`
+    }
+    match mut q {
+        Panic { raw_trace, .. } => raw_trace = 4096,    // error: field `raw_trace` of `Panic` is private to `std.panic`
+    }
+    let Panic { raw_trace: _rt, .. } = q    // error: field `raw_trace` of `Panic` is private to `std.panic`
+    let Panic { message: _m, location: _l, trace: _t, thread: _th, context: _c } = q    // error: `Panic` has a private field, so a pattern matching it outside `std.panic` must end with `..`
+    _ = _r
+    _ = _lit
+    _ = _rt
+    _ = _m
+    _ = _l
+    _ = _t
+    _ = _th
+    _ = _c
+}

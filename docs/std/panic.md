@@ -213,6 +213,8 @@ fn main() {
 
 The error is the same `Panic` a [hook](#what-the-hook-is-given) is given: `message`, `location` (`<stack>` for a stack that overflowed), `trace`, `thread`, and `context`, the frames the thread had when it panicked, the innermost first. The frames pushed inside the call are popped as it gives the error back, so the thread's context is as it was before the call. It shows as the program would have printed the panic.
 
+For a caught panic, `trace` is symbolized lazily on its first read (or equality, ordering, hash, move, or mutation) and cached, so caught panics whose `trace` is never read do not pay for DWARF or PDB line lookup. Uncaught panics still symbolize eagerly. When a library is closed through `CLibrary.close` or `Library.close`, any live unread `Panic` whose captured frames lie inside that library is symbolized before the library unloads, so its trace stays intact even if another library loads at the same address. Closing a library directly through C `dlclose` or `FreeLibrary` bypasses this hook, and replacing a loaded library's file on disk without unloading causes a later first read on Linux to read DWARF from the new file (macOS checks the Mach-O UUID and Windows locks loaded DLLs and checks PDB identity), so read `.trace` before overwriting a loaded library file in place.
+
 ### What it refuses
 
 The code inside can only change what it made, or what it was given to own. The checker sees to it:
