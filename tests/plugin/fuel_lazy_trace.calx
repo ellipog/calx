@@ -287,7 +287,7 @@ fn main() {
 
     assert(p_unloaded.trace.contains("plug_boom"))
     assert(p_unloaded.trace.contains("host_call_for_trace"))
-    assert(not p_unloaded.trace.contains("wrong_module_fn"))
+    assert(not p_unloaded.trace.contains("wrong_module"))
     assert(sym_count() == sym_before_close + 1)
 
     // Unrelated panic stayed lazy across the plugin unload and symbolizes only when read.
@@ -386,6 +386,81 @@ pub fn plug_boom(n: i64) -> i64 {
 }
 
 // file: plug_b.calx
+// Mirror plug.calx's imports and layout so reloading plug_b after closing plug reuses the same
+// virtual-address range on Linux, making misattribution checks meaningful.
+import std.panic.{isolate}
+import std.plugin.{Heap}
+
+fn wrong_module_inner(n: i64) {
+    panic("wrong inner {n}")
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_walk(n: i64) -> i64 {
+    let h = Heap.new(limit: 1024 * 1024)
+    _ = h.run(|| {
+        let p = match isolate(|| wrong_module_inner(n)) {
+            err(p) => p,
+            ok => panic("expected inner"),
+        }
+        p.message.len()
+    })!
+    return 1
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_hold_panic(n: i64) -> i64 {
+    let p = match isolate(|| wrong_module_inner(n)) {
+        err(p) => p,
+        ok => panic("expected inner"),
+    }
+    if p.message.len() > 0 {
+        panic("wrong outer {n}")
+    }
+    return 0
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_hold_spin(iters: i64) -> i64 {
+    let p = match isolate(|| wrong_module_inner(77)) {
+        err(p) => p,
+        ok => panic("expected inner"),
+    }
+    let t1 = p.trace.copy()
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < iters {
+        s = s + (i & 3)
+        i += 1
+    }
+    let t2 = p.trace.copy()
+    if t1 != t2 or not t2.contains("wrong_module_inner") or s < 0 {
+        return 0
+    }
+    return 1
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_spin(limit: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < limit {
+        s = s + (i & 7)
+        i += 1
+    }
+    return s
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_depth2(limit: i64) -> i64 {
+    return wrong_module_spin(limit)
+}
+
+@export_c(on_panic: -1)
+pub fn wrong_module_depth3(limit: i64) -> i64 {
+    return wrong_module_depth2(limit)
+}
+
 @export_c(on_panic: -1)
 pub fn wrong_module_fn(n: i64) -> i64 {
     var acc = n

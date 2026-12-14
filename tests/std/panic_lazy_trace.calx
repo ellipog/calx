@@ -42,6 +42,14 @@ fn catch_same_site(tag: i32) -> Panic {
     }
 }
 
+fn via_a() -> Panic {
+    return catch_same_site(777)
+}
+
+fn via_b() -> Panic {
+    return catch_same_site(777)
+}
+
 fn copy_then_drop_original(tag: i32, materialize_first: bool) -> Panic {
     let p = match isolate(|| fail_here(tag)) {
         err(p) => p,
@@ -239,6 +247,23 @@ fn main() {
     assert(not (ob2 < oa2))
     assert(oa != oa2)
     assert((oa < oa2) != (oa2 < oa))
+
+    // Two panics with identical message and location, differing ONLY by call stack (trace).
+    // Ordering must symbolize and distinguish them, matching `!=` (catches comparing stored empty trace).
+    let by_a = via_a()
+    let by_b = via_b()
+    assert(by_a.message == by_b.message)
+    assert(by_a.location == by_b.location)
+    assert((by_a != by_b) == ((by_a < by_b) or (by_b < by_a)))
+    assert(by_a != by_b)
+    assert(not ((by_a < by_b) and (by_b < by_a)))
+
+    // Fresh raw-vs-raw pair tested with `<` FIRST before any `==` / `!=` read.
+    let raw_a = via_a()
+    let raw_b = via_b()
+    assert((raw_a < raw_b) or (raw_b < raw_a))
+    assert(not ((raw_a < raw_b) and (raw_b < raw_a)))
+    assert((raw_a < raw_b) == (by_a < by_b))
 
     // User-built `Panic` literal outside `std.panic` compiles with `raw_trace` defaulted to 0.
     let user_empty = Panic {

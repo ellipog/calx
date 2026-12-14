@@ -10276,6 +10276,10 @@ private:
             }
             seen[index] = true;
             f.index = index;
+            if (t->kind == TypeKind::struct_ && !field_visible(t->item, fields[index])) {
+                private_field(f.span, t->item, fields[index]);
+                ok = false;
+            }
             if (!f.pattern) {
                 Pattern* b = ctx_.arena.make<Pattern>();
                 b->kind = PatternKind::binding;
@@ -10288,8 +10292,13 @@ private:
         if (!p->has_rest) {
             for (std::uint32_t i = 0; i < fields.size(); i++) {
                 if (!seen[i]) {
-                    error(p->span, "the pattern leaves out field " + q(text(fields[i].name)) +
-                                       "; match it, or end with `..` to skip the rest");
+                    if (t->kind == TypeKind::struct_ && !field_visible(t->item, fields[i])) {
+                        error(p->span, q(what) + " has a private field, so a pattern matching it outside " +
+                                           q(module_name(t->item->module)) + " must end with `..`");
+                    } else {
+                        error(p->span, "the pattern leaves out field " + q(text(fields[i].name)) +
+                                           "; match it, or end with `..` to skip the rest");
+                    }
                     return false;
                 }
             }
