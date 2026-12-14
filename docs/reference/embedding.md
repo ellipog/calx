@@ -376,7 +376,7 @@ fn plugin_score(bonus: i32) -> i32 {
 - **Blessing SDK ABI glue modules.** Pass `--allow-unsafe-module MOD` (repeatable; matches `MOD` and `MOD.*`) or list modules in the main package's `calx.toml` under `[package]` as `allow_unsafe_modules = ["sdk.abi"]`. Code in `std` and blessed modules can use `unsafe` and `extern` without setting `trusted_required`.
 - **Always built with `--fuel`.** A plugin counts a tick at each turn of a loop and each function it enters, and checks its stack, as a program built with [`--fuel`](command.md#options) does. Bound to a host ([below](#binding-a-plugin-to-its-host)), its calls count against the host's budget. Unbound, it has no budget, so the ticks only cost time.
 - **Trusted plugins (`--allow-unsafe`).** Passing `--allow-unsafe` with `--plugin` lifts the `--safe-only` restriction so the plugin's own code can use `unsafe` and `extern`. If any non-`std`, non-blessed module uses `unsafe`, `extern`, or raw pointer types, the compiler stamps `trusted_required = true` into the binary's descriptor.
-- **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, see that it counts ticks (`fuel`), and look up exported `@export_c` symbols. `bind`, after `symbols`, is there when `struct_size` covers it, in plugins a calx with CLX-623 built:
+- **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, see that it counts ticks (`fuel`), and look up exported `@export_c` symbols. A tool that mustn't load the library reads the first four from its file instead ([below](#reading-the-descriptor-without-loading-the-plugin)). `bind`, after `symbols`, is there when `struct_size` covers it, in plugins a calx with CLX-623 built:
 
 ```c
 #define CALX_PLUGIN_ABI_VERSION 1u
@@ -402,6 +402,29 @@ typedef struct calx_plugin_descriptor {
 
 const calx_plugin_descriptor* calx_plugin_info(void);
 ```
+
+### Reading the descriptor without loading the plugin
+
+Calling `calx_plugin_info()` means loading the library, which runs its constructors. So a tool that must never run a library's code, such as one that checks uploaded plugins, reads the descriptor's head from the file instead (CLX-662). Every `--plugin` build puts 32 bytes directly in front of the descriptor, in the same object, so no linker, LTO or `strip` separates them. They're the same bytes in an ELF, PE, Mach-O or wasm file, and a reader finds them by looking for the magic, with no object format to parse. std.plugin.file's [`read_head`](../std/plugin-file.md) reads them from Calx.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 16 | Magic: `89 43 41 4c 58 2d 50 4c 55 47 49 4e 0d 0a 1a 0a` (`\x89CALX-PLUGIN\r\n\x1a\n`) |
+| 16 | 4 | The head's layout, `u32` little-endian: 1 |
+| 20 | 4 | `abi_version`, `u32` little-endian |
+| 24 | 4 | `struct_size`, `u32` little-endian, for the target the library was built for |
+| 28 | 1 | `trusted_required`: 0 or 1 |
+| 29 | 1 | `fuel`: 0 or 1 |
+| 30 | 2 | Reserved, 0 in layout 1. A reader ignores them |
+
+The values are the ones `calx_plugin_info()` gives, little-endian whatever the target, so a reader on one platform reads a library built for another. A reader:
+
+- refuses a file with no magic, as a library from a calx before CLX-662 is, rather than guessing;
+- refuses one with the magic more than once, since it can't tell which is the library's own;
+- reads the layout first, and refuses one it doesn't know, which a later calx would give a new number;
+- refuses a head cut short by the end of the file, and a flag that's neither 0 nor 1.
+
+As with `calx_plugin_info()`, the values say how the library was built. They guard against mistakes, not against a library made to lie.
 
 ### Binding a plugin to its host
 

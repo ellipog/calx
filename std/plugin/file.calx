@@ -1,0 +1,189 @@
+/// The head of a plugin library's descriptor, read from the library's bytes without loading it
+/// (CLX-662).
+///
+/// `calx build --plugin` puts 32 bytes in front of the descriptor `calx_plugin_info` gives: a
+/// 16-byte magic, then the head's layout, `abi_version`, `struct_size`, `trusted_required` and
+/// `fuel`, little-endian on every target. They're the same bytes in an ELF, PE or Mach-O library,
+/// so finding the magic finds them, with no format to parse, and a tool that must never run a
+/// library's code, such as one that checks uploaded plugins, can read them. Nothing here maps,
+/// loads or calls the library.
+///
+/// The values say how the library was built. As the descriptor's, they guard against mistakes,
+/// not against a library made to lie.
+module std.plugin.file
+
+import std.bytes.{find, u32_le}
+import std.fs
+import std.fs.{File}
+import std.hint.{black_box}
+
+const HEAD: usize = 32
+const MAGIC: usize = 16
+const CHUNK: usize = 65536
+
+/// The head of a plugin library's descriptor.
+pub struct Head {
+    /// The head's own layout: 1.
+    pub layout: u32
+    /// The descriptor's `abi_version`.
+    pub abi_version: u32
+    /// The descriptor's `struct_size`, in bytes, for the target the library was built for.
+    pub struct_size: u32
+    /// Whether the library's own code uses `unsafe` or `extern` (`--allow-unsafe`).
+    pub trusted_required: bool
+    /// Whether it counts ticks (`--fuel`), which every `--plugin` build does.
+    pub fuel: bool
+    /// Where the head starts in the bytes, at its magic.
+    pub at: u64
+}
+
+/// Why no head was read.
+pub enum HeadError {
+    /// The bytes hold no magic: not a plugin library, or one built before CLX-662.
+    NotFound
+    /// The magic is there more than once, at these two places, the first two, so which is the
+    /// library's own can't be told.
+    Repeated(u64, u64)
+    /// The bytes end inside the head that starts here.
+    Truncated(u64)
+    /// The head's layout is one this calx doesn't know, from a newer one.
+    UnknownLayout(u32)
+    /// `trusted_required` or `fuel` is neither 0 nor 1, in the head that starts here.
+    BadFlag(u64)
+    /// The file couldn't be read: what the system said.
+    Unreadable(String)
+}
+
+/// `no plugin descriptor head`, `the plugin descriptor head is there twice, at 120 and 4000`,
+/// `the plugin descriptor head at 120 is cut short`, `unknown plugin descriptor head layout 2`,
+/// `the plugin descriptor head at 120 has a flag that isn't 0 or 1`, or what the system said.
+impl Display for HeadError {
+    fn show(self) {
+        match self {
+            NotFound => print("no plugin descriptor head"),
+            Repeated(a, b) => print("the plugin descriptor head is there twice, at {a} and {b}"),
+            Truncated(at) => print("the plugin descriptor head at {at} is cut short"),
+            UnknownLayout(n) => print("unknown plugin descriptor head layout {n}"),
+            BadFlag(at) => print("the plugin descriptor head at {at} has a flag that isn't 0 or 1"),
+            Unreadable(why) => print(why),
+        }
+    }
+}
+
+// The magic, made as it's used from bytes that aren't it (each xor 0x5a), so a library built with
+// this module doesn't hold the 16 bytes twice. `black_box` keeps clang from working it out at
+// build time and writing the result into the library.
+fn magic() -> List<u8> {
+    let masked: List<u8> = [0xd3, 0x19, 0x1b, 0x16, 0x02, 0x77, 0x0a, 0x16, 0x0f, 0x1d, 0x13, 0x14, 0x57, 0x50, 0x40, 0x50]
+    let key = black_box(0x5au8)
+    var out: List<u8> = []
+    out.reserve(MAGIC)
+    for b in masked {
+        out.push(b ^ key)
+    }
+    return out
+}
+
+fn flag(b: u8, at: u64) -> bool ! HeadError {
+    if b > 1 {
+        fail HeadError.BadFlag(at)
+    }
+    return b == 1
+}
+
+// The head that starts at `from` in `b`, which is at `at` in the whole.
+fn parse(b: List<u8>, from: usize, at: u64) -> Head ! HeadError {
+    let rest = b.len() - from
+    if rest < MAGIC + 4 {
+        fail HeadError.Truncated(at)
+    }
+    let layout = u32_le(b, from + 16)
+    if layout != 1 {
+        fail HeadError.UnknownLayout(layout)
+    }
+    if rest < HEAD {
+        fail HeadError.Truncated(at)
+    }
+    return Head {
+        layout: layout,
+        abi_version: u32_le(b, from + 20),
+        struct_size: u32_le(b, from + 24),
+        trusted_required: try flag(b[from + 28], at),
+        fuel: try flag(b[from + 29], at),
+        at: at,
+    }
+}
+
+/// The head in `bytes`, a whole plugin library's.
+pub fn read_head(bytes: List<u8>) -> Head ! HeadError {
+    let m = magic()
+    let first = find(bytes, m) else fail HeadError.NotFound
+    if let again = find(bytes, m, first + 1) {
+        fail HeadError.Repeated(u64(first), u64(again))
+    }
+    return try parse(bytes, first, u64(first))
+}
+
+/// The head in the file at `path`, read 64 KiB at a time, so a big file doesn't take its size in
+/// memory.
+pub fn read_head_file(path: String) -> Head ! HeadError {
+    var f = match fs.open_read(path.copy()) {
+        ok(f) => f,
+        err(e) => fail HeadError.Unreadable("can't read {path}: {e}"),
+    }
+    match scan(mut f, path) {
+        ok(h) => {
+            if let err(_) = f.close() {
+                // It was only read, and what was read is whole.
+            }
+            return h
+        },
+        err(e) => {
+            if let err(_) = f.close() {
+                // The error before is the one that matters.
+            }
+            fail e
+        },
+    }
+}
+
+fn scan(f: mut File, path: String) -> Head ! HeadError {
+    let m = magic()
+    var buf: List<u8> = []
+    buf.reserve(CHUNK + MAGIC)
+    // Where `buf[0]` is in the file. Each place a magic could start is looked at once: after a
+    // pass, the last 15 bytes stay, as the start of the next one.
+    var base: u64 = 0
+    var first: u64? = none
+    loop {
+        let got = match f.read(mut buf, CHUNK) {
+            ok(n) => n,
+            err(e) => fail HeadError.Unreadable(e),
+        }
+        var from: usize = 0
+        while let p = find(buf, m, from) {
+            let at = base + u64(p)
+            if let a = first {
+                fail HeadError.Repeated(a, at)
+            }
+            first = some(at)
+            from = p + 1
+        }
+        if got == 0 {
+            break
+        }
+        let keep = if buf.len() < MAGIC { buf.len() } else { MAGIC - 1 }
+        let drop = buf.len() - keep
+        for i in 0..keep {
+            buf[i] = buf[drop + i]
+        }
+        buf.truncate(keep)
+        base += u64(drop)
+    }
+    let at = first else fail HeadError.NotFound
+    let part = match f.read_part(at, HEAD) {
+        ok(p) => p,
+        err(e) => fail HeadError.Unreadable("can't read {path}: {e}"),
+    }
+    return try parse(part, 0, at)
+}

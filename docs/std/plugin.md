@@ -303,6 +303,7 @@ The test suite builds `spin.calx` with `calx build --plugin` and passes its path
 - Outside the program's plugin calls and `isolate`, the library runs on its own heap, and a panic in it stops it until it's started again, as it would [unbound](../reference/embedding.md#panics). It still counts its ticks against the thread's fuel.
 - What the library does on threads of its own isn't part of any call. Inside a call it can't start one, as the program's code can't.
 - A host that isn't Calx can bind the library to a `calx_host` table of its own, [declared in the plugin's header](../reference/embedding.md#binding-a-plugin-to-its-host), to give its calls a budget.
+- [std.plugin.file](plugin-file.md) reads a library's `abi_version`, `struct_size`, `trusted_required` and `fuel` from its file, without opening it.
 
 ## Host callbacks
 
