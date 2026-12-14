@@ -1,11 +1,11 @@
 ---
 title: std.time
-description: A monotonic clock for measuring how long something takes, the wall clock, which only unsafe code can read, dates, with their arithmetic, strftime and strptime codes and ISO 8601, and the IANA time zones, with summer time and their history, built in.
+description: A monotonic clock for measuring how long something takes, a thread's CPU clock for how much work it did, the wall clock, which only unsafe code can read, dates, with their arithmetic, strftime and strptime codes and ISO 8601, and the IANA time zones, with summer time and their history, built in.
 ---
 
 # `std.time`
 
-Two clocks: one that never goes backward, for measuring how long something takes, and the wall clock, for showing the date and time. Reading either needs [`unsafe`](../reference/unsafe.md#unsafe-functions). Dates and times of day need nothing: checking them, adding days and months, and [writing and reading them](#formatting-and-parsing) by strftime's codes or in ISO 8601 are plain arithmetic. So are [time zones](#time-zones): the IANA tz database is in the program, so `Europe/Oslo`'s summer time is the same on every system, Windows too.
+Three clocks: one that never goes backward, for measuring how long something takes, the calling thread's CPU clock, for how much work it did, and the wall clock, for showing the date and time. Reading any of them needs [`unsafe`](../reference/unsafe.md#unsafe-functions). Dates and times of day need nothing: checking them, adding days and months, and [writing and reading them](#formatting-and-parsing) by strftime's codes or in ISO 8601 are plain arithmetic. So are [time zones](#time-zones): the IANA tz database is in the program, so `Europe/Oslo`'s summer time is the same on every system, Windows too.
 
 ## Measuring
 
@@ -35,6 +35,35 @@ fn main() {
 | `unsafe Instant.now() -> Instant` | The clock's time now |
 | `t.nanos_since(earlier: Instant) -> u64` | The nanoseconds from `earlier` to `t`, or 0 if `earlier` is later |
 | `t.secs_since(earlier: Instant) -> f64` | The same in seconds |
+
+### A thread's CPU time
+
+A `ThreadClock` counts only the time the calling thread runs. It stands still while the thread sleeps, waits for a lock or for I/O, or is switched out while the system runs something else, so on a busy machine two readings around a call say how much work the call did, where two `Instant`s say how long it took. Python's `time.thread_time_ns()` is the same clock.
+
+```calx
+import std.thread.{sleep}
+import std.time.{Instant, ThreadClock}
+
+fn main() {
+    let cpu = unsafe { ThreadClock.now() }
+    let wall = unsafe { Instant.now() }
+    unsafe {
+        sleep(20000000)
+    }
+    let ran = unsafe { ThreadClock.now() }.nanos_since(cpu)
+    let took = unsafe { Instant.now() }.nanos_since(wall)
+    println("{took >= 20000000} {ran < 5000000}")    // out: true true
+}
+```
+
+| Item | Gives |
+| --- | --- |
+| `ThreadClock` | A reading of the calling thread's CPU clock, to the nanosecond. It's `Copy`, and means something only next to another `ThreadClock` read on the same thread |
+| `unsafe ThreadClock.now() -> ThreadClock` | The CPU time the calling thread has used, in the kernel and out. On Windows the program's first reading measures the clock's rate, which spins that thread for about 3 ms |
+| `t.nanos_since(earlier: ThreadClock) -> u64` | The nanoseconds the thread ran from `earlier` to `t`, or 0 if `earlier` is later |
+| `t.secs_since(earlier: ThreadClock) -> f64` | The same in seconds |
+
+A reading costs more than an `Instant`'s: on Linux it's a system call, about 120 ns on an i9-13900K's performance cores and 240 ns on its efficiency cores, where an `Instant` takes 10 to 16 ns. Read it around a whole call, not on each turn of a loop.
 
 ## The date and time
 
@@ -248,11 +277,13 @@ An `Instant` or a `Timestamp` on its own is harmless: comparing two says nothing
 
 ## The clocks
 
-| Platform | `Instant` | `Timestamp` | Local offset |
-| --- | --- | --- | --- |
-| Windows | `QueryPerformanceCounter`, scaled to nanoseconds by its frequency, which is read once at startup | `GetSystemTimePreciseAsFileTime` | `localtime_s`, then `_mkgmtime64` |
-| Linux | `clock_gettime(CLOCK_MONOTONIC)` | `clock_gettime(CLOCK_REALTIME)` | `localtime_r`'s `tm_gmtoff` |
+| Platform | `Instant` | `ThreadClock` | `Timestamp` | Local offset |
+| --- | --- | --- | --- | --- |
+| Windows | `QueryPerformanceCounter`, scaled to nanoseconds by its frequency, which is read once at startup | `QueryThreadCycleTime`, scaled to nanoseconds by the cycles' rate, measured once on the first reading | `GetSystemTimePreciseAsFileTime` | `localtime_s`, then `_mkgmtime64` |
+| Linux and macOS | `clock_gettime(CLOCK_MONOTONIC)` | `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` | `clock_gettime(CLOCK_REALTIME)` | `localtime_r`'s `tm_gmtoff` |
 
 An `Instant` counts from an arbitrary point, such as when the machine started, and doesn't jump when the wall clock is changed.
+
+Windows doesn't publish the rate of `QueryThreadCycleTime`'s cycles. On x64 they're the processor's time-stamp counter's, which runs at one rate whatever speed the cores run at, so the first reading in a program times it against `QueryPerformanceCounter`: three spins of a millisecond each, keeping the fastest, since time the thread is switched out for only slows a spin's rate down. `GetThreadTimes`, which Python's `thread_time` reads, only moves at each tick of the system's clock, about every 15.6 ms, too coarse to time one call; it's used only where the cycles can't be read.
 
 `std.time` is written in Calx: [std/time.calx](../../std/time.calx), with the tz database in [std/time/zones.calx](../../std/time/zones.calx). The clocks themselves are in the runtime, [runtime/calx_rt.c](../../runtime/calx_rt.c).

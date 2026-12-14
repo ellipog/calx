@@ -35,6 +35,37 @@ impl Instant {
     }
 }
 
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
+
+/// A reading of the calling thread's CPU clock: the time that thread has run, in the kernel and
+/// out, to the nanosecond. It stands still while the thread sleeps, waits, or is switched out for
+/// another, so two readings say how much work the thread did between them, not how long that
+/// took. It means something only next to another `ThreadClock` read on the same thread.
+pub struct ThreadClock {
+    ns: u64,
+}
+
+impl ThreadClock {
+    /// The calling thread's CPU time now. On Windows the first reading in a program measures the
+    /// clock's rate, which spins the thread for about 3 ms.
+    pub unsafe fn now() -> ThreadClock {
+        return ThreadClock { ns: unsafe { cx_clock_thread_cpu_ns() } }
+    }
+
+    /// The nanoseconds the thread ran from `earlier` to this reading, or 0 if `earlier` is later.
+    pub fn nanos_since(self, earlier: ThreadClock) -> u64 {
+        if self.ns < earlier.ns {
+            return 0
+        }
+        return self.ns - earlier.ns
+    }
+
+    /// The seconds the thread ran from `earlier` to this reading, or 0 if `earlier` is later.
+    pub fn secs_since(self, earlier: ThreadClock) -> f64 {
+        return f64.nearest(self.nanos_since(earlier)) / 1.0e9
+    }
+}
+
 extern "C" fn cx_clock_unix_ms() -> i64
 extern "C" fn cx_clock_local_offset(unix_ms: i64) -> i32
 extern "C" fn cx_clock_zone_abbreviation(unix_ms: i64, out: *u8, cap: usize) -> i64

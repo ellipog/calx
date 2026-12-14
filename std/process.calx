@@ -1465,7 +1465,7 @@ pub unsafe fn memory_limit() -> u64 {
 
 /// The CPU time every thread of this process has used since it started, in nanoseconds, in the
 /// kernel and out. Windows adds to it at each tick of its clock, about every 15.6 ms, so it's for
-/// rates over a second or so, not for timing code.
+/// rates over a second or so, not for timing code. `std.time.ThreadClock` times one thread's work.
 pub unsafe fn cpu_time() -> u64 {
     return unsafe { cx_process_cpu_ns() }
 }
