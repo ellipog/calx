@@ -1172,6 +1172,69 @@ cx_u64 cx_clock_ns(void) {
 #endif
 }
 
+#ifdef _WIN32
+/* `QueryThreadCycleTime`'s cycles per second, which Windows doesn't publish: 0 until the first
+ * `cx_clock_thread_cpu_ns` measures it, then the same for every thread from then on, so two
+ * readings on one thread always use one rate. 1 if it couldn't be measured. On x64 the cycles are
+ * the processor's time-stamp counter's, which runs at one rate whatever speed the cores run at. */
+static cx_u64 thread_cycle_hz;
+
+/* Measures that rate on the calling thread against `QueryPerformanceCounter`: three spins of a
+ * millisecond each, keeping the fastest, since time the thread is switched out for only slows a
+ * spin's rate down. 0 if the cycles didn't move. */
+static cx_u64 measure_thread_cycle_hz(void) {
+    HANDLE self = GetCurrentThread();
+    cx_u64 best = 0;
+    for (int round = 0; round < 3; round++) {
+        LARGE_INTEGER from, to;
+        ULONG64 began = 0, ended = 0;
+        QueryPerformanceCounter(&from);
+        if (!QueryThreadCycleTime(self, &began)) return 0;
+        do {
+            QueryPerformanceCounter(&to);
+        } while ((cx_u64)(to.QuadPart - from.QuadPart) <= counter_hz / 1000);
+        if (!QueryThreadCycleTime(self, &ended)) return 0;
+        QueryPerformanceCounter(&to);
+        cx_u64 ticks = (cx_u64)(to.QuadPart - from.QuadPart);
+        cx_u64 cycles = (cx_u64)(ended - began);
+        cx_u64 hz = cycles / ticks * counter_hz + cycles % ticks * counter_hz / ticks;
+        if (hz > best) best = hz;
+    }
+    return best;
+}
+#endif
+
+/* Declared by std/time.calx: the CPU time the calling thread has used, in the kernel and out, in
+ * nanoseconds. It stands still while the thread waits or is switched out. */
+cx_u64 cx_clock_thread_cpu_ns(void) {
+#ifdef _WIN32
+    cx_u64 hz = __atomic_load_n(&thread_cycle_hz, __ATOMIC_ACQUIRE);
+    if (hz == 0) {
+        cx_u64 measured = measure_thread_cycle_hz();
+        if (measured == 0) measured = 1;
+        /* Two threads may measure at once: the first to finish sets the rate for both. */
+        if (__atomic_compare_exchange_n(&thread_cycle_hz, &hz, measured, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            hz = measured;
+        }
+    }
+    ULONG64 cycles = 0;
+    if (hz > 1 && QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+        return (cx_u64)cycles / hz * 1000000000u + (cx_u64)cycles % hz * 1000000000u / hz;
+    }
+    /* Where the cycles can't be had, the thread's times, which only move at each tick of the
+     * system's clock, about every 15.6 ms. */
+    FILETIME made, ended, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user)) return 0;
+    cx_u64 k = (cx_u64)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime;
+    cx_u64 u = (cx_u64)user.dwHighDateTime << 32 | user.dwLowDateTime;
+    return (k + u) * 100;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return (cx_u64)ts.tv_sec * 1000000000u + (cx_u64)ts.tv_nsec;
+#endif
+}
+
 /* Declared by std/time.calx: the wall clock, as Java's `System.currentTimeMillis`. */
 cx_i64 cx_clock_unix_ms(void) {
 #ifdef _WIN32

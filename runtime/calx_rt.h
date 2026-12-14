@@ -160,6 +160,8 @@ CX_FN(cx_usize, cx_script_len, (void));
 
 /* Nanoseconds from a clock that only goes forward, behind std.time (D88). */
 CX_FN(cx_u64, cx_clock_ns, (void));
+/* The CPU time the calling thread has used, in nanoseconds, behind std.time's `ThreadClock`. */
+CX_FN(cx_u64, cx_clock_thread_cpu_ns, (void));
 /* The wall clock, in milliseconds since 1970 in UTC, and the local time zone's offset from UTC
  * at a moment, in seconds, behind std.time's `Timestamp`. */
 CX_FN(cx_i64, cx_clock_unix_ms, (void));

@@ -1441,6 +1441,7 @@ const cx_u8* cx_script(void) { return (const cx_u8*)""; }
 cx_usize cx_script_len(void) { return 0; }
 
 cx_u64 cx_clock_ns(void) { return 0; }
+cx_u64 cx_clock_thread_cpu_ns(void) { return 0; }
 cx_i64 cx_clock_unix_ms(void) { return 0; }
 cx_i32 cx_clock_local_offset(cx_i64 unix_ms) { (void)unix_ms; return 0; }
 cx_i64 cx_clock_zone_abbreviation(cx_i64 unix_ms, cx_u8* out, cx_usize cap) {
