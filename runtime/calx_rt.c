@@ -3069,31 +3069,17 @@ static void ctx_lines(void (*text)(const char*), const ctx_list* l) {
 
 /* --- std.thread: a thread's name ----------------------------------------------------------- */
 
-static void name_default(const char* prefix, cx_u64 n) {
-    size_t k = strlen(prefix);
-    memcpy(thread_name, prefix, k);
-    k += put_u64(thread_name + k, n);
-    thread_name[k] = 0;
-}
-
-/* For calx_thread.c: a thread `Thread.spawn` started, the `n`th. */
-void cx_thread_name_spawned(cx_u64 n) { name_default("thread ", n); }
-
 #if defined(_WIN32)
 typedef HRESULT(WINAPI* describe_fn)(HANDLE, PCWSTR);
 #endif
 
-/* Declared by std/thread.calx: the name a panic gives this thread, which debuggers and `top -H`
- * show too, as far as the system keeps: 15 bytes on Linux, 63 on macOS. */
-void cx_thread_set_name(const cx_u8* p, cx_usize n) {
-    if (par_depth) cx_panic_text("std.thread", "a thread can't be named inside a `parallel for`, whose iterations run on any thread");
-    if (n >= NAME_CAP) {
-        n = NAME_CAP - 1;
-        while (n && (p[n] & 0xC0) == 0x80) n--;
-    }
-    if (n) memcpy(thread_name, p, n);
-    thread_name[n] = 0;
+/* Gives the system this thread's name, the `n` bytes of `thread_name`, as far as it keeps them:
+ * 15 bytes on Linux, 63 on macOS. Debuggers, `top -H` and profilers show it. A thread the system
+ * starts has the name of the thread that started it until then, so a `parallel for` worker would
+ * show as whichever thread ran the pool's first loop (CLX-658). */
+static void name_system(size_t n) {
 #if defined(_WIN32)
+    (void)n;
     /* Windows 10 1607 and later. */
     static describe_fn describe;
     static int looked;
@@ -3106,15 +3092,42 @@ void cx_thread_set_name(const cx_u8* p, cx_usize n) {
     wchar_t w[NAME_CAP];
     if (d && MultiByteToWideChar(CP_UTF8, 0, thread_name, -1, w, NAME_CAP) > 0) d(GetCurrentThread(), w);
 #elif defined(__APPLE__)
+    (void)n;
     pthread_setname_np(thread_name);
 #elif defined(__linux__)
     char os[16];
     size_t k = n < 15 ? n : 15;
-    while (k < n && k && (p[k] & 0xC0) == 0x80) k--;
+    while (k < n && k && (thread_name[k] & 0xC0) == 0x80) k--;
     memcpy(os, thread_name, k);
     os[k] = 0;
     pthread_setname_np(pthread_self(), os);
+#else
+    (void)n;
 #endif
+}
+
+static void name_default(const char* prefix, cx_u64 n) {
+    size_t k = strlen(prefix);
+    memcpy(thread_name, prefix, k);
+    k += put_u64(thread_name + k, n);
+    thread_name[k] = 0;
+    name_system(k);
+}
+
+/* For calx_thread.c: a thread `Thread.spawn` started, the `n`th. */
+void cx_thread_name_spawned(cx_u64 n) { name_default("thread ", n); }
+
+/* Declared by std/thread.calx: the name a panic gives this thread, which debuggers and `top -H`
+ * show too, as far as the system keeps: 15 bytes on Linux, 63 on macOS. */
+void cx_thread_set_name(const cx_u8* p, cx_usize n) {
+    if (par_depth) cx_panic_text("std.thread", "a thread can't be named inside a `parallel for`, whose iterations run on any thread");
+    if (n >= NAME_CAP) {
+        n = NAME_CAP - 1;
+        while (n && (p[n] & 0xC0) == 0x80) n--;
+    }
+    if (n) memcpy(thread_name, p, n);
+    thread_name[n] = 0;
+    name_system(n);
 }
 
 /* Declared by std/thread.calx. */
@@ -4065,7 +4078,14 @@ void cx_table_free(cx_u8* ctrl, cx_usize buckets, cx_usize size, cx_usize extra)
  * With every slot taken, a loop runs on the thread that reaches it. */
 
 #define PAR_NONE (~(cx_u64)0)
-#define PAR_SPIN_NS 200000u /* how long a thread spins before it sleeps */
+/* How long a worker spins before it sleeps, waiting for the next loop while loops have been coming
+ * close together, or for an inner job to help with while the loop's chunks open them. Otherwise
+ * it spins only `PAR_SPIN_BRIEF_NS`, which catches a loop that follows at once: a worker spinning
+ * the whole time after each loop of a program that runs a few loops a frame or a tick burned
+ * about a processor for every five workers, and under a container's CPU quota that time was
+ * taken from the threads doing the work (CLX-658). */
+#define PAR_SPIN_NS 200000u
+#define PAR_SPIN_BRIEF_NS 20000u
 #define PAR_CHUNKS 64       /* chunks per thread, so the last chunk to finish holds the rest up little */
 #define PAR_CHUNK_US 20     /* at least, for a loop whose time an iteration is known, so claiming a chunk costs little */
 #define PAR_NESTED 64       /* inner jobs open at once, one bit each of a pool's `open` */
@@ -4155,10 +4175,18 @@ typedef struct par_pool {
     PAR_SHARED cx_u32 busy_sleepers; /* threads asleep waiting for it */
     PAR_SHARED cx_u32 alive;         /* a program's pool: workers that haven't stopped */
     cx_u32 stop;                     /* a program's pool: its workers stop */
-    par_line** lines;                /* each worker's, by its number, which only the owner reads */
+    /* How long workers spin waiting for the next loop, and whether the running top job's site
+     * opened inner jobs the last time it ran; only the owner writes them, and only when they
+     * change, so back-to-back loops never bounce this cache line (CLX-658). */
+    PAR_SHARED cx_u32 spin;
+    cx_u32 nested;
+    PAR_SHARED cx_u32 opened; /* inner jobs opened, ever */
+    cx_usize target;          /* threads to use, its owner included; 0 in the main pool until set or read */
+    /* Owner-only fields on their own cache line, away from worker reads. */
+    PAR_SHARED cx_u64 closed_at; /* when the last top job closed, by `cx_clock_ns`, or 0 */
+    par_line** lines;            /* each worker's, by its number, which only the owner reads */
     cx_usize lines_cap;
-    cx_usize target;  /* threads to use, its owner included; 0 in the main pool until set or read */
-    cx_usize started; /* worker threads started */
+    cx_usize started;            /* worker threads started */
 } par_pool;
 
 static par_pool par_main = {.top = {.panic = PAR_NONE}};
@@ -4198,10 +4226,12 @@ static cx_u64 par_ticks(void) {
 #endif
 
 /* A loop's time an iteration, in ticks << 20, by its body: 0 if it hasn't run, and at least 1 once
- * it has. Threads read and write it without a lock, since a wrong guess only costs time. */
+ * it has; and the body, if it's this one, whose chunks opened inner jobs the last time it ran as a
+ * top job. Threads read and write it without a lock, since a wrong guess only costs time. */
 typedef struct {
     par_body body;
     cx_u64 cost;
+    par_body nested;
 } par_site;
 
 static par_site par_sites[PAR_SITES];
@@ -4465,19 +4495,32 @@ static int par_help_once(par_pool* p) {
 
 /* On a worker with no chunks of `p`'s top job left to run, its word `w`: helps inner jobs until
  * the owner closes the job, once every chunk has run, sleeping when there's been nothing to help
- * for a while. */
+ * for a while. In a loop whose chunks opened no inner jobs the last time it ran, it's only
+ * waiting for the next loop, so it spins as long as a worker waiting for one, then sleeps till
+ * the next loop opens, so the owner doesn't wake it as the job closes (CLX-658). */
 static void par_help(par_pool* p, cx_u32 w) {
+    int nested = (int)__atomic_load_n(&p->nested, __ATOMIC_RELAXED);
+    cx_u64 limit = nested ? PAR_SPIN_NS : __atomic_load_n(&p->spin, __ATOMIC_RELAXED);
     cx_u64 start = cx_clock_ns();
     for (unsigned spins = 1;; spins++) {
         if (__atomic_load_n(&p->top.word, __ATOMIC_ACQUIRE) != w) return;
         if (__atomic_load_n(&p->top.panic, __ATOMIC_RELAXED) != PAR_NONE) return;
-        cx_u32 seen = __atomic_load_n(&p->help_word, __ATOMIC_SEQ_CST);
+        cx_u32 seen = nested ? __atomic_load_n(&p->help_word, __ATOMIC_SEQ_CST) : 0;
         if (par_help_once(p)) {
             start = cx_clock_ns();
             continue;
         }
         par_pause();
-        if (spins % 64 || cx_clock_ns() - start <= PAR_SPIN_NS) continue;
+        if (spins % 64 || cx_clock_ns() - start <= limit) continue;
+        if (!nested) {
+            __atomic_fetch_add(&p->sleepers, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == w && __atomic_load_n(&p->top.panic, __ATOMIC_SEQ_CST) == PAR_NONE) {
+                par_sleep(&p->top.word, w);
+            }
+            __atomic_fetch_sub(&p->sleepers, 1, __ATOMIC_RELAXED);
+            start = cx_clock_ns();
+            continue;
+        }
         __atomic_fetch_add(&p->help_sleepers, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&p->help_word, __ATOMIC_SEQ_CST) == seen && __atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == w) {
             par_sleep(&p->help_word, seen);
@@ -4666,13 +4709,13 @@ static CX_COLD void par_panicked(void) {
     }
 }
 
-/* Waits until `p`'s top job's word isn't `seen`. */
+/* Waits until `p`'s top job's word isn't `seen`, spinning first for as long as the owner said. */
 static void par_wait(par_pool* p, cx_u32 seen) {
-    cx_u64 start = cx_clock_ns();
+    cx_u64 start = cx_clock_ns(), limit = __atomic_load_n(&p->spin, __ATOMIC_RELAXED);
     for (unsigned spins = 1;; spins++) {
         if (__atomic_load_n(&p->top.word, __ATOMIC_ACQUIRE) != seen) return;
         par_pause();
-        if (spins % 64 == 0 && cx_clock_ns() - start > PAR_SPIN_NS) break;
+        if (spins % 64 == 0 && cx_clock_ns() - start > limit) break;
     }
     __atomic_fetch_add(&p->sleepers, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == seen) par_sleep(&p->top.word, seen);
@@ -6031,6 +6074,9 @@ int cx_staticlib_told(void) {
  * frames outside the loop, to the point outside it. */
 static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first) {
     par_nudge(p);
+    /* A worker out of chunks in a loop that opens no inner jobs sleeps on the top job's word, which
+     * the job's closing changed (CLX-658). */
+    par_wake(&p->top.word);
     for (cx_usize k = 0; k < p->started; k++) {
         for (unsigned spins = 0; __atomic_load_n(&p->lines[k]->in, __ATOMIC_ACQUIRE) >> 32 == w; spins++) {
             if (spins < 4096) par_pause();
@@ -6194,6 +6240,7 @@ static __attribute__((noinline)) int par_inner(par_pool* p, cx_u64 base, cx_u64 
     j->up_owner = par_owner;
     __atomic_store_n(&j->word, j->word + 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_or(&p->open, (cx_u64)1 << k, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&p->opened, 1, __ATOMIC_RELAXED);
     par_nudge(p);
 
     par_claim(j, 1, m);
@@ -6241,6 +6288,19 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
     par_slot = 0;
     par_setup(p, j, base, n - base, body, ctx, threads, 1, site ? par_cost(site, body) : 0);
     j->up = 0;
+    /* After this loop, its workers spin waiting for the next one only if this one came soon after
+     * the last, and while it runs, those out of chunks wait as long for inner jobs only if its
+     * chunks opened some the last time it ran (CLX-658). Only store when changed so steady-state
+     * back-to-back loops keep `spin` and `nested` shared in every worker's cache. */
+    cx_u32 want_spin = p->closed_at && cx_clock_ns() - p->closed_at <= PAR_SPIN_NS ? PAR_SPIN_NS : PAR_SPIN_BRIEF_NS;
+    if (__atomic_load_n(&p->spin, __ATOMIC_RELAXED) != want_spin) {
+        __atomic_store_n(&p->spin, want_spin, __ATOMIC_RELAXED);
+    }
+    cx_u32 want_nested = (cx_u32)(site && __atomic_load_n(&site->nested, __ATOMIC_RELAXED) == body);
+    if (__atomic_load_n(&p->nested, __ATOMIC_RELAXED) != want_nested) {
+        __atomic_store_n(&p->nested, want_nested, __ATOMIC_RELAXED);
+    }
+    cx_u32 opened = __atomic_load_n(&p->opened, __ATOMIC_RELAXED);
     cx_u32 w = j->word + 1;
     __atomic_store_n(&j->word, w, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&p->sleepers, __ATOMIC_SEQ_CST)) par_wake(&j->word);
@@ -6264,7 +6324,13 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
         else par_yield();
     }
     par_close(j);
-    par_nudge(p);
+    if (want_nested) par_nudge(p);
+    p->closed_at = cx_clock_ns();
+    if (site) {
+        int opens = __atomic_load_n(&p->opened, __ATOMIC_RELAXED) != opened;
+        par_body had = __atomic_load_n(&site->nested, __ATOMIC_RELAXED);
+        if (opens ? had != body : had == body) __atomic_store_n(&site->nested, opens ? body : 0, __ATOMIC_RELAXED);
+    }
     /* Waits for each worker still taking chunks to let go of the job, as the next loop sets its
      * ranges up again. One past its chunks only helps inner jobs, which have all ended, until it
      * sees the job close, so it isn't waited for: on a machine where other programs want a
