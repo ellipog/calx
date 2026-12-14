@@ -12,13 +12,22 @@
 /// as an event stream's doesn't (CLX-459). A `local://NAME/path` URL goes over the local socket
 /// `NAME` of std.net, to a server on the same machine, which is how a confined program reaches its
 /// parent (CLX-480).
+///
+/// A request with `public_only`, for a URL a server's users give it such as a webhook's, connects
+/// only to public addresses (CLX-694). Every connection it makes, redirects' too, must be to an
+/// address that `std.net.Ip.is_public` takes, checked as the connection is made, on the address
+/// it's made to, so a name that resolves to another address the second time gets no further. One
+/// that isn't fails the request with `Error.Connect` before anything is sent, as does a
+/// `local://` URL. Such a request neither reuses a kept connection nor leaves one for later
+/// requests. On Windows and iOS the system's client can't check the address, so a request with
+/// `public_only` fails with `Unavailable` there (CLX-695).
 module std.http
 
 import std.net.waker.{Waker}
 import std.text.utf8.{decode_lossy_unicode}
 
 extern "C" {
-    fn cx_http_start(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, limit: usize, version: u32, follow: u32, connect_ms: u32, read_ms: u32) -> u64
+    fn cx_http_start(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, limit: usize, version: u32, follow: u32, connect_ms: u32, read_ms: u32, public_only: u32) -> u64
     fn cx_http_done(h: u64) -> i32
     fn cx_http_wait(h: u64) -> i32
     fn cx_http_code(h: u64) -> i32
@@ -36,8 +45,8 @@ extern "C" {
     fn cx_http_times(h: u64, out: *u64)
     fn cx_http_wake_on(h: u64, hooks: usize, net: u64)
     fn cx_http_open(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, body: *const u8, body_len: usize, timeout_ms: u32, version: u32, follow: u32, connect_ms: u32) -> u64
-    fn cx_http_download(url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, resume: u32, timeout_ms: u32, version: u32, follow: u32, connect_ms: u32, read_ms: u32) -> u64
-    fn cx_http_upload(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, timeout_ms: u32, limit: usize, version: u32, follow: u32, connect_ms: u32, read_ms: u32) -> u64
+    fn cx_http_download(url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, resume: u32, timeout_ms: u32, version: u32, follow: u32, connect_ms: u32, read_ms: u32, public_only: u32) -> u64
+    fn cx_http_upload(method: *const u8, method_len: usize, url: *const u8, url_len: usize, head: *const u8, head_len: usize, path: *const u8, path_len: usize, timeout_ms: u32, limit: usize, version: u32, follow: u32, connect_ms: u32, read_ms: u32, public_only: u32) -> u64
     fn cx_http_stream_head(h: u64) -> i32
     fn cx_http_stream_read(h: u64, timeout_ms: i64) -> i32
     fn cx_http_stream_ready(h: u64) -> bool
@@ -60,7 +69,8 @@ pub enum Error {
     BadUrl
     /// No name server knows the host.
     Resolve
-    /// Nothing answered at the host and port.
+    /// Nothing answered at the host and port. Also an address a request with `public_only`
+    /// refused, as not public, and a `local://` URL with it.
     Connect
     /// The TLS handshake failed, or the system doesn't trust the server's certificate.
     Tls
@@ -78,7 +88,8 @@ pub enum Error {
     TooLong
     /// There's no HTTP client on the system that can make the request: on Linux, libcurl isn't
     /// installed, or for `Version.Http2Only`, the system's client has no HTTP/2 (a libcurl built
-    /// without nghttp2), or no HTTP/2 without TLS (WinHTTP and URLSession).
+    /// without nghttp2), or no HTTP/2 without TLS (WinHTTP and URLSession). Also a request with
+    /// `public_only` on Windows or iOS, whose client can't check the address (CLX-695).
     Unavailable
     /// Something else, with the system's error code: libcurl's on Linux, `NSURLError`'s on iOS.
     Os(i32)
@@ -675,13 +686,13 @@ fn check_method(method: String, body: List<u8>) {
 }
 
 @track_caller
-fn start(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version, redirects: u32, connect_timeout_ms: u32, read_timeout_ms: u32) -> Request {
+fn start(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version, redirects: u32, connect_timeout_ms: u32, read_timeout_ms: u32, public_only: bool) -> Request {
     if timeout_ms == 0 {
         panic("a request's timeout is at least 1 ms")
     }
     check_method(method, body)
     let lines = header_lines(headers)
-    let h = unsafe { cx_http_start(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), body.as_ptr(), body.len(), timeout_ms, limit, version_number(version), redirects, connect_timeout_ms, read_timeout_ms) }
+    let h = unsafe { cx_http_start(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), body.as_ptr(), body.len(), timeout_ms, limit, version_number(version), redirects, connect_timeout_ms, read_timeout_ms, if public_only { 1 } else { 0 }) }
     return Request { handle: h }
 }
 
@@ -697,11 +708,17 @@ fn start(method: String, url: String, headers: List<Header>, body: List<u8>, tim
 /// `setConnectTimeout` and `setReadTimeout` and httpx's `Timeout(total, connect=, read=)` do
 /// (CLX-502). 0 is no limit of its own.
 ///
+/// With `public_only`, every connection the request makes, redirects included, must be to a public
+/// address, as `std.net.Ip.is_public` judges it; one that isn't fails the request with `Connect`
+/// before anything is sent, and the request neither reuses a kept connection nor leaves one for
+/// later requests (CLX-694). On Windows and iOS the system's client can't check the address, so a
+/// request with `public_only` fails with `Unavailable` there (CLX-695).
+///
 /// Panics if the timeout is 0, or a header's name isn't a token, its value has a line break, or
 /// it's one std.http sets itself: Host, Content-Length, Transfer-Encoding or Connection.
 @track_caller
-pub fn get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("GET"), url, headers, List<u8>(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("GET"), url, headers, List<u8>(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a GET of `url` whose body is written to the file at `path` as it comes, rather than held
@@ -717,12 +734,12 @@ pub fn get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, ve
 /// ranges, replaces it. A 416 means the file is whole already, or longer than what's at the URL.
 /// The file isn't checked against what the server has now, so it must be the same file.
 ///
-/// It takes `timeout_ms`, `connect_timeout_ms` and `read_timeout_ms` as `get` does; a big file
-/// wants a long whole time and a read limit. Fails with `File` if the file can't be opened or
-/// written, and with `Protocol` if a 206 starts somewhere else. Panics as `get` does, and if
+/// It takes `timeout_ms`, `connect_timeout_ms`, `read_timeout_ms` and `public_only` as `get`
+/// does; a big file wants a long whole time and a read limit. Fails with `File` if the file can't
+/// be opened or written, and with `Protocol` if a 206 starts somewhere else. Panics as `get` does, and if
 /// `resume` is given with a Range header of the caller's.
 @track_caller
-pub fn get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
+pub fn get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
     if timeout_ms == 0 {
         panic("a request's timeout is at least 1 ms")
     }
@@ -735,30 +752,31 @@ pub fn get_to_file(url: String, headers: List<Header>, path: String, timeout_ms:
         }
     }
     let lines = header_lines(headers)
-    let h = unsafe { cx_http_download(url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), path.as_ptr(), path.len(), if resume { 1 } else { 0 }, timeout_ms, version_number(version), redirects, connect_timeout_ms, read_timeout_ms) }
+    let h = unsafe { cx_http_download(url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), path.as_ptr(), path.len(), if resume { 1 } else { 0 }, timeout_ms, version_number(version), redirects, connect_timeout_ms, read_timeout_ms, if public_only { 1 } else { 0 }) }
     return Request { handle: h }
 }
 
-/// Starts a POST of `body` to `url`, as `get` does. Give a Content-Type header for the body.
+/// Starts a POST of `body` to `url`, as `get` does, with its limits and `public_only`. Give a
+/// Content-Type header for the body.
 @track_caller
-pub fn post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("POST"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("POST"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a PUT of `body` to `url`, as `post` does.
 @track_caller
-pub fn put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("PUT"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("PUT"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a PATCH of `body` to `url`, as `post` does.
 @track_caller
-pub fn patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("PATCH"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("PATCH"), url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 @track_caller
-fn upload(method: String, url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version, redirects: u32, connect_timeout_ms: u32, read_timeout_ms: u32) -> Request {
+fn upload(method: String, url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version, redirects: u32, connect_timeout_ms: u32, read_timeout_ms: u32, public_only: bool) -> Request {
     if timeout_ms == 0 {
         panic("a request's timeout is at least 1 ms")
     }
@@ -768,7 +786,7 @@ fn upload(method: String, url: String, headers: List<Header>, path: String, time
         }
     }
     let lines = header_lines(headers)
-    let h = unsafe { cx_http_upload(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), path.as_ptr(), path.len(), timeout_ms, limit, version_number(version), redirects, connect_timeout_ms, read_timeout_ms) }
+    let h = unsafe { cx_http_upload(method.as_ptr(), method.len(), url.as_ptr(), url.len(), lines.as_ptr(), lines.len(), path.as_ptr(), path.len(), timeout_ms, limit, version_number(version), redirects, connect_timeout_ms, read_timeout_ms, if public_only { 1 } else { 0 }) }
     return Request { handle: h }
 }
 
@@ -781,39 +799,40 @@ fn upload(method: String, url: String, headers: List<Header>, path: String, time
 /// `File` before anything is sent. A redirect that keeps the body, a 307 or 308, sends the file
 /// again from its start, and one that makes the request a GET sends none. The file shouldn't
 /// change while it's sent: one that gets shorter fails with `File(0)`, and one that gets longer is
-/// sent as long as it was. Panics as `post` does.
+/// sent as long as it was. It takes the limits and `public_only` as `get` does. Panics as `post`
+/// does.
 @track_caller
-pub fn post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return upload(String("POST"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return upload(String("POST"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a PUT to `url` whose body is the file at `path`, as `post_file` does.
 @track_caller
-pub fn put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return upload(String("PUT"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return upload(String("PUT"), url, headers, path, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a DELETE of `url`, with an empty body, as `get` does. `request("DELETE", ...)` sends one
 /// with something in its body.
 @track_caller
-pub fn delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("DELETE"), url, headers, List<u8>(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("DELETE"), url, headers, List<u8>(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a HEAD of `url`, as `get` does: the status and headers a GET would give, and no body.
 @track_caller
-pub fn head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(String("HEAD"), url, headers, List<u8>(), timeout_ms, 0, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(String("HEAD"), url, headers, List<u8>(), timeout_ms, 0, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// Starts a request with `method`, any of HTTP's, such as `PUT`, `PATCH`, `DELETE` or `OPTIONS`,
 /// as Python's `requests.request(method, url)` does, and as `get` and `post` do. The method is sent
 /// as it's written, as HTTP's are case-sensitive. Every method but GET and HEAD sends `body`, with
-/// its Content-Length, 0 when it's empty. Panics if the method isn't a token, is CONNECT, or is GET
-/// or HEAD with a body, or as `get` does.
+/// its Content-Length, 0 when it's empty. It takes the limits and `public_only` as `get` does.
+/// Panics if the method isn't a token, is CONNECT, or is GET or HEAD with a body, or as `get` does.
 @track_caller
-pub fn request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
-    return start(method, url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+pub fn request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
+    return start(method, url, headers, body, timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// A `multipart/form-data` body (RFC 7578): text fields and files, as an HTML form with a file
@@ -929,10 +948,10 @@ impl Form {
     }
 }
 
-/// Starts a POST of the form to `url`, with its Content-Type, as `post` does. Panics if the
-/// header lines have a Content-Type of their own, or as `get` does.
+/// Starts a POST of the form to `url`, with its Content-Type, as `post` does, with its limits and
+/// `public_only`. Panics if the header lines have a Content-Type of their own, or as `get` does.
 @track_caller
-pub fn post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request {
+pub fn post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request {
     var all = List<Header>()
     for h in headers {
         if h.name.to_lower_root() == "content-type" {
@@ -941,14 +960,15 @@ pub fn post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32
         all.push(Header { name: h.name.copy(), value: h.value.copy() })
     }
     all.push(Header { name: "Content-Type", value: form.content_type() })
-    return start(String("POST"), url, all, form.body(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms)
+    return start(String("POST"), url, all, form.body(), timeout_ms, limit, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
 }
 
 /// GETs `url` and waits for what the server answers, as a script wants it, as Python's
 /// `requests.get(url)` does: no headers of its own, 60 seconds in all, and a body of up to 1 GiB.
 /// Any status is an answer, so a 404 comes back as a `Response` with that status, and so does a
-/// redirect with `redirects: 0`; only no answer is an error.
-pub fn fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Response ! Error {
-    var r = start(String("GET"), url, List<Header>(), List<u8>(), timeout_ms, 1 << 30, version, redirects, connect_timeout_ms, read_timeout_ms)
+/// redirect with `redirects: 0`; only no answer is an error. It takes the limits and `public_only`
+/// as `get` does.
+pub fn fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Response ! Error {
+    var r = start(String("GET"), url, List<Header>(), List<u8>(), timeout_ms, 1 << 30, version, redirects, connect_timeout_ms, read_timeout_ms, public_only)
     return try r.wait()
 }

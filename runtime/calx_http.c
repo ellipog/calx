@@ -59,6 +59,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef __APPLE__
@@ -89,6 +90,73 @@ static void once(cx_u32* state, void (*init)(void)) {
         while (__atomic_load_n(state, __ATOMIC_ACQUIRE) != 2) {
         }
     }
+}
+
+/* Whether an IPv4 address in its 4 bytes, in network order, is public: none of IANA's
+ * special-purpose ranges a server's request to an address its users give mustn't reach (CLX-694),
+ * such as loopback, private networks, link-local, carrier-grade NAT, documentation, multicast and
+ * reserved ones. */
+static int public_v4(const cx_u8* b) {
+    static const struct {
+        cx_u32 net;
+        int bits;
+    } ranges[] = {{0x00000000u, 8},  {0x0A000000u, 8},  {0x64400000u, 10}, {0x7F000000u, 8},  {0xA9FE0000u, 16},
+                  {0xAC100000u, 12}, {0xC0000000u, 24}, {0xC0000200u, 24}, {0xC0586300u, 24}, {0xC0A80000u, 16},
+                  {0xC6120000u, 15}, {0xC6336400u, 24}, {0xCB007100u, 24}, {0xE0000000u, 4},  {0xF0000000u, 4}};
+    cx_u32 a = (cx_u32)b[0] << 24 | (cx_u32)b[1] << 16 | (cx_u32)b[2] << 8 | (cx_u32)b[3];
+    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
+        cx_u32 mask = ~0u << (32 - ranges[i].bits);
+        if ((a & mask) == ranges[i].net) return 0;
+    }
+    return 1;
+}
+
+/* Whether the first `bits` bits of the two IPv6 addresses are the same. */
+static int v6_prefix(const cx_u8* a, const cx_u8* p, int bits) {
+    int whole = bits / 8, rest = bits % 8;
+    if (memcmp(a, p, (size_t)whole) != 0) return 0;
+    if (!rest) return 1;
+    cx_u8 mask = (cx_u8)(0xFF << (8 - rest));
+    return (a[whole] & mask) == (p[whole] & mask);
+}
+
+/* Whether an IPv6 address in its 16 bytes is public. One that holds an IPv4 address, mapped
+ * (::ffff:0:0/96), NAT64's (64:ff9b::/96) or 6to4's (2002::/16), is judged by that address. */
+static int public_v6(const cx_u8* b) {
+    enum { NOT_PUBLIC, MAPPED, IN_6TO4 };
+    static const struct {
+        cx_u8 p[16];
+        int bits, kind;
+    } ranges[] = {
+        {{0}, 128, NOT_PUBLIC},
+        {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 128, NOT_PUBLIC},
+        {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}, 96, MAPPED},
+        {{0x00, 0x64, 0xFF, 0x9B}, 96, MAPPED},
+        {{0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01}, 48, NOT_PUBLIC},
+        {{0x01, 0x00}, 64, NOT_PUBLIC},
+        {{0x20, 0x01, 0x0D, 0xB8}, 32, NOT_PUBLIC},
+        {{0x20, 0x01}, 23, NOT_PUBLIC},
+        {{0x20, 0x02}, 16, IN_6TO4},
+        {{0xFC}, 7, NOT_PUBLIC},
+        {{0xFE, 0x80}, 10, NOT_PUBLIC},
+        {{0xFE, 0xC0}, 10, NOT_PUBLIC},
+        {{0xFF}, 8, NOT_PUBLIC},
+    };
+    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
+        if (!v6_prefix(b, ranges[i].p, ranges[i].bits)) continue;
+        if (ranges[i].kind == MAPPED) return public_v4(b + 12);
+        if (ranges[i].kind == IN_6TO4) return public_v4(b + 2);
+        return 0;
+    }
+    return 1;
+}
+
+/* Whether a request with `public_only` may connect to the address: `family` 4 with 4 bytes, or 6
+ * with 16. Anything else isn't public. */
+cx_u32 cx_http_public(cx_u32 family, const cx_u8* bytes) {
+    if (family == 4) return (cx_u32)public_v4(bytes);
+    if (family == 6) return (cx_u32)public_v6(bytes);
+    return 0;
 }
 
 /* What went wrong, as std.http's Error numbers it. */
@@ -185,6 +253,9 @@ typedef struct request {
     cx_u64 received, expected;
     int sized;
     int version;  /* asked for, V_ */
+    /* Every connection it makes must be to a public address (CLX-694), and `refused` says one
+     * wasn't, which makes the request's failure E_CONNECT whatever libcurl called it. */
+    int public_only, refused;
     /* How many redirects it follows, a redirect past them failing it, or with 0, none: the
      * response is the redirect, with its Location and Set-Cookie (CLX-512). A request over a local
      * socket follows none whatever this says. */
@@ -1550,7 +1621,7 @@ enum {
     O_HEADERFUNCTION = 20079, O_NOBODY = 44, O_POST = 47, O_FOLLOWLOCATION = 52, O_MAXREDIRS = 68, O_HTTPGET = 80,
     O_HTTP_VERSION = 84, O_NOSIGNAL = 99, O_TIMEOUT_MS = 155, O_CONNECTTIMEOUT_MS = 156, O_POSTREDIR = 161, O_PROTOCOLS = 181,
     O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237, O_READDATA = 10009, O_READFUNCTION = 20012, O_SEEKFUNCTION = 20167,
-    O_SEEKDATA = 10168,
+    O_SEEKDATA = 10168, O_OPENSOCKETFUNCTION = 20163, O_OPENSOCKETDATA = 10164, O_FRESH_CONNECT = 74, O_FORBID_REUSE = 75,
     O_POSTFIELDSIZE_LARGE = 30120, M_PIPELINING = 3,
     I_RESPONSE_CODE = 0x200002, I_NUM_CONNECTS = 0x200000 + 26, I_PRIVATE = 0x100000 + 21,
     I_PRETRANSFER_T = 0x600000 + 53, I_PRETRANSFER = 0x300000 + 6, I_SIZE_UPLOAD_T = 0x600000 + 7,
@@ -1844,6 +1915,41 @@ static cx_u64 curl_time(void* h, int us_info, int s_info) {
     return 0;
 }
 
+/* struct curl_sockaddr: the address libcurl is about to open a socket for, with room after
+ * `addr` for a sockaddr_in6. */
+typedef struct {
+    int family, socktype, protocol;
+    unsigned int addrlen;
+    struct sockaddr addr;
+} curl_sockaddr;
+
+/* CURLOPT_OPENSOCKETFUNCTION for a request with `public_only` (CLX-694): called for each address
+ * of each connection it makes, redirects' too, before anything is sent. One that isn't public
+ * gets no socket, CURL_SOCKET_BAD, which fails that connection. */
+static int on_open_socket(void* data, int purpose, curl_sockaddr* a) {
+    request* r = data;
+    (void)purpose;
+    int ok = 0;
+    if (a->family == AF_INET && a->addrlen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in* in = (const struct sockaddr_in*)(void*)&a->addr;
+        ok = (int)cx_http_public(4, (const cx_u8*)&in->sin_addr);
+    } else if (a->family == AF_INET6 && a->addrlen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6* in = (const struct sockaddr_in6*)(void*)&a->addr;
+        ok = (int)cx_http_public(6, (const cx_u8*)&in->sin6_addr);
+    }
+    if (!ok) {
+        r->refused = 1;
+        return -1;
+    }
+#ifdef SOCK_CLOEXEC
+    int fd = socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
+#else
+    int fd = socket(a->family, a->socktype, a->protocol);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+}
+
 /* A libcurl handle set up for the request, with its header lines in `r->list`, or NULL. */
 static void* curl_begin(request* r) {
     void* h = curl.easy_init();
@@ -1871,7 +1977,16 @@ static void* curl_begin(request* r) {
     curl.easy_setopt(h, O_HTTP_VERSION, version);
     /* An HTTP/2 request to a host that a request before it is connecting to waits to go over
      * that connection, rather than open another. */
-    if (version != CV_1_1) curl.easy_setopt(h, O_PIPEWAIT, 1L);
+    if (version != CV_1_1 && !r->public_only) curl.easy_setopt(h, O_PIPEWAIT, 1L);
+    if (r->public_only) {
+        /* Each connection's address is checked as its socket is opened. It neither takes a kept
+         * connection nor leaves one, and its transfer thread has only such requests, so even a
+         * redirect, which libcurl lets reuse one, finds none another request made. */
+        curl.easy_setopt(h, O_OPENSOCKETFUNCTION, on_open_socket);
+        curl.easy_setopt(h, O_OPENSOCKETDATA, r);
+        curl.easy_setopt(h, O_FRESH_CONNECT, 1L);
+        curl.easy_setopt(h, O_FORBID_REUSE, 1L);
+    }
     curl.easy_setopt(h, O_PROTOCOLS, 3L);
     curl.easy_setopt(h, O_REDIR_PROTOCOLS, r->https ? 2L : 3L);
     /* With none to follow, a redirect is the response (CLX-512); one past the most fails with
@@ -1932,7 +2047,12 @@ static void curl_end(request* r, void* h, int e) {
         /* on_body's or on_header's, which ended the transfer */
     } else if (e != 0) {
         r->error = curl_error(e), r->code = e;
-        if (r->error == E_TIMEOUT) {
+        if (r->refused && r->error != E_TLS && r->error != E_PROTOCOL && r->error != E_TOO_LONG) {
+            /* An address that isn't public was refused (CLX-694): libcurl says it couldn't
+             * connect, or ran out of time trying the host's others. A failure past the connection,
+             * on another of its addresses that's public, is that failure. */
+            r->error = E_CONNECT;
+        } else if (r->error == E_TIMEOUT) {
             curl_connected(r, h);
             r->error = timed_out(r);
         }
@@ -1986,7 +2106,9 @@ static void run(request* r) {
  * one for HTTP/1.1 requests (and `Http2` ones over http://, which ALPN can't offer h2 on), one for
  * `Http2` over TLS, and one for `Http2Only`, so that an HTTP/2 request never goes over a kept
  * HTTP/1.1 connection: to a server that would have taken HTTP/2, or, with libcurl 8.5, as h2c's
- * prior knowledge sent down a connection that spoke HTTP/1.1. A thread does every libcurl
+ * prior knowledge sent down a connection that spoke HTTP/1.1. Requests with `public_only` have
+ * three more of their own (CLX-694), which share no connection, so none of theirs can be one that
+ * another request made to an address that isn't public. A thread does every libcurl
  * call on its requests' handles. `cx_http_start` puts a request in its queue, and a byte down a
  * pipe wakes it; it says a request has finished by `done_cond`. */
 
@@ -2007,9 +2129,12 @@ typedef struct pool {
     request* reading;
 } pool;
 
-static pool pools[3] = {{NULL, 0, 0, {-1, -1}, NULL, &pools[0].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+static pool pools[6] = {{NULL, 0, 0, {-1, -1}, NULL, &pools[0].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
                         {NULL, 0, 0, {-1, -1}, NULL, &pools[1].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
-                        {NULL, 0, 0, {-1, -1}, NULL, &pools[2].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL}};
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[2].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[3].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[4].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL},
+                        {NULL, 0, 0, {-1, -1}, NULL, &pools[5].head, PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL}};
 static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
 
@@ -2213,8 +2338,9 @@ static void* transfers(void* arg) {
 
 static void pool_open(pool* p) {
     if (!curl.multi_init || !(p->multi = curl.multi_init())) return;
-    /* Already so from libcurl 7.62, but not before. */
-    curl.multi_setopt(p->multi, M_PIPELINING, (long)PIPE_MULTIPLEX);
+    /* Already so from libcurl 7.62, but not before. A `public_only` pool's requests share no
+     * connection, HTTP/2's either. */
+    curl.multi_setopt(p->multi, M_PIPELINING, p >= &pools[3] ? 0L : (long)PIPE_MULTIPLEX);
     if (pipe(p->wake) != 0) return;
     for (int i = 0; i < 2; i++) {
         fcntl(p->wake[i], F_SETFD, FD_CLOEXEC);
@@ -2229,12 +2355,16 @@ static void pool_open(pool* p) {
 static void pool_open_1(void) { pool_open(&pools[0]); }
 static void pool_open_2(void) { pool_open(&pools[1]); }
 static void pool_open_3(void) { pool_open(&pools[2]); }
+static void pool_open_4(void) { pool_open(&pools[3]); }
+static void pool_open_5(void) { pool_open(&pools[4]); }
+static void pool_open_6(void) { pool_open(&pools[5]); }
 
 /* Gives the request to its transfer thread, if there's one. */
 static int transfer(request* r) {
-    int which = r->version == V_HTTP2_ONLY ? 2 : r->version == V_HTTP2 && r->https ? 1 : 0;
+    static void (*const opens[6])(void) = {pool_open_1, pool_open_2, pool_open_3, pool_open_4, pool_open_5, pool_open_6};
+    int which = (r->version == V_HTTP2_ONLY ? 2 : r->version == V_HTTP2 && r->https ? 1 : 0) + (r->public_only ? 3 : 0);
     pool* p = &pools[which];
-    once(&p->state, which == 2 ? pool_open_3 : which == 1 ? pool_open_2 : pool_open_1);
+    once(&p->state, opens[which]);
     if (!p->running) return 0;
     r->started = 2;
     r->pool = p;
@@ -2953,11 +3083,13 @@ static void* thread_main(void* p) {
  * a token and `head` the caller's header lines, each ending in "\r\n", which std.http has checked.
  * A stream's body is read as it comes. It follows up to `follow` redirects, and with 0, none. With
  * `to_path`, the body goes to that file, and with `resume`, from where the file ends, asked for with
- * Range (CLX-356). */
+ * Range (CLX-356). With `public_only`, every connection it makes must be to a public address
+ * (CLX-694): libcurl's are checked as their sockets open, a local socket's is never public, and
+ * WinHTTP and URLSession, which can't check, fail it with E_UNAVAILABLE. */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, const cx_u8* to_path, cx_usize to_len, int resume,
-                    const cx_u8* from_path, cx_usize from_len) {
+                    const cx_u8* from_path, cx_usize from_len, int public_only) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
@@ -2977,6 +3109,7 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->custom = !is_get && !is_post && !r->is_head;
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
     r->follow = follow;
+    r->public_only = public_only;
     r->timeout_ms = timeout_ms;
     r->connect_ms = connect_ms;
     r->read_ms = read_ms;
@@ -3018,6 +3151,7 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
         r->error = E_UNAVAILABLE;
 #else
         if (r->version == V_HTTP2_ONLY) r->error = E_UNAVAILABLE;
+        else if (public_only) r->error = E_CONNECT;
 #endif
         if (r->error) {
             r->state = 1;
@@ -3031,6 +3165,10 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
 #if defined(_WIN32) || defined(CX_IOS)
     /* WinHTTP and URLSession speak HTTP/2 over TLS alone, not h2c. */
     else if (r->version == V_HTTP2_ONLY && !r->https) {
+        r->error = E_UNAVAILABLE;
+    }
+    /* Neither has a hook that sees the address before it connects (CLX-695). */
+    else if (public_only) {
         r->error = E_UNAVAILABLE;
     }
 #else
@@ -3069,25 +3207,26 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
 
 cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                      cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
+                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only) {
     return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow, connect_ms,
-                 read_ms, NULL, 0, 0, NULL, 0);
+                 read_ms, NULL, 0, 0, NULL, 0, public_only != 0);
 }
 
 /* Starts a GET whose body goes to the file at `path` as it comes, from where the file ends with
  * `resume` (CLX-356). */
 cx_u64 cx_http_download(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path, cx_usize path_len,
-                        cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms) {
+                        cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms,
+                        cx_u32 public_only) {
     return begin(0, (const cx_u8*)"GET", 3, url, url_len, head, head_len, NULL, 0, timeout_ms, (cx_usize)-1, version, follow, connect_ms,
-                 read_ms, path, path_len, resume != 0, NULL, 0);
+                 read_ms, path, path_len, resume != 0, NULL, 0, public_only != 0);
 }
 
 /* Starts a request with `method` whose body is the file at `path`, read as it's sent (CLX-546). */
 cx_u64 cx_http_upload(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len,
                       const cx_u8* path, cx_usize path_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version, cx_u32 follow,
-                      cx_u32 connect_ms, cx_u32 read_ms) {
+                      cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only) {
     return begin(0, method, method_len, url, url_len, head, head_len, NULL, 0, timeout_ms, limit, version, follow, connect_ms, read_ms,
-                 NULL, 0, 0, path, path_len);
+                 NULL, 0, 0, path, path_len, public_only != 0);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -3098,7 +3237,7 @@ cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, 
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow,
                     cx_u32 connect_ms) {
     return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow,
-                 connect_ms, 0, NULL, 0, 0, NULL, 0);
+                 connect_ms, 0, NULL, 0, 0, NULL, 0, 0);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it
