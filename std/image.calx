@@ -50,6 +50,38 @@ impl Kind {
     }
 }
 
+/// The most pixels `Image.decode` reads unless told otherwise: Pillow's `MAX_IMAGE_PIXELS`
+/// doubled, past which Pillow refuses an image as a decompression bomb.
+pub const MAX_PIXELS: u64 = png.MAX_PIXELS
+
+/// The kinds of file `std.image` reads.
+pub enum Format {
+    Png
+    Jpeg
+    Ico
+}
+
+/// What `Image.probe` reads from a file's headers.
+pub struct Probe {
+    pub format: Format
+    pub width: usize
+    pub height: usize
+}
+
+// The format a file's first bytes name.
+fn file_format(bytes: List<u8>) -> Format? {
+    if bytes.len() >= 8 and bytes[0] == 137 and bytes[1] == 80 and bytes[2] == 78 and bytes[3] == 71 {
+        return some(Format.Png)
+    }
+    if bytes.len() >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF {
+        return some(Format.Jpeg)
+    }
+    if bytes.len() >= 6 and bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 1 and bytes[3] == 0 {
+        return some(Format.Ico)
+    }
+    return none
+}
+
 fn kind_of(channels: usize) -> Kind {
     return match channels {
         1 => Kind.Gray,
@@ -254,29 +286,53 @@ impl Image {
         return try Image.decode(bytes).context("reading {path}")
     }
 
+    /// The format, width and height of a PNG, JPEG or ICO file's bytes, read from its headers
+    /// without decoding a pixel, or why it isn't one, as Pillow's `Image.open` gives `format` and
+    /// `size`. A PNG's size comes from its IHDR chunk, a JPEG's from its frame header, and an
+    /// ICO's from the header of its largest image, the one `decode` gives. The file can still
+    /// fail to decode: check the size here before `decode` takes memory for it.
+    pub fn probe(bytes: List<u8>) -> Probe ! String {
+        return match file_format(bytes) {
+            some(Format.Png) => {
+                let (width, height) = try png.header_size(bytes)
+                Probe { format: Format.Png, width, height }
+            },
+            some(Format.Jpeg) => {
+                let (width, height) = try jpeg.header_size(bytes)
+                Probe { format: Format.Jpeg, width, height }
+            },
+            some(Format.Ico) => {
+                let (width, height) = try ico_size(bytes)
+                Probe { format: Format.Ico, width, height }
+            },
+            none => fail String("not a PNG, JPEG or ICO file"),
+        }
+    }
+
     /// The image in a PNG, JPEG or ICO file's bytes, told apart by how they start, or why it
     /// can't be read. A palette PNG comes out RGB, or RGBA if it has transparency, and a CMYK
     /// JPEG RGB, so every image is one of the four kinds. An ICO gives its largest image.
-    pub fn decode(bytes: List<u8>) -> Image ! String {
-        if bytes.len() >= 8 and bytes[0] == 137 and bytes[1] == 80 and bytes[2] == 78 and bytes[3] == 71 {
-            let d = try png.decode(bytes)
+    ///
+    /// An image of more than `max_pixels` pixels is refused from its header, before any memory
+    /// is taken for its pixels. The default is Pillow's limit, `MAX_PIXELS`.
+    pub fn decode(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> Image ! String {
+        let format = file_format(bytes) else fail String("not a PNG, JPEG or ICO file")
+        if format == Format.Png {
+            let d = try png.decode(bytes, max_pixels)
             return Image { w: d.width, h: d.height, form: kind_of(d.channels), pixels: d.pixels }
         }
-        if bytes.len() >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF {
-            let d = try jpeg.decode(bytes)
+        if format == Format.Jpeg {
+            let d = try jpeg.decode(bytes, max_pixels)
             return Image { w: d.width, h: d.height, form: kind_of(d.channels), pixels: d.pixels }
         }
-        if bytes.len() >= 6 and bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 1 and bytes[3] == 0 {
-            var images = try decode_ico(bytes)
-            var best: usize = 0
-            for i in 0usize..images.len() {
-                if images[i].w * images[i].h > images[best].w * images[best].h {
-                    best = i
-                }
+        var images = try decode_ico(bytes, max_pixels)
+        var best: usize = 0
+        for i in 0usize..images.len() {
+            if images[i].w * images[i].h > images[best].w * images[best].h {
+                best = i
             }
-            return images.swap_remove(best)
         }
-        fail String("not a PNG, JPEG or ICO file")
+        return images.swap_remove(best)
     }
 
     /// Writes the image to a file in the format its name ends with: `.png`, `.jpg` or `.jpeg` at
@@ -2955,8 +3011,27 @@ fn le32(b: List<u8>, at: usize) -> usize {
 }
 
 /// The images in an ICO file, or why they can't be read: PNG entries as `Image.decode` reads
-/// them, and bitmap ones, of 1, 4, 8, 24 or 32 bits with their transparency mask, as RGBA.
-pub fn decode_ico(bytes: List<u8>) -> List<Image> ! String {
+/// them, and bitmap ones, of 1, 4, 8, 24 or 32 bits with their transparency mask, as RGBA. An
+/// entry of more than `max_pixels` pixels is refused from its header, before it's read.
+pub fn decode_ico(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> List<Image> ! String {
+    let entries = try ico_entries(bytes)
+    var images: List<Image> = []
+    for data in entries {
+        if data.len() >= 8 and data[0] == 137 and data[1] == 80 {
+            images.push(try Image.decode(data, max_pixels))
+        } else {
+            let (w, h) = try dib_size(data)
+            if u64(w) * u64(h) > max_pixels {
+                fail "a {w} by {h} ICO bitmap has more than {max_pixels} pixels"
+            }
+            images.push(try decode_dib(data))
+        }
+    }
+    return images
+}
+
+// Each image's bytes in an ICO file, as its directory places them.
+fn ico_entries(bytes: List<u8>) -> List<List<u8>> ! String {
     if bytes.len() < 6 or bytes[0] != 0 or bytes[1] != 0 or bytes[2] != 1 or bytes[3] != 0 {
         fail String("not an ICO file")
     }
@@ -2964,7 +3039,7 @@ pub fn decode_ico(bytes: List<u8>) -> List<Image> ! String {
     if count == 0 or bytes.len() < 6 + 16 * count {
         fail String("the ICO file's directory is cut short")
     }
-    var images: List<Image> = []
+    var entries: List<List<u8>> = []
     for i in 0usize..count {
         let e = 6 + 16 * i
         let size = le32(bytes, e + 8)
@@ -2972,14 +3047,35 @@ pub fn decode_ico(bytes: List<u8>) -> List<Image> ! String {
         if at > bytes.len() or size > bytes.len() - at {
             fail "the ICO file's image {i} runs past its end"
         }
-        let data = bytes[at..at + size]
-        if data.len() >= 8 and data[0] == 137 and data[1] == 80 {
-            images.push(try Image.decode(data))
-        } else {
-            images.push(try decode_dib(data))
+        entries.push(bytes[at..at + size])
+    }
+    return entries
+}
+
+// The size of an ICO file's largest image, the one `Image.decode` gives, from each image's own
+// header: a PNG's IHDR, or a bitmap's header, which holds twice the height to count its mask.
+fn ico_size(bytes: List<u8>) -> (usize, usize) ! String {
+    var best: (usize, usize) = (0, 0)
+    for data in try ico_entries(bytes) {
+        let (w, h) = if data.len() >= 8 and data[0] == 137 and data[1] == 80 { try png.header_size(data) } else { try dib_size(data) }
+        if u64(w) * u64(h) > u64(best.0) * u64(best.1) {
+            best = (w, h)
         }
     }
-    return images
+    return best
+}
+
+// A bitmap entry's width and height, from its header.
+fn dib_size(d: List<u8>) -> (usize, usize) ! String {
+    if d.len() < 40 {
+        fail String("the ICO file's bitmap is cut short")
+    }
+    let w = le32(d, 4)
+    let h2 = le32(d, 8)
+    if le32(d, 0) < 40 or w == 0 or w > 256 or h2 < 2 or h2 > 512 {
+        fail String("the ICO file has a bitmap it can't read")
+    }
+    return (w, h2 / 2)
 }
 
 // A bitmap in an icon: its header, then the pixels bottom row first, then a 1-bit mask of the

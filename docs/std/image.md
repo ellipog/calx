@@ -64,7 +64,8 @@ A color prints as CSS writes it, `#1838d0`, with the alpha after only when it is
 | `Image.new(width, height, kind: Kind, color: Color) -> Image` | An image filled with `color` |
 | `Image.from_pixels(width, height, kind: Kind, pixels: own List<u8>) -> Image` | An image of these pixels. Panics unless there are `width × height × channels` of them |
 | `Image.open(path: String) -> Image ! Error` | The image in a PNG, JPEG or ICO file |
-| `Image.decode(bytes: List<u8>) -> Image ! String` | The image in a file's bytes, told apart by how they start, or why it can't be read |
+| `Image.probe(bytes: List<u8>) -> Probe ! String` | The file's `format` (`Format.Png`, `Jpeg` or `Ico`), `width` and `height`, read from its headers without decoding, as Pillow's `Image.open` gives them |
+| `Image.decode(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> Image ! String` | The image in a file's bytes, told apart by how they start, or why it can't be read. More than `max_pixels` pixels is refused from the header |
 | `im.save(path: String) ! Error` | Writes a `.png`, a `.jpg` or `.jpeg` at quality 75, or an `.ico`, by the name's end |
 | `im.encode_png(level: u32 = 6) -> List<u8>` | The image as a PNG, at zlib `level` 0 to 9 |
 | `im.encode_jpeg(quality: u32 = 75, sampling: Sampling = Sampling.S420, optimize: bool = false, progressive: bool = false) -> List<u8>` | The image as a JPEG, byte for byte as Pillow's `save(f, "JPEG", quality=, subsampling=, optimize=, progressive=)` writes it. Panics if the image has alpha |
@@ -82,6 +83,7 @@ These rules decide what you get back:
   - A 16-bit PNG keeps the high byte of each value, as libpng's `png_set_strip_16` does.
 - **An ICO** gives its largest image. `.ico` saves the sizes Pillow writes, from 16 to 256 pixels, as many as fit in the image.
 - **A JPEG has no alpha**, so `save` fails and `encode_jpeg` panics for an image that has alpha. Drop it first with `to(Kind.Rgb)`.
+- **A file can't claim more than `max_pixels`.** `decode` refuses an image of more pixels from its header, before it takes memory for them, so a few bytes can't ask for gigabytes. The default, `MAX_PIXELS`, is 178,956,970: Pillow's `MAX_IMAGE_PIXELS` doubled, where Pillow refuses a decompression bomb. A program that reads files from others can set a lower cap, or check `probe`'s size first.
 - **Supported formats are PNG, JPEG and ICO.** There is no GIF, WebP, TIFF or BMP. Metadata such as EXIF, ICC profiles and text chunks isn't kept, and EXIF rotation isn't applied, which is also Pillow's default.
 
 `Sampling`, from [std.image.jpeg](image-jpeg.md), says how much color a JPEG keeps:
@@ -257,7 +259,7 @@ Pillow's own `quantize` picks colors another way, so the palette is not Pillow's
 | Item | Gives |
 | --- | --- |
 | `encode_ico(images: List<Image>) -> List<u8>` | An ICO file holding each image as a PNG, smallest first, as Pillow writes one. Each side is at most 256 pixels |
-| `decode_ico(bytes: List<u8>) -> List<Image> ! String` | Every image in an ICO file. PNG entries are read as `Image.decode` reads them; bitmap entries of 1, 4, 8, 24 or 32 bits are read with their transparency mask, as RGBA |
+| `decode_ico(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> List<Image> ! String` | Every image in an ICO file. PNG entries are read as `Image.decode` reads them; bitmap entries of 1, 4, 8, 24 or 32 bits are read with their transparency mask, as RGBA. An entry of more than `max_pixels` pixels is refused |
 
 ## Unlike Pillow
 
