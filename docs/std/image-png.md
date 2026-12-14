@@ -28,7 +28,9 @@ fn main() {
 
 | Item | Gives |
 | --- | --- |
-| `decode(bytes: List<u8>) -> Decoded ! String` | The pixels of a PNG file, or why they can't be read |
+| `decode(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> Decoded ! String` | The pixels of a PNG file, or why they can't be read. More than `max_pixels` pixels is refused from the IHDR, before any memory is taken for them |
+| `header_size(bytes: List<u8>) -> (usize, usize) ! String` | The width and height in the file's IHDR chunk, which must come first with a matching CRC. Nothing after it is read |
+| `MAX_PIXELS` | 178,956,970, Pillow's `MAX_IMAGE_PIXELS` doubled |
 | `encode(width, height, channels: usize, pixels: List<u8>, level: u32 = 6) -> List<u8>` | The pixels as a PNG. `channels` is 1 for gray, 2 for gray and alpha, 3 for RGB and 4 for RGBA |
 | `encode_indexed(width, height, indexes: List<u8>, palette: List<u8>, level: u32 = 6) -> List<u8>` | Palette indexes as a PNG. `palette` holds each color's red, green, blue and alpha, for 1 to 256 colors |
 

@@ -1,0 +1,110 @@
+// std.image: sizes read from headers alone, and the pixel cap on decoding (CLX-699, CLX-449).
+
+import std.bytes.{put_u32_be}
+import std.image.jpeg
+import std.image.png
+import std.image.{Color, Format, Image, Kind, MAX_PIXELS, decode_ico, encode_ico}
+import std.zlib.{crc32}
+
+// A PNG chunk: its length, name, body and CRC.
+fn chunk(out: mut List<u8>, name: str, body: List<u8>) {
+    put_u32_be(mut out, u32.wrap(body.len()))
+    var named: List<u8> = []
+    for c in name.to_bytes() {
+        named.push(c)
+    }
+    named.extend(body)
+    out.extend(named)
+    put_u32_be(mut out, crc32(named))
+}
+
+// A PNG that says it is `w` by `h` RGBA, with a few bytes of image data.
+fn claimed_png(w: u32, h: u32) -> List<u8> {
+    var out: List<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    var ihdr: List<u8> = []
+    put_u32_be(mut ihdr, w)
+    put_u32_be(mut ihdr, h)
+    ihdr.extend([8, 6, 0, 0, 0])
+    chunk(mut out, "IHDR", ihdr)
+    chunk(mut out, "IDAT", [0x78, 0x9c, 0x63, 0, 0, 0, 1, 0, 1])
+    chunk(mut out, "IEND", [])
+    return out
+}
+
+// A JPEG that says it is `w` by `h` with three components, and holds nothing else.
+fn claimed_jpeg(w: u8, h: u8) -> List<u8> {
+    return [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, h, h, w, w, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xD9]
+}
+
+fn probed(bytes: List<u8>) -> String {
+    return match Image.probe(bytes) {
+        ok(p) => "{p.format} {p.width}x{p.height}",
+        err(e) => e,
+    }
+}
+
+fn decoded(bytes: List<u8>, max_pixels: u64 = MAX_PIXELS) -> String {
+    return match Image.decode(bytes, max_pixels) {
+        ok(im) => "{im}",
+        err(e) => e,
+    }
+}
+
+fn main() {
+    // The size of each format from its headers.
+    let im = Image.new(6, 4, Kind.Rgb, Color.rgb(24, 56, 208))
+    let p = im.encode_png()
+    let j = im.encode_jpeg()
+    let ico = encode_ico([Image.new(16, 16, Kind.Rgba, Color.gray(9)), Image.new(32, 32, Kind.Rgba, Color.gray(9)), Image.new(8, 8, Kind.Rgba, Color.gray(9))])
+    println(probed(p.copy()))    // out: Png 6x4
+    println(probed(j.copy()))    // out: Jpeg 6x4
+    println(probed(ico.copy()))    // out: Ico 32x32
+    println("{png.header_size(p.copy())!} {jpeg.header_size(j.copy())!}")    // out: (6, 4) (6, 4)
+    println("{Image.probe(p.copy())!.format == Format.Png}")    // out: true
+
+    // A small file that claims a huge image is sized without reading it, and refused before
+    // its pixels take any memory.
+    let huge = claimed_png(60000, 60000)
+    println("{huge.len()} {probed(huge.copy())}")    // out: 66 Png 60000x60000
+    println(decoded(huge.copy()))    // out: a 60000 by 60000 PNG has more than 178956970 pixels
+    let wide = claimed_jpeg(0xFF, 0xFF)
+    println("{probed(wide.copy())}")    // out: Jpeg 65535x65535
+    println(decoded(wide.copy()))    // out: a 65535 by 65535 JPEG has more than 178956970 pixels
+
+    // The cap is the caller's to set.
+    println(decoded(p.copy(), 23))    // out: a 6 by 4 PNG has more than 23 pixels
+    println(decoded(p.copy(), 24))    // out: Image(6x4 Rgb)
+    println(decoded(j.copy(), 23))    // out: a 6 by 4 JPEG has more than 23 pixels
+    println(decoded(j.copy(), 24))    // out: Image(6x4 Rgb)
+    println(decoded(ico.copy(), 1000))    // out: a 32 by 32 PNG has more than 1000 pixels
+    println(decoded(ico.copy(), 1024))    // out: Image(32x32 Rgba)
+    match decode_ico(ico.copy(), 255) {
+        ok(images) => println("{images.len()}"),
+        err(e) => println(e),    // out: a 16 by 16 PNG has more than 255 pixels
+    }
+    match png.decode(p.copy(), 10) {
+        ok(d) => println("{d.width}"),
+        err(e) => println(e),    // out: a 6 by 4 PNG has more than 10 pixels
+    }
+    match jpeg.decode(j.copy(), 10) {
+        ok(d) => println("{d.width}"),
+        err(e) => println(e),    // out: a 6 by 4 JPEG has more than 10 pixels
+    }
+
+    // Headers that don't give a size.
+    println(probed([1, 2, 3]))    // out: not a PNG, JPEG or ICO file
+    println(probed(p[..20]))    // out: the PNG file ends in the middle of its IHDR chunk
+    var bad_crc = p.copy()
+    bad_crc[30] = bad_crc[30] ^ 1
+    println(probed(bad_crc))    // out: the PNG file's IHDR chunk is corrupt: its CRC doesn't match
+    var not_first: List<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    chunk(mut not_first, "tEXt", [97, 0, 98])
+    chunk(mut not_first, "IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0])
+    println(probed(not_first))    // out: the PNG file starts with a tEXt chunk, not IHDR
+    println(probed(claimed_png(0, 5)))    // out: a PNG can't be 0 by 5
+    println(probed([0xFF, 0xD8, 0xFF, 0xDA, 0, 2]))    // out: the JPEG has no frame header before its image data
+    println(probed([0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0]))    // out: the JPEG file ends in the middle of its application data
+    println(probed([0xFF, 0xD8, 0xFF, 0xE0, 0, 2]))    // out: the JPEG file ends before its frame header
+    println(probed([0xFF, 0xD8, 0xFF, 0xC2, 0, 11, 8, 0, 0, 0, 4, 1, 1, 0x11, 0]))    // out: a JPEG can't be 4 by 0
+    println(probed([0, 0, 1, 0, 1, 0]))    // out: the ICO file's directory is cut short
+}

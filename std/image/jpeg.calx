@@ -280,13 +280,75 @@ fn build_table(counts: [u8; 16], values: own List<u8>, ac: bool) -> Huffman ! St
     return t
 }
 
+/// The most pixels `decode` reads unless told otherwise: Pillow's `MAX_IMAGE_PIXELS` doubled,
+/// past which Pillow refuses an image as a decompression bomb.
+pub const MAX_PIXELS: u64 = 178956970
+
+/// A JPEG file's width and height, read from its frame header, or why it isn't a JPEG with one.
+/// The segments before the frame header are skipped by their lengths, and nothing after it is
+/// read, so the file can still fail to decode. Every kind of frame header gives its size, those
+/// `decode` doesn't read among them.
+pub fn header_size(data: List<u8>) -> (usize, usize) ! String {
+    let n = data.len()
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8 {
+        fail String("not a JPEG file")
+    }
+    var at: usize = 2
+    loop {
+        if at >= n {
+            fail String("the JPEG file ends before its frame header")
+        }
+        if data[at] != 0xFF {
+            at += 1
+            continue
+        }
+        while at < n and data[at] == 0xFF {
+            at += 1
+        }
+        if at >= n {
+            fail String("the JPEG file ends before its frame header")
+        }
+        let m = data[at]
+        at += 1
+        if m == 0xD9 or m == 0xDA {
+            fail String("the JPEG has no frame header before its image data")
+        }
+        if m == 0x01 or (m >= 0xD0 and m <= 0xD7) {
+            continue
+        }
+        if at + 2 > n {
+            fail String("the JPEG file ends in the middle of a marker")
+        }
+        let len = u16_at(data, at)
+        if len < 2 or at + len > n {
+            fail "the JPEG file ends in the middle of its {segment(m)}"
+        }
+        // C4, C8 and CC are Huffman tables, a reserved marker and arithmetic coding conditions.
+        if m >= 0xC0 and m <= 0xCF and m != 0xC4 and m != 0xC8 and m != 0xCC {
+            if len < 8 {
+                fail String("the JPEG's frame header is too short")
+            }
+            let height = u16_at(data, at + 3)
+            let width = u16_at(data, at + 5)
+            if width == 0 or height == 0 {
+                fail "a JPEG can't be {width} by {height}"
+            }
+            return (width, height)
+        }
+        at += len
+    }
+}
+
 /// The pixels of a JPEG file, or why they can't be read: gray for one component, and RGB for
 /// three or four, converted from YCbCr, YCCK or CMYK as the file's markers say, as libjpeg
 /// decides. The pixels match libjpeg-turbo's with its default settings, the accurate integer
 /// inverse DCT and smooth chroma upsampling, which are what Pillow and Java use. Arithmetic
 /// coding, 12-bit samples and lossless and hierarchical JPEGs aren't read, as most decoders
 /// don't read them; a file that ends before its image does is an error.
-pub fn decode(data: List<u8>) -> Decoded ! String {
+///
+/// An image of more than `max_pixels` pixels is refused as soon as its frame header is read,
+/// before any memory is taken for it, so a small file can't claim gigabytes.
+pub fn decode(data: List<u8>, max_pixels: u64 = MAX_PIXELS) -> Decoded ! String {
     let n = data.len()
     if n < 4 or data[0] != 0xFF or data[1] != 0xD8 {
         fail String("not a JPEG file")
@@ -361,6 +423,9 @@ pub fn decode(data: List<u8>) -> Decoded ! String {
             let count = usize(data[body + 5])
             if width == 0 or height == 0 {
                 fail "a JPEG can't be {width} by {height}"
+            }
+            if u64(width) * u64(height) > max_pixels {
+                fail "a {width} by {height} JPEG has more than {max_pixels} pixels"
             }
             if count != 1 and count != 3 and count != 4 {
                 fail "the JPEG has {count} components, not 1, 3 or 4"

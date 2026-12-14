@@ -29,7 +29,9 @@ fn main() {
 
 | Item | Gives |
 | --- | --- |
-| `decode(data: List<u8>) -> Decoded ! String` | The pixels of a JPEG file, or why they can't be read |
+| `decode(data: List<u8>, max_pixels: u64 = MAX_PIXELS) -> Decoded ! String` | The pixels of a JPEG file, or why they can't be read. More than `max_pixels` pixels is refused from the frame header, before any memory is taken for them |
+| `header_size(data: List<u8>) -> (usize, usize) ! String` | The width and height in the file's frame header, any kind of frame among them. The segments before it are skipped by their lengths, and nothing after it is read |
+| `MAX_PIXELS` | 178,956,970, Pillow's `MAX_IMAGE_PIXELS` doubled |
 | `encode(width, height, channels: usize, pixels: List<u8>, quality: u32 = 75, sampling: Sampling = Sampling.S420, optimize: bool = false, progressive: bool = false) -> List<u8>` | The pixels as a JPEG, baseline unless `progressive`. `channels` is 1 for gray or 3 for RGB |
 
 `Decoded` has `width`, `height`, `channels` (1 for gray, 3 for RGB) and `pixels: List<u8>`. The pixels run row by row from the top, with each pixel's channels in turn.
