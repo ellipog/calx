@@ -1,0 +1,142 @@
+// RSA public keys from a JWK's modulus and exponent (CLX-686), and those numbers back. The keys
+// OpenSSL made for crypto_rsa_keys.calx, of 2048, 3072 and 4096 bits, give their modulus and
+// exponent, which make the same key again; what isn't one key in its one form gives `none`, and
+// so does a modulus under 2048 bits or over 4096, or an exponent that's even, 1, or not below the
+// modulus. These keys are for these tests only.
+
+import std.bytes.{hex}
+import std.crypto.{RsaKey, RsaPublicKey, random_bytes}
+import std.hash.{Algorithm}
+
+const K1031: [u8; 916] = embed("rsa/k1031e3.pem")
+const K2048: [u8; 1708] = embed("rsa/k2048.pem")
+const K3072: [u8; 2455] = embed("rsa/k3072.pem")
+const K4096: [u8; 3268] = embed("rsa/k4096.pem")
+
+fn text(bytes: own List<u8>) -> String {
+    return String.from_utf8(bytes) ?? panic("UTF-8")
+}
+
+fn public(pem: String) -> RsaPublicKey {
+    let k = RsaKey.from_pem(pem) ?? panic("a test key didn't read")
+    return k.public_key()
+}
+
+fn takes(n: List<u8>, e: List<u8>) -> bool {
+    return RsaPublicKey.from_components(n, e) != none
+}
+
+fn cat(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out = a.copy()
+    out.extend(b)
+    return out
+}
+
+// A DER TLV, with a length of up to two bytes.
+fn tlv(tag: u8, content: List<u8>) -> List<u8> {
+    var out: List<u8> = [tag]
+    let n = content.len()
+    if n < 0x80 {
+        out.push(u8.wrap(n))
+    } else if n < 0x100 {
+        out.push(0x81)
+        out.push(u8.wrap(n))
+    } else {
+        out.push(0x82)
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    }
+    out.extend(content)
+    return out
+}
+
+// An X.509 RSA key whose INTEGERs hold `n` and `e` as they are, sign byte and all.
+fn spki(n: List<u8>, e: List<u8>) -> List<u8> {
+    var key = tlv(0x02, n)
+    key.extend(tlv(0x02, e))
+    var bits: List<u8> = [0]
+    bits.extend(tlv(0x30, key))
+    let algorithm: List<u8> = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00]
+    var info = tlv(0x30, algorithm)
+    info.extend(tlv(0x03, bits))
+    return tlv(0x30, info)
+}
+
+// A key's modulus and exponent make it again: the same DER, which checks what its key pair signs.
+fn again(name: str, pem: String) {
+    let k = RsaKey.from_pem(pem) ?? panic("{name} didn't read")
+    let p = k.public_key()
+    let made = RsaPublicKey.from_components(p.modulus(), p.exponent()) ?? panic("{name} from its numbers")
+    let msg = "calx signs this".to_bytes()
+    let signed = made.verify(Algorithm.Sha256, msg.copy(), k.sign(Algorithm.Sha256, msg.copy()))
+    let back = RsaPublicKey.from_der(made.der()) ?? panic("{name} read back")
+    println("{name} {made.size()} {hex(made.exponent())} {made.der() == k.public_der()} {signed} {back.modulus() == p.modulus()}")
+}
+
+fn main() {
+    again("2048", text(K2048[..]))    // out: 2048 256 010001 true true true
+    again("3072", text(K3072[..]))    // out: 3072 384 010001 true true true
+    again("4096", text(K4096[..]))    // out: 4096 512 010001 true true true
+
+    let p = public(text(K2048[..]))
+    let n = p.modulus()
+    let f4: List<u8> = [1, 0, 1]
+    // A caller that takes only 65537 compares the exponent with it.
+    let small = public(text(K1031[..]))
+    println("{p.exponent() == f4} {small.exponent() == f4} {hex(small.exponent())} {small.size()}")    // out: true false 03 129
+
+    // The modulus: odd, 2048 to 4096 bits, with no zero byte at its front.
+    var short = n.copy()
+    short[0] = short[0] & 0x7f
+    var even = n.copy()
+    even[255] = even[255] ^ 1
+    let big = public(text(K4096[..])).modulus()
+    let one: List<u8> = [1]
+    let zero: List<u8> = [0]
+    println("{takes(n.copy(), f4.copy())} {takes(small.modulus(), small.exponent())} {takes(short, f4.copy())} {takes(even, f4.copy())}")    // out: true false false false
+    println("{takes(big.copy(), f4.copy())} {takes(cat(one.copy(), big.copy()), f4.copy())} {takes(cat(zero.copy(), n.copy()), f4.copy())} {takes(List<u8>(), f4.copy())}")    // out: true false false false
+    // Any odd number of that size is taken: it's the right key only if what it checks verifies.
+    var plain: List<u8> = [0; 256]
+    plain[0] = 0x80
+    plain[255] = 1
+    println("{takes(plain, f4.copy())}")    // out: true
+
+    // The exponent: odd, from 3 to less than the modulus, with no zero byte at its front.
+    let three: List<u8> = [3]
+    let two: List<u8> = [2]
+    let even_e: List<u8> = [1, 0, 2]
+    var below = n.copy()
+    below[0] = below[0] - 1
+    println("{takes(n.copy(), three)} {takes(n.copy(), one.copy())} {takes(n.copy(), two)} {takes(n.copy(), even_e)} {takes(n.copy(), List<u8>())}")    // out: true false false false false
+    println("{takes(n.copy(), cat(zero.copy(), f4.copy()))} {takes(n.copy(), n.copy())} {takes(n.copy(), below)} {takes(n.copy(), cat(one.copy(), n.copy()))}")    // out: false false true false
+
+    // In DER, as `from_der` reads it, each number in its one form: a 0 before the modulus only
+    // because its top bit is set, none before the exponent, and neither negative.
+    let made = RsaPublicKey.from_components(n.copy(), f4.copy()) ?? panic("the 2048-bit key")
+    let n0 = cat(zero.copy(), n.copy())
+    let reads = RsaPublicKey.from_der(spki(n0.copy(), f4.copy())) != none
+    println("{spki(n0.copy(), f4.copy()) == made.der()} {reads} {RsaPublicKey.from_der(spki(n.copy(), f4.copy())) != none} {RsaPublicKey.from_der(spki(cat(zero.copy(), n0.copy()), f4.copy())) != none}")    // out: true true false false
+    let negative_e: List<u8> = [0x81, 0, 1]
+    println("{RsaPublicKey.from_der(spki(n0.copy(), cat(zero.copy(), f4.copy()))) != none} {RsaPublicKey.from_der(spki(n0.copy(), negative_e)) != none} {RsaPublicKey.from_der(spki(n0.copy(), List<u8>())) != none}")    // out: false false false
+
+    // Random numbers of every size around the bounds give a key or `none`, never a panic.
+    var tried = 0
+    for size in [0usize, 1, 2, 3, 255, 256, 257, 511, 512, 513, 600] {
+        for e_size in [0usize, 1, 3, 4, 256, 513] {
+            for _ in 0..4 {
+                var r = random_bytes(size)
+                if size > 0 {
+                    r[size - 1] = r[size - 1] | 1
+                }
+                let made_or_none = RsaPublicKey.from_components(r, random_bytes(e_size))
+                if let k = made_or_none {
+                    if k.modulus().len() != size {
+                        panic("a key of another size")
+                    }
+                }
+                tried += 1
+            }
+        }
+    }
+    println("{tried}")    // out: 264
+}
