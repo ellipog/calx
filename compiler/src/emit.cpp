@@ -711,7 +711,11 @@ public:
         }
 
         std::vector<Plan> plans(units.size());
-        std::vector<bool> plan_used(units.size(), false);
+        // One byte per unit, not `std::vector<bool>`: the planning threads below each set their
+        // unit's flag, and bits that share a word are one memory location, so one thread's write
+        // could undo another's. A unit whose flag was lost had its calls left out of `external`,
+        // and a function only it called from another file came out `static`, so the link failed.
+        std::vector<unsigned char> plan_used(units.size(), 0);
         auto build_plan = [&](Emitter& em, std::size_t uid) {
             const UnitSpec& u = units[uid];
             bool any_own_glue = false;
@@ -788,7 +792,7 @@ public:
                 if (p.defs.size() == defs && p.externs.size() == externs) break;
             }
             plans[uid] = std::move(p);
-            plan_used[uid] = true;
+            plan_used[uid] = 1;
         };
         unsigned plan_threads = units.size() >= 8 ? std::min<unsigned>(static_cast<unsigned>(units.size()), max_threads) : 1;
         if (plan_threads <= 1) {
