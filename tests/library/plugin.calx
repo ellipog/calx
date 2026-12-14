@@ -2,14 +2,55 @@
 // blessed SDK ABI glue modules (via `--allow-unsafe-module` and `calx.toml`), `--allow-unsafe`
 // opt-in, and the exported `calx_plugin_info` descriptor (`trusted_required`, `abi_version`,
 // `calx_version`, `name`, `version`, and exported symbol table), and since CLX-623 `fuel`, which
-// `--plugin` always sets, and the `bind` a host gives its runtime through.
+// `--plugin` always sets, and the `bind` a host gives its runtime through. Since CLX-662, the
+// descriptor's head is read from each library's file before it's loaded, stripped too, and is
+// what `calx_plugin_info()` gives once it is; a library without one reads as having none.
 // mode: once
 // file: main.calx
 import std.c.{CLibrary}
+import std.bytes.{find}
 import std.env.{os, script, variable}
-import std.fs.{read_text}
+import std.fs.{read, read_text}
 import std.path.{join, parent_dir}
+import std.plugin.file.{read_head, read_head_file}
 import std.process.{Command}
+
+/// The descriptor head read from the library's file, without loading it (CLX-662), from the file
+/// and from its bytes, which must agree, in the words `inspect_from_calx` starts with.
+fn head_of(path: String) -> String {
+    let from_file = match read_head_file(path.copy()) {
+        ok(h) => "abi={h.abi_version} size={h.struct_size} trusted={h.trusted_required} fuel={h.fuel}",
+        err(e) => "{e}",
+    }
+    let from_bytes = match read_head(read(path)!) {
+        ok(h) => "abi={h.abi_version} size={h.struct_size} trusted={h.trusted_required} fuel={h.fuel}",
+        err(e) => "{e}",
+    }
+    return if from_file == from_bytes { from_file } else { "{from_file}, but {from_bytes} from its bytes" }
+}
+
+/// The head read before the library is loaded, and whether it's what `calx_plugin_info()` gives
+/// once it is.
+fn head_matches(path: String) -> String {
+    let head = head_of(path.copy())
+    let info = inspect_from_calx(path)
+    return "{head} matches={info.starts_with("{head} ")}"
+}
+
+/// A copy of the library with its symbols stripped, as a release is shipped. A Windows DLL keeps
+/// its debug info in its PDB and has no symbol table to strip, so there it's the DLL as built.
+fn stripped(dir: String, path: String) -> String {
+    if os() == "windows" {
+        return head_of(join(dir, path))
+    }
+    let out = "{path}.stripped"
+    let flag = if os() == "macos" { "-x" } else { "-s" }
+    let s = run("strip", [String(flag), "-o", out.copy(), path.copy()], dir.copy())
+    if not s.is_empty() {
+        return "strip failed: {s}"
+    }
+    return head_of(join(dir, out))
+}
 
 fn run(exe: String, args: List<String>, dir: String) -> String {
     match Command.new(exe).args(args).dir(dir).output() {
@@ -145,6 +186,8 @@ fn main() {
         }
         let safe_hdr = read_text(join(dir.copy(), "out/{mode}/safe_plugin.h"))! ?? String()
         println("{mode} safe hdr: {safe_hdr.contains("CALX_PLUGIN_ABI_VERSION")} {safe_hdr.contains("calx_plugin_info(void);")}")
+        println("{mode} safe head: {head_matches(join(dir.copy(), safe_out.copy()))}")
+        println("{mode} safe stripped: {stripped(dir.copy(), safe_out.copy())}")
         println("{mode} safe calx: {inspect_from_calx(join(dir.copy(), safe_out.copy()))}")
 
         // 5b. Safe plugin with blessed SDK ABI glue via `--allow-unsafe-module sdk.abi` (trusted_required = false).
@@ -156,6 +199,7 @@ fn main() {
             println("sdk build ({mode}) failed: {b_sdk}")
             continue
         }
+        println("{mode} sdk head: {head_matches(join(dir.copy(), sdk_out.copy()))}")
         println("{mode} sdk calx: {inspect_from_calx(join(dir.copy(), sdk_out.copy()))}")
 
         // 5c. Package plugin with `calx.toml` `allow_unsafe_modules = ["glue"]` (trusted_required = false, name/version stamped).
@@ -167,6 +211,7 @@ fn main() {
             println("pkg build ({mode}) failed: {b_pkg}")
             continue
         }
+        println("{mode} pkg head: {head_matches(join(dir.copy(), pkg_out.copy()))}")
         println("{mode} pkg calx: {inspect_from_calx(join(dir.copy(), pkg_out.copy()))}")
 
         // 5d. Trusted plugin with `--allow-unsafe` (trusted_required = true).
@@ -178,7 +223,44 @@ fn main() {
             println("trusted build ({mode}) failed: {b_trusted}")
             continue
         }
+        println("{mode} trusted head: {head_matches(join(dir.copy(), trusted_out.copy()))}")
+        println("{mode} trusted stripped: {stripped(dir.copy(), trusted_out.copy())}")
         println("{mode} trusted calx: {inspect_from_calx(join(dir.copy(), trusted_out.copy()))}")
+
+        // 5f. A plugin that reads heads itself still holds one: std.plugin.file makes its magic as
+        // it runs, so it isn't in the library twice.
+        let reader_out = "out/{mode}/reader_plugin{ext}"
+        var w_reader = common.copy()
+        w_reader.extend(["reader_plugin.calx", "-o", reader_out.copy()])
+        let b_reader = run(calx.copy(), w_reader, dir.copy())
+        if not b_reader.is_empty() {
+            println("reader build ({mode}) failed: {b_reader}")
+            continue
+        }
+        println("{mode} reader head: {head_matches(join(dir.copy(), reader_out.copy()))}")
+
+        // 5g. A `--cdylib`, and a descriptor as calx wrote it before CLX-662, with no head in front,
+        // have no head to read, rather than one read wrong.
+        let cdylib_out = "out/{mode}/safe_cdylib{ext}"
+        var w_cdylib: List<String> = ["build", "--cdylib"]
+        if mode == "release" {
+            w_cdylib.push("--release")
+        }
+        w_cdylib.extend(["safe_plugin.calx", "-o", cdylib_out.copy()])
+        let b_cdylib = run(calx.copy(), w_cdylib, dir.copy())
+        if not b_cdylib.is_empty() {
+            println("cdylib build ({mode}) failed: {b_cdylib}")
+            continue
+        }
+        let old_out = "out/{mode}/old_plugin.o"
+        let b_old = run(clang.copy(), ["-c", "-O2", "old_plugin.c", "-o", old_out.copy()], dir.copy())
+        if not b_old.is_empty() {
+            println("old descriptor compile ({mode}) failed: {b_old}")
+            continue
+        }
+        let old_bytes = read(join(dir.copy(), old_out.copy()))!
+        let old_there = find(old_bytes, [1, 0, 0, 0, 64, 0, 0, 0, 1, 1]) != none
+        println("{mode} before: {head_of(join(dir.copy(), cdylib_out))}; {head_of(join(dir.copy(), old_out))} (descriptor there: {old_there})")
 
         // 5e. Run C host against safe_plugin, sdk_plugin (with host vtable callback!), and trusted_plugin.
         var cc: List<String> = ["host.c", "-I", "out/{mode}", "-o", host_exe.copy()]
@@ -197,16 +279,32 @@ fn main() {
         ], dir.copy()))
     }
     // out: debug safe hdr: true true
+    // out: debug safe head: abi=1 size=64 trusted=false fuel=true matches=true
+    // out: debug safe stripped: abi=1 size=64 trusted=false fuel=true
     // out: debug safe calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: debug sdk head: abi=1 size=64 trusted=false fuel=true matches=true
     // out: debug sdk calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: debug pkg head: abi=1 size=64 trusted=false fuel=true matches=true
     // out: debug pkg calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: debug trusted head: abi=1 size=64 trusted=true fuel=true matches=true
+    // out: debug trusted stripped: abi=1 size=64 trusted=true fuel=true
     // out: debug trusted calx: abi=1 size=64 trusted=true fuel=true bind=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: debug reader head: abi=1 size=64 trusted=false fuel=true matches=true
+    // out: debug before: no plugin descriptor head; no plugin descriptor head (descriptor there: true)
     // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
     // out: release safe hdr: true true
+    // out: release safe head: abi=1 size=64 trusted=false fuel=true matches=true
+    // out: release safe stripped: abi=1 size=64 trusted=false fuel=true
     // out: release safe calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=safe_plugin pver= syms=2:plugin_score,plugin_boom match=true
+    // out: release sdk head: abi=1 size=64 trusted=false fuel=true matches=true
     // out: release sdk calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=sdk_plugin pver= syms=2:plugin_run_vtable,plugin_double match=true
+    // out: release pkg head: abi=1 size=64 trusted=false fuel=true matches=true
     // out: release pkg calx: abi=1 size=64 trusted=false fuel=true bind=true ver_ok=true name=demo_plugin pver=1.2.3 syms=1:pkg_compute match=true
+    // out: release trusted head: abi=1 size=64 trusted=true fuel=true matches=true
+    // out: release trusted stripped: abi=1 size=64 trusted=true fuel=true
     // out: release trusted calx: abi=1 size=64 trusted=true fuel=true bind=true ver_ok=true name=trusted_plugin pver= syms=1:trusted_abs match=true
+    // out: release reader head: abi=1 size=64 trusted=false fuel=true matches=true
+    // out: release before: no plugin descriptor head; no plugin descriptor head (descriptor there: true)
     // out: C host: safe_score=42 safe_panic=-1 sdk_vtable=84 trusted_refused=1 trusted_abs=99
 }
 
@@ -227,6 +325,50 @@ fn plugin_score(x: i32) -> i32 {
 fn plugin_boom(index: usize) -> i32 {
     let items: List<i32> = [1, 2]
     return items[index]
+}
+
+// file: reader_plugin.calx
+import std.plugin.file.{HeadError, read_head}
+
+@export_c
+fn reader_kind(n: usize) -> u32 {
+    let bytes: List<u8> = [0; n]
+    return match read_head(bytes) {
+        ok(_) => 0,
+        err(HeadError.NotFound) => 1,
+        err(_) => 2,
+    }
+}
+
+// file: old_plugin.c
+// The descriptor as `calx build --plugin` wrote it before CLX-662, for a library with unsafe code.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    const char* name;
+    void* addr;
+} old_symbol;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    bool trusted_required;
+    bool fuel;
+    uint8_t reserved[6];
+    const char* calx_version;
+    const char* name;
+    const char* version;
+    size_t symbol_count;
+    const old_symbol* symbols;
+    int32_t (*bind)(const void* host);
+} old_descriptor;
+
+static const old_descriptor old_desc = {1u, (uint32_t)sizeof(old_descriptor), 1, 1, {0, 0, 0, 0, 0, 0}, "0.1.0", "old_plugin", "", 0, 0, 0};
+
+const old_descriptor* calx_plugin_info(void) {
+    return &old_desc;
 }
 
 // file: sdk/abi.calx

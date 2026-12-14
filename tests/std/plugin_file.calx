@@ -1,0 +1,230 @@
+// std.plugin.file (CLX-662): the descriptor head is read from bytes alone, and bytes that aren't
+// a plugin library's, cut short, repeated or garbled give an error, never a panic or a wrong value.
+// Random bytes with heads put in at random places are read as a plain loop over every place reads
+// them, from a list and from a file, whose 64 KiB reads a head can straddle.
+import std.bytes.{put_u32_le}
+import std.fs.{read, remove_dir_all, temp_dir, write}
+import std.plugin.file.{Head, read_head, read_head_file}
+import std.random.{Random}
+
+const MAGIC: [u8; 16] = [0x89, 0x43, 0x41, 0x4c, 0x58, 0x2d, 0x50, 0x4c, 0x55, 0x47, 0x49, 0x4e, 0x0d, 0x0a, 0x1a, 0x0a]
+
+fn head(layout: u32, abi: u32, size: u32, trusted: u8, fuel: u8) -> List<u8> {
+    var out: List<u8> = []
+    out.extend(MAGIC)
+    put_u32_le(mut out, layout)
+    put_u32_le(mut out, abi)
+    put_u32_le(mut out, size)
+    out.push(trusted)
+    out.push(fuel)
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+fn shown(h: Head) -> String {
+    return "ok layout={h.layout} abi={h.abi_version} size={h.struct_size} trusted={h.trusted_required} fuel={h.fuel} at={h.at}"
+}
+
+fn from_list(b: List<u8>) -> String {
+    return match read_head(b) {
+        ok(h) => shown(h),
+        err(e) => "{e}",
+    }
+}
+
+fn from_file(path: String) -> String {
+    return match read_head_file(path) {
+        ok(h) => shown(h),
+        err(e) => "{e}",
+    }
+}
+
+fn magic_at(b: List<u8>, i: usize) -> bool {
+    for k in 0usize..16 {
+        if b[i + k] != MAGIC[k] {
+            return false
+        }
+    }
+    return true
+}
+
+fn le(b: List<u8>, i: usize) -> u32 {
+    return u32(b[i]) | (u32(b[i + 1]) << 8) | (u32(b[i + 2]) << 16) | (u32(b[i + 3]) << 24)
+}
+
+// What the reader must give, worked out the slow way.
+fn expected(b: List<u8>) -> String {
+    var found = List<usize>()
+    if b.len() >= 16 {
+        for i in 0..=b.len() - 16 {
+            if magic_at(b, i) {
+                found.push(i)
+            }
+        }
+    }
+    if found.is_empty() {
+        return "no plugin descriptor head"
+    }
+    if found.len() > 1 {
+        return "the plugin descriptor head is there twice, at {found[0]} and {found[1]}"
+    }
+    let at = found[0]
+    let rest = b.len() - at
+    if rest < 20 {
+        return "the plugin descriptor head at {at} is cut short"
+    }
+    let layout = le(b, at + 16)
+    if layout != 1 {
+        return "unknown plugin descriptor head layout {layout}"
+    }
+    if rest < 32 {
+        return "the plugin descriptor head at {at} is cut short"
+    }
+    if b[at + 28] > 1 or b[at + 29] > 1 {
+        return "the plugin descriptor head at {at} has a flag that isn't 0 or 1"
+    }
+    return "ok layout=1 abi={le(b, at + 20)} size={le(b, at + 24)} trusted={b[at + 28] == 1} fuel={b[at + 29] == 1} at={at}"
+}
+
+// Random bytes, with up to two heads put in, some with a layout or flags a reader must refuse,
+// some running past the end.
+fn case(r: mut Random, max: usize) -> List<u8> {
+    let len = r.index(max)
+    var b = r.bytes(len)
+    let n = r.index(3)
+    for _ in 0..n {
+        let layout: u32 = if r.chance(0.8) { 1 } else { u32.wrap(r.below(4)) }
+        let t = if r.chance(0.9) { u8.wrap(r.below(2)) } else { u8.wrap(r.below(256)) }
+        let f = if r.chance(0.9) { u8.wrap(r.below(2)) } else { u8.wrap(r.below(256)) }
+        let h = head(layout, r.next_u32(), r.next_u32(), t, f)
+        let at = r.index(b.len() + 1)
+        for k in 0..h.len() {
+            if at + k < b.len() {
+                b[at + k] = h[k]
+            } else {
+                b.push(h[k])
+            }
+        }
+        if r.chance(0.3) {
+            b.truncate(at + r.index(h.len()))
+        }
+    }
+    return b
+}
+
+fn kind(s: String) -> usize {
+    if s.starts_with("ok") {
+        return 0
+    }
+    if s.starts_with("no ") {
+        return 1
+    }
+    if s.contains("twice") {
+        return 2
+    }
+    if s.contains("cut short") {
+        return 3
+    }
+    if s.starts_with("unknown") {
+        return 4
+    }
+    return 5
+}
+
+fn main() {
+    // Each error, and the head read.
+    println(from_list([]))    // out: no plugin descriptor head
+    println(from_list([1, 2, 3]))    // out: no plugin descriptor head
+    var one: List<u8> = [7; 40]
+    one.extend(head(1, 1, 64, 0, 1))
+    println(from_list(one))    // out: ok layout=1 abi=1 size=64 trusted=false fuel=true at=40
+    println(from_list(head(1, 1, 64, 1, 1)))    // out: ok layout=1 abi=1 size=64 trusted=true fuel=true at=0
+    var two = head(1, 1, 64, 0, 1)
+    two.extend([0; 5])
+    two.extend(head(1, 1, 64, 1, 1))
+    println(from_list(two))    // out: the plugin descriptor head is there twice, at 0 and 37
+    println(from_list(head(2, 1, 64, 0, 1)))    // out: unknown plugin descriptor head layout 2
+    println(from_list(head(1, 1, 64, 2, 1)))    // out: the plugin descriptor head at 0 has a flag that isn't 0 or 1
+    println(from_list(head(1, 1, 64, 0, 255)))    // out: the plugin descriptor head at 0 has a flag that isn't 0 or 1
+    // A newer layout is refused before its length is known, so one cut short says what it is.
+    println(from_list(head(2, 1, 64, 0, 1)[..20]))    // out: unknown plugin descriptor head layout 2
+    // Big-endian or swapped fields read as written, little-endian.
+    println(from_list(head(1, 0x01000000, 0x40000000, 0, 1)))    // out: ok layout=1 abi=16777216 size=1073741824 trusted=false fuel=true at=0
+
+    // Every length a head can be cut to.
+    let whole = head(1, 1, 64, 0, 1)
+    var last = String()
+    for n in 0usize..=32 {
+        let s = from_list(whole[..n])
+        if s != last {
+            println("{n}: {s}")
+            last = s
+        }
+    }
+    // out: 0: no plugin descriptor head
+    // out: 16: the plugin descriptor head at 0 is cut short
+    // out: 32: ok layout=1 abi=1 size=64 trusted=false fuel=true at=0
+
+    // Random bytes, from a list, against the slow way.
+    var r = Random.new(662)
+    var seen: List<usize> = [0; 6]
+    var wrong: usize = 0
+    for _ in 0..20000 {
+        let b = case(mut r, 200)
+        let want = expected(b)
+        let got = from_list(b)
+        if got != want {
+            if wrong < 5 {
+                println("{b.len()} bytes: {got}, not {want}")
+            }
+            wrong += 1
+        }
+        seen[kind(want)] += 1
+    }
+    println("list: {wrong} wrong, every kind seen: {seen.all(|n| n > 0)}")    // out: list: 0 wrong, every kind seen: true
+
+    // From files, with heads near each place a 64 KiB read ends, and random ones.
+    let dir = temp_dir()!
+    let path = "{dir}/lib.bin"
+    var straddled: usize = 0
+    for at in 65496usize..65544 {
+        var b: List<u8> = [0; 140000]
+        let h = head(1, 1, 64, 1, 0)
+        for k in 0usize..32 {
+            b[at + k] = h[k]
+        }
+        write(path.copy(), b.copy())!
+        let got = from_file(path.copy())
+        if got == expected(b) and got.ends_with("at={at}") {
+            straddled += 1
+        }
+    }
+    println("straddled: {straddled} of 48")    // out: straddled: 48 of 48
+    var twice: List<u8> = [0; 200000]
+    for (at, h) in [(10usize, head(1, 1, 64, 0, 1)), (131060usize, head(1, 1, 64, 1, 1))] {
+        for k in 0usize..32 {
+            twice[at + k] = h[k]
+        }
+    }
+    write(path.copy(), twice)!
+    println(from_file(path.copy()))    // out: the plugin descriptor head is there twice, at 10 and 131060
+    var files_wrong: usize = 0
+    for i in 0..60 {
+        let b = case(mut r, if i % 2 == 0 { 300 } else { 200000 })
+        write(path.copy(), b.copy())!
+        let file_got = from_file(path.copy())
+        let list_got = from_list(read(path.copy())!)
+        if file_got != expected(b) or list_got != file_got {
+            files_wrong += 1
+        }
+    }
+    println("files: {files_wrong} wrong")    // out: files: 0 wrong
+    write(path.copy(), [])!
+    println(from_file(path.copy()))    // out: no plugin descriptor head
+    match read_head_file("{dir}/missing.so") {
+        ok(_) => println("read a missing file"),
+        err(e) => println("{"{e}".ends_with("missing.so: not found")}"),    // out: true
+    }
+    remove_dir_all(dir)!
+}

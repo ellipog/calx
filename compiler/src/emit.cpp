@@ -9393,11 +9393,30 @@ CFile emit_plugin_info_file(const Program& program, const EmitOptions& options) 
         }
         s += "};\n";
     }
-    s += "\nstatic const cx_plugin_descriptor cx_plugin_desc = {\n"
+    // CLX-662: the descriptor is the second half of one object whose first 32 bytes are its head,
+    // as a tool reads it from the file without loading the library: a fixed 16-byte magic, then
+    // the head's layout (1), abi_version, struct_size, trusted_required and fuel, little-endian
+    // on every target, spelled out a byte at a time here. One object, whose address
+    // `calx_plugin_info` gives away, so no linker or LTO can drop or split the head from it.
+    // std.plugin.file reads it, and embedding.md documents it.
+    const std::string trusted = program.uses_unsafe ? "1" : "0";
+    const std::string fuel = options.fuel ? "1" : "0";
+    s += "\ntypedef struct {\n"
+         "    cx_u8 head[32];\n"
+         "    cx_plugin_descriptor desc;\n"
+         "} cx_plugin_object;\n\n"
+         "#define CX_PLUGIN_SIZE_BYTE(n) (cx_u8)((sizeof(cx_plugin_descriptor) >> (n)) & 0xffu)\n\n"
+         "__attribute__((used)) static const cx_plugin_object cx_plugin_desc = {\n"
+         "    {0x89, 0x43, 0x41, 0x4c, 0x58, 0x2d, 0x50, 0x4c, 0x55, 0x47, 0x49, 0x4e, 0x0d, 0x0a, 0x1a, 0x0a,\n"
+         "     1, 0, 0, 0,\n"
+         "     1, 0, 0, 0,\n"
+         "     CX_PLUGIN_SIZE_BYTE(0), CX_PLUGIN_SIZE_BYTE(8), CX_PLUGIN_SIZE_BYTE(16), CX_PLUGIN_SIZE_BYTE(24),\n"
+         "     " + trusted + ", " + fuel + ", 0, 0},\n"
+         "    {\n"
          "    1u,\n"
          "    (cx_u32)sizeof(cx_plugin_descriptor),\n"
-         "    " + std::string(program.uses_unsafe ? "1" : "0") + ",\n"
-         "    " + std::string(options.fuel ? "1" : "0") + ",\n"
+         "    " + trusted + ",\n"
+         "    " + fuel + ",\n"
          "    {0, 0, 0, 0, 0, 0},\n"
          "    " + c_quote(options.calx_version) + ",\n"
          "    " + c_quote(options.plugin_name) + ",\n"
@@ -9405,9 +9424,10 @@ CFile emit_plugin_info_file(const Program& program, const EmitOptions& options) 
          "    " + std::to_string(program.c_exports.size()) + "u,\n"
          "    " + (program.c_exports.empty() ? std::string("0") : std::string("cx_plugin_syms")) + ",\n"
          "    cx_plugin_take_host\n"
+         "    }\n"
          "};\n\n"
          "CX_EXPORT_C const cx_plugin_descriptor* calx_plugin_info(void) {\n"
-         "    return &cx_plugin_desc;\n"
+         "    return &cx_plugin_desc.desc;\n"
          "}\n";
     return CFile{"__cx_plugin.c", std::move(s)};
 }
