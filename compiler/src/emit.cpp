@@ -9357,6 +9357,10 @@ std::string c_quote(std::string_view text) {
     return s + "\"";
 }
 
+// The plugin ABI's version: the descriptor's `abi_version`, the head in front of it, which
+// std.plugin.file reads (CLX-662), and the generated header's CALX_PLUGIN_ABI_VERSION.
+constexpr unsigned kPluginAbiVersion = 1;
+
 // CLX-620: standalone C-ABI plugin metadata descriptor exported as `calx_plugin_info`.
 // Safe to inspect before calling `calx_init()` so a host can verify `abi_version` and
 // `trusted_required` before initializing the plugin runtime. CLX-623 added `fuel`, in what was
@@ -9401,6 +9405,11 @@ CFile emit_plugin_info_file(const Program& program, const EmitOptions& options) 
     // std.plugin.file reads it, and embedding.md documents it.
     const std::string trusted = program.uses_unsafe ? "1" : "0";
     const std::string fuel = options.fuel ? "1" : "0";
+    const std::string abi = std::to_string(kPluginAbiVersion);
+    std::string abi_bytes;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        abi_bytes += (shift ? ", " : "") + std::to_string((kPluginAbiVersion >> shift) & 0xffu);
+    }
     s += "\ntypedef struct {\n"
          "    cx_u8 head[32];\n"
          "    cx_plugin_descriptor desc;\n"
@@ -9409,11 +9418,11 @@ CFile emit_plugin_info_file(const Program& program, const EmitOptions& options) 
          "__attribute__((used)) static const cx_plugin_object cx_plugin_desc = {\n"
          "    {0x89, 0x43, 0x41, 0x4c, 0x58, 0x2d, 0x50, 0x4c, 0x55, 0x47, 0x49, 0x4e, 0x0d, 0x0a, 0x1a, 0x0a,\n"
          "     1, 0, 0, 0,\n"
-         "     1, 0, 0, 0,\n"
+         "     " + abi_bytes + ",\n"
          "     CX_PLUGIN_SIZE_BYTE(0), CX_PLUGIN_SIZE_BYTE(8), CX_PLUGIN_SIZE_BYTE(16), CX_PLUGIN_SIZE_BYTE(24),\n"
          "     " + trusted + ", " + fuel + ", 0, 0},\n"
          "    {\n"
-         "    1u,\n"
+         "    " + abi + "u,\n"
          "    (cx_u32)sizeof(cx_plugin_descriptor),\n"
          "    " + trusted + ",\n"
          "    " + fuel + ",\n"
@@ -9556,7 +9565,7 @@ std::string c_header(const Program& program, const Names& names, const std::stri
         "#ifndef " + guard + "\n#define " + guard + "\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"
         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
     if (kind == CHeaderKind::plugin) {
-        s += "#define CALX_PLUGIN_ABI_VERSION 1u\n"
+        s += "#define CALX_PLUGIN_ABI_VERSION " + std::to_string(kPluginAbiVersion) + "u\n"
              "#define CALX_HOST_ABI_VERSION 1u\n\n"
              "/* One C-ABI symbol exported by the plugin. */\n"
              "typedef struct calx_plugin_symbol {\n"
