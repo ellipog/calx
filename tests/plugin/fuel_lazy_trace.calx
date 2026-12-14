@@ -11,6 +11,7 @@ import std.json.{parse as parse_json}
 import std.panic.{isolate}
 import std.plugin.{Heap, Stop, bind}
 import std.regex.{Regex}
+import std.thread.{Task}
 import std.toml.{parse as parse_toml}
 import std.yaml.{parse as parse_yaml}
 import std.zip.{Writer as ZipWriter}
@@ -111,6 +112,22 @@ fn run_d3_plug(h1: Heap, h2: Heap, h3: Heap, f: extern "C" fn(i64) -> i64) -> bo
     }
 }
 
+struct HoldSpinTask {
+    f: extern "C" fn(i64) -> i64
+    ready: Sender<i32>
+}
+
+impl Task for HoldSpinTask {
+    fn run(own self) {
+        let f = self.f
+        var ready = self.ready
+        let hw = Heap.new(limit: 4 * 1024 * 1024)
+        ready.send(1)
+        let ok_w = hw.run(|| call_p(f, 15000000), fuel: 500000000)!
+        assert(ok_w == 1)
+    }
+}
+
 fn host_call_for_trace(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
     return call_p(f, n)
 }
@@ -128,6 +145,9 @@ fn main() {
     let p_spin = unsafe { lib.symbol("plug_spin").to_fn<extern "C" fn(i64) -> i64>() }
     let p_d3 = unsafe { lib.symbol("plug_depth3").to_fn<extern "C" fn(i64) -> i64>() }
     let p_boom = unsafe { lib.symbol("plug_boom").to_fn<extern "C" fn(i64) -> i64>() }
+    let p_hold_panic = unsafe { lib.symbol("plug_hold_then_panic").to_fn<extern "C" fn(i64) -> i64>() }
+    let p_hold_spin = unsafe { lib.symbol("plug_hold_read_spin").to_fn<extern "C" fn(i64) -> i64>() }
+    let p_walk = unsafe { lib.symbol("plug_walk_traces").to_fn<extern "C" fn(i64) -> i64>() }
     unsafe {
         bind(lib)!
         init_fn()
@@ -194,6 +214,48 @@ fn main() {
         _ => panic("expected plugin panic"),
     }
 
+    // Plugin lent-heap trace cleanup (Repro A): catching an inner panic inside a lent host heap
+    // and then panicking out must unlink the plugin's trace node before the host resets/refills h1.
+    for round in 0..2 {
+        match h1.run(|| call_p(p_hold_panic, i64(round)), fuel: 200000) {
+            err(Stop.Panicked(p)) => assert(p.message.contains("outer")),
+            _ => panic("expected outer panic from plug_hold_then_panic"),
+        }
+        for _ in 0..2 {
+            _ = h1.run(|| {
+                var filler: List<String> = []
+                for i in 0..2000 {
+                    filler.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-{i}")
+                }
+                filler.len()
+            })!
+        }
+    }
+    // Calling a panicking plugin or walking plugin traces outside any heap after lent-heap
+    // resets must not walk stale nodes left in h1.
+    assert(call_p(p_walk, 1) == 1)
+    match isolate(|| call_p(p_boom, 4)) {
+        err(p) => assert(p.message.contains("boom 4")),
+        ok(_) => panic("expected boom outside heap"),
+    }
+
+    // Concurrent plugin lent-heap purge isolation (Repro B): another thread panicking outside or
+    // inside its own lent heap must never free this thread's live trace_raw text_buf.
+    var ready_rx = Receiver<i32>()
+    let worker = unsafe { Thread.spawn(HoldSpinTask { f: p_hold_spin, ready: ready_rx.sender() }) }
+    _ = ready_rx.wait()
+    for i in 0..40 {
+        match isolate(|| call_p(p_boom, i64(i))) {
+            err(p) => assert(p.message.contains("boom")),
+            ok(_) => panic("expected boom"),
+        }
+        match h1.run(|| call_p(p_hold_panic, i64(i)), fuel: 200000) {
+            err(Stop.Panicked(p)) => assert(p.message.contains("outer")),
+            _ => panic("expected outer panic"),
+        }
+    }
+    worker.join()
+
     // Unloading a plugin symbolizes any live unread Panic with frames in it before the library
     // closes, while leaving unrelated Panics lazy, so reloading another plugin at the same address
     // cannot lose or misattribute frames.
@@ -245,6 +307,58 @@ fn host_unrelated_boom() {
 }
 
 // file: plug.calx
+import std.panic.{isolate}
+import std.plugin.{Heap}
+
+fn plug_inner_boom(n: i64) {
+    panic("inner {n}")
+}
+
+@export_c(on_panic: -1)
+pub fn plug_walk_traces(n: i64) -> i64 {
+    let h = Heap.new(limit: 1024 * 1024)
+    _ = h.run(|| {
+        let p = match isolate(|| plug_inner_boom(n)) {
+            err(p) => p,
+            ok => panic("expected inner"),
+        }
+        p.message.len()
+    })!
+    return 1
+}
+
+@export_c(on_panic: -1)
+pub fn plug_hold_then_panic(n: i64) -> i64 {
+    let p = match isolate(|| plug_inner_boom(n)) {
+        err(p) => p,
+        ok => panic("expected inner"),
+    }
+    if p.message.len() > 0 {
+        panic("outer {n}")
+    }
+    return 0
+}
+
+@export_c(on_panic: -1)
+pub fn plug_hold_read_spin(iters: i64) -> i64 {
+    let p = match isolate(|| plug_inner_boom(77)) {
+        err(p) => p,
+        ok => panic("expected inner"),
+    }
+    let t1 = p.trace.copy()
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < iters {
+        s = s + (i & 3)
+        i += 1
+    }
+    let t2 = p.trace.copy()
+    if t1 != t2 or not t2.contains("plug_inner_boom") or s < 0 {
+        return 0
+    }
+    return 1
+}
+
 @export_c(on_panic: -1)
 pub fn plug_spin(limit: i64) -> i64 {
     var s: i64 = 0

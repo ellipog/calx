@@ -5076,6 +5076,11 @@ struct sym_frame {
 };
 static _Thread_local sym_frame* sym_top;
 static void trace_raw_unwind_to(sym_frame* target);
+#ifdef CX_PLUGIN
+static cx_u64 trace_host_gen_seq;
+static _Thread_local cx_u64 trace_host_gen;
+static void cx_panic_trace_purge_host_gen(cx_u64 gen);
+#endif
 
 /* The thread's runtime state saved at a catch point or bound plugin call, and put back when a
  * panic jumps back to it or unwinds past it. */
@@ -5927,7 +5932,7 @@ static cx_bool host_take_panic_frames(const host_panic* p, const host_trace_segm
         if (!segments[i].frames || !segments[i].count) continue;
         cx_u32 cnt = segments[i].count < TRACE_SEG_MAX ? segments[i].count : TRACE_SEG_MAX;
         int mode = segments[i].mode;
-        if (mode < 0 || mode > 2) continue;
+        if (mode < 0 || mode > 3) continue;
         int ending = segments[i].ending < 0 ? 0 : segments[i].ending;
         cap_add_frames(panic_cap, segments[i].frames, cnt, mode, ending);
     }
@@ -5997,6 +6002,9 @@ typedef struct {
     panic_capture* plug_forward;
     int plug_out_of_fuel;
     int in_host_heap;
+    int entered_host_heap;
+    cx_u64 saved_host_gen;
+    cx_u64 call_host_gen;
 } plug_rec;
 
 static _Thread_local plug_rec plug_saved[PLUG_SAVED_MAX];
@@ -6005,10 +6013,9 @@ static _Thread_local cx_u32 plug_saved_depth;
 static void plug_abandon(void) {
     if (!plug_saved_depth) return;
     plug_rec r = plug_saved[--plug_saved_depth];
-    if (!r.in_host_heap) {
-        cx_panic_trace_purge_heap(CX_PH_HOST);
-        __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
-    }
+    if (r.entered_host_heap) cx_panic_trace_purge_host_gen(r.call_host_gen);
+    trace_host_gen = r.saved_host_gen;
+    if (!r.in_host_heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
     if (panic_cap && panic_cap != r.panic_cap) cap_free(panic_cap);
     panic_cap = r.panic_cap;
     if (plug_forward && plug_forward != r.plug_forward) cap_free(plug_forward);
@@ -6080,6 +6087,9 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     if (host->struct_size >= offsetof(host_table, scope) + sizeof(host->scope) && host->scope)
         host->scope(&fuel_reserved, &fuel_given);
     if (hc.stack_floor > cx_stack_floor) cx_stack_floor = hc.stack_floor;
+    saved.saved_host_gen = trace_host_gen;
+    saved.entered_host_heap = 0;
+    saved.call_host_gen = 0;
     int can_heap = host->heap_alloc && host->heap_free && host->heap_realloc;
     if (hc.heap && can_heap) {
         if (hc.heap_span != __atomic_load_n(&cx_host_span, __ATOMIC_RELAXED) ||
@@ -6094,6 +6104,9 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
         }
         cx_host_limit = hc.heap_limit;
         cx_ph_cur = CX_PH_HOST;
+        saved.entered_host_heap = 1;
+        saved.call_host_gen = __atomic_add_fetch(&trace_host_gen_seq, 1, __ATOMIC_RELAXED);
+        trace_host_gen = saved.call_host_gen;
     }
     saved.in_host_heap = cx_ph_cur != NULL;
     if (tracked) plug_saved[plug_saved_depth++] = saved;
@@ -6109,6 +6122,8 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     fuel_reserved = saved.state.fuel_reserved;
     cx_stack_floor = saved.state.stack_floor;
     cx_ph_cur = saved.state.heap;
+    trace_host_gen = saved.saved_host_gen;
+    if (saved.entered_host_heap) cx_panic_trace_purge_host_gen(saved.call_host_gen);
     cx_host_limit = saved.host_limit;
     cx_ph_owner = saved.heap_owner;
     lib_my_run = run_was;
@@ -6151,7 +6166,6 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
         taken = host->take_panic(&p);
     }
     if (taken) {
-        if (!saved.in_host_heap) cx_panic_trace_purge_heap(CX_PH_HOST);
         cap_free(c);
         host->raise();
         return 0;
@@ -6193,6 +6207,7 @@ struct trace_raw {
     cx_u32 refs;
     cx_u32 state; /* 0 = raw, 1 = symbolizing, 2 = ready */
     void* heap;   /* cx_ph_cur when allocated, or NULL */
+    cx_u64 host_gen; /* per-activation token when heap == CX_PH_HOST, else 0 */
     cx_u32 seg_count;
     cx_usize alloc_size;
     cx_String text;
@@ -6259,6 +6274,11 @@ static trace_raw* trace_raw_alloc(const trace_seg* segs, cx_u32 seg_count) {
     r->refs = 1;
     r->state = 0;
     r->heap = cx_ph_cur;
+#ifdef CX_PLUGIN
+    r->host_gen = cx_ph_cur == CX_PH_HOST ? trace_host_gen : 0;
+#else
+    r->host_gen = 0;
+#endif
     r->seg_count = seg_count;
     r->alloc_size = bytes;
     r->text = (cx_String){0};
@@ -6285,6 +6305,11 @@ static trace_raw* trace_raw_alloc_ready(const cx_String* text) {
     r->refs = 1;
     r->state = 2;
     r->heap = cx_ph_cur;
+#ifdef CX_PLUGIN
+    r->host_gen = cx_ph_cur == CX_PH_HOST ? trace_host_gen : 0;
+#else
+    r->host_gen = 0;
+#endif
     r->seg_count = 0;
     r->alloc_size = sizeof(trace_raw);
     r->text = (cx_String){0};
@@ -6383,6 +6408,28 @@ void cx_panic_trace_purge_heap(void* heap) {
     trace_raw_unlock();
 }
 
+#ifdef CX_PLUGIN
+static void cx_panic_trace_purge_host_gen(cx_u64 gen) {
+    if (!gen || !__atomic_load_n(&trace_raw_live, __ATOMIC_ACQUIRE)) return;
+    trace_raw_lock();
+    trace_raw* r = trace_raw_head;
+    while (r) {
+        trace_raw* next = r->next;
+        if (r->heap == CX_PH_HOST && r->host_gen == gen) {
+            trace_raw_unlink_locked(r);
+            if (r->text_buf) {
+                free(r->text_buf);
+                r->text_buf = 0;
+                r->text = (cx_String){0};
+                __atomic_store_n(&r->state, 0, __ATOMIC_RELEASE);
+            }
+        }
+        r = next;
+    }
+    trace_raw_unlock();
+}
+#endif
+
 cx_u64 cx_panic_caught_trace(void) {
     panic_capture* c = catch_caught;
     if (!c || !c->seg_count) return 0;
@@ -6413,7 +6460,11 @@ cx_String* cx_panic_trace_mut(cx_String* trace, cx_u64* raw) {
 cx_u64 cx_panic_trace_retain(cx_u64 raw) {
     if (!raw) return 0;
     trace_raw* r = (trace_raw*)(uintptr_t)raw;
-    if (r->heap != cx_ph_cur) {
+    int cross_heap = r->heap != cx_ph_cur;
+#ifdef CX_PLUGIN
+    if (!cross_heap && cx_ph_cur == CX_PH_HOST && r->host_gen != trace_host_gen) cross_heap = 1;
+#endif
+    if (cross_heap) {
         if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 2) {
             return (cx_u64)(uintptr_t)trace_raw_alloc_ready(&r->text);
         }

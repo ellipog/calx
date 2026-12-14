@@ -55,11 +55,22 @@ fn copy_then_drop_original(tag: i32, materialize_first: bool) -> Panic {
 }
 
 fn churn_allocs() {
-    var junk: List<String> = []
-    for i in 0..64 {
-        junk.push("churn-slot-overwrite-{i}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    // Cover every small allocator / malloc size class a trace_raw can occupy (96..1536 bytes)
+    // and fill each with 0x55 so any use-after-free corrupts refs/state/segs deterministically.
+    var blocks: List<List<u8>> = []
+    var sz: usize = 96
+    while sz <= 1536 {
+        for _ in 0..4 {
+            var b: List<u8> = []
+            b.reserve(sz)
+            for _ in 0usize..sz {
+                b.push(85u8)
+            }
+            blocks.push(b)
+        }
+        sz += 16
     }
-    assert(junk.len() == 64)
+    assert(blocks.len() > 0)
 }
 
 fn trace_lines_from(text: String) -> List<String> {
@@ -185,13 +196,21 @@ fn main() {
         assert(lazy_frames[i] == eager_frames[i])
     }
 
-    // Returning a caught `Panic` out of a plugin `Heap.run` deep-copies its raw frames safely.
+    // Returning a caught `Panic` out of a plugin `Heap.run` deep-copies its raw frames safely,
+    // surviving refilling and dropping (unmapping) the source heap (catches missing cross-heap copy).
     let s7 = sym_count()
-    let h = Heap.new(limit: 1024 * 1024)
-    let out = h.run(|| match isolate(|| fail_here(8)) {
-        err(p) => p,
-        ok => panic("expected inner panic"),
-    })!
+    let out = {
+        let h = Heap.new(limit: 1024 * 1024)
+        let caught = h.run(|| match isolate(|| fail_here(8)) {
+            err(p) => p,
+            ok => panic("expected inner panic"),
+        })!
+        _ = h.run(|| {
+            churn_allocs()
+            true
+        })!
+        caught
+    }
     assert(sym_count() == s7)
     assert(out.message == "fail 8")
     assert(out.trace.contains("fail_here"))
@@ -241,7 +260,8 @@ fn main() {
     }
     assert(user_text.trace == "\tat custom.fn(custom.calx:1)\n")
 
-    // Copy survives dropping the original (catches missing refcount bump even without ASan).
+    // Copy survives dropping the original (catches missing refcount bump even without ASan,
+    // both on the main allocator and on a plugin Heap's deterministic LIFO slab free list).
     let s8 = sym_count()
     let survived_raw = copy_then_drop_original(30, false)
     assert(sym_count() == s8)
@@ -252,6 +272,20 @@ fn main() {
     let survived_ready = copy_then_drop_original(31, true)
     churn_allocs()
     assert(survived_ready.trace.contains("fail_here"))
+
+    let h_ref = Heap.new(limit: 4 * 1024 * 1024)
+    assert(h_ref.run(|| {
+        let before = sym_count()
+        let q = copy_then_drop_original(32, false)
+        assert(sym_count() == before)
+        churn_allocs()
+        assert(q.trace.contains("fail_here"))
+        assert(sym_count() == before + 1)
+        let q2 = copy_then_drop_original(33, true)
+        churn_allocs()
+        assert(q2.trace.contains("fail_here"))
+        true
+    })!)
 
     // Blocker 1 repro: trace first read inside a nested heap `h2` must not live in `h2`
     // (dropping or overwriting `h2` must not corrupt or crash reads back in `h1`).
@@ -326,23 +360,37 @@ fn main() {
     })!
     assert(full_ok)
 
-    // Purging a heap that resets/panics with live materialized and unmaterialized Panics must be clean.
-    match h1.run(|| {
-        let a = match isolate(|| fail_here(40)) {
-            err(p) => p,
-            ok => panic("expected"),
+    // Purging a heap that resets/panics with live materialized and unmaterialized Panics must
+    // unlink them from the global trace list so refilling h1 and walking the list never crashes.
+    for _ in 0..3 {
+        match h1.run(|| {
+            let a = match isolate(|| fail_here(40)) {
+                err(p) => p,
+                ok => panic("expected"),
+            }
+            let b = match isolate(|| fail_here(41)) {
+                err(p) => p,
+                ok => panic("expected"),
+            }
+            assert(b.trace.contains("fail_here"))
+            assert(a.message == "fail 40")
+            panic("abort h1 without dropping a or b")
+        }) {
+            err(Stop.Panicked(p)) => assert(p.message == "abort h1 without dropping a or b"),
+            _ => panic("expected h1 abort"),
         }
-        let b = match isolate(|| fail_here(41)) {
-            err(p) => p,
-            ok => panic("expected"),
-        }
-        assert(b.trace.contains("fail_here"))
-        assert(a.message == "fail 40")
-        panic("abort h1 without dropping a or b")
-    }) {
-        err(Stop.Panicked(p)) => assert(p.message == "abort h1 without dropping a or b"),
-        _ => panic("expected h1 abort"),
+        _ = h1.run(|| {
+            churn_allocs()
+            true
+        })!
     }
+    // Trigger a global trace list walk via another heap's reset/release while a live Panic exists.
+    let kept_live = catch_same_site(42)
+    {
+        let h_walk = Heap.new(limit: 1024 * 1024)
+        assert(h_walk.run(|| true)!)
+    }
+    assert(kept_live.trace.contains("fail_here"))
 
     println("ok")
     // out: ok
