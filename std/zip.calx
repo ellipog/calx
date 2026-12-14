@@ -303,6 +303,11 @@ impl Zip {
         return self.by_name.get(name)
     }
 
+    /// The bytes it was opened or walked from, unchanged and not copied. The archive is gone after.
+    pub fn into_bytes(own self) -> List<u8> {
+        return self.bytes
+    }
+
     /// What file `i` holds, or why it can't be read.
     pub fn read(self, i: usize) -> List<u8> ! String {
         let header = self.files[i].offset
