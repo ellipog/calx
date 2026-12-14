@@ -65,6 +65,25 @@ impl Ip {
         }
     }
 
+    /// Whether it's public: in none of IANA's special-purpose ranges, so not loopback, private,
+    /// link-local, carrier-grade NAT, documentation, multicast or reserved, as a server's request
+    /// to an address its users gave it must be (CLX-694). std.http's `public_only` connects only
+    /// to these. Not public:
+    ///
+    /// - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`,
+    ///   `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`,
+    ///   `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4` and `240.0.0.0/4`.
+    /// - IPv6: `::`, `::1`, `64:ff9b:1::/48`, `100::/64`, `2001::/23`, `2001:db8::/32`,
+    ///   `fc00::/7`, `fe80::/10`, `fec0::/10` and `ff00::/8`. An address that holds an IPv4 one,
+    ///   mapped (`::ffff:0:0/96`), NAT64's (`64:ff9b::/96`) or 6to4's (`2002::/16`), is judged by
+    ///   that address.
+    pub fn is_public(self) -> bool {
+        return match self {
+            Ip.V4(b) => public_v4(b[0], b[1], b[2], b[3]),
+            Ip.V6(b, _) => public_v6(b),
+        }
+    }
+
     /// The address as RFC 5952 writes it: `127.0.0.1`, `::1`, `2001:db8::8:800:200c:417a`,
     /// `::ffff:192.0.2.1` for an IPv4-mapped address, and `fe80::1%3` with a scope.
     pub fn to_string(self) -> String {
@@ -79,6 +98,69 @@ impl Ip {
             },
         }
     }
+}
+
+// The IPv4 ranges that aren't public, as `Ip.is_public` lists them: each network and its prefix's
+// length. The runtime's `public_v4` in calx_http.c has the same, for std.http's `public_only`.
+const NOT_PUBLIC_V4: [u32; 15] = [0x00000000, 0x0A000000, 0x64400000, 0x7F000000, 0xA9FE0000, 0xAC100000, 0xC0000000, 0xC0000200, 0xC0586300, 0xC0A80000, 0xC6120000, 0xC6336400, 0xCB007100, 0xE0000000, 0xF0000000]
+const NOT_PUBLIC_V4_BITS: [u32; 15] = [8, 8, 10, 8, 16, 12, 24, 24, 24, 16, 15, 24, 24, 4, 4]
+
+// Whether the IPv4 address `a.b.c.d` is public.
+fn public_v4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    let x = (u32(a) << 24) | (u32(b) << 16) | (u32(c) << 8) | u32(d)
+    let all: u32 = 0xFFFFFFFF
+    let count: usize = 15
+    for i in 0..count {
+        let mask = all << (32 - NOT_PUBLIC_V4_BITS[i])
+        if (x & mask) == NOT_PUBLIC_V4[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether bytes `from` to `to` of the address are all 0.
+fn zeros(b: [u8; 16], from: usize, to: usize) -> bool {
+    for i in from..to {
+        if b[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether the IPv6 address is public. One that holds an IPv4 address is judged by that address.
+fn public_v6(b: [u8; 16]) -> bool {
+    if zeros(b, 0, 10) and b[10] == 0xFF and b[11] == 0xFF {
+        // ::ffff:0:0/96, mapped
+        return public_v4(b[12], b[13], b[14], b[15])
+    }
+    if zeros(b, 0, 15) and b[15] <= 1 {
+        // :: and ::1
+        return false
+    }
+    if b[0] == 0 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B {
+        if zeros(b, 4, 12) {
+            // 64:ff9b::/96, NAT64
+            return public_v4(b[12], b[13], b[14], b[15])
+        }
+        // 64:ff9b:1::/48, local NAT64
+        return not (b[4] == 0 and b[5] == 1)
+    }
+    if b[0] == 0x01 and zeros(b, 1, 8) {
+        // 100::/64, discard
+        return false
+    }
+    if b[0] == 0x20 and b[1] == 0x01 {
+        // 2001::/23, IETF protocols, and 2001:db8::/32, documentation
+        return not ((b[2] & 0xFE) == 0 or (b[2] == 0x0D and b[3] == 0xB8))
+    }
+    if b[0] == 0x20 and b[1] == 0x02 {
+        // 2002::/16, 6to4
+        return public_v4(b[2], b[3], b[4], b[5])
+    }
+    // fc00::/7 unique local, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
+    return not ((b[0] & 0xFE) == 0xFC or (b[0] == 0xFE and (b[1] & 0x80) == 0x80) or b[0] == 0xFF)
 }
 
 // An IPv6 address's text, without its scope: each 16-bit group in lowercase hex without leading

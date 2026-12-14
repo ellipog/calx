@@ -103,6 +103,7 @@ fn main() {
 | `Ip.parse(text: String) -> Ip?` | The address `text` writes, as Python's `ipaddress.ip_address` reads it: `192.168.1.20`, `::1`, `fe80::1%3`. `none` for anything else, a host name too |
 | `ip.to_string() -> String` | The address as RFC 5952 writes it: `127.0.0.1`, `::1`, `2001:db8::8:800:200c:417a`, `fe80::1%3` |
 | `ip.is_v4()`, `is_loopback()`, `is_link_local()`, `is_multicast()` | What kind of address it is: `127.0.0.0/8` and `::1` are loopback, `169.254.0.0/16` and `fe80::/10` link-local, `224.0.0.0/4` and `ff00::/8` multicast |
+| `ip.is_public() -> bool` | Whether it's in none of IANA's special-purpose ranges: not loopback, private, link-local, carrier-grade NAT, documentation, multicast or reserved. An IPv4-mapped, NAT64 or 6to4 IPv6 address is judged by its IPv4 address. What std.http's [`public_only`](http.md#public-addresses-only) connects to |
 | `Address` | `ip: Ip` and `port: u16` |
 | `address.to_string() -> String` | `127.0.0.1:25565`, or `[::1]:25565` |
 | `interfaces() -> List<Interface> ! NetError` | The machine's network interfaces ([interfaces](#interfaces)) |

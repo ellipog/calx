@@ -1354,22 +1354,29 @@ CX_FN(void, cx_net_release, (cx_u64 h));
  * 0. The getters are for a request that was waited for. `method` is any token, and every method
  * but GET and HEAD sends the body (CLX-353). It follows up to `follow` redirects, and with 0 none,
  * so the response is the redirect (CLX-512). `connect_ms` limits the connection, TCP and TLS, and
- * `read_ms` each wait for something to come once it's made, 0 for no limit (CLX-502). */
+ * `read_ms` each wait for something to come once it's made, 0 for no limit (CLX-502). With
+ * `public_only`, every connection it makes must be to an address `cx_http_public` takes, and one
+ * that isn't fails it with error 3, Connect; where the system's client can't check, it fails with
+ * error 8, Unavailable (CLX-694). */
 CX_FN(cx_u64, cx_http_start, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                               cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                              cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms));
+                              cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only));
 /* A GET whose body goes to the file at `path` as it comes, for a 200 or a 206, and with `resume`
  * from where the file ends, asked for with Range (CLX-356). A file that can't be written fails it
  * with error 11 and the system's code. */
 CX_FN(cx_u64, cx_http_download, (const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path,
                                  cx_usize path_len, cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms,
-                                 cx_u32 read_ms));
+                                 cx_u32 read_ms, cx_u32 public_only));
 /* A request with `method` whose body is the file at `path`, read as it's sent, with the file's
  * length as its Content-Length (CLX-546). A file that can't be read fails it with error 11 and the
  * system's code before anything is sent. */
 CX_FN(cx_u64, cx_http_upload, (const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                                cx_usize head_len, const cx_u8* path, cx_usize path_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                               cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms));
+                               cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only));
+/* 1 if a request with `public_only` may connect to the address, `family` 4 with its 4 bytes or 6
+ * with its 16, in network order, and 0 if it's loopback, private, link-local or in another of
+ * IANA's special-purpose ranges (CLX-694). */
+CX_FN(cx_u32, cx_http_public, (cx_u32 family, const cx_u8* bytes));
 /* The HTTP the response came in: 10, 11 or 20. */
 CX_FN(cx_u32, cx_http_version, (cx_u64 h));
 /* Its times in nanoseconds, resolve, connect, TLS, first byte and total, then 1 if it went over a

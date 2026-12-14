@@ -1,0 +1,161 @@
+// std.http's `public_only` (CLX-694): a request to a server on loopback, by its address and by
+// `localhost`, is refused with `Connect` before the server sees a connection, and the same request
+// without it is answered. On Windows, whose WinHTTP can't check the address, it fails with
+// `Unavailable` instead (CLX-695). And which addresses are public, as `Ip.is_public` and the
+// runtime's check, which libcurl's connections go through, each judge them.
+
+import std.env.{os}
+import std.http.{Error, Request, fetch, get, get_to_file, post, post_form, Form}
+import std.net.{Event, Ip, Net}
+
+extern "C" {
+    fn cx_http_public(family: u32, bytes: *const u8) -> u32
+}
+
+// What the runtime's check says of the address.
+fn runtime_public(ip: Ip) -> bool {
+    var bytes = List<u8>()
+    let family: u32 = match ip {
+        Ip.V4(b) => {
+            for x in b {
+                bytes.push(x)
+            }
+            4
+        },
+        Ip.V6(b, _) => {
+            for x in b {
+                bytes.push(x)
+            }
+            6
+        },
+    }
+    return unsafe { cx_http_public(family, bytes.as_ptr()) } != 0
+}
+
+// Serves `r` until it finishes, answering any request with a 200, and gives how many connections
+// the server took.
+fn serve(net: Net, r: Request) -> u32 {
+    var events = List<Event>()
+    var accepted: u32 = 0
+    var last = false
+    while not last {
+        // One more poll once it's done, for a connection that came at the end.
+        last = r.done()
+        net.poll(10, mut events)
+        for e in events {
+            match e {
+                Accepted(_) => accepted += 1,
+                Received(c) => {
+                    var got = List<u8>()
+                    _ = net.read(c, mut got)
+                    if (String.from_utf8(got) ?? String()).contains("\r\n\r\n") {
+                        net.write(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_bytes())
+                        net.close(c)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return accepted
+}
+
+// What the request gave: its status and body, or its error's name.
+fn outcome(r: mut Request) -> String {
+    return match r.wait() {
+        ok(resp) => "{resp.status} {String.from_utf8(resp.body) ?? "bad"}",
+        err(e) => name(e),
+    }
+}
+
+fn name(e: Error) -> String {
+    return match e {
+        Connect => String("Connect"),
+        Unavailable => String("Unavailable"),
+        _ => "other: {e}",
+    }
+}
+
+fn main() {
+    let windows = os() == "windows"
+    // What a request with `public_only` to an address that isn't public fails with here.
+    let refused = if windows { "Unavailable" } else { "Connect" }
+
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    for host in ["127.0.0.1", "localhost"] {
+        let url = "http://{host}:{port}/"
+        var r = get(url, [], 5000, 1000, public_only: true)
+        let seen = serve(net, r)
+        let what = outcome(mut r)
+        println("{host} public_only: {what == refused}, connections {seen}")
+        var plain = get(url, [], 5000, 1000)
+        let plain_seen = serve(net, plain)
+        println("{host}: {outcome(mut plain)}, connections {plain_seen}")
+    }
+    // out: 127.0.0.1 public_only: true, connections 0
+    // out: 127.0.0.1: 200 hi, connections 1
+    // out: localhost public_only: true, connections 0
+    // out: localhost: 200 hi, connections 1
+
+    // Every other way to start a request takes it too, and a redirect's limit doesn't matter.
+    let base = "http://127.0.0.1:{port}"
+    var posted = post("{base}/post", [], "x".to_bytes(), 5000, 1000, redirects: 3, public_only: true)
+    let post_seen = serve(net, posted)
+    println("post: {outcome(mut posted) == refused}, connections {post_seen}")    // out: post: true, connections 0
+    var form = post_form("{base}/form", [], Form.new().field("a", "b"), 5000, 1000, public_only: true)
+    let form_seen = serve(net, form)
+    println("post_form: {outcome(mut form) == refused}, connections {form_seen}")    // out: post_form: true, connections 0
+    var file = get_to_file("{base}/file", [], "http-public-only-never-written.bin", 5000, public_only: true)
+    let file_seen = serve(net, file)
+    println("get_to_file: {outcome(mut file) == refused}, connections {file_seen}")    // out: get_to_file: true, connections 0
+    match fetch("{base}/fetch", 5000, public_only: true) {
+        ok(_) => println("fetch answered"),
+        err(e) => println("fetch: {name(e) == refused}"),    // out: fetch: true
+    }
+    // A local socket is never public, on Windows too.
+    var local = get("local://http-public-only-{port}/", [], 5000, 1000, public_only: true)
+    println("local: {outcome(mut local)}")    // out: local: Connect
+
+    // Which addresses are public: each range that isn't, at its ends, and the public ones beside
+    // them. An IPv6 address that holds an IPv4 one is judged by that.
+    let not_public: List<String> = [
+        "0.0.0.0", "0.255.255.255", "10.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255",
+        "127.0.0.1", "127.255.255.255", "169.254.0.0", "169.254.169.254", "172.16.0.0", "172.31.255.255",
+        "192.0.0.0", "192.0.0.255", "192.0.2.1", "192.88.99.1", "192.168.0.1", "192.168.255.255",
+        "198.18.0.0", "198.19.255.255", "198.51.100.7", "203.0.113.9", "224.0.0.1", "239.255.255.255",
+        "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::ffff:127.0.0.1", "::ffff:10.1.2.3", "::ffff:169.254.169.254", "64:ff9b::127.0.0.1",
+        "64:ff9b::192.168.1.1", "64:ff9b:1::1", "64:ff9b:1:ffff::1", "100::1", "100::ffff:ffff:ffff:ffff",
+        "2001::1", "2001:1ff:ffff::1", "2001:db8::1", "2001:db8:ffff::1", "2002:7f00:1::1",
+        "2002:c0a8:101::1", "2002:a00:1::", "fc00::1", "fdff::1", "fe80::1", "fe80::1%3", "febf::1",
+        "fec0::1", "feff::1", "ff02::1", "ff0e::1",
+    ]
+    let public: List<String> = [
+        "8.8.8.8", "1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0",
+        "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "172.15.255.255",
+        "172.32.0.0", "192.0.1.0", "192.0.3.0", "192.88.98.255", "192.88.100.0", "192.167.255.255",
+        "192.169.0.0", "198.17.255.255", "198.20.0.0", "198.51.99.255", "198.51.101.0",
+        "203.0.112.255", "203.0.114.0", "223.255.255.255",
+        "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8",
+        "64:ff9b:2::1", "2002:808:808::1", "2001:200::1", "2001:db7::1", "2001:db9::1", "100:0:0:1::1",
+        "fbff::1", "2a00:1450:4001::1",
+    ]
+    let total = not_public.len() + public.len()
+    var wrong = 0
+    for (list, want) in [(not_public, false), (public, true)] {
+        for t in list {
+            let ip = Ip.parse(t)!
+            let calx = ip.is_public()
+            let c = runtime_public(ip)
+            if calx != want or c != want {
+                println("{t}: is_public {calx}, runtime {c}, want {want}")
+                wrong += 1
+            }
+        }
+    }
+    println("{total} addresses, {wrong} wrong")    // out: 90 addresses, 0 wrong
+    // Any other family isn't public.
+    let four: List<u8> = [8, 8, 8, 8]
+    println("{unsafe { cx_http_public(5, four.as_ptr()) }} {unsafe { cx_http_public(4, four.as_ptr()) }}")    // out: 0 1
+}

@@ -48,17 +48,17 @@ fn main() {
 
 | Item | Gives |
 | --- | --- |
-| `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `connect_timeout_ms` and `read_timeout_ms` limit the connection and each wait for something to come within that ([timeouts](#timeouts)). `version` is the HTTP it asks for ([HTTP/2](#http2)). `redirects` is the most redirects it follows, and with 0 the response is the redirect itself ([what's sent](#whats-sent)) |
-| `get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a GET whose body is written to the file at `path` as it comes, and with `resume` from where the file ends ([downloading to a file](#downloading-to-a-file)) |
-| `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
-| `post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST whose body is the file at `path`, read as it's sent ([uploading a file](#uploading-a-file)) |
-| `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PUT of `body` |
-| `put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PUT whose body is the file at `path`, as `post_file` does |
-| `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a PATCH of `body` |
-| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a DELETE, with an empty body |
-| `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
-| `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a request with any method ([below](#any-method)) |
-| `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer, a redirect with `redirects: 0` too; only no answer is an error |
+| `get(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a GET. The whole request may take `timeout_ms` milliseconds, and the body may be at most `limit` bytes. `connect_timeout_ms` and `read_timeout_ms` limit the connection and each wait for something to come within that ([timeouts](#timeouts)). `version` is the HTTP it asks for ([HTTP/2](#http2)). `redirects` is the most redirects it follows, and with 0 the response is the redirect itself ([what's sent](#whats-sent)). With `public_only` it connects only to public addresses ([public addresses only](#public-addresses-only)) |
+| `get_to_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, resume: bool = false, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a GET whose body is written to the file at `path` as it comes, and with `resume` from where the file ends ([downloading to a file](#downloading-to-a-file)) |
+| `post(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a POST of `body`. Give a `Content-Type` header for it |
+| `post_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a POST whose body is the file at `path`, read as it's sent ([uploading a file](#uploading-a-file)) |
+| `put(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a PUT of `body` |
+| `put_file(url: String, headers: List<Header>, path: String, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a PUT whose body is the file at `path`, as `post_file` does |
+| `patch(url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a PATCH of `body` |
+| `delete(url: String, headers: List<Header>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a DELETE, with an empty body |
+| `head(url: String, headers: List<Header>, timeout_ms: u32, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a HEAD: the status and headers a GET would give, and no body |
+| `request(method: String, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a request with any method ([below](#any-method)) |
+| `fetch(url: String, timeout_ms: u32 = 60000, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Response ! Error` | GETs `url` and waits for the answer, for scripts, as Python's `requests.get(url)`: no headers of its own and a body of up to 1 GiB. Any status is an answer, a redirect with `redirects: 0` too; only no answer is an error |
 | `r.done() -> bool` | Whether the request has finished, so `wait` won't wait |
 | `r.wake_on(waker: Waker)` | Wakes the [`std.net.Waker`](net.md)'s `Net`, such as a server's, as the request finishes, or at once if it has ([below](#waking-a-servers-loop)) |
 | `r.progress() -> Progress` | How much of the body has come so far, while the request runs or once it's done, for a progress bar. Nothing has come until the headers have, and once the response is taken it's 0 of an unknown length |
@@ -216,6 +216,26 @@ match r.wait() {
 - A stream takes `connect_timeout_ms` too. Its `timeout_ms` is for the status and headers, and its `read_timeout_ms` for each read of the body.
 - On Windows the connect limit is WinHTTP's resolve and connect timeouts, and its receive timeout while `WinHttpSendRequest` makes the TLS handshake. On Linux and macOS it's libcurl's `CURLOPT_CONNECTTIMEOUT_MS`, and the read limit is kept by the transfer thread.
 - On iOS, URLSession's request timeout is the longest wait for anything to come, the connection included, so it's the read limit, and the connect limit isn't used.
+
+## Public addresses only
+
+A server that sends requests to URLs its users give it, such as webhooks, link previews or remote fetches, mustn't let them reach its own machine or network. With `public_only`, every connection the request makes, redirects included, must be to a public address, as [`Ip.is_public`](net.md) judges it: not loopback, private, link-local, carrier-grade NAT, documentation, multicast or another of IANA's special-purpose ranges. An IPv4-mapped, NAT64 or 6to4 IPv6 address is judged by the IPv4 address in it.
+
+```
+var r = post(hook_url, [json], body, 10000, 1 << 16, redirects: 3, public_only: true)
+match r.wait() {
+    ok(resp) => log("{resp.status}"),
+    err(Error.Connect) => log("nothing answered, or the address isn't public"),
+    err(e) => log("{e}"),
+}
+```
+
+- The address is checked as each connection is made, on the address it's made to, so a name whose DNS answers a public address when an admin saves it and a private one later gets no further. Checking the name first and then making the request leaves that gap.
+- One that isn't public fails the request with `Connect` before anything is sent. A host with several addresses is tried on its public ones.
+- Such a request neither reuses a kept connection nor leaves one for later requests, and runs on transfer threads of its own, so a redirect can't go over a connection another request made.
+- A `local://` URL is never public, so it fails with `Connect`.
+- On Linux and macOS, libcurl's `CURLOPT_OPENSOCKETFUNCTION` checks each address before its socket is opened. On Windows and iOS the system's client can't check the address, so a request with `public_only` fails with `Unavailable` there (CLX-695).
+- Streams don't take it.
 
 ## Waking a server's loop
 
@@ -409,7 +429,7 @@ fn main() {
 | `form.content_type() -> String` | `multipart/form-data; boundary=` and the boundary |
 | `form.body() -> List<u8>` | Every part, then the closing boundary |
 | `form.boundary() -> String` | The boundary |
-| `post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Request` | Starts a POST of the form's body with its `Content-Type`, as `post` does. Panics if `headers` has a `Content-Type` of its own |
+| `post_form(url: String, headers: List<Header>, form: Form, timeout_ms: u32, limit: usize, version: Version = Version.Http1, redirects: u32 = 10, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0, public_only: bool = false) -> Request` | Starts a POST of the form's body with its `Content-Type`, as `post` does. Panics if `headers` has a `Content-Type` of its own |
 
 - A part is written as it's added, so a file's bytes are copied once into the body, and once more by `post_form`'s request.
 - A name or filename is quoted with `"`, carriage return and line feed written `%22`, `%0D` and `%0A`, as browsers and urllib3 write them, so neither can end its line early. Other text, UTF-8 too, goes as it is.
@@ -422,13 +442,13 @@ Why a request got no response, as `Error`:
 | --- | --- | --- |
 | `BadUrl` | The URL isn't `http://`, `https://` or `local://`, then a host or socket name, then an optional port and path. It must be printable ASCII, with anything else percent-encoded, and have no user name before the host | not a valid URL |
 | `Resolve` | No name server knows the host | can't find the host |
-| `Connect` | Nothing answered at the host and port, or on the local socket | can't connect: nothing answered at the host and port |
+| `Connect` | Nothing answered at the host and port, or on the local socket. Also, with `public_only`, an address that isn't public, or a `local://` URL ([public addresses only](#public-addresses-only)) | can't connect: nothing answered at the host and port |
 | `Tls` | The TLS handshake failed, or the system doesn't trust the server's certificate | the TLS handshake failed |
 | `Timeout` | The response didn't come within the time, or nothing came for `read_timeout_ms` | timed out |
 | `ConnectTimeout` | The connection, TCP and TLS, wasn't made within `connect_timeout_ms`. Only a request with a connect limit fails with it | timed out connecting |
 | `Protocol` | The server closed the connection early, or what it sent isn't HTTP/1.1 or HTTP/2: an HTTP/2-only server's answer to HTTP/1.1, or something that isn't HTTP at all, such as an SSH server on the port. With `Http2Only`, a server that doesn't take HTTP/2. Also a redirect past the most the request's `redirects` follows | the response ended early, or the server didn't answer in HTTP/1.1 or HTTP/2 |
 | `TooLong` | The body is longer than the limit | the body is longer than the limit |
-| `Unavailable` | There's no HTTP client on the system that can make the request: on Linux, libcurl isn't installed, or for `Http2Only`, it's built without HTTP/2; on Windows and iOS, `Http2Only` over `http://` | there's no HTTP client on this system for the request; on Linux, install libcurl |
+| `Unavailable` | There's no HTTP client on the system that can make the request: on Linux, libcurl isn't installed, or for `Http2Only`, it's built without HTTP/2; on Windows and iOS, `Http2Only` over `http://`, and any request with `public_only` | there's no HTTP client on this system for the request; on Linux, install libcurl |
 | `Os(code)` | Something else, with the system's error code | system error 7 |
 | `File(code)` | A download's file couldn't be opened or written, or an upload's opened or read, with the system's error code. 0 is an upload's file that got shorter while it was sent | can't read or write the file: system error 2 |
 
@@ -463,6 +483,8 @@ Every request takes `redirects`, streams too, and on every system: WinHTTP's red
 The [tests](../../tests/std/http.calx) run a server on [`std.net`](net.md) in the same program, and make requests to it on loopback. They check status codes, headers in both directions, POST bodies, a redirect, an empty 204, a body over the limit, a server that never answers, one that doesn't answer in HTTP, and URLs that aren't HTTP. They check that PUT, PATCH, DELETE, OPTIONS and PROPFIND each arrive by their name with their body and `Content-Length`, empty and not, and a DELETE with a body; that a HEAD doesn't wait for the body its `Content-Length` gives; and which method and body go again after a 301, 302, 303 and 307. With `redirects: 0`, a 302 that sets a cookie comes back as itself, with its `Location`, `Set-Cookie` and body, as do a PATCH's 307 and a HEAD's 303, while by default the 302 is followed; and with `redirects: 2`, two redirects are followed and a third fails. They give the same results on Windows and Linux, on libcurl 8.18 and on one older than 8.13, which can't be told to make a 303 a GET. [tests/std/http_local.calx](../../tests/std/http_local.calx) sends a DELETE with a body, an OPTIONS, a HEAD and a streamed PUT over a local socket.
 
 [Others](../../tests/std/http_version.calx) check kept connections and timings over HTTP/1.1, that `Http2` is HTTP/1.1 over `http://`, and, with a server that speaks enough HTTP/2 to answer a GET, that two `Http2Only` requests go over one h2c connection at once, the server answering neither until both have come. WinHTTP has no h2c, so on Windows that part checks that the requests are `Unavailable`, and so does it on iOS.
+
+[tests/std/http_public_only.calx](../../tests/std/http_public_only.calx) checks `public_only` against a server on loopback: a GET by `127.0.0.1` and by `localhost`, a POST, a form, a download and `fetch` each fail with `Connect` and the server takes no connection, while the same GETs without it are answered; and a `local://` URL fails with `Connect`. On Windows the remote ones are `Unavailable`. It checks 90 addresses, every range that isn't public at its ends and the public ones beside them, mapped, NAT64 and 6to4 ones too, against both `Ip.is_public` and the runtime's check.
 
 [tests/std/http_download.calx](../../tests/std/http_download.calx) checks downloads to a file over TCP and a local socket: a 300 KB body written whole; a partial file resumed with a 206, and `progress` counting the file's bytes; a file that's whole already, answered with 416 and left alone; a server that answers a range with 200, whose body replaces the part; a 206 that starts elsewhere, which is `Protocol`; a 404, which leaves no file and has its body; an empty 200, which makes an empty file; and a folder that isn't there, which is `File`.
 
