@@ -48,6 +48,7 @@ To work with a file, read it with [`std.fs.read`](fs.md) and write the archive w
 | `z.read(i: usize) -> List<u8> ! String` | What entry `i` holds, inflated and checked against its CRC-32 |
 | `z.read_named(name: String) -> List<u8> ! String` | What the entry at `name` holds |
 | `z.extract(to: String) ! String` | Writes every entry into the folder `to`, making folders on the way, and gives each file its mode where the archive has one |
+| `z.into_bytes() -> List<u8>` | The bytes `open` or `walk` was given, unchanged and not copied, for code that reads the archive's records itself or keeps the bytes after reading the archive. It takes the archive with `own` |
 
 `Entry` has `name: String`, which ends with `/` for a directory; `size: usize`; `mode: u32`, the permission bits when it was archived on Unix, or 0; and `modified: DateTime` ([std.time](time.md)), local to whoever archived it, to two seconds. `e.is_dir()` says whether it's a directory. For code that reads the archive's bytes itself, it also has what Python's `ZipInfo` has: `method: u16`, 0 for stored or 8 for deflated; `crc: u32`, the CRC-32 that `read` checks; `compressed: usize`, how many bytes its data takes; and `offset: usize`, where its local header starts.
 

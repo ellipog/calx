@@ -39,6 +39,8 @@ fn main() {
         fields.push("{e.method} {e.crc} {e.compressed} {e.offset}")
     }
     println(fields.join(", "))    // out: 0 0 0 0, 0 3923393071 18 34, 8 253078848 168 90, 0 0 0 300, 0 4133018699 3 340
+    // The bytes come back as they went in, from an archive opened and from one walked.
+    println("{Zip.open(bytes.copy())!.into_bytes() == bytes} {Zip.walk(bytes.copy())!.into_bytes() == bytes}")    // out: true true
 
     // The same files make the same bytes.
     var again = Writer.new()
