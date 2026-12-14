@@ -87,7 +87,7 @@ pub struct Panic {
     /// The thread's context when it panicked, innermost first. Inside a `parallel for`, the
     /// iteration's own frames come first, then those the loop's thread had as the loop started.
     pub context: List<Context>,
-    raw_trace: u64,
+    raw_trace: u64 = 0,
 }
 
 /// As the program printed it: `panic at LOCATION: MESSAGE`, the context's lines, then the trace.

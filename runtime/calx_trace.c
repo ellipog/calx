@@ -410,6 +410,8 @@ static void found_frames(found* f) {
 
 typedef BOOL(WINAPI* module_fn)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
 
+static int dbghelp_ready;
+
 static void name_frames(found* f, void* const* frames, int n) {
     __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     AcquireSRWLockExclusive(&trace_lock);
@@ -434,9 +436,8 @@ static void name_frames(found* f, void* const* frames, int n) {
      * plugin DLL carries its own copy of this file while dbghelp's state is process-wide. When
      * another module already initialized dbghelp, `SymInitializeW` fails with
      * ERROR_INVALID_PARAMETER; refresh the module list so DLLs loaded since then are known. */
-    static int ready;
     int refreshed = 0;
-    if (!ready) {
+    if (!dbghelp_ready) {
         if (!initialize(process, NULL, TRUE)) {
             if (GetLastError() != ERROR_INVALID_PARAMETER) goto done;
             if (refresh) {
@@ -444,7 +445,7 @@ static void name_frames(found* f, void* const* frames, int n) {
                 refreshed = 1;
             }
         }
-        ready = 1;
+        dbghelp_ready = 1;
     }
     /* Set before any symbols load, which deferred loading leaves until a frame needs them. */
     static wchar_t folders[8192];
@@ -536,11 +537,39 @@ int cx_trace_is_chkstk(uintptr_t pc) {
     return yes;
 }
 
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+    HMODULE target = (HMODULE)handle;
+    for (int i = 0; i < n; i++) {
+        if (!frames[i]) continue;
+        uintptr_t ret = (uintptr_t)frames[i] - 1;
+        HMODULE mod = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)ret, &mod) &&
+            mod == target) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void cx_trace_after_unload(void* handle) {
+    (void)handle;
+    AcquireSRWLockExclusive(&trace_lock);
+    if (dbghelp_ready) {
+        HMODULE dbghelp = GetModuleHandleW(L"dbghelp.dll");
+        refresh_fn refresh = dbghelp ? (refresh_fn)(void*)GetProcAddress(dbghelp, "SymRefreshModuleList") : NULL;
+        if (refresh) refresh(GetCurrentProcess());
+    }
+    ReleaseSRWLockExclusive(&trace_lock);
+}
+
 #else
 
 /* Linux and macOS read the DWARF clang writes: on Linux from the ELF file itself, on macOS from
  * the file dsymutil gathers it into beside the program (CLX-278), as its linker leaves it in the
  * objects. The reader is the same; only finding the sections and the load address differ. */
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -548,7 +577,6 @@ int cx_trace_is_chkstk(uintptr_t pc) {
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #else
@@ -1468,6 +1496,32 @@ int cx_trace_is_chkstk(uintptr_t pc) {
 }
 #endif
 
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+    const void* target = NULL;
+    const char* probes[] = {"calx_plugin_info", "cx_library", "calx_init"};
+    for (size_t k = 0; k < sizeof probes / sizeof probes[0] && !target; k++) {
+        void* sym = dlsym(handle, probes[k]);
+        Dl_info si;
+        if (sym && dladdr(sym, &si) && si.dli_fbase) target = si.dli_fbase;
+    }
+    const void* main_hdr = _dyld_get_image_header(0);
+    for (int i = 0; i < n; i++) {
+        if (!frames[i]) continue;
+        uintptr_t ret = (uintptr_t)frames[i] - 1;
+        Dl_info fi;
+        if (!dladdr((const void*)ret, &fi) || !fi.dli_fbase) continue;
+        if (target) {
+            if (fi.dli_fbase == target) return 1;
+        } else if (fi.dli_fbase != main_hdr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void cx_trace_after_unload(void* handle) { (void)handle; }
+
 #else
 
 /* Maps the ELF file at `path`, and finds its symbols and line tables. */
@@ -1612,6 +1666,52 @@ static void name_frames(found* f, void* const* frames, int n) {
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
 }
+
+typedef struct {
+    uintptr_t base;
+    const char* name;
+    void* const* frames;
+    int count;
+    int matched;
+} mod_match;
+
+static int check_module_phdr(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    mod_match* m = (mod_match*)data;
+    if ((uintptr_t)info->dlpi_addr != m->base) return 0;
+    if (m->name && info->dlpi_name && strcmp(info->dlpi_name, m->name) != 0) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        uintptr_t sz = (uintptr_t)ph->p_memsz;
+        for (int k = 0; k < m->count; k++) {
+            if (!m->frames[k]) continue;
+            uintptr_t ret = (uintptr_t)m->frames[k] - 1;
+            if (ret >= lo && ret - lo < sz) {
+                m->matched = 1;
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+
+int cx_trace_module_has_frames(void* handle, void* const* frames, int n) {
+    if (!handle || !frames || n <= 0) return 0;
+#if defined(__GLIBC__) || defined(RTLD_DI_LINKMAP)
+    struct link_map* lm = NULL;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || !lm) return 1;
+    mod_match m = {(uintptr_t)lm->l_addr, lm->l_name, frames, n, 0};
+    dl_iterate_phdr(check_module_phdr, &m);
+    return m.matched;
+#else
+    (void)handle;
+    return 1;
+#endif
+}
+
+void cx_trace_after_unload(void* handle) { (void)handle; }
 
 #endif /* __APPLE__ */
 

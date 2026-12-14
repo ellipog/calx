@@ -1108,11 +1108,13 @@ int main(int argc, char** argv) {
     int64_t rw = work_fn(100);
     int64_t rspent = budget - left;
     int rshut = shut();
-    /* Old host (struct_size stops before take_panic_frames): plugin falls back to symbolized take_panic. */
+    /* Old host (struct_size stops before take_panic_frames): plugin must ignore the out-of-range
+     * take_panic_frames pointer and fall back to symbolized take_panic. */
     calx_host old_catch = host;
-    old_catch.struct_size = offsetof(calx_host, take_panic_frames);
     old_catch.take_panic = take_panic_cb;
     old_catch.raise = raise_cb;
+    old_catch.take_panic_frames = take_panic_frames_cb;
+    old_catch.struct_size = offsetof(calx_host, take_panic_frames);
     if (d->bind(&old_catch) != 1) return 18;
     init();
     want_catch = true;

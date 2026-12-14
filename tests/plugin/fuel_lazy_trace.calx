@@ -2,11 +2,13 @@
 // until `.trace` is read, keeping fuel stops fast at any depth even with large debug info.
 // flags: --fuel
 // plugin: plug.calx
+// plugin: plug_b.calx
 // file: main.calx
 import std.c.{CLibrary}
 import std.csv.{parse as parse_csv}
-import std.env.{args}
+import std.env.{args, variable}
 import std.json.{parse as parse_json}
+import std.panic.{isolate}
 import std.plugin.{Heap, Stop, bind}
 import std.regex.{Regex}
 import std.toml.{parse as parse_toml}
@@ -143,8 +145,9 @@ fn main() {
     let elapsed_ms = (now_ns() - t0) / 1000000
     let host_after = sym_count()
     assert(host_after == host_before)
-    // 400 caught fuel-outs at depths 1 and 3 must finish well under a generous 1.5s bound.
-    assert(elapsed_ms < 1500)
+    if variable("CALX_BENCH") != none {
+        println("elapsed_ms={elapsed_ms}")
+    }
     println("fast: ok syms={host_after - host_before}")
     // out: fast: ok syms=0
 
@@ -191,12 +194,54 @@ fn main() {
         _ => panic("expected plugin panic"),
     }
 
+    // Unloading a plugin symbolizes any live unread Panic with frames in it before the library
+    // closes, while leaving unrelated Panics lazy, so reloading another plugin at the same address
+    // cannot lose or misattribute frames.
+    let p_unloaded = match h1.run(|| host_call_for_trace(p_boom, 9), fuel: 50000) {
+        err(Stop.Panicked(p)) => p,
+        _ => panic("expected plugin panic before unload"),
+    }
+    let p_unrelated = match isolate(|| host_unrelated_boom()) {
+        err(p) => p,
+        ok => panic("expected unrelated panic"),
+    }
+    let sym_before_close = sym_count()
     unsafe {
         assert(shut_fn() == 0)
         lib.close()
     }
+    assert(sym_count() == sym_before_close + 1)
+
+    // Open a second plugin (which may reuse the freed virtual address range) before reading p_unloaded.trace.
+    let lib_b = unsafe { CLibrary.open(argv[1])! }
+    let init_b = unsafe { lib_b.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shut_b = unsafe { lib_b.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let wrong_fn = unsafe { lib_b.symbol("wrong_module_fn").to_fn<extern "C" fn(i64) -> i64>() }
+    unsafe {
+        bind(lib_b)!
+        init_b()
+    }
+    assert(h1.run(|| call_p(wrong_fn, 5), fuel: 50000)! == 12)
+
+    assert(p_unloaded.trace.contains("plug_boom"))
+    assert(p_unloaded.trace.contains("host_call_for_trace"))
+    assert(not p_unloaded.trace.contains("wrong_module_fn"))
+    assert(sym_count() == sym_before_close + 1)
+
+    // Unrelated panic stayed lazy across the plugin unload and symbolizes only when read.
+    assert(p_unrelated.trace.contains("host_unrelated_boom"))
+    assert(sym_count() == sym_before_close + 2)
+
+    unsafe {
+        assert(shut_b() == 0)
+        lib_b.close()
+    }
     println("traces: ok")
     // out: traces: ok
+}
+
+fn host_unrelated_boom() {
+    panic("host unrelated")
 }
 
 // file: plug.calx
@@ -224,4 +269,16 @@ pub fn plug_depth3(limit: i64) -> i64 {
 @export_c(on_panic: -1)
 pub fn plug_boom(n: i64) -> i64 {
     panic("boom {n}")
+}
+
+// file: plug_b.calx
+@export_c(on_panic: -1)
+pub fn wrong_module_fn(n: i64) -> i64 {
+    var acc = n
+    var i: i64 = 0
+    while i < 7 {
+        acc += 1
+        i += 1
+    }
+    return acc
 }

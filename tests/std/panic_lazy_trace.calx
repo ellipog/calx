@@ -1,6 +1,8 @@
-// CLX-673: `Panic.trace` is symbolized lazily on read, move, mutation, equality and parallel panics.
+// CLX-673: `Panic.trace` is symbolized lazily on read, move, mutation, equality, ordering and parallel panics.
+import std.env.{args}
 import std.panic.{Panic, isolate}
-import std.plugin.{Heap}
+import std.plugin.{Heap, Stop}
+import std.process.{Command, current_exe}
 
 extern "C" {
     fn cx_trace_symbolize_count() -> u64
@@ -14,6 +16,13 @@ fn fail_here(tag: i32) {
     panic("fail {tag}")
 }
 
+fn deep_boom(n: i32) {
+    if n <= 0 {
+        fail_here(99)
+    }
+    deep_boom(n - 1)
+}
+
 fn fail_in_parallel() {
     parallel for i in 0..8 {
         if i == 3 {
@@ -22,7 +31,53 @@ fn fail_in_parallel() {
     }
 }
 
+fn run_parallel_case() {
+    fail_in_parallel()
+}
+
+fn catch_same_site(tag: i32) -> Panic {
+    return match isolate(|| fail_here(tag)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+}
+
+fn copy_then_drop_original(tag: i32, materialize_first: bool) -> Panic {
+    let p = match isolate(|| fail_here(tag)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    if materialize_first {
+        assert(p.trace.contains("fail_here"))
+    }
+    let q = p.copy()
+    return q
+}
+
+fn churn_allocs() {
+    var junk: List<String> = []
+    for i in 0..64 {
+        junk.push("churn-slot-overwrite-{i}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    }
+    assert(junk.len() == 64)
+}
+
+fn trace_lines_from(text: String) -> List<String> {
+    var out: List<String> = []
+    for line in text.lines() {
+        if line.starts_with("\tat ") {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
 fn main() {
+    let argv = args()
+    if not argv.is_empty() and argv[0] == "--eager-parallel" {
+        run_parallel_case()
+        return
+    }
     // Unread caught panic does not symbolize.
     let s0 = sym_count()
     let p0 = match isolate(|| fail_here(1)) {
@@ -105,16 +160,30 @@ fn main() {
     assert(sym_count() == s5 + 1)
     assert(moved_b.contains("fail_here"))
 
-    // Multi-segment trace from a `parallel for` stays lazy until read and keeps worker + outer frames.
+    // Multi-segment trace from a `parallel for` stays lazy until read, preserves segment order
+    // (worker frames before outer loop frames), and matches the eager uncaught trace.
     let s6 = sym_count()
-    let p6 = match isolate(|| fail_in_parallel()) {
+    let p6 = match isolate(|| run_parallel_case()) {
         err(p) => p,
         ok => panic("expected parallel panic"),
     }
     assert(sym_count() == s6)
-    assert(p6.trace.contains("fail_here"))
-    assert(p6.trace.contains("fail_in_parallel"))
+    let lazy_trace = p6.trace.copy()
     assert(sym_count() > s6)
+    let pos_here = lazy_trace.find("fail_here")!
+    let pos_par = lazy_trace.find("fail_in_parallel")!
+    let pos_outer = lazy_trace.find("run_parallel_case")!
+    assert(pos_here < pos_par)
+    assert(pos_par < pos_outer)
+    let eager_out = Command.new(current_exe()).arg("--eager-parallel").output()!
+    assert(not eager_out.status.success())
+    let eager_frames = trace_lines_from(eager_out.error_text())
+    let lazy_frames = trace_lines_from(lazy_trace)
+    assert(eager_frames.len() >= 3)
+    assert(lazy_frames.len() >= 3)
+    for i in 0usize..3 {
+        assert(lazy_frames[i] == eager_frames[i])
+    }
 
     // Returning a caught `Panic` out of a plugin `Heap.run` deep-copies its raw frames safely.
     let s7 = sym_count()
@@ -127,6 +196,153 @@ fn main() {
     assert(out.message == "fail 8")
     assert(out.trace.contains("fail_here"))
     assert(sym_count() == s7 + 1)
+
+    // Ordering agrees with equality across raw and materialized panics from the same and different sites.
+    var same_pair: List<Panic> = []
+    for _ in 0..2 {
+        same_pair.push(catch_same_site(20))
+    }
+    let oa = same_pair[0].copy()
+    let ob = same_pair[1].copy()
+    assert(oa == ob)
+    assert(not (oa < ob))
+    assert(not (ob < oa))
+    assert(oa <= ob and ob <= oa)
+    var same_pair2: List<Panic> = []
+    for _ in 0..2 {
+        same_pair2.push(catch_same_site(21))
+    }
+    let oa2 = same_pair2[0].copy()
+    let ob2 = same_pair2[1].copy()
+    _ = oa2.trace.len()
+    assert(oa2 == ob2)
+    assert(not (oa2 < ob2))
+    assert(not (ob2 < oa2))
+    assert(oa != oa2)
+    assert((oa < oa2) != (oa2 < oa))
+
+    // User-built `Panic` literal outside `std.panic` compiles with `raw_trace` defaulted to 0.
+    let user_empty = Panic {
+        message: "manual",
+        location: "test:1:1",
+        trace: "",
+        thread: "main",
+        context: [],
+    }
+    assert(user_empty.trace.is_empty())
+    assert(user_empty == user_empty.copy())
+    assert(not (user_empty < user_empty))
+    let user_text = Panic {
+        message: "manual",
+        location: "test:1:1",
+        trace: "\tat custom.fn(custom.calx:1)\n",
+        thread: "main",
+        context: [],
+    }
+    assert(user_text.trace == "\tat custom.fn(custom.calx:1)\n")
+
+    // Copy survives dropping the original (catches missing refcount bump even without ASan).
+    let s8 = sym_count()
+    let survived_raw = copy_then_drop_original(30, false)
+    assert(sym_count() == s8)
+    churn_allocs()
+    assert(survived_raw.trace.contains("fail_here"))
+    assert(sym_count() == s8 + 1)
+
+    let survived_ready = copy_then_drop_original(31, true)
+    churn_allocs()
+    assert(survived_ready.trace.contains("fail_here"))
+
+    // Blocker 1 repro: trace first read inside a nested heap `h2` must not live in `h2`
+    // (dropping or overwriting `h2` must not corrupt or crash reads back in `h1`).
+    let h1 = Heap.new(limit: 4 * 1024 * 1024)
+    let nested_ok = h1.run(|| {
+        let p = match isolate(|| deep_boom(6)) {
+            err(p) => p,
+            ok => panic("expected deep_boom"),
+        }
+        // Same-heap copy shares the handle and symbolizes only once.
+        let same_copy = p.copy()
+        let before = sym_count()
+        let len_in_h2 = {
+            let h2 = Heap.new(limit: 1024 * 1024)
+            let n = h2.run(|| p.trace.len())!
+            _ = h2.run(|| {
+                var fill: List<String> = []
+                for i in 0..400 {
+                    fill.push("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ-{i}")
+                }
+                fill.len()
+            })!
+            n
+        }
+        let t1 = p.trace.copy()
+        let t2 = same_copy.trace.copy()
+        assert(sym_count() == before + 1)
+        assert(t1.len() == len_in_h2)
+        assert(t1 == t2)
+        assert(t1.contains("deep_boom"))
+        assert(t1.contains("fail_here"))
+        true
+    })!
+    assert(nested_ok)
+
+    // Blocker 2 repro: first read inside a nearly-full nested heap `h2` must not get stuck or hang
+    // subsequent reads back in `h1`, even when `h2` runs out of memory on `p.trace.copy()`.
+    let full_ok = h1.run(|| {
+        let p = match isolate(|| deep_boom(25)) {
+            err(p) => p,
+            ok => panic("expected deep_boom(25)"),
+        }
+        let h2 = Heap.new(limit: 1024 * 1024)
+        match h2.run(|| {
+            var chunks: List<List<u8>> = []
+            // Fill h2 close to its 1 MiB limit, leaving room for a small read but not big copies.
+            for _ in 0..240 {
+                var block: List<u8> = []
+                block.reserve(4000)
+                for _ in 0..4000 {
+                    block.push(65u8)
+                }
+                chunks.push(block)
+            }
+            let n = p.trace.len()
+            assert(n > 0)
+            // Force h2 to hit heap-full while copying the trace.
+            var copies: List<String> = []
+            for _ in 0..2000 {
+                copies.push(p.trace.copy())
+            }
+            copies.len() + chunks.len()
+        }) {
+            err(Stop.Panicked(full)) => assert(full.message.contains("heap is full")),
+            _ => panic("expected heap full in h2"),
+        }
+        // Back in h1, reading p.trace must succeed immediately without hanging.
+        let back = p.trace.copy()
+        assert(back.contains("deep_boom"))
+        assert(back.contains("fail_here"))
+        true
+    })!
+    assert(full_ok)
+
+    // Purging a heap that resets/panics with live materialized and unmaterialized Panics must be clean.
+    match h1.run(|| {
+        let a = match isolate(|| fail_here(40)) {
+            err(p) => p,
+            ok => panic("expected"),
+        }
+        let b = match isolate(|| fail_here(41)) {
+            err(p) => p,
+            ok => panic("expected"),
+        }
+        assert(b.trace.contains("fail_here"))
+        assert(a.message == "fail 40")
+        panic("abort h1 without dropping a or b")
+    }) {
+        err(Stop.Panicked(p)) => assert(p.message == "abort h1 without dropping a or b"),
+        _ => panic("expected h1 abort"),
+    }
 
     println("ok")
     // out: ok

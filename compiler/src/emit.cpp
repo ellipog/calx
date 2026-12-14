@@ -2200,7 +2200,10 @@ private:
     Parts ordered_parts(const Type* t) const {
         Parts parts;
         if (t->kind == TypeKind::struct_) {
-            for (std::uint32_t i = 0; i < t->item->fields.size(); i++) parts.push_back({member(t, i), t->item->fields[i].resolved});
+            for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
+                if (is_panic_type(t) && i == prog_.panic_raw_field) continue;
+                parts.push_back({member(t, i), t->item->fields[i].resolved});
+            }
         } else {
             for (std::uint32_t i = 0; i < t->elems.size(); i++) parts.push_back({member(t, i), t->elems[i]});
         }
@@ -2300,6 +2303,20 @@ private:
         };
         switch (t->kind) {
             case TypeKind::struct_: {
+                if (is_panic_type(t)) {
+                    std::string s;
+                    for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
+                        if (i == prog_.panic_raw_field) continue;
+                        std::string ma = i == prog_.panic_trace_field
+                                             ? "(*cx_panic_trace_read(&a.trace, a.raw_trace))"
+                                             : "a" + member(t, i);
+                        std::string mb = i == prog_.panic_trace_field
+                                             ? "(*cx_panic_trace_read(&b.trace, b.raw_trace))"
+                                             : "b" + member(t, i);
+                        s += "    { int c = " + compare(t->item->fields[i].resolved, ma, mb) + "; if (c) return c; }\n";
+                    }
+                    return s + "    return 0;\n";
+                }
                 Parts parts;
                 for (std::uint32_t i = 0; i < t->item->fields.size(); i++) parts.push_back({member(t, i), t->item->fields[i].resolved});
                 return all(parts);
@@ -2607,8 +2624,8 @@ private:
             case TypeKind::struct_:
                 for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
                     if (is_panic_type(t)) {
-                        if (i == 5) continue;
-                        if (i == 2) {
+                        if (i == prog_.panic_raw_field) continue;
+                        if (i == prog_.panic_trace_field) {
                             s += add(t->item->fields[i].resolved, "(*cx_panic_trace_read(&v.trace, v.raw_trace))", "    ");
                             continue;
                         }
@@ -3880,9 +3897,9 @@ $dropall    m->len = 0;
                 if (is_panic_type(t)) {
                     std::string s;
                     for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
-                        if (i == 5) continue;
+                        if (i == prog_.panic_raw_field) continue;
                         if (!s.empty()) s += " && ";
-                        if (i == 2) {
+                        if (i == prog_.panic_trace_field) {
                             s += equal(t->item->fields[i].resolved, "(*cx_panic_trace_read(&a.trace, a.raw_trace))",
                                        "(*cx_panic_trace_read(&b.trace, b.raw_trace))");
                         } else {
@@ -6194,7 +6211,7 @@ $dropall    m->len = 0;
                     return;
                 }
                 for (const FieldPattern& f : p->fields) {
-                    if (is_panic_type(t) && f.index == 2) {
+                    if (is_panic_type(t) && f.index == prog_.panic_trace_field) {
                         bool need_mut = f.pattern->kind == PatternKind::binding && f.pattern->local &&
                                         (f.pattern->local->is_part_view || f.pattern->local->owns);
                         std::string field = need_mut
@@ -7089,7 +7106,7 @@ $dropall    m->len = 0;
 
     bool is_panic_trace(const Expr* e) const {
         return e && e->kind == ExprKind::field && e->ref != Ref::variant && e->ref != Ref::const_ && e->ref != Ref::fn &&
-               is_panic_type(e->lhs->type) && e->field_index == 2;
+               is_panic_type(e->lhs->type) && e->field_index == prog_.panic_trace_field;
     }
 
     std::string mut_place(Expr* e) {
@@ -7820,7 +7837,7 @@ $dropall    m->len = 0;
         Type* ft = member_type(lt->elem, e->field_index);
         std::string o = ctype(e->type);
         std::string t = tmp();
-        std::string field = is_panic_type(lt->elem) && e->field_index == 2
+        std::string field = is_panic_type(lt->elem) && e->field_index == prog_.panic_trace_field
                                 ? "(*cx_panic_trace_read(&" + t + ".v.trace, " + t + ".v.raw_trace))"
                                 : t + ".v" + member(lt->elem, e->field_index);
         std::string some = ft == e->type ? field : "(" + o + "){ .v = " + field + ", .has = 1 }";
@@ -9697,13 +9714,14 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    uint32_t context_count, context_more;\n"
              "    uint32_t out_of_fuel;           /* the host's budget ran out, at \"<budget>\" */\n"
              "} calx_host_panic;\n\n"
-             "/* One captured segment of raw return addresses from a plugin panic, symbolized lazily by the\n"
-             " * host only if the trace text is read. */\n"
+             "/* One captured segment of raw return addresses from a plugin panic, symbolized lazily by a\n"
+             " * Calx host only if Panic.trace is read. Valid only during take_panic_frames, when\n"
+             " * panic->trace is empty. Non-Calx hosts should leave take_panic_frames NULL. */\n"
              "typedef struct calx_host_trace_segment {\n"
              "    void* const* frames;\n"
              "    uint32_t count;\n"
-             "    int32_t mode;\n"
-             "    int32_t ending;\n"
+             "    int32_t mode;   /* 0: all frames, 1: parallel for worker, 2: parallel for outer */\n"
+             "    int32_t ending; /* for mode 2, nested inner parallel loops unwound past */\n"
              "} calx_host_trace_segment;\n\n"
              "/* A host's runtime, as the plugin calls it on every call once it's bound. enter and spend give\n"
              " * each call the host thread's fuel and take back what it spent. heap_alloc, heap_free and\n"

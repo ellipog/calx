@@ -3188,10 +3188,14 @@ static void cap_free(panic_capture* c) {
     free(c);
 }
 
+#define TRACE_SEG_LIMIT 64
+
 static void cap_add_frames(panic_capture* c, void* const* frames, cx_u32 count, int mode, int ending) {
-    if (!c || !count) return;
+    if (!c || !frames || !count || c->seg_count >= TRACE_SEG_LIMIT) return;
+    if (count > TRACE_SEG_MAX) count = TRACE_SEG_MAX;
     if (c->seg_count == c->seg_cap) {
         cx_u32 cap = c->seg_cap ? c->seg_cap * 2 : 2;
+        if (cap > TRACE_SEG_LIMIT) cap = TRACE_SEG_LIMIT;
         trace_seg* ns = (trace_seg*)realloc(c->segs, cap * sizeof *ns);
         if (!ns) return;
         c->segs = ns;
@@ -5060,6 +5064,19 @@ void cx_callback_leave(int activation) {
     if (a->given >= 0) a->accounted = a->initial - cx_fuel;
 }
 
+typedef struct trace_raw trace_raw;
+typedef struct sym_frame sym_frame;
+struct sym_frame {
+    sym_frame* prev;
+    trace_raw* raw;
+    char* buf;
+    char* prev_out_buf;
+    size_t prev_out_cap;
+    size_t* prev_out_len;
+};
+static _Thread_local sym_frame* sym_top;
+static void trace_raw_unwind_to(sym_frame* target);
+
 /* The thread's runtime state saved at a catch point or bound plugin call, and put back when a
  * panic jumps back to it or unwinds past it. */
 typedef struct {
@@ -5089,6 +5106,7 @@ typedef struct {
     cx_u32 host_plug_depth;
     cx_u32 host_plug_overflow;
     cx_u32 host_callbacks;
+    sym_frame* sym_top;
 } lib_state;
 
 /* Where a panic on this thread comes back to, innermost first, with what the thread's runtime
@@ -5542,9 +5560,11 @@ static void lib_save(lib_state* s) {
     s->host_plug_depth = host_plug_depth;
     s->host_plug_overflow = host_plug_overflow;
     s->host_callbacks = host_callbacks;
+    s->sym_top = sym_top;
 }
 
 static void lib_restore(const lib_state* s) {
+    trace_raw_unwind_to(s->sym_top);
     /* A stack that overflowed: its handler's signal is unblocked, or on Windows, the page that
      * catches the next overflow is put back. */
     if (catch_signal) {
@@ -5901,8 +5921,15 @@ static cx_bool host_take_panic(const host_panic* p) { return host_take_panic_hea
 
 static cx_bool host_take_panic_frames(const host_panic* p, const host_trace_segment* segments, cx_u32 segment_count) {
     if (!host_take_panic_head(p)) return 0;
-    for (cx_u32 i = 0; i < segment_count; i++) {
-        cap_add_frames(panic_cap, segments[i].frames, segments[i].count, segments[i].mode, segments[i].ending);
+    if (!segments || !segment_count) return 1;
+    cx_u32 n = segment_count < TRACE_SEG_LIMIT ? segment_count : TRACE_SEG_LIMIT;
+    for (cx_u32 i = 0; i < n; i++) {
+        if (!segments[i].frames || !segments[i].count) continue;
+        cx_u32 cnt = segments[i].count < TRACE_SEG_MAX ? segments[i].count : TRACE_SEG_MAX;
+        int mode = segments[i].mode;
+        if (mode < 0 || mode > 2) continue;
+        int ending = segments[i].ending < 0 ? 0 : segments[i].ending;
+        cap_add_frames(panic_cap, segments[i].frames, cnt, mode, ending);
     }
     return 1;
 }
@@ -5978,7 +6005,10 @@ static _Thread_local cx_u32 plug_saved_depth;
 static void plug_abandon(void) {
     if (!plug_saved_depth) return;
     plug_rec r = plug_saved[--plug_saved_depth];
-    if (!r.in_host_heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    if (!r.in_host_heap) {
+        cx_panic_trace_purge_heap(CX_PH_HOST);
+        __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    }
     if (panic_cap && panic_cap != r.panic_cap) cap_free(panic_cap);
     panic_cap = r.panic_cap;
     if (plug_forward && plug_forward != r.plug_forward) cap_free(plug_forward);
@@ -6121,6 +6151,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
         taken = host->take_panic(&p);
     }
     if (taken) {
+        if (!saved.in_host_heap) cx_panic_trace_purge_heap(CX_PH_HOST);
         cap_free(c);
         host->raise();
         return 0;
@@ -6158,17 +6189,65 @@ const cx_u8* cx_panic_caught(cx_u32 part) {
 
 cx_usize cx_panic_caught_len(cx_u32 part) { return strlen((const char*)cx_panic_caught(part)); }
 
-typedef struct {
+struct trace_raw {
     cx_u32 refs;
     cx_u32 state; /* 0 = raw, 1 = symbolizing, 2 = ready */
-    cx_u32 in_heap;
+    void* heap;   /* cx_ph_cur when allocated, or NULL */
     cx_u32 seg_count;
     cx_usize alloc_size;
     cx_String text;
     cx_u8* text_buf;
-    cx_usize text_cap;
+    trace_raw* prev;
+    trace_raw* next;
+    int linked;
     trace_seg segs[];
-} trace_raw;
+};
+
+#ifdef _WIN32
+static SRWLOCK trace_raw_mutex = SRWLOCK_INIT;
+static void trace_raw_lock(void) { AcquireSRWLockExclusive(&trace_raw_mutex); }
+static void trace_raw_unlock(void) { ReleaseSRWLockExclusive(&trace_raw_mutex); }
+#else
+static pthread_mutex_t trace_raw_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void trace_raw_lock(void) { pthread_mutex_lock(&trace_raw_mutex); }
+static void trace_raw_unlock(void) { pthread_mutex_unlock(&trace_raw_mutex); }
+#endif
+
+static trace_raw* trace_raw_head;
+static cx_usize trace_raw_live;
+
+static void trace_raw_link(trace_raw* r) {
+    trace_raw_lock();
+    r->prev = NULL;
+    r->next = trace_raw_head;
+    if (trace_raw_head) trace_raw_head->prev = r;
+    trace_raw_head = r;
+    r->linked = 1;
+    __atomic_fetch_add(&trace_raw_live, 1, __ATOMIC_RELEASE);
+    trace_raw_unlock();
+}
+
+static void trace_raw_unlink_locked(trace_raw* r) {
+    if (!r->linked) return;
+    if (r->prev) r->prev->next = r->next;
+    else trace_raw_head = r->next;
+    if (r->next) r->next->prev = r->prev;
+    r->prev = r->next = NULL;
+    r->linked = 0;
+    __atomic_fetch_sub(&trace_raw_live, 1, __ATOMIC_RELEASE);
+}
+
+static void trace_raw_unwind_to(sym_frame* target) {
+    while (sym_top && sym_top != target) {
+        sym_frame* f = sym_top;
+        sym_top = f->prev;
+        sym_out.buf = f->prev_out_buf;
+        sym_out.cap = f->prev_out_cap;
+        sym_out.len = f->prev_out_len;
+        if (f->buf) free(f->buf);
+        __atomic_store_n(&f->raw->state, 0, __ATOMIC_RELEASE);
+    }
+}
 
 static trace_raw* trace_raw_alloc(const trace_seg* segs, cx_u32 seg_count) {
     if (!seg_count) return 0;
@@ -6179,12 +6258,13 @@ static trace_raw* trace_raw_alloc(const trace_seg* segs, cx_u32 seg_count) {
     trace_raw* r = (trace_raw*)cx_alloc(bytes);
     r->refs = 1;
     r->state = 0;
-    r->in_heap = cx_ph_cur != NULL;
+    r->heap = cx_ph_cur;
     r->seg_count = seg_count;
     r->alloc_size = bytes;
     r->text = (cx_String){0};
     r->text_buf = 0;
-    r->text_cap = 0;
+    r->prev = r->next = NULL;
+    r->linked = 0;
     void** dst = (void**)(r->segs + seg_count);
     for (cx_u32 i = 0; i < seg_count; i++) {
         r->segs[i].frames = dst;
@@ -6196,48 +6276,111 @@ static trace_raw* trace_raw_alloc(const trace_seg* segs, cx_u32 seg_count) {
             dst += segs[i].count;
         }
     }
+    trace_raw_link(r);
+    return r;
+}
+
+static trace_raw* trace_raw_alloc_ready(const cx_String* text) {
+    trace_raw* r = (trace_raw*)cx_alloc(sizeof(trace_raw));
+    r->refs = 1;
+    r->state = 2;
+    r->heap = cx_ph_cur;
+    r->seg_count = 0;
+    r->alloc_size = sizeof(trace_raw);
+    r->text = (cx_String){0};
+    r->text_buf = 0;
+    r->prev = r->next = NULL;
+    r->linked = 0;
+    if (text->len > 0) {
+        cx_u8* out = (cx_u8*)malloc(text->len);
+        if (out) {
+            memcpy(out, text->ptr, text->len);
+            r->text_buf = out;
+            r->text.ptr = out;
+            r->text.len = text->len;
+            r->text.cap = CX_VIEW_CAP;
+        }
+    }
+    trace_raw_link(r);
     return r;
 }
 
 static void trace_raw_materialize(trace_raw* r) {
     if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 2) return;
-    cx_u32 expected = 0;
-    if (__atomic_compare_exchange_n(&r->state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        char* buf = (char*)malloc(CAP_TRACE);
-        size_t len = 0;
-        if (buf) {
-            buf[0] = 0;
-            char* prev_buf = sym_out.buf;
-            size_t prev_cap = sym_out.cap;
-            size_t* prev_len = sym_out.len;
-            sym_out.buf = buf;
-            sym_out.cap = CAP_TRACE;
-            sym_out.len = &len;
-            for (cx_u32 i = 0; i < r->seg_count; i++) {
-                cx_trace_write_frames(sym_emit, r->segs[i].frames, (int)r->segs[i].count, r->segs[i].mode,
-                                      r->segs[i].ending);
-            }
-            sym_out.buf = prev_buf;
-            sym_out.cap = prev_cap;
-            sym_out.len = prev_len;
-            catch_utf8(buf, len);
-            if (len > 0) {
-                cx_u8* out = r->in_heap && cx_ph_cur ? (cx_u8*)cx_alloc(len) : (cx_u8*)malloc(len);
-                if (out) {
-                    memcpy(out, buf, len);
-                    r->text_buf = out;
-                    r->text_cap = r->in_heap && cx_ph_cur ? len : 0;
-                    r->text.ptr = out;
-                    r->text.len = len;
-                    r->text.cap = CX_VIEW_CAP;
-                }
-            }
-            free(buf);
-        }
-        __atomic_store_n(&r->state, 2, __ATOMIC_RELEASE);
-        return;
+    for (sym_frame* f = sym_top; f; f = f->prev) {
+        if (f->raw == r) return;
     }
-    while (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) != 2) CX_SPIN_PAUSE();
+    for (;;) {
+        cx_u32 expected = 0;
+        if (__atomic_compare_exchange_n(&r->state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            char* buf = (char*)malloc(CAP_TRACE);
+            size_t len = 0;
+            if (buf) {
+                buf[0] = 0;
+                sym_frame frame = {sym_top, r, buf, sym_out.buf, sym_out.cap, sym_out.len};
+                sym_top = &frame;
+                sym_out.buf = buf;
+                sym_out.cap = CAP_TRACE;
+                sym_out.len = &len;
+                for (cx_u32 i = 0; i < r->seg_count; i++) {
+                    cx_trace_write_frames(sym_emit, r->segs[i].frames, (int)r->segs[i].count, r->segs[i].mode,
+                                          r->segs[i].ending);
+                }
+                sym_out.buf = frame.prev_out_buf;
+                sym_out.cap = frame.prev_out_cap;
+                sym_out.len = frame.prev_out_len;
+                sym_top = frame.prev;
+                catch_utf8(buf, len);
+                if (len > 0) {
+                    cx_u8* out = (cx_u8*)malloc(len);
+                    if (out) {
+                        memcpy(out, buf, len);
+                        r->text_buf = out;
+                        r->text.ptr = out;
+                        r->text.len = len;
+                        r->text.cap = CX_VIEW_CAP;
+                    }
+                }
+                free(buf);
+            }
+            __atomic_store_n(&r->state, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        if (expected == 2) return;
+        CX_SPIN_PAUSE();
+    }
+}
+
+void cx_panic_trace_before_unload(void* handle) {
+    if (!handle || !__atomic_load_n(&trace_raw_live, __ATOMIC_ACQUIRE)) return;
+    trace_raw_lock();
+    for (trace_raw* r = trace_raw_head; r; r = r->next) {
+        if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 2) continue;
+        int hit = 0;
+        for (cx_u32 i = 0; i < r->seg_count && !hit; i++) {
+            if (cx_trace_module_has_frames(handle, r->segs[i].frames, (int)r->segs[i].count)) hit = 1;
+        }
+        if (hit) trace_raw_materialize(r);
+    }
+    trace_raw_unlock();
+}
+
+void cx_panic_trace_purge_heap(void* heap) {
+    if (!heap || !__atomic_load_n(&trace_raw_live, __ATOMIC_ACQUIRE)) return;
+    trace_raw_lock();
+    trace_raw* r = trace_raw_head;
+    while (r) {
+        trace_raw* next = r->next;
+        if (r->heap == heap) {
+            trace_raw_unlink_locked(r);
+            if (r->text_buf) {
+                free(r->text_buf);
+                r->text_buf = 0;
+            }
+        }
+        r = next;
+    }
+    trace_raw_unlock();
 }
 
 cx_u64 cx_panic_caught_trace(void) {
@@ -6270,9 +6413,11 @@ cx_String* cx_panic_trace_mut(cx_String* trace, cx_u64* raw) {
 cx_u64 cx_panic_trace_retain(cx_u64 raw) {
     if (!raw) return 0;
     trace_raw* r = (trace_raw*)(uintptr_t)raw;
-    if (r->in_heap || cx_ph_cur) {
-        trace_raw* copy = trace_raw_alloc(r->segs, r->seg_count);
-        return (cx_u64)(uintptr_t)copy;
+    if (r->heap != cx_ph_cur) {
+        if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 2) {
+            return (cx_u64)(uintptr_t)trace_raw_alloc_ready(&r->text);
+        }
+        return (cx_u64)(uintptr_t)trace_raw_alloc(r->segs, r->seg_count);
     }
     __atomic_fetch_add(&r->refs, 1, __ATOMIC_RELAXED);
     return raw;
@@ -6281,12 +6426,24 @@ cx_u64 cx_panic_trace_retain(cx_u64 raw) {
 void cx_panic_trace_release(cx_u64 raw) {
     if (!raw) return;
     trace_raw* r = (trace_raw*)(uintptr_t)raw;
-    if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
-    if (r->text_buf) {
-        if (r->text_cap) cx_free(r->text_buf, r->text_cap);
-        else free(r->text_buf);
+    cx_u32 prev = __atomic_load_n(&r->refs, __ATOMIC_RELAXED);
+    for (;;) {
+        if (prev == 1) {
+            trace_raw_lock();
+            if (__atomic_compare_exchange_n(&r->refs, &prev, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                trace_raw_unlink_locked(r);
+                trace_raw_unlock();
+                if (r->text_buf) free(r->text_buf);
+                cx_free(r, r->alloc_size);
+                return;
+            }
+            trace_raw_unlock();
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&r->refs, &prev, prev - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return;
+        }
     }
-    cx_free(r, r->alloc_size);
 }
 
 void cx_panic_caught_done(void) {

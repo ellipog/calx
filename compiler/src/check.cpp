@@ -1171,7 +1171,18 @@ private:
         }
         auto panic = scope->items.find(ctx_.names.intern("Panic"));
         if (panic != scope->items.end() && panic->second->kind == ItemKind::struct_) {
-            prog_.panic_type = panic->second;
+            bool has_trace = false, has_raw = false;
+            for (std::uint32_t i = 0; i < panic->second->fields.size(); i++) {
+                std::string_view fname = text(panic->second->fields[i].name);
+                if (fname == "trace") {
+                    prog_.panic_trace_field = i;
+                    has_trace = true;
+                } else if (fname == "raw_trace") {
+                    prog_.panic_raw_field = i;
+                    has_raw = true;
+                }
+            }
+            if (has_trace && has_raw) prog_.panic_type = panic->second;
         }
     }
 
