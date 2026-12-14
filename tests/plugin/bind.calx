@@ -978,9 +978,11 @@ fn main() {
 }
 
 // file: c_host.c
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include "fuel_plugin.h"
 
 #ifdef _WIN32
@@ -999,6 +1001,10 @@ static void dl_close(dl_handle h) { dlclose(h); }
 
 /* The budget each call into the plugin gets, and what's left of it. */
 static int64_t budget, left;
+static bool want_catch;
+static jmp_buf catch_jb;
+static int took_text, took_raw, text_has_spin;
+static uint32_t raw_segs, raw_frames;
 
 static void enter(calx_host_call* c) {
     c->fuel = left;
@@ -1008,10 +1014,26 @@ static void enter(calx_host_call* c) {
     c->heap_span = 0;
     c->heap_limit = 0;
     c->heap = false;
-    c->catching = false;
+    c->catching = want_catch;
 }
 
 static void spend(int64_t ticks) { left -= ticks; }
+
+static bool take_panic_cb(const calx_host_panic* p) {
+    took_text++;
+    if (p && p->trace && strstr(p->trace, "spin")) text_has_spin = 1;
+    return true;
+}
+
+static bool take_panic_frames_cb(const calx_host_panic* p, const calx_host_trace_segment* segments, uint32_t count) {
+    (void)p;
+    took_raw++;
+    raw_segs = count;
+    raw_frames = count && segments ? segments[0].count : 0;
+    return true;
+}
+
+static void raise_cb(void) { longjmp(catch_jb, 1); }
 
 static void quiet_hook(void* ctx, const calx_panic* p) {
     (void)ctx;
@@ -1022,7 +1044,8 @@ static int64_t probe(uint32_t op, uint32_t index, int64_t value) {
     return op == 2 ? 42 : 1;
 }
 
-static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL, probe, NULL, NULL};
+static const calx_host host = {CALX_HOST_ABI_VERSION, sizeof(calx_host), enter, spend, NULL, NULL, NULL, NULL, NULL,
+                               probe, NULL, NULL, NULL};
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -1085,6 +1108,33 @@ int main(int argc, char** argv) {
     int64_t rw = work_fn(100);
     int64_t rspent = budget - left;
     int rshut = shut();
+    /* Old host (struct_size stops before take_panic_frames): plugin falls back to symbolized take_panic. */
+    calx_host old_catch = host;
+    old_catch.struct_size = offsetof(calx_host, take_panic_frames);
+    old_catch.take_panic = take_panic_cb;
+    old_catch.raise = raise_cb;
+    if (d->bind(&old_catch) != 1) return 18;
+    init();
+    want_catch = true;
+    took_text = took_raw = text_has_spin = 0;
+    budget = left = 5000;
+    if (!setjmp(catch_jb)) (void)spin_fn(0);
+    want_catch = false;
+    if (took_text != 1 || took_raw != 0 || !text_has_spin || shut() != 0) return 19;
+    /* New host (provides take_panic_frames): plugin forwards raw frame segments without calling take_panic. */
+    calx_host new_catch = host;
+    new_catch.take_panic = take_panic_cb;
+    new_catch.raise = raise_cb;
+    new_catch.take_panic_frames = take_panic_frames_cb;
+    if (d->bind(&new_catch) != 1) return 20;
+    init();
+    want_catch = true;
+    took_text = took_raw = 0;
+    raw_segs = raw_frames = 0;
+    budget = left = 5000;
+    if (!setjmp(catch_jb)) (void)spin_fn(0);
+    want_catch = false;
+    if (took_raw != 1 || took_text != 0 || raw_segs < 1 || raw_frames < 1 || shut() != 0) return 21;
     printf(" unbind=%d unbound=%lld/%lld/%d rebind=%d rebound=%lld/%lld/%d\n", unbind, (long long)uw, (long long)uspent,
            ushut, rebind, (long long)rw, (long long)rspent, rshut);
     dl_close(h);

@@ -3145,6 +3145,14 @@ cx_usize cx_thread_name_len(void) { return strlen(thread_name); }
 #define CAP_AT 256
 #define CAP_MESSAGE 4096
 #define CAP_TRACE 16384
+#define TRACE_SEG_MAX 128
+
+typedef struct {
+    void** frames;
+    cx_u32 count;
+    int mode;
+    int ending;
+} trace_seg;
 
 struct panic_capture {
     int part; /* what's being written: 0 the message, 1 what isn't kept, such as the line end, 2 the trace */
@@ -3155,6 +3163,8 @@ struct panic_capture {
     char trace[CAP_TRACE];
     char thread[NAME_CAP];
     ctx_list context;
+    trace_seg* segs;
+    cx_u32 seg_count, seg_cap;
 };
 
 static void cap_text(char* to, size_t cap, size_t* len, const void* p, size_t n) {
@@ -3162,6 +3172,68 @@ static void cap_text(char* to, size_t cap, size_t* len, const void* p, size_t n)
     if (n) memcpy(to + *len, p, n);
     *len += n;
     to[*len] = 0;
+}
+
+static void cap_clear_segs(panic_capture* c) {
+    if (!c || !c->segs) return;
+    for (cx_u32 i = 0; i < c->seg_count; i++) free(c->segs[i].frames);
+    free(c->segs);
+    c->segs = 0;
+    c->seg_count = c->seg_cap = 0;
+}
+
+static void cap_free(panic_capture* c) {
+    if (!c) return;
+    cap_clear_segs(c);
+    free(c);
+}
+
+static void cap_add_frames(panic_capture* c, void* const* frames, cx_u32 count, int mode, int ending) {
+    if (!c || !count) return;
+    if (c->seg_count == c->seg_cap) {
+        cx_u32 cap = c->seg_cap ? c->seg_cap * 2 : 2;
+        trace_seg* ns = (trace_seg*)realloc(c->segs, cap * sizeof *ns);
+        if (!ns) return;
+        c->segs = ns;
+        c->seg_cap = cap;
+    }
+    void** copy = (void**)malloc(count * sizeof *copy);
+    if (!copy) return;
+    memcpy(copy, frames, count * sizeof *copy);
+    c->segs[c->seg_count++] = (trace_seg){copy, count, mode, ending};
+}
+
+static void cap_capture_trace(panic_capture* c, int mode, int ending) {
+    void* frames[TRACE_SEG_MAX];
+    int n = cx_trace_capture(frames, TRACE_SEG_MAX);
+    if (n > 0) cap_add_frames(c, frames, (cx_u32)n, mode, ending);
+}
+
+static _Thread_local struct {
+    char* buf;
+    size_t cap;
+    size_t* len;
+} sym_out;
+
+static void sym_emit(const char* s) {
+    if (sym_out.buf) cap_text(sym_out.buf, sym_out.cap, sym_out.len, s, strlen(s));
+}
+
+static void cap_symbolize(panic_capture* c) {
+    if (!c || !c->seg_count) return;
+    char* prev_buf = sym_out.buf;
+    size_t prev_cap = sym_out.cap;
+    size_t* prev_len = sym_out.len;
+    sym_out.buf = c->trace;
+    sym_out.cap = CAP_TRACE;
+    sym_out.len = &c->trace_len;
+    for (cx_u32 i = 0; i < c->seg_count; i++) {
+        cx_trace_write_frames(sym_emit, c->segs[i].frames, (int)c->segs[i].count, c->segs[i].mode, c->segs[i].ending);
+    }
+    sym_out.buf = prev_buf;
+    sym_out.cap = prev_cap;
+    sym_out.len = prev_len;
+    cap_clear_segs(c);
 }
 
 static int cap_write(const void* p, size_t n) {
@@ -3184,6 +3256,8 @@ static void cap_start(panic_capture* c, const char* at) {
     c->thread[0] = 0;
     cap_text(c->thread, NAME_CAP, &n, thread_name, strlen(thread_name));
     c->context.n = c->context.more = 0;
+    c->segs = 0;
+    c->seg_count = c->seg_cap = 0;
 }
 
 #ifdef CX_STATICLIB
@@ -3695,8 +3769,11 @@ void cx_panic_end(void) {
         int here = !par_buffered || catch_here();
         panic_context();
         lib_trace_begin();
-        cx_trace_write(panic_text, here || catch_fatal ? 0 : 1, 0);
-        if (catch_fatal) catch_fatal_end();
+        if (catch_fatal) {
+            cx_trace_write(panic_text, 0, 0);
+            catch_fatal_end();
+        }
+        cap_capture_trace(panic_cap, here ? 0 : 1, 0);
         if (!here) par_panicked();
         lib_finish();
     }
@@ -4553,13 +4630,13 @@ static void cap_par_keep(par_job* j, cx_u64 c) {
     panic_cap = 0;
     while (__atomic_exchange_n(&j->cap_lock, 1, __ATOMIC_ACQUIRE)) CX_SPIN_PAUSE();
     if (c < j->cap_chunk) {
-        free(j->cap_rec);
+        cap_free(j->cap_rec);
         j->cap_rec = mine;
         j->cap_chunk = c;
         mine = 0;
     }
     __atomic_store_n(&j->cap_lock, 0, __ATOMIC_RELEASE);
-    free(mine);
+    cap_free(mine);
 }
 
 /* On `j`'s owner, once it ends a panic in it: the first panicking chunk's text becomes this
@@ -4573,7 +4650,7 @@ static void cap_par_take(par_job* j) {
 #ifndef CX_STATICLIB
     if (panic_cap == &hook_rec) panic_cap = 0;
 #endif
-    free(panic_cap);
+    cap_free(panic_cap);
     panic_cap = c ? c : cap_new("<parallel>");
     if (panic_cap) {
         panic_cap->part = 2;
@@ -4624,6 +4701,8 @@ static CX_COLD void par_end_panic(par_pool* p) {
         if (panic_how == 2) {
             if (panic_cap) {
                 hook_rec = *panic_cap;
+                hook_rec.segs = 0;
+                hook_rec.seg_count = hook_rec.seg_cap = 0;
                 /* The thread that ran the loop, which a chunk's would be if it ran alone. */
                 size_t n = 0;
                 hook_rec.thread[0] = 0;
@@ -4632,7 +4711,7 @@ static CX_COLD void par_end_panic(par_pool* p) {
                 cap_start(&hook_rec, "<parallel>");
             }
         }
-        free(panic_cap);
+        cap_free(panic_cap);
         panic_cap = 0;
         hook_panic_end();
     }
@@ -4664,7 +4743,8 @@ static CX_COLD void par_end_inner(par_job* j) {
     /* None of these return, so each inner loop this thread has ended a panic in is on its stack. */
     fmt_to = 0;
     to_stderr = 1;
-    cx_trace_write(panic_text, 3, ++par_ending);
+    if (panic_cap && panic_cap->quiet) cap_capture_trace(panic_cap, 3, ++par_ending);
+    else cx_trace_write(panic_text, 3, ++par_ending);
     __atomic_fetch_and(&p->taken, ~((cx_u64)1 << j->slot), __ATOMIC_RELEASE);
     /* `isolate` in the chunk that opened the loop takes it there (CLX-535). */
     if (j->caught && catch_here()) lib_finish();
@@ -5214,6 +5294,7 @@ static void lib_copy(char* to, size_t cap, const char* s) {
 /* Gives the host a panic: kept as the one that stopped the library if it's the first of the
  * current run, then to the hook, or to standard error. */
 static void lib_deliver(panic_capture* c, const char* function, int fatal) {
+    cap_symbolize(c);
     char* context = (char*)malloc(LIB_CONTEXT);
     if (context) lib_context_text(context, &c->context);
     calx_panic p = {c->message, c->at, c->trace, function, context ? context : ""};
@@ -5394,7 +5475,7 @@ static CX_COLD void lib_finish(void) {
     if (!k || !catch_isolating(k)) {
         lib_top = k;
         lib_deliver(c, k ? k->name : NULL, !k);
-        free(c);
+        cap_free(c);
         lib_jump();
     }
 #else
@@ -5405,7 +5486,7 @@ static CX_COLD void lib_finish(void) {
     catch_utf8(c->at, strlen(c->at));
     catch_utf8(c->message, c->message_len);
     catch_utf8(c->trace, c->trace_len);
-    free(catch_caught);
+    cap_free(catch_caught);
     catch_caught = c;
     /* What the code made since the point is left allocated, unless it was all in a plugin's heap,
      * which is reset or freed as a whole. */
@@ -5699,6 +5780,13 @@ typedef struct {
 } host_panic;
 
 typedef struct {
+    void* const* frames;
+    cx_u32 count;
+    cx_i32 mode;
+    cx_i32 ending;
+} host_trace_segment;
+
+typedef struct {
     cx_u32 abi_version, struct_size;
     void (*enter)(host_call* call);
     void (*spend)(cx_i64 ticks);
@@ -5710,6 +5798,7 @@ typedef struct {
     cx_i64 (*registration)(cx_u32 op, cx_u32 index, cx_i64 value);
     void (*meter)(cx_i64* fuel);
     void (*scope)(const cx_i64* reserved_ticks, const cx_i64* budget);
+    cx_bool (*take_panic_frames)(const host_panic* panic, const host_trace_segment* segments, cx_u32 segment_count);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -5782,7 +5871,7 @@ static void host_spend(cx_i64 ticks) {
 
 /* The library's panic, kept as one of this thread's own that its point will take: 0 if no point
  * would, when nothing is kept. */
-static cx_bool host_take_panic(const host_panic* p) {
+static cx_bool host_take_panic_head(const host_panic* p) {
     if (panic_cap || cx_crit_depth || !catch_takes()) return 0;
     if (p->out_of_fuel) {
         /* As `cx_fuel_out` does, so the point the budget was given at takes it. */
@@ -5792,7 +5881,7 @@ static cx_bool host_take_panic(const host_panic* p) {
     lib_panic_begin(p->location ? p->location : "<plugin>");
     if (p->message) panic_text(p->message);
     lib_trace_begin();
-    if (p->trace) panic_text(p->trace);
+    if (p->trace && *p->trace) panic_text(p->trace);
     ctx_list* l = &panic_cap->context;
     cx_u32 n = p->context_count < CTX_LIST ? p->context_count : CTX_LIST;
     for (cx_u32 i = 0; i < n; i++) {
@@ -5805,6 +5894,16 @@ static cx_bool host_take_panic(const host_panic* p) {
     }
     l->n = n;
     l->more = p->context_more + (p->context_count - n);
+    return 1;
+}
+
+static cx_bool host_take_panic(const host_panic* p) { return host_take_panic_head(p); }
+
+static cx_bool host_take_panic_frames(const host_panic* p, const host_trace_segment* segments, cx_u32 segment_count) {
+    if (!host_take_panic_head(p)) return 0;
+    for (cx_u32 i = 0; i < segment_count; i++) {
+        cap_add_frames(panic_cap, segments[i].frames, segments[i].count, segments[i].mode, segments[i].ending);
+    }
     return 1;
 }
 
@@ -5827,9 +5926,19 @@ static CX_COLD void host_raise(void) {
     lib_finish();
 }
 
-static const host_table host_rt = {HOST_ABI,    (cx_u32)sizeof(host_table), host_enter,      host_spend,
-                                   cx_ph_lend,  cx_free,                    cx_ph_relend,    host_take_panic,
-                                   host_raise,  host_registration,          host_meter,      host_scope};
+static const host_table host_rt = {HOST_ABI,
+                                   (cx_u32)sizeof(host_table),
+                                   host_enter,
+                                   host_spend,
+                                   cx_ph_lend,
+                                   cx_free,
+                                   cx_ph_relend,
+                                   host_take_panic,
+                                   host_raise,
+                                   host_registration,
+                                   host_meter,
+                                   host_scope,
+                                   host_take_panic_frames};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -5870,9 +5979,9 @@ static void plug_abandon(void) {
     if (!plug_saved_depth) return;
     plug_rec r = plug_saved[--plug_saved_depth];
     if (!r.in_host_heap) __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
-    if (panic_cap && panic_cap != r.panic_cap) free(panic_cap);
+    if (panic_cap && panic_cap != r.panic_cap) cap_free(panic_cap);
     panic_cap = r.panic_cap;
-    if (plug_forward && plug_forward != r.plug_forward) free(plug_forward);
+    if (plug_forward && plug_forward != r.plug_forward) cap_free(plug_forward);
     plug_forward = r.plug_forward;
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
@@ -5938,7 +6047,8 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     fuel_given = hc.fuel_given;
     fuel_reserved = 0;
     if (host->struct_size >= offsetof(host_table, scope) && host->meter) host->meter(&cx_fuel);
-    if (host->struct_size >= sizeof(host_table) && host->scope) host->scope(&fuel_reserved, &fuel_given);
+    if (host->struct_size >= offsetof(host_table, scope) + sizeof(host->scope) && host->scope)
+        host->scope(&fuel_reserved, &fuel_given);
     if (hc.stack_floor > cx_stack_floor) cx_stack_floor = hc.stack_floor;
     int can_heap = host->heap_alloc && host->heap_free && host->heap_realloc;
     if (hc.heap && can_heap) {
@@ -5986,15 +6096,38 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
         frames[i].values = f->values;
         memcpy(frames[i].value, f->value, sizeof frames[i].value);
     }
-    host_panic p = {c->at, c->message, c->trace, frames, c->context.n, c->context.more, (cx_u32)out_of_fuel};
-    if (host->take_panic(&p)) {
-        free(c);
+    int has_raw = host->struct_size >= offsetof(host_table, take_panic_frames) + sizeof(host->take_panic_frames) &&
+                  host->take_panic_frames;
+    cx_bool taken = 0;
+    int tried_raw = 0;
+    if (has_raw && c->seg_count) {
+        host_trace_segment* segs = (host_trace_segment*)malloc(c->seg_count * sizeof *segs);
+        if (segs) {
+            for (cx_u32 i = 0; i < c->seg_count; i++) {
+                segs[i].frames = c->segs[i].frames;
+                segs[i].count = c->segs[i].count;
+                segs[i].mode = c->segs[i].mode;
+                segs[i].ending = c->segs[i].ending;
+            }
+            host_panic p = {c->at, c->message, c->trace, frames, c->context.n, c->context.more, (cx_u32)out_of_fuel};
+            taken = host->take_panic_frames(&p, segs, c->seg_count);
+            free(segs);
+            tried_raw = 1;
+        }
+    }
+    if (!tried_raw) {
+        cap_symbolize(c);
+        host_panic p = {c->at, c->message, c->trace, frames, c->context.n, c->context.more, (cx_u32)out_of_fuel};
+        taken = host->take_panic(&p);
+    }
+    if (taken) {
+        cap_free(c);
         host->raise();
         return 0;
     }
     /* The program didn't take it after all, so the library hears of it, as it would unbound. */
     lib_deliver(c, name, 0);
-    free(c);
+    cap_free(c);
     return 0;
 }
 #endif
@@ -6025,8 +6158,139 @@ const cx_u8* cx_panic_caught(cx_u32 part) {
 
 cx_usize cx_panic_caught_len(cx_u32 part) { return strlen((const char*)cx_panic_caught(part)); }
 
+typedef struct {
+    cx_u32 refs;
+    cx_u32 state; /* 0 = raw, 1 = symbolizing, 2 = ready */
+    cx_u32 in_heap;
+    cx_u32 seg_count;
+    cx_usize alloc_size;
+    cx_String text;
+    cx_u8* text_buf;
+    cx_usize text_cap;
+    trace_seg segs[];
+} trace_raw;
+
+static trace_raw* trace_raw_alloc(const trace_seg* segs, cx_u32 seg_count) {
+    if (!seg_count) return 0;
+    cx_usize total_frames = 0;
+    for (cx_u32 i = 0; i < seg_count; i++) total_frames += segs[i].count;
+    if (!total_frames) return 0;
+    cx_usize bytes = sizeof(trace_raw) + seg_count * sizeof(trace_seg) + total_frames * sizeof(void*);
+    trace_raw* r = (trace_raw*)cx_alloc(bytes);
+    r->refs = 1;
+    r->state = 0;
+    r->in_heap = cx_ph_cur != NULL;
+    r->seg_count = seg_count;
+    r->alloc_size = bytes;
+    r->text = (cx_String){0};
+    r->text_buf = 0;
+    r->text_cap = 0;
+    void** dst = (void**)(r->segs + seg_count);
+    for (cx_u32 i = 0; i < seg_count; i++) {
+        r->segs[i].frames = dst;
+        r->segs[i].count = segs[i].count;
+        r->segs[i].mode = segs[i].mode;
+        r->segs[i].ending = segs[i].ending;
+        if (segs[i].count) {
+            memcpy(dst, segs[i].frames, segs[i].count * sizeof(void*));
+            dst += segs[i].count;
+        }
+    }
+    return r;
+}
+
+static void trace_raw_materialize(trace_raw* r) {
+    if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 2) return;
+    cx_u32 expected = 0;
+    if (__atomic_compare_exchange_n(&r->state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        char* buf = (char*)malloc(CAP_TRACE);
+        size_t len = 0;
+        if (buf) {
+            buf[0] = 0;
+            char* prev_buf = sym_out.buf;
+            size_t prev_cap = sym_out.cap;
+            size_t* prev_len = sym_out.len;
+            sym_out.buf = buf;
+            sym_out.cap = CAP_TRACE;
+            sym_out.len = &len;
+            for (cx_u32 i = 0; i < r->seg_count; i++) {
+                cx_trace_write_frames(sym_emit, r->segs[i].frames, (int)r->segs[i].count, r->segs[i].mode,
+                                      r->segs[i].ending);
+            }
+            sym_out.buf = prev_buf;
+            sym_out.cap = prev_cap;
+            sym_out.len = prev_len;
+            catch_utf8(buf, len);
+            if (len > 0) {
+                cx_u8* out = r->in_heap && cx_ph_cur ? (cx_u8*)cx_alloc(len) : (cx_u8*)malloc(len);
+                if (out) {
+                    memcpy(out, buf, len);
+                    r->text_buf = out;
+                    r->text_cap = r->in_heap && cx_ph_cur ? len : 0;
+                    r->text.ptr = out;
+                    r->text.len = len;
+                    r->text.cap = CX_VIEW_CAP;
+                }
+            }
+            free(buf);
+        }
+        __atomic_store_n(&r->state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) != 2) CX_SPIN_PAUSE();
+}
+
+cx_u64 cx_panic_caught_trace(void) {
+    panic_capture* c = catch_caught;
+    if (!c || !c->seg_count) return 0;
+    trace_raw* r = trace_raw_alloc(c->segs, c->seg_count);
+    cap_clear_segs(c);
+    return (cx_u64)(uintptr_t)r;
+}
+
+const cx_String* cx_panic_trace_read(const cx_String* trace, cx_u64 raw) {
+    if (!raw) return trace;
+    trace_raw* r = (trace_raw*)(uintptr_t)raw;
+    trace_raw_materialize(r);
+    return &r->text;
+}
+
+cx_String* cx_panic_trace_mut(cx_String* trace, cx_u64* raw) {
+    if (!*raw) return trace;
+    trace_raw* r = (trace_raw*)(uintptr_t)*raw;
+    trace_raw_materialize(r);
+    cx_String owned = cx_string_from((cx_str){r->text.ptr, r->text.len});
+    cx_drop_String(trace);
+    *trace = owned;
+    cx_panic_trace_release(*raw);
+    *raw = 0;
+    return trace;
+}
+
+cx_u64 cx_panic_trace_retain(cx_u64 raw) {
+    if (!raw) return 0;
+    trace_raw* r = (trace_raw*)(uintptr_t)raw;
+    if (r->in_heap || cx_ph_cur) {
+        trace_raw* copy = trace_raw_alloc(r->segs, r->seg_count);
+        return (cx_u64)(uintptr_t)copy;
+    }
+    __atomic_fetch_add(&r->refs, 1, __ATOMIC_RELAXED);
+    return raw;
+}
+
+void cx_panic_trace_release(cx_u64 raw) {
+    if (!raw) return;
+    trace_raw* r = (trace_raw*)(uintptr_t)raw;
+    if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (r->text_buf) {
+        if (r->text_cap) cx_free(r->text_buf, r->text_cap);
+        else free(r->text_buf);
+    }
+    cx_free(r, r->alloc_size);
+}
+
 void cx_panic_caught_done(void) {
-    free(catch_caught);
+    cap_free(catch_caught);
     catch_caught = 0;
 }
 
@@ -6092,7 +6356,8 @@ static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first) {
         p->top.outs[c] = 0;
     }
     cap_par_take(&p->top);
-    cx_trace_write(panic_text, 2, 0);
+    if (panic_cap && panic_cap->quiet) cap_capture_trace(panic_cap, 2, 0);
+    else cx_trace_write(panic_text, 2, 0);
     lib_finish();
 }
 

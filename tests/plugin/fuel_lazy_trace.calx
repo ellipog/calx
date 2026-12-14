@@ -1,0 +1,227 @@
+// CLX-673: caught fuel-outs and plugin panics capture raw return addresses without symbolizing
+// until `.trace` is read, keeping fuel stops fast at any depth even with large debug info.
+// flags: --fuel
+// plugin: plug.calx
+// file: main.calx
+import std.c.{CLibrary}
+import std.csv.{parse as parse_csv}
+import std.env.{args}
+import std.json.{parse as parse_json}
+import std.plugin.{Heap, Stop, bind}
+import std.regex.{Regex}
+import std.toml.{parse as parse_toml}
+import std.yaml.{parse as parse_yaml}
+import std.zip.{Writer as ZipWriter}
+
+extern "C" {
+    fn cx_clock_ns() -> u64
+    fn cx_trace_symbolize_count() -> u64
+}
+
+fn now_ns() -> u64 {
+    return unsafe { cx_clock_ns() }
+}
+
+fn sym_count() -> u64 {
+    return unsafe { cx_trace_symbolize_count() }
+}
+
+// Keep several stdlib modules linked so the binary carries substantial debug info.
+fn keep_debug_info(n: usize) -> usize {
+    if n != 999999 {
+        return 0
+    }
+    var acc: usize = 0
+    if let ok(v) = parse_json("\{\"a\":[1,2,3]\}") {
+        acc += "{v}".len()
+    }
+    if let ok(mut_r) = Regex.new("[a-z]+") {
+        var r = mut_r
+        if r.is_match("hello") {
+            acc += 1
+        }
+    }
+    if let ok(t) = parse_toml("k = 1\n") {
+        acc += t.len()
+    }
+    if let ok(y) = parse_yaml("a: 1\n") {
+        acc += "{y}".len()
+    }
+    let rows = parse_csv("a,b\n1,2\n")
+    acc += rows.len()
+    _ = ZipWriter.new()
+    return acc
+}
+
+fn spin_inproc() -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10000000 {
+        s = s + (i & 7)
+        i += 1
+    }
+    return s
+}
+
+fn call_p(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn run_d1_inproc(h: Heap) -> bool {
+    match h.run(|| spin_inproc(), fuel: 2000) {
+        err(Stop.OutOfFuel(p)) => return p.location == "<budget>",
+        _ => return false,
+    }
+}
+
+fn run_d3_inproc(h1: Heap, h2: Heap, h3: Heap) -> bool {
+    match h1.run(|| match h2.run(|| match h3.run(|| spin_inproc(), fuel: 2000) {
+        ok(v) => v,
+        err(Stop.OutOfFuel(_)) => -1,
+        err(_) => -2,
+    }, fuel: 4000) {
+        ok(v) => v,
+        err(_) => -3,
+    }, fuel: 8000) {
+        ok(-1) => return true,
+        _ => return false,
+    }
+}
+
+fn run_d1_plug(h: Heap, f: extern "C" fn(i64) -> i64) -> bool {
+    match h.run(|| call_p(f, 10000000), fuel: 2000) {
+        err(Stop.OutOfFuel(p)) => return p.location == "<budget>",
+        _ => return false,
+    }
+}
+
+fn run_d3_plug(h1: Heap, h2: Heap, h3: Heap, f: extern "C" fn(i64) -> i64) -> bool {
+    match h1.run(|| match h2.run(|| match h3.run(|| call_p(f, 10000000), fuel: 2000) {
+        ok(v) => v,
+        err(Stop.OutOfFuel(_)) => -1,
+        err(_) => -2,
+    }, fuel: 4000) {
+        ok(v) => v,
+        err(_) => -3,
+    }, fuel: 8000) {
+        ok(-1) => return true,
+        _ => return false,
+    }
+}
+
+fn host_call_for_trace(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return call_p(f, n)
+}
+
+fn main() {
+    let argv = args()
+    _ = keep_debug_info(argv.len())
+    let h1 = Heap.new(limit: 1024 * 1024)
+    let h2 = Heap.new(limit: 1024 * 1024)
+    let h3 = Heap.new(limit: 1024 * 1024)
+
+    let lib = unsafe { CLibrary.open(argv[0])! }
+    let init_fn = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shut_fn = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let p_spin = unsafe { lib.symbol("plug_spin").to_fn<extern "C" fn(i64) -> i64>() }
+    let p_d3 = unsafe { lib.symbol("plug_depth3").to_fn<extern "C" fn(i64) -> i64>() }
+    let p_boom = unsafe { lib.symbol("plug_boom").to_fn<extern "C" fn(i64) -> i64>() }
+    unsafe {
+        bind(lib)!
+        init_fn()
+    }
+
+    let n = 100
+    let host_before = sym_count()
+    let t0 = now_ns()
+    for _ in 0..n {
+        assert(run_d1_inproc(h1))
+        assert(run_d3_inproc(h1, h2, h3))
+        assert(run_d1_plug(h1, p_spin))
+        assert(run_d3_plug(h1, h2, h3, p_d3))
+    }
+    let elapsed_ms = (now_ns() - t0) / 1000000
+    let host_after = sym_count()
+    assert(host_after == host_before)
+    // 400 caught fuel-outs at depths 1 and 3 must finish well under a generous 1.5s bound.
+    assert(elapsed_ms < 1500)
+    println("fast: ok syms={host_after - host_before}")
+    // out: fast: ok syms=0
+
+    // Reading the trace of an in-process fuel-out symbolizes once and caches the result.
+    let before_inproc = sym_count()
+    match h1.run(|| spin_inproc(), fuel: 2000) {
+        err(Stop.OutOfFuel(p)) => {
+            assert(sym_count() == before_inproc)
+            let t1 = p.trace.copy()
+            let after_first = sym_count()
+            let t2 = p.trace.copy()
+            assert(after_first == before_inproc + 1)
+            assert(sym_count() == after_first)
+            assert(t1 == t2)
+            assert(t1.contains("spin_inproc"))
+        },
+        _ => panic("expected OutOfFuel"),
+    }
+
+    // Reading the trace of a bound plugin fuel-out symbolizes in the host (proving raw frames
+    // were forwarded via take_panic_frames rather than eagerly symbolized in the plugin).
+    let before_plug = sym_count()
+    match h1.run(|| host_call_for_trace(p_d3, 10000000), fuel: 2000) {
+        err(Stop.OutOfFuel(p)) => {
+            assert(sym_count() == before_plug)
+            let tr = p.trace.copy()
+            assert(sym_count() == before_plug + 1)
+            assert(tr.contains("plug_spin"))
+            assert(tr.contains("host_call_for_trace"))
+        },
+        _ => panic("expected plugin OutOfFuel"),
+    }
+
+    // Ordinary bound plugin panics also stay lazy until `.trace` is read.
+    let before_boom = sym_count()
+    match h1.run(|| host_call_for_trace(p_boom, 7), fuel: 50000) {
+        err(Stop.Panicked(p)) => {
+            assert(p.message.contains("boom 7"))
+            assert(sym_count() == before_boom)
+            assert(p.trace.contains("plug_boom"))
+            assert(p.trace.contains("host_call_for_trace"))
+            assert(sym_count() == before_boom + 1)
+        },
+        _ => panic("expected plugin panic"),
+    }
+
+    unsafe {
+        assert(shut_fn() == 0)
+        lib.close()
+    }
+    println("traces: ok")
+    // out: traces: ok
+}
+
+// file: plug.calx
+@export_c(on_panic: -1)
+pub fn plug_spin(limit: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < limit {
+        s = s + (i & 7)
+        i += 1
+    }
+    return s
+}
+
+@export_c(on_panic: -1)
+pub fn plug_depth2(limit: i64) -> i64 {
+    return plug_spin(limit)
+}
+
+@export_c(on_panic: -1)
+pub fn plug_depth3(limit: i64) -> i64 {
+    return plug_depth2(limit)
+}
+
+@export_c(on_panic: -1)
+pub fn plug_boom(n: i64) -> i64 {
+    panic("boom {n}")
+}

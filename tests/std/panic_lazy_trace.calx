@@ -1,0 +1,133 @@
+// CLX-673: `Panic.trace` is symbolized lazily on read, move, mutation, equality and parallel panics.
+import std.panic.{Panic, isolate}
+import std.plugin.{Heap}
+
+extern "C" {
+    fn cx_trace_symbolize_count() -> u64
+}
+
+fn sym_count() -> u64 {
+    return unsafe { cx_trace_symbolize_count() }
+}
+
+fn fail_here(tag: i32) {
+    panic("fail {tag}")
+}
+
+fn fail_in_parallel() {
+    parallel for i in 0..8 {
+        if i == 3 {
+            fail_here(i)
+        }
+    }
+}
+
+fn main() {
+    // Unread caught panic does not symbolize.
+    let s0 = sym_count()
+    let p0 = match isolate(|| fail_here(1)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    assert(p0.message == "fail 1")
+    assert(sym_count() == s0)
+
+    // Copying before reading stays lazy; reading one copy caches for both.
+    let q0 = p0.copy()
+    assert(sym_count() == s0)
+    assert(q0.trace.contains("fail_here"))
+    assert(sym_count() == s0 + 1)
+    assert(p0.trace == q0.trace)
+    assert(sym_count() == s0 + 1)
+    assert(p0 == q0)
+
+    // `to_lower_root` produces an independent String that survives dropping `p`.
+    let lower = match isolate(|| fail_here(2)) {
+        err(p) => p.trace.to_lower_root(),
+        ok => panic("expected panic"),
+    }
+    assert(lower.contains("fail_here"))
+
+    // Matching fields other than `trace` does not symbolize; matching `trace` does.
+    let s1 = sym_count()
+    let p1 = match isolate(|| fail_here(3)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    match p1 {
+        Panic { message, .. } => assert(message == "fail 3"),
+    }
+    assert(sym_count() == s1)
+    match p1 {
+        Panic { trace, .. } => assert(trace.contains("fail_here")),
+    }
+    assert(sym_count() == s1 + 1)
+
+    // Overwriting `p.trace` without reading it does not symbolize.
+    let s2 = sym_count()
+    var p2 = match isolate(|| fail_here(4)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    p2.trace = "custom"
+    assert(sym_count() == s2)
+    assert(p2.trace == "custom")
+
+    // Mutating `p.trace` in place materializes once and keeps the edits.
+    let s3 = sym_count()
+    var p3 = match isolate(|| fail_here(5)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    p3.trace.push_str("#tail")
+    assert(sym_count() == s3 + 1)
+    assert(p3.trace.contains("fail_here"))
+    assert(p3.trace.ends_with("#tail"))
+    p3.trace.clear()
+    assert(p3.trace.is_empty())
+
+    // Moving `p.trace` out by field access and by destructuring.
+    let s4 = sym_count()
+    let p4 = match isolate(|| fail_here(6)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    let moved_a = p4.trace
+    assert(sym_count() == s4 + 1)
+    assert(moved_a.contains("fail_here"))
+
+    let s5 = sym_count()
+    let p5 = match isolate(|| fail_here(7)) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+    let Panic { trace: moved_b, .. } = p5
+    assert(sym_count() == s5 + 1)
+    assert(moved_b.contains("fail_here"))
+
+    // Multi-segment trace from a `parallel for` stays lazy until read and keeps worker + outer frames.
+    let s6 = sym_count()
+    let p6 = match isolate(|| fail_in_parallel()) {
+        err(p) => p,
+        ok => panic("expected parallel panic"),
+    }
+    assert(sym_count() == s6)
+    assert(p6.trace.contains("fail_here"))
+    assert(p6.trace.contains("fail_in_parallel"))
+    assert(sym_count() > s6)
+
+    // Returning a caught `Panic` out of a plugin `Heap.run` deep-copies its raw frames safely.
+    let s7 = sym_count()
+    let h = Heap.new(limit: 1024 * 1024)
+    let out = h.run(|| match isolate(|| fail_here(8)) {
+        err(p) => p,
+        ok => panic("expected inner panic"),
+    })!
+    assert(sym_count() == s7)
+    assert(out.message == "fail 8")
+    assert(out.trace.contains("fail_here"))
+    assert(sym_count() == s7 + 1)
+
+    println("ok")
+    // out: ok
+}

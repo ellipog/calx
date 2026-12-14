@@ -2605,7 +2605,16 @@ private:
         };
         switch (t->kind) {
             case TypeKind::struct_:
-                for (std::uint32_t i = 0; i < t->item->fields.size(); i++) s += add(t->item->fields[i].resolved, "v" + member(t, i), "    ");
+                for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
+                    if (is_panic_type(t)) {
+                        if (i == 5) continue;
+                        if (i == 2) {
+                            s += add(t->item->fields[i].resolved, "(*cx_panic_trace_read(&v.trace, v.raw_trace))", "    ");
+                            continue;
+                        }
+                    }
+                    s += add(t->item->fields[i].resolved, "v" + member(t, i), "    ");
+                }
                 break;
             case TypeKind::tuple:
                 for (std::uint32_t i = 0; i < t->elems.size(); i++) s += add(t->elems[i], "v" + member(t, i), "    ");
@@ -3868,6 +3877,21 @@ $dropall    m->len = 0;
         };
         switch (t->kind) {
             case TypeKind::struct_: {
+                if (is_panic_type(t)) {
+                    std::string s;
+                    for (std::uint32_t i = 0; i < t->item->fields.size(); i++) {
+                        if (i == 5) continue;
+                        if (!s.empty()) s += " && ";
+                        if (i == 2) {
+                            s += equal(t->item->fields[i].resolved, "(*cx_panic_trace_read(&a.trace, a.raw_trace))",
+                                       "(*cx_panic_trace_read(&b.trace, b.raw_trace))");
+                        } else {
+                            std::string m = member(t, i);
+                            s += equal(t->item->fields[i].resolved, "a" + m, "b" + m);
+                        }
+                    }
+                    return "    return " + s + ";\n";
+                }
                 Parts parts;
                 for (std::uint32_t i = 0; i < t->item->fields.size(); i++) parts.push_back({member(t, i), t->item->fields[i].resolved});
                 return "    return " + all(parts) + ";\n";
@@ -4220,6 +4244,7 @@ $dropall    m->len = 0;
                     s += "    if (" + any_set(t, "(*p)") + ") " + std::string(t->item->drop_fn->c_name) + "(p);\n";
                 }
                 for (const FieldDecl& f : t->item->fields) part_drop(f.resolved, "p->" + ident(f.name));
+                if (is_panic_type(t)) s += "    cx_panic_trace_release(p->raw_trace);\n";
                 break;
             case TypeKind::tuple:
                 for (std::size_t i = 0; i < t->elems.size(); i++) part_drop(t->elems[i], "p->f" + std::to_string(i));
@@ -4341,6 +4366,7 @@ $dropall    m->len = 0;
             }
             case TypeKind::struct_:
                 for (const FieldDecl& f : t->item->fields) part_copy(f.resolved, "r." + ident(f.name), "p->" + ident(f.name));
+                if (is_panic_type(t)) s += "    r.raw_trace = cx_panic_trace_retain(p->raw_trace);\n";
                 break;
             case TypeKind::tuple:
                 for (std::size_t i = 0; i < t->elems.size(); i++) {
@@ -6167,7 +6193,18 @@ $dropall    m->len = 0;
                     }
                     return;
                 }
-                for (const FieldPattern& f : p->fields) walk(f.pattern, at + member(t, f.index), m);
+                for (const FieldPattern& f : p->fields) {
+                    if (is_panic_type(t) && f.index == 2) {
+                        bool need_mut = f.pattern->kind == PatternKind::binding && f.pattern->local &&
+                                        (f.pattern->local->is_part_view || f.pattern->local->owns);
+                        std::string field = need_mut
+                                                ? "(*cx_panic_trace_mut(&(" + at + ").trace, &(" + at + ").raw_trace))"
+                                                : "(*cx_panic_trace_read(&(" + at + ").trace, (" + at + ").raw_trace))";
+                        walk(f.pattern, field, m);
+                    } else {
+                        walk(f.pattern, at + member(t, f.index), m);
+                    }
+                }
                 return;
             case PatternKind::tuple:
                 for (std::size_t k = 0; k < p->elems.size(); k++) walk(p->elems[k], at + ".f" + std::to_string(k), m);
@@ -6245,7 +6282,7 @@ $dropall    m->len = 0;
     // come from a table's lookup through a `const` pointer, though the table isn't (CLX-233).
     std::string part_place(Expr* v) {
         std::string p = tmp();
-        line(ctype(v->type) + "* " + p + " = (" + ctype(v->type) + "*)&" + place(v) + ";");
+        line(ctype(v->type) + "* " + p + " = (" + ctype(v->type) + "*)&" + mut_place(v) + ";");
         return "(*" + p + ")";
     }
 
@@ -6404,14 +6441,22 @@ $dropall    m->len = 0;
         }
         Type* t = target->type;
         if (s->drop_old) {
+            if (is_panic_trace(target)) {
+                if (uses_) uses_->add_type(target->lhs->type);
+                std::string bc = ctype(target->lhs->type), b = tmp(), v = tmp();
+                line("{ " + bc + "* " + b + " = &" + mut_place(target->lhs) + "; cx_String " + v + " = " +
+                     value(s->value, t) + "; cx_drop_String(&" + b + "->trace); cx_panic_trace_release(" + b +
+                     "->raw_trace); " + b + "->raw_trace = 0; " + b + "->trace = " + v + "; }");
+                return;
+            }
             // The new value is worked out before the old one is dropped, since it can read it.
             std::string c = ctype(t), v = tmp();
             if (place_has_effects(target)) {
                 std::string p = tmp();
-                line("{ " + c + "* " + p + " = &" + place(target) + "; " + c + " " + v + " = " + value(s->value, t) + "; " +
+                line("{ " + c + "* " + p + " = &" + mut_place(target) + "; " + c + " " + v + " = " + value(s->value, t) + "; " +
                      drop_fn(t) + "(" + p + "); *" + p + " = " + v + "; }");
             } else {
-                std::string p = place(target);
+                std::string p = mut_place(target);
                 line("{ " + c + " " + v + " = " + value(s->value, t) + "; " + drop_fn(t) + "(&" + p + "); " + p + " = " + v +
                      "; }");
             }
@@ -6528,7 +6573,7 @@ $dropall    m->len = 0;
 
     // `text`: a `str` or a `String` that's only looked at, as a `cx_str`, so a part of a `String`
     // isn't copied.
-    enum class Pass { value, address, text };
+    enum class Pass { value, address, mut_address, text };
 
     struct Operand {
         Expr* e;
@@ -6543,8 +6588,9 @@ $dropall    m->len = 0;
         int last = -1;
         for (int i = 0; i < static_cast<int>(ops.size()); i++) {
             const Operand& o = ops[i];
+            bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
             bool temp_view =
-                o.pass == Pass::address && (!is_place(o.e) || o.e->str_view) && !o.e->temp && !const_array(o.e);
+                is_addr && (!is_place(o.e) || o.e->str_view) && !o.e->temp && !const_array(o.e);
             if (effects(o.e) || temp_view) last = i;
         }
         std::vector<std::string> out;
@@ -6556,18 +6602,20 @@ $dropall    m->len = 0;
         for (int i = 0; i < static_cast<int>(ops.size()); i++) {
             const Operand& o = ops[i];
             bool in_order = i < last || (i == last && held);
-            if (o.pass == Pass::address && o.e->to_dyn) {
+            bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
+            if (is_addr && o.e->to_dyn) {
                 out.push_back(dyn_view(o.e, in_order, decls));
                 continue;
             }
-            if (o.pass == Pass::address) {
+            if (is_addr) {
+                bool is_mut = o.pass == Pass::mut_address;
                 // A `str` for a `String` is a new `String` viewing its bytes, kept in a temporary.
                 if ((is_place(o.e) || o.e->temp) && !o.e->str_view) {
                     // A temporary is a place that lasts until the statement ends.
-                    std::string a = "&" + place(o.e);
+                    std::string a = "&" + (is_mut ? mut_place(o.e) : place(o.e));
                     if (in_order && (o.e->temp || place_has_effects(o.e))) {
                         std::string t = tmp();
-                        decls += ctype(o.want) + "* " + t + " = " + a + "; ";
+                        decls += (is_mut ? "" : "const ") + ctype(o.want) + "* " + t + " = " + a + "; ";
                         a = t;
                     }
                     out.push_back(a);
@@ -6791,10 +6839,11 @@ $dropall    m->len = 0;
         const Type* ft = dt->elems[k];
         bool mut_self = static_cast<ParamMode>(dt->modes[k]) == ParamMode::mut;
         auto op = [&](Expr* x, std::size_t p) -> Operand {
-            if (p == 0) return {x, dt, Pass::address};
+            if (p == 0) return {x, dt, mut_self ? Pass::mut_address : Pass::address};
             Type* t = ft->elems[p - 1];
             auto m = static_cast<ParamMode>(ft->modes[p - 1]);
-            bool view = m == ParamMode::mut || (m == ParamMode::read && is_view_type(t));
+            if (m == ParamMode::mut) return {x, t, Pass::mut_address};
+            bool view = m == ParamMode::read && is_view_type(t);
             return {x, t, view ? Pass::address : Pass::value};
         };
         std::vector<Expr*> source{e->callee->lhs};
@@ -6867,7 +6916,7 @@ $dropall    m->len = 0;
         }
         if (e->moves && e->kind == ExprKind::field) {
             // A field moved out of a local: it's zeroed, so dropping the local frees the rest.
-            std::string p = place_or_value(e), v = tmp();
+            std::string p = mut_place(e), v = tmp();
             return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + p + " = " + zero(e->type) + "; " + v + "; })";
         }
         if (e->moves && e->local && e->local->clear_on_move) {
@@ -6876,6 +6925,12 @@ $dropall    m->len = 0;
         }
         if (e->part_move) {
             Type* bt = e->lhs->type;
+            if (is_panic_trace(e)) {
+                std::string b = tmp(), t = tmp(), v = tmp();
+                return "({ " + ctype(bt) + " " + b + " = " + expr(e->lhs) + "; cx_String* " + t +
+                       " = cx_panic_trace_mut(&" + b + ".trace, &" + b + ".raw_trace); cx_String " + v + " = *" + t + "; *" + t +
+                       " = (cx_String){0}; " + drop_fn(bt) + "(&" + b + "); " + v + "; })";
+            }
             std::string b = tmp(), v = tmp();
             std::string f = b + member(bt, e->field_index);
             return "({ " + ctype(bt) + " " + b + " = " + expr(e->lhs) + "; " + ctype(e->type) + " " + v + " = " + f + "; " + f +
@@ -7028,7 +7083,38 @@ $dropall    m->len = 0;
         return "(*" + p + ")";
     }
 
+    bool is_panic_type(const Type* t) const {
+        return prog_.panic_type && t && t->kind == TypeKind::struct_ && t->item == prog_.panic_type;
+    }
+
+    bool is_panic_trace(const Expr* e) const {
+        return e && e->kind == ExprKind::field && e->ref != Ref::variant && e->ref != Ref::const_ && e->ref != Ref::fn &&
+               is_panic_type(e->lhs->type) && e->field_index == 2;
+    }
+
+    std::string mut_place(Expr* e) {
+        if (is_panic_trace(e)) {
+            if (uses_) uses_->add_type(e->lhs->type);
+            std::string b = tmp();
+            return "(*({ " + ctype(e->lhs->type) + "* " + b + " = &" + mut_place(e->lhs) + "; cx_panic_trace_mut(&" + b +
+                   "->trace, &" + b + "->raw_trace); }))";
+        }
+        return place(e);
+    }
+
+    std::string mut_address(Expr* e) { return "&" + mut_place(e); }
+
     std::string place_or_value(Expr* e) {
+        if (is_panic_trace(e)) {
+            if (uses_) uses_->add_type(e->lhs->type);
+            std::string b = tmp();
+            if (is_place(e->lhs)) {
+                return "(*({ const " + ctype(e->lhs->type) + "* " + b + " = &" + place(e->lhs) + "; cx_panic_trace_read(&" + b +
+                       "->trace, " + b + "->raw_trace); }))";
+            }
+            return "({ " + ctype(e->lhs->type) + " " + b + " = " + expr(e->lhs) + "; *cx_panic_trace_read(&" + b + ".trace, " +
+                   b + ".raw_trace); })";
+        }
         if (e->kind == ExprKind::field) {
             if (uses_) uses_->add_type(e->lhs->type);
             std::string base = is_place(e->lhs) ? place(e->lhs) : "(" + expr(e->lhs) + ")";
@@ -7327,7 +7413,8 @@ $dropall    m->len = 0;
                 if (e->ordered_args[i] == x) p = i;
             }
             const Local* l = f->params[p].local;
-            ops.push_back({x, l->type, l->is_view ? Pass::address : Pass::value});
+            Pass pass = l->is_view ? (l->mode == ParamMode::mut ? Pass::mut_address : Pass::address) : Pass::value;
+            ops.push_back({x, l->type, pass});
             param_of.push_back(p);
         }
         // Then the defaults of the parameters it leaves out, which are constants (CLX-111).
@@ -7335,7 +7422,8 @@ $dropall    m->len = 0;
             Expr* x = e->ordered_args[i];
             if (std::find(source.begin(), source.end(), x) != source.end()) continue;
             const Local* l = f->params[i].local;
-            ops.push_back({x, l->type, l->is_view ? Pass::address : Pass::value});
+            Pass pass = l->is_view ? (l->mode == ParamMode::mut ? Pass::mut_address : Pass::address) : Pass::value;
+            ops.push_back({x, l->type, pass});
             param_of.push_back(i);
         }
         std::string decls;
@@ -7365,8 +7453,9 @@ $dropall    m->len = 0;
         ops.push_back({e->callee, ct, Pass::value});
         for (std::size_t i = 0; i < e->args.size(); i++) {
             auto m = static_cast<ParamMode>(ft->modes[i]);
-            bool view = m == ParamMode::mut || (m == ParamMode::read && is_view_type(ft->elems[i]));
-            ops.push_back({e->args[i].value, ft->elems[i], view ? Pass::address : Pass::value});
+            Pass pass = m == ParamMode::mut ? Pass::mut_address
+                                            : (m == ParamMode::read && is_view_type(ft->elems[i]) ? Pass::address : Pass::value);
+            ops.push_back({e->args[i].value, ft->elems[i], pass});
         }
         std::string decls;
         std::vector<std::string> v = sequence(ops, decls);
@@ -7731,7 +7820,9 @@ $dropall    m->len = 0;
         Type* ft = member_type(lt->elem, e->field_index);
         std::string o = ctype(e->type);
         std::string t = tmp();
-        std::string field = t + ".v" + member(lt->elem, e->field_index);
+        std::string field = is_panic_type(lt->elem) && e->field_index == 2
+                                ? "(*cx_panic_trace_read(&" + t + ".v.trace, " + t + ".v.raw_trace))"
+                                : t + ".v" + member(lt->elem, e->field_index);
         std::string some = ft == e->type ? field : "(" + o + "){ .v = " + field + ", .has = 1 }";
         return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + t + ".has ? " + some + " : (" + o + "){0}; })";
     }
@@ -8733,7 +8824,7 @@ $dropall    m->len = 0;
         switch (e->bmethod) {
             case BMethod::queue_send: {
                 std::string decls, m = tmp();
-                std::vector<std::string> v = sequence({{recv, t, Pass::address}, {e->args[0].value, t->elem}}, decls);
+                std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {e->args[0].value, t->elem}}, decls);
                 return wrap(decls, "({ " + ctype(t->elem) + " " + m + " = " + v[1] + "; cx_queue_send(" + v[0] + ", &" + m + ", " + location(e->span) + "); })");
             }
             case BMethod::queue_next: case BMethod::queue_wait: {
@@ -8744,7 +8835,7 @@ $dropall    m->len = 0;
             case BMethod::queue_wait_for: {
                 std::string decls, o = tmp(), ot = ctype(e->type);
                 Expr* ns = e->args[0].value;
-                std::vector<std::string> v = sequence({{recv, t, Pass::address}, {ns, ns->type}}, decls);
+                std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {ns, ns->type}}, decls);
                 return wrap(decls, "({ " + ot + " " + o + " = {0}; " + o + ".has = cx_queue_wait_for(" + v[0] + ", &" + o +
                                        ".v, " + v[1] + ", " + location(e->span) + "); " + o + "; })");
             }
@@ -8873,7 +8964,7 @@ $dropall    m->len = 0;
         }
         if (t->kind == TypeKind::string || t->kind == TypeKind::str) {
             bool owned = t->kind == TypeKind::string;
-            std::string head = "({ cx_String* " + p + " = " + address(recv) + "; ";
+            std::string head = "({ cx_String* " + p + " = " + mut_address(recv) + "; ";
             std::string view = "({ cx_str " + p + " = " + text_view(recv) + "; ";
             // A part is only looked at, so it isn't copied to be measured.
             auto whole = [&] { return is_part(recv) ? text_view(recv) : expr(recv); };
@@ -8896,7 +8987,7 @@ $dropall    m->len = 0;
                         return head + decls + "cx_String* " + prev + " = cx_fmt_begin(" + p + "); " + out + "cx_fmt_end(" + prev + "); })";
                     }
                     return head + "cx_string_push_str(" + p + ", " + text_arg(0) + "); })";
-                case BMethod::clear: return "cx_string_clear(" + address(recv) + ")";
+                case BMethod::clear: return "cx_string_clear(" + mut_address(recv) + ")";
                 case BMethod::reserve: return head + "cx_string_reserve(" + p + ", " + arg(0, e->args[0].value->type) + "); })";
                 case BMethod::truncate:
                     return head + "cx_string_truncate(" + p + ", " + arg(0, e->args[0].value->type) + ", " + location(e->span) + "); })";
@@ -9045,7 +9136,7 @@ $dropall    m->len = 0;
                     // same bounds check a slice makes, and no list made of them first (CLX-308).
                     // Their address is read after the list grows, in case they're its own.
                     Expr* r = from->rhs;
-                    std::vector<Operand> sops = {{recv, t, Pass::address}, {from->lhs, ft, Pass::address}};
+                    std::vector<Operand> sops = {{recv, t, Pass::mut_address}, {from->lhs, ft, Pass::address}};
                     if (r->lhs) sops.push_back({r->lhs, r->lhs->type});
                     if (r->rhs) sops.push_back({r->rhs, r->rhs->type});
                     std::string decls, b = tmp(), lo = tmp(), end = tmp(), n = tmp();
@@ -9060,7 +9151,7 @@ $dropall    m->len = 0;
                            (farr ? "->v" : "->ptr") + " + " + lo + ", " + n + " * sizeof(" + el + ")); " + p + "->len += " + n + "; } })";
                 }
                 std::string decls, s = tmp(), n = tmp();
-                std::vector<std::string> ops = sequence({{recv, t, Pass::address}, {from, at, Pass::address}}, decls);
+                std::vector<std::string> ops = sequence({{recv, t, Pass::mut_address}, {from, at, Pass::address}}, decls);
                 std::string src = s + (at->kind == TypeKind::array ? "->v" : "->ptr");
                 std::string out = "({ " + decls + l + "* " + p + " = " + ops[0] + "; const " + ctype(at) + "* " + s + " = " + ops[1] +
                                   "; cx_usize " + n + " = " + (at->kind == TypeKind::array ? std::to_string(at->length) : s + "->len") +
@@ -9606,6 +9697,14 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    uint32_t context_count, context_more;\n"
              "    uint32_t out_of_fuel;           /* the host's budget ran out, at \"<budget>\" */\n"
              "} calx_host_panic;\n\n"
+             "/* One captured segment of raw return addresses from a plugin panic, symbolized lazily by the\n"
+             " * host only if the trace text is read. */\n"
+             "typedef struct calx_host_trace_segment {\n"
+             "    void* const* frames;\n"
+             "    uint32_t count;\n"
+             "    int32_t mode;\n"
+             "    int32_t ending;\n"
+             "} calx_host_trace_segment;\n\n"
              "/* A host's runtime, as the plugin calls it on every call once it's bound. enter and spend give\n"
              " * each call the host thread's fuel and take back what it spent. heap_alloc, heap_free and\n"
              " * heap_realloc are used inside the host's heap (call->heap); heap_alloc and heap_realloc give\n"
@@ -9625,6 +9724,9 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);\n"
              "    void (*meter)(int64_t* fuel); /* optional: plugin counter until spend or abandon */\n"
              "    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n"
+             "    /* Optional: takes a panic with raw return-address segments instead of a symbolized trace. */\n"
+             "    bool (*take_panic_frames)(const calx_host_panic* panic, const calx_host_trace_segment* segments,\n"
+             "                              uint32_t segment_count);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"

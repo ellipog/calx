@@ -1169,6 +1169,10 @@ private:
             caught->second->used = true;
             prog_.panic_caught = caught->second;
         }
+        auto panic = scope->items.find(ctx_.names.intern("Panic"));
+        if (panic != scope->items.end() && panic->second->kind == ItemKind::struct_) {
+            prog_.panic_type = panic->second;
+        }
     }
 
     // `std.plugin` (CLX-74): its `enter`, `enter_mut`, `enter_copy`, `enter_read` and `enter_slots`, whose

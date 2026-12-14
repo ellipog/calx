@@ -212,6 +212,39 @@ static int find(const found* f, int from, const char* name) {
     return -1;
 }
 
+static cx_u64 trace_symbolize_count;
+
+cx_u64 cx_trace_symbolize_count(void) {
+    return __atomic_load_n(&trace_symbolize_count, __ATOMIC_RELAXED);
+}
+
+static void show_mode(void (*text)(const char*), const found* f, int mode, int ending) {
+    if (mode == 0) {
+        show_range(text, f, 0, f->n);
+    } else if (mode == 1) {
+        int body = chunk_body(f, 0);
+        show_range(text, f, 0, body >= 0 ? body + 1 : f->n);
+    } else if (mode == 2) {
+        int claim = -1;
+        for (int i = find(f, 0, "par_claim"); i >= 0; i = find(f, i + 1, "par_claim")) claim = i;
+        /* `cx_parallel`, or `cx_parallel_on` for a loop on a pool of the program's. */
+        int loop = find(f, claim >= 0 ? claim : 0, "cx_parallel");
+        int on = find(f, claim >= 0 ? claim : 0, "cx_parallel_on");
+        if (on >= 0 && (loop < 0 || on < loop)) loop = on;
+        if (loop >= 0) show_range(text, f, loop + 1, f->n);
+    } else {
+        int inner = -1;
+        for (int k = 0; k < ending; k++) {
+            inner = find(f, inner + 1, "par_inner");
+            if (inner < 0) break;
+        }
+        if (inner >= 0) {
+            int body = chunk_body(f, inner + 1);
+            show_range(text, f, inner + 1, body >= 0 ? body + 1 : f->n);
+        }
+    }
+}
+
 /* A `parallel for` runs its chunks on whichever threads are free, so no one thread's stack holds
  * a panic's frames from the innermost call out to `main`. Each part comes from the thread that
  * has it, in order, so the trace is the one a single thread would show:
@@ -232,30 +265,21 @@ void cx_trace_write(void (*text)(const char*), int mode, int ending) {
     f.list = malloc(MAX_FOUND * sizeof *f.list);
     if (!f.list) return;
     found_frames(&f);
-    if (mode == 0) {
-        show_range(text, &f, 0, f.n);
-    } else if (mode == 1) {
-        int body = chunk_body(&f, 0);
-        show_range(text, &f, 0, body >= 0 ? body + 1 : f.n);
-    } else if (mode == 2) {
-        int claim = -1;
-        for (int i = find(&f, 0, "par_claim"); i >= 0; i = find(&f, i + 1, "par_claim")) claim = i;
-        /* `cx_parallel`, or `cx_parallel_on` for a loop on a pool of the program's. */
-        int loop = find(&f, claim >= 0 ? claim : 0, "cx_parallel");
-        int on = find(&f, claim >= 0 ? claim : 0, "cx_parallel_on");
-        if (on >= 0 && (loop < 0 || on < loop)) loop = on;
-        if (loop >= 0) show_range(text, &f, loop + 1, f.n);
-    } else {
-        int inner = -1;
-        for (int k = 0; k < ending; k++) {
-            inner = find(&f, inner + 1, "par_inner");
-            if (inner < 0) break;
-        }
-        if (inner >= 0) {
-            int body = chunk_body(&f, inner + 1);
-            show_range(text, &f, inner + 1, body >= 0 ? body + 1 : f.n);
-        }
-    }
+    show_mode(text, &f, mode, ending);
+    free(f.list);
+}
+
+/* Symbolizes return addresses taken earlier with `cx_trace_capture`, using the same `mode` and
+ * `ending` rules as `cx_trace_write`. */
+void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n, int mode, int ending) {
+    found f;
+    f.n = 0;
+    f.cwd[0] = 0;
+    f.split[0] = 0;
+    f.list = malloc(MAX_FOUND * sizeof *f.list);
+    if (!f.list) return;
+    name_frames(&f, frames, n);
+    show_mode(text, &f, mode, ending);
     free(f.list);
 }
 
@@ -373,6 +397,11 @@ static void add(found* f, const symbol* s, const IMAGEHLP_LINEW64* line) {
     frame(f, name, file, line->FileName ? line->LineNumber : 0);
 }
 
+int cx_trace_capture(void** frames, int cap) {
+    if (cap > MAX_FRAMES) cap = MAX_FRAMES;
+    return cx_stack_capture(frames, cap, 0);
+}
+
 static void found_frames(found* f) {
     void* frames[MAX_FRAMES];
     int n = cx_stack_capture(frames, MAX_FRAMES, 0);
@@ -382,6 +411,7 @@ static void found_frames(found* f) {
 typedef BOOL(WINAPI* module_fn)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
 
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     AcquireSRWLockExclusive(&trace_lock);
     CX_CRIT_ENTER();
     HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
@@ -1262,6 +1292,11 @@ typedef struct {
 
 #define MAX_OBJECTS 8
 
+int cx_trace_capture(void** frames, int cap) {
+    if (cap > MAX_FRAMES) cap = MAX_FRAMES;
+    return backtrace(frames, cap);
+}
+
 static void found_frames(found* f) {
     void* frames[MAX_FRAMES];
     int n = backtrace(frames, MAX_FRAMES);
@@ -1385,6 +1420,7 @@ static int open_image(object* o, const void* header, const char* path) {
 }
 
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&trace_lock);
     CX_CRIT_ENTER();
     /* Each image is opened once, when a frame is first in it; one with no DWARF file, such as the
@@ -1527,6 +1563,7 @@ static int find_object(struct dl_phdr_info* info, size_t size, void* data) {
 }
 
 static void name_frames(found* f, void* const* frames, int n) {
+    __atomic_fetch_add(&trace_symbolize_count, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&trace_lock);
     CX_CRIT_ENTER();
     /* Each object is opened once, when a frame is first in it; one without line tables, such as
