@@ -287,8 +287,10 @@ typedef struct request {
     /* For a stream with `trust`, set by cx_http_stream_close: the request's thread is the only one
      * that uses or closes its handle, and closes it once this is set (see win_wait). */
     HANDLE stop;
-    /* Whether its handle is closed, by trust_check or on `stop`, so it's closed once. */
+    /* Whether its handle is closed, by trust_check or on `stop`, so it's closed once, and the lock
+     * it's closed under (see win_shut). */
     int shut;
+    SRWLOCK shut_mu;
 #else
     pthread_t thread;
     void* easy;              /* on the transfer thread, libcurl's handle */
@@ -1154,9 +1156,16 @@ static void win_trust_close(request* r) {
 }
 
 /* Closes the request's handle, `q`, unless trust_check or `attempt` has: they may both try, on
- * different threads. */
+ * different threads. The close is made under `shut_mu`, so trust_check, finding one under way,
+ * doesn't return, and let the request be sent, until it's made. WinHttpCloseHandle doesn't wait
+ * for a callback under way, as a callback may call it. */
 static void win_shut(request* r, HINTERNET q) {
-    if (!__atomic_exchange_n(&r->shut, 1, __ATOMIC_ACQ_REL)) WinHttpCloseHandle(q);
+    AcquireSRWLockExclusive(&r->shut_mu);
+    if (!r->shut) {
+        __atomic_store_n(&r->shut, 1, __ATOMIC_RELEASE);
+        WinHttpCloseHandle(q);
+    }
+    ReleaseSRWLockExclusive(&r->shut_mu);
 }
 
 /* A call on the request `q`, `started` as WinHTTP took it, waited for if the session is

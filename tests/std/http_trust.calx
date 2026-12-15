@@ -251,6 +251,10 @@ fn main() {
         }
         s.turn()
     }
+    // Time for the request to be waiting for more.
+    for _ in 0..10 {
+        s.turn()
+    }
     early.close()
     s.a.end_stream(events)
     println("stream, closed early: {status} {first}")
