@@ -9,7 +9,8 @@
 // `trust` has a WinHTTP session of its own, which tries `localhost`'s ::1 first, for 2 seconds.
 
 import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
-import std.http.{Error, Request, Stream, get, post, stream_get}
+import std.fs.{read_text, remove_dir_all, temp_dir, write}
+import std.http.{Error, Request, Stream, get, get_to_file, post, post_file, stream_get}
 import std.http.server.{Response, Server}
 import std.net.{Certificate, Ip}
 import std.time.{Timestamp}
@@ -191,6 +192,16 @@ fn main() {
     println("post, another root: {s.finish(post("{a}/form", [], "secret".to_bytes(), 10000, 1 << 16, trust: [theirs.copy()]))}, seen {s.seen - before}")
     println("post, the root: {s.finish(post("{a}/form", [], "secret".to_bytes(), 10000, 1 << 16, trust: [root.copy()]))}")
 
+    // A body from a file, and a body to a file, the same.
+    let dir = temp_dir()!
+    write("{dir}/up.txt", "secret".to_bytes())!
+    let before_file = s.seen
+    println("post_file, another root: {s.finish(post_file("{a}/upload", [], "{dir}/up.txt", 10000, 1 << 16, trust: [theirs.copy()]))}, seen {s.seen - before_file}")
+    println("post_file, the root: {s.finish(post_file("{a}/upload", [], "{dir}/up.txt", 10000, 1 << 16, trust: [root.copy()]))}")
+    let down = s.finish(get_to_file("{a}/down", [], "{dir}/down.txt", 10000, trust: [root.copy()]))
+    println("get_to_file, the root: {down.trim_end()}, file: {read_text("{dir}/down.txt")! ?? String("?")}")
+    remove_dir_all(dir)!
+
     // One after another to the same server, trusting the root, then another, then the root, then
     // the system's: the second gets no connection the first left, the third none the second did,
     // and the last doesn't take the certificate the third took.
@@ -223,6 +234,9 @@ fn main() {
 // out: expired: Tls
 // out: post, another root: Tls, seen 0
 // out: post, the root: 200 a POST /form
+// out: post_file, another root: Tls, seen 0
+// out: post_file, the root: 200 a POST /upload
+// out: get_to_file, the root: 200, file: a GET /down
 // out: in turn: 200 a GET /again, Tls, 200 a GET /again, Tls
 // out: redirect, same root: 200 b GET /there
 // out: redirect, another root: Tls

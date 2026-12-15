@@ -279,6 +279,11 @@ typedef struct request {
     HCERTCHAINENGINE engine;
     HINTERNET own; /* its own WinHTTP session, which no request without the same trust shares */
     int untrusted;
+    /* That session is asynchronous: `wake` is set as a call on the request finishes, with what it
+     * gave, and `gone` once WinHTTP is done with the request's handle (see win_wait). */
+    HANDLE wake, gone;
+    BOOL async_ok;
+    DWORD async_err, async_n;
 #else
     pthread_t thread;
     void* easy;              /* on the transfer thread, libcurl's handle */
@@ -983,6 +988,8 @@ static void win_times(request* r, HINTERNET q, LONGLONG t0) {
     }
 }
 
+static BOOL w_write(request* r, HINTERNET q, LPCVOID p, DWORD n, DWORD* put);
+
 /* Writes a body from a file after the request's head (CLX-546), in parts, each within what's left of
  * the whole time: 0, -1 if WinHTTP failed, with its error in GetLastError, or what else went wrong. */
 static int win_write_file(request* r, HINTERNET q, ULONGLONG deadline) {
@@ -999,7 +1006,7 @@ static int win_write_file(request* r, HINTERNET q, ULONGLONG deadline) {
         size_t n = r->body_len - at < 65536 ? (size_t)(r->body_len - at) : 65536;
         if ((e = source_read(r, at, chunk, n)) != 0) break;
         DWORD put = 0;
-        if (!WinHttpWriteData(q, chunk, (DWORD)n, &put)) e = -1;
+        if (!w_write(r, q, chunk, (DWORD)n, &put)) e = -1;
         else if (put == 0) e = E_PROTOCOL;
         at += put;
     }
@@ -1022,9 +1029,11 @@ static int win_keeps_body(HINTERNET q) {
  * system's roots lets a certificate it doesn't know through, while still checking its name and
  * dates. Before anything is sent over a connection, new or kept, WinHTTP calls trust_check, which
  * builds the server's chain with an engine whose only roots are the request's, and closes the
- * request unless it's trusted. It goes on a WinHTTP session of its own, its connection isn't kept
- * for another request, and it's made in HTTP/1.1, whose connections WinHTTP never shares while one
- * is in use (see `begin`). */
+ * request unless it's trusted. It goes on a WinHTTP session of its own, in WinHTTP's asynchronous
+ * mode, the one in which closing a request's handle while a call on it is under way is how it's
+ * ended (WinHTTP's documentation rules that out for a synchronous request). Its connection isn't
+ * kept for another request, and it's made in HTTP/1.1, whose connections WinHTTP never shares
+ * while one is in use (see `begin`). */
 
 #ifndef CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG
 #define CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG 0x00000001
@@ -1109,10 +1118,16 @@ static int win_trust_open(request* r) {
         r->engine = NULL;
         return E_UNAVAILABLE;
     }
+    r->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    r->gone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!r->wake || !r->gone) {
+        r->code = (cx_i32)GetLastError();
+        return E_OS;
+    }
     /* A session of its own, as WinHTTP remembers a server's certificate it took, the unknown root
      * let through, for the session's later requests to that server, which would then take it
      * without the system's roots. */
-    r->own = WinHttpOpen(L"Calx", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    r->own = WinHttpOpen(L"Calx", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!r->own) {
         r->code = (cx_i32)GetLastError();
         return E_OS;
@@ -1124,7 +1139,57 @@ static void win_trust_close(request* r) {
     if (r->own) WinHttpCloseHandle(r->own);
     if (r->engine) c32.free_engine(r->engine);
     if (r->roots) c32.close_store(r->roots, 0);
-    r->own = NULL, r->engine = NULL, r->roots = NULL;
+    if (r->wake) CloseHandle(r->wake);
+    if (r->gone) CloseHandle(r->gone);
+    r->own = NULL, r->engine = NULL, r->roots = NULL, r->wake = NULL, r->gone = NULL;
+}
+
+/* A call on the request, `started` as WinHTTP took it, waited for if the session is asynchronous,
+ * so `attempt` reads the same either way: it gives what the call gave once it's done, the count
+ * the call gave in `*n`, and its error in GetLastError. `wake` was reset before the call, as its
+ * callback may come before the call returns. */
+static BOOL win_wait(request* r, BOOL started, DWORD* n) {
+    if (!started) return FALSE;
+    HANDLE both[2] = {r->wake, r->gone};
+    BOOL ok = FALSE;
+    DWORD e = ERROR_WINHTTP_OPERATION_CANCELLED;
+    /* `gone` alone: the handle was closed with nothing to say how the call went. */
+    if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) {
+        ok = r->async_ok, e = r->async_err;
+        if (n) *n = r->async_n;
+    }
+    SetLastError(ok ? 0 : e);
+    return ok;
+}
+
+static BOOL w_send(request* r, HINTERNET q, LPCWSTR head, DWORD head_len, LPVOID body, DWORD body_len, DWORD total) {
+    if (!r->own) return WinHttpSendRequest(q, head, head_len, body, body_len, total, 0);
+    ResetEvent(r->wake);
+    return win_wait(r, WinHttpSendRequest(q, head, head_len, body, body_len, total, (DWORD_PTR)r), NULL);
+}
+
+static BOOL w_write(request* r, HINTERNET q, LPCVOID p, DWORD n, DWORD* put) {
+    if (!r->own) return WinHttpWriteData(q, p, n, put);
+    ResetEvent(r->wake);
+    return win_wait(r, WinHttpWriteData(q, p, n, NULL), put);
+}
+
+static BOOL w_receive(request* r, HINTERNET q) {
+    if (!r->own) return WinHttpReceiveResponse(q, NULL);
+    ResetEvent(r->wake);
+    return win_wait(r, WinHttpReceiveResponse(q, NULL), NULL);
+}
+
+static BOOL w_available(request* r, HINTERNET q, DWORD* ready) {
+    if (!r->own) return WinHttpQueryDataAvailable(q, ready);
+    ResetEvent(r->wake);
+    return win_wait(r, WinHttpQueryDataAvailable(q, NULL), ready);
+}
+
+static BOOL w_read(request* r, HINTERNET q, LPVOID p, DWORD n, DWORD* got) {
+    if (!r->own) return WinHttpReadData(q, p, n, got);
+    ResetEvent(r->wake);
+    return win_wait(r, WinHttpReadData(q, p, n, NULL), got);
 }
 
 /* Whether the certificate of the connection the request is about to go over chains to one of its
@@ -1151,25 +1216,51 @@ static int win_trusted(request* r, HINTERNET q) {
     return ok;
 }
 
-/* WinHTTP's call as a request with `trust` is about to be sent, its connection made, TLS and all,
- * and again each time it's sent, for a redirect too. Unless the server's certificate is trusted,
- * it closes the request, so nothing is sent, and the call sending it fails. */
+/* WinHTTP's calls for a request with `trust`, on a thread of WinHTTP's. SENDING_REQUEST comes as
+ * it's about to be sent, its connection made, TLS and all, and again each time it's sent, for a
+ * redirect too: unless the server's certificate is trusted, it closes the request, so nothing is
+ * sent, and the call sending it fails. The others say a call on it finished, and HANDLE_CLOSING,
+ * the last, that WinHTTP is done with it. */
 static void CALLBACK trust_check(HINTERNET q, DWORD_PTR context, DWORD status, LPVOID info, DWORD info_len) {
-    (void)info, (void)info_len;
-    /* Never 0: the context is set before the call is. */
+    /* Never 0: the context is set before the callback is. */
     request* r = (request*)context;
-    if (status != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || win_trusted(r, q)) return;
-    r->untrusted = 1;
-    if (r->stream) {
-        /* Unless the program closed it already, as cx_http_stream_close does. */
-        stream_lock(r);
-        HINTERNET live = r->live;
-        r->live = NULL;
-        stream_unlock(r);
-        if (live) WinHttpCloseHandle(live);
-    } else {
-        WinHttpCloseHandle(q);
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+        if (win_trusted(r, q)) return;
+        r->untrusted = 1;
+        if (r->stream) {
+            /* Unless the program closed it already, as cx_http_stream_close does. */
+            stream_lock(r);
+            HINTERNET live = r->live;
+            r->live = NULL;
+            stream_unlock(r);
+            if (live) WinHttpCloseHandle(live);
+        } else {
+            WinHttpCloseHandle(q);
+        }
+        return;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        /* The last use of `r` here: once it's set, `attempt` may go on and the request be freed. */
+        SetEvent(r->gone);
+        return;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        r->async_ok = FALSE, r->async_err = ((WINHTTP_ASYNC_RESULT*)info)->dwError, r->async_n = 0;
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+    case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = *(DWORD*)info;
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = info_len;
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = 0;
+        break;
+    default:
+        return;
     }
+    SetEvent(r->wake);
 }
 
 /* One try at the request, from `t0`, its start, requiring HTTP/2 if `require_h2`. Gives 1 if the
@@ -1183,6 +1274,8 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     HINTERNET c = NULL, q = NULL;
     DWORD e = 0;
     int again = 0;
+    /* whether trust_check is on the handle, and whether the stream's program may close it */
+    int watched = 0, handed = 0;
     c = WinHttpConnect(r->own ? r->own : session, host, (INTERNET_PORT)r->port, 0);
     if (!c) goto failed;
     q = WinHttpOpenRequest(c, method, target, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -1195,10 +1288,11 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
          * redirect to https:// must pass the system's roots too, which is stricter, not looser. */
         DWORD_PTR context = (DWORD_PTR)r;
         DWORD off = WINHTTP_DISABLE_KEEP_ALIVE, flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        DWORD calls = WINHTTP_CALLBACK_STATUS_SENDING_REQUEST | WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES;
         if (!WinHttpSetOption(q, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) goto failed;
-        if (WinHttpSetStatusCallback(q, trust_check, WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
-            goto failed;
-        }
+        ResetEvent(r->gone);
+        if (WinHttpSetStatusCallback(q, trust_check, calls, 0) == WINHTTP_INVALID_STATUS_CALLBACK) goto failed;
+        watched = 1;
         if (!WinHttpSetOption(q, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off)) goto failed;
         if (!WinHttpSetOption(q, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof flags) && r->https) goto failed;
     }
@@ -1210,7 +1304,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         /* Closing the handle from the program's thread ends a call on it that's waiting here. */
         stream_lock(r);
         int closed = __atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE);
-        if (!closed) r->live = q;
+        if (!closed) r->live = q, handed = 1;
         stream_unlock(r);
         if (closed) goto done;
         /* Its connection isn't kept, so closing the stream closes it, rather than WinHTTP keeping
@@ -1266,9 +1360,8 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         /* The head's lines are the handle's from the first send, so a second sends none again. */
         int lines = head[0] && sends == 0;
         int body = !upload || sends == 0 || win_keeps_body(q);
-        if (!WinHttpSendRequest(q, lines ? head : WINHTTP_NO_ADDITIONAL_HEADERS, lines ? (DWORD)-1L : 0,
-                                upload ? WINHTTP_NO_REQUEST_DATA : r->body, upload ? 0 : (DWORD)r->body_len, body ? total : 0,
-                                r->trust ? (DWORD_PTR)r : 0)) {
+        if (!w_send(r, q, lines ? head : WINHTTP_NO_ADDITIONAL_HEADERS, lines ? (DWORD)-1L : 0, upload ? WINHTTP_NO_REQUEST_DATA : r->body,
+                    upload ? 0 : (DWORD)r->body_len, body ? total : 0)) {
             goto failed;
         }
         r->connected = 1;
@@ -1283,7 +1376,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         ms = read_left(r, deadline);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
-        if (WinHttpReceiveResponse(q, NULL)) break;
+        if (w_receive(r, q)) break;
         /* WinHTTP doesn't hold a body written in parts, so a redirect that keeps it (307, 308) is
          * ERROR_WINHTTP_RESEND_REQUEST: the request goes again, to where the redirect points, the
          * file read from its start. One that makes it a GET (301, 302 or 303) sends no body. */
@@ -1372,12 +1465,12 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
              * and that much is read, so a small part of an event stream is given as it comes
              * rather than once more has come after it. 0 is the end. */
             DWORD ready = 0, got = 0;
-            if (!WinHttpQueryDataAvailable(q, &ready)) {
+            if (!w_available(r, q, &ready)) {
                 if (__atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE)) break;
                 goto failed;
             }
             if (ready == 0) break;
-            if (!WinHttpReadData(q, chunk, ready < sizeof chunk ? ready : (DWORD)sizeof chunk, &got)) {
+            if (!w_read(r, q, chunk, ready < sizeof chunk ? ready : (DWORD)sizeof chunk, &got)) {
                 if (__atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE)) break;
                 goto failed;
             }
@@ -1398,7 +1491,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
             /* To the file, through a buffer that's used again (CLX-356). */
             char chunk[65536];
             DWORD got = 0;
-            if (!WinHttpReadData(q, chunk, (DWORD)sizeof chunk, &got)) goto failed;
+            if (!w_read(r, q, chunk, (DWORD)sizeof chunk, &got)) goto failed;
             if (got == 0) break;
             if ((r->error = body_take(r, chunk, got)) != 0) break;
             continue;
@@ -1407,7 +1500,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         if (want > 65536) want = 65536;
         if (!grow(&r->data, want)) cx_panic_capacity();
         DWORD got = 0;
-        if (!WinHttpReadData(q, r->data.p + r->data.len, (DWORD)want, &got)) goto failed;
+        if (!w_read(r, q, r->data.p + r->data.len, (DWORD)want, &got)) goto failed;
         if (got == 0) break;
         r->data.len += got;
         note_progress(r);
@@ -1433,7 +1526,7 @@ done:
         q = NULL;
         r->error = E_TLS, r->code = 0;
     }
-    if (q && r->stream) {
+    if (q && handed) {
         /* Unless the program closed it already. */
         stream_lock(r);
         if (r->live != q) q = NULL;
@@ -1441,6 +1534,9 @@ done:
         stream_unlock(r);
     }
     if (q) WinHttpCloseHandle(q);
+    /* Closed now, by whichever closed it, but WinHTTP may still call trust_check about it, with
+     * `r`, until HANDLE_CLOSING. */
+    if (watched) WaitForSingleObject(r->gone, INFINITE);
     if (c) WinHttpCloseHandle(c);
     free(host), free(target), free(head), free(method);
     return again;
@@ -1743,8 +1839,11 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     }
     request* r = task_request(task);
     SecTrustRef trust = space.serverTrust;
+    /* Nothing is fetched, an intermediate or a revocation, as on the other systems, so the check
+     * doesn't wait on the network on the queue every request's calls share. */
     if (r && r->anchors && trust && SecTrustSetAnchorCertificates(trust, (CFArrayRef)r->anchors) == errSecSuccess &&
-        SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess && SecTrustEvaluateWithError(trust, NULL)) {
+        SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess &&
+        SecTrustEvaluateWithError(trust, NULL)) {
         done(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
         return;
     }
@@ -2306,13 +2405,16 @@ static void* curl_begin(request* r) {
     if (r->trust) {
         /* Its certificates, and no others: CURLOPT_CAINFO_BLOB is read in place of the CA file,
          * which is cleared too, and a CA directory, which Debian's and Ubuntu's libcurl read
-         * beside it, is cleared. libcurl keeps a connection, and a TLS session, for a request
-         * whose CA blob and paths are the same, so none is shared with a request that trusts
-         * others, redirects' connections included (CLX-707). */
+         * beside it, is cleared. A TLS library that reads no CA directory, such as Secure
+         * Transport or Rustls, has libcurl refuse CURLOPT_CAPATH with CURLE_NOT_BUILT_IN, 4,
+         * whatever it's given, and has none to clear. libcurl keeps a connection, and a TLS
+         * session, for a request whose CA blob and paths are the same, so none is shared with a
+         * request that trusts others, redirects' connections included (CLX-707). */
         bytes pem = {0};
         int set = trust_pem(r, &pem);
         curl_blob blob = {pem.p, pem.len, BLOB_COPY};
-        set = set && curl.easy_setopt(h, O_CAINFO, (const char*)NULL) == 0 && curl.easy_setopt(h, O_CAPATH, (const char*)NULL) == 0 &&
+        int path = set ? curl.easy_setopt(h, O_CAPATH, (const char*)NULL) : -1;
+        set = set && (path == 0 || path == 4) && curl.easy_setopt(h, O_CAINFO, (const char*)NULL) == 0 &&
               curl.easy_setopt(h, O_CAINFO_BLOB, &blob) == 0;
         free(pem.p);
         if (!set) {

@@ -104,4 +104,5 @@ fn main() {
     // out: net_peer: as on the other systems
     // out: net_wait: as on the other systems
     // out: net_other_conn: as on the other systems
+    // out: http_trust: as on the other systems
 }
