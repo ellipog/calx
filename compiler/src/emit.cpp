@@ -4339,14 +4339,28 @@ $dropall    m->len = 0;
     std::string item_name(const Type* t) const { return std::string(text((t->generic ? t->generic : t->item)->name)); }
 
     // C that's true when the value `at` has a bit set in one of its fields, so a padding byte
-    // doesn't count: numbers, pointers and the like as they are, structs and tuples field by
-    // field, and anything else byte by byte.
+    // doesn't count: structs, tuples and data enums field by field, and other types directly or
+    // byte by byte.
     std::string any_set(const Type* t, const std::string& at) {
         switch (t->kind) {
             case TypeKind::int_: case TypeKind::float_: case TypeKind::bool_: case TypeKind::char_: case TypeKind::rune:
             case TypeKind::pointer: case TypeKind::fn_: return "(" + at + " != 0)";
             case TypeKind::enum_:
                 if (!t->has_data) return "(" + at + " != 0)";
+                if (t->item) {
+                    std::string s = "(" + at + ".tag != 0)";
+                    const Slice<VariantDecl>& vs = t->item->variants;
+                    for (std::uint32_t i = 0; i < vs.size(); i++) {
+                        if (vs[i].types.empty()) continue;
+                        std::string fields;
+                        for (std::size_t k = 0; k < vs[i].types.size(); k++) {
+                            std::string f = at + ".u.v" + std::to_string(i) + "." + variant_field(t, i, k);
+                            fields += (fields.empty() ? "" : " || ") + any_set(vs[i].types[k], f);
+                        }
+                        s += " || ((" + at + ".tag == " + int_const(t->repr, vs[i].tag) + ") && (" + fields + "))";
+                    }
+                    return "(" + s + ")";
+                }
                 break;
             case TypeKind::struct_: {
                 std::string s;
