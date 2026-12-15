@@ -1577,6 +1577,7 @@ private:
     }
 
     std::string local_name(const Local* l) const {
+        if (auto it = aliases_.find(l); it != aliases_.end()) return it->second;
         if (!l->name) {
             // A value the ownership pass holds for a `match`, `if let`, `let` or `for`.
             auto it = hidden_names_.find(l);
@@ -4875,6 +4876,7 @@ $dropall    m->len = 0;
         frames_.clear();
         loop_frames_.clear();
         hidden_names_.clear();
+        aliases_.clear();
         helpers_.clear();
         out_.clear();
         emitted_file_ = kNoFile;
@@ -5597,7 +5599,15 @@ $dropall    m->len = 0;
                     stack_parts_ = {s->value, tmp()};
                     line("cx_String " + stack_parts_.second + "[" + std::to_string(s->value->split_first) + "];");
                 }
-                full([&] { line(ctype(l->type) + " " + local_name(l) + " = " + value(s->value, l->type) + ";"); });
+                Local* source = s->value->kind == ExprKind::name ? s->value->local : nullptr;
+                bool can_alias = source && s->value->moves && l->owns && !l->stack_parts && !s->value->own_view &&
+                                 ctype(l->type) == ctype(source->type) && aliasable_source(source, local_name(source));
+                std::string alias_to = can_alias ? local_name(source) : std::string();
+                full([&] {
+                    std::string initial = value(s->value, l->type);
+                    if (can_alias && initial == alias_to) aliases_[l] = alias_to;
+                    else line(ctype(l->type) + " " + local_name(l) + " = " + initial + ";");
+                });
                 stack_parts_ = {};
                 break;
             }
@@ -6477,10 +6487,12 @@ $dropall    m->len = 0;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true, false, e->by_mut && handle_inside(e->cond));
+            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
+            const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed);
             if (e->let_consumes)
                 take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
-                           consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base));
+                           dead_after);
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6636,8 +6648,15 @@ $dropall    m->len = 0;
     // each one a scan over a list of them looked at (CLX-508). With `copy_views`, the matched
     // place is rooted in an immutable `read` parameter, so large `Copy` (> 32 B) read-only fields
     // are also viewed through `const T*` instead of copied onto the stack (CLX-595).
-    void bind(const Match& m, bool views = false, bool copy_views = false, bool handle_inside_place = false) {
+    void bind(const Match& m, bool views = false, bool copy_views = false, bool handle_inside_place = false,
+              bool dead_after = false, const std::string& at = {}, const Type* at_type = nullptr, const Local* consumed = nullptr) {
         for (const auto& [l, v] : m.binds) {
+            if (dead_after && consumed && at_type && v == at && !is_copy(l->type) && l->owns && !l->is_part_view && !l->is_view &&
+                !captured_local(l) && aliasable_source(consumed, at) && ctype(l->type) == ctype(at_type) &&
+                ctype(l->type) == ctype(consumed->type)) {
+                aliases_[l] = local_name(consumed);
+                continue;
+            }
             // `match mut place`'s names point at their parts, where they are (CLX-233).
             if (l->is_part_view) {
                 if (handle_inside_place) handle_part_views_.insert(l);
@@ -6754,11 +6773,13 @@ $dropall    m->len = 0;
             indent_--;
             line("}");
         }
-        bind(m, true, false, s->by_mut && handle_inside(s->value));
+        bool dead_after = s->consumes && consumed_local_dead_after(s->value, s->hidden, at, unwrap_base);
+        const Local* consumed = consumed_root_local(s->value, s->hidden);
+        bind(m, true, false, s->by_mut && handle_inside(s->value), dead_after, at, s->pattern->type, consumed);
         if (s->consumes) {
             bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
             take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base,
-                       consumed_local_dead_after(s->value, s->hidden, at, unwrap_base));
+                       dead_after);
         }
     }
 
@@ -6781,14 +6802,16 @@ $dropall    m->len = 0;
             directive(arm.pattern->span);
             line(last && !arm.guard ? "{" : "if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee));
+            bool dead_after = arm.consumes && consumed_local_dead_after(e->scrutinee, e->hidden, at);
+            const Local* consumed = consumed_root_local(e->scrutinee, e->hidden);
+            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee), dead_after, at, e->scrutinee->type, consumed);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
             if (arm.consumes)
                 take_apart(m, at, e->scrutinee->type, arm.pattern, !e->hidden && handle_inside(e->scrutinee), {},
-                           consumed_local_dead_after(e->scrutinee, e->hidden, at));
+                           dead_after);
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -7504,6 +7527,16 @@ $dropall    m->len = 0;
 
     bool dead_after_local(const Local* l, const std::string& at) const {
         return l && l->owns && !l->clear_on_move && !captured_local(l) && at == local_name(l);
+    }
+
+    bool aliasable_source(const Local* l, const std::string& at) const {
+        return l && l->owns && !l->clear_on_move && !l->reassigned && !l->is_loop_var && !l->is_view && !l->is_part_view &&
+               !captured_local(l) && !l->stack_parts && at == local_name(l);
+    }
+
+    const Local* consumed_root_local(const Expr* value, const Local* hidden) const {
+        if (hidden) return hidden;
+        return value && value->kind == ExprKind::name ? value->local : nullptr;
     }
 
     bool consumed_local_dead_after(const Expr* value, const Local* hidden, const std::string& at,
@@ -8457,10 +8490,12 @@ $dropall    m->len = 0;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true, false, e->by_mut && handle_inside(e->cond));
+            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
+            const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed);
             if (e->let_consumes)
                 take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
-                           consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base));
+                           dead_after);
             indent_--;
             branch_body(e->block, t, r);
             indent_++;
@@ -9869,6 +9904,7 @@ $dropall    m->len = 0;
     std::mutex& sort_by_mu_;
     std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
+    std::unordered_map<const Local*, std::string> aliases_;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
