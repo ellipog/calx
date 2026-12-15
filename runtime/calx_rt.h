@@ -49,6 +49,7 @@ typedef struct {
 #else
 #define CX_INLINE static inline __attribute__((always_inline, nodebug))
 #endif
+#define CX_LOOKUP static inline __attribute__((pure, nodebug))
 #define CX_COLD __attribute__((cold, noreturn, noinline))
 
 /* What a thread spinning on a lock or a flag runs between looks, so its core lets the other

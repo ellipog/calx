@@ -3039,6 +3039,46 @@ private:
     // built in the slot. Reading NBT's compounds took a tenth less time (CLX-230).
     static bool inline_put(const Type* t) { return t->kind == TypeKind::map && is_view_type(t->elem); }
 
+    bool has_hand_in(const Type* t, int prop, std::unordered_set<const Type*>& seen) const {
+        if (!seen.insert(t).second) return false;
+        if (hand(t, prop)) return true;
+        for (const Type* child : held(t)) {
+            if (has_hand_in(child, prop, seen)) return true;
+        }
+        return false;
+    }
+
+    bool lookup_path_is_pure(const Type* t, std::unordered_set<const Type*>& seen) const {
+        if (!seen.insert(t).second) return true;
+        if (hand(t, prop_equal)) return false;
+        if (t->kind == TypeKind::map || t->kind == TypeKind::set) {
+            const Type* k = table_key(t);
+            if (t->table == TableKind::native || t->table == TableKind::linked) {
+                std::unordered_set<const Type*> hash_seen;
+                if (has_hand_in(k, prop_hash, hash_seen)) return false;
+            }
+            if (t->table == TableKind::java && prog_.java_ordered.count(k)) {
+                std::unordered_set<const Type*> order_seen;
+                if (has_hand_in(k, prop_order, order_seen)) return false;
+            }
+        }
+        for (const Type* child : held(t)) {
+            if (!lookup_path_is_pure(child, seen)) return false;
+        }
+        return true;
+    }
+
+    std::string lookup_attr(const Type* t) const {
+        const Type* k = table_key(t);
+        std::unordered_set<const Type*> seen;
+        if (!lookup_path_is_pure(k, seen)) return "CX_INLINE ";
+        if (t->table == TableKind::java && prog_.java_ordered.count(k)) {
+            std::unordered_set<const Type*> order_seen;
+            if (has_hand_in(k, prop_order, order_seen)) return "CX_INLINE ";
+        }
+        return "CX_LOOKUP ";
+    }
+
     std::string table_decls(const Type* t, const char* link = "static ") {
         if (t->table == TableKind::sorted) return sorted_decls(t);
         if (t->table == TableKind::fastutil) return otable_decls(t, link);
@@ -3046,7 +3086,7 @@ private:
         bool map = t->kind == TypeKind::map;
         std::string lk(link);
         std::string inl_lk = lk == "static " ? "static inline " : lk;
-        return fill(std::string("CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h);\n") +
+        return fill(lookup_attr(t) + "cx_usize $find(const $T* m, $KL k, cx_u64 h);\n" +
                         lk + "void $grow($T* m, cx_usize buckets);\n" +
                         (map ? std::string(inline_put(t) ? "CX_INLINE " : inl_lk) + "void $put($T* m, $K k, $V v);\n"
                              : inl_lk + "void $put($T* m, $K k);\n") +
@@ -3167,7 +3207,7 @@ $replace)";
             {"$growlist", linked ? "    cx_u32* link = cx_lk_links(ctrl, mask);\n    link[0] = link[1] = 0;\n" : ""},
             {"$clearlist", linked ? "    cx_u32* link = cx_lk_links(m->ctrl, m->mask);\n    link[0] = link[1] = 0;\n" : ""},
         });
-        std::string find_src = R"(CX_INLINE cx_usize $find(const $T* m, $KL k, cx_u64 h) {
+        std::string find_src = lookup_attr(t) + R"(cx_usize $find(const $T* m, $KL k, cx_u64 h) {
     cx_u8 tag = cx_table_tag(h);
 $probe    cx_usize pos = (cx_usize)h & m->mask, stride = 0;
     for (;;) {
@@ -3231,8 +3271,8 @@ $clearlist}
         std::string inl_lk = lk == "static " ? "static inline " : lk;
         std::string s;
         if (prog_.java_ordered.count(table_key(t))) s += lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
-        s += lk + "cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
-             "CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h);\n";
+        s += lk + "cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n" +
+             lookup_attr(t) + "cx_i32 $find(const $T* m, $KL k, cx_i32 h);\n";
         s += map ? inl_lk + "void $put($T* m, $K k, $V v);\n" + inl_lk + "void $puth($T* m, $K k, $V v, cx_i32 h);\n" +
                        inl_lk + "cx_bool $cia($T* m, $K k, $V v);\n" + inl_lk + "cx_bool $ciah($T* m, $K k, $V v, cx_i32 h);\n"
                  : inl_lk + "void $put($T* m, $K k);\n" + inl_lk + "void $puth($T* m, $K k, cx_i32 h);\n";
@@ -3292,7 +3332,7 @@ $clearlist}
             {"$params", map ? "$K k, $V v" : "$K k"}, {"$putargs", map ? "k, v" : "k"},
             {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
         });
-        std::string find_src = R"(CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
+        std::string find_src = lookup_attr(t) + R"(cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
     if (!m->cap) return -1;
     cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
     if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
@@ -3498,7 +3538,7 @@ $dropall    cx_jt_clear(&m->t);
         bool map = t->kind == TypeKind::map;
         std::string lk(link);
         std::string inl_lk = lk == "static " ? "static inline " : lk;
-        return fill(std::string("CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n") +
+        return fill(lookup_attr(t) + "cx_i64 $find(const $T* m, $KL k, cx_u32 h);\n" +
                         lk + "void $alloc($T* m);\n" + lk + "void $rehash($T* m, cx_u32 nn);\n" +
                         (map ? inl_lk + "void $put($T* m, $K k, $V v);\n" : inl_lk + "void $put($T* m, $K k);\n") +
                         lk + "void $shift($T* m, cx_u32 pos);\n" + inl_lk + "cx_bool $take($T* m, $KL k, cx_u32 h, $S* out);\n" +
@@ -3696,7 +3736,7 @@ $droppos        m->len--;
         // Taking a key out, then halving a table that's a quarter full.
         std::string shrink = "    if (m->n > m->min_n && m->len < m->max_fill / 4 && m->n > 16) $rehash(m, m->n / 2);\n    return 1;\n}\n";
         if (ints) {
-            std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $K k, cx_u32 h) {
+            std::string find_src = lookup_attr(t) + R"(cx_i64 $find(const $T* m, $K k, cx_u32 h) {
     if (__builtin_expect(k == 0, 0)) return m->zero ? (cx_i64)m->n : -1;
     if (__builtin_expect(!m->slots, 0)) return -1;
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {
@@ -3789,7 +3829,7 @@ $dropall    m->len = 0;
 }
 )" + rmark_int + tail, names);
         }
-        std::string find_src = R"(CX_INLINE cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
+        std::string find_src = lookup_attr(t) + R"(cx_i64 $find(const $T* m, $KL k, cx_u32 h) {
     if (__builtin_expect(!m->slots, 0)) return -1;
     cx_u32 tag = cx_oh_tag(h);
     for (cx_u32 pos = h & m->mask;; pos = (pos + 1) & m->mask) {

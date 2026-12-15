@@ -1,0 +1,181 @@
+struct Watched {
+    id: i32
+    count: *i32
+}
+
+impl Equal for Watched {
+    fn eq(self, other: Self) -> bool {
+        unsafe {
+            let n = self.count.read()
+            self.count.write(n + 1)
+        }
+        return self.id == other.id
+    }
+}
+
+impl JavaHash for Watched {
+    fn java_hash(self) -> i32 {
+        return self.id
+    }
+}
+
+struct OrderedKey {
+    id: i32
+    calls: *i32
+}
+
+impl JavaHash for OrderedKey {
+    fn java_hash(self) -> i32 {
+        return 0
+    }
+}
+
+impl Order for OrderedKey {
+    fn cmp(self, other: Self) -> Ordering {
+        unsafe {
+            let n = self.calls.read()
+            self.calls.write(n + 1)
+        }
+        return self.id.cmp(other.id)
+    }
+}
+
+struct HashKey {
+    id: i32
+    count: *i32
+}
+
+impl Hash for HashKey {
+    fn hash(self, h: mut Hasher) {
+        unsafe {
+            let n = self.count.read()
+            self.count.write(n + 1)
+        }
+        h.add(self.id)
+    }
+}
+
+struct Holder {
+    id: i32
+    inner: Map<HashKey, i32>
+}
+
+impl Hash for Holder {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.id)
+    }
+}
+
+unsafe fn holder(count: *i32) -> Holder {
+    unsafe {
+        var inner = Map<HashKey, i32>()
+        inner.insert(HashKey { id: 3, count: count }, 30)
+        return Holder { id: 1, inner: inner }
+    }
+}
+
+fn main() {
+    var map = Map<String, i32>()
+    map.insert("id", 1)
+    let had = map.contains("id")
+    map.insert("id", 2)
+    println("Map {had} {map["id"]}")    // out: Map true 2
+    let removed = map.contains("id")
+    _ = map.remove("id")
+    println("Map {removed} {map.get("id")}")    // out: Map true none
+
+    var linked_map = LinkedMap<String, i32>()
+    linked_map.insert("id", 1)
+    let linked_had = linked_map.contains("id")
+    linked_map.insert("id", 2)
+    println("LinkedMap {linked_had} {linked_map["id"]}")    // out: LinkedMap true 2
+    let linked_removed = linked_map.contains("id")
+    _ = linked_map.remove("id")
+    println("LinkedMap {linked_removed} {linked_map.get("id")}")    // out: LinkedMap true none
+
+    var java_map = JavaHashMap<String, i32>()
+    java_map.insert("id", 1)
+    let java_had = java_map.contains("id")
+    java_map.insert("id", 2)
+    println("JavaHashMap {java_had} {java_map["id"]}")    // out: JavaHashMap true 2
+    let java_removed = java_map.contains("id")
+    _ = java_map.remove("id")
+    println("JavaHashMap {java_removed} {java_map.get("id")}")    // out: JavaHashMap true none
+
+    var open_map = OpenHashMap<String, i32>()
+    open_map.insert("id", 1)
+    let open_had = open_map.contains("id")
+    open_map.insert("id", 2)
+    println("OpenHashMap {open_had} {open_map["id"]}")    // out: OpenHashMap true 2
+    let open_removed = open_map.contains("id")
+    _ = open_map.remove("id")
+    println("OpenHashMap {open_removed} {open_map.get("id")}")    // out: OpenHashMap true none
+
+    var set = Set<String>()
+    let set_had = set.contains("id")
+    set.insert("id")
+    println("Set {set_had} {set.contains("id")}")    // out: Set false true
+    let set_removed = set.contains("id")
+    set.clear()
+    println("Set {set_removed} {set.contains("id")}")    // out: Set true false
+
+    var linked_set = LinkedSet<String>()
+    let linked_set_had = linked_set.contains("id")
+    linked_set.insert("id")
+    println("LinkedSet {linked_set_had} {linked_set.contains("id")}")    // out: LinkedSet false true
+    let linked_set_removed = linked_set.contains("id")
+    linked_set.clear()
+    println("LinkedSet {linked_set_removed} {linked_set.contains("id")}")    // out: LinkedSet true false
+
+    var java_set = JavaHashSet<String>()
+    let java_set_had = java_set.contains("id")
+    java_set.insert("id")
+    println("JavaHashSet {java_set_had} {java_set.contains("id")}")    // out: JavaHashSet false true
+    let java_set_removed = java_set.contains("id")
+    java_set.clear()
+    println("JavaHashSet {java_set_removed} {java_set.contains("id")}")    // out: JavaHashSet true false
+
+    var open_set = OpenHashSet<String>()
+    let open_set_had = open_set.contains("id")
+    open_set.insert("id")
+    println("OpenHashSet {open_set_had} {open_set.contains("id")}")    // out: OpenHashSet false true
+    let open_set_removed = open_set.contains("id")
+    open_set.clear()
+    println("OpenHashSet {open_set_removed} {open_set.contains("id")}")    // out: OpenHashSet true false
+
+    unsafe {
+        let eq_count = Box(0).into_ptr()
+        var watched = JavaHashMap<Watched, i32>()
+        let key = Watched { id: 7, count: eq_count }
+        watched.insert(key, 70)
+        let had_key = watched.contains(key)
+        let value = watched[key]
+        println("user eq {had_key} {value} {eq_count.read()}")    // out: user eq true 70 2
+        let _eq_count = eq_count.to_box()
+
+        let order_count = Box(0).into_ptr()
+        var ordered = JavaHashMap<OrderedKey, i32>()
+        for i in 0..24 {
+            ordered.insert(OrderedKey { id: i, calls: order_count }, i)
+        }
+        let before_order = order_count.read()
+        let missing = OrderedKey { id: 100, calls: order_count }
+        let first = ordered.contains(missing)
+        let after_first = order_count.read()
+        let second = ordered.contains(missing)
+        let after_second = order_count.read()
+        println("user order {first} {second} {after_first > before_order} {after_second > after_first}")    // out: user order false false true true
+        let _order_count = order_count.to_box()
+
+        let hash_count = Box(0).into_ptr()
+        var holders = Map<Holder, i32>()
+        holders.insert(holder(hash_count), 10)
+        let lookup = holder(hash_count)
+        let before = hash_count.read()
+        let had_holder = holders.contains(lookup.copy())
+        let holder_value = holders[lookup.copy()]
+        let hashes = hash_count.read() - before
+        println("nested hash {had_holder} {holder_value} {hashes}")    // out: nested hash true 10 2
+        let _hash_count = hash_count.to_box()
+    }
+}
