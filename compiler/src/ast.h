@@ -154,7 +154,7 @@ struct Local {
 // What the checker found a name or call to be.
 enum class Ref : std::uint8_t { none, local, fn, const_, type, builtin, variant };
 
-enum class Builtin : std::uint8_t { none, print, println, eprint, eprintln, panic, assert_, caller, embed };
+enum class Builtin : std::uint8_t { none, print, println, eprint, eprintln, panic, assert_, caller, embed, addr_of };
 
 enum class CallKind : std::uint8_t {
     none,

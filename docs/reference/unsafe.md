@@ -157,6 +157,45 @@ fn main() {
 }
 ```
 
+### Pointers to places
+
+`addr_of(x)` gives a `*const T` to a variable, or to a field, an element or a box's value of one, where it is, as C's `&x` does, and `addr_of(mut x)` gives a `*T`, which needs a place that can be changed, as `as_mut_ptr` does (CLX-717). It's a pointer to the place itself, not to a copy: a `mut` parameter's place, and a `mut self`'s, is the caller's value.
+
+```calx
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn grow(p: mut Point) {
+    unsafe {
+        let y = addr_of(mut p.y)
+        y.write(y.read() * 10)
+    }
+}
+
+fn main() {
+    var p = Point { x: 1, y: 2 }
+    grow(mut p)
+    println("{p.y}")    // out: 20
+}
+```
+
+- The place is a variable, `self`, or a field of one, a tuple's field, an element of a list, an array or a deque, or a box's or a `Shared`'s value, at any depth. Anything else is a value of its own, which has no place to point at until it's in a variable.
+- The address is good only while the place isn't moved or dropped: until its variable ends, gets another value or is moved away, or until the list, deque or box holding it grows, shrinks or is freed. Nothing checks that inside `unsafe`.
+- The compiler takes a `mut` view to be the only way to its value while the function holding it runs (D48), and tells C so. A pointer taken through that view, in that function or one it passed the view to, is a way through it. One taken anywhere else, such as one kept in a struct's field from before, isn't: while a function holding a view of the place, or of what holds it, is still running, don't read or change the place through it. A pointer kept for later should point into a box's value or a list's elements, which a view of what holds the box or the list doesn't cover, though a view of that value or element does.
+- `addr_of` isn't reserved: a function of the program's own named `addr_of` comes first.
+
+```calx
+fn main() {
+    let k = 1
+    unsafe {
+        _ = addr_of(mut k)    // error: `k` can't be changed; declare it with `var` to change it
+        _ = addr_of(k + 1)    // error: `addr_of` takes a variable, or a field, element or box value of one
+    }
+}
+```
+
 ## Filling a list from C
 
 `xs.set_len(n)` sets a list's length without making or dropping elements, for code that has written them through a pointer, such as a C function that reads into a buffer. It needs `unsafe`, since the elements up to `n` must have been written, and elements that are `Copy`. A length past the capacity panics. Set the length before anything that can grow the list, such as `reserve` or `push`: growing keeps only the elements up to the length, so it copies what the list holds rather than all the room it had.

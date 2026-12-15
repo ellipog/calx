@@ -1,0 +1,9 @@
+// `addr_of` isn't reserved: a program's own comes first (CLX-717).
+
+fn addr_of(x: i32) -> i32 {
+    return x + 1
+}
+
+fn main() {
+    println("{addr_of(1)}")    // out: 2
+}

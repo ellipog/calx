@@ -1,0 +1,39 @@
+// What `addr_of` refuses (CLX-717).
+
+const LIMIT: i32 = 3
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn make() -> Point {
+    return Point { x: 1, y: 2 }
+}
+
+fn look(p: Point) {
+    unsafe {
+        _ = addr_of(mut p.x)    // error: parameter `p` can't be changed; take it as `mut` to change it
+    }
+}
+
+fn main() {
+    let k = 1
+    _ = addr_of(k)    // error: this is a pointer, `*const i32`, which can only be used inside `unsafe`
+    var xs: List<i32> = [1, 2]
+    var m = Map<String, i32>()
+    m.insert(String("a"), 1)
+    unsafe {
+        _ = addr_of(mut k)    // error: `k` can't be changed; declare it with `var` to change it
+        _ = addr_of(make())    // error: `addr_of` takes a variable, or a field, element or box value of one
+        _ = addr_of(LIMIT)    // error: `addr_of` takes a variable, or a field, element or box value of one
+        _ = addr_of(mut m["a"])    // error: `addr_of` takes a variable, or a field, element or box value of one
+        _ = addr_of(k, k)    // error: `addr_of` takes one place
+        for x in xs {
+            _ = addr_of(mut xs)    // error: `xs` can't be changed while a `for` loop goes over it
+            _ = x
+        }
+    }
+    xs.push(3)
+    look(make())
+}

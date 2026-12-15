@@ -1510,6 +1510,11 @@ private:
                 }
                 break;
             case CallKind::builtin_method: builtin_method(e); break;
+            // CLX-717: `addr_of` takes its place's address where it is, and `addr_of(mut x)` may
+            // change it through the pointer, as `as_mut_ptr` does.
+            case CallKind::builtin:
+                for (const Arg& a : e->args) expr(a.value, e->builtin == Builtin::addr_of && a.is_mut ? Use::change : Use::view);
+                break;
             case CallKind::prim_static:
                 // `String.from_utf8` takes the list's memory for the string.
                 for (const Arg& a : e->args) expr(a.value, e->prim == PrimMethod::from_utf8 ? Use::consume : Use::view);
