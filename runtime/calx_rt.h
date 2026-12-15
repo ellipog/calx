@@ -715,10 +715,13 @@ CX_INLINE cx_skey cx_skey_probe(cx_str s) {
 }
 /* Whether the key in a slot, `k`, is the one `q`, from `cx_skey_probe`, is for. A short key and a
  * long one never have the same last word: one's top byte has 0x80 set, and the other's is 0. */
+CX_INLINE cx_bool cx_str_eq(cx_str a, cx_str b);
 CX_INLINE cx_bool cx_skey_eq(const cx_skey* k, const cx_skey* q) {
     if (k->w[1] != q->w[1]) return 0;
     if (cx_skey_short(q)) return k->w[0] == q->w[0];
-    return __builtin_memcmp(k->h.ptr, q->h.ptr, (cx_usize)q->h.len) == 0;
+    cx_str a = {k->h.ptr, (cx_usize)k->h.len};
+    cx_str b = {q->h.ptr, (cx_usize)q->h.len};
+    return cx_str_eq(a, b);
 }
 /* The key's text, where it is: in the key for a short one. */
 CX_INLINE cx_str cx_skey_str(const cx_skey* k) {
@@ -1005,7 +1008,29 @@ CX_FN(void, cx_fmt_end, (cx_String* previous));
 
 /* Whether two strings hold the same bytes, for string patterns. */
 CX_INLINE cx_bool cx_str_eq(cx_str a, cx_str b) {
-    return a.len == b.len && (a.len == 0 || __builtin_memcmp(a.ptr, b.ptr, a.len) == 0);
+    if (a.len != b.len) return 0;
+    cx_usize n = a.len;
+    if (n <= 16) {
+        if (n >= 8) {
+            cx_u64 a0, b0, a1, b1;
+            __builtin_memcpy(&a0, a.ptr, 8);
+            __builtin_memcpy(&b0, b.ptr, 8);
+            __builtin_memcpy(&a1, a.ptr + n - 8, 8);
+            __builtin_memcpy(&b1, b.ptr + n - 8, 8);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if (n >= 4) {
+            cx_u32 a0, b0, a1, b1;
+            __builtin_memcpy(&a0, a.ptr, 4);
+            __builtin_memcpy(&b0, b.ptr, 4);
+            __builtin_memcpy(&a1, a.ptr + n - 4, 4);
+            __builtin_memcpy(&b1, b.ptr + n - 4, 4);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if (n == 0) return 1;
+        return a.ptr[0] == b.ptr[0] && a.ptr[n >> 1] == b.ptr[n >> 1] && a.ptr[n - 1] == b.ptr[n - 1];
+    }
+    return __builtin_memcmp(a.ptr, b.ptr, n) == 0;
 }
 
 /* `s[lo..hi]`, or `s[lo..=hi]` with `inclusive`: the bytes from `lo` up to `hi`, which must be in

@@ -2333,7 +2333,7 @@ static SRWLOCK intern_mutex = SRWLOCK_INIT;
 static pthread_mutex_t intern_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-static int intern_same(const cx_u8* p, cx_str s) { return p[-1] == s.len && memcmp(p, s.ptr, s.len) == 0; }
+static int intern_same(const cx_u8* p, cx_str s) { return p[-1] == s.len && cx_str_eq((cx_str){p, s.len}, s); }
 
 /* The kept copy of `s`, hashed `h`, adding it if there's room, or 0. Called with the lock held. */
 static const cx_u8* intern_find(cx_str s, cx_u64 h) {

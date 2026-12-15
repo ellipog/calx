@@ -1,0 +1,55 @@
+// Equality checks every byte for lengths 0..40 and string map keys 1..20.
+
+fn main() {
+    var equal_pairs = 0usize
+    var differing_pairs = 0usize
+    for n in 0usize..41 {
+        var same = String()
+        for _ in 0usize..n {
+            same.push('a')
+        }
+        let copy = same.copy()
+        if same == copy {
+            equal_pairs += 1
+        }
+        for position in 0usize..n {
+            var different = String()
+            for i in 0usize..n {
+                different.push(if i == position { 'b' } else { 'a' })
+            }
+            if same != different {
+                differing_pairs += 1
+            }
+        }
+    }
+    println("{equal_pairs} {differing_pairs}")    // out: 41 820
+
+    var keys = Map<String, usize>()
+    var found = 0usize
+    for n in 1usize..21 {
+        let middle = n / 2
+        var first = String()
+        var second = String()
+        for i in 0usize..n {
+            let base = if i + 1 == n { 'z' } else { 'a' }
+            let changed = if i == middle {
+                if base == 'a' { 'b' } else { 'y' }
+            } else {
+                base
+            }
+            first.push(base)
+            second.push(changed)
+        }
+        let first_value = n * 2
+        let second_value = first_value + 1
+        keys.insert(first.copy(), first_value)
+        keys.insert(second.copy(), second_value)
+        if keys.get(first) == some(first_value) {
+            found += 1
+        }
+        if keys.get(second) == some(second_value) {
+            found += 1
+        }
+    }
+    println("{found} {keys.len()}")    // out: 40 40
+}
