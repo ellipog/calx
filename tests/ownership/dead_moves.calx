@@ -1,0 +1,277 @@
+@handle
+struct Mark {
+    id: i32
+}
+
+impl Mark {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn mark(id: i32) -> Mark {
+    return Mark { id: id }
+}
+
+fn take_mark(value: own Mark, label: str) {
+    println("{label} {value.id}")
+}
+
+struct OptBox {
+    value: Mark?
+}
+
+@handle
+struct OptHandle {
+    value: Mark?
+}
+
+impl OptHandle {
+    fn drop(mut self) {
+        println("drop optional handle")
+    }
+}
+
+enum Contents {
+    Opt(Mark?)
+    Empty
+}
+
+@handle
+struct EnumHandle {
+    value: Contents
+}
+
+impl EnumHandle {
+    fn drop(mut self) {
+        println("drop enum handle")
+    }
+}
+
+struct TempPair {
+    selected: Mark?
+    sibling: Mark
+}
+
+fn make_temp_pair() -> TempPair {
+    return TempPair { selected: some(mark(10)), sibling: mark(11) }
+}
+
+@handle
+struct TempHandle {
+    selected: Mark
+    sibling: Mark
+}
+
+impl TempHandle {
+    fn drop(mut self) {
+        println("drop temp handle")
+    }
+}
+
+fn make_temp_handle() -> TempHandle {
+    return TempHandle { selected: mark(12), sibling: mark(13) }
+}
+
+enum Choice {
+    First(Mark)
+    Second(Mark)
+}
+
+fn match_all(value: own Choice) {
+    match value {
+        First(item) => take_mark(item, "match first"),
+        Second(item) => take_mark(item, "match second"),
+    }
+}
+
+fn maybe_move(run: bool, first: bool, id: i32) {
+    let value = if first { Choice.First(mark(id)) } else { Choice.Second(mark(id)) }
+    if run {
+        if let First(item) = value {
+            take_mark(item, "if let")
+        } else {
+            println("if let mismatch")
+        }
+    }
+    println("after if let")
+}
+
+fn let_else_move() {
+    let value = Choice.First(mark(27))
+    let First(item) = value else {
+        println("unexpected let else")
+        return
+    }
+    take_mark(item, "let else")
+}
+
+fn make_choice() -> Choice {
+    return Choice.First(mark(25))
+}
+
+fn hidden_match() {
+    match make_choice() {
+        First(item) => take_mark(item, "hidden"),
+        Second(item) => take_mark(item, "unexpected hidden"),
+    }
+}
+
+enum Walk {
+    End
+    Leaf(Mark)
+    Branch(List<Walk>)
+}
+
+fn recursive_walk() {
+    var cur = Walk.Branch([Walk.Leaf(mark(26))])
+    var steps = 0
+    loop {
+        match cur {
+            End => break,
+            Leaf(item) => {
+                take_mark(item, "walk")
+                cur = Walk.End
+            },
+            Branch(children) => {
+                var nodes = children
+                if let next = nodes.pop() {
+                    cur = next
+                } else {
+                    cur = Walk.End
+                }
+            },
+        }
+        steps += 1
+    }
+    println("walk steps {steps}")
+}
+
+fn take_places() {
+    var local: Mark? = some(mark(1))
+    let local_taken = local.take()
+    println("local empty {local == none}")
+    local = some(mark(2))
+    let local_value = local_taken else {
+        println("unexpected local none")
+        return
+    }
+    take_mark(local_value, "local")
+
+    var box = OptBox { value: some(mark(3)) }
+    let field_taken = box.value.take()
+    println("field empty {box.value == none}")
+    box.value = some(mark(4))
+    let field_value = field_taken else {
+        println("unexpected field none")
+        return
+    }
+    take_mark(field_value, "field")
+
+    var values: List<Mark?> = [some(mark(5)), some(mark(6))]
+    let list_taken = values[0].take()
+    println("list empty {values[0] == none}")
+    values[0] = some(mark(7))
+    let list_value = list_taken else {
+        println("unexpected list none")
+        return
+    }
+    take_mark(list_value, "list")
+    println("end places")
+}
+
+fn take_handle_fields() {
+    var optional = OptHandle { value: some(mark(8)) }
+    let taken = optional.value.take()
+    println("handle empty {optional.value == none}")
+    let item = taken else {
+        println("unexpected handle none")
+        return
+    }
+    take_mark(item, "handle")
+
+    var nested = EnumHandle { value: Contents.Opt(some(mark(9))) }
+    if let Opt(inner) = mut nested.value {
+        let nested_taken = inner.take()
+        let nested_item = nested_taken else {
+            println("unexpected nested none")
+            return
+        }
+        take_mark(nested_item, "nested")
+    }
+    println("end handles")
+}
+
+fn take_temporary_parts() {
+    let selected = make_temp_pair().selected
+    let selected_item = selected else {
+        println("unexpected temporary none")
+        return
+    }
+    take_mark(selected_item, "temp part")
+    let handled = make_temp_handle().selected
+    take_mark(handled, "handle temp part")
+}
+
+fn main() {
+    take_places()
+    // out: local empty true
+    // out: local 1
+    // out: drop 1
+    // out: field empty true
+    // out: field 3
+    // out: drop 3
+    // out: list empty true
+    // out: list 5
+    // out: drop 5
+    // out: end places
+    // out: drop 7
+    // out: drop 6
+    // out: drop 4
+    // out: drop 2
+
+    take_handle_fields()
+    // out: handle empty true
+    // out: handle 8
+    // out: drop 8
+    // out: nested 9
+    // out: drop 9
+    // out: end handles
+
+    take_temporary_parts()
+    // out: drop 11
+    // out: temp part 10
+    // out: drop 10
+    // out: drop temp handle
+    // out: drop 13
+    // out: handle temp part 12
+    // out: drop 12
+
+    match_all(Choice.First(mark(20)))
+    // out: match first 20
+    // out: drop 20
+    match_all(Choice.Second(mark(21)))
+    // out: match second 21
+    // out: drop 21
+    maybe_move(true, true, 22)
+    // out: if let 22
+    // out: drop 22
+    // out: after if let
+    maybe_move(false, true, 23)
+    // out: after if let
+    // out: drop 23
+    maybe_move(true, false, 24)
+    // out: if let mismatch
+    // out: after if let
+    // out: drop 24
+    let_else_move()
+    // out: let else 27
+    // out: drop 27
+    hidden_match()
+    // out: hidden 25
+    // out: drop 25
+    recursive_walk()
+    // out: walk 26
+    // out: drop 26
+    // out: walk steps 2
+}

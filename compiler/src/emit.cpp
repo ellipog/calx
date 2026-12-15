@@ -5499,20 +5499,22 @@ $dropall    m->len = 0;
         return p + " = " + zero(t);
     }
 
-    // A pattern takes the bound parts and drops the rest, leaving the matched place droppable.
+    // A pattern takes the bound parts and drops the rest.
     void take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p, bool exact_zero = false,
-                    const std::string& unwrap_base = {}) {
+                    const std::string& unwrap_base = {}, bool dead_after = false) {
         auto fallback = [&] {
             zero_bound(m);
             line(drop_fn(t) + "(&" + at + ");");
             line(at + " = " + zero(t) + ";");
-            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
         };
 
         for (const auto& [l, v] : m.binds) {
             if (v == at && !is_copy(l->type)) {
-                if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
-                else line(empty_state(t, at, exact_zero) + ";");
+                if (!dead_after) {
+                    if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+                    else line(empty_state(t, at, exact_zero) + ";");
+                }
                 return;
             }
         }
@@ -5529,12 +5531,12 @@ $dropall    m->len = 0;
                 }
             }
             if (bound) {
-                line(at + ".has = 0;");
+                if (!dead_after) line(at + ".has = 0;");
             } else {
                 line(drop_fn(t) + "(&" + at + ");");
-                line(at + ".has = 0;");
+                if (!dead_after) line(at + ".has = 0;");
             }
-            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
             return;
         }
 
@@ -5565,8 +5567,8 @@ $dropall    m->len = 0;
                 }
                 if (!bound) line(drop_fn(field_type) + "(&" + field + ");");
             }
-            line(empty_state(t, at, exact_zero) + ";");
-            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+            if (!dead_after) line(empty_state(t, at, exact_zero) + ";");
+            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
             return;
         }
 
@@ -6475,8 +6477,10 @@ $dropall    m->len = 0;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond));
+            if (e->let_consumes)
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
+                           consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base));
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6632,10 +6636,11 @@ $dropall    m->len = 0;
     // each one a scan over a list of them looked at (CLX-508). With `copy_views`, the matched
     // place is rooted in an immutable `read` parameter, so large `Copy` (> 32 B) read-only fields
     // are also viewed through `const T*` instead of copied onto the stack (CLX-595).
-    void bind(const Match& m, bool views = false, bool copy_views = false) {
+    void bind(const Match& m, bool views = false, bool copy_views = false, bool handle_inside_place = false) {
         for (const auto& [l, v] : m.binds) {
             // `match mut place`'s names point at their parts, where they are (CLX-233).
             if (l->is_part_view) {
+                if (handle_inside_place) handle_part_views_.insert(l);
                 line(ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
             } else if (views && !l->is_var && is_view_type(l->type) &&
                        ((!l->owns && !is_copy(l->type)) || (copy_views && is_copy(l->type) && approx_bytes(l->type) > 32))) {
@@ -6749,10 +6754,11 @@ $dropall    m->len = 0;
             indent_--;
             line("}");
         }
-        bind(m, true);
+        bind(m, true, false, s->by_mut && handle_inside(s->value));
         if (s->consumes) {
             bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
-            take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base);
+            take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base,
+                       consumed_local_dead_after(s->value, s->hidden, at, unwrap_base));
         }
     }
 
@@ -6775,12 +6781,14 @@ $dropall    m->len = 0;
             directive(arm.pattern->span);
             line(last && !arm.guard ? "{" : "if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true, copy_views);
+            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee));
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
-            if (arm.consumes) take_apart(m, at, e->scrutinee->type, arm.pattern, !e->hidden && handle_inside(e->scrutinee));
+            if (arm.consumes)
+                take_apart(m, at, e->scrutinee->type, arm.pattern, !e->hidden && handle_inside(e->scrutinee), {},
+                           consumed_local_dead_after(e->scrutinee, e->hidden, at));
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -7319,8 +7327,8 @@ $dropall    m->len = 0;
             }
             std::string b = tmp(), v = tmp();
             std::string f = b + member(bt, e->field_index);
-            return "({ " + ctype(bt) + " " + b + " = " + expr(e->lhs) + "; " + ctype(e->type) + " " + v + " = " + f + "; " + f +
-                   " = " + zero(e->type) + "; " + drop_fn(bt) + "(&" + b + "); " + v + "; })";
+            return "({ " + ctype(bt) + " " + b + " = " + expr(e->lhs) + "; " + ctype(e->type) + " " + v + " = " + f + "; " +
+                   empty_state(e->type, f, handle_inside(e)) + "; " + drop_fn(bt) + "(&" + b + "); " + v + "; })";
         }
         return expr_inner(e);
     }
@@ -7475,6 +7483,7 @@ $dropall    m->len = 0;
 
     bool handle_inside(const Expr* e) const {
         while (e) {
+            if (e->kind == ExprKind::name && e->local && handle_part_views_.count(e->local)) return true;
             const Type* t = e->type;
             while (t && t->kind == TypeKind::pointer) t = t->elem;
             if (t && t->kind == TypeKind::struct_ && t->item && t->item->drop_fn) return true;
@@ -7486,6 +7495,22 @@ $dropall    m->len = 0;
                 break;
             }
         }
+        return false;
+    }
+
+    bool captured_local(const Local* l) const {
+        return fn_ && std::find(fn_->captures.begin(), fn_->captures.end(), l) != fn_->captures.end();
+    }
+
+    bool dead_after_local(const Local* l, const std::string& at) const {
+        return l && l->owns && !l->clear_on_move && !captured_local(l) && at == local_name(l);
+    }
+
+    bool consumed_local_dead_after(const Expr* value, const Local* hidden, const std::string& at,
+                                   const std::string& unwrap_base = {}) const {
+        const std::string& consumed = unwrap_base.empty() ? at : unwrap_base;
+        if (hidden) return dead_after_local(hidden, consumed);
+        if (value && value->kind == ExprKind::name && value->local) return dead_after_local(value->local, consumed);
         return false;
     }
 
@@ -8432,8 +8457,10 @@ $dropall    m->len = 0;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond));
+            if (e->let_consumes)
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
+                           consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base));
             indent_--;
             branch_body(e->block, t, r);
             indent_++;
@@ -9307,8 +9334,9 @@ $dropall    m->len = 0;
             // is freed twice. A new value is made before the place is looked at.
             std::string o = ctype(t), p = tmp(), r = tmp();
             if (e->bmethod == BMethod::take) {
-                return "({ " + o + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = *" + p + "; *" + p + " = (" + o +
-                       "){0}; " + r + "; })";
+                std::string empty = handle_inside(recv) ? "__builtin_memset(" + p + ", 0, sizeof(*" + p + "))" : "(*" + p + ").has = 0";
+                return "({ " + o + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = *" + p + "; " + empty + "; " + r +
+                       "; })";
             }
             std::string v = tmp();
             return "({ " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) + "; " + o + "* " + p + " = " + address(recv) + "; " + o +
@@ -9844,6 +9872,7 @@ $dropall    m->len = 0;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
+    std::unordered_set<const Local*> handle_part_views_;
     std::uint32_t emitted_file_ = kNoFile;
     std::uint32_t emitted_line_ = 0;
     std::uint32_t want_file_ = kNoFile;
