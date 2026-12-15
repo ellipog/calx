@@ -1,0 +1,224 @@
+@handle
+struct Item {
+    id: i32
+}
+
+impl Item {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn item(id: i32) -> Item {
+    return Item { id: id }
+}
+
+fn use_item(value: own Item, label: str) {
+    println("{label} {value.id}")
+}
+
+struct Facts {
+    first: Item
+    second: Item
+}
+
+fn facts(first: i32, second: i32) -> Facts {
+    return Facts { first: item(first), second: item(second) }
+}
+
+struct FactsSlot {
+    value: Facts?
+}
+
+fn round_trip(input: own Facts?) -> Facts {
+    var source = input
+    var result: Facts? = none
+    if let value = source.take() {
+        var slot = FactsSlot { value: some(value) }
+        let moved = slot.value.take() else {
+            return facts(900, 901)
+        }
+        result = some(moved)
+    } else {
+        println("round trip none")
+    }
+    let returned = result else {
+        return facts(902, 903)
+    }
+    return returned
+}
+
+fn hidden_optional() {
+    let returned = round_trip(some(facts(1, 2)))
+    println("returned {returned.first.id} {returned.second.id}")
+}
+
+fn loop_hidden_optional() {
+    for i in 0..2 {
+        var source = some(facts(10 + i, 20 + i))
+        if let value = source.take() {
+            var slot = FactsSlot { value: some(value) }
+            let returned = slot.value.take() else {
+                return
+            }
+            println("loop {returned.first.id} {returned.second.id}")
+        } else {
+            println("loop none")
+        }
+    }
+}
+
+enum InertChoice {
+    Empty
+    Pair(Item, Item)
+}
+
+enum NoInertChoice {
+    Pair(Item, Item)
+    Other(Item, Item)
+}
+
+fn inert_choice() -> InertChoice {
+    return InertChoice.Pair(item(30), item(31))
+}
+
+fn no_inert_choice() -> NoInertChoice {
+    return NoInertChoice.Pair(item(40), item(41))
+}
+
+fn reject_guard(id: i32) -> bool {
+    println("guard false {id}")
+    return false
+}
+
+fn accept_guard(id: i32) -> bool {
+    println("guard true {id}")
+    return true
+}
+
+fn hidden_enums() {
+    match inert_choice() {
+        Pair(selected, _) if reject_guard(selected.id) => use_item(selected, "unexpected inert"),
+        Pair(selected, _) => use_item(selected, "inert"),
+        Empty => println("empty"),
+    }
+
+    match no_inert_choice() {
+        Pair(selected, _) if accept_guard(selected.id) => use_item(selected, "no inert"),
+        Pair(_, _) => println("no inert fallback"),
+        Other(_, _) => println("other"),
+    }
+}
+
+enum HandleChoice {
+    Pair(Item, Item)
+    Other(Item, Item)
+}
+
+@handle
+struct HandleOwner {
+    choice: HandleChoice
+}
+
+impl HandleOwner {
+    fn drop(mut self) {
+        println("drop handle owner")
+    }
+}
+
+fn make_handle_owner() -> HandleOwner {
+    return HandleOwner { choice: HandleChoice.Pair(item(50), item(51)) }
+}
+
+fn hidden_handle_exact_zero() {
+    if let Pair(selected, _) = make_handle_owner().choice {
+        use_item(selected, "handle exact zero")
+    } else {
+        println("not pair")
+    }
+}
+
+struct Wrap {
+    a: Item
+    b: i32
+}
+
+struct AssignmentBox {
+    f: Item?
+    wrapped: Wrap?
+}
+
+impl AssignmentBox {
+    fn set_item(mut self, value: own Item) {
+        self.f = some(value)
+    }
+
+    fn set_wrap(mut self, value: own Item) {
+        self.wrapped = some(Wrap { a: value, b: 1 })
+    }
+}
+
+fn assignment_cases() {
+    var value = AssignmentBox {
+        f: some(item(60)),
+        wrapped: some(Wrap { a: item(61), b: 0 }),
+    }
+    value.set_item(item(62))
+    value.set_wrap(item(63))
+
+    var xs = [item(70)]
+    let i: usize = 0
+    let replacement = item(71)
+    xs[i] = replacement
+    println("list {xs[i].id}")
+
+    var target = some(item(80))
+    let other = item(81)
+    target = some(other)
+    println("target empty {target == none}")
+
+    var self_assignment = some(item(90))
+    self_assignment = self_assignment
+    println("self assignment empty {self_assignment == none}")
+}
+
+fn main() {
+    hidden_optional()
+    loop_hidden_optional()
+    hidden_enums()
+    hidden_handle_exact_zero()
+    assignment_cases()
+}
+
+// out: returned 1 2
+// out: drop 1
+// out: drop 2
+// out: loop 10 20
+// out: drop 10
+// out: drop 20
+// out: loop 11 21
+// out: drop 11
+// out: drop 21
+// out: guard false 30
+// out: drop 31
+// out: inert 30
+// out: drop 30
+// out: guard true 40
+// out: drop 41
+// out: no inert 40
+// out: drop 40
+// out: drop 51
+// out: handle exact zero 50
+// out: drop 50
+// out: drop 60
+// out: drop 61
+// out: drop 70
+// out: list 71
+// out: drop 80
+// out: target empty false
+// out: self assignment empty false
+// out: drop 90
+// out: drop 81
+// out: drop 71
+// out: drop 62
+// out: drop 63

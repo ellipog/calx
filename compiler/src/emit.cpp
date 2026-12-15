@@ -6504,11 +6504,11 @@ $dropall    m->len = 0;
             indent_++;
             bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
             const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bool exact_zero = handle_inside(e->cond);
             bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
-                 e->let_pattern);
+                 e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
-                           dead_after);
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after);
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6720,6 +6720,17 @@ $dropall    m->len = 0;
         return false;
     }
 
+    bool hidden_binding_state_preserves_place(const Match& m, const std::string& at, const Type* t,
+                                              const std::string& unwrap_base, bool exact_zero) const {
+        if (!unwrap_base.empty()) {
+            for (const auto& [l, v] : m.binds) {
+                if (v == at && !is_copy(l->type)) return true;
+            }
+        }
+        if (t->kind == TypeKind::optional) return true;
+        return t->kind == TypeKind::enum_ && t->has_data && !exact_zero && inert_variant(t) >= 0;
+    }
+
     // Declares the names a match binds. With `views`, the value matched is in a place that outlives
     // them: a name that owns nothing and isn't `Copy` is a view, which the ownership pass keeps the
     // place from changing or moving under, so it points at its part where it is, as a loop's
@@ -6729,7 +6740,8 @@ $dropall    m->len = 0;
     // are also viewed through `const T*` instead of copied onto the stack (CLX-595).
     void bind(const Match& m, bool views = false, bool copy_views = false, bool handle_inside_place = false,
               bool dead_after = false, const std::string& at = {}, const Type* at_type = nullptr, const Local* consumed = nullptr,
-              const Pattern* pattern = nullptr) {
+              const Pattern* pattern = nullptr, bool hidden_consumed = false, bool exact_zero = false,
+              const std::string& unwrap_base = {}) {
         for (std::size_t i = 0; i < m.binds.size(); i++) {
             const auto& [l, v] = m.binds[i];
             const Type* bind_type = m.bind_types[i];
@@ -6743,10 +6755,16 @@ $dropall    m->len = 0;
                                    (views && !l->is_var && is_view_type(l->type) &&
                                     ((!l->owns && !is_copy(l->type)) ||
                                      (copy_views && is_copy(l->type) && approx_bytes(l->type) > 32)));
-            if (dead_after && consumed && pattern && (is_copy(l->type) || l->owns) && !l->is_part_view && !l->is_view &&
-                !captured_local(l) && !captured_local(consumed) && !consumed->mutated &&
-                aliasable_source(consumed, local_name(consumed)) && !pointer_binding && ctype(l->type) == ctype(bind_type) &&
-                member_chain_from(v, local_name(consumed)) && binding_survives_take_apart(m, at, at_type, pattern, v)) {
+            bool dead_source = dead_after && consumed && aliasable_source(consumed, local_name(consumed));
+            bool hidden_source = hidden_consumed && consumed && consumed->owns && !consumed->reassigned &&
+                                 !consumed->is_loop_var && !consumed->is_view && !consumed->is_part_view &&
+                                 !captured_local(consumed) && !consumed->stack_parts &&
+                                 (dead_after || (at_type && hidden_binding_state_preserves_place(
+                                                               m, at, at_type, unwrap_base, exact_zero)));
+            if ((dead_source || hidden_source) && pattern && (is_copy(l->type) || l->owns) && !l->is_part_view &&
+                !l->is_view && !captured_local(l) && !pointer_binding && ctype(l->type) == ctype(bind_type) &&
+                member_chain_from(v, local_name(consumed)) &&
+                binding_survives_take_apart(m, at, at_type, pattern, v)) {
                 aliases_[l] = v;
                 continue;
             }
@@ -6868,9 +6886,10 @@ $dropall    m->len = 0;
         }
         bool dead_after = s->consumes && consumed_local_dead_after(s->value, s->hidden, at, unwrap_base);
         const Local* consumed = consumed_root_local(s->value, s->hidden);
-        bind(m, true, false, s->by_mut && handle_inside(s->value), dead_after, at, s->pattern->type, consumed, s->pattern);
+        bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
+        bind(m, true, false, s->by_mut && handle_inside(s->value), dead_after, at, s->pattern->type, consumed, s->pattern,
+             s->hidden && s->consumes, exact_zero, unwrap_base);
         if (s->consumes) {
-            bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
             take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base,
                        dead_after);
         }
@@ -6887,6 +6906,7 @@ $dropall    m->len = 0;
         indent_++;
         bool copy_views = !e->by_mut && !e->hidden && is_immutable_read_place(e->scrutinee) && !place_has_effects(e->scrutinee);
         std::string at = e->by_mut ? part_place(e->scrutinee) : scrutinee(e->scrutinee, guards && !copy_views, e->hidden);
+        bool exact_zero = !e->hidden && handle_inside(e->scrutinee);
         for (std::size_t i = 0; i < e->arms.size(); i++) {
             const MatchArm& arm = e->arms[i];
             bool last = i + 1 == e->arms.size();
@@ -6898,14 +6918,13 @@ $dropall    m->len = 0;
             bool dead_after = arm.consumes && consumed_local_dead_after(e->scrutinee, e->hidden, at);
             const Local* consumed = consumed_root_local(e->scrutinee, e->hidden);
             bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee), dead_after, at, e->scrutinee->type, consumed,
-                 arm.pattern);
+                 arm.pattern, e->hidden && arm.consumes, exact_zero);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
             if (arm.consumes)
-                take_apart(m, at, e->scrutinee->type, arm.pattern, !e->hidden && handle_inside(e->scrutinee), {},
-                           dead_after);
+                take_apart(m, at, e->scrutinee->type, arm.pattern, exact_zero, {}, dead_after);
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -6956,6 +6975,19 @@ $dropall    m->len = 0;
                 line("{ " + bc + "* " + b + " = &" + mut_place(target->lhs) + "; cx_String " + v + " = " +
                      value(s->value, t) + "; cx_drop_String(&" + b + "->trace); cx_panic_trace_release(" + b +
                      "->raw_trace); " + b + "->raw_trace = 0; " + b + "->trace = " + v + "; }");
+                return;
+            }
+            const Local* root = place_root_local(target);
+            if (root && !effects(s->value) &&
+                drop_old_value_independent(s->value, local_name(root))) {
+                if (place_has_effects(target)) {
+                    std::string p = tmp();
+                    line("{ " + ctype(t) + "* " + p + " = &" + mut_place(target) + "; " + drop_fn(t) + "(" + p +
+                         "); *" + p + " = " + value(s->value, t) + "; }");
+                } else {
+                    std::string p = mut_place(target);
+                    line(drop_fn(t) + "(&" + p + "); " + p + " = " + value(s->value, t) + ";");
+                }
                 return;
             }
             // The new value is worked out before the old one is dropped, since it can read it.
@@ -7045,6 +7077,49 @@ $dropall    m->len = 0;
                 for (const Expr* x : e->elems) if (effects(x)) return true;
                 return false;
             default: return true;
+        }
+    }
+
+    bool drop_old_value_independent(const Expr* e, const std::string& target_root) const {
+        if (!e) return false;
+        auto values_independent = [&](const auto& values) {
+            for (const Expr* value : values) {
+                if (!drop_old_value_independent(value, target_root)) return false;
+            }
+            return true;
+        };
+        switch (e->kind) {
+            case ExprKind::int_lit:
+            case ExprKind::float_lit:
+            case ExprKind::bool_lit:
+            case ExprKind::char_lit:
+            case ExprKind::none_lit:
+                return true;
+            case ExprKind::string_lit:
+                return e->interpolations.empty();
+            case ExprKind::name:
+                if (e->ref == Ref::variant) return true;
+                return e->ref == Ref::local && e->local && local_name(e->local) != target_root;
+            case ExprKind::self:
+                return e->local && local_name(e->local) != target_root;
+            case ExprKind::field:
+                return e->ref == Ref::variant;
+            case ExprKind::tuple:
+                return values_independent(e->elems);
+            case ExprKind::call:
+                if (e->call == CallKind::construct) return e->type && e->type->kind == TypeKind::struct_ && e->args.empty();
+                if (e->call != CallKind::some && e->call != CallKind::variant) return false;
+                for (const Arg& arg : e->args) {
+                    if (!drop_old_value_independent(arg.value, target_root)) return false;
+                }
+                return true;
+            case ExprKind::struct_lit:
+                for (const FieldInit& field : e->fields) {
+                    if (!field.value || !drop_old_value_independent(field.value, target_root)) return false;
+                }
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -7631,6 +7706,23 @@ $dropall    m->len = 0;
     const Local* consumed_root_local(const Expr* value, const Local* hidden) const {
         if (hidden) return hidden;
         return value && value->kind == ExprKind::name ? value->local : nullptr;
+    }
+
+    const Local* place_root_local(const Expr* e) const {
+        while (e) {
+            if (e->kind == ExprKind::name || e->kind == ExprKind::self)
+                return e->ref == Ref::local ? e->local : nullptr;
+            if (e->kind == ExprKind::field && e->ref != Ref::variant && e->ref != Ref::const_ && !e->has_bits) {
+                e = e->lhs;
+                continue;
+            }
+            if (e->kind == ExprKind::index || e->kind == ExprKind::unwrap) {
+                e = e->lhs;
+                continue;
+            }
+            return nullptr;
+        }
+        return nullptr;
     }
 
     bool consumed_local_dead_after(const Expr* value, const Local* hidden, const std::string& at,
@@ -8586,11 +8678,11 @@ $dropall    m->len = 0;
             indent_++;
             bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
             const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bool exact_zero = handle_inside(e->cond);
             bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
-                 e->let_pattern);
+                 e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
-                           dead_after);
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after);
             indent_--;
             branch_body(e->block, t, r);
             indent_++;
