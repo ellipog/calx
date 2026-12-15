@@ -1399,12 +1399,12 @@ private:
 
     // A call of the hand-written `f` on the glue's own parameters, each a value, so a view's
     // address is taken.
-    static std::string call_hand(const Item* f, std::initializer_list<const char*> args) {
+    static std::string call_hand(const Item* f, std::initializer_list<std::string> args) {
         std::string s = std::string(f->c_name) + "(";
         std::size_t i = 0;
-        for (const char* a : args) {
+        for (const std::string& a : args) {
             if (i) s += ", ";
-            s += (f->params[i].local && f->params[i].local->is_view ? "&" : "") + std::string(a);
+            s += (f->params[i].local && f->params[i].local->is_view ? "&" : "") + a;
             i++;
         }
         return s + ")";
@@ -2083,7 +2083,7 @@ private:
             std::string c = ctype(t);
             out_ += std::string(glue_link(t, gk_copy)) + c + " " + copy_fn(t) + "(const " + c + "* p);\n";
         }
-        for (const Type* t : eqs) out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
+        for (const Type* t : eqs) out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(const " + ctype(t) + "* a, const " + ctype(t) + "* b);\n";
         for (const Type* t : shows) out_ += std::string(glue_link(t, gk_show)) + "void " + show_fn(t) + "(" + ctype(t) + " v);\n";
         for (const Type* t : hashes) out_ += std::string(glue_link(t, gk_hash)) + "cx_u64 " + hash_fn(t) + "(" + ctype(t) + " v);\n";
         for (const Type* t : cmps) out_ += std::string(glue_link(t, gk_cmp)) + "int " + cmp_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b);\n";
@@ -2104,7 +2104,7 @@ private:
         }
         for (const Type* t : eqs) {
             if (is_shared_ext(t, gk_eq)) continue;
-            out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(" + ctype(t) + " a, " + ctype(t) + " b) {\n" + eq_body(t) + "}\n";
+            out_ += std::string(glue_link(t, gk_eq)) + "cx_bool " + eq_fn(t) + "(const " + ctype(t) + "* a, const " + ctype(t) + "* b) {\n" + eq_body(t) + "}\n";
         }
         for (const Type* t : shows) {
             if (is_shared_ext(t, gk_show)) continue;
@@ -2866,7 +2866,7 @@ private:
                 // Java's `remove(o)`: the first equal one along the array.
                 std::string drop = is_copy(et) ? "" : drop_fn(et) + "(&" + p + "->ptr[" + i + "]); ";
                 return head + el + " " + v + " = " + value(e->args[0].value, et) + "; cx_bool " + r + " = 0; for (cx_usize " + i + " = 0; " + i +
-                       " < " + p + "->len; " + i + "++) if (" + equal(et, p + "->ptr[" + i + "]", v) + ") { " + drop + "(void)" + l +
+                       " < " + p + "->len; " + i + "++) if (" + equal(et, p + "->ptr[" + i + "]", v, true) + ") { " + drop + "(void)" + l +
                        "_take(" + p + ", " + i + "); " + r + " = 1; break; } " + r + "; })";
             }
             case BMethod::remove_marked: {
@@ -3078,10 +3078,10 @@ private:
         // (CLX-316).
         std::string eq = sk          ? "cx_skey_eq(&" + slot_key(t, at_i) + ", &q)"
                          : str_key(t) ? "cx_str_eq(cx_sv(" + slot_key(t, at_i) + "), k)"
-                                      : equal(k, slot_key(t, at_i), "k");
+                                      : equal(k, slot_key(t, at_i), "k", true);
         std::string eqj = sk          ? "cx_skey_eq(&" + slot_key(t, at_j) + ", &q)"
                           : str_key(t) ? "cx_str_eq(cx_sv(" + slot_key(t, at_j) + "), cx_sv(k))"
-                                       : equal(k, slot_key(t, at_j), "k");
+                                       : equal(k, slot_key(t, at_j), "k", true);
         std::string drop_slots = slot_plain(t) ? std::string() : each_full("m->", "    ", "        " + drop_slot(t, at_i) + "\n");
         std::string move_slot = "            cx_u64 h = " + key_hash(t, slot_key(t, at_i)) +
                                 ";\n            cx_usize j = cx_table_free_slot(ctrl, mask, h);\n"
@@ -3255,10 +3255,10 @@ $clearlist}
         auto key_at = [&](const std::string& node) { return slot_key(t, "m->nodes[" + node + "].v"); };
         // A key in a node against the lookup's `k`, and against the key `k` being added.
         auto eq_look = [&](const std::string& node) {
-            return str_key(t) ? "cx_str_eq(cx_sv(" + key_at(node) + "), k)" : equal(k, key_at(node), "k");
+            return str_key(t) ? "cx_str_eq(cx_sv(" + key_at(node) + "), k)" : equal(k, key_at(node), "k", true);
         };
         auto eq_key = [&](const std::string& node) {
-            return str_key(t) ? "cx_str_eq(cx_sv(" + key_at(node) + "), cx_sv(k))" : equal(k, key_at(node), "k");
+            return str_key(t) ? "cx_str_eq(cx_sv(" + key_at(node) + "), cx_sv(k))" : equal(k, key_at(node), "k", true);
         };
         std::string replace;
         if (map) {
@@ -3522,10 +3522,10 @@ $dropall    cx_jt_clear(&m->t);
         auto key = [&](const std::string& slot) { return slot_key(t, slot); };
         auto mix = [&](const std::string& v) { return open_hash(t, v, false); };
         auto eq_look = [&](const std::string& slot) {
-            return str_key(t) ? "cx_str_eq(cx_sv(" + key(slot) + "), k)" : equal(k, key(slot), "k");
+            return str_key(t) ? "cx_str_eq(cx_sv(" + key(slot) + "), k)" : equal(k, key(slot), "k", true);
         };
         auto eq_key = [&](const std::string& slot) {
-            return str_key(t) ? "cx_str_eq(cx_sv(" + key(slot) + "), cx_sv(k))" : equal(k, key(slot), "k");
+            return str_key(t) ? "cx_str_eq(cx_sv(" + key(slot) + "), cx_sv(k))" : equal(k, key(slot), "k", true);
         };
         // A key that's there: its value is replaced, and the key given is dropped.
         auto replace = [&](const std::string& indent) {
@@ -4041,12 +4041,13 @@ $dropall    m->len = 0;
     // Two values are equal when everything they hold is, in order. An enum's also have the same
     // variant, and a list's the same length.
     std::string eq_body(const Type* t) {
-        if (Item* h = hand(t, prop_equal)) return "    return " + call_hand(h, {"a", "b"}) + ";\n";
+        const std::string A = "(*a)", B = "(*b)";
+        if (Item* h = hand(t, prop_equal)) return "    return " + call_hand(h, {A, B}) + ";\n";
         auto all = [&](const Parts& parts) {
             std::string s;
             for (const auto& [m, x] : parts) {
                 if (!s.empty()) s += "\n        && ";
-                s += equal(x, "a" + m, "b" + m);
+                s += equal(x, A + m, B + m, true);
             }
             return s.empty() ? std::string("1") : s;
         };
@@ -4058,11 +4059,12 @@ $dropall    m->len = 0;
                         if (i == prog_.panic_raw_field) continue;
                         if (!s.empty()) s += " && ";
                         if (i == prog_.panic_trace_field) {
-                            s += equal(t->item->fields[i].resolved, "(*cx_panic_trace_read(&a.trace, a.raw_trace))",
-                                       "(*cx_panic_trace_read(&b.trace, b.raw_trace))");
+                            s += equal(t->item->fields[i].resolved,
+                                       "(*cx_panic_trace_read(&" + A + ".trace, " + A + ".raw_trace))",
+                                       "(*cx_panic_trace_read(&" + B + ".trace, " + B + ".raw_trace))", true);
                         } else {
                             std::string m = member(t, i);
-                            s += equal(t->item->fields[i].resolved, "a" + m, "b" + m);
+                            s += equal(t->item->fields[i].resolved, A + m, B + m, true);
                         }
                     }
                     return "    return " + s + ";\n";
@@ -4077,70 +4079,79 @@ $dropall    m->len = 0;
                 return "    return " + all(parts) + ";\n";
             }
             case TypeKind::optional:
-                return "    return a.has == b.has && (!a.has || " + equal(t->elem, "a.v", "b.v") + ");\n";
+                return "    return " + A + ".has == " + B + ".has && (!" + A + ".has || " +
+                       equal(t->elem, A + ".v", B + ".v", true) + ");\n";
             case TypeKind::array:
                 return "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) {\n        if (!" +
-                       equal(t->elem, "a.v[i]", "b.v[i]") + ") return 0;\n    }\n    return 1;\n";
+                       equal(t->elem, A + ".v[i]", B + ".v[i]", true) + ") return 0;\n    }\n    return 1;\n";
             case TypeKind::list:
-                return "    if (a.len != b.len) return 0;\n    for (cx_usize i = 0; i < a.len; i++) {\n        if (!" +
-                       equal(t->elem, "a.ptr[i]", "b.ptr[i]") + ") return 0;\n    }\n    return 1;\n";
+                return "    if (" + A + ".len != " + B + ".len) return 0;\n    for (cx_usize i = 0; i < " + A +
+                       ".len; i++) {\n        if (!" + equal(t->elem, A + ".ptr[i]", B + ".ptr[i]", true) +
+                       ") return 0;\n    }\n    return 1;\n";
             case TypeKind::slot_map:
                 // The same handles reach equal values: as many values, and each of `a`'s at the
                 // same slot and generation in `b`.
-                return "    if (a.count != b.count) return 0;\n    for (cx_usize i = 0; i < a.len; i++) {\n        if (!(a.ptr[i].gen & 1)) "
-                       "continue;\n        if (i >= b.len || b.ptr[i].gen != a.ptr[i].gen || !" +
-                       equal(t->elem, "a.ptr[i].v", "b.ptr[i].v") + ") return 0;\n    }\n    return 1;\n";
+                return "    if (" + A + ".count != " + B + ".count) return 0;\n    for (cx_usize i = 0; i < " + A +
+                       ".len; i++) {\n        if (!(" + A + ".ptr[i].gen & 1)) "
+                       "continue;\n        if (i >= " + B + ".len || " + B + ".ptr[i].gen != " + A + ".ptr[i].gen || !" +
+                       equal(t->elem, A + ".ptr[i].v", B + ".ptr[i].v", true) + ") return 0;\n    }\n    return 1;\n";
             case TypeKind::deque:
                 // In order from each one's first element, wherever that is in its ring.
-                return "    if (a.len != b.len) return 0;\n    for (cx_usize i = 0, j = a.head, k = b.head; i < a.len; i++, j = j + 1 == a.cap ? 0 : j + 1, "
-                       "k = k + 1 == b.cap ? 0 : k + 1) {\n        if (!" +
-                       equal(t->elem, "a.ptr[j]", "b.ptr[k]") + ") return 0;\n    }\n    return 1;\n";
+                return "    if (" + A + ".len != " + B + ".len) return 0;\n    for (cx_usize i = 0, j = " + A +
+                       ".head, k = " + B + ".head; i < " + A + ".len; i++, j = j + 1 == " + A + ".cap ? 0 : j + 1, "
+                       "k = k + 1 == " + B + ".cap ? 0 : k + 1) {\n        if (!" +
+                       equal(t->elem, A + ".ptr[j]", B + ".ptr[k]", true) + ") return 0;\n    }\n    return 1;\n";
             case TypeKind::map:
             case TypeKind::set: {
                 if (t->table == TableKind::sorted) {
                     // Both in key order, so side by side.
                     std::string lf = sorted_leaf(t);
                     std::string body = "        if (j == y->n) {\n            y = y->next;\n            j = 0;\n        }\n        if (!" +
-                                       equal(table_key(t), "cx_l->k[i]", "y->k[j]") + ") return 0;\n";
-                    if (t->kind == TypeKind::map) body += "        if (!" + equal(t->elem, "cx_l->v[i]", "y->v[j]") + ") return 0;\n";
+                                       equal(table_key(t), "cx_l->k[i]", "y->k[j]", true) + ") return 0;\n";
+                    if (t->kind == TypeKind::map)
+                        body += "        if (!" + equal(t->elem, "cx_l->v[i]", "y->v[j]", true) + ") return 0;\n";
                     body += "        j++;\n";
-                    return "    if (a.len != b.len) return 0;\n    const " + lf + "* y = (const " + lf + "*)b.first;\n    cx_u32 j = 0;\n" +
-                           each_sorted(t, "a.", "    ", body) + "    return 1;\n";
+                    return "    if (" + A + ".len != " + B + ".len) return 0;\n    const " + lf + "* y = (const " + lf +
+                           "*)" + B + ".first;\n    cx_u32 j = 0;\n" + each_sorted(t, A + ".", "    ", body) + "    return 1;\n";
                 }
                 if (t->table == TableKind::fastutil) {
                     // A slot's hash word places it in any table, so it isn't worked out again.
-                    std::string key = slot_key(t, "a.slots[i]");
-                    std::string h = int_keys(t) ? open_hash(t, key, false) : "a.hash[i]";
-                    std::string body = "        cx_i64 j = " + table_fn("find", t) + "(&b, " + as_lookup(t, key) + ", " + h +
+                    std::string key = slot_key(t, A + ".slots[i]");
+                    std::string h = int_keys(t) ? open_hash(t, key, false) : A + ".hash[i]";
+                    std::string body = "        cx_i64 j = " + table_fn("find", t) + "(b, " + as_lookup(t, key) + ", " + h +
                                        ");\n        if (j < 0) return 0;\n";
                     if (t->kind == TypeKind::map) {
-                        body += "        if (!" + equal(t->elem, "a.slots[i].f1", "b.slots[j].f1") + ") return 0;\n";
+                        body += "        if (!" + equal(t->elem, A + ".slots[i].f1", B + ".slots[j].f1", true) + ") return 0;\n";
                     }
-                    return "    if (a.len != b.len) return 0;\n" + each_slot(t, "a.", "    ", body) + "    return 1;\n";
+                    return "    if (" + A + ".len != " + B + ".len) return 0;\n" + each_slot(t, A + ".", "    ", body) +
+                           "    return 1;\n";
                 }
                 if (t->table == TableKind::java) {
                     // A node keeps its key's hash, so it isn't worked out again.
-                    std::string key = slot_key(t, "a.nodes[i].v");
-                    std::string same_key = equal(table_key(t), key, slot_key(t, "b.nodes[i].v"));
-                    std::string body = "        cx_i32 j;\n        if (!b.spare && (cx_u32)i < b.used && b.nodes[i].hash == a.nodes[i].hash && " +
-                                       same_key + ") j = (cx_i32)i;\n        else j = " + table_fn("find", t) + "(&b, " + as_lookup(t, key) +
-                                       ", a.nodes[i].hash);\n        if (j < 0) return 0;\n";
+                    std::string key = slot_key(t, A + ".nodes[i].v");
+                    std::string same_key = equal(table_key(t), key, slot_key(t, B + ".nodes[i].v"), true);
+                    std::string body = "        cx_i32 j;\n        if (!" + B + ".spare && (cx_u32)i < " + B +
+                                       ".used && " + B + ".nodes[i].hash == " + A + ".nodes[i].hash && " + same_key +
+                                       ") j = (cx_i32)i;\n        else j = " + table_fn("find", t) + "(b, " + as_lookup(t, key) +
+                                       ", " + A + ".nodes[i].hash);\n        if (j < 0) return 0;\n";
                     if (t->kind == TypeKind::map) {
-                        body += "        if (!" + equal(t->elem, "a.nodes[i].v.f1", "b.nodes[j].v.f1") + ") return 0;\n";
+                        body += "        if (!" + equal(t->elem, A + ".nodes[i].v.f1", B + ".nodes[j].v.f1", true) + ") return 0;\n";
                     }
-                    return "    if (a.len != b.len) return 0;\n" + each_slot_unordered(t, "a.", "    ", body) + "    return 1;\n";
+                    return "    if (" + A + ".len != " + B + ".len) return 0;\n" + each_slot_unordered(t, A + ".", "    ", body) +
+                           "    return 1;\n";
                 }
                 // The same keys, each with an equal value, whatever order they're in.
-                std::string key = slot_key(t, own_slot(t, "a.", "i"));
-                std::string body = "        cx_usize j = " + table_fn("find", t) + "(&b, " + key_lookup(t, key) + ", " + key_hash(t, key) +
+                std::string key = slot_key(t, own_slot(t, A + ".", "i"));
+                std::string body = "        cx_usize j = " + table_fn("find", t) + "(b, " + key_lookup(t, key) + ", " + key_hash(t, key) +
                                    ");\n        if (j == CX_NOT_FOUND) return 0;\n";
                 if (t->kind == TypeKind::map) {
-                    body += "        if (!" + equal(t->elem, own_slot(t, "a.", "i") + ".f1", own_slot(t, "b.", "j") + ".f1") + ") return 0;\n";
+                    body += "        if (!" + equal(t->elem, own_slot(t, A + ".", "i") + ".f1", own_slot(t, B + ".", "j") + ".f1", true) +
+                            ") return 0;\n";
                 }
-                return "    if (a.len != b.len) return 0;\n" + each_full("a.", "    ", body) + "    return 1;\n";
+                return "    if (" + A + ".len != " + B + ".len) return 0;\n" + each_full(A + ".", "    ", body) + "    return 1;\n";
             }
             default: {
-                std::string s = "    if (a.tag != b.tag) return 0;\n    switch (a.tag) {\n";
+                std::string s = "    if (" + A + ".tag != " + B + ".tag) return 0;\n    switch (" + A + ".tag) {\n";
                 const Slice<VariantDecl>& vs = t->item->variants;
                 for (std::uint32_t i = 0; i < vs.size(); i++) {
                     if (vs[i].types.empty()) continue;
@@ -7488,19 +7499,26 @@ $dropall    m->len = 0;
     }
 
     // Whether `a` and `b`, of type `t`, are equal. For an optional they must be places.
-    std::string equal(const Type* t, const std::string& a, const std::string& b) {
-        if (hand(t, prop_equal)) return eq_fn(t) + "(" + a + ", " + b + ")";
+    std::string equal(const Type* t, const std::string& a, const std::string& b, bool lv = false) {
+        auto glue_equal = [&]() {
+            std::string fn = eq_fn(t);
+            if (lv) return fn + "(&(" + a + "), &(" + b + "))";
+            std::string x = tmp(), y = tmp(), type = ctype(t);
+            return "({ " + type + " " + x + " = (" + a + "); " + type + " " + y + " = (" + b + "); " + fn + "(&" + x +
+                   ", &" + y + "); })";
+        };
+        if (hand(t, prop_equal)) return glue_equal();
         switch (t->kind) {
             case TypeKind::str: return "cx_str_eq(" + a + ", " + b + ")";
             case TypeKind::string: return "cx_str_eq(cx_sv(" + a + "), cx_sv(" + b + "))";
             case TypeKind::optional:
-                return "(" + a + ".has == " + b + ".has && (!" + a + ".has || " + equal(t->elem, a + ".v", b + ".v") + "))";
+                return "(" + a + ".has == " + b + ".has && (!" + a + ".has || " + equal(t->elem, a + ".v", b + ".v", lv) + "))";
             case TypeKind::enum_:
-                if (t->has_data) return eq_fn(t) + "(" + a + ", " + b + ")";
+                if (t->has_data) return glue_equal();
                 return "(" + a + " == " + b + ")";
             case TypeKind::struct_: case TypeKind::tuple: case TypeKind::array: case TypeKind::list:
             case TypeKind::deque: case TypeKind::map: case TypeKind::set: case TypeKind::slot_map:
-                return eq_fn(t) + "(" + a + ", " + b + ")";
+                return glue_equal();
             case TypeKind::handle: return "(cx_handle_key(" + a + ") == cx_handle_key(" + b + "))";
             default: return "(" + a + " == " + b + ")";
         }
@@ -8082,7 +8100,7 @@ $dropall    m->len = 0;
         std::string decls;
         std::vector<std::string> v = sequence({{e->lhs, t}, {e->rhs, t}}, decls);
         std::string a = tmp(), b = tmp();
-        std::string eq = equal(t, a, b);
+        std::string eq = equal(t, a, b, true);
         return "({ " + decls + ctype(t) + " " + a + " = " + v[0] + "; " + ctype(t) + " " + b + " = " + v[1] + "; " +
                (ne ? "!(" + eq + ")" : eq) + "; })";
     }
@@ -8783,7 +8801,7 @@ $dropall    m->len = 0;
                        "->len) " + grow(v) + "})";
             case BMethod::contains:
                 return view + el + " " + v + " = " + arg(0, et) + "; cx_bool " + r + " = 0; " +
-                       each("if (" + equal(et, p + "->ptr[$j]", v) + ") { " + r + " = 1; break; }") + r + "; })";
+                       each("if (" + equal(et, p + "->ptr[$j]", v, true) + ") { " + r + " = 1; break; }") + r + "; })";
             default: return "0";
         }
     }
@@ -9474,7 +9492,7 @@ $dropall    m->len = 0;
                 std::string r = tmp();
                 return "({ const " + l + "* " + p + " = " + address(recv) + "; " + el + " " + v + " = " + arg(0, et) +
                        "; cx_bool " + r + " = 0; for (cx_usize " + i + " = 0; " + i + " < " + len + "; " + i + "++) if (" +
-                       equal(et, ptr + "[" + i + "]", v) + ") { " + r + " = 1; break; } " + r + "; })";
+                       equal(et, ptr + "[" + i + "]", v, true) + ") { " + r + " = 1; break; } " + r + "; })";
             }
             case BMethod::list_sum: {
                 std::string s = tmp(), look = "({ const " + l + "* " + p + " = " + address(recv) + "; ";
