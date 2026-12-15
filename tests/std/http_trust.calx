@@ -5,8 +5,9 @@
 // sent. The name and the dates are still checked. Requests that trust different roots, or the
 // system's, one after another to the same server, take nothing from each other, and a redirect to
 // another host is held to the same roots. Several certificates, in one PEM or in several, are each
-// trusted, and so is a stream's. Most requests go to 127.0.0.1, as on Windows a request with
-// `trust` has a WinHTTP session of its own, which tries `localhost`'s ::1 first, for 2 seconds.
+// trusted, and so is a stream's, which can be closed as it waits. Most requests go to 127.0.0.1,
+// as on Windows a request with `trust` has a WinHTTP session of its own, which tries
+// `localhost`'s ::1 first, for 2 seconds.
 
 import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
 import std.fs.{read_text, remove_dir_all, temp_dir, write}
@@ -56,7 +57,8 @@ fn server(by: Authority, dns: str, ip: bool, from: i64, to: i64) -> Server {
 }
 
 // Answers a request `s` has, if one comes within a few milliseconds: `/go` and `/away` with a
-// redirect to `go` and `away`, any other with the server's name, the method and the path.
+// redirect to `go` and `away`, any other with the server's name, the method, the path and the
+// body, if it has one.
 fn answer(s: mut Server, label: str, go: String, away: String) -> u32 {
     let req = s.next(2) else {
         return 0
@@ -65,8 +67,10 @@ fn answer(s: mut Server, label: str, go: String, away: String) -> u32 {
         Response.redirect(go)
     } else if req.path == "/away" {
         Response.redirect(away)
-    } else {
+    } else if req.body.is_empty() {
         Response.text("{label} {req.method} {req.path}")
+    } else {
+        Response.text("{label} {req.method} {req.path} {req.text() ?? String("?")}")
     }
     s.respond(req, res)
     return 1
@@ -225,6 +229,32 @@ fn main() {
     // A stream holds to them too.
     println("stream, the root: {s.stream(stream_get("{a}/stream", trust: [root.copy()]))}")
     println("stream, another root: {s.stream(stream_get("{a}/stream", trust: [theirs.copy()]))}")
+
+    // A stream closed as it waits for more of an event stream: the close ends the call it's
+    // waiting in, and the server goes on.
+    var early = stream_get("{a}/events", trust: [root.copy()])
+    let asked = s.a.next(10000) ?? panic("no request for /events")
+    let events = s.a.stream(asked)
+    _ = s.a.send_event(events, String("one"))
+    for _ in 0..4000 {
+        if early.ready() {
+            break
+        }
+        s.turn()
+    }
+    let status = early.head()!.status
+    var first = String("?")
+    for _ in 0..4000 {
+        if early.line_ready()! {
+            first = early.read_line()! ?? String("end")
+            break
+        }
+        s.turn()
+    }
+    early.close()
+    s.a.end_stream(events)
+    println("stream, closed early: {status} {first}")
+    println("after it: {s.finish(get("{a}/after", [], 10000, 1 << 16, trust: [root.copy()]))}")
 }
 
 // out: no trust: Tls
@@ -233,9 +263,9 @@ fn main() {
 // out: wrong name: Tls
 // out: expired: Tls
 // out: post, another root: Tls, seen 0
-// out: post, the root: 200 a POST /form
+// out: post, the root: 200 a POST /form secret
 // out: post_file, another root: Tls, seen 0
-// out: post_file, the root: 200 a POST /upload
+// out: post_file, the root: 200 a POST /upload secret
 // out: get_to_file, the root: 200, file: a GET /down
 // out: in turn: 200 a GET /again, Tls, 200 a GET /again, Tls
 // out: redirect, same root: 200 b GET /there
@@ -245,3 +275,5 @@ fn main() {
 // out: other server, both: 200 other GET /
 // out: stream, the root: 200 a GET /stream
 // out: stream, another root: Tls
+// out: stream, closed early: 200 data: one
+// out: after it: 200 a GET /after

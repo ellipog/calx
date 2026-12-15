@@ -284,6 +284,11 @@ typedef struct request {
     HANDLE wake, gone;
     BOOL async_ok;
     DWORD async_err, async_n;
+    /* For a stream with `trust`, set by cx_http_stream_close: the request's thread is the only one
+     * that uses or closes its handle, and closes it once this is set (see win_wait). */
+    HANDLE stop;
+    /* Whether its handle is closed, by trust_check or on `stop`, so it's closed once. */
+    int shut;
 #else
     pthread_t thread;
     void* easy;              /* on the transfer thread, libcurl's handle */
@@ -452,7 +457,9 @@ static void request_free(request* r) {
     free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body), free(r->to_path);
     free(r->from_path), free(r->trust);
     free(r->raw.p), free(r->lines.p), free(r->reason.p), free(r->data.p), free(r->taken.p);
-#ifndef _WIN32
+#ifdef _WIN32
+    if (r->stop) CloseHandle(r->stop);
+#else
     if (r->stream) {
         pthread_mutex_destroy(&r->mu);
         pthread_cond_destroy(&r->cv);
@@ -1031,7 +1038,9 @@ static int win_keeps_body(HINTERNET q) {
  * builds the server's chain with an engine whose only roots are the request's, and closes the
  * request unless it's trusted. It goes on a WinHTTP session of its own, in WinHTTP's asynchronous
  * mode, the one in which closing a request's handle while a call on it is under way is how it's
- * ended (WinHTTP's documentation rules that out for a synchronous request). Its connection isn't
+ * ended (WinHTTP's documentation rules that out for a synchronous request). Only the request's
+ * own thread, or trust_check, closes its handle, so nothing calls WinHTTP with it once it's
+ * closed: a stream the program closes says so by `stop` (see win_wait). Its connection isn't
  * kept for another request, and it's made in HTTP/1.1, whose connections WinHTTP never shares
  * while one is in use (see `begin`). */
 
@@ -1144,20 +1153,32 @@ static void win_trust_close(request* r) {
     r->own = NULL, r->engine = NULL, r->roots = NULL, r->wake = NULL, r->gone = NULL;
 }
 
-/* A call on the request, `started` as WinHTTP took it, waited for if the session is asynchronous,
- * so `attempt` reads the same either way: it gives what the call gave once it's done, the count
- * the call gave in `*n`, and its error in GetLastError. `wake` was reset before the call, as its
- * callback may come before the call returns. */
-static BOOL win_wait(request* r, BOOL started, DWORD* n) {
+/* Closes the request's handle, `q`, unless trust_check or `attempt` has: they may both try, on
+ * different threads. */
+static void win_shut(request* r, HINTERNET q) {
+    if (!__atomic_exchange_n(&r->shut, 1, __ATOMIC_ACQ_REL)) WinHttpCloseHandle(q);
+}
+
+/* A call on the request `q`, `started` as WinHTTP took it, waited for if the session is
+ * asynchronous, so `attempt` reads the same either way: it gives what the call gave once it's
+ * done, the count the call gave in `*n`, and its error in GetLastError. `wake` was reset before
+ * the call, as its callback may come before the call returns. If the program closes the stream
+ * meanwhile, `stop` says so: the handle is closed here, which ends the call, and once WinHTTP is
+ * done with it, and with the call's buffer, the call has failed. */
+static BOOL win_wait(request* r, HINTERNET q, BOOL started, DWORD* n) {
     if (!started) return FALSE;
-    HANDLE both[2] = {r->wake, r->gone};
+    HANDLE all[3] = {r->wake, r->gone, r->stop};
     BOOL ok = FALSE;
     DWORD e = ERROR_WINHTTP_OPERATION_CANCELLED;
-    /* `gone` alone: the handle was closed with nothing to say how the call went. */
-    if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) {
+    DWORD woke = WaitForMultipleObjects(r->stop ? 3 : 2, all, FALSE, INFINITE);
+    if (woke == WAIT_OBJECT_0) {
         ok = r->async_ok, e = r->async_err;
         if (n) *n = r->async_n;
+    } else if (woke == WAIT_OBJECT_0 + 2) {
+        win_shut(r, q);
+        WaitForSingleObject(r->gone, INFINITE);
     }
+    /* Otherwise `gone`: the handle was closed with nothing to say how the call went. */
     SetLastError(ok ? 0 : e);
     return ok;
 }
@@ -1165,31 +1186,31 @@ static BOOL win_wait(request* r, BOOL started, DWORD* n) {
 static BOOL w_send(request* r, HINTERNET q, LPCWSTR head, DWORD head_len, LPVOID body, DWORD body_len, DWORD total) {
     if (!r->own) return WinHttpSendRequest(q, head, head_len, body, body_len, total, 0);
     ResetEvent(r->wake);
-    return win_wait(r, WinHttpSendRequest(q, head, head_len, body, body_len, total, (DWORD_PTR)r), NULL);
+    return win_wait(r, q, WinHttpSendRequest(q, head, head_len, body, body_len, total, (DWORD_PTR)r), NULL);
 }
 
 static BOOL w_write(request* r, HINTERNET q, LPCVOID p, DWORD n, DWORD* put) {
     if (!r->own) return WinHttpWriteData(q, p, n, put);
     ResetEvent(r->wake);
-    return win_wait(r, WinHttpWriteData(q, p, n, NULL), put);
+    return win_wait(r, q, WinHttpWriteData(q, p, n, NULL), put);
 }
 
 static BOOL w_receive(request* r, HINTERNET q) {
     if (!r->own) return WinHttpReceiveResponse(q, NULL);
     ResetEvent(r->wake);
-    return win_wait(r, WinHttpReceiveResponse(q, NULL), NULL);
+    return win_wait(r, q, WinHttpReceiveResponse(q, NULL), NULL);
 }
 
 static BOOL w_available(request* r, HINTERNET q, DWORD* ready) {
     if (!r->own) return WinHttpQueryDataAvailable(q, ready);
     ResetEvent(r->wake);
-    return win_wait(r, WinHttpQueryDataAvailable(q, NULL), ready);
+    return win_wait(r, q, WinHttpQueryDataAvailable(q, NULL), ready);
 }
 
 static BOOL w_read(request* r, HINTERNET q, LPVOID p, DWORD n, DWORD* got) {
     if (!r->own) return WinHttpReadData(q, p, n, got);
     ResetEvent(r->wake);
-    return win_wait(r, WinHttpReadData(q, p, n, NULL), got);
+    return win_wait(r, q, WinHttpReadData(q, p, n, NULL), got);
 }
 
 /* Whether the certificate of the connection the request is about to go over chains to one of its
@@ -1228,16 +1249,7 @@ static void CALLBACK trust_check(HINTERNET q, DWORD_PTR context, DWORD status, L
     case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
         if (win_trusted(r, q)) return;
         r->untrusted = 1;
-        if (r->stream) {
-            /* Unless the program closed it already, as cx_http_stream_close does. */
-            stream_lock(r);
-            HINTERNET live = r->live;
-            r->live = NULL;
-            stream_unlock(r);
-            if (live) WinHttpCloseHandle(live);
-        } else {
-            WinHttpCloseHandle(q);
-        }
+        win_shut(r, q);
         return;
     case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
         /* The last use of `r` here: once it's set, `attempt` may go on and the request be freed. */
@@ -1274,7 +1286,8 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     HINTERNET c = NULL, q = NULL;
     DWORD e = 0;
     int again = 0;
-    /* whether trust_check is on the handle, and whether the stream's program may close it */
+    /* whether trust_check is on the handle, and whether the stream's program may close it, which
+     * it may unless the request has `trust` */
     int watched = 0, handed = 0;
     c = WinHttpConnect(r->own ? r->own : session, host, (INTERNET_PORT)r->port, 0);
     if (!c) goto failed;
@@ -1291,6 +1304,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         DWORD calls = WINHTTP_CALLBACK_STATUS_SENDING_REQUEST | WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES;
         if (!WinHttpSetOption(q, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) goto failed;
         ResetEvent(r->gone);
+        r->shut = 0;
         if (WinHttpSetStatusCallback(q, trust_check, calls, 0) == WINHTTP_INVALID_STATUS_CALLBACK) goto failed;
         watched = 1;
         if (!WinHttpSetOption(q, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off)) goto failed;
@@ -1301,10 +1315,11 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         WinHttpAddRequestHeaders(q, L"Content-Length: 0", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
     }
     if (r->stream) {
-        /* Closing the handle from the program's thread ends a call on it that's waiting here. */
+        /* Closing the handle from the program's thread ends a call on it that's waiting here. With
+         * `trust`, the program sets `stop` instead, and the handle is closed here (see win_wait). */
         stream_lock(r);
         int closed = __atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE);
-        if (!closed) r->live = q, handed = 1;
+        if (!closed && !r->own) r->live = q, handed = 1;
         stream_unlock(r);
         if (closed) goto done;
         /* Its connection isn't kept, so closing the stream closes it, rather than WinHTTP keeping
@@ -1477,7 +1492,11 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
             if (got == 0) break;
             stream_add(r, chunk, got);
         }
-        win_times(r, q, t0);
+        /* Unless the handle is closed: by the program, as it closed the stream, or, with `trust`,
+         * here as it did. */
+        stream_lock(r);
+        if (r->own ? !__atomic_load_n(&r->shut, __ATOMIC_ACQUIRE) : r->live == q) win_times(r, q, t0);
+        stream_unlock(r);
         goto done;
     }
     for (;;) {
@@ -1526,6 +1545,11 @@ done:
         q = NULL;
         r->error = E_TLS, r->code = 0;
     }
+    if (q && watched) {
+        /* Unless it was closed on `stop` already. */
+        win_shut(r, q);
+        q = NULL;
+    }
     if (q && handed) {
         /* Unless the program closed it already. */
         stream_lock(r);
@@ -1549,6 +1573,10 @@ static void run(request* r) {
         return;
     }
     if (r->trust) {
+        if (r->stream && !r->stop) {
+            r->error = E_OS;
+            return;
+        }
         int e = win_trust_open(r);
         if (e) {
             win_trust_close(r);
@@ -3556,6 +3584,11 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
         if (!r->trust) cx_panic_capacity();
         memcpy(r->trust, trust, trust_len);
         r->trust_len = trust_len;
+#ifdef _WIN32
+        /* Made on the program's thread, which sets it as it closes the stream and frees it once
+         * the request's thread has ended. run fails the request if it couldn't be made. */
+        if (stream && !(r->stop = CreateEventW(NULL, TRUE, FALSE, NULL))) r->code = (cx_i32)GetLastError();
+#endif
     }
     r->timeout_ms = timeout_ms;
     r->connect_ms = connect_ms;
@@ -3788,8 +3821,10 @@ void cx_http_stream_close(cx_u64 h) {
     r->live = NULL;
     stream_signal(r);
     stream_unlock(r);
-    /* Ends a WinHttpReadData, or any call on it, that its thread is waiting in. */
+    /* Ends a WinHttpReadData, or any call on it, that its thread is waiting in. With `trust`, its
+     * thread closes the handle itself, on `stop`. */
     if (q) WinHttpCloseHandle(q);
+    if (r->stop) SetEvent(r->stop);
     if (r->started) {
         WaitForSingleObject(r->thread, INFINITE);
         CloseHandle(r->thread);
