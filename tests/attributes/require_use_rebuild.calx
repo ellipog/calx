@@ -1,6 +1,7 @@
-// What an attribute's `require_use` asks for holds across builds. An edit to a module with no
-// attributes that takes away the only name makes the next build check the whole program, not just
-// that module, and fail (CLX-713).
+// What an attribute's `require_use` asks for holds across checks. An edit to a module with no
+// attributes that takes away the only name makes the next check cover the whole program, not just
+// that module, and fail (CLX-713). It checks rather than builds, so nothing it writes, such as a
+// macOS debug build's `.dSYM` folder, changes the folder it watches.
 // mode: once
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, separator, temp_dir, write_text}
@@ -68,9 +69,9 @@ const MAIN: str = #"
     }
     "#
 
-// Builds `main.calx` in `dir`: whether it built, and what it wrote to standard error.
-fn build(exe: String, dir: String, cache: String) -> (bool, String) {
-    let cmd = Command.new(exe).args(["build", "main.calx", "--timings"]).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+// Checks `main.calx` in `dir`: whether it passed, and what it wrote to standard error.
+fn check_main(exe: String, dir: String, cache: String) -> (bool, String) {
+    let cmd = Command.new(exe).args(["check", "main.calx", "--timings"]).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
     match cmd.output() {
         ok(o) => {
             return (o.status.success(), o.error_text())
@@ -94,12 +95,12 @@ fn main() {
     write_text("{src}{s}parts.calx", PARTS)!
     write_text("{src}{s}main.calx", MAIN)!
 
-    let (built, _) = build(exe.copy(), src.copy(), cache.copy())
-    println("named {built}")    // out: named true
+    let (passed, _) = check_main(exe.copy(), src.copy(), cache.copy())
+    println("named {passed}")    // out: named true
 
     write_text("{src}{s}parts.calx", PARTS_WITHOUT)!
-    let (rebuilt, said) = build(exe.copy(), src.copy(), cache.copy())
-    println("unnamed {rebuilt}")    // out: unnamed false
+    let (passed_again, said) = check_main(exe.copy(), src.copy(), cache.copy())
+    println("unnamed {passed_again}")    // out: unnamed false
     println("whole {said.contains("[incr] fallback")} {said.contains("an attribute requires uses")}")    // out: whole true true
     println("said {said.contains("`joined` is a part that nothing names")}")    // out: said true
 
