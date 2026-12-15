@@ -1972,11 +1972,25 @@ private:
                     }
                     out_ += " };\n";
                     break;
-                case TypeKind::struct_:
+                case TypeKind::struct_: {
+                    // Pack fields by alignment descending (stable within each alignment class) to
+                    // eliminate internal padding; every struct initializer in emitted C uses
+                    // designated initializers and no Calx struct crosses C FFI.
+                    std::vector<std::size_t> idx(t->item->fields.size());
+                    for (std::size_t i = 0; i < idx.size(); i++) idx[i] = i;
+                    if (idx.size() > 1) {
+                        std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
+                            return type_align(t->item->fields[a].resolved) > type_align(t->item->fields[b].resolved);
+                        });
+                    }
                     out_ += "struct " + ctype(t) + " {";
-                    for (const FieldDecl& f : t->item->fields) out_ += " " + ctype(f.resolved) + " " + ident(f.name) + ";";
+                    for (std::size_t i : idx) {
+                        const FieldDecl& f = t->item->fields[i];
+                        out_ += " " + ctype(f.resolved) + " " + ident(f.name) + ";";
+                    }
                     out_ += " };\n";
                     break;
+                }
                 case TypeKind::enum_: {
                     if (!t->has_data) break;
                     out_ += "struct " + ctype(t) + " { " + ctype(t->repr) + " tag; union {";
@@ -2442,6 +2456,34 @@ private:
         }
         return s + indent + "    }\n" + indent + "}\n";
     }
+    // Like `each_slot`, when visit order does not matter (drop, copy, clear, equality): for Java
+    // tables with no removed-node holes (`!spare`), walk the dense `nodes[0..used)` array linearly
+    // instead of scanning all `cap` buckets and chasing bin links.
+    static std::string each_slot_unordered(const Type* t, const std::string& tab, const std::string& indent, const std::string& body) {
+        if (t->table != TableKind::java) return each_slot(t, tab, indent, body);
+        auto indent_body = [&](const std::string& extra) {
+            std::string out;
+            for (std::size_t at = 0; at < body.size();) {
+                std::size_t end = body.find('\n', at);
+                out += extra + body.substr(at, end - at + 1);
+                at = end + 1;
+            }
+            return out;
+        };
+        return indent + "if (" + tab + "len) {\n" +
+               indent + "    if (__builtin_expect(!" + tab + "spare, 1)) {\n" +
+               indent + "        for (cx_u32 i = 0; i < " + tab + "used; i++) {\n" +
+               indent_body("        ") +
+               indent + "        }\n" +
+               indent + "    } else {\n" +
+               indent + "        for (cx_u32 bin = 0; bin < " + tab + "cap; bin++) {\n" +
+               indent + "            for (cx_i32 i = cx_jt_first(" + tab + "heads[bin]); i >= 0; i = " + tab + "nodes[i].next) {\n" +
+               indent_body("            ") +
+               indent + "            }\n" +
+               indent + "        }\n" +
+               indent + "    }\n" +
+               indent + "}\n";
+    }
     // The value in a map's slot `slot`, which holds its key and value (CLX-71). A sorted table's
     // loop gives the value already.
     static std::string map_value_at(const Type* t, const std::string& slot) {
@@ -2533,7 +2575,112 @@ private:
     static bool str_key(const Type* t) { return table_key(t)->kind == TypeKind::string; }
     std::string lookup_ctype(const Type* t) { return str_key(t) ? "cx_str" : ctype(table_key(t)); }
     static std::string as_lookup(const Type* t, const std::string& k) { return str_key(t) ? "cx_sv(" + k + ")" : k; }
-    std::string lookup_hash(const Type* t, const std::string& k) {
+    static bool const_string_lit(const Expr* e, std::string& out, int depth = 0) {
+        if (!e || depth > 8) return false;
+        if (e->kind == ExprKind::string_lit && e->interpolations.empty()) {
+            out = literal_text(e);
+            return true;
+        }
+        if (e->kind == ExprKind::name && e->ref == Ref::const_ && e->item && e->item->value) {
+            return const_string_lit(e->item->value, out, depth + 1);
+        }
+        return false;
+    }
+    static std::int32_t const_java_hash(std::string_view s) {
+        std::uint32_t h = 0;
+        const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+        std::size_t n = s.size(), i = 0;
+        while (i < n) {
+            std::uint8_t b = p[i];
+            if (b < 0x80) {
+                h = h * 31u + b;
+                i++;
+                continue;
+            }
+            std::uint32_t r = 0;
+            if (b < 0xE0 && i + 1 < n) {
+                r = ((std::uint32_t)(b & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+                i += 2;
+            } else if (b < 0xF0 && i + 2 < n) {
+                r = ((std::uint32_t)(b & 0x0Fu) << 12) | ((std::uint32_t)(p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+                i += 3;
+            } else if (i + 3 < n) {
+                r = ((std::uint32_t)(b & 0x07u) << 18) | ((std::uint32_t)(p[i + 1] & 0x3Fu) << 12) |
+                    ((std::uint32_t)(p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+                i += 4;
+            } else {
+                r = b;
+                i++;
+            }
+            if (r < 0x10000u) {
+                h = h * 31u + r;
+            } else {
+                r -= 0x10000u;
+                h = h * 31u + (0xD800u | (r >> 10));
+                h = h * 31u + (0xDC00u | (r & 0x3FFu));
+            }
+        }
+        return static_cast<std::int32_t>(h);
+    }
+    static std::uint64_t const_hash_mix(std::uint64_t a, std::uint64_t b) {
+        std::uint64_t a0 = a & 0xFFFFFFFFull, a1 = a >> 32;
+        std::uint64_t b0 = b & 0xFFFFFFFFull, b1 = b >> 32;
+        std::uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        std::uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFull) + (p10 & 0xFFFFFFFFull);
+        std::uint64_t lo = (p00 & 0xFFFFFFFFull) | (mid << 32);
+        std::uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+        return lo ^ hi;
+    }
+    static std::uint64_t const_hash_bytes(std::string_view s) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+        std::size_t n = s.size();
+        auto rd32 = [](const std::uint8_t* q) -> std::uint32_t {
+            return (std::uint32_t)q[0] | ((std::uint32_t)q[1] << 8) | ((std::uint32_t)q[2] << 16) | ((std::uint32_t)q[3] << 24);
+        };
+        auto rd64 = [&](const std::uint8_t* q) -> std::uint64_t {
+            return (std::uint64_t)rd32(q) | ((std::uint64_t)rd32(q + 4) << 32);
+        };
+        std::uint64_t h = 0x243F6A8885A308D3ull ^ ((std::uint64_t)n * 0x9E3779B97F4A7C15ull);
+        std::uint64_t a, b;
+        if (n <= 16) {
+            if (n >= 8) {
+                a = rd64(p);
+                b = rd64(p + n - 8);
+            } else if (n >= 4) {
+                a = rd32(p);
+                b = rd32(p + n - 4);
+            } else if (n > 0) {
+                a = ((std::uint64_t)p[0] << 16) | ((std::uint64_t)p[n >> 1] << 8) | p[n - 1];
+                b = 0;
+            } else {
+                a = b = 0;
+            }
+        } else {
+            while (n > 16) {
+                h = const_hash_mix(rd64(p) ^ 0xA0761D6478BD642Full, rd64(p + 8) ^ h);
+                p += 16;
+                n -= 16;
+            }
+            a = rd64(p + n - 16);
+            b = rd64(p + n - 8);
+        }
+        return const_hash_mix(a ^ 0xE7037ED1A0B428DBull, b ^ h);
+    }
+    std::string lookup_hash(const Type* t, const std::string& k, const Expr* key_expr = nullptr) {
+        std::string lit;
+        if (key_expr && str_key(t) && const_string_lit(key_expr, lit)) {
+            if (t->table == TableKind::java) {
+                std::uint32_t h = static_cast<std::uint32_t>(const_java_hash(lit));
+                std::int32_t spread = static_cast<std::int32_t>(h ^ (h >> 16));
+                return "((cx_i32)" + std::to_string(spread) + ")";
+            }
+            if (t->table == TableKind::fastutil) {
+                std::uint32_t h = static_cast<std::uint32_t>(const_java_hash(lit)) * 0x9E3779B9u;
+                std::uint32_t mixed = h ^ (h >> 16);
+                return "((cx_u32)" + std::to_string(mixed) + "u)";
+            }
+            return "((cx_u64)" + std::to_string(const_hash_bytes(lit)) + "ULL)";
+        }
         if (t->table == TableKind::fastutil) return open_hash(t, k, true);
         if (t->table == TableKind::java) return "cx_jt_spread(" + (str_key(t) ? "cx_str_java_hash(" + k + ")" : java_hash_of(table_key(t), k)) + ")";
         return str_key(t) ? "cx_hash_str(" + k + ")" : hash_value(table_key(t), k);
@@ -3139,7 +3286,7 @@ $clearlist}
             order_step = "            int d = " + cmp_kp + ";\n            if (d) {\n                p = d < 0 ? m->tree[p].left : m->tree[p].right;\n"
                          "                continue;\n            }\n";
         }
-        std::string drop_all = is_copy(slot) ? std::string() : each_slot(t, "m->", "    ", "        " + drop_fn(slot) + "(&m->nodes[i].v);\n");
+        std::string drop_all = is_copy(slot) ? std::string() : each_slot_unordered(t, "m->", "    ", "        " + drop_fn(slot) + "(&m->nodes[i].v);\n");
         auto names = jtable_names(t);
         names.insert(names.begin(), {
             {"$orderfn", order_fn}, {"$orderstep", order_step}, {"$eqp", eq_look("p")}, {"$eqi", eq_look("i")},
@@ -3282,7 +3429,7 @@ $dropall    cx_jt_clear(&m->t);
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
         auto found = [&](Expr* a) {
-            return look(a) + "cx_i32 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key) + "); ";
+            return look(a) + "cx_i32 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, a) + "); ";
         };
         std::string slot = p + "->nodes[" + i + "].v";
         std::string release = "cx_jt_release(&" + p + "->t, sizeof(" + jnode(t) + "), " + i + "); ";
@@ -3304,7 +3451,7 @@ $dropall    cx_jt_clear(&m->t);
             }
             case BMethod::remove: {
                 std::string s = head + look(e->args[0].value) + "cx_i32 " + i + " = " + table_fn("take", t) + "(" + p + ", " + key + ", " +
-                                lookup_hash(t, key) + "); ";
+                                lookup_hash(t, key, e->args[0].value) + "); ";
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " >= 0) { " + drop_key + release + "} })";
                 std::string o = ctype(e->type), r = tmp();
@@ -3734,7 +3881,7 @@ $dropall    m->len = 0;
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
         auto found = [&](Expr* a) {
-            return look(a) + "cx_i64 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key) + "); ";
+            return look(a) + "cx_i64 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, a) + "); ";
         };
         switch (e->bmethod) {
             case BMethod::len: return "((cx_usize)(" + expr(recv) + ").len)";
@@ -3757,7 +3904,7 @@ $dropall    m->len = 0;
                 // The slot comes out whole, since taking a key out moves others into its place.
                 std::string sl = tmp();
                 std::string s = head + look(e->args[0].value) + ctype(slot_type(t)) + " " + sl + "; cx_bool " + i + " = " +
-                                table_fn("take", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key) + ", &" + sl + "); ";
+                                table_fn("take", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, e->args[0].value) + ", &" + sl + "); ";
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, sl) + "); ";
                 if (!map) return s + "if (" + i + ") { " + drop_key + "} })";
                 std::string o = ctype(e->type), r = tmp();
@@ -3795,7 +3942,7 @@ $dropall    m->len = 0;
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
         auto found = [&](Expr* a) {
             return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; cx_usize " + i + " = " + table_fn("find", t) + "(" + p +
-                   ", " + key + ", " + lookup_hash(t, key) + "); ";
+                   ", " + key + ", " + lookup_hash(t, key, a) + "); ";
         };
         std::string slot = own_slot(t, p + "->", i);
         // A linked table's key comes off its list first (D109).
@@ -4244,7 +4391,7 @@ $dropall    m->len = 0;
                     // A table never filled has no bins, but may keep its order (CLX-485); one moved
                     // out of is zeroed, so it has neither.
                     s += "    if (!p->heads) { cx_jt_forget_order(&p->t); return; }\n";
-                    if (!is_copy(slot_type(t))) s += each_slot(t, "p->", "    ", "        " + drop_fn(slot_type(t)) + "(&p->nodes[i].v);\n");
+                    if (!is_copy(slot_type(t))) s += each_slot_unordered(t, "p->", "    ", "        " + drop_fn(slot_type(t)) + "(&p->nodes[i].v);\n");
                     s += "    cx_jt_free(&p->t, sizeof(" + jnode(t) + "));\n";
                     break;
                 }
@@ -4336,7 +4483,7 @@ $dropall    m->len = 0;
                          "        return r;\n"
                          "    }\n"
                          "    r.t = cx_jt_copy(&p->t, sizeof(" + jnode(t) + "));\n";
-                    if (!is_copy(st)) s += each_slot(t, "p->", "    ", "        r.nodes[i].v = " + copy_fn(st) + "(&p->nodes[i].v);\n");
+                    if (!is_copy(st)) s += each_slot_unordered(t, "p->", "    ", "        r.nodes[i].v = " + copy_fn(st) + "(&p->nodes[i].v);\n");
                     break;
                 }
                 // The control bytes, and a linked table's list after them: the same slots, so the
@@ -5426,6 +5573,53 @@ $dropall    m->len = 0;
         }
         std::string t = tmp();
         line("{ " + ctype(v->type) + " " + t + " = " + value(v, v->type) + "; " + drop_fn(v->type) + "(&" + t + "); }");
+    }
+
+    // Alignment in bytes of a C-emitted Calx type (1, 2, 4, or 8), for packing struct fields.
+    static std::size_t type_align(const Type* t, int depth = 0) {
+        if (!t || depth > 16) return 8;
+        switch (t->kind) {
+            case TypeKind::bool_: return 1;
+            case TypeKind::char_: return 2;
+            case TypeKind::rune: return 4;
+            case TypeKind::int_: {
+                int b = t->is_usize ? 64 : (t->bits ? t->bits : 64);
+                return b <= 8 ? 1 : b <= 16 ? 2 : b <= 32 ? 4 : 8;
+            }
+            case TypeKind::float_: return t->bits <= 32 ? 4 : 8;
+            case TypeKind::enum_: {
+                std::size_t a = t->repr ? type_align(t->repr, depth + 1) : 1;
+                if (t->has_data && t->item) {
+                    for (const VariantDecl& v : t->item->variants) {
+                        for (const Type* x : v.types) {
+                            a = std::max(a, type_align(x, depth + 1));
+                            if (a >= 8) return 8;
+                        }
+                    }
+                }
+                return a;
+            }
+            case TypeKind::optional: return type_align(t->elem, depth + 1);
+            case TypeKind::array: return type_align(t->elem, depth + 1);
+            case TypeKind::tuple: {
+                std::size_t a = 1;
+                for (const Type* x : t->elems) {
+                    a = std::max(a, type_align(x, depth + 1));
+                    if (a >= 8) return 8;
+                }
+                return a;
+            }
+            case TypeKind::struct_: {
+                if (!t->item) return 1;
+                std::size_t a = 1;
+                for (const FieldDecl& f : t->item->fields) {
+                    a = std::max(a, type_align(f.resolved, depth + 1));
+                    if (a >= 8) return 8;
+                }
+                return a;
+            }
+            default: return 8;
+        }
     }
 
     // Conservative lower-bound size estimate in bytes for deciding when a read-only `Copy`
@@ -7080,7 +7274,7 @@ $dropall    m->len = 0;
             if (uses_) uses_->add_table(at);
             return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
         }
-        std::string found = table_fn("find", at) + "(" + b + ", " + k + ", " + lookup_hash(at, k) + ")";
+        std::string found = table_fn("find", at) + "(" + b + ", " + k + ", " + lookup_hash(at, k, e->rhs) + ")";
         if (at->table == TableKind::fastutil) {
             return head + "cx_i64 " + i + " = " + found + "; " + i + " < 0 ? (" + vp + ")0 : (" + vp + ")&" + b + "->slots[" + i + "].f1; })";
         }
@@ -7150,14 +7344,14 @@ $dropall    m->len = 0;
             std::string b = tmp(), k = tmp(), i = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
                    lookup_value(e->rhs, at) + "; cx_i64 " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
+                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
                    b + "->slots[" + i + "].f1; }))";
         }
         if (at->kind == TypeKind::map && at->table == TableKind::java) {
             std::string b = tmp(), k = tmp(), i = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
                    lookup_value(e->rhs, at) + "; cx_i32 " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
+                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
                    b + "->nodes[" + i + "].v.f1; }))";
         }
         if (at->kind == TypeKind::map) {
@@ -7165,7 +7359,7 @@ $dropall    m->len = 0;
             std::string b = tmp(), k = tmp(), i = tmp();
             return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
                    lookup_value(e->rhs, at) + "; cx_usize " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k) + "); if (__builtin_expect(" + i + " == CX_NOT_FOUND, 0)) cx_panic_key(" +
+                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " == CX_NOT_FOUND, 0)) cx_panic_key(" +
                    location(e->rhs->span) + "); &" + own_slot(at, b + "->", i) + ".f1; }))";
         }
         if (at->kind == TypeKind::slot_map) {
@@ -8765,7 +8959,7 @@ $dropall    m->len = 0;
     }
 
     std::string shape_hash(const Type* t) const {
-        std::string s;
+        std::string s = "layout2;";  // struct fields are packed by alignment (no layout1 library matches)
         std::unordered_set<const Type*> seen;
         shape(t, s, seen);
         std::uint64_t h = 0xcbf29ce484222325ull;
@@ -9322,18 +9516,30 @@ $dropall    m->len = 0;
                     std::string was = tmp();
                     return "({ " + decls + "cx_out_to " + was + " = cx_err_begin(); " + s + "cx_err_end(" + was + "); })";
                 }
-            case Builtin::panic:
+            case Builtin::panic: {
+                std::string lit;
+                if (const_string_lit(e->args[0].value, lit) && lit.find('\0') == std::string::npos) {
+                    return "cx_panic_text(" + location(e->span) + ", " + c_string_literal(lit) + ")";
+                }
                 print_parts(e->args[0].value, decls, s);
                 return "({ " + decls + "cx_panic_begin(" + location(e->span) + "); " + s + "cx_panic_end(); })";
-            case Builtin::assert_:
+            }
+            case Builtin::assert_: {
                 // The message is worked out only when the assertion fails.
-                s = "cx_print_str(" + str_const("assertion failed") + "); ";
-                if (e->args.size() == 2) {
-                    s += "cx_print_str(" + str_const(": ") + "); ";
-                    print_parts(e->args[1].value, decls, s);
+                if (e->args.size() == 1) {
+                    return "({ if (__builtin_expect(!(" + expr(e->args[0].value) + "), 0)) cx_panic_text(" + location(e->span) +
+                           ", \"assertion failed\"); })";
                 }
-                return "({ if (!" + expr(e->args[0].value) + ") { " + decls + "cx_panic_begin(" + location(e->span) + "); " +
-                       s + "cx_panic_end(); } })";
+                std::string lit;
+                if (const_string_lit(e->args[1].value, lit) && lit.find('\0') == std::string::npos) {
+                    return "({ if (__builtin_expect(!(" + expr(e->args[0].value) + "), 0)) cx_panic_text(" + location(e->span) +
+                           ", " + c_string_literal("assertion failed: " + lit) + "); })";
+                }
+                s = "cx_print_str(" + str_const("assertion failed") + "); cx_print_str(" + str_const(": ") + "); ";
+                print_parts(e->args[1].value, decls, s);
+                return "({ if (__builtin_expect(!(" + expr(e->args[0].value) + "), 0)) { " + decls + "cx_panic_begin(" +
+                       location(e->span) + "); " + s + "cx_panic_end(); } })";
+            }
             case Builtin::caller:
                 // std.core's `caller_from` reads the hidden parameter (CLX-175).
                 if (uses_) uses_->add_fn(e->item);

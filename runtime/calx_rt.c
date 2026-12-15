@@ -2485,21 +2485,21 @@ cx_i32 cx_str_java_hash(cx_str s) {
     const cx_u8* p = s.ptr;
     cx_usize n = s.len, i = 0;
     cx_u32 h = 0;
+    const cx_u32 p1 = 31u, p2 = p1 * 31u, p3 = p2 * 31u, p4 = p3 * 31u, p5 = p4 * 31u, p6 = p5 * 31u,
+                 p7 = p6 * 31u, p8 = p7 * 31u;
+    while (i + 8 <= n) {
+        cx_u64 w;
+        __builtin_memcpy(&w, p + i, 8);
+        if (__builtin_expect((w & 0x8080808080808080ull) != 0, 0)) break;
+        h = h * p8 + p[i] * p7 + p[i + 1] * p6 + p[i + 2] * p5 + p[i + 3] * p4 + p[i + 4] * p3 + p[i + 5] * p2 +
+            p[i + 6] * p1 + p[i + 7];
+        i += 8;
+    }
     while (i < n) {
-        if (i + 8 <= n) {
-            cx_u64 w;
-            __builtin_memcpy(&w, p + i, 8);
-            if (!(w & 0x8080808080808080ull)) {
-                const cx_u32 p1 = 31u, p2 = p1 * 31u, p3 = p2 * 31u, p4 = p3 * 31u, p5 = p4 * 31u, p6 = p5 * 31u,
-                             p7 = p6 * 31u, p8 = p7 * 31u;
-                h = h * p8 + p[i] * p7 + p[i + 1] * p6 + p[i + 2] * p5 + p[i + 3] * p4 + p[i + 4] * p3 + p[i + 5] * p2 +
-                    p[i + 6] * p1 + p[i + 7];
-                i += 8;
-                continue;
-            }
-        }
-        if (p[i] < 0x80) {
-            h = h * 31u + p[i++];
+        cx_u8 b = p[i];
+        if (__builtin_expect(b < 0x80, 1)) {
+            h = h * 31u + b;
+            i++;
             continue;
         }
         cx_rune r = cx_utf8_next(p, &i);

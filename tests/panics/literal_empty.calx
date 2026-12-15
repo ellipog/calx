@@ -1,0 +1,4 @@
+// An empty literal is still a panic message.
+fn main() {
+    panic("")    // panic:
+}

@@ -1,0 +1,4 @@
+// Escaped braces in a literal panic message stay literal.
+fn main() {
+    panic("\{literal\}")    // panic: {literal}
+}

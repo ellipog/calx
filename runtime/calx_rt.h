@@ -204,7 +204,7 @@ CX_FN(void, cx_err_end, (cx_out_to was));
 
 /* A panic: `cx_panic_begin` starts the message on standard error, the print functions add to
  * it, and `cx_panic_end` finishes it, writes the stack trace and exits with status 101. */
-CX_FN(void, cx_panic_begin, (const char* at));
+__attribute__((cold, noinline)) CX_FN(void, cx_panic_begin, (const char* at));
 CX_COLD CX_FN(void, cx_panic_end, (void));
 /* std.panic's `isolate` (CLX-535): runs `run(arg)`, and comes back here if it panics: 1 if it
  * returned, and 0 if it panicked, when the panic's text is kept for `cx_panic_caught` and what the
@@ -373,7 +373,7 @@ CX_FN(void, cx_pool_close, (cx_u64 pool));
 /* Memory, in calx_alloc.c (D95). A block is freed, or reallocated, with the size it was last
  * given, which the compiler always knows, so blocks have no header. Freeing a null pointer does
  * nothing. Running out panics. */
-CX_FN(void*, cx_alloc, (cx_usize size));
+__attribute__((malloc, alloc_size(1), returns_nonnull)) CX_FN(void*, cx_alloc, (cx_usize size));
 CX_FN(void*, cx_realloc, (void* p, cx_usize old, cx_usize size));
 CX_FN(void, cx_free, (void* p, cx_usize size));
 /* As cx_realloc, but only the first `keep` bytes need to come with it, for a list's growing: what
@@ -837,8 +837,8 @@ CX_FN(cx_bool, cx_str_contains, (cx_str hay, cx_str needle));
 CX_FN(cx_bool, cx_utf8_valid, (const cx_u8* p, cx_usize n));
 CX_FN(cx_usize, cx_bytes_below, (const cx_u8* p, cx_usize n, cx_u8 limit));
 /* Java's String.hashCode and length(), over the UTF-16 units the text stands for. */
-CX_FN(cx_i32, cx_str_java_hash, (cx_str s));
-CX_FN(cx_usize, cx_str_utf16_len, (cx_str s));
+__attribute__((pure)) CX_FN(cx_i32, cx_str_java_hash, (cx_str s));
+__attribute__((pure)) CX_FN(cx_usize, cx_str_utf16_len, (cx_str s));
 /* The rune at `*i` in UTF-8 that's known to be valid, moving `*i` past it. */
 CX_INLINE cx_rune cx_utf8_next(const cx_u8* p, cx_usize* i) {
     cx_u32 b = p[*i];
@@ -1880,7 +1880,7 @@ CX_INLINE cx_u64 cx_hash_mix(cx_u64 a, cx_u64 b) {
     return (cx_u64)r ^ (cx_u64)(r >> 64);
 }
 CX_INLINE cx_u64 cx_hash_word(cx_u64 h, cx_u64 w) { return cx_hash_mix(h ^ w, CX_HASH_MUL); }
-CX_FN(cx_u64, cx_hash_bytes, (const cx_u8* p, cx_usize n));
+__attribute__((pure)) CX_FN(cx_u64, cx_hash_bytes, (const cx_u8* p, cx_usize n));
 CX_INLINE cx_u64 cx_hash_str(cx_str s) { return cx_hash_bytes(s.ptr, s.len); }
 
 /* The tables behind `Map` and `Set`: open addressing, with a control byte per slot that's EMPTY,
@@ -2423,25 +2423,25 @@ CX_FLOOR(i64)
 
 /* Java's float-to-integer casts: clamp to the range, and NaN gives 0. Kept cold and out of line
  * so hot x86 loops stay cvttsd2si + cmp + je without inlining NaN/Inf range checks everywhere. */
-static __attribute__((cold, noinline, nodebug)) cx_i32 cx_f64_to_i32_clamp(cx_f64 d) {
+static __attribute__((cold, noinline, nodebug, const)) cx_i32 cx_f64_to_i32_clamp(cx_f64 d) {
     if (d != d) return 0;
     if (d >= 2147483647.0) return 2147483647;
     if (d <= -2147483648.0) return -2147483647 - 1;
     return (cx_i32)d;
 }
-static __attribute__((cold, noinline, nodebug)) cx_i64 cx_f64_to_i64_clamp(cx_f64 d) {
+static __attribute__((cold, noinline, nodebug, const)) cx_i64 cx_f64_to_i64_clamp(cx_f64 d) {
     if (d != d) return 0;
     if (d >= 9223372036854775807.0) return 9223372036854775807LL;
     if (d <= -9223372036854775808.0) return -9223372036854775807LL - 1;
     return (cx_i64)d;
 }
-static __attribute__((cold, noinline, nodebug)) cx_i32 cx_f32_to_i32_clamp(cx_f32 f) {
+static __attribute__((cold, noinline, nodebug, const)) cx_i32 cx_f32_to_i32_clamp(cx_f32 f) {
     if (f != f) return 0;
     if (f >= 2147483648.0f) return 2147483647;
     if (f <= -2147483648.0f) return -2147483647 - 1;
     return (cx_i32)f;
 }
-static __attribute__((cold, noinline, nodebug)) cx_i64 cx_f32_to_i64_clamp(cx_f32 f) {
+static __attribute__((cold, noinline, nodebug, const)) cx_i64 cx_f32_to_i64_clamp(cx_f32 f) {
     if (f != f) return 0;
     if (f >= 9223372036854775808.0f) return 9223372036854775807LL;
     if (f <= -9223372036854775808.0f) return -9223372036854775807LL - 1;
@@ -2453,9 +2453,14 @@ static __attribute__((cold, noinline, nodebug)) cx_i64 cx_f32_to_i64_clamp(cx_f3
 typedef double cx_v2df __attribute__((vector_size(16)));
 typedef float cx_v4sf __attribute__((vector_size(16)));
 CX_INLINE cx_i32 cx_f64_to_i32(cx_f64 d) {
-    cx_i32 r = __builtin_ia32_cvttsd2si((cx_v2df){d, 0.0});
-    if (__builtin_expect(r == -2147483647 - 1, 0)) return cx_f64_to_i32_clamp(d);
-    return r;
+    /* Branchless IEEE-754 clamping lets LLVM auto-vectorize loops with float-to-i32 casts
+     * (e.g. floor) into vcvttpd2dq/vminpd/vmaxpd while keeping exact Java semantics. Both bounds
+     * (2147483647.0 and -2147483648.0) are exact in f64. */
+    cx_f64 c = d;
+    if (c > 2147483647.0) c = 2147483647.0;
+    if (c < -2147483648.0) c = -2147483648.0;
+    c = (c == c) ? c : 0.0;
+    return (cx_i32)c;
 }
 CX_INLINE cx_i64 cx_f64_to_i64(cx_f64 d) {
     cx_i64 r = __builtin_ia32_cvttsd2si64((cx_v2df){d, 0.0});
@@ -2463,9 +2468,7 @@ CX_INLINE cx_i64 cx_f64_to_i64(cx_f64 d) {
     return r;
 }
 CX_INLINE cx_i32 cx_f32_to_i32(cx_f32 f) {
-    cx_i32 r = __builtin_ia32_cvttss2si((cx_v4sf){f, 0.0f, 0.0f, 0.0f});
-    if (__builtin_expect(r == -2147483647 - 1, 0)) return cx_f32_to_i32_clamp(f);
-    return r;
+    return cx_f64_to_i32((cx_f64)f);
 }
 CX_INLINE cx_i64 cx_f32_to_i64(cx_f32 f) {
     cx_i64 r = __builtin_ia32_cvttss2si64((cx_v4sf){f, 0.0f, 0.0f, 0.0f});
