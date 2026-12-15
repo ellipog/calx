@@ -5981,8 +5981,44 @@ $dropall    m->len = 0;
         return visit(visit, t, 0);
     }
 
+    bool handle_reachable(const Type* t) const {
+        if (!handle_reachable_computed_) {
+            std::vector<const Type*> pending;
+            for (const Type* type : prog_.type_order) {
+                if (type->kind == TypeKind::struct_ && type->item && type->item->drop_fn) pending.push_back(type);
+            }
+            while (!pending.empty()) {
+                const Type* type = pending.back();
+                pending.pop_back();
+                if (!type || !handle_reachable_types_.insert(type).second) continue;
+                switch (type->kind) {
+                    case TypeKind::struct_:
+                        if (type->item) for (const FieldDecl& field : type->item->fields) pending.push_back(field.resolved);
+                        break;
+                    case TypeKind::tuple:
+                        for (const Type* elem : type->elems) pending.push_back(elem);
+                        break;
+                    case TypeKind::array: case TypeKind::optional:
+                        pending.push_back(type->elem);
+                        break;
+                    case TypeKind::enum_:
+                        if (type->item) {
+                            for (const VariantDecl& variant : type->item->variants) {
+                                for (const Type* elem : variant.types) pending.push_back(elem);
+                            }
+                        }
+                        break;
+                    default: break;
+                }
+            }
+            handle_reachable_computed_ = true;
+        }
+        return handle_reachable_types_.count(t) != 0;
+    }
+
     bool sized_move(const Type* t) const {
-        if (!t || t->kind != TypeKind::enum_ || !t->has_data || !t->item || is_copy(t) || full_bytes(t) < 256 ||
+        if (!t || t->kind != TypeKind::enum_ || !t->has_data || !t->item || is_copy(t) || handle_reachable(t) ||
+            full_bytes(t) < 256 ||
             hand(t, prop_equal) || hand(t, prop_hash) || hand(t, prop_display) || hand(t, prop_order)) {
             return false;
         }
@@ -10367,6 +10403,8 @@ $dropall    m->len = 0;
     std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
     mutable std::unordered_map<const Type*, std::size_t> full_bytes_memo_;
+    mutable std::unordered_set<const Type*> handle_reachable_types_;
+    mutable bool handle_reachable_computed_ = false;
     std::unordered_map<const Local*, std::string> aliases_;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
