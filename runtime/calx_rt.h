@@ -1008,29 +1008,7 @@ CX_FN(void, cx_fmt_end, (cx_String* previous));
 
 /* Whether two strings hold the same bytes, for string patterns. */
 CX_INLINE cx_bool cx_str_eq(cx_str a, cx_str b) {
-    if (a.len != b.len) return 0;
-    cx_usize n = a.len;
-    if (n <= 16) {
-        if (n >= 8) {
-            cx_u64 a0, b0, a1, b1;
-            __builtin_memcpy(&a0, a.ptr, 8);
-            __builtin_memcpy(&b0, b.ptr, 8);
-            __builtin_memcpy(&a1, a.ptr + n - 8, 8);
-            __builtin_memcpy(&b1, b.ptr + n - 8, 8);
-            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-        }
-        if (n >= 4) {
-            cx_u32 a0, b0, a1, b1;
-            __builtin_memcpy(&a0, a.ptr, 4);
-            __builtin_memcpy(&b0, b.ptr, 4);
-            __builtin_memcpy(&a1, a.ptr + n - 4, 4);
-            __builtin_memcpy(&b1, b.ptr + n - 4, 4);
-            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-        }
-        if (n == 0) return 1;
-        return a.ptr[0] == b.ptr[0] && a.ptr[n >> 1] == b.ptr[n >> 1] && a.ptr[n - 1] == b.ptr[n - 1];
-    }
-    return __builtin_memcmp(a.ptr, b.ptr, n) == 0;
+    return a.len == b.len && (a.len == 0 || __builtin_memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
 /* `s[lo..hi]`, or `s[lo..=hi]` with `inclusive`: the bytes from `lo` up to `hi`, which must be in
