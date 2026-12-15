@@ -941,6 +941,7 @@ public:
             }
         }
         check_unused_items();
+        check_required_uses();
         if (S_.incr && !S_.incr->capture_used_refs_for.empty() && ctx_.diags.error_count() == 0) {
             capture_used_refs();
         }
@@ -3173,6 +3174,7 @@ private:
         } else if (Item* it = find_item(b); it && is_type_item(it) && it->type_params.empty()) {
             base = it->declared;
             if (it != current_item_) mark_used(it->used);
+            named_in(it, t->span.file);
         }
         if (!base) return nullptr;
         if (is_bad(base)) return T.error;
@@ -5041,6 +5043,7 @@ private:
     // a new one, so values go between them freely (CLX-436).
     Type* alias_type(Item* a, TypeExpr* t, bool pointer_ok) {
         if (a != current_item_) mark_used(a->used);
+        named_in(a, t->span.file);
         t->via_alias = true;
         Type* body = resolve_alias(a);
         if (a->type_params.empty()) {
@@ -5270,6 +5273,7 @@ private:
                     } else if (it && is_type_item(it)) {
                         r = it->declared;
                         if (it != current_item_) mark_used(it->used);
+                        named_in(it, t->span.file);
                         if (!it->type_params.empty()) return generic_type(it, t->args, t->span);
                     } else if (it && it->kind == ItemKind::type_alias) {
                         return alias_type(it, t, pointer_ok);
@@ -8276,6 +8280,7 @@ private:
                 // The type it names, as if that were written: `V.new()` and `V { x: 1 }` for
                 // `type V = Vec2` (CLX-436).
                 mark_used(it->used);
+                named_in(it, checking_file());
                 Type* t = resolve_alias(it);
                 if (is_bad(t)) {
                     r.kind = NameKind::type;
@@ -8330,6 +8335,21 @@ private:
     void use_item(Item* it) {
         if (it->origin) it = it->origin;  // using an instance uses its generic item
         if (fn_ != it && current_item_ != it && !(fn_ && fn_->origin == it)) mark_used(it->used);
+        named_in(it, checking_file());
+    }
+
+    // `it` is named in code in `file`. Outside the code an attribute generated with it, that's the
+    // use `Generated.require_use` asks for (CLX-713). An unknown place, 0, counts, so a name the
+    // checker can't place is never reported as missing.
+    static void named_in(Item* it, std::uint32_t file) {
+        if (it->origin) it = it->origin;
+        if (!it->require_message.empty() && (file == 0 || file != it->span.file)) mark_used(it->named_outside);
+    }
+
+    // The file of the code being checked: its function's, or its item's, or 0 when neither is set.
+    std::uint32_t checking_file() const {
+        const Item* at = fn_ ? fn_ : current_item_;
+        return at ? at->span.file : 0;
     }
 
     // A constant by name. A `str` constant is a `String` where one is wanted, as its literal
@@ -8358,6 +8378,7 @@ private:
     // `Tagged<i32>()` for `type Tagged<T> = Map<String, T>`: the type it names (CLX-436).
     Type* alias_value(Item* a, Slice<TypeExpr*> written, Span span) {
         mark_used(a->used);
+        named_in(a, span.file);
         Type* body = resolve_alias(a);
         std::vector<Type*> args;
         if (!generic_args(a, written, span, args) || is_bad(body)) return T.error;
@@ -14941,6 +14962,17 @@ private:
                     if (it->kind == ItemKind::fn && !it->body && !it->is_extern) continue;
                     error(it->name_span, std::string(item_kind(it)) + " " + q(text(it->name)) + " is never used");
                 }
+            }
+        }
+    }
+
+    // What `Generated.require_use` asked for (CLX-713): each item named somewhere other than the
+    // code the attribute generated with it, or the attribute's message at its use.
+    void check_required_uses() {
+        for (Module* mod : prog_.modules) {
+            if (mod->is_stub) continue;
+            for (Item* it : mod->items) {
+                if (!it->require_message.empty() && !it->named_outside) error(it->require_at, std::string(it->require_message));
             }
         }
     }

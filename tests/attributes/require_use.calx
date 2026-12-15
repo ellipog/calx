@@ -1,0 +1,51 @@
+// An attribute asks for an item it generates to be named elsewhere, and the program names it, as a
+// field's type and as a value, so the build goes ahead (CLX-713).
+// file: main.calx
+import gen.{part}
+
+@part("Joined")
+fn joined() {
+    println("joined")
+}
+
+@part("Left")
+fn left() {
+    println("left")
+}
+
+struct Parts {
+    joined: Joined
+}
+
+fn main() {
+    let p = Parts { joined: Joined { label: "first" } }
+    p.joined.run()
+    // out: first
+    // out: joined
+    let l = Left { label: "then" }
+    l.run()
+    // out: then
+    // out: left
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn part(decl: FnDecl, name: String) -> Generated {
+    var g = Generated.new()
+    g.add(#"
+        pub struct #{name} {
+            pub label: String
+        }
+
+        impl #{name} {
+            pub fn run(self) {
+                println(self.label)
+                #{decl.name}()
+            }
+        }
+        "#)
+    g.require_use(name.copy(), "`{decl.name}` is a part that no struct lists, so it never runs")
+    return g
+}

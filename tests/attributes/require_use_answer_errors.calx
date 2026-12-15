@@ -1,0 +1,50 @@
+// An attribute's `require_use` names an item the code it generated has, and gives a message. Either
+// mistake is an error at the use, found before the program is checked (CLX-713).
+// file: main.calx
+import gen.{wrong, silent}
+
+@wrong("Nope")    // error: `@wrong` asks for `Nope` to be used, but the code it generated for `quit` has no type, function or constant `Nope`
+fn quit() {}
+
+@silent    // error: `@silent` asks for `Kept` to be used, with no message to give when it isn't
+fn kept() {}
+
+fn main() {
+    run_quit()
+    let k = Kept { label: "kept" }
+    k.run()
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn wrong(decl: FnDecl, name: String) -> Generated {
+    var g = Generated.new()
+    g.add(#"
+        pub fn run_#{decl.name}() {
+            #{decl.name}()
+        }
+        "#)
+    g.require_use(name.copy(), "never")
+    return g
+}
+
+@attribute
+pub fn silent(decl: FnDecl) -> Generated {
+    var g = Generated.new()
+    g.add(#"
+        pub struct Kept {
+            pub label: String
+        }
+
+        impl Kept {
+            pub fn run(self) {
+                println(self.label)
+                #{decl.name}()
+            }
+        }
+        "#)
+    g.require_use("Kept", "")
+    return g
+}

@@ -565,6 +565,11 @@ struct Item {
     bool track_caller = false;   // `@track_caller`: its panics name the place that called it
     bool exported = false;       // `@export`: a library exports it under its own name (D123)
     bool generated = false;      // an attribute generated it (D124), so "never used" isn't the program's mistake
+    // `Generated.require_use` asked for it (CLX-713): what to say, at the attribute's use, when
+    // nothing outside the code generated with it names it.
+    std::string_view require_message;
+    Span require_at;
+    bool named_outside = false;  // filled in by the checker
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)

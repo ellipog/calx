@@ -18,7 +18,7 @@ namespace calx {
 namespace {
 
 constexpr char kMagic[8] = {'C', 'L', 'X', 'I', 'N', 'C', '0', '1'};
-constexpr std::uint32_t kIncrVersion = 3;
+constexpr std::uint32_t kIncrVersion = 4;
 
 std::string dir_listing_hash(const std::string& dir) {
     std::error_code ec;
@@ -576,6 +576,7 @@ bool save_incr_manifest(const std::string& path, const IncrManifest& m, bool wri
     w.u32(kIncrVersion);
     w.u8(m.check_only ? 1 : 0);
     w.u8(m.had_c_exports ? 1 : 0);
+    w.u8(m.has_requirements ? 1 : 0);
     w.str(m.exports_sig_hash);
     w.str(m.expand_answer);
     w.str_vec(m.tests);
@@ -673,6 +674,7 @@ bool load_incr_manifest(const std::string& path, IncrManifest& out) {
     out = IncrManifest{};
     out.check_only = r.u8() != 0;
     out.had_c_exports = r.u8() != 0;
+    out.has_requirements = r.u8() != 0;
     out.exports_sig_hash = r.str();
     out.expand_answer = r.str();
     out.tests = r.str_vec();
@@ -782,6 +784,11 @@ IncrManifest build_incr_manifest(
     m.had_c_exports = !prog.c_exports.empty();
     m.exports_sig_hash = exports_sig_hash(prog);
     m.expand_answer = expand_answer;
+    for (const Module* mod : prog.modules) {
+        for (const Item* it : mod->items) {
+            if (!it->require_message.empty()) m.has_requirements = true;
+        }
+    }
     for (const Item* t : prog.tests) m.tests.emplace_back(names.text(t->name));
     m.missing_files = missing_files;
     m.library_folders = library_folders;
@@ -1030,6 +1037,8 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
         return plan;
     }
     plan.any_changed = true;
+    // A change anywhere can take away the name an attribute's `require_use` asked for (CLX-713).
+    if (manifest.has_requirements) return fail("an attribute requires uses");
 
     // 3. Build reverse import adjacency list for transitive invalidation.
     std::size_t n = manifest.modules.size();

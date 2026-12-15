@@ -161,7 +161,7 @@ public:
         // Requests refer to generators by index. The driver binds each index to its
         // qualified function, in order, even when two requests have identical bytes.
         std::string runner = driver();
-        std::vector<std::string_view> parts{"expand-2", self, ctx_.wasm32 ? "wasm32" : "native", runner, request};
+        std::vector<std::string_view> parts{"expand-3", self, ctx_.wasm32 ? "wasm32" : "native", runner, request};
         for (Module* m : loader_.modules()) {
             if (!closure_.count(m) || m->builtin) continue;
             const SourceFile& f = sources_.file(m->file);
@@ -915,13 +915,19 @@ private:
                              printed.c_str(), printed.back() == '\n' ? "" : "\n");
             }
             if (next == std::string::npos) break;
-            // One answer: its tag, then a reason, or a count and that many items.
+            // One answer: its tag, then a reason, or a count and that many items, then a count and
+            // that many names and messages.
             PieceReader r{output, next + mark.size()};
             std::string p;
             if (r.piece(p)) {
                 if (p == "ok" && r.piece(p)) {
                     std::size_t k = to_count(p);
-                    for (std::size_t j = 0; j < k && r.piece(p); j++) {}
+                    bool whole = true;
+                    for (std::size_t j = 0; j < k && whole; j++) whole = r.piece(p);
+                    if (whole && r.piece(p)) {
+                        std::size_t n = to_count(p);
+                        for (std::size_t j = 0; j < 2 * n && r.piece(p); j++) {}
+                    }
                 } else if (p == "err") {
                     r.piece(p);
                 }
@@ -946,6 +952,9 @@ private:
                 std::size_t k = to_count(count);
                 bool whole = true;
                 for (std::size_t i = 0; i < k && whole; i++) whole = r.piece(p);
+                if (!whole || !r.piece(count)) break;
+                std::size_t n = to_count(count);
+                for (std::size_t i = 0; i < 2 * n && whole; i++) whole = r.piece(p);
                 if (!whole) break;
             } else {
                 break;
@@ -986,6 +995,13 @@ private:
                 code += item;
                 if (!code.empty() && code.back() != '\n') code += '\n';
             }
+            // What `Generated.require_use` asked for (CLX-713): names and messages.
+            if (!r.piece(count)) count.clear();
+            std::vector<std::pair<std::string, std::string>> required(to_count(count));
+            for (auto& [name, message] : required) {
+                r.piece(name);
+                r.piece(message);
+            }
             const SourceFile& at = sources_.file(u.attr->span.file);
             std::uint32_t line = at.position(u.attr->span.begin).first;
             std::string attr = std::string(text(u.attr->name.parts[0]));
@@ -1005,6 +1021,7 @@ private:
             Module* g = parse_file(ctx_, id);
             select_targets(ctx_, g);
             if (!g->name.parts.empty()) error(g->name.span, "generated code can't have a `module` line");
+            require_uses(u, g, required);
             if (!added.count(u.module)) order.push_back(u.module);
             std::vector<Item*>& into = added[u.module];
             for (Item* it : g->items) {
@@ -1044,6 +1061,29 @@ private:
         }
         for (Module* m : order) loader_.add_items(m, added[m]);
         return !ctx_.diags.has_errors();
+    }
+
+    // Marks the items `Generated.require_use` named in the code a use generated, `g`, so the checker
+    // can tell when nothing outside that code names them (CLX-713).
+    void require_uses(const Use& u, Module* g, const std::vector<std::pair<std::string, std::string>>& required) {
+        for (const auto& [name, message] : required) {
+            Item* found = nullptr;
+            for (Item* it : g->items) {
+                if (named_kind(it->kind) && text(it->name) == name) found = it;
+            }
+            if (!found) {
+                error(u.attr->span, attr_name(u) + " asks for " + q(name) + " to be used, but the code it generated for " +
+                                        q(text(u.item->name)) + " has no type, function or constant " + q(name));
+                continue;
+            }
+            if (message.empty()) {
+                error(u.attr->span, attr_name(u) + " asks for " + q(name) + " to be used, with no message to give when it isn't");
+                continue;
+            }
+            auto [chars, size] = ctx_.arena.copy(message.data(), message.size());
+            found->require_message = std::string_view(chars, size);
+            found->require_at = u.attr->span;
+        }
     }
 
     // Whether a generated import adds anything: the module's code, or code generated for it

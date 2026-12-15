@@ -1,0 +1,61 @@
+// An item an attribute's `require_use` asked for that nothing outside the code generated with it
+// names is the attribute's message, at its use. A name in that code, as its `impl`, doesn't count
+// (CLX-713).
+// file: main.calx
+import gen.{part, command}
+
+@part("Joined")    // error: `joined` is a part that no struct lists, so it never runs: add `joined: Joined` to it
+fn joined() {}
+
+@part("Left")
+fn left() {}
+
+@command    // error: `stop` is a command that nothing registers: call `register_stop()`
+fn stop() {}
+
+@command
+fn go() {}
+
+struct Parts {
+    left: Left
+}
+
+fn main() {
+    let p = Parts { left: Left { label: "left" } }
+    p.left.run()
+    register_go()
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn part(decl: FnDecl, name: String) -> Generated {
+    var g = Generated.new()
+    g.add(#"
+        pub struct #{name} {
+            pub label: String
+        }
+
+        impl #{name} {
+            pub fn run(self) {
+                println(self.label)
+                #{decl.name}()
+            }
+        }
+        "#)
+    g.require_use(name.copy(), "`{decl.name}` is a part that no struct lists, so it never runs: add `{decl.name}: {name}` to it")
+    return g
+}
+
+@attribute
+pub fn command(decl: FnDecl) -> Generated {
+    var g = Generated.new()
+    g.add(#"
+        pub fn register_#{decl.name}() {
+            #{decl.name}()
+        }
+        "#)
+    g.require_use("register_{decl.name}", "`{decl.name}` is a command that nothing registers: call `register_{decl.name}()`")
+    return g
+}
