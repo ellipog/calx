@@ -1,0 +1,107 @@
+// What an attribute's `require_use` asks for holds across builds. An edit to a module with no
+// attributes that takes away the only name makes the next build check the whole program, not just
+// that module, and fail (CLX-713).
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, temp_dir, write_text}
+import std.process.{Command}
+
+const GEN: str = ##"
+    import std.meta.{FnDecl, Generated}
+
+    @attribute
+    pub fn part(decl: FnDecl, name: String) -> Generated {
+        var g = Generated.new()
+        g.add(#"
+            pub struct #{name} {
+                pub label: String
+            }
+
+            impl #{name} {
+                pub fn run(self) {
+                    println(self.label)
+                    #{decl.name}()
+                }
+            }
+            "#)
+        g.require_use(name.copy(), "`{decl.name}` is a part that nothing names")
+        return g
+    }
+    "##
+
+const HANDLERS: str = #"
+    import gen.{part}
+
+    @part("Joined")
+    fn joined() {
+        println("joined")
+    }
+
+    pub fn ready() -> i32 {
+        return 1
+    }
+    "#
+
+const PARTS: str = #"
+    import handlers
+
+    pub fn start() {
+        let j = handlers.Joined { label: "first" }
+        j.run()
+        println("{handlers.ready()}")
+    }
+    "#
+
+const PARTS_WITHOUT: str = #"
+    import handlers
+
+    pub fn start() {
+        println("{handlers.ready()}")
+    }
+    "#
+
+const MAIN: str = #"
+    import parts
+
+    fn main() {
+        parts.start()
+    }
+    "#
+
+// Builds `main.calx` in `dir`: whether it built, and what it wrote to standard error.
+fn build(exe: String, dir: String, cache: String) -> (bool, String) {
+    let cmd = Command.new(exe).args(["build", "main.calx", "--timings"]).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+    match cmd.output() {
+        ok(o) => {
+            return (o.status.success(), o.error_text())
+        },
+        err(e) => {
+            return (false, "{e}")
+        },
+    }
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    let src = "{dir}{s}src"
+    let cache = "{dir}{s}cache"
+    make_dir_all(src.copy())!
+    make_dir_all(cache.copy())!
+    write_text("{src}{s}gen.calx", GEN)!
+    write_text("{src}{s}handlers.calx", HANDLERS)!
+    write_text("{src}{s}parts.calx", PARTS)!
+    write_text("{src}{s}main.calx", MAIN)!
+
+    let (built, _) = build(exe.copy(), src.copy(), cache.copy())
+    println("named {built}")    // out: named true
+
+    write_text("{src}{s}parts.calx", PARTS_WITHOUT)!
+    let (rebuilt, said) = build(exe.copy(), src.copy(), cache.copy())
+    println("unnamed {rebuilt}")    // out: unnamed false
+    println("whole {said.contains("[incr] fallback")} {said.contains("an attribute requires uses")}")    // out: whole true true
+    println("said {said.contains("`joined` is a part that nothing names")}")    // out: said true
+
+    remove_dir_all(dir)!
+}

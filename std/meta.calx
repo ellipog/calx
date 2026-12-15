@@ -211,17 +211,31 @@ fn args_text(names: List<String>) -> String {
 /// The code is type-checked like the rest, and `calx expand` shows it.
 pub struct Generated {
     items: List<String>
+    required: List<Required>
+}
+
+// An item the code adds that the program must name somewhere else, and what to say when it doesn't.
+struct Required {
+    name: String
+    message: String
 }
 
 impl Generated {
     pub fn new() -> Generated {
-        return Generated { items: List<String>() }
+        return Generated { items: List<String>(), required: List<Required>() }
     }
 
     /// Adds items, written as Calx: functions, impls, constants, types and imports. They see what
     /// the declaration's module sees.
     pub fn add(mut self, code: own String) {
         self.items.push(code)
+    }
+
+    /// Asks for `name`, a type, function or constant this code adds, to be named somewhere other
+    /// than this code: a field's type, a call, a value. When nothing else in the program names it,
+    /// the build fails with `message`, at the attribute's use (CLX-713).
+    pub fn require_use(mut self, name: own String, message: own String) {
+        self.required.push(Required { name: name, message: message })
     }
 }
 
@@ -479,6 +493,11 @@ pub fn answer(g: own Generated) {
     put("{g.items.len()}")
     for item in g.items {
         put(item)
+    }
+    put("{g.required.len()}")
+    for r in g.required {
+        put(r.name)
+        put(r.message)
     }
     flush()
 }

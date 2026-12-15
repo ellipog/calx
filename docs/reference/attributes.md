@@ -225,6 +225,7 @@ pub fn columns(decl: StructDecl) -> Generated {
 - **It's checked like the rest.** An error in it is at its line in the generated file, with a note at the attribute: "in the code `@x` generated for `Y`". Editors get the error at the attribute, with that said in front of the message.
 - **Its variables and parameters can take the module's names.** `@json` writes a parameter `text` and one called `path`, which is fine in a module with a function `text` or `import std.path`, and a module's variable can take a name the generated code imports. Inside the generated code, `path.len()` is its parameter's length. A variable can't take the name of another variable around it, in generated code too.
 - **An item it generates may go unused**, since an attribute can't know which of them a program wants. Code written by hand still may not ([strictness](strictness.md)).
+- **An attribute can ask for one to be used.** `g.require_use("Joined", message)` makes the build fail with `message`, at the attribute's use, when nothing outside the code generated with `Joined` names it ([std.meta](../std/meta.md#generated)).
 - **It costs what the same code would cost written by hand**, since it's compiled like the rest.
 
 ## When it runs

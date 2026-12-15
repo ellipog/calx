@@ -75,6 +75,9 @@ struct IncrWatchedFile {
 struct IncrManifest {
     bool check_only = false;
     bool had_c_exports = false;
+    // An attribute asked for an item to be named elsewhere (CLX-713), which only a check of the
+    // whole program, with the answers that ask, can tell.
+    bool has_requirements = false;
     std::string exports_sig_hash;
     std::string expand_answer;
     std::vector<std::string> tests;
