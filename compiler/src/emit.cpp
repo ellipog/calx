@@ -3215,8 +3215,9 @@ $clearlist}
     std::vector<std::pair<std::string, std::string>> jtable_names(const Type* t) {
         bool map = t->kind == TypeKind::map;
         return {
-            {"$find", table_fn("find", t)}, {"$tfind", table_fn("tfind", t)}, {"$put", table_fn("put", t)},
-            {"$cia", table_fn("cia", t)}, {"$take", table_fn("take", t)}, {"$clear", table_fn("clear", t)},
+            {"$find", table_fn("find", t)}, {"$tfind", table_fn("tfind", t)}, {"$puth", table_fn("puth", t)},
+            {"$put", table_fn("put", t)}, {"$ciah", table_fn("ciah", t)}, {"$cia", table_fn("cia", t)},
+            {"$take", table_fn("take", t)}, {"$clear", table_fn("clear", t)},
             {"$order", table_fn("jorder", t)}, {"$ORD", java_order(t)}, {"$N", jnode(t)}, {"$T", ctype(t)},
             {"$S", ctype(slot_type(t))}, {"$KL", lookup_ctype(t)}, {"$K", ctype(table_key(t))},
             {"$V", map ? ctype(t->elem) : std::string()},
@@ -3231,8 +3232,9 @@ $clearlist}
         if (prog_.java_ordered.count(table_key(t))) s += lk + "int $order(const void* nodes, cx_i32 a, cx_i32 b);\n";
         s += lk + "cx_i32 $tfind(const $T* m, cx_i32 p, cx_i32 h, $KL k);\n"
              "CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h);\n";
-        s += map ? inl_lk + "void $put($T* m, $K k, $V v);\n" + inl_lk + "cx_bool $cia($T* m, $K k, $V v);\n"
-                 : inl_lk + "void $put($T* m, $K k);\n";
+        s += map ? inl_lk + "void $put($T* m, $K k, $V v);\n" + inl_lk + "void $puth($T* m, $K k, $V v, cx_i32 h);\n" +
+                       inl_lk + "cx_bool $cia($T* m, $K k, $V v);\n" + inl_lk + "cx_bool $ciah($T* m, $K k, $V v, cx_i32 h);\n"
+                 : inl_lk + "void $put($T* m, $K k);\n" + inl_lk + "void $puth($T* m, $K k, cx_i32 h);\n";
         s += inl_lk + "cx_i32 $take($T* m, $KL k, cx_i32 h);\n" + lk + "void $clear($T* m);\n";
         return fill(s, jtable_names(t));
     }
@@ -3286,7 +3288,8 @@ $clearlist}
             {"$orderfn", order_fn}, {"$orderstep", order_step}, {"$eqp", eq_look("p")}, {"$eqi", eq_look("i")},
             {"$eqj", eq_key("j")}, {"$hash", "cx_jt_spread(" + java_hash_of(k, "k") + ")"}, {"$lookup", as_lookup(t, "k")},
             {"$replace", replace}, {"$dropboth", drop_both}, {"$dropall", drop_all},
-            {"$params", map ? "$K k, $V v" : "$K k"}, {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
+            {"$params", map ? "$K k, $V v" : "$K k"}, {"$putargs", map ? "k, v" : "k"},
+            {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
         });
         std::string find_src = R"(CX_INLINE cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
     if (!m->cap) return -1;
@@ -3317,7 +3320,9 @@ $orderstep            // The same hash, and keys nothing orders: it could be on 
     return -1;
 }
 )" + find_src + inl_lk + R"(void $put($T* m, $params) {
-    cx_i32 h = $hash;
+    $puth(m, $putargs, $hash);
+}
+)" + inl_lk + R"(void $puth($T* m, $params, cx_i32 h) {
     if (__builtin_expect(!m->cap, 0)) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b], x;
@@ -3353,7 +3358,9 @@ $replace            return;
 }
 )";
         if (map) s += inl_lk + R"(cx_bool $cia($T* m, $K k, $V v) {
-    cx_i32 h = $hash;
+    return $ciah(m, k, v, $hash);
+}
+)" + inl_lk + R"(cx_bool $ciah($T* m, $K k, $V v, cx_i32 h) {
     if (m->len > m->thr || !m->cap) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b], x;
@@ -3433,10 +3440,20 @@ $dropall    cx_jt_clear(&m->t);
             case BMethod::insert: case BMethod::compute_if_absent: {
                 HeldKey hk = held_key(e->args[0].value, k, map ? e->args[1].value : nullptr, key);
                 std::string s = head + hk.first;
-                if (!map) return s + table_fn("put", t) + "(" + p + ", " + key + "); })";
+                if (!map) {
+                    if (str_key(t)) {
+                        return s + hk.then + table_fn("puth", t) + "(" + p + ", " + key + ", " +
+                               lookup_hash(t, as_lookup(t, key), e->args[0].value) + "); })";
+                    }
+                    return s + table_fn("put", t) + "(" + p + ", " + key + "); })";
+                }
                 std::string v = tmp();
-                return s + ctype(t->elem) + " " + v + " = " + value(e->args[1].value, t->elem) + "; " + hk.then +
-                       table_fn(e->bmethod == BMethod::insert ? "put" : "cia", t) + "(" + p + ", " + key + ", " + v + "); })";
+                s += ctype(t->elem) + " " + v + " = " + value(e->args[1].value, t->elem) + "; " + hk.then;
+                if (str_key(t)) {
+                    return s + table_fn(e->bmethod == BMethod::insert ? "puth" : "ciah", t) + "(" + p + ", " + key + ", " + v +
+                           ", " + lookup_hash(t, as_lookup(t, key), e->args[0].value) + "); })";
+                }
+                return s + table_fn(e->bmethod == BMethod::insert ? "put" : "cia", t) + "(" + p + ", " + key + ", " + v + "); })";
             }
             case BMethod::contains: return view + found(e->args[0].value) + i + " >= 0; })";
             case BMethod::get: {
@@ -4104,12 +4121,14 @@ $dropall    m->len = 0;
                 if (t->table == TableKind::java) {
                     // A node keeps its key's hash, so it isn't worked out again.
                     std::string key = slot_key(t, "a.nodes[i].v");
-                    std::string body = "        cx_i32 j = " + table_fn("find", t) + "(&b, " + as_lookup(t, key) +
+                    std::string same_key = equal(table_key(t), key, slot_key(t, "b.nodes[i].v"));
+                    std::string body = "        cx_i32 j;\n        if (!b.spare && (cx_u32)i < b.used && b.nodes[i].hash == a.nodes[i].hash && " +
+                                       same_key + ") j = (cx_i32)i;\n        else j = " + table_fn("find", t) + "(&b, " + as_lookup(t, key) +
                                        ", a.nodes[i].hash);\n        if (j < 0) return 0;\n";
                     if (t->kind == TypeKind::map) {
                         body += "        if (!" + equal(t->elem, "a.nodes[i].v.f1", "b.nodes[j].v.f1") + ") return 0;\n";
                     }
-                    return "    if (a.len != b.len) return 0;\n" + each_slot(t, "a.", "    ", body) + "    return 1;\n";
+                    return "    if (a.len != b.len) return 0;\n" + each_slot_unordered(t, "a.", "    ", body) + "    return 1;\n";
                 }
                 // The same keys, each with an equal value, whatever order they're in.
                 std::string key = slot_key(t, own_slot(t, "a.", "i"));

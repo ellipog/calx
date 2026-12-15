@@ -1,0 +1,132 @@
+// Java table inserts hash literal String keys once and compare maps independent of node order.
+fn built(s: str) -> String {
+    var out = String()
+    for c in s.runes() {
+        out.push(c)
+    }
+    return out
+}
+
+fn collision(i: i32) -> String {
+    var key = String()
+    for j in 0..4 {
+        key.push_str(if ((i >> j) & 1) != 0 { "Aa" } else { "BB" })
+    }
+    return key
+}
+
+fn main() {
+    var map = JavaHashMap<String, i32>()
+    let runtime_aa = built("Aa")
+    map.insert(runtime_aa.copy(), 1)
+    map.insert("Aa", 2)
+    println("{map.get(runtime_aa)} {map["Aa"]}")    // out: some(2) 2
+    println("{map.compute_if_absent("BB", 3)} {map.compute_if_absent("BB", 4)} {map["BB"]}")    // out: true false 3
+    map.insert("BB", 5)
+    map.insert("", 0)
+    map.insert("ø", 8)
+    println("{map.get("Aa")} {map.get("BB")} {map.get("")} {map.get("ø")}")    // out: some(2) some(5) some(0) some(8)
+
+    var set = JavaHashSet<String>()
+    let runtime_bb = built("BB")
+    set.insert(runtime_bb.copy())
+    set.insert("Aa")
+    set.insert("BB")
+    set.insert("")
+    set.insert("ø")
+    println("{set.len()} {set.contains("Aa")} {set.contains(runtime_bb)} {set.contains("")} {set.contains("ø")}")    // out: 4 true true true true
+
+    var tree_map = JavaHashMap<String, i32>()
+    var tree_set = JavaHashSet<String>()
+    for i in 0..16 {
+        let key = collision(i)
+        tree_map.insert(key.copy(), i)
+        tree_set.insert(key)
+    }
+    tree_map.insert("AaAaAaAa", 100)
+    tree_set.insert("AaAaAaAa")
+    println("{tree_map.len()} {tree_map.get("AaAaAaAa")} {tree_map.get("BBBBBBBB")} {tree_set.len()} {tree_set.contains("AaAaAaAa")} {tree_set.contains("BBBBBBBB")}")    // out: 16 some(100) some(0) 16 true true
+
+    var same_a = JavaHashMap<String, i32>()
+    var same_b = JavaHashMap<String, i32>()
+    same_a.insert("a", 1)
+    same_a.insert("b", 2)
+    same_a.insert("c", 3)
+    same_b.insert("a", 1)
+    same_b.insert("b", 2)
+    same_b.insert("c", 3)
+    println("{same_a == same_b}")    // out: true
+
+    var other_order = JavaHashMap<String, i32>()
+    other_order.insert("c", 3)
+    other_order.insert("b", 2)
+    other_order.insert("a", 1)
+    println("{same_a == other_order}")    // out: true
+
+    var different_value = JavaHashMap<String, i32>()
+    different_value.insert("a", 1)
+    different_value.insert("b", 2)
+    different_value.insert("c", 4)
+    println("{same_a == different_value}")    // out: false
+
+    var different_key = JavaHashMap<String, i32>()
+    different_key.insert("a", 1)
+    different_key.insert("b", 2)
+    different_key.insert("d", 3)
+    println("{same_a == different_key}")    // out: false
+
+    var no_hole = JavaHashMap<String, i32>()
+    no_hole.insert("a", 1)
+    no_hole.insert("c", 3)
+    var b_hole = JavaHashMap<String, i32>()
+    b_hole.insert("a", 1)
+    b_hole.insert("b", 2)
+    b_hole.insert("c", 3)
+    _ = b_hole.remove("b")
+    var b_hole_different = JavaHashMap<String, i32>()
+    b_hole_different.insert("a", 1)
+    b_hole_different.insert("b", 2)
+    b_hole_different.insert("c", 4)
+    _ = b_hole_different.remove("b")
+    var b_hole_different_key = JavaHashMap<String, i32>()
+    b_hole_different_key.insert("a", 1)
+    b_hole_different_key.insert("b", 2)
+    b_hole_different_key.insert("d", 3)
+    _ = b_hole_different_key.remove("b")
+    var a_hole = JavaHashMap<String, i32>()
+    a_hole.insert("a", 1)
+    a_hole.insert("b", 2)
+    a_hole.insert("c", 3)
+    _ = a_hole.remove("b")
+    println("{no_hole == b_hole} {no_hole == b_hole_different} {no_hole == b_hole_different_key} {a_hole == no_hole}")    // out: true false false true
+
+    var set_same = JavaHashSet<String>()
+    var set_same_order = JavaHashSet<String>()
+    set_same.insert("a")
+    set_same.insert("b")
+    set_same.insert("c")
+    set_same_order.insert("a")
+    set_same_order.insert("b")
+    set_same_order.insert("c")
+    var set_other_order = JavaHashSet<String>()
+    set_other_order.insert("c")
+    set_other_order.insert("b")
+    set_other_order.insert("a")
+    var set_no_hole = JavaHashSet<String>()
+    set_no_hole.insert("a")
+    set_no_hole.insert("c")
+    var set_b_hole = JavaHashSet<String>()
+    set_b_hole.insert("a")
+    set_b_hole.insert("b")
+    set_b_hole.insert("c")
+    set_b_hole.remove("b")
+    var set_a_hole = JavaHashSet<String>()
+    set_a_hole.insert("a")
+    set_a_hole.insert("b")
+    set_a_hole.insert("c")
+    set_a_hole.remove("b")
+    var set_different_key = JavaHashSet<String>()
+    set_different_key.insert("a")
+    set_different_key.insert("d")
+    println("{set_same == set_same_order} {set_same == set_other_order} {set_no_hole == set_b_hole} {set_a_hole == set_no_hole} {set_no_hole == set_different_key}")    // out: true true true true false
+}
