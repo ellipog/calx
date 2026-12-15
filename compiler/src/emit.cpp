@@ -5447,9 +5447,10 @@ $dropall    m->len = 0;
         return -1;
     }
 
-    std::string empty_state(const Type* t, const std::string& p) {
+    std::string empty_state(const Type* t, const std::string& p, bool exact_zero = false) {
         if (t->kind == TypeKind::optional) return p + ".has = 0";
         if (t->kind == TypeKind::enum_ && t->has_data && t->item) {
+            if (exact_zero) return p + " = " + zero(t);
             const Slice<VariantDecl>& vs = t->item->variants;
             int i = inert_variant(t);
             if (i >= 0) return p + ".tag = " + int_const(t->repr, vs[i].tag);
@@ -5477,20 +5478,19 @@ $dropall    m->len = 0;
     }
 
     // A pattern takes the bound parts and drops the rest, leaving the matched place droppable.
-    void take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p) {
-        auto under = [](const std::string& place, const std::string& parent) {
-            return place.size() > parent.size() && place.compare(0, parent.size(), parent) == 0 &&
-                   (place[parent.size()] == '.' || place[parent.size()] == '[');
-        };
+    void take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p, bool exact_zero = false,
+                    const std::string& unwrap_base = {}) {
         auto fallback = [&] {
             zero_bound(m);
             line(drop_fn(t) + "(&" + at + ");");
             line(at + " = " + zero(t) + ";");
+            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
         };
 
         for (const auto& [l, v] : m.binds) {
             if (v == at && !is_copy(l->type)) {
-                line(empty_state(t, at) + ";");
+                if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+                else line(empty_state(t, at, exact_zero) + ";");
                 return;
             }
         }
@@ -5512,6 +5512,7 @@ $dropall    m->len = 0;
                 line(drop_fn(t) + "(&" + at + ");");
                 line(at + ".has = 0;");
             }
+            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
             return;
         }
 
@@ -5542,7 +5543,8 @@ $dropall    m->len = 0;
                 }
                 if (!bound) line(drop_fn(field_type) + "(&" + field + ");");
             }
-            line(empty_state(t, at) + ";");
+            line(empty_state(t, at, exact_zero) + ";");
+            if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
             return;
         }
 
@@ -6447,12 +6449,12 @@ $dropall    m->len = 0;
             // `if let p = v`: its names exist only in the first block.
             line("{");
             indent_++;
-            std::string at;
-            Match m = let_match(e, at);
+            std::string at, unwrap_base;
+            Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
             bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern);
+            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base);
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6659,8 +6661,9 @@ $dropall    m->len = 0;
 
     // `if let p = v`. When it unwraps, `v` is an optional and `p` matches its value. `at` is
     // where the value is.
-    Match let_match(Expr* e, std::string& at) {
+    Match let_match(Expr* e, std::string& at, std::string& unwrap_base) {
         Match m;
+        unwrap_base.clear();
         if (e->cond->kind == ExprKind::index && e->cond->map_find) {
             at = found_value(e->cond, m);
             walk(e->let_pattern, at, m);
@@ -6669,6 +6672,7 @@ $dropall    m->len = 0;
         at = e->by_mut ? part_place(e->cond) : scrutinee(e->cond, false, e->hidden);
         if (e->let_unwraps) {
             m.tests.push_back(at + ".has");
+            unwrap_base = at;
             at += ".v";
         }
         walk(e->let_pattern, at, m);
@@ -6686,7 +6690,7 @@ $dropall    m->len = 0;
         std::string t;
         Type* vt = s->value->type;
         Match m;
-        std::string at;
+        std::string at, unwrap_base;
         if (s->value->kind == ExprKind::index && s->value->map_find) {
             t = at = found_value(s->value, m);
         } else if (s->by_mut) {
@@ -6706,6 +6710,7 @@ $dropall    m->len = 0;
             at = t;
             if (s->let_unwraps) {
                 m.tests.push_back(t + ".has");
+                unwrap_base = t;
                 at += ".v";
             }
         }
@@ -6723,7 +6728,10 @@ $dropall    m->len = 0;
             line("}");
         }
         bind(m, true);
-        if (s->consumes) take_apart(m, at, s->pattern->type, s->pattern);
+        if (s->consumes) {
+            bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
+            take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base);
+        }
     }
 
     // A `match`'s arms, as an if-chain that jumps to the end after the arm that ran. With `r`, each
@@ -6750,7 +6758,7 @@ $dropall    m->len = 0;
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
-            if (arm.consumes) take_apart(m, at, e->scrutinee->type, arm.pattern);
+            if (arm.consumes) take_apart(m, at, e->scrutinee->type, arm.pattern, !e->hidden && handle_inside(e->scrutinee));
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -7272,7 +7280,8 @@ $dropall    m->len = 0;
         if (e->moves && e->kind == ExprKind::field) {
             // A moved-from field is left droppable when its local is dropped.
             std::string p = mut_place(e), v = tmp();
-            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + empty_state(e->type, p) + "; " + v + "; })";
+            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + empty_state(e->type, p, handle_inside(e)) + "; " + v +
+                   "; })";
         }
         if (e->moves && e->local && e->local->clear_on_move) {
             std::string p = local_name(e->local), v = tmp();
@@ -7440,6 +7449,22 @@ $dropall    m->len = 0;
 
     bool is_panic_type(const Type* t) const {
         return prog_.panic_type && t && t->kind == TypeKind::struct_ && t->item == prog_.panic_type;
+    }
+
+    bool handle_inside(const Expr* e) const {
+        while (e) {
+            const Type* t = e->type;
+            while (t && t->kind == TypeKind::pointer) t = t->elem;
+            if (t && t->kind == TypeKind::struct_ && t->item && t->item->drop_fn) return true;
+            if (e->kind == ExprKind::field && e->ref != Ref::variant && e->ref != Ref::const_ && e->ref != Ref::fn) {
+                e = e->lhs;
+            } else if (e->kind == ExprKind::index || e->kind == ExprKind::unwrap) {
+                e = e->lhs;
+            } else {
+                break;
+            }
+        }
+        return false;
     }
 
     bool is_panic_trace(const Expr* e) const {
@@ -8381,12 +8406,12 @@ $dropall    m->len = 0;
         if (e->let_pattern) {
             line("{");
             indent_++;
-            std::string at;
-            Match m = let_match(e, at);
+            std::string at, unwrap_base;
+            Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
             bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern);
+            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base);
             indent_--;
             branch_body(e->block, t, r);
             indent_++;

@@ -41,6 +41,13 @@ enum NoInert {
     Single(Mark)
 }
 
+fn take_enum(value: own NoInert, label: str) {
+    match value {
+        Pair(item, _) => take_mark(item, label),
+        Single(item) => take_mark(item, label),
+    }
+}
+
 struct PairOfMarks {
     left: Mark
     right: Mark
@@ -63,6 +70,33 @@ fn take_nodes(nodes: own List<Chain>) {
 struct Holder {
     choice: NoInert
     maybe: Mark?
+}
+
+struct LargeItem {
+    padding: [i64; 12]
+    mark: Mark
+}
+
+@handle
+struct EnumHolder {
+    e: NoInert
+}
+
+impl EnumHolder {
+    fn drop(mut self) {
+        println("drop enum holder")
+    }
+}
+
+@handle
+struct OptionalHolder {
+    opt: NoInert?
+}
+
+impl OptionalHolder {
+    fn drop(mut self) {
+        println("drop optional holder")
+    }
 }
 
 fn fail_guard() -> bool {
@@ -117,6 +151,42 @@ fn move_fields() {
         some(item) => take_mark(item, "field optional"),
         none => println("unexpected none"),
     }
+}
+
+fn move_handle_fields() {
+    let moved_enum = EnumHolder { e: NoInert.Single(mark(50)) }
+    let e = moved_enum.e
+    take_enum(e, "handle field enum")
+
+    let direct_enum = EnumHolder { e: NoInert.Single(mark(51)) }
+    let direct = direct_enum.e
+    match direct {
+        Pair(item, _) => take_mark(item, "unexpected pair"),
+        Single(item) => take_mark(item, "direct enum"),
+    }
+
+    let moved_opt = OptionalHolder { opt: some(NoInert.Single(mark(52))) }
+    let opt = moved_opt.opt
+    match opt {
+        some(value) => take_enum(value, "handle field optional"),
+        none => println("unexpected none"),
+    }
+
+    let if_opt = OptionalHolder { opt: some(NoInert.Single(mark(53))) }
+    let if_value = if_opt.opt
+    if let NoInert.Single(item) = if_value {
+        take_mark(item, "handle if optional")
+    } else {
+        println("unexpected none")
+    }
+
+    let let_opt = OptionalHolder { opt: some(NoInert.Single(mark(54))) }
+    let let_value = let_opt.opt
+    let NoInert.Single(item) = let_value else {
+        println("unexpected none")
+        return
+    }
+    take_mark(item, "handle let optional")
 }
 
 fn main() {
@@ -200,6 +270,18 @@ fn main() {
     // out: drop 14
     // out: field optional 16
     // out: drop 16
+
+    move_handle_fields()
+    // out: handle field enum 50
+    // out: drop 50
+    // out: direct enum 51
+    // out: drop 51
+    // out: handle field optional 52
+    // out: drop 52
+    // out: handle if optional 53
+    // out: drop 53
+    // out: handle let optional 54
+    // out: drop 54
 
     match chain(2) {
         Branch(nodes) => take_nodes(nodes),
