@@ -44,6 +44,7 @@
 #include <afunix.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -69,6 +70,7 @@
 #ifdef CX_IOS
 /* URLSession and Network.framework, for which this file is built as Objective-C (CLX-410). */
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #include <Network/Network.h>
 #endif
 
@@ -256,6 +258,11 @@ typedef struct request {
     /* Every connection it makes must be to a public address (CLX-694), and `refused` says one
      * wasn't, which makes the request's failure E_CONNECT whatever libcurl called it. */
     int public_only, refused;
+    /* The certificates it trusts in place of the system's (CLX-707), each in DER after its length
+     * in 3 bytes, or NULL for the system's. Every connection it makes, redirects' too, is held to
+     * them, and none is shared with a request that trusts others. */
+    cx_u8* trust;
+    size_t trust_len;
     /* How many redirects it follows, a redirect past them failing it, or with 0, none: the
      * response is the redirect, with its Location and Set-Cookie (CLX-512). A request over a local
      * socket follows none whatever this says. */
@@ -265,6 +272,25 @@ typedef struct request {
     cx_u64 times[T_COUNT];
 #ifdef _WIN32
     HANDLE thread;
+    /* With `trust`, the certificates in a store and a chain engine whose only roots they are, and
+     * whether trust_check found a server's certificate isn't one of theirs and closed the request
+     * before anything was sent. */
+    HCERTSTORE roots;
+    HCERTCHAINENGINE engine;
+    HINTERNET own; /* its own WinHTTP session, which no request without the same trust shares */
+    int untrusted;
+    /* That session is asynchronous: `wake` is set as a call on the request finishes, with what it
+     * gave, and `gone` once WinHTTP is done with the request's handle (see win_wait). */
+    HANDLE wake, gone;
+    BOOL async_ok;
+    DWORD async_err, async_n;
+    /* For a stream with `trust`, set by cx_http_stream_close: the request's thread is the only one
+     * that uses or closes its handle, and closes it once this is set (see win_wait). */
+    HANDLE stop;
+    /* Whether its handle is closed, by trust_check or on `stop`, so it's closed once, and the lock
+     * it's closed under (see win_shut). */
+    int shut;
+    SRWLOCK shut_mu;
 #else
     pthread_t thread;
     void* easy;              /* on the transfer thread, libcurl's handle */
@@ -301,6 +327,10 @@ typedef struct request {
     struct pool* pool;
 #ifdef CX_IOS
     void* task; /* its NSURLSessionDataTask, retained */
+    /* With `trust`, its certificates as a CFArray of SecCertificates, and the NSURLSession of its
+     * own it goes on, so its connections are never another request's; both retained. */
+    void* anchors;
+    void* session;
 #endif
 #endif
 } request;
@@ -427,9 +457,11 @@ static int source_read(request* r, cx_u64 at, void* p, size_t n);
 static void request_free(request* r) {
     file_end(r);
     free(r->method), free(r->url), free(r->host), free(r->target), free(r->head), free(r->body), free(r->to_path);
-    free(r->from_path);
+    free(r->from_path), free(r->trust);
     free(r->raw.p), free(r->lines.p), free(r->reason.p), free(r->data.p), free(r->taken.p);
-#ifndef _WIN32
+#ifdef _WIN32
+    if (r->stop) CloseHandle(r->stop);
+#else
     if (r->stream) {
         pthread_mutex_destroy(&r->mu);
         pthread_cond_destroy(&r->cv);
@@ -437,6 +469,12 @@ static void request_free(request* r) {
 #endif
 #ifdef CX_IOS
     if (r->task) [(id)r->task release];
+    if (r->anchors) CFRelease(r->anchors);
+    if (r->session) {
+        /* Finished already, or ended by a stream's closing, so it's let go. */
+        [(NSURLSession*)r->session invalidateAndCancel];
+        [(id)r->session release];
+    }
 #endif
     free(r);
 }
@@ -959,6 +997,8 @@ static void win_times(request* r, HINTERNET q, LONGLONG t0) {
     }
 }
 
+static BOOL w_write(request* r, HINTERNET q, LPCVOID p, DWORD n, DWORD* put);
+
 /* Writes a body from a file after the request's head (CLX-546), in parts, each within what's left of
  * the whole time: 0, -1 if WinHTTP failed, with its error in GetLastError, or what else went wrong. */
 static int win_write_file(request* r, HINTERNET q, ULONGLONG deadline) {
@@ -975,7 +1015,7 @@ static int win_write_file(request* r, HINTERNET q, ULONGLONG deadline) {
         size_t n = r->body_len - at < 65536 ? (size_t)(r->body_len - at) : 65536;
         if ((e = source_read(r, at, chunk, n)) != 0) break;
         DWORD put = 0;
-        if (!WinHttpWriteData(q, chunk, (DWORD)n, &put)) e = -1;
+        if (!w_write(r, q, chunk, (DWORD)n, &put)) e = -1;
         else if (put == 0) e = E_PROTOCOL;
         at += put;
     }
@@ -992,6 +1032,258 @@ static int win_keeps_body(HINTERNET q) {
     return wcscmp(verb, L"GET") != 0 && wcscmp(verb, L"HEAD") != 0;
 }
 
+/* --- Windows: a request's own trusted certificates (CLX-707) ------------------------------- *
+ *
+ * A request with `trust` has SECURITY_FLAG_IGNORE_UNKNOWN_CA, so WinHTTP's own check against the
+ * system's roots lets a certificate it doesn't know through, while still checking its name and
+ * dates. Before anything is sent over a connection, new or kept, WinHTTP calls trust_check, which
+ * builds the server's chain with an engine whose only roots are the request's, and closes the
+ * request unless it's trusted. It goes on a WinHTTP session of its own, in WinHTTP's asynchronous
+ * mode, the one in which closing a request's handle while a call on it is under way is how it's
+ * ended (WinHTTP's documentation rules that out for a synchronous request). Only the request's
+ * own thread, or trust_check, closes its handle, so nothing calls WinHTTP with it once it's
+ * closed: a stream the program closes says so by `stop` (see win_wait). Its connection isn't
+ * kept for another request, and it's made in HTTP/1.1, whose connections WinHTTP never shares
+ * while one is in use (see `begin`). */
+
+#ifndef CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG
+#define CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG 0x00000001
+#endif
+#ifndef CERT_CHAIN_DISABLE_AIA
+#define CERT_CHAIN_DISABLE_AIA 0x00002000
+#endif
+
+/* crypt32's calls, found when the first request with `trust` runs, as the compiler links a
+ * program with the libraries every request needs, and no more. */
+static struct {
+    HCERTSTORE(WINAPI* open_store)(LPCSTR, DWORD, ULONG_PTR, DWORD, const void*);
+    BOOL(WINAPI* add_encoded)(HCERTSTORE, DWORD, const BYTE*, DWORD, DWORD, PCCERT_CONTEXT*);
+    BOOL(WINAPI* close_store)(HCERTSTORE, DWORD);
+    BOOL(WINAPI* create_engine)(PCERT_CHAIN_ENGINE_CONFIG, HCERTCHAINENGINE*);
+    void(WINAPI* free_engine)(HCERTCHAINENGINE);
+    BOOL(WINAPI* get_chain)(HCERTCHAINENGINE, PCCERT_CONTEXT, LPFILETIME, HCERTSTORE, PCERT_CHAIN_PARA, DWORD, LPVOID, PCCERT_CHAIN_CONTEXT*);
+    void(WINAPI* free_chain)(PCCERT_CHAIN_CONTEXT);
+    BOOL(WINAPI* free_cert)(PCCERT_CONTEXT);
+} c32;
+static int c32_loaded;
+static cx_u32 c32_state;
+
+static void c32_load(void) {
+    HMODULE m = LoadLibraryW(L"crypt32.dll");
+    if (!m) return;
+    const char* names[8] = {"CertOpenStore", "CertAddEncodedCertificateToStore", "CertCloseStore", "CertCreateCertificateChainEngine",
+                            "CertFreeCertificateChainEngine", "CertGetCertificateChain", "CertFreeCertificateChain", "CertFreeCertificateContext"};
+    FARPROC fns[8];
+    for (int i = 0; i < 8; i++) {
+        fns[i] = GetProcAddress(m, names[i]);
+        if (!fns[i]) return;
+    }
+    memcpy(&c32.open_store, &fns[0], sizeof(FARPROC));
+    memcpy(&c32.add_encoded, &fns[1], sizeof(FARPROC));
+    memcpy(&c32.close_store, &fns[2], sizeof(FARPROC));
+    memcpy(&c32.create_engine, &fns[3], sizeof(FARPROC));
+    memcpy(&c32.free_engine, &fns[4], sizeof(FARPROC));
+    memcpy(&c32.get_chain, &fns[5], sizeof(FARPROC));
+    memcpy(&c32.free_chain, &fns[6], sizeof(FARPROC));
+    memcpy(&c32.free_cert, &fns[7], sizeof(FARPROC));
+    c32_loaded = 1;
+}
+
+/* The request's certificates in a store, and the chain engine whose only roots they are. 0, or
+ * E_TLS if Windows can't read one as a certificate, or E_UNAVAILABLE if it can't make the engine. */
+static int win_trust_open(request* r) {
+    once(&c32_state, c32_load);
+    if (!c32_loaded) return E_UNAVAILABLE;
+    r->roots = c32.open_store(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    if (!r->roots) return E_UNAVAILABLE;
+    for (size_t at = 0; at + 3 <= r->trust_len;) {
+        size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
+        at += 3;
+        if (n > r->trust_len - at) return E_TLS;
+        if (!c32.add_encoded(r->roots, X509_ASN_ENCODING, r->trust + at, (DWORD)n, CERT_STORE_ADD_ALWAYS, NULL)) {
+            return E_TLS;
+        }
+        at += n;
+    }
+    /* CERT_CHAIN_ENGINE_CONFIG as Windows 8 lays it out, with dwExclusiveFlags, which
+     * mingw-w64's headers leave out. */
+    struct {
+        DWORD cbSize;
+        HCERTSTORE hRestrictedRoot, hRestrictedTrust, hRestrictedOther;
+        DWORD cAdditionalStore;
+        HCERTSTORE* rghAdditionalStore;
+        DWORD dwFlags, dwUrlRetrievalTimeout, MaximumCachedCertificates, CycleDetectionModulus;
+        HCERTSTORE hExclusiveRoot, hExclusiveTrustedPeople;
+        DWORD dwExclusiveFlags;
+    } config;
+    memset(&config, 0, sizeof config);
+    config.cbSize = sizeof config;
+    /* Nothing is fetched: the chain is built from what the server sent and the certificates the
+     * system has. */
+    config.dwFlags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
+    config.hExclusiveRoot = r->roots;
+    /* An authority's certificate that isn't self-signed is trusted as a root too, as libcurl's
+     * OpenSSL takes one in a CA file. */
+    config.dwExclusiveFlags = CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG;
+    if (!c32.create_engine((PCERT_CHAIN_ENGINE_CONFIG)&config, &r->engine)) {
+        r->engine = NULL;
+        return E_UNAVAILABLE;
+    }
+    r->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    r->gone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!r->wake || !r->gone) {
+        r->code = (cx_i32)GetLastError();
+        return E_OS;
+    }
+    /* A session of its own, as WinHTTP remembers a server's certificate it took, the unknown root
+     * let through, for the session's later requests to that server, which would then take it
+     * without the system's roots. */
+    r->own = WinHttpOpen(L"Calx", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (!r->own) {
+        r->code = (cx_i32)GetLastError();
+        return E_OS;
+    }
+    return 0;
+}
+
+static void win_trust_close(request* r) {
+    if (r->own) WinHttpCloseHandle(r->own);
+    if (r->engine) c32.free_engine(r->engine);
+    if (r->roots) c32.close_store(r->roots, 0);
+    if (r->wake) CloseHandle(r->wake);
+    if (r->gone) CloseHandle(r->gone);
+    r->own = NULL, r->engine = NULL, r->roots = NULL, r->wake = NULL, r->gone = NULL;
+}
+
+/* Closes the request's handle, `q`, unless trust_check or `attempt` has: they may both try, on
+ * different threads. The close is made under `shut_mu`, so trust_check, finding one under way,
+ * doesn't return, and let the request be sent, until it's made. WinHttpCloseHandle doesn't wait
+ * for a callback under way, as a callback may call it. */
+static void win_shut(request* r, HINTERNET q) {
+    AcquireSRWLockExclusive(&r->shut_mu);
+    if (!r->shut) {
+        __atomic_store_n(&r->shut, 1, __ATOMIC_RELEASE);
+        WinHttpCloseHandle(q);
+    }
+    ReleaseSRWLockExclusive(&r->shut_mu);
+}
+
+/* A call on the request `q`, `started` as WinHTTP took it, waited for if the session is
+ * asynchronous, so `attempt` reads the same either way: it gives what the call gave once it's
+ * done, the count the call gave in `*n`, and its error in GetLastError. `wake` was reset before
+ * the call, as its callback may come before the call returns. If the program closes the stream
+ * meanwhile, `stop` says so: the handle is closed here, which ends the call, and once WinHTTP is
+ * done with it, and with the call's buffer, the call has failed. */
+static BOOL win_wait(request* r, HINTERNET q, BOOL started, DWORD* n) {
+    if (!started) return FALSE;
+    HANDLE all[3] = {r->wake, r->gone, r->stop};
+    BOOL ok = FALSE;
+    DWORD e = ERROR_WINHTTP_OPERATION_CANCELLED;
+    DWORD woke = WaitForMultipleObjects(r->stop ? 3 : 2, all, FALSE, INFINITE);
+    if (woke == WAIT_OBJECT_0) {
+        ok = r->async_ok, e = r->async_err;
+        if (n) *n = r->async_n;
+    } else if (woke == WAIT_OBJECT_0 + 2) {
+        win_shut(r, q);
+        WaitForSingleObject(r->gone, INFINITE);
+    }
+    /* Otherwise `gone`: the handle was closed with nothing to say how the call went. */
+    SetLastError(ok ? 0 : e);
+    return ok;
+}
+
+static BOOL w_send(request* r, HINTERNET q, LPCWSTR head, DWORD head_len, LPVOID body, DWORD body_len, DWORD total) {
+    if (!r->own) return WinHttpSendRequest(q, head, head_len, body, body_len, total, 0);
+    ResetEvent(r->wake);
+    return win_wait(r, q, WinHttpSendRequest(q, head, head_len, body, body_len, total, (DWORD_PTR)r), NULL);
+}
+
+static BOOL w_write(request* r, HINTERNET q, LPCVOID p, DWORD n, DWORD* put) {
+    if (!r->own) return WinHttpWriteData(q, p, n, put);
+    ResetEvent(r->wake);
+    return win_wait(r, q, WinHttpWriteData(q, p, n, NULL), put);
+}
+
+static BOOL w_receive(request* r, HINTERNET q) {
+    if (!r->own) return WinHttpReceiveResponse(q, NULL);
+    ResetEvent(r->wake);
+    return win_wait(r, q, WinHttpReceiveResponse(q, NULL), NULL);
+}
+
+static BOOL w_available(request* r, HINTERNET q, DWORD* ready) {
+    if (!r->own) return WinHttpQueryDataAvailable(q, ready);
+    ResetEvent(r->wake);
+    return win_wait(r, q, WinHttpQueryDataAvailable(q, NULL), ready);
+}
+
+static BOOL w_read(request* r, HINTERNET q, LPVOID p, DWORD n, DWORD* got) {
+    if (!r->own) return WinHttpReadData(q, p, n, got);
+    ResetEvent(r->wake);
+    return win_wait(r, q, WinHttpReadData(q, p, n, NULL), got);
+}
+
+/* Whether the certificate of the connection the request is about to go over chains to one of its
+ * own, for a server's use, with nothing else wrong that Windows finds in the chain, such as a
+ * date. A request to http:// has none until it's redirected to https://. */
+static int win_trusted(request* r, HINTERNET q) {
+    PCCERT_CONTEXT cert = NULL;
+    DWORD size = sizeof cert;
+    if (!WinHttpQueryOption(q, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &size) || !cert) return !r->https;
+    char server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+    LPSTR usage = server_auth;
+    CERT_CHAIN_PARA para;
+    memset(&para, 0, sizeof para);
+    para.cbSize = sizeof para;
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    para.RequestedUsage.Usage.cUsageIdentifier = 1;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    int ok = c32.get_chain(r->engine, cert, NULL, cert->hCertStore, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA,
+                                     NULL, &chain) &&
+             chain->TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
+    if (chain) c32.free_chain(chain);
+    c32.free_cert(cert);
+    return ok;
+}
+
+/* WinHTTP's calls for a request with `trust`, on a thread of WinHTTP's. SENDING_REQUEST comes as
+ * it's about to be sent, its connection made, TLS and all, and again each time it's sent, for a
+ * redirect too: unless the server's certificate is trusted, it closes the request, so nothing is
+ * sent, and the call sending it fails. The others say a call on it finished, and HANDLE_CLOSING,
+ * the last, that WinHTTP is done with it. */
+static void CALLBACK trust_check(HINTERNET q, DWORD_PTR context, DWORD status, LPVOID info, DWORD info_len) {
+    /* Never 0: the context is set before the callback is. */
+    request* r = (request*)context;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+        if (win_trusted(r, q)) return;
+        r->untrusted = 1;
+        win_shut(r, q);
+        return;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        /* The last use of `r` here: once it's set, `attempt` may go on and the request be freed. */
+        SetEvent(r->gone);
+        return;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        r->async_ok = FALSE, r->async_err = ((WINHTTP_ASYNC_RESULT*)info)->dwError, r->async_n = 0;
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+    case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = *(DWORD*)info;
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = info_len;
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        r->async_ok = TRUE, r->async_err = 0, r->async_n = 0;
+        break;
+    default:
+        return;
+    }
+    SetEvent(r->wake);
+}
+
 /* One try at the request, from `t0`, its start, requiring HTTP/2 if `require_h2`. Gives 1 if the
  * server doesn't take HTTP/2 and the request may have HTTP/1.1, to be made again. If `*opener`,
  * this request is opening the connection to that host, and says so once it's answered. */
@@ -1003,20 +1295,40 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
     HINTERNET c = NULL, q = NULL;
     DWORD e = 0;
     int again = 0;
-    c = WinHttpConnect(session, host, (INTERNET_PORT)r->port, 0);
+    /* whether trust_check is on the handle, and whether the stream's program may close it, which
+     * it may unless the request has `trust` */
+    int watched = 0, handed = 0;
+    c = WinHttpConnect(r->own ? r->own : session, host, (INTERNET_PORT)r->port, 0);
     if (!c) goto failed;
     q = WinHttpOpenRequest(c, method, target, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                            r->https ? WINHTTP_FLAG_SECURE : 0);
     if (!q) goto failed;
+    if (r->trust) {
+        /* trust_check has the request by the handle's context, which WinHttpSendRequest sets
+         * again below. WinHTTP's own check still wants the name and the dates right, and
+         * trust_check wants the roots. A request to http:// may not take the flag, and then a
+         * redirect to https:// must pass the system's roots too, which is stricter, not looser. */
+        DWORD_PTR context = (DWORD_PTR)r;
+        DWORD off = WINHTTP_DISABLE_KEEP_ALIVE, flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        DWORD calls = WINHTTP_CALLBACK_STATUS_SENDING_REQUEST | WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES;
+        if (!WinHttpSetOption(q, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) goto failed;
+        ResetEvent(r->gone);
+        r->shut = 0;
+        if (WinHttpSetStatusCallback(q, trust_check, calls, 0) == WINHTTP_INVALID_STATUS_CALLBACK) goto failed;
+        watched = 1;
+        if (!WinHttpSetOption(q, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off)) goto failed;
+        if (!WinHttpSetOption(q, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof flags) && r->https) goto failed;
+    }
     /* WinHTTP gives an empty POST or PUT its Content-Length 0, and the others none. */
     if (r->with_body && !r->body_len && strcmp(r->method, "POST") != 0 && strcmp(r->method, "PUT") != 0) {
         WinHttpAddRequestHeaders(q, L"Content-Length: 0", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
     }
     if (r->stream) {
-        /* Closing the handle from the program's thread ends a call on it that's waiting here. */
+        /* Closing the handle from the program's thread ends a call on it that's waiting here. With
+         * `trust`, the program sets `stop` instead, and the handle is closed here (see win_wait). */
         stream_lock(r);
         int closed = __atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE);
-        if (!closed) r->live = q;
+        if (!closed && !r->own) r->live = q, handed = 1;
         stream_unlock(r);
         if (closed) goto done;
         /* Its connection isn't kept, so closing the stream closes it, rather than WinHTTP keeping
@@ -1072,8 +1384,8 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         /* The head's lines are the handle's from the first send, so a second sends none again. */
         int lines = head[0] && sends == 0;
         int body = !upload || sends == 0 || win_keeps_body(q);
-        if (!WinHttpSendRequest(q, lines ? head : WINHTTP_NO_ADDITIONAL_HEADERS, lines ? (DWORD)-1L : 0,
-                                upload ? WINHTTP_NO_REQUEST_DATA : r->body, upload ? 0 : (DWORD)r->body_len, body ? total : 0, 0)) {
+        if (!w_send(r, q, lines ? head : WINHTTP_NO_ADDITIONAL_HEADERS, lines ? (DWORD)-1L : 0, upload ? WINHTTP_NO_REQUEST_DATA : r->body,
+                    upload ? 0 : (DWORD)r->body_len, body ? total : 0)) {
             goto failed;
         }
         r->connected = 1;
@@ -1088,7 +1400,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         ms = read_left(r, deadline);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
         WinHttpSetOption(q, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
-        if (WinHttpReceiveResponse(q, NULL)) break;
+        if (w_receive(r, q)) break;
         /* WinHTTP doesn't hold a body written in parts, so a redirect that keeps it (307, 308) is
          * ERROR_WINHTTP_RESEND_REQUEST: the request goes again, to where the redirect points, the
          * file read from its start. One that makes it a GET (301, 302 or 303) sends no body. */
@@ -1177,19 +1489,23 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
              * and that much is read, so a small part of an event stream is given as it comes
              * rather than once more has come after it. 0 is the end. */
             DWORD ready = 0, got = 0;
-            if (!WinHttpQueryDataAvailable(q, &ready)) {
+            if (!w_available(r, q, &ready)) {
                 if (__atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE)) break;
                 goto failed;
             }
             if (ready == 0) break;
-            if (!WinHttpReadData(q, chunk, ready < sizeof chunk ? ready : (DWORD)sizeof chunk, &got)) {
+            if (!w_read(r, q, chunk, ready < sizeof chunk ? ready : (DWORD)sizeof chunk, &got)) {
                 if (__atomic_load_n(&r->cancel, __ATOMIC_ACQUIRE)) break;
                 goto failed;
             }
             if (got == 0) break;
             stream_add(r, chunk, got);
         }
-        win_times(r, q, t0);
+        /* Unless the handle is closed: by the program, as it closed the stream, or, with `trust`,
+         * here as it did. */
+        stream_lock(r);
+        if (r->own ? !__atomic_load_n(&r->shut, __ATOMIC_ACQUIRE) : r->live == q) win_times(r, q, t0);
+        stream_unlock(r);
         goto done;
     }
     for (;;) {
@@ -1203,7 +1519,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
             /* To the file, through a buffer that's used again (CLX-356). */
             char chunk[65536];
             DWORD got = 0;
-            if (!WinHttpReadData(q, chunk, (DWORD)sizeof chunk, &got)) goto failed;
+            if (!w_read(r, q, chunk, (DWORD)sizeof chunk, &got)) goto failed;
             if (got == 0) break;
             if ((r->error = body_take(r, chunk, got)) != 0) break;
             continue;
@@ -1212,7 +1528,7 @@ static int attempt(request* r, ULONGLONG deadline, LONGLONG t0, int require_h2, 
         if (want > 65536) want = 65536;
         if (!grow(&r->data, want)) cx_panic_capacity();
         DWORD got = 0;
-        if (!WinHttpReadData(q, r->data.p + r->data.len, (DWORD)want, &got)) goto failed;
+        if (!w_read(r, q, r->data.p + r->data.len, (DWORD)want, &got)) goto failed;
         if (got == 0) break;
         r->data.len += got;
         note_progress(r);
@@ -1232,7 +1548,18 @@ failed:
         if (r->error == E_TIMEOUT) r->error = timed_out(r);
     }
 done:
-    if (q && r->stream) {
+    if (r->untrusted) {
+        /* trust_check closed it, as the server's certificate isn't trusted, whatever the call
+         * that was sending it then said. */
+        q = NULL;
+        r->error = E_TLS, r->code = 0;
+    }
+    if (q && watched) {
+        /* Unless it was closed on `stop` already. */
+        win_shut(r, q);
+        q = NULL;
+    }
+    if (q && handed) {
         /* Unless the program closed it already. */
         stream_lock(r);
         if (r->live != q) q = NULL;
@@ -1240,6 +1567,9 @@ done:
         stream_unlock(r);
     }
     if (q) WinHttpCloseHandle(q);
+    /* Closed now, by whichever closed it, but WinHTTP may still call trust_check about it, with
+     * `r`, until HANDLE_CLOSING. */
+    if (watched) WaitForSingleObject(r->gone, INFINITE);
     if (c) WinHttpCloseHandle(c);
     free(host), free(target), free(head), free(method);
     return again;
@@ -1250,6 +1580,18 @@ static void run(request* r) {
     if (!session) {
         r->error = E_OS, r->code = (cx_i32)GetLastError();
         return;
+    }
+    if (r->trust) {
+        if (r->stream && !r->stop) {
+            r->error = E_OS;
+            return;
+        }
+        int e = win_trust_open(r);
+        if (e) {
+            win_trust_close(r);
+            r->error = e;
+            return;
+        }
     }
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
@@ -1266,6 +1608,7 @@ static void run(request* r) {
         attempt(r, deadline, t0.QuadPart, 0, &opener);
     }
     if (opener) host_release(opener, 0);
+    win_trust_close(r);
 }
 
 #elif defined(CX_IOS)
@@ -1276,7 +1619,8 @@ static void run(request* r) {
  * certificates as the system does, and keeps connections and speaks HTTP/2 over TLS by itself
  * (CLX-410). This part of the file is Objective-C, which the compiler builds it as for iOS, and
  * links Foundation itself, so an app needs nothing more. Every request is a data task on one
- * session, whose delegate, on a queue of its own, gathers the response and finishes the request
+ * session, or on one of its own for a request with `trust`, whose delegate, on a queue of its
+ * own, gathers the response and finishes the request
  * as the transfer threads do on Linux and macOS: `done_cond` says when one has.
  *
  * URLSession decides some things itself. It always sends Accept, Accept-Language and
@@ -1287,6 +1631,8 @@ static void run(request* r) {
  * URLSession read them, one line for each name. */
 
 __asm__(".linker_option \"-framework\", \"Foundation\"");
+/* For a request with `trust`: SecTrust, whose anchors are its certificates (CLX-707). */
+__asm__(".linker_option \"-framework\", \"Security\"");
 
 static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
@@ -1343,13 +1689,24 @@ static cx_u64 since(NSDate* start, NSDate* at) {
 @interface CxSessionDelegate : NSObject <NSURLSessionDataDelegate>
 @end
 
-/* Each running task's request, by the task's identifier, used only on the session's queue. */
+/* Each running task's request, by the task's address, used only on the session's queue. Not by
+ * its identifier, as a request with `trust` has a session of its own, whose identifiers start
+ * again (CLX-707). */
 static NSMutableDictionary* running_tasks;
 
+static NSValue* task_key(NSURLSessionTask* task) {
+    return [NSValue valueWithPointer:task];
+}
+
 static request* task_request(NSURLSessionTask* task) {
-    NSValue* v = running_tasks[@(task.taskIdentifier)];
+    NSValue* v = running_tasks[task_key(task)];
     return v ? (request*)v.pointerValue : NULL;
 }
+
+/* The session most requests go on, and the queue every session's delegate is called on. */
+static NSURLSession* http_session;
+static NSOperationQueue* http_queue;
+static cx_u32 session_state;
 
 /* Ends the request with `error`, which the task's completion then keeps. */
 static void task_fail(NSURLSessionTask* task, request* r, int error) {
@@ -1503,10 +1860,40 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
     }
 }
 
+/* A request with `trust` is on a session of its own (see `transfer`), where the server's
+ * certificate must chain to one of its certificates, and to no other root, with its name and
+ * dates right, as SecTrust checks them. Otherwise the request fails with Tls before anything is
+ * sent (CLX-707). URLSession asks for each connection's, a redirect's to another host included.
+ * Other challenges, and the shared session's, are URLSession's own to handle. */
+- (void)URLSession:(NSURLSession*)session
+                   task:(NSURLSessionTask*)task
+    didReceiveChallenge:(NSURLAuthenticationChallenge*)challenge
+      completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential*))done {
+    NSURLProtectionSpace* space = challenge.protectionSpace;
+    if (session == http_session || ![space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        done(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+        return;
+    }
+    request* r = task_request(task);
+    SecTrustRef trust = space.serverTrust;
+    /* Nothing is fetched, an intermediate or a revocation, as on the other systems, so the check
+     * doesn't wait on the network on the queue every request's calls share. */
+    if (r && r->anchors && trust && SecTrustSetAnchorCertificates(trust, (CFArrayRef)r->anchors) == errSecSuccess &&
+        SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess &&
+        SecTrustEvaluateWithError(trust, NULL)) {
+        done(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
+        return;
+    }
+    if (r) task_fail(task, r, E_TLS);
+    done(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+}
+
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
+    /* A request's own session has no more to do. */
+    if (session != http_session) [session finishTasksAndInvalidate];
     request* r = task_request(task);
     if (!r) return;
-    [running_tasks removeObjectForKey:@(task.taskIdentifier)];
+    [running_tasks removeObjectForKey:task_key(task)];
     if (r->error) {
         /* a limit or a rule of this file's, which cancelled it */
     } else if (error) {
@@ -1523,10 +1910,6 @@ static void task_fail(NSURLSessionTask* task, request* r, int error) {
 }
 
 @end
-
-static NSURLSession* http_session;
-static NSOperationQueue* http_queue;
-static cx_u32 session_state;
 
 static void session_open(void) {
     @autoreleasepool {
@@ -1585,13 +1968,38 @@ static int transfer(request* r) {
         /* A body from a file is an upload task's, which URLSession reads from the file as it sends
          * it, with its Content-Length (CLX-546). The task is a data task too, so the delegate
          * takes its response as any other's. */
+        NSURLSession* s = http_session;
+        if (r->trust) {
+            /* Its certificates, as SecTrust's anchors, and a session of its own, so no connection
+             * or TLS session is shared with a request that trusts other roots (CLX-707). */
+            CFMutableArrayRef anchors = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+            if (!anchors) cx_panic_capacity();
+            r->anchors = anchors;
+            for (size_t at = 0; at + 3 <= r->trust_len;) {
+                size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
+                at += 3;
+                CFDataRef der = n <= r->trust_len - at ? CFDataCreate(NULL, r->trust + at, (CFIndex)n) : NULL;
+                SecCertificateRef cert = der ? SecCertificateCreateWithData(NULL, der) : NULL;
+                if (der) CFRelease(der);
+                if (!cert) {
+                    r->error = E_TLS;
+                    transfer_done(r);
+                    return 1;
+                }
+                CFArrayAppendValue(anchors, cert);
+                CFRelease(cert);
+                at += n;
+            }
+            s = [NSURLSession sessionWithConfiguration:http_session.configuration delegate:http_session.delegate delegateQueue:http_queue];
+            r->session = [s retain];
+        }
         NSURLSessionDataTask* task =
-            r->from_path ? [http_session uploadTaskWithRequest:q fromFile:[NSURL fileURLWithPath:[NSString stringWithUTF8String:r->from_path]]]
-                         : [http_session dataTaskWithRequest:q];
+            r->from_path ? [s uploadTaskWithRequest:q fromFile:[NSURL fileURLWithPath:[NSString stringWithUTF8String:r->from_path]]]
+                         : [s dataTaskWithRequest:q];
         cx_u32 timeout_ms = r->timeout_ms;
         if (r->stream) r->task = [task retain];
         [http_queue addOperationWithBlock:^{
-            running_tasks[@(task.taskIdentifier)] = [NSValue valueWithPointer:r];
+            running_tasks[task_key(task)] = [NSValue valueWithPointer:r];
             [task resume];
         }];
         /* A stream's timeout is for its headers. */
@@ -1622,7 +2030,7 @@ enum {
     O_HTTP_VERSION = 84, O_NOSIGNAL = 99, O_TIMEOUT_MS = 155, O_CONNECTTIMEOUT_MS = 156, O_POSTREDIR = 161, O_PROTOCOLS = 181,
     O_REDIR_PROTOCOLS = 182, O_PIPEWAIT = 237, O_READDATA = 10009, O_READFUNCTION = 20012, O_SEEKFUNCTION = 20167,
     O_SEEKDATA = 10168, O_OPENSOCKETFUNCTION = 20163, O_OPENSOCKETDATA = 10164, O_FRESH_CONNECT = 74, O_FORBID_REUSE = 75,
-    O_POSTFIELDSIZE_LARGE = 30120, M_PIPELINING = 3,
+    O_POSTFIELDSIZE_LARGE = 30120, O_CAINFO = 10065, O_CAPATH = 10097, O_CAINFO_BLOB = 40309, M_PIPELINING = 3,
     I_RESPONSE_CODE = 0x200002, I_NUM_CONNECTS = 0x200000 + 26, I_PRIVATE = 0x100000 + 21,
     I_PRETRANSFER_T = 0x600000 + 53, I_PRETRANSFER = 0x300000 + 6, I_SIZE_UPLOAD_T = 0x600000 + 7,
     /* In microseconds, from libcurl 7.61; before, in seconds, as doubles. */
@@ -1686,6 +2094,16 @@ static struct {
 static int curl_loaded;
 static int curl_http2; /* whether it's built with HTTP/2, nghttp2 */
 static cx_u32 curl_state;
+/* struct curl_blob, for CURLOPT_CAINFO_BLOB, with CURL_BLOB_COPY: libcurl keeps its own copy. */
+typedef struct {
+    void* data;
+    size_t len;
+    unsigned flags;
+} curl_blob;
+enum { BLOB_COPY = 1 };
+/* Whether it takes CURLOPT_CAINFO_BLOB, as libcurl 7.77 and later do with OpenSSL, LibreSSL,
+ * Secure Transport and others, for a request with `trust` (CLX-707). */
+static int curl_blobs;
 
 static void curl_load(void) {
 #ifdef __APPLE__
@@ -1731,7 +2149,41 @@ static void curl_load(void) {
     if (curl.global_init(3) != 0) return;
     struct sigaction sa;
     if (sigaction(SIGPIPE, NULL, &sa) == 0 && sa.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
+    /* An older libcurl doesn't know the option, and one whose TLS library can't take certificates
+     * from memory says it isn't built in, so a request with `trust` there fails with E_UNAVAILABLE
+     * rather than being made with the system's roots. */
+    void* probe = curl.easy_init();
+    if (probe) {
+        /* Not empty, as libcurl 8 takes no empty blob. It's only read once a connection's made. */
+        curl_blob some = {(void*)"-", 1, BLOB_COPY};
+        curl_blobs = curl.easy_setopt(probe, O_CAINFO_BLOB, &some) == 0;
+        curl.easy_cleanup(probe);
+    }
     curl_loaded = 1;
+}
+
+static void ws_base64(const cx_u8* p, size_t n, char* out);
+
+/* The certificates of a request with `trust`, in DER each after its length in 3 bytes, as PEM
+ * blocks, which CURLOPT_CAINFO_BLOB takes as a CA file's (CLX-707). */
+static int trust_pem(const request* r, bytes* out) {
+    static const char begin[] = "-----BEGIN CERTIFICATE-----\n", end[] = "-----END CERTIFICATE-----\n";
+    for (size_t at = 0; at + 3 <= r->trust_len;) {
+        size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
+        at += 3;
+        if (n > r->trust_len - at) return 0;
+        if (!add(out, begin, sizeof begin - 1)) return 0;
+        for (size_t i = 0; i < n; i += 48) {
+            char line[66];
+            ws_base64(r->trust + at + i, n - i < 48 ? n - i : 48, line);
+            size_t k = strlen(line);
+            line[k] = '\n';
+            if (!add(out, line, k + 1)) return 0;
+        }
+        if (!add(out, end, sizeof end - 1)) return 0;
+        at += n;
+    }
+    return 1;
 }
 
 static int curl_error(int e) {
@@ -1987,6 +2439,28 @@ static void* curl_begin(request* r) {
         curl.easy_setopt(h, O_FRESH_CONNECT, 1L);
         curl.easy_setopt(h, O_FORBID_REUSE, 1L);
     }
+    if (r->trust) {
+        /* Its certificates, and no others: CURLOPT_CAINFO_BLOB is read in place of the CA file,
+         * which is cleared too, and a CA directory, which Debian's and Ubuntu's libcurl read
+         * beside it, is cleared. A TLS library that reads no CA directory, such as Secure
+         * Transport or Rustls, has libcurl refuse CURLOPT_CAPATH with CURLE_NOT_BUILT_IN, 4,
+         * whatever it's given, and has none to clear. libcurl keeps a connection, and a TLS
+         * session, for a request whose CA blob and paths are the same, so none is shared with a
+         * request that trusts others, redirects' connections included (CLX-707). */
+        bytes pem = {0};
+        int set = trust_pem(r, &pem);
+        curl_blob blob = {pem.p, pem.len, BLOB_COPY};
+        int path = set ? curl.easy_setopt(h, O_CAPATH, (const char*)NULL) : -1;
+        set = set && (path == 0 || path == 4) && curl.easy_setopt(h, O_CAINFO, (const char*)NULL) == 0 &&
+              curl.easy_setopt(h, O_CAINFO_BLOB, &blob) == 0;
+        free(pem.p);
+        if (!set) {
+            r->error = E_UNAVAILABLE;
+            curl.easy_cleanup(h);
+            curl.slist_free_all(list);
+            return NULL;
+        }
+    }
     curl.easy_setopt(h, O_PROTOCOLS, 3L);
     curl.easy_setopt(h, O_REDIR_PROTOCOLS, r->https ? 2L : 3L);
     /* With none to follow, a redirect is the response (CLX-512); one past the most fails with
@@ -2089,7 +2563,7 @@ static void curl_end(request* r, void* h, int e) {
 static void run(request* r) {
     void* h = curl_begin(r);
     if (!h) {
-        r->error = E_OS, r->code = ENOMEM;
+        if (!r->error) r->error = E_OS, r->code = ENOMEM;
         return;
     }
     r->easy = h;
@@ -2242,7 +2716,8 @@ static void* transfers(void* arg) {
             r->easy = curl_begin(r);
             int e = r->easy ? curl.multi_add_handle(p->multi, r->easy) : 0;
             if (!r->easy || e != 0) {
-                r->error = E_OS, r->code = r->easy ? e : ENOMEM;
+                /* unless curl_begin said what went wrong */
+                if (!r->error) r->error = E_OS, r->code = r->easy ? e : ENOMEM;
                 if (r->easy) curl.easy_cleanup(r->easy);
                 r->easy = NULL;
                 curl.slist_free_all(r->list);
@@ -3085,11 +3560,14 @@ static void* thread_main(void* p) {
  * `to_path`, the body goes to that file, and with `resume`, from where the file ends, asked for with
  * Range (CLX-356). With `public_only`, every connection it makes must be to a public address
  * (CLX-694): libcurl's are checked as their sockets open, a local socket's is never public, and
- * WinHTTP and URLSession, which can't check, fail it with E_UNAVAILABLE. */
+ * WinHTTP and URLSession, which can't check, fail it with E_UNAVAILABLE. With `trust`, the
+ * certificates std.http read from PEM, it trusts those in place of the system's (CLX-707); a
+ * client that can't fails it with E_UNAVAILABLE rather than trust the system's. A request over a
+ * local socket has no TLS for them. */
 static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, const cx_u8* to_path, cx_usize to_len, int resume,
-                    const cx_u8* from_path, cx_usize from_len, int public_only) {
+                    const cx_u8* from_path, cx_usize from_len, int public_only, const cx_u8* trust, cx_usize trust_len) {
     request* r = calloc(1, sizeof(request));
     if (!r) cx_panic_capacity();
     r->lh = -1;
@@ -3110,6 +3588,17 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     r->version = version <= V_HTTP2_ONLY ? (int)version : V_HTTP1;
     r->follow = follow;
     r->public_only = public_only;
+    if (trust_len) {
+        r->trust = malloc(trust_len);
+        if (!r->trust) cx_panic_capacity();
+        memcpy(r->trust, trust, trust_len);
+        r->trust_len = trust_len;
+#ifdef _WIN32
+        /* Made on the program's thread, which sets it as it closes the stream and frees it once
+         * the request's thread has ended. run fails the request if it couldn't be made. */
+        if (stream && !(r->stop = CreateEventW(NULL, TRUE, FALSE, NULL))) r->code = (cx_i32)GetLastError();
+#endif
+    }
     r->timeout_ms = timeout_ms;
     r->connect_ms = connect_ms;
     r->read_ms = read_ms;
@@ -3171,10 +3660,21 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
     else if (public_only) {
         r->error = E_UNAVAILABLE;
     }
+#ifdef _WIN32
+    /* WinHTTP shares an HTTP/2 connection between the requests to a host, so one with `trust` is
+     * made in HTTP/1.1, on a connection that isn't kept for another (see trust_check). */
+    else if (r->trust && r->version == V_HTTP2_ONLY) {
+        r->error = E_UNAVAILABLE;
+    } else if (r->trust) {
+        r->version = V_HTTP1;
+    }
+#endif
 #else
     else {
         once(&curl_state, curl_load);
         if (!curl_loaded || (r->version == V_HTTP2_ONLY && !curl_http2)) r->error = E_UNAVAILABLE;
+        /* A libcurl older than 7.77, or whose TLS library can't take certificates from memory. */
+        else if (r->trust && !curl_blobs) r->error = E_UNAVAILABLE;
     }
 #endif
     if (r->error) {
@@ -3207,26 +3707,26 @@ static cx_u64 begin(int stream, const cx_u8* method, cx_usize method_len, const 
 
 cx_u64 cx_http_start(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                      cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version,
-                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only) {
+                     cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only, const cx_u8* trust, cx_usize trust_len) {
     return begin(0, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, limit, version, follow, connect_ms,
-                 read_ms, NULL, 0, 0, NULL, 0, public_only != 0);
+                 read_ms, NULL, 0, 0, NULL, 0, public_only != 0, trust, trust_len);
 }
 
 /* Starts a GET whose body goes to the file at `path` as it comes, from where the file ends with
  * `resume` (CLX-356). */
 cx_u64 cx_http_download(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, const cx_u8* path, cx_usize path_len,
                         cx_u32 resume, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow, cx_u32 connect_ms, cx_u32 read_ms,
-                        cx_u32 public_only) {
+                        cx_u32 public_only, const cx_u8* trust, cx_usize trust_len) {
     return begin(0, (const cx_u8*)"GET", 3, url, url_len, head, head_len, NULL, 0, timeout_ms, (cx_usize)-1, version, follow, connect_ms,
-                 read_ms, path, path_len, resume != 0, NULL, 0, public_only != 0);
+                 read_ms, path, path_len, resume != 0, NULL, 0, public_only != 0, trust, trust_len);
 }
 
 /* Starts a request with `method` whose body is the file at `path`, read as it's sent (CLX-546). */
 cx_u64 cx_http_upload(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len,
                       const cx_u8* path, cx_usize path_len, cx_u32 timeout_ms, cx_usize limit, cx_u32 version, cx_u32 follow,
-                      cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only) {
+                      cx_u32 connect_ms, cx_u32 read_ms, cx_u32 public_only, const cx_u8* trust, cx_usize trust_len) {
     return begin(0, method, method_len, url, url_len, head, head_len, NULL, 0, timeout_ms, limit, version, follow, connect_ms, read_ms,
-                 NULL, 0, 0, path, path_len, public_only != 0);
+                 NULL, 0, 0, path, path_len, public_only != 0, trust, trust_len);
 }
 
 /* --- streams (CLX-459) --------------------------------------------------------------------- */
@@ -3235,9 +3735,9 @@ cx_u64 cx_http_upload(const cx_u8* method, cx_usize method_len, const cx_u8* url
  * no limit on its body, and `timeout_ms` for its headers alone. */
 cx_u64 cx_http_open(const cx_u8* method, cx_usize method_len, const cx_u8* url, cx_usize url_len, const cx_u8* head,
                     cx_usize head_len, const cx_u8* body, cx_usize body_len, cx_u32 timeout_ms, cx_u32 version, cx_u32 follow,
-                    cx_u32 connect_ms) {
+                    cx_u32 connect_ms, const cx_u8* trust, cx_usize trust_len) {
     return begin(1, method, method_len, url, url_len, head, head_len, body, body_len, timeout_ms, (cx_usize)-1, version, follow,
-                 connect_ms, 0, NULL, 0, 0, NULL, 0, 0);
+                 connect_ms, 0, NULL, 0, 0, NULL, 0, 0, trust, trust_len);
 }
 
 /* Waits for the stream's headers, and gives 0 once they've come, or what went wrong if it
@@ -3330,8 +3830,10 @@ void cx_http_stream_close(cx_u64 h) {
     r->live = NULL;
     stream_signal(r);
     stream_unlock(r);
-    /* Ends a WinHttpReadData, or any call on it, that its thread is waiting in. */
+    /* Ends a WinHttpReadData, or any call on it, that its thread is waiting in. With `trust`, its
+     * thread closes the handle itself, on `stop`. */
     if (q) WinHttpCloseHandle(q);
+    if (r->stop) SetEvent(r->stop);
     if (r->started) {
         WaitForSingleObject(r->thread, INFINITE);
         CloseHandle(r->thread);
