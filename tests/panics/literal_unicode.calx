@@ -1,0 +1,4 @@
+// Unicode in a literal panic message stays intact.
+fn main() {
+    panic("héllo 😀")    // panic: héllo 😀
+}

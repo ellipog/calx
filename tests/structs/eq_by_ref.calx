@@ -1,0 +1,159 @@
+// Equality glue compares aggregates by reference and evaluates rvalues once in order.
+struct Large {
+    first: i64
+    second: i64
+    third: i64
+}
+
+struct Key {
+    first: i64
+    second: i64
+    third: i64
+}
+
+enum Tree {
+    Leaf(Large)
+    Branch(List<Tree>)
+    Index(Map<i32, Tree>)
+}
+
+struct Tracked {
+    id: i32
+    count: *i32
+}
+
+impl Equal for Tracked {
+    fn eq(self, other: Self) -> bool {
+        unsafe {
+            let n = self.count.read()
+            self.count.write(n + 1)
+            println("eq {n} {self.id} {other.id}")
+        }
+        return self.id == other.id
+    }
+}
+
+impl Hash for Key {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.first)
+        h.add(self.second)
+        h.add(self.third)
+    }
+}
+
+impl JavaHash for Key {
+    fn java_hash(self) -> i32 {
+        return i32.wrap(self.first + self.second * 31 + self.third * 961)
+    }
+}
+
+fn large(n: i64) -> Large {
+    return Large { first: n, second: n + 1, third: n + 2 }
+}
+
+fn key(n: i64) -> Key {
+    return Key { first: n, second: n + 1, third: n + 2 }
+}
+
+fn tree(n: i64) -> Tree {
+    var children = List<Tree>()
+    children.push(Tree.Leaf(large(n + 1)))
+    var nodes = Map<i32, Tree>()
+    nodes.insert(1, Tree.Branch(children))
+    return Tree.Index(nodes)
+}
+
+fn make(n: i64) -> Large {
+    println("make {n}")
+    return large(n)
+}
+
+fn main() {
+    let a = large(1)
+    let b = large(1)
+    println("{a == b} {a != large(2)}")    // out: true true
+
+    println("{tree(10) == tree(10)} {tree(10) != tree(11)}")    // out: true true
+
+    let array_a = [large(1), large(2)]
+    let array_b = [large(1), large(2)]
+    println("{array_a == array_b} {array_a != [large(1), large(3)]}")    // out: true true
+
+    let list_a: List<Large> = [large(1), large(2)]
+    let list_b: List<Large> = [large(1), large(2)]
+    println("{list_a == list_b} {list_a.contains(large(2))}")    // out: true true
+
+    var deque_a = Deque<Large>()
+    var deque_b = Deque<Large>()
+    deque_a.push_last(large(1))
+    deque_a.push_last(large(2))
+    deque_b.push_last(large(1))
+    deque_b.push_last(large(2))
+    println("{deque_a == deque_b}")    // out: true
+
+    let maybe_a: Large? = some(large(4))
+    let maybe_b: Large? = some(large(4))
+    let no_large: Large? = none
+    println("{maybe_a == maybe_b} {maybe_a != no_large}")    // out: true true
+
+    var map_a = Map<Key, Large>()
+    var map_b = Map<Key, Large>()
+    var map_different = Map<Key, Large>()
+    map_a.insert(key(1), large(10))
+    map_b.insert(key(1), large(10))
+    map_different.insert(key(1), large(11))
+    println("{map_a == map_b} {map_a != map_different}")    // out: true true
+
+    var java_map_a = JavaHashMap<Key, Large>()
+    var java_map_b = JavaHashMap<Key, Large>()
+    var java_map_different = JavaHashMap<Key, Large>()
+    java_map_a.insert(key(2), large(20))
+    java_map_b.insert(key(2), large(20))
+    java_map_different.insert(key(2), large(21))
+    println("{java_map_a == java_map_b} {java_map_a != java_map_different}")    // out: true true
+
+    var set_a = Set<Key>()
+    var set_b = Set<Key>()
+    var set_different = Set<Key>()
+    set_a.insert(key(3))
+    set_b.insert(key(3))
+    set_different.insert(key(5))
+    println("{set_a == set_b} {set_a != set_different}")    // out: true true
+
+    var java_set_a = JavaHashSet<Key>()
+    var java_set_b = JavaHashSet<Key>()
+    var java_set_different = JavaHashSet<Key>()
+    java_set_a.insert(key(4))
+    java_set_b.insert(key(4))
+    java_set_different.insert(key(6))
+    println("{java_set_a == java_set_b} {java_set_a != java_set_different}")    // out: true true
+
+    var sorted_a = SortedMap<i32, Large>()
+    var sorted_b = SortedMap<i32, Large>()
+    var sorted_different = SortedMap<i32, Large>()
+    sorted_a.insert(1, large(30))
+    sorted_b.insert(1, large(30))
+    sorted_different.insert(1, large(31))
+    println("{sorted_a == sorted_b} {sorted_a != sorted_different}")    // out: true true
+
+    unsafe {
+        let count = Box(0).into_ptr()
+        let direct_a = Tracked { id: 1, count: count }
+        let direct_b = Tracked { id: 1, count: count }
+        println("{direct_a == direct_b}")    // out: eq 0 1 1
+        // out: true
+
+        let tracked_a: List<Tracked> = [Tracked { id: 2, count: count }, Tracked { id: 3, count: count }]
+        let tracked_b: List<Tracked> = [Tracked { id: 2, count: count }, Tracked { id: 3, count: count }]
+        println("{tracked_a == tracked_b}")    // out: eq 1 2 2
+        // out: eq 2 3 3
+        // out: true
+        let calls = count.read()
+        println("calls {calls}")    // out: calls 3
+        let _counter = count.to_box()
+    }
+
+    println("{make(7) == make(7)}")    // out: make 7
+    // out: make 7
+    // out: true
+}

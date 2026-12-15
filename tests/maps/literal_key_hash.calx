@@ -1,0 +1,274 @@
+// Literal and runtime-built strings have the same Java and table hashes.
+const KEYS: [str; 28] = [
+    "", "a", "hello", "abcdefgh", "abcdefghi", "abcdefghijklmnop", "abcdefghijklmnopq",
+    "ø", "日本", "😀", "Aa", "BB",
+    "øbcdefghijklmnop", "aøcdefghijklmnop", "abødefghijklmnop", "abcøefghijklmnop",
+    "abcdøfghijklmnop", "abcdeøghijklmnop", "abcdeføhijklmnop", "abcdefgøijklmnop",
+    "abcdefghøjklmnop", "abcdefghiøklmnop", "abcdefghijølmnop", "abcdefghijkømnop",
+    "abcdefghijklømnop", "abcdefghijklmøop", "abcdefghijklmnøp", "abcdefghijklmnoø",
+]
+
+const HELLO: str = "hello"
+
+fn built(s: str) -> String {
+    var out = String()
+    for c in s.runes() {
+        out.push(c)
+    }
+    return out
+}
+
+fn insert_literals(
+    java_map: mut JavaHashMap<String, i32>,
+    java_set: mut JavaHashSet<String>,
+    map: mut Map<String, i32>,
+    set: mut Set<String>,
+) {
+    java_map.insert("", 0)
+    java_map.insert("a", 1)
+    java_map.insert("hello", 2)
+    java_map.insert("abcdefgh", 3)
+    java_map.insert("abcdefghi", 4)
+    java_map.insert("abcdefghijklmnop", 5)
+    java_map.insert("abcdefghijklmnopq", 6)
+    java_map.insert("ø", 7)
+    java_map.insert("日本", 8)
+    java_map.insert("😀", 9)
+    java_map.insert("Aa", 10)
+    java_map.insert("BB", 11)
+    java_map.insert("øbcdefghijklmnop", 12)
+    java_map.insert("aøcdefghijklmnop", 13)
+    java_map.insert("abødefghijklmnop", 14)
+    java_map.insert("abcøefghijklmnop", 15)
+    java_map.insert("abcdøfghijklmnop", 16)
+    java_map.insert("abcdeøghijklmnop", 17)
+    java_map.insert("abcdeføhijklmnop", 18)
+    java_map.insert("abcdefgøijklmnop", 19)
+    java_map.insert("abcdefghøjklmnop", 20)
+    java_map.insert("abcdefghiøklmnop", 21)
+    java_map.insert("abcdefghijølmnop", 22)
+    java_map.insert("abcdefghijkømnop", 23)
+    java_map.insert("abcdefghijklømnop", 24)
+    java_map.insert("abcdefghijklmøop", 25)
+    java_map.insert("abcdefghijklmnøp", 26)
+    java_map.insert("abcdefghijklmnoø", 27)
+    java_set.insert("")
+    java_set.insert("a")
+    java_set.insert("hello")
+    java_set.insert("abcdefgh")
+    java_set.insert("abcdefghi")
+    java_set.insert("abcdefghijklmnop")
+    java_set.insert("abcdefghijklmnopq")
+    java_set.insert("ø")
+    java_set.insert("日本")
+    java_set.insert("😀")
+    java_set.insert("Aa")
+    java_set.insert("BB")
+    java_set.insert("øbcdefghijklmnop")
+    java_set.insert("aøcdefghijklmnop")
+    java_set.insert("abødefghijklmnop")
+    java_set.insert("abcøefghijklmnop")
+    java_set.insert("abcdøfghijklmnop")
+    java_set.insert("abcdeøghijklmnop")
+    java_set.insert("abcdeføhijklmnop")
+    java_set.insert("abcdefgøijklmnop")
+    java_set.insert("abcdefghøjklmnop")
+    java_set.insert("abcdefghiøklmnop")
+    java_set.insert("abcdefghijølmnop")
+    java_set.insert("abcdefghijkømnop")
+    java_set.insert("abcdefghijklømnop")
+    java_set.insert("abcdefghijklmøop")
+    java_set.insert("abcdefghijklmnøp")
+    java_set.insert("abcdefghijklmnoø")
+    map.insert("", 0)
+    map.insert("a", 1)
+    map.insert("hello", 2)
+    map.insert("abcdefgh", 3)
+    map.insert("abcdefghi", 4)
+    map.insert("abcdefghijklmnop", 5)
+    map.insert("abcdefghijklmnopq", 6)
+    map.insert("ø", 7)
+    map.insert("日本", 8)
+    map.insert("😀", 9)
+    map.insert("Aa", 10)
+    map.insert("BB", 11)
+    map.insert("øbcdefghijklmnop", 12)
+    map.insert("aøcdefghijklmnop", 13)
+    map.insert("abødefghijklmnop", 14)
+    map.insert("abcøefghijklmnop", 15)
+    map.insert("abcdøfghijklmnop", 16)
+    map.insert("abcdeøghijklmnop", 17)
+    map.insert("abcdeføhijklmnop", 18)
+    map.insert("abcdefgøijklmnop", 19)
+    map.insert("abcdefghøjklmnop", 20)
+    map.insert("abcdefghiøklmnop", 21)
+    map.insert("abcdefghijølmnop", 22)
+    map.insert("abcdefghijkømnop", 23)
+    map.insert("abcdefghijklømnop", 24)
+    map.insert("abcdefghijklmøop", 25)
+    map.insert("abcdefghijklmnøp", 26)
+    map.insert("abcdefghijklmnoø", 27)
+    set.insert("")
+    set.insert("a")
+    set.insert("hello")
+    set.insert("abcdefgh")
+    set.insert("abcdefghi")
+    set.insert("abcdefghijklmnop")
+    set.insert("abcdefghijklmnopq")
+    set.insert("ø")
+    set.insert("日本")
+    set.insert("😀")
+    set.insert("Aa")
+    set.insert("BB")
+    set.insert("øbcdefghijklmnop")
+    set.insert("aøcdefghijklmnop")
+    set.insert("abødefghijklmnop")
+    set.insert("abcøefghijklmnop")
+    set.insert("abcdøfghijklmnop")
+    set.insert("abcdeøghijklmnop")
+    set.insert("abcdeføhijklmnop")
+    set.insert("abcdefgøijklmnop")
+    set.insert("abcdefghøjklmnop")
+    set.insert("abcdefghiøklmnop")
+    set.insert("abcdefghijølmnop")
+    set.insert("abcdefghijkømnop")
+    set.insert("abcdefghijklømnop")
+    set.insert("abcdefghijklmøop")
+    set.insert("abcdefghijklmnøp")
+    set.insert("abcdefghijklmnoø")
+}
+
+fn check_literals(
+    java_map: JavaHashMap<String, i32>,
+    java_set: JavaHashSet<String>,
+    map: Map<String, i32>,
+    set: Set<String>,
+) -> bool {
+    var checks = true
+    checks = checks and java_map.get("") == some(0) and java_set.contains("") and map.get("") == some(0) and set.contains("")
+    checks = checks and java_map.get("a") == some(1) and java_set.contains("a") and map.get("a") == some(1) and set.contains("a")
+    checks = checks and java_map.get("hello") == some(2) and java_set.contains("hello") and map.get("hello") == some(2) and set.contains("hello")
+    checks = checks and java_map.get("abcdefgh") == some(3) and java_set.contains("abcdefgh") and map.get("abcdefgh") == some(3) and set.contains("abcdefgh")
+    checks = checks and java_map.get("abcdefghi") == some(4) and java_set.contains("abcdefghi") and map.get("abcdefghi") == some(4) and set.contains("abcdefghi")
+    checks = checks and java_map.get("abcdefghijklmnop") == some(5) and java_set.contains("abcdefghijklmnop") and map.get("abcdefghijklmnop") == some(5) and set.contains("abcdefghijklmnop")
+    checks = checks and java_map.get("abcdefghijklmnopq") == some(6) and java_set.contains("abcdefghijklmnopq") and map.get("abcdefghijklmnopq") == some(6) and set.contains("abcdefghijklmnopq")
+    checks = checks and java_map.get("ø") == some(7) and java_set.contains("ø") and map.get("ø") == some(7) and set.contains("ø")
+    checks = checks and java_map.get("日本") == some(8) and java_set.contains("日本") and map.get("日本") == some(8) and set.contains("日本")
+    checks = checks and java_map.get("😀") == some(9) and java_set.contains("😀") and map.get("😀") == some(9) and set.contains("😀")
+    checks = checks and java_map.get("Aa") == some(10) and java_set.contains("Aa") and map.get("Aa") == some(10) and set.contains("Aa")
+    checks = checks and java_map.get("BB") == some(11) and java_set.contains("BB") and map.get("BB") == some(11) and set.contains("BB")
+    checks = checks and java_map.get("øbcdefghijklmnop") == some(12) and java_set.contains("øbcdefghijklmnop") and map.get("øbcdefghijklmnop") == some(12) and set.contains("øbcdefghijklmnop")
+    checks = checks and java_map.get("aøcdefghijklmnop") == some(13) and java_set.contains("aøcdefghijklmnop") and map.get("aøcdefghijklmnop") == some(13) and set.contains("aøcdefghijklmnop")
+    checks = checks and java_map.get("abødefghijklmnop") == some(14) and java_set.contains("abødefghijklmnop") and map.get("abødefghijklmnop") == some(14) and set.contains("abødefghijklmnop")
+    checks = checks and java_map.get("abcøefghijklmnop") == some(15) and java_set.contains("abcøefghijklmnop") and map.get("abcøefghijklmnop") == some(15) and set.contains("abcøefghijklmnop")
+    checks = checks and java_map.get("abcdøfghijklmnop") == some(16) and java_set.contains("abcdøfghijklmnop") and map.get("abcdøfghijklmnop") == some(16) and set.contains("abcdøfghijklmnop")
+    checks = checks and java_map.get("abcdeøghijklmnop") == some(17) and java_set.contains("abcdeøghijklmnop") and map.get("abcdeøghijklmnop") == some(17) and set.contains("abcdeøghijklmnop")
+    checks = checks and java_map.get("abcdeføhijklmnop") == some(18) and java_set.contains("abcdeføhijklmnop") and map.get("abcdeføhijklmnop") == some(18) and set.contains("abcdeføhijklmnop")
+    checks = checks and java_map.get("abcdefgøijklmnop") == some(19) and java_set.contains("abcdefgøijklmnop") and map.get("abcdefgøijklmnop") == some(19) and set.contains("abcdefgøijklmnop")
+    checks = checks and java_map.get("abcdefghøjklmnop") == some(20) and java_set.contains("abcdefghøjklmnop") and map.get("abcdefghøjklmnop") == some(20) and set.contains("abcdefghøjklmnop")
+    checks = checks and java_map.get("abcdefghiøklmnop") == some(21) and java_set.contains("abcdefghiøklmnop") and map.get("abcdefghiøklmnop") == some(21) and set.contains("abcdefghiøklmnop")
+    checks = checks and java_map.get("abcdefghijølmnop") == some(22) and java_set.contains("abcdefghijølmnop") and map.get("abcdefghijølmnop") == some(22) and set.contains("abcdefghijølmnop")
+    checks = checks and java_map.get("abcdefghijkømnop") == some(23) and java_set.contains("abcdefghijkømnop") and map.get("abcdefghijkømnop") == some(23) and set.contains("abcdefghijkømnop")
+    checks = checks and java_map.get("abcdefghijklømnop") == some(24) and java_set.contains("abcdefghijklømnop") and map.get("abcdefghijklømnop") == some(24) and set.contains("abcdefghijklømnop")
+    checks = checks and java_map.get("abcdefghijklmøop") == some(25) and java_set.contains("abcdefghijklmøop") and map.get("abcdefghijklmøop") == some(25) and set.contains("abcdefghijklmøop")
+    checks = checks and java_map.get("abcdefghijklmnøp") == some(26) and java_set.contains("abcdefghijklmnøp") and map.get("abcdefghijklmnøp") == some(26) and set.contains("abcdefghijklmnøp")
+    checks = checks and java_map.get("abcdefghijklmnoø") == some(27) and java_set.contains("abcdefghijklmnoø") and map.get("abcdefghijklmnoø") == some(27) and set.contains("abcdefghijklmnoø")
+    return checks
+}
+
+fn main() {
+    var java_map = JavaHashMap<String, i32>()
+    var java_literals = JavaHashMap<String, i32>()
+    var java_set = JavaHashSet<String>()
+    var java_set_literals = JavaHashSet<String>()
+    var map = Map<String, i32>()
+    var map_literals = Map<String, i32>()
+    var set = Set<String>()
+    var set_literals = Set<String>()
+    var value = 0
+    for key in KEYS {
+        let runtime = built(key)
+        java_map.insert(runtime.copy(), value)
+        java_set.insert(runtime.copy())
+        map.insert(runtime.copy(), value)
+        set.insert(runtime.copy())
+        value += 1
+    }
+    insert_literals(mut java_literals, mut java_set_literals, mut map_literals, mut set_literals)
+
+    println("{check_literals(java_map, java_set, map, set)}")
+
+    var inverse_ok = true
+    value = 0
+    for key in KEYS {
+        let runtime = built(key)
+        inverse_ok = inverse_ok and java_literals.get(runtime) == some(value) and java_set_literals.contains(runtime) and map_literals.get(runtime) == some(value) and set_literals.contains(runtime)
+        value += 1
+    }
+    println("{inverse_ok}")
+
+    println("{("".java_hash())} {built("").java_hash()}")
+    println("{("a".java_hash())} {built("a").java_hash()}")
+    println("{("hello".java_hash())} {built("hello").java_hash()}")
+    println("{("abcdefgh".java_hash())} {built("abcdefgh").java_hash()}")
+    println("{("abcdefghi".java_hash())} {built("abcdefghi").java_hash()}")
+    println("{("abcdefghijklmnop".java_hash())} {built("abcdefghijklmnop").java_hash()}")
+    println("{("abcdefghijklmnopq".java_hash())} {built("abcdefghijklmnopq").java_hash()}")
+    println("{("ø".java_hash())} {built("ø").java_hash()}")
+    println("{("日本".java_hash())} {built("日本").java_hash()}")
+    println("{("😀".java_hash())} {built("😀").java_hash()}")
+    println("{("Aa".java_hash())} {built("Aa").java_hash()}")
+    println("{("BB".java_hash())} {built("BB").java_hash()}")
+    println("{("øbcdefghijklmnop".java_hash())} {built("øbcdefghijklmnop").java_hash()}")
+    println("{("aøcdefghijklmnop".java_hash())} {built("aøcdefghijklmnop").java_hash()}")
+    println("{("abødefghijklmnop".java_hash())} {built("abødefghijklmnop").java_hash()}")
+    println("{("abcøefghijklmnop".java_hash())} {built("abcøefghijklmnop").java_hash()}")
+    println("{("abcdøfghijklmnop".java_hash())} {built("abcdøfghijklmnop").java_hash()}")
+    println("{("abcdeøghijklmnop".java_hash())} {built("abcdeøghijklmnop").java_hash()}")
+    println("{("abcdeføhijklmnop".java_hash())} {built("abcdeføhijklmnop").java_hash()}")
+    println("{("abcdefgøijklmnop".java_hash())} {built("abcdefgøijklmnop").java_hash()}")
+    println("{("abcdefghøjklmnop".java_hash())} {built("abcdefghøjklmnop").java_hash()}")
+    println("{("abcdefghiøklmnop".java_hash())} {built("abcdefghiøklmnop").java_hash()}")
+    println("{("abcdefghijølmnop".java_hash())} {built("abcdefghijølmnop").java_hash()}")
+    println("{("abcdefghijkømnop".java_hash())} {built("abcdefghijkømnop").java_hash()}")
+    println("{("abcdefghijklømnop".java_hash())} {built("abcdefghijklømnop").java_hash()}")
+    println("{("abcdefghijklmøop".java_hash())} {built("abcdefghijklmøop").java_hash()}")
+    println("{("abcdefghijklmnøp".java_hash())} {built("abcdefghijklmnøp").java_hash()}")
+    println("{("abcdefghijklmnoø".java_hash())} {built("abcdefghijklmnoø").java_hash()}")
+
+    var constant = JavaHashMap<String, i32>()
+    constant.insert(HELLO, 1)
+    println("{constant.get("hello")} {constant.get(built(HELLO))}")
+}
+
+// out: true
+// out: true
+// out: 0 0
+// out: 97 97
+// out: 99162322 99162322
+// out: 1259673732 1259673732
+// out: 395180133 395180133
+// out: -2093879032 -2093879032
+// out: -485740439 -485740439
+// out: 248 248
+// out: 835047 835047
+// out: 1772899 1772899
+// out: 2112 2112
+// out: 2112 2112
+// out: -1875128431 -1875128431
+// out: 700592926 700592926
+// out: -112702829 -112702829
+// out: 1727116188 1727116188
+// out: -298588523 -298588523
+// out: 1839194906 1839194906
+// out: -523566185 -523566185
+// out: -374316648 -374316648
+// out: -1980104295 -1980104295
+// out: -622407914 -622407914
+// out: 1942831259 1942831259
+// out: -1964586092 -1964586092
+// out: -357401804 -357401804
+// out: -2093746414 -2093746414
+// out: -2093874785 -2093874785
+// out: -2093878896 -2093878896
+// out: some(1) some(1)

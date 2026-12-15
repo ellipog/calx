@@ -282,7 +282,7 @@ static void* ph_alloc(cx_ph* h, cx_usize n) {
     return p;
 }
 
-static void ph_free(cx_ph* h, void* p, cx_usize n) {
+static __attribute__((noinline, cold)) void ph_free(cx_ph* h, void* p, cx_usize n) {
     cx_usize span = ph_span(n);
     __atomic_store_n(&h->live, h->live - span, __ATOMIC_RELAXED);
     __atomic_store_n(&h->blocks, h->blocks - 1, __ATOMIC_RELAXED);
@@ -558,7 +558,7 @@ int cx_ph_mine(const void* p) {
 
 /* A block from the heap this thread's call runs in: one of its own, or in a plugin library, its
  * host's (CLX-623). */
-static inline void* ph_cur_alloc(cx_usize n) {
+static __attribute__((noinline, cold)) void* ph_cur_alloc(cx_usize n) {
 #ifdef CX_PLUGIN
     if (cx_ph_cur == CX_PH_HOST) return host_got(cx_host_alloc(n));
 #endif
@@ -1097,7 +1097,7 @@ static const cx_u32 kept[CLASSES] = {
     16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
 };
 
-static void share(heap* h, unsigned c) {
+static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
     shared_list* s = &shared[c];
     lock(&s->lock);
     if (!s->b) s->b = (batch*)os_alloc(BATCHES * sizeof(batch));
@@ -1553,7 +1553,7 @@ static void know(heap* h) {
 }
 
 /* This thread has no free block of class `c`: take a batch of the shared ones, or cut a new one. */
-static __attribute__((noinline)) void* refill(heap* h, unsigned c) {
+static __attribute__((noinline, cold)) void* refill(heap* h, unsigned c) {
     if (!h->known) know(h);
     shared_list* s = &shared[c];
     if (__atomic_load_n(&s->count, __ATOMIC_RELAXED)) {
@@ -1814,7 +1814,7 @@ static __attribute__((noinline)) void purge_now(void) { purge_cache(now_ms()); }
  * than three sizes up, a small block takes one a bigger block would have, which then comes from
  * the system. Out of line, as large_release is, so cx_alloc and cx_free stay small enough to go
  * inside the loops that call them: a big block costs far more than the call. */
-static __attribute__((noinline)) void* large_alloc(cx_usize n) {
+static __attribute__((noinline, cold)) void* large_alloc(cx_usize n) {
     cx_usize span = large_span(n);
     void* p = NULL;
     int purged = 0;
@@ -1834,7 +1834,7 @@ static __attribute__((noinline)) void* large_alloc(cx_usize n) {
     return p;
 }
 
-static __attribute__((noinline)) void large_release(void* p, cx_usize n) {
+static __attribute__((noinline, cold)) void large_release(void* p, cx_usize n) {
     (void)n;
     cx_u64 now = now_ms();
     lock(&large_lock);

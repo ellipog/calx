@@ -1,0 +1,8 @@
+// An assertion with a runtime false condition and literal message panics.
+fn fails() -> bool {
+    return 1 > 2
+}
+
+fn main() {
+    assert(fails(), "math broke")    // panic: assertion failed: math broke
+}

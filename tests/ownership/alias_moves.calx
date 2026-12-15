@@ -1,0 +1,162 @@
+@handle
+struct Item {
+    id: i32
+    text: String
+}
+
+impl Item {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn make_item(id: i32) -> Item {
+    return Item { id: id, text: "item {id}" }
+}
+
+fn let_chain() {
+    let a = make_item(1)
+    var b = a
+    b.id = 2
+    let c = b
+    println("chain {c.id} {c.text}")
+}
+
+fn own_parameter(value: own Item) {
+    let alias = value
+    println("param {alias.id}")
+}
+
+fn read_alias(f: Fn() -> i32) -> i32 {
+    return f()
+}
+
+fn drop_order() {
+    let first = make_item(3)
+    {
+        let second = make_item(4)
+        let alias = first
+        println("inner {alias.id} {second.id}")
+    }
+    println("after inner")
+}
+
+fn loop_alias() {
+    var i = 0
+    loop {
+        let source = make_item(10 + i)
+        let alias = source
+        if i == 0 {
+            println("continue {alias.id}")
+            i += 1
+            continue
+        }
+        println("break {alias.id}")
+        break
+    }
+}
+
+fn maybe_move(flag: bool) {
+    let source = make_item(5)
+    if flag {
+        let alias = source
+        println("maybe branch {alias.id}")
+    }
+    println("maybe end {flag}")
+}
+
+fn reassign_after_move() {
+    var source = make_item(6)
+    let alias = source
+    source = make_item(7)
+    println("reassigned {alias.id} {source.id}")
+}
+
+fn closure_alias() {
+    let source = make_item(8)
+    let alias = source
+    println("closure {read_alias(|| alias.id)}")
+}
+
+fn transfer<T>(value: own T) -> T {
+    let alias = value
+    return alias
+}
+
+enum Payload {
+    With(Item)
+    Empty
+}
+
+fn take_payload(value: own Payload) {
+    match value {
+        With(item) => println("payload {item.id}"),
+        Empty => println("payload empty"),
+    }
+}
+
+fn whole_match() {
+    let source = Payload.With(make_item(9))
+    match source {
+        other => take_payload(other),
+    }
+}
+
+fn make_view() -> String {
+    let base = String("view from a local string")
+    var view = String()
+    view = base[5..]
+    let moved = view
+    return moved
+}
+
+fn churn() {
+    var junk: List<String> = []
+    for i in 0..200 {
+        junk.push("##########{i}")
+    }
+}
+
+fn main() {
+    let_chain()
+    own_parameter(make_item(2))
+    drop_order()
+    loop_alias()
+    maybe_move(true)
+    maybe_move(false)
+    reassign_after_move()
+    closure_alias()
+    let generic = transfer(make_item(10))
+    println("generic {generic.id}")
+    whole_match()
+    let view = make_view()
+    churn()
+    println("view {view}")
+}
+// out: chain 2 item 1
+// out: drop 2
+// out: param 2
+// out: drop 2
+// out: inner 3 4
+// out: drop 3
+// out: drop 4
+// out: after inner
+// out: continue 10
+// out: drop 10
+// out: break 11
+// out: drop 11
+// out: maybe branch 5
+// out: drop 5
+// out: maybe end true
+// out: maybe end false
+// out: drop 5
+// out: reassigned 6 7
+// out: drop 6
+// out: drop 7
+// out: closure 8
+// out: drop 8
+// out: generic 10
+// out: payload 9
+// out: drop 9
+// out: view from a local string
+// out: drop 10

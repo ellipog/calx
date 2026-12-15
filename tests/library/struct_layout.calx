@@ -1,0 +1,95 @@
+// A library takes and returns a packed struct and a list of them.
+// lib: plugin.calx
+// file: main.calx
+import std.env.{args}
+import shapes.{Packed, Pair, Nested, Payload}
+
+fn main() {
+    let given = args()
+    let lib = unsafe { Library.open(given[0])! }
+    let transform = lib.find<fn(Packed) -> Packed>("transform")!
+    let transform_list = lib.find<fn(List<Packed>) -> List<Packed>>("transform_list")!
+    let value = Packed {
+        flag: false,
+        wide: 50,
+        id: 4,
+        byte: 5,
+        short: -6,
+        letter: 'A',
+        symbol: 'ø',
+        fraction: 1.5f32,
+        ratio: 2.5,
+        text: String("program"),
+        maybe: some(String("maybe")),
+        tuple: (7, String("tuple")),
+        array: [8, 9],
+        payload: Payload.Label(String("payload")),
+        nested: Nested { count: 10, text: String("nested") },
+        pair: Pair { first: 11, second: String("pair") },
+    }
+    let changed = transform(value.copy())
+    println("{changed.flag} {changed.wide} {changed.id} {changed.text} {changed.nested.text}")
+    let values: List<Packed> = [value.copy(), value.copy()]
+    let returned = transform_list(values)
+    println("{returned.len()} {returned[0].id} {returned[0].text} {returned[1].id} {returned[1].text}")
+}
+
+// file: shapes.calx
+pub struct Pair<A, B> {
+    pub first: A
+    pub second: B
+}
+
+pub struct Nested {
+    pub count: i32
+    pub text: String
+}
+
+pub enum Payload {
+    Empty
+    Label(String)
+    Number(i32, String)
+}
+
+pub struct Packed {
+    pub flag: bool
+    pub wide: i64
+    pub id: i32
+    pub byte: u8
+    pub short: i16
+    pub letter: char
+    pub symbol: rune
+    pub fraction: f32
+    pub ratio: f64
+    pub text: String
+    pub maybe: String?
+    pub tuple: (i16, String)
+    pub array: [u8; 2]
+    pub payload: Payload
+    pub nested: Nested
+    pub pair: Pair<i16, String>
+}
+
+// file: plugin.calx
+import shapes.{Packed}
+
+@export
+fn transform(value: Packed) -> Packed {
+    var changed = value.copy()
+    changed.id += 10
+    changed.text.push_str("-library")
+    changed.nested.text.push_str("-library")
+    return changed
+}
+
+@export
+fn transform_list(values: List<Packed>) -> List<Packed> {
+    var returned = List<Packed>()
+    for value in values {
+        returned.push(transform(value.copy()))
+    }
+    return returned
+}
+
+// out: false 50 14 program-library nested-library
+// out: 2 14 program-library 14 program-library

@@ -1,0 +1,4 @@
+// A newline in a literal panic message stays a newline.
+fn main() {
+    panic("line one\nline two")    // panic: line one
+}

@@ -1,0 +1,37 @@
+import std.panic.{Panic, isolate}
+
+enum PanicValue {
+    Has(Panic)
+    Empty
+}
+
+fn fail_here() {
+    panic("trace stays live")
+}
+
+fn caught() -> Panic {
+    return match isolate(|| fail_here()) {
+        err(p) => p,
+        ok => panic("expected panic"),
+    }
+}
+
+fn check_trace(trace: String) {
+    assert(trace.contains("fail_here"))
+    println("trace live")
+}
+
+fn main() {
+    match PanicValue.Has(caught()) {
+        Has(Panic { trace, .. }) => check_trace(trace),
+        Empty => println("unexpected empty"),
+    }
+
+    match some(caught()) {
+        some(Panic { trace, .. }) => check_trace(trace),
+        none => println("unexpected none"),
+    }
+}
+
+// out: trace live
+// out: trace live

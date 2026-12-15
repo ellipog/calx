@@ -1,0 +1,8 @@
+// An assertion with a runtime false condition uses its default text.
+fn fails() -> bool {
+    return false
+}
+
+fn main() {
+    assert(fails())    // panic: assertion failed
+}

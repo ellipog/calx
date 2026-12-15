@@ -1,0 +1,183 @@
+struct OwnedPayload {
+    name: String
+    values: List<i64>
+}
+
+enum SizedValue {
+    Wide([i64; 512])
+    Pair(i32, i32)
+    Number(i32)
+    Owned(OwnedPayload)
+    Empty
+}
+
+enum OuterValue {
+    Wide([i64; 512])
+    Inner(SizedValue)
+    Number(i32)
+    Empty
+}
+
+struct Store {
+    item: SizedValue
+    maybe: SizedValue?
+}
+
+@handle
+struct SizedGuard {
+    value: SizedValue
+}
+
+impl SizedGuard {
+    fn drop(mut self) {
+        println("drop sized guard")
+    }
+}
+
+@handle
+struct Ticket {
+    id: i32
+}
+
+impl Ticket {
+    fn drop(mut self) {
+        println("drop ticket {self.id}")
+    }
+}
+
+enum GuardedValue {
+    Wide([i64; 512])
+    Ticket(Ticket)
+    Empty
+}
+
+@handle
+struct GuardedStore {
+    value: GuardedValue
+}
+
+impl GuardedStore {
+    fn drop(mut self) {
+        println("drop guarded store")
+    }
+}
+
+fn owned(id: i32) -> SizedValue {
+    return SizedValue.Owned(OwnedPayload {
+        name: String("item"),
+        values: [i64(id), i64(id + 1)],
+    })
+}
+
+fn return_value(value: own SizedValue) -> SizedValue {
+    return value
+}
+
+fn unbox_value(value: own Box<SizedValue?>) -> SizedValue {
+    var boxed = value
+    return boxed.value.take() ?? panic("empty box")
+}
+
+fn match_outer(value: own OuterValue) {
+    match value {
+        Inner(inner) => println("match {inner}"),
+        Number(n) => println("outer number {n}"),
+        Wide(_) => println("outer wide"),
+        Empty => println("outer empty"),
+    }
+}
+
+fn guarded_move(value: own GuardedStore) {
+    let choice = value.value
+    match choice {
+        Ticket(ticket) => println("ticket {ticket.id}"),
+        Wide(_) => println("guarded wide"),
+        Empty => println("guarded empty"),
+    }
+}
+
+fn exact_zero_move(value: own SizedGuard) {
+    var target: SizedValue? = none
+    target = some(value.value)
+    println("exact zero {target}")
+}
+
+fn main() {
+    var wide = SizedValue.Wide([1; 512])
+    match mut wide {
+        Wide(values) => values[511] = 9,
+        _ => panic("expected wide"),
+    }
+    let returned = return_value(wide)
+    match returned {
+        Wide(values) => println("return {values[0]} {values[511]}"),
+        _ => panic("expected returned wide"),
+    }
+    // out: return 1 9
+
+    let first = owned(4)
+    let equal = owned(4)
+    println("equal {first == equal} display {first}")
+    // out: equal true display Owned(OwnedPayload { name: item, values: [4, 5] })
+    var keys = Map<SizedValue, i32>()
+    keys.insert(owned(7), 70)
+    println("key {keys.contains(owned(7))} {keys[owned(7)]}")
+    // out: key true 70
+
+    var store = Store {
+        item: SizedValue.Empty,
+        maybe: some(owned(10)),
+    }
+    store.item = owned(9)
+    let from_field = store.item
+    println("field {from_field}")
+    // out: field Owned(OwnedPayload { name: item, values: [9, 10] })
+    let assigned = owned(11)
+    store.item = assigned
+    println("assigned {store.item}")
+    // out: assigned Owned(OwnedPayload { name: item, values: [11, 12] })
+
+    let taken = store.maybe.take()
+    if let item = taken {
+        println("take {item}")
+        // out: take Owned(OwnedPayload { name: item, values: [10, 11] })
+        store.maybe = some(item)
+    }
+    println("put back {store.maybe}")
+    // out: put back some(Owned(OwnedPayload { name: item, values: [10, 11] }))
+
+    var items: List<SizedValue> = [owned(20), SizedValue.Number(21)]
+    let removed = items.remove(0)
+    items.push(removed)
+    let popped = items.pop()
+    if let item = popped {
+        println("list {item}")
+        // out: list Owned(OwnedPayload { name: item, values: [20, 21] })
+        items.push(item)
+    }
+    println("list left {items.len()}")
+    // out: list left 2
+
+    var boxed = Box(owned(30))
+    let replacement = owned(31)
+    boxed.value = replacement
+    unsafe {
+        let ptr = boxed.into_ptr()
+        var unboxed = ptr.to_box()
+        let last = owned(32)
+        unboxed.value = last
+        println("box {unboxed.value}")
+        // out: box Owned(OwnedPayload { name: item, values: [32, 33] })
+    }
+
+    println("unbox {unbox_value(Box(some(owned(33))))}")
+    // out: unbox Owned(OwnedPayload { name: item, values: [33, 34] })
+    match_outer(OuterValue.Inner(owned(40)))
+    // out: match Owned(OwnedPayload { name: item, values: [40, 41] })
+
+    exact_zero_move(SizedGuard { value: owned(50) })
+    // out: exact zero some(Owned(OwnedPayload { name: item, values: [50, 51] }))
+    guarded_move(GuardedStore { value: GuardedValue.Ticket(Ticket { id: 99 }) })
+    // out: ticket 99
+    // out: drop ticket 99
+}

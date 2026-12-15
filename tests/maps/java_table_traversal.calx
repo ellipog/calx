@@ -1,0 +1,154 @@
+// Copy, equality, iteration and drop visit Java table slots in every occupancy state.
+fn map_order(m: JavaHashMap<String, String>) -> String {
+    var out = String()
+    for (key, value) in m {
+        if not out.is_empty() {
+            out.push('|')
+        }
+        out.push_str("{key}:{value}")
+    }
+    return out
+}
+
+fn set_order(s: JavaHashSet<String>) -> String {
+    var out = String()
+    for key in s {
+        if not out.is_empty() {
+            out.push('|')
+        }
+        out.push_str(key)
+    }
+    return out
+}
+
+fn tree_map_order(m: JavaHashMap<String, String>) -> String {
+    var out = String()
+    for (_, value) in m {
+        if not out.is_empty() {
+            out.push('|')
+        }
+        out.push_str(value)
+    }
+    return out
+}
+
+fn tree_set_order(s: JavaHashSet<String>) -> String {
+    var out = String()
+    for key in s {
+        if not out.is_empty() {
+            out.push('|')
+        }
+        var code = String()
+        for i in 0..16 {
+            if key == collision(i) {
+                code = "c{i}"
+            }
+        }
+        if code.is_empty() {
+            code = key.copy()
+        }
+        out.push_str(code)
+    }
+    return out
+}
+
+fn collision(i: i32) -> String {
+    var key = String("tree:")
+    for j in 0..4 {
+        key.push_str(if ((i >> j) & 1) != 0 { "Aa" } else { "BB" })
+    }
+    return key
+}
+
+fn main() {
+    let empty_map = JavaHashMap<String, String>()
+    let empty_map_copy = empty_map.copy()
+    let empty_set = JavaHashSet<String>()
+    let empty_set_copy = empty_set.copy()
+    println("{empty_map == empty_map_copy} {empty_set == empty_set_copy} {map_order(empty_map.copy()).is_empty()} {set_order(empty_set.copy()).is_empty()}")
+
+    var map = JavaHashMap<String, String>()
+    var set = JavaHashSet<String>()
+    for key in ["oak", "dirt", "stone", "sand", "water", "grass", "lava", "gravel"] {
+        map.insert(String(key), String(key))
+        set.insert(String(key))
+    }
+    let inserted_map_copy = map.copy()
+    let inserted_set_copy = set.copy()
+    println("{inserted_map_copy == map} {map_order(map.copy())}")
+    println("{inserted_set_copy == set} {set_order(set.copy())}")
+
+    _ = map.remove("dirt")
+    _ = map.remove("water")
+    set.remove("dirt")
+    set.remove("water")
+    let hole_map_copy = map.copy()
+    let hole_set_copy = set.copy()
+    println("{hole_map_copy == map} {map_order(hole_map_copy.copy()) == map_order(map.copy())} {map_order(hole_map_copy.copy())}")
+    println("{hole_set_copy == set} {set_order(hole_set_copy.copy()) == set_order(set.copy())} {set_order(hole_set_copy.copy())}")
+
+    map.clear()
+    set.clear()
+    map.insert(String("reuse"), String("owned"))
+    set.insert(String("reuse"))
+    println("{map_order(map.copy())} {set_order(set.copy())}")
+
+    var first = JavaHashMap<String, String>()
+    var second = JavaHashMap<String, String>()
+    var first_set = JavaHashSet<String>()
+    var second_set = JavaHashSet<String>()
+    for key in ["one", "two", "three", "four", "five", "six"] {
+        first.insert(String(key), String(key))
+        first_set.insert(String(key))
+    }
+    for key in ["six", "five", "four", "three", "two", "one"] {
+        second.insert(String(key), String(key))
+        second_set.insert(String(key))
+    }
+    println("{first == second} {first_set == second_set}")
+
+    var tree = JavaHashMap<String, String>()
+    var tree_set = JavaHashSet<String>()
+    for i in 0..16 {
+        let key = collision(i)
+        tree.insert(key.copy(), "c{i}")
+        tree_set.insert(key)
+    }
+    for i in 0..48 {
+        let key = "u{i}"
+        tree.insert(key.copy(), "u{i}")
+        tree_set.insert(key)
+    }
+    let tree_copy = tree.copy()
+    let tree_set_copy = tree_set.copy()
+    println("{tree.len()} {tree_copy == tree} {tree_set.len()} {tree_set_copy == tree_set} {tree_map_order(tree.copy()) == tree_map_order(tree_copy)} {tree_set_order(tree_set.copy()) == tree_set_order(tree_set_copy)}")
+    println("{tree_map_order(tree.copy())}")
+    println("{tree_set_order(tree_set.copy())}")
+
+    for i in [1, 3, 5, 7] {
+        let key = collision(i)
+        _ = tree.remove(key)
+        tree_set.remove(key)
+    }
+    let tree_after_remove = tree.copy()
+    let set_after_remove = tree_set.copy()
+    let tree_after_copy = tree_after_remove.copy()
+    let set_after_copy = set_after_remove.copy()
+    println("{tree_after_copy == tree} {set_after_copy == tree_set} {tree.len()} {tree_set.len()} {tree_map_order(tree.copy()) == tree_map_order(tree_after_copy)} {tree_set_order(tree_set.copy()) == tree_set_order(set_after_copy)}")
+    println("{tree_map_order(tree_after_copy)}")
+    println("{tree_set_order(set_after_copy)}")
+}
+
+// out: true true true true
+// out: true gravel:gravel|sand:sand|lava:lava|grass:grass|oak:oak|dirt:dirt|water:water|stone:stone
+// out: true gravel|sand|lava|grass|oak|dirt|water|stone
+// out: true true gravel:gravel|sand:sand|lava:lava|grass:grass|oak:oak|stone:stone
+// out: true true gravel|sand|lava|grass|oak|stone
+// out: reuse:owned reuse
+// out: true true
+// out: 64 true 64 true true true
+// out: u31|u30|u33|u32|u35|u34|u37|u36|u39|u38|c1|c0|c2|c3|c13|c4|c12|c5|c6|c14|c7|c15|c11|c8|c9|c10|u40|u42|u41|u44|u43|u46|u45|u47|u11|u10|u13|u12|u15|u14|u17|u0|u16|u1|u19|u2|u18|u3|u4|u5|u6|u7|u8|u9|u20|u22|u21|u24|u23|u26|u25|u28|u27|u29
+// out: u31|u30|u33|u32|u35|u34|u37|u36|u39|u38|c1|c0|c2|c3|c13|c4|c12|c5|c6|c14|c7|c15|c11|c8|c9|c10|u40|u42|u41|u44|u43|u46|u45|u47|u11|u10|u13|u12|u15|u14|u17|u0|u16|u1|u19|u2|u18|u3|u4|u5|u6|u7|u8|u9|u20|u22|u21|u24|u23|u26|u25|u28|u27|u29
+// out: true true 60 60 true true
+// out: u31|u30|u33|u32|u35|u34|u37|u36|u39|u38|c14|c0|c2|c13|c4|c12|c6|c15|c11|c8|c9|c10|u40|u42|u41|u44|u43|u46|u45|u47|u11|u10|u13|u12|u15|u14|u17|u0|u16|u1|u19|u2|u18|u3|u4|u5|u6|u7|u8|u9|u20|u22|u21|u24|u23|u26|u25|u28|u27|u29
+// out: u31|u30|u33|u32|u35|u34|u37|u36|u39|u38|c14|c0|c2|c13|c4|c12|c6|c15|c11|c8|c9|c10|u40|u42|u41|u44|u43|u46|u45|u47|u11|u10|u13|u12|u15|u14|u17|u0|u16|u1|u19|u2|u18|u3|u4|u5|u6|u7|u8|u9|u20|u22|u21|u24|u23|u26|u25|u28|u27|u29

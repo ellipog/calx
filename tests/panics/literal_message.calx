@@ -1,0 +1,4 @@
+// A literal panic message is passed through unchanged.
+fn main() {
+    panic("boom")    // panic: boom
+}

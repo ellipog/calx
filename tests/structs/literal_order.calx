@@ -1,0 +1,76 @@
+// Struct literal fields preserve written evaluation order across C field packing.
+struct Counter {
+    n: i64
+}
+
+impl Counter {
+    fn bump(c: mut Counter) -> i32 {
+        c.n += 1
+        return i32.wrap(c.n)
+    }
+}
+
+struct Small {
+    a: i32
+    b: i64
+}
+
+struct Swapped {
+    a: i64
+    b: i32
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+struct WithString {
+    effect: i32
+    text: String
+    wide: i64
+}
+
+struct Inner {
+    small: i32
+    wide: i64
+}
+
+struct Outer {
+    inner: Inner
+    tail: i64
+}
+
+fn main() {
+    var c = Counter { n: 0 }
+    let small = Small { a: c.bump(), b: c.n }
+    println("{small.a} {small.b}")    // out: 1 1
+
+    let swapped = Swapped { b: c.bump(), a: c.n }
+    println("{swapped.a} {swapped.b}")    // out: 2 2
+
+    let reversed = Small { b: c.n, a: c.bump() }
+    println("{reversed.a} {reversed.b}")    // out: 3 2
+
+    let pair: Pair<i32, i64> = Pair {
+        first: c.bump(),
+        second: c.n,
+    }
+    println("{pair.first} {pair.second}")    // out: 4 4
+
+    let with_string = WithString {
+        effect: c.bump(),
+        text: String("held"),
+        wide: c.n,
+    }
+    println("{with_string.effect} {with_string.text} {with_string.wide}")    // out: 5 held 5
+
+    let nested = Outer {
+        tail: c.n,
+        inner: Inner {
+            small: c.bump(),
+            wide: c.n,
+        },
+    }
+    println("{nested.inner.small} {nested.inner.wide} {nested.tail}")    // out: 6 6 5
+}

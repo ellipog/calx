@@ -1,0 +1,177 @@
+// Packed fields keep declaration-order semantics across mixed alignments.
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+struct Nested {
+    count: i32
+    text: String
+}
+
+enum Payload {
+    Empty
+    Label(String)
+    Number(i32, String)
+}
+
+struct Packed {
+    flag: bool
+    wide: i64
+    id: i32
+    byte: u8
+    short: i16
+    letter: char
+    symbol: rune
+    fraction: f32
+    ratio: f64
+    text: String
+    maybe: String?
+    tuple: (i16, String)
+    array: [u8; 2]
+    payload: Payload
+    nested: Nested
+    pair: Pair<i16, String>
+}
+
+struct OrderProbe {
+    wide: i64
+    flag: bool
+}
+
+impl Hash for Packed {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.id)
+    }
+}
+
+impl Order for Packed {
+    fn cmp(self, other: Self) -> Ordering {
+        let flag = self.flag.cmp(other.flag)
+        if flag != Ordering.Equal { return flag }
+        let wide = self.wide.cmp(other.wide)
+        if wide != Ordering.Equal { return wide }
+        let id = self.id.cmp(other.id)
+        if id != Ordering.Equal { return id }
+        let byte = self.byte.cmp(other.byte)
+        if byte != Ordering.Equal { return byte }
+        let short = self.short.cmp(other.short)
+        if short != Ordering.Equal { return short }
+        let letter = self.letter.cmp(other.letter)
+        if letter != Ordering.Equal { return letter }
+        let symbol = self.symbol.cmp(other.symbol)
+        if symbol != Ordering.Equal { return symbol }
+        let fraction = self.fraction.total_cmp(other.fraction)
+        if fraction != Ordering.Equal { return fraction }
+        let ratio = self.ratio.total_cmp(other.ratio)
+        if ratio != Ordering.Equal { return ratio }
+        let text = self.text.cmp(other.text)
+        if text != Ordering.Equal { return text }
+        let maybe = self.maybe.cmp(other.maybe)
+        if maybe != Ordering.Equal { return maybe }
+        let tuple = self.tuple.cmp(other.tuple)
+        if tuple != Ordering.Equal { return tuple }
+        let array = self.array.cmp(other.array)
+        if array != Ordering.Equal { return array }
+        let payload = self.payload.cmp(other.payload)
+        if payload != Ordering.Equal { return payload }
+        let nested = self.nested.cmp(other.nested)
+        if nested != Ordering.Equal { return nested }
+        return self.pair.cmp(other.pair)
+    }
+}
+
+fn sample(flag: bool, wide: i64, id: i32, text: str) -> Packed {
+    return Packed {
+        flag: flag,
+        wide: wide,
+        id: id,
+        byte: 7,
+        short: -8,
+        letter: 'Q',
+        symbol: '😀',
+        fraction: 1.25f32,
+        ratio: -2.5,
+        text: String(text),
+        maybe: some(String("optional")),
+        tuple: (-9, String("tuple")),
+        array: [10, 11],
+        payload: Payload.Number(12, String("enum")),
+        nested: Nested { count: 13, text: String("nested") },
+        pair: Pair { first: 14, second: String("generic") },
+    }
+}
+
+fn main() {
+    let first = sample(false, 100, 1, "first")
+    let equal = Packed {
+        pair: Pair { second: String("generic"), first: 14 },
+        nested: Nested { text: String("nested"), count: 13 },
+        payload: Payload.Number(12, String("enum")),
+        array: [10, 11],
+        tuple: (-9, String("tuple")),
+        maybe: some(String("optional")),
+        text: String("first"),
+        ratio: -2.5,
+        fraction: 1.25f32,
+        symbol: '😀',
+        letter: 'Q',
+        short: -8,
+        byte: 7,
+        id: 1,
+        wide: 100,
+        flag: false,
+    }
+    println("{first}")
+    println("{first == equal} {first.id} {first.flag} {first.wide}")
+
+    let second = sample(true, -100, 2, "second")
+    var keyed = Map<Packed, i32>()
+    keyed.insert(first.copy(), 1)
+    keyed.insert(second.copy(), 2)
+    var members = Set<Packed>()
+    members.insert(first.copy())
+    members.insert(second.copy())
+    println("{keyed.len()} {keyed.get(equal)} {members.contains(equal)} {members.len()}")
+
+    var ordered: List<Packed> = [second.copy(), first.copy(), sample(false, 200, 3, "third")]
+    ordered.sort()
+    for value in ordered {
+        println("{value.flag} {value.wide} {value.id} {value.text}")
+    }
+    var probes: List<OrderProbe> = [
+        OrderProbe { wide: 1, flag: false },
+        OrderProbe { wide: 0, flag: true },
+    ]
+    probes.sort()
+    println("{probes[0].wide} {probes[0].flag} {probes[1].wide} {probes[1].flag}")
+
+    let copied = first.copy()
+    println("{copied == first} {copied.text}")
+    var moved: List<Packed> = []
+    let to_move = copied.copy()
+    moved.push(to_move)
+    moved.push(second.copy())
+    println("{moved.len()} {moved[0].text} {moved[1].text}")
+
+    var changed = first.copy()
+    changed.flag = true
+    changed.text.push_str("!")
+    println("{changed.flag} {changed.text} {first.flag} {first.text}")
+
+    match first {
+        Packed { flag, id, .. } => println("{flag} {id}"),
+    }
+}
+
+// out: Packed { flag: false, wide: 100, id: 1, byte: 7, short: -8, letter: Q, symbol: 😀, fraction: 1.25, ratio: -2.5, text: first, maybe: some(optional), tuple: (-9, tuple), array: [10, 11], payload: Number(12, enum), nested: Nested { count: 13, text: nested }, pair: Pair { first: 14, second: generic } }
+// out: true 1 false 100
+// out: 2 some(1) true 2
+// out: false 100 1 first
+// out: false 200 3 third
+// out: true -100 2 second
+// out: 0 true 1 false
+// out: true first
+// out: 2 first second
+// out: true first! false first
+// out: false 1

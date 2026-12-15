@@ -71,7 +71,8 @@ cx_bool cx_lib_open(cx_str path, cx_Library* out, cx_String* error) {
 static const cx_lib_export* lookup(const lib* l, cx_str name) {
     for (cx_usize i = 0; i < l->count; i++) {
         const cx_lib_export* e = &l->exports[i];
-        if (strlen(e->name) == name.len && !memcmp(e->name, name.ptr, name.len)) return e;
+        cx_usize len = strlen(e->name);
+        if (len == name.len && cx_str_eq((cx_str){(const cx_u8*)e->name, len}, name)) return e;
     }
     return NULL;
 }

@@ -1,0 +1,326 @@
+// Moved-from enums and optionals stay cheap to drop after their values move.
+// The debug build checks for leaks and double drops.
+@handle
+struct Mark {
+    id: i32
+}
+
+impl Mark {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn mark(id: i32) -> Mark {
+    return Mark { id: id }
+}
+
+fn large_item(id: i32) -> LargeItem {
+    return LargeItem { padding: [0; 12], mark: mark(id) }
+}
+
+fn take_mark(value: own Mark, label: str) {
+    println("{label} {value.id}")
+}
+
+enum InertLater {
+    Pair(Mark, Mark)
+    Empty
+}
+
+enum Whole {
+    Start
+    Item(Mark)
+}
+
+fn take_whole(value: own Whole) {
+    match value {
+        Item(item) => take_mark(item, "whole"),
+        Start => println("unexpected start"),
+    }
+}
+
+enum NoInert {
+    Pair(Mark, Mark)
+    Single(Mark)
+}
+
+fn take_enum(value: own NoInert, label: str) {
+    match value {
+        Pair(item, _) => take_mark(item, label),
+        Single(item) => take_mark(item, label),
+    }
+}
+
+struct PairOfMarks {
+    left: Mark
+    right: Mark
+}
+
+enum Nested {
+    Wrap(PairOfMarks)
+}
+
+enum Chain {
+    End
+    Branch(List<Chain>)
+    Item(Mark)
+}
+
+fn take_nodes(nodes: own List<Chain>) {
+    println("recursive {nodes.len()}")
+}
+
+struct Holder {
+    choice: NoInert
+    maybe: Mark?
+}
+
+struct LargeItem {
+    padding: [i64; 12]
+    mark: Mark
+}
+
+@handle
+struct EnumHolder {
+    e: NoInert
+}
+
+impl EnumHolder {
+    fn drop(mut self) {
+        println("drop enum holder")
+    }
+}
+
+@handle
+struct OptionalHolder {
+    opt: NoInert?
+}
+
+impl OptionalHolder {
+    fn drop(mut self) {
+        println("drop optional holder")
+    }
+}
+
+fn fail_guard() -> bool {
+    println("guard check")
+    return false
+}
+
+fn take_let(value: own Mark?) {
+    let item = value else {
+        println("let none")
+        return
+    }
+    take_mark(item, "let")
+}
+
+fn take_if(value: own Mark?) {
+    if let item = value {
+        take_mark(item, "if")
+    } else {
+        println("if none")
+    }
+}
+
+fn take_match(value: own Mark?) {
+    match value {
+        some(item) => take_mark(item, "match"),
+        none => println("match none"),
+    }
+}
+
+fn take_large(value: own LargeItem, label: str) {
+    println("{label} {value.mark.id}")
+}
+
+fn take_large_let(value: own LargeItem?) {
+    let item = value else {
+        println("large let none")
+        return
+    }
+    take_large(item, "large let")
+}
+
+fn take_large_if(value: own LargeItem?) {
+    if let item = value {
+        take_large(item, "large if")
+    } else {
+        println("large if none")
+    }
+}
+
+fn chain(depth: i32) -> Chain {
+    if depth == 0 {
+        return Chain.Item(mark(90))
+    }
+    var nodes: List<Chain> = []
+    nodes.push(chain(depth - 1))
+    return Chain.Branch(nodes)
+}
+
+fn move_fields() {
+    let owner = Holder {
+        choice: NoInert.Pair(mark(14), mark(15)),
+        maybe: some(mark(16)),
+    }
+    let choice = owner.choice
+    let maybe = owner.maybe
+    match choice {
+        Pair(kept, _) => take_mark(kept, "field enum"),
+        Single(item) => take_mark(item, "unexpected"),
+    }
+    match maybe {
+        some(item) => take_mark(item, "field optional"),
+        none => println("unexpected none"),
+    }
+}
+
+fn move_handle_fields() {
+    let moved_enum = EnumHolder { e: NoInert.Single(mark(50)) }
+    let e = moved_enum.e
+    take_enum(e, "handle field enum")
+
+    let direct_enum = EnumHolder { e: NoInert.Single(mark(51)) }
+    let direct = direct_enum.e
+    match direct {
+        Pair(item, _) => take_mark(item, "unexpected pair"),
+        Single(item) => take_mark(item, "direct enum"),
+    }
+
+    let moved_opt = OptionalHolder { opt: some(NoInert.Single(mark(52))) }
+    let opt = moved_opt.opt
+    match opt {
+        some(value) => take_enum(value, "handle field optional"),
+        none => println("unexpected none"),
+    }
+
+    let if_opt = OptionalHolder { opt: some(NoInert.Single(mark(53))) }
+    let if_value = if_opt.opt
+    if let NoInert.Single(item) = if_value {
+        take_mark(item, "handle if optional")
+    } else {
+        println("unexpected none")
+    }
+
+    let let_opt = OptionalHolder { opt: some(NoInert.Single(mark(54))) }
+    let let_value = let_opt.opt
+    let NoInert.Single(item) = let_value else {
+        println("unexpected none")
+        return
+    }
+    take_mark(item, "handle let optional")
+}
+
+fn main() {
+    match InertLater.Pair(mark(1), mark(2)) {
+        Pair(kept, _) => take_mark(kept, "inert"),
+        Empty => println("unexpected empty"),
+    }
+    // out: drop 2
+    // out: inert 1
+    // out: drop 1
+
+    match Whole.Item(mark(3)) {
+        Start => println("unexpected start"),
+        other => take_whole(other),
+    }
+    // out: whole 3
+    // out: drop 3
+
+    match NoInert.Pair(mark(4), mark(5)) {
+        Pair(kept, _) => take_mark(kept, "no inert"),
+        Single(item) => take_mark(item, "unexpected single"),
+    }
+    // out: drop 5
+    // out: no inert 4
+    // out: drop 4
+
+    match Nested.Wrap(PairOfMarks { left: mark(6), right: mark(7) }) {
+        Wrap(PairOfMarks { left, right: _ }) => take_mark(left, "nested"),
+    }
+    // out: drop 7
+    // out: nested 6
+    // out: drop 6
+
+    match InertLater.Pair(mark(8), mark(9)) {
+        Pair(item, _) if fail_guard() => take_mark(item, "unexpected guard"),
+        Pair(item, _) => take_mark(item, "guard next"),
+        Empty => println("unexpected empty"),
+    }
+    // out: guard check
+    // out: drop 9
+    // out: guard next 8
+    // out: drop 8
+
+    take_let(some(mark(10)))
+    // out: let 10
+    // out: drop 10
+    take_let(none)
+    // out: let none
+
+    take_if(some(mark(11)))
+    // out: if 11
+    // out: drop 11
+    take_if(none)
+    // out: if none
+
+    take_match(some(mark(12)))
+    // out: match 12
+    // out: drop 12
+    take_match(none)
+    // out: match none
+
+    var value = InertLater.Pair(mark(20), mark(21))
+    for i in 0..2 {
+        let moved = value
+        value = InertLater.Pair(mark(30 + i), mark(40 + i))
+        match moved {
+            Pair(kept, _) => take_mark(kept, "loop"),
+            Empty => println("unexpected empty"),
+        }
+    }
+    // out: drop 21
+    // out: loop 20
+    // out: drop 20
+    // out: drop 40
+    // out: loop 30
+    // out: drop 30
+
+    move_fields()
+    // out: drop 15
+    // out: field enum 14
+    // out: drop 14
+    // out: field optional 16
+    // out: drop 16
+
+    move_handle_fields()
+    // out: handle field enum 50
+    // out: drop 50
+    // out: direct enum 51
+    // out: drop 51
+    // out: handle field optional 52
+    // out: drop 52
+    // out: handle if optional 53
+    // out: drop 53
+    // out: handle let optional 54
+    // out: drop 54
+
+    take_large_let(some(large_item(60)))
+    // out: large let 60
+    // out: drop 60
+
+    take_large_if(some(large_item(61)))
+    // out: large if 61
+    // out: drop 61
+
+    match chain(2) {
+        Branch(nodes) => take_nodes(nodes),
+        _ => println("unexpected end"),
+    }
+    // out: recursive 1
+    // out: drop 90
+    // out: drop 31
+    // out: drop 41
+}
