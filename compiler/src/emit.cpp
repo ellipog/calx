@@ -5472,7 +5472,7 @@ $dropall    m->len = 0;
     std::string empty_state(const Type* t, const std::string& p, bool exact_zero = false) {
         if (t->kind == TypeKind::optional) return p + ".has = 0";
         if (t->kind == TypeKind::enum_ && t->has_data && t->item) {
-            if (exact_zero) return p + " = " + zero(t);
+            if (exact_zero) return "__builtin_memset(&(" + p + "), 0, sizeof(" + p + "))";
             const Slice<VariantDecl>& vs = t->item->variants;
             int i = inert_variant(t);
             if (i >= 0) return p + ".tag = " + int_const(t->repr, vs[i].tag);
