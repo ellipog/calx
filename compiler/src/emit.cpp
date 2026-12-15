@@ -5375,6 +5375,7 @@ $dropall    m->len = 0;
     struct Match {
         std::vector<std::string> tests;
         std::vector<std::pair<Local*, std::string>> binds;
+        std::vector<const Type*> bind_types;
     };
 
     // The new values a statement only looks at, which live until it ends. Each is declared zeroed
@@ -6503,7 +6504,8 @@ $dropall    m->len = 0;
             indent_++;
             bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
             const Local* consumed = consumed_root_local(e->cond, e->hidden);
-            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
+                 e->let_pattern);
             if (e->let_consumes)
                 take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
                            dead_after);
@@ -6560,7 +6562,10 @@ $dropall    m->len = 0;
         switch (p->kind) {
             case PatternKind::wildcard: return;
             case PatternKind::binding:
-                if (p->local) m.binds.emplace_back(p->local, at);
+                if (p->local) {
+                    m.binds.emplace_back(p->local, at);
+                    m.bind_types.push_back(t);
+                }
                 return;
             case PatternKind::literal:
                 if (t->kind == TypeKind::str || t->kind == TypeKind::string) {
@@ -6655,6 +6660,66 @@ $dropall    m->len = 0;
         return false;
     }
 
+    bool member_chain_from(const std::string& place, const std::string& root) const {
+        if (root.empty() || place.size() <= root.size() || place.compare(0, root.size(), root) != 0) return false;
+        auto start = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        };
+        auto rest = [&](char c) { return start(c) || (c >= '0' && c <= '9'); };
+        std::size_t i = root.size();
+        while (i < place.size()) {
+            if (place[i++] != '.' || i == place.size() || !start(place[i])) return false;
+            i++;
+            while (i < place.size() && rest(place[i])) i++;
+        }
+        return true;
+    }
+
+    bool binding_survives_take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p,
+                                     const std::string& place) const {
+        for (const auto& [l, v] : m.binds) {
+            if (v == at && !is_copy(l->type)) return true;
+        }
+
+        if (t->kind == TypeKind::optional && p->kind == PatternKind::variant && p->type->kind == TypeKind::optional) {
+            std::string inner = at + ".v";
+            bool bound = false;
+            for (const auto& [l, v] : m.binds) {
+                if (is_copy(l->type)) continue;
+                if (v == inner) bound = true;
+                else return false;
+            }
+            return bound;
+        }
+
+        if (t->kind == TypeKind::enum_ && t->has_data && t->item && p->type->kind == TypeKind::enum_ &&
+            (p->kind == PatternKind::variant || p->kind == PatternKind::record)) {
+            const VariantDecl& variant = t->item->variants[p->variant];
+            std::vector<std::string> fields;
+            for (std::size_t k = 0; k < variant.types.size(); k++) {
+                if (is_copy(variant.types[k])) continue;
+                fields.push_back(at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k));
+            }
+            for (const auto& [l, v] : m.binds) {
+                if (is_copy(l->type)) continue;
+                if (std::find(fields.begin(), fields.end(), v) == fields.end()) return false;
+            }
+            for (const std::string& field : fields) {
+                bool bound = false;
+                for (const auto& [l, v] : m.binds) {
+                    if (!is_copy(l->type) && v == field) {
+                        bound = true;
+                        break;
+                    }
+                }
+                if (!bound && (place == field || member_chain_from(place, field))) return false;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
     // Declares the names a match binds. With `views`, the value matched is in a place that outlives
     // them: a name that owns nothing and isn't `Copy` is a view, which the ownership pass keeps the
     // place from changing or moving under, so it points at its part where it is, as a loop's
@@ -6663,12 +6728,26 @@ $dropall    m->len = 0;
     // place is rooted in an immutable `read` parameter, so large `Copy` (> 32 B) read-only fields
     // are also viewed through `const T*` instead of copied onto the stack (CLX-595).
     void bind(const Match& m, bool views = false, bool copy_views = false, bool handle_inside_place = false,
-              bool dead_after = false, const std::string& at = {}, const Type* at_type = nullptr, const Local* consumed = nullptr) {
-        for (const auto& [l, v] : m.binds) {
+              bool dead_after = false, const std::string& at = {}, const Type* at_type = nullptr, const Local* consumed = nullptr,
+              const Pattern* pattern = nullptr) {
+        for (std::size_t i = 0; i < m.binds.size(); i++) {
+            const auto& [l, v] = m.binds[i];
+            const Type* bind_type = m.bind_types[i];
             if (dead_after && consumed && at_type && v == at && !is_copy(l->type) && l->owns && !l->is_part_view && !l->is_view &&
                 !captured_local(l) && aliasable_source(consumed, at) && ctype(l->type) == ctype(at_type) &&
                 ctype(l->type) == ctype(consumed->type)) {
                 aliases_[l] = local_name(consumed);
+                continue;
+            }
+            bool pointer_binding = l->is_part_view ||
+                                   (views && !l->is_var && is_view_type(l->type) &&
+                                    ((!l->owns && !is_copy(l->type)) ||
+                                     (copy_views && is_copy(l->type) && approx_bytes(l->type) > 32)));
+            if (dead_after && consumed && pattern && (is_copy(l->type) || l->owns) && !l->is_part_view && !l->is_view &&
+                !captured_local(l) && !captured_local(consumed) && !consumed->mutated &&
+                aliasable_source(consumed, local_name(consumed)) && !pointer_binding && ctype(l->type) == ctype(bind_type) &&
+                member_chain_from(v, local_name(consumed)) && binding_survives_take_apart(m, at, at_type, pattern, v)) {
+                aliases_[l] = v;
                 continue;
             }
             // `match mut place`'s names point at their parts, where they are (CLX-233).
@@ -6789,7 +6868,7 @@ $dropall    m->len = 0;
         }
         bool dead_after = s->consumes && consumed_local_dead_after(s->value, s->hidden, at, unwrap_base);
         const Local* consumed = consumed_root_local(s->value, s->hidden);
-        bind(m, true, false, s->by_mut && handle_inside(s->value), dead_after, at, s->pattern->type, consumed);
+        bind(m, true, false, s->by_mut && handle_inside(s->value), dead_after, at, s->pattern->type, consumed, s->pattern);
         if (s->consumes) {
             bool exact_zero = !s->hidden && !(s->value->kind == ExprKind::index && s->value->map_find) && handle_inside(s->value);
             take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base,
@@ -6818,7 +6897,8 @@ $dropall    m->len = 0;
             indent_++;
             bool dead_after = arm.consumes && consumed_local_dead_after(e->scrutinee, e->hidden, at);
             const Local* consumed = consumed_root_local(e->scrutinee, e->hidden);
-            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee), dead_after, at, e->scrutinee->type, consumed);
+            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee), dead_after, at, e->scrutinee->type, consumed,
+                 arm.pattern);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
@@ -7536,7 +7616,7 @@ $dropall    m->len = 0;
     }
 
     bool captured_local(const Local* l) const {
-        return fn_ && std::find(fn_->captures.begin(), fn_->captures.end(), l) != fn_->captures.end();
+        return l && (l->captured || (fn_ && std::find(fn_->captures.begin(), fn_->captures.end(), l) != fn_->captures.end()));
     }
 
     bool dead_after_local(const Local* l, const std::string& at) const {
@@ -8506,7 +8586,8 @@ $dropall    m->len = 0;
             indent_++;
             bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
             const Local* consumed = consumed_root_local(e->cond, e->hidden);
-            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
+                 e->let_pattern);
             if (e->let_consumes)
                 take_apart(m, at, e->let_pattern->type, e->let_pattern, handle_inside(e->cond), unwrap_base,
                            dead_after);

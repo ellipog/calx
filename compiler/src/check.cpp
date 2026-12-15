@@ -10790,6 +10790,7 @@ private:
         if (closures_.empty()) return;
         std::size_t at = visible_index(l);
         if (at == visible_.size()) return;
+        l->captured = true;
         for (std::size_t k = closures_.size(); k-- > 0;) {
             ClosureCtx& c = closures_[k];
             if (at >= c.mark) break;  // its own, and so the inner ones'
@@ -12198,6 +12199,7 @@ private:
             }
             if (a.write) it->written = true;
         }
+        for (const Capture& c : caps) c.local->captured = true;
         pl.s->captures = ctx_.arena.copy(caps);
     }
 

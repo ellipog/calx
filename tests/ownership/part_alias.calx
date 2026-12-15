@@ -1,0 +1,188 @@
+@handle
+struct Item {
+    id: i32
+}
+
+impl Item {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+enum Bundle {
+    Pair(Item, Item)
+    WithPoint(Point, Item)
+    Single(Item)
+}
+
+enum Inner {
+    B(Item)
+}
+
+enum Outer {
+    A(Inner)
+}
+
+fn make_item(id: i32) -> Item {
+    return Item { id: id }
+}
+
+fn optional_item(id: i32) -> Item? {
+    return some(make_item(id))
+}
+
+fn use_item(value: own Item, label: str) {
+    println("{label} {value.id}")
+}
+
+fn fail_guard(id: i32) -> bool {
+    println("guard {id}")
+    return false
+}
+
+fn let_else_call() {
+    let item = optional_item(1) else {
+        println("let else none")
+        return
+    }
+    use_item(item, "let else")
+}
+
+fn if_let_local() {
+    let value = optional_item(2)
+    if let item = value {
+        use_item(item, "if let")
+    } else {
+        let empty = value
+        println("if let empty {empty == none}")
+    }
+}
+
+fn match_pair() {
+    let value = Bundle.Pair(make_item(3), make_item(4))
+    match value {
+        Pair(selected, _) => use_item(selected, "pair"),
+        WithPoint(point, item) => {
+            println("unexpected point {point.x}")
+            use_item(item, "unexpected point item")
+        },
+        Single(item) => use_item(item, "unexpected single"),
+    }
+}
+
+fn guard_falls_through() {
+    let value = Bundle.Pair(make_item(5), make_item(6))
+    match value {
+        Pair(guarded, _) if fail_guard(guarded.id) => use_item(guarded, "unexpected guard"),
+        Pair(first, second) => {
+            use_item(first, "guard first")
+            use_item(second, "guard second")
+        },
+        WithPoint(point, item) => {
+            println("unexpected point {point.x}")
+            use_item(item, "unexpected point item")
+        },
+        Single(item) => use_item(item, "unexpected single"),
+    }
+}
+
+fn nested_pattern() {
+    let value = Outer.A(Inner.B(make_item(7)))
+    match value {
+        A(B(item)) => use_item(item, "nested"),
+    }
+}
+
+fn var_reassigned() {
+    var item = optional_item(8) else {
+        println("var none")
+        return
+    }
+    println("var before {item.id}")
+    item = make_item(9)
+    println("var after {item.id}")
+}
+
+fn copy_payload() {
+    let value = Bundle.WithPoint(Point { x: 10, y: 11 }, make_item(12))
+    match value {
+        Pair(first, second) => {
+            use_item(first, "unexpected pair first")
+            use_item(second, "unexpected pair second")
+        },
+        WithPoint(point, item) => {
+            println("copy {point.x} {point.y}")
+            use_item(item, "copy item")
+        },
+        Single(item) => use_item(item, "unexpected single"),
+    }
+}
+
+fn loop_fresh() {
+    for i in 0..2 {
+        let value = Bundle.Pair(make_item(20 + i), make_item(30 + i))
+        match value {
+            Pair(selected, _) => {
+                println("loop {i} {selected.id}")
+                use_item(selected, "loop item")
+            },
+            WithPoint(point, item) => {
+                println("unexpected point {point.x}")
+                use_item(item, "unexpected point item")
+            },
+            Single(item) => use_item(item, "unexpected single"),
+        }
+    }
+}
+
+fn main() {
+    let_else_call()
+    // out: let else 1
+    // out: drop 1
+
+    if_let_local()
+    // out: if let 2
+    // out: drop 2
+
+    match_pair()
+    // out: drop 4
+    // out: pair 3
+    // out: drop 3
+
+    guard_falls_through()
+    // out: guard 5
+    // out: guard first 5
+    // out: drop 5
+    // out: guard second 6
+    // out: drop 6
+
+    nested_pattern()
+    // out: nested 7
+    // out: drop 7
+
+    var_reassigned()
+    // out: var before 8
+    // out: drop 8
+    // out: var after 9
+    // out: drop 9
+
+    copy_payload()
+    // out: copy 10 11
+    // out: copy item 12
+    // out: drop 12
+
+    loop_fresh()
+    // out: drop 30
+    // out: loop 0 20
+    // out: loop item 20
+    // out: drop 20
+    // out: drop 31
+    // out: loop 1 21
+    // out: loop item 21
+    // out: drop 21
+}
