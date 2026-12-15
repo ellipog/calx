@@ -1976,13 +1976,7 @@ private:
                     // Pack fields by alignment descending (stable within each alignment class) to
                     // eliminate internal padding; every struct initializer in emitted C uses
                     // designated initializers and no Calx struct crosses C FFI.
-                    std::vector<std::size_t> idx(t->item->fields.size());
-                    for (std::size_t i = 0; i < idx.size(); i++) idx[i] = i;
-                    if (idx.size() > 1) {
-                        std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
-                            return type_align(t->item->fields[a].resolved) > type_align(t->item->fields[b].resolved);
-                        });
-                    }
+                    std::vector<std::size_t> idx = field_layout(t);
                     out_ += "struct " + ctype(t) + " {";
                     for (std::size_t i : idx) {
                         const FieldDecl& f = t->item->fields[i];
@@ -5622,6 +5616,17 @@ $dropall    m->len = 0;
         }
     }
 
+    std::vector<std::size_t> field_layout(const Type* t) const {
+        std::vector<std::size_t> idx(t && t->item ? t->item->fields.size() : 0);
+        for (std::size_t i = 0; i < idx.size(); i++) idx[i] = i;
+        if (idx.size() > 1) {
+            std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
+                return type_align(t->item->fields[a].resolved) > type_align(t->item->fields[b].resolved);
+            });
+        }
+        return idx;
+    }
+
     // Conservative lower-bound size estimate in bytes for deciding when a read-only `Copy`
     // element in `for x in xs` should be viewed through a `const T*` instead of copied each pass.
     static std::size_t approx_bytes(const Type* t, int depth = 0) {
@@ -6795,7 +6800,7 @@ $dropall    m->len = 0;
     // Emits operands in Java's order: when a later operand has an effect, every earlier one that
     // isn't a constant is evaluated into a temporary first. Returns the C for each, and the
     // declarations that must come first in `decls`.
-    std::vector<std::string> sequence(const std::vector<Operand>& ops, std::string& decls) {
+    std::vector<std::string> sequence(const std::vector<Operand>& ops, std::string& decls, bool hold_all = false) {
         int last = -1;
         for (int i = 0; i < static_cast<int>(ops.size()); i++) {
             const Operand& o = ops[i];
@@ -6804,6 +6809,7 @@ $dropall    m->len = 0;
                 is_addr && (!is_place(o.e) || o.e->str_view) && !o.e->temp && !const_array(o.e);
             if (effects(o.e) || temp_view) last = i;
         }
+        if (hold_all) last = static_cast<int>(ops.size());
         std::vector<std::string> out;
         // An owned operand waits in a statement temporary when a later one can leave early (see
         // below). Then the last operand with an effect is worked out in order too, so the C
@@ -7886,8 +7892,18 @@ $dropall    m->len = 0;
                 }
             }
         }
+        std::vector<std::size_t> layout = field_layout(t);
+        std::vector<std::size_t> rank(s->fields.size());
+        for (std::size_t k = 0; k < layout.size(); k++) rank[layout[k]] = k;
+        bool c_order = true;
+        for (std::size_t i = 1; i < index.size(); i++) {
+            if (rank[index[i - 1]] >= rank[index[i]]) {
+                c_order = false;
+                break;
+            }
+        }
         std::string decls;
-        std::vector<std::string> v = sequence(ops, decls);
+        std::vector<std::string> v = sequence(ops, decls, !c_order);
         std::vector<std::string> by_field(s->fields.size());
         for (std::size_t i = 0; i < v.size(); i++) by_field[index[i]] = v[i];
         std::string out = "((" + ctype(t) + "){";
