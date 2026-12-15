@@ -1,0 +1,233 @@
+// std.http's `trust` (CLX-707): a request with it trusts the certificates it's given in place of
+// the system's roots, as Python's `requests.get(url, verify="ca.pem")` does. Servers on loopback,
+// each with a certificate a test authority signed for it: without `trust` the system refuses it;
+// with the authority's it's answered, and with another authority's refused before anything is
+// sent. The name and the dates are still checked. Requests that trust different roots, or the
+// system's, one after another to the same server, take nothing from each other, and a redirect to
+// another host is held to the same roots. Several certificates, in one PEM or in several, are each
+// trusted, and so is a stream's. Most requests go to 127.0.0.1, as on Windows a request with
+// `trust` has a WinHTTP session of its own, which tries `localhost`'s ::1 first, for 2 seconds.
+
+import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
+import std.http.{Error, Request, Stream, get, post, stream_get}
+import std.http.server.{Response, Server}
+import std.net.{Certificate, Ip}
+import std.time.{Timestamp}
+
+const HOUR: i64 = 3600000
+
+struct Authority {
+    name: X509Name
+    key: P256Key
+    cert: X509Certificate
+}
+
+fn authority(title: str, now: i64) -> Authority {
+    let key = P256Key.generate()
+    let subject = X509Name { common_name: String(title), organization: "Calx test" }
+    let cert = X509Builder {
+        subject: subject.copy(),
+        not_before: Timestamp { unix_ms: now - HOUR },
+        not_after: Timestamp { unix_ms: now + 24 * HOUR },
+        ca: true,
+    }.sign(key)
+    return Authority { name: subject, key: key, cert: cert }
+}
+
+// A server whose certificate `by` signed, for the name `dns`, and 127.0.0.1 too with `ip`, valid
+// from `from` to `to`.
+fn server(by: Authority, dns: str, ip: bool, from: i64, to: i64) -> Server {
+    let key = P256Key.generate()
+    var ips = List<Ip>()
+    if ip {
+        ips.push(Ip.parse("127.0.0.1")!)
+    }
+    let leaf = X509Builder {
+        subject: X509Name { common_name: String(dns) },
+        not_before: Timestamp { unix_ms: from },
+        not_after: Timestamp { unix_ms: to },
+        dns: [String(dns)],
+        ips: ips,
+        issuer: some(by.name.copy()),
+        public_key: some(key.public_key()),
+    }.sign(by.key)
+    return Server.listen_https(0, Certificate.from_pem(leaf.pem(), key.pem())!)!
+}
+
+// Answers a request `s` has, if one comes within a few milliseconds: `/go` and `/away` with a
+// redirect to `go` and `away`, any other with the server's name, the method and the path.
+fn answer(s: mut Server, label: str, go: String, away: String) -> u32 {
+    let req = s.next(2) else {
+        return 0
+    }
+    let res = if req.path == "/go" {
+        Response.redirect(go)
+    } else if req.path == "/away" {
+        Response.redirect(away)
+    } else {
+        Response.text("{label} {req.method} {req.path}")
+    }
+    s.respond(req, res)
+    return 1
+}
+
+struct Servers {
+    // The one most requests go to, and one that the same authority signed for, which `/go` on it
+    // redirects to by `localhost`, another host.
+    a: Server
+    b: Server
+    // From the same authority: one for another name, and one whose certificate has expired.
+    wrong: Server
+    old: Server
+    // One another authority signed for, which `/away` redirects to by `localhost`.
+    other: Server
+    // How many requests they've had.
+    seen: u32
+}
+
+impl Servers {
+    fn turn(mut self) {
+        let go = "https://localhost:{self.b.port}/there"
+        let away = "https://localhost:{self.other.port}/there"
+        self.seen += answer(mut self.a, "a", go.copy(), away.copy())
+        self.seen += answer(mut self.b, "b", go.copy(), away.copy())
+        self.seen += answer(mut self.wrong, "wrong", go.copy(), away.copy())
+        self.seen += answer(mut self.old, "old", go.copy(), away.copy())
+        self.seen += answer(mut self.other, "other", go, away)
+    }
+
+    // Serves until `r` has finished, and gives what it got: the status and body, or the error.
+    fn finish(mut self, r: own Request) -> String {
+        var request = r
+        while not request.done() {
+            self.turn()
+        }
+        return match request.wait() {
+            ok(res) => "{res.status} {String.from_utf8(res.body) ?? String("?")}",
+            err(e) => kind(e),
+        }
+    }
+
+    // Serves until the stream has its head or has failed, and gives the status and body, or the
+    // error.
+    fn stream(mut self, s: own Stream) -> String {
+        var stream = s
+        // A stream's head is ready once it can be read, or has failed; the server is served
+        // meanwhile, for a few seconds at most.
+        for _ in 0..1000 {
+            if stream.ready() {
+                break
+            }
+            self.turn()
+        }
+        let head = match stream.head() {
+            ok(h) => h,
+            err(e) => return kind(e),
+        }
+        var body = List<u8>()
+        loop {
+            match stream.read() {
+                ok(part) => {
+                    let got = part else {
+                        break
+                    }
+                    body.extend(got)
+                },
+                err(e) => return kind(e),
+            }
+        }
+        stream.close()
+        return "{head.status} {String.from_utf8(body) ?? String("?")}"
+    }
+}
+
+fn kind(e: Error) -> String {
+    return match e {
+        BadUrl => String("BadUrl"),
+        Resolve => String("Resolve"),
+        Connect => String("Connect"),
+        Tls => String("Tls"),
+        Timeout => String("Timeout"),
+        ConnectTimeout => String("ConnectTimeout"),
+        Protocol => String("Protocol"),
+        TooLong => String("TooLong"),
+        Unavailable => String("Unavailable"),
+        Os(code) => "Os {code}",
+        File(code) => "File {code}",
+    }
+}
+
+fn main() {
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let ca = authority("Calx test root", now)
+    let stranger = authority("Calx other root", now)
+    var s = Servers {
+        a: server(ca, "localhost", true, now - HOUR, now + 24 * HOUR),
+        b: server(ca, "localhost", true, now - HOUR, now + 24 * HOUR),
+        wrong: server(ca, "wrong.example", false, now - HOUR, now + 24 * HOUR),
+        old: server(ca, "localhost", true, now - 48 * HOUR, now - 24 * HOUR),
+        other: server(stranger, "localhost", true, now - HOUR, now + 24 * HOUR),
+        seen: 0,
+    }
+    let a = "https://127.0.0.1:{s.a.port}"
+    let wrong = "https://127.0.0.1:{s.wrong.port}/"
+    let old = "https://127.0.0.1:{s.old.port}/"
+    let other = "https://127.0.0.1:{s.other.port}/"
+    let root = ca.cert.pem()
+    let theirs = stranger.cert.pem()
+
+    // The system doesn't know the authority; with it the server is answered, and with another
+    // authority's it isn't.
+    println("no trust: {s.finish(get("{a}/", [], 10000, 1 << 16))}")
+    println("the root: {s.finish(get("{a}/", [], 10000, 1 << 16, trust: [root.copy()]))}")
+    println("another root: {s.finish(get("{a}/", [], 10000, 1 << 16, trust: [theirs.copy()]))}")
+
+    // The name and the dates are checked as the system's roots would have them checked.
+    println("wrong name: {s.finish(get(wrong, [], 10000, 1 << 16, trust: [root.copy()]))}")
+    println("expired: {s.finish(get(old, [], 10000, 1 << 16, trust: [root.copy()]))}")
+
+    // Nothing is sent to a server that isn't trusted: it never sees the POST.
+    let before = s.seen
+    println("post, another root: {s.finish(post("{a}/form", [], "secret".to_bytes(), 10000, 1 << 16, trust: [theirs.copy()]))}, seen {s.seen - before}")
+    println("post, the root: {s.finish(post("{a}/form", [], "secret".to_bytes(), 10000, 1 << 16, trust: [root.copy()]))}")
+
+    // One after another to the same server, trusting the root, then another, then the root, then
+    // the system's: the second gets no connection the first left, the third none the second did,
+    // and the last doesn't take the certificate the third took.
+    let rounds: List<List<String>> = [[root.copy()], [theirs.copy()], [root.copy()], []]
+    var turns = List<String>()
+    for t in rounds {
+        turns.push(s.finish(get("{a}/again", [], 10000, 1 << 16, trust: t.copy())))
+    }
+    println("in turn: {turns.join(", ")}")
+
+    // A redirect to another host is held to the same roots: to one the authority signed for it
+    // goes on, and to one another authority signed for it's refused.
+    println("redirect, same root: {s.finish(get("{a}/go", [], 10000, 1 << 16, trust: [root.copy()]))}")
+    println("redirect, another root: {s.finish(get("{a}/away", [], 10000, 1 << 16, trust: [root.copy()]))}")
+
+    // Several certificates, as a list or in one PEM, each trusted, whatever their order.
+    println("both, listed: {s.finish(get("{a}/", [], 10000, 1 << 16, trust: [theirs.copy(), root.copy()]))}")
+    println("both, one PEM: {s.finish(get("{a}/", [], 10000, 1 << 16, trust: ["{theirs}{root}"]))}")
+    println("other server, both: {s.finish(get(other, [], 10000, 1 << 16, trust: ["{root}{theirs}"]))}")
+
+    // A stream holds to them too.
+    println("stream, the root: {s.stream(stream_get("{a}/stream", trust: [root.copy()]))}")
+    println("stream, another root: {s.stream(stream_get("{a}/stream", trust: [theirs.copy()]))}")
+}
+
+// out: no trust: Tls
+// out: the root: 200 a GET /
+// out: another root: Tls
+// out: wrong name: Tls
+// out: expired: Tls
+// out: post, another root: Tls, seen 0
+// out: post, the root: 200 a POST /form
+// out: in turn: 200 a GET /again, Tls, 200 a GET /again, Tls
+// out: redirect, same root: 200 b GET /there
+// out: redirect, another root: Tls
+// out: both, listed: 200 a GET /
+// out: both, one PEM: 200 a GET /
+// out: other server, both: 200 other GET /
+// out: stream, the root: 200 a GET /stream
+// out: stream, another root: Tls

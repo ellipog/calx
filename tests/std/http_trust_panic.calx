@@ -1,0 +1,8 @@
+// A certificate to trust is a PEM `-----BEGIN CERTIFICATE-----` block (CLX-707), so text that has
+// none panics at the call, as it's a mistake in the program, not the server's.
+
+import std.http.{get}
+
+fn main() {
+    _ = get("https://127.0.0.1/", [], 1000, 100, trust: ["not a certificate"])    // panic: a certificate to trust has no -----BEGIN CERTIFICATE----- block
+}
