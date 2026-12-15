@@ -1,0 +1,128 @@
+struct WideCopy {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+    f: i64
+    g: i64
+    h: i64
+    i: i64
+}
+
+struct OwnedPayload {
+    name: String
+    values: List<i64>
+}
+
+enum NestedPayload {
+    NestedEmpty
+    NestedNumber(i64)
+    NestedText(String)
+}
+
+enum Large {
+    NoData
+    CopyData(WideCopy)
+    OwnedData(OwnedPayload)
+    NestedData(NestedPayload)
+    RecursiveData(List<Large>)
+}
+
+struct LargeOptional {
+    payload: WideCopy
+    name: String
+    values: List<i64>
+}
+
+fn wide(value: i64) -> WideCopy {
+    return WideCopy {
+        a: value, b: value + 1, c: value + 2,
+        d: value + 3, e: value + 4, f: value + 5,
+        g: value + 6, h: value + 7, i: value + 8,
+    }
+}
+
+fn main() {
+    let no_data = Large.NoData
+    let no_data_copy = no_data.copy()
+    println("no data {no_data_copy == no_data}")    // out: no data true
+
+    let copy_original = Large.CopyData(wide(1))
+    var copy_copy = copy_original.copy()
+    println("copy data {copy_copy == copy_original}")    // out: copy data true
+    match mut copy_copy {
+        CopyData(payload) => payload.a = 99,
+        _ => panic("expected copy data"),
+    }
+    match copy_original {
+        CopyData(payload) => println("copy mutation {copy_copy == copy_original} {payload.a}"),    // out: copy mutation false 1
+        _ => panic("expected copy data"),
+    }
+
+    let owned_original = Large.OwnedData(OwnedPayload { name: String("owned"), values: [1, 2] })
+    var owned_copy = owned_original.copy()
+    println("owned data {owned_copy == owned_original}")    // out: owned data true
+    match mut owned_copy {
+        OwnedData(payload) => {
+            payload.name.push_str("!")
+            payload.values.push(3)
+        },
+        _ => panic("expected owned data"),
+    }
+    match owned_original {
+        OwnedData(payload) => println("owned mutation {owned_copy == owned_original} {payload.name} {payload.values.len()}"),
+        _ => panic("expected owned data"),
+    }
+    // out: owned mutation false owned 2
+
+    let nested_original = Large.NestedData(NestedPayload.NestedText(String("nested")))
+    var nested_copy = nested_original.copy()
+    println("nested data {nested_copy == nested_original}")    // out: nested data true
+    match mut nested_copy {
+        NestedData(NestedPayload.NestedText(text)) => text.push_str("!"),
+        _ => panic("expected nested text"),
+    }
+    match nested_original {
+        NestedData(NestedPayload.NestedText(text)) => println("nested mutation {nested_copy == nested_original} {text}"),
+        _ => panic("expected nested text"),
+    }
+    // out: nested mutation false nested
+
+    let recursive_original = Large.RecursiveData([Large.OwnedData(OwnedPayload {
+        name: String("recursive"),
+        values: [4],
+    })])
+    var recursive_copy = recursive_original.copy()
+    println("recursive data {recursive_copy == recursive_original}")    // out: recursive data true
+    match mut recursive_copy {
+        RecursiveData(values) => values.push(Large.NoData),
+        _ => panic("expected recursive data"),
+    }
+    match recursive_original {
+        RecursiveData(values) => println("recursive mutation {recursive_copy == recursive_original} {values.len()}"),
+        _ => panic("expected recursive data"),
+    }
+    // out: recursive mutation false 1
+
+    let no_optional: LargeOptional? = none
+    let no_optional_copy = no_optional.copy()
+    println("optional none {no_optional_copy == no_optional}")    // out: optional none true
+
+    let some_original: LargeOptional? = some(LargeOptional {
+        payload: wide(10),
+        name: String("optional"),
+        values: [5, 6],
+    })
+    var some_copy = some_original.copy()
+    println("optional some {some_copy == some_original}")    // out: optional some true
+    match mut some_copy {
+        some(payload) => payload.name.push_str("!"),
+        none => panic("expected optional value"),
+    }
+    match some_original {
+        some(payload) => println("optional mutation {some_copy == some_original} {payload.name} {payload.values.len()}"),
+        none => panic("expected optional value"),
+    }
+    // out: optional mutation false optional 2
+}

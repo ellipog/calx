@@ -15,6 +15,10 @@ fn mark(id: i32) -> Mark {
     return Mark { id: id }
 }
 
+fn large_item(id: i32) -> LargeItem {
+    return LargeItem { padding: [0; 12], mark: mark(id) }
+}
+
 fn take_mark(value: own Mark, label: str) {
     println("{label} {value.id}")
 }
@@ -124,6 +128,26 @@ fn take_match(value: own Mark?) {
     match value {
         some(item) => take_mark(item, "match"),
         none => println("match none"),
+    }
+}
+
+fn take_large(value: own LargeItem, label: str) {
+    println("{label} {value.mark.id}")
+}
+
+fn take_large_let(value: own LargeItem?) {
+    let item = value else {
+        println("large let none")
+        return
+    }
+    take_large(item, "large let")
+}
+
+fn take_large_if(value: own LargeItem?) {
+    if let item = value {
+        take_large(item, "large if")
+    } else {
+        println("large if none")
     }
 }
 
@@ -282,6 +306,14 @@ fn main() {
     // out: drop 53
     // out: handle let optional 54
     // out: drop 54
+
+    take_large_let(some(large_item(60)))
+    // out: large let 60
+    // out: drop 60
+
+    take_large_if(some(large_item(61)))
+    // out: large if 61
+    // out: drop 61
 
     match chain(2) {
         Branch(nodes) => take_nodes(nodes),

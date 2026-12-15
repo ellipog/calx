@@ -4469,6 +4469,28 @@ $dropall    m->len = 0;
     // A copy of the value at `p` that owns memory of its own.
     std::string copy_body(const Type* t) {
         std::string c = ctype(t);
+        if (t->kind == TypeKind::enum_ && t->has_data && approx_bytes(t) > 64) {
+            std::string s = "    " + c + " r;\n    r.tag = p->tag;\n    switch (p->tag) {\n";
+            const Slice<VariantDecl>& vs = t->item->variants;
+            for (std::uint32_t i = 0; i < vs.size(); i++) {
+                if (vs[i].types.empty()) continue;
+                std::string v = std::to_string(i);
+                s += "    case " + int_const(t->repr, vs[i].tag) + ":\n"
+                     "        __builtin_memcpy(&r.u.v" + v + ", &p->u.v" + v + ", sizeof(r.u.v" + v + "));\n";
+                for (std::size_t k = 0; k < vs[i].types.size(); k++) {
+                    if (is_copy(vs[i].types[k])) continue;
+                    std::string f = ".u.v" + v + "." + variant_field(t, i, k);
+                    s += "        r" + f + " = " + copy_fn(vs[i].types[k]) + "(&p->" + f.substr(1) + ");\n";
+                }
+                s += "        break;\n";
+            }
+            s += "    default: break;\n    }\n    return r;\n";
+            return s;
+        }
+        if (t->kind == TypeKind::optional && !is_copy(t->elem) && approx_bytes(t) > 64) {
+            return "    " + c + " r;\n    r.has = p->has;\n    if (p->has) r.v = " + copy_fn(t->elem) +
+                   "(&p->v);\n    return r;\n";
+        }
         std::string s = "    " + c + " r = *p;\n";
         auto part_copy = [&](const Type* x, const std::string& to, const std::string& from) {
             if (!is_copy(x)) s += "    " + to + " = " + copy_fn(x) + "(&" + from + ");\n";
