@@ -472,6 +472,12 @@ static cx_u32 tables_ready;
 static void make_codes(const cx_u8* lens, int n, cx_u16* codes);
 
 static cx_u32 reverse(cx_u32 code, int len) {
+    if (!len) return 0;
+#ifdef __has_builtin
+#if __has_builtin(__builtin_bitreverse32)
+    return __builtin_bitreverse32(code) >> (32 - len);
+#endif
+#endif
     cx_u32 r = 0;
     while (len--) {
         r = r << 1 | (code & 1);
