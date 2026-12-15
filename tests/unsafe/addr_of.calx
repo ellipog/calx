@@ -1,0 +1,85 @@
+// `addr_of`: a pointer to a variable, or a field, element or box value of one, where it is
+// (CLX-717).
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+struct Holder {
+    name: String
+    at: Point
+    xs: List<i64>
+}
+
+impl Point {
+    // A `mut self`'s place is the caller's, so its address is the caller's value's.
+    fn address(mut self) -> usize {
+        return unsafe { addr_of(mut self).addr() }
+    }
+}
+
+// A `mut` parameter's place is the caller's too, so writing through it changes the caller's.
+fn bump(p: mut Point) {
+    unsafe {
+        let q = addr_of(mut p.y)
+        q.write(q.read() + 1)
+    }
+}
+
+fn main() {
+    // A variable, read and written where it is.
+    var n = 1
+    unsafe {
+        let p: *i32 = addr_of(mut n)
+        p.write(p.read() + 4)
+    }
+    println("{n}")    // out: 5
+
+    // `addr_of` without `mut` gives a `*const T`, so a `let` has one.
+    let k: i64 = 7
+    let seen = unsafe {
+        let p: *const i64 = addr_of(k)
+        p.read()
+    }
+    println("{seen}")    // out: 7
+
+    // Fields, at any depth, and elements of a list in a field.
+    var h = Holder { name: String("h"), at: Point { x: 1, y: 2 }, xs: [10, 20, 30] }
+    unsafe {
+        addr_of(mut h.at.x).write(11)
+        addr_of(mut h.xs[2]).write(33)
+    }
+    println("{h.name} {h.at.x} {h.at.y} {h.xs}")    // out: h 11 2 [10, 20, 33]
+
+    // An element's address is the one `as_ptr` gives for it.
+    let same = unsafe { addr_of(h.xs[1]) == h.xs.as_ptr().add(1) }
+    println("{same}")    // out: true
+
+    // A `mut` parameter, and a `mut self`, point at the caller's place.
+    var pt = Point { x: 3, y: 4 }
+    bump(mut pt)
+    println("{pt.x} {pt.y}")    // out: 3 5
+    let here = unsafe { addr_of(pt).addr() }
+    println("{pt.address() == here}")    // out: true
+
+    // Array and deque elements, a tuple's field and a box's value.
+    var a: [u8; 3] = [1, 2, 3]
+    var d = Deque<i32>()
+    d.push_last(1)
+    d.push_first(0)
+    var t = (1, 2)
+    var b = Box(Point { x: 0, y: 0 })
+    unsafe {
+        addr_of(mut a[2]).write(9)
+        addr_of(mut d[1]).write(6)
+        addr_of(mut t.1).write(8)
+        addr_of(mut b.value.y).write(7)
+    }
+    println("{a} {d[0]} {d[1]} {t.0} {t.1} {b.value.y}")    // out: [1, 2, 9] 0 6 1 8 7
+
+    // An optional, read whole.
+    let o: i32? = some(4)
+    let back = unsafe { addr_of(o).read() }
+    println("{back}")    // out: some(4)
+}

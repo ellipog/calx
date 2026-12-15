@@ -9338,6 +9338,9 @@ $dropall    m->len = 0;
                 // std.core's `caller_from` reads the hidden parameter (CLX-175).
                 if (uses_) uses_->add_fn(e->item);
                 return std::string(e->item->c_name) + "(cx_caller_str(cx_caller))";
+            case Builtin::addr_of:
+                // CLX-717: the place's address, as C's `&`.
+                return "((" + ctype(e->type) + ")" + address(e->args[0].value) + ")";
             case Builtin::embed:
             case Builtin::none: break;
         }

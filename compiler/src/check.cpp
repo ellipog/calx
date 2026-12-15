@@ -8323,10 +8323,11 @@ private:
                     : s == "eprintln" ? Builtin::eprintln
                     : s == "panic" ? Builtin::panic
                     : s == "assert" ? Builtin::assert_
-                    // Not reserved, as the others are: a `caller` or an `embed` of the program's own
-                    // comes first.
+                    // Not reserved, as the others are: a `caller`, an `embed` or an `addr_of` of the
+                    // program's own comes first.
                     : s == "caller" ? Builtin::caller
                     : s == "embed" ? Builtin::embed
+                    : s == "addr_of" ? Builtin::addr_of
                                      : Builtin::none;
         if (r.builtin != Builtin::none) r.kind = NameKind::builtin;
         return r;
@@ -12466,6 +12467,11 @@ private:
             e->builtin = b;
             return embed_call(e, expected);
         }
+        if (b == Builtin::addr_of) {
+            e->call = CallKind::builtin;
+            e->builtin = b;
+            return addr_of_call(e);
+        }
         e->call = CallKind::builtin;
         e->builtin = b;
         for (Arg& a : e->args) {
@@ -12535,9 +12541,46 @@ private:
                 return make->result_type;
             }
             case Builtin::embed:
+            case Builtin::addr_of:
             case Builtin::none: break;
         }
         return T.error;
+    }
+
+    // CLX-717: `addr_of(place)`, a `*const T` to a variable, or a field or element of one, where it
+    // is, and `addr_of(mut place)` a `*T`, which can change it, so its place must be one that can
+    // be changed. It's a pointer, so only `unsafe` code has it; nothing checks that the place
+    // stays where it is while the pointer's used.
+    Type* addr_of_call(Expr* e) {
+        if (e->args.size() != 1 || e->args[0].name) {
+            error(e->span, "`addr_of` takes one place: `addr_of(x)` gives a `*const T` to it, and `addr_of(mut x)` a `*T`");
+            check_args(e);
+            return T.error;
+        }
+        Arg& a = e->args[0];
+        Type* t = check(a.value, nullptr);
+        if (is_bad(t)) return T.error;
+        Local* root = addressable(a.value) ? place_root(a.value) : nullptr;
+        if (!root) {
+            error(a.value->span, "`addr_of` takes a variable, or a field, element or box value of one, whose address stays "
+                                 "the same; to point at another value, put it in a variable first");
+            return T.error;
+        }
+        if (a.is_mut) require_writable(a.value, root, false);
+        return T.pointer_of(t, !a.is_mut);
+    }
+
+    // Whether `e` is a variable, or a field of one, an element of a list, an array or a deque, or a
+    // box's or a `Shared`'s value, at any depth: a place with an address of its own.
+    static bool addressable(const Expr* e) {
+        for (; e->kind == ExprKind::field || e->kind == ExprKind::index; e = e->lhs) {
+            if (e->ref != Ref::none || e->item) return false;
+            if (e->kind == ExprKind::index && !e->box_value) {
+                const Type* at = e->lhs->type;
+                if (!at || (at->kind != TypeKind::list && at->kind != TypeKind::array && at->kind != TypeKind::deque)) return false;
+            }
+        }
+        return e->kind == ExprKind::name || e->kind == ExprKind::self;
     }
 
     // `List<i32>()`: an empty list, from the generic argument or the type expected.
