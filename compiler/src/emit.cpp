@@ -5900,27 +5900,27 @@ $dropall    m->len = 0;
 
     // Conservative lower-bound size estimate in bytes for deciding when a read-only `Copy`
     // element in `for x in xs` should be viewed through a `const T*` instead of copied each pass.
-    static std::size_t approx_bytes(const Type* t, int depth = 0, bool full_struct = false) {
-        if (!t || depth > (full_struct ? 32 : 6)) return full_struct ? 24 : 0;
+    static std::size_t approx_bytes(const Type* t, int depth = 0) {
+        if (!t || depth > 6) return 0;
         switch (t->kind) {
             case TypeKind::bool_: case TypeKind::char_: return 1;
             case TypeKind::rune: return 4;
             case TypeKind::int_: case TypeKind::float_: return t->is_usize ? 8 : (t->bits ? t->bits / 8 : 8);
             case TypeKind::pointer: case TypeKind::fn_: case TypeKind::handle: return 8;
             case TypeKind::str: return 16;
-            case TypeKind::array: return t->length * approx_bytes(t->elem, depth + 1, full_struct);
+            case TypeKind::array: return t->length * approx_bytes(t->elem, depth + 1);
             case TypeKind::tuple: {
                 std::size_t sum = 0;
-                for (const Type* e : t->elems) sum += approx_bytes(e, depth + 1, full_struct);
+                for (const Type* e : t->elems) sum += approx_bytes(e, depth + 1);
                 return sum;
             }
-            case TypeKind::optional: return 8 + approx_bytes(t->elem, depth + 1, full_struct);
+            case TypeKind::optional: return 8 + approx_bytes(t->elem, depth + 1);
             case TypeKind::struct_: {
                 if (!t->item) return 0;
                 std::size_t sum = 0;
                 for (const FieldDecl& f : t->item->fields) {
-                    sum += approx_bytes(f.resolved, depth + 1, full_struct);
-                    if (!full_struct && sum > 64) return sum;
+                    sum += approx_bytes(f.resolved, depth + 1);
+                    if (sum > 64) return sum;
                 }
                 return sum;
             }
@@ -5929,7 +5929,7 @@ $dropall    m->len = 0;
                 std::size_t best = 0;
                 for (const VariantDecl& v : t->item->variants) {
                     std::size_t vs = 0;
-                    for (const Type* x : v.types) vs += approx_bytes(x, depth + 1, full_struct);
+                    for (const Type* x : v.types) vs += approx_bytes(x, depth + 1);
                     if (vs > best) best = vs;
                 }
                 return 8 + best;
@@ -5938,8 +5938,51 @@ $dropall    m->len = 0;
         }
     }
 
+    std::size_t full_bytes(const Type* t) const {
+        auto visit = [&](auto&& self, const Type* type, int depth) -> std::size_t {
+            if (!type || depth > 64) return 24;
+            auto found = full_bytes_memo_.find(type);
+            if (found != full_bytes_memo_.end()) return found->second;
+            std::size_t size = 0;
+            switch (type->kind) {
+                case TypeKind::bool_: case TypeKind::char_: size = 1; break;
+                case TypeKind::rune: size = 4; break;
+                case TypeKind::int_: case TypeKind::float_: size = type->is_usize ? 8 : (type->bits ? type->bits / 8 : 8); break;
+                case TypeKind::pointer: case TypeKind::fn_: case TypeKind::handle: size = 8; break;
+                case TypeKind::str: size = 16; break;
+                case TypeKind::array: size = type->length * self(self, type->elem, depth + 1); break;
+                case TypeKind::tuple:
+                    for (const Type* elem : type->elems) size += self(self, elem, depth + 1);
+                    break;
+                case TypeKind::optional: size = 8 + self(self, type->elem, depth + 1); break;
+                case TypeKind::struct_:
+                    if (!type->item) return 0;
+                    for (const FieldDecl& field : type->item->fields) size += self(self, field.resolved, depth + 1);
+                    break;
+                case TypeKind::enum_: {
+                    if (!type->item || !type->has_data) {
+                        size = 4;
+                        break;
+                    }
+                    std::size_t largest = 0;
+                    for (const VariantDecl& variant : type->item->variants) {
+                        std::size_t payload = 0;
+                        for (const Type* elem : variant.types) payload += self(self, elem, depth + 1);
+                        largest = std::max(largest, payload);
+                    }
+                    size = 8 + largest;
+                    break;
+                }
+                default: size = 24; break;
+            }
+            full_bytes_memo_.emplace(type, size);
+            return size;
+        };
+        return visit(visit, t, 0);
+    }
+
     bool sized_move(const Type* t) const {
-        if (!t || t->kind != TypeKind::enum_ || !t->has_data || !t->item || is_copy(t) || approx_bytes(t, 0, true) < 256 ||
+        if (!t || t->kind != TypeKind::enum_ || !t->has_data || !t->item || is_copy(t) || full_bytes(t) < 256 ||
             hand(t, prop_equal) || hand(t, prop_hash) || hand(t, prop_display) || hand(t, prop_order)) {
             return false;
         }
@@ -5947,7 +5990,7 @@ $dropall    m->len = 0;
         std::size_t largest = 0;
         for (const VariantDecl& v : t->item->variants) {
             std::size_t size = 0;
-            for (const Type* x : v.types) size += approx_bytes(x, 0, true);
+            for (const Type* x : v.types) size += full_bytes(x);
             sizes.push_back(size);
             largest = std::max(largest, size);
         }
@@ -10323,6 +10366,7 @@ $dropall    m->len = 0;
     std::mutex& sort_by_mu_;
     std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
+    mutable std::unordered_map<const Type*, std::size_t> full_bytes_memo_;
     std::unordered_map<const Local*, std::string> aliases_;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
