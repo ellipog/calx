@@ -10136,28 +10136,16 @@ $dropall    m->len = 0;
                 std::string out = head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; " + el + " " + v + " = " + arg(1, et) +
                                   "; if (__builtin_expect(" + i + " > " + p + "->len, 0)) cx_panic_insert(" + i + ", " + p + "->len, " +
                                   index_at(0) + "); if (__builtin_expect(" + p + "->len >= " + p + "->cap, 0)) " + grow("1");
-                if (sized_move_type(et)) {
-                    std::string j = tmp();
-                    out += " for (cx_usize " + j + " = " + p + "->len; " + j + " > " + i + "; " + j + "--) " +
-                           move_into(p + "->ptr[" + j + "]", p + "->ptr[" + j + " - 1]", et) + " ";
-                } else {
-                    out += " __builtin_memmove(" + p + "->ptr + " + i + " + 1, " + p + "->ptr + " + i + ", (" + p + "->len - " + i +
-                           ") * sizeof(" + el + ")); ";
-                }
+                out += " __builtin_memmove(" + p + "->ptr + " + i + " + 1, " + p + "->ptr + " + i + ", (" + p + "->len - " + i +
+                       ") * sizeof(" + el + ")); ";
                 return out + p + "->ptr[" + i + "] = " + v + "; " + p + "->len++; })";
             }
             case BMethod::remove: {
                 std::string out = head + "cx_usize " + i + " = cx_index(" + arg(0, e->args[0].value->type) + ", " + p + "->len, " +
                                   index_at(0) + "); " + el + " " + v + "; " +
                                   move_into(v, p + "->ptr[" + i + "]", et);
-                if (sized_move_type(et)) {
-                    std::string j = tmp();
-                    out += " for (cx_usize " + j + " = " + i + "; " + j + " < " + p + "->len - 1; " + j + "++) " +
-                           move_into(p + "->ptr[" + j + "]", p + "->ptr[" + j + " + 1]", et) + " ";
-                } else {
-                    out += " __builtin_memmove(" + p + "->ptr + " + i + ", " + p + "->ptr + " + i + " + 1, (" + p + "->len - " + i +
-                           " - 1) * sizeof(" + el + ")); ";
-                }
+                out += " __builtin_memmove(" + p + "->ptr + " + i + ", " + p + "->ptr + " + i + " + 1, (" + p + "->len - " + i +
+                       " - 1) * sizeof(" + el + ")); ";
                 return out + p + "->len--; " + v + "; })";
             }
             case BMethod::swap_remove:
