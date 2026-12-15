@@ -5575,15 +5575,15 @@ $dropall    m->len = 0;
         line("{ " + ctype(v->type) + " " + t + " = " + value(v, v->type) + "; " + drop_fn(v->type) + "(&" + t + "); }");
     }
 
-    // Alignment in bytes of a C-emitted Calx type (1, 2, 4, or 8), for packing struct fields.
-    static std::size_t type_align(const Type* t, int depth = 0) {
+    // Alignment in bytes of a C-emitted Calx type (1, 2, 4, or 8) on the target, for packing struct fields.
+    std::size_t type_align(const Type* t, int depth = 0) const {
         if (!t || depth > 16) return 8;
         switch (t->kind) {
             case TypeKind::bool_: return 1;
             case TypeKind::char_: return 2;
             case TypeKind::rune: return 4;
             case TypeKind::int_: {
-                int b = t->is_usize ? 64 : (t->bits ? t->bits : 64);
+                int b = t->is_usize ? bits_of(t) : (t->bits ? t->bits : 64);
                 return b <= 8 ? 1 : b <= 16 ? 2 : b <= 32 ? 4 : 8;
             }
             case TypeKind::float_: return t->bits <= 32 ? 4 : 8;
@@ -5618,7 +5618,7 @@ $dropall    m->len = 0;
                 }
                 return a;
             }
-            default: return 8;
+            default: return opt_.wasm32 ? 4 : 8;
         }
     }
 
