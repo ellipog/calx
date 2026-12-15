@@ -5498,15 +5498,15 @@ $dropall    m->len = 0;
         if (t->kind == TypeKind::optional && p->kind == PatternKind::variant && p->type->kind == TypeKind::optional) {
             std::string inner = at + ".v";
             bool bound = false;
-            bool nested = false;
             for (const auto& [l, v] : m.binds) {
                 if (is_copy(l->type)) continue;
                 if (v == inner) bound = true;
-                else if (under(v, inner)) nested = true;
+                else {
+                    fallback();
+                    return;
+                }
             }
-            if (nested) {
-                fallback();
-            } else if (bound) {
+            if (bound) {
                 line(at + ".has = 0;");
             } else {
                 line(drop_fn(t) + "(&" + at + ");");
@@ -5519,19 +5519,20 @@ $dropall    m->len = 0;
             (p->kind == PatternKind::variant || p->kind == PatternKind::record)) {
             const Slice<VariantDecl>& vs = t->item->variants;
             const VariantDecl& v = vs[p->variant];
+            std::vector<std::pair<const Type*, std::string>> fields;
             for (std::size_t k = 0; k < v.types.size(); k++) {
                 if (is_copy(v.types[k])) continue;
-                std::string field = at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k);
-                for (const auto& [l, place] : m.binds) {
-                    if (!is_copy(l->type) && under(place, field)) {
-                        fallback();
-                        return;
-                    }
+                fields.emplace_back(v.types[k], at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k));
+            }
+            for (const auto& [l, place] : m.binds) {
+                bool direct = false;
+                for (const auto& field : fields) direct = direct || place == field.second;
+                if (!is_copy(l->type) && !direct) {
+                    fallback();
+                    return;
                 }
             }
-            for (std::size_t k = 0; k < v.types.size(); k++) {
-                if (is_copy(v.types[k])) continue;
-                std::string field = at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k);
+            for (const auto& [field_type, field] : fields) {
                 bool bound = false;
                 for (const auto& [l, place] : m.binds) {
                     if (!is_copy(l->type) && place == field) {
@@ -5539,7 +5540,7 @@ $dropall    m->len = 0;
                         break;
                     }
                 }
-                if (!bound) line(drop_fn(v.types[k]) + "(&" + field + ");");
+                if (!bound) line(drop_fn(field_type) + "(&" + field + ");");
             }
             line(empty_state(t, at) + ";");
             return;
