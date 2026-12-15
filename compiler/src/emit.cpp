@@ -5431,13 +5431,121 @@ $dropall    m->len = 0;
         }
     }
 
-    // A pattern that takes its value apart: its names now own their parts, and the rest of the
-    // value is dropped. The value is zeroed after, since a field it's in is still dropped with
-    // the rest of its local.
-    void take_apart(const Match& m, const std::string& at, const Type* t) {
-        zero_bound(m);
-        line(drop_fn(t) + "(&" + at + ");");
-        line(at + " = " + zero(t) + ";");
+    int inert_variant(const Type* t) const {
+        if (!t || t->kind != TypeKind::enum_ || !t->has_data || !t->item) return -1;
+        const Slice<VariantDecl>& vs = t->item->variants;
+        for (std::size_t i = 0; i < vs.size(); i++) {
+            bool inert = true;
+            for (const Type* x : vs[i].types) {
+                if (!is_copy(x)) {
+                    inert = false;
+                    break;
+                }
+            }
+            if (inert) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    std::string empty_state(const Type* t, const std::string& p) {
+        if (t->kind == TypeKind::optional) return p + ".has = 0";
+        if (t->kind == TypeKind::enum_ && t->has_data && t->item) {
+            const Slice<VariantDecl>& vs = t->item->variants;
+            int i = inert_variant(t);
+            if (i >= 0) return p + ".tag = " + int_const(t->repr, vs[i].tag);
+
+            std::size_t smallest = 0;
+            std::size_t best = 0;
+            bool found = false;
+            for (std::size_t j = 0; j < vs.size(); j++) {
+                if (vs[j].types.empty()) continue;
+                std::size_t bytes = 0;
+                for (const Type* x : vs[j].types) bytes += approx_bytes(x);
+                if (!found || bytes < best) {
+                    smallest = j;
+                    best = bytes;
+                    found = true;
+                }
+            }
+            if (found) {
+                std::string v = std::to_string(smallest);
+                return p + ".tag = " + int_const(t->repr, vs[smallest].tag) + "; __builtin_memset(&(" + p + ").u.v" + v +
+                       ", 0, sizeof((" + p + ").u.v" + v + "))";
+            }
+        }
+        return p + " = " + zero(t);
+    }
+
+    // A pattern takes the bound parts and drops the rest, leaving the matched place droppable.
+    void take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p) {
+        auto under = [](const std::string& place, const std::string& parent) {
+            return place.size() > parent.size() && place.compare(0, parent.size(), parent) == 0 &&
+                   (place[parent.size()] == '.' || place[parent.size()] == '[');
+        };
+        auto fallback = [&] {
+            zero_bound(m);
+            line(drop_fn(t) + "(&" + at + ");");
+            line(at + " = " + zero(t) + ";");
+        };
+
+        for (const auto& [l, v] : m.binds) {
+            if (v == at && !is_copy(l->type)) {
+                line(empty_state(t, at) + ";");
+                return;
+            }
+        }
+
+        if (t->kind == TypeKind::optional && p->kind == PatternKind::variant && p->type->kind == TypeKind::optional) {
+            std::string inner = at + ".v";
+            bool bound = false;
+            bool nested = false;
+            for (const auto& [l, v] : m.binds) {
+                if (is_copy(l->type)) continue;
+                if (v == inner) bound = true;
+                else if (under(v, inner)) nested = true;
+            }
+            if (nested) {
+                fallback();
+            } else if (bound) {
+                line(at + ".has = 0;");
+            } else {
+                line(drop_fn(t) + "(&" + at + ");");
+                line(at + ".has = 0;");
+            }
+            return;
+        }
+
+        if (t->kind == TypeKind::enum_ && t->has_data && p->type->kind == TypeKind::enum_ &&
+            (p->kind == PatternKind::variant || p->kind == PatternKind::record)) {
+            const Slice<VariantDecl>& vs = t->item->variants;
+            const VariantDecl& v = vs[p->variant];
+            for (std::size_t k = 0; k < v.types.size(); k++) {
+                if (is_copy(v.types[k])) continue;
+                std::string field = at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k);
+                for (const auto& [l, place] : m.binds) {
+                    if (!is_copy(l->type) && under(place, field)) {
+                        fallback();
+                        return;
+                    }
+                }
+            }
+            for (std::size_t k = 0; k < v.types.size(); k++) {
+                if (is_copy(v.types[k])) continue;
+                std::string field = at + ".u.v" + std::to_string(p->variant) + "." + variant_field(t, p->variant, k);
+                bool bound = false;
+                for (const auto& [l, place] : m.binds) {
+                    if (!is_copy(l->type) && place == field) {
+                        bound = true;
+                        break;
+                    }
+                }
+                if (!bound) line(drop_fn(v.types[k]) + "(&" + field + ");");
+            }
+            line(empty_state(t, at) + ";");
+            return;
+        }
+
+        fallback();
     }
 
     void stmt(Stmt* s) {
@@ -6343,7 +6451,7 @@ $dropall    m->len = 0;
             line("if (" + condition(m) + ") {");
             indent_++;
             bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->cond->type);
+            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern);
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6558,12 +6666,11 @@ $dropall    m->len = 0;
             return m;
         }
         at = e->by_mut ? part_place(e->cond) : scrutinee(e->cond, false, e->hidden);
-        std::string inner = at;
         if (e->let_unwraps) {
             m.tests.push_back(at + ".has");
-            inner += ".v";
+            at += ".v";
         }
-        walk(e->let_pattern, inner, m);
+        walk(e->let_pattern, at, m);
         return m;
     }
 
@@ -6615,7 +6722,7 @@ $dropall    m->len = 0;
             line("}");
         }
         bind(m, true);
-        if (s->consumes) take_apart(m, t, vt);
+        if (s->consumes) take_apart(m, at, s->pattern->type, s->pattern);
     }
 
     // A `match`'s arms, as an if-chain that jumps to the end after the arm that ran. With `r`, each
@@ -6642,7 +6749,7 @@ $dropall    m->len = 0;
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
-            if (arm.consumes) take_apart(m, at, e->scrutinee->type);
+            if (arm.consumes) take_apart(m, at, e->scrutinee->type, arm.pattern);
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -7162,13 +7269,13 @@ $dropall    m->len = 0;
             return "({ cx_String " + v + " = " + p + "; " + zeroed + "cx_string_owned(" + v + "); })";
         }
         if (e->moves && e->kind == ExprKind::field) {
-            // A field moved out of a local: it's zeroed, so dropping the local frees the rest.
+            // A moved-from field is left droppable when its local is dropped.
             std::string p = mut_place(e), v = tmp();
-            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + p + " = " + zero(e->type) + "; " + v + "; })";
+            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + empty_state(e->type, p) + "; " + v + "; })";
         }
         if (e->moves && e->local && e->local->clear_on_move) {
             std::string p = local_name(e->local), v = tmp();
-            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + p + " = " + zero(e->type) + "; " + v + "; })";
+            return "({ " + ctype(e->type) + " " + v + " = " + p + "; " + empty_state(e->type, p) + "; " + v + "; })";
         }
         if (e->part_move) {
             Type* bt = e->lhs->type;
@@ -8278,7 +8385,7 @@ $dropall    m->len = 0;
             line("if (" + condition(m) + ") {");
             indent_++;
             bind(m, true);
-            if (e->let_consumes) take_apart(m, at, e->cond->type);
+            if (e->let_consumes) take_apart(m, at, e->let_pattern->type, e->let_pattern);
             indent_--;
             branch_body(e->block, t, r);
             indent_++;

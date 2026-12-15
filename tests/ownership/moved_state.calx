@@ -1,0 +1,212 @@
+// Moved-from enums and optionals stay cheap to drop after their values move.
+// The debug build checks for leaks and double drops.
+@handle
+struct Mark {
+    id: i32
+}
+
+impl Mark {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn mark(id: i32) -> Mark {
+    return Mark { id: id }
+}
+
+fn take_mark(value: own Mark, label: str) {
+    println("{label} {value.id}")
+}
+
+enum InertLater {
+    Pair(Mark, Mark)
+    Empty
+}
+
+enum Whole {
+    Start
+    Item(Mark)
+}
+
+fn take_whole(value: own Whole) {
+    match value {
+        Item(item) => take_mark(item, "whole"),
+        Start => println("unexpected start"),
+    }
+}
+
+enum NoInert {
+    Pair(Mark, Mark)
+    Single(Mark)
+}
+
+struct PairOfMarks {
+    left: Mark
+    right: Mark
+}
+
+enum Nested {
+    Wrap(PairOfMarks)
+}
+
+enum Chain {
+    End
+    Branch(List<Chain>)
+    Item(Mark)
+}
+
+fn take_nodes(nodes: own List<Chain>) {
+    println("recursive {nodes.len()}")
+}
+
+struct Holder {
+    choice: NoInert
+    maybe: Mark?
+}
+
+fn fail_guard() -> bool {
+    println("guard check")
+    return false
+}
+
+fn take_let(value: own Mark?) {
+    let item = value else {
+        println("let none")
+        return
+    }
+    take_mark(item, "let")
+}
+
+fn take_if(value: own Mark?) {
+    if let item = value {
+        take_mark(item, "if")
+    } else {
+        println("if none")
+    }
+}
+
+fn take_match(value: own Mark?) {
+    match value {
+        some(item) => take_mark(item, "match"),
+        none => println("match none"),
+    }
+}
+
+fn chain(depth: i32) -> Chain {
+    if depth == 0 {
+        return Chain.Item(mark(90))
+    }
+    var nodes: List<Chain> = []
+    nodes.push(chain(depth - 1))
+    return Chain.Branch(nodes)
+}
+
+fn move_fields() {
+    let owner = Holder {
+        choice: NoInert.Pair(mark(14), mark(15)),
+        maybe: some(mark(16)),
+    }
+    let choice = owner.choice
+    let maybe = owner.maybe
+    match choice {
+        Pair(kept, _) => take_mark(kept, "field enum"),
+        Single(item) => take_mark(item, "unexpected"),
+    }
+    match maybe {
+        some(item) => take_mark(item, "field optional"),
+        none => println("unexpected none"),
+    }
+}
+
+fn main() {
+    match InertLater.Pair(mark(1), mark(2)) {
+        Pair(kept, _) => take_mark(kept, "inert"),
+        Empty => println("unexpected empty"),
+    }
+    // out: drop 2
+    // out: inert 1
+    // out: drop 1
+
+    match Whole.Item(mark(3)) {
+        Start => println("unexpected start"),
+        other => take_whole(other),
+    }
+    // out: whole 3
+    // out: drop 3
+
+    match NoInert.Pair(mark(4), mark(5)) {
+        Pair(kept, _) => take_mark(kept, "no inert"),
+        Single(item) => take_mark(item, "unexpected single"),
+    }
+    // out: drop 5
+    // out: no inert 4
+    // out: drop 4
+
+    match Nested.Wrap(PairOfMarks { left: mark(6), right: mark(7) }) {
+        Wrap(PairOfMarks { left, right: _ }) => take_mark(left, "nested"),
+    }
+    // out: drop 7
+    // out: nested 6
+    // out: drop 6
+
+    match InertLater.Pair(mark(8), mark(9)) {
+        Pair(item, _) if fail_guard() => take_mark(item, "unexpected guard"),
+        Pair(item, _) => take_mark(item, "guard next"),
+        Empty => println("unexpected empty"),
+    }
+    // out: guard check
+    // out: drop 9
+    // out: guard next 8
+    // out: drop 8
+
+    take_let(some(mark(10)))
+    // out: let 10
+    // out: drop 10
+    take_let(none)
+    // out: let none
+
+    take_if(some(mark(11)))
+    // out: if 11
+    // out: drop 11
+    take_if(none)
+    // out: if none
+
+    take_match(some(mark(12)))
+    // out: match 12
+    // out: drop 12
+    take_match(none)
+    // out: match none
+
+    var value = InertLater.Pair(mark(20), mark(21))
+    for i in 0..2 {
+        let moved = value
+        value = InertLater.Pair(mark(30 + i), mark(40 + i))
+        match moved {
+            Pair(kept, _) => take_mark(kept, "loop"),
+            Empty => println("unexpected empty"),
+        }
+    }
+    // out: drop 21
+    // out: loop 20
+    // out: drop 20
+    // out: drop 40
+    // out: loop 30
+    // out: drop 30
+
+    move_fields()
+    // out: drop 15
+    // out: field enum 14
+    // out: drop 14
+    // out: field optional 16
+    // out: drop 16
+
+    match chain(2) {
+        Branch(nodes) => take_nodes(nodes),
+        _ => println("unexpected end"),
+    }
+    // out: recursive 1
+    // out: drop 90
+    // out: drop 31
+    // out: drop 41
+}
