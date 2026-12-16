@@ -31,6 +31,7 @@ extern "C" {
     fn cx_plugin_heap_info(heap: u64, what: u32) -> usize
     fn cx_plugin_memory(what: u32) -> usize
     fn cx_plugin_bind(descriptor: *const u8) -> i32
+    fn cx_plugin_set_interrupt(flag: *const u32) -> *const u32
     fn cx_registration(op: u32, index: u32, value: i64) -> i64
 }
 
@@ -210,6 +211,15 @@ pub unsafe fn bind(lib: CLibrary) ! String {
         2 => fail "it was built by a calx that couldn't bind a plugin to its host; build it again",
         4 => fail "it can't use this host's runtime table; build it with a matching calx",
         _ => fail "it refused, as it's started already; bind it before its `calx_init`",
+    }
+}
+
+/// Sets this thread's interrupt flag for subsequent bound native calls and returns the previous
+/// flag. A null pointer disables polling. Keep the flag valid until the calls return, and
+/// access it only with atomic operations. Only libraries built with `--plugin-interrupt` poll it.
+pub unsafe fn set_interrupt(flag: *const u32) -> *const u32 {
+    unsafe {
+        return cx_plugin_set_interrupt(flag)
     }
 }
 

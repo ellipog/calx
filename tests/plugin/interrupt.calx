@@ -1,0 +1,135 @@
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(calx: String, args: List<String>) -> String {
+    let out = Command.new(calx).args(args).dir(parent_dir(script()!)!).output()!
+    assert(out.status.success(), "{out.error_text()}")
+    return out.text()
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let ext = match os() {
+        "windows" => ".dll",
+        "macos" => ".dylib",
+        _ => ".so",
+    }
+    let plain = run(calx.copy(), ["emit-c", "--plugin", "fixture.calx"])
+    let polled = run(calx.copy(), ["emit-c", "--plugin", "--plugin-interrupt", "fixture.calx"])
+    assert(plain.contains("CX_FUEL_CHARGE(") and not plain.contains("CX_PLUGIN_POLL();"))
+    assert(polled.contains("CX_FUEL_CHARGE(") and polled.contains("CX_PLUGIN_POLL();"))
+    for release in [false, true] {
+        let mode: List<String> = if release { ["--release"] } else { [] }
+        let path = "./fixture{ext}"
+        var build: List<String> = ["build", "--plugin", "--plugin-interrupt", "fixture.calx", "-o", path.copy()]
+        build.extend(mode.copy())
+        _ = run(calx.copy(), build)
+        var host: List<String> = ["run"]
+        host.extend(mode)
+        host.extend(["host.calx", "--", join(parent_dir(script()!)!, path)])
+        assert(run(calx.copy(), host).trim() == "ok")
+    }
+    println("interrupts stop both loops without changing normal fuel")
+    // out: interrupts stop both loops without changing normal fuel
+}
+
+// file: fixture.calx
+@export_c
+fn spin(n: i64) -> i64 {
+    var x = n
+    while x >= 0 {
+        x = (x % 1048573 + 3) * 7
+    }
+    return x
+}
+
+@export_c
+fn bulk(n: i64) -> i64 {
+    var x = 1i64
+    for i in 0..n {
+        x = (x % 1048573 + i % 17) * 7
+    }
+    return x
+}
+
+// file: host.calx
+import std.c.{CLibrary}
+import std.env.{args}
+import std.plugin.{Heap, Stop, bind, set_interrupt}
+import std.thread.{Task, sleep}
+
+extern "C" {
+    fn flag() -> *const u32
+    fn set_flag(value: u32)
+}
+
+struct Watch {}
+
+impl Task for Watch {
+    fn run(own self) {
+        unsafe {
+            sleep(20000000)
+            set_flag(1)
+        }
+    }
+}
+
+fn call(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
+    return unsafe { f(n) }
+}
+
+fn main() {
+    let lib = unsafe { CLibrary.open(args()[0].copy())! }
+    unsafe { bind(lib)! }
+    let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+    let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+    let spin = unsafe { lib.symbol("spin").to_fn<extern "C" fn(i64) -> i64>() }
+    let bulk = unsafe { lib.symbol("bulk").to_fn<extern "C" fn(i64) -> i64>() }
+    unsafe { init() }
+    let heap = Heap.new()
+    let want = heap.run(|| call(bulk, 100), 101)!
+    unsafe {
+        let previous = set_interrupt(flag())
+        assert(previous.is_null())
+    }
+    assert(heap.run(|| call(bulk, 100), 101)! == want)
+    match heap.run(|| call(bulk, 100), 100) {
+        err(Stop.OutOfFuel(p)) => assert(p.message.contains("budget of 100 ticks")),
+        _ => panic("bulk fuel changed"),
+    }
+    for work in [spin, bulk] {
+        unsafe { set_flag(0) }
+        let thread = unsafe { Thread.spawn(Watch {}) }
+        match heap.run(|| call(work, 1000000000), 2000000000) {
+            err(Stop.OutOfFuel(p)) => assert(p.message == "the host interrupted the plugin"),
+            _ => panic("loop did not stop at its interrupt"),
+        }
+        thread.join()
+        assert(heap.used() == 0)
+    }
+    let empty = List<u32>()
+    unsafe { _ = set_interrupt(empty.as_ptr()) }
+    assert(heap.run(|| call(bulk, 100), 101)! == want)
+    assert(unsafe { shutdown() } == 0)
+    unsafe { lib.close() }
+    println("ok")
+}
+
+// file: calx.toml
+[package]
+name = "interrupt_test"
+version = "0.1.0"
+
+[c]
+sources = ["flag.c"]
+
+// file: flag.c
+#include <stdint.h>
+
+static uint32_t interrupt;
+
+const uint32_t* flag(void) { return &interrupt; }
+void set_flag(uint32_t value) { __atomic_store_n(&interrupt, value, __ATOMIC_RELAXED); }
