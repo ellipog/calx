@@ -58,10 +58,11 @@ fn bulk(n: i64) -> i64 {
 // file: host.calx
 import std.c.{CLibrary}
 import std.env.{args}
-import std.plugin.{Heap, Stop, bind, set_interrupt, set_interrupt_position}
+import std.plugin.{Heap, Stop, bind, set_interrupt, set_interrupt_position, set_interrupt_timing}
 import std.thread.{Task, sleep}
 
 extern "C" {
+    fn cx_clock_ns() -> u64
     fn flag() -> *const u32
     fn set_flag(value: u32)
 }
@@ -102,15 +103,24 @@ fn main() {
     }
     for work in [spin, bulk] {
         var position: [u64; 2] = [0, 0]
+        var timing: [u64; 2] = [0, 0]
+        unsafe { assert(set_interrupt_timing(timing.as_mut_ptr()).is_null()) }
         unsafe { _ = set_interrupt_position(position.as_mut_ptr()) }
         unsafe { set_flag(0) }
+        assert(heap.run(|| call(bulk, 100), 101)! == want)
+        assert(timing == [0, 0])
+        let began = unsafe { cx_clock_ns() }
         let thread = unsafe { Thread.spawn(Watch {}) }
         match heap.run(|| call(work, 1000000000), 2000000000) {
             err(Stop.OutOfFuel(p)) => assert(p.message == "the host interrupted the plugin"),
             _ => panic("loop did not stop at its interrupt"),
         }
+        let ended = unsafe { cx_clock_ns() }
         thread.join()
         assert(position[1] > 1)
+        assert(timing[0] >= began and timing[1] >= timing[0] and ended >= timing[1])
+        assert(heap.used() == 0)
+        timing = [0, 0]
         let live = position[1]
         position[0] = live
         position[1] = 0
@@ -120,6 +130,7 @@ fn main() {
             _ => panic("loop did not stop on replay"),
         }
         assert(position[1] == live)
+        assert(timing == [0, 0])
         position[0] = 10
         position[1] = 0
         unsafe { set_flag(1) }
@@ -128,8 +139,10 @@ fn main() {
             _ => panic("loop did not stop on fixed replay target"),
         }
         assert(position[1] == 10)
+        assert(timing == [0, 0])
         var no_position = List<u64>()
         unsafe { _ = set_interrupt_position(no_position.as_mut_ptr()) }
+        unsafe { _ = set_interrupt_timing(no_position.as_mut_ptr()) }
         assert(heap.used() == 0)
     }
     let empty = List<u32>()

@@ -10465,6 +10465,8 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    const uint32_t* (*interrupt)(void);\n"
              "    /* Optional: two uint64_t cells, replay target (zero for live) and stopped poll. */\n"
              "    uint64_t* (*interrupt_position)(void);\n"
+             "    /* Optional: two uint64_t timing cells, with monotonic nanoseconds. */\n"
+             "    uint64_t* (*interrupt_timing)(void);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"

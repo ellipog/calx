@@ -214,6 +214,8 @@ Build a native library with `calx build --plugin --plugin-interrupt` to let its 
 
 For recording, attach a two-cell `u64` buffer with `set_interrupt_position` before the call and restore the previous pointer afterward. Initialize both cells to zero. An interruption writes the one-based stop count to the second cell. For replay, put that count in the first cell and clear the second. The plugin stops at the same poll without reading the flag. Replay needs the same plugin build and inputs.
 
+For live timing, attach a separate two-cell `u64` buffer with `set_interrupt_timing` and restore the previous pointer after the call. Clear both cells before each call. The guest writes when it observes the interrupt into the first cell; the host writes when the call's heap reset finishes into the second. Both times are monotonic nanoseconds. Replay and plugins built against a runtime without timing support leave the buffer untouched.
+
 ### The stack
 
 Build the host with `calx build --plugin-stack host.calx` to leave 512 KiB for the runtime's C without counting ticks. During a plugin call, a Calx function that starts within that reserve panics at `<stack>`. If no inner `isolate` catches the panic, the call returns `Stop.Panicked` and resets its heap. `--fuel` and `--plugin` already include this check.

@@ -2380,6 +2380,7 @@ CX_FN(cx_u32, cx_oh_reserve_size, (const cx_ohead* h, cx_usize c));
 CX_FN(cx_u32, cx_oh_trim_size, (const cx_ohead* h));
 
 CX_FN(cx_u64*, cx_plugin_set_interrupt_position, (cx_u64* position));
+CX_FN(cx_u64*, cx_plugin_set_interrupt_timing, (cx_u64* timing));
 
 /* Bounds checks. */
 CX_INLINE cx_usize cx_index(cx_usize i, cx_usize length, const char* at) {
