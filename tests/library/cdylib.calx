@@ -7,6 +7,7 @@
 import std.c.{CLibrary}
 import std.env.{os, script, variable}
 import std.fs.{exists, read_text}
+import std.io.{flush}
 import std.path.{join, parent_dir}
 import std.process.{Command}
 
@@ -28,6 +29,11 @@ fn cdylib_file(name: str) -> String {
     }
 }
 
+fn stage(text: String) {
+    println(text)
+    flush()
+}
+
 @export_c
 fn quiet_panic_hook(ctx: *u8, p: *const u8) {
     _ = unsafe { ctx.is_null() and p.is_null() }
@@ -40,6 +46,7 @@ fn main() {
     let windows = os() == "windows"
 
     // Default output name when `-o` is omitted.
+    stage("building default cdylib")    // out: building default cdylib
     let def_built = run(calx.copy(), ["build", "--cdylib", "other.calx"], dir.copy())
     if not def_built.is_empty() {
         println("default build failed: {def_built}")
@@ -58,6 +65,7 @@ fn main() {
         }
         let lib_rel = "out/{mode}/{cdylib_file("core")}"
         words.extend(["core.calx", "-o", lib_rel.copy()])
+        stage("building {mode} cdylib")
         let built = run(calx.copy(), words, dir.copy())
         if not built.is_empty() {
             println("building {mode} cdylib: {built}")
@@ -68,6 +76,7 @@ fn main() {
         println("{mode} header: {header.contains("calx build --cdylib")} {header.contains("void calx_init(void);")} {header.contains("int64_t core_add(int64_t a, int64_t b);")} {imp_ok}")
 
         // Load dynamically via std.c.CLibrary alongside `other` to verify isolated runtimes.
+        stage("loading and calling {mode} cdylib")
         let lib = unsafe { CLibrary.open(join(dir.copy(), lib_rel.copy()))! }
         let lib2 = unsafe { CLibrary.open(def_lib.copy())! }
         let init1 = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
@@ -115,11 +124,13 @@ fn main() {
         if os() == "linux" {
             cc.push("-ldl")
         }
+        stage("compiling {mode} C host")
         let compiled = run(clang.copy(), cc, dir.copy())
         if not compiled.is_empty() {
             println("compiling {mode} C host: {compiled}")
             continue
         }
+        stage("running {mode} C host")
         println(run(join(dir.copy(), host_exe), [join(dir.copy(), lib_rel)], dir.copy()))
 
         // Link directly against the shared library to verify SONAME / install_name / Windows .lib.
@@ -136,22 +147,36 @@ fn main() {
             }
         }
         lcc.extend(["-o", linked_exe.copy()])
+        stage("linking {mode} C host")
         let lbuilt = run(clang.copy(), lcc, dir.copy())
         if not lbuilt.is_empty() {
             println("linking {mode} C host: {lbuilt}")
             continue
         }
+        stage("running linked {mode} C host")
         println(run(join(dir.copy(), linked_exe), [], dir.copy()))
     }
+    // out: building debug cdylib
     // out: debug header: true true true true
+    // out: loading and calling debug cdylib
     // out: debug missing library: true
     // out: debug clib: 42 42 8 true -1 true 12 101 15 0 0
+    // out: compiling debug C host
+    // out: running debug C host
     // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
+    // out: linking debug C host
+    // out: running linked debug C host
     // out: linked C host: 55 0
+    // out: building release cdylib
     // out: release header: true true true true
+    // out: loading and calling release cdylib
     // out: release missing library: true
     // out: release clib: 42 42 8 true -1 true 12 101 15 0 0
+    // out: compiling release C host
+    // out: running release C host
     // out: C host: add=100 pick=4 panic=-1 panicked=1 shutdown=101 recovered=15 final=0
+    // out: linking release C host
+    // out: running linked release C host
     // out: linked C host: 55 0
 }
 

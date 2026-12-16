@@ -1710,30 +1710,55 @@ void touch(const std::string& path) {
     fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
 }
 
-// Atomically claims a cross-process compile lock file (CREATE_NEW / O_CREAT|O_EXCL).
-bool claim_compile_lock(const std::string& lock_path) {
-#ifdef _WIN32
-    std::wstring w = long_path(lock_path).wstring();
-    HANDLE h = CreateFileW(w.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    return true;
-#else
-    int fd = ::open(lock_path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (fd < 0) return false;
-    ::close(fd);
-    return true;
-#endif
-}
+enum class CompileLock { acquired, busy, unavailable };
 
+// Keep lock files outside obj/: trimming an open lock file can split the lock in two.
 struct CompileLockGuard {
-    std::string path;
-    ~CompileLockGuard() {
-        if (!path.empty()) {
-            std::error_code ec;
-            fs::remove(long_path(path), ec);
+    CompileLockGuard() = default;
+    CompileLockGuard(const CompileLockGuard&) = delete;
+    CompileLockGuard& operator=(const CompileLockGuard&) = delete;
+
+    CompileLock try_acquire(const fs::path& path) {
+#ifdef _WIN32
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return CompileLock::unavailable;
+        OVERLAPPED at{};
+        if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+            DWORD error = GetLastError();
+            CloseHandle(h);
+            return error == ERROR_LOCK_VIOLATION ? CompileLock::busy : CompileLock::unavailable;
         }
+        handle = h;
+#else
+        int f = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (f < 0) return CompileLock::unavailable;
+        int status;
+        do { status = flock(f, LOCK_EX | LOCK_NB); } while (status < 0 && errno == EINTR);
+        if (status < 0) {
+            int error = errno;
+            ::close(f);
+            return error == EWOULDBLOCK || error == EAGAIN ? CompileLock::busy : CompileLock::unavailable;
+        }
+        fd = f;
+#endif
+        return CompileLock::acquired;
     }
+
+    ~CompileLockGuard() {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+#else
+        if (fd >= 0) ::close(fd);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+#endif
 };
 
 // Keeps the most recently used entries of a cache folder, up to `keep` of them and `budget`
@@ -3138,6 +3163,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // which it waits for, with its lock on each it compiles.
         std::vector<const Vendored*> vendored_now, vendored_wait;
         std::vector<CompileLockGuard> vendored_guards(vendored.size());
+        fs::path lock_dir = long_path((fs::path(tc.cache) / "vendor-locks").string());
+        if (!vendored.empty()) make_dirs(lock_dir);
+        auto lock_path = [&](const Vendored& v) { return lock_dir / fs::path(v.obj).filename(); };
         if (!library) {  // a library links none of the runtime
             constexpr std::size_t kVendoredWeight = ~std::size_t{0};
             constexpr std::size_t kRuntimeWeight = kVendoredWeight - 1;
@@ -3165,25 +3193,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             for (std::size_t i = 0; i < vendored.size(); i++) {
                 const Vendored& v = vendored[i];
-                std::string lock = v.obj + ".lock";
                 if (file_exists(v.obj)) {
                     touch(v.obj);
-                } else if (claim_compile_lock(lock)) {
-                    vendored_guards[i].path = lock;
-                    // Re-check after claiming the lock in case another process just placed it.
-                    if (file_exists(v.obj)) {
-                        touch(v.obj);
-                    } else {
-                        // Seconds of waiting with nothing said would look like a hang. The status line
-                        // says it where there is one.
-                        vendored_now.push_back(&v);
-                        if (stderr_is_terminal() && !term::err().live) {
-                            std::fprintf(stderr, "calx: compiling %s, once (%s)\n", v.name, v.time);
-                        }
-                        compile(v.src.string(), v.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &v.flags, kVendoredWeight);
-                    }
-                } else {
+                    continue;
+                }
+                auto lock = vendored_guards[i].try_acquire(lock_path(v));
+                if (lock == CompileLock::busy) {
                     vendored_wait.push_back(&v);
+                } else if (file_exists(v.obj)) {
+                    touch(v.obj);
+                } else if (lock == CompileLock::unavailable) {
+                    std::fprintf(stderr, "calx: can't lock the cached object %s\n", v.obj.c_str());
+                    return false;
+                } else {
+                    // Seconds of waiting with nothing said would look like a hang. The status line
+                    // says it where there is one.
+                    vendored_now.push_back(&v);
+                    if (stderr_is_terminal() && !term::err().live) {
+                        std::fprintf(stderr, "calx: compiling %s, once (%s)\n", v.name, v.time);
+                    }
+                    compile(v.src.string(), v.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, &v.flags, kVendoredWeight);
                 }
             }
         }
@@ -3363,29 +3392,22 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
         }
-        // Another build is compiling these: they're waited for, for as long as its lock is fresh,
-        // and compiled here if it gave up.
+        // Publish our objects and release their locks before waiting on another build's objects.
+        vendored_guards.clear();
         for (const Vendored* v : vendored_wait) {
-            if (file_exists(v->obj)) {
-                touch(v->obj);
-                continue;
-            }
-            std::string lock = v->obj + ".lock";
-            auto wait_start = std::chrono::steady_clock::now();
-            while (!file_exists(v->obj)) {
-                if (!file_exists(lock)) break;
-                std::error_code lec;
-                auto ltime = fs::last_write_time(long_path(lock), lec);
-                if (!lec && fs::file_time_type::clock::now() - ltime > std::chrono::seconds(120)) {
-                    fs::remove(long_path(lock), lec);
-                    break;
-                }
-                if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(120)) break;
+            CompileLockGuard guard;
+            auto path = lock_path(*v);
+            auto lock = CompileLock::busy;
+            while (!file_exists(v->obj) && (lock = guard.try_acquire(path)) == CompileLock::busy) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (file_exists(v->obj)) {
                 touch(v->obj);
             } else {
+                if (lock == CompileLock::unavailable) {
+                    std::fprintf(stderr, "calx: can't lock the cached object %s\n", v->obj.c_str());
+                    return false;
+                }
                 std::string temp = v->obj + ".tmp" + unique_stamp();
                 std::vector<std::string> cmd = {tc.clang, "-c"};
                 cmd.insert(cmd.end(), v->flags.begin(), v->flags.end());

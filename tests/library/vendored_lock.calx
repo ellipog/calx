@@ -1,0 +1,28 @@
+// Killing a compiler while it owns a vendored-object lock must not delay the next build.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command, Stdio}
+
+fn main() {
+    let calx = variable("CALX")!
+    let dir = parent_dir(script()!)!
+    let build = Command.new(calx).args(["build", "opus.calx"]).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache")
+    var first = build.copy().arg("--verbose").stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+    // The compiler prints this command after it has acquired the lock, before publishing the object.
+    let compiling = first.wait_for_line("libopus.c", 20000) != none
+    first.kill_tree()
+    assert(not first.wait().status.success() and compiling, "the first compiler didn't stop during the vendored build")
+
+    let retry = build.timeout(45000).output()!
+    assert(retry.status.success(), "rebuilding after killing the lock owner: {retry.status}\n{retry.error_text()}")
+    println("rebuild succeeded")    // out: rebuild succeeded
+}
+
+// file: opus.calx
+import std.opus.{version}
+
+fn main() {
+    println(version())
+}
