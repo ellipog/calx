@@ -29,7 +29,7 @@
 // as install.ps1 runs it, it leaves out its closing line, since the script says the rest.
 
 import std.env.{arch, args, native_arch, os, variable}
-import std.fs.{FsError, is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, separator, write}
+import std.fs.{FsError, is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, separator, set_modified, write}
 import std.hash.{sha256}
 import std.http.{Header, get}
 import std.io.{flush, is_terminal}
@@ -343,8 +343,14 @@ fn fetch_toolchain(home: String, root: String, tag: String, work: String, l: Loo
     }
     let exe = if separator() == "\\" { ".exe" } else { "" }
     let dir = "{fresh}/toolchain"
-    if not is_file("{dir}/bin/clang{exe}") {
+    let clang = "toolchain/bin/clang{exe}"
+    let i = t.find(clang.copy()) else fail "the toolchain has no bin/clang{exe}; nothing was changed"
+    if not is_file("{fresh}/{clang}") {
         fail "the toolchain has no bin/clang{exe}; nothing was changed"
+    }
+    // The compiler keys its object cache on clang's modification time.
+    if let err(e) = set_modified("{fresh}/{clang}", t.entries()[i].modified) {
+        fail "can't set the modification time of bin/clang{exe}: {why(e)}"
     }
     return dir
 }

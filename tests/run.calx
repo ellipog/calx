@@ -91,6 +91,7 @@ import std.path
 import std.process
 import std.process.{Command, Output, output_all}
 import std.regex.{Regex}
+import std.text.utf8.{decode_lossy}
 
 const RUN_SECONDS: u64 = 120
 const SIMULATOR_SECONDS: u64 = 600
@@ -1016,9 +1017,21 @@ fn signal_name(s: i32) -> String {
     return if name.is_empty() { String() } else { " ({name})" }
 }
 
+fn timeout_output(bytes: List<u8>) -> String {
+    let max_bytes: usize = 4096
+    let start = bytes.len() - bytes.len().min(max_bytes)
+    let tail = decode_lossy(bytes, start, bytes.len()).trim_end()
+    return if start == 0 { tail } else { "(earlier output omitted)\n{tail}" }
+}
+
 fn check_run(t: Test, job: Job, o: Output, p: mut Patterns, problems: mut List<String>) {
     if o.status.timed_out {
         problems.push("still running after {limit(t)} seconds, so it was stopped")
+        for (stream, tail) in [("stdout", timeout_output(o.stdout)), ("stderr", timeout_output(o.stderr))] {
+            if not tail.is_empty() {
+                problems.push("{stream}:\n{indent(tail)}")
+            }
+        }
         return
     }
     let code = o.status.code ?? -1

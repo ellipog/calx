@@ -11,12 +11,13 @@
 // no release of.
 
 import std.env.{arch, args, os}
-import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{make_dir_all, metadata, read, remove_dir_all, temp_dir, write}
 import std.hash.{sha256}
 import std.http.{get}
 import std.process.{Command, Output, Stdio, exit, output_all, which}
 import std.tar.{Writer as TarWriter}
 import std.thread.{sleep}
+import std.time.{Timestamp}
 import std.zip.{Writer as ZipWriter}
 
 // The newest nightly, with a release of its own; an older one, only in `nightly`; and one that
@@ -25,6 +26,7 @@ const NEW: str = "0.1.0-nightly.209901010000"
 const OLD: str = "0.1.0-nightly.209801010000"
 const GONE: str = "0.1.0-nightly.209701010000"
 const TOOLCHAIN: str = "Test toolchain 1"
+const CLANG_MTIME: i64 = 1700000000000
 const PORT: str = "18768"
 
 fn main() {
@@ -152,6 +154,7 @@ fn release(calx: String, updater: String, at: String, version: String) ! String 
     let cpu = if arch() == "aarch64" { "arm64" } else { "x64" }
 
     var tc = TarWriter.new()
+    tc.set_time(Timestamp { unix_ms: CLANG_MTIME })
     tc.add_dir("toolchain")
     tc.add_dir("toolchain/bin")
     tc.add("toolchain/bin/clang{exe}", "not clang".to_bytes(), mode: 0o755)
@@ -200,6 +203,15 @@ fn installed(home: String, version: String, out: String) ! String {
     let tc = (try load_text("{home}/toolchain/VERSION")).trim()
     if tc != TOOLCHAIN {
         fail "{home}'s toolchain is {tc}, not {TOOLCHAIN}. It said:\n{out}"
+    }
+    let exe = if os() == "windows" { ".exe" } else { "" }
+    let clang = "{home}/toolchain/bin/clang{exe}"
+    let m = match metadata(clang.copy()) {
+        ok(m) => m,
+        err(e) => fail "can't read {clang}: {e}",
+    }
+    if m.modified.unix_ms != CLANG_MTIME {
+        fail "{clang} has modification time {m.modified.unix_ms}, not {CLANG_MTIME}"
     }
 }
 

@@ -35,6 +35,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.files.outputs.code }}
+      windows-package: ${{ steps.files.outputs.windows-package }}
     steps:
       - id: files
         env:
@@ -43,14 +44,19 @@ jobs:
           COUNT: ${{ github.event.pull_request.changed_files }}
         run: |
           code=true
+          windows_package=true
           # GitHub lists at most 3000 of a pull request's files, so a bigger one runs everything.
           if [ "$COUNT" -le 3000 ] && files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'); then
             echo "$files"
             if [ -n "$files" ] && ! grep -qvE '^(site/.*|docs/[^/]+\.md|README\.md|LICENSE|\.github/workflows/bench\.yml)$' <<< "$files"; then
               code=false
             fi
+            if [ -n "$files" ] && ! grep -qE '^(compiler/|runtime/|std/|tests/|tools/(install|release|update)/|\.github/workflows/ci\.yml$|VERSION$|LICENSE$)' <<< "$files"; then
+              windows_package=false
+            fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+          echo "windows-package=$windows_package" | tee -a "$GITHUB_OUTPUT"
 
   # Nothing here needs Python: the compiler is built with CMake and Ninja, and the test runner,
   # the benchmarks and the VS Code packager are Calx programs it runs (CLX-104).
@@ -650,36 +656,25 @@ jobs:
   # runtime and std (tools/release/package.calx), with the toolchain programs are built with as an
   # archive of its own (CLX-110, CLX-251). Then it serves those from here, installs them with the
   # install script, as a user would, and builds and tests programs with what's installed. It runs
-  # beside the tests, and publish waits for both.
+  # beside the tests, and publish waits for both. Relevant PRs test the Windows x64 package without
+  # uploading a release or writing its caches.
   package:
     name: package (${{ matrix.platform }}-${{ matrix.cpu }})
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: changes
+    if: ${{ !cancelled() && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'pull_request' && needs.changes.outputs.windows-package == 'true')) }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            platform: windows
-            cpu: x64
-          # The oldest supported Ubuntu, so the release runs on glibc 2.35 and later.
-          - os: ubuntu-22.04
-            platform: linux
-            cpu: x64
-          # Linux on Arm (CLX-275), Windows on Arm (CLX-276) and macOS on Apple Silicon (CLX-280).
-          # A new one is `experimental: true`, as in the test job, until it passes.
-          - os: ubuntu-22.04-arm
-            platform: linux
-            cpu: arm64
-          - os: windows-11-arm
-            platform: windows
-            cpu: arm64
-          # The Xcode 27 image with Xcode 27.2, as the test job has (CLX-469). The release still
-          # runs on macOS 11 and later: the compiler and the programs it builds say so.
-          - os: xcode-27
-            platform: macos
-            cpu: arm64
-            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+        # Ubuntu 22.04 preserves glibc 2.35 support; the macOS package uses Xcode 27.2 (CLX-469).
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+          '[{"os":"windows-latest","platform":"windows","cpu":"x64"}]' ||
+          '[{"os":"windows-latest","platform":"windows","cpu":"x64"},
+            {"os":"ubuntu-22.04","platform":"linux","cpu":"x64"},
+            {"os":"ubuntu-22.04-arm","platform":"linux","cpu":"arm64"},
+            {"os":"windows-11-arm","platform":"windows","cpu":"arm64"},
+            {"os":"xcode-27","platform":"macos","cpu":"arm64","developer_dir":"/Applications/Xcode_27.2.app/Contents/Developer"}]') }}
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     env:
@@ -785,7 +780,8 @@ jobs:
       # tools/release/toolchain.calx puts together. What's taken from LLVM's release is kept in
       # the cache under its version, so it's downloaded once.
       - name: Restore LLVM
-        uses: actions/cache@v6
+        id: llvm-cache
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/llvm
           key: llvm-23.1.5-mingw-20261104-${{ matrix.platform }}-${{ matrix.cpu }}
@@ -926,6 +922,12 @@ jobs:
             "$llvm/bin/clang.exe" "$llvm/bin/lld.exe" "$llvm/lib/clang"
           if ($LASTEXITCODE -ne 0) { throw "can't unpack $llvm.tar" }
           Remove-Item "$env:RUNNER_TEMP\$llvm.tar", "$env:RUNNER_TEMP\$llvm.tar.zst"
+      - name: Save LLVM
+        if: github.event_name == 'push' && steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
       - name: Version
         id: version
         shell: bash
@@ -959,10 +961,9 @@ jobs:
           COMMIT: ${{ steps.version.outputs.commit }}
           DATE: ${{ steps.version.outputs.date }}
           # A code-signing certificate, as a base64 .pfx, and its password: with them, calx and
-          # calx-update are signed on Windows before they're packaged (CLX-414). Without them, as
-          # in a fork, nothing is signed.
-          SIGNING_CERT: ${{ secrets.WINDOWS_SIGNING_CERT }}
-          SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+          # calx-update are signed on Windows before they're packaged (CLX-414), on pushes only.
+          SIGNING_CERT: ${{ github.event_name == 'push' && secrets.WINDOWS_SIGNING_CERT || '' }}
+          SIGNING_PASSWORD: ${{ github.event_name == 'push' && secrets.WINDOWS_SIGNING_PASSWORD || '' }}
         run: |
           exe=""
           link=()
@@ -1028,7 +1029,7 @@ jobs:
             fi
           done
       - name: Save the toolchain's archive
-        if: steps.build.outputs.toolchain == 'new'
+        if: github.event_name == 'push' && steps.build.outputs.toolchain == 'new'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/toolchain-archives
@@ -1137,6 +1138,7 @@ jobs:
           path: ${{ runner.temp }}/calx-cache
           key: calx-release-v2-${{ matrix.platform }}-${{ matrix.cpu }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
         with:
           name: release-${{ matrix.platform }}-${{ matrix.cpu }}
           path: build/dist/*
@@ -1251,7 +1253,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, test, ios, vscode]
+    needs: [changes, test, ios, vscode, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
