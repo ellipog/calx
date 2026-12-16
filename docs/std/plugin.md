@@ -208,6 +208,10 @@ fn main() {
 - The runtime's C, such as its allocator, counts no ticks of its own, however long a call into it runs.
 - Only code built with `--fuel` counts ticks. A plugin library is always built with it, even when the host counts none. `--lib`, `--staticlib` and `--cdylib` don't take it.
 
+### Interrupting native calls
+
+Build a native library with `calx build --plugin --plugin-interrupt` to let its host stop it independently of fuel. The host calls `unsafe { set_interrupt(flag) }` on the calling thread before invoking the plugin, then restores the returned pointer after the call is caught or returns. A null pointer disables interrupts. The flag must remain valid throughout the call, and another thread may set it with an atomic store. The plugin polls it at function entry and between loop turns, including loops charged up front. A nonzero flag stops the call through the existing budget catch. Polling itself does not spend fuel. Do not enable the live flag during deterministic replay.
+
 ### The stack
 
 Build the host with `calx build --plugin-stack host.calx` to leave 512 KiB for the runtime's C without counting ticks. During a plugin call, a Calx function that starts within that reserve panics at `<stack>`. If no inner `isolate` catches the panic, the call returns `Stop.Panicked` and resets its heap. `--fuel` and `--plugin` already include this check.

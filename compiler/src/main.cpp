@@ -123,6 +123,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
           {"--fuel", "", "count a tick at each turn of a loop and each function entered, for std.plugin's budgets"},
+          {"--plugin-interrupt", "", "poll the host's interrupt flag at native plugin fuel checks"},
           {"--plugin-stack", "", "check the stack at function entry for std.plugin calls without counting ticks"},
           {"-o", "PATH", "where build and emit-c write"},
           {"-l", "NAME", "link a C library, as `@link` does: `-l mpv` for libmpv"},
@@ -230,6 +231,8 @@ int usage(bool asked = false) {
         "            with its header, for an Xcode project to link (on a Mac with Xcode)\n"
         "  --fuel      count a tick at each turn of a loop and each function entered, so a plugin's\n"
         "            call stops when its budget of ticks runs out (std.plugin)\n"
+        "  --plugin-interrupt\n"
+        "            poll the host's interrupt flag at fuel checks (requires --plugin)\n"
         "  --plugin-stack\n"
         "            check the stack at function entry for std.plugin calls without counting ticks\n"
         "  -o PATH     where build and emit-c write\n"
@@ -262,6 +265,7 @@ struct Options {
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
     bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
     bool plugin_stack = false;
+    bool plugin_interrupt = false;
     bool timings = false;
     bool verbose = false;
     bool line_directives = true;
@@ -1141,6 +1145,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     opt.effective_safe_only() ? "safe-only" : opt.allow_unsafe ? "allow-unsafe" : "",
                                     opt.line_directives ? "lines" : "",
                                     opt.fuel ? "fuel" : opt.plugin_stack ? "plugin-stack" : "",
+                                    opt.plugin_interrupt ? "plugin-interrupt" : "",
                                     opt.mode == BuildMode::release ? "release" : "debug",
                                     opt.cpu,
                                     target_name(opt.target),
@@ -1354,6 +1359,8 @@ int main(int argc, char** argv) {
             opt.cdylib = true;
         } else if (a == "--plugin") {
             opt.plugin = true;
+        } else if (a == "--plugin-interrupt") {
+            opt.plugin_interrupt = true;
         } else if (a == "--safe-only") {
             opt.safe_only = true;
         } else if (a == "--allow-unsafe") {
@@ -1429,6 +1436,10 @@ int main(int argc, char** argv) {
     if (opt.plugin_stack && (opt.library || opt.staticlib || opt.cdylib || is_wasm(opt.target))) {
         std::fprintf(stderr, "calx: --plugin-stack needs a native program's std.plugin stack floor; "
                              "build the host with --plugin-stack and its plugins with --plugin\n");
+        return 2;
+    }
+    if (opt.plugin_interrupt && !opt.plugin) {
+        std::fprintf(stderr, "calx: --plugin-interrupt requires --plugin\n");
         return 2;
     }
     if (opt.fuel && (opt.library || opt.staticlib || opt.cdylib)) {
@@ -1783,6 +1794,7 @@ int main(int argc, char** argv) {
     eo.release = opt.mode == BuildMode::release;
     eo.fuel = opt.fuel;
     eo.plugin_stack = opt.plugin_stack;
+    eo.plugin_interrupt = opt.plugin_interrupt;
     eo.wasm32 = is_wasm(opt.target);
     eo.calx_version = CALX_VERSION;
     eo.plugin_name = info.name;

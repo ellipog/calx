@@ -274,6 +274,7 @@ __attribute__((cold, noinline)) CX_FN(void, cx_fuel_out, (void));
  * read; 2 for a plugin built without `bind`; 3 when the plugin refused, as one already started;
  * 4 when the plugin can't use this runtime's host table. */
 CX_FN(cx_i32, cx_plugin_bind, (const void* descriptor));
+CX_FN(const cx_u32*, cx_plugin_set_interrupt, (const cx_u32* flag));
 #ifdef CX_PLUGIN
 /* In a plugin library (CLX-623): its `cx_ph_cur` while a call of its host's runs it inside one of
  * the host's plugin heaps. cx_alloc then takes from the host's allocator, through `cx_host_alloc`,
@@ -309,6 +310,12 @@ extern _Thread_local cx_usize cx_stack_floor;
 #define CX_STACK_ENTER() \
     (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
 #define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
+extern _Thread_local const cx_u32* cx_plugin_interrupt;
+__attribute__((cold, noinline)) void cx_plugin_interrupted(void);
+#define CX_PLUGIN_POLL() do { \
+    const cx_u32* cx_flag = cx_plugin_interrupt; \
+    if (cx_flag && __builtin_expect(__atomic_load_n(cx_flag, __ATOMIC_RELAXED), 0)) cx_plugin_interrupted(); \
+} while (0)
 #endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for

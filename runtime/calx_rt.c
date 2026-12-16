@@ -165,6 +165,7 @@ void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
  * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
+_Thread_local const cx_u32* cx_plugin_interrupt;
 static _Thread_local cx_i64 fuel_given = -1;
 #ifdef CX_PLUGIN
 /* Ticks withheld by tighter plugin-local calls, relative to the bound export. */
@@ -3960,6 +3961,18 @@ cx_i64 cx_fuel_left(void) {
     return cx_fuel < 0 ? 0 : cx_fuel;
 }
 
+static CX_COLD void fuel_trap(const char* text) {
+    cx_fuel = 0;
+    fuel_ran_out = 1;
+    cx_panic_begin("<budget>");
+    panic_text(text);
+    cx_panic_end();
+}
+
+void cx_plugin_interrupted(void) {
+    if (!fuel_disarmed) fuel_trap("the host interrupted the plugin");
+}
+
 void cx_fuel_out(void) {
     if (fuel_given < 0) {
         /* No budget is set: a charged loop of more than `i64::MAX` turns, or a program whose
@@ -3971,11 +3984,7 @@ void cx_fuel_out(void) {
     snprintf(text, sizeof text, "the code ran past its budget of %lld ticks", (long long)fuel_given);
     /* Mark the budget spent before `cx_panic_begin`, so `lib_panic_begin` saves 0 for `isolate`
      * to restore and disarms fuel (as the uncaught path does) while the panic is written. */
-    cx_fuel = 0;
-    fuel_ran_out = 1;
-    cx_panic_begin("<budget>");
-    panic_text(text);
-    cx_panic_end();
+    fuel_trap(text);
 }
 
 /* The stack a plugin's call leaves for the runtime's C with `--plugin-stack` or `--fuel`
@@ -5887,6 +5896,7 @@ typedef struct {
     void (*meter)(cx_i64* fuel);
     void (*scope)(const cx_i64* reserved_ticks, const cx_i64* budget);
     cx_bool (*take_panic_frames)(const host_panic* panic, const host_trace_segment* segments, cx_u32 segment_count);
+    const cx_u32* (*interrupt)(void);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -6021,6 +6031,14 @@ static CX_COLD void host_raise(void) {
     lib_finish();
 }
 
+const cx_u32* cx_plugin_set_interrupt(const cx_u32* flag) {
+    const cx_u32* old = cx_plugin_interrupt;
+    cx_plugin_interrupt = flag;
+    return old;
+}
+
+static const cx_u32* host_interrupt(void) { return cx_plugin_interrupt; }
+
 static const host_table host_rt = {HOST_ABI,
                                    (cx_u32)sizeof(host_table),
                                    host_enter,
@@ -6033,7 +6051,8 @@ static const host_table host_rt = {HOST_ABI,
                                    host_registration,
                                    host_meter,
                                    host_scope,
-                                   host_take_panic_frames};
+                                   host_take_panic_frames,
+                                   host_interrupt};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -6059,6 +6078,7 @@ typedef struct {
     int fuel_disarmed;
     cx_i64 fuel_saved;
     int fuel_ran_out;
+    const cx_u32* interrupt;
     cx_usize host_limit;
     cx_u64 heap_owner;
     panic_capture* panic_cap;
@@ -6085,6 +6105,7 @@ static void plug_abandon(void) {
     plug_forward = r.plug_forward;
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
+    cx_plugin_interrupt = r.interrupt;
     lib_top = r.top;
     cx_u64 abandoned_owner = cx_ph_owner;
     cx_ph_abandon(r.state.heap);
@@ -6136,6 +6157,9 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.fuel_disarmed = fuel_disarmed;
     saved.fuel_saved = fuel_saved;
     saved.fuel_ran_out = fuel_ran_out;
+    saved.interrupt = cx_plugin_interrupt;
+    cx_plugin_interrupt = host->struct_size >= offsetof(host_table, interrupt) + sizeof(host->interrupt) && host->interrupt
+                              ? host->interrupt() : NULL;
     saved.host_limit = cx_host_limit;
     saved.heap_owner = cx_ph_owner;
     cx_ph_owner = CX_PH_OWNER_PENDING;
@@ -6181,6 +6205,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     cx_i64 spent = start_fuel > left ? start_fuel - left : 0;
     if (tracked) plug_saved_depth--;
     cx_fuel = saved.fuel;
+    cx_plugin_interrupt = saved.interrupt;
     fuel_given = saved.state.fuel_given;
     fuel_reserved = saved.state.fuel_reserved;
     cx_stack_floor = saved.state.stack_floor;

@@ -4967,6 +4967,7 @@ $dropall    m->len = 0;
         // the stack inside a plugin's call (CLX-74).
         if (opt_.fuel) line("CX_FUEL_ENTER();");
         else if (opt_.plugin_stack) line("CX_STACK_ENTER();");
+        interrupt_poll();
         std::string views_line;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
@@ -5027,6 +5028,11 @@ $dropall    m->len = 0;
     // before.
     void fuel_tick() {
         if (opt_.fuel) line("CX_FUEL_TICK();");
+        interrupt_poll();
+    }
+
+    void interrupt_poll() {
+        if (opt_.plugin_interrupt) line("CX_PLUGIN_POLL();");
     }
 
     // An instance of std.panic's `isolate`, `isolate_owned` or `isolate_unsafe` (CLX-535): what it
@@ -5922,7 +5928,8 @@ $dropall    m->len = 0;
         bool charged = false;
         auto cont = [&] {
             line("cx_cont" + id + ":;");
-            if (!charged) fuel_tick();
+            if (charged) interrupt_poll();
+            else fuel_tick();
             if (s->enumerate == 1) line(count + "++;");
         };
         // Binds the pattern to `item`, the element's value, which may have effects to run when
@@ -10454,6 +10461,8 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "    /* Optional: takes a panic with raw return-address segments instead of a symbolized trace. */\n"
              "    bool (*take_panic_frames)(const calx_host_panic* panic, const calx_host_trace_segment* segments,\n"
              "                              uint32_t segment_count);\n"
+             "    /* Optional: a flag valid for the duration of this call, or NULL. Write it atomically. */\n"
+             "    const uint32_t* (*interrupt)(void);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"
