@@ -33,6 +33,7 @@ extern "C" {
     fn cx_plugin_bind(descriptor: *const u8) -> i32
     fn cx_plugin_set_interrupt(flag: *const u32) -> *const u32
     fn cx_plugin_set_interrupt_position(position: *u64) -> *u64
+    fn cx_plugin_set_interrupt_timing(timing: *u64) -> *u64
     fn cx_registration(op: u32, index: u32, value: i64) -> i64
 }
 
@@ -231,6 +232,16 @@ pub unsafe fn set_interrupt(flag: *const u32) -> *const u32 {
 pub unsafe fn set_interrupt_position(position: *u64) -> *u64 {
     unsafe {
         return cx_plugin_set_interrupt_position(position)
+    }
+}
+
+/// Sets this thread's native interrupt timing buffer and returns the previous buffer.
+/// Keep two zeroed cells valid through the call, or pass null to detach. The live guest writes
+/// when it observes the interrupt into cell 0; the host writes when the call's heap has been
+/// reset into cell 1. Both use the monotonic clock in nanoseconds. Replay writes neither cell.
+pub unsafe fn set_interrupt_timing(timing: *u64) -> *u64 {
+    unsafe {
+        return cx_plugin_set_interrupt_timing(timing)
     }
 }
 

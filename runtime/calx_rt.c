@@ -170,6 +170,10 @@ _Thread_local cx_u64 cx_plugin_poll_count;
 _Thread_local cx_u64 cx_plugin_poll_target;
 static _Thread_local cx_u64* plugin_poll_result;
 static _Thread_local cx_u64* host_poll_position;
+static _Thread_local cx_u64* host_interrupt_timing;
+#ifdef CX_PLUGIN
+static _Thread_local cx_u64* plugin_interrupt_timing;
+#endif
 static _Thread_local cx_i64 fuel_given = -1;
 #ifdef CX_PLUGIN
 /* Ticks withheld by tighter plugin-local calls, relative to the bound export. */
@@ -3976,6 +3980,10 @@ static CX_COLD void fuel_trap(const char* text) {
 void cx_plugin_interrupted(void) {
     if (fuel_disarmed) return;
     if (plugin_poll_result) *plugin_poll_result = cx_plugin_poll_count;
+#ifdef CX_PLUGIN
+    if (plugin_interrupt_timing && !cx_plugin_poll_target)
+        plugin_interrupt_timing[0] = cx_clock_ns();
+#endif
     fuel_trap("the host interrupted the plugin");
 }
 
@@ -5799,6 +5807,8 @@ static cx_bool plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
         ph_copying_reset = reset_was;
     }
     cx_ph_leave(heap, !ok || reset);
+    if (!ok && host_interrupt_timing && host_interrupt_timing[0])
+        host_interrupt_timing[1] = cx_clock_ns();
     return (cx_bool)ok;
 }
 
@@ -5904,6 +5914,7 @@ typedef struct {
     cx_bool (*take_panic_frames)(const host_panic* panic, const host_trace_segment* segments, cx_u32 segment_count);
     const cx_u32* (*interrupt)(void);
     cx_u64* (*interrupt_position)(void);
+    cx_u64* (*interrupt_timing)(void);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -6054,6 +6065,14 @@ cx_u64* cx_plugin_set_interrupt_position(cx_u64* position) {
 
 static cx_u64* host_interrupt_position(void) { return host_poll_position; }
 
+cx_u64* cx_plugin_set_interrupt_timing(cx_u64* timing) {
+    cx_u64* old = host_interrupt_timing;
+    host_interrupt_timing = timing;
+    return old;
+}
+
+static cx_u64* host_timing(void) { return host_interrupt_timing; }
+
 static const host_table host_rt = {HOST_ABI,
                                    (cx_u32)sizeof(host_table),
                                    host_enter,
@@ -6068,7 +6087,8 @@ static const host_table host_rt = {HOST_ABI,
                                    host_scope,
                                    host_take_panic_frames,
                                    host_interrupt,
-                                   host_interrupt_position};
+                                   host_interrupt_position,
+                                   host_timing};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -6098,6 +6118,7 @@ typedef struct {
     cx_u64 poll_count;
     cx_u64 poll_target;
     cx_u64* poll_result;
+    cx_u64* interrupt_timing;
     cx_usize host_limit;
     cx_u64 heap_owner;
     panic_capture* panic_cap;
@@ -6128,6 +6149,7 @@ static void plug_abandon(void) {
     cx_plugin_poll_count = r.poll_count;
     cx_plugin_poll_target = r.poll_target;
     plugin_poll_result = r.poll_result;
+    plugin_interrupt_timing = r.interrupt_timing;
     lib_top = r.top;
     cx_u64 abandoned_owner = cx_ph_owner;
     cx_ph_abandon(r.state.heap);
@@ -6183,11 +6205,14 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.poll_count = cx_plugin_poll_count;
     saved.poll_target = cx_plugin_poll_target;
     saved.poll_result = plugin_poll_result;
+    saved.interrupt_timing = plugin_interrupt_timing;
     cx_u64* position = host->struct_size >= offsetof(host_table, interrupt_position) + sizeof(host->interrupt_position) && host->interrupt_position
                            ? host->interrupt_position() : NULL;
     cx_plugin_poll_count = 0;
     cx_plugin_poll_target = position ? position[0] : 0;
     plugin_poll_result = position ? &position[1] : NULL;
+    plugin_interrupt_timing = host->struct_size >= offsetof(host_table, interrupt_timing) + sizeof(host->interrupt_timing) && host->interrupt_timing
+                                  ? host->interrupt_timing() : NULL;
     cx_plugin_interrupt = host->struct_size >= offsetof(host_table, interrupt) + sizeof(host->interrupt) && host->interrupt
                               ? host->interrupt() : NULL;
     saved.host_limit = cx_host_limit;
@@ -6239,6 +6264,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     cx_plugin_poll_count = saved.poll_count;
     cx_plugin_poll_target = saved.poll_target;
     plugin_poll_result = saved.poll_result;
+    plugin_interrupt_timing = saved.interrupt_timing;
     fuel_given = saved.state.fuel_given;
     fuel_reserved = saved.state.fuel_reserved;
     cx_stack_floor = saved.state.stack_floor;
