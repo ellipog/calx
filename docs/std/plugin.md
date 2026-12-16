@@ -210,7 +210,9 @@ fn main() {
 
 ### Interrupting native calls
 
-Build a native library with `calx build --plugin --plugin-interrupt` to let its host stop it independently of fuel. The host calls `unsafe { set_interrupt(flag) }` on the calling thread before invoking the plugin, then restores the returned pointer after the call is caught or returns. A null pointer disables interrupts. The flag must remain valid throughout the call, and another thread may set it with an atomic store. The plugin polls it at function entry and between loop turns, including loops charged up front. A nonzero flag stops the call through the existing budget catch. Polling itself does not spend fuel. Do not enable the live flag during deterministic replay.
+Build a native library with `calx build --plugin --plugin-interrupt` to let its host stop it independently of fuel. The host calls `unsafe { set_interrupt(flag) }` on the calling thread before invoking the plugin, then restores the returned pointer after the call is caught or returns. A null pointer disables live interrupts. The flag must remain valid throughout the call, and another thread may set it with an atomic store. The plugin counts polls from the start of each bound call, at function entry and between loop turns, including loops charged up front. A nonzero flag stops the call through the existing budget catch. Polling itself does not spend fuel.
+
+For recording, attach a two-cell `u64` buffer with `set_interrupt_position` before the call and restore the previous pointer afterward. Initialize both cells to zero. An interruption writes the one-based stop count to the second cell. For replay, put that count in the first cell and clear the second. The plugin stops at the same poll without reading the flag. Replay needs the same plugin build and inputs.
 
 ### The stack
 

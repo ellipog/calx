@@ -10463,6 +10463,8 @@ std::string c_header(const Program& program, const Names& names, const std::stri
              "                              uint32_t segment_count);\n"
              "    /* Optional: a flag valid for the duration of this call, or NULL. Write it atomically. */\n"
              "    const uint32_t* (*interrupt)(void);\n"
+             "    /* Optional: two uint64_t cells, replay target (zero for live) and stopped poll. */\n"
+             "    uint64_t* (*interrupt_position)(void);\n"
              "} calx_host;\n\n"
              "/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n"
              "typedef struct calx_plugin_descriptor {\n"
