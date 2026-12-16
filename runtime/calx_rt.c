@@ -166,6 +166,10 @@ void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
 _Thread_local const cx_u32* cx_plugin_interrupt;
+_Thread_local cx_u64 cx_plugin_poll_count;
+_Thread_local cx_u64 cx_plugin_poll_target;
+static _Thread_local cx_u64* plugin_poll_result;
+static _Thread_local cx_u64* host_poll_position;
 static _Thread_local cx_i64 fuel_given = -1;
 #ifdef CX_PLUGIN
 /* Ticks withheld by tighter plugin-local calls, relative to the bound export. */
@@ -3970,7 +3974,9 @@ static CX_COLD void fuel_trap(const char* text) {
 }
 
 void cx_plugin_interrupted(void) {
-    if (!fuel_disarmed) fuel_trap("the host interrupted the plugin");
+    if (fuel_disarmed) return;
+    if (plugin_poll_result) *plugin_poll_result = cx_plugin_poll_count;
+    fuel_trap("the host interrupted the plugin");
 }
 
 void cx_fuel_out(void) {
@@ -5897,6 +5903,7 @@ typedef struct {
     void (*scope)(const cx_i64* reserved_ticks, const cx_i64* budget);
     cx_bool (*take_panic_frames)(const host_panic* panic, const host_trace_segment* segments, cx_u32 segment_count);
     const cx_u32* (*interrupt)(void);
+    cx_u64* (*interrupt_position)(void);
 } host_table;
 
 /* The descriptor `calx_plugin_info` gives, as emit.cpp writes it: version 1, whose `bind` is
@@ -6039,6 +6046,14 @@ const cx_u32* cx_plugin_set_interrupt(const cx_u32* flag) {
 
 static const cx_u32* host_interrupt(void) { return cx_plugin_interrupt; }
 
+cx_u64* cx_plugin_set_interrupt_position(cx_u64* position) {
+    cx_u64* old = host_poll_position;
+    host_poll_position = position;
+    return old;
+}
+
+static cx_u64* host_interrupt_position(void) { return host_poll_position; }
+
 static const host_table host_rt = {HOST_ABI,
                                    (cx_u32)sizeof(host_table),
                                    host_enter,
@@ -6052,7 +6067,8 @@ static const host_table host_rt = {HOST_ABI,
                                    host_meter,
                                    host_scope,
                                    host_take_panic_frames,
-                                   host_interrupt};
+                                   host_interrupt,
+                                   host_interrupt_position};
 
 cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
@@ -6079,6 +6095,9 @@ typedef struct {
     cx_i64 fuel_saved;
     int fuel_ran_out;
     const cx_u32* interrupt;
+    cx_u64 poll_count;
+    cx_u64 poll_target;
+    cx_u64* poll_result;
     cx_usize host_limit;
     cx_u64 heap_owner;
     panic_capture* panic_cap;
@@ -6106,6 +6125,9 @@ static void plug_abandon(void) {
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
     cx_plugin_interrupt = r.interrupt;
+    cx_plugin_poll_count = r.poll_count;
+    cx_plugin_poll_target = r.poll_target;
+    plugin_poll_result = r.poll_result;
     lib_top = r.top;
     cx_u64 abandoned_owner = cx_ph_owner;
     cx_ph_abandon(r.state.heap);
@@ -6158,6 +6180,14 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.fuel_saved = fuel_saved;
     saved.fuel_ran_out = fuel_ran_out;
     saved.interrupt = cx_plugin_interrupt;
+    saved.poll_count = cx_plugin_poll_count;
+    saved.poll_target = cx_plugin_poll_target;
+    saved.poll_result = plugin_poll_result;
+    cx_u64* position = host->struct_size >= offsetof(host_table, interrupt_position) + sizeof(host->interrupt_position) && host->interrupt_position
+                           ? host->interrupt_position() : NULL;
+    cx_plugin_poll_count = 0;
+    cx_plugin_poll_target = position ? position[0] : 0;
+    plugin_poll_result = position ? &position[1] : NULL;
     cx_plugin_interrupt = host->struct_size >= offsetof(host_table, interrupt) + sizeof(host->interrupt) && host->interrupt
                               ? host->interrupt() : NULL;
     saved.host_limit = cx_host_limit;
@@ -6206,6 +6236,9 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     if (tracked) plug_saved_depth--;
     cx_fuel = saved.fuel;
     cx_plugin_interrupt = saved.interrupt;
+    cx_plugin_poll_count = saved.poll_count;
+    cx_plugin_poll_target = saved.poll_target;
+    plugin_poll_result = saved.poll_result;
     fuel_given = saved.state.fuel_given;
     fuel_reserved = saved.state.fuel_reserved;
     cx_stack_floor = saved.state.stack_floor;

@@ -470,10 +470,12 @@ typedef struct calx_host {
     bool (*take_panic_frames)(const calx_host_panic* panic, const calx_host_trace_segment* segments,
                               uint32_t segment_count);
     const uint32_t* (*interrupt)(void);
+    uint64_t* (*interrupt_position)(void);
 } calx_host;
 ```
 
-- An optional `interrupt` callback supplies a flag valid until the call returns or unwinds. If omitted from `struct_size`, NULL, or returning NULL, interrupts are disabled. A plugin built with `--plugin-interrupt` stops through the budget catch after an atomic load observes a nonzero flag.
+- An optional `interrupt` callback supplies a flag valid until the call returns or unwinds. If omitted from `struct_size`, NULL, or returning NULL, live interrupts are disabled. A plugin built with `--plugin-interrupt` stops through the budget catch after an atomic load observes a nonzero flag.
+- An optional `interrupt_position` callback supplies two writable `uint64_t` cells valid for the call. The first is zero for live mode or a one-based replay target, which replaces the live flag check. Clear the second before invoking the plugin; an interruption writes the poll count to it.
 
 - Each `@export_c` call sets `abandon` and calls `enter` as it starts, and the plugin's own counter and stack floor take what it gives for the call. As it returns, it gives what it spent to `spend`. A call that runs out panics at `<budget>`, as `the code ran past its budget of N ticks`, with `fuel_given` as N, and an `isolate` in the plugin can't catch it. If the host jumps past an active call without `spend` running (such as from a signal handler or a callback that panics), it calls the call's `abandon`, innermost first, to put the plugin's thread state back.
 - With `heap` set (and all three heap functions non-NULL), the plugin allocates with `heap_alloc`, and frees or grows a block between `heap_lo` and `heap_lo + heap_span` with `heap_free` and `heap_realloc`. They give NULL for a block the heap can't hold, and the plugin panics, as a full heap at `heap_limit` bytes. On reentry, leave `heap` clear to keep the suspended call's allocator, or set it to supply a new heap until the call returns or is abandoned. A host that never lends a heap can leave the three functions NULL.

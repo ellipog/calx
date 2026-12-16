@@ -311,10 +311,17 @@ extern _Thread_local cx_usize cx_stack_floor;
     (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
 #define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
 extern _Thread_local const cx_u32* cx_plugin_interrupt;
+extern _Thread_local cx_u64 cx_plugin_poll_count;
+extern _Thread_local cx_u64 cx_plugin_poll_target;
 __attribute__((cold, noinline)) void cx_plugin_interrupted(void);
 #define CX_PLUGIN_POLL() do { \
-    const cx_u32* cx_flag = cx_plugin_interrupt; \
-    if (cx_flag && __builtin_expect(__atomic_load_n(cx_flag, __ATOMIC_RELAXED), 0)) cx_plugin_interrupted(); \
+    cx_u64 cx_poll = ++cx_plugin_poll_count; \
+    if (cx_plugin_poll_target) { \
+        if (__builtin_expect(cx_poll == cx_plugin_poll_target, 0)) cx_plugin_interrupted(); \
+    } else { \
+        const cx_u32* cx_flag = cx_plugin_interrupt; \
+        if (cx_flag && __builtin_expect(__atomic_load_n(cx_flag, __ATOMIC_RELAXED), 0)) cx_plugin_interrupted(); \
+    } \
 } while (0)
 #endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
@@ -2371,6 +2378,8 @@ CX_FN(cx_u32, cx_oh_max_fill, (cx_u32 n, cx_f32 f));
 CX_FN(cx_u32, cx_oh_reserve_size, (const cx_ohead* h, cx_usize c));
 /* The slots `trim()` shrinks the table to, or 0 when it stays. */
 CX_FN(cx_u32, cx_oh_trim_size, (const cx_ohead* h));
+
+CX_FN(cx_u64*, cx_plugin_set_interrupt_position, (cx_u64* position));
 
 /* Bounds checks. */
 CX_INLINE cx_usize cx_index(cx_usize i, cx_usize length, const char* at) {

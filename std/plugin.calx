@@ -32,6 +32,7 @@ extern "C" {
     fn cx_plugin_memory(what: u32) -> usize
     fn cx_plugin_bind(descriptor: *const u8) -> i32
     fn cx_plugin_set_interrupt(flag: *const u32) -> *const u32
+    fn cx_plugin_set_interrupt_position(position: *u64) -> *u64
     fn cx_registration(op: u32, index: u32, value: i64) -> i64
 }
 
@@ -220,6 +221,16 @@ pub unsafe fn bind(lib: CLibrary) ! String {
 pub unsafe fn set_interrupt(flag: *const u32) -> *const u32 {
     unsafe {
         return cx_plugin_set_interrupt(flag)
+    }
+}
+
+/// Sets this thread's interrupt position buffer for subsequent bound native calls and
+/// returns the previous buffer. Pass null to detach it. Keep both cells valid for the call.
+/// Set cell 0 to zero for live polling or to a one-based replay target; replay ignores the
+/// interrupt flag. Clear cell 1 before the call; on interruption it receives the stop count.
+pub unsafe fn set_interrupt_position(position: *u64) -> *u64 {
+    unsafe {
+        return cx_plugin_set_interrupt_position(position)
     }
 }
 

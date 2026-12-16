@@ -58,7 +58,7 @@ fn bulk(n: i64) -> i64 {
 // file: host.calx
 import std.c.{CLibrary}
 import std.env.{args}
-import std.plugin.{Heap, Stop, bind, set_interrupt}
+import std.plugin.{Heap, Stop, bind, set_interrupt, set_interrupt_position}
 import std.thread.{Task, sleep}
 
 extern "C" {
@@ -101,6 +101,8 @@ fn main() {
         _ => panic("bulk fuel changed"),
     }
     for work in [spin, bulk] {
+        var position: [u64; 2] = [0, 0]
+        unsafe { _ = set_interrupt_position(position.as_mut_ptr()) }
         unsafe { set_flag(0) }
         let thread = unsafe { Thread.spawn(Watch {}) }
         match heap.run(|| call(work, 1000000000), 2000000000) {
@@ -108,6 +110,26 @@ fn main() {
             _ => panic("loop did not stop at its interrupt"),
         }
         thread.join()
+        assert(position[1] > 1)
+        let live = position[1]
+        position[0] = live
+        position[1] = 0
+        unsafe { set_flag(0) }
+        match heap.run(|| call(work, 1000000000), 2000000000) {
+            err(Stop.OutOfFuel(p)) => assert(p.message == "the host interrupted the plugin"),
+            _ => panic("loop did not stop on replay"),
+        }
+        assert(position[1] == live)
+        position[0] = 10
+        position[1] = 0
+        unsafe { set_flag(1) }
+        match heap.run(|| call(work, 1000000000), 2000000000) {
+            err(Stop.OutOfFuel(p)) => assert(p.message == "the host interrupted the plugin"),
+            _ => panic("loop did not stop on fixed replay target"),
+        }
+        assert(position[1] == 10)
+        var no_position = List<u64>()
+        unsafe { _ = set_interrupt_position(no_position.as_mut_ptr()) }
         assert(heap.used() == 0)
     }
     let empty = List<u32>()
