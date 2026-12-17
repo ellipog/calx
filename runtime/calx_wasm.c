@@ -1408,13 +1408,80 @@ void cx_table_free(cx_u8* ctrl, cx_usize buckets, cx_usize size, cx_usize extra)
 
 /* --- parallel for (sequential on single-threaded wasm32) ----------------------------------- */
 
+/* How many loops this is inside, so what a native target refuses inside one is refused here too. */
+static int par_depth;
+
 void cx_parallel(cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
-    if (n > 0) body(ctx, 0, n);
+    if (n == 0) return;
+    par_depth++;
+    body(ctx, 0, n);
+    par_depth--;
 }
 
 void cx_parallel_on(cx_u64 pool, cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     (void)pool;
-    if (n > 0) body(ctx, 0, n);
+    cx_parallel(n, body, ctx);
+}
+
+/* --- std.memory's `Global<T>` (CLX-738) -----------------------------------------------------
+ * As on a native target, but with one thread: a cell's value is in it, or lent to the code that
+ * took it, whose `take` then gets none, as a callback coming back in does there. A module's
+ * exports can be called after `main` returns, so the cells, and what they hold, last as long as
+ * the module does. */
+struct cx_global {
+    struct cx_global* next;
+    const void* binary;
+    const char* key; /* a literal of the module's, which lasts as long */
+    cx_usize size;
+    unsigned char* value;
+    int state; /* 0 empty, 1 full, 2 lent */
+};
+
+static cx_global* g_cells;
+
+static int g_same(const char* a, const char* b) {
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+static void g_check(const char* at) {
+    if (par_depth) {
+        cx_panic_text(at, "a `Global` can't be used inside a `parallel for`, since which iteration had its value first "
+                          "would depend on timing");
+    }
+}
+
+cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, void (*drop)(void*)) {
+    (void)drop;
+    for (cx_global* g = g_cells; g; g = g->next) {
+        if (g->binary == binary && g_same(g->key, key)) return g;
+    }
+    cx_global* g = (cx_global*)cx_alloc(sizeof *g);
+    g->next = g_cells;
+    g->binary = binary;
+    g->key = key;
+    g->size = size;
+    g->value = (unsigned char*)cx_alloc(size ? size : 1);
+    g->state = 0;
+    g_cells = g;
+    return g;
+}
+
+cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
+    g_check(at);
+    if (g->state != 1) return 0;
+    memcpy(out, g->value, g->size);
+    g->state = 2;
+    return 1;
+}
+
+cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
+    g_check(at);
+    cx_bool had = g->state == 1;
+    if (had) memcpy(old, g->value, g->size);
+    memcpy(g->value, value, g->size);
+    g->state = 1;
+    return had;
 }
 
 void cx_set_workers(cx_usize n) { (void)n; }

@@ -1,0 +1,42 @@
+// std.memory's `Global` under `calx test` (CLX-738): each test finds every cell empty, though a
+// worker process runs one test after another, since what a test leaves in one is dropped as it
+// ends, which a debug build's leak check after each test sees. There are more tests than any
+// machine has workers, so workers run several.
+// mode: once
+import std.env.{variable}
+import std.fs.{temp_dir, write_text, remove_dir_all, separator}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}{separator()}cells.calx"
+    var program = String(#"
+        import std.memory.{Global}
+
+        struct State {
+            names: List<String>
+        }
+
+        fn fresh(tag: str) {
+            let was = unsafe { Global<State>.take() }
+            assert(was == none, "a value from an earlier test was left")
+            unsafe { Global.put(State { names: [String(tag)] }) }
+        }
+        "#)
+    for i in 0..300 {
+        program.push_str("\n@test\nfn t{i}() \{\n    fresh(\"t{i}\")\n\}\n")
+    }
+    write_text(file, program)!
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(["test", file.copy()]).output() {
+        ok(o) => {
+            let lines = o.text().lines()
+            let last = if lines.is_empty() { String() } else { lines[lines.len() - 1].copy() }
+            let cut = last.find(" (") ?? last.len()
+            println("{last[..cut]} [{o.status}]")
+        },
+        err(e) => println("{e}"),
+    }
+    // out: 300 passed, 0 failed [exited with status 0]
+    remove_dir_all(dir)!
+}

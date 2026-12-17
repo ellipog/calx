@@ -1,4 +1,5 @@
-/// The memory the program's freed values held, which the allocator keeps for the next ones.
+/// The memory the program's freed values held, which the allocator keeps for the next ones, and
+/// `Global`, one value of a type for the whole process, which a function C calls can reach.
 module std.memory
 
 extern "C" fn cx_alloc_trim() -> usize
@@ -11,4 +12,33 @@ extern "C" fn cx_alloc_trim() -> usize
 /// What's given back depends on what every thread has freed, and when, so it isn't said.
 pub fn trim() {
     _ = unsafe { cx_alloc_trim() }
+}
+
+/// The one cell the process has for a `T`, which holds a value of it or none (CLX-738). `put`
+/// moves a value in, and `take` moves it out, until it's put back, so only one thread at a time
+/// has it, as with a lock. It's for a library whose functions C calls with nothing of the
+/// library's to pass back: its state goes in once, and each call takes it and puts it back.
+/// Both are `unsafe`, since which thread has the value first depends on timing (D88), and a value
+/// that's never put back leaves the other threads waiting for it.
+pub struct Global<T: Send> {
+    value: T?
+}
+
+impl<T: Send> Global<T> {
+    /// Moves `value` into the cell, waking a thread waiting for it. A value the cell held is
+    /// dropped.
+    @track_caller
+    pub unsafe fn put(value: own T) {
+        // The compiler moves `value` into the cell in each instance, in place of this body.
+        _ = value
+    }
+
+    /// Moves the cell's value out, for the caller to put back. While another thread has it, waits
+    /// for it to be put back. Gives none when the cell holds none, when this thread has it, as a
+    /// callback the caller set off does, or once the static library it's in has stopped.
+    @track_caller
+    pub unsafe fn take() -> T? {
+        // The compiler moves the cell's value out in each instance, in place of this body.
+        return none
+    }
 }

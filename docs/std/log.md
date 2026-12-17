@@ -75,7 +75,7 @@ Before anything sets logging up, the root logger's functions set it up as `confi
 
 A record goes to the file at once: it's flushed, as Python's `FileHandler` flushes it, so a line is in the file once the call returns, and a program that crashes keeps what it logged. Threads can log at once: each record is written whole.
 
-The settings are the program's, shared by every thread, as Python's root logger is, and kept in the runtime, in [calx_log.c](../../runtime/calx_log.c), since Calx has no global state of its own. The functions are safe, though they read the clock and the settings, since what they read goes only to the log, not back to the program. A logger's own level is in its `Logger`, not shared by name as Python's are.
+The settings are the program's, shared by every thread, as Python's root logger is, and kept in the runtime, in [calx_log.c](../../runtime/calx_log.c). The functions are safe, though they read the clock and the settings, since what they read goes only to the log, not back to the program. A logger's own level is in its `Logger`, not shared by name as Python's are.
 
 ## Formats
 

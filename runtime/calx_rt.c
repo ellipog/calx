@@ -475,6 +475,15 @@ void cx_service_enter(void) { par_service = 1; }
 
 void cx_service_leave(void) { __atomic_fetch_sub(&services_live, 1, __ATOMIC_ACQ_REL); }
 
+/* Set by calx_thread.c once a `Global` has a cell: drops what each holds and empties it
+ * (CLX-738). The program's end, a test's and a static library's run's each call it before the
+ * leak check, so a value left in one is dropped as any other the program owned is. */
+void (*cx_globals_end)(void);
+static void globals_end(void) {
+    void (*end)(void) = __atomic_load_n(&cx_globals_end, __ATOMIC_ACQUIRE);
+    if (end) end();
+}
+
 /* The stack each thread of a Calx program has (D135): 8 MiB, the main thread's on Linux and macOS,
  * and on Windows too, where the driver links programs so. Windows would make it 1 MiB, glibc what
  * `ulimit -s` says and macOS 512 KiB, so the same program could recurse deeply enough on one
@@ -914,6 +923,8 @@ int cx_test_worker_done(int status) {
     (void)status;
     return 1;
 #else
+    /* The next test on this worker starts with every `Global` empty. */
+    globals_end();
     flush_out();
     fflush(stdout);
     fflush(stderr);
@@ -1383,8 +1394,9 @@ static _Thread_local cx_u32 lib_my_run;
 /* Set once the library has panicked, after which the memory the panic left can't be told from a
  * leak. */
 static int lib_ever_panicked;
-/* Set by calx_thread.c once a thread has waited on a queue: wakes every thread waiting on one,
- * so a thread of a run that has stopped sees it has. */
+/* Set by calx_thread.c once a thread has waited on a queue, or a `Global` has been used: wakes
+ * every thread waiting on a queue or for a `Global`'s value, so a thread of a run that has
+ * stopped sees it has. */
 void (*cx_staticlib_wake)(void);
 static void lib_tell_threads(void) {
     __atomic_store_n(&lib_stopped, __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE), __ATOMIC_SEQ_CST);
@@ -1437,8 +1449,12 @@ CX_EXPORT_C void calx_init(void) {
         /* The host's threads call in whenever they like, so output always takes the lock. */
         __atomic_store_n(&out_shared, 1, __ATOMIC_RELEASE);
 #ifdef CX_STATICLIB
-        /* Stopped by a panic, and not shut down: what it printed goes out first. */
-        if (state == 3) flush_out();
+        /* Stopped by a panic, and not shut down: what it printed goes out first, and what its
+         * `Global`s hold is dropped, so the new run starts with them empty, as after a shutdown. */
+        if (state == 3) {
+            flush_out();
+            globals_end();
+        }
         lib_forget_panic();
         __atomic_fetch_add(&lib_runs, 1, __ATOMIC_ACQ_REL);
 #endif
@@ -1459,6 +1475,8 @@ CX_EXPORT_C int calx_shutdown(void) {
 #ifdef CX_STATICLIB
     lib_tell_threads();
 #endif
+    /* After its threads are told, so none puts a value back once the cells are emptied. */
+    globals_end();
     __atomic_store_n(&rt_state, 2, __ATOMIC_RELEASE);
     flush_out();
     term_end(1);
@@ -1485,6 +1503,7 @@ static void hook_dismiss(void);
 
 int cx_finish(void) {
     take_exit_as(1);
+    globals_end();
     flush_out();
 #ifdef CX_DEBUG
     hook_dismiss();

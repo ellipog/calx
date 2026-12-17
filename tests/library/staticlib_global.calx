@@ -1,0 +1,228 @@
+// CLX-738: a static library whose state is a std.memory `Global`, which every function C calls
+// reaches without C passing anything back. `core.calx` puts its state in at `core_start`, and each
+// call takes it and puts it back. The host, `host.c`, calls `core_hit` from four threads of its own
+// at once, and no hit is lost; `core_hold` has the state while it calls the host back, and a call
+// from there gets none rather than waiting on itself; `calx_shutdown` drops the state, which a
+// debug build's leak check sees, and the next run starts without it. Then `core_hold` panics while
+// a thread of the host's waits for the state, which the library's stopping wakes with none, and
+// the run after the panic starts without it too. Built in debug and release, linked with clang.
+// mode: once
+// file: main.calx
+import std.env.{arch, os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--staticlib"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let out = if windows { "out/{mode}/core.lib" } else { "out/{mode}/libcore.a" }
+        words.push("core.calx")
+        words.push("-o")
+        words.push(out.copy())
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("building the {mode} library: {built}")
+            continue
+        }
+        var cc: List<String> = ["host.c", "-I", "out/{mode}", out.copy(), "-o", "out/{mode}/host{if windows { ".exe" } else { "" }}"]
+        if windows {
+            // As tests/library/staticlib.calx links its host: Visual Studio's linker and the DLL
+            // C runtime.
+            cc.push("--target={if arch() == "aarch64" { "aarch64" } else { "x86_64" }}-pc-windows-msvc")
+            cc.push("-fms-runtime-lib=dll")
+            cc.push("-fuse-ld=link")
+            cc.push("-Wl,-nodefaultlib:libcmt")
+        } else if os() == "linux" {
+            for lib in ["-lm", "-lpthread", "-ldl"] {
+                cc.push(String(lib))
+            }
+        }
+        let compiled = run(clang.copy(), cc, dir.copy())
+        if not compiled.is_empty() {
+            println("linking the {mode} host: {compiled}")
+            continue
+        }
+        let host = join(dir.copy(), "out/{mode}/host{if windows { ".exe" } else { "" }}")
+        println(run(host, [], dir.copy()))
+    }
+    // out: before core_start: -1
+    // out: 4 threads hit it 20000 times
+    // out: a call from the callback got -1, and the state was there after: 20000
+    // out: calx_shutdown gave 0
+    // out: the next run starts with -1
+    // out: panic: boom
+    // out: the thread waiting for the state got 0
+    // out: the run after the panic starts with -1, then 0
+    // out: calx_shutdown gave 0
+    // out: before core_start: -1
+    // out: 4 threads hit it 20000 times
+    // out: a call from the callback got -1, and the state was there after: 20000
+    // out: calx_shutdown gave 0
+    // out: the next run starts with -1
+    // out: panic: boom
+    // out: the thread waiting for the state got 0
+    // out: the run after the panic starts with -1, then 0
+    // out: calx_shutdown gave 0
+}
+
+// file: core.calx
+import std.memory.{Global}
+
+/// What the library keeps between calls.
+struct State {
+    hits: i64
+    names: List<String>
+}
+
+/// Puts the library's state in, which every call reaches from then on.
+@export_c
+fn core_start() {
+    unsafe { Global.put(State { hits: 0, names: [String("first")] }) }
+}
+
+/// Counts a hit, from whichever thread C calls it on: 1, or 0 when there's no state.
+@export_c
+fn core_hit() -> i32 {
+    var s = unsafe { Global<State>.take() } else return 0
+    s.hits += 1
+    if s.hits % 1000 == 0 {
+        s.names.push("hit {s.hits}")
+    }
+    unsafe { Global.put(s) }
+    return 1
+}
+
+/// The hits so far, or -1 with no state to read, as before `core_start`, or while this thread has
+/// it.
+@export_c
+fn core_hits() -> i64 {
+    let s = unsafe { Global<State>.take() } else return -1
+    let n = s.hits
+    unsafe { Global.put(s) }
+    return n
+}
+
+/// Has the state while it calls `back`, then puts it back, or with `boom`, panics with it.
+@export_c
+fn core_hold(back: extern "C" fn(), boom: bool) {
+    let s = unsafe { Global<State>.take() } else return
+    unsafe { back() }
+    if boom {
+        panic("boom")
+    }
+    unsafe { Global.put(s) }
+}
+
+// file: host.c
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef HANDLE thread;
+static DWORD WINAPI hit_many(LPVOID p);
+static DWORD WINAPI hit_once(LPVOID p);
+static thread start(LPTHREAD_START_ROUTINE run, void* arg) { return CreateThread(NULL, 0, run, arg, 0, NULL); }
+static void join(thread t) {
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+static void nap(void) { Sleep(100); }
+#define THREAD_FN(name) static DWORD WINAPI name(LPVOID arg)
+#define THREAD_END return 0
+#else
+#include <pthread.h>
+#include <time.h>
+typedef pthread_t thread;
+static thread start(void* (*run)(void*), void* arg) {
+    pthread_t t;
+    pthread_create(&t, NULL, run, arg);
+    return t;
+}
+static void join(thread t) { pthread_join(t, NULL); }
+static void nap(void) {
+    struct timespec t = {0, 100000000};
+    nanosleep(&t, NULL);
+}
+#define THREAD_FN(name) static void* name(void* arg)
+#define THREAD_END return NULL
+#endif
+#include "core.h"
+
+static int64_t inside;
+static int waited = -1;
+static thread waiter;
+
+THREAD_FN(hit_many) {
+    int* got = (int*)arg;
+    for (int i = 0; i < 5000; i++) *got += core_hit();
+    THREAD_END;
+}
+
+THREAD_FN(hit_once) {
+    (void)arg;
+    waited = core_hit();
+    THREAD_END;
+}
+
+/* Called back while `core_hold` has the state, on the same thread. */
+static void ask(void) { inside = core_hits(); }
+
+/* Called back while `core_hold` has the state: a thread of the host's waits for it. */
+static void wait_for_it(void) {
+    waiter = start(hit_once, NULL);
+    nap();
+}
+
+static void on_panic(void* ctx, const calx_panic* p) {
+    (void)ctx;
+    printf("panic: %s\n", p->message);
+    fflush(stdout);
+}
+
+int main(void) {
+    calx_init();
+    calx_on_panic(on_panic, NULL);
+    printf("before core_start: %lld\n", (long long)core_hits());
+    core_start();
+    int got[4] = {0};
+    thread ts[4];
+    for (int i = 0; i < 4; i++) ts[i] = start(hit_many, &got[i]);
+    for (int i = 0; i < 4; i++) join(ts[i]);
+    printf("%d threads hit it %lld times\n", got[0] + got[1] + got[2] + got[3] == 20000 ? 4 : 0, (long long)core_hits());
+    core_hold(ask, 0);
+    printf("a call from the callback got %lld, and the state was there after: %lld\n", (long long)inside,
+           (long long)core_hits());
+    printf("calx_shutdown gave %d\n", calx_shutdown());
+    fflush(stdout);
+
+    calx_init();
+    printf("the next run starts with %lld\n", (long long)core_hits());
+    fflush(stdout);
+    core_start();
+    core_hold(wait_for_it, 1);
+    join(waiter);
+    printf("the thread waiting for the state got %d\n", waited);
+    calx_init();
+    int64_t empty = core_hits();
+    core_start();
+    printf("the run after the panic starts with %lld, then %lld\n", (long long)empty, (long long)core_hits());
+    printf("calx_shutdown gave %d\n", calx_shutdown());
+    return 0;
+}

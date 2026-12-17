@@ -1,0 +1,64 @@
+// std.memory's `Global` across threads (CLX-738): eight threads each take the counter, change it
+// and put it back, 2,000 times, and no change is lost, as the cell lends its value to one thread
+// at a time. A thread that takes it while another has it waits until it's put back.
+import std.memory.{Global}
+import std.thread
+import std.thread.{Task}
+
+struct Counter {
+    hits: u64
+    firsts: List<u64>
+}
+
+struct Worker {
+    id: u64
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        for _ in 0..2000 {
+            var c = unsafe { Global<Counter>.take() } else return
+            c.hits += 1
+            if c.firsts.len() < 8 {
+                c.firsts.push(self.id)
+            }
+            unsafe { Global.put(c) }
+        }
+    }
+}
+
+/// Waits for the counter, which `main` has, and sends what it read once it's been put back.
+struct Waiter {
+    out: Sender<u64>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        var out = self.out
+        let c = unsafe { Global<Counter>.take() } else return
+        out.send(c.hits)
+        unsafe { Global.put(c) }
+    }
+}
+
+fn main() {
+    unsafe { Global.put(Counter { hits: 0, firsts: List<u64>() }) }
+    var threads = List<Thread>()
+    for i in 0u64..8 {
+        threads.push(unsafe { Thread.spawn(Worker { id: i }) })
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    var c = unsafe { Global<Counter>.take() } else return
+    println("{c.hits} {c.firsts.len()}")    // out: 16000 8
+
+    var got = Receiver<u64>()
+    let w = unsafe { Thread.spawn(Waiter { out: got.sender() }) }
+    // The waiter can't have it until it's back.
+    unsafe { thread.sleep(50000000) }
+    c.hits += 1
+    unsafe { Global.put(c) }
+    println("{got.wait()}")    // out: some(16001)
+    w.join()
+}

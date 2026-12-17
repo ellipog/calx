@@ -1,0 +1,100 @@
+// std.memory's `Global` (CLX-738): one cell for each type. `take` moves its value out and `put`
+// moves one in, dropping what it held; this thread's `take` while it has the value gives none.
+// `put` in one module and `take` in another reach the same cell, for a struct and for a type
+// that's a list of tuples. A value left in a cell is dropped as the program ends, which a debug
+// build's leak check sees. A struct holding a pointer can be kept, once it's `Send`.
+// file: main.calx
+import std.memory.{Global}
+import other.{Config, pairs, read_config, start_config}
+
+struct State {
+    count: i64
+    names: List<String>
+}
+
+struct Device {
+    at: *u8
+    len: usize
+}
+
+unsafe impl Send for Device {}
+
+fn bump() -> String {
+    var s = unsafe { Global<State>.take() } else return String("no state")
+    s.count += 1
+    s.names.push("call {s.count}")
+    // Taken again on the thread that has it, as a callback the caller set off would.
+    let inner = match unsafe { Global<State>.take() } {
+        some(_) => "some",
+        none => "none",
+    }
+    unsafe { Global.put(s) }
+    return "bumped, inner take gave {inner}"
+}
+
+fn main() {
+    println(bump())    // out: no state
+    unsafe { Global.put(State { count: 0, names: List<String>() }) }
+    println(bump())    // out: bumped, inner take gave none
+    println(bump())    // out: bumped, inner take gave none
+    let s = unsafe { Global<State>.take() } else return
+    println("{s.count} {s.names}")    // out: 2 [call 1, call 2]
+    unsafe { Global.put(s) }
+
+    // Each type has its own cell.
+    unsafe { Global.put(7) }
+    let n = unsafe { Global<i32>.take() } else return
+    println("{n}")    // out: 7
+    let again = unsafe { Global<i32>.take() }
+    println("{again}")    // out: none
+
+    // A put into a full cell drops what was there.
+    unsafe { Global.put(State { count: 10, names: [String("replaced")] }) }
+    let r = unsafe { Global<State>.take() } else return
+    println("{r.count} {r.names}")    // out: 10 [replaced]
+    unsafe { Global.put(r) }
+
+    // Put in by one module, taken by another.
+    start_config()
+    println(read_config())    // out: verbose, 2 [a, b]
+    let c = unsafe { Global<Config>.take() } else return
+    println("{c.level}")    // out: 2
+    unsafe { Global.put(c) }
+    let list: List<(i32, String)> = [(1, String("one")), (2, String("two"))]
+    unsafe { Global.put(list) }
+    println(pairs())    // out: [(1, one), (2, two)]
+
+    var bytes = [5u8, 6, 7]
+    unsafe { Global.put(Device { at: bytes.as_mut_ptr(), len: bytes.len() }) }
+    let d = unsafe { Global<Device>.take() } else return
+    println("{d.len} {unsafe { d.at.add(2).read() }}")    // out: 3 7
+    unsafe { Global.put(d) }
+    // `State`, `Config` and the list are still in their cells: they're dropped now.
+}
+
+// file: other.calx
+import std.memory.{Global}
+
+pub struct Config {
+    pub verbose: bool
+    pub level: i32
+    pub tags: List<String>
+}
+
+pub fn start_config() {
+    unsafe { Global.put(Config { verbose: true, level: 2, tags: [String("a"), String("b")] }) }
+}
+
+pub fn read_config() -> String {
+    let c = unsafe { Global<Config>.take() } else return String("none")
+    let text = "{if c.verbose { "verbose" } else { "quiet" }}, {c.level} {c.tags}"
+    unsafe { Global.put(c) }
+    return text
+}
+
+pub fn pairs() -> String {
+    let p = unsafe { Global<List<(i32, String)>>.take() } else return String("none")
+    let text = "{p}"
+    unsafe { Global.put(p) }
+    return text
+}

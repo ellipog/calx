@@ -7,10 +7,13 @@
  * ends, and the last one to go frees it, with any messages still in it. Once every receiver has
  * gone, nothing could take a message, so the queue drops those it holds and every one sent
  * after; once every sender has gone, `wait` gives `none` when the ring is empty, which is how a
- * service's loop ends. */
+ * service's loop ends.
+ *
+ * std.memory's `Global<T>` cells are here too, since they lock as a queue does. */
 
 #include "calx_rt.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -311,6 +314,10 @@ static void waiters_take(void) { pthread_mutex_lock(&waiters_lock); }
 static void waiters_give(void) { pthread_mutex_unlock(&waiters_lock); }
 #endif
 
+/* Wakes the threads waiting on a queue and those waiting for a `Global`'s value, which is what
+ * `cx_staticlib_wake` is once either has been used. */
+static void wake_all(void);
+
 static void q_wake_waiters(void) {
     waiters_take();
     for (q_waiter* w = waiters; w; w = w->next) {
@@ -329,7 +336,7 @@ static void q_waiting(q_waiter* w, cx_queue* q) {
     if (waiters) waiters->prev = w;
     waiters = w;
     waiters_give();
-    if (!__atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST)) __atomic_store_n(&cx_staticlib_wake, q_wake_waiters, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST) != wake_all) __atomic_store_n(&cx_staticlib_wake, wake_all, __ATOMIC_SEQ_CST);
 }
 
 static void q_waited(q_waiter* w) {
@@ -417,6 +424,303 @@ void cx_drop_Receiver(cx_Receiver* r) {
     q_unlock(q);
     drop_ring(ring, cap, head, len, size, drop);
     if (last) q_free(q);
+}
+
+/* --- std.memory's `Global<T>` (CLX-738) -----------------------------------------------------
+ * One cell for each type a binary names in a `Global<T>`, made the first time a function of
+ * that type's is called and kept until the process ends. A cell holds a value, holds none, or
+ * has lent its value to a thread, which puts it back. While it's lent, another thread's `take`
+ * waits for it, so the value is only ever reached from one thread at a time, as a lock's is, and
+ * the lending thread's own `take` gets none at once, so a callback that comes back into the
+ * library while its caller has the value doesn't wait on itself. The cells, their names and their
+ * room come from the system's allocator, never Calx's, since they outlive every leak check.
+ *
+ * A cell is found by its binary and its name: the program and each library it opens (D123) have
+ * cells of their own, since a type in one is never the same as a type of the same name in the
+ * other. The binary is the address of `cx_global_cell` as the code calling it sees it: in a
+ * program, the function, and in a library, its own pointer to it. A library's cells are emptied
+ * and given up as it's closed. */
+
+enum { G_EMPTY, G_FULL, G_LENT };
+
+struct cx_global {
+#ifdef _WIN32
+    SRWLOCK lock;
+    CONDITION_VARIABLE back;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t back; /* the value has been put back */
+#endif
+    struct cx_global* next;
+    const void* binary;
+    const char* key;
+    cx_usize size;
+    void (*drop)(void*); /* frees what a value owns, or null when it owns nothing */
+    unsigned char* value; /* only ever copied in and out, so it needn't be aligned */
+    const void* lent_to;  /* the thread holding the value when it's lent */
+    cx_usize waiting;
+    int state;
+};
+
+/* Its address names this thread. */
+static _Thread_local char g_me;
+
+/* The cells, newest first. A cell is added at the head, with its `next` set first, and never
+ * freed, so what's after the head is read without the lock. Its lock comes before a cell's. */
+static cx_global* g_cells;
+#ifdef _WIN32
+static SRWLOCK cells_lock = SRWLOCK_INIT;
+static void cells_take(void) { AcquireSRWLockExclusive(&cells_lock); }
+static void cells_give(void) { ReleaseSRWLockExclusive(&cells_lock); }
+static void g_lock(cx_global* g) {
+    AcquireSRWLockExclusive(&g->lock);
+    CX_CRIT_ENTER();
+}
+static void g_unlock(cx_global* g) {
+    CX_CRIT_LEAVE();
+    ReleaseSRWLockExclusive(&g->lock);
+}
+static void g_wait(cx_global* g) { SleepConditionVariableSRW(&g->back, &g->lock, INFINITE, 0); }
+static void g_wake(cx_global* g) { WakeAllConditionVariable(&g->back); }
+#else
+static pthread_mutex_t cells_lock = PTHREAD_MUTEX_INITIALIZER;
+static void cells_take(void) { pthread_mutex_lock(&cells_lock); }
+static void cells_give(void) { pthread_mutex_unlock(&cells_lock); }
+static void g_lock(cx_global* g) {
+    pthread_mutex_lock(&g->lock);
+    CX_CRIT_ENTER();
+}
+static void g_unlock(cx_global* g) {
+    CX_CRIT_LEAVE();
+    pthread_mutex_unlock(&g->lock);
+}
+static void g_wait(cx_global* g) { pthread_cond_wait(&g->back, &g->lock); }
+static void g_wake(cx_global* g) { pthread_cond_broadcast(&g->back); }
+#endif
+
+/* In calx_rt.c, which calls it as the program, a test or a static library's run ends. */
+extern void (*cx_globals_end)(void);
+
+/* Empties the cells of `binary`, or every cell for null, dropping their values, and says whether
+ * one held a value. A value lent out is its thread's to drop, which, in a static library, has
+ * been told the library stopped, so its `put` drops it. A `@handle` type's `drop` runs the
+ * program's code, which can use a `Global` too, so a value is dropped holding no lock, from a copy
+ * of its own. */
+static int globals_drop(const void* binary) {
+    cells_take();
+    cx_global* first = g_cells;
+    cells_give();
+    int held = 0;
+    for (cx_global* g = first; g; g = g->next) {
+        void* dead = 0;
+        void (*drop)(void*) = 0;
+        g_lock(g);
+        if (binary && g->binary != binary) {
+            g_unlock(g);
+            continue;
+        }
+        if (g->state == G_FULL) {
+            held = 1;
+            drop = g->drop;
+            /* Without the room, the value is left to the system as the process ends. */
+            if (drop) dead = malloc(g->size ? g->size : 1);
+            if (dead) memcpy(dead, g->value, g->size);
+        }
+        g->state = G_EMPTY;
+        g->lent_to = 0;
+        if (g->waiting) g_wake(g);
+        g_unlock(g);
+        if (dead) {
+            drop(dead);
+            free(dead);
+        }
+    }
+    return held;
+}
+
+/* The program, a test or a static library's run has ended: each cell's value is dropped, and the
+ * cells are gone over again until none holds a value, for one a `drop` put. */
+static void globals_end(void) {
+    while (globals_drop(0)) {
+    }
+}
+
+/* The libraries the program has open (D123), by the `binary` that names their cells, and how many
+ * times each is open, as the system counts them. Under the cells' lock. */
+typedef struct g_library {
+    const void* binary;
+    cx_usize opens;
+    struct g_library* next;
+} g_library;
+static g_library* g_libraries;
+
+void cx_globals_opened(const void* binary) {
+    cells_take();
+    g_library* l = g_libraries;
+    while (l && l->binary != binary) l = l->next;
+    if (!l) {
+        l = (g_library*)malloc(sizeof *l);
+        if (!l) {
+            cells_give();
+            cx_panic_capacity();
+        }
+        l->binary = binary;
+        l->opens = 0;
+        l->next = g_libraries;
+        g_libraries = l;
+    }
+    l->opens++;
+    cells_give();
+}
+
+/* As the library's last open is closed, before the system unloads it: its values are dropped by
+ * its own code, and its cells are never found again, so a `drop` the cell keeps is never called
+ * once that code is gone, and a library loaded again, at the same address or not, starts with
+ * cells of its own. */
+void cx_globals_closed(const void* binary) {
+    cells_take();
+    g_library** at = &g_libraries;
+    while (*at && (*at)->binary != binary) at = &(*at)->next;
+    g_library* l = *at;
+    int last = l && --l->opens == 0;
+    if (last) *at = l->next;
+    cells_give();
+    if (!last) return;
+    free(l);
+    while (globals_drop(binary)) {
+    }
+    cells_take();
+    for (cx_global* g = g_cells; g; g = g->next) {
+        g_lock(g);
+        if (g->binary == binary) g->binary = 0;
+        g_unlock(g);
+    }
+    cells_give();
+}
+
+#ifdef CX_STATICLIB
+/* Wakes every thread waiting for a cell's value, so a thread of a run that has stopped sees it has,
+ * as `q_wake_waiters` does for a queue's. */
+static void g_wake_waiters(void) {
+    cells_take();
+    for (cx_global* g = g_cells; g; g = g->next) {
+        g_lock(g);
+        if (g->waiting) g_wake(g);
+        g_unlock(g);
+    }
+    cells_give();
+}
+
+static void wake_all(void) {
+    q_wake_waiters();
+    g_wake_waiters();
+}
+#define G_TOLD() cx_staticlib_told()
+#else
+#define G_TOLD() 0
+#endif
+
+/* Which iteration had the value first would depend on the threads, and an iteration on the
+ * thread that has it lent would get none where one on another would wait for it, so it's a
+ * panic, as a queue's is. A plugin's call can't keep a value past its heap's reset. */
+static void g_check(const char* at) {
+    if (cx_in_parallel()) {
+        cx_panic_text(at, "a `Global` can't be used inside a `parallel for`, since which iteration had its value first "
+                          "would depend on timing");
+    }
+    if (__builtin_expect(cx_in_plugin(), 0)) {
+        cx_panic_text(at, "a plugin's call can't use a `Global`, whose value would outlive its heap");
+    }
+}
+
+cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, void (*drop)(void*)) {
+    cells_take();
+    cx_global* g = g_cells;
+    while (g && !(g->binary == binary && strcmp(g->key, key) == 0)) g = g->next;
+    if (!g) {
+        /* The cell, its name and the room for its value. */
+        cx_usize name = strlen(key) + 1;
+        unsigned char* m = (unsigned char*)malloc(sizeof *g + name + (size ? size : 1));
+        if (!m) {
+            cells_give();
+            cx_panic_capacity();
+        }
+        g = (cx_global*)m;
+        memset(g, 0, sizeof *g);
+#ifdef _WIN32
+        InitializeSRWLock(&g->lock);
+        InitializeConditionVariable(&g->back);
+#else
+        pthread_mutex_init(&g->lock, NULL);
+        pthread_cond_init(&g->back, NULL);
+#endif
+        char* k = (char*)(m + sizeof *g);
+        memcpy(k, key, name);
+        g->binary = binary;
+        g->key = k;
+        g->size = size;
+        g->drop = drop;
+        g->value = (unsigned char*)k + name;
+        g->state = G_EMPTY;
+        g->next = g_cells;
+        if (!g_cells) __atomic_store_n(&cx_globals_end, globals_end, __ATOMIC_RELEASE);
+        g_cells = g;
+    }
+    cells_give();
+    if (g->size != size) {
+        cx_panic_text("std.memory", "a `Global`'s type has another size than when its cell was made; build every "
+                                    "part of the program with the same compiler");
+    }
+#ifdef CX_STATICLIB
+    /* Before any thread can wait on the cell: the library's stopping either finds the waiter or
+     * is seen by it, as for a queue's. */
+    if (__atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST) != wake_all) {
+        __atomic_store_n(&cx_staticlib_wake, wake_all, __ATOMIC_SEQ_CST);
+    }
+#endif
+    return g;
+}
+
+cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
+    g_check(at);
+    g_lock(g);
+    for (;;) {
+        /* A static library that has stopped gives none, and puts back nothing. */
+        if (G_TOLD()) break;
+        if (g->state == G_FULL) {
+            memcpy(out, g->value, g->size);
+            g->state = G_LENT;
+            g->lent_to = &g_me;
+            g_unlock(g);
+            return 1;
+        }
+        if (g->state == G_EMPTY || g->lent_to == &g_me) break;
+        g->waiting++;
+        g_wait(g);
+        g->waiting--;
+    }
+    g_unlock(g);
+    return 0;
+}
+
+cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
+    g_check(at);
+    g_lock(g);
+    /* Under the cell's lock, so the value either goes in before the library's end empties the
+     * cell, or is the caller's to drop. */
+    if (G_TOLD()) {
+        g_unlock(g);
+        memcpy(old, value, g->size);
+        return 1;
+    }
+    cx_bool had = g->state == G_FULL;
+    if (had) memcpy(old, g->value, g->size);
+    memcpy(g->value, value, g->size);
+    g->state = G_FULL;
+    g->lent_to = 0;
+    if (g->waiting) g_wake(g);
+    g_unlock(g);
+    return had;
 }
 
 /* --- threads ------------------------------------------------------------------------------- */

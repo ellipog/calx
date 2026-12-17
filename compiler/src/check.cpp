@@ -460,6 +460,8 @@ public:
                     find_panic(m);
                 } else if (mn == "std.plugin") {
                     find_plugin(m);
+                } else if (mn == "std.memory") {
+                    find_memory(m);
                 } else if (mn == "std.pool") {
                     auto& items = scopes_.at(m)->items;
                     if (auto it = items.find(n_Pool_); it != items.end() && it->second->kind == ItemKind::struct_) {
@@ -1209,6 +1211,23 @@ private:
             for (Item* f : it->members) {
                 std::string_view n = text(f->name);
                 if (f->kind == ItemKind::fn && (n == "run" || n == "start" || n == "call" || n == "read")) f->plugin_entry = true;
+            }
+        }
+    }
+
+    // `std.memory` (CLX-738): `Global`'s `put` (9) and `take` (10), whose instances move a value in
+    // and out of its type's cell, which the runtime keeps and locks.
+    void find_memory(Module* m) {
+        for (Item* it : m->items) {
+            if (it->kind != ItemKind::impl || it->interface || !it->self_type || it->self_type->path.parts.size() != 1 ||
+                text(it->self_type->path.parts[0]) != "Global") {
+                continue;
+            }
+            for (Item* f : it->members) {
+                if (f->kind != ItemKind::fn) continue;
+                std::string_view n = text(f->name);
+                if (n == "put") f->isolate = 9;
+                else if (n == "take") f->isolate = 10;
             }
         }
     }
@@ -4414,8 +4433,9 @@ private:
                 ctx_.diags.error(site, "the instances of " + q(text(f->name)) + " never end: each one needs another, with bigger types");
                 return nullptr;
             }
+            // std.memory's `Global` (9, 10) only moves its value's bytes, so it can hold a pointer (CLX-738).
             for (Type* a : args) {
-                if (a->has_pointer) {
+                if (a->has_pointer && f->isolate < 9) {
                     error(site, q(text(f->name)) + " is generic, and a generic parameter can't be a pointer yet");
                     return nullptr;
                 }
@@ -4468,8 +4488,9 @@ private:
             ctx_.diags.error(site, "the instances of " + q(text(f->name)) + " never end: each one needs another, with bigger types");
             return nullptr;
         }
+        // std.memory's `Global` (9, 10) only moves its value's bytes, so it can hold a pointer (CLX-738).
         for (Type* a : args) {
-            if (a->has_pointer) {
+            if (a->has_pointer && f->isolate < 9) {
                 error(site, q(text(f->name)) + " is generic, and a generic parameter can't be a pointer yet");
                 return nullptr;
             }
