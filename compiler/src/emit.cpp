@@ -9657,6 +9657,10 @@ $dropall    m->len = 0;
             }
         }
         if (e->bmethod == BMethod::ptr_addr) return "((cx_usize)" + expr(recv) + ")";
+        // CLX-389: the pointer, or the C function, at an address, as C's `(T*)addr`.
+        if (e->bmethod == BMethod::addr_to_ptr || e->bmethod == BMethod::addr_to_fn) {
+            return "((" + ctype(e->type) + ")(void*)" + expr(recv) + ")";
+        }
         if (t->kind == TypeKind::pointer) {
             std::string pt = ctype(t);
             switch (e->bmethod) {
@@ -10052,6 +10056,7 @@ $dropall    m->len = 0;
             case Builtin::addr_of:
                 // CLX-717: the place's address, as C's `&`.
                 return "((" + ctype(e->type) + ")" + address(e->args[0].value) + ")";
+            case Builtin::null_ptr: return "((" + ctype(e->type) + ")0)";  // CLX-389
             case Builtin::embed:
             case Builtin::none: break;
         }

@@ -8323,11 +8323,12 @@ private:
                     : s == "eprintln" ? Builtin::eprintln
                     : s == "panic" ? Builtin::panic
                     : s == "assert" ? Builtin::assert_
-                    // Not reserved, as the others are: a `caller`, an `embed` or an `addr_of` of the
-                    // program's own comes first.
+                    // Not reserved, as the others are: a `caller`, an `embed`, an `addr_of` or a
+                    // `null_ptr` of the program's own comes first.
                     : s == "caller" ? Builtin::caller
                     : s == "embed" ? Builtin::embed
                     : s == "addr_of" ? Builtin::addr_of
+                    : s == "null_ptr" ? Builtin::null_ptr
                                      : Builtin::none;
         if (r.builtin != Builtin::none) r.kind = NameKind::builtin;
         return r;
@@ -11299,6 +11300,12 @@ private:
                 unsafe_used_ = true;
                 return pointer_method(e, recv);
             }
+            // `addr.to_ptr<T>()` and `addr.to_fn<F>()` (CLX-389). A method of the program's own of
+            // that name, from an interface the number implements, comes first.
+            if (is_int(recv) && (text(callee->member) == "to_ptr" || text(callee->member) == "to_fn") && !e->only_interface &&
+                !lookup(recv, callee->member).fn) {
+                return address_method(e, recv);
+            }
             if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
                 error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
@@ -12474,6 +12481,11 @@ private:
             e->builtin = b;
             return addr_of_call(e);
         }
+        if (b == Builtin::null_ptr) {
+            e->call = CallKind::builtin;
+            e->builtin = b;
+            return null_ptr_call(e, expected);
+        }
         e->call = CallKind::builtin;
         e->builtin = b;
         for (Arg& a : e->args) {
@@ -12544,9 +12556,96 @@ private:
             }
             case Builtin::embed:
             case Builtin::addr_of:
+            case Builtin::null_ptr:
             case Builtin::none: break;
         }
         return T.error;
+    }
+
+    // CLX-389: `null_ptr<T>()`, a `*T` that points nowhere, as C's `NULL`, for a C function's
+    // optional `T*`. Its `T` is the one written, or else the one the pointer expected points to,
+    // as a generic function's comes from the type its result is expected to have. It's a
+    // pointer, so only `unsafe` code has it.
+    Type* null_ptr_call(Expr* e, Type* expected) {
+        Expr* callee = e->callee;
+        if (!e->args.empty()) {
+            error(e->span, "`null_ptr` takes nothing: `null_ptr<u8>()` is a `*u8` that points nowhere");
+            check_args(e);
+            return T.error;
+        }
+        if (callee->type_args.size() > 1) {
+            error(callee->type_args[1]->span, "`null_ptr` takes one generic argument, the type it points to: `null_ptr<u8>()`");
+            return T.error;
+        }
+        if (callee->type_args.empty()) {
+            if (expected && expected->kind == TypeKind::pointer) return expected;
+            error(e->span, "can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`");
+            return T.error;
+        }
+        Type* to = resolve_type(callee->type_args[0], true);
+        if (is_bad(to)) return T.error;
+        if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
+            error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+            return T.error;
+        }
+        return T.pointer_of(to, false);
+    }
+
+    // CLX-389: `addr.to_ptr<T>()`, a `*T` at the address `addr`, as C's `(T*)addr`, and
+    // `addr.to_fn<F>()`, the C function there, as `extern "C" fn` type `F`: `p.addr()` and
+    // `f.addr()` the other way, for an address worked out as a number, such as a library's base
+    // and an offset into it. Nothing checks that anything is there, so both need `unsafe`.
+    Type* address_method(Expr* e, Type* recv) {
+        Expr* callee = e->callee;
+        std::string_view m = text(callee->member);
+        bool fn = m == "to_fn";
+        std::string example = fn ? "`addr.to_fn<extern \"C\" fn(i32) -> i32>()`" : "`addr.to_ptr<u8>()`";
+        if (!recv->is_usize) {
+            std::string how = callee->lhs->kind == ExprKind::int_lit
+                                  ? "write the address as one, as in `4096usize`"
+                                  : "convert it with " + q(std::string(exact_conversion(recv, T.usize) ? "usize(...)" : "usize.wrap(...)"));
+            error(callee->lhs->span, q(m) + " takes an address as a `usize`, and this is " + a_type(recv) + "; " + how);
+            check_args(e);
+            return T.error;
+        }
+        if (callee->type_args.size() != 1) {
+            error(callee->span, q(m) + " takes one generic argument, the type: " + example);
+            check_args(e);
+            return T.error;
+        }
+        if (!e->args.empty()) {
+            error(e->span, q(m) + " takes no arguments: " + example);
+            check_args(e);
+            return T.error;
+        }
+        Type* to = resolve_type(callee->type_args[0], true);
+        if (is_bad(to)) return T.error;
+        Type* result = to;
+        if (fn) {
+            if (to->kind != TypeKind::fn_ || !to->c_abi) {
+                error(callee->type_args[0]->span, "`to_fn` makes a C function from an address, so its type is an "
+                                                  "`extern \"C\" fn(...)`, not " + a_type(to));
+                return T.error;
+            }
+        } else {
+            if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
+                error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+                return T.error;
+            }
+            result = T.pointer_of(to, false);
+        }
+        if (unsafe_depth_ == 0) {
+            error(callee->span, fn ? "making a C function from an address needs `unsafe`, since nothing checks what's there; "
+                                     "write `unsafe { addr.to_fn<F>() }`"
+                                   : "making a pointer from an address needs `unsafe`, since nothing checks what's there; "
+                                     "write `unsafe { addr.to_ptr<T>() }`");
+            check_args(e);
+            return T.error;
+        }
+        unsafe_used_ = true;
+        e->call = CallKind::builtin_method;
+        e->bmethod = fn ? BMethod::addr_to_fn : BMethod::addr_to_ptr;
+        return result;
     }
 
     // CLX-717: `addr_of(place)`, a `*const T` to a variable, or a field or element of one, where it

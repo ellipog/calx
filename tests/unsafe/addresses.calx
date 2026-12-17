@@ -1,0 +1,61 @@
+// Null pointers, and pointers and C functions made from addresses (CLX-389).
+
+extern "C" {
+    fn abs(x: i32) -> i32
+    fn strtod(s: *const u8, end: **u8) -> f64
+}
+
+struct Slot {
+    at: *u8
+    next: *const Slot
+}
+
+@export_c("addresses_twice")
+fn twice(x: i32) -> i32 {
+    return x * 2
+}
+
+// What a hook engine does: a code address worked out as a base and an offset, both `u64`.
+fn call_at(base: u64, offset: u64, x: i32) -> i32 {
+    return unsafe {
+        let f = usize.wrap(base + offset).to_fn<extern "C" fn(i32) -> i32>()
+        f(x)
+    }
+}
+
+fn main() {
+    let xs: List<u8> = [10, 20, 30]
+    unsafe {
+        // `to_ptr` is `addr` the other way.
+        let start = xs.as_ptr().addr()
+        let second = (start + 1).to_ptr<u8>()
+        println("{second.read()} {second.addr() == start + 1}")    // out: 20 true
+        let last: *const u8 = (start + 2).to_ptr<u8>()
+        println("{last.read()}")    // out: 30
+        let words = start.to_ptr<u16>()
+        println("{words.addr() == start}")    // out: true
+
+        // A null pointer, from the type written or the one expected.
+        let nothing = null_ptr<i32>()
+        let also: *const u8 = null_ptr()
+        println("{nothing.is_null()} {also.is_null()} {nothing.addr()}")    // out: true true 0
+        println("{null_ptr<*const u8>().is_null()}")    // out: true
+        let slot = Slot { at: null_ptr(), next: null_ptr() }
+        println("{slot.at.is_null()} {slot.next.is_null()} {slot.at == null_ptr()}")    // out: true true true
+        println("{second == null_ptr()} {second != null_ptr<u8>()}")    // out: false true
+
+        // C's optional `char**`, given null.
+        let text: List<u8> = [b'2', b'.', b'5', 0]
+        println("{strtod(text.as_ptr(), null_ptr())}")    // out: 2.5
+    }
+
+    // `to_fn` is `f.addr()` the other way, for a C function and for one C can call.
+    let magnitude: extern "C" fn(i32) -> i32 = abs
+    let callback: extern "C" fn(i32) -> i32 = twice
+    unsafe {
+        let back = magnitude.addr().to_fn<extern "C" fn(i32) -> i32>()
+        println("{back(-7)} {back.addr() == magnitude.addr()}")    // out: 7 true
+    }
+    let at = unsafe { u64(callback.addr()) }
+    println("{call_at(at - 16, 16, 21)}")    // out: 42
+}

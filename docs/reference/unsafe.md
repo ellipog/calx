@@ -196,6 +196,47 @@ fn main() {
 }
 ```
 
+### Null pointers and addresses
+
+`null_ptr<T>()` is a `*T` that points nowhere, C's `NULL`, for a C function's optional `T*` (CLX-389). Without `<T>`, it points to what the pointer expected there points to, as in `strtod(text, null_ptr())`.
+
+`addr.to_ptr<T>()` is a `*T` at the address `addr`, a `usize`, as C's `(T*)addr`, and `addr.to_fn<F>()` is the C function there, of the [`extern "C" fn` type](#c-function-values) `F`. They're `p.addr()` and `f.addr()` the other way, for an address worked out as a number, such as a library's base and an offset into it.
+
+```calx
+extern "C" {
+    fn abs(x: i32) -> i32
+    fn strtod(s: *const u8, end: **u8) -> f64
+}
+
+fn main() {
+    let xs: List<u8> = [10, 20, 30]
+    let text: List<u8> = [b'2', b'.', b'5', 0]
+    let magnitude: extern "C" fn(i32) -> i32 = abs
+    unsafe {
+        let start = xs.as_ptr().addr()
+        println("{(start + 2).to_ptr<u8>().read()}")    // out: 30
+        println("{strtod(text.as_ptr(), null_ptr())}")    // out: 2.5
+        let f = magnitude.addr().to_fn<extern "C" fn(i32) -> i32>()
+        println("{f(-7)}")    // out: 7
+    }
+}
+```
+
+- Both need `unsafe`, `to_fn` too, though a C function's value can be used outside it: nothing checks that anything is at the address, or that a function there takes what `F` says.
+- An address held in a `u64`, such as a base read from `/proc/self/maps`, converts with `usize.wrap(addr)`, which keeps it as it is on a 64-bit system. `usize` is 32 bits on `wasm32`, so no `u64` converts to one exactly.
+- A pointer from `to_ptr` is a `*T`, which goes where a `*const T` is wanted.
+- `null_ptr` isn't reserved: a function of the program's own named `null_ptr` comes first, and so does a `to_ptr` or `to_fn` from an interface a number implements.
+
+```calx
+fn main() {
+    let base: u64 = 4096
+    unsafe {
+        _ = base.to_ptr<u8>()    // error: `to_ptr` takes an address as a `usize`, and this is a `u64`; convert it with `usize.wrap(...)`
+        _ = null_ptr()    // error: can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`
+    }
+}
+```
+
 ## Filling a list from C
 
 `xs.set_len(n)` sets a list's length without making or dropping elements, for code that has written them through a pointer, such as a C function that reads into a buffer. It needs `unsafe`, since the elements up to `n` must have been written, and elements that are `Copy`. A length past the capacity panics. Set the length before anything that can grow the list, such as `reserve` or `push`: growing keeps only the elements up to the length, so it copies what the list holds rather than all the room it had.
@@ -277,9 +318,9 @@ A program that links a shared library finds it as it starts in the folders the s
 
 ## C function values
 
-`extern "C" fn(params) -> T` is the type of a C function's address, C's `T (*)(params)` (CLX-333). Its parameters and result are C types, as a C function's are. A value of it is a C function, which a C function takes to call back, such as `qsort`'s comparison; an [`@export_c`](#calling-calx-from-c) function, which C can call; or an address C gave, with `p.to_fn<F>()`. Calling one is calling C, so it needs `unsafe`.
+`extern "C" fn(params) -> T` is the type of a C function's address, C's `T (*)(params)` (CLX-333). Its parameters and result are C types, as a C function's are. A value of it is a C function, which a C function takes to call back, such as `qsort`'s comparison; an [`@export_c`](#calling-calx-from-c) function, which C can call; or an address C gave, with `p.to_fn<F>()`, or a [number](#null-pointers-and-addresses), with `addr.to_fn<F>()`. Calling one is calling C, so it needs `unsafe`.
 
-For an `extern "C" fn` value `f`, `unsafe { f.addr() }` gives its address as a `usize` (CLX-632). For an `@export_c` function this is the C entry point, not the Calx function. An ordinary Calx `fn` has no `addr`. Keep the library loaded while using an address from it, and call through exactly the original signature.
+For an `extern "C" fn` value `f`, `unsafe { f.addr() }` gives its address as a `usize` (CLX-632), which `addr.to_fn<F>()` turns back into one. For an `@export_c` function this is the C entry point, not the Calx function. An ordinary Calx `fn` has no `addr`. Keep the library loaded while using an address from it, and call through exactly the original signature.
 
 ```calx
 extern "C" {
@@ -460,7 +501,7 @@ fn main() {
 
 ## In C
 
-- A pointer is `T*` or `T const*`, and its methods are plain C: `*p`, `*p = v`, `p + n`, `p == 0`, `(U*)p`.
+- A pointer is `T*` or `T const*`, and its methods are plain C: `*p`, `*p = v`, `p + n`, `p == 0`, `(U*)p`. `null_ptr<T>()` is `(T*)0`, and `addr.to_ptr<T>()` is `(T*)addr`.
 - A C function is declared in each C file that calls it, under the name `cx_c_name`, with an asm label giving the linker its real name: `extern cx_i32 cx_c_abs(cx_i32) __asm__(CX_SYMBOL("abs"));`. So a declaration never meets one a header makes, and two declarations of the same function, which must agree, are the same C.
 - An `extern "C" fn` type is a C function pointer, and calling one is `f(x)`.
 - An `@export_c` function is its Calx function, called by a small C function under the C name, which checks that the runtime has started and calls it. In a static library that C function passes its arguments in a struct to `cx_staticlib_call`, which calls the Calx function from a place a panic comes back to, and returns `on_panic`'s value if it does.
