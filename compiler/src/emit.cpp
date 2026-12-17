@@ -1079,7 +1079,14 @@ private:
             out_ += consts_.at(c).text;
         }
         if (!all.consts.empty()) out_ += "\n";
-        for (Item* f : p.c_fns) out_ += c_declaration(f);
+        // A `@link_name` one's after the rest, so LLVM's one declaration of a C function declared
+        // both ways has the types of the declarations every module agrees on (CLX-737).
+        for (Item* f : p.c_fns) {
+            if (f->link_name.empty()) out_ += c_declaration(f);
+        }
+        for (Item* f : p.c_fns) {
+            if (!f->link_name.empty()) out_ += c_declaration(f);
+        }
         for (Item* f : p.externs) {
             out_ += extern_signature(f) + ";\n";
         }
@@ -1427,16 +1434,18 @@ private:
     // A C function's prototype. Its C name goes to the linker through an asm label, so the Calx
     // name it's called by in C can't meet anything a header declares.
     std::string c_declaration(const Item* f) const {
+        // The C function's own name: the function's, or what `@link_name` gives (CLX-737).
+        std::string_view fname = f->link_name.empty() ? text(f->name) : f->link_name;
         // In a library, a runtime function is a pointer the header declares, filled in from the
         // program's when the program opens the library (D123).
-        if (opt_.library && text(f->name).substr(0, 3) == "cx_") {
-            return "#define " + std::string(f->c_name) + " " + std::string(text(f->name)) + "\n";
+        if (opt_.library && f->link_name.empty() && fname.substr(0, 3) == "cx_") {
+            return "#define " + std::string(f->c_name) + " " + std::string(fname) + "\n";
         }
+        bool never = f->result_type->kind == TypeKind::never;
         std::string attrs;
-        if (f->result_type->kind == TypeKind::never) attrs += "__attribute__((noreturn)) ";
+        if (never) attrs += "__attribute__((noreturn)) ";
         bool wasm_import = false;
         if (opt_.wasm32) {
-            std::string_view fname = text(f->name);
             bool is_std = !f->module || f->module->builtin ||
                           (!f->module->name.parts.empty() && text(f->module->name.parts[0]) == "std");
             bool is_freestanding_c = fname == "memcpy" || fname == "memmove" || fname == "memset" ||
@@ -1451,14 +1460,23 @@ private:
                 attrs += "__attribute__((import_module(\"env\"), import_name(" + c_string_literal(fname) + "))) ";
             }
         }
-        std::string s = attrs + "extern " + ctype(f->result_type) + " " + std::string(f->c_name) + "(";
+        std::string params;
         for (std::size_t i = 0; i < f->params.size(); i++) {
-            if (i) s += ", ";
-            s += ctype(f->params[i].local->type);
+            if (i) params += ", ";
+            params += ctype(f->params[i].local->type);
         }
-        if (f->params.empty()) s += "void";
-        if (wasm_import) return s + ");\n";
-        return s + ") __asm__(CX_SYMBOL(\"" + std::string(text(f->name)) + "\"));\n";
+        if (f->params.empty()) params = "void";
+        bool alias = !f->link_name.empty();
+        std::string s = attrs + "extern " + ctype(f->result_type) + " " +
+                        std::string(alias ? f->link_c_name : f->c_name) + "(" + params + ")";
+        s += wasm_import ? ";\n" : " __asm__(CX_SYMBOL(\"" + std::string(fname) + "\"));\n";
+        if (!alias) return s;
+        // CLX-737: another declaration of the same C function can have other types, and LLVM
+        // keeps one declaration of it, whose attributes it would apply to these calls too, such as
+        // `memmove`'s that it writes only through its pointer parameters, which integer addresses
+        // aren't. A call through a pointer it can't see into knows nothing of them.
+        return s + "static " + ctype(f->result_type) + " (*const volatile " + std::string(f->c_name) + ")(" + params + ")" +
+               (never ? " __attribute__((noreturn))" : "") + " = &" + std::string(f->link_c_name) + ";\n";
     }
 
     // CLX-333, CLX-334: the function C calls for an `@export_c` one, by the name it's exported as,

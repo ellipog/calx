@@ -2070,6 +2070,10 @@ private:
                 check_link(it, a);
                 continue;
             }
+            if (name == "link_name") {
+                check_link_name(it, a);
+                continue;
+            }
             if (name == "import_module") {
                 check_import_module(it, a);
                 continue;
@@ -4737,6 +4741,15 @@ private:
         if (!it->generics.empty()) error(it->generics[0].span, "a C function can't be generic");
         if (it->body) error(it->name_span, "an `extern` function is written in C, so it has no body");
         declare_item(it);
+        // A `@link_name` one has C names of its own module's, as its types needn't be another
+        // declaration's (CLX-737): `link_c_name` declares the C function, and calls go through
+        // `c_name`, a pointer to it.
+        if (!it->link_name.empty()) {
+            it->c_name = c_name({text(it->name)});
+            it->link_c_name = unique_c_name(std::string(it->c_name) + "__c");
+            externs_.push_back(it);
+            return;
+        }
         // The C name is the function's own, given to the linker by an asm label, so a Calx
         // declaration never meets a C header's.
         std::string s = "cx_c_" + std::string(text(it->name));
@@ -4831,6 +4844,41 @@ private:
             return;
         }
         prog_.links.push_back(link);
+    }
+
+    // CLX-737: `@link_name("memmove")` on a C function: the C function it calls, which it declares
+    // under its own name and with its own types, such as integer addresses where another module's
+    // declaration has pointers.
+    void check_link_name(Item* it, const Attribute& a) {
+        if (it->kind != ItemKind::fn || !it->is_extern) {
+            error(a.span, "`@link_name` goes on a C function, naming the C function it calls, as in "
+                          "`@link_name(\"memmove\") fn move_at(to: usize, from: usize, n: usize) -> usize`");
+            return;
+        }
+        if (!it->link_name.empty()) {
+            error(a.span, "`@link_name` is already on " + q(text(it->name)));
+            return;
+        }
+        const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
+        if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() > 1) {
+            error(a.span, "`@link_name` takes the name of the C function it calls, as a string literal, such as "
+                          "`@link_name(\"memmove\")`");
+            return;
+        }
+        std::string_view n = e->literal.parts.empty() ? std::string_view() : e->literal.parts[0].text;
+        bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
+        for (char c : n) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
+        if (n.empty()) {
+            error(a.args[0].span, "`@link_name` needs the name of the C function it calls, which can't be empty");
+        } else if (!ident) {
+            error(a.args[0].span, q(n) + " isn't a C function's name: it's letters, digits and `_`, and doesn't start with a digit");
+        } else if (n.substr(0, 3) == "cx_" || n.substr(0, 5) == "calx_") {
+            error(a.args[0].span, "names that start with `cx_` or `calx_` are the runtime's, so `@link_name` can't call " + q(n));
+        } else if (c_keyword(n)) {
+            error(a.args[0].span, q(n) + " is a word of C's, so no C function has that name");
+        } else {
+            it->link_name = n;
+        }
     }
 
     // CLX-7: `@import_module("calcite_v1")` or `@import_module("calcite_v1", "host_log")` on an
@@ -4957,12 +5005,21 @@ private:
     void check_extern(Item* f) {
         check_signature(f);
         check_c_signature(f, "a C function");
-        // One C function has one signature, wherever it's declared.
-        auto [pos, fresh] = c_functions_.emplace(text(f->name), f);
-        if (!fresh && !same_signature(pos->second, f)) {
-            error(f->name_span, "C function " + q(text(f->name)) + " is declared differently in " +
-                                    q(module_name(pos->second->module)));
-            note(pos->second->name_span, "that declaration is here");
+        // One C function has one signature, wherever it's declared, but for one declared with
+        // `@link_name`, whose types are its own (CLX-737).
+        if (f->link_name.empty()) {
+            auto [pos, fresh] = c_functions_.emplace(text(f->name), f);
+            if (!fresh && !same_signature(pos->second, f)) {
+                // The error goes on the program's own declaration, not the standard library's.
+                const Item* here = f;
+                const Item* there = pos->second;
+                if (is_std_module(here->module) && !is_std_module(there->module)) std::swap(here, there);
+                std::string n(text(f->name));
+                error(here->name_span, "C function " + q(n) + " is declared differently in " +
+                                           q(module_name(there->module)) + "; to call it with these types as well, "
+                                           "mark this declaration `@link_name(\"" + n + "\")`");
+                note(there->name_span, "that declaration is here");
+            }
         }
         // CLX-7: optional wasm32 host hooks (`calx_panic`, `calx_write`, `calx_random`).
         // Marked used on every target so the same plugin source compiles for both native and wasm32.

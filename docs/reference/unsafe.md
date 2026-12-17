@@ -283,15 +283,40 @@ fn main() {
 }
 ```
 
-- The function's name is its C name.
+- The function's name is its C name, unless [`@link_name`](#another-name-or-other-types) gives another.
 - It has no body, and can't be generic.
 - Its parameters and result are C types: integers, floats, `bool`, pointers, and [C function types](#c-function-values). It can return nothing.
 - Its parameters are plain values, so they can't be `mut` or `own`. Pass a pointer instead.
 - Calling it needs `unsafe`.
 - Like any function, it's private to its module unless `pub`, and one that's never used is an error.
-- A C function has one signature. Two modules can both declare it, but the same way, or it's an error.
+- A C function has one signature. Two modules can both declare it, but the same way, or it's an error, unless one is marked [`@link_name`](#another-name-or-other-types).
 
 The only foreign ABI is `"C"`. `@repr(c)` structs are designed but not built ([spec](../CALX_SPEC.md#ffi)), so a struct goes to C as a pointer to memory C lays out.
+
+### Another name or other types
+
+`@link_name("memmove")` on a C function calls the C function of that name, under the declaration's own name and with its own types, which needn't match another declaration's (CLX-737). So a module can call `memmove` with integer addresses, though std.io declares it with pointers:
+
+```calx
+extern "C" {
+    @link_name("memmove") fn move_at(to: usize, from: usize, n: usize) -> usize
+}
+
+fn main() {
+    var xs: List<u8> = [1, 2, 3, 4]
+    unsafe {
+        let at = xs.as_mut_ptr().addr()
+        _ = move_at(at + 2, at, 2)
+    }
+    println("{xs}")    // out: [1, 2, 1, 2]
+}
+```
+
+- The name can be the C function's own, as in `@link_name("memmove") fn memmove(...)`.
+- The types must still match what the C function takes and gives at the machine level: an integer in place of a pointer is right only where they're the same size, as `usize` always is and `u64` isn't on `wasm32`.
+- A call to it goes through the C function's address, so clang can't apply what it knows of the function under its other declaration, such as that `memmove` writes only through its pointer parameters, which integer addresses aren't.
+- The name is letters, digits and `_`, and can't start with `cx_` or `calx_`, which are the runtime's.
+- A plain declaration that differs from another module's is still an error, which says to add `@link_name`, since one of the two is usually wrong.
 
 ### Linking a C library
 
