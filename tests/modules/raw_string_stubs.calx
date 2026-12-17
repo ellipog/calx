@@ -1,0 +1,142 @@
+// A module whose items follow raw strings is checked again from its cached stub when only the
+// module that imports it changes. The stub keeps the newline after each raw string, so the next
+// item stays on its own line (CLX-775).
+// mode: once
+import std.env.{variable}
+import std.fs.{list, make_dir_all, read_text, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+// Raw strings with `#` and `##`, on one line and as blocks, each followed by another item, with
+// a blank line, a comment or more of the expression after some of them.
+const TEXTS: str = ###"
+    pub const ONE: str = #"one {1}"#
+    pub const TWO: str = ##"two "# still"##
+    const THREE: str = #"three"#    // a comment after it
+
+    pub const BLOCK: str = #"
+        block "line"
+        "#
+    pub const DOUBLE: str = ##"
+        double "# block
+        "##
+
+    pub fn three() -> str {
+        return THREE
+    }
+
+    pub fn tagged<T>(value: own T) -> (String, T) {
+        let tag = String(#"tag"#)
+        let more = String(##"
+            more
+            "##)
+        return ("{tag}:{more}", value)
+    }
+    pub const LAST: str = #"last"#
+    "###
+
+// The items each must start a line of the stub.
+const STARTS: [str; 7] = ["pub const TWO: str", "const THREE: str", "pub const BLOCK: str", "pub const DOUBLE: str", "pub fn three()", "pub fn tagged<T>(", "pub const LAST: str"]
+
+fn main_text(n: i32) -> String {
+    return #"
+        import texts.{BLOCK, DOUBLE, LAST, ONE, TWO, tagged, three}
+
+        fn main() {
+            let (tag, n) = tagged(#{n})
+            println("{ONE}|{TWO}|{three()}|{BLOCK}|{DOUBLE}|{LAST}|{tag}|{n}")
+        }
+        "#
+}
+
+struct Outcome {
+    out: String,
+    err: String,
+    incr: bool,
+    ok: bool,
+}
+
+fn run_calx(exe: String, args: List<String>, dir: String, cache: String) -> Outcome {
+    let cmd = Command.new(exe).args(args).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+    match cmd.output() {
+        ok(o) => {
+            let err_txt = o.error_text()
+            return Outcome {
+                out: o.text().trim_end().copy(),
+                incr: err_txt.contains("[incr] plan:"),
+                err: err_txt,
+                ok: o.status.success(),
+            }
+        },
+        err(e) => {
+            return Outcome { out: String(), err: "{e}", incr: false, ok: false }
+        },
+    }
+}
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    let src = "{dir}{s}src"
+    let cache = "{dir}{s}cache"
+    make_dir_all(src.copy())!
+    make_dir_all(cache.copy())!
+    let main_f = "{src}{s}main.calx"
+    let texts_f = "{src}{s}texts.calx"
+    write_text(texts_f.copy(), TEXTS)!
+    write_text(main_f.copy(), main_text(1))!
+    for f in [main_f.copy(), texts_f.copy(), src.copy()] {
+        age(f, 60)
+    }
+
+    let cold = run_calx(exe.copy(), ["check", "main.calx", "--timings"], src.copy(), cache.copy())
+    let built = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src.copy(), cache.copy())
+    println("cold {cold.ok} {cold.incr} {built.ok} {built.incr}")    // out: cold true false true false
+    println(built.out)    // out: one {1}|two "# still|three|block "line"|double "# block|last|tag:more|1
+
+    // Only `main.calx` changes, so `texts.calx` comes from its stub.
+    write_text(main_f.copy(), main_text(22))!
+    age(main_f.copy(), 50)
+    let warm = run_calx(exe.copy(), ["check", "main.calx", "--timings"], src.copy(), cache.copy())
+    if not warm.ok {
+        eprint(warm.err)
+    }
+    let rebuilt = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src.copy(), cache.copy())
+    if not rebuilt.ok {
+        eprint(rebuilt.err)
+    }
+    println("warm {warm.ok} {warm.incr} {rebuilt.ok} {rebuilt.incr}")    // out: warm true true true true
+    println(rebuilt.out)    // out: one {1}|two "# still|three|block "line"|double "# block|last|tag:more|22
+
+    // Both stubs, the check's and the build's, start each item on its own line.
+    let incr = "{cache}{s}incr"
+    var stubs = 0
+    for name in list(incr.copy())! {
+        if not name.ends_with(".stubs") {
+            continue
+        }
+        stubs += 1
+        let text = read_text("{incr}{s}{name}")! ?? String()
+        for start in STARTS {
+            var found = false
+            for line in text.lines() {
+                if line.starts_with(start) {
+                    found = true
+                    break
+                }
+            }
+            if not found {
+                println("{start} isn't at the start of a line in {name}")
+            }
+        }
+    }
+    println("stubs {stubs}")    // out: stubs 2
+
+    remove_dir_all(dir)!
+}
