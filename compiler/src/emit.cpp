@@ -4977,7 +4977,8 @@ $dropall    m->len = 0;
         out_ += " {\n";
         indent_ = 1;
         if (f->isolate) {
-            isolate_body(f);
+            if (f->isolate >= 9) global_body(f);
+            else isolate_body(f);
             indent_ = 0;
             out_ += "}\n\n";
             o.body = out_;
@@ -5078,6 +5079,40 @@ $dropall    m->len = 0;
     // `enter_read` (7) does the same, but gives the function the state as it takes a read
     // parameter, its address for a view type (CLX-625). Here, where the result can be `()`, rather
     // than in std.plugin, which couldn't name nothing.
+    // std.memory's `Global<T>.put` and `Global<T>.take` (CLX-738): the value's bytes move into or
+    // out of the cell the runtime keeps for `T`, which each function finds the first time it's
+    // called. The cell is named after `Global<T>`'s C name, the same in every file of the program,
+    // and found among this binary's, so a library's are its own.
+    void global_body(Item* f) {
+        bool put = f->isolate == 9;
+        const Type* t = put ? f->params[0].local->type : f->result_type->elem;
+        const Type* g = f->impl_type;
+        std::string key = g && (g->kind == TypeKind::struct_) ? std::string(g->item->c_name) : part(t);
+        std::string drop = is_copy(t) ? std::string("0") : "(void (*)(void*))" + drop_fn(t);
+        std::string at = location(f->name_span);
+        line("static cx_global* cx_g;");
+        line("cx_global* cx_c = __atomic_load_n(&cx_g, __ATOMIC_ACQUIRE);");
+        line("if (__builtin_expect(!cx_c, 0)) {");
+        line("    cx_c = cx_global_cell((const void*)(cx_usize)&cx_global_cell, " + c_string_literal(key) + ", sizeof(" +
+             ctype(t) + "), " + drop + ");");
+        line("    __atomic_store_n(&cx_g, cx_c, __ATOMIC_RELEASE);");
+        line("}");
+        if (put) {
+            const Local* v = f->params[0].local;
+            std::string value = v->is_view ? local_name(v) : "&" + local_name(v);
+            line(ctype(t) + " cx_old;");
+            if (is_copy(t)) {
+                line("(void)cx_global_put(cx_c, " + value + ", &cx_old, " + at + ");");
+            } else {
+                line("if (cx_global_put(cx_c, " + value + ", &cx_old, " + at + ")) " + drop_fn(t) + "(&cx_old);");
+            }
+            return;
+        }
+        line(ctype(f->result_type) + " cx_r = {0};");
+        line("cx_r.has = cx_global_take(cx_c, &cx_r.v, " + at + ");");
+        line("return cx_r;");
+    }
+
     void isolate_body(Item* f) {
         int kind = f->isolate;
         bool owned = kind == 2, plugin = kind >= 4, state = kind == 5 || kind == 7;

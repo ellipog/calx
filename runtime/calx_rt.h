@@ -482,6 +482,25 @@ static inline __attribute__((nodebug)) cx_Thread cx_copy_Thread(const cx_Thread*
     __builtin_trap();
 }
 
+/* std.memory's `Global<T>` (CLX-738), in calx_thread.c: one cell for each type a binary names,
+ * found by `binary`, which is `&cx_global_cell` as that binary's code sees it, and by the name
+ * `key` the compiler gives the type, and made the first time it's asked for. It holds at most one
+ * value of `size` bytes, which moves in and out by copying its bytes, as a queue's message does,
+ * and `drop` frees what a value left in it owns as the program ends. */
+typedef struct cx_global cx_global;
+CX_FN(cx_global*, cx_global_cell, (const void* binary, const char* key, cx_usize size, void (*drop)(void*)));
+/* Moves the cell's value into `out` and returns 1, waiting while another thread has taken it and
+ * not put it back. Returns 0 when it holds none, when this thread has it, or once the static
+ * library it's in has stopped. */
+CX_FN(cx_bool, cx_global_take, (cx_global* g, void* out, const char* at));
+/* Moves the value at `value` into the cell. When the cell held one, moves that into `old` and
+ * returns 1, for the caller to drop. */
+CX_FN(cx_bool, cx_global_put, (cx_global* g, void* value, void* old, const char* at));
+/* For calx_lib.c: a library the program opened or closed, by its `cx_lib_info.globals`. As the
+ * library's last open is closed, the values in its cells are dropped, and its cells are given up. */
+void cx_globals_opened(const void* binary);
+void cx_globals_closed(const void* binary);
+
 /* Libraries (D123), in calx_lib.c. A library built with `calx build --lib` has one symbol the
  * system can find, `cx_library`, which says what it was built with, fills in its pointers to the
  * program's runtime functions, and lists the functions it exports. Each export has its type as
@@ -498,6 +517,7 @@ typedef struct {
     cx_usize fns;    /* how many runtime functions it takes */
     void (*attach)(void* const* fns);
     const cx_lib_export* (*exports)(cx_usize* count);
+    const void* globals; /* its `&cx_global_cell`, which names its `Global` cells */
 } cx_lib_info;
 /* A library that's open. Dropping one leaves the library loaded, since functions from it can
  * still be anywhere; `cx_lib_close` unloads it. */

@@ -1919,7 +1919,7 @@ std::string library_attach_c(const RuntimeApi& api) {
     s += "}\n\nconst cx_lib_export* cx_lib_exports(cx_usize* count);\n\n"
          "#ifdef _WIN32\n__declspec(dllexport)\n#else\n__attribute__((visibility(\"default\")))\n#endif\n"
          "const cx_lib_info cx_library = {" + hex64(api.abi) + ", " + std::to_string(api.fns.size()) +
-         ", attach, cx_lib_exports};\n";
+         ", attach, cx_lib_exports, (const void*)&cx_global_cell};\n";
     return s;
 }
 
@@ -2528,6 +2528,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     break;
                 case 'g':
                     if (starts(id, "cx_gcm_")) mask |= rt_bit(rt_aead);
+                    // std.memory's `Global<T>` cells lock as queues do, in calx_thread.c (CLX-738).
+                    else if (starts(id, "cx_global_")) mask |= rt_bit(rt_thread);
                     break;
                 case 'h':
                     if (starts(id, "cx_http_")) mask |= rt_bit(rt_http);

@@ -1,9 +1,11 @@
 ---
 title: std.memory
-description: Giving the system back the memory freed values held, for a program that's gone quiet after a busy while.
+description: Giving the system back the memory freed values held, and Global, one value of a type for the whole process that C's callbacks reach.
 ---
 
 # `std.memory`
+
+`trim` gives back the memory freed values held, and [`Global`](#global) keeps one value of a type for the whole process.
 
 The memory a program's freed values held, which the allocator keeps for the next ones it makes. Getting memory from the system and touching it the first time is slow, so a freed block waits for the next block of its size ([ownership](../reference/ownership.md#in-c)). After a busy while, such as a server's players flying over new land and then leaving, that can be a lot of memory nothing uses.
 
@@ -53,3 +55,74 @@ On macOS a thread that ends shares them before the system frees the memory its t
 What a busy thread keeps of each size was 256 KiB until it was cut to 64 KiB. Generating a world with 31 threads, a server's peak went from 1,204 MB to 1,132 MB, and it generated as fast; keeping less than 64 KiB saved little more.
 
 What `trim` gives back depends on what every thread has freed, and when, so it doesn't say. A program's results never depend on it. Debug builds, and builds with AddressSanitizer, use `malloc`, and there `trim` does nothing.
+
+## Global
+
+`Global<T>` keeps one value of a type for the whole process, for code that C calls without a way to pass it what it needs, such as the comparison C's `qsort` calls, or a [static library](../reference/embedding.md#state-between-calls)'s `@export_c` functions, whose C caller holds nothing of the library's (CLX-738). Each type has one cell, which holds a value of it or none. `put` moves a value in, and `take` moves it out, so the code that took it owns it, changes it as it would any value, and puts it back:
+
+```calx
+import std.memory.{Global}
+
+extern "C" {
+    fn qsort(base: *u8, n: usize, size: usize, compare: extern "C" fn(*const u8, *const u8) -> i32)
+}
+
+/// How the sort goes, which `qsort` has no way to pass its comparison.
+struct Sorting {
+    descending: bool
+    compares: i64
+}
+
+@export_c
+fn compare(a: *const u8, b: *const u8) -> i32 {
+    var s = unsafe { Global<Sorting>.take() } else return 0
+    s.compares += 1
+    let x = unsafe { a.cast<i32>().read() }
+    let y = unsafe { b.cast<i32>().read() }
+    var order: i32 = 0
+    if x < y {
+        order = -1
+    } else if x > y {
+        order = 1
+    }
+    if s.descending {
+        order = -order
+    }
+    unsafe { Global.put(s) }
+    return order
+}
+
+fn main() {
+    var numbers: List<i32> = [5, 3, 9, 1]
+    unsafe {
+        Global.put(Sorting { descending: true, compares: 0 })
+        qsort(numbers.as_mut_ptr().cast<u8>(), numbers.len(), 4, compare)
+    }
+    let s = unsafe { Global<Sorting>.take() } else return
+    println("{numbers}")    // out: [9, 5, 3, 1]
+    println("{s.compares >= 3}")    // out: true
+}
+```
+
+| Item | Does |
+| --- | --- |
+| `Global.put(value)` | Moves `value` into its type's cell, and wakes a thread waiting for it. A value the cell held is dropped |
+| `Global<T>.take() -> T?` | Moves the value out of `T`'s cell, for the caller to put back. While another thread has it, waits for it to be put back. Gives `none` when the cell holds none, or when this thread has it |
+
+- **Both need `unsafe`.** Which thread gets the value first, and whether another has it, depend on timing, as reading the clock does (D88).
+- **One cell for each type.** `Global<Sorting>` is the same cell wherever the program names it, in any module. So a cell is for a type made for it, such as `Sorting` above, not for `i32` or `String`, which other code may keep there too.
+- **It's a lock.** While a thread has the value, a `take` on another waits until it's put back, so only one thread at a time has it, and C can call from as many threads as it likes. A value never put back leaves them waiting, as a lock never given back would. So put it back on every path out, hold it no longer than the work needs, and don't wait for another thread while holding it. Code that holds two values takes them in the same order everywhere, or two threads could each wait for the other's.
+- **Taking it again on the same thread** gives `none` at once, rather than wait for itself. That's a callback C makes while the code that took the value is calling C: a library's function that has its state and calls C, which calls back into the library, finds the state gone there.
+- **`T` is `Send`**, since the value can be taken on any thread. A struct holding a pointer C gave is, once it says so with `unsafe impl Send` ([callbacks on C's threads](../reference/unsafe.md#callbacks-on-cs-threads)).
+- **Not inside a `parallel for`.** Which iteration got the value first would depend on the threads, so a `Global` used inside one panics, as a [queue](thread.md#queues) does (D21).
+- **Not in a plugin's call.** The value would outlive the call's [heap](plugin.md), so a `Global` used inside `Heap.run` or an `Instance`'s call panics.
+- **Dropped at the end.** What a cell holds when `main` returns is dropped, a [`@handle`](../reference/unsafe.md#owning-what-c-gave) type's `drop` with it, so a debug build's leak check finds nothing. A `drop` can use a `Global` too. `exit` and a panic end the program without dropping it, as they do the rest. Each test `calx test` runs starts with every cell empty.
+- **A library has cells of its own.** A [library](../reference/libraries.md) the program opens has a cell for each of its types, apart from the program's, even with the same names. They're dropped as its last open is closed, by its own code, and opened again it starts with them empty. A static library's are dropped by `calx_shutdown`, and by `calx_init` after a panic ([state between calls](../reference/embedding.md#state-between-calls)).
+- **A panic between `take` and `put`** ends the program, or stops a static library, whose cells are emptied when it starts again. Code given to [`isolate_unsafe`](panic.md#what-it-refuses), or a function given to `isolate` that uses `unsafe` inside, mustn't panic between them: the value would stay taken, and other threads would wait for it for good.
+- **WebAssembly.** A `wasm32` build runs on one thread, and keeps what the cells hold when `main` returns, for the exports the host calls after.
+
+Each function that uses a cell finds it the first time it runs. After that, `take` and `put` cost a lock, as a queue's `send` does, and a copy of the value's own bytes: a `List`'s or a `String`'s elements stay where they are.
+
+### In C
+
+The compiler writes each instance of `put` and `take` itself. Its cell comes from the runtime's `cx_global_cell`, by the C name of the instance's `Global<T>` and the binary, the program or a library, then stays in a `static` of the instance's. The runtime keeps the cells in `calx_thread.c`, in memory from the system's allocator, which outlives every leak check, with a lock and a condition variable each, as a queue has.

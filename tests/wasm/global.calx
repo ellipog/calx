@@ -1,0 +1,119 @@
+// std.memory's `Global` on wasm32 (CLX-738): a module's exports keep its state in one, between
+// calls from JavaScript, after `main` would have returned. A call while the state is taken gets
+// none, as a callback does on a native target, and using one inside a `parallel for` traps, as it
+// panics there. In debug and release.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--target", "wasm32"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let out = "out/{mode}/cells.wasm"
+        words.push("cells.calx")
+        words.push("-o")
+        words.push(out.copy())
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("build {mode} failed: {built}")
+            continue
+        }
+        println(run(String("node"), [String("runner.js"), out], dir.copy()))
+    }
+    // out: before=-1 hits=3 nested=-1 after=3 trapped=true
+    // out: before=-1 hits=3 nested=-1 after=3 trapped=true
+}
+
+// file: cells.calx
+import std.memory.{Global}
+
+struct State {
+    hits: i64
+    names: List<String>
+}
+
+@export_c
+fn start() {
+    unsafe { Global.put(State { hits: 0, names: List<String>() }) }
+}
+
+@export_c
+fn hit() {
+    var s = unsafe { Global<State>.take() } else return
+    s.hits += 1
+    s.names.push("hit {s.hits}")
+    unsafe { Global.put(s) }
+}
+
+@export_c
+fn hits() -> i64 {
+    let s = unsafe { Global<State>.take() } else return -1
+    let n = s.hits
+    unsafe { Global.put(s) }
+    return n
+}
+
+/// What `hits` gives while this call has the state.
+@export_c
+fn nested() -> i64 {
+    let s = unsafe { Global<State>.take() } else return -2
+    let inner = hits()
+    unsafe { Global.put(s) }
+    return inner
+}
+
+@export_c
+fn in_loop() -> i64 {
+    var out = [0i64, 0]
+    parallel for i in 0..out.len() {
+        out[i] = unsafe { Global<i64>.take() } ?? 0
+    }
+    return out[0]
+}
+
+fn main() {}
+
+// file: runner.js
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imports = {};
+for (const i of WebAssembly.Module.imports(mod)) {
+  if (i.kind !== "function") continue;
+  imports[i.module] = imports[i.module] || {};
+  imports[i.module][i.name] = () => 0;
+}
+const e = new WebAssembly.Instance(mod, imports).exports;
+const before = e.hits();
+e.start();
+e.hit();
+e.hit();
+e.hit();
+const hits = e.hits();
+const nested = e.nested();
+const after = e.hits();
+let trapped = false;
+try {
+  e.in_loop();
+} catch (_) {
+  trapped = true;
+}
+console.log(`before=${before} hits=${hits} nested=${nested} after=${after} trapped=${trapped}`);

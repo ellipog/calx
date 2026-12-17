@@ -484,6 +484,8 @@ fn main() {
 }
 ```
 
+A callback that C calls without a pointer of the caller's, as a C library's callback without user data, finds what it keeps between calls in std.memory's [`Global`](../std/memory.md#global): one value of a type for the whole process, which a call takes and puts back, and which a call on another thread waits for meanwhile (CLX-738).
+
 ## Owning what C gave
 
 A [`@handle`](ownership.md#handles) struct can have a `drop`, `fn drop(mut self)`, which runs once wherever the value ends: at the end of its scope, when its variable gets another value, when a list holding it is freed, or in the function it moved to (CLX-332). So a safe wrapper owns what a C library gave, such as `mpv_create`'s handle, and gives it back, as Rust's `Drop` does:

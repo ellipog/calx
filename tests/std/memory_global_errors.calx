@@ -1,0 +1,15 @@
+// What std.memory's `Global` refuses (CLX-738): `put` and `take` need `unsafe`, and its type must be
+// `Send`, since a value put in on one thread can be taken on another.
+import std.memory.{Global}
+
+struct Pointing {
+    at: *u8
+}
+
+fn main() {
+    Global.put(3)    // error: `put` is an `unsafe` function, so calling it needs `unsafe`
+    _ = Global<i32>.take()    // error: `take` is an `unsafe` function, so calling it needs `unsafe`
+    var bytes = [1u8]
+    unsafe { Global.put(Pointing { at: bytes.as_mut_ptr() }) }    // error: `Pointing` isn't `Send`, which `put` needs for `T`
+    _ = unsafe { Global<Pointing>.take() }    // error: `Pointing` isn't `Send`, which `Global` needs for `T`
+}
