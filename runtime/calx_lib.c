@@ -21,6 +21,7 @@ typedef struct {
     const cx_lib_export* exports;
     cx_usize count;
     cx_String path;
+    const void* globals;
 } lib;
 
 static void add(cx_String* s, const char* text) { cx_string_push_bytes(s, (const cx_u8*)text, strlen(text)); }
@@ -64,6 +65,8 @@ cx_bool cx_lib_open(cx_str path, cx_Library* out, cx_String* error) {
     l->handle = h;
     l->exports = info->exports(&l->count);
     l->path = p;
+    l->globals = info->globals;
+    cx_globals_opened(l->globals);
     out->p = l;
     return 1;
 }
@@ -125,6 +128,9 @@ void cx_lib_close(cx_Library* library) {
     lib* l = (lib*)library->p;
     if (!l) return;
     void* h = l->handle;
+    const void* globals = l->globals;
     cx_drop_Library(library);
+    /* While its code is still there to drop what its `Global`s hold. */
+    cx_globals_closed(globals);
     unload(h);
 }

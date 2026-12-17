@@ -1,0 +1,43 @@
+// std.memory's `Global` (CLX-738): a value left in a cell is dropped as the program ends, and a
+// `@handle` type's `drop` runs then, holding no lock, so it can use a `Global` itself: it takes
+// and puts back another cell's value, and puts a value in a cell, which is dropped too.
+import std.memory.{Global}
+
+struct Count {
+    n: i64
+}
+
+@handle
+struct Note {
+    text: String
+}
+
+impl Note {
+    fn drop(mut self) {
+        println("{self.text} dropped")
+    }
+}
+
+@handle
+struct Log {
+    name: String
+}
+
+impl Log {
+    fn drop(mut self) {
+        let c = unsafe { Global<Count>.take() } else return
+        println("closing {self.name} at {c.n}")
+        unsafe { Global.put(Count { n: c.n + 1 }) }
+        unsafe { Global.put(Note { text: "{self.name}'s note" }) }
+    }
+}
+
+fn main() {
+    unsafe { Global.put(Count { n: 1 }) }
+    unsafe { Global.put(Log { name: String("first") }) }
+    unsafe { Global.put(Log { name: String("second") }) }    // out: closing first at 1
+    println("ending")    // out: ending
+}
+// out: first's note dropped
+// out: closing second at 2
+// out: second's note dropped

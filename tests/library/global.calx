@@ -1,0 +1,72 @@
+// std.memory's `Global` in a program and a library it opens (CLX-738, D123): each has cells of its
+// own, so the library's `State` and the program's, which have the same name in C, never meet.
+// Closing the library while it's open again elsewhere leaves its cells as they are; its last close
+// drops what they hold, with the library's own `drop`, and a library opened after that starts with
+// them empty. What the library leaves in its cell is dropped as the program ends, which a debug
+// build's leak check sees.
+// lib: plugin.calx
+// file: main.calx
+import std.env.{args}
+import std.memory.{Global}
+
+struct State {
+    n: i64
+}
+
+fn main() ! String {
+    let given = args()
+    let lib = unsafe { try Library.open(given[0].copy()) }
+    unsafe { Global.put(State { n: 1 }) }
+    let remember = try lib.find<fn(str)>("remember")
+    let names = try lib.find<fn() -> String>("names")
+    println(names())    // out: nothing yet
+    remember("ada")
+    remember("grace")
+    println(names())    // out: [ada, grace]
+    let s = unsafe { Global<State>.take() } else return
+    println("{s.n}")    // out: 1
+    unsafe { Global.put(s) }
+
+    // Opened twice, so the first close leaves it loaded, and its state with it.
+    let again = unsafe { try Library.open(given[0].copy()) }
+    unsafe { again.close() }
+    println(names())    // out: [ada, grace]
+    unsafe { lib.close() }    // out: dropping [ada, grace]
+
+    let fresh = unsafe { try Library.open(given[0].copy()) }
+    let remember_fresh = try fresh.find<fn(str)>("remember")
+    let names_fresh = try fresh.find<fn() -> String>("names")
+    println(names_fresh())    // out: nothing yet
+    remember_fresh("hopper")
+    println(names_fresh())    // out: [hopper]
+}
+// out: dropping [hopper]
+
+// file: plugin.calx
+import std.memory.{Global}
+
+@handle
+struct State {
+    names: List<String>
+}
+
+impl State {
+    fn drop(mut self) {
+        println("dropping {self.names}")
+    }
+}
+
+@export
+fn remember(name: str) {
+    var s = unsafe { Global<State>.take() } ?? State { names: List<String>() }
+    s.names.push(String(name))
+    unsafe { Global.put(s) }
+}
+
+@export
+fn names() -> String {
+    let s = unsafe { Global<State>.take() } else return String("nothing yet")
+    let text = "{s.names}"
+    unsafe { Global.put(s) }
+    return text
+}

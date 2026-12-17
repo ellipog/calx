@@ -80,7 +80,7 @@ fn core_stop(core: *u8) {
 }
 ```
 
-Calx has no global variables, so what a library keeps between calls lives in a [box](boxes.md) C holds: `Box(x).into_ptr()` gives it to C, and `p.to_box()` takes it back, to use and free, or to give back again with `into_ptr`. The test suite's [`tests/library/staticlib.calx`](../../tests/library/staticlib.calx) is a fuller one, with a thread of the library's that runs a std.net event loop and calls the host back from there, and a message queue to it.
+What a library keeps between calls lives in a [box](boxes.md) C holds: `Box(x).into_ptr()` gives it to C, and `p.to_box()` takes it back, to use and free, or to give back again with `into_ptr`. When C calls with nothing of the library's, it lives in a `Global` instead ([state between calls](#state-between-calls)). The test suite's [`tests/library/staticlib.calx`](../../tests/library/staticlib.calx) is a fuller one, with a thread of the library's that runs a std.net event loop and calls the host back from there, and a message queue to it.
 
 ## The header
 
@@ -143,11 +143,47 @@ Each function's `///` comment is copied into it. Calx's types are C's: `i32` is 
 The host calls `calx_init` before anything else in the library, and `calx_shutdown` last:
 
 - `calx_init` does what a program's start does for the whole process, without its command line, which is the host's: std.env's `args` is empty. Calling it again while the runtime runs does nothing, and calling it after `calx_shutdown` starts the library again.
-- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
+- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
 - A call into the library before `calx_init`, or after `calx_shutdown`, is refused: the runtime says which function was called and ends the process with status 101.
 - A panic in the library doesn't end the process: the call returns, and the host hears why ([panics](#panics)).
 
 Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)).
+
+## State between calls
+
+A call that C makes with nothing of the library's, such as a callback a C library calls with no pointer of the caller's, finds the library's state in a [`Global`](../std/memory.md#global): one value of a type for the whole process, which each call takes and puts back. While one call has it, a call on another thread waits for it, so the state is only ever changed by one thread at a time (CLX-738).
+
+```calx
+// kind: staticlib
+import std.memory.{Global}
+
+struct Counts {
+    hits: i64
+}
+
+/// Starts counting.
+@export_c
+fn counter_start() {
+    unsafe { Global.put(Counts { hits: 0 }) }
+}
+
+/// Counts a hit, from any thread. Gives the hits so far, or -1 before `counter_start`.
+@export_c(on_panic: -1)
+fn counter_hit() -> i64 {
+    var c = unsafe { Global<Counts>.take() } else return -1
+    c.hits += 1
+    let hits = c.hits
+    unsafe { Global.put(c) }
+    return hits
+}
+```
+
+- **`calx_shutdown`** drops what the cells hold, once the library's threads have been told it's stopping, so a debug build's leak check finds nothing, and `calx_init` starts the library again with them empty.
+- **After a [panic](#panics)**, what they hold is dropped as `calx_init` starts the library again. A thread waiting for the value a call that panicked had taken gets `none`.
+- **A thread of the library's** that's been told it has stopped gets `none` from `take`, and its `put` drops the value, so the next run starts with the cell empty.
+- **A callback that comes back in** while a call on its thread has the state gets `none` from `take` rather than wait for itself, and can say so to C.
+
+The test suite's [`tests/library/staticlib_global.calx`](../../tests/library/staticlib_global.calx) has a C host that calls in from four threads at once, a callback that comes back in while a call has the state, and a panic while another thread waits for it.
 
 ## Panics
 
@@ -165,8 +201,8 @@ fn core_number(index: usize) -> i64 {
 
 - **The call returns.** A panic inside an `@export_c` function returns from it to C, with what its `on_panic:` gives, or its result type's zero, `0`, `false` or `NULL`, without one ([calling Calx from C](unsafe.md#calling-calx-from-c)). A function whose every result means something, such as a count, can say whether it worked through a pointer it's given, or the host can ask `calx_panicked()` after the call.
 - **The host hears why.** `calx_on_panic(hook, ctx)` has the host's function called for each panic, on the thread that panicked, before the call returns: with `ctx`, and a `calx_panic` with the message, such as `index 5 is out of bounds for length 3`, where it happened, as `core.calx:6:12`, the Calx calls that led there, innermost first, a line each, and the `@export_c` function it was in, or `NULL` for a panic on a thread of the library's own, and its `context`: the frames [`std.panic`](../std/panic.md)'s `push_context` gave the thread, a `while:` line each, innermost first, or `""`. The `calx_panic` is only valid during the call, so the hook copies what it keeps. Without a hook, a panic is written to standard error, as a program's is. The hook is the host's from `calx_on_panic` on, before `calx_init` or after it, until it's set again, and `calx_on_panic(NULL, NULL)` takes it away.
-- **The library stops.** A panic leaves things half done: what the calls that panicked owned is never freed, since Calx doesn't unwind, and a value they were changing may be partly changed. So from the first panic on, every call into the library returns at once, with its `on_panic` value, without running any Calx, and `calx_panicked()` gives that first panic, until the library starts again. `calx_shutdown()` then gives 101, and `calx_init()` starts it again, from nothing: the boxes C still holds from before, such as a core `core_start` gave, are the old library's, and aren't passed to the new one. The memory the panic left is never freed, and a debug build no longer checks for leaks.
-- **The library's threads are told.** A panic on a thread the library started with `Thread.spawn` ends that thread there, and `join` on it returns. The library's other threads keep running, since nothing can stop a thread safely from outside, but a queue's `wait` gives `none` to each of them from then on, so a thread that takes its work from a queue ends its loop, and std.thread's [`stopping()`](../std/thread.md) turns true, for a thread that loops on something else, such as a `Net`'s `poll`, to ask between turns. `calx_shutdown` tells them too. A thread that doesn't ask runs on, and can still call the host back. Calls that were already running on other threads when the panic happened finish as they would have.
+- **The library stops.** A panic leaves things half done: what the calls that panicked owned is never freed, since Calx doesn't unwind, and a value they were changing may be partly changed. So from the first panic on, every call into the library returns at once, with its `on_panic` value, without running any Calx, and `calx_panicked()` gives that first panic, until the library starts again. `calx_shutdown()` then gives 101, and `calx_init()` starts it again, from nothing: the boxes C still holds from before, such as a core `core_start` gave, are the old library's, and aren't passed to the new one, and what its [`Global`s](#state-between-calls) held is dropped. The memory the panic left is never freed, and a debug build no longer checks for leaks.
+- **The library's threads are told.** A panic on a thread the library started with `Thread.spawn` ends that thread there, and `join` on it returns. The library's other threads keep running, since nothing can stop a thread safely from outside, but a queue's `wait` gives `none` to each of them from then on, as a `Global`'s `take` does, so a thread that takes its work from a queue ends its loop, and std.thread's [`stopping()`](../std/thread.md) turns true, for a thread that loops on something else, such as a `Net`'s `poll`, to ask between turns. `calx_shutdown` tells them too. A thread that doesn't ask runs on, and can still call the host back. Calls that were already running on other threads when the panic happened finish as they would have.
 - **`parallel for`.** A panic in an iteration of a `parallel for` comes back from the call that ran the loop, once the iterations before it have run, as in a program, and the threads that help with loops wait for the next one.
 - **A stack that overflows** isn't a panic in a static library. `calx_init` leaves the handlers for such faults to the host, since the host's own, such as Rust's, are for the whole process, so the process ends as the system or the host ends it, as for C code that recursed too deep.
 - **`isolate`.** A panic that [`std.panic`](../std/panic.md)'s `isolate` catches inside the library comes back to it, as in a program: the library doesn't stop, and the host's hook doesn't hear of it.

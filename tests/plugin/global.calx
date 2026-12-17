@@ -1,0 +1,36 @@
+// A plugin's call and std.memory's `Global` (CLX-738): a value it put in, or took out, would
+// outlive its heap's reset, so using one panics, which the call gives back. The program's own
+// value stays where it was.
+import std.memory.{Global}
+import std.plugin.{Heap, Stop}
+
+fn take_it() -> i32 {
+    let n = unsafe { Global<i32>.take() } ?? -1
+    return n
+}
+
+fn put_it() -> i32 {
+    unsafe { Global.put(5) }
+    return 1
+}
+
+fn message(e: Stop) -> String {
+    return match e {
+        Stop.Panicked(p) => p.message.copy(),
+        Stop.OutOfFuel(p) => p.message.copy(),
+        Stop.Stopped => String("stopped"),
+    }
+}
+
+fn main() {
+    unsafe { Global.put(3) }
+    let h = Heap.new()
+    if let err(e) = h.run(take_it) {
+        println(message(e))    // out: a plugin's call can't use a `Global`, whose value would outlive its heap
+    }
+    if let err(e) = h.run(put_it) {
+        println(message(e))    // out: a plugin's call can't use a `Global`, whose value would outlive its heap
+    }
+    println("{take_it()}")    // out: 3
+    println("{h.used()}")    // out: 0
+}

@@ -1,0 +1,13 @@
+// std.memory's `Global` inside a `parallel for` (CLX-738): which iteration had the value first
+// would depend on timing, so it's a panic, with one thread or many, as a queue's use there is.
+import std.memory.{Global}
+
+fn main() {
+    unsafe { Global.put(0i64) }
+    var out = [0i64, 0, 0, 0]
+    parallel for i in 0..out.len() {
+        let n = unsafe { Global<i64>.take() } ?? 0    // panic: a `Global` can't be used inside a `parallel for`
+        out[i] = n
+    }
+    println("{out}")
+}
