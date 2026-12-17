@@ -1,0 +1,25 @@
+// What `null_ptr`, `to_ptr` and `to_fn` refuse (CLX-389).
+
+fn main() {
+    let at: usize = 4096
+    let wide: u64 = 4096
+    let small: u32 = 4096
+    let signed: i64 = 4096
+    _ = null_ptr<u8>()    // error: this is a pointer, `*u8`, which can only be used inside `unsafe`
+    _ = at.to_ptr<u8>()    // error: making a pointer from an address needs `unsafe`, since nothing checks what's there; write `unsafe { addr.to_ptr<T>() }`
+    _ = at.to_fn<extern "C" fn()>()    // error: making a C function from an address needs `unsafe`
+    unsafe {
+        _ = null_ptr()    // error: can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`
+        _ = null_ptr<u8, u16>()    // error: `null_ptr` takes one generic argument, the type it points to
+        _ = null_ptr<u8>(at)    // error: `null_ptr` takes nothing
+        _ = null_ptr<()>()    // error: a pointer can't point to `()`; point to a `u8`
+        _ = wide.to_ptr<u8>()    // error: `to_ptr` takes an address as a `usize`, and this is a `u64`; convert it with `usize.wrap(...)`
+        _ = small.to_ptr<u8>()    // error: `to_ptr` takes an address as a `usize`, and this is a `u32`; convert it with `usize(...)`
+        _ = signed.to_fn<extern "C" fn()>()    // error: `to_fn` takes an address as a `usize`, and this is an `i64`; convert it with `usize.wrap(...)`
+        _ = 4096.to_ptr<u8>()    // error: `to_ptr` takes an address as a `usize`, and this is an `i32`; write the address as one, as in `4096usize`
+        _ = at.to_ptr()    // error: `to_ptr` takes one generic argument, the type: `addr.to_ptr<u8>()`
+        _ = at.to_ptr<u8>(1)    // error: `to_ptr` takes no arguments
+        _ = at.to_fn<fn(i32) -> i32>()    // error: `to_fn` makes a C function from an address, so its type is an `extern "C" fn(...)`, not
+        _ = at.to_fn<*u8>()    // error: `to_fn` makes a C function from an address, so its type is an `extern "C" fn(...)`, not
+    }
+}

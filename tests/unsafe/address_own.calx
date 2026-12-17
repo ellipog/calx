@@ -1,0 +1,20 @@
+// `null_ptr` isn't reserved, and a number's own `to_ptr` comes first (CLX-389).
+
+interface Shown {
+    fn to_ptr(self) -> String
+}
+
+impl Shown for usize {
+    fn to_ptr(self) -> String {
+        return "at {self}"
+    }
+}
+
+fn null_ptr() -> i32 {
+    return 0
+}
+
+fn main() {
+    let at: usize = 16
+    println("{at.to_ptr()} {null_ptr()}")    // out: at 16 0
+}

@@ -160,7 +160,7 @@ std::string dotted(const Slice<Name>& parts, const Names& names) {
 
 bool is_builtin_attr(std::string_view n) {
     return n == "test" || n == "export" || n == "export_c" || n == "on_load" || n == "track_caller" ||
-           n == "handle" || n == "link" || n == "attribute" || n == "packed" || n == "align";
+           n == "handle" || n == "link" || n == "link_name" || n == "attribute" || n == "packed" || n == "align";
 }
 
 // Appends `seg` to `out`, stripping `//` non-doc comments (keeping `///` doc comments) and

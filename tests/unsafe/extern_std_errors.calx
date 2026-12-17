@@ -1,0 +1,23 @@
+// file: main.calx
+// CLX-737: a C function declared differently from the standard library's declaration of it is an
+// error on the program's own declaration, whichever is checked first, and says how to call it
+// with those types anyway.
+import other.{clear}
+import std.io
+import std.image.png
+
+extern "C" fn memmove(to: u64, from: u64, n: usize) -> u64    // error: C function `memmove` is declared differently in `std.io`; to call it with these types as well, mark this declaration `@link_name("memmove")`
+
+fn main() {
+    unsafe {
+        _ = memmove(0, 0, 0)
+    }
+    println("{clear(1)} {png.MAX_PIXELS}")
+    io.flush()
+}
+// file: other.calx
+extern "C" fn memset(to: u64, byte: i32, n: usize) -> u64    // error: C function `memset` is declared differently in `std.image.png`; to call it with these types as well, mark this declaration `@link_name("memset")`
+
+pub fn clear(n: u64) -> u64 {
+    return unsafe { memset(n, 0, 0) }
+}

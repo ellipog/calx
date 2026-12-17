@@ -155,7 +155,7 @@ struct Local {
 // What the checker found a name or call to be.
 enum class Ref : std::uint8_t { none, local, fn, const_, type, builtin, variant };
 
-enum class Builtin : std::uint8_t { none, print, println, eprint, eprintln, panic, assert_, caller, embed, addr_of };
+enum class Builtin : std::uint8_t { none, print, println, eprint, eprintln, panic, assert_, caller, embed, addr_of, null_ptr };
 
 enum class CallKind : std::uint8_t {
     none,
@@ -211,6 +211,7 @@ enum class BMethod : std::uint8_t {
     text_trim, text_trim_start, text_trim_end, trim_prefix, trim_suffix, split, split_once, split_whitespace, lines, text_replace,
     repeat, pad_start, pad_end, join,
     ptr_read, ptr_write, ptr_add, ptr_is_null, ptr_addr, ptr_cast, ptr_to_fn, ptr_to_box,  // on a pointer
+    addr_to_ptr, addr_to_fn,  // on a `usize`: the pointer, or the C function, at that address (CLX-389)
     box_into_ptr,  // `b.into_ptr()` on a `Box` (CLX-333)
     // On an `Arena`: a list from it, freeing everything at once, and the bytes taken since; and
     // on an `ArenaList`, a `List` with its elements (D114).
@@ -597,6 +598,11 @@ struct Item {
     // `wasm32`; ignored on native targets so the same source builds both ways (CLX-7).
     std::string_view import_module;
     std::string_view import_name;
+    // `@link_name("memmove")` on a C function: the C function it calls, under its own name and
+    // with its own types, which needn't match another declaration's (CLX-737). Its C declaration
+    // is `link_c_name`, and `c_name` is a `const volatile` pointer to it that calls go through.
+    std::string_view link_name;
+    std::string_view link_c_name;
     // A `@handle` struct's `fn drop(mut self)`, which runs when a value of it is dropped (CLX-332).
     Item* drop_fn = nullptr;
     // A struct with `unsafe impl Send for S {}`: it's `Send` though its fields hold pointers, since

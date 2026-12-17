@@ -2103,6 +2103,10 @@ private:
                 check_link(it, a);
                 continue;
             }
+            if (name == "link_name") {
+                check_link_name(it, a);
+                continue;
+            }
             if (name == "import_module") {
                 check_import_module(it, a);
                 continue;
@@ -4770,6 +4774,15 @@ private:
         if (!it->generics.empty()) error(it->generics[0].span, "a C function can't be generic");
         if (it->body) error(it->name_span, "an `extern` function is written in C, so it has no body");
         declare_item(it);
+        // A `@link_name` one has C names of its own module's, as its types needn't be another
+        // declaration's (CLX-737): `link_c_name` declares the C function, and calls go through
+        // `c_name`, a pointer to it.
+        if (!it->link_name.empty()) {
+            it->c_name = c_name({text(it->name)});
+            it->link_c_name = unique_c_name(std::string(it->c_name) + "__c");
+            externs_.push_back(it);
+            return;
+        }
         // The C name is the function's own, given to the linker by an asm label, so a Calx
         // declaration never meets a C header's.
         std::string s = "cx_c_" + std::string(text(it->name));
@@ -4864,6 +4877,41 @@ private:
             return;
         }
         prog_.links.push_back(link);
+    }
+
+    // CLX-737: `@link_name("memmove")` on a C function: the C function it calls, which it declares
+    // under its own name and with its own types, such as integer addresses where another module's
+    // declaration has pointers.
+    void check_link_name(Item* it, const Attribute& a) {
+        if (it->kind != ItemKind::fn || !it->is_extern) {
+            error(a.span, "`@link_name` goes on a C function, naming the C function it calls, as in "
+                          "`@link_name(\"memmove\") fn move_at(to: usize, from: usize, n: usize) -> usize`");
+            return;
+        }
+        if (!it->link_name.empty()) {
+            error(a.span, "`@link_name` is already on " + q(text(it->name)));
+            return;
+        }
+        const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
+        if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() > 1) {
+            error(a.span, "`@link_name` takes the name of the C function it calls, as a string literal, such as "
+                          "`@link_name(\"memmove\")`");
+            return;
+        }
+        std::string_view n = e->literal.parts.empty() ? std::string_view() : e->literal.parts[0].text;
+        bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
+        for (char c : n) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
+        if (n.empty()) {
+            error(a.args[0].span, "`@link_name` needs the name of the C function it calls, which can't be empty");
+        } else if (!ident) {
+            error(a.args[0].span, q(n) + " isn't a C function's name: it's letters, digits and `_`, and doesn't start with a digit");
+        } else if (n.substr(0, 3) == "cx_" || n.substr(0, 5) == "calx_") {
+            error(a.args[0].span, "names that start with `cx_` or `calx_` are the runtime's, so `@link_name` can't call " + q(n));
+        } else if (c_keyword(n)) {
+            error(a.args[0].span, q(n) + " is a word of C's, so no C function has that name");
+        } else {
+            it->link_name = n;
+        }
     }
 
     // CLX-7: `@import_module("calcite_v1")` or `@import_module("calcite_v1", "host_log")` on an
@@ -4990,12 +5038,21 @@ private:
     void check_extern(Item* f) {
         check_signature(f);
         check_c_signature(f, "a C function");
-        // One C function has one signature, wherever it's declared.
-        auto [pos, fresh] = c_functions_.emplace(text(f->name), f);
-        if (!fresh && !same_signature(pos->second, f)) {
-            error(f->name_span, "C function " + q(text(f->name)) + " is declared differently in " +
-                                    q(module_name(pos->second->module)));
-            note(pos->second->name_span, "that declaration is here");
+        // One C function has one signature, wherever it's declared, but for one declared with
+        // `@link_name`, whose types are its own (CLX-737).
+        if (f->link_name.empty()) {
+            auto [pos, fresh] = c_functions_.emplace(text(f->name), f);
+            if (!fresh && !same_signature(pos->second, f)) {
+                // The error goes on the program's own declaration, not the standard library's.
+                const Item* here = f;
+                const Item* there = pos->second;
+                if (is_std_module(here->module) && !is_std_module(there->module)) std::swap(here, there);
+                std::string n(text(f->name));
+                error(here->name_span, "C function " + q(n) + " is declared differently in " +
+                                           q(module_name(there->module)) + "; to call it with these types as well, "
+                                           "mark this declaration `@link_name(\"" + n + "\")`");
+                note(there->name_span, "that declaration is here");
+            }
         }
         // CLX-7: optional wasm32 host hooks (`calx_panic`, `calx_write`, `calx_random`).
         // Marked used on every target so the same plugin source compiles for both native and wasm32.
@@ -8356,11 +8413,12 @@ private:
                     : s == "eprintln" ? Builtin::eprintln
                     : s == "panic" ? Builtin::panic
                     : s == "assert" ? Builtin::assert_
-                    // Not reserved, as the others are: a `caller`, an `embed` or an `addr_of` of the
-                    // program's own comes first.
+                    // Not reserved, as the others are: a `caller`, an `embed`, an `addr_of` or a
+                    // `null_ptr` of the program's own comes first.
                     : s == "caller" ? Builtin::caller
                     : s == "embed" ? Builtin::embed
                     : s == "addr_of" ? Builtin::addr_of
+                    : s == "null_ptr" ? Builtin::null_ptr
                                      : Builtin::none;
         if (r.builtin != Builtin::none) r.kind = NameKind::builtin;
         return r;
@@ -11332,6 +11390,12 @@ private:
                 unsafe_used_ = true;
                 return pointer_method(e, recv);
             }
+            // `addr.to_ptr<T>()` and `addr.to_fn<F>()` (CLX-389). A method of the program's own of
+            // that name, from an interface the number implements, comes first.
+            if (is_int(recv) && (text(callee->member) == "to_ptr" || text(callee->member) == "to_fn") && !e->only_interface &&
+                !lookup(recv, callee->member).fn) {
+                return address_method(e, recv);
+            }
             if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
                 error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
@@ -12507,6 +12571,11 @@ private:
             e->builtin = b;
             return addr_of_call(e);
         }
+        if (b == Builtin::null_ptr) {
+            e->call = CallKind::builtin;
+            e->builtin = b;
+            return null_ptr_call(e, expected);
+        }
         e->call = CallKind::builtin;
         e->builtin = b;
         for (Arg& a : e->args) {
@@ -12577,9 +12646,96 @@ private:
             }
             case Builtin::embed:
             case Builtin::addr_of:
+            case Builtin::null_ptr:
             case Builtin::none: break;
         }
         return T.error;
+    }
+
+    // CLX-389: `null_ptr<T>()`, a `*T` that points nowhere, as C's `NULL`, for a C function's
+    // optional `T*`. Its `T` is the one written, or else the one the pointer expected points to,
+    // as a generic function's comes from the type its result is expected to have. It's a
+    // pointer, so only `unsafe` code has it.
+    Type* null_ptr_call(Expr* e, Type* expected) {
+        Expr* callee = e->callee;
+        if (!e->args.empty()) {
+            error(e->span, "`null_ptr` takes nothing: `null_ptr<u8>()` is a `*u8` that points nowhere");
+            check_args(e);
+            return T.error;
+        }
+        if (callee->type_args.size() > 1) {
+            error(callee->type_args[1]->span, "`null_ptr` takes one generic argument, the type it points to: `null_ptr<u8>()`");
+            return T.error;
+        }
+        if (callee->type_args.empty()) {
+            if (expected && expected->kind == TypeKind::pointer) return expected;
+            error(e->span, "can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`");
+            return T.error;
+        }
+        Type* to = resolve_type(callee->type_args[0], true);
+        if (is_bad(to)) return T.error;
+        if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
+            error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+            return T.error;
+        }
+        return T.pointer_of(to, false);
+    }
+
+    // CLX-389: `addr.to_ptr<T>()`, a `*T` at the address `addr`, as C's `(T*)addr`, and
+    // `addr.to_fn<F>()`, the C function there, as `extern "C" fn` type `F`: `p.addr()` and
+    // `f.addr()` the other way, for an address worked out as a number, such as a library's base
+    // and an offset into it. Nothing checks that anything is there, so both need `unsafe`.
+    Type* address_method(Expr* e, Type* recv) {
+        Expr* callee = e->callee;
+        std::string_view m = text(callee->member);
+        bool fn = m == "to_fn";
+        std::string example = fn ? "`addr.to_fn<extern \"C\" fn(i32) -> i32>()`" : "`addr.to_ptr<u8>()`";
+        if (!recv->is_usize) {
+            std::string how = callee->lhs->kind == ExprKind::int_lit
+                                  ? "write the address as one, as in `4096usize`"
+                                  : "convert it with " + q(std::string(exact_conversion(recv, T.usize) ? "usize(...)" : "usize.wrap(...)"));
+            error(callee->lhs->span, q(m) + " takes an address as a `usize`, and this is " + a_type(recv) + "; " + how);
+            check_args(e);
+            return T.error;
+        }
+        if (callee->type_args.size() != 1) {
+            error(callee->span, q(m) + " takes one generic argument, the type: " + example);
+            check_args(e);
+            return T.error;
+        }
+        if (!e->args.empty()) {
+            error(e->span, q(m) + " takes no arguments: " + example);
+            check_args(e);
+            return T.error;
+        }
+        Type* to = resolve_type(callee->type_args[0], true);
+        if (is_bad(to)) return T.error;
+        Type* result = to;
+        if (fn) {
+            if (to->kind != TypeKind::fn_ || !to->c_abi) {
+                error(callee->type_args[0]->span, "`to_fn` makes a C function from an address, so its type is an "
+                                                  "`extern \"C\" fn(...)`, not " + a_type(to));
+                return T.error;
+            }
+        } else {
+            if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
+                error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+                return T.error;
+            }
+            result = T.pointer_of(to, false);
+        }
+        if (unsafe_depth_ == 0) {
+            error(callee->span, fn ? "making a C function from an address needs `unsafe`, since nothing checks what's there; "
+                                     "write `unsafe { addr.to_fn<F>() }`"
+                                   : "making a pointer from an address needs `unsafe`, since nothing checks what's there; "
+                                     "write `unsafe { addr.to_ptr<T>() }`");
+            check_args(e);
+            return T.error;
+        }
+        unsafe_used_ = true;
+        e->call = CallKind::builtin_method;
+        e->bmethod = fn ? BMethod::addr_to_fn : BMethod::addr_to_ptr;
+        return result;
     }
 
     // CLX-717: `addr_of(place)`, a `*const T` to a variable, or a field or element of one, where it
