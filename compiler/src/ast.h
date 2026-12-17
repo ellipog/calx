@@ -596,6 +596,11 @@ struct Item {
     // `wasm32`; ignored on native targets so the same source builds both ways (CLX-7).
     std::string_view import_module;
     std::string_view import_name;
+    // `@link_name("memmove")` on a C function: the C function it calls, under its own name and
+    // with its own types, which needn't match another declaration's (CLX-737). Its C declaration
+    // is `link_c_name`, and `c_name` is a `const volatile` pointer to it that calls go through.
+    std::string_view link_name;
+    std::string_view link_c_name;
     // A `@handle` struct's `fn drop(mut self)`, which runs when a value of it is dropped (CLX-332).
     Item* drop_fn = nullptr;
     // A struct with `unsafe impl Send for S {}`: it's `Send` though its fields hold pointers, since

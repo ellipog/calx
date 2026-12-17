@@ -1,0 +1,23 @@
+// CLX-737: a `@link_name` C function that never returns, called through its address. C's `exit`
+// doesn't write out what the program printed, so it's flushed first.
+// status: 3
+import std.io
+
+extern "C" {
+    @link_name("exit") fn quit(code: i32) -> never
+}
+
+fn pick(n: i32) -> i32 {
+    if n > 0 {
+        return n
+    }
+    io.flush()
+    unsafe {
+        quit(3)
+    }
+}
+
+fn main() {
+    println("{pick(2)}")    // out: 2
+    _ = pick(0)
+}

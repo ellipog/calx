@@ -1,0 +1,41 @@
+// CLX-737: what `@link_name` takes, and what it goes on.
+@link_name("abs")    // error: `@link_name` goes on a C function, naming the C function it calls
+fn twice(x: i32) -> i32 {
+    return x * 2
+}
+
+@link_name("abs")    // error: `@link_name` goes on a C function
+extern "C" {
+    fn labs(x: i64) -> i64
+}
+
+extern "C" {
+    @link_name()    // error: `@link_name` takes the name of the C function it calls, as a string literal
+    fn first() -> i32
+    @link_name("abs", "labs")    // error: `@link_name` takes the name of the C function it calls
+    fn second() -> i32
+    @link_name(name: "abs")    // error: `@link_name` takes the name of the C function it calls
+    fn third() -> i32
+    @link_name("")    // error: `@link_name` needs the name of the C function it calls, which can't be empty
+    fn fourth() -> i32
+    @link_name("mem move")    // error: `mem move` isn't a C function's name
+    fn fifth() -> i32
+    @link_name("2abs")    // error: `2abs` isn't a C function's name
+    fn sixth() -> i32
+    @link_name("cx_out_flush")    // error: names that start with `cx_` or `calx_` are the runtime's
+    fn seventh() -> i32
+    @link_name("calx_panic")    // error: names that start with `cx_` or `calx_` are the runtime's
+    fn eighth() -> i32
+    @link_name("while")    // error: `while` is a word of C's, so no C function has that name
+    fn ninth() -> i32
+    @link_name("abs")
+    @link_name("labs")    // error: `@link_name` is already on `tenth`
+    fn tenth(x: i32) -> i32
+}
+
+fn main() {
+    unsafe {
+        println("{twice(1) + i32.wrap(labs(1)) + first() + second() + third() + fourth() + fifth()}")
+        println("{sixth() + seventh() + eighth() + ninth() + tenth(1)}")
+    }
+}

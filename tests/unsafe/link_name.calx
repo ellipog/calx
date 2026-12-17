@@ -1,0 +1,55 @@
+// file: main.calx
+// CLX-737: `@link_name` calls a C function under a name and types of its own, which needn't be
+// another declaration's: here `memmove` with integer addresses, beside std.io's and this module's
+// declarations of it with pointers. Release builds check LLVM doesn't take what it knows of
+// `memmove` for the calls with integers, which would let it drop their copies.
+import std.io
+import other.{distance, move_bytes}
+
+extern "C" {
+    fn abs(x: i32) -> i32
+    fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
+    @link_name("memmove") fn move_at(to: u64, from: u64, n: usize) -> u64
+    @link_name("abs") fn magnitude(x: i32) -> i32
+}
+
+fn main() {
+    var xs: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    var ys: [u8; 4] = [1, 2, 3, 4]
+    unsafe {
+        _ = memmove(xs.as_mut_ptr().add(1), xs.as_ptr(), 2)
+        let at = u64(xs.as_mut_ptr().addr())
+        println("{move_at(at + 4, at, 2) == at + 4}")    // out: true
+        let yat = u64(ys.as_mut_ptr().addr())
+        _ = move_at(yat + 2, yat, 2)
+    }
+    println("{xs[4]} {xs[5]} {ys[2]} {ys[3]}")    // out: 1 1 1 2
+    println("{xs}")    // out: [1, 1, 2, 4, 1, 1, 7, 8]
+    move_bytes(mut xs, 6, 0, 2)
+    println("{xs}")    // out: [1, 1, 2, 4, 1, 1, 1, 1]
+    // As a value, it's the C function's address.
+    let f: extern "C" fn(i32) -> i32 = magnitude
+    let g: extern "C" fn(i32) -> i32 = abs
+    unsafe {
+        println("{f(-9)} {magnitude(-4)} {abs(-3)} {f.addr() == g.addr()}")    // out: 9 4 3 true
+    }
+    println("{distance(3, 10)}")    // out: 7
+    io.flush()
+}
+// file: other.calx
+// The same names as `main`'s, with other types.
+extern "C" {
+    @link_name("memmove") fn move_at(to: usize, from: usize, n: usize) -> usize
+    @link_name("abs") fn magnitude(x: i32) -> i32
+}
+
+pub fn move_bytes(xs: mut List<u8>, to: usize, from: usize, n: usize) {
+    unsafe {
+        let at = xs.as_mut_ptr().addr()
+        _ = move_at(at + to, at + from, n)
+    }
+}
+
+pub fn distance(a: i32, b: i32) -> i32 {
+    return unsafe { magnitude(a - b) }
+}
