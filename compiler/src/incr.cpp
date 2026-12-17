@@ -170,6 +170,9 @@ void append_stripped_code(std::string& out, std::string_view seg) {
     std::size_t i = 0;
     std::string line;
     line.reserve(256);
+    // A raw string goes straight to `out`, so the line it ends on isn't blank even when `line` is
+    // empty after it, and still needs its newline, or the next item joins it (CLX-775).
+    bool after_raw = false;
     auto flush_line = [&] {
         std::size_t a = 0;
         while (a < line.size() && (line[a] == ' ' || line[a] == '\t' || line[a] == '\r')) a++;
@@ -179,8 +182,11 @@ void append_stripped_code(std::string& out, std::string_view seg) {
             while (b > a && (line[b - 1] == ' ' || line[b - 1] == '\t' || line[b - 1] == '\r')) b--;
             out.append(line.data(), b);
             out.push_back('\n');
+        } else if (after_raw) {
+            out.push_back('\n');
         }
         line.clear();
+        after_raw = false;
     };
     while (i < n) {
         char c = seg[i];
@@ -256,6 +262,7 @@ void append_stripped_code(std::string& out, std::string_view seg) {
                 out.append(line);
                 line.clear();
                 out.append(seg.data() + start, i - start);
+                after_raw = true;
                 continue;
             }
         }
@@ -447,7 +454,8 @@ std::string exports_sig_hash(const Program& prog) {
 std::string incr_manifest_path(const std::string& cache, const std::vector<std::string_view>& key) {
     std::vector<std::string_view> all;
     all.reserve(key.size() + 1);
-    all.push_back("incr-v1");
+    // v2: stubs cached before CLX-775 lost the newline after a raw string.
+    all.push_back("incr-v2");
     all.insert(all.end(), key.begin(), key.end());
     return (fs::path(cache) / "incr" / (hash_hex(all) + ".inc")).string();
 }
