@@ -54,6 +54,9 @@ struct Program {
     // CLX-333, CLX-334: the functions marked `@export_c`, which C calls by their `export_name`, in
     // the order the modules have them. A static library's header declares them.
     std::vector<Item*> c_exports;
+    // CLX-736: the main module's function marked `@on_load`, which a static or shared library runs
+    // as it's loaded, after starting its runtime, or null.
+    Item* on_load = nullptr;
     // CLX-87: the functions marked `@test` in the main module, in the order they're written,
     // which `calx test` runs.
     std::vector<Item*> tests;
@@ -101,6 +104,7 @@ struct CheckOptions {
     bool library = false;         // `--lib`: Calx library (`@export`)
     bool c_library = false;       // `--staticlib`, `--cdylib`, `--plugin`: C-ABI library (`@export_c`)
     const char* c_library_kind = "static library";  // for diagnostics: "static library", "shared library", or "plugin"
+    bool plugin = false;          // `--plugin`, which has no `@on_load` (CLX-736)
     bool safe_only = false;       // `--safe-only` (default for `--plugin`): forbid `unsafe`/`extern` outside `std` and blessed modules
     std::vector<std::string> allow_unsafe_modules;  // blessed SDK ABI glue module names or prefixes
     Target target = kHost;        // `--target`: target OS and architecture (CLX-7)

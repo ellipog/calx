@@ -1,0 +1,11 @@
+// kind: plugin
+// CLX-736: a plugin's host reads its descriptor and binds it before `calx_init()`, so a plugin
+// runs nothing as it's loaded.
+
+@on_load
+fn start() {}    // error: a plugin runs only when its host calls it, after `bind` and `calx_init()`, so it has no `@on_load`
+
+@export_c
+fn plugin_value() -> i32 {
+    return 1
+}
