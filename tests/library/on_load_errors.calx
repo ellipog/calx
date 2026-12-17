@@ -1,0 +1,79 @@
+// kind: staticlib
+// CLX-736: a static or shared library runs its one `@on_load` function, from its main file, as
+// it's loaded. It's a function on its own, written in Calx, that takes nothing, returns nothing
+// and can't fail, since nothing calls it that could give it anything or take what it gives.
+// file: main.calx
+import helper
+
+@on_load
+fn start() {
+    helper.go()
+}
+
+@on_load
+fn again() {}    // error: a library has one `@on_load` function; call the others from it
+
+@on_load(1)    // error: `@on_load` takes no arguments: the library runs the function as it's loaded
+fn with_args() {}
+
+@on_load
+fn takes(x: i32) {    // error: an `@on_load` function takes nothing and returns nothing: `fn takes()`
+    _ = x
+}
+
+@on_load
+fn gives() -> i32 {    // error: an `@on_load` function takes nothing and returns nothing: `fn gives()`
+    return 1
+}
+
+@on_load
+fn fails() ! String {}    // error: an `@on_load` function can't fail, since nothing calls it that could take the error
+
+@on_load
+@export_c
+fn both() {}    // error: a function is `@on_load` or `@export_c`, not both; mark one that calls the other
+
+@on_load
+fn generic<T>(x: T) {    // error: an `@on_load` function can't be generic
+    _ = x
+}
+
+@on_load
+unsafe fn risky() {}    // error: an `@on_load` function can't be `unsafe`
+
+@on_load
+@track_caller
+fn tracked() {}    // error: an `@on_load` function can't be `@track_caller`
+
+@on_load
+@on_load    // error: `@on_load` is already on `twice`
+fn twice() {}    // error: a library has one `@on_load` function
+
+@on_load    // error: `@on_load` is for a function written in Calx
+struct Settings {
+    level: i32
+}
+
+struct Counter {
+    n: i32
+}
+
+impl Counter {
+    @on_load    // error: `@on_load` is for a function on its own, not one in an `impl`; mark one that calls it
+    fn reset(mut self) {
+        self.n = 0
+    }
+}
+
+@export_c
+fn api() -> i32 {
+    var c = Counter { n: Settings { level: 2 }.level }
+    c.reset()
+    return c.n
+}
+
+// file: helper.calx
+@on_load
+fn elsewhere() {}    // error: `@on_load` is for a function in the library's main file, which the library runs as it's loaded; call this one from there
+
+pub fn go() {}

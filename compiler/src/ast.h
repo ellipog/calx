@@ -575,6 +575,7 @@ struct Item {
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
+    bool on_load = false;        // `@on_load`: a C-ABI library runs it as the system loads the library (CLX-736)
     // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`
     // (4), `enter_mut` (5), `enter_copy` (6), `enter_read` (7) or `enter_slots` (8), or std.memory's
     // `Global.put` (9) or `Global.take` (10), whose bodies the emitter writes: the function runs

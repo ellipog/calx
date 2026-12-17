@@ -1,6 +1,6 @@
 ---
 title: C libraries and plugins
-description: Building Calx into a C, C++, Rust or Swift program with calx build --staticlib, --cdylib and --plugin - the functions it exports with @export_c, generated headers, calx_init and calx_shutdown, panics, plugin descriptors and --safe-only.
+description: Building Calx into a C, C++, Rust or Swift program with calx build --staticlib, --cdylib and --plugin - the functions it exports with @export_c, generated headers, calx_init and calx_shutdown, @on_load functions, panics, plugin descriptors and --safe-only.
 ---
 
 # C libraries and plugins
@@ -16,7 +16,7 @@ calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and m
 calx build --plugin --allow-unsafe myplugin.calx # permits unsafe/extern and stamps trusted_required = true
 ```
 
-A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`. Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
+A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`, or has one that runs [as it's loaded](#starting-as-the-library-loads). Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
 
 ## The C it exports
 
@@ -140,7 +140,7 @@ Each function's `///` comment is copied into it. Calx's types are C's: `i32` is 
 
 ## Starting and stopping
 
-The host calls `calx_init` before anything else in the library, and `calx_shutdown` last:
+The host calls `calx_init` before anything else in the library, and `calx_shutdown` last, unless the library [starts itself as it's loaded](#starting-as-the-library-loads):
 
 - `calx_init` does what a program's start does for the whole process, without its command line, which is the host's: std.env's `args` is empty. Calling it again while the runtime runs does nothing, and calling it after `calx_shutdown` starts the library again.
 - `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
@@ -148,6 +148,53 @@ The host calls `calx_init` before anything else in the library, and `calx_shutdo
 - A panic in the library doesn't end the process: the call returns, and the host hears why ([panics](#panics)).
 
 Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)).
+
+## Starting as the library loads
+
+A library that has to start before its host calls it, such as one preloaded into a program with `LD_PRELOAD` or one a plugin system only loads, marks a function `@on_load` (CLX-736). The system runs it as it loads the library, after the library has started its runtime as `calx_init` does, so the host doesn't call `calx_init`:
+
+```calx
+// kind: staticlib
+import std.io.{flush}
+
+/// Runs as the library is loaded, before the host's `main`.
+@on_load
+fn start() {
+    println("core: loaded")
+    flush()
+}
+
+/// Doubles a number.
+@export_c
+fn core_twice(x: i32) -> i32 {
+    return x * 2
+}
+```
+
+```c
+#include <stdio.h>
+#include "core.h"
+
+int main(void) {
+    printf("%d\n", core_twice(21));   /* 42, after "core: loaded" */
+    return calx_shutdown();
+}
+```
+
+- **The function.** One in the library's main file, which takes nothing and returns nothing, `fn NAME()`. It can't be generic, `unsafe`, `@track_caller` or `@export_c`, or fail, though it can call any of those. It's for `--staticlib` and `--cdylib` builds and an XCFramework's libraries. A program starts in `main`, and a `--plugin` runs only when its host calls it, after `bind` and `calx_init()`, so neither has one.
+- **When it runs.** As the system loads the library: before the host's `main` for a static library linked into a program, or a shared library the program links or has preloaded, and inside `dlopen` or `LoadLibrary` for one it opens, on the thread that opens it. Other libraries' constructors, and the host's own, run before or after it in the order the system gives them.
+- **`calx_init` and `calx_shutdown`.** It runs once for each load. A host that calls `calx_init` too finds the library running, and the call does nothing. `calx_shutdown` stops it as it stops any other, and `calx_init` starts it again, without running the function again.
+- **A panic in it** stops the library as one in an `@export_c` function does ([panics](#panics)): every call returns at once with its `on_panic` value, `calx_panicked()` gives the panic, with the function's name as its `function`, and `calx_shutdown()` gives 101, until `calx_init()` starts the library again. The host hasn't given `calx_on_panic` a hook yet, so the panic is written to standard error too.
+- **What it prints** is kept until there's more, as a program's output is, so `flush()` writes it at once. The rest is written by `calx_shutdown`, or, for a host that never calls it, as the process exits or a shared library is unloaded.
+- **What it can do.** The system holds a lock while it loads a library, and the function runs under it: on Windows the loader lock, as `DllMain` does, in a DLL or a static library linked into one, and on Linux and macOS `dlopen`'s. So it sets up what it must and returns. It can start threads, but mustn't wait for one, as `join` or a queue's `wait` would, since on Windows a new thread doesn't start until the load is done, and shouldn't load a library, with `Library.open` or `CLibrary.open`, or start a process. Microsoft's [DLL best practices](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-best-practices) list the rest. std.env's `args` is empty, as it is for any C-ABI library.
+- **Linking a static library whole.** The function comes into a host with the runtime, which a linker takes from a static library only for a call into it. A host that calls nothing in the library, such as a shared library built from it to preload, links all of it: with `-Wl,--whole-archive` on Linux, `-Wl,-force_load` on macOS and iOS, or `/WHOLEARCHIVE` on Windows. A `--cdylib` needs nothing.
+
+```sh
+clang -shared -fPIC preload.c -Wl,--whole-archive libcore.a -Wl,--no-whole-archive -o libpreload.so -lm -lpthread -ldl
+LD_PRELOAD=$PWD/libpreload.so some-program   # "core: loaded", then the program
+```
+
+`preload.c` is any C the shared library has beside the archive. The test suite's [`tests/library/on_load.calx`](../../tests/library/on_load.calx) has a host linked with the library, one that never calls `calx_shutdown`, a panic in the function, the library linked whole and preloaded, and a `--cdylib` opened and closed.
 
 ## State between calls
 
@@ -387,6 +434,7 @@ fn math_pick(index: usize) -> i64 {
 
 - Only `calx_init`, `calx_shutdown`, `calx_on_panic`, `calx_panicked` and the library's `@export_c` functions are exported; all internal runtime and Calx symbols are hidden, so two loaded `--cdylib` libraries keep isolated runtimes and do not collide.
 - Startup (`calx_init`), shutdown (`calx_shutdown`) and panic catching (`calx_on_panic`, `calx_panicked`, `on_panic:`) behave identically to `--staticlib`.
+- An [`@on_load`](#starting-as-the-library-loads) function runs inside `dlopen` or `LoadLibrary`, or before the host's `main` for a host linked against the library, and what the library printed and didn't flush is written as it's unloaded.
 - Unlike `--lib`, a `--cdylib` carries its own runtime and links its own `@link` and `[c]` dependencies, so a host does not need to match the compiler build version that built it.
 
 ## Standalone plugins (`--plugin`)
@@ -529,3 +577,4 @@ A C host that only gives budgets fills in `enter` and `spend` and leaves the res
 - A static library's release build isn't built with link-time optimization, since the host's linker, not clang's, links it. On Linux and macOS the code is position-independent, as a Rust or Swift host's executables are.
 - A `--cdylib` or `--plugin` is linked directly by Calx's linker (`-shared`) with `-fvisibility=hidden` on Unix and `__declspec(dllexport)` on Windows, with ThinLTO in release builds when lld is available, a clean `SONAME` / `@rpath` install name, and an import library `.lib` beside `.dll` on Windows.
 - Each `@export_c` function is a small C function of the name it's exported as, which checks that the runtime has started and calls the Calx function through `cx_staticlib_call`. That marks the place a panic comes back to with `setjmp`, and a panic writes its message and trace for the host, rather than to standard error, then goes back there with `longjmp`, past the Calx calls in between, so no C++ or Rust frame is unwound. Each thread the library starts has such a place where it starts, and each thread that helps with `parallel for` loops one where it takes its part of a loop. Every other name in the library starts with `cx_` or `calx_`, so it doesn't meet the host's.
+- A library starts itself from a constructor in the runtime, which the system runs as it loads the library: an `.init_array` entry on Linux, a `__mod_init_func` one on macOS and iOS, and on Windows one the C runtime runs as the program or DLL starts. It calls `calx_init`, then the `@on_load` function through `cx_staticlib_call`, as an `@export_c` function's call does, and has the C runtime's `atexit` write out what's left of the library's output. The constructor finds the function in a small file the compiler adds to every C-ABI library, which names none in a library without one, where the constructor does nothing. The runtime names that file, so a linker that takes the runtime from a static library takes the function too.

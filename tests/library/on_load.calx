@@ -1,0 +1,376 @@
+// CLX-736: a static or shared library's `@on_load` function runs as the system loads it, after
+// the runtime starts, so its host needn't call `calx_init`. A host linked with the static library
+// calls into it at once; its `calx_init` does nothing while the library runs, and after
+// `calx_shutdown` starts it again without running `start` again. A host that never calls
+// `calx_shutdown` still gets what the library printed, as the process exits. A panic in the
+// function goes to standard error and stops the library, as one in an `@export_c` function does.
+// The static library linked whole into a shared one starts in a host that calls nothing in it,
+// preloaded on Linux and loaded by path elsewhere, and the `--cdylib` library starts as it's
+// loaded and writes what it printed as it's unloaded. Built in debug and release, linked with clang.
+// mode: once
+// file: main.calx
+import std.env.{arch, os, script, variable}
+import std.fs.{read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+/// What a program gave: its output, the first line of its errors, and how it ended.
+fn run(command: Command) -> String {
+    match command.output() {
+        ok(o) => {
+            let lines = o.error_text().lines()
+            let first = if lines.is_empty() { String() } else { lines[0].copy() }
+            let said = if first.is_empty() { String() } else { "\nstandard error: {first}" }
+            return "{o.text().trim_end()}{said}\n{o.status}"
+        },
+        err(e) => return "can't run it: {e}",
+    }
+}
+
+/// Runs a step of the build, saying how it failed if it did.
+fn step(program: String, words: List<String>, dir: String, what: String) -> bool {
+    match Command.new(program.copy()).args(words).dir(dir).output() {
+        ok(o) => {
+            if o.status.success() {
+                return true
+            }
+            println("{what}: {o.text()}{o.error_text()}")
+            return false
+        },
+        err(e) => {
+            println("can't run {program}: {e}")
+            return false
+        },
+    }
+}
+
+/// Builds `source` as a `kind` library at `to`.
+fn library(calx: String, kind: str, mode: str, source: str, to: String, dir: String) -> bool {
+    var words: List<String> = ["build", "--{kind}"]
+    if mode == "release" {
+        words.push("--release")
+    }
+    words.extend([String(source), "-o", to.copy()])
+    return step(calx, words, dir, "building {source} as a {mode} {kind}")
+}
+
+fn static_file(name: str) -> String {
+    return if os() == "windows" { "{name}.lib" } else { "lib{name}.a" }
+}
+
+fn shared_file(name: str) -> String {
+    return match os() {
+        "windows" => "{name}.dll",
+        "macos" => "lib{name}.dylib",
+        _ => "lib{name}.so",
+    }
+}
+
+/// What clang needs to link C with a Calx static library.
+fn link_flags() -> List<String> {
+    var flags = List<String>()
+    if os() == "windows" {
+        flags.push("--target={if arch() == "aarch64" { "aarch64" } else { "x86_64" }}-pc-windows-msvc")
+        flags.extend(["-fms-runtime-lib=dll", "-fuse-ld=link", "-Wl,-nodefaultlib:libcmt"])
+    } else if os() == "linux" {
+        flags.extend(["-lm", "-lpthread", "-ldl"])
+    }
+    return flags
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let exe = if os() == "windows" { ".exe" } else { "" }
+    for mode in ["debug", "release"] {
+        let out = "out/{mode}"
+        let core = "{out}/{static_file("core")}"
+        if not library(calx.copy(), "staticlib", mode, "core.calx", core.copy(), dir.copy()) {
+            continue
+        }
+        let header = read_text(join(dir.copy(), "{out}/core.h"))! ?? String()
+        println("{header.contains("and runs start, its")} {header.contains("int32_t core_twice(int32_t x);")}")
+
+        // A host linked with the library.
+        let host = "{out}/host{exe}"
+        var cc: List<String> = ["host.c", "-I", out.copy(), core.copy(), "-o", host.copy()]
+        cc.extend(link_flags())
+        if step(clang.copy(), cc, dir.copy(), "linking the {mode} host") {
+            println(run(Command.new(join(dir.copy(), host.copy())).dir(dir.copy())))
+            println(run(Command.new(join(dir.copy(), host)).args(["exit"]).dir(dir.copy())))
+        }
+
+        // A library whose `@on_load` function panics.
+        let bad = "{out}/{static_file("bad")}"
+        if library(calx.copy(), "staticlib", mode, "bad.calx", bad.copy(), dir.copy()) {
+            let bad_host = "{out}/bad_host{exe}"
+            var bcc: List<String> = ["bad_host.c", "-I", out.copy(), bad, "-o", bad_host.copy()]
+            bcc.extend(link_flags())
+            if step(clang.copy(), bcc, dir.copy(), "linking the {mode} host of bad.calx") {
+                println(run(Command.new(join(dir.copy(), bad_host)).dir(dir.copy())))
+            }
+        }
+
+        // The static library linked whole into a shared one, which a host that calls nothing in
+        // it loads: preloaded on Linux, as an LD_PRELOAD library is, and by its path elsewhere.
+        let whole = join(dir.copy(), "{out}/{shared_file("whole")}")
+        var wcc: List<String> = ["-shared", "whole.c", "-o", whole.copy()]
+        match os() {
+            "windows" => wcc.push("-Wl,/WHOLEARCHIVE:{core}"),
+            "macos" => wcc.push("-Wl,-force_load,{core}"),
+            _ => wcc.extend(["-fPIC", "-Wl,--whole-archive", core.copy(), "-Wl,--no-whole-archive"]),
+        }
+        wcc.extend(link_flags())
+        let plain = "{out}/plain{exe}"
+        var pcc: List<String> = ["plain.c", "-o", plain.copy()]
+        if os() == "linux" {
+            pcc.push("-ldl")
+        }
+        if step(clang.copy(), wcc, dir.copy(), "linking the {mode} library whole") and step(clang.copy(), pcc, dir.copy(), "linking the {mode} plain host") {
+            let command = Command.new(join(dir.copy(), plain)).dir(dir.copy())
+            println(run(if os() == "linux" { command.env("LD_PRELOAD", whole) } else { command.args([whole]) }))
+        }
+
+        // The `--cdylib` library, which a host loads by its path and unloads.
+        let shared = "{out}/dyn/{shared_file("core")}"
+        if library(calx.copy(), "cdylib", mode, "core.calx", shared.copy(), dir.copy()) {
+            let loader = "{out}/loader{exe}"
+            var lcc: List<String> = ["loader.c", "-o", loader.copy()]
+            if os() == "linux" {
+                lcc.push("-ldl")
+            }
+            if step(clang.copy(), lcc, dir.copy(), "linking the {mode} loader") {
+                println(run(Command.new(join(dir.copy(), loader)).args([join(dir.copy(), shared)]).dir(dir.copy())))
+            }
+        }
+    }
+    // out: true true
+    // out: core: loaded
+    // out: host: main
+    // out: host: twice(21) = 42
+    // out: host: calx_init did nothing, and twice(4) = 8
+    // out: core: note 2
+    // out: host: calx_shutdown gave 0
+    // out: host: calx_init started it again, without start, and twice(5) = 10
+    // out: host: calx_shutdown gave 0
+    // out: exited with status 0
+    // out: core: loaded
+    // out: host: main
+    // out: host: twice(21) = 42
+    // out: host: returning without calx_shutdown
+    // out: core: note 1
+    // out: exited with status 0
+    // out: host: calx_panicked: index 5 is out of bounds for length 2, in start, at bad.calx:242:26
+    // out: host: bad_value() gave -1
+    // out: host: calx_shutdown gave 101
+    // out: host: after calx_init, calx_panicked gives none, and bad_value() gave 7
+    // out: host: calx_shutdown gave 0
+    // out: standard error: panic at bad.calx:242:26: index 5 is out of bounds for length 2
+    // out: exited with status 0
+    // out: core: loaded
+    // out: plain: main
+    // out: exited with status 0
+    // out: host: loading
+    // out: core: loaded
+    // out: host: twice(5) = 10
+    // out: host: unloading
+    // out: core: note 3
+    // out: exited with status 0
+    // out: true true
+    // out: core: loaded
+    // out: host: main
+    // out: host: twice(21) = 42
+    // out: host: calx_init did nothing, and twice(4) = 8
+    // out: core: note 2
+    // out: host: calx_shutdown gave 0
+    // out: host: calx_init started it again, without start, and twice(5) = 10
+    // out: host: calx_shutdown gave 0
+    // out: exited with status 0
+    // out: core: loaded
+    // out: host: main
+    // out: host: twice(21) = 42
+    // out: host: returning without calx_shutdown
+    // out: core: note 1
+    // out: exited with status 0
+    // out: host: calx_panicked: index 5 is out of bounds for length 2, in start, at bad.calx:242:26
+    // out: host: bad_value() gave -1
+    // out: host: calx_shutdown gave 101
+    // out: host: after calx_init, calx_panicked gives none, and bad_value() gave 7
+    // out: host: calx_shutdown gave 0
+    // out: standard error: panic at bad.calx:242:26: index 5 is out of bounds for length 2
+    // out: exited with status 0
+    // out: core: loaded
+    // out: plain: main
+    // out: exited with status 0
+    // out: host: loading
+    // out: core: loaded
+    // out: host: twice(5) = 10
+    // out: host: unloading
+    // out: core: note 3
+    // out: exited with status 0
+}
+
+// file: core.calx
+import std.io.{flush}
+
+/// Runs as the library loads, before the host's `main`.
+@on_load
+fn start() {
+    println("core: loaded")
+    flush()
+}
+
+/// Doubles a number.
+@export_c
+fn core_twice(x: i32) -> i32 {
+    return x * 2
+}
+
+/// Prints a note, which is written when the library stops, or as it's unloaded or the process
+/// exits.
+@export_c
+fn core_note(n: i32) {
+    println("core: note {n}")
+}
+
+// file: bad.calx
+/// Panics as the library loads.
+@on_load
+fn start() {
+    let items: List<i32> = [1, 2]
+    println("bad: {items[5]}")
+}
+
+/// 7, or -1 once the library has stopped.
+@export_c(on_panic: -1)
+fn bad_value() -> i32 {
+    return 7
+}
+
+// file: host.c
+#include <stdio.h>
+#include "core.h"
+
+static void say(const char* text) {
+    printf("%s\n", text);
+    fflush(stdout);
+}
+
+int main(int argc, char** argv) {
+    (void)argv;
+    say("host: main");
+    printf("host: twice(21) = %d\n", core_twice(21));
+    fflush(stdout);
+    core_note(argc > 1 ? 1 : 2);
+    if (argc > 1) {
+        say("host: returning without calx_shutdown");
+        return 0;
+    }
+    /* The note stays unwritten until the library stops, so calx_init can't have started it again. */
+    calx_init();
+    printf("host: calx_init did nothing, and twice(4) = %d\n", core_twice(4));
+    fflush(stdout);
+    printf("host: calx_shutdown gave %d\n", calx_shutdown());
+    fflush(stdout);
+    calx_init();
+    printf("host: calx_init started it again, without start, and twice(5) = %d\n", core_twice(5));
+    fflush(stdout);
+    printf("host: calx_shutdown gave %d\n", calx_shutdown());
+    fflush(stdout);
+    return 0;
+}
+
+// file: bad_host.c
+#include <stdio.h>
+#include "bad.h"
+
+int main(void) {
+    const calx_panic* p = calx_panicked();
+    printf("host: calx_panicked: %s, in %s, at %s\n", p ? p->message : "nothing", p && p->function ? p->function : "?",
+           p ? p->location : "?");
+    printf("host: bad_value() gave %d\n", bad_value());
+    printf("host: calx_shutdown gave %d\n", calx_shutdown());
+    calx_init();
+    const char* panicked = calx_panicked() ? "a panic" : "none";
+    printf("host: after calx_init, calx_panicked gives %s, and bad_value() gave %d\n", panicked, bad_value());
+    printf("host: calx_shutdown gave %d\n", calx_shutdown());
+    fflush(stdout);
+    return 0;
+}
+
+// file: whole.c
+/* The file a shared library made of a Calx static library is linked from: the archive's objects
+   come in whole, beside it. */
+int whole_marker(void) { return 1; }
+
+// file: plain.c
+#include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+/* Calls nothing in the library: it loads the one it's given, if any, or the system preloaded it. */
+int main(int argc, char** argv) {
+    if (argc > 1) {
+#ifdef _WIN32
+        int loaded = LoadLibraryA(argv[1]) != NULL;
+#else
+        int loaded = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) != NULL;
+#endif
+        if (!loaded) {
+            printf("plain: can't load %s\n", argv[1]);
+            return 1;
+        }
+    }
+    printf("plain: main\n");
+    fflush(stdout);
+    return 0;
+}
+
+// file: loader.c
+#include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE handle;
+static handle load(const char* p) { return LoadLibraryA(p); }
+static void* find(handle h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void unload(handle h) { FreeLibrary(h); }
+#else
+#include <dlfcn.h>
+typedef void* handle;
+static handle load(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* find(handle h, const char* n) { return dlsym(h, n); }
+static void unload(handle h) { dlclose(h); }
+#endif
+
+static void say(const char* text) {
+    printf("%s\n", text);
+    fflush(stdout);
+}
+
+/* Loads the library, calls it, and unloads it, which writes what it printed, if the process's end
+   doesn't first. */
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    say("host: loading");
+    handle h = load(argv[1]);
+    if (!h) {
+        say("host: can't load it");
+        return 1;
+    }
+    int (*twice)(int) = (int (*)(int))find(h, "core_twice");
+    void (*note)(int) = (void (*)(int))find(h, "core_note");
+    if (!twice || !note) {
+        say("host: it has no core_twice or core_note");
+        return 1;
+    }
+    printf("host: twice(5) = %d\n", twice(5));
+    fflush(stdout);
+    note(3);
+    say("host: unloading");
+    unload(h);
+    return 0;
+}

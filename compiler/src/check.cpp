@@ -559,6 +559,7 @@ public:
         for (Item* f : all_fns_) check_signature(f);
         collect_exports();
         collect_c_exports();
+        collect_on_load();
         collect_drops();
         collect_tests();
         for (Item* f : all_fns_) {
@@ -979,15 +980,29 @@ public:
             }
         }
         if (c_library) {
-            // CLX-334, CLX-390, CLX-620: a C-ABI library's code runs when its host calls what it exports to C.
+            // CLX-334, CLX-390, CLX-620: a C-ABI library's code runs when its host calls what it exports to C,
+            // or, CLX-736, as the system loads it, in its `@on_load` function.
             std::string kind = opt.c_library_kind ? opt.c_library_kind : "static library";
+            if (prog_.on_load && opt.plugin) {
+                error(prog_.on_load->name_span, "a plugin runs only when its host calls it, after `bind` and `calx_init()`, "
+                                                "so it has no `@on_load`");
+                prog_.on_load = nullptr;
+            }
             if (prog_.main) {
                 error(prog_.main->name_span, "a " + kind + " has no `main`: its host calls the functions it exports with "
                                              "`@export_c`");
-            } else if (prog_.c_exports.empty()) {
+            } else if (prog_.c_exports.empty() && !prog_.on_load) {
                 error(Span{modules.back()->file, 0, 0},
-                      "a " + kind + " exports at least one function to C: mark it `@export_c`");
+                      "a " + kind + " exports at least one function to C: mark it `@export_c`" +
+                          (opt.plugin ? "" : ", or mark the one it runs as it's loaded `@on_load`"));
             }
+        } else if (prog_.on_load && (need_main || library || wasm || prog_.main)) {
+            // `calx check` and `calx test` without `--staticlib` or `--cdylib` take a library's main
+            // file too, as they take one without a `main`, so only a build that can't be one is told.
+            error(prog_.on_load->name_span, std::string("`@on_load` runs as a static or shared library is loaded, so it's "
+                                                        "for `--staticlib` and `--cdylib` builds") +
+                                                (library ? "" : "; a program starts in `main`"));
+            prog_.on_load = nullptr;
         }
         if (library) {
             // D123: a library's code runs when the program that opened it calls what it exports.
@@ -2082,6 +2097,24 @@ private:
                     error(a.span, "`@test` is already on " + q(text(it->name)));
                 } else {
                     it->is_test = true;
+                }
+                continue;
+            }
+            if (name == "on_load") {
+                // CLX-736: a function a C-ABI library runs as it's loaded.
+                it->used = true;  // the library runs it
+                if (!a.args.empty()) {
+                    error(a.span, "`@on_load` takes no arguments: the library runs the function as it's loaded");
+                } else if (it->kind != ItemKind::fn || it->is_extern) {
+                    error(a.span, "`@on_load` is for a function written in Calx");
+                } else if (owner) {
+                    error(a.span, "`@on_load` is for a function on its own, not one in " +
+                                      std::string(owner->kind == ItemKind::impl ? "an `impl`" : "an interface") +
+                                      "; mark one that calls it");
+                } else if (it->on_load) {
+                    error(a.span, "`@on_load` is already on " + q(text(it->name)));
+                } else {
+                    it->on_load = true;
                 }
                 continue;
             }
@@ -15403,6 +15436,63 @@ private:
                 }
                 check_on_panic(f);
                 prog_.c_exports.push_back(f);
+            }
+        }
+    }
+
+    // CLX-736: the function marked `@on_load`, which a static or shared library runs as the
+    // system loads it, once its runtime has started. It's the main module's, one at most, takes
+    // nothing and gives nothing back, as nothing could give it anything or take what it gives.
+    // Whether the build is a library that can run it is checked once `main` is found.
+    void collect_on_load() {
+        Module* main_mod = prog_.modules.empty() ? nullptr : prog_.modules.back();
+        for (Module* m : prog_.modules) {
+            for (Item* f : m->items) {
+                if (f->kind != ItemKind::fn || !f->on_load) continue;
+                const char* what = "an `@on_load` function";
+                if (m != main_mod) {
+                    error(f->name_span, "`@on_load` is for a function in the library's main file, which the library runs as "
+                                        "it's loaded; call this one from there");
+                    continue;
+                }
+                const char* other = f->export_c ? "@export_c" : f->exported ? "@export" : f->is_test ? "@test"
+                                  : f->is_attribute ? "@attribute" : nullptr;
+                if (other) {
+                    error(f->name_span, std::string("a function is `@on_load` or `") + other + "`, not both; mark one that "
+                                                                                             "calls the other");
+                    continue;
+                }
+                if (!f->type_params.empty()) {
+                    error(f->name_span, std::string(what) + " can't be generic: nothing gives it its types");
+                    continue;
+                }
+                if (f->track_caller) {
+                    error(f->name_span, std::string(what) + " can't be `@track_caller`: the library calls it as it's "
+                                                              "loaded, from no place in Calx");
+                    continue;
+                }
+                if (f->is_unsafe) {
+                    error(f->name_span, std::string(what) + " can't be `unsafe`: the library calls it as it's loaded, "
+                                                              "whatever it promises; use `unsafe { }` inside it");
+                    continue;
+                }
+                if (f->error) {
+                    error(f->error->span, std::string(what) + " can't fail, since nothing calls it that could take the "
+                                                                "error; deal with it inside, or panic");
+                    continue;
+                }
+                Type* rt = f->result_type;
+                if (!f->params.empty() || (rt && rt->kind != TypeKind::unit && !is_bad(rt))) {
+                    error(f->name_span, std::string(what) + " takes nothing and returns nothing: `fn " +
+                                            std::string(text(f->name)) + "()`");
+                    continue;
+                }
+                if (prog_.on_load) {
+                    error(f->name_span, "a library has one `@on_load` function; call the others from it");
+                    note(prog_.on_load->name_span, "the first is here");
+                    continue;
+                }
+                prog_.on_load = f;
             }
         }
     }

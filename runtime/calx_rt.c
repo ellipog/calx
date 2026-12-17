@@ -264,22 +264,24 @@ static int flush_out(void) {
     return e;
 }
 
-/* As the program ends at the panic hook's deadline: what standard output has waiting is written,
- * unless a thread that has stopped holds its lock, and the lock is kept, since nothing more is to
- * be written. */
-#ifndef CX_STATICLIB
-static void flush_out_if_free(void) {
+/* As the program ends at the panic hook's deadline, or a library that started itself is unloaded
+ * or its process exits (CLX-736): what standard output has waiting is written, unless a thread
+ * that has stopped holds its lock. With `keep` the lock is kept, since nothing more is to be
+ * written. */
+static void flush_out_if_free(int keep) {
     int shared = __atomic_load_n(&out_shared, __ATOMIC_ACQUIRE);
     for (int i = 0; i < 50; i++) {
 #ifdef _WIN32
         if (!shared || TryAcquireSRWLockExclusive(&out_mutex)) {
             flush_locked();
+            if (shared && !keep) ReleaseSRWLockExclusive(&out_mutex);
             return;
         }
         Sleep(1);
 #else
         if (!shared || pthread_mutex_trylock(&out_mutex) == 0) {
             flush_locked();
+            if (shared && !keep) pthread_mutex_unlock(&out_mutex);
             return;
         }
         struct timespec t = {0, 1000000L};
@@ -287,7 +289,6 @@ static void flush_out_if_free(void) {
 #endif
     }
 }
-#endif
 
 static void out_bytes(const void* p, size_t n) {
     if (n == 0) return; /* an empty string's pointer can be null, which memcpy can't take */
@@ -1496,6 +1497,31 @@ CX_EXPORT_C int calx_shutdown(void) {
 #endif
     return 0;
 }
+
+#ifdef CX_STATICLIB
+/* --- starting as the library loads (CLX-736) --------------------------------------------------
+ * A library with an `@on_load` function starts itself: as the system loads it, this starts the
+ * runtime, as `calx_init` does, and runs the function through `cx_staticlib_call`, so a panic in it
+ * stops the library and goes to the host, as one in an `@export_c` call does, rather than end the
+ * process. The function's thunk and its name are in the library's `__cx_load.c`, which the
+ * compiler makes for each one, null for one without the function. Naming them here brings that
+ * file and the function into a host's link from a static library whenever this file comes, as it
+ * does for `calx_init` and for every `@export_c` function's call.
+ *
+ * A host that calls `calx_init` too finds the runtime running, and `calx_shutdown` and `calx_init`
+ * start the library again without running the function again. A host may know nothing of Calx,
+ * as a program a library is preloaded into doesn't, and never call `calx_shutdown`, so what the
+ * library printed is written out as the process exits, or as the library is unloaded. */
+static void lib_loaded_end(void) { flush_out_if_free(0); }
+
+__attribute__((constructor)) static void lib_loaded(void) {
+    void (*run)(void*) = cx_on_load;
+    if (!run) return;
+    calx_init();
+    atexit(lib_loaded_end);
+    (void)cx_staticlib_call(cx_on_load_name, run, NULL);
+}
+#endif
 
 #ifdef CX_DEBUG
 static void hook_dismiss(void);
@@ -3478,7 +3504,7 @@ static void* hook_deadline_main(void* unused)
     while (nanosleep(&t, &t) < 0 && errno == EINTR) {
     }
 #endif
-    flush_out_if_free();
+    flush_out_if_free(1);
     char line[96];
     snprintf(line, sizeof line, "calx: the panic hook didn't end the program within %u ms\n", (unsigned)ms);
     raw_err(line);

@@ -299,6 +299,7 @@ CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     co.library = opt.library;
     co.c_library = opt.is_clib();
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
+    co.plugin = opt.plugin;
     co.safe_only = opt.effective_safe_only();
     co.allow_unsafe_modules = opt.allow_unsafe_modules;
     co.target = opt.target;

@@ -1,0 +1,11 @@
+// kind: library
+// CLX-736: a library a Calx program opens runs when the program calls what it exports, so it has
+// no `@on_load`, which is for a static or shared library C loads.
+
+@on_load
+fn start() {}    // error: `@on_load` runs as a static or shared library is loaded, so it's for `--staticlib` and `--cdylib` builds
+
+@export
+fn value() -> i32 {
+    return 1
+}

@@ -159,7 +159,7 @@ std::string dotted(const Slice<Name>& parts, const Names& names) {
 }
 
 bool is_builtin_attr(std::string_view n) {
-    return n == "test" || n == "export" || n == "export_c" || n == "track_caller" ||
+    return n == "test" || n == "export" || n == "export_c" || n == "on_load" || n == "track_caller" ||
            n == "handle" || n == "link" || n == "link_name" || n == "attribute" || n == "packed" || n == "align";
 }
 
@@ -538,7 +538,7 @@ void compute_decl_hashes(const Module* m, const Names& names, std::string_view s
                 }
             }
         }
-        if (it->exported || it->export_c || it->is_test) add(it);
+        if (it->exported || it->export_c || it->on_load || it->is_test) add(it);
     }
     for (std::size_t wi = 0; wi < work.size(); wi++) {
         const Item* cur = work[wi];

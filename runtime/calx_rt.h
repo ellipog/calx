@@ -135,6 +135,11 @@ CX_FN(void, cx_foreign_threads, (void));
  * 1 if `run` returned, and 0 if it panicked, or if an earlier panic has stopped the library, when
  * `run` isn't called at all (CLX-407). */
 int cx_staticlib_call(const char* name, void (*run)(void*), void* args);
+/* What the compiler's `__cx_load.c` gives every C-ABI library: the thunk that runs its `@on_load`
+ * function, which the runtime calls as the system loads the library, and that function's name, or
+ * null and "" for a library without one (CLX-736). */
+extern void (*const cx_on_load)(void*);
+extern const char cx_on_load_name[];
 #endif
 /* An `@export_c` function's C name is for the linker to find, outside a static library too: a
  * DLL's or a shared library's export when it's built as one (CX_CDYLIB), and otherwise just

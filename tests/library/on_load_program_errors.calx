@@ -1,0 +1,7 @@
+// CLX-736: `@on_load` is for a static or shared library, which runs it as it's loaded. A program
+// starts in `main`.
+
+@on_load
+fn start() {}    // error: `@on_load` runs as a static or shared library is loaded, so it's for `--staticlib` and `--cdylib` builds; a program starts in `main`
+
+fn main() {}
