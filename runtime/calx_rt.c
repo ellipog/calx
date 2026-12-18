@@ -4260,10 +4260,10 @@ void cx_table_free(cx_u8* ctrl, cx_usize buckets, cx_usize size, cx_usize extra)
  * reports the first iteration that panicked, after the output of every iteration before it. So
  * the output is the same with one thread and with many, too.
  *
- * The outermost loop is the top job, which the main thread opens. Workers wait for it on its
- * word, which is odd while it's open: they spin for a while, since loops often come one after
- * another, then sleep on it. A worker joins the top job by writing the job's word into its own
- * line, a cache line no other thread writes, and then checking that the word hasn't changed, and
+ * The outermost loop is the top job. Its owner posts the job's word to the tickets of the
+ * workers with chunks to claim. Workers spin for a new ticket before sleeping on it. A worker
+ * joins the top job by writing the job's word into its own completion line and then checking
+ * that the job's word hasn't changed, and
  * once it has no chunks left to run it adds how many it ran (CLX-258). The job's owner adds those
  * up until every chunk has run, closes the job, and waits for each worker's line to let go of it,
  * so no thread reads a job after that, a sleeping thread is never waited for, and no two threads
@@ -4364,10 +4364,17 @@ typedef struct par_job {
     cx_u32 ctx_depth;
 } par_job;
 
-/* A worker's own cache line: the top job it's in, `word << 32`, plus 1 and the chunks of it the
- * worker ran once it has none left to run, or 0 outside one. Only the worker writes it. */
+/* A worker's completion line and its notification address. Only the worker writes `in`:
+ * the top job's `word << 32`, plus 1 and the chunks run once it has none left, or 0 outside it. */
 typedef struct {
     PAR_SHARED cx_u64 in;
+    PAR_SHARED cx_u32 ticket; /* odd: top job's word; even: preceding job, inner work only */
+    cx_u32 parked;
+#ifdef __linux__
+    cx_u32* epoch; /* the first worker's epoch in this group of 32 */
+    cx_u32 bit;
+    PAR_SHARED cx_u32 group_epoch;
+#endif
 } par_line;
 
 /* A pool of threads: the main thread's, which a `parallel for` runs on unless it names another,
@@ -4380,7 +4387,6 @@ typedef struct par_pool {
     par_job nest[PAR_NESTED];
     PAR_SHARED cx_u64 taken;         /* bit k: a thread owns `nest[k]` */
     PAR_SHARED cx_u64 open;          /* bit k: `nest[k]` is open */
-    PAR_SHARED cx_u32 sleepers;      /* workers asleep on the top job's word */
     PAR_SHARED cx_u32 help_word;     /* changes when an inner job opens or the top job's chunks finish */
     PAR_SHARED cx_u32 help_sleepers; /* threads asleep on it */
     PAR_SHARED cx_u32 busy;          /* a program's pool: a thread runs a loop on it */
@@ -4392,6 +4398,7 @@ typedef struct par_pool {
      * change, so back-to-back loops never bounce this cache line (CLX-658). */
     PAR_SHARED cx_u32 spin;
     cx_u32 nested;
+    cx_u32 invited; /* the current job has invited its spare workers to help inner jobs */
     PAR_SHARED cx_u32 opened; /* inner jobs opened, ever */
     cx_usize target;          /* threads to use, its owner included; 0 in the main pool until set or read */
     /* Owner-only fields on their own cache line, away from worker reads. */
@@ -4492,6 +4499,40 @@ static void par_sleep(cx_u32* word, cx_u32 seen) { syscall(SYS_futex, word, FUTE
 static void par_wake(cx_u32* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
 static void par_yield(void) { sched_yield(); }
 #endif
+
+/* Linux can wake a subset of a futex's waiters in one call. Tickets still say which jobs
+ * a worker can join; the group epoch closes the race between checking a ticket and sleeping. */
+static void par_notify(par_pool* p, cx_usize begin, cx_usize end, cx_u32 ticket, int stop) {
+#ifdef __linux__
+    cx_u32 mask = 0;
+#endif
+    for (cx_usize k = begin; k < end; k++) {
+        par_line* line = p->lines[k];
+        cx_u32 next = stop ? __atomic_load_n(&line->ticket, __ATOMIC_RELAXED) + 2 : ticket;
+        __atomic_store_n(&line->ticket, next, __ATOMIC_SEQ_CST);
+#ifdef __linux__
+        if (__atomic_load_n(&line->parked, __ATOMIC_SEQ_CST)) mask |= line->bit;
+        if (mask && (k % 32 == 31 || k + 1 == end)) {
+            __atomic_fetch_add(line->epoch, 1, __ATOMIC_SEQ_CST);
+            syscall(SYS_futex, line->epoch, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, mask);
+            mask = 0;
+        }
+#else
+        if (__atomic_load_n(&line->parked, __ATOMIC_SEQ_CST)) par_wake(&line->ticket);
+#endif
+    }
+}
+
+static void par_park(par_line* line, cx_u32 ticket) {
+#ifdef __linux__
+    cx_u32 epoch = __atomic_load_n(line->epoch, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&line->ticket, __ATOMIC_SEQ_CST) == ticket) {
+        syscall(SYS_futex, line->epoch, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, epoch, NULL, NULL, line->bit);
+    }
+#else
+    if (__atomic_load_n(&line->ticket, __ATOMIC_SEQ_CST) == ticket) par_sleep(&line->ticket, ticket);
+#endif
+}
 
 static CX_COLD void par_fail(const char* what) {
     take_exit();
@@ -4685,7 +4726,7 @@ static int catch_job(void);
 enum { CATCH_ISOLATE, CATCH_LIBRARY, CATCH_WORKER, CATCH_HELPER, CATCH_PLUGIN, CATCH_HOST };
 
 /* Runs chunks of every open inner job of `p` once. Returns whether there were any. */
-static int par_help_once(par_pool* p) {
+static int par_help_once(par_pool* p, cx_u32 top) {
     cx_u64 open = __atomic_load_n(&p->open, __ATOMIC_ACQUIRE);
     int helped = 0;
     while (open) {
@@ -4694,7 +4735,8 @@ static int par_help_once(par_pool* p) {
         cx_u32 w = __atomic_load_n(&j->word, __ATOMIC_SEQ_CST);
         if (!(w & 1)) continue;
         __atomic_fetch_add(&j->active, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&j->word, __ATOMIC_SEQ_CST) == w) {
+        if (__atomic_load_n(&j->word, __ATOMIC_SEQ_CST) == w &&
+            __atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == top && par_slot < j->slots) {
             /* A chunk that panics comes back here when the job's panics are caught (CLX-535). */
             if (j->caught) (void)lib_run(CATCH_HELPER, NULL, lib_help_turn, j);
             else par_claim(j, 0, 0);
@@ -4710,26 +4752,26 @@ static int par_help_once(par_pool* p) {
  * for a while. In a loop whose chunks opened no inner jobs the last time it ran, it's only
  * waiting for the next loop, so it spins as long as a worker waiting for one, then sleeps till
  * the next loop opens, so the owner doesn't wake it as the job closes (CLX-658). */
-static void par_help(par_pool* p, cx_u32 w) {
-    int nested = (int)__atomic_load_n(&p->nested, __ATOMIC_RELAXED);
+static void par_help(par_pool* p, par_line* line, cx_u32 w, int inner_only) {
+    int nested = inner_only || __atomic_load_n(&p->nested, __ATOMIC_RELAXED);
     cx_u64 limit = nested ? PAR_SPIN_NS : __atomic_load_n(&p->spin, __ATOMIC_RELAXED);
     cx_u64 start = cx_clock_ns();
     for (unsigned spins = 1;; spins++) {
         if (__atomic_load_n(&p->top.word, __ATOMIC_ACQUIRE) != w) return;
         if (__atomic_load_n(&p->top.panic, __ATOMIC_RELAXED) != PAR_NONE) return;
         cx_u32 seen = nested ? __atomic_load_n(&p->help_word, __ATOMIC_SEQ_CST) : 0;
-        if (par_help_once(p)) {
+        if (par_help_once(p, w)) {
             start = cx_clock_ns();
             continue;
         }
         par_pause();
         if (spins % 64 || cx_clock_ns() - start <= limit) continue;
         if (!nested) {
-            __atomic_fetch_add(&p->sleepers, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&line->parked, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == w && __atomic_load_n(&p->top.panic, __ATOMIC_SEQ_CST) == PAR_NONE) {
-                par_sleep(&p->top.word, w);
+                par_park(line, w);
             }
-            __atomic_fetch_sub(&p->sleepers, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&line->parked, 0, __ATOMIC_RELAXED);
             start = cx_clock_ns();
             continue;
         }
@@ -4924,17 +4966,17 @@ static CX_COLD void par_panicked(void) {
     }
 }
 
-/* Waits until `p`'s top job's word isn't `seen`, spinning first for as long as the owner said. */
-static void par_wait(par_pool* p, cx_u32 seen) {
+/* Waits for a new ticket, spinning first after a turn. */
+static void par_wait(par_pool* p, par_line* line, cx_u32 seen) {
     cx_u64 start = cx_clock_ns(), limit = __atomic_load_n(&p->spin, __ATOMIC_RELAXED);
-    for (unsigned spins = 1;; spins++) {
-        if (__atomic_load_n(&p->top.word, __ATOMIC_ACQUIRE) != seen) return;
+    for (unsigned spins = 1; seen; spins++) {
+        if (__atomic_load_n(&line->ticket, __ATOMIC_ACQUIRE) != seen) return;
         par_pause();
         if (spins % 64 == 0 && cx_clock_ns() - start > limit) break;
     }
-    __atomic_fetch_add(&p->sleepers, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == seen) par_sleep(&p->top.word, seen);
-    __atomic_fetch_sub(&p->sleepers, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&line->parked, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&line->ticket, __ATOMIC_SEQ_CST) == seen) par_park(line, seen);
+    __atomic_store_n(&line->parked, 0, __ATOMIC_RELAXED);
 }
 
 /* A worker's part of the top job `w` of `p`, which it has joined as `in`. */
@@ -4951,7 +4993,7 @@ static void par_take_turn(void* arg) {
     cx_u64 ran = par_claim(&t->p->top, 0, 0);
     /* Release, so the owner sees what the chunks wrote. */
     __atomic_store_n(&t->mine->in, t->in + 1 + ran, __ATOMIC_RELEASE);
-    par_help(t->p, t->w);
+    par_help(t->p, t->mine, t->w, 0);
     par_depth = 0;
 }
 
@@ -4962,12 +5004,16 @@ static void par_work(par_pool* p, cx_usize id, par_line* mine) {
     par_mine = mine;
     cx_u32 seen = 0;
     for (;;) {
-        par_wait(p, seen);
+        par_wait(p, mine, seen);
+        seen = __atomic_load_n(&mine->ticket, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&p->stop, __ATOMIC_SEQ_CST)) break;
-        cx_u32 w = __atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST);
-        seen = w;
-        if (!(w & 1)) continue; /* a job that closed before this worker saw it */
-        if (id + 1 >= p->target) continue; /* a loop that runs on fewer threads */
+        if (!(seen & 1)) {
+            par_depth = 1;
+            par_help(p, mine, seen - 1, 1);
+            par_depth = 0;
+            continue;
+        }
+        cx_u32 w = seen;
         cx_u64 in = (cx_u64)w << 32;
         __atomic_store_n(&mine->in, in, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST) == w) {
@@ -6738,10 +6784,9 @@ int cx_staticlib_told(void) {
  * frames outside the loop, to the point outside it. */
 static CX_COLD void lib_par_end(par_pool* p, cx_u32 w, cx_u64 first) {
     par_nudge(p);
-    /* A worker out of chunks in a loop that opens no inner jobs sleeps on the top job's word, which
-     * the job's closing changed (CLX-658). */
-    par_wake(&p->top.word);
-    for (cx_usize k = 0; k < p->started; k++) {
+    cx_usize workers = p->top.slots - 1;
+    par_notify(p, 0, workers, w + 1, 0);
+    for (cx_usize k = 0; k < workers; k++) {
         for (unsigned spins = 0; __atomic_load_n(&p->lines[k]->in, __ATOMIC_ACQUIRE) >> 32 == w; spins++) {
             if (spins < 4096) par_pause();
             else par_yield();
@@ -6823,8 +6868,12 @@ static void par_start_workers(par_pool* p, cx_usize threads) {
             p->lines_cap = cap;
         }
         par_line* line = par_aligned(sizeof(par_line));
-        line->in = 0;
+        memset(line, 0, sizeof *line);
         p->lines[p->started] = line;
+#ifdef __linux__
+        line->epoch = &p->lines[p->started - p->started % 32]->group_epoch;
+        line->bit = (cx_u32)1 << (p->started % 32);
+#endif
         par_start* s = malloc(sizeof *s);
         if (!s) par_fail("panic at <memory>: out of memory\n");
         s->p = p;
@@ -6858,6 +6907,7 @@ static void par_setup(par_pool* p, par_job* j, cx_u64 base, cx_u64 n, par_body b
     }
     if (chunk == 0) chunk = 1;
     cx_u64 chunks = n / chunk + (n % chunk != 0);
+    if (spread && chunks < threads) threads = (cx_usize)chunks;
     par_size(j, chunks);
     if (threads > j->ranges_cap) {
         if (j->ranges) par_aligned_free(j->ranges);
@@ -6867,8 +6917,7 @@ static void par_setup(par_pool* p, par_job* j, cx_u64 base, cx_u64 n, par_body b
     j->slots = (cx_u32)threads;
     for (cx_u32 t = 0; t < j->slots; t++) {
         cx_u64 w = 0;
-        /* Rounded up, so the owner's range has a chunk even with fewer chunks than threads, and
-         * the owner measures the loop. */
+        /* Round up so the owner gets a chunk to measure. */
         if (spread) w = PAR_RANGE((chunks * t + threads - 1) / threads, (chunks * (t + 1) + threads - 1) / threads);
         else if (t == par_slot) w = PAR_JOINED | PAR_RANGE(0, chunks);
         __atomic_store_n(&j->ranges[t].word, w, __ATOMIC_RELAXED);
@@ -6906,6 +6955,12 @@ static __attribute__((noinline)) int par_inner(par_pool* p, cx_u64 base, cx_u64 
     __atomic_store_n(&j->word, j->word + 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_or(&p->open, (cx_u64)1 << k, __ATOMIC_RELEASE);
     __atomic_fetch_add(&p->opened, 1, __ATOMIC_RELAXED);
+    /* A top job only calls workers for its own chunks. The first inner job also calls
+     * the remaining workers, even if this loop site has never opened one before. */
+    if (threads > p->top.slots && !__atomic_exchange_n(&p->invited, 1, __ATOMIC_RELAXED)) {
+        cx_u32 ticket = __atomic_load_n(&p->top.word, __ATOMIC_RELAXED) + 1;
+        par_notify(p, p->top.slots - 1, threads - 1, ticket, 0);
+    }
     par_nudge(p);
 
     par_claim(j, 1, m);
@@ -6966,16 +7021,17 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
         __atomic_store_n(&p->nested, want_nested, __ATOMIC_RELAXED);
     }
     cx_u32 opened = __atomic_load_n(&p->opened, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->invited, 0, __ATOMIC_RELAXED);
     cx_u32 w = j->word + 1;
     __atomic_store_n(&j->word, w, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&p->sleepers, __ATOMIC_SEQ_CST)) par_wake(&j->word);
+    cx_usize workers = j->slots - 1;
+    par_notify(p, 0, workers, w, 0);
 
     int depth = par_depth;
     par_depth = depth + 1;
     cx_u64 ran = par_claim(j, 1, &m);
     /* Helps the chunks still running with their inner loops, until the workers that came have
      * run every chunk. */
-    cx_usize workers = threads - 1;
     for (unsigned spins = 0;; spins++) {
         if (__atomic_load_n(&j->panic, __ATOMIC_ACQUIRE) != PAR_NONE) par_end_panic(p);
         cx_u64 all = ran;
@@ -6984,15 +7040,15 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
             if (in >> 32 == w && (cx_u32)in) all += (cx_u32)in - 1;
         }
         if (all == j->chunks) break;
-        if (par_help_once(p)) spins = 0;
+        if (par_help_once(p, w)) spins = 0;
         else if (spins < 4096) par_pause();
         else par_yield();
     }
     par_close(j);
-    if (want_nested) par_nudge(p);
+    int opens = __atomic_load_n(&p->opened, __ATOMIC_RELAXED) != opened;
+    if (want_nested || opens) par_nudge(p);
     p->closed_at = cx_clock_ns();
     if (site) {
-        int opens = __atomic_load_n(&p->opened, __ATOMIC_RELAXED) != opened;
         par_body had = __atomic_load_n(&site->nested, __ATOMIC_RELAXED);
         if (opens ? had != body : had == body) __atomic_store_n(&site->nested, opens ? body : 0, __ATOMIC_RELAXED);
     }
@@ -7129,8 +7185,7 @@ void cx_pool_close(cx_u64 pool) {
     par_pool* p = (par_pool*)(uintptr_t)pool;
     par_take(p);
     __atomic_store_n(&p->stop, 1, __ATOMIC_SEQ_CST);
-    __atomic_fetch_add(&p->top.word, 2, __ATOMIC_SEQ_CST);
-    par_wake(&p->top.word);
+    par_notify(p, 0, p->started, 0, 1);
     for (unsigned spins = 0; __atomic_load_n(&p->alive, __ATOMIC_SEQ_CST); spins++) {
         if (spins < 4096) par_pause();
         else par_yield();

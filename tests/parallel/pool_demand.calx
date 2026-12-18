@@ -1,0 +1,70 @@
+import std.panic.{isolate}
+import std.pool.{Pool, set_workers}
+import std.thread.{sleep}
+
+fn small_wave(pool: Pool) {
+    var marks: List<i64> = [0; 2]
+    parallel(pool) for i in 0usize..marks.len() {
+        marks[i] = i64.wrap(i) + 1
+    }
+    assert(marks[0] == 1 and marks[1] == 2)
+}
+
+fn nested_wave(pool: Pool) {
+    var sums: List<i64> = [0; 2]
+    parallel(pool) for sum in mut sums {
+        var cells: List<i64> = [0; 1024]
+        parallel for i in 0usize..cells.len() {
+            cells[i] = i64.wrap(i) * 3
+        }
+        for cell in cells {
+            sum += cell
+        }
+    }
+    assert(sums[0] == 1571328 and sums[1] == 1571328)
+}
+
+fn main() {
+    let pool = Pool.new(34)
+    var wide: List<i64> = [0; 256]
+    parallel(pool) for k in 0usize..wide.len() {
+        wide[k] = i64.wrap(k)
+    }
+    assert(wide[255] == 255)
+    nested_wave(pool)
+    for _ in 0..30 {
+        unsafe { sleep(1000000) }
+        small_wave(pool)
+    }
+    let caught = match isolate(|| {
+        var values: List<i64> = [0; 2]
+        parallel(pool) for k in 0usize..values.len() {
+            if k == 1 { panic("small wave panic") }
+            values[k] = i64.wrap(k)
+        }
+        values[0]
+    }) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    assert(caught)
+    small_wave(pool)
+    nested_wave(pool)
+    pool.close()
+
+    set_workers(16)
+    var squares: List<i64> = [0; 512]
+    parallel for k in 0usize..squares.len() {
+        squares[k] = i64.wrap(k) * i64.wrap(k)
+    }
+    set_workers(2)
+    parallel for value in mut squares {
+        value += 1
+    }
+    set_workers(16)
+    parallel for value in mut squares {
+        value -= 1
+    }
+    assert(squares[511] == 261121)
+    println("pool participation ok")  // out: pool participation ok
+}

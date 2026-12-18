@@ -17,6 +17,15 @@ calx run bench/build.calx -- --record       # how fast that calx builds, written
 
 `calx` there is the compiler to measure, such as `build/compiler/calx`. The runner builds the version first, into `build/bench/<os>/`. Every run of the full 200 + 1,000 ticks must print the checksum in [`expected.json`](expected.json), and every run of a configuration must agree, or the runner stops. Only full runs can be recorded.
 
+## Pool wake counts
+
+[`pool_demand.calx`](pool_demand.calx) runs waves on a fixed-width pool. Use widths 4, 16 and 32 with 1, 2, 8 and 128 turns. Compare checksums between revisions. On Linux, trace futex calls and sum the successful `FUTEX_WAKE_PRIVATE` and `FUTEX_WAKE_BITSET_PRIVATE` return values to count threads made runnable. The trace includes pool shutdown.
+
+```sh
+calx build --release bench/pool_demand.calx -o build/pool-demand
+strace -qq -ff -e trace=futex -o build/pool-32-2 build/pool-demand 32 2 40
+```
+
 ## The Rust reference (`P3.1`)
 
 [`rust/`](rust/) is idiomatic, safe Rust with only the standard library: no `unsafe`, bounds checks left in, and wrapping arithmetic where Java wraps. It builds with the release profile `docs/benchmarks.md` sets: thin LTO, one codegen unit, `panic = "abort"`, and `x86-64-v3`. Run it directly with:

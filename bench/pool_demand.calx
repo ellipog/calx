@@ -1,0 +1,31 @@
+import std.env.{args}
+import std.pool.{Pool}
+import std.thread.{sleep}
+
+fn spin(seed: u64) -> u64 {
+    var hash = seed
+    for _ in 0..50000 {
+        hash = (hash ^ (hash >> 29)) * 0xBF58476D1CE4E5B9
+    }
+    return hash
+}
+
+fn main() {
+    let argv = args()
+    assert(argv.len() == 3, "usage: pool_demand WIDTH TURNS WAVES")
+    let width = usize.parse(argv[0])!
+    let turns = usize.parse(argv[1])!
+    let waves = usize.parse(argv[2])!
+    let pool = Pool.new(width)
+    var work: List<u64> = [0; turns]
+    var checksum = 0u64
+    for wave in 0usize..waves {
+        unsafe { sleep(2000000) }
+        parallel(pool) for i in 0usize..work.len() {
+            work[i] = spin(u64(wave + i + 1))
+        }
+        for result in work { checksum ^= result }
+    }
+    pool.close()
+    println("width={width} turns={turns} waves={waves} checksum={checksum}")
+}
