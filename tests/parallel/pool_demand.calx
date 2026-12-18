@@ -35,7 +35,12 @@ fn main() {
     for _ in 0..30 {
         unsafe { sleep(1000000) }
         small_wave(pool)
+        parallel(pool) for k in 0usize..wide.len() {
+            wide[k] += i64.wrap(k)
+        }
+        small_wave(pool)
     }
+    for k in 0usize..wide.len() { assert(wide[k] == i64.wrap(k) * 31) }
     let caught = match isolate(|| {
         var values: List<i64> = [0; 2]
         parallel(pool) for k in 0usize..values.len() {

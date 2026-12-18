@@ -26,6 +26,16 @@ calx build --release bench/pool_demand.calx -o build/pool-demand
 strace -qq -ff -e trace=futex -o build/pool-32-2 build/pool-demand 32 2 40
 ```
 
+On Linux with glibc 2.30 or later, pass a fourth argument for sparse or dense wave timing. Use at least as many turns as the pool width for a dense wave. Each wave reports its elapsed time and each participating thread's first turn start relative to the loop call, including dispatch overhead. Run without `strace` and give the pool at least as many CPUs as its width. For a separate run measuring wake-to-start, match the reported Linux thread ID and monotonic dispatch timestamp to a `sched:sched_wakeup` trace recorded with `perf record --clockid mono`. Subtract the wake timestamp from the dispatch timestamp plus the thread's start offset. Exclude participants that were already running and have no wake event in that interval.
+
+```sh
+build/pool-demand 16 32 100 50000
+build/pool-demand 16 32 100 500000
+build/pool-demand 16 2 100 50000 0
+```
+
+The optional fifth argument is the gap in nanoseconds between timed waves (default 2 ms). Use zero for back-to-back waves.
+
 ## The Rust reference (`P3.1`)
 
 [`rust/`](rust/) is idiomatic, safe Rust with only the standard library: no `unsafe`, bounds checks left in, and wrapping arithmetic where Java wraps. It builds with the release profile `docs/benchmarks.md` sets: thin LTO, one codegen unit, `panic = "abort"`, and `x86-64-v3`. Run it directly with:

@@ -1,28 +1,76 @@
-import std.env.{args}
+import std.c.{CLibrary}
+import std.env.{args, os}
 import std.pool.{Pool}
 import std.thread.{sleep}
 
-fn spin(seed: u64) -> u64 {
+extern "C" fn cx_clock_ns() -> u64
+
+fn spin(seed: u64, cost: usize) -> u64 {
     var hash = seed
-    for _ in 0..50000 {
+    for _ in 0usize..cost {
         hash = (hash ^ (hash >> 29)) * 0xBF58476D1CE4E5B9
     }
     return hash
 }
 
+fn timed(width: usize, turns: usize, waves: usize, cost: usize, gap: u64) {
+    assert(width > 1 and turns > 0)
+    assert(os() == "linux", "participant timing requires Linux")
+    let libc = unsafe { CLibrary.open(String("libc.so.6")) }!
+    let participant = unsafe {
+        let symbol = libc.symbol(String("gettid"))
+        assert(not symbol.is_null())
+        symbol.to_fn<extern "C" fn() -> i32>()
+    }
+    let pool = Pool.new(width)
+    var work: List<u64> = [0; turns]
+    var first: List<u64> = [0; turns]
+    var ids: List<i32> = [0; turns]
+    var checksum = 0u64
+    for wave in 0usize..(waves + 1) {
+        if gap > 0 { unsafe { sleep(gap) } }
+        let start = unsafe { cx_clock_ns() }
+        parallel(pool) for i in 0usize..turns {
+            first[i] = unsafe { cx_clock_ns() }
+            ids[i] = unsafe { participant() }
+            work[i] = spin(u64(wave + i + 1), cost)
+        }
+        let elapsed = unsafe { cx_clock_ns() } - start
+        if wave == 0 { continue }
+        var earliest = Map<i32, u64>()
+        for i in 0usize..turns {
+            let worker = ids[i]
+            let ns = first[i]
+            let previous = earliest.get(worker) ?? ns
+            earliest.insert(worker, ns.min(previous))
+            checksum ^= work[i]
+        }
+        println("wave={wave} participants={earliest.len()} makespan_ns={elapsed} dispatch_mono_ns={start}")
+        for (worker, ns) in earliest {
+            println("start_ns={ns - start} participant={worker}")
+        }
+    }
+    pool.close()
+    println("width={width} turns={turns} waves={waves} checksum={checksum}")
+}
+
 fn main() {
     let argv = args()
-    assert(argv.len() == 3, "usage: pool_demand WIDTH TURNS WAVES")
+    assert(3 <= argv.len() and argv.len() <= 5, "usage: pool_demand WIDTH TURNS WAVES [TURN_COST [GAP_NS]]")
     let width = usize.parse(argv[0])!
     let turns = usize.parse(argv[1])!
     let waves = usize.parse(argv[2])!
+    if argv.len() >= 4 {
+        timed(width, turns, waves, usize.parse(argv[3])!, if argv.len() == 5 { u64.parse(argv[4])! } else { 2000000u64 })
+        return
+    }
     let pool = Pool.new(width)
     var work: List<u64> = [0; turns]
     var checksum = 0u64
     for wave in 0usize..waves {
         unsafe { sleep(2000000) }
         parallel(pool) for i in 0usize..work.len() {
-            work[i] = spin(u64(wave + i + 1))
+            work[i] = spin(u64(wave + i + 1), 50000)
         }
         for result in work { checksum ^= result }
     }
