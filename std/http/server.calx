@@ -2,7 +2,9 @@
 /// connections as come, handed to the program one at a time by `next`, on std.net's event loop,
 /// and `serve_dir`, which serves a folder's files as `python -m http.server` does. It pushes to
 /// a browser too, over a WebSocket, as Python's `websockets.serve` does, or as a stream of
-/// events, `text/event-stream`, which a browser's `EventSource` reads.
+/// events, `text/event-stream`, which a browser's `EventSource` reads. `respond_stream` sends a
+/// body as the program makes it, as aiohttp's `StreamResponse` does, for a proxy or a download
+/// that's still coming (CLX-475).
 ///
 /// It listens on loopback, `127.0.0.1`, unless it's given another address, so only programs on
 /// the same machine reach it, and Windows' firewall never asks about it. `listen_https` serves
@@ -157,7 +159,27 @@ impl EventStream {
     }
 }
 
-/// What `next_event` gives: a request, or what happened on a WebSocket or an event stream.
+/// A response whose body is sent as the program makes it, that `respond_stream` started, which
+/// `write_body` writes to and `end_body` ends (CLX-475). It can be copied and compared, as a
+/// `ServerSocket` can. Once it has ended it stays ended, though its connection may go on to the
+/// next request, and that request's stream is another.
+pub struct BodyStream {
+    conn: Conn
+    // Which of the server's streamed bodies it is, from 1, so one that ended never writes to a
+    // later one, on its connection or on another that has its id now.
+    n: u64
+}
+
+impl BodyStream {
+    /// A number for the connection, which no other connection open at the same time has, for a
+    /// map's key.
+    pub fn id(self) -> u32 {
+        return self.conn.id()
+    }
+}
+
+/// What `next_event` gives: a request, or what happened on a WebSocket, an event stream or a
+/// streamed body.
 pub enum ServerEvent {
     /// A request, as `next` gives it.
     Request(Request)
@@ -173,6 +195,13 @@ pub enum ServerEvent {
     /// An event stream whose browser went away, or that `end_stream` ended. It's the last event
     /// for the stream.
     Ended(EventStream)
+    /// A streamed body that `can_write` said had no room, which has room again: all but 512 KiB
+    /// of what was queued on it has gone to the client.
+    Writable(BodyStream)
+    /// A streamed body whose client went away before it ended, or that `shutdown` cut short. It's
+    /// the last event for the stream, and doesn't come for one the program ended, with `end_body`
+    /// or by writing all of its `Content-Length`.
+    Gone(BodyStream)
 }
 
 /// Why `upgrade` didn't make a request a WebSocket. It answered the request with the status that
@@ -204,10 +233,26 @@ impl Display for UpgradeError {
     }
 }
 
-// What a connection is: one for HTTP requests, a WebSocket, or an event stream.
+// What a connection is: one for HTTP requests, a WebSocket, an event stream, or one sending a
+// streamed body, which goes back to HTTP's when the body ends.
 const KIND_HTTP: u8 = 0
 const KIND_SOCKET: u8 = 1
 const KIND_STREAM: u8 = 2
+const KIND_BODY: u8 = 3
+// How a streamed body ends: after its `Content-Length`, at its last chunk, or as its connection
+// closes, for an HTTP/1.0 client, which doesn't read chunks.
+const BODY_LENGTH: u8 = 1
+const BODY_CHUNKED: u8 = 2
+const BODY_CLOSE: u8 = 3
+/// What a streamed body may have queued for `can_write` to say it has room, 1 MiB, as much as
+/// `std.http`'s `Stream` keeps of a body the program hasn't read, and what's left queued when
+/// `Writable` says it has room again, 512 KiB.
+const BODY_FULL: usize = 1048576
+const BODY_ROOM: usize = 524288
+/// How long a poll waits at most while a streamed body waits for room, from 1 ms just after
+/// `can_write` said it had none to 20 ms once it has waited 160 ms, as a client that stops
+/// reading, as a video player does once it has enough, may for minutes.
+const BODY_WAIT_MS: u64 = 20
 /// How long `close_socket` waits for the client's close before it closes the connection, 5 s.
 const CLOSE_WAIT_MS: u64 = 5000
 /// What RFC 6455 adds to a handshake's key before it's hashed for the answer.
@@ -237,6 +282,18 @@ struct Client {
     pinged_at: u64
     awaiting: bool
     ping_n: u32
+    // A streamed body: its number, which counts the server's, how it ends, what its
+    // `Content-Length` has left, and whether the connection stays open after it. Whether
+    // `can_write` said it had no room, at `waited_at` on the keepalive's clock, so it waits for
+    // its `Writable`, and whether a `Writable` for it waits for `next_event` already, so a
+    // program that only calls `next` doesn't pile them up.
+    body_n: u64
+    body_mode: u8
+    body_left: u64
+    body_keep: bool
+    waiting: bool
+    waited_at: u64
+    told: bool
 }
 
 // A frame from a client, as `frame_at` read it: whether it ends its message, its opcode, where
@@ -285,8 +342,8 @@ pub struct Server {
     date: String
     date_second: i64
     streams: List<Stream>
-    // What happened on WebSockets and event streams, for `next_event`, and how many sockets
-    // wait for the client's close.
+    // What happened on WebSockets, event streams and streamed bodies, for `next_event`, and how
+    // many sockets wait for the client's close.
     happened: Deque<ServerEvent>
     closing: usize
     // `wake_on_signal` was called, so `next`, `next_event` and `serve` stop at a signal.
@@ -303,11 +360,15 @@ pub struct Server {
     local: bool
     // It serves HTTPS, from `listen_https`.
     secure: bool
+    // The connections whose streamed body waits for room, and how many streamed bodies it has
+    // started.
+    filling: List<u32>
+    bodies: u64
 }
 
 // A server on `net`, which listens already.
 fn on(net: Net, port: u16, host: String, local: bool, secure: bool) -> Server {
-    return Server { port: port, host: host.copy(), max_body: 67108864, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure }
+    return Server { port: port, host: host.copy(), max_body: 67108864, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), bodies: 0 }
 }
 
 // A file `serve` is sending in parts after its response's head: where the next part starts, how
@@ -427,11 +488,11 @@ impl Server {
     }
 
     /// The next thing that happens, as `next` gives requests: a request, a WebSocket's message
-    /// or close, or an event stream's end, waiting up to `timeout_ms` milliseconds for it, or
-    /// forever if it's negative. `none` if nothing happened in that time. What happens on
-    /// sockets and streams waits for it in order, while `next` gives only the requests. After
-    /// `wake_on_signal`, it's `none` at a signal, as `next` is, and it's `none` at a wake from
-    /// `waker`, once what has happened has been given.
+    /// or close, an event stream's end, or a streamed body's room or client going, waiting up to
+    /// `timeout_ms` milliseconds for it, or forever if it's negative. `none` if nothing happened
+    /// in that time. What happens on sockets, streams and bodies waits for it in order, while
+    /// `next` gives only the requests. After `wake_on_signal`, it's `none` at a signal, as `next`
+    /// is, and it's `none` at a wake from `waker`, once what has happened has been given.
     pub fn next_event(mut self, timeout_ms: i64 = -1) -> ServerEvent? {
         let start = unsafe { Instant.now() }
         loop {
@@ -439,6 +500,12 @@ impl Server {
                 return none
             }
             if let h = self.happened.pop_first() {
+                if let Writable(s) = h {
+                    // The next time it has no room, it's told again.
+                    if self.body_open(s) {
+                        self.clients[s.id()].told = false
+                    }
+                }
                 return some(h)
             }
             if let r = self.take_ready() {
@@ -486,11 +553,12 @@ impl Server {
     /// Closes every connection cleanly, for a server that's stopping, as Python's
     /// `server_close()` does after `shutdown()`. Each connection sends what it was sent first. A
     /// WebSocket is closed with 1001, going away, and waits for the client's close. An event
-    /// stream ends, and a file being sent finishes. A request handed out and not answered gets no
-    /// answer, and a connection that comes meanwhile is closed at once. It waits up to
+    /// stream ends, a streamed body is cut short after what was written to it, and a file being
+    /// sent finishes. A request handed out and not answered gets no answer, and a connection
+    /// that comes meanwhile is closed at once. It waits up to
     /// `timeout_ms` milliseconds for all that, 5 seconds to start with, or forever if it's
-    /// negative, then closes what's left. The sockets' `Closed` and the streams' `Ended` wait for
-    /// `next_event`, as they would have.
+    /// negative, then closes what's left. The sockets' `Closed`, the streams' `Ended` and the
+    /// bodies' `Gone` wait for `next_event`, as they would have.
     pub fn shutdown(mut self, timeout_ms: i64 = 5000) {
         let start = unsafe { Instant.now() }
         loop {
@@ -507,6 +575,10 @@ impl Server {
                     }
                 } else if what == KIND_STREAM {
                     self.end_stream(EventStream { conn: c })
+                } else if what == KIND_BODY {
+                    // A body the program hasn't finished is cut short, after what it sent.
+                    self.net.close(c)
+                    self.end_client(id, 1006, String())
                 } else if not self.sending_file(c) {
                     // Again each time: one that was sending a file is closed once it's done.
                     self.net.close(c)
@@ -669,7 +741,15 @@ impl Server {
         // Files `respond_file` sends in parts, as it does over HTTPS, are topped up here too, so
         // a program's own loop sends them as `serve` does, polling again soon while they last.
         self.pump()
-        let soon: i64 = if not self.streams.is_empty() and (wait < 0 or wait > 1) { 1 } else { wait }
+        var soon: i64 = if not self.streams.is_empty() and (wait < 0 or wait > 1) { 1 } else { wait }
+        // A streamed body waiting for room is looked at again soon, as nothing says when the
+        // system has taken what was queued.
+        if not self.filling.is_empty() {
+            let cap = self.fill_cap()
+            if soon < 0 or soon > cap {
+                soon = cap
+            }
+        }
         self.net.poll(soon, mut self.events)
         // WebSockets with bytes to read as frames, and sockets and streams that ended, which are
         // seen to after the events, since their frames come before their end.
@@ -678,13 +758,14 @@ impl Server {
         for e in self.events {
             match e {
                 Accepted(c) => {
-                    self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), busy: false, continued: false, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0 })
+                    self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), busy: false, continued: false, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0, body_n: 0, body_mode: 0, body_left: 0, body_keep: false, waiting: false, waited_at: 0, told: false })
                 }
                 Received(c) => {
                     let id = c.id()
                     if let client = mut self.clients.find(id) {
                         _ = self.net.read(c, mut client.buf)
-                        if client.kind == KIND_HTTP {
+                        // A request sent behind one whose body is streaming waits for it to end.
+                        if client.kind == KIND_HTTP or client.kind == KIND_BODY {
                             self.ready.push_last(id)
                         } else if client.kind == KIND_SOCKET {
                             sockets.push(id)
@@ -716,11 +797,53 @@ impl Server {
         for id in ended {
             self.end_client(id, 1006, String())
         }
+        self.check_filling()
         self.keep_alive()
     }
 
+    // How long a poll may wait while streamed bodies wait for room: 1 ms for one that has just
+    // begun to wait, and longer the longer the longest has, to `BODY_WAIT_MS`.
+    fn fill_cap(self) -> i64 {
+        let now = self.clock()
+        var cap = BODY_WAIT_MS
+        for id in self.filling {
+            if self.clients.contains(id) {
+                let waited = if now > self.clients[id].waited_at { now - self.clients[id].waited_at } else { 0 }
+                cap = cap.min((waited / 8).max(1))
+            }
+        }
+        return i64.wrap(cap)
+    }
+
+    // Each streamed body that waits for room and has it now told to `next_event`, as `Writable`.
+    // One whose connection closed, or whose body ended, is let be.
+    fn check_filling(mut self) {
+        var i: usize = 0
+        while i < self.filling.len() {
+            let id = self.filling[i]
+            var keep = false
+            if self.clients.contains(id) and self.clients[id].kind == KIND_BODY and self.clients[id].waiting {
+                let c = self.clients[id].conn
+                if self.net.queued(c) <= BODY_ROOM {
+                    self.clients[id].waiting = false
+                    if not self.clients[id].told {
+                        self.clients[id].told = true
+                        self.happened.push_last(ServerEvent.Writable(BodyStream { conn: c, n: self.clients[id].body_n }))
+                    }
+                } else {
+                    keep = true
+                }
+            }
+            if keep {
+                i += 1
+            } else {
+                _ = self.filling.swap_remove(i)
+            }
+        }
+    }
+
     // The client `id` let go, if it's still here, and its end told to `next_event`: a socket's
-    // close with `code` and `reason`, or a stream's end.
+    // close with `code` and `reason`, a stream's end, or a streamed body cut short.
     fn end_client(mut self, id: u32, code: u16, why: String) {
         if let client = self.clients.remove(id) {
             if client.kind == KIND_SOCKET {
@@ -730,6 +853,8 @@ impl Server {
                 self.happened.push_last(ServerEvent.Closed(ServerSocket { conn: client.conn }, code, why.copy()))
             } else if client.kind == KIND_STREAM {
                 self.happened.push_last(ServerEvent.Ended(EventStream { conn: client.conn }))
+            } else if client.kind == KIND_BODY {
+                self.happened.push_last(ServerEvent.Gone(BodyStream { conn: client.conn, n: client.body_n }))
             }
         }
     }
@@ -1229,6 +1354,190 @@ impl Server {
         if self.clients.contains(id) and self.clients[id].kind == KIND_STREAM {
             self.net.close(s.conn)
             self.end_client(id, 1006, String())
+        }
+    }
+
+    /// `req` answered with `res`'s status and headers, and a body the program sends as it makes
+    /// it, with `write_body`, as aiohttp's `StreamResponse` and Go's `ResponseWriter` send one
+    /// (CLX-475). With a `Content-Length` in `res`, the body is that many bytes, and ends once
+    /// they're written. Without one, it goes in chunks, `Transfer-Encoding: chunked`, until
+    /// `end_body`, or to an HTTP/1.0 client, which doesn't read chunks, until the connection
+    /// closes. A `Transfer-Encoding: chunked` in `res` wins over its `Content-Length`, which is
+    /// left out. `res`'s body, if it has one, goes first. A `HEAD` request, and a status that has
+    /// no body (1xx, 204 and 304), get the head alone, and the stream has ended already.
+    ///
+    /// The connection's next request waits until the body ends, as it waits for `respond`. If the
+    /// client goes before then, `next_event` gives the stream's `Gone`. It panics if `res` has a
+    /// `Content-Length` that isn't a number.
+    @track_caller
+    pub fn respond_stream(mut self, req: Request, res: Response) -> BodyStream {
+        let id = req.conn.id()
+        if not self.answerable(id) {
+            let s = BodyStream { conn: req.conn, n: 0 }
+            self.happened.push_last(ServerEvent.Gone(s))
+            return s
+        }
+        // `res`'s own `Transfer-Encoding: chunked` wins over its `Content-Length`, which is left
+        // out, as a client reading both goes by it (RFC 9112).
+        var chunked_given = false
+        for h in res.headers {
+            if same_name(h.name, "transfer-encoding") and has_token(h.value, "chunked") {
+                chunked_given = true
+            }
+        }
+        var length: u64? = none
+        if not chunked_given {
+            for h in res.headers {
+                if length == none and same_name(h.name, "content-length") {
+                    length = some(length_of(h.value) ?? panic("a streamed body's Content-Length is a number of bytes, and this is `{h.value}`"))
+                }
+            }
+        }
+        let numbers = version_of(req.version) ?? (1u64, 0u64)
+        let reads_chunks = numbers.0 == 1 and numbers.1 >= 1
+        let no_body = req.method == "HEAD" or res.status < 200 or res.status == 204 or res.status == 304
+        var mode = BODY_LENGTH
+        var keep = keeps_open(req, res)
+        if not no_body and length == none {
+            if reads_chunks {
+                mode = BODY_CHUNKED
+            } else {
+                mode = BODY_CLOSE
+                keep = false
+            }
+        }
+        // An HTTP/1.0 client, which doesn't read chunks, isn't told the body is in them.
+        var head_res = Response { status: res.status, headers: List<Header>(), body: List<u8>() }
+        for h in res.headers {
+            let dropped = (chunked_given and same_name(h.name, "content-length")) or (mode == BODY_CLOSE and same_name(h.name, "transfer-encoding"))
+            if not dropped {
+                head_res.headers.push(Header { name: h.name.copy(), value: h.value.copy() })
+            }
+        }
+        if mode == BODY_CHUNKED and not chunked_given {
+            head_res.headers.push(Header { name: "Transfer-Encoding", value: "chunked" })
+        }
+        let head = self.head_of(head_res, keep, false)
+        self.net.write(req.conn, head.to_bytes())
+        let n = self.bodies + 1
+        self.bodies = n
+        self.clients[id].body_n = n
+        self.clients[id].kind = KIND_BODY
+        self.clients[id].body_mode = mode
+        self.clients[id].body_left = length ?? 0
+        self.clients[id].body_keep = keep
+        self.clients[id].waiting = false
+        let s = BodyStream { conn: req.conn, n: n }
+        if no_body or (mode == BODY_LENGTH and self.clients[id].body_left == 0) {
+            self.finish_body(id)
+        } else if not res.body.is_empty() {
+            _ = self.write_body(s, res.body)
+        } else {
+            self.net.flush()
+        }
+        return s
+    }
+
+    /// `bytes` sent as the next part of the body: a chunk of them, unless the body has a
+    /// `Content-Length`, when the body ends once all of it has been written. Nothing is sent for
+    /// no bytes. `false` if the stream has ended, by `end_body`, its length or the client going,
+    /// so nothing was sent. It panics for more bytes than its `Content-Length` has left.
+    ///
+    /// It never waits: what the client hasn't taken yet is queued. A program sending something
+    /// big, or passing on what comes from somewhere faster than the client reads, asks
+    /// `can_write` before each part, and waits for the stream's `Writable` when it says no.
+    @track_caller
+    pub fn write_body(mut self, s: BodyStream, bytes: List<u8>) -> bool {
+        if not self.body_open(s) {
+            return false
+        }
+        if bytes.is_empty() {
+            return true
+        }
+        let id = s.id()
+        let mode = self.clients[id].body_mode
+        if mode == BODY_LENGTH {
+            let left = self.clients[id].body_left
+            if u64(bytes.len()) > left {
+                panic("the body is longer than its Content-Length: {left} bytes were left, and this is {bytes.len()}")
+            }
+            self.net.write(s.conn, bytes)
+            self.clients[id].body_left = left - u64(bytes.len())
+            if self.clients[id].body_left == 0 {
+                self.finish_body(id)
+                return true
+            }
+        } else if mode == BODY_CHUNKED {
+            let size = bytes.len()
+            self.net.write(s.conn, "{size:x}\r\n".to_bytes())
+            self.net.write(s.conn, bytes)
+            self.net.write(s.conn, "\r\n".to_bytes())
+        } else {
+            self.net.write(s.conn, bytes)
+        }
+        self.net.flush()
+        return true
+    }
+
+    /// Whether the stream has room for more: less than 1 MiB of what was written to it waits for
+    /// the client. When it hasn't, `next_event` gives the stream's `Writable` once most of that
+    /// has gone, as asyncio's `drain()` waits for it, so a program writes as fast as the client
+    /// reads and no faster. `false` if the stream has ended too.
+    pub fn can_write(mut self, s: BodyStream) -> bool {
+        if not self.body_open(s) {
+            return false
+        }
+        if self.net.queued(s.conn) < BODY_FULL {
+            return true
+        }
+        let id = s.id()
+        if not self.clients[id].waiting {
+            self.clients[id].waiting = true
+            self.clients[id].waited_at = self.clock()
+            self.filling.push(id)
+        }
+        return false
+    }
+
+    /// Ends the body: a chunked one with its last chunk, one that goes until the connection
+    /// closes by closing it. One with a `Content-Length` that hasn't all been written closes its
+    /// connection, so the client sees it was cut short. The connection's next request comes once
+    /// it has ended, if the connection stays open.
+    pub fn end_body(mut self, s: BodyStream) {
+        if not self.body_open(s) {
+            return
+        }
+        let id = s.id()
+        let mode = self.clients[id].body_mode
+        if mode == BODY_CHUNKED {
+            self.net.write(s.conn, "0\r\n\r\n".to_bytes())
+        } else if mode == BODY_LENGTH and self.clients[id].body_left > 0 {
+            self.clients[id].body_keep = false
+        }
+        self.finish_body(id)
+    }
+
+    /// Whether the stream is still being sent: it hasn't ended by `end_body`, by writing all of
+    /// its `Content-Length`, or by its client going. A proxy passing on a body with a length asks
+    /// it after each part, since no event says that body has ended.
+    pub fn body_open(self, s: BodyStream) -> bool {
+        let id = s.id()
+        return self.clients.contains(id) and self.clients[id].kind == KIND_BODY and self.clients[id].body_n == s.n
+    }
+
+    // The streamed body on the connection `id` ended: the connection is HTTP's again, and takes
+    // its next request, or closes.
+    fn finish_body(mut self, id: u32) {
+        self.clients[id].kind = KIND_HTTP
+        self.clients[id].waiting = false
+        self.clients[id].told = false
+        self.filling.retain(|x| x != id)
+        if self.clients[id].body_keep {
+            self.clients[id].busy = false
+            self.ready.push_last(id)
+            self.net.flush()
+        } else {
+            self.net.close(self.clients[id].conn)
         }
     }
 
@@ -1891,6 +2200,23 @@ fn version_of(v: String) -> (u64, u64)? {
         nums.push(x)
     }
     return some((nums[0], nums[1]))
+}
+
+// A `Content-Length`'s bytes, or `none` if it isn't a number that fits in a `u64`.
+fn length_of(value: String) -> u64? {
+    let digits = value.trim()
+    if digits.is_empty() or digits.len() > 19 {
+        return none
+    }
+    var x: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte_at(i)
+        if b < 48 or b > 57 {
+            return none
+        }
+        x = x * 10 + u64(b - 48)
+    }
+    return some(x)
 }
 
 // Whether two header names are the same, in any case.

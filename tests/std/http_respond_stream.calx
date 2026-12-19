@@ -1,0 +1,347 @@
+// std.http.server's respond_stream (CLX-475): bodies sent as the program makes them, to requests a
+// std.net client sends on loopback. Chunks, a Content-Length that ends the body, an HTTP/1.0
+// client read to the close, HEAD and 204, the response's own body first, a request sent behind
+// a streamed one, a body cut short, a Transfer-Encoding the program gives, an ended body kept
+// while connection ids come back, a client that goes, 48 MiB sent no faster than the client
+// reads, and shutdown. The Date and Server lines are left out of what's shown.
+import std.http.server.{BodyStream, Response, Server, ServerEvent}
+import std.net.{Conn, Event, Net}
+
+// A body being sent: the parts still to write, one each round, and whether `end_body` ends it.
+struct Pending {
+    s: BodyStream
+    path: String
+    parts: List<String>
+    end: bool
+}
+
+// The first body sent, which has ended, is tried on each one after, to show it never writes to
+// them, even on a connection that has its id.
+struct App {
+    server: Server
+    log: List<String>
+    pending: List<Pending>
+    old: BodyStream?
+}
+
+fn handle(app: mut App, e: own ServerEvent) {
+    match e {
+        Request(req) => {
+            let plain = Response.new(200, "text/plain", List<u8>())
+            var parts = List<String>()
+            var end = true
+            var res = plain.copy()
+            if req.path == "/chunks" {
+                parts = ["hello ", "", "world"]
+            } else if req.path == "/length" {
+                res = plain.with_header("Content-Length", "10")
+                parts = ["01234", "56789"]
+                end = false
+            } else if req.path == "/first" {
+                res = Response.text("first ")
+                parts = ["second"]
+            } else if req.path == "/short" {
+                res = plain.with_header("Content-Length", "10")
+                parts = ["01234"]
+            } else if req.path == "/nothing" {
+                res = Response { status: 204, headers: [], body: [] }
+            } else if req.path == "/forever" {
+                res = plain.copy()
+                parts = ["tick"]
+                end = false
+            } else if req.path == "/te" {
+                res = plain.with_header("Transfer-Encoding", "chunked")
+                parts = ["hello"]
+            } else if req.path == "/both" {
+                res = plain.with_header("Content-Length", "99").with_header("Transfer-Encoding", "chunked")
+                parts = ["hello"]
+            } else {
+                app.server.respond(req, Response.text("plain"))
+                return
+            }
+            let s = app.server.respond_stream(req, res)
+            if let o = app.old {
+                if app.server.write_body(o, "LEAK".to_bytes()) or app.server.body_open(o) {
+                    app.log.push("the first body is open again")
+                }
+            } else {
+                app.old = some(s)
+            }
+            app.pending.push(Pending { s: s, path: req.path.copy(), parts: parts, end: end })
+        },
+        Writable(_) => {},
+        Gone(_) => app.log.push("gone"),
+        _ => {},
+    }
+}
+
+// One part written to each body being sent, and those with none left ended, saying whether one
+// more write went.
+fn advance(app: mut App) {
+    var i: usize = 0
+    while i < app.pending.len() {
+        let s = app.pending[i].s
+        if not app.pending[i].parts.is_empty() {
+            let part = app.pending[i].parts.remove(0)
+            if not app.server.write_body(s, part.to_bytes()) {
+                app.log.push("{app.pending[i].path}: not written")
+            }
+            i += 1
+            continue
+        }
+        if app.pending[i].path == "/forever" {
+            i += 1
+            continue
+        }
+        if app.pending[i].end {
+            app.server.end_body(s)
+        }
+        if app.server.body_open(s) {
+            app.log.push("{app.pending[i].path}: still open")
+        }
+        app.log.push("{app.pending[i].path} after: {app.server.write_body(s, "x".to_bytes())}")
+        _ = app.pending.remove(i)
+    }
+}
+
+// `raw` sent on a new connection, and what came back until the server closed it and the program
+// had written every part.
+fn exchange(app: mut App, client: Net, raw: String) -> List<u8> {
+    let c = client.connect("127.0.0.1", app.server.port)!
+    client.write(c, raw.to_bytes())
+    var got = List<u8>()
+    var closed = false
+    var rounds = 0
+    while (not closed or not app.pending.is_empty()) and rounds < 5000 {
+        rounds += 1
+        closed = take(client, c, mut got, 1) or closed
+        if let e = app.server.next_event(1) {
+            handle(mut app, e)
+        }
+        advance(mut app)
+    }
+    return got
+}
+
+// What came on `c` in one poll, into `got`, and whether it closed.
+fn take(client: Net, c: Conn, got: mut List<u8>, wait: i64) -> bool {
+    var events = List<Event>()
+    var closed = false
+    client.poll(wait, mut events)
+    for e in events {
+        match e {
+            Received(x) => {
+                if x.id() == c.id() {
+                    _ = client.read(x, mut got)
+                } else {
+                    var junk = List<u8>()
+                    _ = client.read(x, mut junk)
+                }
+            }
+            Closed(x) => closed = closed or x.id() == c.id(),
+            _ => {}
+        }
+    }
+    return closed
+}
+
+// The answer, its lines joined with `|`, without Date and Server.
+fn shown(got: own List<u8>) -> String {
+    let text = String.from_utf8(got) ?? String("<not UTF-8>")
+    var out = List<String>()
+    for line in text.split("\r\n") {
+        if not line.starts_with("Date: ") and not line.starts_with("Server: ") {
+            out.push(line.copy())
+        }
+    }
+    return out.join("|")
+}
+
+fn said(app: mut App) -> String {
+    let s = app.log.join(", ")
+    app.log.clear()
+    return s
+}
+
+// Part `i` of the big body: 64 KiB of one byte.
+fn big_part(i: usize) -> List<u8> {
+    let out: List<u8> = [u8.wrap(i * 7 + 1); 65536]
+    return out
+}
+
+// What came on `c` in polls one after another without waiting, into `got`, until one brings
+// nothing or 64 have gone, and whether it closed. On Windows a poll reads at most 16 KiB of a
+// connection, so one isn't enough.
+fn drain(client: Net, c: Conn, got: mut List<u8>) -> bool {
+    var closed = false
+    for _ in 0..64 {
+        let before = got.len()
+        closed = take(client, c, mut got, 0) or closed
+        if closed or got.len() == before {
+            break
+        }
+    }
+    return closed
+}
+
+// 48 MiB sent with a Content-Length, a part at a time while `can_write` says there's room, and
+// otherwise when the stream's `Writable` comes, to a client that reads only every other round.
+fn big(app: mut App, client: Net) {
+    let parts: usize = 768
+    let c = client.connect("127.0.0.1", app.server.port)!
+    client.write(c, "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n".to_bytes())
+    var s: BodyStream? = none
+    var sent: usize = 0
+    var full = 0
+    var writable = 0
+    var got = List<u8>()
+    var closed = false
+    var rounds = 0
+    while not closed and rounds < 100000 {
+        rounds += 1
+        // The client reads every other round, so the server's writes run ahead of it.
+        if rounds % 2 == 0 {
+            closed = drain(client, c, mut got)
+        }
+        match app.server.next_event(1) {
+            some(Request(req)) => {
+                let total = parts * 65536
+                s = some(app.server.respond_stream(req, Response.new(200, "application/octet-stream", List<u8>()).with_header("Content-Length", "{total}")))
+            },
+            some(Writable(_)) => writable += 1,
+            _ => {},
+        }
+        if let b = s {
+            while sent < parts and app.server.can_write(b) {
+                _ = app.server.write_body(b, big_part(sent))
+                sent += 1
+            }
+            if sent < parts {
+                full += 1
+            }
+        }
+    }
+    var at: usize = 0
+    while at + 3 < got.len() and not (got[at] == 13 and got[at + 1] == 10 and got[at + 2] == 13 and got[at + 3] == 10) {
+        at += 1
+    }
+    let body = got[at + 4..]
+    var right = body.len() == parts * 65536
+    var i: usize = 0
+    while right and i < parts {
+        right = body[i * 65536] == u8.wrap(i * 7 + 1) and body[i * 65536 + 65535] == u8.wrap(i * 7 + 1)
+        i += 1
+    }
+    println("big: {body.len()} bytes, {if right { "right" } else { "wrong" }}, waited for room {full > 0 and writable > 0}")
+}
+
+fn main() {
+    var app = App { server: Server.listen(0)!, log: List<String>(), pending: List<Pending>(), old: none }
+    let client = Net.new()!
+
+    // Chunks, an empty part sending none, and the last chunk from end_body.
+    println(shown(exchange(mut app, client, "GET /chunks HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Transfer-Encoding: chunked|Connection: close||6|hello |5|world|0||
+    println(said(mut app))    // out: /chunks after: false
+
+    // A Content-Length that ends the body, with a request sent behind it that waits for it.
+    println(shown(exchange(mut app, client, "GET /length HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 10||0123456789HTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Content-Length: 5|Connection: close||plain
+    println(said(mut app))    // out: /length after: false
+
+    // An HTTP/1.0 client, which doesn't read chunks, gets the body to the close.
+    println(shown(exchange(mut app, client, "GET /chunks HTTP/1.0\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Connection: close||hello world
+    println(said(mut app))    // out: /chunks after: false
+
+    // HEAD and 204 get the head alone, and their streams have ended.
+    println(shown(exchange(mut app, client, "HEAD /length HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 10|Connection: close||
+    println(said(mut app))    // out: /length: not written, /length: not written, /length after: false
+    println(shown(exchange(mut app, client, "GET /nothing HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 204 No Content|Connection: close||
+    println(said(mut app))    // out: /nothing after: false
+
+    // The response's own body goes first.
+    println(shown(exchange(mut app, client, "GET /first HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Transfer-Encoding: chunked|Connection: close||6|first |6|second|0||
+    println(said(mut app))    // out: /first after: false
+
+    // Ended before its Content-Length, the body is cut short with the connection.
+    println(shown(exchange(mut app, client, "GET /short HTTP/1.1\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 10||01234
+    println(said(mut app))    // out: /short after: false
+
+    // A Transfer-Encoding the program gives: left out for an HTTP/1.0 client, and winning over a
+    // Content-Length, which is left out.
+    println(shown(exchange(mut app, client, "GET /te HTTP/1.0\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Connection: close||hello
+    println(said(mut app))    // out: /te after: false
+    println(shown(exchange(mut app, client, "GET /both HTTP/1.1\r\nConnection: close\r\n\r\n")))
+    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Transfer-Encoding: chunked|Connection: close||5|hello|0||
+    println(said(mut app))    // out: /both after: false
+
+    // Connection ids come back, as connections come and go, and the first body still doesn't
+    // write to the one that has its id.
+    var leaked = false
+    for _ in 0..300 {
+        let text = String.from_utf8(exchange(mut app, client, "GET /te HTTP/1.1\r\nConnection: close\r\n\r\n")) ?? String()
+        leaked = leaked or text.contains("LEAK")
+        app.log.retain(|line| line != "/te after: false")
+    }
+    println("leaked {leaked}, log: [{said(mut app)}]")    // out: leaked false, log: []
+
+    // A client that goes before the body ends: the stream's Gone, and nothing more is written.
+    let c = client.connect("127.0.0.1", app.server.port)!
+    client.write(c, "GET /forever HTTP/1.1\r\n\r\n".to_bytes())
+    var got = List<u8>()
+    var rounds = 0
+    while not (String.from_utf8(got.copy()) ?? String()).contains("tick") and rounds < 5000 {
+        rounds += 1
+        _ = take(client, c, mut got, 1)
+        if let e = app.server.next_event(1) {
+            handle(mut app, e)
+        }
+        advance(mut app)
+    }
+    println(shown(got))    // out: HTTP/1.1 200 OK|Content-Type: text/plain|Transfer-Encoding: chunked||4|tick|
+    client.close(c, 0)
+    var rest = List<u8>()
+    rounds = 0
+    while app.log.is_empty() and rounds < 5000 {
+        rounds += 1
+        // The client's close goes as it polls.
+        _ = take(client, c, mut rest, 1)
+        if let e = app.server.next_event(1) {
+            handle(mut app, e)
+        }
+    }
+    let forever = app.pending[0].s
+    println("{said(mut app)} {app.server.write_body(forever, "late".to_bytes())} {app.server.can_write(forever)}")    // out: gone false false
+    _ = app.pending.remove(0)
+
+    big(mut app, client)
+    // out: big: 50331648 bytes, right, waited for room true
+
+    // shutdown cuts short a body the program hasn't ended.
+    let d = client.connect("127.0.0.1", app.server.port)!
+    client.write(d, "GET /forever HTTP/1.1\r\n\r\n".to_bytes())
+    var head = List<u8>()
+    rounds = 0
+    while app.pending.is_empty() and rounds < 5000 {
+        rounds += 1
+        _ = take(client, d, mut head, 1)
+        if let e = app.server.next_event(1) {
+            handle(mut app, e)
+        }
+    }
+    app.server.shutdown(1000)
+    rounds = 0
+    while app.log.is_empty() and rounds < 100 {
+        rounds += 1
+        if let e = app.server.next_event(1) {
+            handle(mut app, e)
+        }
+    }
+    println(said(mut app))    // out: gone
+}

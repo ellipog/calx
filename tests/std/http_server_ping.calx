@@ -33,6 +33,8 @@ fn handle(app: mut App, e: own ServerEvent) {
         },
         Closed(_, code, why) => app.log.push(if why.is_empty() { "closed {code}" } else { "closed {code} {why}" }),
         Ended(_) => app.log.push("ended"),
+        Writable(_) => app.log.push("writable"),
+        Gone(_) => app.log.push("gone"),
     }
 }
 

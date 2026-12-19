@@ -5,7 +5,7 @@ description: A small HTTP/1.1 and HTTPS server for scripts, as Python's http.ser
 
 # `std.http.server`
 
-A small HTTP/1.1 server for scripts, as Python's `http.server` is. A `Server` takes requests from as many connections as come and hands them to the program one at a time, as `next` gives them. The program answers each with `respond`. `serve_dir` serves a folder's files, as `python -m http.server` does, and [`calx serve`](../reference/command.md#serving-a-folder) runs it from the command line. It also [pushes to a browser](#pushing-to-a-browser) as things happen: over a WebSocket, as Python's `websockets.serve` does, or as a stream of events, which a browser's `EventSource` reads.
+A small HTTP/1.1 server for scripts, as Python's `http.server` is. A `Server` takes requests from as many connections as come and hands them to the program one at a time, as `next` gives them. The program answers each with `respond`, or with [`respond_stream`](#sending-a-body-as-its-made) for a body it sends as it makes it. `serve_dir` serves a folder's files, as `python -m http.server` does, and [`calx serve`](../reference/command.md#serving-a-folder) runs it from the command line. It also [pushes to a browser](#pushing-to-a-browser) as things happen: over a WebSocket, as Python's `websockets.serve` does, or as a stream of events, which a browser's `EventSource` reads.
 
 It listens on loopback, `127.0.0.1`, unless it's given another address. So only programs on the same machine reach it, and Windows' firewall doesn't ask about it. It serves [HTTPS](#https) with a certificate and key from PEM files.
 
@@ -66,6 +66,10 @@ fn main() ! Error {
 | `server.next(timeout_ms: i64 = -1) -> Request?` | The next request, from whichever connection has one, waiting up to `timeout_ms` milliseconds for it, or forever if it's negative. `none` if none came in that time |
 | `server.respond(req: Request, res: Response)` | Sends `res` as the answer to `req` |
 | `server.respond_file(req: Request, path: String, headers: List<Header> = []) ! FsError` | Sends the file at `path` as the answer to `req`, with `Range` requests answered with the part they ask for, and big files sent by the system from the file ([below](#sending-a-file)) |
+| `server.respond_stream(req: Request, res: Response) -> BodyStream` | Answers `req` with `res`'s status and headers, and a body the program sends as it makes it: `Content-Length` bytes if `res` gives one, and in chunks if not ([below](#sending-a-body-as-its-made)) |
+| `server.write_body(s: BodyStream, bytes: List<u8>) -> bool`, `end_body(s)` | Sends the next part of the body, or ends it. `false` if it has ended, so nothing was sent |
+| `server.can_write(s: BodyStream) -> bool` | Whether less than 1 MiB written to the body waits for the client. When it doesn't, `next_event` gives `Writable(s)` once most of it has gone |
+| `server.body_open(s: BodyStream) -> bool` | Whether the body is still being sent: it hasn't ended by `end_body`, its `Content-Length` or its client going |
 | `server.serve(dir: String)` | The folder `dir` served on this server until the program is stopped, as `serve_dir` serves it, with its files opened on worker threads and big ones sent by the system from the file ([below](#serving-a-folder)) |
 | `server.wake_on_signal() ! NetError` | Stops `next`, `next_event` and `serve` at each signal the program handles with [`std.signal`](signal.md): the first two give `none` while one is pending, and once after each, whichever thread takes it, and `serve` returns ([below](#stopping-cleanly)) |
 | `server.waker() -> Waker ! NetError` | A [`std.net.Waker`](net.md) another thread can call `wake()` on, so `next` or `next_event` gives `none` at once, after what's ready, rather than at its timeout ([below](#waking-the-loop-from-another-thread)). WebSocket clients, requests and programs the loop started wake it with it too ([below](#clients-requests-and-programs-on-the-same-loop)) |
@@ -88,8 +92,8 @@ For [pushing to a browser](#pushing-to-a-browser):
 
 | Item | Gives |
 | --- | --- |
-| `server.next_event(timeout_ms: i64 = -1) -> ServerEvent?` | The next thing that happens, waiting as `next` does: a request, a WebSocket's message or close, or an event stream's end |
-| `ServerEvent` | `Request(Request)`, `Message(ServerSocket, Message)`, `Closed(ServerSocket, u16, String)`, with the code and reason it ended with, or `Ended(EventStream)` |
+| `server.next_event(timeout_ms: i64 = -1) -> ServerEvent?` | The next thing that happens, waiting as `next` does: a request, a WebSocket's message or close, an event stream's end, or a streamed body with room again or whose client went |
+| `ServerEvent` | `Request(Request)`, `Message(ServerSocket, Message)`, `Closed(ServerSocket, u16, String)`, with the code and reason it ended with, `Ended(EventStream)`, `Writable(BodyStream)` or `Gone(BodyStream)` |
 | `server.upgrade(req: Request, protocols: List<String> = [], origins: List<String> = []) -> ServerSocket ! UpgradeError` | `req` answered by making its connection a WebSocket, with the first of `protocols` the request offers. A page from another site is turned away unless its origin is one of `origins` ([below](#websockets)) |
 | `server.send_text(s: ServerSocket, text: String) -> bool`, `send_binary(s, bytes: List<u8>) -> bool` | Sends a message. `false` if the socket has closed or is closing, so nothing was sent |
 | `server.close_socket(s: ServerSocket, code: u16 = 1000, why: String = "")` | Closes the socket with `code` and the reason `why`, once the client answers, or after 5 seconds |
@@ -99,7 +103,7 @@ For [pushing to a browser](#pushing-to-a-browser):
 | `server.stream(req: Request, headers: List<Header> = []) -> EventStream` | `req` answered with a stream of events, `text/event-stream`, kept open for `send_event` ([below](#event-streams)) |
 | `server.send_event(s: EventStream, data: String, event: String = "", id: String = "") -> bool` | Sends an event: `data`, and the `event` type and `id` if they aren't empty. `false` if the stream has ended |
 | `server.end_stream(s: EventStream)` | Ends the stream, closing its connection |
-| `ServerSocket`, `EventStream` | A WebSocket or an event stream. Each can be copied, compared and kept in a list, and `s.id() -> u32` is a key for a map |
+| `ServerSocket`, `EventStream`, `BodyStream` | A WebSocket, an event stream or a streamed body. Each can be copied, compared and kept in a list, and `s.id() -> u32` is a key for a map |
 | `UpgradeError` | Why `upgrade` didn't make a WebSocket: `NotWebSocket`, `Version`, `Origin(String)` or `Gone`. `{e}` says it in words |
 
 `Header` is [std.http](http.md)'s, `{ name: String, value: String }`, and `Message` is [std.http.websocket](http-websocket.md)'s, `Text(String)` or `Binary(List<u8>)`.
@@ -407,6 +411,112 @@ fn main() ! Error {
 - A file that can't be opened, or a folder, fails with its `FsError` before anything is sent, so the program answers it, as with a 404.
 - `from_dir`, `serve` and `serve_dir` answer ranges the same way.
 
+## Sending a body as it's made
+
+`respond_stream(req, res)` sends `res`'s status and headers at once, and the body after them as the program makes it, as aiohttp's `StreamResponse` does with `await resp.write(chunk)`. A proxy passes on what comes from upstream as it comes, and a server playing a track while it downloads sends each part as it arrives, rather than waiting for all of it:
+
+```calx
+import std.http.{get}
+import std.http.server.{Response, Server}
+
+fn main() ! Error {
+    var server = try Server.listen(0)
+    var r = get("{server.url()}words", [], 5000, 1024)
+    r.wake_on(try server.waker())
+    while not r.done() {
+        if let Request(req) = server.next_event() {
+            let s = server.respond_stream(req, Response.new(200, "text/plain", []))
+            for word in ["one ", "two ", "three"] {
+                _ = server.write_body(s, word.to_bytes())
+            }
+            server.end_body(s)
+        }
+    }
+    let resp = try r.wait()
+    println("{resp.header("transfer-encoding") ?? "no length"}: {String.from_utf8(resp.body) ?? ""}")    // out: chunked: one two three
+}
+```
+
+- **The length.** With a `Content-Length` in `res`, the body is that many bytes, and ends once they've been written; writing more panics, since the client would read it as the next response. Without one, it goes in chunks, with `Transfer-Encoding: chunked`, until `end_body`. An HTTP/1.0 client doesn't read chunks, so it gets the body until the connection closes, and no `Transfer-Encoding`. A `Transfer-Encoding: chunked` in `res` wins over a `Content-Length` beside it, which is left out, as RFC 9112 says.
+- **Writing.** `write_body` queues the bytes and returns at once, so the loop goes on. No bytes send nothing. `res`'s body, if it has one, goes first.
+- **Room.** `can_write` says whether less than 1 MiB written to the body is still waiting for the client. When it says no, `next_event` gives `Writable(s)` once all but 512 KiB has gone, as asyncio's `drain()` waits for it, so a program that asks before each part sends as fast as the client reads and no faster. A video player that has enough and stops reading holds the server's memory to that.
+- **The end.** `end_body` sends the last chunk, or closes the connection for an HTTP/1.0 client. A body with a `Content-Length` that hasn't all been written closes its connection, so the client sees it was cut short. No event says a body has ended, since the program ended it; `body_open(s)` says whether it still takes bytes, for a body that ended with its last part. The connection's next request comes once the body has ended, as it does after `respond`.
+- **A client that goes.** If the client closes the connection before the body ends, `next_event` gives `Gone(s)`, and `write_body` gives `false` from then on. `shutdown` cuts a body short the same way.
+- **No body.** A `HEAD` request, and a status that has none (1xx, 204 and 304), get the head alone, with the `Content-Length` if `res` gives one, and the stream has ended at once.
+
+A proxy in front of another server, for a video player that seeks with `Range`, passes each part on while the player has room:
+
+```
+import std.http.{Header, Stream, stream_get}
+import std.http.server.{BodyStream, Response, Server}
+
+// A client's answer, and the upstream response its body comes from.
+struct Relay {
+    to: BodyStream
+    from: Stream
+}
+
+fn main() ! Error {
+    var server = try Server.listen(8000)
+    let waker = try server.waker()
+    var relays = List<Relay>()
+    loop {
+        // Waits for a request, a client with room again or gone, or an upstream's next part.
+        match server.next_event() {
+            some(Request(req)) => {
+                let range = req.header("Range") ?? String("bytes=0-")
+                let up = stream_get("http://127.0.0.1:9000{req.target}", [Header { name: "Range", value: range }])
+                match up.head() {
+                    ok(head) => {
+                        var res = Response { status: u16.wrap(head.status), headers: [], body: [] }
+                        for name in ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"] {
+                            if let v = head.header(name) {
+                                res = res.with_header(name, v)
+                            }
+                        }
+                        up.wake_on(waker)
+                        relays.push(Relay { to: server.respond_stream(req, res), from: up })
+                    },
+                    err(e) => server.respond(req, Response.error(502, "{e}")),
+                }
+            },
+            some(Gone(s)) => {
+                // The client went, so its upstream is closed.
+                for i in 0..relays.len() {
+                    if relays[i].to == s {
+                        relays.remove(i).from.close()
+                        break
+                    }
+                }
+            },
+            _ => {},
+        }
+        // What each upstream has sent, passed on while its client has room.
+        var i: usize = 0
+        while i < relays.len() {
+            var done = false
+            while not done and server.can_write(relays[i].to) and relays[i].from.ready() {
+                match relays[i].from.read() {
+                    ok(some(bytes)) => _ = server.write_body(relays[i].to, bytes),
+                    _ => {
+                        server.end_body(relays[i].to)
+                        done = true
+                    },
+                }
+            }
+            // A body with a `Content-Length` ends with its last part.
+            if done or not server.body_open(relays[i].to) {
+                relays.remove(i).from.close()
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+```
+
+`up.head()` waits for the upstream's headers, which holds up the loop for that long; `std.http`'s stream keeps up to 1 MiB the proxy hasn't read, then makes the upstream wait, so neither side's memory grows with the file.
+
 ## Stopping cleanly
 
 A server that's asked to stop, by Ctrl+C, by systemd's SIGTERM or by Windows shutting down, should stop taking requests, answer the ones it has, and close its connections, rather than die halfway through an answer. [`std.signal`](signal.md)'s `handle` says the program handles those signals. After `wake_on_signal`, a signal wakes the server's poll, and `next` and `next_event` give `none` while one is pending, so the loop ends. `shutdown` then closes every connection cleanly, as Python's `server_close()` does after `shutdown()`:
@@ -445,6 +555,7 @@ fn main() ! Error {
 - **Kept open.** It speaks HTTP/1.1 and keeps connections open. Python's handler speaks HTTP/1.0 unless it's set otherwise, and closes each connection after one answer.
 - **Types.** They come from a table of 52 extensions, the same on every machine, and text types are given with `; charset=utf-8`. Python's come from `mimetypes`, which on Windows also reads the registry, so they can differ from machine to machine.
 - **Whole files from `from_dir`.** `from_dir` reads a file, or the part a `Range` asks for, whole, so a program's own loop needs that much memory to send it with `respond`. `respond_file` and `serve_dir` have the system send 64 KiB or more from the file, or over HTTPS send it in parts, so neither takes a file's size in memory.
+- **Streamed bodies.** aiohttp's `await resp.write(chunk)` waits while the client is behind. `write_body` never waits; `can_write` and `Writable` tell the loop when to go on, so one loop sends many bodies at once.
 - **Ranges.** `python -m http.server` ignores `Range` and always sends the whole file. These answer a single range with `206`, as Go's `http.FileServer` does, and several with the whole file.
 - **HTTPS.** `listen_https` is Python 3.14's `--tls-cert` and `--tls-key`. It speaks TLS 1.3 alone and takes a P-256 key; Python takes any key OpenSSL reads, and speaks TLS 1.2 too. It has no `--tls-password-file`, as the key isn't encrypted.
 - **A zero byte.** A path with `%00` in it gets `404`. Python's handler raises an error at it and closes the connection without an answer.
@@ -462,6 +573,7 @@ The [tests](../../tests/std/http_server.calx) send requests to a server in the s
 - each request it refuses;
 - `from_dir` on a folder of its own.
 - [`respond_file`](../../tests/std/http_respond_file.calx): each form of range, ranges past the end, several ranges and ones it doesn't read, `HEAD`, `If-Range` by date and `ETag`, `If-None-Match`, the program's own headers, a big file's part sent from the file, and a file that isn't there; and with [`serve`](../../tests/std/http_serve.calx), a range of a 9 MiB file sent from the file with a request behind it, and a range past its end.
+- [`respond_stream`](../../tests/std/http_respond_stream.calx): chunks, a `Content-Length` that ends the body, an HTTP/1.0 client read to the close, `HEAD` and `204`, the response's own body first, a request sent behind a streamed one, a body cut short, a `Transfer-Encoding` the program gives, an ended body kept while 300 connections come and go, so their ids come back, a client that goes, 48 MiB sent no faster than a client that reads every other round, `shutdown`, and [writing past the length](../../tests/std/http_respond_stream_panic.calx).
 
 `serve_dir` was also run beside `python -m http.server` 3.14 on the same folder. Both were sent the same 65 requests, and their answers compared:
 

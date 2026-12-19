@@ -1,0 +1,20 @@
+// A streamed body with a Content-Length can't be sent more than it says, which would be read as
+// the start of the connection's next response, so writing past it panics at the call.
+import std.http.server.{Response, Server}
+import std.net.{Event, Net}
+
+fn main() {
+    var server = Server.listen(0)!
+    let client = Net.new()!
+    let c = client.connect("127.0.0.1", server.port)!
+    client.write(c, "GET / HTTP/1.1\r\n\r\n".to_bytes())
+    var events = List<Event>()
+    loop {
+        client.poll(1, mut events)
+        if let req = server.next(1) {
+            let s = server.respond_stream(req, Response.new(200, "text/plain", List<u8>()).with_header("Content-Length", "4"))
+            _ = server.write_body(s, "abc".to_bytes())
+            _ = server.write_body(s, "de".to_bytes())    // panic: the body is longer than its Content-Length: 1 bytes were left, and this is 2
+        }
+    }
+}
