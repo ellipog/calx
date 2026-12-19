@@ -9895,13 +9895,13 @@ $dropall    m->len = 0;
             }
             case BMethod::simd_min: {
                 std::string b = tmp();
-                const char* fn = is_simd_float(t) ? "__builtin_elementwise_minimum" : "__builtin_elementwise_min";
+                std::string fn = is_simd_float(t) ? "cx_simd_min_" + std::string(t->name) : "__builtin_elementwise_min";
                 return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
                        fn + "(" + r + ", " + b + "); })";
             }
             case BMethod::simd_max: {
                 std::string b = tmp();
-                const char* fn = is_simd_float(t) ? "__builtin_elementwise_maximum" : "__builtin_elementwise_max";
+                std::string fn = is_simd_float(t) ? "cx_simd_max_" + std::string(t->name) : "__builtin_elementwise_max";
                 return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
                        fn + "(" + r + ", " + b + "); })";
             }
@@ -9917,8 +9917,8 @@ $dropall    m->len = 0;
             }
             case BMethod::simd_clamp: {
                 std::string lo = tmp(), hi = tmp();
-                const char* fn_min = is_simd_float(t) ? "__builtin_elementwise_minimum" : "__builtin_elementwise_min";
-                const char* fn_max = is_simd_float(t) ? "__builtin_elementwise_maximum" : "__builtin_elementwise_max";
+                std::string fn_min = is_simd_float(t) ? "cx_simd_min_" + std::string(t->name) : "__builtin_elementwise_min";
+                std::string fn_max = is_simd_float(t) ? "cx_simd_max_" + std::string(t->name) : "__builtin_elementwise_max";
                 return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + lo + " = " + arg(0, t) + "; " +
                        vc + " " + hi + " = " + arg(1, t) + "; " + fn_min + "(" + fn_max + "(" + r + ", " + lo + "), " + hi + "); })";
             }

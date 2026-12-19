@@ -2671,6 +2671,28 @@ CX_SIMD_MEM(u16x8, u16) CX_SIMD_MEM(u16x16, u16)
 CX_SIMD_MEM(i8x16, i8)  CX_SIMD_MEM(i8x32, i8)
 CX_SIMD_MEM(u8x16, u8)  CX_SIMD_MEM(u8x32, u8)
 
+#ifdef CX_FLOAT_MINMAX_BUILTIN
+#define CX_SIMD_FLOAT_MINMAX(V, E, N)                                                                   \
+    CX_INLINE cx_##V cx_simd_min_##V(cx_##V a, cx_##V b) { return __builtin_elementwise_minimum(a, b); } \
+    CX_INLINE cx_##V cx_simd_max_##V(cx_##V a, cx_##V b) { return __builtin_elementwise_maximum(a, b); }
+#else
+#define CX_SIMD_FLOAT_MINMAX(V, E, N)                              \
+    CX_INLINE cx_##V cx_simd_min_##V(cx_##V a, cx_##V b) {         \
+        cx_##V out = (cx_##V)(0);                                  \
+        for (int i = 0; i < N; i++) out[i] = cx_min_##E(a[i], b[i]); \
+        return out;                                                \
+    }                                                              \
+    CX_INLINE cx_##V cx_simd_max_##V(cx_##V a, cx_##V b) {         \
+        cx_##V out = (cx_##V)(0);                                  \
+        for (int i = 0; i < N; i++) out[i] = cx_max_##E(a[i], b[i]); \
+        return out;                                                \
+    }
+#endif
+CX_SIMD_FLOAT_MINMAX(f32x4, f32, 4)
+CX_SIMD_FLOAT_MINMAX(f32x8, f32, 8)
+CX_SIMD_FLOAT_MINMAX(f64x2, f64, 2)
+CX_SIMD_FLOAT_MINMAX(f64x4, f64, 4)
+
 CX_INLINE cx_u32 cx_simd_movemask_f32x4(cx_f32x4 v) {
 #ifdef __SSE2__
     return (cx_u32)__builtin_ia32_movmskps(v);
