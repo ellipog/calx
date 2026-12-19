@@ -1,0 +1,74 @@
+fn main() {
+    // Construction, splat, arithmetic, indexing, and equality.
+    let a = f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let b = f32x4.splat(2.0f32)
+    let c = a * b + f32x4.splat(1.0f32)
+    println("{c[0]} {c[1]} {c[2]} {c[3]} {c == f32x4(3.0f32, 5.0f32, 7.0f32, 9.0f32)}")
+    // out: 3.0 5.0 7.0 9.0 true
+
+    // 256-bit f32x8, from_halves, lo/hi, select, movemask, reductions.
+    let v8 = f32x8.from_halves(a, c)
+    let lo = v8.lo()
+    let hi = v8.hi()
+    println("{lo == a} {hi == c} {v8.reduce_add()}")
+    // out: true true 34.0
+
+    let mask = v8.gt(f32x8.splat(3.5f32))
+    let sel = mask.select(f32x8.splat(1.0f32), f32x8.zero())
+    println("{mask.movemask()} {mask.any()} {mask.all()} {sel.reduce_add()}")
+    // out: 232 true false 4.0
+
+    // f64x4 floor, trunc_i32x4, to_f32x4, bit-exact no-FMA rounding.
+    let d4 = f64x4(1.75, -2.25, 0.0, 3.5)
+    let fl = d4.floor()
+    let fi = fl.trunc_i32x4()
+    let fr = (d4 - fl).to_f32x4()
+    println("{fi[0]} {fi[1]} {fi[2]} {fi[3]} {fr[0]} {fr[1]} {fr[3]}")
+    // out: 1 -3 0 3 0.75 0.75 0.5
+
+    // Integer vectors: min/max (CLX-710 aquifer case), per-lane shifts, wrapping arithmetic, bitcast.
+    let ka = i32x4(10, -5, 30, 7)
+    let kb = i32x4(4, 12, 20, 7)
+    let kc = i32x4(8, 0, 25, 1)
+    let lo_ab = ka.min(kb)
+    let hi_ab = ka.max(kb)
+    let best = lo_ab.min(kc)
+    let second = hi_ab.min(lo_ab.max(kc))
+    println("{best[0]} {best[1]} {best[2]} {best[3]} {second[0]} {second[1]} {second[2]} {second[3]}")
+    // out: 4 -5 20 1 8 0 25 7
+
+    // Variable per-lane shift (noise gradient trick) + from_u64_bytes.
+    let g = i32x8.from_u64_bytes(0x0706050403020100u64)
+    let sh = i32x8.splat(1) << g
+    println("{sh[0]} {sh[1]} {sh[3]} {sh[7]}")
+    // out: 1 2 8 128
+
+    // Shuffle + permute + madd.
+    let p = f32x4.shuffle(a, b, 0, 4, 1, 5)
+    println("{p[0]} {p[1]} {p[2]} {p[3]}")
+    // out: 1.0 2.0 2.0 2.0
+
+    let perm = v8.permute(i32x8(7, 6, 5, 4, 3, 2, 1, 0))
+    println("{perm[0]} {perm[7]}")
+    // out: 9.0 1.0
+
+    let m16 = i16x8(1, 2, 3, 4, -5, 6, 7, -8)
+    let prod = m16.madd(i16x8(10, 20, 1, 1, 2, 3, 1, 1))
+    println("{prod[0]} {prod[1]} {prod[2]} {prod[3]}")
+    // out: 50 7 8 -1
+
+    // Raw pointer load / store and List<f32x8> alignment in debug & release.
+    var buf: [f32; 8] = [0.0f32; 8]
+    unsafe {
+        v8.store(buf.as_mut_ptr())
+        let back = f32x8.load(buf.as_ptr())
+        println("{back == v8}")
+        // out: true
+    }
+    var vecs: List<f32x8> = []
+    for i in 0..8 {
+        vecs.push(f32x8.splat(f32.nearest(i)))
+    }
+    println("{vecs.len()} {vecs[7][3]}")
+    // out: 8 7.0
+}

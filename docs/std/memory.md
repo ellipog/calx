@@ -1,6 +1,6 @@
 ---
 title: std.memory
-description: Giving the system back the memory freed values held, and Global, one value of a type for the whole process that C's callbacks reach.
+description: Reclaiming allocator memory with trim, atomic memory fences, uninit stack scratch values, and process-wide Global cells.
 ---
 
 # `std.memory`
@@ -31,6 +31,10 @@ fn main() {
 | Item | Does |
 | --- | --- |
 | `trim()` | Gives the system back what it can of the memory freed values held: each 64 KiB page of small blocks whose blocks are all free, the parts of other pages, a page of the system's each, that hold only free blocks, and the big blocks kept for reuse |
+| `fence_acquire()` | Acquire memory fence (`unsafe`), ordering later loads after earlier atomic loads |
+| `fence_release()` | Release memory fence (`unsafe`), ordering earlier stores before later atomic stores |
+| `fence_seq_cst()` | Sequentially consistent memory fence (`unsafe`) |
+| `uninit<T: Copy>() -> T` | Returns an uninitialized value of a `Copy` type `T` (`unsafe`), avoiding zero-fill on stack scratch buffers that are written before any element is read |
 
 How it finds what it can give back:
 
@@ -40,7 +44,7 @@ How it finds what it can give back:
 - **System pages** are 4 KiB on x86 and on every Windows, 16 KiB on Apple Silicon, and 4, 16 or 64 KiB on Arm Linux, which the allocator asks the system for. With 64 KiB ones, a page goes back only whole.
 - **What stays:** each busy thread keeps up to 64 KiB of free blocks of each size for itself, without a lock, so those stay, and so do the system pages of pages with a block in use on them.
 - **The calling thread** shares its own free blocks first.
-- **Big blocks**, over 32 KiB, kept for the next block of their size go back too, up to 256 MiB of them. A big block that grows takes a kept one if there's one big enough, and leaves its own kept in its place, so growing doesn't add to them ([ownership](../reference/ownership.md#in-c)).
+- **Big blocks**, over 32 KiB, kept for the next block of their size go back too, up to 256 MiB globally plus a small per-thread cache (up to 4 blocks / 2 MiB per thread) that avoids global lock contention on worker threads (CLX-712). A big block that grows takes a kept one if there's one big enough, and leaves its own kept in its place, so growing doesn't add to them ([ownership](../reference/ownership.md#in-c)).
 
 The allocator also trims on its own. After every 64 MiB of new pages, a thread that takes a page trims the size whose list holds the most, if that's 16 MiB or more. So memory one size freed goes to the others while the program is busy. `trim()` is for when it's quiet, and nothing takes new pages to set that off.
 
@@ -55,6 +59,24 @@ On macOS a thread that ends shares them before the system frees the memory its t
 What a busy thread keeps of each size was 256 KiB until it was cut to 64 KiB. Generating a world with 31 threads, a server's peak went from 1,204 MB to 1,132 MB, and it generated as fast; keeping less than 64 KiB saved little more.
 
 What `trim` gives back depends on what every thread has freed, and when, so it doesn't say. A program's results never depend on it. Debug builds, and builds with AddressSanitizer, use `malloc`, and there `trim` does nothing.
+
+## Uninitialized scratch buffers and fences
+
+`uninit<T: Copy>()` avoids zero-initializing large stack arrays or structs when every element is written before it is read. Reading uninitialized bytes is undefined behavior, so calling `uninit` requires `unsafe`.
+
+```calx
+import std.memory.{uninit}
+
+fn main() {
+    var buf: [i32; 4] = unsafe { uninit() }
+    for i in 0usize..4usize {
+        buf[i] = i32.wrap(i) * 10
+    }
+    println("{buf[0]} {buf[3]}")    // out: 0 30
+}
+```
+
+`fence_acquire()`, `fence_release()`, and `fence_seq_cst()` emit `atomic_thread_fence` barriers for lock-free algorithms built on [raw pointer atomics](../reference/unsafe.md#pointers).
 
 ## Global
 

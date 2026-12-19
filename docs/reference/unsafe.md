@@ -114,12 +114,26 @@ Pointers are only used inside `unsafe`:
 | --- | --- |
 | `p.read()` | The value `p` points at. `T` must be `Copy` |
 | `p.write(v)` | Stores `v` where `p` points. `p` must be a `*T`, and `T` `Copy` |
+| `p.read_at(i)` | Reads the `i`-th element (`p.add(i).read()`), `i` a `usize`, `T` `Copy` |
+| `p.write_at(i, v)` | Writes `v` to the `i`-th element (`p.add(i).write(v)`), `p` a `*T`, `T` `Copy` |
+| `p.copy_from(src, n)` | Copies `n` non-overlapping `T` elements from `src: *const T` to `p: *T` (`memcpy`), `T` `Copy` |
+| `p.copy_overlapping(src, n)` | Copies `n` possibly overlapping `T` elements from `src: *const T` to `p: *T` (`memmove`), `T` `Copy` |
+| `p.zero(n)` | Zero-fills `n` `T` elements starting at `p: *T` (`memset`), `T` `Copy` |
 | `p.add(n)` | A pointer `n` elements further on, `n` a `usize` |
 | `p.is_null()` | Whether `p` is null |
 | `p.addr()` | `p`'s address, as a `usize` |
 | `p.cast<U>()` | The same address as a pointer to a `U`, `*U` or `*const U` as `p` is, as C's `(U*)p` |
 | `p.to_fn<F>()` | The same address as a C function, of the [`extern "C" fn` type](#c-function-values) `F`, for an address C gave, such as [`CLibrary.symbol`](#c-libraries-opened-while-running)'s |
 | `p.to_box()` | Takes back the box `b.into_ptr()` gave, from a `*T` |
+
+On pointers to integer types (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`), raw atomic operations are also available inside `unsafe` (paired with [`std.memory`](../std/memory.md) fences):
+
+| Method | Does |
+| --- | --- |
+| `p.atomic_load_relaxed()` / `atomic_load_acquire()` | Atomic load of `*p` with relaxed or acquire ordering |
+| `p.atomic_store_relaxed(v)` / `atomic_store_release(v)` | Atomic store of `v` to `*p` (`*T`) with relaxed or release ordering |
+| `p.atomic_cas_acq_rel(expected, desired) -> bool` | Strong compare-and-swap on `*p` (`*T`), returning whether the exchange succeeded |
+| `p.atomic_fetch_add_relaxed(v)` / `atomic_fetch_add_acq_rel(v)` | Atomic fetch-add on `*p` (`*T`), returning the previous value |
 
 `read` and `write` copy whole values, so they need `Copy` types: copying a value that owns memory would leave two owners of it.
 

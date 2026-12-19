@@ -250,8 +250,9 @@ static __attribute__((cold, noinline)) int ph_commit(cx_ph* h, cx_u8* want) {
 
 /* A block of `span` bytes from the front, when the heap has no freed one of its size. */
 static void* ph_bump(cx_ph* h, cx_usize span) {
-    if (span > (cx_usize)(h->end - h->bump)) return ph_short(h, 0);
-    cx_u8* p = h->bump;
+    cx_usize pad = ((span & 31) == 0 && ((uintptr_t)h->bump & 16)) ? 16 : 0;
+    if (pad + span > (cx_usize)(h->end - h->bump)) return ph_short(h, 0);
+    cx_u8* p = h->bump + pad;
     if (p + span > h->committed && !ph_commit(h, p + span)) return ph_short(h, 1);
     h->bump = p + span;
     return p;
@@ -300,8 +301,9 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
     if (n <= PH_SLOT) {
         cx_usize span = ph_span(n);
         if (span == was) return p;
-        /* The block at the front grows or shrinks where it is. */
-        if ((cx_u8*)p + was == h->bump && span <= (cx_usize)(h->end - (cx_u8*)p)) {
+        /* The block at the front grows or shrinks where it is, keeping 32-byte alignment when needed. */
+        if ((cx_u8*)p + was == h->bump && ((span & 31) != 0 || ((uintptr_t)p & 31) == 0) &&
+            span <= (cx_usize)(h->end - (cx_u8*)p)) {
             if ((cx_u8*)p + span > h->committed && !ph_commit(h, (cx_u8*)p + span)) return ph_short(h, 1);
             h->bump = (cx_u8*)p + span;
             cx_usize live = h->live - was + span;
@@ -584,9 +586,11 @@ static inline int ph_free_any(void* p, cx_usize n) {
 #ifdef CX_MALLOC
 
 typedef struct {
+    void* base;
     cx_usize size;
     cx_usize state;
-} block_head; /* 16 bytes, so the block after it is as aligned as malloc's */
+    cx_usize pad;
+} block_head; /* 32 bytes; paired with 32-byte alignment so 256-bit SIMD values in List/Box are aligned */
 
 #define LIVE 0x4C495645u
 #define FREED 0x46524545u
@@ -749,19 +753,24 @@ void* cx_alloc(cx_usize size) {
     if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(size);
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
-    if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
-    char* m = (char*)malloc(extra + sizeof(block_head) + size);
+    cx_usize pad = 31;
+    if (size >= TOO_BIG - sizeof(block_head) - extra - pad) cx_panic_capacity();
+    char* m = (char*)malloc(extra + sizeof(block_head) + pad + size);
     if (!m) cx_panic_capacity();
-    block_head* h = (block_head*)(m + extra);
+    cx_usize raw = (cx_usize)(m + extra + sizeof(block_head));
+    char* p = (char*)((raw + 31u) & ~(cx_usize)31u);
+    block_head* h = (block_head*)p - 1;
+    h->base = m;
     h->size = size;
     h->state = LIVE;
+    h->pad = 0;
     __atomic_fetch_add(&live, 1, __ATOMIC_RELAXED);
     if (t) {
-        track_rec* r = (track_rec*)m;
+        track_rec* r = (track_rec*)h - 1;
         track_stack(r->at);
         track_link(r);
     }
-    return h + 1;
+    return p;
 }
 
 void* cx_realloc(void* p, cx_usize old, cx_usize size) {
@@ -772,16 +781,31 @@ void* cx_realloc(void* p, cx_usize old, cx_usize size) {
 #endif
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
-    if (size >= TOO_BIG - sizeof(block_head) - extra) cx_panic_capacity();
+    cx_usize pad = 31;
+    if (size >= TOO_BIG - sizeof(block_head) - extra - pad) cx_panic_capacity();
     block_head* was = head_of(p, old);
-    /* The block keeps where it was first allocated, and its place in the list moves with it. */
+    void* old_base = was->base;
     if (t) track_unlink((track_rec*)was - 1);
-    char* m = (char*)realloc((char*)was - extra, extra + sizeof(block_head) + size);
+    char* m = (char*)malloc(extra + sizeof(block_head) + pad + size);
     if (!m) cx_panic_capacity();
-    if (t) track_link((track_rec*)m);
-    block_head* h = (block_head*)(m + extra);
+    cx_usize raw = (cx_usize)(m + extra + sizeof(block_head));
+    char* q = (char*)((raw + 31u) & ~(cx_usize)31u);
+    cx_usize copy_n = old < size ? old : size;
+    if (copy_n) memcpy(q, p, copy_n);
+    block_head* h = (block_head*)q - 1;
+    h->base = m;
     h->size = size;
-    return h + 1;
+    h->state = LIVE;
+    h->pad = 0;
+    if (t) {
+        track_rec* old_r = (track_rec*)was - 1;
+        track_rec* r = (track_rec*)h - 1;
+        memcpy(r->at, old_r->at, sizeof r->at);
+        track_link(r);
+    }
+    was->state = FREED;
+    free(old_base);
+    return q;
 }
 
 /* realloc decides what it copies. */
@@ -797,15 +821,14 @@ void cx_free(void* p, cx_usize size) {
     if (!p) return;
     if (ph_free_any(p, size)) return;
     block_head* h = head_of(p, size);
+    void* base = h->base;
     h->state = FREED;
     __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&tracking, __ATOMIC_RELAXED) == 1) {
         track_rec* r = (track_rec*)h - 1;
         track_unlink(r);
-        free(r);
-    } else {
-        free(h);
     }
+    free(base);
 }
 
 cx_usize cx_alloc_live(void) { return __atomic_load_n(&live, __ATOMIC_RELAXED); }
@@ -1052,6 +1075,23 @@ static void give_page(cx_u32 n) {
 
 /* --- small blocks ----------------------------------------------------------------------- */
 
+/* Per-thread cache of recently freed big blocks (CLX-712), checked before large_lock. */
+#define TLS_LARGE_SLOTS 8
+#define TLS_LARGE_MAX (512 * 1024)
+#define TLS_LARGE_BYTES (2 * 1024 * 1024)
+#define TLS_SPAN_SLOTS 32
+
+typedef struct {
+    void* ptr;
+    cx_usize span;
+} tls_large_entry;
+
+typedef struct {
+    void* ptr;
+    cx_usize span;
+    cx_u64 epoch;
+} tls_span_entry;
+
 /* A free block's first word points at the next one. A list's last block is remembered, so a
  * whole list moves between a thread and the shared lists in one step. Each size is cut from a
  * page of its own, from `bump` up to `end`. */
@@ -1063,6 +1103,10 @@ typedef struct {
     cx_u8* end[CLASSES];
     cx_u32 page[CLASSES]; /* the page cut from, or NO_PAGE; 0 until the first */
     cx_u8 cutting[CLASSES];
+    tls_large_entry large_cache[TLS_LARGE_SLOTS];
+    tls_span_entry known_span[TLS_SPAN_SLOTS];
+    cx_usize large_bytes;
+    cx_u8 large_n;
     int known; /* asked to be told when the thread ends */
 } heap;
 
@@ -1466,6 +1510,8 @@ static void new_page(heap* h, unsigned c) {
     h->end[c] = p + PAGE / class_size(c) * class_size(c);
 }
 
+static void flush_tls_large(heap* h);
+
 /* When a thread ends, its pages are sealed and its free blocks go to the shared lists. */
 static void give_back(heap* h) {
     for (unsigned c = 0; c < CLASSES; c++) {
@@ -1473,6 +1519,7 @@ static void give_back(heap* h) {
         h->bump[c] = h->end[c] = NULL;
         if (h->free[c]) share(h, c);
     }
+    flush_tls_large(h);
 }
 
 /* Set as the process exits: a thread that ends then gives nothing back. */
@@ -1617,6 +1664,7 @@ static cx_u64 purge_due = (cx_u64)-1;
 static void** span_key;
 static cx_usize* span_size;
 static cx_usize span_cap, span_used;
+static cx_u64 span_epoch = 1;
 #define SPAN_GONE ((void*)1)
 
 /* A free or a growth of a big block the table doesn't have: a bug in the compiler or here. */
@@ -1666,6 +1714,7 @@ static void span_put(void* p, cx_usize size) {
     cx_usize gone = (cx_usize)-1;
     for (cx_usize i = span_slot(p, span_cap);; i = (i + 1) & (span_cap - 1)) {
         if (span_key[i] == p) {
+            if (span_size[i] != size) __atomic_fetch_add(&span_epoch, 1, __ATOMIC_RELEASE);
             span_size[i] = size;
             return;
         }
@@ -1688,6 +1737,7 @@ static void span_drop(const void* p) {
     for (cx_usize i = span_slot(p, span_cap);; i = (i + 1) & (span_cap - 1)) {
         if (span_key[i] == p) {
             span_key[i] = SPAN_GONE;
+            __atomic_fetch_add(&span_epoch, 1, __ATOMIC_RELEASE);
             return;
         }
         if (!span_key[i]) span_lost();
@@ -1814,8 +1864,67 @@ static __attribute__((noinline)) void purge_now(void) { purge_cache(now_ms()); }
  * than three sizes up, a small block takes one a bigger block would have, which then comes from
  * the system. Out of line, as large_release is, so cx_alloc and cx_free stay small enough to go
  * inside the loops that call them: a big block costs far more than the call. */
+static inline cx_usize tls_span_slot(const void* p) {
+    return (((cx_usize)p >> 13) ^ ((cx_usize)p >> 20)) & (TLS_SPAN_SLOTS - 1);
+}
+
+static inline void tls_span_note(heap* h, void* p, cx_usize span) {
+    if (!p || span > TLS_LARGE_MAX) return;
+    cx_usize slot = tls_span_slot(p);
+    h->known_span[slot].ptr = p;
+    h->known_span[slot].span = span;
+    h->known_span[slot].epoch = __atomic_load_n(&span_epoch, __ATOMIC_ACQUIRE);
+}
+
+static void flush_tls_large(heap* h) {
+    if (!h->large_n) return;
+    tls_large_entry local[TLS_LARGE_SLOTS];
+    cx_u8 n = h->large_n;
+    for (cx_u8 i = 0; i < n; i++) local[i] = h->large_cache[i];
+    h->large_n = 0;
+    h->large_bytes = 0;
+    cx_u64 now = now_ms();
+    void* gone[TLS_LARGE_SLOTS];
+    cx_usize gone_span[TLS_LARGE_SLOTS];
+    cx_u8 ng = 0;
+    lock(&large_lock);
+    for (cx_u8 i = 0; i < n; i++) {
+        void* g = keep_block(local[i].ptr, local[i].span, now);
+        if (g) {
+            gone[ng] = g;
+            gone_span[ng] = local[i].span;
+            ng++;
+        }
+    }
+    unlock(&large_lock);
+    for (cx_u8 i = 0; i < ng; i++) os_free(gone[i], gone_span[i]);
+    purge_cache(now);
+}
+
 static __attribute__((noinline, cold)) void* large_alloc(cx_usize n) {
     cx_usize span = large_span(n);
+    heap* h = &tls;
+    if (span <= TLS_LARGE_MAX && h->large_n) {
+        cx_usize max_span = span + (span >> 1) + (span >> 2);
+        int best = -1;
+        cx_usize best_span = (cx_usize)-1;
+        for (int i = 0; i < (int)h->large_n; i++) {
+            cx_usize es = h->large_cache[i].span;
+            if (es >= span && es <= max_span && es < best_span) {
+                best = i;
+                best_span = es;
+            }
+        }
+        if (best >= 0) {
+            void* p = h->large_cache[best].ptr;
+            cx_u8 last = (cx_u8)(h->large_n - 1);
+            h->large_cache[best] = h->large_cache[last];
+            h->large_n = last;
+            h->large_bytes -= best_span;
+            tls_span_note(h, p, best_span);
+            return p;
+        }
+    }
     void* p = NULL;
     int purged = 0;
     cx_u64 now = now_ms();
@@ -1825,17 +1934,41 @@ static __attribute__((noinline, cold)) void* large_alloc(cx_usize n) {
     purge_cache(now);
     if (p) {
         if (purged) recommit(p, span);
+        tls_span_note(h, p, span);
         return p;
     }
     p = os_alloc(span);
     lock(&large_lock);
     span_put(p, span);
     unlock(&large_lock);
+    tls_span_note(h, p, span);
     return p;
 }
 
 static __attribute__((noinline, cold)) void large_release(void* p, cx_usize n) {
     (void)n;
+    heap* h = &tls;
+    cx_usize slot = tls_span_slot(p);
+    cx_u64 cur_epoch = __atomic_load_n(&span_epoch, __ATOMIC_ACQUIRE);
+    if (h->known_span[slot].ptr == p && h->known_span[slot].epoch == cur_epoch) {
+        cx_usize span = h->known_span[slot].span;
+        h->known_span[slot].ptr = NULL;
+        if (span <= TLS_LARGE_MAX && h->large_n < TLS_LARGE_SLOTS && h->large_bytes + span <= TLS_LARGE_BYTES) {
+            if (!h->known) know(h);
+            h->large_cache[h->large_n].ptr = p;
+            h->large_cache[h->large_n].span = span;
+            h->large_n++;
+            h->large_bytes += span;
+            return;
+        }
+        cx_u64 now = now_ms();
+        lock(&large_lock);
+        void* gone = keep_block(p, span, now);
+        unlock(&large_lock);
+        if (gone) os_free(gone, span);
+        purge_cache(now);
+        return;
+    }
     cx_u64 now = now_ms();
     lock(&large_lock);
     cx_usize span = span_of(p);
@@ -2035,6 +2168,7 @@ static cx_usize trim_all(int with_holes, int must) {
     for (unsigned c = 0; c < CLASSES; c++) {
         if (h->free[c]) share(h, c);
     }
+    flush_tls_large(h);
     cx_usize bytes = 0;
     for (unsigned c = 0; c < CLASSES; c++) bytes += trim_class(c, with_holes, must);
     return bytes + trim_large();

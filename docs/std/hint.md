@@ -1,6 +1,6 @@
 ---
 title: std.hint
-description: The black_box function, which hides a value from the optimizer so a benchmark measures what it means to.
+description: Optimizer hints: black_box for benchmarks, and likely/unlikely for branch prediction.
 ---
 
 # `std.hint`
@@ -30,6 +30,8 @@ fn main() {
 | Item | Does |
 | --- | --- |
 | `black_box<T>(x: own T) -> T` | Gives back `x`, in a way clang can't see through. It can't know the result, so it can't work out in advance what depends on it, and it must have `x` ready by the call, so it can't drop the work that made `x` or move that work past the call |
+| `likely(cond: bool) -> bool` | Returns `cond` unchanged and hints to the compiler that the branch is usually taken (`__builtin_expect(cond, 1)`) |
+| `unlikely(cond: bool) -> bool` | Returns `cond` unchanged and hints to the compiler that the branch is rarely taken (`__builtin_expect(cond, 0)`) |
 
 - It takes any type, and moves its argument in and out, so `xs = black_box(xs)` works on a list too.
 - It costs about one store and one load: in C, it's an empty `asm volatile` that clang must assume reads `x`'s memory and writes any memory. It changes no result, in either build mode.

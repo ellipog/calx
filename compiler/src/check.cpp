@@ -351,7 +351,10 @@ public:
             reserved_names_.push_back(n);
             builtin_name_set_.insert(n);
         }
-        for (const char* p : {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "char", "rune", "str", "String"}) {
+        for (const char* p : {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "char", "rune", "str", "String",
+                              "f32x4", "f32x8", "f64x2", "f64x4", "i32x4", "i32x8", "u32x4", "u32x8",
+                              "i64x2", "i64x4", "u64x2", "u64x4", "i16x8", "i16x16", "u16x8", "u16x16",
+                              "i8x16", "i8x32", "u8x16", "u8x32"}) {
             Name n = ctx.names.intern(p);
             builtin_name_set_.insert(n);
             prim_by_name_.emplace(n, T.primitive(p));
@@ -605,6 +608,9 @@ public:
                     if (a->is_signed != b->is_signed) return a->is_signed < b->is_signed ? -1 : 1;
                     if (a->is_usize != b->is_usize) return a->is_usize < b->is_usize ? -1 : 1;
                     return 0;
+                case TypeKind::simd:
+                    if (a->length != b->length) return a->length < b->length ? -1 : 1;
+                    return self(self, a->elem, b->elem);
                 case TypeKind::struct_:
                 case TypeKind::enum_: {
                     bool ga = a->generic != nullptr, gb = b->generic != nullptr;
@@ -2139,6 +2145,21 @@ private:
                     error(a.span, "`@handle` is already on " + q(text(it->name)));
                 } else {
                     it->is_handle = true;
+                }
+                continue;
+            }
+            if (name == "inline" || name == "noinline" || name == "cold") {
+                std::uint8_t hint = name == "inline" ? 1 : name == "noinline" ? 2 : 3;
+                if (!a.args.empty()) {
+                    error(a.span, "`@" + std::string(name) + "` takes no arguments");
+                } else if (it->kind != ItemKind::fn || it->is_extern) {
+                    error(a.span, "`@" + std::string(name) + "` is only for a function written in Calx");
+                } else if (owner && owner->kind == ItemKind::interface) {
+                    error(a.span, "`@" + std::string(name) + "` is for a function or a type's own method, not an interface's");
+                } else if (it->inline_hint != 0) {
+                    error(a.span, q(text(it->name)) + " already has an inlining attribute");
+                } else {
+                    it->inline_hint = hint;
                 }
                 continue;
             }
@@ -8094,6 +8115,7 @@ private:
             case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune: case TypeKind::str:
             case TypeKind::string: return true;
             case TypeKind::float_: return prop == p_equal || prop == p_display;
+            case TypeKind::simd: return prop == p_equal || prop == p_display;
             case TypeKind::pointer: return prop == p_equal;
             case TypeKind::param:
                 switch (prop) {
@@ -8820,16 +8842,16 @@ private:
                     copy_const(e, x);
                     return t;
                 }
-                Type* t = check(x, expected && is_numeric(expected) ? expected : nullptr);
+                Type* t = check(x, expected && (is_numeric(expected) || is_simd(expected)) ? expected : nullptr);
                 if (is_bad(t)) return t;
                 // `-a` on a struct, an enum or a type parameter calls `Neg` (CLX-143).
                 if (operator_type(t)) return operator_call(e, operator_index(Op::neg), t, expected);
-                if (is_int(t) && !t->is_signed) {
+                if ((is_int(t) || is_simd_int(t)) && !t->is_signed) {
                     error(e->span, "an unsigned " + name_of(t) + " can't be negated");
                     return T.error;
                 }
-                if (!is_numeric(t)) {
-                    error(e->span, "`-` needs a number, not " + name_of(t));
+                if (!is_numeric(t) && !is_simd(t)) {
+                    error(e->span, "`-` needs a number or SIMD vector, not " + name_of(t));
                     return T.error;
                 }
                 if (x->has_bits && is_int(t)) {
@@ -8852,17 +8874,17 @@ private:
                 return t;
             }
             case Op::bit_not: {
-                Type* t = check(x, expected && is_int(expected) ? expected : nullptr);
+                Type* t = check(x, expected && (is_int(expected) || is_simd_int(expected)) ? expected : nullptr);
                 if (is_bad(t)) return t;
                 if (t->kind == TypeKind::bool_) {
                     error(e->span, "`~` is for integers; negate a bool with `not`");
                     return T.error;
                 }
-                if (!is_int(t)) {
-                    error(e->span, "`~` needs an integer, not " + name_of(t));
+                if (!is_int(t) && !is_simd_int(t)) {
+                    error(e->span, "`~` needs an integer or integer SIMD vector, not " + name_of(t));
                     return T.error;
                 }
-                if (x->has_bits) set_int(e, t, ~x->const_bits);
+                if (x->has_bits && is_int(t)) set_int(e, t, ~x->const_bits);
                 return t;
             }
             case Op::log_not: {
@@ -8961,7 +8983,7 @@ private:
             return T.bool_;
         }
         // Arithmetic, bitwise and shifts.
-        Type* want = expected && is_numeric(expected) ? expected : nullptr;
+        Type* want = expected && (is_numeric(expected) || is_simd(expected)) ? expected : nullptr;
         Type* lt;
         Type* rt;
         int k = operator_index(op);
@@ -9058,6 +9080,27 @@ private:
         if (is_bad(lt) || is_bad(rt)) return T.error;
         std::string o = q(op_text(op));
         if (is_shift(op)) {
+            if (is_simd_int(lt)) {
+                bool vec_shift = is_simd_int(rt) && rt->length == lt->length && rt->bits == lt->bits;
+                if (!is_int(rt) && !vec_shift) {
+                    error(rhs->span, "a SIMD shift count must be an integer or a matching integer SIMD vector, not " + name_of(rt));
+                    return T.error;
+                }
+                if (op == Op::ushr && !lt->is_signed) {
+                    error(span, "`>>>` is the same as `>>` on an unsigned type; write `>>`");
+                    return T.error;
+                }
+                if (is_int(rt) && rhs->has_bits) {
+                    auto n = static_cast<std::int64_t>(rhs->const_bits);
+                    bool negative = rt->is_signed && n < 0;
+                    if (negative || rhs->const_bits >= lt->bits) {
+                        error(rhs->span, "a constant shift count must be from 0 to " + std::to_string(lt->bits - 1) +
+                                             " for " + name_of(lt));
+                        return T.error;
+                    }
+                }
+                return lt;
+            }
             // `usize` shifts as the unsigned type of its width does, so `1 << 30` can be a byte
             // count. The narrower types don't: Java shifts them as an `int`, and here that's
             // written out, `i32(b) << 2`, as `u8(1) << 8` would otherwise be 0 (CLX-253).
@@ -9100,8 +9143,18 @@ private:
                                 (op == Op::bit_and ? "`and`" : op == Op::bit_or ? "`or`" : "`!=`"));
                 return T.error;
             }
-            if (!is_int(lt)) {
-                error(span, o + " needs integers, not " + name_of(lt));
+            if (!is_int(lt) && !is_simd_int(lt)) {
+                if (is_simd(lt)) error(span, o + " needs integer SIMD vectors, not " + name_of(lt));
+                else error(span, o + " needs integers, not " + name_of(lt));
+                return T.error;
+            }
+        } else if (is_simd(lt)) {
+            if (op == Op::rem) {
+                error(span, "`%` isn't supported on SIMD vectors");
+                return T.error;
+            }
+            if (op == Op::div && !is_simd_float(lt)) {
+                error(span, "`/` is only supported on float SIMD vectors, not " + name_of(lt));
                 return T.error;
             }
         } else if (!is_numeric(lt)) {
@@ -9413,6 +9466,12 @@ private:
         indexed_ = outer_index;
         if (is_bad(base)) return T.error;
         if (base->kind == TypeKind::list || base->kind == TypeKind::deque) return base->elem;
+        if (base->kind == TypeKind::simd) {
+            if (!is_bad(it) && e->rhs->has_bits && e->rhs->const_bits >= base->length) {
+                error(e->rhs->span, "index " + std::to_string(e->rhs->const_bits) + " is out of bounds for " + name_of(base));
+            }
+            return base->elem;
+        }
         if (base->kind != TypeKind::array) {
             error(e->lhs->span, name_of(base) + " can't be indexed");
             return T.error;
@@ -11313,6 +11372,7 @@ private:
                     callee->ref = Ref::type;
                     callee->named_type = t;
                     if (t->kind == TypeKind::struct_) return construct(e, t, expected);
+                    if (t->kind == TypeKind::simd) return simd_construct(e, t);
                     if (t == T.string) return string_call(e);
                     // A type alias of a collection builds one as its own name does: `Names()`
                     // for `type Names = Map<String, i32>` is `Map<String, i32>()` (CLX-436).
@@ -11417,6 +11477,9 @@ private:
                 !lookup(recv, callee->member).fn) {
                 return address_method(e, recv);
             }
+            if (recv->kind == TypeKind::simd && text(callee->member) == "bitcast" && !e->only_interface) {
+                return simd_method(e, recv);
+            }
             if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
                 error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
@@ -11494,6 +11557,7 @@ private:
                 return builtin_method(e, recv);
             }
             if (recv->kind == TypeKind::pointer) return pointer_method(e, recv);
+            if (recv->kind == TypeKind::simd) return simd_method(e, recv);
             return prim_method(e, recv);
         }
         Type* t = check(callee, nullptr);
@@ -11602,6 +11666,7 @@ private:
 
     Type* static_call(Expr* e, Type* t, Type* expected) {
         std::string_view m = text(e->callee->member);
+        if (t->kind == TypeKind::simd) return simd_static(e, t);
         if (is_numeric(t) || t->kind == TypeKind::char_ || t->kind == TypeKind::rune) {
             if (m == "wrap") return conversion(e, t, Conv::wrap);
             if (m == "saturate") return conversion(e, t, Conv::saturate);
@@ -14683,10 +14748,26 @@ private:
         e->call = CallKind::builtin_method;
         BMethod b = BMethod::none;
         Type* param = nullptr;
+        Type* param2 = nullptr;
         Type* result = T.unit;
-        if (m == "read") b = BMethod::ptr_read, result = recv->elem;
-        else if (m == "write") b = BMethod::ptr_write, param = recv->elem;
+        bool need_copy = false;
+        bool need_mut = false;
+        bool need_atomic_int = false;
+        if (m == "read") b = BMethod::ptr_read, result = recv->elem, need_copy = true;
+        else if (m == "write") b = BMethod::ptr_write, param = recv->elem, need_copy = true, need_mut = true;
+        else if (m == "read_at") b = BMethod::ptr_read_at, param = T.usize, result = recv->elem, need_copy = true;
+        else if (m == "write_at") b = BMethod::ptr_write_at, param = T.usize, param2 = recv->elem, need_copy = true, need_mut = true;
         else if (m == "add") b = BMethod::ptr_add, param = T.usize, result = recv;
+        else if (m == "copy_from") b = BMethod::ptr_copy_from, param = T.pointer_of(recv->elem, true), param2 = T.usize, need_copy = true, need_mut = true;
+        else if (m == "copy_overlapping") b = BMethod::ptr_copy_overlapping, param = T.pointer_of(recv->elem, true), param2 = T.usize, need_copy = true, need_mut = true;
+        else if (m == "zero") b = BMethod::ptr_zero, param = T.usize, need_copy = true, need_mut = true;
+        else if (m == "atomic_load_relaxed") b = BMethod::ptr_atomic_load_relaxed, result = recv->elem, need_atomic_int = true;
+        else if (m == "atomic_load_acquire") b = BMethod::ptr_atomic_load_acquire, result = recv->elem, need_atomic_int = true;
+        else if (m == "atomic_store_relaxed") b = BMethod::ptr_atomic_store_relaxed, param = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_store_release") b = BMethod::ptr_atomic_store_release, param = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_cas_acq_rel") b = BMethod::ptr_atomic_cas_acq_rel, param = recv->elem, param2 = recv->elem, result = T.bool_, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_add_relaxed") b = BMethod::ptr_atomic_fetch_add_relaxed, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_add_acq_rel") b = BMethod::ptr_atomic_fetch_add_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
         else if (m == "is_null") b = BMethod::ptr_is_null, result = T.bool_;
         else if (m == "addr") b = BMethod::ptr_addr, result = T.usize;
         else if (m == "to_box") b = BMethod::ptr_to_box, result = T.box_of(recv->elem);
@@ -14730,22 +14811,28 @@ private:
             return T.error;
         }
         e->bmethod = b;
-        std::size_t want = param ? 1 : 0;
+        std::size_t want = param2 ? 2 : (param ? 1 : 0);
         if (e->args.size() != want) {
-            error(e->span, q(m) + " takes " + (want ? "one argument" : "no arguments"));
+            const char* msg = want == 2 ? "two arguments" : (want == 1 ? "one argument" : "no arguments");
+            error(e->span, q(m) + " takes " + msg);
             check_args(e);
             return T.error;
         }
-        for (Arg& a : e->args) {
+        for (std::size_t i = 0; i < e->args.size(); i++) {
+            Arg& a = e->args[i];
             if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
-            check(a.value, param);
+            check(a.value, i == 0 ? param : param2);
         }
-        if ((b == BMethod::ptr_read || b == BMethod::ptr_write) && !is_copy(recv->elem)) {
+        if (need_copy && !is_copy(recv->elem)) {
             error(e->callee->span, q(m) + " copies the value, so it needs a `Copy` type, and " + name_of(recv->elem) +
                                        " owns memory");
             return T.error;
         }
-        if (b == BMethod::ptr_write && recv->is_const) {
+        if (need_atomic_int && recv->elem->kind != TypeKind::int_) {
+            error(e->callee->span, q(m) + " needs a pointer to an integer type, not " + a_type(recv));
+            return T.error;
+        }
+        if (need_mut && recv->is_const) {
             error(e->callee->span, "can't write through " + name_of(recv) + "; that needs a `*` pointer, such as " +
                                        q("as_mut_ptr()") + " gives");
             return T.error;
@@ -14755,6 +14842,322 @@ private:
             error(e->callee->span, "`to_box` takes back what `into_ptr` gave, a " + q("*" + std::string(recv->elem->name)) +
                                        ", not " + a_type(recv));
             return T.error;
+        }
+        return result;
+    }
+
+    // `f32x4(a, b, c, d)`: lane constructor for an explicit SIMD vector (CLX-710).
+    Type* simd_construct(Expr* e, Type* t) {
+        e->call = CallKind::builtin_method;
+        e->bmethod = BMethod::simd_new;
+        if (e->args.size() != t->length) {
+            error(e->span, name_of(t) + " takes " + std::to_string(t->length) + " lane values");
+            check_args(e);
+            return T.error;
+        }
+        for (Arg& a : e->args) {
+            if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
+            check(a.value, t->elem);
+        }
+        return t;
+    }
+
+    // Static constructors and operations on SIMD vector types (`f32x8.splat(x)`, `f32x8.load(p)`, etc.).
+    Type* simd_static(Expr* e, Type* t) {
+        std::string_view m = text(e->callee->member);
+        e->call = CallKind::builtin_method;
+        if (!e->callee->type_args.empty()) {
+            error(e->callee->type_args[0]->span, q(m) + " isn't generic");
+            check_args(e);
+            return T.error;
+        }
+        if (m == "zero") {
+            e->bmethod = BMethod::simd_zero;
+            if (!e->args.empty()) {
+                error(e->span, "`zero` takes no arguments");
+                check_args(e);
+                return T.error;
+            }
+            return t;
+        }
+        if (m == "splat") {
+            e->bmethod = BMethod::simd_splat;
+            if (e->args.size() != 1) {
+                error(e->span, "`splat` takes one argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, t->elem);
+            return t;
+        }
+        if (m == "from_halves") {
+            Type* half = T.simd_half_of(t);
+            if (!half) {
+                error(e->callee->span, "`from_halves` is for 256-bit SIMD vectors, not " + name_of(t));
+                check_args(e);
+                return T.error;
+            }
+            e->bmethod = BMethod::simd_from_halves;
+            if (e->args.size() != 2) {
+                error(e->span, "`from_halves` takes two " + name_of(half) + " arguments");
+                check_args(e);
+                return T.error;
+            }
+            for (Arg& a : e->args) {
+                if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
+                check(a.value, half);
+            }
+            return t;
+        }
+        if (m == "load") {
+            if (unsafe_depth_ == 0) {
+                error(e->callee->span, "loading a SIMD vector from a raw pointer needs `unsafe`");
+                check_args(e);
+                return T.error;
+            }
+            unsafe_used_ = true;
+            e->bmethod = BMethod::simd_load;
+            if (e->args.size() != 1) {
+                error(e->span, "`load` takes one pointer argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.pointer_of(t->elem, true));
+            return t;
+        }
+        if (m == "load_array") {
+            e->bmethod = BMethod::simd_load_array;
+            if (e->args.size() != 1) {
+                error(e->span, "`load_array` takes one array argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.array_of(t->elem, t->length));
+            return t;
+        }
+        if (m == "from_bits" && is_simd_float(t)) {
+            e->bmethod = BMethod::simd_from_bits;
+            if (e->args.size() != 1) {
+                error(e->span, "`from_bits` takes one argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.simd_unsigned_of(t));
+            return t;
+        }
+        if (m == "load_u8" && (t == T.i32x8 || t == T.i32x4 || t == T.i16x16 || t == T.i16x8)) {
+            if (unsafe_depth_ == 0) {
+                error(e->callee->span, "loading bytes from a raw pointer needs `unsafe`");
+                check_args(e);
+                return T.error;
+            }
+            unsafe_used_ = true;
+            e->bmethod = BMethod::simd_load_u8;
+            if (e->args.size() != 1) {
+                error(e->span, "`load_u8` takes one `*const u8` argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.pointer_of(T.u8, true));
+            return t;
+        }
+        if (m == "from_u64_bytes" && t == T.i32x8) {
+            e->bmethod = BMethod::simd_from_u64_bytes;
+            if (e->args.size() != 1) {
+                error(e->span, "`from_u64_bytes` takes one `u64` argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.u64);
+            return t;
+        }
+        if (m == "from_u32_bytes" && t == T.i32x4) {
+            e->bmethod = BMethod::simd_from_u32_bytes;
+            if (e->args.size() != 1) {
+                error(e->span, "`from_u32_bytes` takes one `u32` argument");
+                check_args(e);
+                return T.error;
+            }
+            if (e->args[0].name || e->args[0].is_mut) error(e->args[0].span, "this argument can't be named or `mut`");
+            check(e->args[0].value, T.u32);
+            return t;
+        }
+        if (m == "shuffle") {
+            e->bmethod = BMethod::simd_shuffle;
+            std::size_t want = 2 + static_cast<std::size_t>(t->length);
+            if (e->args.size() != want) {
+                error(e->span, "`shuffle` on " + name_of(t) + " takes two vectors and " +
+                                   std::to_string(t->length) + " constant lane indices");
+                check_args(e);
+                return T.error;
+            }
+            for (std::size_t i = 0; i < e->args.size(); i++) {
+                Arg& a = e->args[i];
+                if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
+                if (i < 2) {
+                    check(a.value, t);
+                } else {
+                    Type* it = check(a.value, T.i32);
+                    if (!is_bad(it)) {
+                        if (!a.value->has_bits) {
+                            error(a.value->span, "`shuffle` lane index must be a compile-time constant");
+                        } else {
+                            auto idx = static_cast<std::int64_t>(a.value->const_bits);
+                            if (idx < 0 || static_cast<std::uint64_t>(idx) >= t->length * 2) {
+                                error(a.value->span, "`shuffle` lane index " + std::to_string(idx) + " is out of range (0 to " +
+                                                         std::to_string(t->length * 2 - 1) + ")");
+                            }
+                        }
+                    }
+                }
+            }
+            return t;
+        }
+        error(e->callee->span, name_of(t) + " has no function " + q(m));
+        check_args(e);
+        return T.error;
+    }
+
+    // Instance methods on SIMD vector values (CLX-710).
+    Type* simd_method(Expr* e, Type* recv) {
+        std::string_view m = text(e->callee->member);
+        e->call = CallKind::builtin_method;
+        Expr* callee = e->callee;
+        if (m == "bitcast") {
+            if (callee->type_args.size() != 1) {
+                error(callee->span, "`bitcast` takes one generic SIMD type argument, such as `v.bitcast<i32x8>()`");
+                check_args(e);
+                return T.error;
+            }
+            if (!e->args.empty()) {
+                error(e->span, "`bitcast` takes no arguments");
+                check_args(e);
+                return T.error;
+            }
+            Type* to = resolve_type(callee->type_args[0]);
+            if (is_bad(to)) return T.error;
+            if (!is_simd(to) || simd_bytes(to) != simd_bytes(recv)) {
+                error(callee->type_args[0]->span, "`bitcast` needs a SIMD type of the same byte size (" +
+                                                      std::to_string(simd_bytes(recv)) + " bytes), not " + a_type(to));
+                return T.error;
+            }
+            e->bmethod = BMethod::simd_bitcast;
+            return to;
+        }
+        if (!callee->type_args.empty()) {
+            error(callee->type_args[0]->span, q(m) + " isn't generic");
+            check_args(e);
+            return T.error;
+        }
+        if (m == "select") {
+            if (!is_simd_int(recv)) {
+                error(callee->span, "`select` is called on an integer mask vector, not " + a_type(recv));
+                check_args(e);
+                return T.error;
+            }
+            if (e->args.size() != 2) {
+                error(e->span, "`select` takes two arguments: `mask.select(when_true, when_false)`");
+                check_args(e);
+                return T.error;
+            }
+            for (Arg& a : e->args) {
+                if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
+            }
+            Type* a = check(e->args[0].value, nullptr);
+            if (is_bad(a)) {
+                check(e->args[1].value, nullptr);
+                return T.error;
+            }
+            if (!is_simd(a) || a->length != recv->length || a->bits != recv->bits) {
+                error(e->args[0].value->span, "`select` needs SIMD vectors with " + std::to_string(recv->length) +
+                                                  " lanes of " + std::to_string(recv->bits) + " bits, not " + a_type(a));
+                check(e->args[1].value, nullptr);
+                return T.error;
+            }
+            check(e->args[1].value, a);
+            e->bmethod = BMethod::simd_select;
+            return a;
+        }
+
+        BMethod b = BMethod::none;
+        Type* p0 = nullptr;
+        Type* p1 = nullptr;
+        Type* result = recv;
+        bool need_unsafe = false;
+        Type* mask_t = T.simd_mask_of(recv);
+
+        if (m == "store") b = BMethod::simd_store, p0 = T.pointer_of(recv->elem, false), result = T.unit, need_unsafe = true;
+        else if (m == "to_array") b = BMethod::simd_to_array, result = T.array_of(recv->elem, recv->length);
+        else if (m == "lo" && T.simd_half_of(recv)) b = BMethod::simd_lo, result = T.simd_half_of(recv);
+        else if (m == "hi" && T.simd_half_of(recv)) b = BMethod::simd_hi, result = T.simd_half_of(recv);
+        else if (m == "with") b = BMethod::simd_with, p0 = T.usize, p1 = recv->elem, result = recv;
+        else if (m == "abs" && (is_simd_float(recv) || recv->is_signed)) b = BMethod::simd_abs;
+        else if (m == "sqrt" && is_simd_float(recv)) b = BMethod::simd_sqrt;
+        else if (m == "floor" && is_simd_float(recv)) b = BMethod::simd_floor;
+        else if (m == "ceil" && is_simd_float(recv)) b = BMethod::simd_ceil;
+        else if (m == "rint" && is_simd_float(recv)) b = BMethod::simd_rint;
+        else if (m == "mul_add" && is_simd_float(recv)) b = BMethod::simd_mul_add, p0 = recv, p1 = recv;
+        else if (m == "min") b = BMethod::simd_min, p0 = recv;
+        else if (m == "max") b = BMethod::simd_max, p0 = recv;
+        else if (m == "fast_min" && is_simd_float(recv)) b = BMethod::simd_fast_min, p0 = recv;
+        else if (m == "fast_max" && is_simd_float(recv)) b = BMethod::simd_fast_max, p0 = recv;
+        else if (m == "clamp") b = BMethod::simd_clamp, p0 = recv, p1 = recv;
+        else if (m == "eq") b = BMethod::simd_eq, p0 = recv, result = mask_t;
+        else if (m == "ne") b = BMethod::simd_ne, p0 = recv, result = mask_t;
+        else if (m == "lt") b = BMethod::simd_lt, p0 = recv, result = mask_t;
+        else if (m == "le") b = BMethod::simd_le, p0 = recv, result = mask_t;
+        else if (m == "gt") b = BMethod::simd_gt, p0 = recv, result = mask_t;
+        else if (m == "ge") b = BMethod::simd_ge, p0 = recv, result = mask_t;
+        else if (m == "movemask") b = BMethod::simd_movemask, result = T.u32;
+        else if (m == "any" && is_simd_int(recv)) b = BMethod::simd_any, result = T.bool_;
+        else if (m == "all" && is_simd_int(recv)) b = BMethod::simd_all, result = T.bool_;
+        else if (m == "permute" && (recv == T.f32x8 || recv == T.i32x8 || recv == T.u32x8)) b = BMethod::simd_permute, p0 = T.i32x8;
+        else if (m == "madd" && (recv == T.i16x16 || recv == T.i16x8)) b = BMethod::simd_madd, p0 = recv, result = recv == T.i16x16 ? T.i32x8 : T.i32x4;
+        else if (m == "reduce_add") b = BMethod::simd_reduce_add, result = recv->elem;
+        else if (m == "reduce_min") b = BMethod::simd_reduce_min, result = recv->elem;
+        else if (m == "reduce_max") b = BMethod::simd_reduce_max, result = recv->elem;
+        else if (m == "to_bits" && is_simd_float(recv)) b = BMethod::simd_to_bits, result = T.simd_unsigned_of(recv);
+        else if (m == "to_f32x4" && (recv == T.f64x4 || recv == T.i32x4 || recv == T.u32x4)) b = BMethod::simd_to_f32x4, result = T.f32x4;
+        else if (m == "to_f64x4" && (recv == T.f32x4 || recv == T.i32x4 || recv == T.u32x4)) b = BMethod::simd_to_f64x4, result = T.f64x4;
+        else if (m == "to_f32x8" && (recv == T.i32x8 || recv == T.u32x8)) b = BMethod::simd_to_f32x8, result = T.f32x8;
+        else if (m == "to_f64x2" && (recv == T.i64x2 || recv == T.u64x2)) b = BMethod::simd_to_f64x2, result = T.f64x2;
+        else if (m == "trunc_i32x4" && (recv == T.f64x4 || recv == T.f32x4)) b = BMethod::simd_trunc_i32x4, result = T.i32x4;
+        else if (m == "trunc_i32x8" && recv == T.f32x8) b = BMethod::simd_trunc_i32x8, result = T.i32x8;
+
+        if (b == BMethod::none) {
+            error(callee->span, name_of(recv) + " has no method " + q(m));
+            check_args(e);
+            return T.error;
+        }
+        if (need_unsafe) {
+            if (unsafe_depth_ == 0) {
+                error(callee->span, q(m) + " writes through a raw pointer, so it needs `unsafe`");
+                check_args(e);
+                return T.error;
+            }
+            unsafe_used_ = true;
+        }
+        e->bmethod = b;
+        std::size_t want = p1 ? 2 : (p0 ? 1 : 0);
+        if (e->args.size() != want) {
+            const char* msg = want == 2 ? "two arguments" : (want == 1 ? "one argument" : "no arguments");
+            error(e->span, q(m) + " takes " + msg);
+            check_args(e);
+            return T.error;
+        }
+        for (std::size_t i = 0; i < e->args.size(); i++) {
+            Arg& a = e->args[i];
+            if (a.name || a.is_mut) error(a.span, "this argument can't be named or `mut`");
+            check(a.value, i == 0 ? p0 : p1);
+        }
+        if (b == BMethod::simd_with && e->args[0].value->has_bits && e->args[0].value->const_bits >= recv->length) {
+            error(e->args[0].value->span, "index " + std::to_string(e->args[0].value->const_bits) + " is out of bounds for " + name_of(recv));
         }
         return result;
     }

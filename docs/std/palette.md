@@ -113,6 +113,7 @@ A palette of one entry ignores any longs, as Minecraft does. Where an entry appe
 | `s.fill(v: u32)` | Sets every value to `v`, as Minecraft's `fill`, which spreads `v` by doubling: when the bits don't divide 64, the bits above each long's last value hold the low bits of one more `v` |
 | `s.values() -> List<u32>`, `s.values_into(out: mut List<u32>)` | Every value, in order, into a new list or reusing `out`'s capacity |
 | `s.longs() -> List<i64>`, `s.into_longs(own s) -> List<i64>` | The longs, copied or moved out |
+| `s.longs_len() -> usize`, `s.longs_ptr() -> *const i64` | Number of packed longs, and a read-only pointer to them without copying (`unsafe`) |
 
 - Finding a value's long divides by a multiply and a shift, as Minecraft does, with no division. That's exact for indices below 2^26, hence the limit on `size`.
 - Values are `u32`, so 32 bits hold up to 2^32 − 1. Minecraft checks values as an `int`, so it holds only up to 2^31 − 1 there. Nothing Minecraft stores comes near: block states take 16 bits.

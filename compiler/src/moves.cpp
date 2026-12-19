@@ -689,7 +689,7 @@ private:
         if (e->kind == ExprKind::slice) return e->type->kind == TypeKind::string ? e->lhs : nullptr;
         if (e->kind != ExprKind::call || e->call != CallKind::builtin_method) return nullptr;
         Expr* text = e->callee->lhs;
-        if (!text->type || (text->type->kind != TypeKind::string && text->type->kind != TypeKind::str)) return nullptr;
+        if (!text || !text->type || (text->type->kind != TypeKind::string && text->type->kind != TypeKind::str)) return nullptr;
         switch (e->bmethod) {
             case BMethod::text_trim: case BMethod::text_trim_start: case BMethod::text_trim_end: case BMethod::trim_prefix:
             case BMethod::trim_suffix:
@@ -1600,6 +1600,12 @@ private:
                 return;
             case BMethod::lib_close:
                 expr(recv, Use::consume);
+                return;
+            case BMethod::simd_splat: case BMethod::simd_zero: case BMethod::simd_new:
+            case BMethod::simd_from_halves: case BMethod::simd_load: case BMethod::simd_load_array:
+            case BMethod::simd_from_bits: case BMethod::simd_shuffle: case BMethod::simd_load_u8:
+            case BMethod::simd_from_u64_bytes: case BMethod::simd_from_u32_bytes:
+                for (const Arg& a : e->args) expr(a.value, Use::view);
                 return;
             default:
                 expr(recv, Use::view);

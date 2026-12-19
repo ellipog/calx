@@ -1,0 +1,105 @@
+// Comprehensive coverage of explicit SIMD vector types, ops, alignment, and display (CLX-710).
+
+struct AlignedHolder {
+    tag: u8,
+    vec: f32x8,
+}
+
+fn main() {
+    // Display formatting and compound assignments.
+    var a = f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    a += f32x4.splat(10.0f32)
+    a -= f32x4(1.0f32, 0.0f32, 1.0f32, 0.0f32)
+    a *= f32x4.splat(2.0f32)
+    a /= f32x4.splat(2.0f32)
+    a = a.with(1usize, 99.0f32)
+    println("{a}")
+    // out: [10.0, 99.0, 12.0, 14.0]
+
+    // Mutable lane assignment + negation + abs + sqrt + ceil + rint + mul_add.
+    var b = f64x2(-4.0, 9.0)
+    b[0] = -16.0
+    let ab = b.abs()
+    let sq = ab.sqrt()
+    let ce = f64x2(1.2, -1.2).ceil()
+    let ri = f64x2(1.5, 2.5).rint()
+    let ma = f64x2(2.0, 3.0).mul_add(f64x2(4.0, 5.0), f64x2(1.0, 2.0))
+    println("{sq[0]} {sq[1]} {ce[0]} {ce[1]} {ri[0]} {ri[1]} {ma[0]} {ma[1]}")
+    // out: 4.0 3.0 2.0 -1.0 2.0 2.0 9.0 17.0
+
+    // Bitcast, to_bits, from_bits, fast_min/fast_max, clamp, reductions.
+    let f = f32x4(-1.0f32, 0.0f32, 2.0f32, 5.0f32)
+    let bits = f.to_bits()
+    let back = f32x4.from_bits(bits)
+    let bc = f.bitcast<u32x4>()
+    let cl = f.clamp(f32x4.splat(0.0f32), f32x4.splat(3.0f32))
+    let fm = f.fast_min(f32x4.splat(1.0f32))
+    let fx = f.fast_max(f32x4.splat(1.0f32))
+    println("{back == f} {bc == bits} {cl.reduce_min()} {cl.reduce_max()} {fm[3]} {fx[0]}")
+    // out: true true 0.0 3.0 1.0 1.0
+
+    // NaN handling: IEEE min/max propagate NaN; fast_min/fast_max return the second arg when first is NaN.
+    let nan = 0.0f32 / 0.0f32
+    let vn = f32x4(nan, 2.0f32, -0.0f32, 1.0f32)
+    let vo = f32x4(1.0f32, 3.0f32, 0.0f32, 0.0f32)
+    let imin = vn.min(vo)
+    let fmin = vn.fast_min(vo)
+    println("{imin[0].is_nan()} {fmin[0]} {imin[1]} {imin[3]}")
+    // out: true 1.0 2.0 0.0
+
+    // Conversions: f32x4 <-> f64x4, i32x4 <-> f32x4/f64x4, i32x8 -> f32x8 -> trunc_i32x8, i64x2 -> f64x2.
+    let d4 = f32x4(1.5f32, -2.5f32, 3.0f32, 4.25f32).to_f64x4()
+    let i4 = d4.trunc_i32x4()
+    let f4 = i4.to_f32x4()
+    let iv8 = i32x8(1, -2, 3, -4, 5, -6, 7, -8)
+    let f8 = iv8.to_f32x8()
+    let t8 = f8.trunc_i32x8()
+    let d2 = i64x2(-100, 200).to_f64x2()
+    println("{i4[0]} {i4[1]} {f4[2]} {t8 == iv8} {d2[0]} {d2[1]}")
+    // out: 1 -2 3.0 true -100.0 200.0
+
+    // Integer compound ops, bitwise ops, shifts, comparisons, none/any/all, narrow/wide vectors.
+    var u4 = u32x4(0xFFu32, 0xF0u32, 0x0Fu32, 0x10u32)
+    u4 &= u32x4.splat(0x0Fu32)
+    u4 |= u32x4.splat(0x100u32)
+    u4 ^= u32x4.splat(0x01u32)
+    u4 <<= u32x4.splat(1u32)
+    u4 >>= u32x4.splat(1u32)
+    let all_eq = u4.eq(u4)
+    let none_lt = u4.lt(u32x4.zero())
+    println("{u4[0]} {u4[1]} {all_eq.all()} {not none_lt.any()} {none_lt.any()}")
+    // out: 270 257 true true false
+
+    // 8-bit, 16-bit, 64-bit vectors + load_array / to_array + load_u8 + from_u32_bytes + i16x16.madd.
+    let b16 = u8x16.load_array([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let b32 = u8x32.from_halves(b16, b16)
+    let s16 = i8x16.splat(-3i8).abs()
+    let s32 = i8x32.from_halves(s16, s16)
+    let w16 = i16x16.splat(2i16)
+    let wp = w16.madd(i16x16.splat(3i16))
+    let q4 = i64x4(10, 20, 30, 40)
+    let uq4 = u64x4.splat(5u64)
+    let arr4 = q4.to_array()
+    let from32 = i32x4.from_u32_bytes(0x04030201u32)
+    let bytes: [u8; 16] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8]
+    var lu8_sum: i32 = 0
+    unsafe {
+        let v_i32x8 = i32x8.load_u8(bytes.as_ptr())
+        let v_i16x16 = i16x16.load_u8(bytes.as_ptr())
+        lu8_sum = v_i32x8[7] + i32(v_i16x16[15])
+    }
+    println("{b32[31]} {s32[0]} {wp[0]} {arr4[3]} {uq4.reduce_add()} {from32[3]} {lu8_sum}")
+    // out: 16 3 12 40 20 4 240
+
+    // Heap alignment: Box<f32x8>, Shared<f32x8>, Box<AlignedHolder>, Map<i32, f32x8>.
+    let bx = Box(f32x8.splat(4.5f32))
+    let sh = Shared(f32x8.splat(6.5f32))
+    let sh2 = sh.copy()
+    let bh = Box(AlignedHolder { tag: 7u8, vec: f32x8.splat(8.5f32) })
+    var mp: Map<i32, f32x8> = Map()
+    for k in 0..32 {
+        mp.insert(k, f32x8.splat(f32.nearest(k)))
+    }
+    println("{bx.value[0]} {sh2.value[7]} {bh.value.vec[4]} {mp[31][2]}")
+    // out: 4.5 6.5 8.5 31.0
+}

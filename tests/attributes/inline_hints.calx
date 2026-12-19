@@ -1,0 +1,29 @@
+import std.hint.{likely, unlikely}
+
+@inline
+fn add_fast(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+@noinline
+fn mul_out(a: i32, b: i32) -> i32 {
+    return a * b
+}
+
+@cold
+fn slow_path(x: i32) -> i32 {
+    return x + 100
+}
+
+fn main() {
+    var acc = 0
+    for i in 0..10 {
+        if likely(i < 8) {
+            acc = add_fast(acc, mul_out(i, 2))
+        } else if unlikely(i == 9) {
+            acc = slow_path(acc)
+        }
+    }
+    println("{acc}")
+    // out: 156
+}
