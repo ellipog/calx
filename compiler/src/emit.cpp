@@ -1088,9 +1088,15 @@ private:
             if (!f->link_name.empty()) out_ += c_declaration(f);
         }
         for (Item* f : p.externs) {
-            out_ += extern_signature(f) + ";\n";
+            const char* attr = f->inline_hint == 3 ? "__attribute__((cold, noinline)) "
+                             : f->inline_hint == 2 ? "__attribute__((noinline)) " : "";
+            out_ += std::string(attr) + extern_signature(f) + ";\n";
         }
-        for (Item* f : p.defs) out_ += linkage(f, p, external) + fns_.at(f).sig + ";\n";
+        for (Item* f : p.defs) {
+            const char* attr = f->inline_hint == 3 ? "__attribute__((cold, noinline)) "
+                             : f->inline_hint == 2 ? "__attribute__((noinline)) " : "";
+            out_ += std::string(attr) + linkage(f, p, external) + fns_.at(f).sig + ";\n";
+        }
         for (Item* f : p.externs) {
             if (f->export_c) out_ += export_c_declaration(f);
         }
@@ -1107,7 +1113,9 @@ private:
             const FnOut& o = fns_.at(f);
             // `main` stays a function of its own, so a stack trace from a release build still
             // shows it rather than C's `main`, which it's called from once.
-            const char* keep = f == prog_.main ? "__attribute__((noinline)) " : "";
+            const char* keep = f == prog_.main || f->inline_hint == 2 ? "__attribute__((noinline)) "
+                             : f->inline_hint == 3 ? "__attribute__((cold, noinline)) "
+                             : f->inline_hint == 1 ? "__attribute__((always_inline)) " : "";
             out_ += o.helpers;
             out_ += o.directive;
             out_ += keep;
@@ -1633,6 +1641,7 @@ private:
             case TypeKind::char_: return "cx_char";
             case TypeKind::rune: return "cx_rune";
             case TypeKind::float_: return t->bits == 32 ? "cx_f32" : "cx_f64";
+            case TypeKind::simd: return "cx_" + std::string(t->name);
             case TypeKind::str: return "cx_str";
             case TypeKind::string: return "cx_String";
             case TypeKind::arena: return "cx_Arena";
@@ -1722,6 +1731,7 @@ private:
             case TypeKind::library: return "Library";
             case TypeKind::int_: return t->is_usize ? "usize" : std::string(t->name);
             case TypeKind::float_: return t->bits == 32 ? "f32" : "f64";
+            case TypeKind::simd: return std::string(t->name);
             case TypeKind::bool_: return "bool";
             case TypeKind::char_: return "char";
             case TypeKind::rune: return "rune";
@@ -4342,7 +4352,7 @@ $dropall    m->len = 0;
 
     // The bytes before a `Shared`'s value, which hold the count of its owners, as many as keep the
     // value aligned.
-    static constexpr const char* SHARED_HEAD = "16";
+    const char* shared_head(const Type* elem) const { return type_align(elem) > 16 ? "32" : "16"; }
 
     std::string drop_fn(const Type* t) const {
         (void)ctype(t);
@@ -4462,10 +4472,11 @@ $dropall    m->len = 0;
                 if (t->shared) {
                     // The count of its owners is the CX_SHARED_HEAD bytes before its value. The
                     // last owner sees what every other one did before it let go.
-                    s += "    if (!p->ptr) return;\n    cx_usize* n = (cx_usize*)((char*)p->ptr - " + std::string(SHARED_HEAD) +
+                    std::string sh = shared_head(t->elem);
+                    s += "    if (!p->ptr) return;\n    cx_usize* n = (cx_usize*)((char*)p->ptr - " + sh +
                          ");\n    if (__atomic_sub_fetch(n, 1, __ATOMIC_ACQ_REL)) return;\n";
                     if (!is_copy(t->elem)) s += "    " + drop_fn(t->elem) + "(&p->ptr[0]);\n";
-                    s += "    cx_free(n, " + std::string(SHARED_HEAD) + " + sizeof(*p->ptr));\n";
+                    s += "    cx_free(n, " + sh + " + sizeof(*p->ptr));\n";
                     break;
                 }
                 if (!is_copy(t->elem)) s += "    for (cx_usize i = 0; i < p->len; i++) " + drop_fn(t->elem) + "(&p->ptr[i]);\n";
@@ -4629,7 +4640,7 @@ $dropall    m->len = 0;
             case TypeKind::list: {
                 if (t->arena_list) break;
                 if (t->shared) {
-                    s += "    if (p->ptr) __atomic_add_fetch((cx_usize*)((char*)p->ptr - " + std::string(SHARED_HEAD) +
+                    s += "    if (p->ptr) __atomic_add_fetch((cx_usize*)((char*)p->ptr - " + std::string(shared_head(t->elem)) +
                          "), 1, __ATOMIC_RELAXED);\n";
                     break;
                 }
@@ -4698,6 +4709,13 @@ $dropall    m->len = 0;
         if (hand(t, prop_display)) return show_fn(t) + "(" + v + ");";
         if (is_int(t)) return t->is_signed ? "cx_print_i64((cx_i64)" + v + ");" : "cx_print_u64((cx_u64)" + v + ");";
         if (is_float(t)) return std::string(t->bits == 32 ? "cx_print_f32(" : "cx_print_f64(") + v + ");";
+        if (is_simd(t)) {
+            std::string sv = tmp(), i = tmp();
+            return "{ " + ctype(t) + " " + sv + " = " + v +
+                   "; cx_print_str(" + str_const("[") + "); for (cx_usize " + i + " = 0; " + i + " < " +
+                   std::to_string(t->length) + "u; " + i + "++) { if (" + i + ") cx_print_str(" + str_const(", ") + "); " +
+                   show_value(t->elem, sv + "[" + i + "]") + " } cx_print_str(" + str_const("]") + "); }";
+        }
         switch (t->kind) {
             case TypeKind::bool_: return "cx_print_bool(" + v + ");";
             case TypeKind::char_: return "cx_print_char(" + v + ");";
@@ -5033,6 +5051,41 @@ $dropall    m->len = 0;
             // memory, so it can't know what `black_box` gives back, nor move work across it.
             for (const Param& p : f->params) line("__asm__ volatile(\"\" : : \"r\"(&" + local_name(p.local) + ") : \"memory\");");
         }
+        if (int h = hint_builtin(f)) {
+            if (h == 1 || h == 2) {
+                line("return __builtin_expect(" + local_name(f->params[0].local) + ", " + (h == 1 ? "1" : "0") + ");");
+                indent_ = 0;
+                out_ += "}\n\n";
+                o.body = out_;
+                out_.clear();
+                o.helpers.swap(helpers_);
+                uses_ = nullptr;
+                return o;
+            }
+            if (h == 3 || h == 4 || h == 5) {
+                const char* ord = h == 3 ? "__ATOMIC_ACQUIRE" : h == 4 ? "__ATOMIC_RELEASE" : "__ATOMIC_SEQ_CST";
+                line(std::string("__atomic_thread_fence(") + ord + ");");
+                indent_ = 0;
+                out_ += "}\n\n";
+                o.body = out_;
+                out_.clear();
+                o.helpers.swap(helpers_);
+                uses_ = nullptr;
+                return o;
+            }
+            if (h == 6) {
+                if (f->result_type->kind != TypeKind::unit) {
+                    line(ctype(f->result_type) + " cx_u; return cx_u;");
+                }
+                indent_ = 0;
+                out_ += "}\n\n";
+                o.body = out_;
+                out_.clear();
+                o.helpers.swap(helpers_);
+                uses_ = nullptr;
+                return o;
+            }
+        }
         stmts(f->body, /*value=*/false);
         for (const Local* l : pointed) par_pointers_.erase(l);
         write_back();
@@ -5312,7 +5365,7 @@ $dropall    m->len = 0;
         };
         switch (t->kind) {
             case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune:
-            case TypeKind::float_: case TypeKind::pointer: case TypeKind::fn_:
+            case TypeKind::float_: case TypeKind::simd: case TypeKind::pointer: case TypeKind::fn_:
                 paths.push_back(at);
                 return true;
             case TypeKind::enum_:
@@ -5433,6 +5486,34 @@ $dropall    m->len = 0;
         if (!g->module || text(g->name) != "black_box") return false;
         const Path& m = g->module->name;
         return m.parts.size() == 2 && text(m.parts[0]) == "std" && text(m.parts[1]) == "hint";
+    }
+
+    // 1 = std.hint.likely, 2 = std.hint.unlikely, 3/4/5 = std.memory.fence_{acquire,release,seq_cst}.
+    int hint_builtin(const Item* f) const {
+        const Item* g = f->origin ? f->origin : f;
+        if (!g->module) return 0;
+        const Path& m = g->module->name;
+        if (m.parts.size() != 2 || text(m.parts[0]) != "std") return 0;
+        std::string_view mod = text(m.parts[1]);
+        std::string_view n = text(g->name);
+        if (mod == "hint") {
+            if (n == "likely") return 1;
+            if (n == "unlikely") return 2;
+        } else if (mod == "memory") {
+            if (n == "fence_acquire") return 3;
+            if (n == "fence_release") return 4;
+            if (n == "fence_seq_cst") return 5;
+            if (n == "uninit") return 6;
+        }
+        return 0;
+    }
+
+    bool is_uninit_call(const Expr* e) const {
+        while (e && (e->kind == ExprKind::block || e->kind == ExprKind::unsafe_block) &&
+               e->block && e->block->stmts.empty() && e->block->tail) {
+            e = e->block->tail;
+        }
+        return e && e->kind == ExprKind::call && e->call == CallKind::fn && e->item && hint_builtin(e->item) == 6;
     }
 
     // A block's statements, and its tail as a statement. With `value`, the tail is left out for
@@ -5721,6 +5802,11 @@ $dropall    m->len = 0;
                     stack_parts_ = {s->value, tmp()};
                     line("cx_String " + stack_parts_.second + "[" + std::to_string(s->value->split_first) + "];");
                 }
+                if (is_uninit_call(s->value)) {
+                    line(ctype(l->type) + " " + local_name(l) + ";");
+                    stack_parts_ = {};
+                    break;
+                }
                 Local* source = s->value->kind == ExprKind::name ? s->value->local : nullptr;
                 bool can_alias = source && s->value->moves && l->owns && !l->stack_parts && !s->value->own_view &&
                                  ctype(l->type) == ctype(source->type) && aliasable_source(source, local_name(source));
@@ -5878,13 +5964,14 @@ $dropall    m->len = 0;
                 return b <= 8 ? 1 : b <= 16 ? 2 : b <= 32 ? 4 : 8;
             }
             case TypeKind::float_: return t->bits <= 32 ? 4 : 8;
+            case TypeKind::simd: return simd_bytes(t);
             case TypeKind::enum_: {
                 std::size_t a = t->repr ? type_align(t->repr, depth + 1) : 1;
                 if (t->has_data && t->item) {
                     for (const VariantDecl& v : t->item->variants) {
                         for (const Type* x : v.types) {
                             a = std::max(a, type_align(x, depth + 1));
-                            if (a >= 8) return 8;
+                            if (a >= 32) return 32;
                         }
                     }
                 }
@@ -5896,7 +5983,7 @@ $dropall    m->len = 0;
                 std::size_t a = 1;
                 for (const Type* x : t->elems) {
                     a = std::max(a, type_align(x, depth + 1));
-                    if (a >= 8) return 8;
+                    if (a >= 32) return 32;
                 }
                 return a;
             }
@@ -5905,7 +5992,7 @@ $dropall    m->len = 0;
                 std::size_t a = 1;
                 for (const FieldDecl& f : t->item->fields) {
                     a = std::max(a, type_align(f.resolved, depth + 1));
-                    if (a >= 8) return 8;
+                    if (a >= 32) return 32;
                 }
                 return a;
             }
@@ -5932,6 +6019,7 @@ $dropall    m->len = 0;
             case TypeKind::bool_: case TypeKind::char_: return 1;
             case TypeKind::rune: return 4;
             case TypeKind::int_: case TypeKind::float_: return t->is_usize ? 8 : (t->bits ? t->bits / 8 : 8);
+            case TypeKind::simd: return simd_bytes(t);
             case TypeKind::pointer: case TypeKind::fn_: case TypeKind::handle: return 8;
             case TypeKind::str: return 16;
             case TypeKind::array: return t->length * approx_bytes(t->elem, depth + 1);
@@ -6383,6 +6471,7 @@ $dropall    m->len = 0;
             Local* l = c.local;
             bool pointer = l->is_view || par_pointers_.count(l);
             bool scalar = l->type->kind == TypeKind::int_ || l->type->kind == TypeKind::float_ ||
+                          l->type->kind == TypeKind::simd ||
                           l->type->kind == TypeKind::bool_ || l->type->kind == TypeKind::char_ || l->type->kind == TypeKind::rune;
             if (scalar && !pointer && !c.written) {
                 caps.push_back({l, true, ctype(l->type)});
@@ -7396,6 +7485,7 @@ $dropall    m->len = 0;
             case TypeKind::tuple: case TypeKind::string: case TypeKind::list: case TypeKind::deque: case TypeKind::map:
             case TypeKind::set: case TypeKind::arena: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
             case TypeKind::library: case TypeKind::dyn: case TypeKind::slot_map: case TypeKind::handle:
+            case TypeKind::simd:
                 return "(" + ctype(t) + "){0}";
             case TypeKind::enum_: return t->has_data ? "(" + ctype(t) + "){0}" : "(" + ctype(t) + ")0";
             default: return "(" + ctype(t) + ")0";
@@ -7958,8 +8048,25 @@ $dropall    m->len = 0;
             // not run for its length, so it's checked when it runs (CLX-323).
             index = "cx_index(" + expr(e->rhs) + ", " + std::to_string(at->length) + "u, " + location(e->rhs->span) + ")";
         }
+        if (at->kind == TypeKind::simd) {
+            if (!decls.empty()) return "({ " + decls + base + "[" + index + "]; })";
+            return base + "[" + index + "]";
+        }
         if (!decls.empty()) return "({ " + decls + base + ".v[" + index + "]; })";
         return base + ".v[" + index + "]";
+    }
+
+    static std::string simd_unsigned_c(const Type* t) {
+        return "cx_u" + std::to_string(t->bits) + "x" + std::to_string(t->length);
+    }
+
+    static std::string simd_signed_c(const Type* t) {
+        return "cx_i" + std::to_string(t->bits) + "x" + std::to_string(t->length);
+    }
+
+    static std::string simd_all_mask(const Type* t) {
+        if (t->length >= 32) return "0xFFFFFFFFu";
+        return std::to_string((1u << t->length) - 1u) + "u";
     }
 
     std::string unary(Expr* e) {
@@ -7967,9 +8074,15 @@ $dropall    m->len = 0;
         std::string x = expr(e->lhs);
         switch (e->op) {
             case Op::neg:
-                if (is_float(t)) return "(-" + x + ")";
+                if (is_float(t) || is_simd_float(t)) return "(-" + x + ")";
+                if (is_simd_int(t)) {
+                    std::string uc = simd_unsigned_c(t);
+                    return "((" + ctype(t) + ")((" + uc + ")(0) - (" + uc + ")" + x + "))";
+                }
                 return "((" + ctype(t) + ")(0u - (" + wide_unsigned(t) + ")" + x + "))";
-            case Op::bit_not: return "((" + ctype(t) + ")~(" + wide_unsigned(t) + ")" + x + ")";
+            case Op::bit_not:
+                if (is_simd_int(t)) return "(~" + x + ")";
+                return "((" + ctype(t) + ")~(" + wide_unsigned(t) + ")" + x + ")";
             case Op::log_not: return "(!" + x + ")";
             default: return x;
         }
@@ -8027,6 +8140,10 @@ $dropall    m->len = 0;
             case TypeKind::deque: case TypeKind::map: case TypeKind::set: case TypeKind::slot_map:
                 return glue_equal();
             case TypeKind::handle: return "(cx_handle_key(" + a + ") == cx_handle_key(" + b + "))";
+            case TypeKind::simd: {
+                std::string m = "cx_simd_movemask_i" + std::to_string(t->bits) + "x" + std::to_string(t->length);
+                return "(" + m + "((" + a + ") == (" + b + ")) == " + simd_all_mask(t) + ")";
+            }
             default: return "(" + a + " == " + b + ")";
         }
     }
@@ -8035,6 +8152,42 @@ $dropall    m->len = 0;
     std::string operate(Op op, Type* lt, Type* rt, const std::string& a, const std::string& b, const Expr* rhs,
                         Span span) {
         std::string c = ctype(lt);
+        if (is_simd(lt)) {
+            if (op == Op::eq) return equal(lt, a, b);
+            if (op == Op::ne) return "(!" + equal(lt, a, b) + ")";
+            if (is_simd_float(lt)) {
+                switch (op) {
+                    case Op::add: return "(" + a + " + " + b + ")";
+                    case Op::sub: return "(" + a + " - " + b + ")";
+                    case Op::mul: return "(" + a + " * " + b + ")";
+                    case Op::div: return "(" + a + " / " + b + ")";
+                    default: return "(" + c + "){0}";
+                }
+            }
+            std::string uc = simd_unsigned_c(lt);
+            switch (op) {
+                case Op::add: return "((" + c + ")((" + uc + ")" + a + " + (" + uc + ")" + b + "))";
+                case Op::sub: return "((" + c + ")((" + uc + ")" + a + " - (" + uc + ")" + b + "))";
+                case Op::mul: return "((" + c + ")((" + uc + ")" + a + " * (" + uc + ")" + b + "))";
+                case Op::bit_and: return "(" + a + " & " + b + ")";
+                case Op::bit_or: return "(" + a + " | " + b + ")";
+                case Op::bit_xor: return "(" + a + " ^ " + b + ")";
+                case Op::shl:
+                case Op::shr:
+                case Op::ushr: {
+                    std::string mask = std::to_string(lt->bits - 1) + "u";
+                    std::string shift = is_simd_int(rt)
+                        ? "((" + uc + ")" + b + " & (" + uc + ")(" + mask + "))"
+                        : rhs->has_bits
+                            ? "(" + uc + ")(" + std::to_string(rhs->const_bits) + "u)"
+                            : "(" + uc + ")((cx_u32)" + b + " & " + mask + ")";
+                    if (op == Op::shl) return "((" + c + ")((" + uc + ")" + a + " << " + shift + "))";
+                    if (op == Op::shr && lt->is_signed) return "(" + a + " >> (" + c + ")" + shift + ")";
+                    return "((" + c + ")((" + uc + ")" + a + " >> " + shift + "))";
+                }
+                default: return "(" + c + "){0}";
+            }
+        }
         switch (op) {
             case Op::eq: return "(" + a + " == " + b + ")";
             case Op::ne: return "(" + a + " != " + b + ")";
@@ -8191,6 +8344,18 @@ $dropall    m->len = 0;
         std::vector<std::string> v = sequence(ops, decls);
         std::vector<std::string> by_param(f->params.size());
         for (std::size_t i = 0; i < v.size(); i++) by_param[param_of[i]] = v[i];
+        if (int h = hint_builtin(f)) {
+            if (h == 1 || h == 2) return wrap(decls, "(cx_bool)__builtin_expect((" + by_param[0] + "), " + (h == 1 ? "1" : "0") + ")");
+            if (h == 3 || h == 4 || h == 5) {
+                const char* ord = h == 3 ? "__ATOMIC_ACQUIRE" : h == 4 ? "__ATOMIC_RELEASE" : "__ATOMIC_SEQ_CST";
+                return wrap(decls, std::string("({ __atomic_thread_fence(") + ord + "); (void)0; })");
+            }
+            if (h == 6) {
+                if (f->result_type->kind == TypeKind::unit) return wrap(decls, "(void)0");
+                std::string u = tmp();
+                return wrap(decls, "({ " + ctype(f->result_type) + " " + u + "; " + u + "; })");
+            }
+        }
         if (uses_) uses_->add_fn(f);
         std::string s = std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < by_param.size(); i++) {
@@ -9218,8 +9383,9 @@ $dropall    m->len = 0;
         if (e->elems.empty()) return "((" + l + "){0})";
         if (t->shared) {
             std::string b = tmp(), p = tmp();
-            return "({ char* " + b + " = (char*)cx_alloc(" + SHARED_HEAD + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
-                   "* " + p + " = (" + el + "*)(" + b + " + " + SHARED_HEAD + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
+            std::string sh = shared_head(t->elem);
+            return "({ char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
+                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
                    l + "){ " + p + ", 1, 1 }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
@@ -9630,9 +9796,199 @@ $dropall    m->len = 0;
         }
     }
 
+    std::string simd_builtin(Expr* e) {
+        auto arg = [&](std::size_t i, Type* want) { return value(e->args[i].value, want); };
+        Type* rt = e->type;
+        switch (e->bmethod) {
+            case BMethod::simd_zero:
+                return "((" + ctype(rt) + "){0})";
+            case BMethod::simd_splat:
+                return "((" + ctype(rt) + ")(" + arg(0, rt->elem) + "))";
+            case BMethod::simd_new: {
+                std::string s = "((" + ctype(rt) + "){";
+                for (std::size_t i = 0; i < e->args.size(); i++) {
+                    if (i) s += ", ";
+                    s += arg(i, rt->elem);
+                }
+                return s + "})";
+            }
+            case BMethod::simd_from_halves: {
+                std::string lo = tmp(), hi = tmp(), hc = ctype(e->args[0].value->type);
+                std::string s = "({ " + hc + " " + lo + " = " + arg(0, e->args[0].value->type) + "; " + hc + " " + hi +
+                                " = " + arg(1, e->args[1].value->type) + "; __builtin_shufflevector(" + lo + ", " + hi;
+                for (std::uint64_t i = 0; i < rt->length; i++) s += ", " + std::to_string(i);
+                return s + "); })";
+            }
+            case BMethod::simd_load:
+                return "cx_simd_load_" + std::string(rt->name) + "(" + arg(0, e->args[0].value->type) + ")";
+            case BMethod::simd_load_array: {
+                std::string a = tmp(), at = ctype(e->args[0].value->type);
+                return "({ " + at + " " + a + " = " + arg(0, e->args[0].value->type) + "; cx_simd_load_" +
+                       std::string(rt->name) + "(" + a + ".v); })";
+            }
+            case BMethod::simd_from_bits: {
+                std::string s = tmp(), d = tmp();
+                return "({ " + ctype(e->args[0].value->type) + " " + s + " = " + arg(0, e->args[0].value->type) + "; " +
+                       ctype(rt) + " " + d + "; __builtin_memcpy(&" + d + ", &" + s + ", sizeof(" + d + ")); " + d + "; })";
+            }
+            case BMethod::simd_load_u8:
+                return "cx_simd_load_u8_" + std::string(rt->name) + "(" + arg(0, e->args[0].value->type) + ")";
+            case BMethod::simd_from_u64_bytes:
+                return "cx_simd_from_u64_bytes_i32x8(" + arg(0, e->args[0].value->type) + ")";
+            case BMethod::simd_from_u32_bytes:
+                return "cx_simd_from_u32_bytes_i32x4(" + arg(0, e->args[0].value->type) + ")";
+            case BMethod::simd_shuffle: {
+                std::string a = tmp(), b = tmp(), vc = ctype(rt);
+                std::string s = "({ " + vc + " " + a + " = " + arg(0, rt) + "; " + vc + " " + b + " = " + arg(1, rt) +
+                                "; __builtin_shufflevector(" + a + ", " + b;
+                for (std::size_t i = 2; i < e->args.size(); i++) {
+                    s += ", " + std::to_string(static_cast<std::int64_t>(e->args[i].value->const_bits));
+                }
+                return s + "); })";
+            }
+            default: break;
+        }
+        Expr* recv = e->callee->lhs;
+        Type* t = recv->type;
+        std::string vc = ctype(t);
+        std::string r = tmp();
+        switch (e->bmethod) {
+            case BMethod::simd_store:
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_simd_store_" + std::string(t->name) + "(" +
+                       arg(0, e->args[0].value->type) + ", " + r + "); })";
+            case BMethod::simd_to_array: {
+                std::string a = tmp(), at = ctype(rt);
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + at + " " + a + "; cx_simd_store_" +
+                       std::string(t->name) + "(" + a + ".v, " + r + "); " + a + "; })";
+            }
+            case BMethod::simd_lo:
+            case BMethod::simd_hi: {
+                std::uint64_t off = e->bmethod == BMethod::simd_hi ? rt->length : 0;
+                std::string s = "({ " + vc + " " + r + " = " + value(recv, t) + "; __builtin_shufflevector(" + r + ", " + r;
+                for (std::uint64_t i = 0; i < rt->length; i++) s += ", " + std::to_string(off + i);
+                return s + "); })";
+            }
+            case BMethod::simd_with: {
+                std::string idx = tmp(), val = tmp();
+                std::string ix = e->args[0].value->has_bits && e->args[0].value->const_bits < t->length
+                    ? std::to_string(e->args[0].value->const_bits)
+                    : "cx_index(" + idx + ", " + std::to_string(t->length) + "u, " + location(e->args[0].value->span) + ")";
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_usize " + idx + " = " +
+                       arg(0, e->args[0].value->type) + "; " + ctype(t->elem) + " " + val + " = " + arg(1, t->elem) +
+                       "; " + r + "[" + ix + "] = " + val + "; " + r + "; })";
+            }
+            case BMethod::simd_abs:
+                if (is_simd_float(t)) return "__builtin_elementwise_abs(" + value(recv, t) + ")";
+                {
+                    std::string uc = simd_unsigned_c(t);
+                    return "({ " + vc + " " + r + " = " + value(recv, t) + "; (" + r + " < (" + vc + ")(0)) ? ((" + vc +
+                           ")((" + uc + ")(0) - (" + uc + ")" + r + ")) : " + r + "; })";
+                }
+            case BMethod::simd_sqrt: return "__builtin_elementwise_sqrt(" + value(recv, t) + ")";
+            case BMethod::simd_floor: return "__builtin_elementwise_floor(" + value(recv, t) + ")";
+            case BMethod::simd_ceil: return "__builtin_elementwise_ceil(" + value(recv, t) + ")";
+            case BMethod::simd_rint: return "__builtin_elementwise_rint(" + value(recv, t) + ")";
+            case BMethod::simd_mul_add: {
+                std::string a = tmp(), b = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + a + " = " + arg(0, t) + "; " +
+                       vc + " " + b + " = " + arg(1, t) + "; __builtin_elementwise_fma(" + r + ", " + a + ", " + b + "); })";
+            }
+            case BMethod::simd_min: {
+                std::string b = tmp();
+                const char* fn = is_simd_float(t) ? "__builtin_elementwise_minimum" : "__builtin_elementwise_min";
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
+                       fn + "(" + r + ", " + b + "); })";
+            }
+            case BMethod::simd_max: {
+                std::string b = tmp();
+                const char* fn = is_simd_float(t) ? "__builtin_elementwise_maximum" : "__builtin_elementwise_max";
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
+                       fn + "(" + r + ", " + b + "); })";
+            }
+            case BMethod::simd_fast_min: {
+                std::string b = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
+                       "; (" + r + " < " + b + ") ? " + r + " : " + b + "; })";
+            }
+            case BMethod::simd_fast_max: {
+                std::string b = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
+                       "; (" + r + " > " + b + ") ? " + r + " : " + b + "; })";
+            }
+            case BMethod::simd_clamp: {
+                std::string lo = tmp(), hi = tmp();
+                const char* fn_min = is_simd_float(t) ? "__builtin_elementwise_minimum" : "__builtin_elementwise_min";
+                const char* fn_max = is_simd_float(t) ? "__builtin_elementwise_maximum" : "__builtin_elementwise_max";
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + lo + " = " + arg(0, t) + "; " +
+                       vc + " " + hi + " = " + arg(1, t) + "; " + fn_min + "(" + fn_max + "(" + r + ", " + lo + "), " + hi + "); })";
+            }
+            case BMethod::simd_eq: case BMethod::simd_ne:
+            case BMethod::simd_lt: case BMethod::simd_le:
+            case BMethod::simd_gt: case BMethod::simd_ge: {
+                const char* op = e->bmethod == BMethod::simd_eq ? " == " : e->bmethod == BMethod::simd_ne ? " != "
+                               : e->bmethod == BMethod::simd_lt ? " < "  : e->bmethod == BMethod::simd_le ? " <= "
+                               : e->bmethod == BMethod::simd_gt ? " > "  : " >= ";
+                std::string b = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
+                       "; (" + ctype(rt) + ")(" + r + op + b + "); })";
+            }
+            case BMethod::simd_select: {
+                std::string a = tmp(), b = tmp(), mc = simd_signed_c(t), tc = ctype(rt);
+                return "({ " + mc + " " + r + " = (" + mc + ")" + value(recv, t) + "; " + tc + " " + a + " = " +
+                       arg(0, rt) + "; " + tc + " " + b + " = " + arg(1, rt) + "; (" + r + " < (" + mc + ")(0)) ? " + a + " : " + b + "; })";
+            }
+            case BMethod::simd_movemask:
+                return "cx_simd_movemask_" + std::string(t->name) + "(" + value(recv, t) + ")";
+            case BMethod::simd_any:
+                return "(cx_simd_movemask_" + std::string(t->name) + "(" + value(recv, t) + ") != 0u)";
+            case BMethod::simd_all:
+                return "(cx_simd_movemask_" + std::string(t->name) + "(" + value(recv, t) + ") == " + simd_all_mask(t) + ")";
+            case BMethod::simd_permute: {
+                std::string idx = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_i32x8 " + idx + " = " + arg(0, e->args[0].value->type) +
+                       "; cx_simd_permute_" + std::string(t->name) + "(" + r + ", " + idx + "); })";
+            }
+            case BMethod::simd_madd: {
+                std::string b = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
+                       "; cx_simd_madd_" + std::string(t->name) + "(" + r + ", " + b + "); })";
+            }
+            case BMethod::simd_reduce_add:
+            case BMethod::simd_reduce_min:
+            case BMethod::simd_reduce_max: {
+                std::string acc = tmp(), i = tmp(), ec = ctype(t->elem);
+                std::string step;
+                if (e->bmethod == BMethod::simd_reduce_add) {
+                    if (is_simd_float(t)) step = acc + " = " + acc + " + " + r + "[" + i + "];";
+                    else step = acc + " = (" + ec + ")((" + wide_unsigned(t->elem) + ")" + acc + " + (" + wide_unsigned(t->elem) + ")" + r + "[" + i + "]);";
+                } else {
+                    std::string fn = std::string(e->bmethod == BMethod::simd_reduce_min ? "cx_min_" : "cx_max_") + helper(t->elem);
+                    step = acc + " = " + fn + "(" + acc + ", " + r + "[" + i + "]);";
+                }
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + ec + " " + acc + " = " + r + "[0]; for (cx_usize " +
+                       i + " = 1; " + i + " < " + std::to_string(t->length) + "u; " + i + "++) { " + step + " } " + acc + "; })";
+            }
+            case BMethod::simd_to_bits:
+            case BMethod::simd_bitcast: {
+                std::string d = tmp();
+                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + ctype(rt) + " " + d +
+                       "; __builtin_memcpy(&" + d + ", &" + r + ", sizeof(" + d + ")); " + d + "; })";
+            }
+            case BMethod::simd_to_f32x4:
+            case BMethod::simd_to_f64x4:
+            case BMethod::simd_to_f32x8:
+            case BMethod::simd_to_f64x2:
+            case BMethod::simd_trunc_i32x4:
+            case BMethod::simd_trunc_i32x8:
+                return "__builtin_convertvector(" + value(recv, t) + ", " + ctype(rt) + ")";
+            default: return "0";
+        }
+    }
+
     // The methods of `String` and `List`, and `x.copy()`. Each finds the value it's called on,
     // then works out its arguments in order.
     std::string builtin_method(Expr* e) {
+        if (e->bmethod >= BMethod::simd_splat && e->bmethod <= BMethod::simd_trunc_i32x8) return simd_builtin(e);
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
         auto arg = [&](std::size_t i, Type* want) { return value(e->args[i].value, want); };
@@ -9731,10 +10087,58 @@ $dropall    m->len = 0;
                     return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
                            "; *" + p + " = " + v + "; })";
                 }
+                case BMethod::ptr_read_at: {
+                    std::string i = tmp();
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + i + " = " + arg(0, e->args[0].value->type) +
+                           "; " + p + "[" + i + "]; })";
+                }
+                case BMethod::ptr_write_at: {
+                    std::string i = tmp(), v = tmp();
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + i + " = " + arg(0, e->args[0].value->type) +
+                           "; " + ctype(t->elem) + " " + v + " = " + arg(1, t->elem) + "; " + p + "[" + i + "] = " + v + "; })";
+                }
                 case BMethod::ptr_add: {
                     std::string n = tmp();
                     return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + n + " = " + arg(0, e->args[0].value->type) +
                            "; " + p + " + " + n + "; })";
+                }
+                case BMethod::ptr_copy_from:
+                case BMethod::ptr_copy_overlapping: {
+                    std::string s = tmp(), n = tmp();
+                    const char* fn = e->bmethod == BMethod::ptr_copy_from ? "__builtin_memcpy" : "__builtin_memmove";
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; const " + ctype(t->elem) + "* " + s + " = " +
+                           arg(0, e->args[0].value->type) + "; cx_usize " + n + " = " + arg(1, e->args[1].value->type) +
+                           "; if (" + n + ") " + fn + "(" + p + ", " + s + ", " + n + " * sizeof(" + ctype(t->elem) + ")); })";
+                }
+                case BMethod::ptr_zero: {
+                    std::string n = tmp();
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + n + " = " + arg(0, e->args[0].value->type) +
+                           "; if (" + n + ") __builtin_memset(" + p + ", 0, " + n + " * sizeof(" + ctype(t->elem) + ")); })";
+                }
+                case BMethod::ptr_atomic_load_relaxed:
+                    return "__atomic_load_n(" + expr(recv) + ", __ATOMIC_RELAXED)";
+                case BMethod::ptr_atomic_load_acquire:
+                    return "__atomic_load_n(" + expr(recv) + ", __ATOMIC_ACQUIRE)";
+                case BMethod::ptr_atomic_store_relaxed:
+                case BMethod::ptr_atomic_store_release: {
+                    std::string v = tmp();
+                    const char* ord = e->bmethod == BMethod::ptr_atomic_store_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_RELEASE";
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
+                           "; __atomic_store_n(" + p + ", " + v + ", " + ord + "); })";
+                }
+                case BMethod::ptr_atomic_cas_acq_rel: {
+                    std::string ex = tmp(), des = tmp();
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + ex + " = " + arg(0, t->elem) +
+                           "; " + ctype(t->elem) + " " + des + " = " + arg(1, t->elem) +
+                           "; (cx_bool)__atomic_compare_exchange_n(" + p + ", &" + ex + ", " + des +
+                           ", 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); })";
+                }
+                case BMethod::ptr_atomic_fetch_add_relaxed:
+                case BMethod::ptr_atomic_fetch_add_acq_rel: {
+                    std::string v = tmp();
+                    const char* ord = e->bmethod == BMethod::ptr_atomic_fetch_add_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_ACQ_REL";
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
+                           "; __atomic_fetch_add(" + p + ", " + v + ", " + ord + "); })";
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.

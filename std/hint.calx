@@ -11,3 +11,15 @@ module std.hint
 pub fn black_box<T>(x: own T) -> T {
     return x
 }
+
+/// Hints that `cond` is usually true, without changing its value.
+@inline
+pub fn likely(cond: bool) -> bool {
+    return cond
+}
+
+/// Hints that `cond` is usually false, without changing its value.
+@inline
+pub fn unlikely(cond: bool) -> bool {
+    return cond
+}

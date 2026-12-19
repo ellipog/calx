@@ -66,7 +66,8 @@ What's built, one page per feature:
 37. [Static libraries](reference/embedding.md): `calx build --staticlib`, the C header, `calx_init` and `calx_shutdown`, `@on_load` functions that run as the library loads, panics the host hears of, and linking Calx into a C, C++, Rust or Swift program on each platform, an iPhone too, with `--xcframework`
 38. [Attributes](reference/attributes.md): attributes a library defines as Calx functions the compiler runs, their arguments, attributes on fields, the code they generate, the cache, and `calx expand`
 39. [Parallel loops](reference/parallel.md): `parallel for` over a range or a list's elements, the capture check, and the same result with any number of threads
-40. [Strictness](reference/strictness.md): the rules that make the checker stricter than Rust's
+40. [SIMD vectors](reference/simd.md): fixed-width 128-bit and 256-bit SIMD vector types, arithmetic, masks, shuffles, loads and stores, and bit-exact floats across x86-64, Arm64 and wasm32
+41. [Strictness](reference/strictness.md): the rules that make the checker stricter than Rust's
 
 ### Standard library
 
@@ -79,7 +80,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 5. [std.env](std/env.md): the command-line arguments, the environment variables, the system the program runs on, and the user it runs as
 6. [std.pool](std/pool.md): the threads `parallel for` runs on
 7. [std.net](std/net.md): TCP connections and UDP sockets driven by events, on IOCP, epoll and kqueue, with multicast, IP addresses and the machine's interfaces
-8. [std.hint](std/hint.md): `black_box`, which hides a value from the optimizer, for benchmarks
+8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches
 9. [std.text.mutf8](std/text-mutf8.md): Java's Modified UTF-8, as `DataOutputStream.writeUTF` writes it
 10. [std.mail](std/mail.md): messages between actors, delivered at the barrier in order of sender, then of sending
 11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC, PBKDF2 and HKDF with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
@@ -97,7 +98,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 23. [std.palette](std/palette.md): Minecraft's paletted containers, a chunk section's block states and biomes, grown, sent, saved and loaded as Java Edition 26.3 does them
 24. [std.zip](std/zip.md): zip archives read and written in memory, with Zip64, file modes, and extracting that no path can climb out of
 25. [std.tar](std/tar.md): tar archives, plain, gzipped, bzip2'd, xz'd or zstd'd, read and written in memory, or an entry at a time to and from files, sockets and zstd streams: ustar, GNU long names and pax headers, links and modes
-26. [std.memory](std/memory.md): giving the system back the memory freed values held, for a program that's gone quiet after a busy while, and `Global`, one value of a type for the whole process, which C's callbacks reach
+26. [std.memory](std/memory.md): giving the system back the memory freed values held with `trim`, atomic memory fences, `uninit` stack scratch values, and `Global`, one value of a type for the whole process, which C's callbacks reach
 27. [std.path](std/path.md): paths as text, joined, taken apart, normalized and matched against globs such as `src/**/*.calx`, with Windows drives and shares
 28. [std.json](std/json.md): JSON parsed into a tree with the line and column of any mistake, read by JSON Pointers, written compact or indented with keys in order or sorted, exact 64-bit integers, and `@json`, which reads and writes a struct from its fields' types
 29. [std.regex](std/regex.md): regular expressions in Rust's syntax, found, counted, captured, replaced and split in time linear in the text, with Unicode classes and case folding; and Python's `re` as it is, with `Regex.python`

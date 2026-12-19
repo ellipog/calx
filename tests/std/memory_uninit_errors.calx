@@ -1,0 +1,6 @@
+import std.memory.{uninit}
+
+fn main() {
+    let _x: [i32; 4] = uninit()    // error: `uninit` is an `unsafe` function, so calling it needs `unsafe`
+    let _s: String = unsafe { uninit() }    // error: `String` isn't `Copy`, which `uninit` needs for `T`
+}

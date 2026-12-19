@@ -1,0 +1,30 @@
+import std.memory.{fence_acquire, fence_release, fence_seq_cst}
+
+fn main() {
+    var slots: List<u64> = [0u64, 10u64, 20u64, 30u64]
+    var dst: [u64; 4] = [0u64; 4]
+    unsafe {
+        let p = slots.as_mut_ptr()
+        p.atomic_store_relaxed(42u64)
+        p.add(1).atomic_store_release(99u64)
+        fence_release()
+        fence_acquire()
+        let v0 = p.atomic_load_relaxed()
+        let v1 = p.add(1).atomic_load_acquire()
+        let ok1 = p.atomic_cas_acq_rel(42u64, 100u64)
+        let ok2 = p.atomic_cas_acq_rel(42u64, 200u64)
+        let old = p.atomic_fetch_add_acq_rel(5u64)
+        fence_seq_cst()
+        println("{v0} {v1} {ok1} {ok2} {old} {p.read_at(0)}")
+        // out: 42 99 true false 100 105
+
+        let dp = dst.as_mut_ptr()
+        dp.copy_from(p, 4)
+        println("{dp.read_at(0)} {dp.read_at(1)} {dp.read_at(2)} {dp.read_at(3)}")
+        // out: 105 99 20 30
+        dp.zero(2)
+        dp.write_at(1, 7u64)
+        println("{dp.read_at(0)} {dp.read_at(1)} {dp.read_at(2)}")
+        // out: 0 7 20
+    }
+}

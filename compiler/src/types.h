@@ -23,6 +23,7 @@ enum class TypeKind : std::uint8_t {
     char_,     // a UTF-16 code unit, Java's `char`
     rune,      // a Unicode scalar value
     float_,    // f32, f64
+    simd,      // fixed-width SIMD vectors (CLX-710): f32x4, f32x8, f64x2, f64x4, i32x4, i32x8, etc.
     str,       // a read-only view of UTF-8 bytes
     string,    // `String`: UTF-8 bytes it owns
     list,      // `List<T>`: a growable array that owns its elements
@@ -157,6 +158,11 @@ public:
     Type* char_;
     Type* rune;
     Type* f32, *f64;
+    Type* f32x4, *f32x8, *f64x2, *f64x4;
+    Type* i32x4, *i32x8, *u32x4, *u32x8;
+    Type* i64x2, *i64x4, *u64x2, *u64x4;
+    Type* i16x8, *i16x16, *u16x8, *u16x16;
+    Type* i8x16, *i8x32, *u8x16, *u8x32;
     Type* str;
     Type* string;
     Type* arena;
@@ -165,6 +171,10 @@ public:
 
     // The primitive named `name`, or null.
     Type* primitive(std::string_view name) const;
+    Type* simd_of(Type* elem, std::uint64_t lanes) const;
+    Type* simd_mask_of(const Type* t) const;
+    Type* simd_unsigned_of(const Type* t) const;
+    Type* simd_half_of(const Type* t) const;
     Type* make_struct(Item* item, std::string_view name);
     Type* make_enum(Item* item, std::string_view name);
     Type* array_of(Type* elem, std::uint64_t length);
@@ -254,6 +264,7 @@ private:
     Arena& alloc() { return parallel_ ? par_arena_ : arena_; }
     Type* make(TypeKind kind, std::string_view name);
     Type* make_int(std::uint8_t bits, bool is_signed, std::string_view name);
+    Type* make_simd(Type* elem, std::uint64_t lanes, std::string_view name);
     Type* array_of_locked(Type* elem, std::uint64_t length);
     Type* tuple_of_locked(const std::vector<Type*>& elems);
 
@@ -290,6 +301,10 @@ private:
 inline bool is_int(const Type* t) { return t->kind == TypeKind::int_; }
 inline bool is_float(const Type* t) { return t->kind == TypeKind::float_; }
 inline bool is_numeric(const Type* t) { return is_int(t) || is_float(t); }
+inline bool is_simd(const Type* t) { return t->kind == TypeKind::simd; }
+inline bool is_simd_float(const Type* t) { return t->kind == TypeKind::simd && t->elem->kind == TypeKind::float_; }
+inline bool is_simd_int(const Type* t) { return t->kind == TypeKind::simd && t->elem->kind == TypeKind::int_; }
+inline std::size_t simd_bytes(const Type* t) { return static_cast<std::size_t>(t->bits / 8) * static_cast<std::size_t>(t->length); }
 // A type where a value is exactly some range of integers, for conversions: the integers, `char`
 // and `rune`.
 inline bool is_integral(const Type* t) {

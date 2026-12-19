@@ -5,7 +5,7 @@ description: Attributes a library defines as Calx functions the compiler runs - 
 
 # Attributes
 
-An attribute is `@name` or `@name(...)` before a declaration. The compiler knows eleven itself: [`@track_caller`](printing.md#panics-that-name-the-caller), [`@export`](libraries.md#building-a-library), [`@export_c`](unsafe.md#calling-calx-from-c), [`@on_load`](embedding.md#starting-as-the-library-loads), [`@link`](unsafe.md#linking-a-c-library), [`@link_name`](unsafe.md#another-name-or-other-types), [`@target`](command.md#target-specific-functions), [`@import_module`](command.md#webassembly-wasm32), [`@handle`](ownership.md#handles), [`@test`](command.md#testing) and `@attribute`. Any other comes from a library, and is a Calx function that the compiler runs while it compiles (D124). The function reads the declaration it's on and gives back code to add beside it. For example, a network library's `@packet` can write a packet's reader and writer from its fields, and the standard library's [`@json`](../std/json.md#json) writes a struct's JSON reader and writer.
+An attribute is `@name` or `@name(...)` before a declaration. The compiler knows fourteen itself: [`@track_caller`](printing.md#panics-that-name-the-caller), [`@export`](libraries.md#building-a-library), [`@export_c`](unsafe.md#calling-calx-from-c), [`@on_load`](embedding.md#starting-as-the-library-loads), [`@link`](unsafe.md#linking-a-c-library), [`@link_name`](unsafe.md#another-name-or-other-types), [`@target`](command.md#target-specific-functions), [`@import_module`](command.md#webassembly-wasm32), [`@handle`](ownership.md#handles), [`@test`](command.md#testing), `@attribute`, `@inline`, `@noinline`, and `@cold`. Any other comes from a library, and is a Calx function that the compiler runs while it compiles (D124). The function reads the declaration it's on and gives back code to add beside it. For example, a network library's `@packet` can write a packet's reader and writer from its fields, and the standard library's [`@json`](../std/json.md#json) writes a struct's JSON reader and writer.
 
 ```calx
 // file: main.calx
@@ -248,6 +248,39 @@ The answers are kept in the [cache](command.md#environment), under a hash of the
 | The attributes' code, building it from a warm object cache | 0.24 s |
 
 The cache keeps the expansions of the 256 programs used most recently, and deletes the rest.
+
+## Optimization attributes
+
+`@inline`, `@noinline`, and `@cold` can be placed on any function or method to guide release-build code generation (CLX-725):
+
+| Attribute | Meaning |
+| --- | --- |
+| `@inline` | Marks the function `always_inline` in release builds |
+| `@noinline` | Prevents inlining (`noinline`) |
+| `@cold` | Marks the function as rarely executed (`cold`), keeping its code off hot paths |
+
+At most one of `@inline`, `@noinline`, or `@cold` can be placed on a function.
+
+```calx
+@inline
+fn add_one(x: i32) -> i32 {
+    return x + 1
+}
+
+@noinline
+fn double(x: i32) -> i32 {
+    return x * 2
+}
+
+@cold
+fn fallback(x: i32) -> i32 {
+    return x + 100
+}
+
+fn main() {
+    println("{add_one(4)} {double(3)} {fallback(1)}")    // out: 5 6 101
+}
+```
 
 ## calx expand
 

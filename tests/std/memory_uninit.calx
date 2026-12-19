@@ -1,0 +1,22 @@
+import std.memory.{uninit}
+
+struct Pair {
+    a: i32
+    b: f32
+}
+
+fn main() {
+    var buf: [i32; 8] = unsafe { uninit() }
+    for i in 0usize..8usize {
+        buf[i] = i32.wrap(i) * 3 + 1
+    }
+    var sum = 0
+    for i in 0usize..8usize {
+        sum += buf[i]
+    }
+    var pairs: [Pair; 2] = unsafe { uninit() }
+    pairs[0] = Pair { a: 10, b: 1.5f32 }
+    pairs[1] = Pair { a: 20, b: 2.5f32 }
+    println("{sum} {pairs[0].a + pairs[1].a} {pairs[0].b + pairs[1].b}")
+    // out: 92 30 4.0
+}

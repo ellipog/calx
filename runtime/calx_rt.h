@@ -2624,4 +2624,253 @@ CX_INLINE cx_f64 cx_abs_f64(cx_f64 a) { return __builtin_fabs(a); }
 CX_TOTAL_CMP(f32, cx_i32, cx_u32, 0x7fc00000u, 31)
 CX_TOTAL_CMP(f64, cx_i64, cx_u64, 0x7ff8000000000000ull, 63)
 
+/* Explicit portable SIMD vector types (CLX-710). Lowered through clang's ext_vector_type and
+ * built-ins with zero system headers, keeping -ffp-contract=off for bit-exact IEEE-754 floats. */
+typedef cx_f32 cx_f32x4  __attribute__((ext_vector_type(4)));
+typedef cx_f32 cx_f32x8  __attribute__((ext_vector_type(8)));
+typedef cx_f64 cx_f64x2  __attribute__((ext_vector_type(2)));
+typedef cx_f64 cx_f64x4  __attribute__((ext_vector_type(4)));
+typedef cx_i32 cx_i32x4  __attribute__((ext_vector_type(4)));
+typedef cx_i32 cx_i32x8  __attribute__((ext_vector_type(8)));
+typedef cx_u32 cx_u32x4  __attribute__((ext_vector_type(4)));
+typedef cx_u32 cx_u32x8  __attribute__((ext_vector_type(8)));
+typedef cx_i64 cx_i64x2  __attribute__((ext_vector_type(2)));
+typedef cx_i64 cx_i64x4  __attribute__((ext_vector_type(4)));
+typedef cx_u64 cx_u64x2  __attribute__((ext_vector_type(2)));
+typedef cx_u64 cx_u64x4  __attribute__((ext_vector_type(4)));
+typedef cx_i16 cx_i16x8  __attribute__((ext_vector_type(8)));
+typedef cx_i16 cx_i16x16 __attribute__((ext_vector_type(16)));
+typedef cx_u16 cx_u16x8  __attribute__((ext_vector_type(8)));
+typedef cx_u16 cx_u16x16 __attribute__((ext_vector_type(16)));
+typedef cx_i8  cx_i8x16  __attribute__((ext_vector_type(16)));
+typedef cx_i8  cx_i8x32  __attribute__((ext_vector_type(32)));
+typedef cx_u8  cx_u8x16  __attribute__((ext_vector_type(16)));
+typedef cx_u8  cx_u8x32  __attribute__((ext_vector_type(32)));
+
+typedef char cx_v16c __attribute__((vector_size(16)));
+typedef char cx_v32c __attribute__((vector_size(32)));
+
+#define CX_SIMD_MEM(V, E)                                                      \
+    CX_INLINE cx_##V cx_simd_load_##V(const cx_##E* p) {                       \
+        cx_##V r;                                                              \
+        __builtin_memcpy(&r, p, sizeof r);                                     \
+        return r;                                                              \
+    }                                                                          \
+    CX_INLINE void cx_simd_store_##V(cx_##E* p, cx_##V v) {                    \
+        __builtin_memcpy(p, &v, sizeof v);                                     \
+    }
+
+CX_SIMD_MEM(f32x4, f32) CX_SIMD_MEM(f32x8, f32)
+CX_SIMD_MEM(f64x2, f64) CX_SIMD_MEM(f64x4, f64)
+CX_SIMD_MEM(i32x4, i32) CX_SIMD_MEM(i32x8, i32)
+CX_SIMD_MEM(u32x4, u32) CX_SIMD_MEM(u32x8, u32)
+CX_SIMD_MEM(i64x2, i64) CX_SIMD_MEM(i64x4, i64)
+CX_SIMD_MEM(u64x2, u64) CX_SIMD_MEM(u64x4, u64)
+CX_SIMD_MEM(i16x8, i16) CX_SIMD_MEM(i16x16, i16)
+CX_SIMD_MEM(u16x8, u16) CX_SIMD_MEM(u16x16, u16)
+CX_SIMD_MEM(i8x16, i8)  CX_SIMD_MEM(i8x32, i8)
+CX_SIMD_MEM(u8x16, u8)  CX_SIMD_MEM(u8x32, u8)
+
+CX_INLINE cx_u32 cx_simd_movemask_f32x4(cx_f32x4 v) {
+#ifdef __SSE2__
+    return (cx_u32)__builtin_ia32_movmskps(v);
+#else
+    cx_i32x4 b; __builtin_memcpy(&b, &v, 16);
+    cx_u32 m = 0;
+    for (int i = 0; i < 4; i++) m |= ((cx_u32)(b[i] < 0)) << i;
+    return m;
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_f32x8(cx_f32x8 v) {
+#ifdef __AVX__
+    return (cx_u32)__builtin_ia32_movmskps256(v);
+#elif defined(__SSE2__)
+    cx_f32x4 lo = __builtin_shufflevector(v, v, 0, 1, 2, 3);
+    cx_f32x4 hi = __builtin_shufflevector(v, v, 4, 5, 6, 7);
+    return (cx_u32)__builtin_ia32_movmskps(lo) | ((cx_u32)__builtin_ia32_movmskps(hi) << 4);
+#else
+    cx_i32x8 b; __builtin_memcpy(&b, &v, 32);
+    cx_u32 m = 0;
+    for (int i = 0; i < 8; i++) m |= ((cx_u32)(b[i] < 0)) << i;
+    return m;
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_f64x2(cx_f64x2 v) {
+#ifdef __SSE2__
+    return (cx_u32)__builtin_ia32_movmskpd(v);
+#else
+    cx_i64x2 b; __builtin_memcpy(&b, &v, 16);
+    return ((cx_u32)(b[0] < 0)) | (((cx_u32)(b[1] < 0)) << 1);
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_f64x4(cx_f64x4 v) {
+#ifdef __AVX__
+    return (cx_u32)__builtin_ia32_movmskpd256(v);
+#elif defined(__SSE2__)
+    cx_f64x2 lo = __builtin_shufflevector(v, v, 0, 1);
+    cx_f64x2 hi = __builtin_shufflevector(v, v, 2, 3);
+    return (cx_u32)__builtin_ia32_movmskpd(lo) | ((cx_u32)__builtin_ia32_movmskpd(hi) << 2);
+#else
+    cx_i64x4 b; __builtin_memcpy(&b, &v, 32);
+    cx_u32 m = 0;
+    for (int i = 0; i < 4; i++) m |= ((cx_u32)(b[i] < 0)) << i;
+    return m;
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_i32x4(cx_i32x4 v) {
+    cx_f32x4 f; __builtin_memcpy(&f, &v, 16); return cx_simd_movemask_f32x4(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_u32x4(cx_u32x4 v) {
+    cx_f32x4 f; __builtin_memcpy(&f, &v, 16); return cx_simd_movemask_f32x4(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i32x8(cx_i32x8 v) {
+    cx_f32x8 f; __builtin_memcpy(&f, &v, 32); return cx_simd_movemask_f32x8(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_u32x8(cx_u32x8 v) {
+    cx_f32x8 f; __builtin_memcpy(&f, &v, 32); return cx_simd_movemask_f32x8(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i64x2(cx_i64x2 v) {
+    cx_f64x2 f; __builtin_memcpy(&f, &v, 16); return cx_simd_movemask_f64x2(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_u64x2(cx_u64x2 v) {
+    cx_f64x2 f; __builtin_memcpy(&f, &v, 16); return cx_simd_movemask_f64x2(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i64x4(cx_i64x4 v) {
+    cx_f64x4 f; __builtin_memcpy(&f, &v, 32); return cx_simd_movemask_f64x4(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_u64x4(cx_u64x4 v) {
+    cx_f64x4 f; __builtin_memcpy(&f, &v, 32); return cx_simd_movemask_f64x4(f);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i8x16(cx_i8x16 v) {
+#ifdef __SSE2__
+    cx_v16c c; __builtin_memcpy(&c, &v, 16);
+    return (cx_u32)__builtin_ia32_pmovmskb128(c);
+#else
+    cx_u32 m = 0;
+    for (int i = 0; i < 16; i++) m |= ((cx_u32)(v[i] < 0)) << i;
+    return m;
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_u8x16(cx_u8x16 v) {
+    cx_i8x16 s; __builtin_memcpy(&s, &v, 16); return cx_simd_movemask_i8x16(s);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i8x32(cx_i8x32 v) {
+#ifdef __AVX2__
+    cx_v32c c; __builtin_memcpy(&c, &v, 32);
+    return (cx_u32)__builtin_ia32_pmovmskb256(c);
+#elif defined(__SSE2__)
+    cx_i8x16 lo = __builtin_shufflevector(v, v, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+    cx_i8x16 hi = __builtin_shufflevector(v, v, 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31);
+    return cx_simd_movemask_i8x16(lo) | (cx_simd_movemask_i8x16(hi) << 16);
+#else
+    cx_u32 m = 0;
+    for (int i = 0; i < 32; i++) m |= ((cx_u32)(v[i] < 0)) << i;
+    return m;
+#endif
+}
+CX_INLINE cx_u32 cx_simd_movemask_u8x32(cx_u8x32 v) {
+    cx_i8x32 s; __builtin_memcpy(&s, &v, 32); return cx_simd_movemask_i8x32(s);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i16x8(cx_i16x8 v) {
+    cx_u32 m = 0;
+    for (int i = 0; i < 8; i++) m |= ((cx_u32)(v[i] < 0)) << i;
+    return m;
+}
+CX_INLINE cx_u32 cx_simd_movemask_u16x8(cx_u16x8 v) {
+    cx_i16x8 s; __builtin_memcpy(&s, &v, 16); return cx_simd_movemask_i16x8(s);
+}
+CX_INLINE cx_u32 cx_simd_movemask_i16x16(cx_i16x16 v) {
+    cx_u32 m = 0;
+    for (int i = 0; i < 16; i++) m |= ((cx_u32)(v[i] < 0)) << i;
+    return m;
+}
+CX_INLINE cx_u32 cx_simd_movemask_u16x16(cx_u16x16 v) {
+    cx_i16x16 s; __builtin_memcpy(&s, &v, 32); return cx_simd_movemask_i16x16(s);
+}
+
+CX_INLINE cx_i32x4 cx_simd_madd_i16x8(cx_i16x8 a, cx_i16x8 b) {
+#ifdef __SSE2__
+    return __builtin_ia32_pmaddwd128(a, b);
+#else
+    cx_i32x4 r;
+    for (int i = 0; i < 4; i++) r[i] = (cx_i32)a[2 * i] * (cx_i32)b[2 * i] + (cx_i32)a[2 * i + 1] * (cx_i32)b[2 * i + 1];
+    return r;
+#endif
+}
+CX_INLINE cx_i32x8 cx_simd_madd_i16x16(cx_i16x16 a, cx_i16x16 b) {
+#ifdef __AVX2__
+    return __builtin_ia32_pmaddwd256(a, b);
+#elif defined(__SSE2__)
+    cx_i16x8 a0 = __builtin_shufflevector(a, a, 0,1,2,3,4,5,6,7);
+    cx_i16x8 a1 = __builtin_shufflevector(a, a, 8,9,10,11,12,13,14,15);
+    cx_i16x8 b0 = __builtin_shufflevector(b, b, 0,1,2,3,4,5,6,7);
+    cx_i16x8 b1 = __builtin_shufflevector(b, b, 8,9,10,11,12,13,14,15);
+    cx_i32x4 r0 = __builtin_ia32_pmaddwd128(a0, b0);
+    cx_i32x4 r1 = __builtin_ia32_pmaddwd128(a1, b1);
+    return __builtin_shufflevector(r0, r1, 0,1,2,3,4,5,6,7);
+#else
+    cx_i32x8 r;
+    for (int i = 0; i < 8; i++) r[i] = (cx_i32)a[2 * i] * (cx_i32)b[2 * i] + (cx_i32)a[2 * i + 1] * (cx_i32)b[2 * i + 1];
+    return r;
+#endif
+}
+
+CX_INLINE cx_f32x8 cx_simd_permute_f32x8(cx_f32x8 a, cx_i32x8 idx) {
+#ifdef __AVX2__
+    return __builtin_ia32_permvarsf256(a, idx);
+#else
+    cx_f32x8 r;
+    for (int i = 0; i < 8; i++) r[i] = a[idx[i] & 7];
+    return r;
+#endif
+}
+CX_INLINE cx_i32x8 cx_simd_permute_i32x8(cx_i32x8 a, cx_i32x8 idx) {
+    cx_f32x8 f; __builtin_memcpy(&f, &a, 32);
+    f = cx_simd_permute_f32x8(f, idx);
+    cx_i32x8 r; __builtin_memcpy(&r, &f, 32);
+    return r;
+}
+CX_INLINE cx_u32x8 cx_simd_permute_u32x8(cx_u32x8 a, cx_i32x8 idx) {
+    cx_f32x8 f; __builtin_memcpy(&f, &a, 32);
+    f = cx_simd_permute_f32x8(f, idx);
+    cx_u32x8 r; __builtin_memcpy(&r, &f, 32);
+    return r;
+}
+
+CX_INLINE cx_i32x8 cx_simd_load_u8_i32x8(const cx_u8* p) {
+    typedef cx_u8 cx_u8x8 __attribute__((ext_vector_type(8)));
+    cx_u8x8 v;
+    __builtin_memcpy(&v, p, 8);
+    return __builtin_convertvector(v, cx_i32x8);
+}
+CX_INLINE cx_i32x4 cx_simd_load_u8_i32x4(const cx_u8* p) {
+    typedef cx_u8 cx_u8x4 __attribute__((ext_vector_type(4)));
+    cx_u8x4 v;
+    __builtin_memcpy(&v, p, 4);
+    return __builtin_convertvector(v, cx_i32x4);
+}
+CX_INLINE cx_i32x8 cx_simd_from_u64_bytes_i32x8(cx_u64 bits) {
+    typedef cx_u8 cx_u8x8 __attribute__((ext_vector_type(8)));
+    cx_u8x8 v;
+    __builtin_memcpy(&v, &bits, 8);
+    return __builtin_convertvector(v, cx_i32x8);
+}
+CX_INLINE cx_i32x4 cx_simd_from_u32_bytes_i32x4(cx_u32 bits) {
+    typedef cx_u8 cx_u8x4 __attribute__((ext_vector_type(4)));
+    cx_u8x4 v;
+    __builtin_memcpy(&v, &bits, 4);
+    return __builtin_convertvector(v, cx_i32x4);
+}
+CX_INLINE cx_i16x16 cx_simd_load_u8_i16x16(const cx_u8* p) {
+    cx_u8x16 v;
+    __builtin_memcpy(&v, p, 16);
+    return __builtin_convertvector(v, cx_i16x16);
+}
+CX_INLINE cx_i16x8 cx_simd_load_u8_i16x8(const cx_u8* p) {
+    typedef cx_u8 cx_u8x8 __attribute__((ext_vector_type(8)));
+    cx_u8x8 v;
+    __builtin_memcpy(&v, p, 8);
+    return __builtin_convertvector(v, cx_i16x8);
+}
+
 #endif

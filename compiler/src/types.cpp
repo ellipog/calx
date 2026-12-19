@@ -27,12 +27,35 @@ Types::Types(Arena& arena) : arena_(arena) {
     f32->bits = 32;
     f64 = make(TypeKind::float_, "f64");
     f64->bits = 64;
+    f32x4 = make_simd(f32, 4, "f32x4");
+    f32x8 = make_simd(f32, 8, "f32x8");
+    f64x2 = make_simd(f64, 2, "f64x2");
+    f64x4 = make_simd(f64, 4, "f64x4");
+    i32x4 = make_simd(i32, 4, "i32x4");
+    i32x8 = make_simd(i32, 8, "i32x8");
+    u32x4 = make_simd(u32, 4, "u32x4");
+    u32x8 = make_simd(u32, 8, "u32x8");
+    i64x2 = make_simd(i64, 2, "i64x2");
+    i64x4 = make_simd(i64, 4, "i64x4");
+    u64x2 = make_simd(u64, 2, "u64x2");
+    u64x4 = make_simd(u64, 4, "u64x4");
+    i16x8 = make_simd(i16, 8, "i16x8");
+    i16x16 = make_simd(i16, 16, "i16x16");
+    u16x8 = make_simd(u16, 8, "u16x8");
+    u16x16 = make_simd(u16, 16, "u16x16");
+    i8x16 = make_simd(i8, 16, "i8x16");
+    i8x32 = make_simd(i8, 32, "i8x32");
+    u8x16 = make_simd(u8, 16, "u8x16");
+    u8x32 = make_simd(u8, 32, "u8x32");
     str = make(TypeKind::str, "str");
     string = make(TypeKind::string, "String");
     this->arena = make(TypeKind::arena, "Arena");
     thread = make(TypeKind::thread, "Thread");
     library = make(TypeKind::library, "Library");
-    for (Type* t : {bool_, i8, i16, i32, i64, u8, u16, u32, u64, usize, char_, rune, f32, f64, str, string}) {
+    for (Type* t : {bool_, i8, i16, i32, i64, u8, u16, u32, u64, usize, char_, rune, f32, f64,
+                    f32x4, f32x8, f64x2, f64x4, i32x4, i32x8, u32x4, u32x8,
+                    i64x2, i64x4, u64x2, u64x4, i16x8, i16x16, u16x8, u16x16,
+                    i8x16, i8x32, u8x16, u8x32, str, string}) {
         primitives_.push_back({t->name, t});
     }
 }
@@ -55,6 +78,39 @@ Type* Types::make_int(std::uint8_t bits, bool is_signed, std::string_view name) 
     t->bits = bits;
     t->is_signed = is_signed;
     return t;
+}
+
+Type* Types::make_simd(Type* elem, std::uint64_t lanes, std::string_view name) {
+    Type* t = make(TypeKind::simd, name);
+    t->elem = elem;
+    t->length = lanes;
+    t->bits = elem->bits;
+    t->is_signed = elem->is_signed;
+    return t;
+}
+
+Type* Types::simd_of(Type* elem, std::uint64_t lanes) const {
+    for (const auto& [n, t] : primitives_) {
+        if (t->kind == TypeKind::simd && t->elem == elem && t->length == lanes) return t;
+    }
+    return nullptr;
+}
+
+Type* Types::simd_mask_of(const Type* t) const {
+    if (!t || t->kind != TypeKind::simd) return nullptr;
+    Type* s = t->bits == 8 ? i8 : t->bits == 16 ? i16 : t->bits == 32 ? i32 : i64;
+    return simd_of(s, t->length);
+}
+
+Type* Types::simd_unsigned_of(const Type* t) const {
+    if (!t || t->kind != TypeKind::simd) return nullptr;
+    Type* u = t->bits == 8 ? u8 : t->bits == 16 ? u16 : t->bits == 32 ? u32 : u64;
+    return simd_of(u, t->length);
+}
+
+Type* Types::simd_half_of(const Type* t) const {
+    if (!t || t->kind != TypeKind::simd || simd_bytes(t) != 32) return nullptr;
+    return simd_of(t->elem, t->length / 2);
 }
 
 Type* Types::primitive(std::string_view name) const {

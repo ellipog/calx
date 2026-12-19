@@ -112,55 +112,64 @@ impl BitStorage {
     }
 
     /// The value at `i`. Panics unless `i` is less than `len()`.
+    @inline
     @track_caller
     pub fn get(self, i: usize) -> u32 {
         if i >= usize(self.count) {
-            panic("index {i} is out of bounds for {self.count} values")
+            bit_storage_oob(i, self.count)
         }
         if self.width == 0 {
             return 0
         }
         let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
         let shift = i32.wrap(i - cell * usize(self.per_long)) * i32(self.width)
-        return u32.wrap((self.data[cell] >> shift) & i64(self.mask))
+        return u32.wrap((unsafe { self.data.as_ptr().read_at(cell) } >> shift) & i64(self.mask))
     }
 
     /// Sets the value at `i` to `v`. Panics unless `i` is less than `len()` and `v` fits in
     /// `bits()`.
+    @inline
     @track_caller
     pub fn set(mut self, i: usize, v: u32) {
         if i >= usize(self.count) {
-            panic("index {i} is out of bounds for {self.count} values")
+            bit_storage_oob(i, self.count)
         }
         if v > self.mask {
-            panic("{v} doesn't fit in {self.width} bits")
+            bit_storage_val_oob(v, self.width)
         }
         if self.width == 0 {
             return
         }
         let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
         let shift = i32.wrap(i - cell * usize(self.per_long)) * i32(self.width)
-        let w = self.data[cell]
-        self.data[cell] = (w & ~(i64(self.mask) << shift)) | (i64(v) << shift)
+        unsafe {
+            let p = self.data.as_mut_ptr()
+            let w = p.read_at(cell)
+            p.write_at(cell, (w & ~(i64(self.mask) << shift)) | (i64(v) << shift))
+        }
     }
 
     /// Sets the value at `i` to `v`, and gives the value it had. Panics as `set` does.
+    @inline
     @track_caller
     pub fn get_and_set(mut self, i: usize, v: u32) -> u32 {
         if i >= usize(self.count) {
-            panic("index {i} is out of bounds for {self.count} values")
+            bit_storage_oob(i, self.count)
         }
         if v > self.mask {
-            panic("{v} doesn't fit in {self.width} bits")
+            bit_storage_val_oob(v, self.width)
         }
         if self.width == 0 {
             return 0
         }
         let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
         let shift = i32.wrap(i - cell * usize(self.per_long)) * i32(self.width)
-        let w = self.data[cell]
-        self.data[cell] = (w & ~(i64(self.mask) << shift)) | (i64(v) << shift)
-        return u32.wrap((w >> shift) & i64(self.mask))
+        unsafe {
+            let p = self.data.as_mut_ptr()
+            let w = p.read_at(cell)
+            p.write_at(cell, (w & ~(i64(self.mask) << shift)) | (i64(v) << shift))
+            return u32.wrap((w >> shift) & i64(self.mask))
+        }
     }
 
     /// Sets every value to `v`, as vanilla's `fill` does: when the bits don't divide 64, the bits
@@ -290,10 +299,34 @@ impl BitStorage {
         return self.data.copy()
     }
 
+    /// Number of packed `i64` words backing this storage.
+    pub fn longs_len(self) -> usize {
+        return self.data.len()
+    }
+
+    /// Read-only pointer to the packed `i64` words, without copying.
+    pub unsafe fn longs_ptr(self) -> *const i64 {
+        unsafe {
+            return self.data.as_ptr()
+        }
+    }
+
     /// The longs the values are packed in.
     pub fn into_longs(own self) -> List<i64> {
         return self.data
     }
+}
+
+@cold
+@track_caller
+fn bit_storage_oob(i: usize, count: u32) {
+    panic("index {i} is out of bounds for {count} values")
+}
+
+@cold
+@track_caller
+fn bit_storage_val_oob(v: u32, width: u8) {
+    panic("{v} doesn't fit in {width} bits")
 }
 
 // The longs `values` come to packed `bits` bits each, from 1 to 32, as a `BitStorage` of them set
@@ -601,12 +634,14 @@ impl PalettedContainer {
     }
 
     /// The value at `x`, `y`, `z`. Panics as `Strategy.index` does.
+    @inline
     @track_caller
     pub fn get(self, x: i32, y: i32, z: i32) -> u32 {
         return self.get_at(self.strategy.index(x, y, z))
     }
 
     /// The value at index `i`. Panics unless `i` is less than the strategy's size.
+    @inline
     @track_caller
     pub fn get_at(self, i: usize) -> u32 {
         let id = self.storage.get(i)

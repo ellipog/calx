@@ -1,0 +1,19 @@
+// Compile-time error checks for SIMD vector types (CLX-710).
+
+fn main() {
+    _ = f32x4(1.0f32, 2.0f32)    // error: `f32x4` takes 4 lane values
+    _ = f32x4.from_halves(f32x4.zero(), f32x4.zero())    // error: `from_halves` is for 256-bit SIMD vectors, not `f32x4`
+    let a = f32x4.zero()
+    let b = f32x4.zero()
+    var dyn_i: i32 = 1
+    dyn_i = dyn_i + 0
+    _ = f32x4.shuffle(a, b, dyn_i, 0, 1, 2)    // error: `shuffle` lane index must be a compile-time constant
+    _ = f32x4.shuffle(a, b, 0, 1, 2, 8)    // error: `shuffle` lane index 8 is out of range (0 to 7)
+    _ = a.bitcast<f32x8>()    // error: `bitcast` needs a SIMD type of the same byte size (16 bytes), not an `f32x8`
+    _ = a.select(a, b)    // error: `select` is called on an integer mask vector, not an `f32x4`
+    let u = u32x4.zero()
+    _ = -u    // error: an unsigned `u32x4` can't be negated
+    let buf: [f32; 4] = [0.0f32; 4]
+    _ = f32x4.load(0usize)    // error: loading a SIMD vector from a raw pointer needs `unsafe`
+    _ = buf.as_ptr()    // error: this is a pointer, `*const f32`, which can only be used inside `unsafe`
+}

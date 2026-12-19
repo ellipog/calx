@@ -178,7 +178,7 @@ enum class CallKind : std::uint8_t {
     dyn,
 };
 
-enum class BMethod : std::uint8_t {
+enum class BMethod : std::uint16_t {
     none, copy, len, is_empty, push, pop, clear, insert, remove, swap_remove, swap, reserve, capacity, contains,
     truncate, push_str, starts_with, ends_with, byte_at, as_ptr, as_mut_ptr, set_len, get, cmp, sort,
     extend,  // on a `List`: a copy of each element of a list or an array, added at the end
@@ -211,6 +211,10 @@ enum class BMethod : std::uint8_t {
     text_trim, text_trim_start, text_trim_end, trim_prefix, trim_suffix, split, split_once, split_whitespace, lines, text_replace,
     repeat, pad_start, pad_end, join,
     ptr_read, ptr_write, ptr_add, ptr_is_null, ptr_addr, ptr_cast, ptr_to_fn, ptr_to_box,  // on a pointer
+    ptr_read_at, ptr_write_at, ptr_copy_from, ptr_copy_overlapping, ptr_zero,  // bulk/indexed pointer ops
+    ptr_atomic_load_relaxed, ptr_atomic_load_acquire,
+    ptr_atomic_store_relaxed, ptr_atomic_store_release,
+    ptr_atomic_cas_acq_rel, ptr_atomic_fetch_add_relaxed, ptr_atomic_fetch_add_acq_rel,
     addr_to_ptr, addr_to_fn,  // on a `usize`: the pointer, or the C function, at that address (CLX-389)
     box_into_ptr,  // `b.into_ptr()` on a `Box` (CLX-333)
     // On an `Arena`: a list from it, freeing everything at once, and the bytes taken since; and
@@ -231,6 +235,17 @@ enum class BMethod : std::uint8_t {
     // of its values; and on a `Handle`, its slot's index and generation (CLX-69).
     handles, handle_index, handle_generation,
     values,  // on a map, only as what a `for` loop goes over: its values, which `in mut` changes (CLX-71)
+    // SIMD vector static constructors and methods (CLX-710).
+    simd_splat, simd_zero, simd_new, simd_from_halves, simd_load, simd_load_array, simd_from_bits,
+    simd_shuffle, simd_load_u8, simd_from_u64_bytes, simd_from_u32_bytes,
+    simd_store, simd_to_array, simd_lo, simd_hi, simd_with,
+    simd_abs, simd_sqrt, simd_floor, simd_ceil, simd_rint, simd_mul_add,
+    simd_min, simd_max, simd_fast_min, simd_fast_max, simd_clamp,
+    simd_eq, simd_ne, simd_lt, simd_le, simd_gt, simd_ge,
+    simd_select, simd_movemask, simd_any, simd_all,
+    simd_permute, simd_madd, simd_reduce_add, simd_reduce_min, simd_reduce_max,
+    simd_to_bits, simd_bitcast,
+    simd_to_f32x4, simd_to_f64x4, simd_to_f32x8, simd_to_f64x2, simd_trunc_i32x4, simd_trunc_i32x8,
 };
 
 enum class Conv : std::uint8_t { none, exact, wrap, saturate, nearest, round };
@@ -565,6 +580,7 @@ struct Item {
     bool is_extern = false;      // `extern "C" fn`
     bool is_unsafe = false;      // `unsafe fn`: calling it needs `unsafe`
     bool track_caller = false;   // `@track_caller`: its panics name the place that called it
+    std::uint8_t inline_hint = 0; // 1 = `@inline`, 2 = `@noinline`, 3 = `@cold` (CLX-725)
     bool exported = false;       // `@export`: a library exports it under its own name (D123)
     bool generated = false;      // an attribute generated it (D124), so "never used" isn't the program's mistake
     // `Generated.require_use` asked for it (CLX-713): what to say, at the attribute's use, when

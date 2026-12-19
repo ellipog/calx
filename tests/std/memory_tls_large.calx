@@ -1,0 +1,59 @@
+// Multithreaded large-block allocation & trim test for per-thread large-block cache (CLX-712).
+
+import std.memory
+import std.thread.{Task}
+
+struct AllocJob {
+    tid: i32
+    out: Sender<i64>
+}
+
+impl Task for AllocJob {
+    fn run(own self) {
+        var acc: i64 = 0
+        // Repeatedly allocate and free large blocks (64 KiB, 128 KiB, 256 KiB, 512 KiB, 1 MiB).
+        let sizes: [usize; 5] = [16384usize, 32768usize, 65536usize, 131072usize, 262144usize]
+        for round in 0..16 {
+            for s_idx in 0..sizes.len() {
+                let n = sizes[s_idx]
+                var buf: List<i32> = []
+                buf.reserve(n)
+                for i in 0..16 {
+                    buf.push(self.tid * 100 + round + i)
+                }
+                acc += i64(buf[0] + buf[15])
+            }
+        }
+        self.out.send(acc)
+    }
+}
+
+fn main() {
+    var recv = Receiver<i64>()
+    var threads: List<Thread> = []
+    for t in 0..8 {
+        let th = unsafe { Thread.spawn(AllocJob { tid: t, out: recv.sender() }) }
+        threads.push(th)
+    }
+    var total: i64 = 0
+    for _ in 0..8 {
+        if let v = recv.wait() {
+            total += v
+        }
+    }
+    while let th = threads.pop() {
+        th.join()
+    }
+    memory.trim()
+    // Re-allocate after trim on main thread to make sure global cache & trim are consistent.
+    var check_sum: i64 = 0
+    for _ in 0..8 {
+        var big: List<u64> = []
+        big.reserve(32768usize)
+        big.push(42u64)
+        check_sum += i64.wrap(big[0])
+    }
+    memory.trim()
+    println("{total} {check_sum}")
+    // out: 467200 336
+}

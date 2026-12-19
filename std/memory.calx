@@ -14,6 +14,26 @@ pub fn trim() {
     _ = unsafe { cx_alloc_trim() }
 }
 
+/// An acquire memory fence, ordering later loads after earlier atomic loads.
+@inline
+pub unsafe fn fence_acquire() {}
+
+/// A release memory fence, ordering earlier stores before later atomic stores.
+@inline
+pub unsafe fn fence_release() {}
+
+/// A sequentially consistent memory fence.
+@inline
+pub unsafe fn fence_seq_cst() {}
+
+/// Returns an uninitialized value of a plain-data (`Copy`) type `T`, avoiding zero-fill
+/// on stack scratch buffers that the caller overwrites before reading. Reading bytes before
+/// writing them is undefined behavior.
+@inline
+pub unsafe fn uninit<T: Copy>() -> T {
+    panic("std.memory.uninit is lowered by the compiler")
+}
+
 /// The one cell the process has for a `T`, which holds a value of it or none (CLX-738). `put`
 /// moves a value in, and `take` moves it out, until it's put back, so only one thread at a time
 /// has it, as with a lock. It's for a library whose functions C calls with nothing of the
