@@ -167,4 +167,4 @@ Besides functions that return them: [`T.try_from(x)`](conversions.md#try_from), 
 
 ## In memory
 
-A `T?` is a `T` followed by a `bool` saying whether it's there, so it costs no allocation and no indirection.
+A `T?` is a `T` followed by a `bool` saying whether it's there, so it costs no allocation and no indirection. For [`Box<T>`](boxes.md) and [`Shared<T>`](shared.md), `none` is stored as a null pointer instead, so `Box<T>?` and `Shared<T>?` stay a single pointer.

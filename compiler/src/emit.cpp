@@ -1598,6 +1598,27 @@ private:
 
     // --- names and types ---------------------------------------------------------------------
 
+    static bool is_single_ptr_box(const Type* t) {
+        return t && t->kind == TypeKind::list && (t->boxed || t->shared);
+    }
+    static bool is_niche_opt(const Type* t) {
+        return t && t->kind == TypeKind::optional && is_single_ptr_box(t->elem);
+    }
+    static std::string opt_has(const Type* t, const std::string& at, bool is_ptr = false) {
+        std::string dot = is_ptr ? "->" : ".";
+        return is_niche_opt(t) ? "(" + at + dot + "v.ptr != 0)" : at + dot + "has";
+    }
+    static std::string opt_clear(const Type* t, const std::string& at) {
+        return is_niche_opt(t) ? at + ".v.ptr = 0" : at + ".has = 0";
+    }
+    static std::string opt_some_init(const Type* t, const std::string& ctype_t, const std::string& v) {
+        return is_niche_opt(t) ? "(" + ctype_t + "){ .v = " + v + " }"
+                               : "(" + ctype_t + "){ .v = " + v + ", .has = 1 }";
+    }
+    static std::string opt_mark_has(const Type* t, const std::string& r) {
+        return is_niche_opt(t) ? "" : r + ".has = 1; ";
+    }
+
     std::string_view text(Name n) const { return names_.text(n); }
 
     std::string ident(Name n) const {
@@ -1952,12 +1973,20 @@ private:
                     out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v[" + std::to_string(t->length) + "]; };\n";
                     break;
                 case TypeKind::optional:
-                    out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v; cx_bool has; };\n";
+                    if (is_niche_opt(t)) {
+                        out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v; };\n";
+                    } else {
+                        out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v; cx_bool has; };\n";
+                    }
                     break;
                 case TypeKind::list:
-                    // An arena list holds its arena's state, which it grows from (D114).
-                    out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + "* ptr; cx_usize len; cx_usize cap;" +
-                            (t->arena_list ? " cx_arena_state* arena;" : "") + " };\n";
+                    if (is_single_ptr_box(t)) {
+                        out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + "* ptr; };\n";
+                    } else {
+                        // An arena list holds its arena's state, which it grows from (D114).
+                        out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + "* ptr; cx_usize len; cx_usize cap;" +
+                                (t->arena_list ? " cx_arena_state* arena;" : "") + " };\n";
+                    }
                     break;
                 case TypeKind::deque:
                     // A list's buffer as a ring, from `head` round to just before it, so a list's
@@ -2004,7 +2033,7 @@ private:
                     break;
                 case TypeKind::tuple:
                     out_ += "struct " + ctype(t) + " {";
-                    for (std::size_t i = 0; i < t->elems.size(); i++) {
+                    for (std::size_t i : align_order(t->elems.size(), [&](std::size_t k) { return t->elems[k]; })) {
                         out_ += " " + ctype(t->elems[i]) + " f" + std::to_string(i) + ";";
                     }
                     out_ += " };\n";
@@ -2029,7 +2058,7 @@ private:
                     for (std::uint32_t i = 0; i < vs.size(); i++) {
                         if (vs[i].types.empty()) continue;
                         out_ += " struct {";
-                        for (std::size_t k = 0; k < vs[i].types.size(); k++) {
+                        for (std::size_t k : align_order(vs[i].types.size(), [&](std::size_t j) { return vs[i].types[j]; })) {
                             out_ += " " + ctype(vs[i].types[k]) + " " + variant_field(t, i, k) + ";";
                         }
                         out_ += " } v" + std::to_string(i) + ";";
@@ -2372,12 +2401,20 @@ private:
                 return all(parts);
             }
             case TypeKind::optional:
+                if (is_niche_opt(t)) {
+                    return "    if ((a.v.ptr != 0) != (b.v.ptr != 0)) return a.v.ptr ? 1 : -1;\n    if (!a.v.ptr) return 0;\n    return " +
+                           compare(t->elem, "a.v", "b.v") + ";\n";
+                }
                 return "    if (a.has != b.has) return a.has ? 1 : -1;\n    if (!a.has) return 0;\n    return " +
                        compare(t->elem, "a.v", "b.v") + ";\n";
             case TypeKind::array:
                 return "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) {\n        int c = " +
                        compare(t->elem, "a.v[i]", "b.v[i]") + ";\n        if (c) return c;\n    }\n    return 0;\n";
             case TypeKind::list:
+                if (is_single_ptr_box(t)) {
+                    return "    if (a.ptr == b.ptr) return 0;\n    if (!a.ptr) return -1;\n    if (!b.ptr) return 1;\n    return " +
+                           compare(t->elem, "a.ptr[0]", "b.ptr[0]") + ";\n";
+                }
                 return "    cx_usize n = a.len < b.len ? a.len : b.len;\n    for (cx_usize i = 0; i < n; i++) {\n        int c = " +
                        compare(t->elem, "a.ptr[i]", "b.ptr[i]") +
                        ";\n        if (c) return c;\n    }\n    return (a.len > b.len) - (a.len < b.len);\n";
@@ -2598,7 +2635,7 @@ private:
     std::string slot_value(const Type* t, const std::string& s) {
         if (!skey(t)) return s;
         if (t->kind == TypeKind::set) return key_value(t, s);
-        return "((" + ctype(t->entry) + "){ " + key_value(t, s + ".f0") + ", " + s + ".f1 })";
+        return "((" + ctype(t->entry) + "){ .f0 = " + key_value(t, s + ".f0") + ", .f1 = " + s + ".f1 })";
     }
     // The key in the slot `s`.
     static std::string slot_key(const Type* t, const std::string& s) { return t->kind == TypeKind::map ? s + ".f0" : s; }
@@ -2815,12 +2852,20 @@ private:
                 for (std::uint32_t i = 0; i < t->elems.size(); i++) s += add(t->elems[i], "v" + member(t, i), "    ");
                 break;
             case TypeKind::optional:
-                s += "    h = cx_hash_word(h, v.has);\n    if (v.has) " + add(t->elem, "v.v", "").substr(0) ;
+                if (is_niche_opt(t)) {
+                    s += "    h = cx_hash_word(h, v.v.ptr != 0);\n    if (v.v.ptr) " + add(t->elem, "v.v", "").substr(0);
+                } else {
+                    s += "    h = cx_hash_word(h, v.has);\n    if (v.has) " + add(t->elem, "v.v", "").substr(0);
+                }
                 break;
             case TypeKind::array:
                 s += "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) " + add(t->elem, "v.v[i]", "");
                 break;
             case TypeKind::list:
+                if (is_single_ptr_box(t)) {
+                    s += "    if (v.ptr) " + add(t->elem, "v.ptr[0]", "");
+                    break;
+                }
                 s += "    h = cx_hash_word(h, v.len);\n    for (cx_usize i = 0; i < v.len; i++) " + add(t->elem, "v.ptr[i]", "");
                 break;
             case TypeKind::deque:
@@ -2892,12 +2937,13 @@ private:
             case BMethod::push: return head + el + " " + v + " = " + value(e->args[0].value, et) + "; " + l + "_push(" + p + ", " + v + "); })";
             case BMethod::pop: {
                 std::string o = ctype(e->type);
-                return head + o + " " + r + " = {0}; " + r + ".has = " + l + "_pop(" + p + ", &" + r + ".v); " + r + "; })";
+                return head + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
+                       l + "_pop(" + p + ", &" + r + ".v); " + r + "; })";
             }
             case BMethod::peek: {
                 std::string o = ctype(e->type);
-                return "({ const " + l + "* " + p + " = " + address(recv) + "; " + p + "->len ? (" + o + "){ .v = " + p +
-                       "->ptr[0], .has = 1 } : (" + o + "){0}; })";
+                return "({ const " + l + "* " + p + " = " + address(recv) + "; " + p + "->len ? " +
+                       opt_some_init(e->type, o, p + "->ptr[0]") + " : (" + o + "){0}; })";
             }
             case BMethod::remove: {
                 // Java's `remove(o)`: the first equal one along the array.
@@ -2944,12 +2990,12 @@ private:
             case BMethod::capacity: return "(" + expr(recv) + ").cap";
             case BMethod::insert: return head + el + " " + v + " = " + value(e->args[0].value, et) + "; " + m + "_insert(" + p + ", " + v + "); })";
             case BMethod::remove:
-                return head + "cx_handle " + v + " = " + arg(0) + "; " + o + " " + r + " = {0}; " + r + ".has = " + m + "_take(" + p + ", " +
-                       v + ", &" + r + ".v); " + r + "; })";
+                return head + "cx_handle " + v + " = " + arg(0) + "; " + o + " " + r + " = {0}; " +
+                       (is_niche_opt(e->type) ? "(void)" : r + ".has = ") + m + "_take(" + p + ", " + v + ", &" + r + ".v); " + r + "; })";
             case BMethod::contains: return view + "cx_handle " + v + " = " + arg(0) + "; " + m + "_find(" + p + ", " + v + ") != 0; })";
             case BMethod::get:
                 return view + "cx_handle " + v + " = " + arg(0) + "; const " + el + "* " + f + " = " + m + "_find(" + p + ", " + v + "); " + o +
-                       " " + r + " = {0}; if (" + f + ") { " + r + ".v = *" + f + "; " + r + ".has = 1; } " + r + "; })";
+                       " " + r + " = {0}; if (" + f + ") { " + r + ".v = *" + f + "; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::clear: return head + m + "_clear(" + p + "); })";
             case BMethod::reserve: return head + "cx_usize " + v + " = " + arg(0) + "; " + m + "_reserve(" + p + ", " + v + "); })";
             case BMethod::handles:
@@ -3041,29 +3087,29 @@ private:
             case BMethod::contains: return view + look(e->args[0].value) + tc + "_has(" + p + ", " + key + "); })";
             case BMethod::get:
                 return view + look(e->args[0].value) + "const " + ctype(t->elem) + "* " + r + " = " + tc + "_at(" + p + ", " + key + "); " + r +
-                       " ? (" + o + "){ .v = *" + r + ", .has = 1 } : (" + o + "){0}; })";
+                       " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + "){0}; })";
             case BMethod::remove:
                 if (!map) return head + look(e->args[0].value) + "(void)" + tc + "_del(" + p + ", " + key + "); })";
-                return head + look(e->args[0].value) + o + " " + r + " = {0}; " + r + ".has = " + tc + "_del(" + p + ", " + key + ", &" + r +
-                       ".v); " + r + "; })";
+                return head + look(e->args[0].value) + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
+                       tc + "_del(" + p + ", " + key + ", &" + r + ".v); " + r + "; })";
             case BMethod::clear: return tc + "_clear(" + address(recv) + ")";
             case BMethod::first:
-                return view + o + " " + r + " = {0}; if (" + p + "->root) { " + r + ".v = ((const " + lf + "*)" + p + "->first)->k[0]; " + r +
-                       ".has = 1; } " + r + "; })";
+                return view + o + " " + r + " = {0}; if (" + p + "->root) { " + r + ".v = ((const " + lf + "*)" + p + "->first)->k[0]; " +
+                       opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::last: {
                 std::string l = tmp();
                 return view + o + " " + r + " = {0}; if (" + p + "->root) { const " + lf + "* " + l + " = (const " + lf + "*)" + p +
-                       "->last; " + r + ".v = " + l + "->k[" + l + "->n - 1]; " + r + ".has = 1; } " + r + "; })";
+                       "->last; " + r + ".v = " + l + "->k[" + l + "->n - 1]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             }
             case BMethod::pop_first: case BMethod::pop_last: {
                 std::string last = e->bmethod == BMethod::pop_last ? "1" : "0";
-                return head + o + " " + r + " = {0}; " + r + ".has = " + tc + "_pop(" + p + ", " + last + ", " +
+                return head + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") + tc + "_pop(" + p + ", " + last + ", " +
                        (map ? "&" + r + ".v.f0, &" + r + ".v.f1" : "&" + r + ".v") + "); " + r + "; })";
             }
             case BMethod::ceiling: case BMethod::higher: case BMethod::floor: case BMethod::lower: {
                 const char* how = e->bmethod == BMethod::ceiling ? "0" : e->bmethod == BMethod::higher ? "1" : e->bmethod == BMethod::floor ? "2" : "3";
                 return view + look(e->args[0].value) + "const " + ctype(k) + "* " + r + " = " + tc + "_near(" + p + ", " + key + ", " + how +
-                       "); " + r + " ? (" + o + "){ .v = *" + r + ", .has = 1 } : (" + o + "){0}; })";
+                       "); " + r + " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + "){0}; })";
             }
             default: return "0";
         }
@@ -3535,7 +3581,7 @@ $dropall    cx_jt_clear(&m->t);
             case BMethod::contains: return view + found(e->args[0].value) + i + " >= 0; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : (" + o + "){ .v = " + slot + ".f1, .has = 1 }; })";
+                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : " + opt_some_init(e->type, o, slot + ".f1") + "; })";
             }
             case BMethod::remove: {
                 std::string s = head + look(e->args[0].value) + "cx_i32 " + i + " = " + table_fn("take", t) + "(" + p + ", " + key + ", " +
@@ -3543,7 +3589,7 @@ $dropall    cx_jt_clear(&m->t);
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " >= 0) { " + drop_key + release + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + " >= 0) { " + r + ".v = " + slot + ".f1; " + r + ".has = 1; " + drop_key +
+                return s + o + " " + r + " = {0}; if (" + i + " >= 0) { " + r + ".v = " + slot + ".f1; " + opt_mark_has(e->type, r) + drop_key +
                        release + "} " + r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
@@ -3985,8 +4031,8 @@ $dropall    m->len = 0;
             case BMethod::contains: return view + found(e->args[0].value) + i + " >= 0; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : (" + o + "){ .v = " + p + "->slots[" + i +
-                       "].f1, .has = 1 }; })";
+                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : " +
+                       opt_some_init(e->type, o, p + "->slots[" + i + "].f1") + "; })";
             }
             case BMethod::remove: {
                 // The slot comes out whole, since taking a key out moves others into its place.
@@ -3996,7 +4042,7 @@ $dropall    m->len = 0;
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, sl) + "); ";
                 if (!map) return s + "if (" + i + ") { " + drop_key + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + ") { " + r + ".v = " + sl + ".f1; " + r + ".has = 1; " + drop_key + "} " +
+                return s + o + " " + r + " = {0}; if (" + i + ") { " + r + ".v = " + sl + ".f1; " + opt_mark_has(e->type, r) + drop_key + "} " +
                        r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
@@ -4062,8 +4108,8 @@ $dropall    m->len = 0;
             case BMethod::contains: return view + found(e->args[0].value) + i + " != CX_NOT_FOUND; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " == CX_NOT_FOUND ? (" + o + "){0} : (" + o + "){ .v = " + slot +
-                       ".f1, .has = 1 }; })";
+                return view + found(e->args[0].value) + i + " == CX_NOT_FOUND ? (" + o + "){0} : " +
+                       opt_some_init(e->type, o, slot + ".f1") + "; })";
             }
             case BMethod::remove: {
                 std::string s = head + found(e->args[0].value);
@@ -4072,8 +4118,8 @@ $dropall    m->len = 0;
                                                     : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " != CX_NOT_FOUND) { " + drop_key + erase + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + slot + ".f1; " + r +
-                       ".has = 1; " + drop_key + erase + "} " + r + "; })";
+                return s + o + " " + r + " = {0}; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + slot + ".f1; " +
+                       opt_mark_has(e->type, r) + drop_key + erase + "} " + r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
             case BMethod::reserve:
@@ -4083,18 +4129,18 @@ $dropall    m->len = 0;
             case BMethod::first: case BMethod::last: {
                 std::string o = ctype(e->type), at = tmp();
                 return view + "cx_u32 " + at + " = cx_lk_end(" + p + "->ctrl, " + p + "->mask, " +
-                       (e->bmethod == BMethod::first ? "1" : "0") + "); " + at + " ? (" + o + "){ .v = " +
-                       key_value(t, slot_key(t, own_slot(t, p + "->", at + " - 1"))) + ", .has = 1 } : (" + o + "){0}; })";
+                       (e->bmethod == BMethod::first ? "1" : "0") + "); " + at + " ? " +
+                       opt_some_init(e->type, o, key_value(t, slot_key(t, own_slot(t, p + "->", at + " - 1")))) + " : (" + o + "){0}; })";
             }
             case BMethod::pop_first: case BMethod::pop_last: {
                 // A String key comes out as a string of its own (CLX-316).
                 std::string o = ctype(e->type), r = tmp();
                 std::string taken = !skey(t) ? slot
-                                    : map    ? "(" + ctype(t->entry) + "){ cx_skey_take(&" + slot + ".f0), " + slot + ".f1 }"
+                                    : map    ? "(" + ctype(t->entry) + "){ .f0 = cx_skey_take(&" + slot + ".f0), .f1 = " + slot + ".f1 }"
                                              : "cx_skey_take(&" + slot + ")";
                 return head + o + " " + r + " = {0}; cx_usize " + i + " = (cx_usize)cx_lk_end(" + p + "->ctrl, " + p + "->mask, " +
                        (e->bmethod == BMethod::pop_first ? "1" : "0") + ") - 1; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + taken +
-                       "; " + r + ".has = 1; " + erase + "} " + r + "; })";
+                       "; " + opt_mark_has(e->type, r) + erase + "} " + r + "; })";
             }
             case BMethod::move_to_first: case BMethod::move_to_last: {
                 std::string r = tmp();
@@ -4156,12 +4202,20 @@ $dropall    m->len = 0;
                 return "    return " + all(parts) + ";\n";
             }
             case TypeKind::optional:
+                if (is_niche_opt(t)) {
+                    return "    return (" + A + ".v.ptr != 0) == (" + B + ".v.ptr != 0) && (!" + A + ".v.ptr || " +
+                           equal(t->elem, A + ".v", B + ".v", true) + ");\n";
+                }
                 return "    return " + A + ".has == " + B + ".has && (!" + A + ".has || " +
                        equal(t->elem, A + ".v", B + ".v", true) + ");\n";
             case TypeKind::array:
                 return "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) {\n        if (!" +
                        equal(t->elem, A + ".v[i]", B + ".v[i]", true) + ") return 0;\n    }\n    return 1;\n";
             case TypeKind::list:
+                if (is_single_ptr_box(t)) {
+                    return "    if (" + A + ".ptr == " + B + ".ptr) return 1;\n    if (!" + A + ".ptr || !" + B +
+                           ".ptr) return 0;\n    return " + equal(t->elem, A + ".ptr[0]", B + ".ptr[0]", true) + ";\n";
+                }
                 return "    if (" + A + ".len != " + B + ".len) return 0;\n    for (cx_usize i = 0; i < " + A +
                        ".len; i++) {\n        if (!" + equal(t->elem, A + ".ptr[i]", B + ".ptr[i]", true) +
                        ") return 0;\n    }\n    return 1;\n";
@@ -4278,6 +4332,10 @@ $dropall    m->len = 0;
                 return list(parts, {}, "(", ")");
             }
             case TypeKind::optional:
+                if (is_niche_opt(t)) {
+                    return "    if (!v.v.ptr) {\n    " + print("none") + "        return;\n    }\n" + print("some(") + "    " +
+                           show_value(t->elem, "v.v") + "\n" + print(")");
+                }
                 return "    if (!v.has) {\n    " + print("none") + "        return;\n    }\n" + print("some(") + "    " +
                        show_value(t->elem, "v.v") + "\n" + print(")");
             case TypeKind::map:
@@ -4302,7 +4360,7 @@ $dropall    m->len = 0;
             }
             case TypeKind::array:
             case TypeKind::list: {
-                if (t->boxed) return "    " + show_value(t->elem, "v.ptr[0]") + "\n";
+                if (is_single_ptr_box(t)) return "    " + show_value(t->elem, "v.ptr[0]") + "\n";
                 std::string n = t->kind == TypeKind::array ? std::to_string(t->length) : "v.len";
                 std::string at = t->kind == TypeKind::array ? "v.v[i]" : "v.ptr[i]";
                 return print("[") + "    for (cx_usize i = 0; i < " + n + "; i++) {\n        if (i) cx_print_str(" +
@@ -4450,7 +4508,7 @@ $dropall    m->len = 0;
                 }
                 return "(" + s + ")";
             }
-            case TypeKind::optional: return "(" + at + ".has)";
+            case TypeKind::optional: return "(" + opt_has(t, at) + ")";
             default: break;
         }
         return "({ const cx_u8* cx_b = (const cx_u8*)&" + at + "; cx_u8 cx_any = 0; for (cx_usize cx_i = 0; cx_i < sizeof(" + at +
@@ -4477,6 +4535,11 @@ $dropall    m->len = 0;
                          ");\n    if (__atomic_sub_fetch(n, 1, __ATOMIC_ACQ_REL)) return;\n";
                     if (!is_copy(t->elem)) s += "    " + drop_fn(t->elem) + "(&p->ptr[0]);\n";
                     s += "    cx_free(n, " + sh + " + sizeof(*p->ptr));\n";
+                    break;
+                }
+                if (t->boxed) {
+                    if (!is_copy(t->elem)) s += "    if (p->ptr) " + drop_fn(t->elem) + "(&p->ptr[0]);\n";
+                    s += "    cx_free(p->ptr, sizeof(*p->ptr));\n";
                     break;
                 }
                 if (!is_copy(t->elem)) s += "    for (cx_usize i = 0; i < p->len; i++) " + drop_fn(t->elem) + "(&p->ptr[i]);\n";
@@ -4532,7 +4595,10 @@ $dropall    m->len = 0;
             case TypeKind::array:
                 s += "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) " + drop_fn(t->elem) + "(&p->v[i]);\n";
                 break;
-            case TypeKind::optional: s += "    if (p->has) " + drop_fn(t->elem) + "(&p->v);\n"; break;
+            case TypeKind::optional:
+                if (is_niche_opt(t)) s += "    if (p->v.ptr) " + drop_fn(t->elem) + "(&p->v);\n";
+                else s += "    if (p->has) " + drop_fn(t->elem) + "(&p->v);\n";
+                break;
             // One that was moved out of has no table.
             case TypeKind::dyn: s += "    if (p->vt) p->vt->drop(p->data);\n"; break;
             case TypeKind::enum_: {
@@ -4579,7 +4645,7 @@ $dropall    m->len = 0;
             s += "    default: break;\n    }\n    return r;\n";
             return s;
         }
-        if (t->kind == TypeKind::optional && !is_copy(t->elem) && approx_bytes(t) > 64) {
+        if (t->kind == TypeKind::optional && !is_niche_opt(t) && !is_copy(t->elem) && approx_bytes(t) > 64) {
             return "    " + c + " r;\n    r.has = p->has;\n    if (p->has) r.v = " + copy_fn(t->elem) +
                    "(&p->v);\n    return r;\n";
         }
@@ -4644,6 +4710,13 @@ $dropall    m->len = 0;
                          "), 1, __ATOMIC_RELAXED);\n";
                     break;
                 }
+                if (t->boxed) {
+                    std::string e = ctype(t->elem);
+                    s = "    " + c + " r = {0};\n    if (!p->ptr) return r;\n    r.ptr = (" + e + "*)cx_alloc(sizeof(" + e + "));\n";
+                    if (is_copy(t->elem)) s += "    r.ptr[0] = p->ptr[0];\n";
+                    else s += "    r.ptr[0] = " + copy_fn(t->elem) + "(&p->ptr[0]);\n";
+                    break;
+                }
                 std::string e = ctype(t->elem);
                 s = "    " + c + " r = {0};\n    if (!p->len) return r;\n    r.ptr = (" + e + "*)cx_alloc(p->len * sizeof(" + e +
                     "));\n    r.len = r.cap = p->len;\n";
@@ -4679,7 +4752,10 @@ $dropall    m->len = 0;
                 s += "    for (cx_usize i = 0; i < " + std::to_string(t->length) + "; i++) r.v[i] = " + copy_fn(t->elem) +
                      "(&p->v[i]);\n";
                 break;
-            case TypeKind::optional: s += "    if (p->has) r.v = " + copy_fn(t->elem) + "(&p->v);\n"; break;
+            case TypeKind::optional:
+                if (is_niche_opt(t)) s += "    if (p->v.ptr) r.v = " + copy_fn(t->elem) + "(&p->v);\n";
+                else s += "    if (p->has) r.v = " + copy_fn(t->elem) + "(&p->v);\n";
+                break;
             case TypeKind::dyn: s += "    if (p->vt) r.data = p->vt->copy(p->data);\n"; break;
             case TypeKind::enum_: {
                 s += "    switch (p->tag) {\n";
@@ -4791,7 +4867,7 @@ $dropall    m->len = 0;
         }
         if (e->type->kind == TypeKind::tuple) {
             std::string s = "{";
-            for (std::size_t i = 0; i < e->elems.size(); i++) s += (i ? ", " : " ") + const_init(e->elems[i]);
+            for (std::size_t i = 0; i < e->elems.size(); i++) s += (i ? ", .f" : " .f") + std::to_string(i) + " = " + const_init(e->elems[i]);
             return s + " }";
         }
         if (e->type->kind == TypeKind::struct_) {
@@ -5162,7 +5238,7 @@ $dropall    m->len = 0;
             return;
         }
         line(ctype(f->result_type) + " cx_r = {0};");
-        line("cx_r.has = cx_global_take(cx_c, &cx_r.v, " + at + ");");
+        line((is_niche_opt(f->result_type) ? "(void)" : "cx_r.has = ") + std::string("cx_global_take(cx_c, &cx_r.v, ") + at + ");");
         line("return cx_r;");
     }
 
@@ -5377,12 +5453,17 @@ $dropall    m->len = 0;
                 list = true;
                 return add({"ptr", "len", "cap"});
             case TypeKind::list:
+                if (is_single_ptr_box(t)) {
+                    return add({"ptr"});
+                }
                 list = true;
                 return t->arena_list ? add({"ptr", "len", "cap", "arena"}) : add({"ptr", "len", "cap"});
             case TypeKind::deque:
                 list = true;
                 return add({"ptr", "len", "cap", "head"});
-            case TypeKind::optional: return scalars(t->elem, at + ".v", paths, list) && add({"has"});
+            case TypeKind::optional:
+                return is_niche_opt(t) ? scalars(t->elem, at + ".v", paths, list)
+                                       : scalars(t->elem, at + ".v", paths, list) && add({"has"});
             case TypeKind::struct_:
                 for (const FieldDecl& fd : t->item->fields) {
                     if (!fd.resolved || !scalars(fd.resolved, at + "." + ident(fd.name), paths, list)) return false;
@@ -5675,7 +5756,7 @@ $dropall    m->len = 0;
     }
 
     std::string empty_state(const Type* t, const std::string& p, bool exact_zero = false) {
-        if (t->kind == TypeKind::optional) return p + ".has = 0";
+        if (t->kind == TypeKind::optional) return opt_clear(t, p);
         if (t->kind == TypeKind::enum_ && t->has_data && t->item) {
             if (exact_zero) return "__builtin_memset(&(" + p + "), 0, sizeof(" + p + "))";
             const Slice<VariantDecl>& vs = t->item->variants;
@@ -5706,18 +5787,19 @@ $dropall    m->len = 0;
 
     // A pattern takes the bound parts and drops the rest.
     void take_apart(const Match& m, const std::string& at, const Type* t, const Pattern* p, bool exact_zero = false,
-                    const std::string& unwrap_base = {}, bool dead_after = false) {
+                    const std::string& unwrap_base = {}, bool dead_after = false, bool unwrap_niche = false) {
+        std::string clear_unwrap = unwrap_niche ? unwrap_base + ".v.ptr = 0;" : unwrap_base + ".has = 0;";
         auto fallback = [&] {
             zero_bound(m);
             line(drop_fn(t) + "(&" + at + ");");
             line(at + " = " + zero(t) + ";");
-            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
+            if (!unwrap_base.empty() && !dead_after) line(clear_unwrap);
         };
 
         for (const auto& [l, v] : m.binds) {
             if (v == at && !is_copy(l->type)) {
                 if (!dead_after) {
-                    if (!unwrap_base.empty()) line(unwrap_base + ".has = 0;");
+                    if (!unwrap_base.empty()) line(clear_unwrap);
                     else line(empty_state(t, at, exact_zero) + ";");
                 }
                 return;
@@ -5736,12 +5818,12 @@ $dropall    m->len = 0;
                 }
             }
             if (bound) {
-                if (!dead_after) line(at + ".has = 0;");
+                if (!dead_after) line(opt_clear(t, at) + ";");
             } else {
                 line(drop_fn(t) + "(&" + at + ");");
-                if (!dead_after) line(at + ".has = 0;");
+                if (!dead_after) line(opt_clear(t, at) + ";");
             }
-            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
+            if (!unwrap_base.empty() && !dead_after) line(clear_unwrap);
             return;
         }
 
@@ -5773,7 +5855,7 @@ $dropall    m->len = 0;
                 if (!bound) line(drop_fn(field_type) + "(&" + field + ");");
             }
             if (!dead_after) line(empty_state(t, at, exact_zero) + ";");
-            if (!unwrap_base.empty() && !dead_after) line(unwrap_base + ".has = 0;");
+            if (!unwrap_base.empty() && !dead_after) line(clear_unwrap);
             return;
         }
 
@@ -6000,15 +6082,21 @@ $dropall    m->len = 0;
         }
     }
 
-    std::vector<std::size_t> field_layout(const Type* t) const {
-        std::vector<std::size_t> idx(t && t->item ? t->item->fields.size() : 0);
-        for (std::size_t i = 0; i < idx.size(); i++) idx[i] = i;
-        if (idx.size() > 1) {
+    template <typename GetType>
+    std::vector<std::size_t> align_order(std::size_t count, GetType get_type) const {
+        std::vector<std::size_t> idx(count);
+        for (std::size_t i = 0; i < count; i++) idx[i] = i;
+        if (count > 1) {
             std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
-                return type_align(t->item->fields[a].resolved) > type_align(t->item->fields[b].resolved);
+                return type_align(get_type(a)) > type_align(get_type(b));
             });
         }
         return idx;
+    }
+
+    std::vector<std::size_t> field_layout(const Type* t) const {
+        return align_order(t && t->item ? t->item->fields.size() : 0,
+                           [&](std::size_t i) { return t->item->fields[i].resolved; });
     }
 
     // Conservative lower-bound size estimate in bytes for deciding when a read-only `Copy`
@@ -6028,7 +6116,8 @@ $dropall    m->len = 0;
                 for (const Type* e : t->elems) sum += approx_bytes(e, depth + 1);
                 return sum;
             }
-            case TypeKind::optional: return 8 + approx_bytes(t->elem, depth + 1);
+            case TypeKind::list: return is_single_ptr_box(t) ? 8 : 24;
+            case TypeKind::optional: return is_niche_opt(t) ? 8 : 8 + approx_bytes(t->elem, depth + 1);
             case TypeKind::struct_: {
                 if (!t->item) return 0;
                 std::size_t sum = 0;
@@ -6088,7 +6177,7 @@ $dropall    m->len = 0;
             if (s->enumerate) {
                 std::string held = tmp();
                 line(ctype(item_t) + " " + held + " = " + item + ";");
-                v = "((" + ctype(elem) + "){ " + count + ", " + held + " })";
+                    v = "((" + ctype(elem) + "){ .f0 = " + count + ", .f1 = " + held + " })";
             }
             if (!var.empty()) {
                 line(ctype(elem) + " " + var + " = " + v + ";");
@@ -6173,7 +6262,7 @@ $dropall    m->len = 0;
             line("for (;;) {");
             indent_++;
             line(ctype(s->iter_next->type) + " " + o + " = " + expr(s->iter_next) + ";");
-            line("if (!" + o + ".has) break;");
+            line("if (!" + opt_has(s->iter_next->type, o) + ") break;");
             bind_item(o + ".v", false);
             if (s->pattern->kind == PatternKind::wildcard && !is_copy(item_t)) line(drop_fn(item_t) + "(&" + o + ".v);");
             stmts(s->body, false);
@@ -6297,7 +6386,7 @@ $dropall    m->len = 0;
                 std::string lf = sorted_leaf(at), l = tmp(), from = tmp(), lo = tmp(), hi = tmp();
                 Expr* r = s->range_of;
                 std::string key_at = l + "->k[" + i + "]";
-                elem_at = at->kind == TypeKind::map ? "((" + ctype(at->entry) + "){ " + key_at + ", " + l + "->v[" + i + "] })" : key_at;
+                elem_at = at->kind == TypeKind::map ? "((" + ctype(at->entry) + "){ .f0 = " + key_at + ", .f1 = " + l + "->v[" + i + "] })" : key_at;
                 if (s->map_values) elem_at = l + "->v[" + i + "]";
                 if (r && r->lhs) line(lookup_ctype(at) + " " + lo + " = " + lookup_value(r->lhs, at) + ";");
                 if (r && r->rhs) line(lookup_ctype(at) + " " + hi + " = " + lookup_value(r->rhs, at) + ";");
@@ -6386,7 +6475,7 @@ $dropall    m->len = 0;
                     }
                     std::string n2 = zlist ? arr2 + "->len" : std::to_string(zt->length);
                     line("if (" + n2 + " < " + n + ") " + n + " = " + n2 + ";");
-                    elem_at = "((" + ctype(item_t) + "){ " + elem_at + ", " + arr2 + (zlist ? "->ptr[" : "->v[") + i + "] })";
+                    elem_at = "((" + ctype(item_t) + "){ .f0 = " + elem_at + ", .f1 = " + arr2 + (zlist ? "->ptr[" : "->v[") + i + "] })";
                 }
                 if (charge) {
                     line("CX_FUEL_CHARGE(" + n + ");");
@@ -6705,7 +6794,8 @@ $dropall    m->len = 0;
             bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
                  e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after);
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after,
+                           !unwrap_base.empty() && is_single_ptr_box(e->let_pattern->type));
             stmts(e->block, false);
             drops(e->let_drops);
             indent_--;
@@ -6780,10 +6870,10 @@ $dropall    m->len = 0;
                 m.tests.push_back(from_zero ? hi : "(" + lo + " && " + hi + ")");
                 return;
             }
-            case PatternKind::none: m.tests.push_back("!" + at + ".has"); return;
+            case PatternKind::none: m.tests.push_back("!" + opt_has(t, at)); return;
             case PatternKind::variant:
                 if (t->kind == TypeKind::optional) {
-                    m.tests.push_back(at + ".has");
+                    m.tests.push_back(opt_has(t, at));
                     walk(p->elems[0], at + ".v", m);
                     return;
                 }
@@ -6919,12 +7009,13 @@ $dropall    m->len = 0;
 
     bool hidden_binding_state_preserves_place(const Match& m, const std::string& at, const Type* t,
                                               const std::string& unwrap_base, bool exact_zero) const {
+        if (!unwrap_base.empty() && is_single_ptr_box(t)) return false;
         if (!unwrap_base.empty()) {
             for (const auto& [l, v] : m.binds) {
                 if (v == at && !is_copy(l->type)) return true;
             }
         }
-        if (t->kind == TypeKind::optional) return true;
+        if (t->kind == TypeKind::optional) return !is_niche_opt(t);
         return t->kind == TypeKind::enum_ && t->has_data && !exact_zero && inert_variant(t) >= 0;
     }
 
@@ -7025,7 +7116,7 @@ $dropall    m->len = 0;
         }
         at = e->by_mut ? part_place(e->cond) : scrutinee(e->cond, false, e->hidden);
         if (e->let_unwraps) {
-            m.tests.push_back(at + ".has");
+            m.tests.push_back(opt_has(e->cond->type, at));
             unwrap_base = at;
             at += ".v";
         }
@@ -7063,7 +7154,7 @@ $dropall    m->len = 0;
         if (at.empty()) {
             at = t;
             if (s->let_unwraps) {
-                m.tests.push_back(t + ".has");
+                m.tests.push_back(opt_has(s->value->type, t));
                 unwrap_base = t;
                 at += ".v";
             }
@@ -7088,7 +7179,7 @@ $dropall    m->len = 0;
              s->hidden && s->consumes, exact_zero, unwrap_base);
         if (s->consumes) {
             take_apart(m, at, s->pattern->type, s->pattern, exact_zero, unwrap_base,
-                       dead_after);
+                       dead_after, !unwrap_base.empty() && is_single_ptr_box(s->pattern->type));
         }
     }
 
@@ -7778,7 +7869,7 @@ $dropall    m->len = 0;
                 return e->type->kind == TypeKind::list || e->type->kind == TypeKind::deque ? list_literal(e) : array_literal(e);
             case ExprKind::tuple: return e->elems.empty() ? "" : tuple_literal(e);  // `()` is nothing
             case ExprKind::none_lit:
-                if (opt_.release && fn_ && approx_bytes(e->type) > 16) {
+                if (opt_.release && fn_ && !is_niche_opt(e->type) && approx_bytes(e->type) > 16) {
                     std::string r = tmp();
                     return "({ " + ctype(e->type) + " " + r + "; " + r + ".has = 0; " + r + "; })";
                 }
@@ -7819,7 +7910,7 @@ $dropall    m->len = 0;
                            "); &" + p + "->u.v0." + variant_field(lt, 0, 0) + "; }))";
                 }
                 return "(*({ __typeof__(&" + at + ") " + p + " = &" + at + "; if (__builtin_expect(!" + p +
-                       "->has, 0)) cx_panic_unwrap(" + location(e->span) + "); &" + p + "->v; }))";
+                       (is_niche_opt(e->lhs->type) ? "->v.ptr" : "->has") + ", 0)) cx_panic_unwrap(" + location(e->span) + "); &" + p + "->v; }))";
             }
             default: return "(" + expr(e) + ")";
         }
@@ -8132,6 +8223,9 @@ $dropall    m->len = 0;
             case TypeKind::str: return "cx_str_eq(" + a + ", " + b + ")";
             case TypeKind::string: return "cx_str_eq(cx_sv(" + a + "), cx_sv(" + b + "))";
             case TypeKind::optional:
+                if (is_niche_opt(t)) {
+                    return "((" + a + ".v.ptr != 0) == (" + b + ".v.ptr != 0) && (!" + a + ".v.ptr || " + equal(t->elem, a + ".v", b + ".v", lv) + "))";
+                }
                 return "(" + a + ".has == " + b + ".has && (!" + a + ".has || " + equal(t->elem, a + ".v", b + ".v", lv) + "))";
             case TypeKind::enum_:
                 if (t->has_data) return glue_equal();
@@ -8301,7 +8395,7 @@ $dropall    m->len = 0;
             case CallKind::prim_static: return prim_static(e);
             case CallKind::variant: return variant_call(e);
             case CallKind::some:
-                return "((" + ctype(e->type) + "){ .v = " + value(e->args[0].value, e->type->elem) + ", .has = 1 })";
+                return "(" + opt_some_init(e->type, ctype(e->type), value(e->args[0].value, e->type->elem)) + ")";
             case CallKind::try_from: return try_from(e);
             case CallKind::builtin_method: return builtin_method(e);
             case CallKind::fn:
@@ -8540,7 +8634,7 @@ $dropall    m->len = 0;
                 return out + "cx_usize " + r + " = 0; " + loop + r + " += (" + call + ") != 0; " + r + "; })";
             case BMethod::list_find:
                 return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + copy + "; " + r +
-                       ".has = 1; break; } " + r + "; })";
+                       (is_niche_opt(e->type) ? "; break; } " : ".has = 1; break; } ") + r + "; })";
             case BMethod::list_position:
                 return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + i + "; " + r +
                        ".has = 1; break; } " + r + "; })";
@@ -8566,8 +8660,8 @@ $dropall    m->len = 0;
         std::vector<std::string> ops = sequence({{recv, t, Pass::address}, {fa, fa->type, Pass::value}}, decls);
         std::string p = tmp(), f = tmp(), r = tmp(), o = ctype(e->type);
         return "({ " + decls + "const " + ctype(t) + "* " + p + " = " + ops[0] + "; " + ctype(ft) + " " + f + " = " + ops[1] + "; " +
-               o + " " + r + " = {0}; if (" + p + "->has) { " + r + ".v = " + call_given(ft, f, {given(t->elem, p + "->v")}) + "; " +
-               r + ".has = 1; } " + r + "; })";
+               o + " " + r + " = {0}; if (" + opt_has(t, p, true) + ") { " + r + ".v = " + call_given(ft, f, {given(t->elem, p + "->v")}) + "; " +
+               opt_mark_has(e->type, r) + "} " + r + "; })";
     }
 
     std::string construct(Type* t) {
@@ -8692,7 +8786,7 @@ $dropall    m->len = 0;
         std::string decls;
         std::vector<std::string> v = sequence(ops, decls);
         std::string out = "((" + ctype(t) + "){";
-        for (std::size_t i = 0; i < v.size(); i++) out += (i ? ", " : " ") + v[i];
+        for (std::size_t i = 0; i < v.size(); i++) out += (i ? ", .f" : " .f") + std::to_string(i) + " = " + v[i];
         return wrap(decls, out + " })");
     }
 
@@ -8738,7 +8832,7 @@ $dropall    m->len = 0;
                    int_const(rt->repr, 0) + ", 0)) cx_panic_unwrap_err(" + location(e->span) + "); " + ok_value(rt, t) + "})";
         }
         return "({ " + ctype(e->lhs->type) + " " + t + " = " + expr(e->lhs) + "; if (__builtin_expect(!" + t +
-               ".has, 0)) cx_panic_unwrap(" + location(e->span) + "); " + t + ".v; })";
+               (is_niche_opt(e->lhs->type) ? ".v.ptr" : ".has") + ", 0)) cx_panic_unwrap(" + location(e->span) + "); " + t + ".v; })";
     }
 
     // `a ?? b`: `b` runs only when `a` is `none`. When `b` is an optional too, so is the result.
@@ -8746,7 +8840,7 @@ $dropall    m->len = 0;
         Type* lt = e->lhs->type;
         bool flat = e->type == lt;
         std::string t = tmp();
-        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + t + ".has ? " + t + (flat ? "" : ".v") +
+        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + opt_has(lt, t) + " ? " + t + (flat ? "" : ".v") +
                " : " + value(e->rhs, e->type) + "; })";
     }
 
@@ -8759,15 +8853,15 @@ $dropall    m->len = 0;
         std::string field = is_panic_type(lt->elem) && e->field_index == prog_.panic_trace_field
                                 ? "(*cx_panic_trace_read(&" + t + ".v.trace, " + t + ".v.raw_trace))"
                                 : t + ".v" + member(lt->elem, e->field_index);
-        std::string some = ft == e->type ? field : "(" + o + "){ .v = " + field + ", .has = 1 }";
-        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + t + ".has ? " + some + " : (" + o + "){0}; })";
+        std::string some = ft == e->type ? field : opt_some_init(e->type, o, field);
+        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + opt_has(lt, t) + " ? " + some + " : (" + o + "){0}; })";
     }
 
     // `==` and `!=` on optionals: equal when both are `none`, or both hold equal values.
     std::string optional_equal(Expr* e) {
         bool ne = e->op == Op::ne;
         Expr* other = e->rhs->kind == ExprKind::none_lit ? e->lhs : e->lhs->kind == ExprKind::none_lit ? e->rhs : nullptr;
-        if (other) return std::string(ne ? "(" : "(!") + "(" + expr(other) + ").has)";
+        if (other) return std::string(ne ? "(" : "(!") + opt_has(other->type, "(" + expr(other) + ")") + ")";
         Type* t = e->lhs->type;
         std::string decls;
         std::vector<std::string> v = sequence({{e->lhs, t}, {e->rhs, t}}, decls);
@@ -8955,7 +9049,8 @@ $dropall    m->len = 0;
             bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
                  e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after);
+                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after,
+                           !unwrap_base.empty() && is_single_ptr_box(e->let_pattern->type));
             indent_--;
             branch_body(e->block, t, r);
             indent_++;
@@ -9283,10 +9378,142 @@ $dropall    m->len = 0;
     // into the string.
     std::string string_value(Expr* e) {
         std::string decls, out;
+        if (direct_string_parts(e, "&cx_s", decls, out, true)) {
+            std::string s = tmp();
+            std::string body = out;
+            // Replace placeholder target `&cx_s` with unique temp `&<s_name>`
+            std::size_t pos = 0;
+            while ((pos = body.find("&cx_s", pos)) != std::string::npos) {
+                body.replace(pos, 5, "&" + s);
+                pos += 1 + s.size();
+            }
+            return "({ " + decls + "cx_String " + s + " = {0}; " + body + s + "; })";
+        }
         print_parts(e, decls, out);
         std::string s = tmp(), prev = tmp();
         return "({ " + decls + "cx_String " + s + " = {0}; cx_String* " + prev + " = cx_fmt_begin(&" + s + "); " + out +
                "cx_fmt_end(" + prev + "); " + s + "; })";
+    }
+
+    // Fast path for plain interpolated strings containing only literal text, str/String,
+    // integers (no custom Display), and bools with no format specs. Bypasses TLS `fmt_to` and
+    // pre-sizes the destination String in a single allocation.
+    bool direct_string_parts(Expr* m, const std::string& target, std::string& decls, std::string& out, bool fresh) {
+        if (!m || m->kind != ExprKind::string_lit) return false;
+        std::size_t next = 0;
+        for (const StringPart& p : m->literal.parts) {
+            if (!p.is_expr) continue;
+            if (p.spec.present) return false;
+            Expr* x = m->interpolations[next++];
+            const Type* t = x->type;
+            if (hand(t, prop_display)) return false;
+            bool ok = is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string ||
+                      t->kind == TypeKind::bool_ || is_int(t);
+            if (!ok) return false;
+        }
+        std::vector<Operand> ops;
+        for (Expr* x : m->interpolations) ops.push_back({x, x->type, is_part(x) ? Pass::text : Pass::value});
+        std::vector<std::string> values = sequence(ops, decls);
+        for (std::size_t i = ops.size(); i-- > 0;) {
+            if (!effects(ops[i].e)) continue;
+            std::string t = tmp();
+            decls += (ops[i].pass == Pass::text ? std::string("cx_str") : ctype(ops[i].want)) + " " + t + " = " + values[i] + "; ";
+            values[i] = t;
+            break;
+        }
+        // Hoist non-name str/String/bool operands so each is evaluated exactly once when computing
+        // the exact length and copying bytes.
+        if (fresh) {
+            for (std::size_t i = 0; i < ops.size(); i++) {
+                const Type* t = ops[i].e->type;
+                if ((is_part(ops[i].e) || t->kind == TypeKind::str || t->kind == TypeKind::string || t->kind == TypeKind::bool_) &&
+                    ops[i].e->kind != ExprKind::name) {
+                    std::string tn = tmp();
+                    std::string ct = (ops[i].pass == Pass::text || t->kind == TypeKind::str) ? "cx_str" : ctype(t);
+                    decls += ct + " " + tn + " = " + values[i] + "; ";
+                    values[i] = tn;
+                }
+            }
+        }
+        // Pre-format integers into stack buffers on fresh strings so we allocate the exact final
+        // byte length (no over-allocation into larger allocator size classes, and no realloc).
+        std::vector<std::string> fmt_buf(ops.size());
+        std::vector<std::string> fmt_len(ops.size());
+        std::size_t const_cap = 0;
+        std::string dyn_cap;
+        auto add_dyn = [&](const std::string& expr_len) {
+            dyn_cap += (dyn_cap.empty() ? "" : " + ") + expr_len;
+        };
+        next = 0;
+        for (const StringPart& p : m->literal.parts) {
+            if (!p.is_expr) {
+                const_cap += p.text.size();
+                continue;
+            }
+            std::size_t idx = next;
+            Expr* x = m->interpolations[next];
+            const std::string& v = values[next++];
+            const Type* t = x->type;
+            if (is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string) {
+                if (fresh) add_dyn(v + ".len");
+            } else if (t->kind == TypeKind::bool_) {
+                if (fresh) add_dyn("((cx_usize)((" + v + ") ? 4 : 5))");
+                else const_cap += 5;
+            } else if (is_int(t)) {
+                if (fresh) {
+                    std::string b = tmp(), n = tmp(), vv = tmp();
+                    fmt_buf[idx] = b;
+                    fmt_len[idx] = n;
+                    if (t->is_signed) {
+                        decls += "char " + b + "[24]; cx_i64 " + vv + " = (cx_i64)(" + v + "); int " + n +
+                                 " = cx_u64_text(" + vv + " < 0 ? (cx_u64)0 - (cx_u64)" + vv + " : (cx_u64)" + vv +
+                                 ", " + b + " + 24); if (" + vv + " < 0) " + b + "[24 - ++" + n + "] = '-'; ";
+                    } else {
+                        decls += "char " + b + "[24]; int " + n + " = cx_u64_text((cx_u64)(" + v + "), " + b + " + 24); ";
+                    }
+                    add_dyn("(cx_usize)" + n);
+                } else {
+                    int bits = t->is_usize ? 64 : t->bits;
+                    const_cap += (bits <= 8 ? 4 : bits <= 16 ? 6 : bits <= 32 ? 11 : 20);
+                }
+            }
+        }
+        if (fresh) {
+            std::string cap_e = dyn_cap.empty() ? std::to_string(const_cap)
+                                                : (const_cap ? std::to_string(const_cap) + " + " + dyn_cap : dyn_cap);
+            if (cap_e != "0") out += "cx_string_prealloc(" + target + ", (cx_usize)(" + cap_e + ")); ";
+        } else if (dyn_cap.empty() && const_cap > 0) {
+            out += "cx_string_reserve(" + target + ", (cx_usize)" + std::to_string(const_cap) + "); ";
+        }
+        next = 0;
+        for (const StringPart& p : m->literal.parts) {
+            if (!p.is_expr) {
+                if (!p.text.empty()) {
+                    out += "cx_string_push_bytes(" + target + ", (const cx_u8*)" + c_string_literal(p.text) + ", " +
+                           std::to_string(p.text.size()) + "); ";
+                }
+                continue;
+            }
+            std::size_t idx = next;
+            Expr* x = m->interpolations[next];
+            const std::string& v = values[next++];
+            const Type* t = x->type;
+            if (is_part(x) || t->kind == TypeKind::str) {
+                out += "cx_string_push_str(" + target + ", " + v + "); ";
+            } else if (t->kind == TypeKind::string) {
+                out += "cx_string_push_str(" + target + ", cx_sv(" + v + ")); ";
+            } else if (t->kind == TypeKind::bool_) {
+                out += "cx_string_push_bool(" + target + ", " + v + "); ";
+            } else if (is_int(t)) {
+                if (fresh) {
+                    out += "cx_string_push_bytes(" + target + ", (const cx_u8*)(" + fmt_buf[idx] + " + 24 - " + fmt_len[idx] + "), (cx_usize)" + fmt_len[idx] + "); ";
+                } else {
+                    if (t->is_signed) out += "cx_string_push_i64(" + target + ", (cx_i64)(" + v + ")); ";
+                    else out += "cx_string_push_u64(" + target + ", (cx_u64)(" + v + ")); ";
+                }
+            }
+        }
+        return true;
     }
 
     // `[a, b]` and `[x; n]` as a list. The elements are worked out in order, straight into the
@@ -9332,7 +9559,7 @@ $dropall    m->len = 0;
                     std::string el;
                     if (!const_list_elem(e->elems[i], want->elems[i], el)) return false;
                     if (i) s += ", ";
-                    s += el;
+                    s += ".f" + std::to_string(i) + " = " + el;
                 }
                 out = s + "}";
                 return true;
@@ -9386,7 +9613,12 @@ $dropall    m->len = 0;
             std::string sh = shared_head(t->elem);
             return "({ char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
                    "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
-                   l + "){ " + p + ", 1, 1 }; })";
+                   l + "){ " + p + " }; })";
+        }
+        if (t->boxed) {
+            std::string p = tmp();
+            return "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " +
+                   value(e->elems[0], t->elem) + "; (" + l + "){ " + p + " }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
@@ -9460,17 +9692,17 @@ $dropall    m->len = 0;
                        p + "->head ? " + p + "->head : " + p + "->cap) - 1; " + p + "->ptr[" + p + "->head] = " + v + "; " + p + "->len++; })";
             case BMethod::pop_first:
                 return head + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " + r +
-                       ".has = 1; " + p + "->head = " + p + "->head + 1 == " + p + "->cap ? 0 : " + p + "->head + 1; " + p + "->len--; } " +
+                       (is_niche_opt(e->type) ? "; " : ".has = 1; ") + p + "->head = " + p + "->head + 1 == " + p + "->cap ? 0 : " + p + "->head + 1; " + p + "->len--; } " +
                        r + "; })";
             case BMethod::pop_last:
                 return head + o + " " + r + " = {0}; if (" + p + "->len) { " + p + "->len--; " + at(p + "->len") + r + ".v = " + p +
-                       "->ptr[" + i + "]; " + r + ".has = 1; } " + r + "; })";
+                       "->ptr[" + i + "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::first:
                 return view + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " + r +
-                       ".has = 1; } " + r + "; })";
+                       (is_niche_opt(e->type) ? "; } " : ".has = 1; } ") + r + "; })";
             case BMethod::last:
                 return view + o + " " + r + " = {0}; if (" + p + "->len) { " + at(p + "->len - 1") + r + ".v = " + p + "->ptr[" + i +
-                       "]; " + r + ".has = 1; } " + r + "; })";
+                       "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::clear:
                 return head + (is_copy(et) ? std::string() : each(drop_fn(et) + "(&" + p + "->ptr[$j]);")) + p + "->len = 0; " + p +
                        "->head = 0; })";
@@ -9771,14 +10003,14 @@ $dropall    m->len = 0;
             }
             case BMethod::queue_next: case BMethod::queue_wait: {
                 std::string o = tmp(), ot = ctype(e->type);
-                return "({ " + ot + " " + o + " = {0}; " + o + ".has = cx_queue_" + (e->bmethod == BMethod::queue_next ? "next" : "wait") +
+                return "({ " + ot + " " + o + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_" + (e->bmethod == BMethod::queue_next ? "next" : "wait") +
                        "(" + address(recv) + ", &" + o + ".v, " + location(e->span) + "); " + o + "; })";
             }
             case BMethod::queue_wait_for: {
                 std::string decls, o = tmp(), ot = ctype(e->type);
                 Expr* ns = e->args[0].value;
                 std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {ns, ns->type}}, decls);
-                return wrap(decls, "({ " + ot + " " + o + " = {0}; " + o + ".has = cx_queue_wait_for(" + v[0] + ", &" + o +
+                return wrap(decls, "({ " + ot + " " + o + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_wait_for(" + v[0] + ", &" + o +
                                        ".v, " + v[1] + ", " + location(e->span) + "); " + o + "; })");
             }
             case BMethod::queue_sender: return "cx_queue_sender(" + address(recv) + ")";
@@ -10020,13 +10252,13 @@ $dropall    m->len = 0;
             // is freed twice. A new value is made before the place is looked at.
             std::string o = ctype(t), p = tmp(), r = tmp();
             if (e->bmethod == BMethod::take) {
-                std::string empty = handle_inside(recv) ? "__builtin_memset(" + p + ", 0, sizeof(*" + p + "))" : "(*" + p + ").has = 0";
+                std::string empty = handle_inside(recv) ? "__builtin_memset(" + p + ", 0, sizeof(*" + p + "))" : opt_clear(t, "(*" + p + ")");
                 return "({ " + o + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = *" + p + "; " + empty + "; " + r +
                        "; })";
             }
             std::string v = tmp();
             return "({ " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) + "; " + o + "* " + p + " = " + address(recv) + "; " + o +
-                   " " + r + " = *" + p + "; *" + p + " = (" + o + "){ .v = " + v + ", .has = 1 }; " + r + "; })";
+                   " " + r + " = *" + p + "; *" + p + " = " + opt_some_init(t, o, v) + "; " + r + "; })";
         }
         if (e->bmethod == BMethod::hash_add) {
             Type* at = e->args[0].value->type;
@@ -10142,7 +10374,7 @@ $dropall    m->len = 0;
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.
-                case BMethod::ptr_to_box: return "((" + ctype(e->type) + "){" + expr(recv) + ", 1, 1})";
+                case BMethod::ptr_to_box: return "((" + ctype(e->type) + "){" + expr(recv) + "})";
                 case BMethod::ptr_cast: case BMethod::ptr_to_fn: return "((" + ctype(e->type) + ")(void*)" + expr(recv) + ")";
                 default: return "0";
             }
@@ -10167,7 +10399,11 @@ $dropall    m->len = 0;
                     if (e->print_into) {
                         // `s.push_str("..{x}..")`: the parts print into `s`, as `write!` does in
                         // Rust, with no string built and copied between.
-                        std::string decls, out, prev = tmp();
+                        std::string decls, out;
+                        if (direct_string_parts(e->args[0].value, p, decls, out, false)) {
+                            return head + decls + out + "})";
+                        }
+                        std::string prev = tmp();
                         print_parts(e->args[0].value, decls, out);
                         return head + decls + "cx_String* " + prev + " = cx_fmt_begin(" + p + "); " + out + "cx_fmt_end(" + prev + "); })";
                     }
@@ -10308,7 +10544,7 @@ $dropall    m->len = 0;
                        "->ptr[" + p + "->len++] = " + v + "; })";
             case BMethod::pop: {
                 std::string o = ctype(e->type);
-                return head + p + "->len ? (" + o + "){ .v = " + p + "->ptr[--" + p + "->len], .has = 1 } : (" + o + "){0}; })";
+                return head + p + "->len ? " + opt_some_init(e->type, o, p + "->ptr[--" + p + "->len]") + " : (" + o + "){0}; })";
             }
             case BMethod::clear: return head + drop_from("0") + p + "->len = 0; })";
             case BMethod::extend: {
@@ -10373,8 +10609,9 @@ $dropall    m->len = 0;
             case BMethod::swap:
                 // Both indexes are worked out before either is checked, as Java's `Collections.swap` does.
                 return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; cx_usize " + j + " = " +
-                       arg(1, e->args[1].value->type) + "; (void)cx_index(" + i + ", " + len + ", " + index_at(0) +
-                       "); (void)cx_index(" + j + ", " + len + ", " + index_at(1) + "); " + el + " " + v + " = " + ptr + "[" + i +
+                       arg(1, e->args[1].value->type) + "; if (__builtin_expect((" + i + " >= " + len + ") | (" + j + " >= " + len + "), 0)) { " +
+                       "(void)cx_index(" + i + ", " + len + ", " + index_at(0) + "); (void)cx_index(" + j + ", " + len + ", " + index_at(1) + "); } " +
+                       el + " " + v + " = " + ptr + "[" + i +
                        "]; " + ptr + "[" + i + "] = " + ptr + "[" + j + "]; " + ptr + "[" + j + "] = " + v + "; })";
             case BMethod::sort: return head + sort_call(et, ptr, len, location(e->span)) + "; })";
             case BMethod::reverse: {

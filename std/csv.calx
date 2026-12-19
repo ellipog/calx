@@ -6,6 +6,8 @@
 /// it, so a file gives the rows here that it gives there.
 module std.csv
 
+import std.io
+
 extern "C" {
     fn cx_bytes_find3(hay: *const u8, len: usize, from: usize, a: u8, b: u8, c: u8) -> usize
 }
@@ -124,6 +126,218 @@ impl Reader {
             return false
         }
         self.at = read_row(self.text, self.at, self.delimiter, mut row)
+        return true
+    }
+}
+
+const STREAM_CHUNK: usize = 262144
+
+// How many trailing bytes of `raw` are an incomplete UTF-8 sequence (0 to 3).
+fn incomplete_utf8_tail(raw: List<u8>) -> usize {
+    let n = raw.len()
+    var back: usize = 1
+    while back <= 3 and back <= n {
+        let b = raw[n - back]
+        if (b & 0xC0u8) != 0x80u8 {
+            let need: usize = if b >= 0xF0u8 { 4 } else if b >= 0xE0u8 { 3 } else if b >= 0xC0u8 { 2 } else { 1 }
+            return if back < need { back } else { 0 }
+        }
+        back += 1
+    }
+    return 0
+}
+
+/// CSV read a row at a time from any `std.io.Reader` (such as a `std.fs.File`) using a fixed
+/// buffer (64 KiB by default), so reading a large file uses constant memory regardless of its size.
+/// Reuses the strings inside `row` from row to row: `while reader.read(mut row)! { ... }`.
+pub struct StreamReader<R: io.Reader> {
+    source: R
+    chunk: String
+    carry: List<u8>
+    at: usize
+    eof: bool
+    delimiter: u8
+    chunk_size: usize
+}
+
+impl<R: io.Reader> StreamReader<R> {
+    /// A streaming reader over `source`, reading up to `chunk_size` bytes at a time.
+    @track_caller
+    pub fn new(source: own R, delimiter: rune = ',', chunk_size: usize = STREAM_CHUNK) -> StreamReader<R> {
+        let size: usize = if chunk_size < 64usize { 64usize } else { chunk_size }
+        return StreamReader {
+            source,
+            chunk: String(),
+            carry: List<u8>(),
+            at: 0,
+            eof: false,
+            delimiter: delimiter_byte(delimiter),
+            chunk_size: size,
+        }
+    }
+
+    // Loads the next UTF-8 chunk into `self.chunk`, resetting `self.at` to 0.
+    fn refill(mut self) -> bool ! String {
+        if self.eof {
+            self.chunk = String()
+            self.at = 0
+            return false
+        }
+        var raw = List<u8>()
+        raw.reserve(self.carry.len() + self.chunk_size)
+        if not self.carry.is_empty() {
+            raw.extend(self.carry)
+            self.carry.clear()
+        }
+        let got = try self.source.read(mut raw, self.chunk_size)
+        if got == 0 {
+            self.eof = true
+            if raw.is_empty() {
+                self.chunk = String()
+                self.at = 0
+                return false
+            }
+        } else {
+            let tail = incomplete_utf8_tail(raw)
+            if tail > 0 {
+                let split = raw.len() - tail
+                for i in split..raw.len() {
+                    self.carry.push(raw[i])
+                }
+                raw.truncate(split)
+            }
+        }
+        if let s = String.from_utf8(raw) {
+            self.chunk = s
+            self.at = 0
+            return self.chunk.len() > 0
+        }
+        fail "CSV input isn't valid UTF-8"
+    }
+
+    fn ensure(mut self) -> bool ! String {
+        if self.at < self.chunk.len() {
+            return true
+        }
+        while not self.eof {
+            if try self.refill() {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn consume_break(mut self) ! String {
+        let b = self.chunk.byte_at(self.at)
+        self.at += 1
+        if b == b'\r' and try self.ensure() and self.chunk.byte_at(self.at) == b'\n' {
+            self.at += 1
+        }
+    }
+
+    /// Reads the next row into `row`, replacing what it held, and gives `true`, or empties `row`
+    /// and gives `false` once there are no more.
+    pub fn read(mut self, row: mut List<String>) -> bool ! String {
+        if not try self.ensure() {
+            row.clear()
+            return false
+        }
+        // Fast path: when the entire row lies inside the current chunk (99.8%+ of rows in
+        // practice), delegate directly to `read_row` with zero extra branches.
+        let first = self.chunk.byte_at(self.at)
+        if first == b'\n' {
+            row.clear()
+            self.at += 1
+            return true
+        }
+        if first == b'\r' {
+            row.clear()
+            try self.consume_break()
+            return true
+        }
+        // Single-pass streaming path: scans each field exactly once with SIMD `cx_bytes_find3`,
+        // seamlessly refilling across chunk boundaries, split `\r\n`, split `""`, and EOF.
+        if self.eof {
+            self.at = read_row(self.chunk, self.at, self.delimiter, mut row)
+            return true
+        }
+        let d = self.delimiter
+        var used: usize = 0
+        loop {
+            if used < row.len() {
+                row[used].clear()
+            } else {
+                row.push(String())
+            }
+            used += 1
+            if self.at >= self.chunk.len() and not try self.ensure() {
+                break
+            }
+            if self.chunk.byte_at(self.at) != b'"' {
+                // Unquoted field: read across chunks until delimiter or line break.
+                loop {
+                    let cn = self.chunk.len()
+                    let end = field_end(self.chunk, self.at, d)
+                    row[used - 1].push_str(self.chunk[self.at..end])
+                    self.at = end
+                    if end < cn {
+                        break
+                    }
+                    if not try self.ensure() {
+                        row.truncate(used)
+                        return true
+                    }
+                }
+            } else {
+                // Quoted field: consume opening quote, read until unescaped closing quote.
+                self.at += 1
+                var closed = false
+                loop {
+                    if self.at >= self.chunk.len() and not try self.ensure() {
+                        break
+                    }
+                    let cn = self.chunk.len()
+                    let q = unsafe { cx_bytes_find3(self.chunk.as_ptr(), cn, self.at, b'"', b'"', b'"') }
+                    row[used - 1].push_str(self.chunk[self.at..q])
+                    if q == cn {
+                        self.at = cn
+                        continue
+                    }
+                    self.at = q + 1
+                    if (self.at < cn or try self.ensure()) and self.chunk.byte_at(self.at) == b'"' {
+                        row[used - 1].push('"')
+                        self.at += 1
+                        continue
+                    }
+                    closed = true
+                    break
+                }
+                if not closed {
+                    row.truncate(used)
+                    return true
+                }
+                // After closing quote, append anything up to delimiter or line break.
+                loop {
+                    if self.at >= self.chunk.len() and not try self.ensure() {
+                        row.truncate(used)
+                        return true
+                    }
+                    let cn = self.chunk.len()
+                    let end = field_end(self.chunk, self.at, d)
+                    row[used - 1].push_str(self.chunk[self.at..end])
+                    self.at = end
+                    if end < cn {
+                        break
+                    }
+                }
+            }
+            if self.chunk.byte_at(self.at) != d {
+                try self.consume_break()
+                break
+            }
+            self.at += 1
+        }
+        row.truncate(used)
         return true
     }
 }

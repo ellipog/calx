@@ -45,4 +45,7 @@ fn main() {
         print("{i}{ch};")
     }
     println()                            // out: 1a;2b;3c;
+
+    let mixed: (bool, i64, u8) = (true, 42, 7)
+    println("{mixed.0} {mixed.1} {mixed.2}")   // out: true 42 7
 }

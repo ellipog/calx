@@ -1155,6 +1155,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("CALX_CC"),
                                     env("CALX_PROFILE"),
                                     env("CALX_LTO"),
+                                    env("CALX_PGO"),
                                     env("CALX_CPU"),
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());

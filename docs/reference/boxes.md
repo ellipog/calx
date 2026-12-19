@@ -92,4 +92,4 @@ A box's copy is a box of its own. For one value that many owners read without a 
 
 ## In C
 
-A box is a list of its one value: the same pointer, length and capacity, so it's freed, copied, compared and hashed by the same code. `b.value` is the element at index 0, read without a bounds check, since it's always there.
+A box is a single pointer (`{ T* ptr; }`) to its one heap-allocated value, freed when dropped, with `b.value` read through `ptr[0]` without a bounds check. An optional box `Box<T>?` stores only that pointer and represents `none` as null, with no extra flag byte.

@@ -49,8 +49,9 @@
  * in reverse. A run split too unevenly too often is merge sorted.
  *
  * Moving an element copies its bytes, as every move in Calx does, so nothing is copied deeply,
- * dropped or freed. The only memory used is a radix sort's buffer, the size of the list, and its
- * counts, 4 bytes a bucket, or the stable sort's buffer, the size of the list. */
+ * dropped or freed. Large unstable radix sorts partition in place with fixed stack arrays
+ * (only small L2 buckets up to 512 KiB use `_spread`'s buffer, or up to 512 KiB of bucket
+ * offsets on skewed 16-bit windows); stable sorts allocate a buffer the size of the list. */
 
 #if defined(CX_SORT_NETWORK) && !defined(__OPTIMIZE__)
 // A debug build doesn't optimize, and there a network is many times the code of the insertion
@@ -401,6 +402,253 @@ static void CX_SORT_F(_quick)(CX_SORT_T* v, cx_usize n, const CX_SORT_T* floor, 
 #ifdef CX_SORT_KEY
 static void CX_SORT_F(_core)(CX_SORT_T* v, cx_usize n, CX_SORT_T* end CX_SORT_P);
 
+/* Single-level in-place buffered radix partition (256 buckets, zero large heap allocation).
+ * Uses a tiny fixed buffer per bucket (K elements each, K*buckets*sizeof(T) bytes total) for
+ * streaming sequential writes, falling back to direct swap only when a bucket has no holes.
+ * Returns 1 if sorted, 0 if skewed (caller should use quicksort). */
+static int CX_SORT_F(_spread)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T differ CX_SORT_P);
+
+static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T differ, CX_SORT_T* end, int depth CX_SORT_P) {
+    typedef CX_SORT_KEY_T key_t_;
+    if (n <= 32) {
+#ifdef CX_SORT_NETWORK
+        CX_SORT_F(_leaf)(v, n, end CX_SORT_A);
+#else
+        CX_SORT_F(_insertion)(v, n CX_SORT_A);
+#endif
+        return 1;
+    }
+    if (!differ) return 1;
+    if (n < 512 || depth > (int)(sizeof(key_t_) + 2)) {
+        CX_SORT_F(_quick)(v, n, 0, 2 * (63 - __builtin_clzll((unsigned long long)n)), end CX_SORT_A);
+        return 1;
+    }
+    // Once a bucket fits in L2 cache (~512 KB max), out-of-place _spread is blazing fast with
+    // negligible temporary memory (<= 512 KB vs 40+ MB at the top level).
+    if (depth > 0 && n * sizeof(CX_SORT_T) <= (512u << 10)) {
+        if (CX_SORT_F(_spread)(v, n, differ CX_SORT_A)) return 1;
+        CX_SORT_F(_quick)(v, n, 0, 2 * (63 - __builtin_clzll((unsigned long long)n)), end CX_SORT_A);
+        return 1;
+    }
+    int bits = 64 - __builtin_clzll((unsigned long long)differ);
+    int shift = bits > 8 ? bits - 8 : 0;
+    int buckets = 1 << (bits - shift);
+    key_t_ bmask = (key_t_)(buckets - 1);
+    // Quick golden-ratio sample to avoid wasted counting on heavily skewed inputs.
+    cx_u32 sample[32];
+    for (int k = 0; k < 32; k++) {
+        unsigned long long f = (unsigned long long)(k + 1) * 0x9E3779B97F4A7C15ull >> 32;
+        sample[k] = (cx_u32)((CX_SORT_KEY(v[(cx_usize)(f * n >> 32)]) >> shift) & bmask);
+    }
+    int skewed = 0;
+    for (int i = 0; i < 32; i++) {
+        int same = 0;
+        for (int j = 0; j < 32; j++) same += sample[j] == sample[i];
+        if (same > 16) { skewed = 1; break; }
+    }
+    if (skewed && bits > 8) {
+        // Try wider radix window (12-16 bits via _radix_wide? No, just widen to 12 bits for
+        // float exponent + top mantissa bits so one in-place pass splits cleanly).
+        int wbits = bits > 16 ? 16 : bits;
+        int wshift = bits - wbits;
+        // Check if 16-bit window splits the sample nicely.
+        cx_u32 wsample[32];
+        for (int k = 0; k < 32; k++) {
+            unsigned long long f = (unsigned long long)(k + 1) * 0x9E3779B97F4A7C15ull >> 32;
+            wsample[k] = (cx_u32)((CX_SORT_KEY(v[(cx_usize)(f * n >> 32)]) >> wshift) & ((1u << wbits) - 1u));
+        }
+        int wskew = 0;
+        for (int i = 0; i < 32; i++) {
+            int same = 0;
+            for (int j = 0; j < 32; j++) same += wsample[j] == wsample[i];
+            if (same > 16) { wskew = 1; break; }
+        }
+        if (!wskew && n >= 16384) {
+            // Partition by wbits using two compact heap arrays (only 256 KB max for 65536 buckets,
+            // vs 40 MB for an element copy buffer!).
+            cx_usize wbuckets = (cx_usize)1 << wbits;
+            key_t_ wmask = (key_t_)(wbuckets - 1);
+            cx_u32* wnext = (cx_u32*)cx_alloc(wbuckets * sizeof(cx_u32));
+            cx_u32* wfin = (cx_u32*)cx_alloc(wbuckets * sizeof(cx_u32));
+            if (n <= 0xFFFFFFFFu && wnext && wfin) {
+                __builtin_memset(wfin, 0, wbuckets * sizeof(cx_u32));
+                for (cx_usize i = 0; i < n; i++) wfin[(CX_SORT_KEY(v[i]) >> wshift) & wmask]++;
+                cx_u32 wat = 0, wmost = 0;
+                for (cx_usize d = 0; d < wbuckets; d++) {
+                    cx_u32 c = wfin[d];
+                    if (c > wmost) wmost = c;
+                    wnext[d] = wat;
+                    wat += c;
+                    wfin[d] = wat;
+                }
+                if (wmost <= n / 2 && wmost < n) {
+                    for (cx_usize d = 0; d < wbuckets - 1; d++) {
+                        cx_u32 p = wnext[d];
+                        cx_u32 lim = wfin[d];
+                        while (p < lim) {
+                            CX_SORT_T cur = v[p];
+                            cx_usize dest = (cx_usize)((CX_SORT_KEY(cur) >> wshift) & wmask);
+                            if (dest == d) { p++; continue; }
+                            do {
+                                cx_u32 target = wnext[dest]++;
+                                __builtin_prefetch(&v[wnext[dest]], 1, 1);
+                                CX_SORT_T tmp = v[target];
+                                v[target] = cur;
+                                cur = tmp;
+                                dest = (cx_usize)((CX_SORT_KEY(cur) >> wshift) & wmask);
+                            } while (dest != d);
+                            v[p++] = cur;
+                        }
+                        wnext[d] = p;
+                    }
+                    cx_free(wnext, wbuckets * sizeof(cx_u32));
+                    key_t_ wnext_diff = (key_t_)(differ & (key_t_)~(key_t_)(wmask << wshift));
+                    cx_u32 wstart = 0;
+                    for (cx_usize d = 0; d < wbuckets; d++) {
+                        cx_usize sz = wfin[d] - wstart;
+                        if (sz > 1 && wnext_diff) {
+                            if (sz <= 32) {
+#ifdef CX_SORT_NETWORK
+                                CX_SORT_F(_leaf)(v + wstart, sz, end CX_SORT_A);
+#else
+                                CX_SORT_F(_insertion)(v + wstart, sz CX_SORT_A);
+#endif
+                            } else if (sz < 512) {
+                                CX_SORT_F(_quick)(v + wstart, sz, 0, 2 * (63 - __builtin_clzll((unsigned long long)sz)), end CX_SORT_A);
+                            } else if (!CX_SORT_F(_msd_inplace)(v + wstart, sz, wnext_diff, end, depth + 1 CX_SORT_A)) {
+                                CX_SORT_F(_quick)(v + wstart, sz, 0, 2 * (63 - __builtin_clzll((unsigned long long)sz)), end CX_SORT_A);
+                            }
+                        }
+                        wstart = wfin[d];
+                    }
+                    cx_free(wfin, wbuckets * sizeof(cx_u32));
+                    return 1;
+                }
+            }
+            if (wnext) cx_free(wnext, wbuckets * sizeof(cx_u32));
+            if (wfin) cx_free(wfin, wbuckets * sizeof(cx_u32));
+        }
+    }
+    if (skewed) {
+        for (int i = 0; i < 32; i++) {
+            int same = 0;
+            for (int j = 0; j < 32; j++) same += sample[j] == sample[i];
+            if (same <= 16) continue;
+            cx_u32 maj = sample[i];
+            key_t_ next_differ = (key_t_)(differ & (key_t_)~(key_t_)(bmask << shift));
+            cx_usize lo = 0, mid = 0, hi = n;
+            while (mid < hi) {
+                cx_u32 p = (cx_u32)((CX_SORT_KEY(v[mid]) >> shift) & bmask);
+                if (p < maj) {
+                    CX_SORT_SWAP(v[lo], v[mid]);
+                    lo++;
+                    mid++;
+                } else if (p > maj) {
+                    hi--;
+                    CX_SORT_SWAP(v[mid], v[hi]);
+                } else {
+                    mid++;
+                }
+            }
+            if (lo > 1) CX_SORT_F(_core)(v, lo, end CX_SORT_A);
+            if (hi - lo > 1) {
+                if (!next_differ) {
+                    // All elements equal in [lo, hi).
+                } else if (hi - lo <= 32) {
+#ifdef CX_SORT_NETWORK
+                    CX_SORT_F(_leaf)(v + lo, hi - lo, end CX_SORT_A);
+#else
+                    CX_SORT_F(_insertion)(v + lo, hi - lo CX_SORT_A);
+#endif
+                } else if (!CX_SORT_F(_msd_inplace)(v + lo, hi - lo, next_differ, end, depth CX_SORT_A)) {
+                    CX_SORT_F(_quick)(v + lo, hi - lo, 0, 2 * (63 - __builtin_clzll((unsigned long long)(hi - lo))), end CX_SORT_A);
+                }
+            }
+            if (n - hi > 1) CX_SORT_F(_core)(v + hi, n - hi, end CX_SORT_A);
+            return 1;
+        }
+    }
+    cx_usize next[256], finish[256];
+    __builtin_memset(finish, 0, (cx_usize)buckets * sizeof(cx_usize));
+    for (cx_usize i = 0; i < n; i++) finish[(CX_SORT_KEY(v[i]) >> shift) & bmask]++;
+    cx_usize at = 0, most = 0;
+    for (int d = 0; d < buckets; d++) {
+        cx_usize c = finish[d];
+        if (c > most) most = c;
+        next[d] = at;
+        at += c;
+        finish[d] = at;
+    }
+    if (most > n / 2 && most < n) return 0;
+    if (most < n) {
+        if (sizeof(CX_SORT_T) >= 4 && n >= 16384) {
+            // Two-pointer American Flag loop with prefetch of destination slot to hide DRAM latency.
+            for (int d = 0; d < buckets - 1; d++) {
+                cx_usize p = next[d];
+                cx_usize lim = finish[d];
+                while (p < lim) {
+                    CX_SORT_T cur = v[p];
+                    int dest = (int)((CX_SORT_KEY(cur) >> shift) & bmask);
+                    if (dest == d) {
+                        p++;
+                        continue;
+                    }
+                    do {
+                        cx_usize target = next[dest]++;
+                        __builtin_prefetch(&v[next[dest]], 1, 1);
+                        CX_SORT_T tmp = v[target];
+                        v[target] = cur;
+                        cur = tmp;
+                        dest = (int)((CX_SORT_KEY(cur) >> shift) & bmask);
+                    } while (dest != d);
+                    v[p++] = cur;
+                }
+                next[d] = p;
+            }
+        } else {
+        for (int d = 0; d < buckets - 1; d++) {
+            while (next[d] < finish[d]) {
+                CX_SORT_T cur = v[next[d]];
+                int dest = (int)((CX_SORT_KEY(cur) >> shift) & bmask);
+                if (dest == d) {
+                    next[d]++;
+                    continue;
+                }
+                do {
+                    cx_usize target = next[dest]++;
+                    CX_SORT_T tmp = v[target];
+                    v[target] = cur;
+                    cur = tmp;
+                    dest = (int)((CX_SORT_KEY(cur) >> shift) & bmask);
+                } while (dest != d);
+                v[next[d]++] = cur;
+            }
+        }
+        }
+    }
+    key_t_ next_differ = (key_t_)(differ & (key_t_)~(key_t_)(bmask << shift));
+    if (!next_differ) return 1;
+    cx_usize start = 0;
+    for (int d = 0; d < buckets; d++) {
+        cx_usize sz = finish[d] - start;
+        if (sz > 1) {
+            if (sz <= 32) {
+#ifdef CX_SORT_NETWORK
+                CX_SORT_F(_leaf)(v + start, sz, end CX_SORT_A);
+#else
+                CX_SORT_F(_insertion)(v + start, sz CX_SORT_A);
+#endif
+            } else if (sz < 512) {
+                CX_SORT_F(_quick)(v + start, sz, 0, 2 * (63 - __builtin_clzll((unsigned long long)sz)), end CX_SORT_A);
+            } else if (!CX_SORT_F(_msd_inplace)(v + start, sz, next_differ, end, depth + 1 CX_SORT_A)) {
+                CX_SORT_F(_quick)(v + start, sz, 0, 2 * (63 - __builtin_clzll((unsigned long long)sz)), end CX_SORT_A);
+            }
+        }
+        start = finish[d];
+    }
+    return 1;
+}
+
 /* Sorts v[0..n), n >= 192, whose keys differ only in the bits set in `differ`, by spreading the
  * elements into buckets by the top of those bits, so every element of a bucket comes before every
  * element of the next (D157). There's about a bucket for every element, or in a list of more than
@@ -508,7 +756,9 @@ static int CX_SORT_F(_radix)(CX_SORT_T* v, cx_usize n CX_SORT_P) {
         }
         return 1;
     }
-    if (BYTES >= 4 && n >= 192 && (used >= 5 || n <= 4096 * BYTES)) return CX_SORT_F(_spread)(v, n, (key_t_)(all ^ any) CX_SORT_A);
+    key_t_ differ = (key_t_)(all ^ any);
+    if (n >= 4096) return CX_SORT_F(_msd_inplace)(v, n, differ, v + n, 0 CX_SORT_A);
+    if (BYTES >= 4 && n >= 192 && (used >= 5 || n <= 4096 * BYTES)) return CX_SORT_F(_spread)(v, n, differ CX_SORT_A);
     if (n < (cx_usize)(128 * used * used)) return 0;
     // Every byte is counted, even those that don't differ, as a loop of fixed length is faster.
     cx_usize count[BYTES][256];

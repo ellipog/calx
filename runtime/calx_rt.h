@@ -1178,6 +1178,31 @@ CX_INLINE cx_str cx_text_trim_suffix(cx_str s, cx_str p) {
     return cx_str_ends_with(s, p) ? (cx_str){s.ptr, s.len - p.len} : s;
 }
 
+/* Direct string-append helpers for plain interpolated strings, bypassing TLS `fmt_to` and
+ * `write_bytes` indirection. */
+CX_INLINE void cx_string_push_u64(cx_String* s, cx_u64 v) {
+    char buf[24];
+    int n = cx_u64_text(v, buf + sizeof buf);
+    cx_string_push_bytes(s, (const cx_u8*)(buf + sizeof buf - n), (cx_usize)n);
+}
+CX_INLINE void cx_string_push_i64(cx_String* s, cx_i64 v) {
+    char buf[24];
+    int n = cx_u64_text(v < 0 ? (cx_u64)0 - (cx_u64)v : (cx_u64)v, buf + sizeof buf);
+    if (v < 0) buf[sizeof buf - ++n] = '-';
+    cx_string_push_bytes(s, (const cx_u8*)(buf + sizeof buf - n), (cx_usize)n);
+}
+CX_INLINE void cx_string_push_bool(cx_String* s, cx_bool v) {
+    cx_string_push_bytes(s, (const cx_u8*)(v ? "true" : "false"), v ? 4 : 5);
+}
+CX_INLINE void cx_string_prealloc(cx_String* s, cx_usize n) {
+    if (__builtin_expect(n > 0 && n <= (1u << 20), 1)) {
+        s->ptr = (cx_u8*)cx_alloc(n);
+        s->cap = n;
+    } else if (n > 0) {
+        cx_string_reserve(s, n);
+    }
+}
+
 /* MD5, SHA-1, SHA-256, SHA-512 and SHA-384 (kind 0 to 4) and HMAC-SHA256, in calx_digest.c (D118).
  * A context is CX_DIGEST_CTX bytes, with no alignment needed. `cx_digest_finish` writes the
  * digest, 16 to 64 bytes, and returns its length. */

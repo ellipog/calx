@@ -2403,8 +2403,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // machine code, kept in the object cache, so a build that finds all its files there only
     // links, where ThinLTO makes the machine code again in every link.
     // A static library's objects are machine code, whatever linker its host has.
-    bool lto = !wasm && mode == BuildMode::release && tc.lld && env("CALX_LTO") != "0" && !staticlib;
-    if (lto) flags.push_back("-flto=thin");
+    std::string lto_env = env("CALX_LTO");
+    bool full_lto = !wasm && mode == BuildMode::release && tc.lld && lto_env == "full" && !staticlib;
+    bool lto = !wasm && mode == BuildMode::release && tc.lld && lto_env != "0" && !staticlib;
+    if (lto) flags.push_back(full_lto ? "-flto=full" : "-flto=thin");
+    std::string pgo_env = env("CALX_PGO");
+    if (!wasm && !pgo_env.empty()) {
+        if (pgo_env == "generate") flags.push_back("-fprofile-generate");
+        else flags.push_back("-fprofile-use=" + pgo_env);
+    }
     if (library) {
         flags.push_back("-DCX_LIBRARY");
 #ifndef _WIN32
@@ -2444,7 +2451,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string native_flag_text, glue_flag_text;
     if (lto) {
         for (const std::string& f : flags) {
-            if (f != "-flto=thin") {
+            if (f != "-flto=thin" && f != "-flto=full") {
                 native_flags.push_back(f);
                 native_flag_text += f + " ";
             }
@@ -2452,7 +2459,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     if (mode == BuildMode::release) {
         for (const std::string& f : flags) {
-            if (f == "-flto=thin") continue;
+            if (f == "-flto=thin" || f == "-flto=full") continue;
             std::string g = (f == "-O3") ? std::string("-O2") : f;
             glue_flags.push_back(g);
             glue_flag_text += g + " ";
@@ -2465,7 +2472,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         return false;
     };
     auto is_native_unit = [&](std::string_view s) {
-        return lto && !is_glue_unit(s) && (s.size() > (2048u << 10) || is_embed_unit(s));
+        return lto && !full_lto && !is_glue_unit(s) && (s.size() > (2048u << 10) || is_embed_unit(s));
     };
 
     std::string obj_dir = (fs::path(tc.cache) / "obj").string();
@@ -3033,58 +3040,90 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         unsigned long long lto_limit = lto_mb.empty() ? 0 : std::strtoull(lto_mb.c_str(), nullptr, 10);
         std::string lto_policy = lto_limit > 0 ? "cache_size_bytes=" + std::to_string(lto_limit) + "m:prune_interval=60s"
                                                : std::string("cache_size_bytes=512m");
-        link_flags.push_back("-flto=thin");
+        link_flags.push_back(full_lto ? "-flto=full" : "-flto=thin");
         // Keep ThinLTO cross-module importing focused on small functions (<= 15 IR instrs,
         // decaying 0.5x per transitive hop), run post-link LTO opt at O1 (each unit already ran
         // -O3 pre-link), and keep CodeGen at O2 (CGO1 is slower on both link and runtime).
 #ifdef _WIN32
         if (tc.mingw) {
             // mingw's lld takes ld.lld's options, and the optimization level from the driver.
-            link_flags.push_back("-O2");
+            link_flags.push_back(full_lto ? "-O3" : "-O2");
             link_flags.push_back(march);
-            for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
-                                         "--thinlto-cache-dir=" + lto_cache,
-                                         std::string("--lto-CGO3"),
+            if (full_lto) {
+                for (const std::string& f : {std::string("--lto-O3"), std::string("--lto-CGO3")}) {
+                    link_flags.push_back("-Xlinker");
+                    link_flags.push_back(f);
+                }
+            } else {
+                for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
+                                             "--thinlto-cache-dir=" + lto_cache,
+                                             std::string("--lto-CGO3"),
+                                             std::string("-mllvm"), std::string("-import-instr-limit=80"),
+                                             std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
+                    link_flags.push_back("-Xlinker");
+                    link_flags.push_back(f);
+                }
+            }
+        } else {
+            if (full_lto) {
+                for (const std::string& f : {std::string("/opt:lldlto=3"), std::string("/opt:lldltocgo=3")}) {
+                    link_flags.push_back("-Xlinker");
+                    link_flags.push_back(f);
+                }
+            } else {
+                for (const std::string& f : {std::string("/opt:lldlto=2"), std::string("/opt:lldltocgo=3"),
+                                             "/lldltocachepolicy:" + lto_policy,
+                                             std::string("/mllvm:-import-instr-limit=80"),
+                                             std::string("/mllvm:-import-instr-evolution-factor=0.7")}) {
+                    link_flags.push_back("-Xlinker");
+                    link_flags.push_back(f);
+                }
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back("/lldltocache:" + lto_cache);
+            }
+        }
+#elif defined(__APPLE__)
+        // ld64.lld takes ld64's name for the cache's folder, and lld's for its policy.
+        link_flags.push_back(full_lto ? "-O3" : "-O2");
+        link_flags.push_back(march);
+        if (full_lto) {
+            for (const std::string& f : {std::string("--lto-O3"), std::string("--lto-CGO3")}) {
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back(f);
+            }
+        } else {
+            for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy, std::string("-cache_path_lto"),
+                                         lto_cache, std::string("--lto-CGO3"),
                                          std::string("-mllvm"), std::string("-import-instr-limit=80"),
                                          std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
                 link_flags.push_back("-Xlinker");
                 link_flags.push_back(f);
             }
-        } else {
-            for (const std::string& f : {std::string("/opt:lldlto=2"), std::string("/opt:lldltocgo=3"),
-                                         "/lldltocachepolicy:" + lto_policy,
-                                         std::string("/mllvm:-import-instr-limit=80"),
-                                         std::string("/mllvm:-import-instr-evolution-factor=0.7")}) {
-                link_flags.push_back("-Xlinker");
-                link_flags.push_back(f);
-            }
-            link_flags.push_back("-Xlinker");
-            link_flags.push_back("/lldltocache:" + lto_cache);
-        }
-#elif defined(__APPLE__)
-        // ld64.lld takes ld64's name for the cache's folder, and lld's for its policy.
-        link_flags.push_back("-O2");
-        link_flags.push_back(march);
-        for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy, std::string("-cache_path_lto"),
-                                     lto_cache, std::string("--lto-CGO3"),
-                                     std::string("-mllvm"), std::string("-import-instr-limit=80"),
-                                     std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
-            link_flags.push_back("-Xlinker");
-            link_flags.push_back(f);
         }
 #else
         link_flags.push_back("-O3");
         link_flags.push_back(march);
-        for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
-                                     "--thinlto-cache-dir=" + lto_cache,
-                                     std::string("--lto-O3"),
-                                     std::string("--lto-CGO3"),
-                                     std::string("-mllvm"), std::string("-import-instr-limit=150"),
-                                     std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
-            link_flags.push_back("-Xlinker");
-            link_flags.push_back(f);
+        if (full_lto) {
+            for (const std::string& f : {std::string("--lto-O3"), std::string("--lto-CGO3")}) {
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back(f);
+            }
+        } else {
+            for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
+                                         "--thinlto-cache-dir=" + lto_cache,
+                                         std::string("--lto-O3"),
+                                         std::string("--lto-CGO3"),
+                                         std::string("-mllvm"), std::string("-import-instr-limit=150"),
+                                         std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back(f);
+            }
         }
 #endif
+    }
+    if (!wasm && !pgo_env.empty()) {
+        if (pgo_env == "generate") link_flags.push_back("-fprofile-generate");
+        else link_flags.push_back("-fprofile-use=" + pgo_env);
     }
     }
     // For Windows a program or library carries a version resource and a manifest, as Visual
@@ -3102,7 +3141,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     for (const std::string& f : link_flags) link_text += f + " ";
     const char* kind_tag = staticlib ? "staticlib" : kind == BuildKind::cdylib ? "cdylib" : kind == BuildKind::plugin ? "plugin" : "";
     std::string exe_key = hash_hex({"exe", all_keys, link_text, kind_tag, cdylib ? soname : std::string(), tc.identity, library_stamps});
-    if (lto) {
+    if (lto && !full_lto) {
         // ThinLTO runs a job for each logical processor, as clang does for the files. lld's
         // default is one for each physical core, which on a runner with two threads to a core
         // left half the processors idle for the whole link (CLX-496). `CALX_LTO_JOBS` sets a

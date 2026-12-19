@@ -112,4 +112,4 @@ Like a [box](boxes.md), it isn't a list: it isn't indexed, gone over in a loop o
 
 ## In C
 
-A `Shared` is a box whose memory starts with the count of its owners, 16 bytes before the value, so the value stays aligned. `copy()` adds one to the count with an atomic add, and dropping a copy takes one away. The owner that takes it to zero frees what the value owns, then the memory, and since the count is changed with acquire and release, that owner sees every read the others made before they let go. `s.value` is read in place, as a box's value is, without a bounds check.
+A `Shared` is a single pointer (`{ T* ptr; }`) whose heap block starts with the count of its owners, 16 bytes before the value, so the value stays aligned. An optional `Shared<T>?` uses the same pointer with null for `none`. `copy()` adds one to the count with an atomic add, and dropping a copy takes one away. The owner that takes it to zero frees what the value owns, then the memory, and since the count is changed with acquire and release, that owner sees every read the others made before they let go. `s.value` is read in place, as a box's value is, without a bounds check.
