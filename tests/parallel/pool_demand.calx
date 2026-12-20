@@ -45,7 +45,11 @@ fn main() {
         var values: List<i64> = [0; 2]
         parallel(pool) for k in 0usize..values.len() {
             if k == 1 { panic("small wave panic") }
-            values[k] = i64.wrap(k)
+            var inner: List<i64> = [0; 256]
+            parallel for i in 0usize..inner.len() {
+                inner[i] = i64.wrap(i)
+            }
+            values[k] = inner[255]
         }
         values[0]
     }) {

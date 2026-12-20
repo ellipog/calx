@@ -7016,8 +7016,8 @@ static __attribute__((noinline)) int par_inner(par_pool* p, cx_u64 base, cx_u64 
     /* A top job only calls workers for its own chunks. The first inner job also calls
      * the remaining workers, even if this loop site has never opened one before. */
     if (threads > p->top.slots && !__atomic_exchange_n(&p->invited, 1, __ATOMIC_SEQ_CST)) {
-        cx_u32 ticket = __atomic_load_n(&p->top.word, __ATOMIC_RELAXED) + 1;
-        par_notify(p, 0, threads - 1, ticket, 0, 0);
+        cx_u32 top = __atomic_load_n(&p->top.word, __ATOMIC_SEQ_CST);
+        if (top & 1) par_notify(p, 0, threads - 1, top + 1, 0, 0);
     }
     par_nudge(p);
 
