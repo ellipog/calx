@@ -2404,7 +2404,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // links, where ThinLTO makes the machine code again in every link.
     // A static library's objects are machine code, whatever linker its host has.
     std::string lto_env = env("CALX_LTO");
-    bool full_lto = !wasm && mode == BuildMode::release && tc.lld && lto_env == "full" && !staticlib;
+    bool full_lto = !wasm && mode == BuildMode::release && tc.lld && (lto_env == "2" || lto_env == "full") && !staticlib;
     bool lto = !wasm && mode == BuildMode::release && tc.lld && lto_env != "0" && !staticlib;
     if (lto) flags.push_back(full_lto ? "-flto=full" : "-flto=thin");
     std::string pgo_env = env("CALX_PGO");
