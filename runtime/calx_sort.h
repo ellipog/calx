@@ -423,8 +423,8 @@ static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T diffe
         CX_SORT_F(_quick)(v, n, 0, 2 * (63 - __builtin_clzll((unsigned long long)n)), end CX_SORT_A);
         return 1;
     }
-    // Once a bucket fits in L2 cache (~512 KB max), out-of-place _spread is blazing fast with
-    // negligible temporary memory (<= 512 KB vs 40+ MB at the top level).
+    // Once a bucket fits in L2 cache (512 KB at most), the out-of-place _spread sorts it, with
+    // at most 512 KB of scratch, where the top level would need 40 MB or more.
     if (depth > 0 && n * sizeof(CX_SORT_T) <= (512u << 10)) {
         if (CX_SORT_F(_spread)(v, n, differ CX_SORT_A)) return 1;
         CX_SORT_F(_quick)(v, n, 0, 2 * (63 - __builtin_clzll((unsigned long long)n)), end CX_SORT_A);
@@ -464,8 +464,8 @@ static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T diffe
             if (same > 16) { wskew = 1; break; }
         }
         if (!wskew && n >= 16384) {
-            // Partition by wbits using two compact heap arrays (only 256 KB max for 65536 buckets,
-            // vs 40 MB for an element copy buffer!).
+            // Partition by wbits using two heap arrays: 256 KB at most, for 65536 buckets, where a
+            // copy of the elements would take 40 MB.
             cx_usize wbuckets = (cx_usize)1 << wbits;
             key_t_ wmask = (key_t_)(wbuckets - 1);
             cx_u32* wnext = (cx_u32*)cx_alloc(wbuckets * sizeof(cx_u32));

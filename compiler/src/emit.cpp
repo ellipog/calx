@@ -2223,6 +2223,17 @@ private:
         return true;
     }
 
+    // Whether every value of the type equals itself: nothing it holds is a float, whose NaN
+    // doesn't, or has an `Equal` of its own, which needn't.
+    bool self_equal(const Type* t, std::unordered_set<const Type*>& seen) const {
+        if (is_float(t) || is_simd_float(t) || hand(t, prop_equal)) return false;
+        if (!seen.insert(t).second) return true;
+        for (const Type* x : held(t)) {
+            if (!self_equal(x, seen)) return false;
+        }
+        return true;
+    }
+
     std::string cmp_fn(const Type* t) const {
         (void)ctype(t);
         if (uses_) uses_->add_cmp(t);
@@ -4213,8 +4224,12 @@ $dropall    m->len = 0;
                        equal(t->elem, A + ".v[i]", B + ".v[i]", true) + ") return 0;\n    }\n    return 1;\n";
             case TypeKind::list:
                 if (is_single_ptr_box(t)) {
-                    return "    if (" + A + ".ptr == " + B + ".ptr) return 1;\n    if (!" + A + ".ptr || !" + B +
-                           ".ptr) return 0;\n    return " + equal(t->elem, A + ".ptr[0]", B + ".ptr[0]", true) + ";\n";
+                    // Two that share their value, as a `Shared` and its copy do, are equal without
+                    // a look, unless the value can be unequal to itself.
+                    std::unordered_set<const Type*> seen;
+                    std::string same = self_equal(t->elem, seen) ? "    if (" + A + ".ptr == " + B + ".ptr) return 1;\n" : "";
+                    return same + "    if (!" + A + ".ptr || !" + B + ".ptr) return " + A + ".ptr == " + B +
+                           ".ptr;\n    return " + equal(t->elem, A + ".ptr[0]", B + ".ptr[0]", true) + ";\n";
                 }
                 return "    if (" + A + ".len != " + B + ".len) return 0;\n    for (cx_usize i = 0; i < " + A +
                        ".len; i++) {\n        if (!" + equal(t->elem, A + ".ptr[i]", B + ".ptr[i]", true) +
