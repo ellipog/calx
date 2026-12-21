@@ -11,6 +11,106 @@ fn make_text(log: mut String, tag: str, s: str) -> String {
     return String(s)
 }
 
+fn ok_text(tag: str) -> String ! String {
+    var s = String()
+    s.push_str(tag)
+    return s
+}
+
+fn fail_text(tag: str) -> String ! String {
+    var s = String()
+    s.push_str(tag)
+    fail s
+}
+
+fn interp_param_before_try(local: String) -> String ! String {
+    return "let {local} = {try ok_text("try r.varint()")}"
+}
+
+fn interp_owned_before_fail_direct() -> String ! String {
+    var owned = String()
+    owned.push_str("0123456789012345678901234567890123456789")
+    return "let {owned} = {try fail_text("boom_direct")}"
+}
+
+fn interp_rvalue_before_fail_direct() -> String ! String {
+    return "let {try ok_text("heap_rvalue_value_long_enough_for_alloc")} = {try fail_text("boom_rvalue")}"
+}
+
+fn interp_push_str_before_try(local: String, should_fail: bool) -> String ! String {
+    var dst = String("dst:")
+    if should_fail {
+        dst.push_str(" {local} = {try fail_text("boom_push")}")
+    } else {
+        dst.push_str(" {local} = {try ok_text("ok_push")}")
+    }
+    return dst
+}
+
+fn interp_owned_before_fail_formatted() -> String ! String {
+    var owned = String()
+    owned.push_str("0123456789012345678901234567890123456789")
+    return "let {owned:10} = {try fail_text("boom_fmt")}"
+}
+
+const FIELD_PREFIX: str = "field"
+
+struct Named {
+    label: String
+}
+
+struct Shown {
+    text: String
+}
+
+impl Display for Shown {
+    fn show(self) {
+        print("<{self.text}>")
+    }
+}
+
+fn make_named(tag: str) -> Named {
+    var s = String()
+    s.push_str(tag)
+    return Named { label: s }
+}
+
+fn interp_list_before_fail() -> String ! String {
+    let xs: List<i32> = [10, 20, 30]
+    let ys: List<String> = [String("alpha_item_heap"), String("beta_item_heap")]
+    return "xs={xs} ys={ys} {try fail_text("boom_list")}"
+}
+
+fn interp_edges_before_try(flag: bool, should_fail: bool) -> String ! String {
+    var raw = String()
+    raw.push_str("  hello_world  ")
+    let named = make_named("local_named_value")
+    let shown = Shown { text: String("custom_display_value") }
+    let tail = if should_fail {
+        try fail_text("boom_edges")
+    } else {
+        try ok_text("ok_edges")
+    }
+    let chosen = if flag {
+        var b = String()
+        b.push_str("branch_yes")
+        b
+    } else {
+        var b = String()
+        b.push_str("branch_no")
+        b
+    }
+    return "{FIELD_PREFIX}|{raw.trim()}|{raw[2..7]}|{chosen}|{named.label}|{make_named("temp_named").label}|{shown}|{tail}"
+}
+
+fn interp_edges_fail_order(flag: bool) -> String ! String {
+    var raw = String()
+    raw.push_str("  hello_world  ")
+    let named = make_named("local_named_value")
+    let shown = Shown { text: String("custom_display_value") }
+    return "{FIELD_PREFIX}|{raw.trim()}|{raw[2..7]}|{if flag { ok_text("branch_tmp")! } else { ok_text("no")! }}|{named.label}|{make_named("temp_named").label:12}|{shown}|{try fail_text("boom_order")}"
+}
+
 fn main() {
     // Regression: literal `&cx_s` must not be rewritten to the generated temp variable name.
     let x = 7
@@ -44,4 +144,31 @@ fn main() {
     var out = String("p:")
     out.push_str("{make_text(mut log2, "1", "x")}:{bump(mut log2, "2", -9)}:{make_text(mut log2, "3", "y")}")
     println("{out} {log2}")                                      // out: p:x:-9:y 123
+
+    // Regression (CLX-812): borrowed String / non-copy operands before `try` must neither be
+    // emptied across length+copy evaluation nor double-freed when `try` exits early.
+    var field_name = String()
+    field_name.push_str("x_field")
+    println(interp_param_before_try(field_name)!)                // out: let x_field = try r.varint()
+    println(interp_push_str_before_try(field_name, false)!)      // out: dst: x_field = ok_push
+    if let err(e) = interp_push_str_before_try(field_name, true) {
+        println("push_err:{e}:{field_name}")                     // out: push_err:boom_push:x_field
+    }
+    if let err(e) = interp_owned_before_fail_direct() {
+        println("direct_err:{e}")                                // out: direct_err:boom_direct
+    }
+    if let err(e) = interp_rvalue_before_fail_direct() {
+        println("rvalue_err:{e}")                                // out: rvalue_err:boom_rvalue
+    }
+    if let err(e) = interp_owned_before_fail_formatted() {
+        println("fmt_err:{e}")                                   // out: fmt_err:boom_fmt
+    }
+    if let err(e) = interp_list_before_fail() {
+        println("list_err:{e}")                                  // out: list_err:boom_list
+    }
+    println(interp_edges_before_try(true, false)!)
+    // out: field|hello_world|hello|branch_yes|local_named_value|temp_named|<custom_display_value>|ok_edges
+    if let err(e) = interp_edges_fail_order(true) {
+        println("edges_err:{e}")                                 // out: edges_err:boom_order
+    }
 }
