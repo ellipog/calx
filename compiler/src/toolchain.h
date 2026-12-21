@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -199,10 +200,14 @@ void add_library_folders(const std::vector<std::string>& folders);
 // program or library carries a version resource and a manifest made from `info` (CLX-414). A
 // program or library links the C libraries `linking` names, and finds them beside itself as it
 // starts, on every system, as Windows finds a DLL (CLX-331); a static library's host links them.
+// When the program isn't in the cache, `before_compile` is called once before clang or the linker
+// runs, with the result's `inputs`, `units` and `exe` filled in, so the caller can free what the
+// rest of the build doesn't need.
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
                           const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {},
-                          const std::string& soname = "");
+                          const std::string& soname = "",
+                          const std::function<void(const BuildResult&)>& before_compile = {});
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.

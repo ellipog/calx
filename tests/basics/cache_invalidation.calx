@@ -137,6 +137,37 @@ fn main() {
     let r8 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], src_dir.copy(), cache.copy(), [])
     println("s8 {r8.ok} {r8.how} {r8.incr} {r8.out}")    // out: s8 true built false v4:83
 
+    // The record and manifest are made before clang and the linker run, but a build that fails in
+    // them saves neither: the same build fails again, and the next edit starts from the last good one.
+    let fail_dir = "{dir}{s}fails"
+    make_dir_all(fail_dir.copy())!
+    let fail_main = "{fail_dir}{s}main.calx"
+    let fail_mod = "{fail_dir}{s}helper.calx"
+    let missing = "extern \"C\" \{\n    fn calx_test_missing_symbol() -> i32\n\}\n\npub fn value() -> i32 \{\n    return unsafe \{ calx_test_missing_symbol() \}\n\}\n"
+    write_text(fail_mod.copy(), missing)!
+    write_text(fail_main.copy(), "import helper.\{value\}\n\nfn main() \{\n    println(\"\{value()\}\")\n\}\n")!
+    for f in [fail_main.copy(), fail_mod.copy(), fail_dir.copy()] {
+        age(f, 60)
+    }
+    let one = "pub fn value() -> i32 \{\n    return 1\n\}\n"
+    let two = "pub fn value() -> i32 \{\n    return 2\n\}\n"
+    for (minutes, text) in [(60, missing), (50, one), (40, missing), (30, two)] {
+        write_text(fail_mod.copy(), text)!
+        age(fail_mod.copy(), i64(minutes))
+        for _ in 0..2 {
+            let r = run_calx(exe.copy(), ["run", "main.calx", "--timings"], fail_dir.copy(), cache.copy(), [])
+            println("fails {r.ok} {r.how} {r.incr} {r.err.contains("linking failed")} [{r.out}]")
+        }
+    }
+    // out: fails false other false true []
+    // out: fails false other false true []
+    // out: fails true built false false [1]
+    // out: fails true reused false false [1]
+    // out: fails false other true true []
+    // out: fails false other true true []
+    // out: fails true built true false [2]
+    // out: fails true reused false false [2]
+
     // Editing only the caller reloads the target-specific helper from its cached stub.
     let target_dir = "{dir}{s}targets"
     make_dir_all(target_dir.copy())!

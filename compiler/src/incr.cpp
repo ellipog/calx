@@ -1468,8 +1468,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
     return true;
 }
 
-void update_and_save_incr_manifest(
-    const std::string& manifest_path,
+bool update_incr_manifest(
     IncrManifest& manifest,
     const IncrPlan& plan,
     const Program& prog,
@@ -1481,10 +1480,12 @@ void update_and_save_incr_manifest(
     const IncrementalEmit* incr_emit,
     const std::vector<CFile>* c_files,
     const BuildResult* build_res,
-    std::string_view os_name) {
+    std::string_view os_name,
+    bool& stubs_changed) {
+    stubs_changed = false;
     // Update changed modules' stamps, hashes, stubs, fn_entries, and rebuilt units.
     std::size_t n = manifest.modules.size();
-    if (loaded_modules.size() != n + 1) return;
+    if (loaded_modules.size() != n + 1) return false;
 
     // Group newly compiled dirty units by owner tag.
     std::unordered_map<std::string, std::vector<IncrUnit>> new_units_by_prefix;
@@ -1515,7 +1516,6 @@ void update_and_save_incr_manifest(
         for (const std::string& gl : incr_emit->out_shared_glue) manifest.shared_glue_names.push_back(gl);
     }
 
-    bool stubs_changed = false;
     for (std::size_t idx : plan.dirty_indices) {
         IncrModule& im = manifest.modules[idx];
         Module* mod = loaded_modules[idx + 1];
@@ -1619,7 +1619,7 @@ void update_and_save_incr_manifest(
     }
     manifest.tests.clear();
     for (const Item* t : prog.tests) manifest.tests.emplace_back(names.text(t->name));
-    save_incr_manifest(manifest_path, manifest, stubs_changed);
+    return true;
 }
 
 }  // namespace calx
