@@ -1,0 +1,159 @@
+================================================================================
+Strings with interpolation and escapes
+================================================================================
+
+fn main() {
+    let a = "x = {x}, pad {n:>8}\n \{literal\}"
+    let b = "http://example.com"
+    let c = t"tagged {x}"
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (string_literal
+          (string_content)
+          (interpolation
+            (identifier))
+          (string_content)
+          (interpolation
+            (identifier)
+            (format_spec))
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)))
+      (let_declaration
+        (identifier)
+        (string_literal
+          (string_content)))
+      (let_declaration
+        (identifier)
+        (string_literal
+          (string_prefix)
+          (string_content)
+          (interpolation
+            (identifier)))))))
+
+================================================================================
+Raw strings
+================================================================================
+
+fn main() {
+    let a = #"a "quoted" {plain} #{x}"#
+    let b = ##"holds "# and ##{y}"##
+    let c = #"
+        line one
+        #{z}
+        "#
+    let d = #"f("#{x}")"#
+    let e = ##"a ###{y} #{z}"##
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (raw_string_literal
+          (string_content)
+          (raw_interpolation
+            (identifier))))
+      (let_declaration
+        (identifier)
+        (raw_string_literal
+          (string_content)
+          (raw_interpolation
+            (identifier))))
+      (let_declaration
+        (identifier)
+        (raw_string_literal
+          (string_content)
+          (raw_interpolation
+            (identifier))
+          (string_content)))
+      (let_declaration
+        (identifier)
+        (raw_string_literal
+          (string_content)
+          (string_content)
+          (raw_interpolation
+            (identifier))
+          (string_content)))
+      (let_declaration
+        (identifier)
+        (raw_string_literal
+          (string_content)
+          (string_content)
+          (raw_interpolation
+            (identifier))
+          (string_content))))))
+
+================================================================================
+Numbers, chars and bytes
+================================================================================
+
+fn main() {
+    let a = [0xFF, 0o17, 0b1010, 1_000, 3u8, 2.5, 1e9, 1.5f32, 'a', '\n', b'\x7F']
+    let r = 0..3
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (array_expression
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (float_literal)
+          (float_literal)
+          (float_literal)
+          (char_literal)
+          (char_literal)
+          (byte_literal)))
+      (let_declaration
+        (identifier)
+        (range_expression
+          (integer_literal)
+          (integer_literal))))))
+
+================================================================================
+Comments
+================================================================================
+
+#!/usr/bin/env calx
+/// Docs for main.
+//// Not docs.
+// Plain.
+fn main() {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (shebang)
+  (doc_comment)
+  (line_comment)
+  (line_comment)
+  (function_item
+    (identifier)
+    (parameters)
+    (block)))

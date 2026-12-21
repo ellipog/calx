@@ -1,0 +1,5 @@
+# What tree-sitter and nvim-treesitter build here.
+*.so
+*.dylib
+*.dll
+*.wasm

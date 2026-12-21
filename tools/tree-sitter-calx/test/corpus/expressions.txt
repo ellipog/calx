@@ -1,0 +1,333 @@
+================================================================================
+Generic arguments touch the name
+================================================================================
+
+fn main() {
+    let a = List<i32>()
+    let b = x < y
+    let c = p<q and r > s
+    let d = parse<Map<String, List<u8>>>(text)
+    let e = v.to_fn<extern "C" fn(i32) -> i32>()
+    let f = x<y>>z
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (call_expression
+          (generic_function
+            (identifier)
+            (type_arguments
+              (type_identifier)))
+          (arguments)))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (identifier)))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (binary_expression
+            (identifier)
+            (identifier))
+          (binary_expression
+            (identifier)
+            (identifier))))
+      (let_declaration
+        (identifier)
+        (call_expression
+          (generic_function
+            (identifier)
+            (type_arguments
+              (generic_type
+                (type_identifier)
+                (type_arguments
+                  (type_identifier)
+                  (generic_type
+                    (type_identifier)
+                    (type_arguments
+                      (type_identifier)))))))
+          (arguments
+            (argument
+              (identifier)))))
+      (let_declaration
+        (identifier)
+        (call_expression
+          (field_expression
+            (identifier)
+            (identifier)
+            (type_arguments
+              (function_type
+                (extern_modifier
+                  (string_literal
+                    (string_content)))
+                (function_type_parameters
+                  (type_identifier))
+                (type_identifier))))
+          (arguments)))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (binary_expression
+            (identifier)
+            (identifier)))))))
+
+================================================================================
+Struct literals and blocks after if
+================================================================================
+
+fn main() {
+    let p = Point { x: 1, y }
+    if ready {
+        go()
+    }
+    while let item = queue.pop() {
+        use(item)
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (struct_expression
+          (identifier)
+          (field_initializer_list
+            (field_initializer
+              (identifier)
+              (integer_literal))
+            (field_initializer
+              (identifier)))))
+      (expression_statement
+        (if_expression
+          (identifier)
+          (block
+            (expression_statement
+              (call_expression
+                (identifier)
+                (arguments))))))
+      (while_statement
+        (let_condition
+          (identifier)
+          (call_expression
+            (field_expression
+              (identifier)
+              (identifier))
+            (arguments)))
+        (block
+          (expression_statement
+            (call_expression
+              (identifier)
+              (arguments
+                (argument
+                  (identifier))))))))))
+
+================================================================================
+Trailing closures
+================================================================================
+
+fn main() {
+    pool.run(4) |i| {
+        work(i)
+    }
+    let mask = a | b
+    xs.sort_by(|a, b| b.cmp(a))
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call_expression
+          (field_expression
+            (identifier)
+            (identifier))
+          (arguments
+            (argument
+              (integer_literal)))
+          (closure_expression
+            (closure_parameters
+              (closure_parameter
+                (identifier)))
+            (block
+              (expression_statement
+                (call_expression
+                  (identifier)
+                  (arguments
+                    (argument
+                      (identifier)))))))))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (identifier)))
+      (expression_statement
+        (call_expression
+          (field_expression
+            (identifier)
+            (identifier))
+          (arguments
+            (argument
+              (closure_expression
+                (closure_parameters
+                  (closure_parameter
+                    (identifier))
+                  (closure_parameter
+                    (identifier)))
+                (call_expression
+                  (field_expression
+                    (identifier)
+                    (identifier))
+                  (arguments
+                    (argument
+                      (identifier))))))))))))
+
+================================================================================
+Precedence
+================================================================================
+
+fn main() {
+    let a = 1 + 2 * 3 << 1 & mask
+    let b = not done or x ?? 0 == 1
+    let c = 0..n + 1
+    let d = try open(path)!.read()
+    let e = a.b?.c[0].1
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (binary_expression
+            (binary_expression
+              (integer_literal)
+              (binary_expression
+                (integer_literal)
+                (integer_literal)))
+            (integer_literal))
+          (identifier)))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (not_expression
+            (identifier))
+          (binary_expression
+            (binary_expression
+              (identifier)
+              (integer_literal))
+            (integer_literal))))
+      (let_declaration
+        (identifier)
+        (range_expression
+          (integer_literal)
+          (binary_expression
+            (identifier)
+            (integer_literal))))
+      (let_declaration
+        (identifier)
+        (try_expression
+          (call_expression
+            (field_expression
+              (unwrap_expression
+                (call_expression
+                  (identifier)
+                  (arguments
+                    (argument
+                      (identifier)))))
+              (identifier))
+            (arguments))))
+      (let_declaration
+        (identifier)
+        (field_expression
+          (index_expression
+            (optional_field_expression
+              (field_expression
+                (identifier)
+                (identifier))
+              (identifier))
+            (integer_literal))
+          (integer_literal))))))
+
+================================================================================
+Let else, checkout and parallel for
+================================================================================
+
+fn main() {
+    let v = maybe() else return
+    let w = maybe() else continue
+    checkout item = pool.take() else fail Error.new("empty")
+    parallel(workers) for x in mut xs {
+        x.run()
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (call_expression
+          (identifier)
+          (arguments))
+        (return_statement))
+      (let_declaration
+        (identifier)
+        (call_expression
+          (identifier)
+          (arguments))
+        (continue_statement))
+      (checkout_statement
+        (identifier)
+        (call_expression
+          (field_expression
+            (identifier)
+            (identifier))
+          (arguments))
+        (fail_statement
+          (call_expression
+            (field_expression
+              (identifier)
+              (identifier))
+            (arguments
+              (argument
+                (string_literal
+                  (string_content)))))))
+      (for_statement
+        (parallel_clause
+          (identifier))
+        (identifier)
+        (identifier)
+        (block
+          (expression_statement
+            (call_expression
+              (field_expression
+                (identifier)
+                (identifier))
+              (arguments))))))))

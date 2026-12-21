@@ -1,0 +1,139 @@
+// Writes the copies of queries/ that the editor plugins load: Zed's and Helix's highlights, each
+// capture renamed to the name that editor's themes color, and the Vim plugin's queries as they are,
+// for Neovim. With --check, it changes nothing and fails if a copy is out of date, for CI.
+//
+//     calx tools/tree-sitter-calx/sync-queries.calx [--check]
+
+import std.env
+import std.fs
+import std.path
+import std.process
+import std.regex.{Regex}
+
+struct Target {
+    query: String    // in queries/
+    file: String    // from the repository's root
+    editor: String
+    names: List<(String, String)>
+}
+
+fn zed_names() -> List<(String, String)> {
+    return [
+        ("variable.member", "property"),
+        ("module", "namespace"),
+        ("variable.builtin", "variable.special"),
+        ("comment.documentation", "comment.doc"),
+        ("character", "string"),
+        ("character.special", "variable.special"),
+        ("keyword.directive", "preproc"),
+        ("type.definition", "type"),
+        ("number.float", "number"),
+        ("function.call", "function"),
+        ("function.method.call", "function.method"),
+    ]
+}
+
+fn helix_names() -> List<(String, String)> {
+    return [
+        ("variable.member", "variable.other.member"),
+        ("module", "namespace"),
+        ("string.escape", "constant.character.escape"),
+        ("character", "constant.character"),
+        ("character.special", "variable.builtin"),
+        ("number", "constant.numeric.integer"),
+        ("number.float", "constant.numeric.float"),
+        ("boolean", "constant.builtin.boolean"),
+        ("type.definition", "type"),
+        ("function.call", "function"),
+        ("function.method.call", "function.method"),
+        ("keyword.type", "keyword.storage.type"),
+        ("keyword.modifier", "keyword.storage.modifier"),
+        ("keyword.import", "keyword.control.import"),
+        ("keyword.conditional", "keyword.control.conditional"),
+        ("keyword.repeat", "keyword.control.repeat"),
+        ("keyword.return", "keyword.control.return"),
+        ("keyword.exception", "keyword.control.exception"),
+        ("comment.documentation", "comment.line.documentation"),
+    ]
+}
+
+fn targets() -> List<Target> {
+    var out: List<Target> = [
+        Target {
+            query: "highlights.scm",
+            file: "tools/zed/languages/calx/highlights.scm",
+            editor: "Zed",
+            names: zed_names(),
+        },
+        Target {
+            query: "highlights.scm",
+            file: "tools/helix/queries/calx/highlights.scm",
+            editor: "Helix",
+            names: helix_names(),
+        },
+    ]
+    for query in ["highlights.scm", "folds.scm", "indents.scm"] {
+        out.push(Target { query: String(query), file: "tools/vim/queries/calx/{query}", editor: "Neovim", names: [] })
+    }
+    return out
+}
+
+fn renamed(name: String, names: List<(String, String)>) -> String {
+    for pair in names {
+        if pair.0 == name {
+            return "@{pair.1}"
+        }
+    }
+    return "@{name}"
+}
+
+// The query for one editor: its own first comment, then the patterns with their captures renamed.
+fn copy_for(t: Target, source: String, capture: mut Regex) -> String {
+    let lines = source.lines()
+    var start: usize = 0
+    while start < lines.len() and lines[start].starts_with(";") {
+        start += 1
+    }
+    var out = String("; Written by tools/tree-sitter-calx/sync-queries.calx from\n")
+    if t.names.is_empty() {
+        out.push_str("; tools/tree-sitter-calx/queries/{t.query}. Edit that file, then run the script.\n")
+    } else {
+        out.push_str("; tools/tree-sitter-calx/queries/{t.query}, with {t.editor}'s capture names. Edit that\n")
+        out.push_str("; file, then run the script.\n")
+    }
+    for i in start..lines.len() {
+        out.push_str(capture.replace_all_with(lines[i], |c| renamed(c.get(1) ?? String(), t.names)))
+        out.push('\n')
+    }
+    return out
+}
+
+fn main() ! Error {
+    let check = env.args().contains("--check")
+    let grammar = path.parent_dir(env.script() ?? String()) ?? "."
+    let root = path.normalize(path.join(grammar.copy(), "../.."))
+    var capture = try Regex.new("@([A-Za-z_][A-Za-z0-9_.]*)")
+    var stale: List<String> = []
+    for t in targets() {
+        let source = try fs.read_text(path.join(grammar.copy(), "queries/{t.query}")) ?? String()
+        let file = path.join(root.copy(), t.file.copy())
+        let text = copy_for(t, source, mut capture)
+        let old = if fs.exists(file.copy()) { try fs.read_text(file.copy()) ?? String() } else { String() }
+        if old == text {
+            continue
+        }
+        if check {
+            stale.push(t.file.copy())
+        } else {
+            try fs.make_dir_all(path.parent_dir(file.copy()) ?? ".")
+            try fs.write_text(file, text)
+            println("wrote {t.file}")
+        }
+    }
+    if not stale.is_empty() {
+        for f in stale {
+            eprintln("{f} is out of date; run calx tools/tree-sitter-calx/sync-queries.calx")
+        }
+        process.exit(1)
+    }
+}

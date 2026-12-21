@@ -1,0 +1,180 @@
+// Parses every Calx file in the repository, and every ```calx block in the docs, with the
+// tree-sitter grammar in this folder, and fails on a syntax error on any line but one marked
+// `// error:`. A test of several modules is split on its `// file: NAME` lines, as tests/run.calx
+// splits it, each module keeping its lines' numbers, and a file with another ending, such as C or
+// TOML, is passed over.
+//
+//     calx tools/tree-sitter-calx/check-corpus.calx [FILE...]
+//
+// It needs the tree-sitter CLI on PATH, or named by TREE_SITTER. With files, it checks only those.
+
+import std.env
+import std.fs
+import std.path
+import std.process
+import std.process.{Command}
+import std.regex.{Regex}
+
+// One module to parse, and the rows, from 0, where a syntax error is expected.
+struct Module {
+    file: String
+    part: String    // the module's name in a test of several, or the docs block's first line
+    errors: List<usize>
+    text: String
+}
+
+struct Patterns {
+    file: Regex
+    error: Regex
+    capture: Regex
+}
+
+fn slashes(s: String) -> String {
+    return s.replace("\\", "/")
+}
+
+// The modules in one test's source, as tests/run.calx splits them.
+fn split(file: String, part: String, source: String, p: mut Patterns, mods: mut List<Module>) {
+    let lines = source.lines()
+    var errors: List<usize> = []
+    var starts: List<(usize, String)> = []
+    for i in 0..lines.len() {
+        if lines[i].contains("//") {
+            if let c = p.file.captures(lines[i]) {
+                starts.push((i, c.get(1) ?? String()))
+            }
+            if p.error.is_match(lines[i]) {
+                errors.push(i)
+            }
+        }
+    }
+    if starts.is_empty() {
+        mods.push(Module { file: file.copy(), part: part.copy(), errors: errors, text: source.copy() })
+        return
+    }
+    for k in 0..starts.len() {
+        if not starts[k].1.ends_with(".calx") {
+            continue
+        }
+        let at = starts[k].0
+        let end = if k + 1 < starts.len() { starts[k + 1].0 } else { lines.len() }
+        var text = "\n".repeat(at + 1)
+        for j in (at + 1)..end {
+            text.push_str(lines[j])
+            text.push('\n')
+        }
+        let name = if part.is_empty() { starts[k].1.copy() } else { "{part}, {starts[k].1}" }
+        mods.push(Module { file: file.copy(), part: name, errors: errors.copy(), text: text })
+    }
+}
+
+// Each ```calx block in a docs page, with blank lines first so its rows are the page's.
+fn doc_blocks(file: String, text: String, p: mut Patterns, mods: mut List<Module>) {
+    let lines = text.lines()
+    var i: usize = 0
+    while i < lines.len() {
+        if lines[i].trim() == "```calx" {
+            let start = i + 1
+            var j = start
+            while j < lines.len() and lines[j].trim() != "```" {
+                j += 1
+            }
+            var source = "\n".repeat(start)
+            for k in start..j {
+                source.push_str(lines[k])
+                source.push('\n')
+            }
+            split(file, "block at line {start}", source, mut p, mut mods)
+            i = j
+        }
+        i += 1
+    }
+}
+
+fn run(c: Command) -> String ! Error {
+    let out = try c.output()
+    if not out.status.success() {
+        eprint(String.from_utf8(out.stderr) ?? String())
+        fail Error.new("tree-sitter {out.status}")
+    }
+    return String.from_utf8(out.stdout) ?? String()
+}
+
+fn main() ! Error {
+    let grammar = slashes(path.parent_dir(env.script() ?? String()) ?? ".")
+    let root = slashes(path.normalize(path.join(grammar.copy(), "../..")))
+    let tree_sitter = env.variable("TREE_SITTER") ?? "tree-sitter"
+    var p = Patterns {
+        file: Regex.new("^// file: (\\S+)\\s*$")!,
+        error: Regex.new("//\\s*error:")!,
+        capture: Regex.new("^\\s*capture: \\d+ - (error|missing), start: \\((\\d+), (\\d+)\\), end: \\((\\d+), (\\d+)\\)")!,
+    }
+
+    var files: List<String> = env.args()
+    if files.is_empty() {
+        let listed = try Command.new("git").args(["-C", root.copy(), "ls-files", "*.calx", "docs/*.md"]).read()
+        for f in listed.lines() {
+            files.push("{root}/{f}")
+        }
+    }
+    var mods: List<Module> = []
+    for f in files {
+        let text = try fs.read_text(f.copy()) ?? String()
+        let rel = if f.starts_with("{root}/") { f[(root.len() + 1)..] } else { f.copy() }
+        if f.ends_with(".md") {
+            doc_blocks(rel, text, mut p, mut mods)
+        } else {
+            split(rel, String(), text, mut p, mut mods)
+        }
+    }
+
+    let dir = try fs.temp_dir()
+    let lib = "{dir}/calx.so"
+    _ = try run(Command.new(tree_sitter.copy()).args(["build", "-o", lib.copy(), grammar.copy()]))
+    var index = Map<String, usize>()
+    var listing = String()
+    for i in 0..mods.len() {
+        let name = "{dir}/{i}.calx"
+        try fs.write_text(name.copy(), mods[i].text)
+        listing.push_str(name)
+        listing.push('\n')
+        index.insert(name, i)
+    }
+    try fs.write_text("{dir}/paths.txt", listing)
+    try fs.write_text("{dir}/errors.scm", "(ERROR) @error\n(MISSING) @missing\n")
+    let found = try run(Command.new(tree_sitter.copy()).args([
+        "query", "-l", lib.copy(), "--lang-name", "calx", "{dir}/errors.scm", "--paths", "{dir}/paths.txt",
+    ]))
+    try fs.remove_dir_all(dir)
+
+    var problems: List<String> = []
+    var expected = 0
+    var at: usize? = none
+    for line in found.lines() {
+        if let i = index.get(line) {
+            at = some(i)
+            continue
+        }
+        if let c = p.capture.captures(line) {
+            let n = at else continue
+            let first = usize.parse(c.get(2) ?? String()) ?? 0
+            let last = usize.parse(c.get(4) ?? String()) ?? 0
+            if mods[n].errors.any(|e| e >= first and e <= last) {
+                expected += 1
+                continue
+            }
+            let column = (usize.parse(c.get(3) ?? String()) ?? 0) + 1
+            let rows = mods[n].text.lines()
+            let shown = if first < rows.len() { rows[first].trim() } else { String() }
+            let place = if mods[n].part.is_empty() { String() } else { " ({mods[n].part})" }
+            problems.push("{mods[n].file}:{first + 1}:{column}: {c.get(1) ?? String()}{place}: {shown}")
+        }
+    }
+    for problem in problems {
+        println(problem)
+    }
+    println("{mods.len()} modules from {files.len()} files: {problems.len()} unexpected syntax errors, {expected} on `// error:` lines")
+    if not problems.is_empty() {
+        process.exit(1)
+    }
+}

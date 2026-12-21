@@ -1,0 +1,17 @@
+# Add these to ~/.config/helix/languages.toml, then run `hx --grammar fetch` and
+# `hx --grammar build`, and copy queries/calx to ~/.config/helix/runtime/queries/calx.
+
+[[language]]
+name = "calx"
+scope = "source.calx"
+file-types = ["calx"]
+shebangs = ["calx"]
+roots = []
+comment-tokens = ["//", "///"]
+indent = { tab-width = 4, unit = "    " }
+formatter = { command = "calx", args = ["fmt", "--stdin", "%{buffer_name}"] }
+auto-format = true
+
+[[grammar]]
+name = "calx"
+source = { git = "https://github.com/ellipog/calx", rev = "083b51cf1323e71ef540325a63ef884a68cf3184", subpath = "tools/tree-sitter-calx" }

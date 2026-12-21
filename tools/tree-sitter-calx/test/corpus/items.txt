@@ -1,0 +1,237 @@
+================================================================================
+Module and imports
+================================================================================
+
+module game.world
+import std.fs
+import std.fs.{read_text, write_text as save}
+import std.json as js
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (module_declaration
+    (path
+      (identifier)
+      (identifier)))
+  (import_item
+    (import_path
+      (identifier)
+      (identifier)))
+  (import_item
+    (import_path
+      (identifier)
+      (identifier)
+      (import_list
+        (import_name
+          (identifier))
+        (import_name
+          (identifier)
+          (identifier)))))
+  (import_item
+    (import_path
+      (identifier)
+      (identifier))
+    (identifier)))
+
+================================================================================
+Structs, enums and attributes
+================================================================================
+
+@json
+pub struct Point<T> {
+    x: T
+    y: T = 0, label: String
+}
+
+struct Pair(i32, i32)
+
+enum Shape: u8 {
+    Circle(f64)
+    Square { side: f64 }
+    Empty = 0
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct_item
+    (attribute
+      (identifier))
+    (visibility_modifier)
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (identifier)))
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (type_identifier))
+      (field_declaration
+        (identifier)
+        (type_identifier)
+        (integer_literal))
+      (field_declaration
+        (identifier)
+        (type_identifier))))
+  (struct_item
+    (identifier)
+    (ordered_field_declaration_list
+      (type_identifier)
+      (type_identifier)))
+  (enum_item
+    (identifier)
+    (type_identifier)
+    (enum_variant_list
+      (enum_variant
+        (identifier)
+        (ordered_field_declaration_list
+          (type_identifier)))
+      (enum_variant
+        (identifier)
+        (field_declaration_list
+          (field_declaration
+            (identifier)
+            (type_identifier))))
+      (enum_variant
+        (identifier)
+        (integer_literal)))))
+
+================================================================================
+Interfaces, impls, consts and types
+================================================================================
+
+interface Area {
+    fn area(self) -> f64
+}
+
+impl<T: Area + Copy> Area for List<T> {
+    fn area(self) -> f64 {
+        return 0.0
+    }
+}
+
+const LIMIT: usize = 64
+type Grid = List<List<u8>>
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (interface_item
+    (identifier)
+    (declaration_list
+      (function_item
+        (identifier)
+        (parameters
+          (self_parameter
+            (self)))
+        (type_identifier))))
+  (impl_item
+    (type_parameters
+      (type_parameter
+        (identifier)
+        (trait_bounds
+          (type_identifier)
+          (type_identifier))))
+    (type_identifier)
+    (generic_type
+      (type_identifier)
+      (type_arguments
+        (type_identifier)))
+    (declaration_list
+      (function_item
+        (identifier)
+        (parameters
+          (self_parameter
+            (self)))
+        (type_identifier)
+        (block
+          (return_statement
+            (float_literal))))))
+  (const_item
+    (identifier)
+    (type_identifier)
+    (integer_literal))
+  (type_item
+    (identifier)
+    (generic_type
+      (type_identifier)
+      (type_arguments
+        (generic_type
+          (type_identifier)
+          (type_arguments
+            (type_identifier)))))))
+
+================================================================================
+Functions
+================================================================================
+
+pub fn find<T>(items: List<T>, out: mut List<T>, name: own String, at: usize = 0) -> T? ! Error {}
+unsafe fn raw(p: *const u8) {}
+extern "C" fn callback(x: i32) -> i32 {}
+fn pick() -> (fn(i32) -> i32)? {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (visibility_modifier)
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (identifier)))
+    (parameters
+      (parameter
+        (identifier)
+        (generic_type
+          (type_identifier)
+          (type_arguments
+            (type_identifier))))
+      (parameter
+        (identifier)
+        (parameter_mode)
+        (generic_type
+          (type_identifier)
+          (type_arguments
+            (type_identifier))))
+      (parameter
+        (identifier)
+        (parameter_mode)
+        (type_identifier))
+      (parameter
+        (identifier)
+        (type_identifier)
+        (integer_literal)))
+    (optional_type
+      (type_identifier))
+    (type_identifier)
+    (block))
+  (function_item
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (pointer_type
+          (type_identifier))))
+    (block))
+  (function_item
+    (extern_modifier
+      (string_literal
+        (string_content)))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type_identifier)))
+    (type_identifier)
+    (block))
+  (function_item
+    (identifier)
+    (parameters)
+    (optional_type
+      (parenthesized_type
+        (function_type
+          (function_type_parameters
+            (type_identifier))
+          (type_identifier))))
+    (block)))

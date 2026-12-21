@@ -1,0 +1,272 @@
+%YAML 1.2
+---
+# Calx for Sublime Text and bat, with the scopes tools/vscode/syntaxes/calx.tmLanguage.json gives.
+name: Calx
+scope: source.calx
+version: 2
+file_extensions:
+  - calx
+first_line_match: ^#!.*\bcalx\b
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  escape: '\\(?:[ntr0\\"''{}]|u\{[0-9A-Fa-f]{1,6}\})'
+
+contexts:
+  main:
+    # A #! line, which runs the file as a script, is the system's and the compiler skips it.
+    - match: '\A(#!).*$\n?'
+      scope: comment.line.shebang.calx
+      captures:
+        1: punctuation.definition.comment.calx
+    - include: code
+
+  code:
+    - include: comments
+    - include: attributes
+    - include: raw-strings
+    - include: strings
+    - include: chars
+    - include: numbers
+    - include: declarations
+    - include: keywords
+    - include: builtins
+    - include: types
+    - include: calls
+    - include: names
+    - include: operators
+    - include: punctuation
+
+  comments:
+    # Three slashes make a doc comment, and four or more an ordinary one.
+    - match: '///(?!/)'
+      scope: punctuation.definition.comment.calx
+      push: doc-comment
+    - match: '//'
+      scope: punctuation.definition.comment.calx
+      push: line-comment
+
+  doc-comment:
+    - meta_scope: comment.line.documentation.calx
+    - match: '`[^`\n]*`'
+      scope: markup.raw.inline.calx
+    - match: '$\n?'
+      pop: true
+
+  line-comment:
+    - meta_scope: comment.line.double-slash.calx
+    - match: '$\n?'
+      pop: true
+
+  attributes:
+    # `@packet`, `@command(...)`, `@std.inline`
+    - match: '(@)({{ident}}(?:\.{{ident}})*)'
+      captures:
+        1: punctuation.definition.annotation.calx
+        2: entity.name.function.decorator.calx
+
+  raw-strings:
+    # `#"..."#` has no escapes and interpolates with `#{}`, and more `#`s hold `"#`. One that ends
+    # its line is a block, so it can run over many lines. bat allows a backreference only where a
+    # context ends, so each count of `#`s up to three has its own context.
+    - match: '(?<!#)###"'
+      scope: punctuation.definition.string.begin.calx
+      push: raw-string-3
+    - match: '(?<!#)##"'
+      scope: punctuation.definition.string.begin.calx
+      push: raw-string-2
+    - match: '(?<!#)#"'
+      scope: punctuation.definition.string.begin.calx
+      push: raw-string-1
+
+  raw-string-1:
+    - meta_scope: string.quoted.raw.calx
+    - match: '"#(?![#{])'
+      scope: punctuation.definition.string.end.calx
+      pop: true
+    - match: '(?<!#)#\{'
+      scope: punctuation.section.interpolation.begin.calx
+      push: interpolation
+
+  raw-string-2:
+    - meta_scope: string.quoted.raw.calx
+    - match: '"##(?![#{])'
+      scope: punctuation.definition.string.end.calx
+      pop: true
+    - match: '(?<!#)##\{'
+      scope: punctuation.section.interpolation.begin.calx
+      push: interpolation
+
+  raw-string-3:
+    - meta_scope: string.quoted.raw.calx
+    - match: '"###(?![#{])'
+      scope: punctuation.definition.string.end.calx
+      pop: true
+    - match: '(?<!#)###\{'
+      scope: punctuation.section.interpolation.begin.calx
+      push: interpolation
+
+  strings:
+    # A string ends at its line's end, as in the lexer. `t"..."` has a prefix.
+    - match: '(?:\b({{ident}}))?(")'
+      captures:
+        1: storage.type.string.calx
+        2: punctuation.definition.string.begin.calx
+      push: string
+
+  string:
+    - meta_scope: string.quoted.double.calx
+    - match: '"'
+      scope: punctuation.definition.string.end.calx
+      pop: true
+    - match: '$\n?'
+      pop: true
+    - include: escapes
+    - match: '\{'
+      scope: punctuation.section.interpolation.begin.calx
+      push: interpolation
+    - match: '\}'
+      scope: invalid.illegal.brace.calx
+
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.calx
+    - match: '\}'
+      scope: punctuation.section.interpolation.end.calx
+      pop: true
+    - match: '(?=$)'
+      pop: true
+    - include: interpolation-code
+
+  # Braces nested in an interpolated expression.
+  interpolation-braces:
+    - match: '\}'
+      scope: punctuation.section.braces.end.calx
+      pop: true
+    - match: '(?=$)'
+      pop: true
+    - include: interpolation-code
+
+  interpolation-code:
+    - match: '\{'
+      scope: punctuation.section.braces.begin.calx
+      push: interpolation-braces
+    - include: code
+
+  escapes:
+    - match: '{{escape}}'
+      scope: constant.character.escape.calx
+    - match: '\\.'
+      scope: invalid.illegal.escape.calx
+
+  chars:
+    - match: '(?:\b(b))?('')(?:[^''\\\n]|({{escape}}|\\x[0-9A-Fa-f]{2}))('')'
+      scope: string.quoted.single.calx
+      captures:
+        1: storage.type.string.calx
+        2: punctuation.definition.char.begin.calx
+        3: constant.character.escape.calx
+        4: punctuation.definition.char.end.calx
+
+  numbers:
+    # A suffix such as `u8` or `f32` gives the literal its type. A fraction needs a digit after the
+    # dot, so `0..3` is a range.
+    - match: '\b(0[xX][0-9A-Fa-f_]+|0[oO][0-7_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)({{ident}})?'
+      captures:
+        1: constant.numeric.calx
+        2: storage.type.numeric.calx
+
+  declarations:
+    - match: '\b(fn)\s+({{ident}})'
+      captures:
+        1: storage.type.function.calx
+        2: entity.name.function.calx
+    - match: '\b(struct|enum|interface|type)\s+({{ident}})'
+      captures:
+        1: storage.type.calx
+        2: entity.name.type.calx
+    - match: '\b(module|import)\s+({{ident}}(?:\.{{ident}})*)'
+      captures:
+        1: keyword.other.import.calx
+        2: entity.name.namespace.calx
+    # `Name as Other` in an import list, the only place `as` is a word.
+    - match: '(?<=[A-Za-z0-9_])\s+(as)\s+(?=[A-Za-z_])'
+      captures:
+        1: keyword.other.as.calx
+
+  keywords:
+    - match: '\b(?:if|else|match|while|for|in|loop|break|continue|return|try|fail|checkout|parallel)\b'
+      scope: keyword.control.calx
+    - match: '\b(?:fn|struct|enum|interface|type|impl|let|var|const)\b'
+      scope: storage.type.calx
+    - match: '\b(?:module|import)\b'
+      scope: keyword.other.import.calx
+    - match: '\b(?:pub|mut|own|dyn|unsafe|extern)\b'
+      scope: storage.modifier.calx
+    - match: '\b(?:and|or|not)\b'
+      scope: keyword.operator.word.calx
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.calx
+    - match: '\bnone\b'
+      scope: constant.language.none.calx
+    - match: '\b(?:self|Self)\b'
+      scope: variable.language.self.calx
+
+  builtins:
+    - match: '\b(?:print|println|eprint|eprintln|panic|assert|some|ok|err)\b(?=\s*\()'
+      scope: support.function.builtin.calx
+
+  types:
+    - match: '\b(?:bool|char|rune|str|never|f32|f64|i8|i16|i32|i64|isize|u8|u16|u32|u64|usize)\b'
+      scope: support.type.primitive.calx
+    # Names in capitals and digits are constants, such as `MAX` and `CHUNK_SIZE`.
+    - match: '\b[A-Z][A-Z0-9_]*[A-Z0-9]\b|\b[A-Z][A-Z0-9]*_[A-Z0-9_]*\b'
+      scope: variable.other.constant.calx
+    # Other capitalized names are types and enum variants.
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: entity.name.type.calx
+
+  calls:
+    - match: '\b([a-z_][A-Za-z0-9_]*)\s*(?=\()'
+      captures:
+        1: variable.function.calx
+
+  names:
+    - match: '\b[a-z_][A-Za-z0-9_]*\b'
+      scope: variable.other.calx
+
+  operators:
+    - match: '->|=>'
+      scope: keyword.operator.arrow.calx
+    - match: '\.\.=?'
+      scope: keyword.operator.range.calx
+    - match: '\?\?|\?\.'
+      scope: keyword.operator.optional.calx
+    - match: '>>>=|<<=|>>=|[-+*/%&|^]='
+      scope: keyword.operator.assignment.augmented.calx
+    - match: '==|!=|<=|>='
+      scope: keyword.operator.comparison.calx
+    - match: '>>>|<<|>>'
+      scope: keyword.operator.bitwise.calx
+    - match: '[<>]'
+      scope: keyword.operator.comparison.calx
+    - match: '='
+      scope: keyword.operator.assignment.calx
+    - match: '[-+*/%]'
+      scope: keyword.operator.arithmetic.calx
+    - match: '[&|^~]'
+      scope: keyword.operator.bitwise.calx
+    - match: '!'
+      scope: keyword.operator.unwrap.calx
+    - match: '\?'
+      scope: keyword.operator.optional.calx
+
+  punctuation:
+    - match: ','
+      scope: punctuation.separator.comma.calx
+    - match: ';'
+      scope: punctuation.terminator.statement.calx
+    - match: ':'
+      scope: punctuation.separator.colon.calx
+    - match: '\.'
+      scope: punctuation.accessor.dot.calx
