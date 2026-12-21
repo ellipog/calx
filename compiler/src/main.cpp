@@ -1782,6 +1782,8 @@ int main(int argc, char** argv) {
     if (!used_incr && front->loader && front->loader->packages().any()) {
         const Package& p = front->loader->packages().packages[0];
         info = {p.name, p.version, p.description, p.company, p.copyright};
+    } else if (used_incr && !incr_manifest.info.name.empty()) {
+        info = incr_manifest.info;
     } else {
         info.name = opt.is_clib() ? clib_stem(opt) : std::filesystem::path(opt.input).stem().string();
     }
@@ -1901,7 +1903,7 @@ int main(int argc, char** argv) {
     }
     // CLX-331: the C libraries the program links, from its `@link`s and `-l`, and where `-L` says
     // to look for them.
-    Linking linking;
+    Linking linking, from_packages;
     {
         LinkedLibraries named = linked_libraries(program, os_name(opt.target.os));
         linking.libraries = std::move(named.libraries);
@@ -1925,14 +1927,28 @@ int main(int argc, char** argv) {
         }
         linking.folders = used_incr ? incr_manifest.library_folders : opt.library_folders;
         // CLX-371: and the C, C++ and libraries the packages' calx.toml files list under [c].
-        if (!used_incr && front->loader) {
+        if (used_incr) {
+            from_packages = incr_manifest.packages;
+            from_packages.headers = package_headers(from_packages);
+        } else if (front->loader) {
             std::string why;
-            if (!package_linking(front->loader->packages(), opt.target.os, linking, why)) {
+            if (!package_linking(front->loader->packages(), opt.target.os, from_packages, why)) {
                 building.reset();
                 std::fprintf(stderr, "calx: %s\n", why.c_str());
                 return 1;
             }
         }
+        auto add_new = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
+            for (const std::string& s : from) {
+                if (std::find(to.begin(), to.end(), s) == to.end()) to.push_back(s);
+            }
+        };
+        add_new(linking.libraries, from_packages.libraries);
+        add_new(linking.frameworks, from_packages.frameworks);
+        add_new(linking.folders, from_packages.folders);
+        linking.sources = from_packages.sources;
+        linking.headers = from_packages.headers;
+        linking.link_options = from_packages.link_options;
         opt.library_folders = linking.folders;
         made.library_folders = linking.folders;
     }
@@ -2025,7 +2041,7 @@ int main(int argc, char** argv) {
         save_record(record, made, started);
     }
     if (!incr_path.empty() && !opt.stdin_text && diags.all().empty() && !front->expand_printed &&
-        linking.sources.empty() && linking.link_options.empty()) {
+        !from_packages.pkg_config) {
         if (used_incr) {
             update_and_save_incr_manifest(incr_path, incr_manifest, incr_plan, program, sources, names,
                                           inc_modules, started, front->incr_check, &incr_emit, &files, &b,
@@ -2049,6 +2065,8 @@ int main(int argc, char** argv) {
                     front->attr_closure_mods, front->generated_by_mod,
                     watched_non_mod, made.folders, made.missing, made.library_folders,
                     front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
+                built_m.packages = std::move(from_packages);
+                if (front->loader && front->loader->packages().any()) built_m.info = info;
                 save_incr_manifest(incr_path, built_m);
             }
         }

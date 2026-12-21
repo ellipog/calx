@@ -177,6 +177,10 @@ struct Linking {
     std::vector<ForeignSource> sources;
     std::vector<std::string> headers;
     std::vector<std::string> link_options;
+    // Where `headers` were found, by `package_headers`: folders looked in by themselves, and those
+    // looked in with the folders inside them.
+    std::vector<std::string> source_folders, include_folders;
+    bool pkg_config = false;  // some of it is what pkg-config said, which it can say otherwise later
     bool any() const { return !libraries.empty() || !frameworks.empty() || !link_options.empty(); }
 };
 

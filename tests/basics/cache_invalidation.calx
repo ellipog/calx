@@ -1,8 +1,8 @@
 // Cache invalidation tests across BuildRecord, incremental frontend manifests (Tier 1 & Tier 2),
-// object cache, flag/env combinations, calx.toml path dependencies, and compiler binary bumps.
+// object cache, flag/env combinations, calx.toml path dependencies and C, and compiler binary bumps.
 // mode: once
 import std.env.{os, variable}
-import std.fs.{copy, list, make_dir_all, remove_dir_all, remove_file, separator, set_mode, set_modified, temp_dir, write_text}
+import std.fs.{copy, list, make_dir_all, read, remove_dir_all, remove_file, separator, set_mode, set_modified, temp_dir, write_text}
 import std.process.{Command}
 import std.time.{Timestamp}
 
@@ -359,6 +359,118 @@ fn main() {
     age(m7.copy(), 40)
     let g3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], grp_dir.copy(), cache.copy(), [])
     println("g3 {g3.ok}")    // out: g3 false
+
+    // 7. A program whose calx.toml lists C, a library and a version: an edit to a module is built
+    // incrementally, with all three, and with a header added since. An edit to the C, or to the calx.toml
+    // of a package it depends on, isn't missed.
+    let c_dir = "{dir}{s}c_pkg"
+    make_dir_all(c_dir.copy())!
+    let c_toml = "{c_dir}{s}calx.toml"
+    let c_main = "{c_dir}{s}main.calx"
+    let c_mod = "{c_dir}{s}helper.calx"
+    let c_file = "{c_dir}{s}extra.c"
+    let c_toml_text = #"
+        [package]
+        name = "cprog"
+        version = "7.8.9"
+
+        [c]
+        sources = ["extra.c"]
+
+        [c.windows]
+        libraries = ["winmm"]
+    "#
+    write_text(c_toml.copy(), c_toml_text)!
+    write_text(c_main.copy(), #"
+        import helper.{value}
+
+        extern "C" fn extra(x: i32) -> i32
+
+        fn main() {
+            println("{unsafe { extra(value()) }}")
+        }
+    "#)!
+    write_text(c_mod.copy(), "pub fn value() -> i32 \{ return 1 \}\n")!
+    let c_text = #"
+        #ifdef _WIN32
+        __declspec(dllimport) unsigned long __stdcall timeGetTime(void);
+        #endif
+        #if __has_include("more.h")
+        #include "more.h"
+        #else
+        #define MORE 0
+        #endif
+        int extra(int x) {
+        #ifdef _WIN32
+            if (timeGetTime() == 1) return -1;
+        #endif
+            return x + MORE + 100;
+        }
+    "#
+    write_text(c_file.copy(), c_text)!
+    for f in [c_toml.copy(), c_main.copy(), c_mod.copy(), c_file.copy(), c_dir.copy()] {
+        age(f, 60)
+    }
+    let c1 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c1 {c1.ok} {c1.how} {c1.incr} {c1.out}")    // out: c1 true built false 101
+    write_text(c_mod.copy(), "pub fn value() -> i32 \{ return 2 \}\n")!
+    age(c_mod.copy(), 50)
+    let out_file = "{dir}{s}c_pkg_out{bin_ext}"
+    let c2 = run_calx(exe.copy(), ["build", "main.calx", "--timings", "-o", out_file.copy()], c_dir.copy(), cache.copy(), [])
+    // What the version resource says, which only a Windows program has.
+    let version = "7.8.9".to_bytes()
+    let bytes = if os() == "windows" { read(out_file)! } else { List<u8>() }
+    var has_version = os() != "windows"
+    for i in 0..bytes.len() {
+        if has_version or i + version.len() * 2 > bytes.len() {
+            break
+        }
+        var same = true
+        for j in 0..version.len() {
+            same = same and bytes[i + j * 2] == version[j] and bytes[i + j * 2 + 1] == 0
+        }
+        has_version = same
+    }
+    println("c2 {c2.ok} {c2.how} {c2.incr} {has_version}")    // out: c2 true built true true
+    let c3 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c3 {c3.ok} {c3.how} {c3.out}")    // out: c3 true reused 102
+    write_text("{c_dir}{s}more.h", "#define MORE 1000\n")!
+    write_text(c_mod.copy(), "pub fn value() -> i32 \{ return 3 \}\n")!
+    age(c_mod.copy(), 40)
+    let c4 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c4 {c4.ok} {c4.incr} {c4.out}")    // out: c4 true true 1103
+    write_text(c_file.copy(), c_text.replace("+ 100", "+ 200"))!
+    age(c_file.copy(), 30)
+    let c5 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c5 {c5.ok} {c5.how} {c5.out}")    // out: c5 true built 1203
+    // A package it depends on, whose own calx.toml then defines something else for its C.
+    let dep = "{dir}{s}c_dep"
+    make_dir_all(dep.copy())!
+    let dep_toml = "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"dep.c\"]\ndefine = [\"DEP=10\"]\n"
+    write_text("{dep}{s}calx.toml", dep_toml)!
+    write_text("{dep}{s}dep.c", "int dep_value(void) \{ return DEP; \}\n")!
+    write_text("{dep}{s}dep.calx", #"
+        extern "C" fn dep_value() -> i32
+
+        pub fn scaled(x: i32) -> i32 {
+            return x + unsafe { dep_value() }
+        }
+    "#)!
+    write_text(c_toml.copy(), "{c_toml_text}\n[dependencies]\ndep = \{ path = \"../c_dep\" \}\n")!
+    write_text(c_mod.copy(), "import dep.\{scaled\}\n\npub fn value() -> i32 \{ return scaled(3) \}\n")!
+    for f in ["{dep}{s}calx.toml", "{dep}{s}dep.c", "{dep}{s}dep.calx", dep.copy(), c_toml.copy(), c_mod.copy()] {
+        age(f, 25)
+    }
+    let c6 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c6 {c6.ok} {c6.how} {c6.out}")    // out: c6 true built 1213
+    write_text(c_mod.copy(), "import dep.\{scaled\}\n\npub fn value() -> i32 \{ return scaled(4) \}\n")!
+    age(c_mod.copy(), 20)
+    let c7 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c7 {c7.ok} {c7.incr} {c7.out}")    // out: c7 true true 1214
+    write_text("{dep}{s}calx.toml", dep_toml.replace("DEP=10", "DEP=20"))!
+    age("{dep}{s}calx.toml", 15)
+    let c8 = run_calx(exe.copy(), ["run", "main.calx", "--timings"], c_dir.copy(), cache.copy(), [])
+    println("c8 {c8.ok} {c8.incr} {c8.out}")    // out: c8 true false 1224
 
     remove_dir_all(dir)!
 }

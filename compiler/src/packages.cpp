@@ -1122,11 +1122,30 @@ bool pkg_config(const std::vector<std::string>& args, std::vector<std::string>& 
 
 }  // namespace
 
+std::vector<std::string> package_headers(const Linking& linking) {
+    std::error_code ec;
+    std::set<std::string> headers;
+    for (const std::string& d : linking.source_folders) {
+        for (const fs::directory_entry& e : fs::directory_iterator(long_path(d), ec)) {
+            if (e.is_regular_file(ec) && header_file(e.path())) headers.insert(from_path(to_path(d) / e.path().filename()));
+        }
+    }
+    for (const std::string& d : linking.include_folders) {
+        for (auto it = fs::recursive_directory_iterator(long_path(d), ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (it->is_regular_file(ec) && header_file(it->path())) {
+                fs::path rel = it->path().lexically_relative(long_path(d));
+                headers.insert(from_path(to_path(d) / rel));
+            }
+        }
+    }
+    return {headers.begin(), headers.end()};
+}
+
 bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& error) {
     auto add_once = [](std::vector<std::string>& to, const std::string& s) {
         if (std::find(to.begin(), to.end(), s) == to.end()) to.push_back(s);
     };
-    std::set<std::string> headers;
     for (const Package& p : set.packages) {
         std::vector<const CBuild*> tables = {&p.c};
         auto own = p.c_os.find(os_name(os));
@@ -1138,6 +1157,7 @@ bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& er
             for (const std::string& n : b->pkg_config) pkgs.push_back(n);
         }
         if (!pkgs.empty()) {
+            out.pkg_config = true;
             std::vector<std::string> args = {"--cflags"}, libs = {"--libs"};
             args.insert(args.end(), pkgs.begin(), pkgs.end());
             libs.insert(libs.end(), pkgs.begin(), pkgs.end());
@@ -1157,21 +1177,12 @@ bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& er
             for (const std::string& s : b->sources) {
                 out.sources.push_back(ForeignSource{s, c_language(to_path(s).extension().string()), flags});
                 // The headers beside it, which it may include by their names alone.
-                for (const fs::directory_entry& e : fs::directory_iterator(long_path(from_path(to_path(s).parent_path())), ec)) {
-                    if (e.is_regular_file(ec) && header_file(e.path())) headers.insert(from_path(to_path(s).parent_path() / e.path().filename()));
-                }
+                add_once(out.source_folders, from_path(to_path(s).parent_path()));
             }
             // A folder of the package's own, whose headers can change with it. One elsewhere is the
             // system's, as pkg-config's are.
             for (const std::string& d : b->include) {
-                if (d.rfind(root_text, 0) != 0) continue;
-                for (auto it = fs::recursive_directory_iterator(long_path(d), ec); !ec && it != fs::recursive_directory_iterator();
-                     it.increment(ec)) {
-                    if (it->is_regular_file(ec) && header_file(it->path())) {
-                        fs::path rel = it->path().lexically_relative(long_path(d));
-                        headers.insert(from_path(to_path(d) / rel));
-                    }
-                }
+                if (d.rfind(root_text, 0) == 0) add_once(out.include_folders, d);
             }
             for (const std::string& l : b->libraries) add_once(out.libraries, l);
             if (apple({os, Arch::x86_64, false})) {
@@ -1180,7 +1191,7 @@ bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& er
             for (const std::string& f : b->library_path) add_once(out.folders, f);
         }
     }
-    out.headers.assign(headers.begin(), headers.end());
+    out.headers = package_headers(out);
     return true;
 }
 
