@@ -14,4 +14,4 @@ auto-format = true
 
 [[grammar]]
 name = "calx"
-source = { git = "https://github.com/ellipog/calx", rev = "083b51cf1323e71ef540325a63ef884a68cf3184", subpath = "tools/tree-sitter-calx" }
+source = { git = "https://github.com/ellipog/calx", rev = "433ddb06003c34c326610bfabe36118639de4533", subpath = "tools/tree-sitter-calx" }
