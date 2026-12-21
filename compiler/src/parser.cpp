@@ -1875,7 +1875,7 @@ private:
 
     Expr* string_literal(const Token& t) {
         Expr* e = new_expr(ExprKind::string_lit, t.span);
-        e->literal = t;
+        e->literal = ctx_.arena.make<Token>(t);
         std::vector<Expr*> parts;
         for (const StringPart& part : t.parts) {
             if (!part.is_expr) continue;
@@ -1900,17 +1900,17 @@ private:
         switch (peek().kind) {
             case Tok::int_lit: {
                 Expr* e = new_expr(ExprKind::int_lit, start);
-                e->literal = next();
+                e->literal = ctx_.arena.make<Token>(next());
                 return e;
             }
             case Tok::float_lit: {
                 Expr* e = new_expr(ExprKind::float_lit, start);
-                e->literal = next();
+                e->literal = ctx_.arena.make<Token>(next());
                 return e;
             }
             case Tok::char_lit: {
                 Expr* e = new_expr(ExprKind::char_lit, start);
-                e->literal = next();
+                e->literal = ctx_.arena.make<Token>(next());
                 return e;
             }
             case Tok::string_lit: return string_literal(next());
