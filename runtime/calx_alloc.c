@@ -878,7 +878,8 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
  * a game server's, would fault on all its pages each tick. */
 #define PURGE_MS 100
 
-/* Optional allocator tuning flags, initialized lazily on cold paths (never on small-block fast path). */
+/* Optional allocator tuning flags, initialized lazily on cold paths (never on small-block fast path):
+ * as the arena is reserved, and before a large block is taken or kept. */
 static int alloc_cfg_ready = 0;
 static int alloc_low_mem = 0;
 static int alloc_hugepages = 0;
@@ -1025,6 +1026,9 @@ static cx_u8* reserve(cx_usize n) {
 }
 
 static void reserve_arena(void) {
+    /* Before the first small block is cut, as cx_free reads CALX_ALLOC_LOW_MEM's setting for
+     * small blocks too, and a program may never take a large one. */
+    alloc_cfg_init();
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -2254,7 +2258,8 @@ cx_usize cx_alloc_trim(void) { return trim_all(1, 1); }
  * of blocks of `n` bytes, counting its trims' passes from 0, or none where `n` is 0. 2: has its
  * trims wait with its lists taken out and walked where `n` is 1, and lets them go on where it's 0.
  * 3: whether one waits. 4: how many passes its trims made. 5: the `n`th of its trims' scratch
- * allocations from now fails. A build on malloc gives 0 for all. */
+ * allocations from now fails. 6: whether CALX_ALLOC_LOW_MEM is on, as freeing a small block reads
+ * it. A build on malloc gives 0 for all. */
 cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     switch (what) {
     case 0: return 1;
@@ -2267,6 +2272,7 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     case 3: return (cx_usize)__atomic_load_n(&watch_waiting, __ATOMIC_ACQUIRE);
     case 4: return (cx_usize)__atomic_load_n(&watch_passes, __ATOMIC_ACQUIRE);
     case 5: __atomic_store_n(&watch_fail_in, (int)n, __ATOMIC_RELEASE); return 1;
+    case 6: return (cx_usize)__atomic_load_n(&alloc_low_mem, __ATOMIC_RELAXED);
     default: return 0;
     }
 }

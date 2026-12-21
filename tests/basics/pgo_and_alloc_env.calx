@@ -38,5 +38,30 @@ fn main() {
     println("{r1.status.success()} {r1.text().trim_end()}")      // out: true 399999 1999
     println("{r2.status.success()} {r2.text().trim_end()}")      // out: true 399999 1999
 
+    // A program that takes only small blocks reads CALX_ALLOC_LOW_MEM too, as it frees them. It
+    // says whether it runs on Calx's allocator, and whether the setting is on.
+    let small_prog = #"
+        extern "C" {
+            fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+        }
+
+        fn main() {
+            var xs = List<Box<u64>>()
+            for i in 0u64..100u64 {
+                xs.push(Box(i))
+            }
+            let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
+            let low = unsafe { cx_alloc_trim_test(6, 0) } == 1
+            println("{xs.len()} {real} {low}")
+        }
+        "#
+    write_text("{dir}{s}small_env.calx", small_prog)!
+    let small_built = Command.new(calx.copy()).args(["build", "--release", "small_env.calx", "-o", "small{exe}"]).dir(dir.copy()).output()!
+    assert(small_built.status.success())
+    let small = "{dir}{s}small{exe}"
+    let on = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", "1").output()!.text().trim_end()
+    let off = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", "0").output()!.text().trim_end()
+    println("{on == "100 true true" or on == "100 false false"} {off.ends_with(" false")}")   // out: true true
+
     remove_dir_all(dir)!
 }

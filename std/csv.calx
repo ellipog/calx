@@ -253,8 +253,8 @@ impl<R: io.Reader> StreamReader<R> {
             try self.consume_break()
             return true
         }
-        // Single-pass streaming path: scans each field exactly once with SIMD `cx_bytes_find3`,
-        // seamlessly refilling across chunk boundaries, split `\r\n`, split `""`, and EOF.
+        // Single-pass streaming path: scans each field once with SIMD `cx_bytes_find3`, and
+        // refills where a chunk ends, including inside a `\r\n` or a `""`, and at EOF.
         if self.eof {
             self.at = read_row(self.chunk, self.at, self.delimiter, mut row)
             return true

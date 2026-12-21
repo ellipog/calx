@@ -1,0 +1,34 @@
+// `==` on a `Box` or `Shared` compares the values they hold, even when two share their memory, as
+// a `Shared` and its copy do: a float inside compares as floats do, so NaN equals nothing.
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+struct Pos {
+    x: i64
+    y: i64
+}
+
+fn main() {
+    let nan = f64.NAN
+    let s = Shared(nan)
+    let t = s.copy()
+    println("{s == t} {s != t}")    // out: false true
+    let b = Box(nan)
+    println("{b == b}")    // out: false
+    let p = Shared(Point { x: nan, y: 1.0 })
+    let q = p.copy()
+    println("{p == q}")    // out: false
+    let some_s: Shared<f64>? = some(s.copy())
+    println("{some_s == some(t.copy())}")    // out: false
+    let one = Shared(Point { x: 1.0, y: 2.0 })
+    println("{one == one.copy()} {one == Shared(Point { x: 1.0, y: 2.0 })}")    // out: true true
+
+    // Without a float inside, a value always equals itself.
+    let i = Shared(3i64)
+    println("{i == i.copy()} {i == Shared(3i64)} {i == Shared(4i64)}")    // out: true true false
+    let pos = Box(Pos { x: 1, y: 2 })
+    println("{pos == pos} {pos == Box(Pos { x: 1, y: 3 })}")    // out: true false
+}
