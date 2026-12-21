@@ -1,0 +1,26 @@
+// A build whose clang fails leaves none of the C it wrote for clang in the cache, where nothing
+// would use it again.
+// mode: once
+import std.env.{variable}
+import std.fs.{list, remove_dir_all, separator, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    write_text("{dir}{s}calx.toml", "[package]\nname = \"bad\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"bad.c\"]\n")!
+    write_text("{dir}{s}bad.c", "int bad(void) \{ return missing; \}\n")!
+    write_text("{dir}{s}main.calx", "fn main() \{\n    println(\"{dir.len()}\")\n\}\n")!
+    let cache = "{dir}{s}cache"
+    let built = Command.new(calx).args(["build", "main.calx"]).dir(dir.copy()).env("CALX_CACHE", cache.copy()).output()!
+    println("{built.status} {built.error_text().find("clang failed") != none}")    // out: exited with status 1 true
+    var left = 0
+    for f in list("{cache}{s}obj")! {
+        if f.ends_with(".c") {
+            left += 1
+        }
+    }
+    println("{left}")    // out: 0
+    remove_dir_all(dir)!
+}
