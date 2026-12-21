@@ -8,5 +8,5 @@ repository = "https://github.com/ellipog/calx"
 
 [grammars.calx]
 repository = "https://github.com/ellipog/calx"
-rev = "083b51cf1323e71ef540325a63ef884a68cf3184"
+rev = "433ddb06003c34c326610bfabe36118639de4533"
 path = "tools/tree-sitter-calx"
