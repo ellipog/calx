@@ -1194,6 +1194,7 @@ CX_INLINE void cx_string_push_i64(cx_String* s, cx_i64 v) {
 CX_INLINE void cx_string_push_bool(cx_String* s, cx_bool v) {
     cx_string_push_bytes(s, (const cx_u8*)(v ? "true" : "false"), v ? 4 : 5);
 }
+/* Pre-allocates an exact buffer for a fresh empty `cx_String` (`len == 0`, `cap == 0`). */
 CX_INLINE void cx_string_prealloc(cx_String* s, cx_usize n) {
     if (__builtin_expect(n > 0 && n <= (1u << 20), 1)) {
         s->ptr = (cx_u8*)cx_alloc(n);

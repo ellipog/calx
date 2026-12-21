@@ -447,8 +447,8 @@ static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T diffe
         if (same > 16) { skewed = 1; break; }
     }
     if (skewed && bits > 8) {
-        // Try wider radix window (12-16 bits via _radix_wide? No, just widen to 12 bits for
-        // float exponent + top mantissa bits so one in-place pass splits cleanly).
+        // Widen to up to 16 bits (float exponent + top mantissa bits) so one in-place pass splits
+        // skewed distributions cleanly.
         int wbits = bits > 16 ? 16 : bits;
         int wshift = bits - wbits;
         // Check if 16-bit window splits the sample nicely.
@@ -550,7 +550,17 @@ static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T diffe
                     mid++;
                 }
             }
-            if (lo > 1) CX_SORT_F(_core)(v, lo, end CX_SORT_A);
+            if (lo > 1) {
+                if (lo <= 32) {
+#ifdef CX_SORT_NETWORK
+                    CX_SORT_F(_leaf)(v, lo, end CX_SORT_A);
+#else
+                    CX_SORT_F(_insertion)(v, lo CX_SORT_A);
+#endif
+                } else if (lo < 512 || !CX_SORT_F(_msd_inplace)(v, lo, differ, end, depth + 1 CX_SORT_A)) {
+                    CX_SORT_F(_quick)(v, lo, 0, 2 * (63 - __builtin_clzll((unsigned long long)lo)), end CX_SORT_A);
+                }
+            }
             if (hi - lo > 1) {
                 if (!next_differ) {
                     // All elements equal in [lo, hi).
@@ -560,11 +570,22 @@ static int CX_SORT_F(_msd_inplace)(CX_SORT_T* v, cx_usize n, CX_SORT_KEY_T diffe
 #else
                     CX_SORT_F(_insertion)(v + lo, hi - lo CX_SORT_A);
 #endif
-                } else if (!CX_SORT_F(_msd_inplace)(v + lo, hi - lo, next_differ, end, depth CX_SORT_A)) {
+                } else if (!CX_SORT_F(_msd_inplace)(v + lo, hi - lo, next_differ, end, depth + 1 CX_SORT_A)) {
                     CX_SORT_F(_quick)(v + lo, hi - lo, 0, 2 * (63 - __builtin_clzll((unsigned long long)(hi - lo))), end CX_SORT_A);
                 }
             }
-            if (n - hi > 1) CX_SORT_F(_core)(v + hi, n - hi, end CX_SORT_A);
+            if (n - hi > 1) {
+                cx_usize rem = n - hi;
+                if (rem <= 32) {
+#ifdef CX_SORT_NETWORK
+                    CX_SORT_F(_leaf)(v + hi, rem, end CX_SORT_A);
+#else
+                    CX_SORT_F(_insertion)(v + hi, rem CX_SORT_A);
+#endif
+                } else if (rem < 512 || !CX_SORT_F(_msd_inplace)(v + hi, rem, differ, end, depth + 1 CX_SORT_A)) {
+                    CX_SORT_F(_quick)(v + hi, rem, 0, 2 * (63 - __builtin_clzll((unsigned long long)rem)), end CX_SORT_A);
+                }
+            }
             return 1;
         }
     }

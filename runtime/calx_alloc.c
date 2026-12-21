@@ -894,9 +894,9 @@ static void alloc_cfg_init(void) {
         return;
     }
     const char* lm = getenv("CALX_ALLOC_LOW_MEM");
-    int low = lm && lm[0] == '1';
+    int low = lm && strcmp(lm, "1") == 0;
     const char* hp = getenv("CALX_HUGEPAGES");
-    int huge = hp && hp[0] == '1';
+    int huge = hp && strcmp(hp, "1") == 0;
     __atomic_store_n(&alloc_low_mem, low, __ATOMIC_RELAXED);
     __atomic_store_n(&alloc_hugepages, huge, __ATOMIC_RELAXED);
     alloc_cache_max = low ? ((cx_usize)16 << 20) : CACHE_MAX;
@@ -1855,6 +1855,7 @@ static void* keep_block(void* p, cx_usize span, cx_u64 now) {
  * while their pages go, outside the lock, so nothing takes one meanwhile, and come back to it
  * after. Out of line, as it's seldom run. */
 static __attribute__((cold, noinline)) void purge_blocks(cx_u64 now) {
+    alloc_cfg_init();
     cache_link* due = NULL;
     cx_u64 next = (cx_u64)-1;
     lock(&large_lock);

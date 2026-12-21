@@ -507,7 +507,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise it runs one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
 | `CALX_PGO` | Set to `generate` to instrument a release build with `-fprofile-generate`, or to a `.profdata` file path to optimize with `-fprofile-use=<path>` |
 | `CALX_ALLOC_LOW_MEM` | Set to `1`, the program's allocator trims large-block caches (16 MiB cap, 10 ms purge delay) and lowers per-thread small-block retention to trade throughput for lower resident memory. The program reads it, not `calx` |
-| `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages for large allocations (`MADV_HUGEPAGE` on Linux, `MEM_LARGE_PAGES` on Windows), falling back silently when unavailable. The program reads it, not `calx` |
+| `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages for large allocations (`MADV_HUGEPAGE` for `>= 2 MiB` on Linux, `MEM_LARGE_PAGES` for `> 64 MiB` on Windows), falling back silently when unavailable. The program reads it, not `calx` |
 | `CALX_NO_UPDATE_CHECK` | Set to anything, turns off the [daily check](#updating) for a newer release |
 | `CALX_PROFILE` | Set to `1`, builds keep every function's frame pointer, so a sampling profiler such as `perf record -g` sees the calls that led to each sample. It costs a register, a few percent of speed, so it's off otherwise |
 | `CALX_RELEASES` | Where `calx update` finds releases. Otherwise `https://github.com/ellipog/calx/releases`. For a mirror, or a test |

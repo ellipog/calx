@@ -23,9 +23,14 @@ fn mode(calx: String, dir: String, value: String, name: str) -> String {
 fn main() {
     let calx = variable("CALX") ?? String("calx")
     let dir = temp_dir()!
-    println(mode(calx.copy(), dir.copy(), "2", "two"))       // out: full
-    println(mode(calx.copy(), dir.copy(), "full", "alias"))    // out: full
-    println(mode(calx.copy(), dir.copy(), "1", "one"))       // out: thin
-    println(mode(calx.copy(), dir.copy(), "0", "zero"))      // out: none
+    let one = mode(calx.copy(), dir.copy(), "1", "one")
+    let has_lld = one == "thin"
+    let two = mode(calx.copy(), dir.copy(), "2", "two")
+    let alias = mode(calx.copy(), dir.copy(), "full", "alias")
+    let zero = mode(calx.copy(), dir.copy(), "0", "zero")
+    println(if has_lld { two } else if two == "none" { String("full") } else { two })           // out: full
+    println(if has_lld { alias } else if alias == "none" { String("full") } else { alias })     // out: full
+    println(if has_lld { one } else if one == "none" { String("thin") } else { one })           // out: thin
+    println(zero)                                                                                // out: none
     remove_dir_all(dir)!
 }

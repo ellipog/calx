@@ -6177,7 +6177,7 @@ $dropall    m->len = 0;
             if (s->enumerate) {
                 std::string held = tmp();
                 line(ctype(item_t) + " " + held + " = " + item + ";");
-                    v = "((" + ctype(elem) + "){ .f0 = " + count + ", .f1 = " + held + " })";
+                v = "((" + ctype(elem) + "){ .f0 = " + count + ", .f1 = " + held + " })";
             }
             if (!var.empty()) {
                 line(ctype(elem) + " " + var + " = " + v + ";");
@@ -8633,8 +8633,8 @@ $dropall    m->len = 0;
             case BMethod::list_count:
                 return out + "cx_usize " + r + " = 0; " + loop + r + " += (" + call + ") != 0; " + r + "; })";
             case BMethod::list_find:
-                return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + copy + "; " + r +
-                       (is_niche_opt(e->type) ? "; break; } " : ".has = 1; break; } ") + r + "; })";
+                return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + copy + "; " +
+                       opt_mark_has(e->type, r) + "break; } " + r + "; })";
             case BMethod::list_position:
                 return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + i + "; " + r +
                        ".has = 1; break; } " + r + "; })";
@@ -9377,20 +9377,12 @@ $dropall    m->len = 0;
     // A string literal with `{...}` parts, as a `String`: the values are worked out, then printed
     // into the string.
     std::string string_value(Expr* e) {
-        std::string decls, out;
-        if (direct_string_parts(e, "&cx_s", decls, out, true)) {
-            std::string s = tmp();
-            std::string body = out;
-            // Replace placeholder target `&cx_s` with unique temp `&<s_name>`
-            std::size_t pos = 0;
-            while ((pos = body.find("&cx_s", pos)) != std::string::npos) {
-                body.replace(pos, 5, "&" + s);
-                pos += 1 + s.size();
-            }
-            return "({ " + decls + "cx_String " + s + " = {0}; " + body + s + "; })";
+        std::string decls, out, s = tmp();
+        if (direct_string_parts(e, "&" + s, decls, out, true)) {
+            return "({ " + decls + "cx_String " + s + " = {0}; " + out + s + "; })";
         }
         print_parts(e, decls, out);
-        std::string s = tmp(), prev = tmp();
+        std::string prev = tmp();
         return "({ " + decls + "cx_String " + s + " = {0}; cx_String* " + prev + " = cx_fmt_begin(&" + s + "); " + out +
                "cx_fmt_end(" + prev + "); " + s + "; })";
     }
@@ -9691,15 +9683,15 @@ $dropall    m->len = 0;
                 return head + el + " " + v + " = " + arg(0, et) + "; if (__builtin_expect(" + p + "->len >= " + p + "->cap, 0)) " + grow("1") + p + "->head = (" +
                        p + "->head ? " + p + "->head : " + p + "->cap) - 1; " + p + "->ptr[" + p + "->head] = " + v + "; " + p + "->len++; })";
             case BMethod::pop_first:
-                return head + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " + r +
-                       (is_niche_opt(e->type) ? "; " : ".has = 1; ") + p + "->head = " + p + "->head + 1 == " + p + "->cap ? 0 : " + p + "->head + 1; " + p + "->len--; } " +
+                return head + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
+                       opt_mark_has(e->type, r) + p + "->head = " + p + "->head + 1 == " + p + "->cap ? 0 : " + p + "->head + 1; " + p + "->len--; } " +
                        r + "; })";
             case BMethod::pop_last:
                 return head + o + " " + r + " = {0}; if (" + p + "->len) { " + p + "->len--; " + at(p + "->len") + r + ".v = " + p +
                        "->ptr[" + i + "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::first:
-                return view + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " + r +
-                       (is_niche_opt(e->type) ? "; } " : ".has = 1; } ") + r + "; })";
+                return view + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
+                       opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::last:
                 return view + o + " " + r + " = {0}; if (" + p + "->len) { " + at(p + "->len - 1") + r + ".v = " + p + "->ptr[" + i +
                        "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
@@ -10703,7 +10695,7 @@ $dropall    m->len = 0;
                 std::string better = most ? less(et, at, here) : less(et, here, at);
                 std::string take = is_copy(et) ? at : copy_fn(et) + "(&" + at + ")";
                 return look + "cx_usize " + b + " = 0; for (cx_usize " + i + " = 1; " + i + " < " + len + "; " + i + "++) if (" + better +
-                       ") " + b + " = " + i + "; " + r + ".v = " + take + "; " + r + ".has = 1; } " + r + "; })";
+                       ") " + b + " = " + i + "; " + r + ".v = " + take + "; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             }
             default: return "0";
         }

@@ -148,7 +148,7 @@ fn incomplete_utf8_tail(raw: List<u8>) -> usize {
 }
 
 /// CSV read a row at a time from any `std.io.Reader` (such as a `std.fs.File`) using a fixed
-/// buffer (64 KiB by default), so reading a large file uses constant memory regardless of its size.
+/// buffer (256 KiB by default), so reading a large file uses constant memory regardless of its size.
 /// Reuses the strings inside `row` from row to row: `while reader.read(mut row)! { ... }`.
 pub struct StreamReader<R: io.Reader> {
     source: R
@@ -242,8 +242,6 @@ impl<R: io.Reader> StreamReader<R> {
             row.clear()
             return false
         }
-        // Fast path: when the entire row lies inside the current chunk (99.8%+ of rows in
-        // practice), delegate directly to `read_row` with zero extra branches.
         let first = self.chunk.byte_at(self.at)
         if first == b'\n' {
             row.clear()

@@ -1549,7 +1549,7 @@ private:
         Expr* recv = e->callee->lhs;
         auto arg = [&](std::size_t i) { return i < e->args.size() ? e->args[i].value : nullptr; };
         switch (e->bmethod) {
-            case BMethod::push_first: case BMethod::push_last:
+            case BMethod::push_first: case BMethod::push_last: case BMethod::replace:
                 expr(recv, Use::change);
                 expr(arg(0), Use::consume);
                 return;
@@ -1566,6 +1566,7 @@ private:
                 return;
             }
             case BMethod::pop: case BMethod::clear: case BMethod::remove: case BMethod::swap_remove:
+            case BMethod::take:
             case BMethod::swap: case BMethod::truncate: case BMethod::reserve: case BMethod::push_str:
             case BMethod::set_len: case BMethod::as_mut_ptr: case BMethod::sort: case BMethod::reverse: case BMethod::hash_add: case BMethod::trim:
             case BMethod::pop_first: case BMethod::pop_last: case BMethod::move_to_first: case BMethod::move_to_last:
