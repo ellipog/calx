@@ -178,6 +178,7 @@ static cx_u64 ph_next_owner;
 /* The first address of the range; until it's reserved, the top PH_SPAN bytes of the address space,
  * where no block can be, so the compare below is never true. */
 static uintptr_t ph_lo = (uintptr_t)0 - (uintptr_t)PH_SPAN;
+static cx_u32 ph_ever_used = 0;
 static int ph_lock;
 #ifdef CX_PLUGIN
 /* Zero is free. Keep the activation id outside the heap so an unwind can
@@ -349,6 +350,7 @@ cx_u64 cx_plugin_heap_new(cx_usize limit) {
         }
         __atomic_store_n(&ph_lo, (uintptr_t)r, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&ph_ever_used, 1, __ATOMIC_RELEASE);
     cx_u32 slot = PH_SLOTS;
     for (cx_u32 i = 0; i < PH_SLOTS; i++) {
         if (!ph_slots[i]) {
@@ -570,6 +572,9 @@ static __attribute__((noinline, cold)) void* ph_cur_alloc(cx_usize n) {
 /* Frees or grows `p` if it's a heap's block, or in a plugin library its host's, giving 1; 0 for
  * a block of the program's own. */
 static inline int ph_free_any(void* p, cx_usize n) {
+#ifndef CX_PLUGIN
+    if (__builtin_expect(!__atomic_load_n(&ph_ever_used, __ATOMIC_RELAXED), 1)) return 0;
+#endif
     if (__builtin_expect(ph_owns(p), 0)) {
         ph_free(ph_of(p), p, n);
         return 1;
@@ -750,7 +755,11 @@ int cx_alloc_report(void) {
 }
 
 void* cx_alloc(cx_usize size) {
+#ifndef CX_PLUGIN
+    if (__builtin_expect(__atomic_load_n(&ph_ever_used, __ATOMIC_RELAXED), 0) && __builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(size);
+#else
     if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(size);
+#endif
     int t = track_on();
     cx_usize extra = t ? sizeof(track_rec) : 0;
     cx_usize pad = 31;
@@ -868,6 +877,32 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
  * mimalloc's 10: a block freed in one tick of a program's loop and taken in the next, 50 ms on in
  * a game server's, would fault on all its pages each tick. */
 #define PURGE_MS 100
+
+/* Optional allocator tuning flags, initialized lazily on cold paths (never on small-block fast path). */
+static int alloc_cfg_ready = 0;
+static int alloc_low_mem = 0;
+static int alloc_hugepages = 0;
+static cx_usize alloc_cache_max = CACHE_MAX;
+static cx_u64 alloc_purge_ms = PURGE_MS;
+
+static void alloc_cfg_init(void) {
+    int state = __atomic_load_n(&alloc_cfg_ready, __ATOMIC_ACQUIRE);
+    if (state == 2) return;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&alloc_cfg_ready, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&alloc_cfg_ready, __ATOMIC_ACQUIRE) != 2) CX_SPIN_PAUSE();
+        return;
+    }
+    const char* lm = getenv("CALX_ALLOC_LOW_MEM");
+    int low = lm && strcmp(lm, "1") == 0;
+    const char* hp = getenv("CALX_HUGEPAGES");
+    int huge = hp && strcmp(hp, "1") == 0;
+    __atomic_store_n(&alloc_low_mem, low, __ATOMIC_RELAXED);
+    __atomic_store_n(&alloc_hugepages, huge, __ATOMIC_RELAXED);
+    alloc_cache_max = low ? ((cx_usize)16 << 20) : CACHE_MAX;
+    alloc_purge_ms = low ? 10 : PURGE_MS;
+    __atomic_store_n(&alloc_cfg_ready, 2, __ATOMIC_RELEASE);
+}
 /* The system's pages, which memory goes back to it in: 4 KiB on x86 and on every Windows, 16 KiB
  * on Apple Silicon, and 4, 16 or 64 KiB on Arm Linux (CLX-274). Asked for as the arena is
  * reserved, before any page is cut, and 4 KiB until then, which only rounds what's asked of the
@@ -879,10 +914,22 @@ static unsigned os_page_shift = 12;
 
 /* Memory straight from the system, or NULL where it has none to give. */
 static void* os_try_alloc(cx_usize n) {
+    alloc_cfg_init();
 #ifdef _WIN32
+    if (alloc_hugepages && n > HUGE_BLOCK) {
+        SIZE_T lp = GetLargePageMinimum();
+        if (lp > 0) {
+            cx_usize rounded = (n + lp - 1) & ~(lp - 1);
+            void* hp = VirtualAlloc(NULL, rounded, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+            if (hp) return hp;
+        }
+    }
     return VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
     void* p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef MADV_HUGEPAGE
+    if (p != MAP_FAILED && alloc_hugepages && n >= ((cx_usize)2 << 20)) madvise(p, n, MADV_HUGEPAGE);
+#endif
     return p == MAP_FAILED ? NULL : p;
 #endif
 }
@@ -1787,7 +1834,8 @@ static void recommit(void* p, cx_usize span) {
  * cache is full. Under large_lock; returns the block for the system to take back, after the lock,
  * or NULL. */
 static void* keep_block(void* p, cx_usize span, cx_u64 now) {
-    if (span <= HUGE_BLOCK && cached + span <= CACHE_MAX) {
+    alloc_cfg_init();
+    if (span <= HUGE_BLOCK && cached + span <= alloc_cache_max) {
         unsigned c = large_class(span);
         cache_link* b = (cache_link*)p;
         b->next = large_free[c];
@@ -1796,7 +1844,7 @@ static void* keep_block(void* p, cx_usize span, cx_u64 now) {
         b->cls = c;
         __atomic_store_n(&large_free[c], b, __ATOMIC_RELAXED);
         cached += span;
-        if (now + PURGE_MS < purge_due) __atomic_store_n(&purge_due, now + PURGE_MS, __ATOMIC_RELAXED);
+        if (now + alloc_purge_ms < purge_due) __atomic_store_n(&purge_due, now + alloc_purge_ms, __ATOMIC_RELAXED);
         return NULL;
     }
     span_drop(p);
@@ -1807,6 +1855,7 @@ static void* keep_block(void* p, cx_usize span, cx_u64 now) {
  * while their pages go, outside the lock, so nothing takes one meanwhile, and come back to it
  * after. Out of line, as it's seldom run. */
 static __attribute__((cold, noinline)) void purge_blocks(cx_u64 now) {
+    alloc_cfg_init();
     cache_link* due = NULL;
     cx_u64 next = (cx_u64)-1;
     lock(&large_lock);
@@ -1815,13 +1864,13 @@ static __attribute__((cold, noinline)) void purge_blocks(cx_u64 now) {
             cache_link** at = &large_free[c];
             while (*at) {
                 cache_link* b = *at;
-                if (!b->purged && b->at + PURGE_MS <= now) {
+                if (!b->purged && b->at + alloc_purge_ms <= now) {
                     *at = b->next;
                     b->next = due;
                     due = b;
                     cached -= large_size(c);
                 } else {
-                    if (!b->purged && b->at + PURGE_MS < next) next = b->at + PURGE_MS;
+                    if (!b->purged && b->at + alloc_purge_ms < next) next = b->at + alloc_purge_ms;
                     at = &b->next;
                 }
             }
@@ -2114,7 +2163,11 @@ static inline void* own_alloc(cx_usize n) {
 }
 
 void* cx_alloc(cx_usize n) {
+#ifndef CX_PLUGIN
+    if (__builtin_expect(__atomic_load_n(&ph_ever_used, __ATOMIC_RELAXED), 0) && __builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(n);
+#else
     if (__builtin_expect(cx_ph_cur != NULL, 0)) return ph_cur_alloc(n);
+#endif
     return own_alloc(n);
 }
 
@@ -2125,7 +2178,8 @@ void cx_free(void* p, cx_usize n) {
         unsigned c = small_class(n);
         heap* h = &tls;
         put_free(h, c, p);
-        if (__builtin_expect(h->count[c] > kept[c], 0)) share(h, c);
+        cx_u32 lim = __builtin_expect(__atomic_load_n(&alloc_low_mem, __ATOMIC_RELAXED), 0) ? (kept[c] > 16 ? kept[c] >> 2 : 4) : kept[c];
+        if (__builtin_expect(h->count[c] > lim, 0)) share(h, c);
         return;
     }
     large_release(p, n);
@@ -2137,7 +2191,11 @@ void* cx_realloc(void* p, cx_usize old, cx_usize n) { return cx_realloc_keep(p, 
  * copies what it holds, not the room. */
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_alloc(n);
+#ifndef CX_PLUGIN
+    if (__builtin_expect(__atomic_load_n(&ph_ever_used, __ATOMIC_RELAXED), 0) && __builtin_expect(ph_owns(p), 0)) return ph_realloc(ph_of(p), p, old, n, keep);
+#else
     if (__builtin_expect(ph_owns(p), 0)) return ph_realloc(ph_of(p), p, old, n, keep);
+#endif
 #ifdef CX_PLUGIN
     if (__builtin_expect(host_owns(p), 0)) return host_got(cx_host_realloc(p, old, n, keep));
 #endif

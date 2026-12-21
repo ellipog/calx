@@ -12,6 +12,8 @@ enum Flag: u8 { OnGround = 1, Sprinting = 4, Sneaking = 8 }
 
 enum Level: i8 { Low = -1, Mid, High }
 
+enum Packed { Item(u8, i64, bool) }
+
 struct Tile {
     color: Color = Color.Blue
     shape: Shape
@@ -85,4 +87,9 @@ fn main() {
         }
     }
     println()              // out: none;1.0;2.0;
+
+    let p = Packed.Item(1u8, 99i64, true)
+    match p {
+        Packed.Item(px, py, pz) => println("{px} {py} {pz}"),   // out: 1 99 true
+    }
 }

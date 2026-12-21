@@ -1,0 +1,42 @@
+// CALX_PGO only applies to release builds and hashes profile file contents in the build cache;
+// CALX_ALLOC_LOW_MEM and CALX_HUGEPAGES are accepted at runtime by the release allocator.
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, separator, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    let exe = if os() == "windows" { ".exe" } else { "" }
+
+    // Program that exercises both small and large (>= 2 MiB) allocator paths.
+    let prog = "fn main() \{\n    var xs = List<u64>()\n    xs.reserve(400000)\n    for i in 0u64..400000u64 \{\n        xs.push(i)\n    \}\n    var small = List<Box<u64>>()\n    for i in 0u64..2000u64 \{\n        small.push(Box(i))\n    \}\n    println(\"\{xs[399999]\} \{small[1999].value\}\")\n\}\n"
+    write_text("{dir}{s}alloc_env.calx", prog)!
+
+    // Debug build ignores CALX_PGO.
+    let dbg = Command.new(calx.copy()).args(["build", "--verbose", "alloc_env.calx", "-o", "dbg{exe}"]).dir(dir.copy()).env("CALX_PGO", "generate").output()!
+    let dbg_err = dbg.error_text()
+    println("{dbg.status.success()} {dbg_err.find("-fprofile-") == none}")   // out: true true
+
+    // Release build passes -fprofile-use=<path> and invalidates cache when the profile file changes.
+    let prof = "{dir}{s}fake.profdata"
+    write_text(prof.copy(), "profile-v1")!
+    let rel1 = Command.new(calx.copy()).args(["build", "--release", "--verbose", "alloc_env.calx", "-o", "p1{exe}"]).dir(dir.copy()).env("CALX_PGO", prof.copy()).output()!
+    let rel1_has = rel1.error_text().find("-fprofile-use=") != none
+    write_text(prof.copy(), "profile-v2")!
+    let rel2 = Command.new(calx.copy()).args(["build", "--release", "--verbose", "alloc_env.calx", "-o", "p2{exe}"]).dir(dir.copy()).env("CALX_PGO", prof.copy()).output()!
+    let rel2_has = rel2.error_text().find("-fprofile-use=") != none
+    println("{rel1_has} {rel2_has}")                             // out: true true
+
+    // Release build runs cleanly with CALX_ALLOC_LOW_MEM and CALX_HUGEPAGES (and non-"1" values).
+    let built = Command.new(calx.copy()).args(["build", "--release", "alloc_env.calx", "-o", "rel{exe}"]).dir(dir.copy()).output()!
+    assert(built.status.success())
+    let bin = "{dir}{s}rel{exe}"
+    let r1 = Command.new(bin.copy()).env("CALX_ALLOC_LOW_MEM", "1").env("CALX_HUGEPAGES", "1").output()!
+    let r2 = Command.new(bin.copy()).env("CALX_ALLOC_LOW_MEM", "10").env("CALX_HUGEPAGES", "1x").output()!
+    println("{r1.status.success()} {r1.text().trim_end()}")      // out: true 399999 1999
+    println("{r2.status.success()} {r2.text().trim_end()}")      // out: true 399999 1999
+
+    remove_dir_all(dir)!
+}

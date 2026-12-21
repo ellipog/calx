@@ -2,7 +2,7 @@
 // commas and doubled quotes inside, and summed by region and product and by month: the rows, the
 // quantity and the revenue, in the order of the file. Calx uses std.csv, Rust the csv crate, Go
 // encoding/csv and Python csv; C has none, so it reads the fields by hand.
-import std.csv.{Reader}
+import std.csv.{StreamReader}
 import std.env.{args}
 import std.fs
 
@@ -13,12 +13,12 @@ struct Group {
 }
 
 fn main() {
-    var reader = Reader.new(fs.read_text(args()[0].copy())! ?? String())
+    var reader = StreamReader.new(fs.open_read(args()[0].copy())!)
     var row = List<String>()
-    _ = reader.read(mut row)
+    _ = reader.read(mut row)!
     var groups = Map<String, Group>()
     var months: List<f64> = [0.0; 13]
-    while reader.read(mut row) {
+    while reader.read(mut row)! {
         let quantity = i64.parse(row[3]) ?? 0
         let revenue = f64.nearest(quantity) * (f64.parse(row[4]) ?? 0.0)
         let key = "{row[1]}|{row[2]}"

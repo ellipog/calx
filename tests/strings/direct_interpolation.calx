@@ -1,0 +1,47 @@
+// Direct interpolated strings and `String.push_str("...{x}...")` fast paths:
+// literal text containing `&cx_s`, integer extremes, bools, string views, and side-effect order.
+
+fn bump(log: mut String, tag: str, v: i64) -> i64 {
+    log.push_str(tag)
+    return v
+}
+
+fn make_text(log: mut String, tag: str, s: str) -> String {
+    log.push_str(tag)
+    return String(s)
+}
+
+fn main() {
+    // Regression: literal `&cx_s` must not be rewritten to the generated temp variable name.
+    let x = 7
+    let tricky = "before &cx_s middle {x} &cx_s after"
+    println(tricky)                                              // out: before &cx_s middle 7 &cx_s after
+
+    // Integer boundaries, signed/unsigned, bools, str, String, and slices.
+    let owned = String("hello world")
+    let part = owned[6..11]
+    let full = "{i64.MIN}|{i64.MAX}|{u64.MAX}|{i8.MIN}|{u8.MAX}|{true}|{false}|{part}|{owned}"
+    println(full)
+    // out: -9223372036854775808|9223372036854775807|18446744073709551615|-128|255|true|false|world|hello world
+
+    // `push_str` with plain interpolation (`fresh = false`).
+    var buf = String("start:")
+    buf.push_str(" &cx_s {i64.MIN} {u64.MAX} {true} {false} {part} {owned}")
+    println(buf)
+    // out: start: &cx_s -9223372036854775808 18446744073709551615 true false world hello world
+
+    // Only ints/bools/literals in `push_str` (takes the `cx_string_reserve` path).
+    var nums = String()
+    nums.push_str("{0i8},{i16.MIN},{i32.MIN},{42u64},{false}")
+    println(nums)                                                // out: 0,-32768,-2147483648,42,false
+
+    // Evaluation order is strictly left-to-right and each expression runs once.
+    var log = String()
+    let ordered = "{make_text(mut log, "A", "one")}-{bump(mut log, "B", 2)}-{make_text(mut log, "C", "three")}"
+    println("{ordered} {log}")                                   // out: one-2-three ABC
+
+    var log2 = String()
+    var out = String("p:")
+    out.push_str("{make_text(mut log2, "1", "x")}:{bump(mut log2, "2", -9)}:{make_text(mut log2, "3", "y")}")
+    println("{out} {log2}")                                      // out: p:x:-9:y 123
+}

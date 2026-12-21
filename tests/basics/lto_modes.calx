@@ -1,0 +1,36 @@
+// CALX_LTO selects LTO in release builds: 0 turns it off, 1 is ThinLTO, and 2 (or `full`)
+// is whole-program Full LTO.
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text, separator}
+import std.process.{Command}
+
+fn mode(calx: String, dir: String, value: String, name: str) -> String {
+    let exe = if os() == "windows" { ".exe" } else { "" }
+    let s = separator()
+    // Fresh text each run so the build is not found in the cache and --verbose shows clang.
+    write_text("{dir}{s}flag.calx", "fn main() \{\n    println(#\"ok-{name}\"#)\n\}\n")!
+    let cmd = Command.new(calx).args(["build", "--release", "--verbose", "flag.calx", "-o", "{name}{exe}"]).dir(dir.copy()).env("CALX_LTO", value)
+    let built = match cmd.output() {
+        ok(o) => o,
+        err(e) => return "{e}",
+    }
+    let said = built.error_text()
+    if said.find("-flto=full") != none { return "full" }
+    if said.find("-flto=thin") != none { return "thin" }
+    return "none"
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let one = mode(calx.copy(), dir.copy(), "1", "one")
+    let has_lld = one == "thin"
+    let two = mode(calx.copy(), dir.copy(), "2", "two")
+    let alias = mode(calx.copy(), dir.copy(), "full", "alias")
+    let zero = mode(calx.copy(), dir.copy(), "0", "zero")
+    println(if has_lld { two } else if two == "none" { String("full") } else { two })           // out: full
+    println(if has_lld { alias } else if alias == "none" { String("full") } else { alias })     // out: full
+    println(if has_lld { one } else if one == "none" { String("thin") } else { one })           // out: thin
+    println(zero)                                                                                // out: none
+    remove_dir_all(dir)!
+}

@@ -1,0 +1,133 @@
+// Large in-place MSD radix sort (`n >= 4096`), skewed 16-bit and 3-way majority paths,
+// adversarial golden-ratio samples, and fused NaN scanning in `total_cmp`.
+import std.random.{Random}
+
+fn is_sorted_u64(xs: List<u64>) -> bool {
+    for i in 1usize..xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_sorted_i64(xs: List<i64>) -> bool {
+    for i in 1usize..xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_sorted_u16(xs: List<u16>) -> bool {
+    for i in 1usize..xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+fn sum_u64(xs: List<u64>) -> u64 {
+    var s: u64 = 0
+    for x in xs {
+        s = s.wrapping_add(x)
+    }
+    return s
+}
+
+fn main() {
+    var r = Random.new(12345)
+
+    // 1. Uniform 64-bit integers above 16384 (hits prefetch American Flag + _spread L2 path).
+    var u64s = List<u64>()
+    u64s.reserve(20000)
+    for _ in 0..20000 {
+        u64s.push(r.next_u64())
+    }
+    let u64_sum = sum_u64(u64s)
+    u64s.sort()
+    println("{is_sorted_u64(u64s)} {sum_u64(u64s) == u64_sum}")            // out: true true
+
+    // 2. Skewed top byte, spread across next 8 bits (hits 16-bit window path).
+    var skewed16 = List<u64>()
+    skewed16.reserve(20000)
+    for i in 0usize..20000 {
+        let base: u64 = if i % 100 == 0 { r.next_u64() } else { 0x3FF0000000000000u64 | (r.next_u64() & 0x000FFFFFFFFFFFFFu64) }
+        skewed16.push(base)
+    }
+    let s16_sum = sum_u64(skewed16)
+    skewed16.sort()
+    println("{is_sorted_u64(skewed16)} {sum_u64(skewed16) == s16_sum}")    // out: true true
+
+    // 3. Heavily skewed majority (hits 3-way majority split path).
+    var maj = List<i64>()
+    maj.reserve(20000)
+    for i in 0usize..20000 {
+        if i % 8 == 0 {
+            maj.push(r.range(-1000000000i64, 1000000000i64))
+        } else {
+            maj.push(42i64)
+        }
+    }
+    maj.sort()
+    println("{is_sorted_i64(maj)} {maj[10000] == 42}")                     // out: true true
+
+    // 4. u16 above 4096 (hits non-prefetch 2-byte MSD path).
+    var u16s = List<u16>()
+    u16s.reserve(8192)
+    for _ in 0..8192 {
+        u16s.push(u16.wrap(r.next_u64()))
+    }
+    u16s.sort()
+    println("{is_sorted_u16(u16s)}")                                       // out: true
+
+    // 5. Float total_cmp with NaN at index 0, middle, end, and no NaNs (asc & desc).
+    for pos in [0usize, 2500usize, 4999usize] {
+        var fs = List<f64>()
+        fs.reserve(5000)
+        for i in 0usize..5000 {
+            if i == pos {
+                fs.push(f64.from_bits(0x7ff8000000000000u64 | u64(pos + 1)))
+            } else {
+                fs.push(r.uniform(-1000.0, 1000.0))
+            }
+        }
+        var asc = fs.copy()
+        asc.sort_by(|a, b| a.total_cmp(b))
+        var desc = fs.copy()
+        desc.sort_by(|a, b| b.total_cmp(a))
+        var ok_asc = asc[4999].to_bits() == (0x7ff8000000000000u64 | u64(pos + 1))
+        for i in 1usize..4999 {
+            if asc[i] < asc[i - 1] {
+                ok_asc = false
+            }
+        }
+        var ok_desc = desc[0].to_bits() == (0x7ff8000000000000u64 | u64(pos + 1))
+        for i in 2usize..5000 {
+            if desc[i] > desc[i - 1] {
+                ok_desc = false
+            }
+        }
+        println("{ok_asc} {ok_desc}")
+    }
+    // out: true true
+    // out: true true
+    // out: true true
+
+    // 6. Float total_cmp with no NaNs at all (pure fused fast path).
+    var clean = List<f32>()
+    clean.reserve(5000)
+    for _ in 0..5000 {
+        clean.push(f32.nearest(r.uniform(-100.0, 100.0)))
+    }
+    clean.sort_by(|a, b| a.total_cmp(b))
+    var ok_clean = true
+    for i in 1usize..clean.len() {
+        if clean[i] < clean[i - 1] {
+            ok_clean = false
+        }
+    }
+    println("{ok_clean}")                                                  // out: true
+}

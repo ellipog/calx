@@ -1,0 +1,100 @@
+// Niche optionals for `Box<T>?` and `Shared<T>?`: null pointer represents `none` across
+// matches, `if let`, `let ... else`, `take`, `replace`, `map`, comparisons, hashing, showing,
+// and collections (`List.min`/`max`/`pop`/`find`, `Deque`, `Map`, `SortedMap`, `PriorityQueue`).
+
+fn take_box(x: own Box<i64>?) -> i64 {
+    let b = x else return -1
+    return b.value
+}
+
+fn take_shared(x: own Shared<i64>?) -> i64 {
+    let s = x else return -1
+    return s.value
+}
+
+fn main() {
+    // List.min / List.max / pop / find with Box<T> and Shared<T>.
+    var boxes: List<Box<i64>> = [Box(30i64), Box(10i64), Box(20i64)]
+    let bmin = boxes.min()
+    let bmax = boxes.max()
+    let bfound = boxes.find(|b| b.value == 20)
+    let bmiss = boxes.find(|b| b.value == 99)
+    println("{bmin} {bmax} {bfound} {bmiss}")                    // out: some(10) some(30) some(20) none
+
+    var empty_boxes: List<Box<i64>> = []
+    println("{empty_boxes.min()} {empty_boxes.max()} {empty_boxes.pop()}")   // out: none none none
+    println("{boxes.pop()!.value} {boxes.len()}")                // out: 20 2
+
+    var shareds: List<Shared<i64>> = [Shared(7i64), Shared(2i64), Shared(9i64)]
+    println("{shareds.min()} {shareds.max()} {shareds.pop()}")   // out: some(2) some(9) some(9)
+
+    // Fixed array min / max.
+    let arr: [Box<i64>; 3] = [Box(5i64), Box(1i64), Box(4i64)]
+    println("{arr.min()!.value} {arr.max()!.value}")             // out: 1 5
+
+    // Option take / replace / map / == / != / ?? / match / if let / let ... else.
+    var ob: Box<i64>? = some(Box(42i64))
+    let taken = ob.take()
+    println("{ob == none} {taken == some(Box(42i64))} {taken != none}")      // out: true true true
+    let prev = ob.replace(Box(8i64))
+    println("{prev == none} {ob!.value}")                        // out: true 8
+    let doubled = ob.map(|b| Box(b.value * 2))
+    println("{doubled!.value}")                                  // out: 16
+    let empty_ob: Box<i64>? = none
+    println("{empty_ob.map(|b| Box(b.value * 2)) == none}")      // out: true
+
+    let os: Shared<i64>? = some(Shared(11i64))
+    let os_copy = os.copy()
+    println("{os == os_copy} {take_shared(os)} {take_shared(none)}")         // out: true 11 -1
+    println("{take_box(ob)} {take_box(none)}")                               // out: 8 -1
+
+    // Match consuming and viewing Box<T>? / Shared<T>?.
+    let m1: Box<String>? = some(Box(String("ok")))
+    let r1 = match m1 {
+        some(b) => b.value.copy(),
+        none => String("empty"),
+    }
+    let m2: Box<String>? = none
+    let r2 = match m2 {
+        some(b) => b.value.copy(),
+        none => String("empty"),
+    }
+    println("{r1} {r2}")                                         // out: ok empty
+
+    // Deque and Map holding Box<T>.
+    var dq = Deque<Box<i64>>()
+    dq.push_last(Box(1i64))
+    dq.push_last(Box(2i64))
+    println("{dq[0].value} {dq[dq.len() - 1].value} {dq.pop_first()!.value} {dq.pop_last()!.value} {dq.pop_first() == none}")
+    // out: 1 2 1 2 true
+
+    var mp = Map<i64, Box<i64>>()
+    mp.insert(1, Box(100i64))
+    let mp_has = if let v = mp.find(1) { v.value } else { -1 }
+    let mp_miss = if let _ = mp.find(2) { false } else { true }
+    println("{mp_has} {mp_miss} {mp.remove(1)!.value} {mp.remove(1) == none}")
+    // out: 100 true 100 true
+
+    // Map keyed by Box<i64>? exercises hashing and equality on niche optionals.
+    var opt_keys = Map<Box<i64>?, i32>()
+    opt_keys.insert(none, 1)
+    opt_keys.insert(some(Box(5i64)), 2)
+    println("{opt_keys.get(none) ?? 0} {opt_keys.get(some(Box(5i64))) ?? 0}")
+    // out: 1 2
+
+    // PriorityQueue and SortedMap with Box<i64>.
+    var pq = PriorityQueue<Box<i64>>()
+    pq.push(Box(3i64))
+    pq.push(Box(1i64))
+    println("{pq.pop()!.value} {pq.pop()!.value} {pq.pop() == none}")
+    // out: 1 3 true
+
+    var sm = SortedMap<i64, Box<i64>>()
+    sm.insert(2, Box(20i64))
+    sm.insert(1, Box(10i64))
+    let sm_one = if let v = sm.find(1) { v.value } else { -1 }
+    let sm_rem = sm.remove(2)!.value
+    let sm_miss = if let _ = sm.find(2) { false } else { true }
+    println("{sm_one} {sm_rem} {sm_miss}")
+    // out: 10 20 true
+}

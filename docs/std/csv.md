@@ -38,6 +38,47 @@ fn main() {
 | `parse_records(text, delimiter = ',') -> List<LinkedMap<String, String>>` | The rows after the first, each a map from the first row's names to its fields, in the header's order. Python's `list(csv.DictReader(f))` |
 | `Reader.new(text, delimiter = ',')` | A reader that goes a row at a time, below |
 | `reader.read(mut row) -> bool` | Reads the next row into `row`, replacing what it held, and gives `true`. At the end it empties `row` and gives `false` |
+| `StreamReader.new(source, delimiter = ',', chunk_size = 262144)` | A streaming reader over any `std.io.Reader` (such as a `std.fs.File`) using a fixed buffer so large files take constant memory |
+| `stream.read(mut row) -> bool ! String` | Reads the next row into `row` from the stream, replacing what it held, and gives `true`. At the end it empties `row` and gives `false` |
+
+`StreamReader` reads from any `std.io.Reader` in fixed chunks, reusing the strings inside `row`:
+
+```calx
+import std.csv.{StreamReader}
+import std.io
+
+struct MemReader {
+    data: List<u8>
+    at: usize = 0
+}
+
+impl io.Reader for MemReader {
+    fn read(mut self, buf: mut List<u8>, n: usize) -> usize ! String {
+        if self.at >= self.data.len() {
+            return 0
+        }
+        let end = (self.at + n).min(self.data.len())
+        for i in self.at..end {
+            buf.push(self.data[i])
+        }
+        let got = end - self.at
+        self.at = end
+        return got
+    }
+}
+
+fn main() ! String {
+    let src = MemReader { data: String("name,hp\nzombie,20\n\"witch, old\",26\n").to_bytes() }
+    var reader = StreamReader.new(src, chunk_size: 64)
+    var row = List<String>()
+    while try reader.read(mut row) {
+        println("{row.len()} {row[0]}={row[1]}")
+    }
+    // out: 2 name=hp
+    // out: 2 zombie=20
+    // out: 2 witch, old=26
+}
+```
 
 A row ends at `\n`, at `\r\n` or at a lone `\r`, wherever the file came from. So an empty line is a row with no fields, as in Python, and `a,` is two fields, the second one empty. Text that isn't quite CSV is read as Python reads it:
 
