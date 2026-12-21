@@ -9328,13 +9328,19 @@ $dropall    m->len = 0;
             return;
         }
         std::vector<Operand> ops;
-        for (Expr* x : m->interpolations) ops.push_back({x, x->type, is_part(x) ? Pass::text : Pass::value});
+        for (Expr* x : m->interpolations) {
+            Pass pass = is_part(x) ? Pass::text : !is_copy(x->type) ? Pass::address : Pass::value;
+            ops.push_back({x, x->type, pass});
+        }
         std::vector<std::string> values = sequence(ops, decls);
         // `sequence` leaves only the last operand with an effect in place; it runs first too.
         for (std::size_t i = ops.size(); i-- > 0;) {
             if (!effects(ops[i].e)) continue;
             std::string t = tmp();
-            decls += (ops[i].pass == Pass::text ? std::string("cx_str") : ctype(ops[i].want)) + " " + t + " = " + values[i] + "; ";
+            std::string ct = ops[i].pass == Pass::text    ? std::string("cx_str")
+                           : ops[i].pass == Pass::address ? "const " + ctype(ops[i].want) + "*"
+                                                          : ctype(ops[i].want);
+            decls += ct + " " + t + " = " + values[i] + "; ";
             values[i] = t;
             break;
         }
@@ -9344,8 +9350,10 @@ $dropall    m->len = 0;
                 if (!p.text.empty()) out += "cx_print_str(" + str_const(p.text) + "); ";
                 continue;
             }
+            std::size_t idx = next;
             Expr* x = m->interpolations[next];
-            const std::string& v = values[next++];
+            std::string v = values[next++];
+            if (ops[idx].pass == Pass::address) v = "(*" + v + ")";
             if (p.spec.present) out += format_value(x->type, v, p.spec, is_part(x)) + " ";
             else out += (is_part(x) ? "cx_print_str(" + v + ");" : show_value(x->type, v)) + " ";
         }
@@ -9419,7 +9427,10 @@ $dropall    m->len = 0;
             if (!ok) return false;
         }
         std::vector<Operand> ops;
-        for (Expr* x : m->interpolations) ops.push_back({x, x->type, is_part(x) ? Pass::text : Pass::value});
+        for (Expr* x : m->interpolations) {
+            bool as_text = is_part(x) || x->type->kind == TypeKind::str || x->type->kind == TypeKind::string;
+            ops.push_back({x, x->type, as_text ? Pass::text : Pass::value});
+        }
         std::vector<std::string> values = sequence(ops, decls);
         for (std::size_t i = ops.size(); i-- > 0;) {
             if (!effects(ops[i].e)) continue;
@@ -9428,15 +9439,15 @@ $dropall    m->len = 0;
             values[i] = t;
             break;
         }
-        // Hoist non-name str/String/bool operands so each is evaluated exactly once when computing
+        // Hoist text and non-name bool operands so each is evaluated exactly once when computing
         // the exact length and copying bytes.
         if (fresh) {
             for (std::size_t i = 0; i < ops.size(); i++) {
                 const Type* t = ops[i].e->type;
-                if ((is_part(ops[i].e) || t->kind == TypeKind::str || t->kind == TypeKind::string || t->kind == TypeKind::bool_) &&
-                    ops[i].e->kind != ExprKind::name) {
+                if ((ops[i].pass == Pass::text && !(ops[i].e->kind == ExprKind::name && t->kind == TypeKind::str)) ||
+                    (t->kind == TypeKind::bool_ && ops[i].e->kind != ExprKind::name)) {
                     std::string tn = tmp();
-                    std::string ct = (ops[i].pass == Pass::text || t->kind == TypeKind::str) ? "cx_str" : ctype(t);
+                    std::string ct = ops[i].pass == Pass::text ? "cx_str" : ctype(t);
                     decls += ct + " " + tn + " = " + values[i] + "; ";
                     values[i] = tn;
                 }
@@ -9461,7 +9472,7 @@ $dropall    m->len = 0;
             Expr* x = m->interpolations[next];
             const std::string& v = values[next++];
             const Type* t = x->type;
-            if (is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string) {
+            if (ops[idx].pass == Pass::text) {
                 if (fresh) add_dyn(v + ".len");
             } else if (t->kind == TypeKind::bool_) {
                 if (fresh) add_dyn("((cx_usize)((" + v + ") ? 4 : 5))");
@@ -9505,10 +9516,8 @@ $dropall    m->len = 0;
             Expr* x = m->interpolations[next];
             const std::string& v = values[next++];
             const Type* t = x->type;
-            if (is_part(x) || t->kind == TypeKind::str) {
+            if (ops[idx].pass == Pass::text) {
                 out += "cx_string_push_str(" + target + ", " + v + "); ";
-            } else if (t->kind == TypeKind::string) {
-                out += "cx_string_push_str(" + target + ", cx_sv(" + v + ")); ";
             } else if (t->kind == TypeKind::bool_) {
                 out += "cx_string_push_bool(" + target + ", " + v + "); ";
             } else if (is_int(t)) {
