@@ -1,0 +1,217 @@
+================================================================================
+A line break ends a statement
+================================================================================
+
+fn main() {
+    let a = 1
+    let b = a
+    -b
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (integer_literal))
+      (let_declaration
+        (identifier)
+        (identifier))
+      (expression_statement
+        (unary_expression
+          (identifier))))))
+
+================================================================================
+A line ending in an operator goes on
+================================================================================
+
+fn main() {
+    let total = first +
+        second
+    let ok = a and
+        b
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (identifier)))
+      (let_declaration
+        (identifier)
+        (binary_expression
+          (identifier)
+          (identifier))))))
+
+================================================================================
+Line breaks inside brackets
+================================================================================
+
+fn main() {
+    call(
+        1,
+        2,
+    )
+    let xs = [
+        1, 2,
+        3,
+    ]
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (integer_literal))
+            (argument
+              (integer_literal)))))
+      (let_declaration
+        (identifier)
+        (array_expression
+          (integer_literal)
+          (integer_literal)
+          (integer_literal))))))
+
+================================================================================
+else on the next line
+================================================================================
+
+fn main() {
+    if a {
+        x()
+    }
+    // a comment between
+    else if b {
+        y()
+    }
+    else {
+        z()
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (if_expression
+          (identifier)
+          (block
+            (expression_statement
+              (call_expression
+                (identifier)
+                (arguments))))
+          (line_comment)
+          (else_clause
+            (if_expression
+              (identifier)
+              (block
+                (expression_statement
+                  (call_expression
+                    (identifier)
+                    (arguments))))
+              (else_clause
+                (block
+                  (expression_statement
+                    (call_expression
+                      (identifier)
+                      (arguments))))))))))))
+
+================================================================================
+Semicolons
+================================================================================
+
+fn main() { let a = 1; let b = 2; go(a, b) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (integer_literal))
+      (let_declaration
+        (identifier)
+        (integer_literal))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (identifier))
+            (argument
+              (identifier))))))))
+
+================================================================================
+Match arms on lines and after commas
+================================================================================
+
+fn main() {
+    match v {
+        0 => a()
+        1 | 2 => b(),
+        n if n > 9 => return n
+        _ => total += 1,
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (match_expression
+          (identifier)
+          (match_block
+            (match_arm
+              (integer_literal)
+              (call_expression
+                (identifier)
+                (arguments)))
+            (match_arm
+              (or_pattern
+                (integer_literal)
+                (integer_literal))
+              (call_expression
+                (identifier)
+                (arguments)))
+            (match_arm
+              (identifier)
+              (binary_expression
+                (identifier)
+                (integer_literal))
+              (return_statement
+                (identifier)))
+            (match_arm
+              (wildcard_pattern)
+              (compound_assignment
+                (identifier)
+                (integer_literal)))))))))

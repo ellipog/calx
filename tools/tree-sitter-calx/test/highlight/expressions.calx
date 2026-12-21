@@ -1,0 +1,86 @@
+fn main() ! Error {
+    let name = "world"
+    // <- keyword
+    //  ^ variable
+    //         ^ string
+    var count = 0x1F + 2u8
+    // <- keyword
+    //          ^ number
+    //                 ^ number
+    println("hello {name}, {count:>8}\n")
+    // <- function.builtin
+    //      ^ string
+    //             ^ punctuation.special
+    //              ^ variable
+    //                     ^ punctuation.special
+    //                            ^ string.special
+    //                               ^ string.escape
+    let raw = #"no {braces} but #{name}"#
+    //        ^ string
+    //                          ^ punctuation.special
+    //                            ^ variable
+    let c = 'x'
+    //      ^ character
+    let b = b'\x7F'
+    //      ^ character
+    let items = List<i32>()
+    //          ^ type
+    //               ^ type.builtin
+    let p = Point { x: 1, label: String() }
+    //      ^ type
+    //              ^ variable.member
+    //                           ^ constructor
+    let n = i32.parse("42") ?? 0
+    //      ^ type.builtin
+    //          ^ function.method.call
+    //                      ^ operator
+    let biggest = i32.MAX
+    //                ^ constant
+    let level = if count > 1 { 2 } else { 1 }
+    //          ^ keyword.conditional
+    //                             ^ keyword.conditional
+    if count > 1 and not ready {
+        //           ^ keyword.operator
+        count += 1
+        //    ^ operator
+    } else if let v = maybe() {
+        // ^ keyword.conditional
+        //      ^ keyword
+    }
+    for x in items {}
+    // <- keyword.repeat
+    //    ^ keyword.repeat
+    for (i, item) in items.enumerate() {
+        //        ^ keyword.repeat
+        if i == 0 {
+            continue
+            // <- keyword.repeat
+        }
+        break
+        // <- keyword.repeat
+    }
+    let text = try read_text(name) ?? String()
+    //         ^ keyword.exception
+    //             ^ function.call
+    fail Error.new("empty")
+    // <- keyword.exception
+    items.sort_by(|a, b| b.cmp(a))
+    //             ^ variable.parameter
+    //            ^ punctuation.bracket
+    let total = items.fold(0, |acc: i32, x| acc + x)
+    //                         ^ variable.parameter
+    //                              ^ type.builtin
+    let flags = none
+    //          ^ constant.builtin
+    let yes = true
+    //        ^ boolean
+    let first = p?.label
+    //             ^ variable.member
+    let r = 0..10
+    //       ^ operator
+    match n {
+        0..10 => {},
+        _ => {},
+        // <- character.special
+    }
+}

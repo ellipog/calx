@@ -1,0 +1,34 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "calx",
+      "camelcase": "Calx",
+      "title": "Calx",
+      "scope": "source.calx",
+      "path": ".",
+      "file-types": ["calx"],
+      "first-line-regex": "^#!.*\\bcalx\\b",
+      "injection-regex": "^calx$",
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Calx grammar for tree-sitter",
+    "links": {
+      "repository": "https://github.com/ellipog/calx"
+    }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "java": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false,
+    "zig": false
+  }
+}

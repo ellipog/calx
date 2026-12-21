@@ -357,6 +357,25 @@ jobs:
         if: matrix.shard == 1
         shell: bash
         run: '"$CALX_BIN" fmt --check std tools bench assets tests/run.calx'
+      # The tree-sitter grammar that Zed, Neovim and Helix load (CLX-803): its parser is the one
+      # grammar.js generates, its own tests pass, it parses every test and docs example without an
+      # error the compiler doesn't also report, and the Zed and Helix highlights are up to date.
+      - name: Tree-sitter grammar
+        if: matrix.shard == 1 && runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -eu
+          cli="$RUNNER_TEMP/tree-sitter-cli"
+          mkdir -p "$cli"
+          curl -fsSL -o "$cli/tree-sitter.gz" https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.9/tree-sitter-linux-x64.gz
+          echo "9ce82137caa65864e7ca8b869fd391cef88c9bd2a01c4371b9c4dd26c2585efb  $cli/tree-sitter.gz" | sha256sum -c -
+          gunzip "$cli/tree-sitter.gz"
+          chmod +x "$cli/tree-sitter"
+          export PATH="$cli:$PATH"
+          (cd tools/tree-sitter-calx && tree-sitter generate --abi 14 && tree-sitter test)
+          git diff --exit-code -- tools/tree-sitter-calx
+          "$CALX_BIN" tools/tree-sitter-calx/check-corpus.calx
+          "$CALX_BIN" tools/tree-sitter-calx/sync-queries.calx --check
       # The step's own limit, unlike the job's, leaves its log when a test hangs. On macOS the
       # step's shell is in the runner's own process group, so the tests run in a session of their
       # own and a signal that ends the runner is said.

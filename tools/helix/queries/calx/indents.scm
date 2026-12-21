@@ -1,0 +1,21 @@
+[
+  (block)
+  (declaration_list)
+  (field_declaration_list)
+  (ordered_field_declaration_list)
+  (enum_variant_list)
+  (match_block)
+  (field_initializer_list)
+  (arguments)
+  (parameters)
+  (array_expression)
+  (tuple_expression)
+  (parenthesized_expression)
+  (import_list)
+] @indent
+
+[
+  "}"
+  "]"
+  ")"
+] @outdent

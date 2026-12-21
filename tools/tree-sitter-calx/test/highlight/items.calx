@@ -1,0 +1,91 @@
+module game.world
+// <- keyword.import
+//     ^ module
+//          ^ module
+
+import std.fs.{read_text, write_text as save}
+// <- keyword.import
+//     ^ module
+//         ^ module
+//                                    ^ keyword.import
+
+/// A point on the map.
+// <- comment.documentation
+//// Not a doc comment.
+// <- comment
+@json
+// <- attribute
+// ^ attribute
+pub struct Point {
+    // <- keyword.type
+    //     ^ type.definition
+    x: i32
+    // <- variable.member
+    // ^ type.builtin
+    label: String = "origin"
+    //     ^ type
+    //              ^ string
+}
+
+pub enum Shape {
+    //   ^ type.definition
+    Circle(f64)
+    // <- constructor
+    //     ^ type.builtin
+    Square { side: f64 }
+    // <- constructor
+    //       ^ variable.member
+}
+
+pub const MAX_SIZE: usize = 64
+// <- keyword.modifier
+//  ^ keyword
+//        ^ constant
+//                  ^ type.builtin
+//                          ^ number
+
+pub interface Area {
+    // <- keyword.type
+    //        ^ type.definition
+    fn area(self) -> f64
+    // <- keyword.function
+    // ^ function
+    //      ^ variable.builtin
+    //            ^ operator
+}
+
+impl Area for Point {}
+// <- keyword.type
+
+impl Area for Shape {
+    //    ^ keyword.repeat
+    //        ^ type
+    fn area(self) -> f64 {
+        return match self {
+            // ^ keyword.conditional
+            Shape.Circle(r) => 3.14 * r * r,
+            //    ^ constructor
+            //              ^ operator
+            //                 ^ number.float
+            Shape.Square { side } => side * side,
+            //    ^ constructor
+            //             ^ variable.member
+        }
+    }
+}
+
+fn largest<T: Ord>(items: List<T>, out: mut List<T>) -> T? ! Error {
+    //    ^ punctuation.bracket
+    //     ^ type
+    //             ^ variable.parameter
+    //                    ^ type
+    //                        ^ punctuation.bracket
+    //                             ^ variable.parameter
+    //                                  ^ keyword.modifier
+    //                                                   ^ operator
+    //                                                     ^ operator
+    unsafe {}
+    // <- keyword.modifier
+    return none
+    // <- keyword.return
+}

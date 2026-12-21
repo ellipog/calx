@@ -119,7 +119,7 @@ build/compiler/calx run tests/basics/hello.calx
 
 ## Editors
 
-The VS Code extension in [tools/vscode](tools/vscode/README.md) highlights Calx, shows the compiler's errors as you type, and runs files. Install it with `calx run tools/vscode/package.calx -- --install`. Other editors can use its TextMate grammar and `calx check --json` ([editor support](docs/reference/editors.md)).
+The VS Code extension in [tools/vscode](tools/vscode/README.md) highlights Calx, shows the compiler's errors as you type, and runs files. Install it with `calx run tools/vscode/package.calx -- --install`. Zed, Neovim, Vim, Helix, Sublime Text, bat and JetBrains IDEs get highlighting from the folders beside it, and Zed, Neovim and Helix use the tree-sitter grammar in [tools/tree-sitter-calx](tools/tree-sitter-calx/README.md) ([editor support](docs/reference/editors.md)).
 
 Acta board: aaen-studios/clx ([open](https://acta.aaenz.no/aaen-studios/clx)). The phase gates are on Calcite's board, aaen-studios/calcite.
 
