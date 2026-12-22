@@ -191,6 +191,7 @@ fn main() ! Error {
 | `None` for a `NULL` pointer, `ctypes.c_void_p(addr)`, `ctypes.cast(addr, CFUNCTYPE(...))` | `null_ptr<u8>()`, `addr.to_ptr<u8>()` and `addr.to_fn<extern "C" fn(...) -> T>()` on a `usize`, in `unsafe` ([null pointers and addresses](../reference/unsafe.md#null-pointers-and-addresses)) |
 | pywin32's `win32serviceutil.ServiceFramework` | `service()` from [`std.signal`](../std/signal.md#windows-services), which runs the program as a Windows service, its stop coming as `Terminate` |
 | `sys.excepthook`, `threading.excepthook`, `faulthandler.enable()` | `unsafe { on_panic(hook) }` from [`std.panic`](../std/panic.md), which runs on a thread of its own at the first panic on any thread, or a crash such as SIGSEGV, before the program ends |
+| `faulthandler.dump_traceback(all_threads=True)`, `faulthandler.dump_traceback_later(10, exit=True)` | `unsafe { look(within_ns) }` from [`std.stacks`](../std/stacks.md), each thread's calls, C's functions too, and `unsafe { exit_in(10000, 1) }` |
 | `contextvars`, or what's being worked on in a log record | `push_context_values("chunk", [x, z])` and `pop_context()` from [`std.panic`](../std/panic.md), which a panic prints after its message |
 
 ```calx

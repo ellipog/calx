@@ -115,13 +115,31 @@ typedef struct {
 
 typedef struct {
     found_frame* list;
-    int n;
+    int n, room;
+    int* starts; /* or null: for each address named, the first frame in `list` that's at it or after */
     char cwd[4096];
     char split[256]; /* the function the last call's was split from, or "" */
 } found;
 
+/* 0 if there isn't the memory. */
+static int found_begin(found* f) {
+    f->n = 0;
+    f->room = MAX_FOUND;
+    f->starts = NULL;
+    f->cwd[0] = 0;
+    f->split[0] = 0;
+    f->list = malloc(MAX_FOUND * sizeof *f->list);
+    return f->list != NULL;
+}
+
 static void frame(found* f, const char* c_name, const char* file, unsigned long long line) {
-    if (f->n >= MAX_FOUND) return;
+    if (f->n >= f->room) {
+        if (!f->starts) return;
+        found_frame* more = realloc(f->list, 2 * (size_t)f->room * sizeof *more);
+        if (!more) return;
+        f->list = more;
+        f->room *= 2;
+    }
     found_frame* x = &f->list[f->n++];
     snprintf(x->c_name, sizeof x->c_name, "%s", c_name);
     snprintf(x->file, sizeof x->file, "%s", file);
@@ -138,8 +156,10 @@ static int is_named(const char* c, const char* name) {
  * move the code of a function X that seldom runs, such as a panic's, into a function of its own,
  * `X.cold.1`, which X calls, as Apple's clang does (CLX-278). That call's frames go out to X
  * already, each inlined call at its line, so X's own call, the next, is the same line again and is
- * left out. One split off for its place in memory, `X.cold`, is jumped to, not called. */
+ * left out. One split off for its place in memory, `X.cold`, is jumped to, not called. With
+ * `starts`, the addresses aren't one stack's, and `cx_trace_stacks` leaves the call out. */
 static int keep_call(found* f, const char* c) {
+    if (f->starts) return 1;
     int keep = !(f->split[0] && is_named(c, f->split));
     f->split[0] = 0;
     const char* cold = strstr(c, ".cold.");
@@ -259,11 +279,7 @@ static void show_mode(void (*text)(const char*), const found* f, int mode, int e
  *      this one's is the `ending`th from the innermost. */
 void cx_trace_write(void (*text)(const char*), int mode, int ending) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     found_frames(&f);
     show_mode(text, &f, mode, ending);
     free(f.list);
@@ -273,11 +289,7 @@ void cx_trace_write(void (*text)(const char*), int mode, int ending) {
  * `ending` rules as `cx_trace_write`. */
 void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n, int mode, int ending) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     name_frames(&f, frames, n);
     show_mode(text, &f, mode, ending);
     free(f.list);
@@ -287,11 +299,7 @@ void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n
  * trace writes them: where a debug build's leaked blocks were allocated (CLX-261). */
 void cx_trace_frames(void (*text)(const char*), void* const* frames, int n) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     name_frames(&f, frames, n);
     show_range(text, &f, 0, f.n);
     free(f.list);
@@ -302,11 +310,7 @@ void cx_trace_frames(void (*text)(const char*), void* const* frames, int n) {
  * isn't. For std.panic's `isolate`, which catches a stack that overflowed only there (CLX-535). */
 int cx_trace_calx_pc(uintptr_t pc) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return 0;
+    if (!found_begin(&f)) return 0;
     /* As a return address, which `name_frames` looks a byte back from. */
     void* frames[1] = {(void*)(pc + 1)};
     name_frames(&f, frames, 1);
@@ -315,6 +319,123 @@ int cx_trace_calx_pc(uintptr_t pc) {
     return calx;
 }
 
+/* --- std.stacks (CLX-850) ----------------------------------------------------------------- */
+
+/* The file the instruction at `at` is in, the last part of its path, and how far in, or an empty
+ * name and the address. */
+typedef struct {
+    char file[64];
+    unsigned long long offset;
+} place;
+static void place_of(uintptr_t at, place* p);
+
+static void place_text(uintptr_t at, char* out, size_t cap) {
+    place p;
+    place_of(at, &p);
+    if (p.file[0]) snprintf(out, cap, "%s+0x%llx", p.file, p.offset);
+    else snprintf(out, cap, "0x%llx", p.offset);
+}
+
+/* The last part of a path. */
+static const char* base_name(const char* path) {
+    const char* b = path;
+    for (const char* p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') b = p + 1;
+    }
+    return b;
+}
+
+void cx_trace_place(void* at, char* out, cx_usize cap) { place_text((uintptr_t)at - 1, out, cap); }
+
+/* A frame's line: as a panic's trace shows it if it's Calx's, and otherwise the C function's name
+ * with its line, or with its place if that isn't known. `x` is null for one with no name found. */
+static void whole_line(const found* f, const found_frame* x, uintptr_t at, char* out, size_t cap) {
+    char name[512], where[128];
+    if (x && ends_with(x->file, ".calx") && calx_name(x->c_name, x->file, name, sizeof name)) {
+        snprintf(out, cap, "\tat %s(%s:%llu)\n", name, shorten(x->file, f->cwd), x->line);
+        return;
+    }
+    /* Without what the optimizer adds after a '.'. */
+    snprintf(name, sizeof name, "%.*s", x ? (int)strcspn(x->c_name, ".") : 0, x ? x->c_name : "");
+    if (name[0] && x->file[0]) {
+        snprintf(out, cap, "\tat %s(%s:%llu)\n", name, base_name(x->file), x->line);
+        return;
+    }
+    place_text(at, where, sizeof where);
+    if (name[0]) snprintf(out, cap, "\tat %s(%s)\n", name, where);
+    else snprintf(out, cap, "\tat %s\n", where);
+}
+
+static _Thread_local struct {
+    void (*text)(void* to, cx_usize stack, const char* line);
+    void* to;
+    cx_usize stack;
+} stacks_out;
+
+static void stacks_text(const char* line) { stacks_out.text(stacks_out.to, stacks_out.stack, line); }
+
+/* Threads share most of their calls, as a pool's workers do while they wait, so each address is
+ * named once, and all of them together, which reads each file once. */
+void cx_trace_stacks(void (*text)(void* to, cx_usize stack, const char* line), void* to, void* const* frames,
+                     const cx_u32* counts, cx_usize n) {
+    size_t total = 0, room = 64;
+    for (cx_usize i = 0; i < n; i++) total += counts[i];
+    if (!total || total > 1 << 24) return;
+    while (room < 2 * total) room *= 2;
+    int* table = calloc(room, sizeof *table); /* an address's number, from 1, by its hash */
+    int* number = malloc(total * sizeof *number);
+    void** once = malloc(total * sizeof *once);
+    int* starts = calloc(total + 1, sizeof *starts);
+    found f, stack;
+    int ok = found_begin(&f);
+    if (table && number && once && starts && ok) {
+        int kinds = 0;
+        for (size_t i = 0; i < total; i++) {
+            size_t h = (size_t)(((cx_u64)(uintptr_t)frames[i] * 0x9E3779B97F4A7C15ull) >> 32) & (room - 1);
+            while (table[h] && once[table[h] - 1] != frames[i]) h = (h + 1) & (room - 1);
+            if (!table[h]) {
+                once[kinds] = frames[i];
+                table[h] = ++kinds;
+            }
+            number[i] = table[h] - 1;
+        }
+        f.starts = starts;
+        name_frames(&f, once, kinds);
+        starts[kinds] = f.n;
+        stack.starts = NULL;
+        stacks_out.text = text;
+        stacks_out.to = to;
+        size_t at = 0;
+        for (cx_usize s = 0; s < n; s++) {
+            char last[1536] = "", line[1536];
+            int same = 0;
+            stacks_out.stack = s;
+            stack.split[0] = 0;
+            for (cx_u32 k = 0; k < counts[s]; k++, at++) {
+                int from = starts[number[at]], to_frame = starts[number[at] + 1];
+                /* The function the call is in is the last, after those inlined into it. */
+                if (from < to_frame && !keep_call(&stack, f.list[to_frame - 1].c_name)) continue;
+                for (int j = from; j < to_frame || j == from; j++) {
+                    whole_line(&f, j < to_frame ? &f.list[j] : NULL, (uintptr_t)frames[at] - 1, line, sizeof line);
+                    if (strcmp(line, last) == 0) {
+                        same++;
+                        continue;
+                    }
+                    repeated(stacks_text, last, same);
+                    same = 0;
+                    stacks_text(line);
+                    memcpy(last, line, sizeof last);
+                }
+            }
+            repeated(stacks_text, last, same);
+        }
+    }
+    free(table);
+    free(number);
+    free(once);
+    free(starts);
+    if (ok) free(f.list);
+}
 
 #ifdef _WIN32
 
@@ -356,10 +477,10 @@ static void clear_symbol(symbol* s) {
 
 /* The folders of the program and of each library the frames are in, for dbghelp to find their
  * PDBs in: `calx build` puts a PDB beside what it built (D123). */
-static void module_folders(void* const* frames, USHORT n, wchar_t* out, size_t cap) {
+static void module_folders(void* const* frames, int n, wchar_t* out, size_t cap) {
     size_t len = 0;
     out[0] = 0;
-    for (USHORT i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         HMODULE m;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                 (LPCWSTR)frames[i], &m)) {
@@ -449,7 +570,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     }
     /* Set before any symbols load, which deferred loading leaves until a frame needs them. */
     static wchar_t folders[8192];
-    module_folders(frames, (USHORT)n, folders, sizeof folders / sizeof folders[0]);
+    module_folders(frames, n, folders, sizeof folders / sizeof folders[0]);
     if (set_search && folders[0]) set_search(process, folders);
     wchar_t wcwd[MAX_PATH];
     if (GetCurrentDirectoryW(MAX_PATH, wcwd) == 0) wcwd[0] = 0;
@@ -458,6 +579,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     module_fn module_info = debug ? (module_fn)(void*)GetProcAddress(dbghelp, "SymGetModuleInfoW64") : NULL;
     if (debug) fprintf(stderr, "trace: %d frames, symbols searched for in %ls\n", n, folders);
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         DWORD64 at = (DWORD64)(uintptr_t)frames[i] - 1;
         symbol sym;
@@ -495,6 +617,9 @@ static void name_frames(found* f, void* const* frames, int n) {
                 continue;
             }
         }
+        /* Of a library with no PDB, dbghelp has only the functions it exports, and gives the nearest
+         * before the address, which this far from it is likely another. */
+        if (f->starts && (outer.info.Flags & SYMFLAG_EXPORT) && offset > 1024) continue;
         char outer_name[768];
         utf8_path(outer.info.Name, outer_name, sizeof outer_name);
         if (!keep_call(f, outer_name)) continue;
@@ -522,13 +647,26 @@ done:
     ReleaseSRWLockExclusive(&trace_lock);
 }
 
+static void place_of(uintptr_t at, place* p) {
+    HMODULE m;
+    wchar_t path[MAX_PATH + 1];
+    char file[3 * MAX_PATH];
+    p->file[0] = 0;
+    p->offset = at;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)at, &m)) {
+        return;
+    }
+    DWORD k = GetModuleFileNameW(m, path, MAX_PATH);
+    if (k == 0 || k >= MAX_PATH) return;
+    utf8_path(path, file, sizeof file);
+    snprintf(p->file, sizeof p->file, "%s", base_name(file));
+    p->offset = at - (uintptr_t)m;
+}
+
 int cx_trace_is_chkstk(uintptr_t pc) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return 0;
+    if (!found_begin(&f)) return 0;
     void* frames[1] = {(void*)(pc + 1)};
     name_frames(&f, frames, 1);
     int yes = f.n > 0 && (strcmp(f.list[0].c_name, "__chkstk") == 0 || strcmp(f.list[0].c_name, "_chkstk") == 0 ||
@@ -1031,7 +1169,7 @@ typedef struct {
     const abbrevs* ab;
 } unit;
 
-enum { V_NONE, V_CONST, V_ADDR, V_ADDRX, V_STR, V_STRX, V_REF, V_OFFSET, V_RNGLISTX };
+enum { V_NONE, V_CONST, V_ADDR, V_ADDRX, V_STR, V_STRX, V_REF, V_FAR_REF, V_OFFSET, V_RNGLISTX };
 
 typedef struct {
     int kind;
@@ -1058,7 +1196,7 @@ static int read_value(reader* r, const unit* u, cx_u64 form, cx_i64 implicit, co
     case 0x0d: v->kind = V_CONST; v->u = (cx_u64)sleb(r); break;
     case 0x0e: v->kind = V_STR; v->s = string_at(d->str, fixed(r, off)); break;
     case 0x0f: v->kind = V_CONST; v->u = uleb(r); break;
-    case 0x10: fixed(r, off); break;
+    case 0x10: v->kind = V_FAR_REF; v->u = fixed(r, off); break;
     case 0x11: v->kind = V_REF; v->u = fixed(r, 1); break;
     case 0x12: v->kind = V_REF; v->u = fixed(r, 2); break;
     case 0x13: v->kind = V_REF; v->u = fixed(r, 4); break;
@@ -1235,12 +1373,15 @@ static int covers(const dwarf* d, const unit* u, const entry* e, cx_u64 at) {
     return 0;
 }
 
+static const char* far_name(const dwarf* d, cx_u64 at, int depth);
+
 /* The C name of a function's entry, following what it's a copy of. */
 static const char* entry_name(const dwarf* d, const unit* u, const entry* e, int depth) {
     const char* s = text_of(d, u, e->linkage);
     if (!s) s = text_of(d, u, e->name);
-    if (s || e->origin.kind != V_REF || depth > 4) return s;
-    if (e->origin.u >= (cx_u64)(u->end - u->start)) return NULL;
+    if (s || depth > 4) return s;
+    if (e->origin.kind == V_FAR_REF) return far_name(d, e->origin.u, depth + 1);
+    if (e->origin.kind != V_REF || e->origin.u >= (cx_u64)(u->end - u->start)) return NULL;
     reader r = {u->start + e->origin.u, u->end, 0};
     entry o;
     if (read_entry(&r, u, d, &o) != 1) return NULL;
@@ -1280,6 +1421,34 @@ static int read_unit(const dwarf* d, reader* r, unit* u, abbrevs* ab, reader* c,
     u->stmt_list = e->stmt_list.kind == V_OFFSET ? e->stmt_list.u : NO_TABLE;
     u->low_pc = e->low.kind != V_NONE ? address_of(d, u, e->low) : 0;
     return 1;
+}
+
+/* The name of the entry at `at` in .debug_info, in whichever unit: a call that a release build
+ * inlined from another file has its function's entry in that file's unit (CLX-850). */
+static const char* far_name(const dwarf* d, cx_u64 at, int depth) {
+    reader r = {d->info.p, d->info.p + d->info.n, 0};
+    while (r.p < r.end) {
+        const cx_u8* start = r.p;
+        cx_u64 length = fixed(&r, 4);
+        if (length == 0xffffffffu) length = fixed(&r, 8);
+        if (r.bad || length > (cx_u64)(r.end - r.p) || at < (cx_u64)(r.p - d->info.p)) return NULL;
+        r.p += length;
+        if (at >= (cx_u64)(r.p - d->info.p)) continue;
+        const char* s = NULL;
+        unit u;
+        abbrevs ab;
+        memset(&ab, 0, sizeof ab);
+        reader c;
+        entry e;
+        r.p = start;
+        if (read_unit(d, &r, &u, &ab, &c, &e)) {
+            c = (reader){d->info.p + at, u.end, 0};
+            if (read_entry(&c, &u, d, &e) == 1) s = entry_name(d, &u, &e, depth);
+        }
+        free_abbrevs(&ab);
+        return s;
+    }
+    return NULL;
 }
 
 /* Addresses a unit's code took: from `low` up to `high`. */
@@ -1525,7 +1694,7 @@ typedef struct {
     code_map map;
 } object;
 
-#define MAX_OBJECTS 8
+#define MAX_OBJECTS 32
 
 int cx_trace_capture(void** frames, int cap) {
     if (cap > MAX_FRAMES) cap = MAX_FRAMES;
@@ -1666,6 +1835,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     int count = 0;
     if (!getcwd(f->cwd, sizeof f->cwd)) f->cwd[0] = 0;
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         uintptr_t ret = (uintptr_t)frames[i] - 1;
         Dl_info info;
@@ -1685,7 +1855,10 @@ static void name_frames(found* f, void* const* frames, int n) {
             fprintf(stderr, "trace: frame %d %p in %s, %s\n", i, frames[i], info.dli_fname,
                     usable[k] ? "with its DWARF" : "with no DWARF found");
         }
-        if (!usable[k]) continue;
+        if (!usable[k]) {
+            if (f->starts && info.dli_sname) frame(f, info.dli_sname, "", 0);
+            continue;
+        }
         /* dladdr's name is the nearest symbol, without macOS's leading '_'. */
         dwarf_frames(f, &objects[k].d, &objects[k].map, (cx_u64)(ret - objects[k].base), info.dli_sname, 1);
     }
@@ -1695,6 +1868,15 @@ static void name_frames(found* f, void* const* frames, int n) {
     }
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
+}
+
+static void place_of(uintptr_t at, place* p) {
+    Dl_info info;
+    p->file[0] = 0;
+    p->offset = at;
+    if (!dladdr((const void*)at, &info) || !info.dli_fbase || !info.dli_fname) return;
+    snprintf(p->file, sizeof p->file, "%s", base_name(info.dli_fname));
+    p->offset = at - (uintptr_t)info.dli_fbase;
 }
 
 #if defined(__aarch64__)
@@ -1768,7 +1950,8 @@ static int open_object(object* o, const char* path, uintptr_t base) {
         if (sh[i].sh_flags & SHF_COMPRESSED) continue;
         span sec = {image + sh[i].sh_offset, sh[i].sh_size};
         const char* name = string_at(names, sh[i].sh_name);
-        if (sh[i].sh_type == SHT_SYMTAB) {
+        /* A library that was stripped, as the C library is, still names the functions it exports. */
+        if (sh[i].sh_type == SHT_SYMTAB || (sh[i].sh_type == SHT_DYNSYM && !o->symtab.p)) {
             o->symtab = sec;
             if (sh[i].sh_link < eh->e_shnum) {
                 const Elf64_Shdr* l = &sh[sh[i].sh_link];
@@ -1795,7 +1978,7 @@ static int open_object(object* o, const char* path, uintptr_t base) {
             d->rnglists = sec;
         }
     }
-    return o->symtab.p && d->line.p;
+    return o->symtab.p != NULL;
 }
 
 /* Which loaded object an address is in: its base and its file. */
@@ -1836,6 +2019,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     int count = 0;
     if (!getcwd(f->cwd, sizeof f->cwd)) f->cwd[0] = 0;
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         uintptr_t ret = (uintptr_t)frames[i] - 1;
         containing c;
@@ -1850,7 +2034,7 @@ static void name_frames(found* f, void* const* frames, int n) {
         }
         if (k == count) {
             if (count == MAX_OBJECTS) continue;
-            usable[count] = open_object(&objects[count], c.path, c.base);
+            usable[count] = open_object(&objects[count], c.path, c.base) && (objects[count].d.line.p || f->starts);
             if (usable[count]) read_map(&objects[count].d, &objects[count].map);
             count++;
         }
@@ -1876,6 +2060,22 @@ static void name_frames(found* f, void* const* frames, int n) {
     }
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
+}
+
+static void place_of(uintptr_t at, place* p) {
+    containing c;
+    c.at = at;
+    c.found = 0;
+    p->file[0] = 0;
+    p->offset = at;
+    dl_iterate_phdr(find_object, &c);
+    if (!c.found) return;
+    if (strcmp(c.path, "/proc/self/exe") == 0) {
+        ssize_t n = readlink("/proc/self/exe", c.path, sizeof c.path - 1);
+        if (n > 0) c.path[n] = 0;
+    }
+    snprintf(p->file, sizeof p->file, "%s", base_name(c.path));
+    p->offset = at - c.base;
 }
 
 typedef struct {

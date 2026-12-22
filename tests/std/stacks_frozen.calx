@@ -1,0 +1,158 @@
+// std.stacks in a program whose main thread is stopped for good in the middle of allocating, or of
+// printing (CLX-850), so it may hold a lock that the report needs too, standard output's most of the
+// time. Each of several copies of this program ends with the status all the same, and says where
+// the main thread was: in its report, or, if that can't go on, from `exit_in`.
+import std.c.{CLibrary}
+import std.env.{args, os}
+import std.io.{flush}
+import std.memory.{trim}
+import std.process.{Command, current_exe, exit, output_all}
+import std.stacks
+import std.thread
+import std.thread.{Task}
+
+const COPIES: usize = 12
+
+// A handler that never comes back.
+@export_c("stacks_frozen_stop")
+fn stop(sig: i32) {
+    while sig != 0 {
+        unsafe { thread.sleep(1000000000) }
+    }
+}
+
+// The main thread, as `freeze` needs it: its number on Windows, and its pthread_t elsewhere.
+fn main_thread() -> u64 {
+    if os() == "windows" {
+        return stacks.thread_id()
+    }
+    unsafe {
+        let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+        // SIGUSR2.
+        let signal = c.symbol("signal").to_fn<extern "C" fn(i32, usize) -> usize>()
+        let handler: extern "C" fn(i32) = stop
+        _ = signal(if os() == "macos" { 31 } else { 12 }, handler.addr())
+        return c.symbol("pthread_self").to_fn<extern "C" fn() -> u64>()()
+    }
+}
+
+// Stops the main thread wherever it is.
+fn freeze(t: u64) {
+    unsafe {
+        if os() == "windows" {
+            let k = CLibrary.open("kernel32.dll")!
+            let open = k.symbol("OpenThread").to_fn<extern "C" fn(u32, i32, u32) -> u64>()
+            let suspend = k.symbol("SuspendThread").to_fn<extern "C" fn(u64) -> u32>()
+            _ = suspend(open(2, 0, u32.wrap(t)))
+        } else {
+            let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+            let kill = c.symbol("pthread_kill").to_fn<extern "C" fn(u64, i32) -> i32>()
+            _ = kill(t, if os() == "macos" { 31 } else { 12 })
+        }
+    }
+}
+
+struct Watchdog {
+    id: u64
+    main: u64
+    after: u64
+    ready: Sender<i32>
+}
+
+impl Task for Watchdog {
+    fn run(own self) {
+        var ready = self.ready.share()
+        unsafe {
+            stacks.prepare()
+            ready.send(1)
+            thread.sleep(20000000 + self.after * 700000)
+            stacks.exit_in(1500, 7)
+            if self.main != 0 {
+                freeze(self.main)
+            }
+            // For the signal to arrive.
+            thread.sleep(20000000)
+            let s = stacks.look_at(self.id, 1000000000) else panic("no main thread")
+            println("{s.places()}{s.trace()}")
+        }
+        exit(7)
+    }
+}
+
+// Takes the lock of the process's heap on Windows for good, which a thread needs to start, as soon as
+// `prepare` is done.
+fn hold_heap(ready: mut Receiver<i32>) {
+    unsafe {
+        let k = CLibrary.open("kernel32.dll")!
+        let heap = k.symbol("GetProcessHeap").to_fn<extern "C" fn() -> usize>()
+        let lock = k.symbol("HeapLock").to_fn<extern "C" fn(usize) -> i32>()
+        let its = heap()
+        _ = ready.wait()
+        _ = lock(its)
+        loop {
+            thread.sleep(1000000000)
+        }
+    }
+}
+
+fn child(after: u64) {
+    var ready = Receiver<i32>()
+    let holds = os() == "windows" and after <= 4
+    let w = Watchdog { id: stacks.thread_id(), main: if holds { 0 } else { main_thread() }, after: after, ready: ready.sender() }
+    _ = unsafe { Thread.spawn(w) }
+    if holds {
+        hold_heap(mut ready)
+    }
+    _ = ready.wait()
+    // Lines of text.
+    while after % 2 == 1 {
+        println("working")
+        flush()
+    }
+    // Small blocks and some big ones, all of them freed and given back to the system, for ever, which
+    // holds the allocator's locks for much of the time.
+    var kept = List<List<u8>>()
+    var n: usize = 1
+    loop {
+        n = (n * 7919 + 13) % 300007
+        var block = List<u8>()
+        block.reserve(if n % 64 == 0 { n + 1 } else { n % 900 + 1 })
+        block.push(1)
+        kept.push(block)
+        if kept.len() > 4000 {
+            kept = List<List<u8>>()
+            trim()
+        }
+    }
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        child(u64(a[0].len()))
+        return
+    }
+    var commands = List<Command>()
+    for i in 0..COPIES {
+        commands.push(Command.new(current_exe()).arg("x".repeat(i + 1)))
+    }
+    var ended = 0
+    var told = 0
+    for o in output_all(commands, 4)! {
+        if (o.status.code ?? -1) == 7 {
+            ended += 1
+        }
+        var places = 0
+        for line in "{o.text()}\n{o.error_text()}".lines() {
+            if line.starts_with("\tat ") and line.contains("+0x") {
+                places += 1
+            }
+        }
+        if places > 2 {
+            told += 1
+        } else {
+            println("{o.status}: {o.text()}{o.error_text()}")
+        }
+    }
+    println("{ended} ended, {told} said where")    // out: 12 ended, 12 said where
+}

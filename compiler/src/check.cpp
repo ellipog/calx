@@ -15992,6 +15992,7 @@ private:
         if (mod == "std.thread") return "WebAssembly modules have no OS threads";
         if (mod == "std.http" || mod.rfind("std.http.", 0) == 0) return "WebAssembly modules have no direct network access";
         if (mod == "std.signal") return "WebAssembly modules have no OS signals";
+        if (mod == "std.stacks") return "WebAssembly modules have no OS threads";
         if (mod == "std.keyring") return "WebAssembly modules have no OS keyring";
         if (mod == "std.c") return "WebAssembly modules can't open native dynamic libraries";
         if (mod == "std.sqlite") return "SQLite isn't available when targeting `wasm32`";

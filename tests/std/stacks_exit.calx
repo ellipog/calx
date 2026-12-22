@@ -1,0 +1,95 @@
+// std.stacks.exit_in ends a program whatever its threads are doing (CLX-850), each case in a copy of
+// this one: a main thread that goes round a loop for ever is ended with the status, after the
+// program's waiting output and each thread's calls as the last look found them are written, a
+// program that ends by itself first isn't touched, a later call sets the time again, and one with no
+// look before it says only that it was ended.
+import std.env.{args}
+import std.panic.{push_context_values}
+import std.process.{Command, current_exe}
+import std.stacks
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+const LONG: u64 = 20000000000
+
+// Goes round for ever, reading the clock so that the optimizer leaves the loop in.
+fn stuck(n: u64) -> u64 {
+    var x = n | 1
+    let from = unsafe { Instant.now() }
+    while x != 0 {
+        x = (x + unsafe { Instant.now() }.nanos_since(from)) | 1
+    }
+    return x
+}
+
+// Ends the program while the main thread is stuck, and is stuck itself after that.
+struct Watchdog {
+    main: u64
+    what: String
+}
+
+impl Task for Watchdog {
+    fn run(own self) {
+        thread.set_name("watchdog")
+        unsafe {
+            if self.what == "stuck" {
+                loop {
+                    let s = stacks.look_at(self.main, LONG) else panic("no main thread")
+                    if s.trace().contains("stacks_exit.stuck(") {
+                        break
+                    }
+                }
+            }
+            if self.what == "again" {
+                stacks.exit_in(60000, 1)
+            }
+            stacks.exit_in(50, 7)
+        }
+        println("{stuck(3)}")
+    }
+}
+
+fn child(what: String) {
+    println("running {what}")
+    if what == "ends" {
+        unsafe { stacks.exit_in(60000, 7) }
+        return
+    }
+    push_context_values("tick", [12])
+    _ = unsafe { Thread.spawn(Watchdog { main: stacks.thread_id(), what: what.copy() }) }
+    println("{stuck(u64(what.len()))}")
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        child(a[0].copy())
+        return
+    }
+    for what in ["stuck", "ends", "again"] {
+        let from = unsafe { Instant.now() }
+        let o = Command.new(current_exe()).arg(what).output()!
+        let took = unsafe { Instant.now() }.nanos_since(from)
+        println("{o.text().trim()}: {o.status}, {took < 40000000000}")
+        var places = 0
+        for line in o.error_text().lines() {
+            if line.starts_with("\tat ") and line.contains("+0x") {
+                places += 1
+            } else {
+                println("  {line}")
+            }
+        }
+        println("  places {places > 1}")
+    }
+}
+// out: running stuck: exited with status 7, true
+// out:   calx: the program didn't end within 50 ms
+// out:   thread main:
+// out:   while: tick 12
+// out:   places true
+// out: running ends: exited with status 0, true
+// out:   places false
+// out: running again: exited with status 7, true
+// out:   calx: the program didn't end within 50 ms
+// out:   places false

@@ -274,6 +274,7 @@ The compiler writes each instance of `isolate`, `isolate_owned` and `isolate_uns
 | --- | --- |
 | Python's `sys.excepthook`, `threading.excepthook` | `on_panic`, for every thread, on a thread of its own |
 | Python's `faulthandler.enable()` | `on_panic` takes SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT too |
+| Python's `faulthandler.dump_traceback(all_threads=True)` | `look` from [`std.stacks`](stacks.md), for a program that's stuck rather than one that crashed |
 | Rust's `std::panic::set_hook` | `on_panic`, but the hook runs on its own thread, and the program ends after it, since Calx doesn't unwind |
 | Java's `Thread.setDefaultUncaughtExceptionHandler` | `on_panic`, but the thread that panicked never goes on |
 | Python's `contextvars`, or a log's `MDC` read in a handler | `push_context` and `pop_context`, which a panic prints and the hook is given |

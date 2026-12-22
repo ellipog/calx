@@ -348,9 +348,66 @@ void cx_trace_after_unload(void* handle);
 /* Writes the Calx frames of a stack taken earlier, `n` return addresses with the innermost first,
  * as `cx_trace_write` writes a thread's own. Called in the runtime only. */
 __attribute__((cold, noinline)) void cx_trace_frames(void (*text)(const char*), void* const* frames, int n);
+/* Names the `n` stacks std.stacks took, `counts[i]` return addresses each, one stack after another in
+ * `frames` and each the innermost first, with C's functions and libraries' too, and gives each
+ * stack's lines to `text`. The files are read once for them all. Called in the runtime only. */
+__attribute__((cold, noinline)) void cx_trace_stacks(void (*text)(void* to, cx_usize stack, const char* line), void* to,
+                                                     void* const* frames, const cx_u32* counts, cx_usize n);
+/* Where the call that returns to `at` is, as `game+0x12f0`: the file it's in and how far from where
+ * the system loaded that. Called in the runtime only. */
+__attribute__((cold, noinline)) void cx_trace_place(void* at, char* out, cx_usize cap);
 /* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
  * the runtime only. */
 __attribute__((cold, noinline)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
+/* A thread's context (std.panic), as it's kept for a panic or by a look at the thread: its frames,
+ * the innermost first, and how many more there were (calx_rt.c). Used in the runtime only. */
+typedef struct {
+    cx_u32 len, values;
+    cx_u8 text[64];
+    cx_i64 value[4];
+} cx_ctx_frame;
+typedef struct {
+    cx_u32 n, more;
+    cx_ctx_frame f[32];
+} cx_ctx_list;
+#define CX_NAME_CAP 32
+/* The program's threads, for std.stacks (CLX-850): the main thread, and each the runtime started
+ * with `cx_os_thread`, has a record in a list from its start to its end. A thread takes the list's
+ * lock to join it and to leave it, so while a look holds the lock, no thread in the list has ended.
+ * Used in the runtime only. */
+typedef struct cx_thread_rec {
+    struct cx_thread_rec* prev;
+    struct cx_thread_rec* next;
+    cx_u64 id;                  /* the system's number for it */
+    void* os;                   /* a handle to it on Windows, its pthread_t on macOS */
+    const char* name;           /* its name, CX_NAME_CAP bytes in its own memory */
+    const void* context;        /* its context, in its own memory */
+    __UINTPTR_TYPE__ low, high; /* its stack */
+    struct cx_look* look;       /* what the last look found, once there has been one (calx_stacks.c) */
+    int hidden;                 /* the runtime's own thread that ends the program, which isn't shown */
+} cx_thread_rec;
+int cx_threads_lock(cx_u64 within_ns);
+void cx_threads_unlock(void);
+cx_thread_rec* cx_threads_first(void);
+cx_thread_rec* cx_thread_mine(void);
+void cx_thread_context(const cx_thread_rec* t, int owners, cx_ctx_list* out);
+void cx_ctx_lines(void (*text)(const char*), const cx_ctx_list* l);
+/* Called before the program ends itself. On Windows a look stops one thread at a time, and ending the
+ * process first ends every other thread: the one that looks could end between stopping this one and
+ * letting it go, and the program would never end. So this waits for that, and no look stops one after. */
+void cx_looks_end(void);
+extern int cx_looks_over;
+/* As the program ends without taking its locks: writes what standard output has waiting, if it can. */
+void cx_out_give_up(void);
+#ifndef __APPLE__
+/* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access
+ * then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT` on Windows, and ends the reading. */
+extern _Thread_local void* cx_fault_to;
+#endif
+#ifndef _WIN32
+/* The instruction a signal stopped, from the context its handler is given, or 0. */
+__UINTPTR_TYPE__ cx_signal_pc(void* context);
+#endif
 #if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
 /* Whether `pc` is inside the compiler's stack-probe helper (`__chkstk` / `___chkstk_darwin`),
  * called from a function's prologue when its frame is bigger than a page. Called in the runtime
@@ -1921,6 +1978,28 @@ CX_FN(void, cx_thread_sleep, (cx_u64 ns));
 /* Whether the static library this thread works for has stopped since the thread started: by a
  * panic, or by its host's `calx_shutdown`. Always false in a program (CLX-407). */
 CX_FN(cx_bool, cx_thread_stopping, (void));
+/* The stacks of the program's threads, and an end to it that works when they're stuck, in
+ * calx_stacks.c, behind std.stacks (CLX-850). */
+CX_FN(void, cx_stacks_prepare, (void));
+CX_FN(cx_u64, cx_stacks_id, (void));
+CX_FN(cx_u8*, cx_stacks_look, (cx_u64 only, cx_u64 ns));
+CX_FN(void, cx_stacks_free, (cx_u8* set));
+CX_FN(cx_usize, cx_stacks_count, (const cx_u8* set));
+CX_FN(cx_u64, cx_stacks_number, (const cx_u8* set, cx_usize i, cx_u32 which));
+CX_FN(cx_u64, cx_stacks_call, (const cx_u8* set, cx_usize i, cx_usize k));
+CX_FN(const cx_u8*, cx_stacks_text, (const cx_u8* set, cx_usize i, cx_u32 which));
+CX_FN(cx_usize, cx_stacks_text_len, (const cx_u8* set, cx_usize i, cx_u32 which));
+CX_FN(const cx_u8*, cx_stacks_context_text, (const cx_u8* set, cx_usize i, cx_usize k));
+CX_FN(cx_usize, cx_stacks_context_len, (const cx_u8* set, cx_usize i, cx_usize k));
+CX_FN(cx_u32, cx_stacks_context_values, (const cx_u8* set, cx_usize i, cx_usize k));
+CX_FN(cx_i64, cx_stacks_context_value, (const cx_u8* set, cx_usize i, cx_usize k, cx_u32 j));
+CX_FN(cx_usize, cx_stacks_settle, (cx_u64* calls, cx_usize n));
+CX_FN(cx_u8*, cx_stacks_names, (const cx_u64* calls, const cx_u32* counts, cx_usize n));
+CX_FN(const cx_u8*, cx_stacks_names_text, (const cx_u8* names, cx_usize i));
+CX_FN(cx_usize, cx_stacks_names_len, (const cx_u8* names, cx_usize i));
+CX_FN(void, cx_stacks_names_free, (cx_u8* names));
+CX_FN(cx_usize, cx_stacks_place, (cx_u64 at, cx_u8* out, cx_usize cap));
+CX_FN(void, cx_stacks_exit_in, (cx_u32 ms, cx_i32 status));
 /* A thread's name, which a panic's hook is told, behind std.thread's `set_name` and `name`. */
 CX_FN(void, cx_thread_set_name, (const cx_u8* name, cx_usize len));
 CX_FN(const cx_u8*, cx_thread_name, (void));
