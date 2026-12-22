@@ -1,6 +1,6 @@
 ---
 title: std.hint
-description: Optimizer hints: black_box for benchmarks, and likely/unlikely for branch prediction.
+description: "Optimizer hints: black_box for benchmarks, and likely/unlikely for branch prediction."
 ---
 
 # `std.hint`
