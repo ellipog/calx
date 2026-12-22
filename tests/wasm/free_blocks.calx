@@ -1,0 +1,117 @@
+// CLX-825: a wasm32 program that makes and frees large blocks of many sizes uses their memory again,
+// joined with what's free beside them, so its memory stays the size of what it holds at once.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--target", "wasm32"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let out = "out/{mode}/blocks.wasm"
+        words.push("blocks.calx")
+        words.push("-o")
+        words.push(out.copy())
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("build {mode} failed: {built}")
+            continue
+        }
+        println("{mode}: {run(String("node"), [String("runner.js"), out], dir.copy())}")
+    }
+    // out: debug: growing whole=400 under_1_mib=true mixed ok=true under_8_mib=true
+    // out: release: growing whole=400 under_1_mib=true mixed ok=true under_8_mib=true
+}
+
+// file: blocks.calx
+/// Makes and frees `rounds` lists, each a little larger than any before it, one at a time, and counts
+/// those that held what they were given.
+@export_c
+fn growing(rounds: i32) -> i32 {
+    var whole = 0
+    for i in 0..rounds {
+        if is_whole(filled(40000 + i * 1008, 1)) {
+            whole += 1
+        }
+    }
+    return whole
+}
+
+/// Keeps up to 32 lists of 33 to 160 KB, takes them out and puts others in, and checks that each still
+/// holds what it was given.
+@export_c
+fn mixed(rounds: i32) -> i32 {
+    var held: List<List<u8>> = []
+    var state: u32 = 12345
+    for i in 0..rounds {
+        state = state * 1664525 + 1013904223
+        let size = 33000 + i32.wrap(state >> 8) % 128 * 1000
+        let mark = u8.wrap(i)
+        if held.len() == 32 {
+            let at = usize(state >> 16) % 32
+            let out = held.swap_remove(at)
+            if not is_whole(out) {
+                return 0
+            }
+        }
+        held.push(filled(size, mark))
+    }
+    for xs in held {
+        if not is_whole(xs) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn filled(n: i32, mark: u8) -> List<u8> {
+    var xs: List<u8> = []
+    xs.reserve(usize.wrap(n))
+    for _ in 0..n {
+        xs.push(mark)
+    }
+    return xs
+}
+
+fn is_whole(xs: List<u8>) -> bool {
+    let mark = xs[0]
+    return xs.all(|x| x == mark)
+}
+
+// file: runner.js
+const fs = require("node:fs");
+const module_ = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const start = () => {
+    const imports = {};
+    for (const {module, name} of WebAssembly.Module.imports(module_)) {
+        (imports[module] ??= {})[name] = () => { throw new Error(name); };
+    }
+    return new WebAssembly.Instance(module_, imports).exports;
+};
+const mib = (e) => e.memory.buffer.byteLength / 1048576;
+const a = start();
+const base = mib(a);
+const whole = a.growing(400);
+const grew = mib(a) - base;
+const b = start();
+const ok = b.mixed(3000);
+// 32 lists of 97 KB in the middle are 3 MiB.
+console.log(`growing whole=${whole} under_1_mib=${grew < 1} mixed ok=${ok === 1} under_8_mib=${mib(b) - base < 8}`);
