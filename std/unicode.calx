@@ -271,14 +271,20 @@ fn quick(text: String, form: Form, past_maybe: bool) -> (Check, usize) {
 struct Pending {
     runes: List<u32>
     classes: List<u8>
+    // Marks past the first `LONG` runes are only added at the end: `order` sorts them.
+    late: bool
 }
+
+// How many runes can wait before a mark out of order isn't put in its place at once. Text has a
+// few marks in a row; putting each of many thousands in its place takes the square of their number.
+const LONG: usize = 64
 
 // Normalizes `text` from byte `from` onto `out`.
 fn normalize_from(text: String, from: usize, form: Form, out: mut String) {
     let compat = form == Form.NFKC or form == Form.NFKD
     let compose = form == Form.NFC or form == Form.NFKC
     let maybe = maybe_bit(form)
-    var p = Pending { runes: [], classes: [] }
+    var p = Pending { runes: [], classes: [], late: false }
     let n = text.len()
     var i = from
     while i < n {
@@ -380,14 +386,54 @@ fn add(p: mut Pending, c: u32, class: u8, compose: bool, back: bool, out: mut St
     }
 }
 
-// Puts the mark `c` before the pending marks of greater classes.
+// Puts the mark `c` before the pending marks of greater classes, or, when there are many, at the
+// end for `order` to.
 fn insert(p: mut Pending, c: u32, class: u8) {
     var j = p.runes.len()
+    if j >= LONG {
+        p.runes.push(c)
+        p.classes.push(class)
+        p.late = true
+        return
+    }
     while j > 0 and p.classes[j - 1] > class {
         j -= 1
     }
     p.runes.insert(j, c)
     p.classes.insert(j, class)
+}
+
+// Sorts each run of pending marks by class, those of one class staying in the order they came,
+// by counting how many each class has.
+fn order(p: mut Pending) {
+    let n = p.runes.len()
+    var from: usize = 0
+    while from < n {
+        var starts: [usize; 256] = [0; 256]
+        var to = from
+        while to < n and p.classes[to] != 0 {
+            starts[usize(p.classes[to])] += 1
+            to += 1
+        }
+        if to - from > 1 {
+            var at = from
+            for class in 1usize..256 {
+                let count = starts[class]
+                starts[class] = at
+                at += count
+            }
+            let runes = p.runes[from..to].copy()
+            let classes = p.classes[from..to].copy()
+            for k in 0..runes.len() {
+                let class = usize(classes[k])
+                p.runes[starts[class]] = runes[k]
+                p.classes[starts[class]] = classes[k]
+                starts[class] += 1
+            }
+        }
+        from = to + 1
+    }
+    p.late = false
 }
 
 // Writes out what's pending, composed first in a composing form, as UAX #15 composes: each rune
@@ -396,6 +442,9 @@ fn flush(p: mut Pending, compose: bool, out: mut String) {
     let n = p.runes.len()
     if n == 0 {
         return
+    }
+    if p.late {
+        order(mut p)
     }
     var kept = n
     if compose and n > 1 {

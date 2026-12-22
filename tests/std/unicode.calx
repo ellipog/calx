@@ -51,5 +51,13 @@ fn main() {
     let k = normalize(ko.copy(), Form.NFC)
     println("{k.len()} {k.contains("\u{AC00}")} {normalize(k.copy(), Form.NFD).len()}")    // out: 5033 true 12596
 
+    // Marks by the hundred thousand, out of order, which took the square of their number: sorted
+    // by class, those of one class in the order they came, and composed as fewer are.
+    let marks = "a{"\u{301}\u{323}\u{300}".repeat(100000)}\u{9C7}{"\u{9BE}\u{301}\u{323}".repeat(100)}"
+    let sorted = normalize(marks.copy(), Form.NFD)
+    println(if sorted == "a{"\u{323}".repeat(100000)}{"\u{301}\u{300}".repeat(100000)}\u{9C7}{"\u{9BE}\u{323}\u{301}".repeat(100)}" { "yes" } else { "no" })    // out: yes
+    let composed = normalize(marks, Form.NFC)
+    println(if composed == "\u{1EA1}{"\u{323}".repeat(99999)}{"\u{301}\u{300}".repeat(100000)}\u{9CB}\u{323}\u{301}{"\u{9BE}\u{323}\u{301}".repeat(99)}" { "yes" } else { "no" })    // out: yes
+
     println("{combining('\u{301}')} {combining('\u{323}')} {combining('a')} {combining('\u{5B0}')} {combining('\u{E48}')}")    // out: 230 220 0 10 107
 }

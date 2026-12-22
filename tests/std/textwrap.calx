@@ -48,6 +48,13 @@ fn main() {
     println("{shorten(String("Hello  world!"), 12)}|{shorten(String("Hello  world!"), 11)}|{shorten(String("  a \n b \t c  "), 40)}|{shorten(s.copy(), 30, "...")}")
     // out: Hello world!|Hello [...]|a b c|The quick brown fox jumps...
 
+    // White space many lines long is dropped at the start, too.
+    for line in wrap("{"\t".repeat(20000)}a b{" ".repeat(20000)}c") {
+        println("{line}|")
+    }
+    // out:                                                   a b|
+    // out: c|
+
     // Lines of white space only become empty; tabs and spaces are different.
     println(dedent(String("    def f():\n        return 1\n  \n    x\n")).replace("\n", "\\n"))    // out: def f():\n    return 1\n\nx\n
     println(dedent(String("  a\n\tb\n")).replace("\n", "\\n").replace("\t", "\\t"))    // out:   a\n\tb\n
