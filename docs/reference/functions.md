@@ -88,6 +88,7 @@ fn main() {
 - A method takes its value the same three ways: `self`, `mut self` and `own self`.
 - `mut` at the call site shows which arguments can change. Only a variable, or a field or element of one, can be passed as `mut`.
 - Within one call, a value passed as `mut` can't appear in any other argument, nor can any part of it (D48), so the views never overlap. The emitted C marks them `restrict`, and a function with a loop that's given a `mut` list, deque or `String`, or a struct that holds one, works on a copy of it in a local while the loop runs, written back as the loop ends, so clang keeps the list's fields in registers ([lists](lists.md#in-c), D159).
+- In a release build, `return f(x)` inside `f` itself starts the function again with the new values rather than calling it, so walking down a tree or a list this way takes no stack. Clang does that for a result it keeps in one register. Calx does it for an optional, a struct, a tuple or an enum, and for `return try f(x)`, when nothing is left to drop after the call and nothing passed to it is a view of a local.
 - Separate fields are separate values, so `mut w.blocks[k]` and `mut w.states[k]` can go in one call, and so can `mut s.due` and `s.scheduled`. Two elements of one list can't, as in `mut xs[i]` and `xs[j]`, since `i` and `j` may be equal.
 
 ```calx
