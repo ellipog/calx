@@ -298,7 +298,9 @@ static void out_bytes(const void* p, size_t n) {
     if (n > sizeof out_buf - out_len) {
         flush_locked();
         if (n > sizeof out_buf) {
-            out_put(p, n, 0);
+            /* Flushed, since the end of it would stay in C's buffer, where nothing that asks whether
+             * output waits (`out_len`) sees it: not a program that goes on to read its input. */
+            out_put(p, n, 1);
             out_unlock(l);
             return;
         }
