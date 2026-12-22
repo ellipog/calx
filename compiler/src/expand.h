@@ -20,6 +20,7 @@ struct Expansion {
 
 struct ExpandOptions {
     std::string home, home_error;
+    std::string calx_version, calx_commit;  // for an attribute that asks `std.build_info`
     bool verbose = false;  // print the clang commands that build the attributes
     bool json = false;     // print errors in the attributes' own code as JSON lines
     bool color = false;

@@ -120,9 +120,10 @@ void set_run_environment(const std::string& source);
 int run_to_file(const std::vector<std::string>& argv, const std::string& output);
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
-// error written to the files `output` and `errors`.
+// error written to the files `output` and `errors`. With `any_repository`, it's git, asked about the
+// repository of the folder it's told, not the one this process was started for, as from a hook.
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
-                   const std::string& errors);
+                   const std::string& errors, bool any_repository = false);
 
 // Runs several programs at once, at most one for each logical processor on the machine at a time,
 // counting those every other calx runs this way, and waits for all of them. Returns the first
@@ -141,6 +142,19 @@ bool file_exists(const std::string& path);
 // build writes in the shared cache.
 std::string unique_stamp();
 
+// What a program that asks `std.build_info` was built from (CLX-847), but for what the build finds
+// itself: this compiler, and the program's main file, "" for code in no file.
+struct BuiltFrom {
+    std::string calx_version;
+    std::string calx_commit;
+    std::string main_file;
+};
+
+// What's checked out in the git repository `main_file` is in, on one line, with a tab between each:
+// the commit, the branch, "" for neither, and whether tracked files have changes that aren't
+// committed, as 1 or 0. Two tabs without a file, a repository or git.
+std::string checkout_of(const std::string& main_file);
+
 struct PrebuiltUnit {
     std::string obj_path;
     std::string content_hash;
@@ -155,6 +169,7 @@ struct BuildResult {
     double link_ms = 0;
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
     std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
+    std::string checkout;  // `checkout_of` as the program has it, if it asks for `build_info`
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
@@ -211,7 +226,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                           bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
                           const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {},
                           const std::string& soname = "",
-                          const std::function<void(const BuildResult&)>& before_compile = {});
+                          const std::function<void(const BuildResult&)>& before_compile = {},
+                          const BuiltFrom& from = {});
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.

@@ -36,8 +36,8 @@ fn main() ! Error {
         }
         for name in names {
             seen += 1
-            // Each program makes its own build ID; a library has none of its own to give.
-            if not declared.contains(name) and name != "cx_build_id" {
+            // Each program makes its own build ID and info; a library has none of its own to give.
+            if not declared.contains(name) and name != "cx_build_id" and name != "cx_build_info" {
                 missing.push("{name} in {path[root.len() + 1..]}")
             }
         }
