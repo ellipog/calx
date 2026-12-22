@@ -48,6 +48,10 @@ impl Display for JsonError {
 /// How deep arrays and objects may nest, so that hostile text can't run the stack out.
 const MAX_DEPTH: usize = 512
 
+// The most members an object in an array gets room for because the one before it had them, so a small
+// one after a big one takes little more than it needs.
+const MOST_ROOM: usize = 64
+
 // --- parsing -------------------------------------------------------------------------------------
 
 /// The JSON value in `text`, with nothing but white space around it, as RFC 8259 defines it: no
@@ -55,7 +59,7 @@ const MAX_DEPTH: usize = 512
 pub fn parse(text: String) -> Json ! JsonError {
     var at: usize = 0
     skip_space(text, mut at)
-    let v = try parse_value(text, mut at, 0)
+    let v = try parse_value(text, mut at, 0, 0)
     skip_space(text, mut at)
     if at < text.len() {
         fail error_at(text, at, "{found(text, at)} after the value, where the text should end")
@@ -102,7 +106,8 @@ fn skip_space(text: String, at: mut usize) {
     }
 }
 
-fn parse_value(text: String, at: mut usize, depth: usize) -> Json ! JsonError {
+// `room` is how many members to make room for if it's an object, or 0 if nothing says.
+fn parse_value(text: String, at: mut usize, depth: usize, room: usize) -> Json ! JsonError {
     if at >= text.len() {
         fail error_at(text, at, "the end, where a value should be")
     }
@@ -115,7 +120,7 @@ fn parse_value(text: String, at: mut usize, depth: usize) -> Json ! JsonError {
             fail error_at(text, at, "arrays and objects nested more than {MAX_DEPTH} deep")
         }
         if b == 123 {
-            return Json.Object(try parse_object(text, mut at, depth + 1))
+            return Json.Object(try parse_object(text, mut at, depth + 1, room))
         }
         return Json.Array(try parse_array(text, mut at, depth + 1))
     }
@@ -158,8 +163,15 @@ fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonEr
         at += 1
         return items
     }
+    // The objects in an array mostly have the same members, so each gets room for as many as the
+    // one before it had, and its table doesn't grow as it's read.
+    var room: usize = 0
     loop {
-        items.push(try parse_value(text, mut at, depth))
+        let v = try parse_value(text, mut at, depth, room)
+        if let Json.Object(members) = v {
+            room = members.len().min(MOST_ROOM)
+        }
+        items.push(v)
         skip_space(text, mut at)
         if at < text.len() {
             let b = text.byte_at(at)
@@ -177,7 +189,7 @@ fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonEr
     }
 }
 
-fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, Json> ! JsonError {
+fn parse_object(text: String, at: mut usize, depth: usize, room: usize) -> LinkedMap<String, Json> ! JsonError {
     at += 1
     var members = LinkedMap<String, Json>()
     skip_space(text, mut at)
@@ -185,6 +197,7 @@ fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, 
         at += 1
         return members
     }
+    members.reserve(room)
     loop {
         if at >= text.len() or text.byte_at(at) != 34 {
             fail error_at(text, at, "{found(text, at)} in an object, where a key in double quotes should be")
@@ -196,7 +209,7 @@ fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, 
         }
         at += 1
         skip_space(text, mut at)
-        let v = try parse_value(text, mut at, depth)
+        let v = try parse_value(text, mut at, depth, 0)
         members.insert(key, v)
         skip_space(text, mut at)
         if at < text.len() {
@@ -1157,7 +1170,7 @@ pub fn json_read_str(text: String, at: mut usize) -> String? {
 
 /// Any value, nested `depth` deep, as `parse` reads it.
 pub fn json_read_value(text: String, at: mut usize, depth: usize) -> Json? {
-    let ok(v) = parse_value(text, mut at, depth) else {
+    let ok(v) = parse_value(text, mut at, depth, 0) else {
         return none
     }
     return some(v)
@@ -1165,7 +1178,7 @@ pub fn json_read_value(text: String, at: mut usize, depth: usize) -> Json? {
 
 /// Whether a value nested `depth` deep is at `at`, which it moves past: a member no field reads.
 pub fn json_read_skip(text: String, at: mut usize, depth: usize) -> bool {
-    if let ok(_) = parse_value(text, mut at, depth) {
+    if let ok(_) = parse_value(text, mut at, depth, 0) {
         return true
     }
     return false
