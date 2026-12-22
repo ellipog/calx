@@ -1047,6 +1047,9 @@ struct Prog {
     start: u32
     slots: usize
     too_big: bool
+    // Where each slot is once a match's ends are known, when the pattern leaves only one place
+    // for every group, as `"(.*?)"` does; empty when it doesn't. See `place_groups`.
+    places: List<Place>
 }
 
 impl Prog {
@@ -1499,6 +1502,181 @@ fn track_search(prog: Prog, t: mut Track, text: String, from: usize, limit: usiz
         }
     }
     return false
+}
+
+// --- groups with one place to be ----------------------------------------------------------------
+
+// Where a slot is: so many bytes after the match's start, or before its end.
+struct Place {
+    from_end: bool
+    bytes: usize
+}
+
+// How many bytes everything `node` matches takes, if it's always as many.
+fn width_of(node: Node) -> usize? {
+    return match node {
+        Node.Empty => some(0),
+        Node.Look(_) => some(0),
+        Node.Lit(rs) => {
+            var n: usize = 0
+            for r in rs {
+                n += rune_bytes(r)
+            }
+            some(n)
+        },
+        Node.Class(ranges) => {
+            if ranges.is_empty() {
+                return none
+            }
+            let n = rune_bytes(ranges[0])
+            for r in ranges {
+                if rune_bytes(r) != n {
+                    return none
+                }
+            }
+            some(n)
+        },
+        Node.Group(inner, _) => width_of(inner.value),
+        Node.Concat(items) => {
+            var n: usize = 0
+            for item in items {
+                let w = width_of(item) else return none
+                n += w
+            }
+            some(n)
+        },
+        Node.Alt(alts) => {
+            let n = width_of(alts[0]) else return none
+            for a in alts {
+                if width_of(a) != some(n) {
+                    return none
+                }
+            }
+            some(n)
+        },
+        Node.Repeat(inner, min, max, _) => {
+            if min != max {
+                return none
+            }
+            let n = width_of(inner.value) else return none
+            some(n * usize(min))
+        },
+    }
+}
+
+// How many bytes of UTF-8 the rune `r` takes. It only grows with `r`, so when a range's ends take
+// as many, every rune in it does.
+fn rune_bytes(r: u32) -> usize {
+    return if r < 0x80 { 1 } else if r < 0x800 { 2 } else if r < 0x10000 { 3 } else { 4 }
+}
+
+// Whether `node` has a group in it.
+fn has_group(node: Node) -> bool {
+    match node {
+        Node.Group(_, _) => {
+            return true
+        },
+        Node.Repeat(inner, _, _, _) => {
+            return has_group(inner.value)
+        },
+        Node.Concat(items) => {
+            for item in items {
+                if has_group(item) {
+                    return true
+                }
+            }
+        },
+        Node.Alt(alts) => {
+            for a in alts {
+                if has_group(a) {
+                    return true
+                }
+            }
+        },
+        _ => {},
+    }
+    return false
+}
+
+// Puts the places of `node`'s groups in `out`, where `before` bytes of the match come before
+// `node` and `after` come after it, when those are always as many. False when a group could be in
+// more than one place, or take no part.
+fn place_groups(node: Node, before: usize?, after: usize?, out: mut List<Place>) -> bool {
+    if not has_group(node) {
+        return true
+    }
+    match node {
+        Node.Group(inner, g) => {
+            let width = width_of(inner.value)
+            let i = usize(g) * 2
+            if let b = before {
+                out[i] = Place { from_end: false, bytes: b }
+            } else if let (a, w) = both(after, width) {
+                out[i] = Place { from_end: true, bytes: a + w }
+            } else {
+                return false
+            }
+            if let a = after {
+                out[i + 1] = Place { from_end: true, bytes: a }
+            } else if let (b, w) = both(before, width) {
+                out[i + 1] = Place { from_end: false, bytes: b + w }
+            } else {
+                return false
+            }
+            return place_groups(inner.value, before, after, mut out)
+        },
+        Node.Concat(items) => {
+            var tails: List<usize?> = [after]
+            for i in 0..items.len() {
+                tails.push(sum(tails[i], width_of(items[items.len() - 1 - i])))
+            }
+            var b = before
+            for (i, item) in items.enumerate() {
+                if not place_groups(item, b, tails[items.len() - 1 - i], mut out) {
+                    return false
+                }
+                b = sum(b, width_of(item))
+            }
+            return true
+        },
+        _ => {
+            // A group in a choice may take no part, and one that's repeated is where it last was.
+            return false
+        },
+    }
+}
+
+fn both(a: usize?, b: usize?) -> (usize, usize)? {
+    if let x = a {
+        if let y = b {
+            return some((x, y))
+        }
+    }
+    return none
+}
+
+fn sum(a: usize?, b: usize?) -> usize? {
+    if let (x, y) = both(a, b) {
+        return some(x + y)
+    }
+    return none
+}
+
+// The places of the slots of a pattern with `groups` groups, or an empty list.
+fn places_of(node: Node, groups: usize) -> List<Place> {
+    var out: List<Place> = [Place { from_end: false, bytes: usize.wrap(UNSET) }; groups * 2 + 2]
+    out[0] = Place { from_end: false, bytes: 0 }
+    out[1] = Place { from_end: true, bytes: 0 }
+    if groups == 0 or not place_groups(node, some(0), some(0), mut out) {
+        return List<Place>()
+    }
+    for p in out {
+        if p.bytes == usize.wrap(UNSET) {
+            // A group repeated no times isn't in `node`, and takes no part in a match.
+            return List<Place>()
+        }
+    }
+    return out
 }
 
 // --- bytes: the program the DFAs run -----------------------------------------------------------
@@ -2576,7 +2754,7 @@ impl Regex {
     /// The pattern compiled, or why it isn't one. See docs/std/regex.md for the syntax.
     pub fn new(pattern: String) -> Regex ! RegexError {
         let (node, groups, names) = try parse(pattern)
-        var prog = Prog { op: List<u8>(), a: List<u32>(), b: List<u32>(), next: List<u32>(), classes: List<RuneClass>(), start: 0, slots: usize(groups) * 2 + 2, too_big: false }
+        var prog = Prog { op: List<u8>(), a: List<u32>(), b: List<u32>(), next: List<u32>(), classes: List<RuneClass>(), start: 0, slots: usize(groups) * 2 + 2, too_big: false, places: places_of(node, usize(groups)) }
         let done = prog.emit(OP_MATCH, 0, 0, 0)
         let body = prog.compile(node, done)
         let open = prog.emit(OP_SAVE, 0, 0, body)
@@ -2654,7 +2832,7 @@ impl Regex {
             ok(p) => py = p,
             err(e) => fail RegexError { message: e.message, column: if e.pos < 0 { 0 } else { usize.wrap(e.pos) + 1 } },
         }
-        var prog = Prog { op: List<u8>(), a: List<u32>(), b: List<u32>(), next: List<u32>(), classes: List<RuneClass>(), start: 0, slots: 2, too_big: false }
+        var prog = Prog { op: List<u8>(), a: List<u32>(), b: List<u32>(), next: List<u32>(), classes: List<RuneClass>(), start: 0, slots: 2, too_big: false, places: List<Place>() }
         prog.start = prog.emit(OP_MATCH, 0, 0, 0)
         let pike = new_pike(prog)
         let track = new_track(prog)
@@ -2999,9 +3177,16 @@ impl Regex {
         return none
     }
 
-    // The slots of the match from `s` to `e`, in `pike.best`, for a `Regex.new` with groups: the
-    // backtracker finds them when the match is short enough for its bits, else the Pike VM.
+    // The slots of the match from `s` to `e`, in `pike.best`, for a `Regex.new` with groups. When
+    // they could be in more than one place, the backtracker finds them when the match is short
+    // enough for its bits, else the Pike VM.
     fn find_slots(mut self, text: String, s: usize, e: usize) -> bool {
+        if not self.prog.places.is_empty() {
+            for (k, p) in self.prog.places.enumerate() {
+                self.pike.best[k] = u64(if p.from_end { e - p.bytes } else { s + p.bytes })
+            }
+            return true
+        }
         if track_fits(self.prog, s, e) {
             return track_search(self.prog, mut self.track, text, s, e, false, mut self.pike.best)
         }
@@ -3074,7 +3259,7 @@ impl Regex {
         let span = self.anchored_span(text, true) else {
             return none
         }
-        if self.python_re or self.groups == 0 {
+        if self.python_re or self.groups == 0 or not self.prog.places.is_empty() {
             return self.groups_at(text, span.0, span.1)
         }
         // The groups of the way through that ends at the end, which a search that may end
