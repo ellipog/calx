@@ -18,7 +18,7 @@ namespace calx {
 namespace {
 
 constexpr char kMagic[8] = {'C', 'L', 'X', 'I', 'N', 'C', '0', '1'};
-constexpr std::uint32_t kIncrVersion = 5;
+constexpr std::uint32_t kIncrVersion = 6;
 
 std::string dir_listing_hash(const std::string& dir) {
     std::error_code ec;
