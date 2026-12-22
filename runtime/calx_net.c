@@ -2928,6 +2928,32 @@ void cx_net_close(cx_u64 h, cx_u32 id, cx_i64 linger_ms) {
     net_leave(n);
 }
 
+/* Closes the connection at once, one `cx_net_close` is still sending for too, and drops what's
+ * queued on it, files unread: `cx_net_close` waits for the other end to take that, which one that
+ * has stopped reading never does (CLX-823). With no time to linger the system drops what it had
+ * taken and sends a reset, unless the socket was handed to another program, whose connection it
+ * still is. The queue is freed with the slot, on Windows once the system gives back its part. */
+void cx_net_abort(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    if (s && (s->lingering || s->state != CONN_CLOSED)) {
+        struct linger none;
+        none.l_onoff = 1;
+        none.l_linger = 0;
+#ifdef _WIN32
+        /* A pipe has no such setting: a write waiting in it would go on past the close, for the
+         * other end to read, so it's cancelled first. */
+        if (s->pipe) CancelIoEx((HANDLE)s->s, NULL);
+        else setsockopt(s->s, SOL_SOCKET, SO_LINGER, (const char*)&none, sizeof none);
+#else
+        if (!s->shared) setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+#endif
+        if (s->lingering) linger_end(n, s);
+        else lost(n, s);
+    }
+    net_leave(n);
+}
+
 /* The other end of the connection, as it was when the connection opened: 4 or 6 for its family,
  * or 0 if there's no such connection or the system didn't say. The address goes in out[0..16),
  * the port in out[16..18) and an IPv6 scope in out[18..22), both big-endian. An IPv4 client of
