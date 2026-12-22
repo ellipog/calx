@@ -266,4 +266,63 @@ fn main() {
     // out: attributes: incremental 72
     // out: attributes: incremental 82
     // out: attributes: incremental 92
+
+    // `std.core` has no object of its own, so a file made again needs a copy of the functions it
+    // calls there: the one that shows an `Error`, and those that make one (CLX-636).
+    let ports = #"
+        pub fn port(text: String) -> usize ! Error {
+            if text.is_empty() {
+                fail "it's empty"
+            }
+            return text.len()
+        }
+    "#
+    let ports_user = #"
+        import lib.{port}
+
+        pub fn both(a: String, b: String) -> usize ! Error {
+            return try port(a).context("the first") + try port(b).context("the second")
+        }
+    "#
+    let ports_main = #"
+        import lib.{port}
+        import user.{both}
+
+        fn main() ! Error {
+            println("{try port("ab")} {try both("a", "bcd")}")
+        }
+    "#
+    let shown = #"
+        import lib.{port}
+        import user.{both}
+
+        fn main() {
+            match both("a", "") {
+                ok(n) => println("{n + port("abc")!}"),
+                err(e) => println("{e}, {e.contexts().len()}, {e.message()}"),
+            }
+        }
+    "#
+    let made = #"
+        import lib.{port}
+        import user.{both}
+
+        fn main() {
+            let e = Error.new("no room").with_context("saving")
+            println("{e} {port("abc")!} {both("a", "b")!}")
+        }
+    "#
+    project("errors", [("lib.calx", String(ports)), ("user.calx", String(ports_user)), ("main.calx", String(ports_main))], [
+        Edit { file: String("main.calx"), text: ports_main.replace("\"ab\"", "\"abcd\"") },
+        Edit { file: String("main.calx"), text: String(shown) },
+        Edit { file: String("user.calx"), text: ports_user.replace("the second", "the last") },
+        Edit { file: String("lib.calx"), text: ports.replace("it's empty", "nothing there") },
+        Edit { file: String("main.calx"), text: String(made) },
+    ])
+    // out: errors: full 2 4
+    // out: errors: incremental 4 4
+    // out: errors: incremental the second: it's empty, 1, it's empty
+    // out: errors: incremental the last: it's empty, 1, it's empty
+    // out: errors: incremental the last: nothing there, 1, nothing there
+    // out: errors: incremental saving: no room 3 2
 }
