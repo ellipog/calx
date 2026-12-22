@@ -4279,6 +4279,8 @@ private:
         Item* it = ctx_.arena.make<Item>();
         it->kind = ItemKind::enum_;
         it->name = ctx_.names.intern("Result");
+        // Every module can fail, so only the value and error types can be private (CLX-842).
+        it->is_pub = true;
         Type* ok = T.make_param("T");
         Type* err = T.make_param("E");
         param_names_[ok] = ctx_.names.intern("T");

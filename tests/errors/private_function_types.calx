@@ -1,0 +1,47 @@
+// A `pub` function type that can fail still shows only `pub` types (CLX-842).
+// file: main.calx
+import hidden.{Leaky, take}
+
+fn main() {
+    let l = Leaky.new()
+    println("{l.n}")
+    take(l.n)
+}
+
+// file: hidden.calx
+module hidden
+
+enum Gone {
+    Away
+}
+
+struct Part {
+    n: i32
+}
+
+pub struct Leaky {
+    pub n: i32
+    pub fails: fn(i32) ! Gone         // error: `Gone` isn't `pub`, so a `pub` field of a `pub` struct can't hold it
+    pub gives: fn(i32) -> Part ! i32  // error: `Part` isn't `pub`, so a `pub` field of a `pub` struct can't hold it
+}
+
+fn away(_n: i32) ! Gone {
+    fail Gone.Away
+}
+
+fn part(n: i32) -> Part ! i32 {
+    if n < 0 {
+        fail n
+    }
+    return Part { n: n }
+}
+
+impl Leaky {
+    pub fn new() -> Leaky {
+        return Leaky { n: part(1)!.n, fails: away, gives: part }
+    }
+}
+
+pub fn take(n: i32) {
+    println("{n}")
+}
