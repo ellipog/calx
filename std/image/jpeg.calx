@@ -221,6 +221,9 @@ fn build_table(counts: [u8; 16], values: own List<u8>, ac: bool) -> Huffman ! St
     for len in 1usize..17 {
         let count = i32(counts[len - 1])
         t.offset[len] = k - code
+        if code + count > 1 << i32.wrap(len) {
+            fail String("the JPEG has a Huffman table with more codes than fit")
+        }
         if count > 0 {
             for _ in 0i32..count {
                 if len <= usize(FAST) {
@@ -238,9 +241,6 @@ fn build_table(counts: [u8; 16], values: own List<u8>, ac: bool) -> Huffman ! St
             t.maxcode[len] = code - 1
         } else {
             t.maxcode[len] = -1
-        }
-        if code > 1 << i32.wrap(len) {
-            fail String("the JPEG has a Huffman table with more codes than fit")
         }
         code <<= 1
     }
@@ -676,7 +676,7 @@ fn decode_scan(data: List<u8>, from: usize, comps: mut List<Component>, dc_table
         if s.ss == 0 and s.ah == 0 and not dc_tables[dc].defined {
             fail "the JPEG's scan uses DC Huffman table {dc}, which it doesn't define"
         }
-        if s.se > 0 and (s.ah == 0 or not s.progressive) and not ac_tables[ac].defined {
+        if s.se > 0 and not ac_tables[ac].defined {
             fail "the JPEG's scan uses AC Huffman table {ac}, which it doesn't define"
         }
     }
