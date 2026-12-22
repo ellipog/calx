@@ -3789,8 +3789,8 @@ fn note_start(out: mut List<Start>, s: own Start) {
             return
         }
         if apart == 1 {
-            let both = out[i].sets[at].with(s.sets[at])
-            out[i].sets[at] = both
+            let merged = out[i].sets[at].with(s.sets[at])
+            out[i].sets[at] = merged
             return
         }
     }
@@ -3969,8 +3969,8 @@ fn start_groups(node: Node) -> List<Start>? {
                 }
             }
         }
-        let both = both_starts(groups[a], groups[b])
-        groups[a] = both
+        let merged = both_starts(groups[a], groups[b])
+        groups[a] = merged
         _ = groups.swap_remove(b)
     }
     return some(groups)
