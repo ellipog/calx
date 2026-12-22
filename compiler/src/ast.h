@@ -261,66 +261,32 @@ enum class PrimMethod : std::uint8_t {
     parse_radix,  // prim_static: an integer in text in a base from 2 to 36, as Java's `parseInt(s, radix)`
 };
 
+// What `Expr::literal` is for any other expression.
+inline const Token no_token;
+
 struct Expr {
+    // The largest programs have millions of these, so the small fields are together: a pointer after
+    // each flag would leave seven bytes unused.
     ExprKind kind;
-    Span span;
     bool parens = false;  // written in parentheses, which the precedence rules (D63) look at
-    // Literals.
-    Token literal;  // int, float, char and string literals keep their token
     bool bool_value = false;
-    Slice<Expr*> interpolations;  // string_lit: the parsed `{expr}` parts, in order
-    // Names and fields.
-    Path path;          // name
-    Slice<TypeExpr*> type_args;  // name, struct_lit: generic arguments, `f<i32>(x)`, `Pair<i32, str> { ... }`
-    Name member;        // field, optional_field: the field name (empty for a tuple index)
-    std::uint32_t tuple_index = 0;
     bool is_tuple_index = false;
     bool box_value = false;  // index: `b.value` of a `Box`, which the checker makes an index of its one element
     bool map_find = false;   // index: `m.find(k)`, which the checker makes an index that may find nothing (CLX-228)
-    // Operators.
     Op op{};
-    Expr* lhs = nullptr;  // binary, range, index (the base), field (the base), unwrap, try_, unary
-    Expr* rhs = nullptr;  // binary, range (null for an open end), index (the index)
     bool inclusive = false;  // range
-    // Calls and literals.
-    Expr* callee = nullptr;  // call
-    Slice<Arg> args;         // call
-    Expr* trailing = nullptr;  // call: a trailing closure
-    Path type_path;          // struct_lit
-    Slice<FieldInit> fields; // struct_lit
-    Slice<Expr*> elems;      // array_lit, tuple; struct_lit: the field values in declaration order
-    Expr* repeat = nullptr;  // array_lit `[x; n]`: the count
-    // Control flow.
-    Block* block = nullptr;      // block, loop, unsafe_block; if_: the then-branch
-    Expr* cond = nullptr;        // if_: the condition, or the optional for `if let`
-    Pattern* let_pattern = nullptr;  // if_: `if let p = e`
-    Expr* else_ = nullptr;       // if_: a block expression or another if_
-    Expr* scrutinee = nullptr;   // match
-    Slice<MatchArm> arms;        // match
-    Slice<Param> params;         // closure
-    Expr* body = nullptr;        // closure
-
     // Filled in by the checker.
-    Type* type = nullptr;
     Ref ref = Ref::none;
-    Local* local = nullptr;      // a name that's a local
-    Item* item = nullptr;        // a name that's a function or constant; the function a call calls
-    Type* named_type = nullptr;  // a name or path that's a type, such as `i32` or `Point`
     CallKind call = CallKind::none;
     Builtin builtin = Builtin::none;
     Conv conv = Conv::none;
     PrimMethod prim = PrimMethod::none;
-    BMethod bmethod = BMethod::none;
-    std::uint32_t field_index = 0;  // field: the field, or the tuple element; a variant: its index
-    Slice<Expr*> ordered_args;   // call: the arguments in parameter order, after names are matched
     // A compile-time constant. When `has_bits`, its value is in `const_bits`: integers, chars and
     // runes as two's complement (sign-extended for signed types), bools as 0 or 1, and floats as
     // the bits of the f64 holding the value.
     bool is_const = false;
     bool has_bits = false;
-    std::uint64_t const_bits = 0;
     bool is_nan_const = false;   // `f64.NAN`, which comparing with is an error
-    std::uint32_t loop_id = 0;   // loop, match: its labels in C
     bool let_unwraps = false;    // if_: `if let p = opt` matches `p` against the optional's value
     bool from_while = false;     // loop, if_: what a `while let` is parsed as (D111)
     bool by_mut = false;         // match, if_: `match mut place` and `if let p = mut place`, whose
@@ -332,13 +298,6 @@ struct Expr {
     bool sized_index = false;    // index, slice: in a generic function, of an array whose length is a
                                  // length parameter, so an instance checks a constant index when it
                                  // runs, as code that runs only for some lengths can hold one (CLX-323)
-    // A value that becomes a `dyn I` where it's used: the `dyn` type, and for each of the methods
-    // in its table, the function its own type has (CLX-72). It keeps its own type, as `type`.
-    Type* to_dyn = nullptr;
-    Slice<Item*> dyn_fns;
-    // call: written `Iface.method(x, ...)` and rewritten as `x.method(...)` that looks only in
-    // that interface. A copy for an instance keeps the rewrite.
-    Item* only_interface = nullptr;
     // call: `a + b` or `-a` on a struct, an enum or a type parameter, which the checker made a
     // call of the operator interface's function. `op` is still the operator (CLX-143).
     bool from_operator = false;
@@ -349,6 +308,7 @@ struct Expr {
     // wraps the call in `some` once it knows the call's type, unless it's an optional already or
     // `()` (CLX-282). A copy for an instance stays an `if`.
     bool optional_call = false;
+    BMethod bmethod = BMethod::none;
     // Filled in by the ownership pass (D76).
     bool moves = false;          // name: this use moves the local's value away
     bool temp = false;           // a new value that isn't `Copy`, only looked at: it's kept in a
@@ -358,18 +318,63 @@ struct Expr {
     // or `if let` keeps: they're views of the text, not copies, since nothing moves them and the
     // text stays as it is while they're in scope (CLX-293).
     bool view_parts = false;
+    bool own_view = false;
+    bool drop_hidden = false;    // match, if let: `hidden` is dropped when it ends
+    bool let_consumes = false;   // if let: the first branch takes the value apart
+
+    Span span;
+    Name member;        // field, optional_field: the field name (empty for a tuple index)
+    std::uint32_t tuple_index = 0;
+    // Filled in by the checker.
+    std::uint32_t field_index = 0;  // field: the field, or the tuple element; a variant: its index
+    std::uint32_t loop_id = 0;   // loop, match: its labels in C
+    // Filled in by the ownership pass (D76).
     // split: when a `let` keeps the list and its only uses are indexes by literals to look at a
     // part, how many parts those reach, where the split stops; 0 for all of them (CLX-309).
     std::uint32_t split_first = 0;
+
+    const Token* literal = &no_token;  // int, float, char and string literals keep their token
+    Slice<Expr*> interpolations;  // string_lit: the parsed `{expr}` parts, in order
+    Path path;          // name
+    Slice<TypeExpr*> type_args;  // name, struct_lit: generic arguments, `f<i32>(x)`, `Pair<i32, str> { ... }`
+    Expr* lhs = nullptr;  // binary, range, index (the base), field (the base), unwrap, try_, unary
+    Expr* rhs = nullptr;  // binary, range (null for an open end), index (the index)
+    Expr* callee = nullptr;  // call
+    Slice<Arg> args;         // call
+    Expr* trailing = nullptr;  // call: a trailing closure
+    Path type_path;          // struct_lit
+    Slice<FieldInit> fields; // struct_lit
+    Slice<Expr*> elems;      // array_lit, tuple; struct_lit: the field values in declaration order
+    Expr* repeat = nullptr;  // array_lit `[x; n]`: the count
+    Block* block = nullptr;      // block, loop, unsafe_block; if_: the then-branch
+    Expr* cond = nullptr;        // if_: the condition, or the optional for `if let`
+    Pattern* let_pattern = nullptr;  // if_: `if let p = e`
+    Expr* else_ = nullptr;       // if_: a block expression or another if_
+    Expr* scrutinee = nullptr;   // match
+    Slice<MatchArm> arms;        // match
+    Slice<Param> params;         // closure
+    Expr* body = nullptr;        // closure
+    // Filled in by the checker.
+    Type* type = nullptr;
+    Local* local = nullptr;      // a name that's a local
+    Item* item = nullptr;        // a name that's a function or constant; the function a call calls
+    Type* named_type = nullptr;  // a name or path that's a type, such as `i32` or `Point`
+    Slice<Expr*> ordered_args;   // call: the arguments in parameter order, after names are matched
+    std::uint64_t const_bits = 0;
+    // A value that becomes a `dyn I` where it's used: the `dyn` type, and for each of the methods
+    // in its table, the function its own type has (CLX-72). It keeps its own type, as `type`.
+    Type* to_dyn = nullptr;
+    Slice<Item*> dyn_fns;
+    // call: written `Iface.method(x, ...)` and rewritten as `x.method(...)` that looks only in
+    // that interface. A copy for an instance keeps the rewrite.
+    Item* only_interface = nullptr;
+    // Filled in by the ownership pass (D76).
     // A `var` String that may hold a view (CLX-310). On a part of text given to it, the var itself:
     // the part is a view where the var holds one, and a copy where it owns its bytes. On the var's
     // name where it moves: a view becomes a string of its own. `view_parts` on `x.copy()` given
     // to it makes the copy a view of `x`.
     const Local* part_of_var = nullptr;
-    bool own_view = false;
     Local* hidden = nullptr;     // match, if let: the new value matched, held for the arms
-    bool drop_hidden = false;    // match, if let: `hidden` is dropped when it ends
-    bool let_consumes = false;   // if let: the first branch takes the value apart
     Slice<Local*> let_drops;     // if let: what the first branch drops when it ends
     Slice<Local*> exit_drops;    // try_: what's dropped when it passes the error up
 };
@@ -440,39 +445,48 @@ struct Capture {
 };
 
 struct Stmt {
+    // The small fields are together, as in `Expr`.
     StmtKind kind;
-    Span span;
-    Pattern* pattern = nullptr;    // let, for, checkout
     bool is_var = false;           // let: `var`
-    TypeExpr* type = nullptr;      // let
-    Expr* value = nullptr;         // let, assign (the right side), expr, return_, break_, fail, for_ (the iterable)
-    Expr* target = nullptr;        // assign
     Op op{};                       // assign: the compound operator
     bool compound = false;         // assign
-    Expr* else_ = nullptr;         // let-else and checkout-else: the diverging expression or block
-    Block* else_block = nullptr;
-    Expr* cond = nullptr;          // while_
-    Block* body = nullptr;         // while_, for_
     bool is_parallel = false;      // for_
-    Expr* pool = nullptr;          // for_: `parallel(pool) for`
     bool iter_mut = false;         // for_: `in mut xs`
     bool by_mut = false;           // let-else: `let p = mut place else`, whose names are `mut` views
                                    // of the place's parts until the block ends (CLX-245)
-    Item* item = nullptr;
-
     // Filled in by the checker.
-    Local* local = nullptr;        // let, for: the variable bound by a plain name
-    Item* convert = nullptr;       // fail: what makes the value an `Error`, in a function that fails with one (CLX-95)
     bool let_unwraps = false;      // let-else: the pattern matches the optional's value
-    std::uint32_t loop_id = 0;     // while, for: its labels in C
-    Type* elem_type = nullptr;     // for: the element type
-    BMethod text_iter = BMethod::none;  // for: `s.runes()`, `s.chars()`, `s.split(sep)`, `s.lines()` or `s.split_whitespace()`, with `value` now `s`
-    Expr* text_sep = nullptr;      // for: the `sep` of `s.split(sep)`
-    Expr* range_of = nullptr;      // for: the range of `m.range(a..b)`, with `value` now `m` (D112)
     bool map_values = false;       // for: `m.values()`, with `value` now `m`, so the loop gives the values alone (CLX-71)
     // for: what's around what it goes over, with `value` now that (CLX-101).
     bool rev = false;              // `.rev()`: from the last to the first
     std::uint8_t enumerate = 0;    // `.enumerate()`: 1 counts the passes, 2 gives each element's index, as in `.enumerate().rev()`
+    BMethod text_iter = BMethod::none;  // for: `s.runes()`, `s.chars()`, `s.split(sep)`, `s.lines()` or `s.split_whitespace()`, with `value` now `s`
+    // Filled in by the ownership pass (D76).
+    bool drop_old = false;         // assign: the target's old value is dropped first
+    bool drop_value = false;       // let `_ = e`: the value is dropped at once
+    bool consumes = false;         // let with a pattern: it takes the value apart
+    bool drop_hidden = false;      // for: `hidden` is dropped after the loop
+
+    Span span;
+    // Filled in by the checker.
+    std::uint32_t loop_id = 0;     // while, for: its labels in C
+
+    Pattern* pattern = nullptr;    // let, for, checkout
+    TypeExpr* type = nullptr;      // let
+    Expr* value = nullptr;         // let, assign (the right side), expr, return_, break_, fail, for_ (the iterable)
+    Expr* target = nullptr;        // assign
+    Expr* else_ = nullptr;         // let-else and checkout-else: the diverging expression or block
+    Block* else_block = nullptr;
+    Expr* cond = nullptr;          // while_
+    Block* body = nullptr;         // while_, for_
+    Expr* pool = nullptr;          // for_: `parallel(pool) for`
+    Item* item = nullptr;
+    // Filled in by the checker.
+    Local* local = nullptr;        // let, for: the variable bound by a plain name
+    Item* convert = nullptr;       // fail: what makes the value an `Error`, in a function that fails with one (CLX-95)
+    Type* elem_type = nullptr;     // for: the element type
+    Expr* text_sep = nullptr;      // for: the `sep` of `s.split(sep)`
+    Expr* range_of = nullptr;      // for: the range of `m.range(a..b)`, with `value` now `m` (D112)
     Expr* zip_with = nullptr;      // `a.zip(b)`: `b`
     Expr* step = nullptr;          // `(a..b).step_by(n)`: `n`
     Type* item_type = nullptr;     // with `enumerate`: what each count is paired with
@@ -483,11 +497,7 @@ struct Stmt {
     Slice<Capture> captures;       // parallel for: the outer locals its body uses, in order of first use
     // Filled in by the ownership pass (D76).
     Slice<Local*> drops;           // return, break, continue: what's dropped before leaving
-    bool drop_old = false;         // assign: the target's old value is dropped first
-    bool drop_value = false;       // let `_ = e`: the value is dropped at once
-    bool consumes = false;         // let with a pattern: it takes the value apart
     Local* hidden = nullptr;       // let with a pattern, for: the new value matched or iterated
-    bool drop_hidden = false;      // for: `hidden` is dropped after the loop
     Slice<Local*> pass_drops;      // for over an `Iterator`: what each pass drops at its end
 };
 

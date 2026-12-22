@@ -7647,7 +7647,7 @@ $dropall    m->len = 0;
     // The text of a string literal without interpolations.
     static std::string literal_text(const Expr* e) {
         std::string s;
-        for (const StringPart& p : e->literal.parts) {
+        for (const StringPart& p : e->literal->parts) {
             if (!p.is_expr) s += p.text;
         }
         return s;
@@ -9345,7 +9345,7 @@ $dropall    m->len = 0;
             break;
         }
         std::size_t next = 0;
-        for (const StringPart& p : m->literal.parts) {
+        for (const StringPart& p : m->literal->parts) {
             if (!p.is_expr) {
                 if (!p.text.empty()) out += "cx_print_str(" + str_const(p.text) + "); ";
                 continue;
@@ -9416,7 +9416,7 @@ $dropall    m->len = 0;
     bool direct_string_parts(Expr* m, const std::string& target, std::string& decls, std::string& out, bool fresh) {
         if (!m || m->kind != ExprKind::string_lit) return false;
         std::size_t next = 0;
-        for (const StringPart& p : m->literal.parts) {
+        for (const StringPart& p : m->literal->parts) {
             if (!p.is_expr) continue;
             if (p.spec.present) return false;
             Expr* x = m->interpolations[next++];
@@ -9463,7 +9463,7 @@ $dropall    m->len = 0;
             dyn_cap += (dyn_cap.empty() ? "" : " + ") + expr_len;
         };
         next = 0;
-        for (const StringPart& p : m->literal.parts) {
+        for (const StringPart& p : m->literal->parts) {
             if (!p.is_expr) {
                 const_cap += p.text.size();
                 continue;
@@ -9504,7 +9504,7 @@ $dropall    m->len = 0;
             out += "cx_string_reserve(" + target + ", (cx_usize)" + std::to_string(const_cap) + "); ";
         }
         next = 0;
-        for (const StringPart& p : m->literal.parts) {
+        for (const StringPart& p : m->literal->parts) {
             if (!p.is_expr) {
                 if (!p.text.empty()) {
                     out += "cx_string_push_bytes(" + target + ", (const cx_u8*)" + c_string_literal(p.text) + ", " +

@@ -1381,8 +1381,8 @@ private:
             // A list looked at only as `l[0]`, `l[1]` and so on: how many elements those reach,
             // for a `split` to stop at; any other use needs the whole list (CLX-309).
             if (!keep && u != Use::change && e->kind == ExprKind::index && is_local_name(e->lhs) && e->lhs->local == l &&
-                e->rhs->kind == ExprKind::int_lit && !e->rhs->literal.overflow && e->rhs->literal.int_value < 64) {
-                std::uint32_t reach = static_cast<std::uint32_t>(e->rhs->literal.int_value) + 1;
+                e->rhs->kind == ExprKind::int_lit && !e->rhs->literal->overflow && e->rhs->literal->int_value < 64) {
+                std::uint32_t reach = static_cast<std::uint32_t>(e->rhs->literal->int_value) + 1;
                 std::uint32_t& r = indexed_[l];
                 if (reach > r) r = reach;
             } else {

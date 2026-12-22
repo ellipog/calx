@@ -452,7 +452,7 @@ private:
                     error(e->span, where + " is a `String`, so it takes a string literal");
                     return false;
                 }
-                for (const StringPart& part : e->literal.parts) out += part.text;
+                for (const StringPart& part : e->literal->parts) out += part.text;
                 return true;
             }
             case ArgKind::flag:
@@ -470,14 +470,14 @@ private:
                     error(e->span, where + " is " + (p.type[0] == 'i' ? "an " : "a ") + q(p.type) + ", so it takes an integer literal");
                     return false;
                 }
-                if (!lit->literal.suffix.empty() && lit->literal.suffix != p.type) {
-                    error(e->span, where + " is " + (p.type[0] == 'i' ? "an " : "a ") + q(p.type) + ", not " + q(lit->literal.suffix));
+                if (!lit->literal->suffix.empty() && lit->literal->suffix != p.type) {
+                    error(e->span, where + " is " + (p.type[0] == 'i' ? "an " : "a ") + q(p.type) + ", not " + q(lit->literal->suffix));
                     return false;
                 }
-                std::uint64_t v = lit->literal.int_value;
+                std::uint64_t v = lit->literal->int_value;
                 std::uint64_t max = t->is_signed ? (std::uint64_t{1} << (t->bits - 1)) - 1
                                                  : (t->bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << t->bits) - 1);
-                bool fits = !lit->literal.overflow && (negative ? t->is_signed && v <= max + 1 : v <= max);
+                bool fits = !lit->literal->overflow && (negative ? t->is_signed && v <= max + 1 : v <= max);
                 if (!fits) {
                     error(e->span, span_text(e->span) + " doesn't fit in " + (p.type[0] == 'i' ? "an " : "a ") + q(p.type));
                     return false;
