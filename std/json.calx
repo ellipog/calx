@@ -1164,11 +1164,104 @@ pub fn json_read_value(text: String, at: mut usize, depth: usize) -> Json? {
 }
 
 /// Whether a value nested `depth` deep is at `at`, which it moves past: a member no field reads.
+/// It takes what `parse` takes, and makes nothing.
 pub fn json_read_skip(text: String, at: mut usize, depth: usize) -> bool {
-    if let ok(_) = parse_value(text, mut at, depth) {
+    if at >= text.len() {
+        return false
+    }
+    let b = text.byte_at(at)
+    if b == 34 {
+        return skip_string(text, mut at)
+    }
+    if b == 123 or b == 91 {
+        if depth >= MAX_DEPTH {
+            return false
+        }
+        let close = if b == 123 { 125u8 } else { 93u8 }
+        at += 1
+        skip_space(text, mut at)
+        var more = not json_read_empty(text, mut at, close)
+        while more {
+            if b == 123 {
+                if at >= text.len() or text.byte_at(at) != 34 or not skip_string(text, mut at) {
+                    return false
+                }
+                skip_space(text, mut at)
+                if at >= text.len() or text.byte_at(at) != 58 {
+                    return false
+                }
+                at += 1
+                skip_space(text, mut at)
+            }
+            if not json_read_skip(text, mut at, depth + 1) {
+                return false
+            }
+            let next = json_read_more(text, mut at, close) else return false
+            more = next
+        }
         return true
     }
+    if b == 45 or (b >= 48 and b <= 57) {
+        return skip_number(text, mut at)
+    }
+    for w in ["true", "false", "null"] {
+        if word(text, at, w) {
+            at += w.len()
+            return true
+        }
+    }
     return false
+}
+
+// Whether a string starts at the quote at `at`, which it moves past, as `parse_string` reads it.
+fn skip_string(text: String, at: mut usize) -> bool {
+    var end = at + 1
+    while end < text.len() {
+        let b = text.byte_at(end)
+        if b == 34 {
+            at = end + 1
+            return true
+        }
+        if b == 92 {
+            // Escapes have rules of their own, so a string with one is read.
+            return json_read_str(text, mut at) != none
+        }
+        if b < 0x20 {
+            return false
+        }
+        end += 1
+    }
+    return false
+}
+
+// Whether a number is at `at`, which it moves past, by the grammar `parse_number` checks.
+fn skip_number(text: String, at: mut usize) -> bool {
+    if text.byte_at(at) == 45 {
+        at += 1
+    }
+    let digits = at
+    skip_digits(text, mut at)
+    if at == digits or (at - digits > 1 and text.byte_at(digits) == 48) {
+        return false
+    }
+    if at < text.len() and text.byte_at(at) == 46 {
+        at += 1
+        let frac = at
+        skip_digits(text, mut at)
+        if at == frac {
+            return false
+        }
+    }
+    if at < text.len() and (text.byte_at(at) == 101 or text.byte_at(at) == 69) {
+        at += 1
+        if at < text.len() and (text.byte_at(at) == 43 or text.byte_at(at) == 45) {
+            at += 1
+        }
+        let exp = at
+        skip_digits(text, mut at)
+        return at > exp
+    }
+    return true
 }
 
 // --- @json ---------------------------------------------------------------------------------------
@@ -1672,13 +1765,15 @@ impl Writer {
         }
         if n == "List" {
             let inner = try self.from_json(t.args[0], "x", #""{path}[{i}]""#)
+            // A `Json` is copied as it is, so nothing names its place.
+            let each = if t.args[0].text == "Json" { "x in items" } else { "(i, x) in items.enumerate()" }
             let name = self.fresh()
             self.add_helper(#"
                 fn #{name}(v: Json, path: String) -> #{t.text} ! JsonError {
                     if let Json.Array(items) = v {
                         var out = #{t.text}()
                         out.reserve(items.len())
-                        for (i, x) in items.enumerate() {
+                        for #{each} {
                             out.push(#{inner})
                         }
                         return out
