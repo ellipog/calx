@@ -19,12 +19,12 @@ Everything in the [reference](README.md#reference) and the [standard library](RE
 - Modules, libraries that a program opens while it runs, C-ABI static and shared libraries (`--staticlib`, `--cdylib`), standalone plugins (`--plugin` with `--safe-only` enforcement and `calx_plugin_info` metadata), and attributes that libraries write in Calx, which generate code while the program compiles.
 - Lists, deques, priority queues, maps and sets, the [Java-compatible](README.md#java-compatibility) hash tables, and slot maps, whose handles say when a value is gone instead of reading freed memory.
 - Standard library modules for input and output, files, the network, threads, time, math, hashing, compression and the terminal.
-- The `calx` command, with cached builds that redo only what changed, and the [VS Code extension](reference/editors.md).
+- The `calx` command, with cached builds that redo only what changed, a [language server](reference/editors.md#the-language-server) for errors, completion and go to definition in editors, and the [VS Code extension](reference/editors.md).
 - Windows and Linux on x64 and Arm64, and macOS on Apple Silicon, each with its own release, its own toolchain, and one command that installs it ([Install Calx](guide/install.md)). On Arm the runtime uses Arm's own instructions where it has fast paths for x86: SHA, AES, CRC32 and PMULL, and NEON for text search, compression and JPEG.
 - **WebAssembly (`--target wasm32`)**: freestanding `.wasm` modules built from the same source as native C-ABI plugins, with 32-bit `usize`, a linear-memory runtime for collections and pure standard library modules (`std.nbt`, `std.json`, `std.toml`, `std.math`, `std.java.math`, `std.hash`, `std.bytes`, `std.random`, `std.zlib`), `@import_module` for host imports, `@export_c` exports, compile-time rejection of OS-only modules, and optional host panic reporting before trapping ([targets](reference/command.md#targets)).
 - **Plugins that fail alone** ([std.plugin](std/plugin.md)): a plugin's call runs in a heap of its own, and a panic stops only that plugin and frees all its memory. In code built with `--fuel`, a call that runs too long is stopped the same way, and so is one into a plugin library `--plugin` built, once the program binds it.
 
 ## Later
 
-- **A language server**, so editors other than VS Code get errors, completion and go-to-definition, and `calx` commands for building and testing plugins.
+- **`calx` commands** for building and testing plugins.
 - **Quarry**, a package manager for Calx libraries, which are called stones.

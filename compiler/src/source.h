@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "common.h"
@@ -28,11 +29,20 @@ struct SourceFile {
     std::pair<std::uint32_t, std::uint32_t> position(std::uint32_t offset) const;
     // 0-based line and column in UTF-16 code units, as editors count them.
     std::pair<std::uint32_t, std::uint32_t> editor_position(std::uint32_t offset) const;
+    // The other way: the offset of a line and column an editor gives, or the nearest there is.
+    std::uint32_t offset_of(std::uint32_t line, std::uint32_t character) const;
     std::string_view line_text(std::uint32_t line) const;
 };
 
 class Sources {
 public:
+    // Reads a file: the text an editor has open for it, if `use_open` was given one, or the disk's.
+    bool read(const std::string& path, std::string& out) const;
+    // Unsaved text, by each file's path as `open_key` gives it, which outlives this (`calx lsp`).
+    void use_open(const std::unordered_map<std::string, std::string>* open) { open_ = open; }
+    // A path with `/`s and without `.` and `..`, and on Windows in lowercase, so one file has one key.
+    static std::string open_key(const std::string& path);
+
     // Reads a file. Returns its id, or 0 if it can't be read.
     std::uint32_t load(const std::string& path);
     std::uint32_t add(std::string path, std::string text);
@@ -52,6 +62,7 @@ private:
     std::vector<std::unique_ptr<SourceFile>> files_;
     std::vector<std::string> loaded_;
     bool generated_ = false;
+    const std::unordered_map<std::string, std::string>* open_ = nullptr;
 };
 
 enum class Severity { error, warning, note };
@@ -84,6 +95,9 @@ public:
     std::string format(const Diagnostic& d, bool color) const;
     // The same, for editors: one JSON object per line (docs/reference/command.md).
     void print_json(std::FILE* out) const;
+    // The place and the message an editor is given for a diagnostic, and a span it can underline.
+    Span written_at(const Diagnostic& d, std::string& message) const;
+    Span visible(Span span) const;
 
 private:
     std::vector<const Diagnostic*> sorted() const;

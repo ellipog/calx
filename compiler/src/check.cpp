@@ -3300,6 +3300,10 @@ private:
             error(t->span, "a bound must be an interface");
             return nullptr;
         }
+        if (at_cursor(t->path.parts[0])) {
+            complete_interface();
+            return nullptr;
+        }
         Item* it = find_item(t->path.parts[0]);
         if (!it || it->kind != ItemKind::interface) {
             if (!it && (module_item_error(t->span, t->path.parts[0]) ||
@@ -5244,6 +5248,11 @@ private:
                     return T.error;
                 }
                 Name n = t->path.parts[0];
+                if (at_cursor(n)) {
+                    complete_name(true);
+                    return T.error;
+                }
+                if (complete_module_item(n)) return T.error;
                 if (n == n_Arena_ && !env_type(n)) {
                     if (!t->args.empty()) {
                         error(t->span, "`Arena` doesn't take generic arguments; the lists made from it do: `ArenaList<i32>`");
@@ -7496,6 +7505,197 @@ private:
         }
     }
 
+    // --- what could be written at an editor's cursor ---------------------------------------
+
+    // Whether `n` is the marker the language server puts at the cursor. An instance of a generic
+    // function has a copy of it, and the definition has answered already.
+    bool at_cursor(Name n) const {
+        const Completion* c = S_.check_opt.completion;
+        return c && n == c->marker && !instance_mode_;
+    }
+
+    bool cursor_in_callee(const Expr* callee) const {
+        if (callee->kind == ExprKind::name && callee->path.parts.size() == 1) {
+            if (at_cursor(callee->path.parts[0])) return true;
+            auto qn = qualified_.find(callee->path.parts[0]);
+            return qn != qualified_.end() && at_cursor(qn->second.member);
+        }
+        return (callee->kind == ExprKind::field || callee->kind == ExprKind::optional_field) && at_cursor(callee->member);
+    }
+
+    // Whether `n` is the marker after a module's name, `fs.x`: gives what the module has.
+    bool complete_module_item(Name n) {
+        Completion* c = S_.check_opt.completion;
+        if (!c || instance_mode_) return false;
+        auto qn = qualified_.find(n);
+        if (qn == qualified_.end() || qn->second.member != c->marker) return false;
+        auto a = scope_->modules.find(qn->second.alias);
+        if (a == scope_->modules.end()) return false;
+        c->place = Completion::Place::name;
+        for (const auto& [name, it] : scopes_.at(a->second.module)->items) {
+            if (it->is_pub) c->found.push_back(item_candidate(name, it));
+        }
+        return true;
+    }
+
+    Candidate item_candidate(Name n, const Item* it) const {
+        using Kind = Candidate::Kind;
+        Kind k = it->kind == ItemKind::struct_      ? Kind::struct_
+                 : it->kind == ItemKind::enum_      ? Kind::enum_
+                 : it->kind == ItemKind::interface  ? Kind::interface
+                 : it->kind == ItemKind::const_     ? Kind::constant
+                 : it->kind == ItemKind::type_alias ? Kind::alias
+                                                    : Kind::function;
+        return Candidate{k, std::string(text(n)), {}, it, it->doc};
+    }
+
+    // Everything a name alone can mean here: with `types`, only what a type can start with.
+    void complete_name(bool types) {
+        Completion& c = *S_.check_opt.completion;
+        c.place = types ? Completion::Place::type : Completion::Place::value;
+        using Kind = Candidate::Kind;
+        auto written = [](std::string_view n) { return !n.empty() && (std::isalpha(static_cast<unsigned char>(n[0])) || n[0] == '_'); };
+        for (std::size_t i = types ? 0 : visible_.size(); i-- > 0;) {
+            const Local* l = visible_[i];
+            if (!written(text(l->name)) || at_cursor(l->name)) continue;
+            c.found.push_back({l->is_param ? Kind::parameter : Kind::local, std::string(text(l->name)),
+                               l->type ? std::string(l->type->name) : std::string(), nullptr, {}});
+        }
+        for (const auto& [n, t] : env_) c.found.push_back({Kind::type_parameter, std::string(text(n)), {}, nullptr, {}});
+        for (const auto& [n, it] : scope_->items) c.found.push_back(item_candidate(n, it));
+        for (const auto& [n, imp] : scope_->imports) {
+            // `fs.read` is there too, once it's written somewhere.
+            if (!imp.generated && !qualified_.count(n)) c.found.push_back(item_candidate(n, imp.item));
+        }
+        for (const auto& [n, imp] : scope_->modules) {
+            if (!imp.generated) c.found.push_back({Kind::module, std::string(text(n)), module_name(imp.module), nullptr, imp.module->doc});
+        }
+        // `Error`, `Hasher` and `Ordering`, unless the module has its own.
+        if (!core_scope_) return;
+        for (const auto& [n, it] : core_scope_->items) {
+            if (it->kind != ItemKind::fn && find_item(n) == it) c.found.push_back(item_candidate(n, it));
+        }
+    }
+
+    // Where only an interface can go, `T: x` or `impl x for T`.
+    void complete_interface() {
+        Completion& c = *S_.check_opt.completion;
+        c.place = Completion::Place::bound;
+        auto add = [&](Name n, const Item* it) {
+            if (it && it->kind == ItemKind::interface) c.found.push_back(item_candidate(n, it));
+        };
+        for (const auto& [n, it] : scope_->items) add(n, it);
+        for (const auto& [n, imp] : scope_->imports) {
+            if (!imp.generated && !qualified_.count(n)) add(n, imp.item);
+        }
+        if (!core_scope_) return;
+        for (const auto& [n, it] : core_scope_->items) {
+            if (find_item(n) == it) add(n, it);
+        }
+    }
+
+    // `Display` and the other interfaces the language itself calls have functions no code names.
+    bool callable_by_name(const Item* iface) const { return prop_of(iface) < 0 && operator_of(iface) < 0 && !indexing(iface); }
+
+    // What `v.x` can be on a value of type `t`, or `T.x` on the type itself: its fields, variants
+    // and what its impls have. The methods built into the compiler aren't here.
+    void complete_member(Type* t, bool on_type) {
+        Completion& c = *S_.check_opt.completion;
+        c.place = on_type ? Completion::Place::name : Completion::Place::member;
+        (on_type ? c.named : c.on) = t;
+        using Kind = Candidate::Kind;
+        std::unordered_set<Name> seen;
+        auto add = [&](Item* m, const Subst& s, bool shown) {
+            if (!shown || (m->kind != ItemKind::fn && m->kind != ItemKind::const_)) return;
+            if (m->kind == ItemKind::fn ? m->is_method == on_type : !on_type) return;
+            if (!seen.insert(m->name).second) return;
+            bool fn = m->kind == ItemKind::fn;
+            std::string detail = fn && m->result_type ? signature_text(m, s) : std::string();
+            c.found.push_back({!fn ? Kind::constant : on_type ? Kind::function : Kind::method, std::string(text(m->name)),
+                               std::move(detail), m, m->doc});
+        };
+        if (t->kind == TypeKind::struct_ && !on_type) {
+            ensure_filled(t);
+            for (const FieldDecl& f : t->item->fields) {
+                if (!field_visible(t->item, f)) continue;
+                c.found.push_back({Kind::field, std::string(text(f.name)), f.resolved ? std::string(f.resolved->name) : std::string(),
+                                   nullptr, f.doc});
+            }
+        }
+        if (t->kind == TypeKind::tuple && !on_type) {
+            for (std::size_t i = 0; i < t->elems.size(); i++) {
+                c.found.push_back({Kind::field, std::to_string(i), std::string(t->elems[i]->name), nullptr, {}});
+            }
+        }
+        if (t->boxed && !on_type) c.found.push_back({Kind::field, "value", std::string(t->elem->name), nullptr, {}});
+        if (t->kind == TypeKind::enum_ && on_type) complete_variants(t);
+        if (t->kind == TypeKind::param) {
+            for (Item* b : t->bounds) {
+                if (!callable_by_name(b)) continue;
+                for (Item* m : b->members) add(m, iface_subst(b, t), true);
+            }
+            return;
+        }
+        // Its own functions come before its interfaces', as a call finds them.
+        auto found = impls_by_head_.find(head(t));
+        if (found == impls_by_head_.end()) return;
+        for (bool own : {true, false}) {
+            for (ImplInfo* info : found->second) {
+                if (own != !info->iface) continue;
+                if (info->iface && (!visible(iface_root(info->iface)) || !callable_by_name(info->iface))) continue;
+                Subst s;
+                if (!is_identity(t) && !(info->impl->type_params.empty() && info->self == t) &&
+                    (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s))) {
+                    continue;
+                }
+                for (Item* m : info->impl->members) add(m, s, info->iface || visible(m));
+                if (!info->iface) continue;
+                for (Item* m : info->iface->members) {
+                    if (m->kind == ItemKind::fn && m->body) add(m, iface_subst(subst_iface(info->iface, s), t), true);
+                }
+            }
+        }
+    }
+
+    // The variants of the enum `t`, as `Circle`, or as `Shape.Circle` where a pattern goes.
+    void complete_variants(Type* t) {
+        Completion& c = *S_.check_opt.completion;
+        for (const VariantDecl& v : t->item->variants) {
+            std::string data;
+            for (Type* x : v.types) data += (data.empty() ? "" : ", ") + std::string(x->name);
+            c.found.push_back({Candidate::Kind::variant, std::string(text(v.name)), data.empty() ? data : "(" + data + ")", t->item, v.doc});
+        }
+    }
+
+    // What a pattern for a value of type `t` can start with.
+    void complete_pattern(Type* t) {
+        Completion& c = *S_.check_opt.completion;
+        c.place = Completion::Place::name;
+        if (t->kind == TypeKind::enum_) complete_variants(t);
+        // A call that can fail gives an enum no one wrote, of `ok` and `err`.
+        if ((t->kind == TypeKind::enum_ || t->kind == TypeKind::struct_) && t->item && !t->is_result) {
+            const Item* it = t->generic ? t->generic : t->item;
+            c.found.push_back(item_candidate(it->name, it));
+        }
+        if (t->kind == TypeKind::optional) {
+            c.found.push_back({Candidate::Kind::variant, "some", "(" + std::string(t->elem->name) + ")", nullptr, {}});
+            c.found.push_back({Candidate::Kind::variant, "none", {}, nullptr, {}});
+        }
+    }
+
+    // The fields of a struct literal that it doesn't give yet.
+    void complete_literal(const Expr* e, Type* t) {
+        Completion& c = *S_.check_opt.completion;
+        c.place = Completion::Place::name;
+        for (const FieldDecl& f : t->item->fields) {
+            bool given = !field_visible(t->item, f);
+            for (const FieldInit& i : e->fields) given = given || i.name == f.name;
+            if (given) continue;
+            c.found.push_back({Candidate::Kind::field, std::string(text(f.name)),
+                               f.resolved ? std::string(f.resolved->name) : std::string(), nullptr, f.doc});
+        }
+    }
+
     // --- expressions -----------------------------------------------------------------------
 
     // Checks `e`, which should have type `expected` if that isn't null, and returns its type.
@@ -8562,6 +8762,11 @@ private:
 
     Type* name_value(Expr* e, Type* expected) {
         Name n = e->kind == ExprKind::self ? n_self_ : e->path.parts[0];
+        if (at_cursor(n)) {
+            complete_name(false);
+            return T.error;
+        }
+        if (complete_module_item(n)) return T.error;
         if (n == n_underscore_) {
             error(e->span, "`_` can only be assigned to, to discard a value: `_ = ...`");
             return T.error;
@@ -9269,13 +9474,30 @@ private:
         }
         // `i32.MAX` and other names inside a type.
         if (e->lhs->kind == ExprKind::name) {
-            Resolved r = resolve_name(e->lhs->path.parts[0]);
+            Name lhs = e->lhs->path.parts[0];
+            if (at_cursor(e->member) && (lhs == n_Thread_ || lhs == n_Library_) && !find_local(lhs) && !env_type(lhs)) {
+                complete_member(lhs == n_Thread_ ? T.thread : T.library, true);
+                return T.error;
+            }
+            Resolved r = resolve_name(lhs);
             if (names_a_type(r)) {
                 Type* t = type_of_name(e->lhs, r);
                 if (is_bad(t)) return T.error;
                 e->lhs->ref = Ref::type;
                 e->lhs->named_type = t;
+                if (at_cursor(e->member)) {
+                    complete_member(t, true);
+                    return T.error;
+                }
                 return associated(e, t, expected);
+            }
+            if (at_cursor(e->member) && r.kind == NameKind::item && r.item->kind == ItemKind::interface) {
+                Completion& c = *S_.check_opt.completion;
+                c.place = Completion::Place::name;
+                for (Item* m : r.item->members) {
+                    if (m->kind == ItemKind::fn) c.found.push_back(item_candidate(m->name, m));
+                }
+                return T.error;
             }
         }
         place_lhs_ = e->lhs;
@@ -9285,6 +9507,10 @@ private:
 
     Type* field_type(Expr* e, Type* base) {
         if (is_bad(base)) return T.error;
+        if (at_cursor(e->member)) {
+            complete_member(base, false);
+            return T.error;
+        }
         if (e->is_tuple_index) {
             if (base->kind != TypeKind::tuple) {
                 error(e->span, name_of(base) + " has no numbered fields");
@@ -9795,6 +10021,10 @@ private:
         std::vector<bool> given(s->fields.size(), false);
         std::vector<Expr*> order;  // the values in the order they're written, which is the order they run
         for (FieldInit& f : e->fields) {
+            if (at_cursor(f.name)) {
+                complete_literal(e, t);
+                return T.error;
+            }
             std::uint32_t index = UINT32_MAX;
             for (std::uint32_t i = 0; i < s->fields.size(); i++) {
                 if (s->fields[i].name == f.name) index = i;
@@ -10210,6 +10440,10 @@ private:
         switch (p->kind) {
             case PatternKind::wildcard: return true;
             case PatternKind::binding: {
+                if (at_cursor(p->name)) {
+                    complete_pattern(t);
+                    return false;
+                }
                 if (t->kind == TypeKind::enum_) {
                     std::uint32_t i = find_variant(t, p->name);
                     if (i != UINT32_MAX) {
@@ -10368,6 +10602,10 @@ private:
     // The variant a pattern's path names: `Circle` or `Shape.Circle`, for the enum `t`.
     std::uint32_t variant_of_path(const Path& path, Type* t, Span span) {
         Name v;
+        if (at_cursor(path.parts[0])) {
+            complete_pattern(t);
+            return UINT32_MAX;
+        }
         if (path.parts.size() == 2) {
             Resolved r = resolve_name(path.parts[0]);
             if (r.kind == NameKind::none && module_item_error(span, path.parts[0])) return UINT32_MAX;
@@ -10376,6 +10614,11 @@ private:
                 return UINT32_MAX;
             }
             v = path.parts[1];
+            if (at_cursor(v)) {
+                S_.check_opt.completion->place = Completion::Place::name;
+                complete_variants(t);
+                return UINT32_MAX;
+            }
         } else if (path.parts.size() == 1) {
             v = path.parts[0];
         } else {
@@ -10435,6 +10678,7 @@ private:
             what = variant_text(t, i);
         } else if (t->kind == TypeKind::struct_) {
             Resolved r;
+            if (at_cursor(p->path.parts[0])) complete_pattern(t);
             if (p->path.parts.size() == 1) r = resolve_name(p->path.parts[0]);
             if (r.kind != NameKind::type || !names_type(r.type, t)) {
                 error(p->span, q(path_text(p->path)) + " isn't " + name_of(t) + ", the type being matched");
@@ -11298,6 +11542,12 @@ private:
             args.push_back(a);
             e->args = ctx_.arena.copy(args);
             e->trailing = nullptr;
+        }
+        // `v.x(1)` with the cursor at `x`: what could be there is what could be without the call.
+        if (S_.check_opt.completion && cursor_in_callee(callee)) {
+            check(callee, nullptr);
+            check_args(e);
+            return T.error;
         }
         // `(s.f)(x)`: what's in parentheses is a value, so this calls a function value (D122).
         if (callee->parens) {
@@ -13214,6 +13464,11 @@ private:
         callee->lhs->ref = Ref::type;
         callee->lhs->named_type = T.thread;
         std::string_view m = text(callee->member);
+        if (at_cursor(callee->member)) {
+            complete_member(T.thread, true);
+            check_args(e);
+            return T.error;
+        }
         if (m != "spawn") {
             error(callee->span, "`Thread` has no function " + q(m) + "; start a thread with `Thread.spawn(task)`");
             check_args(e);
@@ -13341,6 +13596,11 @@ private:
         callee->lhs->ref = Ref::type;
         callee->lhs->named_type = T.library;
         std::string_view m = text(callee->member);
+        if (at_cursor(callee->member)) {
+            complete_member(T.library, true);
+            check_args(e);
+            return T.error;
+        }
         if (m != "open") {
             error(callee->span, "`Library` has no function " + q(m) + "; open a library with `Library.open(path)`");
             check_args(e);
@@ -15814,7 +16074,8 @@ private:
     void collect_c_exports() {
         for (Module* m : prog_.modules) {
             for (Item* f : m->items) {
-                if (f->kind != ItemKind::fn || !f->export_c) continue;
+                // One without a body has an error already, and no types.
+                if (f->kind != ItemKind::fn || !f->export_c || !f->body) continue;
                 const char* what = "an `@export_c` function";
                 if (!f->type_params.empty()) {
                     error(f->name_span, std::string(what) + " can't be generic: C calls it by a name, which has one type");

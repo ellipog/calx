@@ -381,6 +381,7 @@ const Command kCommands[] = {
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
     {"fmt", "format files in the one Calx format"},
+    {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
     {"update", "install the newest release"},
     {"doctor", "check that Calx can build and run programs"},

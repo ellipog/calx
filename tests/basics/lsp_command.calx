@@ -1,0 +1,374 @@
+// `calx lsp` is a language server (P9.2): an editor sends it the files it has open, as JSON
+// messages on standard input, and it answers with their errors, what a name is and where it's
+// defined, what could be written next, and the edits that rename or mend something. Each part
+// here is one run of it, with every message written at once and the answers read at the end.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.process.{Command}
+import std.url.{encode}
+
+fn uri(path: String) -> String {
+    let clean = path.replace("\\", "/")
+    let root = if clean.starts_with("/") { "" } else { "/" }
+    return "file://{root}{encode(clean, "/:")}"
+}
+
+// Messages to a server, and how many of them ask something.
+struct Session {
+    sent: String
+    asked: i64
+    dir: String
+}
+
+impl Session {
+    fn new(dir: String) -> Session {
+        var s = Session { sent: "", asked: 0, dir: dir.copy() }
+        s.send(#""id":0,"method":"initialize","params":{"rootUri":"#{uri(dir)}","capabilities":{"textDocument":{"completion":{"completionItem":{"snippetSupport":true}}}}}"#)
+        s.send(#""method":"initialized","params":{}"#)
+        return s
+    }
+
+    fn send(mut self, message: String) {
+        let body = #"{"jsonrpc":"2.0",#{message}}"#
+        self.sent.push_str("Content-Length: {body.len()}\r\n\r\n{body}")
+    }
+
+    fn open(mut self, file: String, text: String) {
+        let at = uri("{self.dir}/{file}")
+        self.send(#""method":"textDocument/didOpen","params":{"textDocument":{"uri":"#{at}","languageId":"calx","version":1,"text":#{Json.Str(text.copy())}}}"#)
+    }
+
+    // Asks `method` of `file`, whose text is `text`, just past the first `after` in it.
+    fn ask(mut self, method: String, file: String, text: String, after: String, more: String = "") {
+        self.asked += 1
+        let end = (text.find(after) ?? 0) + after.len()
+        var line = 0
+        var column = 0usize
+        var i = 0usize
+        while i < end {
+            if text.byte_at(i) == b'\n' {
+                line += 1
+                column = 0
+            } else {
+                column += 1
+            }
+            i += 1
+        }
+        let at = uri("{self.dir}/{file}")
+        let here = #"{"line":#{line},"character":#{column}}"#
+        let id = self.asked
+        self.send(#""id":#{id},"method":"textDocument/#{method}","params":{"textDocument":{"uri":"#{at}"},"position":#{here},"range":{"start":#{here},"end":#{here}}#{more}}"#)
+    }
+
+    // Runs the server on what was sent, and gives its answers in order, then what it said unasked.
+    fn run(mut self) -> List<Json> {
+        self.send(#""id":-1,"method":"shutdown""#)
+        self.send(#""method":"exit""#)
+        let out = Command.new(variable("CALX") ?? String("calx")).arg("lsp").input_text(self.sent.copy()).output()!
+        if not out.status.success() or not out.error_text().is_empty() {
+            println("the server ended with {out.status}: {out.error_text()}")
+        }
+        var answers: List<Json> = []
+        var told: List<Json> = []
+        for part in out.text().split("Content-Length: ") {
+            if let (_, body) = part.split_once("\r\n\r\n") {
+                let m = parse(body)!
+                if m.get("id") == none {
+                    told.push(m)
+                } else {
+                    answers.push(m)
+                }
+            }
+        }
+        answers.extend(told)
+        return answers
+    }
+}
+
+fn get(v: Json, path: String) -> Json {
+    return v.pointer(path) ?? Json.Null
+}
+
+fn text_at(v: Json, path: String) -> String {
+    return get(v, path).as_str() ?? String("none")
+}
+
+fn place(v: Json) -> String {
+    return "{(get(v, "/line").as_i64() ?? -2) + 1}:{(get(v, "/character").as_i64() ?? -2) + 1}"
+}
+
+// A range as `line:column-line:column`, from 1 as messages count them.
+fn span(v: Json) -> String {
+    return "{place(get(v, "/start"))}-{place(get(v, "/end"))}"
+}
+
+fn file_of(address: String) -> String {
+    let at = address.find_last("/") ?? 0
+    return address[at + 1..].copy()
+}
+
+fn elements(v: Json) -> List<Json> {
+    match v {
+        Array(xs) => return xs.copy(),
+        _ => return [],
+    }
+}
+
+// The edits of a rename or a fix, file by file.
+fn edits(changes: Json) -> String {
+    var out: List<String> = []
+    for file in changes.keys() {
+        for e in elements(changes.get(file) ?? Json.Null) {
+            out.push("{file_of(file)} {span(get(e, "/range"))} {Json.Str(text_at(e, "/newText"))}")
+        }
+    }
+    out.sort()
+    return out.join("; ")
+}
+
+const SHAPES: str = #"
+    /// A place on the plane.
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    pub enum Shape {
+        /// A circle, by its middle.
+        Circle(Point, i32),
+        Nothing,
+    }
+
+    impl Shape {
+        /// How far it is across.
+        pub fn width(self) -> i32 {
+            return match self {
+                Circle(_, r) => r * 2,
+                Nothing => 0,
+            }
+        }
+    }
+    "#
+
+const MAIN: str = #"
+    import shapes.{Point, Shape}
+
+    fn main() {
+        let middle = Point { x: 1, y: 2 }
+        let circle = Shape.Circle(middle, 4)
+        let wide = circle.width()
+        let double = |n: i32| n * 2
+        println("{double(wide)} {middle.x}")
+    }
+    "#
+
+fn names(dir: String) {
+    var s = Session.new(dir)
+    s.open("main.calx", MAIN)
+    for after in ["Shape.Cir", "circle.wid", "let wide", #""{dou"#, "prin", "x: 1", "import sha"] {
+        s.ask("hover", "main.calx", MAIN, after)
+        s.ask("definition", "main.calx", MAIN, after)
+    }
+    let answers = s.run()
+    println(text_at(answers[0], "/result/serverInfo/name"))
+    var i = 1usize
+    while i + 1 < answers.len() and answers[i].get("result") != none and i <= 14 {
+        let hover = text_at(answers[i], "/result/contents/value").replace("\n", " / ")
+        let at = get(answers[i + 1], "/result")
+        println("{hover} => {if at.is_null() { String("built in") } else { "{file_of(text_at(at, "/uri"))} {span(get(at, "/range"))}" }}")
+        i += 2
+    }
+    for m in answers[15..] {
+        if text_at(m, "/method") == "textDocument/publishDiagnostics" {
+            println("{file_of(text_at(m, "/params/uri"))}: {get(m, "/params/diagnostics").len()} errors")
+        }
+    }
+}
+
+// The names offered after `after`, the first few in the order an editor shows them, of a program
+// with `line` in it.
+fn offered(s: mut Session, i: usize, line: String, after: String) {
+    let text = MAIN.replace("    println(", "    {line}\n    println(")
+    s.open("c{i}.calx", text)
+    s.ask("completion", "c{i}.calx", text, after)
+}
+
+fn is_word(b: u8) -> bool {
+    return b == b'_' or (b >= b'0' and b <= b'9') or (b >= b'A' and b <= b'Z') or (b >= b'a' and b <= b'z')
+}
+
+fn completion(dir: String) {
+    var s = Session.new(dir)
+    let asked = [
+        ("middle.", "    middle."),                       // a value's fields and methods
+        ("circle.wi", "    circle.wi"),
+        ("let s = Shape.", "= Shape."),                   // a type's variants
+        ("let s: Sha", "let s: Sha"),                     // a type
+        ("wid", "    wid"),                               // a value, a function or a keyword
+        ("for p in [middle].", "[middle]."),              // a loop with no block yet
+        (#"println("{middle."#, #"println("{middle."#),     // inside a string's braces
+        (#"println("middle."#, #"println("middle."#),       // and in the string itself
+        (#"let p = Point { x: 1, "#, #"Point { x: 1, "#),     // what's left of a literal
+        ("let q: List<Poi", "List<Poi"),                  // a type's arguments, not closed yet
+    ]
+    for (i, (line, after)) in asked.enumerate() {
+        offered(mut s, i, line, after)
+    }
+    let answers = s.run()
+    for (i, (line, after)) in asked.enumerate() {
+        // The word being typed, which an editor picks the names by.
+        var start = after.len()
+        while start > 0 and is_word(after.byte_at(start - 1)) {
+            start -= 1
+        }
+        let word = after[start..]
+        var found = elements(get(answers[i + 1], "/result")).map(|c| (text_at(c, "/sortText"), text_at(c, "/label")))
+        found.sort()
+        var first: List<String> = []
+        for (_, label) in found {
+            if first.len() < 5 and label.starts_with(word) { first.push(label.copy()) }
+        }
+        println("{line} -> {first}")
+    }
+}
+
+// What's renamed goes with the name wherever it is, and a name that would mean something else
+// after is refused.
+fn renaming(dir: String) {
+    var s = Session.new(dir)
+    s.open("main.calx", MAIN)
+    s.ask("rename", "main.calx", MAIN, "let circle", #","newName":"round""#)
+    s.ask("rename", "main.calx", MAIN, "Shape.Circle", #","newName":"Round""#)
+    s.ask("rename", "main.calx", MAIN, "let wide", #","newName":"double""#)
+    s.ask("rename", "main.calx", MAIN, "let wide", #","newName":"let""#)
+    s.ask("prepareRename", "main.calx", MAIN, "prin")
+    s.ask("references", "main.calx", MAIN, #"{ x"#, #","context":{"includeDeclaration":true}"#)
+    let answers = s.run()
+    for m in answers[1..5] {
+        let e = get(m, "/error/message")
+        println(if e.is_null() { edits(get(m, "/result/changes")) } else { e.as_str() ?? String("?") })
+    }
+    println(text_at(answers[5], "/error/message"))
+    println("{elements(get(answers[6], "/result")).map(|l| "{file_of(text_at(l, "/uri"))} {span(get(l, "/range"))}")}")
+}
+
+const BROKEN: str = #"
+    import std.fs.{read_text, write_text}
+
+    fn main() {
+        var n = 1
+        println("{n} {exists("a")}")
+        _ = read_text("a")
+        n.
+    }
+    "#
+
+// Errors as `calx check` gives them, and what mends them.
+fn fixes(dir: String) {
+    var s = Session.new(dir)
+    let whole = BROKEN.replace("    n.\n", "")
+    s.open("broken.calx", BROKEN)
+    s.ask("hover", "broken.calx", BROKEN, "var n")
+    s.open("whole.calx", whole)
+    s.ask("codeAction", "whole.calx", whole, "var n")
+    s.ask("codeAction", "whole.calx", whole, "exis")
+    s.ask("codeAction", "whole.calx", whole, ", wri")
+    s.ask("signatureHelp", "whole.calx", whole, "read_text(")
+    let answers = s.run()
+    println(text_at(answers[1], "/result/contents/value").replace("\n", " / "))
+    for m in answers[2..5] {
+        for a in elements(get(m, "/result")) {
+            println("{text_at(a, "/title")}: {edits(get(a, "/edit/changes"))}")
+        }
+    }
+    println("{text_at(answers[5], "/result/signatures/0/label")} {get(answers[5], "/result/activeParameter")}")
+    for m in answers[7..] {
+        println("{file_of(text_at(m, "/params/uri"))}:")
+        for d in elements(get(m, "/params/diagnostics")) {
+            println("  {span(get(d, "/range"))} {text_at(d, "/message")}")
+        }
+    }
+}
+
+const TYPED: str = #"
+    fn main() {
+        println("é😀 {1 + 1}")
+    }
+    "#
+
+// Changes are to the text as it was after the one before, and columns count UTF-16 units.
+fn typing(dir: String) {
+    var s = Session.new(dir)
+    s.open("t.calx", TYPED)
+    let file = uri("{dir}/t.calx")
+    let change = |line: i32, from: i32, to: i32, text: String| #"{"range":{"start":{"line":#{line},"character":#{from}},"end":{"line":#{line},"character":#{to}}},"text":#{Json.Str(text.copy())}}"#
+    let both = "{change(1, 18, 23, "wide")},{change(1, 0, 0, "    let wide = 2\n")}"
+    s.send(#""method":"textDocument/didChange","params":{"textDocument":{"uri":"#{file}","version":2},"contentChanges":[#{both}]}"#)
+    s.send(#""id":1,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"#{file}"},"position":{"line":1,"character":9}}"#)
+    s.send(#""id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"#{file}"}}"#)
+    s.send(#""id":3,"method":"textDocument/teleport","params":{"textDocument":{"uri":"#{file}"}}"#)
+    let answers = s.run()
+    println("{elements(get(answers[1], "/result")).map(|h| span(get(h, "/range")))} {get(answers[2], "/result")}")
+    println(text_at(answers[3], "/error/message"))
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/shapes.calx", SHAPES)!
+    write_text("{dir}/main.calx", MAIN)!
+    names(dir)
+    // out: calx
+    // out: ```calx / Shape.Circle(Point, i32) / ``` /  / `Shape` /  / A circle, by its middle. => shapes.calx 9:5-9:11
+    // out: ```calx / pub fn width(self) -> i32 / ``` /  / `shapes` /  / How far it is across. => shapes.calx 15:12-15:17
+    // out: ```calx / let wide: i32 / ``` => main.calx 6:9-6:13
+    // out: ```calx / let double: fn(i32) -> i32 / ``` => main.calx 7:9-7:15
+    // out: ```calx / fn println(text: str) / ``` /  / Prints a line: `println("{name} is {age}")`. => built in
+    // out: none => built in
+    // out: ```calx / module shapes / ``` => shapes.calx 1:1-1:1
+    // out: main.calx: 0 errors
+    println("--")
+    completion(dir)
+    // out: --
+    // out: middle. -> [x, y, copy]
+    // out: circle.wi -> [width]
+    // out: let s = Shape. -> [Circle, Nothing]
+    // out: let s: Sha -> [Shape, Shared]
+    // out: wid -> [wide]
+    // out: for p in [middle]. -> [all, any, as_mut_ptr, as_ptr, contains]
+    // out: println("{middle. -> [x, y, copy]
+    // out: println("middle. -> []
+    // out: let p = Point { x: 1,  -> [y]
+    // out: let q: List<Poi -> [Point]
+    println("--")
+    renaming(dir)
+    // out: --
+    // out: main.calx 5:9-5:15 "round"; main.calx 6:16-6:22 "round"
+    // out: main.calx 5:24-5:30 "Round"; shapes.calx 17:13-17:19 "Round"; shapes.calx 9:5-9:11 "Round"
+    // out: `double` would clash with another name here.
+    // out: `let` isn't a name Calx allows.
+    // out: `println` can't be renamed: it's built into Calx.
+    // out: [main.calx 4:26-4:27, main.calx 8:37-8:38, shapes.calx 3:9-3:10]
+    println("--")
+    fixes(dir)
+    // out: --
+    // out: ```calx / var n: i32 / ```
+    // out: Declare `n` with `let`: whole.calx 4:5-4:8 "let"
+    // out: Import `exists` from std.fs: whole.calx 1:37-1:37 ", exists"
+    // out: Take out the import of `write_text`: whole.calx 1:25-1:37 ""
+    // out: pub fn read_text(path: String) -> String? ! FsError 0
+    // out: broken.calx:
+    // out:   7:7-8:1 expected identifier after `.`, found end of line
+    // out: whole.calx:
+    // out:   1:27-1:37 `write_text` is imported but never used
+    // out:   4:9-4:10 `n` is declared with `var` but never changed; declare it with `let`
+    // out:   5:19-5:25 unknown function `exists`
+    // out:   6:9-6:23 `read_text` can fail, so handle its error here: pass it up with `try`, match `ok` and `err` with `match`, or unwrap it with `!`
+    println("--")
+    typing(dir)
+    // out: --
+    // out: [2:9-2:13, 3:19-3:23] [{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":1}},"newText":"}\n"}]
+    // out: `textDocument/teleport` isn't something this server does
+    remove_dir_all(dir)!
+}

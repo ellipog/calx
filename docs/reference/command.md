@@ -25,6 +25,7 @@ calx test tool.calx           # run its @test functions, each in a process of it
 calx eval "1 << 20"           # run code given on the command line, and print its value
 calx fmt                       # format the .calx files here, in Calx's one format
 calx serve                     # serve this folder's files at http://127.0.0.1:8000/
+calx lsp                       # answer an editor: errors, completion and the rest
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
 calx version                   # print the version, the commit and the date
@@ -632,4 +633,4 @@ calx check --json --stdin src/main.calx < unsaved-text
 | `message` | The message, as the text form prints it |
 | `notes` | Related places, each with its own `file`, `range` and `message` |
 
-The status is 1 when there are errors, as without `--json`. The test suite checks that every error test reports the same errors at the same places in both forms. [Editor support](editors.md) uses this format.
+The status is 1 when there are errors, as without `--json`. The test suite checks that every error test reports the same errors at the same places in both forms. An editor that speaks the Language Server Protocol gets more from [`calx lsp`](editors.md#the-language-server), which stays running and answers over its standard input and output.

@@ -6,6 +6,18 @@
 
 Copy this folder into Sublime's `Packages` folder (**Preferences > Browse Packages...**) as `Calx`.
 
+### The language server
+
+With the [LSP](https://packagecontrol.io/packages/LSP) package installed, add `calx` to `LSP.sublime-settings` (**Preferences > Package Settings > LSP > Settings**) for errors as you type, completion, go to definition and [the rest](../../docs/reference/editors.md#the-language-server):
+
+```json
+{
+  "clients": {
+    "calx": { "enabled": true, "command": ["calx", "lsp"], "selector": "source.calx" }
+  }
+}
+```
+
 ## bat
 
 ```sh

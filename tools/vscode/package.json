@@ -1,7 +1,7 @@
 {
   "name": "calx",
   "displayName": "Calx",
-  "description": "Syntax highlighting, compiler errors as you type, formatting, and running files, for the Calx language.",
+  "description": "Completion, errors as you type, go to definition, rename, highlighting, formatting, and running files, for the Calx language.",
   "version": "0.1.0",
   "publisher": "aaen-studios",
   "license": "MIT",
@@ -53,6 +53,11 @@
         "title": "Run File",
         "category": "Calx",
         "icon": "$(play)"
+      },
+      {
+        "command": "calx.restartServer",
+        "title": "Restart Language Server",
+        "category": "Calx"
       }
     ],
     "menus": {
@@ -78,6 +83,11 @@
           "default": "",
           "scope": "machine-overridable",
           "markdownDescription": "The `calx` compiler. When empty, it's `build/compiler/<platform>/calx` in a checkout of the calx repo that holds the file or sits next to it, then the one under `$CALX_HOME`, then `calx` on `PATH`."
+        },
+        "calx.languageServer": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Use the compiler's language server, `calx lsp`, for completion, hovers, go to definition and the rest. When off, or with a compiler from before it, files are only checked and formatted."
         },
         "calx.checkOnType": {
           "type": "boolean",

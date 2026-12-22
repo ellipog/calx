@@ -26,6 +26,7 @@
 #include "expand.h"
 #include "format.h"
 #include "incr.h"
+#include "lsp.h"
 #include "manage.h"
 #include "modules.h"
 #include "parser.h"
@@ -104,6 +105,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"eval", "CODE", "run code and print its last value: `calx eval \"1 << 20\"`"}}},
         {"tools",
          {{"fmt", "PATHS", "format .calx files, or a folder's (`--check` changes nothing, `--stdin` reads standard input)"},
+          {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
           {"expand", "FILE", "print the code a program's attributes generate"}}},
@@ -1358,6 +1360,7 @@ int main(int argc, char** argv) {
     if (opt.command == "completions") return run_completions(rest);
     if (opt.command == "new") return run_new(rest);
     if (opt.command == "fmt") return run_fmt(rest);
+    if (opt.command == "lsp") return run_lsp(rest);
     bool serve = opt.command == "serve";
     if (serve) {
         int status = serve_options(rest, opt);
