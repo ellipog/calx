@@ -10,6 +10,7 @@ import std.process.{Command}
 fn jobs(calx: String, dir: String, jobs_env: String, name: str, expected: str, all_env: str = "") -> String {
     let exe = if os() == "windows" { ".exe" } else { "" }
     var cmd = Command.new(calx).args(["build", "--release", "--verbose", "flag.calx", "-o", "{name}{exe}"]).dir(dir.copy())
+    cmd = cmd.env_remove("CALX_LTO_JOBS").env_remove("CALX_JOBS")
     if not jobs_env.is_empty() {
         cmd = cmd.env("CALX_LTO_JOBS", jobs_env)
     }
