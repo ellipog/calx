@@ -2287,7 +2287,8 @@ void RunPath::started() {
 
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
-                          const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname) {
+                          const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname,
+                          const std::function<void(const BuildResult&)>& before_compile) {
     bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
     auto tb0 = std::chrono::steady_clock::now();
     BuildResult r;
@@ -3186,6 +3187,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     double prep_ms = ms_since(tb0);
     if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (%zu c files)\n", prep_ms, c_sources.size());
+    if (before_compile) before_compile(r);
 
     auto t0 = std::chrono::steady_clock::now();
     // Compiles every object that isn't in the cache, and marks the rest as just used. It runs again

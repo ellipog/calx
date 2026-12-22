@@ -191,9 +191,9 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
                               IncrementalCheck& out_incr_check,
                               IncrementalEmit* out_incr_emit);
 
-// Updates `manifest` in place after a successful incremental check/build and saves it.
-void update_and_save_incr_manifest(
-    const std::string& manifest_path,
+// Updates `manifest` in place from an incremental check or build, for `save_incr_manifest` once it
+// has succeeded, whose `write_stubs` is `stubs_changed`. Returns false if it isn't to be saved.
+bool update_incr_manifest(
     IncrManifest& manifest,
     const IncrPlan& plan,
     const Program& prog,
@@ -205,6 +205,7 @@ void update_and_save_incr_manifest(
     const IncrementalEmit* incr_emit,
     const std::vector<CFile>* c_files,
     const BuildResult* build_res,
-    std::string_view os_name);
+    std::string_view os_name,
+    bool& stubs_changed);
 
 }  // namespace calx

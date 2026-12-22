@@ -17,6 +17,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "check.h"
 #include "emit.h"
 #include "expand.h"
@@ -729,6 +733,14 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
         std::printf("%zu passed, %zu failed (%.2f s)\n", passed, failed, ms(t0) / 1000.0);
     }
     return failed ? 1 : 0;
+}
+
+// Gives the system back the memory a large free leaves with the allocator. glibc keeps what its
+// threads' arenas hold; the others give large blocks back themselves.
+void release_free_memory() {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 // A program read and checked, with the names, arena and types the checked program points into,
@@ -1689,9 +1701,12 @@ int main(int argc, char** argv) {
     if (opt.command == "check") {
         if (used_incr) {
             if (!opt.stdin_text && diags.all().empty() && !incr_path.empty()) {
-                update_and_save_incr_manifest(incr_path, incr_manifest, incr_plan, program, sources, names,
-                                              inc_modules, started, front->incr_check, nullptr, nullptr, nullptr,
-                                              os_name(opt.target.os));
+                bool stubs_changed = false;
+                if (update_incr_manifest(incr_manifest, incr_plan, program, sources, names, inc_modules, started,
+                                         front->incr_check, nullptr, nullptr, nullptr, os_name(opt.target.os),
+                                         stubs_changed)) {
+                    save_incr_manifest(incr_path, incr_manifest, stubs_changed);
+                }
                 if (!record.empty()) {
                     BuildRecord made;
                     made.check_only = true;
@@ -1981,10 +1996,79 @@ int main(int argc, char** argv) {
                      : opt.plugin    ? BuildKind::plugin
                                      : BuildKind::program;
     std::string soname = (opt.cdylib || opt.plugin) ? std::filesystem::path(build_output_path(opt)).filename().string() : std::string();
+    // What the record and the incremental manifest take from the checked program, once the build
+    // knows its objects. They're saved only when it has succeeded.
+    bool save_manifest = false, write_stubs = true;
+    auto keep_for_cache = [&](const BuildResult& b) {
+        if (!record.empty()) {
+            // And the runtime's files and the toolchain, which the cache's keys hold.
+            for (const std::string& f : b.inputs) {
+                std::string ap = absolute_path(f);
+                made.files.push_back(ap);
+                watched_non_mod.push_back(std::move(ap));
+            }
+            std::string clang_abs = absolute_path(tc.clang);
+            made.files.push_back(clang_abs);
+            watched_non_mod.push_back(clang_abs);
+            if (!tc.lld_path.empty() && tc.lld_path == tc.lld_beside) {
+                std::string lld_abs = absolute_path(tc.lld_beside);
+                made.files.push_back(lld_abs);
+                watched_non_mod.push_back(lld_abs);
+            } else {
+                made.missing.push_back(absolute_path(tc.lld_beside));
+                if (!tc.lld_path.empty()) {
+                    std::string lld_abs = absolute_path(tc.lld_path);
+                    made.files.push_back(lld_abs);
+                    watched_non_mod.push_back(lld_abs);
+                }
+            }
+            for (std::vector<std::string>* v : {&made.files, &made.folders, &watched_non_mod}) {
+                std::sort(v->begin(), v->end());
+                v->erase(std::unique(v->begin(), v->end()), v->end());
+            }
+        }
+        if (!incr_path.empty() && !opt.stdin_text && diags.all().empty() && !front->expand_printed &&
+            linking.sources.empty() && linking.link_options.empty()) {
+            if (used_incr) {
+                save_manifest = update_incr_manifest(incr_manifest, incr_plan, program, sources, names, inc_modules,
+                                                     started, front->incr_check, &incr_emit, &files, &b,
+                                                     os_name(opt.target.os), write_stubs);
+            } else if (!record.empty()) {
+                std::size_t user_mods = 0, real_mods = 0;
+                bool any_large = false;
+                for (const Module* m : program.modules) {
+                    if (m->builtin) continue;
+                    real_mods++;
+                    bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
+                    if (!is_std) {
+                        user_mods++;
+                        if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
+                    }
+                }
+                if (user_mods >= 2 || any_large || real_mods >= 32) {
+                    incr_manifest = build_incr_manifest(
+                        program, sources, names, false, started,
+                        front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
+                        front->attr_closure_mods, front->generated_by_mod,
+                        watched_non_mod, made.folders, made.missing, made.library_folders,
+                        front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
+                    save_manifest = true;
+                }
+            }
+        }
+    };
+    // The checked program isn't needed past that, and a large one takes gigabytes, so it's freed
+    // before clang and the linker run rather than held beside them.
+    auto before_compile = [&](const BuildResult& b) {
+        keep_for_cache(b);
+        front.reset();
+        release_free_memory();
+    };
     BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking,
-                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname);
+                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname, before_compile);
     building.reset();
     if (!b.ok) return 1;
+    if (front) keep_for_cache(b);
     if (opt.is_clib()) {
         if (!write_cache_file(b.exe + ".h", header)) {
             std::fprintf(stderr, "calx: can't write %s.h\n", b.exe.c_str());
@@ -1996,66 +2080,13 @@ int main(int argc, char** argv) {
                      b.compile_ms, b.link_ms, b.reused ? " (reused the cached program)" : "");
     }
     if (!record.empty()) {
-        // And the runtime's files and the toolchain, which the cache's keys hold.
-        for (const std::string& f : b.inputs) {
-            std::string ap = absolute_path(f);
-            made.files.push_back(ap);
-            watched_non_mod.push_back(std::move(ap));
-        }
-        std::string clang_abs = absolute_path(tc.clang);
-        made.files.push_back(clang_abs);
-        watched_non_mod.push_back(clang_abs);
-        if (!tc.lld_path.empty() && tc.lld_path == tc.lld_beside) {
-            std::string lld_abs = absolute_path(tc.lld_beside);
-            made.files.push_back(lld_abs);
-            watched_non_mod.push_back(lld_abs);
-        } else {
-            made.missing.push_back(absolute_path(tc.lld_beside));
-            if (!tc.lld_path.empty()) {
-                std::string lld_abs = absolute_path(tc.lld_path);
-                made.files.push_back(lld_abs);
-                watched_non_mod.push_back(lld_abs);
-            }
-        }
-        for (std::vector<std::string>* v : {&made.files, &made.folders, &watched_non_mod}) {
-            std::sort(v->begin(), v->end());
-            v->erase(std::unique(v->begin(), v->end()), v->end());
-        }
         made.exe = b.exe;
         save_record(record, made, started);
     }
-    if (!incr_path.empty() && !opt.stdin_text && diags.all().empty() && !front->expand_printed &&
-        linking.sources.empty() && linking.link_options.empty()) {
-        if (used_incr) {
-            update_and_save_incr_manifest(incr_path, incr_manifest, incr_plan, program, sources, names,
-                                          inc_modules, started, front->incr_check, &incr_emit, &files, &b,
-                                          os_name(opt.target.os));
-        } else if (!record.empty()) {
-            std::size_t user_mods = 0, real_mods = 0;
-            bool any_large = false;
-            for (const Module* m : program.modules) {
-                if (m->builtin) continue;
-                real_mods++;
-                bool is_std = !m->name.parts.empty() && names.text(m->name.parts[0]) == "std";
-                if (!is_std) {
-                    user_mods++;
-                    if (m->file > 0 && sources.file(m->file).text.size() > kLargeModuleBytes) any_large = true;
-                }
-            }
-            if (user_mods >= 2 || any_large || real_mods >= 32) {
-                IncrManifest built_m = build_incr_manifest(
-                    program, sources, names, false, started,
-                    front->expand_answer.empty() ? std::string() : absolute_path(front->expand_answer),
-                    front->attr_closure_mods, front->generated_by_mod,
-                    watched_non_mod, made.folders, made.missing, made.library_folders,
-                    front->incr_check, &incr_emit, &files, &b, os_name(opt.target.os));
-                save_incr_manifest(incr_path, built_m);
-            }
-        }
-    }
-    // The checked program isn't needed past here, and is left for the system to free as the
-    // process ends: freeing its many small pieces one at a time took a cached build of a program
-    // that uses std.regex half a millisecond (CLX-240).
+    if (save_manifest) save_incr_manifest(incr_path, incr_manifest, write_stubs);
+    // The program was in the cache, so nothing ran that needed the memory, and the checked program
+    // is left for the system to free as the process ends: freeing its many small pieces one at a
+    // time took a cached build of a program that uses std.regex half a millisecond (CLX-240).
     (void)front.release();
     return finish(opt, serve, b.exe, tests, t0, b.reused);
 }
