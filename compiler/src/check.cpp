@@ -828,10 +828,13 @@ public:
         if (S_.incremental) {
             for (Item* f : all_fns_) {
                 if (f->body_skipped) continue;
-                if (f->module->is_stub) {
-                    if (!f->type_params.empty()) S_.unchecked_stub_generics.insert(f);
+                if (f->module->is_stub && !f->type_params.empty()) {
+                    S_.unchecked_stub_generics.insert(f);
                     continue;
                 }
+                // `std.core` has no object of its own: a file that calls one of its few functions, such
+                // as the one that shows an `Error`, has a copy unless a shared file does (CLX-636).
+                if (f->module->is_stub && !f->module->builtin) continue;
                 fns_to_check.push_back(f);
             }
         } else {
