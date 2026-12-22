@@ -1,0 +1,73 @@
+// `@json`'s `to_json_text` and `write_json_text` write the text straight from the fields, and it's
+// the text of the tree `to_json` makes: every kind of field, keys and strings that need escapes,
+// numbers at their ends, and nothing at all.
+
+import std.json.{json, json_enum, Json}
+
+@json_enum
+enum Mode { Survival, Creative }
+
+@json
+struct Leaf {
+    @json_key("a \"quoted\" \\ \{key\} é")
+    odd: i32
+    mode: Mode
+}
+
+@json
+struct Whole {
+    on: bool
+    off: bool
+    low: i64
+    high: u64
+    byte: i8
+    count: usize
+    f: f64
+    g: f32
+    text: String
+    any: Json
+    leaf: Leaf
+    maybe: Leaf?
+    nested: List<List<i32?>>
+    leaves: List<Leaf>
+    map: Map<String, i32>
+    linked: LinkedMap<String, List<String>>
+    sorted: SortedMap<String, Leaf?>
+}
+
+fn leaf(n: i32) -> Leaf {
+    return Leaf { odd: n, mode: if n > 0 { Mode.Creative } else { Mode.Survival } }
+}
+
+fn main() {
+    let odd = "\"\\/\n\r\t\u{8}\u{c}\u{1}\u{7f}é€😀 \{x\}"
+    var w = Whole {
+        on: true, off: false, low: -9223372036854775808, high: 18446744073709551615, byte: -128, count: 0,
+        f: 0.1, g: 0.1, text: String(odd), any: Json.Array([Json.Null, Json.Str(String(odd)), Json.Float(1e300)]),
+        leaf: leaf(1), maybe: none, nested: [], leaves: [], map: Map<String, i32>(), linked: LinkedMap<String, List<String>>(), sorted: SortedMap<String, Leaf?>(),
+    }
+    println("{w.to_json_text() == "{w.to_json()}"}")    // out: true
+    println(w.leaf.to_json_text())    // out: {"a \"quoted\" \\ {key} é":1,"mode":"Creative"}
+    w.maybe = some(leaf(-1))
+    w.nested = [[some(1), none], [], [some(-2)]]
+    w.leaves = [leaf(0), leaf(2)]
+    w.map.insert(String(odd), 1)
+    w.map.insert("b", 2)
+    w.linked.insert("", [String("x"), String(odd), String()])
+    w.linked.insert(String(odd), [])
+    w.sorted.insert("z", none)
+    w.sorted.insert("a", some(leaf(3)))
+    var same = 0
+    let nan = 0.0 / 0.0
+    for f in [0.0, -0.0, 1.0, 1e21, 1.5e-9, 1.7976931348623157e308, 5e-324, 1.0 / 0.0, -1.0 / 0.0, nan] {
+        w.f = f
+        w.g = f32.nearest(f)
+        same += if w.to_json_text() == "{w.to_json()}" { 1 } else { 0 }
+    }
+    println("{same}")    // out: 10
+    var out = String("[")
+    Mode.Survival.write_json_text(mut out)
+    out.push(',')
+    leaf(5).write_json_text(mut out)
+    println("{out}]")    // out: ["Survival",{"a \"quoted\" \\ {key} é":5,"mode":"Creative"}]
+}
