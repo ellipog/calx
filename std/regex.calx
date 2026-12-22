@@ -86,6 +86,18 @@ impl Captures {
     }
 }
 
+// Makes `m` the match from `s` to `e`, in the string it has already.
+fn set_group(m: mut Match?, text: String, s: usize, e: usize) {
+    if let old = mut m {
+        old.start = s
+        old.end = e
+        old.text.clear()
+        old.text.push_str(text[s..e])
+    } else {
+        m = some(Match { start: s, end: e, text: text[s..e] })
+    }
+}
+
 // --- the pattern as a tree ----------------------------------------------------------------------
 
 const NONE: u32 = 0xFFFFFFFF
@@ -3210,6 +3222,36 @@ impl Regex {
         return Captures { groups: groups, names: self.names.copy() }
     }
 
+    // `groups_at` into `c`, which holds an earlier match's groups, so their list and strings are
+    // used again rather than made for each match.
+    fn groups_again(mut self, text: String, s: usize, e: usize, c: mut Captures) -> bool {
+        if not self.python_re and self.groups > 0 and not self.find_slots(text, s, e) {
+            return false
+        }
+        for g in 0..self.groups + 1 {
+            if self.groups == 0 or (self.python_re and g == 0) {
+                set_group(mut c.groups[g], text, s, e)
+                continue
+            }
+            if self.python_re {
+                if let (a, b) = self.py.group(g) {
+                    set_group(mut c.groups[g], text, a, b)
+                } else {
+                    c.groups[g] = none
+                }
+                continue
+            }
+            let a = self.pike.best[g * 2]
+            let b = self.pike.best[g * 2 + 1]
+            if a == UNSET or b == UNSET {
+                c.groups[g] = none
+            } else {
+                set_group(mut c.groups[g], text, usize.wrap(a), usize.wrap(b))
+            }
+        }
+        return true
+    }
+
     /// Every match and its groups, as `find_all` finds the matches.
     pub fn captures_all(mut self, text: String) -> List<Captures> {
         var out = List<Captures>()
@@ -3360,11 +3402,18 @@ impl Regex {
         var count: usize = 0
         var at: usize = 0
         var last_end = usize.wrap(UNSET)
+        // One for every match, since `f` only looks at it.
+        var found = Captures { groups: [], names: [] }
         while count < limit {
             if let (s, e) = self.next_span(text, mut at, mut last_end) {
                 out.push_str(text[kept..s])
-                if let c = self.groups_at(text, s, e) {
-                    out.push_str(f(c))
+                if not found.groups.is_empty() {
+                    if self.groups_again(text, s, e, mut found) {
+                        out.push_str(f(found))
+                    }
+                } else if let c = self.groups_at(text, s, e) {
+                    found = c
+                    out.push_str(f(found))
                 }
                 kept = e
                 count += 1
