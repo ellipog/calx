@@ -5793,6 +5793,30 @@ $dropall    m->len = 0;
         return false;
     }
 
+    // Whether an expression gives the view `l` on, whole, to the function being emitted.
+    bool given_to_self(Expr* e, const Local* l) const {
+        auto is_l = [&](const Expr* x) { return x && (x->kind == ExprKind::name || x->kind == ExprKind::self) && x->local == l; };
+        if (e->kind == ExprKind::call && e->item == fn_ && std::any_of(e->ordered_args.begin(), e->ordered_args.end(), is_l)) return true;
+        bool found = false;
+        each_child(e, [&](Expr* x) { found = found || given_to_self(x, l); },
+                   [&](Block* b) { found = found || given_to_self(b, l); });
+        return found;
+    }
+
+    bool given_to_self(Block* b, const Local* l) const {
+        bool found = false;
+        each_child(b, [&](Expr* x) { found = found || given_to_self(x, l); },
+                   [&](Block* c) { found = found || given_to_self(c, l); });
+        return found;
+    }
+
+    bool given_to_self(Stmt* s, const Local* l) const {
+        for (Expr* x : {s->value, s->cond, s->range_of, s->step}) {
+            if (x && given_to_self(x, l)) return true;
+        }
+        return (s->body && given_to_self(s->body, l)) || (s->else_block && given_to_self(s->else_block, l));
+    }
+
     // Whether a statement is a loop, or a loop given to a name, so a copy can go around it.
     static bool loop_stmt(const Stmt* s) {
         if (s->kind == StmtKind::while_ || s->kind == StmtKind::for_) return true;
@@ -5870,11 +5894,25 @@ $dropall    m->len = 0;
             if (tail) emit_tail();
         } else {
             for (std::size_t i = 0; i < first; i++) stmt(b->stmts[i]);
+            // A loop that gives the view to its own function, as a walk of a tree does, gains
+            // nothing from a copy: the call isn't put inline and is given the copy's address, so
+            // clang keeps the copy in memory, and each level copies the value in and out. So the
+            // view isn't copied if every loop here that names it does that.
             auto names = [&](const Local* l) {
+                bool named = false, to_self = false;
                 for (std::size_t i = first; i < n && i <= last; i++) {
-                    if (stmt_names(b->stmts[i], l)) return true;
+                    if (!stmt_names(b->stmts[i], l)) continue;
+                    named = true;
+                    if (!loop_stmt(b->stmts[i])) continue;
+                    if (!given_to_self(b->stmts[i], l)) return true;
+                    to_self = true;
                 }
-                return tail_loop && expr_names(b->tail, l);
+                if (tail_loop && expr_names(b->tail, l)) {
+                    named = true;
+                    if (!given_to_self(b->tail, l)) return true;
+                    to_self = true;
+                }
+                return named && !to_self;
             };
             around_loop(names, [&] {
                 for (std::size_t i = first; i < n && i <= last; i++) stmt(b->stmts[i]);
