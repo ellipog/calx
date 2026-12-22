@@ -1,0 +1,191 @@
+// A file of the C defines a struct only when its code uses the struct's layout, and small modules
+// that use a large struct share files, so a new field in it recompiles few of them (CLX-816).
+// mode: once
+import std.env.{variable}
+import std.fs.{list, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const TYPES: str = #"
+    pub struct Big { pub a: i32, pub b: i32 }
+
+    pub interface Reader { fn read(self, x: Big) -> i32 }
+
+    pub struct Sum {}
+
+    impl Reader for Sum { fn read(self, x: Big) -> i32 { return x.a + x.b } }
+
+    pub fn sum(x: Big) -> i32 { return x.a + x.b }
+
+    pub fn grow(x: mut Big) { x.a += 1 }
+
+    pub fn first(xs: List<Big>) -> i32 { return xs[0].a }
+
+    pub fn copy_of(x: Big) -> Big { return Big { a: x.a, b: x.b } }
+
+    pub fn call(f: fn(Big) -> i32, x: Big) -> i32 { return f(x) }
+    "#
+
+// Each only passes on what it's given, whose type is declared all the same.
+const PASSES: str = #"
+    import types
+
+    pub fn sum(x: types.Big) -> i32 { return types.sum(x) }
+
+    pub fn grow(x: mut types.Big) { types.grow(mut x) }
+
+    pub fn first(xs: List<types.Big>) -> i32 { return types.first(xs) }
+
+    pub fn call(f: fn(types.Big) -> i32, x: types.Big) -> i32 { return types.call(f, x) }
+    "#
+
+// Views of pointers to a struct, set here and only passed on in `ends`.
+const POINTERS: str = #"
+    import types
+
+    pub unsafe fn move_both(a: mut *const types.Big, b: mut *const types.Big) {
+        unsafe {
+            a = b
+            b = a
+        }
+    }
+    "#
+
+const ENDS: str = #"
+    import pointers
+    import types
+
+    pub unsafe fn move_both(a: mut *const types.Big, b: mut *const types.Big) {
+        unsafe { pointers.move_both(mut a, mut b) }
+    }
+    "#
+
+// Passed on by a loop, or by its condition, a struct is defined, for the hint that lets clang read
+// it once before the loop.
+const LOOPS: str = #"
+    import types
+
+    pub fn total(x: types.Big, n: i32) -> i32 {
+        var t = 0
+        for i in 0..n {
+            t += types.sum(x) * i
+        }
+        return t
+    }
+    "#
+
+const CONDITION: str = #"
+    import types
+
+    pub fn count(x: types.Big) -> i32 {
+        var n = 0
+        while n < 3 and types.sum(x) > n {
+            n += 1
+        }
+        return n
+    }
+    "#
+
+const MAIN: str = #"
+    import condition
+    import ends
+    import loops
+    import passes
+    import types
+
+    fn main() {
+        var big = types.Big { a: 1, b: 2 }
+        let other = types.Big { a: 3, b: 4 }
+        passes.grow(mut big)
+        let xs: List<types.Big> = [types.Big { a: 7, b: 8 }]
+        println("{passes.sum(big)} {passes.first(xs)} {passes.call(types.sum, other)}")
+        println("{condition.count(big)} {loops.total(big, 3)}")
+        unsafe {
+            var p: *const types.Big = addr_of(big)
+            var q: *const types.Big = addr_of(other)
+            let end = q.addr()
+            ends.move_both(mut p, mut q)
+            println("{p.addr() == end} {q.addr() == end}")
+        }
+    }
+    "#
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}\n",
+    }
+}
+
+// A program of 65 modules and a struct of `fields` fields, which every eighth module reads and the
+// others pass on.
+fn write_many(dir: String, fields: i32) {
+    make_dir_all(dir.copy())!
+    var big = String("pub struct Big \{\n")
+    for i in 0..fields {
+        big.push_str("    pub f{i}: i32\n")
+    }
+    big.push_str("\}\n\npub fn pick(x: Big) -> i32 \{ return x.f1 \}\n\npub fn zeros() -> Big \{\n    return Big \{\n")
+    for i in 0..fields {
+        big.push_str("        f{i}: 0,\n")
+    }
+    big.push_str("    \}\n\}\n")
+    write_text("{dir}/big.calx", big)!
+    var top = String("import big\n")
+    var calls = String()
+    for i in 0..64 {
+        let read = if i % 8 == 0 { "x.f{i}" } else { "big.pick(x)" }
+        var body = "import big\n\npub fn get(x: big.Big, n: i32) -> i32 \{\n    var t = {read}\n"
+        for j in 0..60 {
+            body.push_str("    t = (t + n * {i + j}) % 1000\n")
+        }
+        write_text("{dir}/m{i}.calx", "{body}    return t\n\}\n")!
+        top.push_str("import m{i}\n")
+        calls.push_str("    n = m{i}.get(x, n) % 1000\n")
+    }
+    write_text("{dir}/main.calx", "{top}\nfn main() \{\n    let x = big.zeros()\n    var n = 1\n{calls}    println(\"\{n\}\")\n\}\n")!
+}
+
+fn main() {
+    let tmp = temp_dir()!
+    let small = "{tmp}/small"
+    make_dir_all(small.copy())!
+    write_text("{small}/types.calx", TYPES)!
+    write_text("{small}/passes.calx", PASSES)!
+    write_text("{small}/pointers.calx", POINTERS)!
+    write_text("{small}/ends.calx", ENDS)!
+    write_text("{small}/loops.calx", LOOPS)!
+    write_text("{small}/condition.calx", CONDITION)!
+    write_text("{small}/main.calx", MAIN)!
+    print(calx(["run", "{small}/main.calx"]))
+    // out: 4 7 7
+    // out: 3 12
+    // out: true true
+    print(calx(["emit-c", "--release", "{small}/main.calx", "-o", "{tmp}/c"]))
+    for name in ["passes", "pointers", "ends", "loops", "condition"] {
+        let c = read_text("{tmp}/c/{name}.c")! ?? String()
+        println("{name} defines it: {c.contains("struct types__Big \{")}")
+    }
+    // out: passes defines it: false
+    // out: pointers defines it: true
+    // out: ends defines it: false
+    // out: loops defines it: true
+    // out: condition defines it: true
+
+    let many = "{tmp}/many"
+    write_many(many.copy(), 70)
+    print(calx(["emit-c", "--release", "{many}/main.calx", "-o", "{tmp}/before"]))
+    write_many(many.copy(), 71)
+    print(calx(["emit-c", "--release", "{many}/main.calx", "-o", "{tmp}/after"]))
+    var groups = 0
+    var changed = 0
+    for name in list("{tmp}/after")! {
+        if name.starts_with("__cx_grp_") {
+            groups += 1
+            if read_text("{tmp}/after/{name}")! != read_text("{tmp}/before/{name}")! {
+                changed += 1
+            }
+        }
+    }
+    println("{changed} of {groups} grouped files changed")    // out: 2 of 18 grouped files changed
+    remove_dir_all(tmp)!
+}
