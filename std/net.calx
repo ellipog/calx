@@ -34,6 +34,7 @@ extern "C" {
     fn cx_net_queued(net: u64, conn: u32) -> usize
     fn cx_net_send_file(net: u64, conn: u32, file: i64, at: u64, len: u64) -> bool
     fn cx_net_close(net: u64, conn: u32, linger_ms: i64)
+    fn cx_net_abort(net: u64, conn: u32)
     fn cx_net_flush(net: u64)
     fn cx_net_waker(net: u64) -> bool
     fn cx_net_wake_on_signal(net: u64) -> bool
@@ -943,6 +944,19 @@ impl Net {
         let id = self.id_of(conn)
         unsafe {
             cx_net_close(self.handle, id, linger_ms)
+        }
+    }
+
+    /// Closes the connection at once and drops what was queued on it, bytes and files, as
+    /// asyncio's `transport.abort()` does. A poll reports `Closed` after. `close` waits until
+    /// the other end has taken what was queued, which one that has stopped reading never does:
+    /// this ends such a connection, one `close` is still sending for too (CLX-823). The other
+    /// end may miss bytes the system had taken already, and is sent a reset.
+    @track_caller
+    pub fn abort(self, conn: Conn) {
+        let id = self.id_of(conn)
+        unsafe {
+            cx_net_abort(self.handle, id)
         }
     }
 

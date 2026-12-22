@@ -1,0 +1,162 @@
+// std.net's abort (CLX-823): a connection whose other end has stopped reading, which `close` waits
+// for as long as that end likes, closes at once and drops what was queued on it, bytes and files,
+// whether `close` was called before or not. The other end finds its connection ended, short of
+// what was queued. A local connection does the same, and each frees its slot. What had arrived can
+// still be read, an abort of a connection that's gone does nothing to the next one with its slot,
+// and the others go on.
+import std.fs.{open_read, remove_dir_all, temp_dir, write}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+import std.uuid.{Uuid}
+
+const QUEUED: usize = 32000000
+
+// The server's end and the client's of a new connection, to the local socket `local` if it's given.
+fn pair(server: Net, client: Net, port: u16, local: String = "") -> (Conn, Conn) {
+    let c = if local.is_empty() { client.connect("127.0.0.1", port)! } else { client.connect_local(local)! }
+    var events = List<Event>()
+    var accepted: Conn? = none
+    var open = false
+    for _ in 0..1000 {
+        client.poll(5, mut events)
+        for e in events {
+            if e == Event.Connected(c) { open = true }
+        }
+        server.poll(5, mut events)
+        for e in events {
+            if let Event.Accepted(s) = e { accepted = some(s) }
+        }
+        if let s = accepted {
+            if open { return (s, c) }
+        }
+    }
+    panic("no connection")
+}
+
+// How many times `Closed` came for `conn` in up to `ms` milliseconds of polls, and a few after it.
+fn closes(net: Net, conn: Conn, ms: i64) -> i32 {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var n = 0
+    var after = 0
+    while after < 5 and unsafe { Instant.now() }.nanos_since(start) < u64.wrap(ms) * 1000000 {
+        net.poll(10, mut events)
+        for e in events {
+            if e == Event.Closed(conn) { n += 1 }
+        }
+        if n > 0 { after += 1 }
+    }
+    return n
+}
+
+// Whether the client, reading now, finds its connection ended before all that was queued came. If it
+// hears nothing for a second it sends a byte, which gets another reset: macOS can lose the first
+// while the bytes before it are still arriving.
+fn cut_off(client: Net, c: Conn) -> bool {
+    var events = List<Event>()
+    var got = List<u8>()
+    var total = 0usize
+    for i in 0..2000 {
+        if i % 100 == 99 { client.write(c, [1]) }
+        client.poll(10, mut events)
+        got.clear()
+        total += client.read(c, mut got)
+        for e in events {
+            if e == Event.Closed(c) { return total < 2 * QUEUED }
+        }
+    }
+    return false
+}
+
+fn main() {
+    let server = Net.new()!
+    let port = server.listen("127.0.0.1", 0)!
+    let local = "calx-net-{Uuid.random().simple()}"
+    server.listen_local(local)!
+    let dir = temp_dir()!
+    let path = "{dir}/data.bin"
+    let bytes: List<u8> = [7; QUEUED]
+    write(path, bytes)!
+
+    var slots = List<usize>()
+    for how in ["open", "closed", "file", "files closed", "local", "local closed"] {
+        // Nothing polls the client's `Net` meanwhile, so it reads nothing.
+        let client = Net.new()!
+        let (s, c) = pair(server, client, port, if how.starts_with("local") { local.copy() } else { String() })
+        slots.push(s.slot())
+        if not how.starts_with("file") {
+            // Windows takes the first of these whole, however long it is, and makes the next wait.
+            server.write(s, bytes)
+            server.flush()
+            server.write(s, bytes)
+        } else {
+            let f = open_read(path)!
+            server.write(s, [1, 2, 3])
+            assert(server.send_file(s, f, 0, u64(QUEUED)))
+            server.write(s, [4, 5, 6])
+            assert(server.send_file(s, f, 0, u64(QUEUED)))
+            f.close()!
+        }
+        server.flush()
+        var waited = 0
+        if how.ends_with("closed") {
+            server.close(s, 0)
+            waited = closes(server, s, 300)
+        }
+        server.abort(s)
+        server.abort(s)
+        println("{how}: {waited} before, {closes(server, s, 10000)} after, cut off {cut_off(client, c)}")
+        assert(server.drain(10000))
+    }
+    // out: open: 0 before, 1 after, cut off true
+    // out: closed: 0 before, 1 after, cut off true
+    // out: file: 0 before, 1 after, cut off true
+    // out: files closed: 0 before, 1 after, cut off true
+    // out: local: 0 before, 1 after, cut off true
+    // out: local closed: 0 before, 1 after, cut off true
+    println("{slots.all(|slot| slot == slots[0])}")    // out: true
+
+    // What came before is there to read, until the poll after `Closed`.
+    let client = Net.new()!
+    let (s, c) = pair(server, client, port)
+    client.write(c, "last words".to_bytes())
+    client.flush()
+    var events = List<Event>()
+    var came = false
+    for _ in 0..1000 {
+        if came { break }
+        server.poll(10, mut events)
+        for e in events {
+            if e == Event.Received(s) { came = true }
+        }
+    }
+    server.abort(s)
+    server.poll(1000, mut events)
+    var got = List<u8>()
+    _ = server.read(s, mut got)
+    println("{events == [Event.Closed(s)]} {String.from_utf8(got) ?? "?"}")    // out: true last words
+
+    // Its slot goes to another connection, which the old one's number doesn't name.
+    for _ in 0..3 { server.poll(20, mut events) }
+    let (next, other) = pair(server, client, port)
+    println("{next.slot() == s.slot()} {next == s}")    // out: true false
+    server.abort(s)
+    println("{closes(server, next, 100)}")    // out: 0
+
+    // One still opening ends too.
+    let early = client.connect("127.0.0.1", port)!
+    client.abort(early)
+    println("{closes(client, early, 10000)}")    // out: 1
+
+    // The connection beside it still carries bytes.
+    server.write(next, "still here".to_bytes())
+    server.flush()
+    var beside = List<u8>()
+    for _ in 0..1000 {
+        if beside.len() == 10 { break }
+        client.poll(10, mut events)
+        _ = client.read(other, mut beside)
+    }
+    println("{String.from_utf8(beside) ?? "?"}")    // out: still here
+    remove_dir_all(dir)!
+}
