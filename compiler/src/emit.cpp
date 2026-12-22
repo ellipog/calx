@@ -6396,9 +6396,9 @@ $dropall    m->len = 0;
 
     // How many turns `for (i, b) in data.enumerate() { let at = i % 8 .. }` takes to come round to
     // the same `at`: 2, 4, 8 or 16, or 0 for a loop that doesn't, or whose body is too big to
-    // repeat. clang doesn't look for this, and unrolled by that many turns, each copy of the body has
-    // a constant for `i % 8`, so its checks go, and the turns that don't wait for each other run
-    // side by side.
+    // repeat. clang doesn't look for this. Written as blocks of that many turns, with a loop for
+    // those left over, each turn of a block has a constant for `i % 8`, so its checks go, and turns
+    // that don't wait for each other become vector code.
     static unsigned round_turns(const Stmt* s) {
         const Local* count = s->local;
         if (s->rev || s->step) return 0;
@@ -6541,7 +6541,19 @@ $dropall    m->len = 0;
             }
             if (!s->rev && !s->step && !it->inclusive) {
                 line(ct + " " + k + " = " + lo + ";");
-                if (turns) line(unroll);
+                bool whole = turns && !s->enumerate && it->lhs->has_bits && it->lhs->const_bits <= 1024 && it->lhs->const_bits % turns == 0;
+                if (whole) {
+                    std::string at = tmp(), end = tmp(), size = std::to_string(turns);
+                    line(ct + " " + end + " = " + hi + " > " + lo + " ? (" + ct + ")(" + hi + " & ~(" + ct + ")" + std::to_string(turns - 1) + ") : " + lo + ";");
+                    line("for (; " + k + " < " + end + "; " + k + " += " + size + ") for (" + ct + " " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                    indent_++;
+                    bind_item("((" + ct + ")(" + k + " + " + at + "))", false);
+                    stmts(s->body, false);
+                    indent_--;
+                    line("}");
+                } else if (turns) {
+                    line(unroll);
+                }
                 line("for (; " + k + " < " + hi + "; " + k + "++) {");
             } else if (!s->rev) {
                 // `a..=MAX` and a step stop without stepping past the end.
@@ -6810,8 +6822,24 @@ $dropall    m->len = 0;
                 if (s->rev) {
                     line("for (cx_usize " + i + " = " + n + "; " + i + "-- > 0;) {");
                 } else {
-                    if (turns) line(unroll);
-                    line("for (cx_usize " + i + " = 0; " + i + " < " + n + "; " + i + "++) {");
+                    std::string first = "0";
+                    if (turns) {
+                        first = tmp();
+                        std::string at = tmp(), size = std::to_string(turns), passes = count;
+                        line("cx_usize " + first + " = 0;");
+                        line("for (; " + first + " < (" + n + " & ~(cx_usize)" + std::to_string(turns - 1) + "); " + first + " += " + size +
+                             ") for (cx_usize " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                        indent_++;
+                        line("cx_usize " + i + " = " + first + " + " + at + ";");
+                        count = i;
+                        bind_item(elem_at, false);
+                        stmts(s->body, false);
+                        indent_--;
+                        line("}");
+                        count = passes;
+                        if (s->enumerate == 1) line(count + " = " + first + ";");
+                    }
+                    line("for (cx_usize " + i + " = " + first + "; " + i + " < " + n + "; " + i + "++) {");
                 }
                 if (s->enumerate == 2) count = i;
                 indent_++;
