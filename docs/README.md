@@ -151,6 +151,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 76. [std.crypto.dave](std/crypto-dave.md): Discord's audio and video end-to-end encryption, DAVE protocol version 1: the MLS session with the voice gateway over its binary opcodes, each sender's key ratchet, and the frame encryptor and decryptor, as Discord's libdave has them
 77. [std.plugin](std/plugin.md): isolated plugin heaps and tick budgets. [std.registration](std/plugin.md#registration-slots) keeps handles assigned at load for native and wasm32 callbacks
 78. [std.plugin.file](std/plugin-file.md): a plugin library's descriptor head, `abi_version`, `struct_size`, `trusted_required` and `fuel`, read from its bytes without loading or running it
+79. [std.build_info](std/build-info.md): what a program was built from, the commit, branch and Calx version, and when, so it can say which build it is
 
 ### Java compatibility
 

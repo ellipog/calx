@@ -1,0 +1,53 @@
+/// What the program was built from: the Calx that built it, when, and the commit checked out.
+module std.build_info
+import std.text.utf8.{decode_lossy_unicode}
+
+extern "C" {
+    fn cx_build_info() -> *const u8
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+    fn strlen(text: *const u8) -> usize
+}
+
+/// What the program was built from, and when.
+pub struct BuildInfo {
+    /// The version of the Calx that built it, as `calx --version` gives it.
+    pub calx_version: String
+    /// The commit that Calx was built from, or empty where it was built from source.
+    pub calx_commit: String
+    /// Whether it's a release build.
+    pub release: bool
+    /// When it was built, in milliseconds since 1970, or the time `SOURCE_DATE_EPOCH` gave.
+    pub built_ms: i64
+    /// The commit checked out in the git repository the main file is in, all 40 or 64 digits of
+    /// it, or empty where there's none.
+    pub commit: String
+    /// The branch checked out, or empty where there's none.
+    pub branch: String
+    /// Whether files git tracks there had changes that weren't committed.
+    pub changed: bool
+}
+
+/// What the program was built from. A program with this module in it is linked again after each
+/// commit, since what it says has changed.
+pub fn build_info() -> BuildInfo {
+    var bytes = List<u8>()
+    unsafe {
+        let from = cx_build_info()
+        let n = strlen(from)
+        bytes.reserve(n)
+        _ = memcpy(bytes.as_mut_ptr(), from, n)
+        bytes.set_len(n)
+    }
+    // Git takes a branch's name in any encoding.
+    let n = bytes.len()
+    let parts = decode_lossy_unicode(bytes, 0, n).split("\t")
+    return BuildInfo {
+        built_ms: i64.parse(parts[0])!,
+        calx_version: parts[1].copy(),
+        calx_commit: parts[2].copy(),
+        release: parts[3] == "1",
+        commit: parts[4].copy(),
+        branch: parts[5].copy(),
+        changed: parts[6] == "1",
+    }
+}

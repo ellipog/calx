@@ -1,0 +1,104 @@
+// std.build_info (CLX-847): the Calx that built the program, how and when, and what was
+// checked out in the git repository its main file is in. A commit, a branch or an edit to another
+// file that's tracked builds it again, though the program's own files are as they were, and a
+// program that doesn't ask is reused.
+// mode: once
+import std.build_info.{BuildInfo, build_info}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+fn run(program: String, args: List<String>, dir: String) -> (String, String) {
+    let o = Command.new(program.copy()).args(args).dir(dir).output()!
+    assert(o.status.success(), "{program}: {o.error_text()}")
+    return (o.text().trim(), o.error_text())
+}
+
+fn git(dir: String, args: List<String>) {
+    var all: List<String> = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+    for a in args {
+        all.push(a.copy())
+    }
+    _ = run("git", all, dir)
+}
+
+// Prints what the program `file` says, and whether calx built it or found it as it was.
+fn show(exe: String, app: String, file: str) {
+    let (out, said) = run(exe, ["run", String(file), "--timings"], app)
+    println("{out}, {how(said)}")
+}
+
+fn how(said: String) -> str {
+    return if said.starts_with("nothing changed") { "reused" } else { "built" }
+}
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn main() {
+    // This program's own: the test's folder may be in a checkout or not.
+    let mine: BuildInfo = build_info()
+    println("{mine.calx_version.is_empty()} {mine.built_ms > 1700000000000}")    // out: false true
+
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let app = "{dir}{separator()}app"
+    let sub = "{app}{separator()}sub"
+    make_dir_all(sub)!
+    let main_file = "{app}{separator()}main.calx"
+    let plain = "{app}{separator()}plain.calx"
+    let notes = "{app}{separator()}notes.txt"
+    write_text(main_file, "import std.build_info.\{build_info\}\n\nfn main() \{\n    let b = build_info()\n    println(\"\{b.commit.len()\} [\{b.branch\}] changed \{b.changed\} release \{b.release\}\")\n\}\n")!
+    write_text(plain, "import std.build.\{build_id\}\n\nfn main() \{\n    println(\"\{build_id().len()\}\")\n\}\n")!
+    write_text(notes, "one\n")!
+    for f in [main_file.copy(), plain.copy(), notes.copy(), app.copy()] {
+        age(f, 60)
+    }
+
+    // In no repository.
+    show(exe.copy(), app.copy(), "main.calx")    // out: 0 [] changed false release false, built
+    show(exe.copy(), app.copy(), "main.calx")    // out: 0 [] changed false release false, reused
+
+    // One with no commit yet, on a branch whose name C would trip over, and one that isn't UTF-8.
+    // Neither is a file's name on every system, so no commit's made there.
+    git(app, ["init", "-q", "-b", "a\"b/ø"])
+    show(exe.copy(), app.copy(), "main.calx")    // out: 0 [a"b/ø] changed false release false, built
+    var head = "ref: refs/heads/bl".to_bytes()
+    head.push(0xf8)
+    head.push(0x0a)
+    write("{app}{separator()}.git{separator()}HEAD", head)!
+    show(exe.copy(), app.copy(), "main.calx")    // out: 0 [bl�] changed false release false, built
+
+    // Then a commit.
+    git(app, ["symbolic-ref", "HEAD", "refs/heads/a-b/ø"])
+    git(app, ["add", "."])
+    git(app, ["commit", "-q", "-m", "one"])
+    show(exe.copy(), app.copy(), "main.calx")    // out: 40 [a-b/ø] changed false release false, built
+    show(exe.copy(), app.copy(), "main.calx")    // out: 40 [a-b/ø] changed false release false, reused
+    show(exe.copy(), app.copy(), "plain.calx")    // out: 32, built
+
+    // Started for another repository, as a hook of it would be.
+    let hook = Command.new(exe.copy()).args(["run", "main.calx", "--timings"]).dir(app).env("GIT_DIR", "{dir}{separator()}other").env("GIT_WORK_TREE", dir.copy()).output()!
+    println("{hook.text().trim()}, {how(hook.error_text())}")    // out: 40 [a-b/ø] changed false release false, reused
+
+    // A tracked file changed, one the program doesn't read. One git doesn't track is no change.
+    write_text("{sub}{separator()}new.txt", "x")!
+    write_text(notes, "two\n")!
+    show(exe.copy(), app.copy(), "main.calx")    // out: 40 [a-b/ø] changed true release false, built
+    show(exe.copy(), app.copy(), "plain.calx")    // out: 32, reused
+
+    // Checked out by its commit, with no branch.
+    git(app, ["commit", "-q", "-a", "-m", "two"])
+    git(app, ["checkout", "-q", "--detach"])
+    show(exe.copy(), app.copy(), "main.calx")    // out: 40 [] changed false release false, built
+    show(exe.copy(), app.copy(), "plain.calx")    // out: 32, reused
+    println(run(exe.copy(), ["run", "--release", "main.calx"], app.copy()).0)    // out: 40 [] changed false release true
+
+    // A build that's to be the same on any day says the time it's told.
+    let o = Command.new(exe).args(["eval", "import std.build_info.\{build_info\}\nlet b = build_info()\n\"\{b.built_ms\} \{b.commit.len()\}\""]).dir(app).env("SOURCE_DATE_EPOCH", "1700000001").output()!
+    println(o.text().trim())    // out: 1700000001000 0
+    remove_dir_all(dir)!
+}
