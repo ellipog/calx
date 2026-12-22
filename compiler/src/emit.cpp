@@ -7704,6 +7704,32 @@ $dropall    m->len = 0;
         Pass pass = Pass::value;
     };
 
+    // `s.to_bytes()` of text in a variable, or in a field of one, found with no effects.
+    bool bytes_of_place(const Expr* e) const {
+        if (e->kind != ExprKind::call || e->call != CallKind::builtin_method || e->bmethod != BMethod::to_bytes) return false;
+        const Expr* s = e->callee->lhs;
+        return is_place(s) && !s->temp && !s->str_view && place_root_local(s) && !place_has_effects(s);
+    }
+
+    // Whether operand `i` is `s.to_bytes()` for a list that's only looked at, as in
+    // `sha256(s.to_bytes())`, and the text stays as it is until the call is over: then the list is a
+    // view of the text's own bytes, not a copy. No other operand may change the text, take it, or
+    // run code that could.
+    bool views_bytes(const std::vector<Operand>& ops, std::size_t i) const {
+        const Operand& o = ops[i];
+        if (o.pass != Pass::address || o.e->to_dyn || o.want != o.e->type || !bytes_of_place(o.e)) return false;
+        const Local* text = place_root_local(o.e->callee->lhs);
+        for (std::size_t j = 0; j < ops.size(); j++) {
+            const Operand& p = ops[j];
+            if (j == i || (p.pass == Pass::address && bytes_of_place(p.e))) continue;
+            if (effects(p.e) || p.e->to_dyn || (p.want && (p.want->kind == TypeKind::closure || p.want->kind == TypeKind::fn_))) return false;
+            if (p.pass == Pass::address || p.pass == Pass::text || p.e->has_bits || (p.pass == Pass::value && is_copy(p.want))) continue;
+            const Local* root = is_place(p.e) ? place_root_local(p.e) : nullptr;
+            if (!root || root == text) return false;
+        }
+        return true;
+    }
+
     // Emits operands in Java's order: when a later operand has an effect, every earlier one that
     // isn't a constant is evaluated into a temporary first. Returns the C for each, and the
     // declarations that must come first in `decls`.
@@ -7729,6 +7755,13 @@ $dropall    m->len = 0;
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
             if (is_addr && o.e->to_dyn) {
                 out.push_back(dyn_view(o.e, in_order, decls));
+                continue;
+            }
+            if (views_bytes(ops, static_cast<std::size_t>(i))) {
+                std::string s = tmp(), t = tmp();
+                decls += "cx_str " + s + " = " + text_view(o.e->callee->lhs) + "; const " + ctype(o.want) + " " + t + " = { .ptr = (cx_u8*)" +
+                         s + ".ptr, .len = " + s + ".len }; ";
+                out.push_back("&" + t);
                 continue;
             }
             if (is_addr) {
