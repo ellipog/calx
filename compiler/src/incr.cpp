@@ -338,15 +338,15 @@ struct RefCollector {
     void walk_expr(const Expr* e) {
         if (!e) return;
         walk_path(e->path);
-        walk_path(e->type_path);
+        walk_path(e->parts->type_path);
         if (e->member) out.insert(e->member);
-        for (const TypeExpr* ta : e->type_args) walk_type(ta);
-        for (const Param& pm : e->params) {
+        for (const TypeExpr* ta : e->parts->type_args) walk_type(ta);
+        for (const Param& pm : e->parts->params) {
             walk_type(pm.type);
             walk_expr(pm.default_value);
         }
-        walk_pat(e->let_pattern);
-        for (const MatchArm& a : e->arms) walk_pat(a.pattern);
+        walk_pat(e->parts->let_pattern);
+        for (const MatchArm& a : e->parts->arms) walk_pat(a.pattern);
         each_child(const_cast<Expr*>(e),
                    [&](Expr* ch) { walk_expr(ch); },
                    [&](Block* bl) { walk_block(bl); });

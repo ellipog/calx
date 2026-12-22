@@ -2719,7 +2719,7 @@ private:
     static std::string as_lookup(const Type* t, const std::string& k) { return str_key(t) ? "cx_sv(" + k + ")" : k; }
     static bool const_string_lit(const Expr* e, std::string& out, int depth = 0) {
         if (!e || depth > 8) return false;
-        if (e->kind == ExprKind::string_lit && e->interpolations.empty()) {
+        if (e->kind == ExprKind::string_lit && e->parts->interpolations.empty()) {
             out = literal_text(e);
             return true;
         }
@@ -4945,7 +4945,7 @@ $dropall    m->len = 0;
         }
         if (e->type->kind == TypeKind::tuple) {
             std::string s = "{";
-            for (std::size_t i = 0; i < e->elems.size(); i++) s += (i ? ", .f" : " .f") + std::to_string(i) + " = " + const_init(e->elems[i]);
+            for (std::size_t i = 0; i < e->parts->elems.size(); i++) s += (i ? ", .f" : " .f") + std::to_string(i) + " = " + const_init(e->parts->elems[i]);
             return s + " }";
         }
         if (e->type->kind == TypeKind::struct_) {
@@ -4954,7 +4954,7 @@ $dropall    m->len = 0;
             const Item* st = e->type->item;
             std::string s = "{";
             for (std::size_t i = 0; i < st->fields.size(); i++) {
-                Expr* v = e->kind == ExprKind::struct_lit && i < e->elems.size() ? e->elems[i] : nullptr;
+                Expr* v = e->kind == ExprKind::struct_lit && i < e->parts->elems.size() ? e->parts->elems[i] : nullptr;
                 if (!v) v = st->fields[i].default_value;
                 s += (i ? ", " : " ") + member(e->type, static_cast<std::uint32_t>(i)) + " = " + const_init(v);
             }
@@ -4965,25 +4965,25 @@ $dropall    m->len = 0;
         // which clang reads in half the time a cast for each takes, and one of bytes is a string,
         // which it reads in a tenth of it (CLX-235).
         const Type* el = e->type->elem;
-        bool known = el && is_int(el) && !e->repeat && !e->elems.empty();
-        for (std::size_t i = 0; known && i < e->elems.size(); i++) known = e->elems[i]->has_bits;
+        bool known = el && is_int(el) && !e->parts->repeat && !e->parts->elems.empty();
+        for (std::size_t i = 0; known && i < e->parts->elems.size(); i++) known = e->parts->elems[i]->has_bits;
         if (known) {
             if (el->bits == 8) {
                 std::string bytes;
-                bytes.reserve(e->elems.size());
-                for (const Expr* x : e->elems) bytes += static_cast<char>(x->const_bits & 0xFF);
+                bytes.reserve(e->parts->elems.size());
+                for (const Expr* x : e->parts->elems) bytes += static_cast<char>(x->const_bits & 0xFF);
                 return "{ " + c_string_literal(bytes) + " }";
             }
             std::string s = "{{";
-            for (std::size_t i = 0; i < e->elems.size(); i++) s += (i ? ", " : " ") + plain_int(el, e->elems[i]->const_bits);
+            for (std::size_t i = 0; i < e->parts->elems.size(); i++) s += (i ? ", " : " ") + plain_int(el, e->parts->elems[i]->const_bits);
             return s + " }}";
         }
         std::string s = "{{";
-        if (e->repeat) {
-            std::string x = const_init(e->elems[0]);
+        if (e->parts->repeat) {
+            std::string x = const_init(e->parts->elems[0]);
             for (std::uint64_t i = 0; i < e->type->length; i++) s += (i ? ", " : " ") + x;
         } else {
-            for (std::size_t i = 0; i < e->elems.size(); i++) s += (i ? ", " : " ") + const_init(e->elems[i]);
+            for (std::size_t i = 0; i < e->parts->elems.size(); i++) s += (i ? ", " : " ") + const_init(e->parts->elems[i]);
         }
         return s + " }}";
     }
@@ -5492,7 +5492,7 @@ $dropall    m->len = 0;
                 if (e->callee && e->callee->kind == ExprKind::field) {
                     if (e->callee->lhs) view_use(e->callee->lhs, l, u);
                     for (Arg& a : e->args) view_use(a.value, l, u);
-                    if (e->trailing) view_use(e->trailing, l, u);
+                    if (e->parts->trailing) view_use(e->parts->trailing, l, u);
                     return;
                 }
                 break;
@@ -5957,10 +5957,10 @@ $dropall    m->len = 0;
                     full([&] { expr_stmt(s->value); });
                     break;
                 }
-                if (l->stack_parts == s->value && s->value->split_first) {
+                if (l->stack_parts == s->value && s->value->parts->split_first) {
                     // Its parts go in a buffer declared with it, where the split puts them (CLX-314).
                     stack_parts_ = {s->value, tmp()};
-                    line("cx_String " + stack_parts_.second + "[" + std::to_string(s->value->split_first) + "];");
+                    line("cx_String " + stack_parts_.second + "[" + std::to_string(s->value->parts->split_first) + "];");
                 }
                 if (is_uninit_call(s->value)) {
                     line(ctype(l->type) + " " + local_name(l) + ";");
@@ -6839,10 +6839,10 @@ $dropall    m->len = 0;
                 line("}");
                 return;
             case ExprKind::loop: {
-                std::string id = std::to_string(e->loop_id);
+                std::string id = std::to_string(e->parts->loop_id);
                 line("for (;;) {");
                 indent_++;
-                loop_frames_[e->loop_id] = frames_.size();
+                loop_frames_[e->parts->loop_id] = frames_.size();
                 in_loop([&] { stmts(e->block, false); });
                 line("cx_cont" + id + ":;");
                 fuel_tick();
@@ -6858,7 +6858,7 @@ $dropall    m->len = 0;
     }
 
     void if_stmt(Expr* e) {
-        if (e->let_pattern) {
+        if (e->parts->let_pattern) {
             // `if let p = v`: its names exist only in the first block.
             line("{");
             indent_++;
@@ -6866,26 +6866,26 @@ $dropall    m->len = 0;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
-            const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->parts->hidden, at, unwrap_base);
+            const Local* consumed = consumed_root_local(e->cond, e->parts->hidden);
             bool exact_zero = handle_inside(e->cond);
-            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
-                 e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->parts->let_pattern->type, consumed,
+                 e->parts->let_pattern, e->parts->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after,
-                           !unwrap_base.empty() && is_single_ptr_box(e->let_pattern->type));
+                take_apart(m, at, e->parts->let_pattern->type, e->parts->let_pattern, exact_zero, unwrap_base, dead_after,
+                           !unwrap_base.empty() && is_single_ptr_box(e->parts->let_pattern->type));
             stmts(e->block, false);
-            drops(e->let_drops);
+            drops(e->parts->let_drops);
             indent_--;
-            if (e->else_) {
+            if (e->parts->else_) {
                 line("} else {");
                 indent_++;
-                if (e->else_->kind == ExprKind::if_) if_stmt(e->else_);
-                else stmts(e->else_->block, false);
+                if (e->parts->else_->kind == ExprKind::if_) if_stmt(e->parts->else_);
+                else stmts(e->parts->else_->block, false);
                 indent_--;
             }
             line("}");
-            if (e->hidden && e->drop_hidden) line(drop_fn(e->hidden->type) + "(&" + local_name(e->hidden) + ");");
+            if (e->parts->hidden && e->drop_hidden) line(drop_fn(e->parts->hidden->type) + "(&" + local_name(e->parts->hidden) + ");");
             indent_--;
             line("}");
             return;
@@ -6894,9 +6894,9 @@ $dropall    m->len = 0;
         indent_++;
         stmts(e->block, false);
         indent_--;
-        Expr* el = e->else_;
+        Expr* el = e->parts->else_;
         while (el) {
-            if (el->kind == ExprKind::if_ && el->let_pattern) {
+            if (el->kind == ExprKind::if_ && el->parts->let_pattern) {
                 line("} else {");
                 indent_++;
                 if_stmt(el);
@@ -6907,7 +6907,7 @@ $dropall    m->len = 0;
                 indent_++;
                 stmts(el->block, false);
                 indent_--;
-                el = el->else_;
+                el = el->parts->else_;
             } else {
                 line("} else {");
                 indent_++;
@@ -7189,16 +7189,16 @@ $dropall    m->len = 0;
         unwrap_base.clear();
         if (e->cond->kind == ExprKind::index && e->cond->map_find) {
             at = found_value(e->cond, m);
-            walk(e->let_pattern, at, m);
+            walk(e->parts->let_pattern, at, m);
             return m;
         }
-        at = e->by_mut ? part_place(e->cond) : scrutinee(e->cond, false, e->hidden);
+        at = e->by_mut ? part_place(e->cond) : scrutinee(e->cond, false, e->parts->hidden);
         if (e->let_unwraps) {
             m.tests.push_back(opt_has(e->cond->type, at));
             unwrap_base = at;
             at += ".v";
         }
-        walk(e->let_pattern, at, m);
+        walk(e->parts->let_pattern, at, m);
         return m;
     }
 
@@ -7266,31 +7266,31 @@ $dropall    m->len = 0;
     // exhaustive, and with no guard on the last arm, whatever reaches it matches it.
     void match_arms(Expr* e, const std::string* r, Type* t) {
         bool guards = false;
-        for (const MatchArm& a : e->arms) guards = guards || a.guard;
-        std::string end = "cx_brk" + std::to_string(e->loop_id);
+        for (const MatchArm& a : e->parts->arms) guards = guards || a.guard;
+        std::string end = "cx_brk" + std::to_string(e->parts->loop_id);
         line("{");
         indent_++;
-        bool copy_views = !e->by_mut && !e->hidden && is_immutable_read_place(e->scrutinee) && !place_has_effects(e->scrutinee);
-        std::string at = e->by_mut ? part_place(e->scrutinee) : scrutinee(e->scrutinee, guards && !copy_views, e->hidden);
-        bool exact_zero = !e->hidden && handle_inside(e->scrutinee);
-        for (std::size_t i = 0; i < e->arms.size(); i++) {
-            const MatchArm& arm = e->arms[i];
-            bool last = i + 1 == e->arms.size();
+        bool copy_views = !e->by_mut && !e->parts->hidden && is_immutable_read_place(e->parts->scrutinee) && !place_has_effects(e->parts->scrutinee);
+        std::string at = e->by_mut ? part_place(e->parts->scrutinee) : scrutinee(e->parts->scrutinee, guards && !copy_views, e->parts->hidden);
+        bool exact_zero = !e->parts->hidden && handle_inside(e->parts->scrutinee);
+        for (std::size_t i = 0; i < e->parts->arms.size(); i++) {
+            const MatchArm& arm = e->parts->arms[i];
+            bool last = i + 1 == e->parts->arms.size();
             Match m;
             walk(arm.pattern, at, m);
             directive(arm.pattern->span);
             line(last && !arm.guard ? "{" : "if (" + condition(m) + ") {");
             indent_++;
-            bool dead_after = arm.consumes && consumed_local_dead_after(e->scrutinee, e->hidden, at);
-            const Local* consumed = consumed_root_local(e->scrutinee, e->hidden);
-            bind(m, true, copy_views, e->by_mut && handle_inside(e->scrutinee), dead_after, at, e->scrutinee->type, consumed,
-                 arm.pattern, e->hidden && arm.consumes, exact_zero);
+            bool dead_after = arm.consumes && consumed_local_dead_after(e->parts->scrutinee, e->parts->hidden, at);
+            const Local* consumed = consumed_root_local(e->parts->scrutinee, e->parts->hidden);
+            bind(m, true, copy_views, e->by_mut && handle_inside(e->parts->scrutinee), dead_after, at, e->parts->scrutinee->type, consumed,
+                 arm.pattern, e->parts->hidden && arm.consumes, exact_zero);
             if (arm.guard) {
                 line("if (" + condition_expr(arm.guard) + ") {");
                 indent_++;
             }
             if (arm.consumes)
-                take_apart(m, at, e->scrutinee->type, arm.pattern, exact_zero, {}, dead_after);
+                take_apart(m, at, e->parts->scrutinee->type, arm.pattern, exact_zero, {}, dead_after);
             directive(arm.body->span);
             if (r && arm.body->type->kind != TypeKind::never) {
                 full([&] { line(*r + " = " + value(arm.body, t) + ";"); });
@@ -7308,7 +7308,7 @@ $dropall    m->len = 0;
             if (last && arm.guard) line("__builtin_unreachable();");
         }
         line(end + ":;");
-        if (e->hidden && e->drop_hidden) line(drop_fn(e->hidden->type) + "(&" + local_name(e->hidden) + ");");
+        if (e->parts->hidden && e->drop_hidden) line(drop_fn(e->parts->hidden->type) + "(&" + local_name(e->parts->hidden) + ");");
         indent_--;
         line("}");
     }
@@ -7404,7 +7404,7 @@ $dropall    m->len = 0;
             case ExprKind::name: case ExprKind::self:
                 return false;
             case ExprKind::string_lit:
-                for (const Expr* x : e->interpolations) if (effects(x)) return true;
+                for (const Expr* x : e->parts->interpolations) if (effects(x)) return true;
                 return false;
             case ExprKind::unary: return effects(e->lhs);
             case ExprKind::binary:
@@ -7417,7 +7417,7 @@ $dropall    m->len = 0;
             case ExprKind::optional_field: return effects(e->lhs);
             case ExprKind::index: case ExprKind::slice: return true;
             case ExprKind::tuple:
-                for (const Expr* x : e->elems) if (effects(x)) return true;
+                for (const Expr* x : e->parts->elems) if (effects(x)) return true;
                 return false;
             case ExprKind::call:
                 if (e->call == CallKind::convert || e->call == CallKind::try_from) return effects(e->args[0].value);
@@ -7437,10 +7437,10 @@ $dropall    m->len = 0;
                 }
                 return true;
             case ExprKind::struct_lit:
-                for (const FieldInit& f : e->fields) if (effects(f.value)) return true;
+                for (const FieldInit& f : e->parts->fields) if (effects(f.value)) return true;
                 return false;
             case ExprKind::array_lit:
-                for (const Expr* x : e->elems) if (effects(x)) return true;
+                for (const Expr* x : e->parts->elems) if (effects(x)) return true;
                 return false;
             default: return true;
         }
@@ -7462,7 +7462,7 @@ $dropall    m->len = 0;
             case ExprKind::none_lit:
                 return true;
             case ExprKind::string_lit:
-                return e->interpolations.empty();
+                return e->parts->interpolations.empty();
             case ExprKind::name:
                 if (e->ref == Ref::variant) return true;
                 return e->ref == Ref::local && e->local && local_name(e->local) != target_root;
@@ -7471,7 +7471,7 @@ $dropall    m->len = 0;
             case ExprKind::field:
                 return e->ref == Ref::variant;
             case ExprKind::tuple:
-                return values_independent(e->elems);
+                return values_independent(e->parts->elems);
             case ExprKind::call:
                 if (e->call == CallKind::construct) return e->type && e->type->kind == TypeKind::struct_ && e->args.empty();
                 if (e->call != CallKind::some && e->call != CallKind::variant) return false;
@@ -7480,7 +7480,7 @@ $dropall    m->len = 0;
                 }
                 return true;
             case ExprKind::struct_lit:
-                for (const FieldInit& field : e->fields) {
+                for (const FieldInit& field : e->parts->fields) {
                     if (!field.value || !drop_old_value_independent(field.value, target_root)) return false;
                 }
                 return true;
@@ -7490,7 +7490,7 @@ $dropall    m->len = 0;
     }
 
     static bool is_constant(const Expr* e) {
-        return e->has_bits || (e->kind == ExprKind::string_lit && e->interpolations.empty()) || e->kind == ExprKind::float_lit;
+        return e->has_bits || (e->kind == ExprKind::string_lit && e->parts->interpolations.empty()) || e->kind == ExprKind::float_lit;
     }
 
     static bool is_place(const Expr* e) {
@@ -7554,7 +7554,7 @@ $dropall    m->len = 0;
             const Operand& o = ops[i];
             bool in_order = i < last || (i == last && held);
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
-            if (is_addr && o.e->to_dyn) {
+            if (is_addr && o.e->parts->to_dyn) {
                 out.push_back(dyn_view(o.e, in_order, decls));
                 continue;
             }
@@ -7719,7 +7719,7 @@ $dropall    m->len = 0;
     // An expression, with what the ownership pass decided about it: a new value kept for the
     // statement, a move that zeroes what it leaves, or a field moved out of a new value.
     std::string expr(Expr* e) {
-        if (e->to_dyn) return dyn_box(e);
+        if (e->parts->to_dyn) return dyn_box(e);
         return expr_plain(e);
     }
 
@@ -7732,23 +7732,23 @@ $dropall    m->len = 0;
 
     // The table for the value `e`, which becomes a `dyn`, noted for its function's file.
     const DynTable& dyn_table(Expr* e) {
-        auto key = std::make_pair(static_cast<const Type*>(e->to_dyn), static_cast<const Type*>(e->type));
+        auto key = std::make_pair(static_cast<const Type*>(e->parts->to_dyn), static_cast<const Type*>(e->type));
         std::unique_lock<std::mutex> lock(dyn_mu_, std::defer_lock);
         if (parallel_) lock.lock();
         std::unique_ptr<DynTable>& d = dyn_tables_[key];
         if (!d) {
             d = std::make_unique<DynTable>();
-            d->dyn = e->to_dyn;
+            d->dyn = e->parts->to_dyn;
             d->t = e->type;
-            d->fns.assign(e->dyn_fns.begin(), e->dyn_fns.end());
-            std::string name = "cx_vtab_" + part(e->to_dyn) + "__" + part(e->type);
+            d->fns.assign(e->parts->dyn_fns.begin(), e->parts->dyn_fns.end());
+            std::string name = "cx_vtab_" + part(e->parts->to_dyn) + "__" + part(e->type);
             d->name = name;
             for (int i = 2; !dyn_names_.insert(d->name).second; i++) d->name = name + "_" + std::to_string(i);
         }
         const DynTable* ptr = d.get();
         if (parallel_) lock.unlock();
         (void)ctype(e->type);
-        (void)ctype(e->to_dyn);
+        (void)ctype(e->parts->to_dyn);
         if (uses_) {
             uses_->add_dyn(ptr);
             for (Item* f : ptr->fns) uses_->add_fn(f);
@@ -7761,7 +7761,7 @@ $dropall    m->len = 0;
         const DynTable& d = dyn_table(e);
         std::string c = ctype(e->type), v = tmp(), p = tmp();
         return "({ " + c + " " + v + " = " + expr_plain(e) + "; " + c + "* " + p + " = (" + c + "*)cx_alloc(sizeof(" + c + ")); *" +
-               p + " = " + v + "; (" + ctype(e->to_dyn) + "){ " + p + ", &" + d.name + " }; })";
+               p + " = " + v + "; (" + ctype(e->parts->to_dyn) + "){ " + p + ", &" + d.name + " }; })";
     }
 
     // `e`, passed as a `dyn` that's only looked at: the address of a `dyn` of where it is, or of a
@@ -7781,7 +7781,7 @@ $dropall    m->len = 0;
             decls += c + " " + t + " = " + expr_plain(e) + "; ";
             a = "&" + t;
         }
-        return "&(" + ctype(e->to_dyn) + "){ (void*)" + a + ", &" + d.name + " }";
+        return "&(" + ctype(e->parts->to_dyn) + "){ (void*)" + a + ", &" + d.name + " }";
     }
 
     // `d.m(...)` on a `dyn`: its table's function, given the value's address first.
@@ -7912,7 +7912,7 @@ $dropall    m->len = 0;
             case ExprKind::closure: return closure_value(e);
             case ExprKind::string_lit:
                 if (e->type->kind != TypeKind::string) return str_const(literal_text(e));
-                if (!e->interpolations.empty()) return string_value(e);
+                if (!e->parts->interpolations.empty()) return string_value(e);
                 return "cx_string_lit(" + c_string_literal(literal_text(e)) + ", " + std::to_string(literal_text(e).size()) + ")";
             case ExprKind::name:
             case ExprKind::self:
@@ -7945,7 +7945,7 @@ $dropall    m->len = 0;
             case ExprKind::struct_lit: return e->ref == Ref::variant ? record_variant(e) : struct_literal(e);
             case ExprKind::array_lit:
                 return e->type->kind == TypeKind::list || e->type->kind == TypeKind::deque ? list_literal(e) : array_literal(e);
-            case ExprKind::tuple: return e->elems.empty() ? "" : tuple_literal(e);  // `()` is nothing
+            case ExprKind::tuple: return e->parts->elems.empty() ? "" : tuple_literal(e);  // `()` is nothing
             case ExprKind::none_lit:
                 if (opt_.release && fn_ && !is_niche_opt(e->type) && approx_bytes(e->type) > 16) {
                     std::string r = tmp();
@@ -8765,9 +8765,9 @@ $dropall    m->len = 0;
         // Field values run in the order they're written.
         std::vector<Operand> ops;
         std::vector<std::uint32_t> index;
-        for (const FieldInit& f : e->fields) {
+        for (const FieldInit& f : e->parts->fields) {
             for (std::uint32_t i = 0; i < s->fields.size(); i++) {
-                if (s->fields[i].name == f.name && e->elems[i] == f.value) {
+                if (s->fields[i].name == f.name && e->parts->elems[i] == f.value) {
                     ops.push_back({f.value, s->fields[i].resolved});
                     index.push_back(i);
                 }
@@ -8842,9 +8842,9 @@ $dropall    m->len = 0;
         const VariantDecl& v = t->item->variants[e->field_index];
         std::vector<Operand> ops;
         std::vector<std::uint32_t> index;
-        for (const FieldInit& f : e->fields) {
+        for (const FieldInit& f : e->parts->fields) {
             for (std::uint32_t i = 0; i < v.fields.size(); i++) {
-                if (v.fields[i].name == f.name && e->elems[i] == f.value) {
+                if (v.fields[i].name == f.name && e->parts->elems[i] == f.value) {
                     ops.push_back({f.value, v.fields[i].resolved});
                     index.push_back(i);
                 }
@@ -8860,7 +8860,7 @@ $dropall    m->len = 0;
     std::string tuple_literal(Expr* e) {
         Type* t = e->type;
         std::vector<Operand> ops;
-        for (std::size_t i = 0; i < e->elems.size(); i++) ops.push_back({e->elems[i], t->elems[i]});
+        for (std::size_t i = 0; i < e->parts->elems.size(); i++) ops.push_back({e->parts->elems[i], t->elems[i]});
         std::string decls;
         std::vector<std::string> v = sequence(ops, decls);
         std::string out = "((" + ctype(t) + "){";
@@ -8892,7 +8892,7 @@ $dropall    m->len = 0;
                 err = call_hand(conv, {err.c_str()});
             }
             line(ctype(fr) + " " + r + " = " + variant_value(fr, 1, {err}) + ";");
-            exit_drops(0, e->exit_drops);
+            exit_drops(0, e->parts->exit_drops);
             write_back();
             line("return " + r + ";");
         });
@@ -9056,17 +9056,17 @@ $dropall    m->len = 0;
 
     std::string array_literal(Expr* e) {
         Type* t = e->type;
-        if (e->repeat) {
-            Expr* x = e->elems[0];
+        if (e->parts->repeat) {
+            Expr* x = e->parts->elems[0];
             if (x->has_bits && x->const_bits == 0) return "((" + ctype(t) + "){0})";
             std::string a = tmp(), v = tmp(), i = tmp();
             return "({ " + ctype(t) + " " + a + "; " + ctype(t->elem) + " " + v + " = " + value(x, t->elem) +
                    "; for (cx_usize " + i + " = 0; " + i + " < " + std::to_string(t->length) + "; " + i + "++) " + a +
                    ".v[" + i + "] = " + v + "; " + a + "; })";
         }
-        if (e->elems.empty()) return "((" + ctype(t) + "){0})";
+        if (e->parts->elems.empty()) return "((" + ctype(t) + "){0})";
         std::vector<Operand> ops;
-        for (Expr* x : e->elems) ops.push_back({x, t->elem});
+        for (Expr* x : e->parts->elems) ops.push_back({x, t->elem});
         std::string decls;
         std::vector<std::string> v = sequence(ops, decls);
         std::string out = "((" + ctype(t) + "){{";
@@ -9096,8 +9096,8 @@ $dropall    m->len = 0;
     std::string if_value(Expr* e) {
         Type* t = e->type;
         // A simple `if c { a } else { b }` is C's `?:`.
-        Expr* el = e->else_;
-        if (!e->let_pattern && e->block->stmts.empty() && e->block->tail && el->kind == ExprKind::block && el->block->stmts.empty() &&
+        Expr* el = e->parts->else_;
+        if (!e->parts->let_pattern && e->block->stmts.empty() && e->block->tail && el->kind == ExprKind::block && el->block->stmts.empty() &&
             el->block->tail && e->block->tail->type->kind != TypeKind::never &&
             el->block->tail->type->kind != TypeKind::never) {
             return "(" + condition_expr(e->cond) + " ? " + value(e->block->tail, t) + " : " + value(el->block->tail, t) + ")";
@@ -9114,43 +9114,43 @@ $dropall    m->len = 0;
     }
 
     void branch_chain(Expr* e, Type* t, const std::string& r) {
-        if (e->let_pattern) {
+        if (e->parts->let_pattern) {
             line("{");
             indent_++;
             std::string at, unwrap_base;
             Match m = let_match(e, at, unwrap_base);
             line("if (" + condition(m) + ") {");
             indent_++;
-            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->hidden, at, unwrap_base);
-            const Local* consumed = consumed_root_local(e->cond, e->hidden);
+            bool dead_after = e->let_consumes && consumed_local_dead_after(e->cond, e->parts->hidden, at, unwrap_base);
+            const Local* consumed = consumed_root_local(e->cond, e->parts->hidden);
             bool exact_zero = handle_inside(e->cond);
-            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->let_pattern->type, consumed,
-                 e->let_pattern, e->hidden && e->let_consumes, exact_zero, unwrap_base);
+            bind(m, true, false, e->by_mut && handle_inside(e->cond), dead_after, at, e->parts->let_pattern->type, consumed,
+                 e->parts->let_pattern, e->parts->hidden && e->let_consumes, exact_zero, unwrap_base);
             if (e->let_consumes)
-                take_apart(m, at, e->let_pattern->type, e->let_pattern, exact_zero, unwrap_base, dead_after,
-                           !unwrap_base.empty() && is_single_ptr_box(e->let_pattern->type));
+                take_apart(m, at, e->parts->let_pattern->type, e->parts->let_pattern, exact_zero, unwrap_base, dead_after,
+                           !unwrap_base.empty() && is_single_ptr_box(e->parts->let_pattern->type));
             indent_--;
             branch_body(e->block, t, r);
             indent_++;
-            drops(e->let_drops);
+            drops(e->parts->let_drops);
             indent_--;
             line("} else {");
-            if (e->else_->kind == ExprKind::if_) {
+            if (e->parts->else_->kind == ExprKind::if_) {
                 indent_++;
-                branch_chain(e->else_, t, r);
+                branch_chain(e->parts->else_, t, r);
                 indent_--;
             } else {
-                branch_body(e->else_->block, t, r);
+                branch_body(e->parts->else_->block, t, r);
             }
             line("}");
-            if (e->hidden && e->drop_hidden) line(drop_fn(e->hidden->type) + "(&" + local_name(e->hidden) + ");");
+            if (e->parts->hidden && e->drop_hidden) line(drop_fn(e->parts->hidden->type) + "(&" + local_name(e->parts->hidden) + ");");
             indent_--;
             line("}");
             return;
         }
         line("if (" + condition_expr(e->cond) + ") {");
         branch_body(e->block, t, r);
-        Expr* el = e->else_;
+        Expr* el = e->parts->else_;
         if (el->kind == ExprKind::if_) {
             line("} else {");
             indent_++;
@@ -9176,14 +9176,14 @@ $dropall    m->len = 0;
     }
 
     std::string loop_value(Expr* e) {
-        std::string id = std::to_string(e->loop_id);
+        std::string id = std::to_string(e->parts->loop_id);
         Type* t = e->type;
         std::string body = capture([&] {
             indent_++;
             if (t->kind != TypeKind::never && t->kind != TypeKind::unit) line(ctype(t) + " cx_lv" + id + ";");
             line("for (;;) {");
             indent_++;
-            loop_frames_[e->loop_id] = frames_.size();
+            loop_frames_[e->parts->loop_id] = frames_.size();
             in_loop([&] { stmts(e->block, false); });
             line("cx_cont" + id + ":;");
             fuel_tick();
@@ -9203,7 +9203,7 @@ $dropall    m->len = 0;
         if (to->kind == TypeKind::string) {
             // A literal costs nothing; any other `str` is copied, since it could be a view of
             // memory something else owns.
-            if (a->kind == ExprKind::string_lit && a->interpolations.empty()) {
+            if (a->kind == ExprKind::string_lit && a->parts->interpolations.empty()) {
                 return "cx_string_lit(" + c_string_literal(literal_text(a)) + ", " + std::to_string(literal_text(a).size()) + ")";
             }
             return "cx_string_from(" + expr(a) + ")";
@@ -9391,7 +9391,7 @@ $dropall    m->len = 0;
             return;
         }
         std::vector<Operand> ops;
-        for (Expr* x : m->interpolations) {
+        for (Expr* x : m->parts->interpolations) {
             Pass pass = is_part(x) ? Pass::text : !is_copy(x->type) ? Pass::address : Pass::value;
             ops.push_back({x, x->type, pass});
         }
@@ -9414,7 +9414,7 @@ $dropall    m->len = 0;
                 continue;
             }
             std::size_t idx = next;
-            Expr* x = m->interpolations[next];
+            Expr* x = m->parts->interpolations[next];
             std::string v = values[next++];
             if (ops[idx].pass == Pass::address) v = "(*" + v + ")";
             if (p.spec.present) out += format_value(x->type, v, p.spec, is_part(x)) + " ";
@@ -9482,7 +9482,7 @@ $dropall    m->len = 0;
         for (const StringPart& p : m->literal->parts) {
             if (!p.is_expr) continue;
             if (p.spec.present) return false;
-            Expr* x = m->interpolations[next++];
+            Expr* x = m->parts->interpolations[next++];
             const Type* t = x->type;
             if (hand(t, prop_display)) return false;
             bool ok = is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string ||
@@ -9490,7 +9490,7 @@ $dropall    m->len = 0;
             if (!ok) return false;
         }
         std::vector<Operand> ops;
-        for (Expr* x : m->interpolations) {
+        for (Expr* x : m->parts->interpolations) {
             bool as_text = is_part(x) || x->type->kind == TypeKind::str || x->type->kind == TypeKind::string;
             ops.push_back({x, x->type, as_text ? Pass::text : Pass::value});
         }
@@ -9532,7 +9532,7 @@ $dropall    m->len = 0;
                 continue;
             }
             std::size_t idx = next;
-            Expr* x = m->interpolations[next];
+            Expr* x = m->parts->interpolations[next];
             const std::string& v = values[next++];
             const Type* t = x->type;
             if (ops[idx].pass == Pass::text) {
@@ -9576,7 +9576,7 @@ $dropall    m->len = 0;
                 continue;
             }
             std::size_t idx = next;
-            Expr* x = m->interpolations[next];
+            Expr* x = m->parts->interpolations[next];
             const std::string& v = values[next++];
             const Type* t = x->type;
             if (ops[idx].pass == Pass::text) {
@@ -9607,7 +9607,7 @@ $dropall    m->len = 0;
         }
         switch (e->kind) {
             case ExprKind::string_lit: {
-                if (!e->interpolations.empty()) return false;
+                if (!e->parts->interpolations.empty()) return false;
                 std::string txt = literal_text(e);
                 if (want->kind == TypeKind::string) {
                     out = "{(cx_u8*)" + c_string_literal(txt) + ", " + std::to_string(txt.size()) + ", 0}";
@@ -9632,11 +9632,11 @@ $dropall    m->len = 0;
                 return true;
             }
             case ExprKind::tuple: {
-                if (want->kind != TypeKind::tuple || e->elems.size() != want->elems.size() || e->elems.empty()) return false;
+                if (want->kind != TypeKind::tuple || e->parts->elems.size() != want->elems.size() || e->parts->elems.empty()) return false;
                 std::string s = "{";
-                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                for (std::size_t i = 0; i < e->parts->elems.size(); i++) {
                     std::string el;
-                    if (!const_list_elem(e->elems[i], want->elems[i], el)) return false;
+                    if (!const_list_elem(e->parts->elems[i], want->elems[i], el)) return false;
                     if (i) s += ", ";
                     s += ".f" + std::to_string(i) + " = " + el;
                 }
@@ -9644,11 +9644,11 @@ $dropall    m->len = 0;
                 return true;
             }
             case ExprKind::array_lit: {
-                if (want->kind != TypeKind::array || e->repeat || e->elems.size() != want->length) return false;
+                if (want->kind != TypeKind::array || e->parts->repeat || e->parts->elems.size() != want->length) return false;
                 std::string s = "{{";
-                for (std::size_t i = 0; i < e->elems.size(); i++) {
+                for (std::size_t i = 0; i < e->parts->elems.size(); i++) {
                     std::string el;
-                    if (!const_list_elem(e->elems[i], want->elem, el)) return false;
+                    if (!const_list_elem(e->parts->elems[i], want->elem, el)) return false;
                     if (i) s += ", ";
                     s += el;
                 }
@@ -9658,10 +9658,10 @@ $dropall    m->len = 0;
             case ExprKind::struct_lit: {
                 if (e->ref == Ref::variant || want->kind != TypeKind::struct_ || !want->item) return false;
                 Item* st = want->item;
-                if (e->elems.size() != st->fields.size()) return false;
+                if (e->parts->elems.size() != st->fields.size()) return false;
                 std::string s = "{";
                 for (std::size_t i = 0; i < st->fields.size(); i++) {
-                    Expr* fv = e->elems[i] ? e->elems[i] : st->fields[i].default_value;
+                    Expr* fv = e->parts->elems[i] ? e->parts->elems[i] : st->fields[i].default_value;
                     std::string el;
                     if (!const_list_elem(fv, st->fields[i].resolved, el)) return false;
                     if (i) s += ", ";
@@ -9679,33 +9679,33 @@ $dropall    m->len = 0;
     std::string list_literal(Expr* e) {
         Type* t = e->type;
         std::string l = ctype(t), el = ctype(t->elem);
-        if (e->repeat) {
+        if (e->parts->repeat) {
             std::string v = tmp(), n = tmp(), r = tmp(), i = tmp();
-            return "({ " + el + " " + v + " = " + value(e->elems[0], t->elem) + "; cx_usize " + n + " = " +
-                   value(e->repeat, e->repeat->type) + "; " + l + " " + r + " = {0}; if (" + n + ") { " + r + ".ptr = (" + el +
+            return "({ " + el + " " + v + " = " + value(e->parts->elems[0], t->elem) + "; cx_usize " + n + " = " +
+                   value(e->parts->repeat, e->parts->repeat->type) + "; " + l + " " + r + " = {0}; if (" + n + ") { " + r + ".ptr = (" + el +
                    "*)cx_grow(0, &" + r + ".cap, 0, " + n + ", sizeof(" + el + ")); for (cx_usize " + i + " = 0; " + i + " < " +
                    n + "; " + i + "++) " + r + ".ptr[" + i + "] = " + v + "; " + r + ".len = " + n + "; } " + r + "; })";
         }
-        if (e->elems.empty()) return "((" + l + "){0})";
+        if (e->parts->elems.empty()) return "((" + l + "){0})";
         if (t->shared) {
             std::string b = tmp(), p = tmp();
             std::string sh = shared_head(t->elem);
             return "({ char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
-                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
+                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->parts->elems[0], t->elem) + "; (" +
                    l + "){ " + p + " }; })";
         }
         if (t->boxed) {
             std::string p = tmp();
             return "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " +
-                   value(e->elems[0], t->elem) + "; (" + l + "){ " + p + " }; })";
+                   value(e->parts->elems[0], t->elem) + "; (" + l + "){ " + p + " }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
-        if (t->kind == TypeKind::list && e->elems.size() >= 16) {
+        if (t->kind == TypeKind::list && e->parts->elems.size() >= 16) {
             std::vector<std::string> items;
-            items.reserve(e->elems.size());
+            items.reserve(e->parts->elems.size());
             bool all_const = true;
-            for (Expr* x : e->elems) {
+            for (Expr* x : e->parts->elems) {
                 std::string cv;
                 if (!const_list_elem(x, t->elem, cv)) {
                     all_const = false;
@@ -9715,7 +9715,7 @@ $dropall    m->len = 0;
             }
             if (all_const) {
                 if (uses_) uses_->add_type(t->elem);
-                std::string arr = tmp(), p = tmp(), n = std::to_string(e->elems.size());
+                std::string arr = tmp(), p = tmp(), n = std::to_string(e->parts->elems.size());
                 std::string s = "({ static const " + el + " " + arr + "[" + n + "] = {\n";
                 for (std::size_t k = 0; k < items.size(); k++) {
                     if (k) s += (k % 8 == 0) ? ",\n" : ", ";
@@ -9726,10 +9726,10 @@ $dropall    m->len = 0;
                 return s;
             }
         }
-        std::string p = tmp(), n = std::to_string(e->elems.size());
+        std::string p = tmp(), n = std::to_string(e->parts->elems.size());
         std::string s = "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
-        for (std::size_t k = 0; k < e->elems.size(); k++) {
-            s += p + "[" + std::to_string(k) + "] = " + value(e->elems[k], t->elem) + "; ";
+        for (std::size_t k = 0; k < e->parts->elems.size(); k++) {
+            s += p + "[" + std::to_string(k) + "] = " + value(e->parts->elems[k], t->elem) + "; ";
         }
         return s + "(" + l + "){ " + p + ", " + n + ", " + n + " }; })";
     }
@@ -9820,9 +9820,9 @@ $dropall    m->len = 0;
     // A part of the `var` String it's given to is a view while the var holds one, and a copy while
     // it owns its bytes, which the assignment frees (CLX-310).
     std::string keep_part(const Expr* e, const std::string& view) {
-        if (e->part_of_var) {
+        if (e->parts->part_of_var) {
             std::string v = tmp();
-            return "({ cx_str " + v + " = " + view + "; cx_string_part_of(" + v + ", " + local_name(e->part_of_var) + ".cap); })";
+            return "({ cx_str " + v + " = " + view + "; cx_string_part_of(" + v + ", " + local_name(e->parts->part_of_var) + ".cap); })";
         }
         return (e->view_parts ? "cx_str_view(" : "cx_string_from(") + view + ")";
     }
@@ -10519,12 +10519,12 @@ $dropall    m->len = 0;
                     // Only as far as the parts the list's indexes reach, when that's all it's used
                     // for (CLX-309).
                     // A `let`'s, into the buffer on the stack declared with it (CLX-314).
-                    if (e->split_first && stack_parts_.first == e)
-                        return string_list(view + "cx_text_split_into(" + p + ", " + text_arg(0) + ", " + std::to_string(e->split_first) +
+                    if (e->parts->split_first && stack_parts_.first == e)
+                        return string_list(view + "cx_text_split_into(" + p + ", " + text_arg(0) + ", " + std::to_string(e->parts->split_first) +
                                                ", " + (e->view_parts ? "1" : "0") + ", " + stack_parts_.second + "); })",
                                            e->type);
-                    if (e->split_first)
-                        return string_list(view + "cx_text_split_first(" + p + ", " + text_arg(0) + ", " + std::to_string(e->split_first) +
+                    if (e->parts->split_first)
+                        return string_list(view + "cx_text_split_first(" + p + ", " + text_arg(0) + ", " + std::to_string(e->parts->split_first) +
                                                ", " + (e->view_parts ? "1" : "0") + "); })",
                                            e->type);
                     return string_list(view + "cx_text_split(" + p + ", " + text_arg(0) + ", " + (e->view_parts ? "1" : "0") + "); })",
