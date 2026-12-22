@@ -38,6 +38,9 @@ fn generic<T>(x: T) -> T {                    // error: an `@export_c` function 
     return x
 }
 
+@export_c
+fn unwritten() -> i32                         // error: function `unwritten` needs a body
+
 @export_c("not a name")                       // error: isn't a name C can call
 fn spaced() {}
 
