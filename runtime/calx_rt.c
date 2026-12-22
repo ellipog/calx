@@ -5460,6 +5460,13 @@ static int overflow_is_calx(uintptr_t pc, void* context) {
         else if (c.Lr) {
             caller = (uintptr_t)c.Lr - 1;
         }
+#else
+        else {
+            /* mingw-w64's `___chkstk_ms` has no unwind data. It pushes rcx, then rax, then touches
+             * the pages, so its return address is above as many of the two as it has pushed. */
+            int op = *(const unsigned char*)pc;
+            caller = ((const uintptr_t*)c.Rsp)[op == 0x51 ? 0 : op == 0x50 ? 1 : 2] - 1;
+        }
 #endif
         if (caller) return cx_trace_calx_pc(caller);
     }
