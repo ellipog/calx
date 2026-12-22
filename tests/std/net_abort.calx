@@ -49,12 +49,15 @@ fn closes(net: Net, conn: Conn, ms: i64) -> i32 {
     return n
 }
 
-// Whether the client, reading now, finds its connection ended before all that was queued came.
+// Whether the client, reading now, finds its connection ended before all that was queued came. If it
+// hears nothing for a second it sends a byte, which gets another reset: macOS can lose the first
+// while the bytes before it are still arriving.
 fn cut_off(client: Net, c: Conn) -> bool {
     var events = List<Event>()
     var got = List<u8>()
     var total = 0usize
-    for _ in 0..2000 {
+    for i in 0..2000 {
+        if i % 100 == 99 { client.write(c, [1]) }
         client.poll(10, mut events)
         got.clear()
         total += client.read(c, mut got)
