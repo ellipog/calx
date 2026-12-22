@@ -606,6 +606,31 @@ fn write_string(out: mut String, s: String) {
     out.push('"')
 }
 
+// --- writing straight to text --------------------------------------------------------------------
+
+// What `write_json_text`'s code calls, which `@json` writes. Each adds a value to `out` as
+// compact text, as `write_json` writes the same value from a tree.
+
+/// A `Json` as it is.
+pub fn json_write_value(out: mut String, value: Json) {
+    write_json(mut out, value, false, 0, 0)
+}
+
+/// A string, in quotes and with its escapes.
+pub fn json_write_string(out: mut String, s: String) {
+    write_string(mut out, s)
+}
+
+/// A number, or `null` for one JSON doesn't have.
+pub fn json_write_f64(out: mut String, f: f64) {
+    // JSON has no NaN or infinity; JavaScript writes them as null too.
+    if f - f == 0.0 {
+        out.push_str("{f}")
+    } else {
+        out.push_str("null")
+    }
+}
+
 // --- reading values ------------------------------------------------------------------------------
 
 impl Json {
@@ -1162,31 +1187,6 @@ pub fn json_read_skip(text: String, at: mut usize, depth: usize) -> bool {
         return true
     }
     return false
-}
-
-// --- writing straight to text --------------------------------------------------------------------
-
-// What `write_json_text`'s code calls, which `@json` writes. Each adds a value to `out` as
-// compact text, as `write_json` writes the same value from a tree.
-
-/// A `Json` as it is.
-pub fn json_write_value(out: mut String, value: Json) {
-    write_json(mut out, value, false, 0, 0)
-}
-
-/// A string, in quotes and with its escapes.
-pub fn json_write_string(out: mut String, s: String) {
-    write_string(mut out, s)
-}
-
-/// A number, or `null` for one JSON doesn't have.
-pub fn json_write_f64(out: mut String, f: f64) {
-    // JSON has no NaN or infinity; JavaScript writes them as null too.
-    if f - f == 0.0 {
-        out.push_str("{f}")
-    } else {
-        out.push_str("null")
-    }
 }
 
 // --- @json ---------------------------------------------------------------------------------------
