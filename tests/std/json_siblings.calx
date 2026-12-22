@@ -39,6 +39,19 @@ fn main() {
     let mixed = #"[{"a":[{"x":1,"y":2,"z":3,"w":4},{"x":5}]}, 7, {"b":1,"b":2}, [], {"c":{"d":{}}}, "s", {"e":null}]"#
     println("{json.parse(mixed)!}") // out: [{"a":[{"x":1,"y":2,"z":3,"w":4},{"x":5}]},7,{"b":2},[],{"c":{"d":{}}},"s",{"e":null}]
 
+    // Keys with escapes, which are the same key as one written without, and ones too long for a slot.
+    let keys = #"{"":0,"a":1,"\u0061":2,"a key longer than fifteen bytes":3,"a key longer\u0020than fifteen bytes":4,"q\"":5}"#
+    println("{json.parse(keys)!}") // out: {"":0,"a":2,"a key longer than fifteen bytes":4,"q\"":5}
+    for bad in ["\{\"a\tb\":1\}", "\{\"ab", "\{\"a\\q\":1\}"] {
+        match json.parse(bad) {
+            ok(_) => println("read"),
+            err(e) => println("{e}"),
+        }
+    }
+    // out: line 1, column 4: a control character in a string, which JSON writes as an escape, such as `\n`
+    // out: line 1, column 2: a string that doesn't end
+    // out: line 1, column 4: `q` after `\` in a string, which isn't an escape
+
     match json.parse("[\{\"a\":1,\"b\":2\},\{\"a\":1,\"b\"\}]") {
         ok(_) => println("read"),
         err(e) => println("{e}"), // out: line 1, column 26: `}` after a key, where `:` should be
