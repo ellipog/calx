@@ -7030,6 +7030,35 @@ $dropall    m->len = 0;
         if (!s.empty()) line(s + ";");
     }
 
+    // The element of a list or an array that `b` starts by setting, if finding it is the first thing
+    // `b` does that can panic, or null.
+    static const Expr* first_element(const Block* b) {
+        if (!b || b->stmts.empty()) return nullptr;
+        const Stmt* s = b->stmts[0];
+        if (s->kind != StmtKind::assign || s->drop_old || s->target->kind != ExprKind::index || s->target->box_value) return nullptr;
+        const Expr* x = s->target;
+        const Type* t = x->lhs->type;
+        if ((t->kind != TypeKind::list && (t->kind != TypeKind::array || x->rhs->has_bits)) || t->shared) return nullptr;
+        return same_place(x->lhs, x->lhs) && same_place(x->rhs, x->rhs) ? x : nullptr;
+    }
+
+    // Whether `a` and `b` are the same value, made only of locals, their fields and arithmetic that
+    // can't panic. Of anything else, whether they're the same isn't known.
+    static bool same_place(const Expr* a, const Expr* b) {
+        if (a->kind != b->kind || a->type != b->type || a->has_bits != b->has_bits) return false;
+        if (a->has_bits) return a->const_bits == b->const_bits;
+        switch (a->kind) {
+            case ExprKind::name: case ExprKind::self:
+                return a->ref == Ref::local && b->ref == Ref::local && a->local == b->local && !a->temp && !b->temp;
+            case ExprKind::field: return a->ref == b->ref && a->field_index == b->field_index && same_place(a->lhs, b->lhs);
+            case ExprKind::index: return a->box_value && b->box_value && same_place(a->lhs, b->lhs);
+            case ExprKind::binary:
+                return a->op == b->op && (a->op == Op::add || a->op == Op::sub || a->op == Op::mul) && same_place(a->lhs, b->lhs) &&
+                       same_place(a->rhs, b->rhs);
+            default: return false;
+        }
+    }
+
     void if_stmt(Expr* e) {
         if (e->let_pattern) {
             // `if let p = v`: its names exist only in the first block.
@@ -7059,6 +7088,43 @@ $dropall    m->len = 0;
             }
             line("}");
             if (e->hidden && e->drop_hidden) line(drop_fn(e->hidden->type) + "(&" + local_name(e->hidden) + ");");
+            indent_--;
+            line("}");
+            return;
+        }
+        const Expr* place_then = nullptr;
+        const Expr* place_else = nullptr;
+        if (opt_.release && !opt_.fuel && !opt_.plugin_interrupt && e->else_ && e->else_->kind != ExprKind::if_) {
+            place_then = first_element(e->block);
+            place_else = first_element(e->else_->block);
+        }
+        if (place_then && place_else && same_place(place_then->lhs, place_else->lhs) && same_place(place_then->rhs, place_else->rhs)) {
+            // `if a[i] <= b[j] { out[k] = a[i] .. } else { out[k] = b[j] .. }`: both check `k` first,
+            // each with its own place in the source for the panic, so clang can't see they're one
+            // check and keeps the branch. Checked once before it, the rest can become a select.
+            std::string c = tmp(), i = tmp(), n = tmp();
+            const Type* lt = place_then->lhs->type;
+            line("{");
+            indent_++;
+            line("cx_bool " + c + " = " + condition_expr(e->cond) + "; cx_usize " + i + " = " + expr(place_then->rhs) + ", " + n + " = " +
+                 (lt->kind == TypeKind::array ? std::to_string(lt->length) + "u" : place(place_then->lhs) + ".len") + ";");
+            line("if (__builtin_expect(" + i + " >= " + n + ", 0)) {");
+            indent_++;
+            for (const Expr* x : {place_then, place_else}) {
+                directive(x->span);
+                line((x == place_then ? "if (" + c + ") " : "else ") + ("cx_panic_index(" + i + ", " + n + ", " + location(x->rhs->span) + ");"));
+            }
+            indent_--;
+            line("}");
+            line("if (" + c + ") {");
+            indent_++;
+            stmts(e->block, false);
+            indent_--;
+            line("} else {");
+            indent_++;
+            stmts(e->else_->block, false);
+            indent_--;
+            line("}");
             indent_--;
             line("}");
             return;
