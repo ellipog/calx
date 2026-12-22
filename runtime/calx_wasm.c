@@ -1333,6 +1333,17 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
     return len;
 }
 
+cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
+    if (len < k || from > len - k) return len;
+    for (cx_usize i = from; i <= len - k; i++) {
+        cx_u8 m = 0xFF;
+        for (cx_u32 j = 0; j < k; j++) m &= tables[32 * j + (hay[i + j] & 15)] & tables[32 * j + 16 + (hay[i + j] >> 4)];
+        if (m) return i;
+    }
+    return len;
+}
+cx_u32 cx_rx_sets_fast(void) { return 0; }
+
 /* --- hash tables (Map, Set, LinkedMap, LinkedSet) ------------------------------------------ */
 
 static cx_u64 read_u64(const cx_u8* p) {
