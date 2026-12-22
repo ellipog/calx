@@ -131,8 +131,13 @@ public:
             m->doc = doc;
             doc = {};
             next();
-            m->name = path();
-            end_line();
+            try {
+                m->name = path();
+                end_line();
+            } catch (SyntaxError&) {
+                while (!at(Tok::newline) && !at(Tok::eof)) next();
+                skip_newlines();
+            }
             if (at(Tok::doc_comment)) doc = docs();
         }
         std::vector<Item*> items;
