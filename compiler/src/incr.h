@@ -85,6 +85,11 @@ struct IncrManifest {
     std::vector<IncrWatchedFile> watched_folders;
     std::vector<std::string> missing_files;
     std::vector<std::string> library_folders;
+    // What the packages' calx.toml files say (CLX-371, CLX-414), which an incremental build doesn't
+    // read again: what they compile and link, without its `headers`, and the program's own package,
+    // with no name if it has none. A change to a calx.toml makes a full build.
+    Linking packages;
+    ProgramInfo info;
     std::vector<IncrModule> modules;  // non-builtin modules in DFS post-order
     // Shared generic, glue, and embed units across the program (for build/run/test).
     std::vector<IncrUnit> shared_units;

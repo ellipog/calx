@@ -83,4 +83,7 @@ bool package_linking(const PackageSet& set, Os os, Linking& out, std::string& er
 // `c`, `c++`, `objective-c` or `objective-c++`; "" for any other.
 std::string c_language(const std::string& ext);
 
+// The headers in the folders `linking` names, which can change with the C that packages compile.
+std::vector<std::string> package_headers(const Linking& linking);
+
 }  // namespace calx

@@ -18,7 +18,7 @@ namespace calx {
 namespace {
 
 constexpr char kMagic[8] = {'C', 'L', 'X', 'I', 'N', 'C', '0', '1'};
-constexpr std::uint32_t kIncrVersion = 5;
+constexpr std::uint32_t kIncrVersion = 6;
 
 std::string dir_listing_hash(const std::string& dir) {
     std::error_code ec;
@@ -603,6 +603,17 @@ bool save_incr_manifest(const std::string& path, const IncrManifest& m, bool wri
     }
     w.str_vec(m.missing_files);
     w.str_vec(m.library_folders);
+    w.u32(static_cast<std::uint32_t>(m.packages.sources.size()));
+    for (const ForeignSource& s : m.packages.sources) {
+        w.str(s.path);
+        w.str(s.language);
+        w.str_vec(s.flags);
+    }
+    for (const std::vector<std::string>* v : {&m.packages.libraries, &m.packages.frameworks, &m.packages.folders,
+                                              &m.packages.link_options, &m.packages.source_folders, &m.packages.include_folders}) {
+        w.str_vec(*v);
+    }
+    for (const std::string* s : {&m.info.name, &m.info.version, &m.info.description, &m.info.company, &m.info.copyright}) w.str(*s);
     w.u32(static_cast<std::uint32_t>(m.modules.size()));
     for (const IncrModule& mod : m.modules) {
         w.str(mod.module_name);
@@ -706,6 +717,19 @@ bool load_incr_manifest(const std::string& path, IncrManifest& out) {
     }
     out.missing_files = r.str_vec();
     out.library_folders = r.str_vec();
+    std::uint32_t n_cs = r.u32();
+    if (!r.ok || n_cs > 1'000'000) return false;
+    out.packages.sources.resize(n_cs);
+    for (std::uint32_t i = 0; i < n_cs && r.ok; i++) {
+        out.packages.sources[i].path = r.str();
+        out.packages.sources[i].language = r.str();
+        out.packages.sources[i].flags = r.str_vec();
+    }
+    for (std::vector<std::string>* v : {&out.packages.libraries, &out.packages.frameworks, &out.packages.folders,
+                                        &out.packages.link_options, &out.packages.source_folders, &out.packages.include_folders}) {
+        *v = r.str_vec();
+    }
+    for (std::string* s : {&out.info.name, &out.info.version, &out.info.description, &out.info.company, &out.info.copyright}) *s = r.str();
     std::uint32_t n_mods = r.u32();
     if (!r.ok || n_mods > 1'000'000) return false;
     out.modules.resize(n_mods);
