@@ -40,6 +40,10 @@ struct IncrementalEmit {
     std::unordered_set<std::string> cached_shared_gens;
     std::unordered_set<std::string> cached_shared_glue;
     std::unordered_set<std::string> cached_embeds;
+    // Private functions the cached objects call from another module's file or a shared one. One that's
+    // emitted again keeps external linkage, though nothing emitted with it says so.
+    std::unordered_set<std::string> external_fns;
+    std::unordered_set<const Module*> sharded_modules;  // whose cached objects have every function external
     // Outputs filled by `emit_c` (both full and incremental runs):
     std::vector<std::string> out_shared_gens;
     std::vector<std::string> out_shared_glue;
@@ -50,6 +54,10 @@ struct IncrementalEmit {
     std::vector<std::string> out_unit_owner;
     std::unordered_map<std::string, std::vector<std::string>> out_group_members;  // "__grp_<g>" -> member prefixes
     std::unordered_map<std::string, std::string> out_embed_consts; // embed CFile name -> const c_name
+    std::vector<std::string> out_external_fns;  // what this run adds to `external_fns`
+    // A function this run calls that a cached object defines as `static`, so only a full build can
+    // link it. `emit_c` returns no files then.
+    std::string out_needs_full;
 };
 
 // One C file of a program: a module's functions and what they need (D75).

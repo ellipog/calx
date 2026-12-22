@@ -1,0 +1,269 @@
+// An incremental build links the files it makes again with objects from earlier builds, so both have
+// to agree on which functions are `static`, and no cached object can hold code an edit has changed
+// (CLX-599). Each project here is built, then built again after each edit.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+struct Edit {
+    file: String,
+    text: String,
+}
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+// Builds and runs `main.calx`, and says whether the build was incremental and what it printed.
+fn run(src: String) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    let cmd = Command.new(exe).args(["run", "main.calx", "--timings"]).dir(src.copy())
+    let o = cmd.env("CALX_CACHE", "{src}{separator()}cache").env("CALX_TIMINGS_DETAIL", "1").output()!
+    if not o.status.success() {
+        eprintln(o.error_text())
+        return String("failed")
+    }
+    let how = if o.error_text().contains("[incr] plan:") { "incremental" } else { "full" }
+    return "{how} {o.text().trim_end()}"
+}
+
+fn project(name: str, files: List<(String, String)>, edits: List<Edit>) {
+    let s = separator()
+    let src = temp_dir()!
+    make_dir_all("{src}{s}cache")!
+    for (file, text) in files {
+        write_text("{src}{s}{file}", text)!
+        age("{src}{s}{file}", 60)
+    }
+    age(src.copy(), 60)
+    println("{name}: {run(src.copy())}")
+    var minutes: i64 = 60
+    for e in edits {
+        minutes -= 1
+        write_text("{src}{s}{e.file}", e.text)!
+        age("{src}{s}{e.file}", minutes)
+        println("{name}: {run(src.copy())}")
+    }
+    remove_dir_all(src)!
+}
+
+// Two modules whose generic code is more than 256 KB of C, over which every instance of any size
+// goes in a shared file, even one that a single module uses.
+fn with_much_generic_code(files: List<(String, String)>) -> List<(String, String)> {
+    var body = String()
+    for i in 0..900 {
+        body = "{body}    s = (s * 3 + {i}) % 1000\n"
+    }
+    var calls = String("0")
+    for t in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize"] {
+        calls = "{calls} + much(1{t}, 1)"
+    }
+    var all: List<(String, String)> = [
+        ("much.calx", "pub fn much<T: Copy>(x: T, n: i32) -> i32 \{\n    let pair = (x, n)\n    var s = pair.1\n{body}    return s\n\}\n"),
+        ("uses_much.calx", "import much.\{much\}\n\npub fn zero() -> i32 \{\n    return ({calls}) * 0\n\}\n"),
+    ]
+    for (file, text) in files {
+        all.push((file.copy(), text.copy()))
+    }
+    return all
+}
+
+fn main() {
+    // `keep<i32>` is in a shared file, which calls the private `secret` from there, and `plain` is
+    // what's edited, so nothing made with it says that `secret` can't be `static`.
+    let keep = #"
+        fn secret(x: i32) -> i32 {
+            return x + 1
+        }
+
+        pub fn keep<T: Copy>(x: T, n: i32) -> i32 {
+            let pair = (x, n)
+            return secret(pair.1)
+        }
+
+        pub fn plain() -> i32 {
+            return 100
+        }
+    "#
+    let user = "import lib.\{keep\}\n\npub fn use_keep() -> i32 \{\n    return keep(1, 2)\n\}\n"
+    let main_of_two = #"
+        import lib.{keep, plain}
+        import user.{use_keep}
+
+        fn main() {
+            println("{keep(3, 4) + use_keep() + plain()}")
+        }
+    "#
+    project("private", [("lib.calx", String(keep)), ("user.calx", String(user)), ("main.calx", String(main_of_two))], [
+        Edit { file: String("lib.calx"), text: keep.replace("100", "200") },
+        Edit { file: String("lib.calx"), text: keep.replace("100", "300").replace("x + 1", "x + 2") },
+        Edit { file: String("user.calx"), text: user.replace("keep(1, 2)", "keep(true, 2)") },
+    ])
+    // out: private: full 108
+    // out: private: incremental 208
+    // out: private: incremental 310
+    // out: private: incremental 310
+
+    // The same with `keep<i32>` in the file of the one module that uses it.
+    let main_of_one = "import lib.\{keep, plain\}\n\nfn main() \{\n    println(\"\{keep(3, 4) + plain()\}\")\n\}\n"
+    project("one user", [("lib.calx", String(keep)), ("main.calx", String(main_of_one))], [
+        Edit { file: String("lib.calx"), text: keep.replace("100", "200") },
+    ])
+    // out: one user: full 105
+    // out: one user: incremental 205
+
+    // `inner<i32>` is `static` in the shared file, where only `outer<i32>` calls it, until an edit
+    // has `main` call it too.
+    let outer = #"
+        pub fn inner<T: Copy>(x: T, n: i32) -> i32 {
+            let pair = (x, n)
+            return pair.1 + 1
+        }
+
+        pub fn outer<T: Copy>(x: T, n: i32) -> i32 {
+            return inner(x, n) * 2
+        }
+    "#
+    let outer_user = "import lib.\{outer\}\n\npub fn use_outer() -> i32 \{\n    return outer(1, 2)\n\}\n"
+    let outer_main = #"
+        import lib.{inner, outer}
+        import user.{use_outer}
+
+        fn main() {
+            println("{outer(3, 4) + use_outer()} {inner(true, 1)}")
+        }
+    "#
+    project("inner", [("lib.calx", String(outer)), ("user.calx", String(outer_user)), ("main.calx", String(outer_main))], [
+        Edit { file: String("main.calx"), text: outer_main.replace("inner(true, 1)", "inner(7, 2)") },
+        Edit { file: String("main.calx"), text: outer_main.replace("inner(true, 1)", "inner(7, 3)") },
+    ])
+    // out: inner: full 16 2
+    // out: inner: incremental 16 3
+    // out: inner: incremental 16 4
+
+    // Nothing outside `lib` reaches `secret`, so its object has it `static`. An edit to `main` that
+    // makes a `keep<bool>` of its own takes a full build, and the next one is incremental again.
+    let hidden = keep.replace("return 100", "return keep(1, 99)")
+    let hidden_main = "import lib.\{plain\}\n\nfn main() \{\n    println(\"\{plain() + 8\}\")\n\}\n"
+    let shown_main = "import lib.\{keep, plain\}\n\nfn main() \{\n    println(\"\{plain() + keep(true, 9)\}\")\n\}\n"
+    project("new instance", [("lib.calx", hidden.copy()), ("main.calx", String(hidden_main))], [
+        Edit { file: String("main.calx"), text: String(shown_main) },
+        Edit { file: String("main.calx"), text: shown_main.replace("9", "19") },
+        Edit { file: String("lib.calx"), text: hidden.replace("99", "199") },
+    ])
+    // out: new instance: full 108
+    // out: new instance: full 110
+    // out: new instance: incremental 120
+    // out: new instance: incremental 220
+
+    // `apply` for each closure, and `boxed<Square>` with the table for `Square`, are in shared files.
+    // An instance is named for its closure, which has the same name after the edit.
+    let shapes = #"
+        pub interface Shape {
+            fn area(self) -> i32
+        }
+
+        pub fn boxed<T: Shape>(x: own T, n: i32) -> List<dyn Shape> {
+            var out = List<dyn Shape>()
+            var s = n
+            for _ in 0..5 {
+                s = (s * 3 + 1) % 1000
+                s = (s * 3 + 2) % 1000
+            }
+            if s >= 0 {
+                out.push(x)
+            }
+            return out
+        }
+
+        pub fn apply(f: Fn(i32) -> i32, n: i32) -> i32 {
+            var s = 0
+            for i in 0..n {
+                s = s + f(i)
+                s = s + f(i) * 0
+                s = s + f(i) * 0
+                s = s + f(i) * 0
+            }
+            return s
+        }
+
+        pub fn twice(f: Fn(i32) -> i32, n: i32) -> i32 {
+            return apply(|x| f(x), n) + apply(|x| f(x), n)
+        }
+    "#
+    let shapes_main = #"
+        import lib.{Shape, apply, boxed, twice}
+        import uses_much.{zero}
+
+        struct Square {
+            side: i32,
+        }
+
+        impl Shape for Square {
+            fn area(self) -> i32 {
+                return self.side * self.side
+            }
+        }
+
+        fn main() {
+            let by = 3
+            println("{apply(|x| x + 1, 5) + zero()} {apply(|x| x + by, 5)} {twice(|x| x, 3)} {boxed(Square { side: 3 }, 1)[0].area()}")
+        }
+    "#
+    project("closures", with_much_generic_code([("lib.calx", String(shapes)), ("main.calx", String(shapes_main))]), [
+        Edit { file: String("main.calx"), text: shapes_main.replace("x + 1", "x + 2").replace("side: 3", "side: 4") },
+        Edit { file: String("main.calx"), text: shapes_main.replace("let by", "let at = 1\n    let by").replace("x + by", "x * at + by * 2") },
+        Edit { file: String("main.calx"), text: shapes_main.replace("|x| x, 3", "|x| x * 10, 3") },
+    ])
+    // out: closures: full 15 25 6 9
+    // out: closures: incremental 20 25 6 16
+    // out: closures: incremental 15 40 6 9
+    // out: closures: incremental 15 25 60 9
+
+    // Enough small modules that several share a file, some with a method an attribute generates. An
+    // edit to one makes its whole file again, which needs that method too.
+    let named = ##"
+        import std.meta.{Generated, StructDecl}
+
+        /// A `value` method, which gives 1.
+        @attribute
+        pub fn valued(decl: StructDecl) -> Generated {
+            var g = Generated.new()
+            g.add(#"
+                impl #{decl.name} {
+                    pub fn value(self) -> i32 {
+                        return self.x
+                    }
+                }
+            "#)
+            return g
+        }
+    "##
+    var many: List<(String, String)> = [("valued.calx", String(named))]
+    var imports = String()
+    var sum = String("0")
+    for i in 0..52 {
+        let text = if i % 4 == 0 {
+            "import valued.\{valued\}\n\n@valued\npub struct S{i} \{\n    x: i32,\n\}\n\npub fn made_{i}() -> S{i} \{\n    return S{i} \{ x: 1 \}\n\}\n"
+        } else {
+            "pub fn made_{i}() -> i32 \{\n    return 1\n\}\n"
+        }
+        many.push(("m{i}.calx", text))
+        imports = "{imports}import m{i}.\{made_{i}\}\n"
+        sum = "{sum} + made_{i}(){if i % 4 == 0 { ".value()" } else { "" }}"
+    }
+    many.push(("main.calx", "{imports}\nfn main() \{\n    println(\"\{{sum}\}\")\n\}\n"))
+    var edits: List<Edit> = []
+    for i in [5, 18, 31, 47] {
+        edits.push(Edit { file: "m{i}.calx", text: "pub fn made_{i}() -> i32 \{\n    return 11\n\}\n" })
+    }
+    project("attributes", many, edits)
+    // out: attributes: full 52
+    // out: attributes: incremental 62
+    // out: attributes: incremental 72
+    // out: attributes: incremental 82
+    // out: attributes: incremental 92
+}

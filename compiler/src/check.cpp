@@ -11026,6 +11026,7 @@ private:
         it->name = n_closure_;
         it->module = scope_->module;
         it->is_closure = true;
+        it->closure_in = fn_;
         it->plain = fn_value;
         it->checked_signature = true;
         it->used = true;
