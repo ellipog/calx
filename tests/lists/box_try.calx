@@ -1,0 +1,80 @@
+// A value put in a box, a `Shared` or a new thread whose working out leaves the function early: the
+// memory it would have gone in isn't lost. (A debug build says when a block was never freed.)
+
+import std.thread.{Task}
+
+struct Job {
+    name: String
+}
+
+impl Task for Job {
+    fn run(own self) {
+        println("ran {self.name}")
+    }
+}
+
+fn text(fine: bool) -> String ! String {
+    if not fine {
+        fail "no text"
+    }
+    return String("text")
+}
+
+fn boxed(fine: bool) -> Box<String> ! String {
+    return Box(try text(fine))
+}
+
+fn shared(fine: bool) -> Shared<String> ! String {
+    return Shared(try text(fine))
+}
+
+fn nested(fine: bool) -> Box<List<Box<String>>> ! String {
+    return Box([Box("first"), Box(try text(fine))])
+}
+
+fn started(fine: bool) ! String {
+    let thread = unsafe { Thread.spawn(Job { name: try text(fine) }) }
+    thread.join()
+}
+
+fn first_long(words: List<String>) -> String {
+    for w in words {
+        let b = Box(if w.len() > 3 { return w.copy() } else { w.len() })
+        println("{b.value}")
+    }
+    return "none"
+}
+
+fn main() {
+    for fine in [true, false] {
+        match boxed(fine) {
+            ok(b) => println(b.value),
+            err(e) => println(e),
+        }
+        match shared(fine) {
+            ok(s) => println(s.value),
+            err(e) => println(e),
+        }
+        match nested(fine) {
+            ok(b) => println("{b.value.len()}"),
+            err(e) => println(e),
+        }
+        match started(fine) {
+            ok => println("joined"),
+            err(e) => println(e),
+        }
+    }
+    // out: text
+    // out: text
+    // out: 2
+    // out: ran text
+    // out: joined
+    // out: no text
+    // out: no text
+    // out: no text
+    // out: no text
+    println(first_long(["a", "bc", "long", "d"]))
+    // out: 1
+    // out: 2
+    // out: long
+}
