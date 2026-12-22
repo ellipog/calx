@@ -779,6 +779,30 @@ static int u64_digits(cx_u64 v, char* out) {
     return 20 - i;
 }
 
+/* The eight decimal digits of v, below 10^8, a byte each, the first in the lowest: fours, then
+ * twos, then ones, each step one multiply for all of them. */
+static inline cx_u64 eight_digits(cx_u64 v) {
+    cx_u64 hi = (v * 109951163) >> 40; /* v / 10000 */
+    cx_u64 fours = hi | (v - hi * 10000) << 32;
+    cx_u64 top = ((fours * 10486) >> 20) & 0x0000007F0000007Full;
+    cx_u64 twos = ((fours - 100 * top) << 16) + top;
+    cx_u64 tens = ((twos * 103) >> 10) & 0x000F000F000F000Full;
+    return tens + ((twos - 10 * tens) << 8);
+}
+
+/* The 16 decimal digits of v, below 10^16, into out; their count without the zeros at the end.
+ * Its halves don't wait for each other, where `u64_digits` takes two digits at a time. */
+static inline int sixteen_digits(cx_u64 v, char* out) {
+    cx_u64 top = v / 100000000;
+    cx_u64 a = eight_digits(top), b = eight_digits(v - top * 100000000);
+    cx_u64 zeros = 0x3030303030303030ull;
+    cx_u64 ta = a | zeros, tb = b | zeros;
+    memcpy(out, &ta, 8); /* little-endian, as every platform Calx runs on is */
+    memcpy(out + 8, &tb, 8);
+    if (b) return 16 - (__builtin_clzll(b) >> 3);
+    return a ? 8 - (__builtin_clzll(a) >> 3) : 1;
+}
+
 /* --- big integers, for the smallest subnormals ------------------------------------------- */
 
 #define BIG_WORDS 40 /* 1280 bits: (2c + 1) * 10^325 and 100 * 2^1075 fit */
@@ -928,11 +952,21 @@ static int shortest(cx_u64 bits, int is32, int java, char* digits, int* e) {
         has_last = 0;
         dec_exp--;
     }
-    int n = u64_digits((cx_u64)sig, digits);
-    if (has_last) {
-        digits[n++] = (char)('0' + dec.last_digit);
+    int n;
+    if (!is32 && sig >= threshold / 10) {
+        /* An f64's has 15 digits or 16, and maybe the last one after them. */
+        n = sixteen_digits((cx_u64)(has_extra ? sig : sig * 10), digits);
+        if (has_last) {
+            n = 15 + has_extra;
+            digits[n++] = (char)('0' + dec.last_digit);
+        }
     } else {
-        while (n > 1 && digits[n - 1] == '0') n--;
+        n = u64_digits((cx_u64)sig, digits);
+        if (has_last) {
+            digits[n++] = (char)('0' + dec.last_digit);
+        } else {
+            while (n > 1 && digits[n - 1] == '0') n--;
+        }
     }
     *e = dec_exp;
     if (java && n == 1 && raw_exp == 0) n = java_two_digits(bin_sig, exp_offset - 1, digits, e);
@@ -960,21 +994,23 @@ static int java_text(cx_u64 bits, int is32, char* out) {
         memcpy(out + k, "0.0", 3);
         return k + 3;
     }
-    char d[24];
+    /* At most 17 digits, copied as 17 bytes whatever their count: `out` has room for them. */
+    char d[24] = {0};
     int e;
     int n = shortest(mag, is32, 1, d, &e);
     if (e >= -3 && e < 7) {
         if (e < 0) {
             out[k++] = '0';
             out[k++] = '.';
-            for (int i = -1; i > e; i--) out[k++] = '0';
-            memcpy(out + k, d, (size_t)n);
+            memcpy(out + k, "00", 2);
+            k += -1 - e;
+            memcpy(out + k, d, 17);
             return k + n;
         }
         for (int i = 0; i <= e; i++) out[k++] = i < n ? d[i] : '0';
         out[k++] = '.';
         if (n > e + 1) {
-            memcpy(out + k, d + e + 1, (size_t)(n - e - 1));
+            memcpy(out + k, d + e + 1, 17);
             return k + n - e - 1;
         }
         out[k++] = '0';
