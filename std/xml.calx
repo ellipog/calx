@@ -193,6 +193,9 @@ pub fn parse(text: String) -> Element ! XmlError {
             if text[r.at..].starts_with("<!--") {
                 try skip_comment(text, mut r)
             } else if text[r.at..].starts_with("<![CDATA[") {
+                if stack.is_empty() {
+                    fail error_at(text, r.at, String("a CDATA section goes inside the root element"))
+                }
                 let end = text[r.at + 9..].find("]]>") else fail error_at(text, r.at, String("the CDATA section isn't closed"))
                 let from = r.at + 9
                 var cdata = String()
@@ -733,8 +736,9 @@ fn is_declaration(text: String, at: usize) -> bool {
     if not text[at..].starts_with("<?") or at + 5 > text.len() {
         return false
     }
-    let target = text[at + 2..at + 5].to_lower_root()
-    return target == "xml" and (at + 5 == text.len() or is_space(text.byte_at(at + 5)) or text.byte_at(at + 5) == b'?')
+    // By bytes, since the third may be inside a rune.
+    let named = (text.byte_at(at + 2) | 0x20) == b'x' and (text.byte_at(at + 3) | 0x20) == b'm' and (text.byte_at(at + 4) | 0x20) == b'l'
+    return named and (at + 5 == text.len() or is_space(text.byte_at(at + 5)) or text.byte_at(at + 5) == b'?')
 }
 
 fn skip_comment(text: String, r: mut Reader) ! XmlError {

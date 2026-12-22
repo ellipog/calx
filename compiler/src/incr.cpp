@@ -654,6 +654,7 @@ bool save_incr_manifest(const std::string& path, const IncrManifest& m, bool wri
     for (const IncrUnit& u : m.shared_units) w.unit(u);
     w.str_vec(m.shared_gen_names);
     w.str_vec(m.shared_glue_names);
+    w.str_vec(m.external_fn_names);
     w.u32(static_cast<std::uint32_t>(m.embed_units.size()));
     for (const auto& [cn, u] : m.embed_units) {
         w.str(cn);
@@ -780,6 +781,7 @@ bool load_incr_manifest(const std::string& path, IncrManifest& out) {
     for (std::uint32_t i = 0; i < n_su && r.ok; i++) out.shared_units[i] = r.unit();
     out.shared_gen_names = r.str_vec();
     out.shared_glue_names = r.str_vec();
+    out.external_fn_names = r.str_vec();
     std::uint32_t n_eu = r.u32();
     if (!r.ok || n_eu > 100'000) return false;
     out.embed_units.resize(n_eu);
@@ -875,6 +877,7 @@ IncrManifest build_incr_manifest(
         }
         m.shared_gen_names = incr_emit->out_shared_gens;
         m.shared_glue_names = incr_emit->out_shared_glue;
+        m.external_fn_names = incr_emit->out_external_fns;
     }
 
     // Compute per-module stubs, hashes, and large-file fn entries in parallel.
@@ -1296,7 +1299,10 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
     }
 
     for (std::size_t i = 0; i < n; i++) {
-        if (plan.dirty_set.count(i)) plan.dirty_indices.push_back(i);
+        if (!plan.dirty_set.count(i)) continue;
+        // Its source alone lacks the code its attributes generated.
+        if (manifest.modules[i].has_attrs) return fail("attr module to emit again: " + manifest.modules[i].module_name);
+        plan.dirty_indices.push_back(i);
     }
     plan.valid = true;
     return plan;
@@ -1483,6 +1489,10 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
         out_incr_emit->cached_shared_gens = plan.cached_shared_gens;
         out_incr_emit->cached_shared_glue = plan.cached_shared_glue;
         out_incr_emit->cached_embeds = plan.cached_embeds;
+        out_incr_emit->external_fns.insert(manifest.external_fn_names.begin(), manifest.external_fn_names.end());
+        for (std::size_t i = 0; i < n; i++) {
+            if (manifest.modules[i].shard_count > 1) out_incr_emit->sharded_modules.insert(mods[i]);
+        }
     }
 
     out_modules.clear();
@@ -1538,6 +1548,7 @@ bool update_incr_manifest(
         }
         for (const std::string& gn : incr_emit->out_shared_gens) manifest.shared_gen_names.push_back(gn);
         for (const std::string& gl : incr_emit->out_shared_glue) manifest.shared_glue_names.push_back(gl);
+        for (const std::string& fn : incr_emit->out_external_fns) manifest.external_fn_names.push_back(fn);
     }
 
     for (std::size_t idx : plan.dirty_indices) {

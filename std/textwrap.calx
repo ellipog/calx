@@ -551,7 +551,7 @@ fn wrap_chunks(w: Wrapper, t: String, at: List<usize>, cs: List<u32>, chunks: mu
         let lead = if lines.is_empty() { w.initial_indent.copy() } else { w.subsequent_indent.copy() }
         let width = i64.wrap(w.width) - i64.wrap(rune_count(lead))
         // White space at the start of a line after the first is dropped.
-        if w.drop_whitespace and chunk_blank(cs, chunks[k]) and not lines.is_empty() {
+        if w.drop_whitespace and not lines.is_empty() and chunk_blank(cs, chunks[k]) {
             k += 1
         }
         while k < n {

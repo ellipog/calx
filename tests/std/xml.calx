@@ -89,6 +89,8 @@ fn main() ! XmlError {
     show("<a b='1' b='2'/>")    // out: error: line 1, column 10: the attribute b is written twice
     show("<a/><b/>")    // out: error: line 1, column 5: there's more after the root element
     show("hello <a/>")    // out: error: line 1, column 1: text before the root element
+    show("<![CDATA[x]]><a/>")    // out: error: line 1, column 1: a CDATA section goes inside the root element
+    show("<?xmé?><a/>")    // out: <a />
     show("<a>\n  <b>\n</a>")    // out: error: line 3, column 1: </a> doesn't close <b>, which starts at line 2, column 3
     show("<a>")    // out: error: line 1, column 1: <a> isn't closed
     show("")    // out: error: line 1, column 1: no element found

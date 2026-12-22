@@ -53,13 +53,19 @@ std::string env(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
-// How many ThinLTO jobs a release link runs: `CALX_LTO_JOBS` when it's a number from 1 up, and
-// otherwise `all`, one for each logical processor (CLX-496).
-std::string lto_jobs() {
-    std::string v = env("CALX_LTO_JOBS");
+// The environment variable `name` when it's a number from 1 up, and otherwise 0.
+std::size_t jobs_in(const char* name) {
+    std::string v = env(name);
     bool number = !v.empty() && v.size() <= 6 && v.find_first_not_of("0123456789") == std::string::npos;
-    if (number && std::stoul(v) > 0) return std::to_string(std::stoul(v));
-    return "all";
+    return number ? std::stoul(v) : 0;
+}
+
+// How many ThinLTO jobs a release link runs: `CALX_LTO_JOBS`, or else `CALX_JOBS`, and otherwise
+// `all`, one for each logical processor (CLX-496).
+std::string lto_jobs() {
+    std::size_t n = jobs_in("CALX_LTO_JOBS");
+    if (n == 0) n = jobs_in("CALX_JOBS");
+    return n > 0 ? std::to_string(n) : "all";
 }
 
 #ifdef _WIN32
@@ -1107,13 +1113,16 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
 #endif
     };
     Slots slots;
+    // `CALX_JOBS` runs fewer at once, for a machine whose memory or processors are wanted elsewhere.
+    std::size_t most = slots.size();
+    if (std::size_t n = jobs_in("CALX_JOBS")) most = std::min<std::size_t>(most, n);
     std::vector<Running> running;
     int result = 0;
     std::size_t next = 0;
     while (next < commands.size() || !running.empty()) {
         // As many started as there are slots for: waiting for one only while none of this build's
         // are running, as one of those ending frees one too.
-        while (next < commands.size() && running.size() < slots.size()) {
+        while (next < commands.size() && running.size() < most) {
             int slot = slots.take(running.empty());
             if (slot == -1) break;
             auto h = start(commands[next++]);
@@ -3390,6 +3399,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         if (write_failed) {
             std::fprintf(stderr, "calx: can't write %s\n", failed_path.c_str());
+            std::error_code ec;
+            for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
             return false;
         }
         double write_c_ms = ms_since(tw0);
@@ -3421,15 +3432,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                              write_c_ms, c_paths.size(), clang_only_ms, compiles.size());
             }
             std::error_code ec;
-            if (status != 0 && foreign_count > 0) {
+            for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
+            if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(temp, ec);
+            }
+            if (status != 0 && foreign_count > 0) {
                 std::fprintf(stderr, "calx: clang failed (status %d); what it said above is about the files a calx.toml lists "
                                      "under [c], or else `calx doctor` says what's missing\n",
                              status);
                 return false;
             }
             if (status != 0) {
-                for (auto& [temp, obj] : renames) fs::remove(temp, ec);
                 // The compiler checks everything it emits, so a failure is either clang not finding the
                 // system's headers and libraries, or a bug in Calx.
                 std::fprintf(stderr,
@@ -3446,7 +3459,6 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     return false;
                 }
             }
-            for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
         }
         // Publish our objects and release their locks before waiting on another build's objects.
         vendored_guards.clear();

@@ -5637,7 +5637,8 @@ private:
     std::vector<Item*> dyn_methods(const Item* iface) {
         std::vector<Item*> out;
         for (Item* m : iface_root(iface)->members) {
-            if (m->kind != ItemKind::fn) continue;
+            // One written twice, which is an error already, isn't set up as the interface's.
+            if (m->kind != ItemKind::fn || !m->interface_item) continue;
             check_signature(m);
             if (not_in_table(m).empty()) out.push_back(m);
         }
@@ -11025,6 +11026,7 @@ private:
         it->name = n_closure_;
         it->module = scope_->module;
         it->is_closure = true;
+        it->closure_in = fn_;
         it->plain = fn_value;
         it->checked_signature = true;
         it->used = true;

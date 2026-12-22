@@ -315,6 +315,22 @@ CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     return co;
 }
 
+EmitOptions emit_options_for(const Options& opt) {
+    EmitOptions eo;
+    eo.line_directives = opt.line_directives;
+    eo.library = opt.library;
+    eo.tests = opt.command == "test";
+    eo.staticlib = opt.is_clib();
+    eo.plugin = opt.plugin;
+    eo.release = opt.mode == BuildMode::release;
+    eo.fuel = opt.fuel;
+    eo.plugin_stack = opt.plugin_stack;
+    eo.plugin_interrupt = opt.plugin_interrupt;
+    eo.wasm32 = is_wasm(opt.target);
+    eo.calx_version = CALX_VERSION;
+    return eo;
+}
+
 // `-l NAME` or `-lNAME`, and `-L FOLDER` or `-LFOLDER`, at `argv[i]`, put in `opt` (CLX-331): 1 if it
 // was one, 0 if it's something else, and 2, the status to stop with, if it names nothing.
 int link_option(int argc, char** argv, int& i, Options& opt) {
@@ -1569,6 +1585,8 @@ int main(int argc, char** argv) {
     IncrPlan incr_plan;
     IncrementalEmit incr_emit;
     std::vector<Module*> inc_modules;
+    std::vector<CFile> files;
+    double emit_ms = 0;
     bool used_incr = false;
     std::string stdin_buf;
     bool stdin_loaded = false;
@@ -1608,10 +1626,22 @@ int main(int argc, char** argv) {
                     bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
                                        ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
                                         exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
-                    if (sig_flipped) {
+                    // The C is made here, as only that finds a call to a function a cached object has
+                    // `static`, which takes a full build to link.
+                    bool emits = opt.command != "check" && !front->diags.has_errors() && !sig_flipped;
+                    if (emits) {
+                        auto ti3 = std::chrono::steady_clock::now();
+                        files = emit_c(front->program, front->sources, front->names, emit_options_for(opt), &incr_emit);
+                        emit_ms = ms(ti3);
+                    }
+                    if (sig_flipped || !incr_emit.out_needs_full.empty()) {
+                        if (detail && !sig_flipped) {
+                            std::fprintf(stderr, "  [incr] fallback: a cached object has its own %s\n", incr_emit.out_needs_full.c_str());
+                        }
                         front = std::make_unique<Front>();
                         incr_emit = IncrementalEmit{};
                         inc_modules.clear();
+                        emit_ms = 0;
                     } else {
                         used_incr = true;
                         if (detail) {
@@ -1691,7 +1721,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    double front_ms = ms(t0);
+    double front_ms = ms(t0) - emit_ms;
     std::vector<std::string> tests;
     for (const Item* t : program.tests) tests.emplace_back(names.text(t->name));
     if (opt.command == "test" && tests.empty()) {
@@ -1803,24 +1833,15 @@ int main(int argc, char** argv) {
         info.name = opt.is_clib() ? clib_stem(opt) : std::filesystem::path(opt.input).stem().string();
     }
 
-    auto t1 = std::chrono::steady_clock::now();
-    EmitOptions eo;
-    eo.line_directives = opt.line_directives;
-    eo.library = opt.library;
-    eo.tests = opt.command == "test";
-    eo.staticlib = opt.is_clib();
-    eo.plugin = opt.plugin;
-    eo.release = opt.mode == BuildMode::release;
-    eo.fuel = opt.fuel;
-    eo.plugin_stack = opt.plugin_stack;
-    eo.plugin_interrupt = opt.plugin_interrupt;
-    eo.wasm32 = is_wasm(opt.target);
-    eo.calx_version = CALX_VERSION;
-    eo.plugin_name = info.name;
-    eo.plugin_version = info.version;
-    bool track_emit = used_incr || (!incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty());
-    std::vector<CFile> files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
-    double emit_ms = ms(t1);
+    if (!used_incr) {
+        auto t1 = std::chrono::steady_clock::now();
+        EmitOptions eo = emit_options_for(opt);
+        eo.plugin_name = info.name;
+        eo.plugin_version = info.version;
+        bool track_emit = !incr_path.empty() && !opt.stdin_text && !front->expand_printed && diags.all().empty();
+        files = emit_c(program, sources, names, eo, track_emit ? &incr_emit : nullptr);
+        emit_ms = ms(t1);
+    }
     if (opt.command == "emit-c") {
         // One module's C goes to the output as it is. With several, each starts with a line
         // naming its file, or `-o` names a folder to write them in.

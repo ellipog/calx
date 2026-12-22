@@ -4,7 +4,7 @@ This folder holds the Calx website, [calxlang.com](https://calxlang.com): its ho
 
 The docs stay in `docs/`, as plain Markdown that reads fine on GitHub. The site renders them unchanged, using each page's `title` and `description` front matter and the page order in `docs/README.md` (D40). So a change to the language and its docs lands in one commit, and the site always shows what the compiler at that commit does.
 
-A push that only changes this folder skips the compiler's CI. A change to `docs/` still runs it, because every example in the docs is a test (D41).
+A push that only changes this folder skips the compiler's CI. A change to `docs/` still runs it, because every example in the docs is a test (D41). A pull request that changes what the site is made from builds it too, in the `site` workflow, so a page the site can't read fails there rather than on the VPS (CLX-821).
 
 The site was built on [CLX-60](https://acta.aaenz.no/aaen-studios/clx#CLX-60), made findable by search engines on [CLX-61](https://acta.aaenz.no/aaen-studios/clx#CLX-61), moved to calxlang.com on [CLX-62](https://acta.aaenz.no/aaen-studios/clx#CLX-62), reworked after a critical read on [CLX-63](https://acta.aaenz.no/aaen-studios/clx#CLX-63), polished on [CLX-67](https://acta.aaenz.no/aaen-studios/clx#CLX-67), given its roadmap on [CLX-68](https://acta.aaenz.no/aaen-studios/clx#CLX-68), and its own dropdowns on [CLX-78](https://acta.aaenz.no/aaen-studios/clx#CLX-78).
 

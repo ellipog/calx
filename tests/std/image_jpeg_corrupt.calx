@@ -1,0 +1,58 @@
+// JPEGs whose Huffman tables are wrong are errors, not a crash: a progressive scan that refines
+// coefficients with a table the file never defines, which read through an empty table's pointer,
+// and a table with more codes of a length than fit, which was built before it was checked.
+
+import std.image.jpeg.{Sampling}
+import std.image.{Color, Image, Kind}
+
+fn sample(progressive: bool) -> List<u8> {
+    var im = Image.new(37, 23, Kind.Rgb, Color.rgb(0, 0, 0))
+    for y in 0usize..23 {
+        for x in 0usize..37 {
+            im.set(x, y, Color.rgb(u8.wrap(x * 17 + y * 3), u8.wrap(y * 29 + x), u8.wrap(x * y * 7)))
+        }
+    }
+    return im.encode_jpeg(75, Sampling.S420, false, progressive)
+}
+
+fn outcome(bytes: List<u8>) -> String {
+    return match Image.decode(bytes) {
+        ok(im) => "{im.width()} by {im.height()}",
+        err(e) => e,
+    }
+}
+
+// Where the next marker `m` is, from `from`.
+fn marker(bytes: List<u8>, m: u8, from: usize) -> usize {
+    var at = from
+    while bytes[at] != 0xFF or bytes[at + 1] != m {
+        at += 1
+    }
+    return at
+}
+
+fn main() {
+    let good = sample(true)
+    println(outcome(good))    // out: 37 by 23
+
+    // The first scan that refines AC coefficients: one component, from past the DC, with the
+    // bit before already read.
+    var at = marker(good, 0xDA, 0)
+    while good[at + 4] != 1 or good[at + 7] == 0 or good[at + 9] < 16 {
+        at = marker(good, 0xDA, at + 2)
+    }
+    var undefined = good.copy()
+    undefined[at + 6] = 3
+    println(outcome(undefined))    // out: the JPEG's scan uses AC Huffman table 3, which it doesn't define
+
+    // Three codes of one bit, where two fit; the last length gives up as many.
+    var crowded = sample(false)
+    let table = marker(crowded, 0xC4, 0) + 5
+    var longest = table + 15
+    while crowded[longest] < 3 {
+        longest -= 1
+    }
+    crowded[longest] -= 3
+    crowded[table] += 3
+    println(outcome(crowded))    // out: the JPEG has a Huffman table with more codes than fit
+}

@@ -1,0 +1,39 @@
+# Builds the website when a pull request changes something it's made from, as the VPS does once it's
+# merged (site/README.md). The docs' examples are tested by ci, which doesn't read a page's front
+# matter: a colon in one description stopped every deployment for three days (CLX-821).
+name: site
+
+on:
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'bench/results/**'
+      - 'assets/logo/**'
+      - 'tools/install/**'
+      - 'tools/vscode/syntaxes/**'
+      - '.github/workflows/site.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build
+        working-directory: site
+        run: |
+          npm install --no-audit --no-fund
+          npm run build

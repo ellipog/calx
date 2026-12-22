@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "incr.h"
+
 namespace calx {
 
 namespace {
@@ -263,9 +265,11 @@ public:
             Module* m;
             const std::vector<Item*>* own;
             std::size_t body_bytes;
+            bool has_attrs;
         };
         std::vector<SmallMod> small_mods;
         std::size_t small_total_bytes = 0;
+        std::size_t small_attr_mods = 0;
         std::unordered_map<std::string, std::size_t> inc_grp_uid;
         for (Module* m : prog_.modules) {
             if (m->builtin) continue;
@@ -327,8 +331,9 @@ public:
                         continue;
                     }
                 } else if (!has_main && !has_exports && !has_wasm_hooks && own && body_bytes < (256u << 10)) {
-                    small_mods.push_back({m, own, body_bytes});
+                    small_mods.push_back({m, own, body_bytes, module_has_library_attrs(m, names_)});
                     small_total_bytes += body_bytes;
+                    small_attr_mods += small_mods.back().has_attrs;
                     continue;
                 }
                 std::size_t idx = units.size();
@@ -379,6 +384,11 @@ public:
             if (small_mods.size() >= 48) {
                 std::size_t by_bytes = (small_total_bytes + (256u << 10) - 1) / (256u << 10);
                 std::size_t g_count = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                // Only a full build emits a module with a library's attributes again, since that runs
+                // them. An edit emits its module's whole group again, so those have groups of their own.
+                std::size_t attr_groups = small_attr_mods == 0                   ? 0
+                                          : small_attr_mods == small_mods.size() ? g_count
+                                                                                 : std::clamp<std::size_t>(g_count * small_attr_mods / small_mods.size(), 1, g_count - 1);
                 std::size_t base = units.size();
                 for (std::size_t g = 0; g < g_count; g++) {
                     UnitSpec u;
@@ -387,7 +397,8 @@ public:
                     units.push_back(std::move(u));
                 }
                 for (const SmallMod& sm : small_mods) {
-                    std::size_t g = static_cast<std::size_t>(fnv1a(sm.m->prefix) % g_count);
+                    std::uint64_t h = fnv1a(sm.m->prefix);
+                    std::size_t g = static_cast<std::size_t>(sm.has_attrs ? h % attr_groups : attr_groups + h % (g_count - attr_groups));
                     std::size_t uid = base + g;
                     for (Item* f : *sm.own) {
                         units[uid].own.push_back(f);
@@ -502,7 +513,6 @@ public:
                 std::size_t s = gk == 1 ? 0 : static_cast<std::size_t>(fnv1a(g->c_name) % gk);
                 units[base + s].own.push_back(g);
                 owner_unit[g] = base + s;
-                if (incr) incr->out_shared_gens.emplace_back(g->c_name);
             }
         }
 
@@ -817,6 +827,37 @@ public:
         for (std::size_t uid = 0; uid < units.size(); uid++) {
             if (!plan_used[uid]) continue;
             for (Item* g : plans[uid].externs) external.insert(g);
+        }
+        if (incr) {
+            // An incremental build links these files with objects made earlier, so the two have to
+            // agree on which functions are `static`. A call from a module's own files doesn't count,
+            // since they're all external while it has several, and made together when that changes.
+            std::unordered_set<const Item*> noted;
+            for (std::size_t uid = 0; uid < units.size(); uid++) {
+                if (!plan_used[uid]) continue;
+                for (const Item* g : plans[uid].externs) {
+                    if (g->origin || g->is_closure || g->module->builtin || g->module == plans[uid].module) continue;
+                    if (always_external(g, false, g->module == main_module) || !noted.insert(g).second) continue;
+                    std::string name(g->c_name);
+                    if (inc && incr->external_fns.count(name)) continue;
+                    if (inc && !owner_unit.count(g) && !incr->sharded_modules.count(g->module)) {
+                        incr->out_needs_full = std::move(name);
+                        return {};
+                    }
+                    incr->out_external_fns.push_back(std::move(name));
+                }
+            }
+            if (inc && !incr->external_fns.empty()) {
+                for (const Item* f : to_emit) {
+                    if (f->origin || f->is_closure || f->module->builtin) continue;
+                    if (incr->external_fns.count(std::string(f->c_name))) external.insert(f);
+                }
+            }
+            // One that only its own shared unit calls is `static` there, so a later build makes its
+            // own copy, as it does of one whose code an edit to a closure changes.
+            for (const Item* g : shared_gens) {
+                if (external.count(g) && !made_for_edited_closure(g)) incr->out_shared_gens.emplace_back(g->c_name);
+            }
         }
         double plan_ms = since(t2);
         auto t3 = now();
@@ -1585,15 +1626,37 @@ private:
     // units `static` lets clang inline and drop them without leaving dead-stripped external
     // symbols that break Apple dsymutil's inlined-frame DWARF on macOS.
     static std::string linkage(const Item* f, const Plan& p, const std::unordered_set<const Item*>& external) {
-        if (external.count(f) || f->exported || f->export_c) return "";
-        if (!f->is_closure && !f->origin && !f->module->builtin) {
-            if (p.sharded) return "";
-            if (!p.is_main_mod && (f->is_pub || f->interface_item != nullptr ||
-                                   (f->impl_type && f->impl_type->item && f->impl_type->item->drop_fn == f))) {
-                return "";
-            }
+        return external.count(f) || always_external(f, p.sharded, p.is_main_mod) ? "" : "static ";
+    }
+
+    // Whether a function isn't `static` whatever calls it, given how its module is emitted.
+    static bool always_external(const Item* f, bool sharded, bool is_main_mod) {
+        if (f->exported || f->export_c) return true;
+        if (f->is_closure || f->origin || f->module->builtin) return false;
+        return sharded || (!is_main_mod && (f->is_pub || f->interface_item != nullptr ||
+                                            (f->impl_type && f->impl_type->item && f->impl_type->item->drop_fn == f)));
+    }
+
+    // Whether an instance is made for a closure written in a function that isn't generic. Its name
+    // comes from the closure's, which stays the same when an edit changes the closure, and such an
+    // edit doesn't take a full build. An edit to generic code does.
+    static bool made_for_edited_closure(const Item* f) {
+        if (f->is_closure) {
+            const Item* in = f->closure_in;
+            if (!in || (!in->is_closure && !in->origin && !in->module->builtin)) return true;
+            return made_for_edited_closure(in);
         }
-        return "static ";
+        for (const Type* t : f->type_args) {
+            if (holds_edited_closure(t)) return true;
+        }
+        return false;
+    }
+    static bool holds_edited_closure(const Type* t) {
+        if (t->kind == TypeKind::closure) return made_for_edited_closure(t->item);
+        for (const Type* a : t->args) {
+            if (holds_edited_closure(a)) return true;
+        }
+        return false;
     }
 
     // --- names and types ---------------------------------------------------------------------
@@ -11015,6 +11078,7 @@ std::vector<CFile> emit_c(const Program& program, const Sources& sources, const 
                           IncrementalEmit* incr) {
     Emitter e(program, sources, names, options);
     std::vector<CFile> files = e.run(incr);
+    if (incr && !incr->out_needs_full.empty()) return files;
     if (options.staticlib && !options.wasm32) {
         files.push_back(emit_on_load_file(program, names));
         if (incr) incr->out_unit_owner.push_back("__load__");

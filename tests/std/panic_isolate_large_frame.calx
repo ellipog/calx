@@ -1,0 +1,33 @@
+// `isolate` catches a stack that overflows in a function whose frame is bigger than a page. Its
+// prologue touches the frame's pages first, on Windows in a helper of the C library's, so that's
+// where the stack ends: mingw-w64's helper has no unwind data to find the function by.
+import std.panic.{isolate}
+
+fn deep(n: i64, above: mut [u8; 64]) -> i64 {
+    let i = usize.wrap(n % 64)
+    above[i] ^= 1
+    var frame = [0u8; 700000]
+    frame[i] = above[i]
+    if n == 0 {
+        return i64(frame[i])
+    }
+    var next = [frame[699999 - i]; 64]
+    return deep(n - 1, mut next) + i64(frame[i])
+}
+
+fn main() {
+    // Again after the first, since the stack has to be as it was.
+    for _ in 0..3 {
+        match isolate(|| {
+            var start = [1u8; 64]
+            deep(1000, mut start)
+        }) {
+            ok(n) => println("{n}"),
+            err(p) => println("{p.location} {p.message}"),
+        }
+    }
+    // out: <stack> the calls went deeper than the thread's 8 MiB stack holds
+    // out: <stack> the calls went deeper than the thread's 8 MiB stack holds
+    // out: <stack> the calls went deeper than the thread's 8 MiB stack holds
+    println("after")    // out: after
+}
