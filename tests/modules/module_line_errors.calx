@@ -1,0 +1,22 @@
+// A mistake on a file's `module` line is reported there, and the rest of the file is still read.
+// file: main.calx
+import short.{one}
+import long.{two}
+
+fn main() {
+    println("{one()} {two()}")
+}
+
+// file: short.calx
+module    // error: expected identifier in a name, found end of line
+
+pub fn one() -> i32 {
+    return 1
+}
+
+// file: long.calx
+module long two    // error: expected the end of the line, found identifier
+
+pub fn two() -> i32 {
+    return 2 2    // error: expected the end of the line, found integer literal
+}
