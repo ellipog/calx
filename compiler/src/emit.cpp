@@ -125,6 +125,123 @@ public:
         }
     }
 
+    // A struct with this many fields is one that edits often change, and that much of the program
+    // names.
+    static constexpr std::size_t kBigStruct = 64;
+
+    // The struct with the most fields that a type's layout depends on, among the big ones, or null.
+    const Type* big_struct(const Type* t) {
+        if (!t || !is_named_type(t)) return nullptr;
+        if (auto it = big_structs_.find(t); it != big_structs_.end()) return it->second;
+        const Type* big = nullptr;
+        auto add = [&](const Type* x) { big = bigger(big, big_struct(x)); };
+        switch (t->kind) {
+            case TypeKind::struct_:
+                if (t->item->fields.size() >= kBigStruct) big = t;
+                for (const FieldDecl& f : t->item->fields) add(f.resolved);
+                break;
+            case TypeKind::enum_:
+                for (const VariantDecl& v : t->item->variants) for (const Type* x : v.types) add(x);
+                break;
+            case TypeKind::array:
+            case TypeKind::optional: add(t->elem); break;
+            case TypeKind::tuple:
+                for (const Type* e : t->elems) add(e);
+                break;
+            default: break;
+        }
+        big_structs_[t] = big;
+        return big;
+    }
+
+    static const Type* bigger(const Type* a, const Type* b) {
+        if (!a || !b) return a ? a : b;
+        std::size_t x = a->item->fields.size(), y = b->item->fields.size();
+        if (x != y) return x > y ? a : b;
+        return a->item->c_name <= b->item->c_name ? a : b;
+    }
+
+    // The biggest struct whose layout the functions' C needs, their closures' included, as the name
+    // to keep them in a unit with others by, or "". So when such a struct changes, few units that
+    // don't use it are compiled again (CLX-816).
+    std::string_view layout_key(const std::vector<Item*>& fns) {
+        const Type* big = nullptr;
+        // A list's or a table's own functions use what it holds, too, and a `dyn`'s table what its
+        // methods take and give. A function's type only names those.
+        auto add = [&](const Type* t) {
+            big = bigger(big, big_struct(t));
+            if (t->kind == TypeKind::fn_) return;
+            for (const Type* e : {t->elem, t->key, t->entry}) big = bigger(big, big_struct(e));
+            if (t->kind != TypeKind::dyn) return;
+            for (const Type* f : t->elems) {
+                big = bigger(big, big_struct(f->elem));
+                for (const Type* e : f->elems) big = bigger(big, big_struct(e));
+            }
+        };
+        std::vector<const Item*> work(fns.begin(), fns.end());
+        std::unordered_set<const Item*> seen(fns.begin(), fns.end());
+        for (std::size_t i = 0; i < work.size(); i++) {
+            auto it = fns_.find(work[i]);
+            if (it == fns_.end()) continue;
+            for (const Uses* u : {&it->second.sig_uses, &it->second.uses}) {
+                for (const auto* list : {&u->types, &u->tables, &u->heaps, &u->slot_maps, &u->sorts, &u->copies, &u->eqs,
+                                         &u->shows, &u->hashes, &u->cmps}) {
+                    for (const Type* t : *list) add(t);
+                }
+                for (const DynTable* d : u->dyns) {
+                    add(d->dyn);
+                    add(d->t);
+                }
+                for (const Item* g : u->fns) {
+                    if (g->is_closure && seen.insert(g).second) work.push_back(g);
+                }
+            }
+        }
+        return big ? big->item->c_name : std::string_view();
+    }
+
+    // Something to put in a unit: what to keep it with others by, the first the most, and how much
+    // C it is.
+    struct Placing {
+        std::vector<std::string_view> keys;
+        std::size_t bytes = 0;
+    };
+
+    // Gives each its unit, and returns how many there are. Those with the same first key go
+    // together, by the next key when that's too much for one unit, and by the last key's hash in
+    // the end. Keys with little share units, by hash. So what's in a unit depends on its own
+    // functions, and moves only when a group doubles or halves.
+    static std::size_t place(const std::vector<Placing>& all, std::size_t unit_bytes, std::vector<std::size_t>& at) {
+        at.assign(all.size(), 0);
+        std::size_t units = 0;
+        auto size = [&](const std::vector<std::size_t>& some) {
+            std::size_t n = 0;
+            for (std::size_t i : some) n += all[i].bytes;
+            return n;
+        };
+        auto spread = [&](const std::vector<std::size_t>& some, std::size_t level) {
+            std::size_t n = size(some), k = 1;
+            while (k * unit_bytes < n) k *= 2;
+            for (std::size_t i : some) at[i] = units + static_cast<std::size_t>(fnv1a(all[i].keys[level]) % k);
+            units += k;
+        };
+        std::function<void(const std::vector<std::size_t>&, std::size_t)> split = [&](const std::vector<std::size_t>& some, std::size_t level) {
+            if (level + 1 == all[some[0]].keys.size() || size(some) <= unit_bytes) return spread(some, level);
+            std::map<std::string_view, std::vector<std::size_t>> by;
+            for (std::size_t i : some) by[all[i].keys[level]].push_back(i);
+            std::vector<std::size_t> rest;
+            for (const auto& [key, group] : by) {
+                if (size(group) >= unit_bytes / 2) split(group, level + 1);
+                else rest.insert(rest.end(), group.begin(), group.end());
+            }
+            if (!rest.empty()) spread(rest, level);
+        };
+        std::vector<std::size_t> every(all.size());
+        for (std::size_t i = 0; i < every.size(); i++) every[i] = i;
+        if (!every.empty()) split(every, 0);
+        return units;
+    }
+
     std::vector<CFile> run(IncrementalEmit* incr = nullptr) {
         bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto now = [] { return std::chrono::steady_clock::now(); };
@@ -269,7 +386,6 @@ public:
         };
         std::vector<SmallMod> small_mods;
         std::size_t small_total_bytes = 0;
-        std::size_t small_attr_mods = 0;
         std::unordered_map<std::string, std::size_t> inc_grp_uid;
         for (Module* m : prog_.modules) {
             if (m->builtin) continue;
@@ -333,7 +449,6 @@ public:
                 } else if (!has_main && !has_exports && !has_wasm_hooks && own && body_bytes < (256u << 10)) {
                     small_mods.push_back({m, own, body_bytes, module_has_library_attrs(m, names_)});
                     small_total_bytes += body_bytes;
-                    small_attr_mods += small_mods.back().has_attrs;
                     continue;
                 }
                 std::size_t idx = units.size();
@@ -382,13 +497,31 @@ public:
         // hurting parallelism on small/medium scripts.
         if (!small_mods.empty()) {
             if (small_mods.size() >= 48) {
+                // About as many as this, with those that need the same big struct's layout together.
                 std::size_t by_bytes = (small_total_bytes + (256u << 10) - 1) / (256u << 10);
-                std::size_t g_count = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                std::size_t wanted = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                std::size_t unit_bytes = 256;
+                while (unit_bytes * wanted < small_total_bytes) unit_bytes *= 2;
+                // A tiny module counts as half an average one, so no file gets most of them: an edit
+                // to one checks and emits the rest of its file again.
+                std::size_t least = small_total_bytes / small_mods.size() / 2 + 1;
                 // Only a full build emits a module with a library's attributes again, since that runs
                 // them. An edit emits its module's whole group again, so those have groups of their own.
-                std::size_t attr_groups = small_attr_mods == 0                   ? 0
-                                          : small_attr_mods == small_mods.size() ? g_count
-                                                                                 : std::clamp<std::size_t>(g_count * small_attr_mods / small_mods.size(), 1, g_count - 1);
+                std::vector<std::size_t> at(small_mods.size());
+                std::size_t g_count = 0;
+                for (bool attrs : {true, false}) {
+                    std::vector<Placing> all;
+                    std::vector<std::size_t> which, in;
+                    for (std::size_t i = 0; i < small_mods.size(); i++) {
+                        const SmallMod& sm = small_mods[i];
+                        if (sm.has_attrs != attrs) continue;
+                        all.push_back({{layout_key(*sm.own), sm.m->prefix}, std::max(sm.body_bytes, least)});
+                        which.push_back(i);
+                    }
+                    std::size_t k = place(all, unit_bytes, in);
+                    for (std::size_t j = 0; j < which.size(); j++) at[which[j]] = g_count + in[j];
+                    g_count += k;
+                }
                 std::size_t base = units.size();
                 for (std::size_t g = 0; g < g_count; g++) {
                     UnitSpec u;
@@ -396,10 +529,9 @@ public:
                     u.owner_tag = "__grp_" + std::to_string(g);
                     units.push_back(std::move(u));
                 }
-                for (const SmallMod& sm : small_mods) {
-                    std::uint64_t h = fnv1a(sm.m->prefix);
-                    std::size_t g = static_cast<std::size_t>(sm.has_attrs ? h % attr_groups : attr_groups + h % (g_count - attr_groups));
-                    std::size_t uid = base + g;
+                for (std::size_t i = 0; i < small_mods.size(); i++) {
+                    const SmallMod& sm = small_mods[i];
+                    std::size_t uid = base + at[i];
                     for (Item* f : *sm.own) {
                         units[uid].own.push_back(f);
                         owner_unit[f] = uid;
@@ -496,23 +628,38 @@ public:
             }
         }
         if (!shared_gens.empty()) {
-            std::size_t gk = inc                            ? 1
-                             : shared_bytes <= (512u << 10) ? 1
-                             : shared_bytes <= (2u << 20)   ? 4
-                             : shared_bytes <= (4u << 20)   ? 8
-                                                            : 16;
-            std::size_t base = units.size();
-            for (std::size_t s = 0; s < gk; s++) {
-                UnitSpec u;
-                u.file_name = inc ? "__cx_inc_gen.c"
-                                  : (gk == 1 ? "__cx_gen.c" : "__cx_gen__s" + std::to_string(s) + ".c");
-                u.owner_tag = inc ? "__inc_gen__" : "__gen__";
-                units.push_back(std::move(u));
-            }
-            for (Item* g : shared_gens) {
-                std::size_t s = gk == 1 ? 0 : static_cast<std::size_t>(fnv1a(g->c_name) % gk);
-                units[base + s].own.push_back(g);
-                owner_unit[g] = base + s;
+            auto add_units = [&](const std::string& stem, std::size_t k) {
+                std::size_t first = units.size();
+                for (std::size_t s = 0; s < k; s++) {
+                    UnitSpec u;
+                    u.file_name = stem + (k == 1 ? "" : "__s" + std::to_string(s)) + ".c";
+                    u.owner_tag = inc ? "__inc_gen__" : "__gen__";
+                    units.push_back(std::move(u));
+                }
+                return first;
+            };
+            auto put = [&](Item* g, std::size_t at) {
+                units[at].own.push_back(g);
+                owner_unit[g] = at;
+            };
+            if (inc || shared_bytes <= (4u << 20)) {
+                std::size_t gk = inc || shared_bytes <= (512u << 10) ? 1 : shared_bytes <= (2u << 20) ? 4 : 8;
+                std::size_t first = add_units(inc ? "__cx_inc_gen" : "__cx_gen", gk);
+                for (Item* g : shared_gens) put(g, first + fnv1a(g->c_name) % gk);
+            } else {
+                // In a large program, instances that need the same big struct's layout go together,
+                // then those written in the same module, so an edit recompiles a few units and not
+                // every one (CLX-816).
+                std::size_t unit_bytes = 512u << 10;
+                while (unit_bytes < (4u << 20) && unit_bytes * 16 < shared_bytes) unit_bytes *= 2;
+                std::vector<Placing> all;
+                for (Item* g : shared_gens) {
+                    const FnOut& o = fns_.at(g);
+                    all.push_back({{layout_key({g}), g->module->prefix, g->c_name}, o.body.size() + o.helpers.size()});
+                }
+                std::vector<std::size_t> at;
+                std::size_t first = add_units("__cx_gen", place(all, unit_bytes, at));
+                for (std::size_t i = 0; i < shared_gens.size(); i++) put(shared_gens[i], first + at[i]);
             }
         }
 
@@ -5015,6 +5162,23 @@ $dropall    m->len = 0;
         return s + ")";
     }
 
+    static const Type* behind_pointers(const Type* t) {
+        while (t->kind == TypeKind::pointer) t = t->elem;
+        return t;
+    }
+
+    // The C type a pointer points at, noted as only named: the file declares it, and defines it only
+    // if something else in it needs its layout (CLX-816).
+    std::string pointee(const Type* t) {
+        Uses* uses = uses_;
+        uses_ = nullptr;
+        std::string s = ctype(t);
+        uses_ = uses;
+        t = behind_pointers(t);
+        if (uses_ && is_named_type(t)) uses_->add_fwd_type(t);
+        return s;
+    }
+
     std::string signature(const Item* f) {
         // `-> never` (CLX-153): clang then knows that code after a call isn't reached.
         std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
@@ -5029,7 +5193,7 @@ $dropall    m->len = 0;
             if (l->is_view) {
                 // D48: views never overlap, so they can be `restrict`. A copied view's pointer has
                 // a name of its own, and its name is the copy's.
-                s += (l->mode == ParamMode::mut ? "" : "const ") + ctype(l->type) + "* restrict " +
+                s += (l->mode == ParamMode::mut ? "" : "const ") + pointee(l->type) + "* restrict " +
                      (copied(f, l).empty() ? "" : "cx_in_") + local_name(l);
             } else {
                 s += ctype(l->type) + " " + local_name(l);
@@ -5148,45 +5312,71 @@ $dropall    m->len = 0;
         uses_ = &o.uses;
         out_ += " {\n";
         indent_ = 1;
-        if (f->isolate) {
-            if (f->isolate >= 9) global_body(f);
-            else isolate_body(f);
+        copies_.clear();
+        copying_ = false;
+        loop_depth_ = 0;
+        // Lines of `CX_VIEW` hints, which say that a view or a capture points at a whole value, and
+        // the names and types each is for.
+        struct Hint {
+            std::size_t at;  // where the line ends in `out_`, empty until `finish`
+            std::vector<std::pair<std::string, const Type*>> views;
+        };
+        std::vector<Hint> hints;
+        auto hint = [&](std::vector<std::pair<std::string, const Type*>>& views) {
+            if (views.empty()) return;
+            line("");
+            hints.push_back({out_.size() - 1, std::move(views)});
+            views.clear();
+        };
+        auto finish = [&] {
+            // The hint needs the type's layout, and a file that only passes a view on shouldn't
+            // change with it (CLX-816). Now that what the function uses is known, only that gets
+            // one. A function a view is passed to says the same of what it reads.
+            for (std::size_t i = hints.size(); i-- > 0;) {
+                std::string s;
+                for (const auto& [v, t] : hints[i].views) {
+                    if (is_named_type(t) && !uses_->has(t) && !o.sig_uses.has(t)) continue;
+                    s += (s.empty() ? "CX_VIEW(" : " CX_VIEW(") + v + ");";
+                }
+                if (s.empty()) out_.erase(hints[i].at - 4, 4);  // the line's indent
+                else out_.insert(hints[i].at, s);
+            }
             indent_ = 0;
             out_ += "}\n\n";
             o.body = out_;
             out_.clear();
             o.helpers.swap(helpers_);
             uses_ = nullptr;
+        };
+        if (f->isolate) {
+            // It uses what its views point at, sizes included.
+            for (const Param& p : f->params) (void)ctype(p.local->type);
+            if (f->isolate >= 9) global_body(f);
+            else isolate_body(f);
+            finish();
             return o;
         }
-        copies_.clear();
-        copying_ = false;
-        loop_depth_ = 0;
         // A tick as the function starts, so recursion runs out of fuel too (CLX-6), and a check of
         // the stack inside a plugin's call (CLX-74).
         if (opt_.fuel) line("CX_FUEL_ENTER();");
         else if (opt_.plugin_stack) line("CX_STACK_ENTER();");
         interrupt_poll();
-        std::string views_line;
+        std::vector<std::pair<std::string, const Type*>> views;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
             std::vector<std::string> paths = copied(f, p.local);
             if (paths.empty()) {
-                if (!views_line.empty()) views_line += ' ';
-                views_line += "CX_VIEW(" + local_name(p.local) + ");";
+                views.emplace_back(local_name(p.local), p.local->type);
                 continue;
             }
-            if (!views_line.empty()) {
-                line(views_line);
-                views_line.clear();
-            }
+            hint(views);
             // The view's name points at the caller's value, and at the copy while a loop runs
             // (CLX-162).
             std::string v = local_name(p.local), t = ctype(p.local->type);
             line("CX_VIEW(cx_in_" + v + "); " + t + " cx_cp_" + v + "; " + t + "* " + v + " = cx_in_" + v + ";");
             copies_.push_back({p.local, v, std::move(paths)});
         }
-        if (!views_line.empty()) line(views_line);
+        hint(views);
         // A closure's captures, as pointers to the code around it's locals (CLX-98). Those it
         // changes, passed to an `FnMut` bound, are pointers to values it can write (CLX-161): no
         // other argument of the call can reach them (D48), so they're `restrict` too.
@@ -5194,12 +5384,13 @@ $dropall    m->len = 0;
         for (std::size_t k = 0; k < f->captures.size(); k++) {
             const Local* l = f->captures[k];
             std::string v = local_name(l);
-            std::string t = ctype(l->type);
+            std::string t = pointee(l->type);
             std::string c = std::find(f->changes.begin(), f->changes.end(), l) != f->changes.end() ? "" : "const ";
             line(c + t + "* restrict " + v + " = (" + c + t + "*)cx_env[" + std::to_string(k) + "];");
-            line("CX_VIEW(" + v + ");");
+            views.emplace_back(v, l->type);
             if (!l->is_view && par_pointers_.insert(l).second) pointed.push_back(l);
         }
+        hint(views);
         if (is_black_box(f)) {
             // An empty instruction that clang must assume reads and writes the argument, and any
             // memory, so it can't know what `black_box` gives back, nor move work across it.
@@ -5208,35 +5399,20 @@ $dropall    m->len = 0;
         if (int h = hint_builtin(f)) {
             if (h == 1 || h == 2) {
                 line("return __builtin_expect(" + local_name(f->params[0].local) + ", " + (h == 1 ? "1" : "0") + ");");
-                indent_ = 0;
-                out_ += "}\n\n";
-                o.body = out_;
-                out_.clear();
-                o.helpers.swap(helpers_);
-                uses_ = nullptr;
+                finish();
                 return o;
             }
             if (h == 3 || h == 4 || h == 5) {
                 const char* ord = h == 3 ? "__ATOMIC_ACQUIRE" : h == 4 ? "__ATOMIC_RELEASE" : "__ATOMIC_SEQ_CST";
                 line(std::string("__atomic_thread_fence(") + ord + ");");
-                indent_ = 0;
-                out_ += "}\n\n";
-                o.body = out_;
-                out_.clear();
-                o.helpers.swap(helpers_);
-                uses_ = nullptr;
+                finish();
                 return o;
             }
             if (h == 6) {
                 if (f->result_type->kind != TypeKind::unit) {
                     line(ctype(f->result_type) + " cx_u; return cx_u;");
                 }
-                indent_ = 0;
-                out_ += "}\n\n";
-                o.body = out_;
-                out_.clear();
-                o.helpers.swap(helpers_);
-                uses_ = nullptr;
+                finish();
                 return o;
             }
         }
@@ -5247,12 +5423,7 @@ $dropall    m->len = 0;
             line("return " + variant_value(f->result_type, 0, {}) + ";");
         }
         if (f->result_type->kind == TypeKind::never) line("__builtin_unreachable();");
-        indent_ = 0;
-        out_ += "}\n\n";
-        o.body = out_;
-        out_.clear();
-        o.helpers.swap(helpers_);
-        uses_ = nullptr;
+        finish();
         return o;
     }
 
@@ -6005,7 +6176,9 @@ $dropall    m->len = 0;
                 std::string id = std::to_string(s->loop_id);
                 line("{");
                 indent_++;
-                line("while (" + condition_expr(s->cond) + ") {");
+                std::string cond;
+                in_loop([&] { cond = condition_expr(s->cond); });
+                line("while (" + cond + ") {");
                 indent_++;
                 loop_frames_[s->loop_id] = frames_.size();
                 in_loop([&] { stmts(s->body, false); });
@@ -7560,6 +7733,14 @@ $dropall    m->len = 0;
             }
             if (is_addr) {
                 bool is_mut = o.pass == Pass::mut_address;
+                // A view passed on as it is: the pointer, whatever its type's layout (CLX-816). In a
+                // loop it does need it, for the hint that lets clang read the view once before the
+                // loop when the function it's passed to is inlined.
+                if (loop_depth_ == 0 && (o.e->kind == ExprKind::name || o.e->kind == ExprKind::self) && o.e->ref == Ref::local &&
+                    !o.e->temp && !o.e->str_view && is_pointer(o.e->local)) {
+                    out.push_back("&(*" + local_name(o.e->local) + ")");
+                    continue;
+                }
                 // A `str` for a `String` is a new `String` viewing its bytes, kept in a temporary.
                 if ((is_place(o.e) || o.e->temp) && !o.e->str_view) {
                     // A temporary is a place that lasts until the statement ends.
@@ -7964,6 +8145,9 @@ $dropall    m->len = 0;
         }
     }
 
+    // Whether a variable is a pointer in C: a view, or one a `parallel for` body or a closure reaches.
+    bool is_pointer(const Local* l) const { return l->is_view || par_pointers_.count(l); }
+
     // A place: a variable, or a field or element of one. Views are pointers in C.
     std::string place(Expr* e) {
         // A constant is a C object of its own, as `NAME.len()` and `Cat.LABEL.len()` of `str`
@@ -7973,7 +8157,12 @@ $dropall    m->len = 0;
             case ExprKind::name:
             case ExprKind::self: {
                 const Local* l = e->local;
-                return l->is_view || par_pointers_.count(l) ? "(*" + local_name(l) + ")" : local_name(l);
+                if (!is_pointer(l)) return local_name(l);
+                // What it points at is used here, so the file needs its type's layout. `sequence`
+                // passes a view on to a function without it.
+                const Type* t = behind_pointers(l->type);
+                if (uses_ && is_named_type(t)) uses_->add_type(t);
+                return "(*" + local_name(l) + ")";
             }
             case ExprKind::field: return place_or_value(e);
             case ExprKind::index: return place_or_value(e);
@@ -10931,6 +11120,7 @@ $dropall    m->len = 0;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
+    std::unordered_map<const Type*, const Type*> big_structs_;  // what `big_struct` found
     std::unordered_set<const Local*> handle_part_views_;
     std::uint32_t emitted_file_ = kNoFile;
     std::uint32_t emitted_line_ = 0;
