@@ -90,6 +90,7 @@ struct IncrManifest {
     std::vector<IncrUnit> shared_units;
     std::vector<std::string> shared_gen_names;
     std::vector<std::string> shared_glue_names;
+    std::vector<std::string> external_fn_names;  // private functions an object calls in another
     std::vector<std::pair<std::string, IncrUnit>> embed_units;  // (const c_name, unit)
     // Populated on load from `<path>.stubs`.
     std::string stubs_blob;
