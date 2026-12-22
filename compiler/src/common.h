@@ -1,6 +1,7 @@
 // Shared basics: the arena every compiler structure lives in, interned names, and source spans.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -45,7 +46,10 @@ public:
     void* allocate(std::size_t size, std::size_t align) {
         std::size_t at = (used_ + align - 1) & ~(align - 1);
         if (blocks_.empty() || at + size > capacity_) {
-            std::size_t want = size + align > kBlock ? size + align : kBlock;
+            // Each file is read into an arena of its own, and most are small, so the first block is
+            // too, and each after it is twice the last, up to `kBlock`.
+            std::size_t next = blocks_.empty() ? kFirstBlock : std::min(capacity_ * 2, kBlock);
+            std::size_t want = std::max(size + align, next);
             // Not zeroed: everything is built in place by `make` or `copy`, which set every byte
             // they use, so zeroing first would only write each block twice.
             blocks_.push_back(std::unique_ptr<std::byte[]>(new std::byte[want]));
@@ -92,7 +96,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kBlock = 1 << 20;
+    static constexpr std::size_t kFirstBlock = 1 << 14, kBlock = 1 << 20;
     std::vector<std::unique_ptr<std::byte[]>> blocks_;
     std::size_t used_ = 0;
     std::size_t capacity_ = 0;

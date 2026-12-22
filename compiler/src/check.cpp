@@ -2017,13 +2017,13 @@ private:
                     for (const Arg& arg : a.args) {
                         const Expr* e = arg.value;
                         bool plain = !arg.name && e->kind == ExprKind::string_lit && e->interpolations.empty() &&
-                                     e->literal.parts.size() == 1;
+                                     e->literal->parts.size() == 1;
                         if (!plain) {
                             error(arg.span, "`@attribute` takes the names of the attributes it reads on fields, as "
                                             "string literals, such as `@attribute(\"varint\")`");
                             continue;
                         }
-                        reads.push_back(e->literal.parts[0].text);
+                        reads.push_back(e->literal->parts[0].text);
                     }
                 }
                 continue;
@@ -2072,7 +2072,7 @@ private:
                             }
                         } else it->export_on_panic = arg.value;
                     }
-                    it->export_name = named ? named->value->literal.parts[0].text : text(it->name);
+                    it->export_name = named ? named->value->literal->parts[0].text : text(it->name);
                     std::string_view n = it->export_name;
                     bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
                     for (char c : n) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
@@ -4867,7 +4867,7 @@ private:
             return;
         }
         auto plain = [](const Expr* e) {
-            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal.parts.size() == 1;
+            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal->parts.size() == 1;
         };
         static const char* kShape = "`@link` takes the C library's name, as in `@link(\"mpv\")` for libmpv, or a macOS "
                                     "framework's, as in `@link(framework: \"Cocoa\")`, then `os:` and the one system it's "
@@ -4881,7 +4881,7 @@ private:
                 shaped = false;
                 break;
             }
-            std::string_view v = arg.value->literal.parts[0].text;
+            std::string_view v = arg.value->literal->parts[0].text;
             std::string_view key = arg.name ? text(arg.name) : std::string_view();
             if (!arg.name && i == 0) {
                 link.name = v;
@@ -4935,12 +4935,12 @@ private:
             return;
         }
         const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
-        if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() > 1) {
+        if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() > 1) {
             error(a.span, "`@link_name` takes the name of the C function it calls, as a string literal, such as "
                           "`@link_name(\"memmove\")`");
             return;
         }
-        std::string_view n = e->literal.parts.empty() ? std::string_view() : e->literal.parts[0].text;
+        std::string_view n = e->literal->parts.empty() ? std::string_view() : e->literal->parts[0].text;
         bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
         for (char c : n) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
         if (n.empty()) {
@@ -4971,14 +4971,14 @@ private:
             return;
         }
         auto plain = [](const Expr* e) {
-            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal.parts.size() <= 1;
+            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal->parts.size() <= 1;
         };
         if (a.args.empty() || a.args.size() > 2 || a.args[0].name || !plain(a.args[0].value)) {
             error(a.span, "`@import_module` takes the WebAssembly module name as a string literal, such as "
                           "`@import_module(\"calcite_v1\")`, and on a function an optional import name as a second string");
             return;
         }
-        std::string_view mod = a.args[0].value->literal.parts.empty() ? std::string_view() : a.args[0].value->literal.parts[0].text;
+        std::string_view mod = a.args[0].value->literal->parts.empty() ? std::string_view() : a.args[0].value->literal->parts[0].text;
         if (mod.empty()) {
             error(a.args[0].span, "a WebAssembly import module name can't be empty");
             return;
@@ -4992,7 +4992,7 @@ private:
                 error(a.args[1].span, "the second argument to `@import_module` must be a plain string literal naming the imported function");
                 return;
             }
-            std::string_view sym = a.args[1].value->literal.parts.empty() ? std::string_view() : a.args[1].value->literal.parts[0].text;
+            std::string_view sym = a.args[1].value->literal->parts.empty() ? std::string_view() : a.args[1].value->literal->parts[0].text;
             if (sym.empty()) {
                 error(a.args[1].span, "a WebAssembly import function name can't be empty");
                 return;
@@ -5008,7 +5008,7 @@ private:
         std::size_t i = 0;
         if (i < a.args.size() && !a.args[i].name) {
             const Expr* e = a.args[i].value;
-            if (e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal.parts.size() != 1) return false;
+            if (e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() != 1) return false;
             i++;
         }
         if (i < a.args.size() && a.args[i].name) {
@@ -5986,9 +5986,9 @@ private:
     static std::string const_type_hint(const Expr* v) {
         if (!v) return "";
         switch (v->kind) {
-            case ExprKind::string_lit: return v->literal.name ? "" : "str";
-            case ExprKind::int_lit: return v->literal.suffix.empty() ? "i32" : std::string(v->literal.suffix);
-            case ExprKind::float_lit: return v->literal.suffix.empty() ? "f64" : std::string(v->literal.suffix);
+            case ExprKind::string_lit: return v->literal->name ? "" : "str";
+            case ExprKind::int_lit: return v->literal->suffix.empty() ? "i32" : std::string(v->literal->suffix);
+            case ExprKind::float_lit: return v->literal->suffix.empty() ? "f64" : std::string(v->literal->suffix);
             case ExprKind::bool_lit: return "bool";
             case ExprKind::char_lit: return "rune";
             case ExprKind::unary: return v->op == Op::log_not ? "bool" : const_type_hint(v->lhs);
@@ -7709,8 +7709,8 @@ private:
             const Expr* base = index ? indexed_->lhs : nullptr;
             std::string w(want->name);
             auto digits = [](const Expr* x) {
-                if (x->kind == ExprKind::int_lit) return std::string(x->literal.digits);
-                if (x->kind == ExprKind::unary && x->lhs->kind == ExprKind::int_lit) return "-" + std::string(x->lhs->literal.digits);
+                if (x->kind == ExprKind::int_lit) return std::string(x->literal->digits);
+                if (x->kind == ExprKind::unary && x->lhs->kind == ExprKind::int_lit) return "-" + std::string(x->lhs->literal->digits);
                 return std::string("...");
             };
             std::string lo = digits(r->lhs), hi = digits(r->rhs);
@@ -7770,7 +7770,7 @@ private:
 
     bool is_untyped_literal(const Expr* e) const {
         if (e->kind == ExprKind::int_lit || e->kind == ExprKind::float_lit || e->kind == ExprKind::char_lit) {
-            return e->literal.suffix.empty();
+            return e->literal->suffix.empty();
         }
         if (e->kind == ExprKind::unary && e->op == Op::neg) return is_untyped_literal(e->lhs);
         if (e->kind == ExprKind::none_lit) return true;
@@ -7890,7 +7890,7 @@ private:
     // --- literals --------------------------------------------------------------------------
 
     Type* suffix_type(const Expr* e) {
-        std::string_view sfx = e->literal.suffix;
+        std::string_view sfx = e->literal->suffix;
         if (sfx.empty()) return nullptr;
         Type* t = T.primitive(sfx);
         if (!t || !(is_int(t) || is_float(t))) {
@@ -7908,7 +7908,7 @@ private:
                 t = expected;
             } else if (expected && is_float(expected)) {
                 error(e->span, "an integer literal isn't " + a_type(expected) + "; write " +
-                                   q(std::string(e->literal.digits) + ".0"));
+                                   q(std::string(e->literal->digits) + ".0"));
                 return T.error;
             } else if (expected && (expected->kind == TypeKind::char_ || expected->kind == TypeKind::rune)) {
                 error(e->span, "an integer literal isn't " + a_type(expected) + "; write a character literal such as `'a'`");
@@ -7917,11 +7917,11 @@ private:
                 t = T.i32;
             }
         }
-        if (e->literal.overflow) {
+        if (e->literal->overflow) {
             error(e->span, "this literal is too large for any integer type");
             return T.error;
         }
-        std::uint64_t v = e->literal.int_value;
+        std::uint64_t v = e->literal->int_value;
         IntRange r = t->is_usize ? IntRange{0, 0xFFFFFFFFu} : source_range(t);
         if (negative && !t->is_signed) {
             error(e->span, name_of(t) + " can't be negative");
@@ -7934,7 +7934,7 @@ private:
             else msg += " (" + range_text(t) + ")";
             error(e->span, msg);
             bool radix = src.size() > 2 && src[0] == '0' && (src[1] == 'x' || src[1] == 'b' || src[1] == 'o');
-            if (radix && t->is_signed && e->literal.suffix.empty() && v <= (t->bits == 64 ? UINT64_MAX : (std::uint64_t{1} << t->bits) - 1)) {
+            if (radix && t->is_signed && e->literal->suffix.empty() && v <= (t->bits == 64 ? UINT64_MAX : (std::uint64_t{1} << t->bits) - 1)) {
                 std::string u = "u" + std::to_string(t->bits);
                 note(e->span, "for the bit pattern, as Java reads a hex literal, write " +
                                   q(std::string(t->name) + ".wrap(" + src + u + ")"));
@@ -7955,13 +7955,13 @@ private:
     Type* float_literal(Expr* e, Type* expected, bool negative) {
         Type* t = suffix_type(e);
         if (t && is_bad(t)) return t;
-        std::string_view digits = e->literal.digits;
+        std::string_view digits = e->literal->digits;
         if (digits.find_first_of(".e") == std::string_view::npos) {
-            error(e->span, "write a float literal with a fraction: " + q(std::string(digits) + ".0" + std::string(e->literal.suffix)));
+            error(e->span, "write a float literal with a fraction: " + q(std::string(digits) + ".0" + std::string(e->literal->suffix)));
             return T.error;
         }
         if (t && !is_float(t)) {
-            error(e->span, "a float literal can't have the suffix " + q(e->literal.suffix));
+            error(e->span, "a float literal can't have the suffix " + q(e->literal->suffix));
             return T.error;
         }
         if (!t) {
@@ -8014,12 +8014,12 @@ private:
                 return T.error;
             }
         }
-        if (t == T.char_ && e->literal.int_value > 0xFFFF) {
+        if (t == T.char_ && e->literal->int_value > 0xFFFF) {
             error(e->span, "this character doesn't fit in a char, which is one UTF-16 code unit; use a rune");
             return T.error;
         }
         e->is_const = e->has_bits = true;
-        e->const_bits = e->literal.int_value;
+        e->const_bits = e->literal->int_value;
         return t;
     }
 
@@ -8027,7 +8027,7 @@ private:
     // the `String` doesn't own the literal's bytes. One with `{...}` parts is a `String` built when
     // it runs, except as the message of `print` and the others, which print the parts (`printed`).
     Type* string_literal(Expr* e, Type* expected, bool printed) {
-        if (e->literal.name) {
+        if (e->literal->name) {
             not_yet(e->span, "string prefixes");
             return T.error;
         }
@@ -8035,7 +8035,7 @@ private:
         // memory is shown as it is once they all are, so a later part can't change it.
         std::size_t held = loop_borrows_.size();
         std::size_t next = 0;
-        for (const StringPart& sp : e->literal.parts) {
+        for (const StringPart& sp : e->literal->parts) {
             if (!sp.is_expr || next >= e->interpolations.size()) continue;
             Expr* part = e->interpolations[next++];
             Type* t = check(part, nullptr);
@@ -9025,7 +9025,7 @@ private:
     // An untyped number as it's written, for a message: `2.0`, `-1`.
     static std::string literal_text(const Expr* e) {
         if (e->kind == ExprKind::unary) return "-" + literal_text(e->lhs);
-        if (e->kind == ExprKind::int_lit || e->kind == ExprKind::float_lit) return std::string(e->literal.digits);
+        if (e->kind == ExprKind::int_lit || e->kind == ExprKind::float_lit) return std::string(e->literal->digits);
         return "...";
     }
 
@@ -9528,7 +9528,7 @@ private:
         // In a literal, the offsets are checked here.
         if (e->lhs->kind == ExprKind::string_lit && e->lhs->interpolations.empty()) {
             std::string s;
-            for (const StringPart& p : e->lhs->literal.parts) s += p.text;
+            for (const StringPart& p : e->lhs->literal->parts) s += p.text;
             auto check_at = [&](std::uint64_t at, Expr* where) {
                 if (at > s.size()) {
                     error(where->span, "byte " + std::to_string(at) + " is past the end of the text, which is " +
@@ -10629,7 +10629,7 @@ private:
                 }
                 if (t->kind == TypeKind::str || t->kind == TypeKind::string) {
                     DPat* d = make_dpat(DPat::str);
-                    for (const StringPart& part : p->value->literal.parts) {
+                    for (const StringPart& part : p->value->literal->parts) {
                         if (!part.is_expr) d->string = part.text;
                     }
                     return d;
@@ -12499,7 +12499,7 @@ private:
                 if (!exact) {
                     error(e->span, name_of(from) + " to " + name_of(to) + " can lose information; " + lossy_hint(from, to));
                     if (a->kind == ExprKind::int_lit && is_int(to)) {
-                        note(a->span, "for a literal, write it with a suffix: " + q(std::string(a->literal.digits) + target));
+                        note(a->span, "for a literal, write it with a suffix: " + q(std::string(a->literal->digits) + target));
                     }
                     return T.error;
                 }
@@ -12546,7 +12546,7 @@ private:
                     error(e->span, "`i32.round` takes an `f32`, as Java's `Math.round(float)` does; for an `f64`, "
                                    "it's `i64.round`");
                     if (a->kind == ExprKind::float_lit) {
-                        note(a->span, "for a literal, write it with a suffix: " + q(std::string(a->literal.digits) + "f32"));
+                        note(a->span, "for a literal, write it with a suffix: " + q(std::string(a->literal->digits) + "f32"));
                     }
                     return T.error;
                 }
@@ -12595,7 +12595,7 @@ private:
         Expr* arg = e->args[0].value;
         arg->type = T.str;
         std::string written;
-        for (const StringPart& p : arg->literal.parts) written += p.text;
+        for (const StringPart& p : arg->literal->parts) written += p.text;
         namespace fs = std::filesystem;
         auto utf8 = [](const fs::path& p) {
             std::u8string s = p.generic_u8string();
