@@ -5,6 +5,10 @@ module std.json
 
 import std.meta.{EnumDecl, Field, Generated, StructDecl, TypeKind, TypeRef}
 
+extern "C" {
+    fn cx_parse_float_wq(w: u64, q: i64, sig: *const u8, n: usize, exp10: i64, single: i32) -> u64
+}
+
 /// A JSON value.
 pub enum Json {
     Null
@@ -363,6 +367,9 @@ fn parse_number(text: String, at: mut usize) -> Json ! JsonError {
     if at - digits > 1 and text.byte_at(digits) == 48 {
         fail error_at(text, digits, "a number that starts with `0` and goes on, which JSON doesn't allow")
     }
+    if let f = float_rest(text, mut at, digits, negative, mag) {
+        return Json.Float(f)
+    }
     var whole = true
     if at < text.len() and text.byte_at(at) == 46 {
         whole = false
@@ -400,6 +407,82 @@ fn parse_number(text: String, at: mut usize) -> Json ! JsonError {
         return Json.Big(text[start..at].copy())
     }
     return Json.Float(f64.parse(text[start..at]) ?? 0.0)
+}
+
+// The number whose digits before its point start at `digits`, end at `at` and make `whole`, when a
+// fraction or an exponent follows them: from the digits as they're read, where `f64.parse` would
+// read them again. None, with `at` as it was, for a whole number, and for one left to the slower
+// way: more than 19 digits, an exponent past an `f64`'s, or something JSON doesn't allow.
+fn float_rest(text: String, at: mut usize, digits: usize, negative: bool, whole: u64) -> f64? {
+    var i = at
+    var count = i - digits
+    if i >= text.len() or count > 19 {
+        return none
+    }
+    if text.byte_at(i) != 46 and text.byte_at(i) != 101 and text.byte_at(i) != 69 {
+        return none
+    }
+    var w = whole
+    var q: i64 = 0
+    if text.byte_at(i) == 46 {
+        i += 1
+        let frac = i
+        while i < text.len() {
+            let b = text.byte_at(i)
+            if b < 48 or b > 57 {
+                break
+            }
+            if count == 19 {
+                return none
+            }
+            w = w * 10 + u64(b - 48)
+            count += 1
+            i += 1
+        }
+        if i == frac {
+            return none
+        }
+        q = 0 - i64.wrap(i - frac)
+    }
+    let end = i
+    var exp10: i64 = 0
+    if i < text.len() and (text.byte_at(i) == 101 or text.byte_at(i) == 69) {
+        i += 1
+        var down = false
+        if i < text.len() and (text.byte_at(i) == 43 or text.byte_at(i) == 45) {
+            down = text.byte_at(i) == 45
+            i += 1
+        }
+        let exp = i
+        while i < text.len() {
+            let b = text.byte_at(i)
+            if b < 48 or b > 57 {
+                break
+            }
+            exp10 = exp10 * 10 + i64(b - 48)
+            if exp10 > 400 {
+                return none
+            }
+            i += 1
+        }
+        if i == exp {
+            return none
+        }
+        if down {
+            exp10 = 0 - exp10
+        }
+        q += exp10
+    }
+    var bits: u64 = 0
+    if w != 0 {
+        // The powers of ten the runtime's table has.
+        if q < -342 or q > 308 {
+            return none
+        }
+        bits = unsafe { cx_parse_float_wq(w, q, text.as_ptr().add(digits), end - digits, exp10, 0) }
+    }
+    at = i
+    return some(f64.from_bits(if negative { bits | (1 << 63) } else { bits }))
 }
 
 fn skip_digits(text: String, at: mut usize) {
@@ -1134,11 +1217,37 @@ pub fn json_read_u64(text: String, at: mut usize) -> u64? {
 
 /// A number, as an `f64`.
 pub fn json_read_f64(text: String, at: mut usize) -> f64? {
+    var i = at
+    let negative = i < text.len() and text.byte_at(i) == 45
+    if negative {
+        i += 1
+    }
+    let digits = i
+    var mag: u64 = 0
+    while i < text.len() and i - digits < 19 {
+        let b = text.byte_at(i)
+        if b < 48 or b > 57 {
+            break
+        }
+        mag = mag * 10 + u64(b - 48)
+        i += 1
+    }
+    if i > digits and (i - digits == 1 or text.byte_at(digits) != 48) {
+        if let f = float_rest(text, mut i, digits, negative, mag) {
+            at = i
+            return some(f)
+        }
+        if i - digits < 19 and (i >= text.len() or not number_goes_on(text.byte_at(i))) {
+            at = i
+            let n = i64.wrap(mag)
+            return some(f64.nearest(if negative { 0 - n } else { n }))
+        }
+    }
     let v = read_number(text, mut at) else return none
     return match v {
         Json.Int(n) => some(f64.nearest(n)),
         Json.UInt(n) => some(f64.nearest(n)),
-        Json.Big(digits) => some(f64.parse(digits) ?? 0.0),
+        Json.Big(whole) => some(f64.parse(whole) ?? 0.0),
         Json.Float(f) => some(f),
         _ => none,
     }
