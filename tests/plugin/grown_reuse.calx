@@ -1,0 +1,38 @@
+// A list that grows at the front of a plugin's heap takes a freed block of the size it grows to,
+// when there is one, rather than new memory. Each call here fills a list and lets it go, and keeps
+// something small that lands behind it, as a server's plugin that remembers a player does. The
+// next call's list fits where the last one's was, so the heap stays as big as after a few calls.
+
+import std.plugin.{Instance, memory}
+
+struct Kept {
+    notes: List<String>
+    sum: i64
+}
+
+fn visit(k: mut Kept, n: i64) -> i64 {
+    var bytes = List<u8>()
+    for i in 0..60000 {
+        bytes.push(u8.wrap(i))
+    }
+    k.notes.push("what is kept of visit {n}")
+    k.sum += i64.wrap(bytes.len())
+    return k.sum
+}
+
+fn empty() -> Kept {
+    return Kept { notes: [], sum: 0 }
+}
+
+fn main() {
+    var plugin = Instance.start(empty)!
+    for n in 0i64..5 {
+        _ = plugin.call(n, visit)!
+    }
+    let after_five = memory().0
+    for n in 5i64..400 {
+        _ = plugin.call(n, visit)!
+    }
+    println("{plugin.call(400i64, visit)!}")    // out: 24060000
+    println("{memory().0 - after_five <= 1048576}")    // out: true
+}

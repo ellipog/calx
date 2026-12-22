@@ -302,9 +302,12 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
     if (n <= PH_SLOT) {
         cx_usize span = ph_span(n);
         if (span == was) return p;
-        /* The block at the front grows or shrinks where it is, keeping 32-byte alignment when needed. */
+        /* The block at the front grows or shrinks where it is, keeping 32-byte alignment when needed.
+         * It grows only when no freed block of its new size waits: taking new memory past one would
+         * leave a block behind each time something small lands after a list that grew, and a heap
+         * that lives as long as a player stays would never stop growing. */
         if ((cx_u8*)p + was == h->bump && ((span & 31) != 0 || ((uintptr_t)p & 31) == 0) &&
-            span <= (cx_usize)(h->end - (cx_u8*)p)) {
+            span <= (cx_usize)(h->end - (cx_u8*)p) && (span < was || !*ph_list(h, n))) {
             if ((cx_u8*)p + span > h->committed && !ph_commit(h, (cx_u8*)p + span)) return ph_short(h, 1);
             h->bump = (cx_u8*)p + span;
             cx_usize live = h->live - was + span;
