@@ -1,0 +1,255 @@
+// std.stacks: looks at a program's threads while they run (CLX-850), from one that goes round a
+// loop, one that waits for a message and one that sleeps, each with its name, its context, the
+// calls it's in and its processor time. The threads go on as if nothing had happened, the looks
+// leave out the thread that asks and those that have ended, and a loop's workers show the owner's
+// context with theirs.
+import std.env.{os}
+import std.panic.{pop_context, push_context, push_context_values}
+import std.stacks
+import std.stacks.{Stack}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+const LONG: u64 = 20000000000
+const SLEEP: u64 = 400000000
+
+// Goes round until it's told to stop.
+fn go_round(stop: Receiver<i32>) -> u64 {
+    var x: u64 = 1
+    var r = stop.share()
+    while r.next() == none {
+        for i in 0..1000 {
+            x = (x ^ u64.wrap(i)) * 6364136223846793005 + (x >> 7)
+        }
+    }
+    return x
+}
+
+struct Looper {
+    stop: Receiver<i32>
+    ids: Sender<u64>
+}
+
+impl Task for Looper {
+    fn run(own self) {
+        var ids = self.ids.share()
+        thread.set_name("looper")
+        push_context("the world")
+        push_context_values("chunk", [-3, 7])
+        ids.send(stacks.thread_id())
+        println("looped {go_round(self.stop) != 0}")
+        pop_context()
+        pop_context()
+    }
+}
+
+fn wait_for_one(r: Receiver<i32>) -> i32 {
+    var mine = r.share()
+    return mine.wait() ?? 0
+}
+
+struct Waiter {
+    r: Receiver<i32>
+    ids: Sender<u64>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        var ids = self.ids.share()
+        ids.send(stacks.thread_id())
+        println("waited for {wait_for_one(self.r)}")
+    }
+}
+
+fn doze() -> u64 {
+    let from = unsafe { Instant.now() }
+    unsafe { thread.sleep(SLEEP) }
+    return unsafe { Instant.now() }.nanos_since(from)
+}
+
+struct Sleeper {
+    ids: Sender<u64>
+    slept: Sender<u64>
+}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        var ids = self.ids.share()
+        var slept = self.slept.share()
+        ids.send(stacks.thread_id())
+        slept.send(doze())
+    }
+}
+
+// Looks at the thread `id` until it's in `function`, which it's on its way to.
+fn find(id: u64, function: String) -> Stack {
+    let from = unsafe { Instant.now() }
+    loop {
+        let s = unsafe { stacks.look_at(id, LONG) } else panic("no thread {id}")
+        if s.trace().contains(function) {
+            return s
+        }
+        if unsafe { Instant.now() }.nanos_since(from) > LONG {
+            panic("not in {function}, but:\n{s.trace()}{s.state}")
+        }
+        unsafe { thread.sleep(1000000) }
+    }
+}
+
+// The functions of this test a stack is in, innermost first.
+fn ours(s: Stack) -> String {
+    var out = List<String>()
+    for line in s.trace().lines() {
+        let at = line.find("(") ?? 0
+        if line.starts_with("\tat stacks.") and line.contains("stacks.calx:") {
+            out.push(line[4..at].copy())
+        }
+    }
+    return out.join(", ")
+}
+
+fn show(s: Stack) {
+    // Windows counts processor time in steps of 15.6 ms.
+    println("{s.name}: {s.read}, {s.state.is_empty()}, {s.cut}, {s.cpu_ns > 0 or os() == "windows"}, in {ours(s)}")
+    for c in s.context {
+        println("  while {c}")
+    }
+}
+
+// Looks at the others till it sees one of the loop's workers, or is told that the loop is done.
+struct Watcher {
+    done: Receiver<i32>
+    ready: Sender<i32>
+}
+
+impl Task for Watcher {
+    fn run(own self) {
+        var done = self.done.share()
+        var ready = self.ready.share()
+        var seen = 0
+        var main_seen = false
+        var context = String()
+        ready.send(1)
+        while done.next() == none {
+            for s in unsafe { stacks.look(LONG) } {
+                let busy = s.trace().contains("stacks.chew(")
+                if s.name == "main" and busy {
+                    main_seen = true
+                } else if s.name.starts_with("worker ") and busy and s.context.len() == 2 {
+                    seen += 1
+                    context = "{s.context[0].what}, {s.context[1]}"
+                }
+            }
+            if seen > 0 and main_seen {
+                break
+            }
+        }
+        println("main {main_seen}, a worker {seen > 0}: {context}")
+        ready.send(2)
+    }
+}
+
+fn chew(n: u64) -> u64 {
+    var x = n
+    for i in 0..2000000 {
+        x = (x ^ u64.wrap(i)) * 6364136223846793005 + (x >> 7)
+    }
+    return x
+}
+
+fn main() {
+    let stop = Receiver<i32>()
+    let to_waiter = Receiver<i32>()
+    var tell = to_waiter.sender()
+    var ids = Receiver<u64>()
+    var slept = Receiver<u64>()
+    unsafe {
+        stacks.prepare()
+        println("{stacks.look(LONG).len()} {stacks.look_at(stacks.thread_id(), LONG) == none}")    // out: 0 true
+
+        let looper = Thread.spawn(Looper { stop: stop.share(), ids: ids.sender() })
+        let looper_id = ids.wait() ?? 0
+        let waiter = Thread.spawn(Waiter { r: to_waiter.share(), ids: ids.sender() })
+        let waiter_id = ids.wait() ?? 0
+        let sleeper = Thread.spawn(Sleeper { ids: ids.sender(), slept: slept.sender() })
+        let sleeper_id = ids.wait() ?? 0
+
+        show(find(sleeper_id, "stacks.doze"))
+        // out: thread 3: true, true, false, true, in stacks.doze, stacks.Sleeper.Task.run
+        let first = find(looper_id, "stacks.go_round")
+        show(first)
+        // out: looper: true, true, false, true, in stacks.go_round, stacks.Looper.Task.run
+        // out:   while chunk -3 7
+        // out:   while the world
+        let waits = find(waiter_id, "stacks.wait_for_one")
+        show(waits)
+        // out: thread 2: true, true, false, true, in stacks.wait_for_one, stacks.Waiter.Task.run
+
+        // The one that works uses processor time, and the one that waits hardly any.
+        var later = first.copy()
+        while later.cpu_ns < first.cpu_ns + 40000000 {
+            sleep_a_little()
+            later = find(looper_id, "stacks.go_round")
+        }
+        let still = stacks.look_at(waiter_id, LONG) else panic("the waiter ended")
+        println("{still.cpu_ns - waits.cpu_ns < 40000000}")    // out: true
+
+        // All of them at once, named together as they are one by one.
+        let all = stacks.look(LONG)
+        println("{all.len()} {all.all(|s| s.read)}")    // out: 3 true
+        let named = stacks.traces(all)
+        var same = 0
+        for i in 0..all.len() {
+            let places = all[i].places()
+            let lines = places.lines()
+            if named[i] == all[i].trace() and lines.len() > 2 and lines.all(|l| l.starts_with("\tat ") and l.contains("+0x")) {
+                same += 1
+            }
+        }
+        println("{same} {stacks.traces([]).len()}")    // out: 3 0
+
+        // Many more looks don't cut the sleep short.
+        for _ in 0..200 {
+            _ = stacks.look(LONG)
+        }
+        println("{(slept.wait() ?? 0) >= SLEEP}")    // out: true
+        sleeper.join()
+        println("{stacks.look_at(sleeper_id, LONG) == none} {stacks.look(LONG).len()}")    // out: true 2
+
+        tell.send(5)
+        waiter.join()    // out: waited for 5
+        var end = stop.sender()
+        end.send(1)
+        looper.join()    // out: looped true
+        println("{stacks.look(LONG).len()}")    // out: 0
+    }
+    workers()    // out: main true, a worker true: item, batch 9
+}
+
+fn sleep_a_little() {
+    unsafe { thread.sleep(5000000) }
+}
+
+// A loop's workers, looked at from a thread that isn't one of them.
+fn workers() {
+    let done = Receiver<i32>()
+    var ready = Receiver<i32>()
+    let w = unsafe { Thread.spawn(Watcher { done: done.share(), ready: ready.sender() }) }
+    _ = ready.wait()
+    push_context_values("batch", [9])
+    var sums = [0u64; 64]
+    let from = unsafe { Instant.now() }
+    // Until the watcher has seen what it's looking for.
+    while ready.next() == none and unsafe { Instant.now() }.nanos_since(from) < LONG {
+        parallel for s in mut sums {
+            push_context_values("item", [1])
+            s += chew(s)
+            pop_context()
+        }
+    }
+    pop_context()
+    var tell = done.sender()
+    tell.send(1)
+    w.join()
+}

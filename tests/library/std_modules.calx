@@ -1,6 +1,7 @@
 // A library uses the std modules whose runtime is in files of its own, through the program's
 // (D123, CLX-154): std.fs writes and reads a config, std.time reads the clocks, std.process runs
-// a program and finds one, and std.thread sleeps. The program uses none of them itself.
+// a program and finds one, std.thread sleeps, and std.stacks says where a thread is. The program uses
+// none of them itself.
 // lib: plugin.calx
 // file: main.calx
 import std.env.{args}
@@ -14,12 +15,15 @@ fn main() {
     println(clocks())    // out: forward true, after 2026 true, slept true
     let run = lib.find<fn() -> String>("run")!
     println(run())       // out: exit 0, said hi, found true
+    let waits = lib.find<fn() -> String>("waits")!
+    println(waits())     // out: waiter in wait_here true, its places true, itself true
 }
 
 // file: plugin.calx
 import std.fs.{list, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.process.{Command, which}
-import std.thread.{sleep}
+import std.stacks
+import std.thread.{Task, set_name, sleep}
 import std.time.{Instant, Timestamp}
 
 @export
@@ -58,4 +62,47 @@ fn run() -> String {
     }
     let said = String.from_utf8(out.stdout.copy()) ?? String()
     return "exit {out.status.code ?? -1}, said {said.trim()}, found {found}"
+}
+
+struct Waiter {
+    go: Receiver<i32>
+    ids: Sender<u64>
+}
+
+fn wait_here(go: Receiver<i32>) -> i32 {
+    var mine = go.share()
+    return mine.wait() ?? 0
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        var ids = self.ids.share()
+        set_name("waiter")
+        ids.send(stacks.thread_id())
+        _ = wait_here(self.go)
+    }
+}
+
+@export
+fn waits() -> String {
+    let long: u64 = 20000000000
+    let go = Receiver<i32>()
+    var tell = go.sender()
+    var ids = Receiver<u64>()
+    unsafe {
+        let t = Thread.spawn(Waiter { go: go.share(), ids: ids.sender() })
+        let id = ids.wait() ?? 0
+        loop {
+            let s = stacks.look_at(id, long) else panic("it ended")
+            if not s.trace().contains("wait_here(") {
+                sleep(1000000)
+                continue
+            }
+            let line = s.trace().contains("plugin.wait_here(")
+            let itself = stacks.look_at(stacks.thread_id(), long) == none
+            tell.send(1)
+            t.join()
+            return "{s.name} in wait_here {line}, its places {s.places().lines().len() > 2}, itself {itself}"
+        }
+    }
 }

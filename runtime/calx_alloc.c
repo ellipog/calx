@@ -605,6 +605,7 @@ static cx_usize live;
 static CX_COLD void bad_free(const char* what) {
     fprintf(stderr, "calx: %s; this is a bug in calx, please report it\n", what);
     fflush(stderr);
+    cx_looks_end();
     _Exit(102);
 }
 
@@ -1723,6 +1724,7 @@ static CX_COLD __attribute__((noreturn)) void span_lost(void) {
     fputs("calx: a big block the allocator doesn't know was freed or grown; this is a bug in calx, please report it\n",
           stderr);
     fflush(stderr);
+    cx_looks_end();
     _Exit(102);
 }
 

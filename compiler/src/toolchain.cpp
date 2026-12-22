@@ -2605,7 +2605,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         rt_opens = 0, rt_wants_id, rt_clib, rt_net, rt_jtable, rt_ohtable, rt_case, rt_float, rt_fparse,
         rt_format, rt_text, rt_tls, rt_digest, rt_crypto, rt_argon2, rt_ed25519, rt_p256, rt_aead,
         rt_zlib, rt_http, rt_keyring, rt_lz4, rt_log, rt_xz, rt_xzenc, rt_zstd, rt_zstdenc, rt_bz2,
-        rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus, rt_wants_info
+        rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus, rt_wants_info,
+        rt_stacks
     };
     auto rt_bit = [](RtPartBit b) -> std::uint64_t { return std::uint64_t{1} << static_cast<int>(b); };
     auto scan_rt_mask = [&](std::string_view s) -> std::uint64_t {
@@ -2691,6 +2692,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     break;
                 case 's':
                     if (starts(id, "cx_signal_")) mask |= rt_bit(rt_signal);
+                    else if (starts(id, "cx_stacks_")) mask |= rt_bit(rt_stacks);
                     else if (starts(id, "cx_sqlite_")) mask |= rt_bit(rt_sqlite);
                     else if (starts(id, "cx_sort_i8(") || starts(id, "cx_sort_i16(") || starts(id, "cx_sort_i32(") ||
                              starts(id, "cx_sort_i64(") || starts(id, "cx_sort_u8(") || starts(id, "cx_sort_u16(") ||
@@ -2850,6 +2852,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && !wasm && has_part(rt_fs)) parts_ok = part("calx_fs.c");
     if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
     if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
+    if (parts_ok && !wasm && has_part(rt_stacks)) parts_ok = part("calx_stacks.c");
     if (parts_ok && !wasm && has_part(rt_thread)) parts_ok = part("calx_thread.c", true);
     if (parts_ok && has_part(rt_sort)) parts_ok = part("calx_sort.c");
     // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to

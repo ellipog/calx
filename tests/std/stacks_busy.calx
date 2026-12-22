@@ -1,0 +1,134 @@
+// std.stacks looks again and again at threads in the middle of anything (CLX-850): threads that
+// allocate and free, that print to a string, and that start and end threads of their own, so a look
+// meets them with the allocator's locks, at the start and at the end of a thread. Each look reads
+// every one it finds, two threads look at the same time, and the work comes out right.
+import std.panic.{pop_context, push_context_values}
+import std.stacks
+import std.thread.{Task}
+
+const LONG: u64 = 60000000000
+const WORKERS: usize = 6
+
+struct Worker {
+    seed: u64
+    begun: Sender<i32>
+    stop: Receiver<i32>
+    sums: Sender<u64>
+}
+
+struct Short {
+    n: u64
+    out: Sender<u64>
+}
+
+impl Task for Short {
+    fn run(own self) {
+        var out = self.out.share()
+        push_context_values("short", [i64.wrap(self.n)])
+        out.send(self.n * 2)
+        pop_context()
+    }
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var stop = self.stop.share()
+        var sums = self.sums.share()
+        var back = Receiver<u64>()
+        var round: u64 = 0
+        var wrong: u64 = 0
+        var begun = self.begun.share()
+        begun.send(1)
+        while stop.next() == none {
+            round += 1
+            push_context_values("round", [i64.wrap(round)])
+            var words = List<String>()
+            for i in 0..200 {
+                words.push("{self.seed}-{i}-{round}")
+            }
+            var length: usize = 0
+            for w in words {
+                length += w.len()
+            }
+            if words.len() != 200 or length < 1000 {
+                wrong += 1
+            }
+            if round % 8 == 0 {
+                let t = unsafe { Thread.spawn(Short { n: round, out: back.sender() }) }
+                if (back.wait() ?? 0) != round * 2 {
+                    wrong += 1
+                }
+                t.join()
+            }
+            pop_context()
+        }
+        sums.send(wrong)
+    }
+}
+
+// Looks `looks` times, and gives how many threads weren't read, or had no calls or context to show.
+fn look_often(looks: usize) -> usize {
+    var missed: usize = 0
+    var threads: usize = 0
+    for i in 0..looks {
+        let all = unsafe { stacks.look(LONG) }
+        threads += all.len()
+        for s in all {
+            if not s.read or s.places().lines().len() < 2 {
+                missed += 1
+            }
+        }
+        if i % 25 == 0 {
+            for t in stacks.traces(all) {
+                if not t.contains("(") {
+                    missed += 1
+                }
+            }
+        }
+    }
+    return if threads >= looks * WORKERS { missed } else { 1000000 + threads }
+}
+
+struct Looker {
+    out: Sender<u64>
+}
+
+impl Task for Looker {
+    fn run(own self) {
+        var out = self.out.share()
+        out.send(u64(look_often(150)))
+    }
+}
+
+fn main() {
+    let stop = Receiver<i32>()
+    var tell = stop.sender()
+    var sums = Receiver<u64>()
+    var missed = Receiver<u64>()
+    var begun = Receiver<i32>()
+    var threads = List<Thread>()
+    unsafe {
+        for i in 0..WORKERS {
+            threads.push(Thread.spawn(Worker { seed: u64(i), begun: begun.sender(), stop: stop.share(), sums: sums.sender() }))
+        }
+        // A look has a thread from when it runs.
+        for _ in 0..WORKERS {
+            _ = begun.wait()
+        }
+        let other = Thread.spawn(Looker { out: missed.sender() })
+        println("missed {look_often(150)}")               // out: missed 0
+        println("missed {missed.wait() ?? 1000}")         // out: missed 0
+        other.join()
+    }
+    for _ in 0..WORKERS {
+        tell.send(1)
+    }
+    var wrong: u64 = 0
+    for _ in 0..WORKERS {
+        wrong += sums.wait() ?? 1
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    println("wrong {wrong}")    // out: wrong 0
+}

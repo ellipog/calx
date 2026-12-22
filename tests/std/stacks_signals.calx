@@ -1,0 +1,195 @@
+// std.stacks on Linux and macOS, where a look asks each thread with SIGURG (CLX-850): a thread that
+// has the signal blocked doesn't answer, and the look still ends in time with what the system says
+// of it, while other threads start and end, one that ends without having answered is left out, a
+// handler the program had for the signal is there again after a look and gets the signals that
+// aren't a look's, and a `read` that waits goes on waiting. Windows stops the threads instead, so
+// there it says what the others would.
+import std.c.{CLibrary}
+import std.env.{os}
+import std.stacks
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+const LONG: u64 = 20000000000
+const SHORT: u64 = 300000000
+
+fn libc() -> CLibrary {
+    return unsafe { CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })! }
+}
+
+fn sigurg() -> i32 {
+    return if os() == "macos" { 16 } else { 23 }
+}
+
+// Blocks SIGURG on this thread, or lets it through again.
+fn block(on: bool) {
+    let c = libc()
+    var signals = [0u8; 128]
+    unsafe {
+        let empty = c.symbol("sigemptyset").to_fn<extern "C" fn(*u8) -> i32>()
+        let add = c.symbol("sigaddset").to_fn<extern "C" fn(*u8, i32) -> i32>()
+        let mask = c.symbol("pthread_sigmask").to_fn<extern "C" fn(i32, *u8, usize) -> i32>()
+        _ = empty(signals.as_mut_ptr())
+        _ = add(signals.as_mut_ptr(), sigurg())
+        // SIG_BLOCK and SIG_UNBLOCK.
+        let how = (if on { 0 } else { 1 }) + (if os() == "macos" { 1 } else { 0 })
+        println("{mask(how, signals.as_mut_ptr(), 0)}")
+    }
+}
+
+struct Deaf {
+    ids: Sender<u64>
+    go: Receiver<i32>
+}
+
+impl Task for Deaf {
+    fn run(own self) {
+        var ids = self.ids.share()
+        var go = self.go.share()
+        thread.set_name("deaf")
+        block(true)
+        ids.send(stacks.thread_id())
+        _ = go.wait()
+        block(false)
+        ids.send(0)
+        _ = go.wait()
+    }
+}
+
+struct Nothing {}
+
+impl Task for Nothing {
+    fn run(own self) {}
+}
+
+// Starts and ends threads one after another, and says when it's done.
+struct Starter {
+    done: Sender<i32>
+}
+
+impl Task for Starter {
+    fn run(own self) {
+        var done = self.done.share()
+        unsafe { thread.sleep(100000000) }
+        for _ in 0..20 {
+            let t = unsafe { Thread.spawn(Nothing {}) }
+            t.join()
+        }
+        done.send(20)
+    }
+}
+
+// Ends after a while, and doesn't answer until then.
+struct Leaver {
+    ids: Sender<u64>
+}
+
+impl Task for Leaver {
+    fn run(own self) {
+        var ids = self.ids.share()
+        block(true)
+        ids.send(stacks.thread_id())
+        unsafe { thread.sleep(SHORT) }
+    }
+}
+
+// Reads a byte from the pipe `from`, and says what came.
+struct Reader {
+    ids: Sender<u64>
+    from: i32
+}
+
+impl Task for Reader {
+    fn run(own self) {
+        var ids = self.ids.share()
+        let c = libc()
+        var room = [0u8; 8]
+        unsafe {
+            let read = c.symbol("read").to_fn<extern "C" fn(i32, *u8, usize) -> i64>()
+            ids.send(stacks.thread_id())
+            let n = read(self.from, room.as_mut_ptr(), 8)
+            println("read {n}: {room[0]}")
+        }
+    }
+}
+
+// The program's own handler, which says that it was called.
+@export_c("stacks_signals_on_urgent")
+fn on_urgent(sig: i32) {
+    if sig != 0 {
+        println("urgent")
+    }
+}
+
+fn main() {
+    if os() == "windows" {
+        for line in ["0", "deaf false true true true", "started 20", "0", "true true", "0", "deaf true true", "true", "urgent", "true", "true", "read 1: 42"] {
+            println(line)
+        }
+        return
+    }
+    let c = libc()
+    var ids = Receiver<u64>()
+    let go = Receiver<i32>()
+    var tell = go.sender()
+    unsafe {
+        let t = Thread.spawn(Deaf { ids: ids.sender(), go: go.share() })    // out: 0
+        let id = ids.wait() ?? 0
+        let from = Instant.now()
+        let deaf = stacks.look_at(id, SHORT) else panic("it ended")
+        let took = Instant.now().nanos_since(from)
+        println("{deaf.name} {deaf.read} {deaf.trace().is_empty()} {not deaf.state.is_empty()} {took >= SHORT and took < LONG}")
+        // out: deaf false true true true
+
+        // Threads start and end as usual while a look waits for it.
+        var done = Receiver<i32>()
+        let starter = Thread.spawn(Starter { done: done.sender() })
+        _ = stacks.look(3000000000)
+        println("started {done.next() ?? 0}")    // out: started 20
+        starter.join()
+
+        // One that ends as the look waits for it is left out, and not waited for any longer.
+        let l = Thread.spawn(Leaver { ids: ids.sender() })    // out: 0
+        let leaver = ids.wait() ?? 0
+        let before = Instant.now()
+        println("{stacks.look_at(leaver, LONG) == none} {Instant.now().nanos_since(before) < LONG}")    // out: true true
+        l.join()
+        tell.send(1)
+        _ = ids.wait()    // out: 0
+        let hears = stacks.look_at(id, LONG) else panic("it ended")
+        println("{hears.name} {hears.read} {hears.trace().contains("stacks_signals.Deaf.Task.run(")}")    // out: deaf true true
+
+        // Its own handler is there again after a look, and still works.
+        let signal = c.symbol("signal").to_fn<extern "C" fn(i32, usize) -> usize>()
+        let send = c.symbol("raise").to_fn<extern "C" fn(i32) -> i32>()
+        let mine: extern "C" fn(i32) = on_urgent
+        _ = signal(sigurg(), mine.addr())
+        _ = stacks.look(LONG)
+        println("{signal(sigurg(), mine.addr()) == mine.addr()}")    // out: true
+        _ = send(sigurg())                                           // out: urgent
+        _ = signal(sigurg(), 0)
+        _ = stacks.look(LONG)
+        println("{signal(sigurg(), 0) == 0}")    // out: true
+        tell.send(2)
+        t.join()
+
+        // A call that waits isn't cut short.
+        var ends = [0i32; 2]
+        let pipe = c.symbol("pipe").to_fn<extern "C" fn(*i32) -> i32>()
+        let write = c.symbol("write").to_fn<extern "C" fn(i32, *const u8, usize) -> i64>()
+        _ = pipe(ends.as_mut_ptr())
+        let r = Thread.spawn(Reader { ids: ids.sender(), from: ends[0] })
+        let reader = ids.wait() ?? 0
+        var read = 0
+        for _ in 0..50 {
+            let s = stacks.look_at(reader, LONG) else panic("it ended")
+            read += if s.read { 1 } else { 0 }
+            thread.sleep(1000000)
+        }
+        println("{read == 50}")    // out: true
+        let byte = [42u8]
+        _ = write(ends[1], byte.as_ptr(), 1)
+        r.join()    // out: read 1: 42
+    }
+}
