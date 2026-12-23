@@ -1,0 +1,38 @@
+// A relative path counts from the current folder, so a short one can pass the 260 characters that Windows'
+// paths are limited to. std.fs has to reach it as it does one written out whole.
+import std.fs.{exists, is_dir, list, make_dir_all, metadata, read_text, remove_dir_all, remove_file, rename, set_current_dir, temp_dir, write_text}
+
+fn main() {
+    let dir = temp_dir()!
+    // Windows takes no current folder past the limit.
+    var here = "{dir}/r"
+    while here.len() < 180 {
+        here = "{here}/a-folder-of-28-characters-00"
+    }
+    make_dir_all(here.copy())!
+    set_current_dir(here.copy())!
+
+    // Each length from below the limit for a folder, 248, to above the one for a file, 260.
+    var right = 0
+    for whole in 240usize..270 {
+        let name = "n".repeat(whole - here.len() - 1)
+        write_text(name.copy(), "{whole}")!
+        if read_text("{here}/{name}")! == some("{whole}") and metadata(name.copy())!.size == 3 {
+            right += 1
+        }
+        rename(name.copy(), String("short"))!
+        remove_file(String("short"))!
+    }
+    println("{right}")    // out: 30
+
+    let below = "x".repeat(100)
+    make_dir_all("{below}/{below}")!
+    write_text("{below}/{below}/../file", "there")!
+    println("{list(below.copy())!.len()} {is_dir("./{below}/{below}")}")    // out: 2 true
+    println("{read_text("{below}/file")! ?? String("none")}")    // out: there
+    remove_dir_all(below.copy())!
+    println("{exists(below)}")    // out: false
+    // A folder that a program is in can't be removed on Windows.
+    set_current_dir("{dir}/..")!
+    remove_dir_all(dir)!
+}
