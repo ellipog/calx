@@ -74,7 +74,9 @@ fn main() {
         println("{o.text().trim()}: {o.status}, {took < 40000000000}")
         var places = 0
         for line in o.error_text().lines() {
-            if line.starts_with("\tat ") and line.contains("+0x") {
+            // One in no file is only an address. Between the libraries macOS keeps in one image, there's
+            // code to jump from one to another that belongs to none of them.
+            if line.starts_with("\tat ") and (line.contains("+0x") or line.starts_with("\tat 0x")) {
                 places += 1
             } else {
                 println("  {line}")
