@@ -1,0 +1,56 @@
+// A function's result put straight into a box: a release build has it written into the box's own
+// memory, and what the function reads while it writes stays as it was.
+
+struct Node {
+    left: Box<Node>?
+    right: Box<Node>?
+    item: i32
+}
+
+fn tree(item: i32, depth: i32) -> Node {
+    var node = Node { left: none, right: none, item: item }
+    if depth > 0 {
+        node.left = some(Box(tree(item * 2, depth - 1)))
+        node.right = some(Box(tree(item * 2 + 1, depth - 1)))
+    }
+    return node
+}
+
+fn sum(node: Node) -> i32 {
+    var total = node.item
+    if let left = node.left {
+        total += sum(left.value)
+    }
+    if let right = node.right {
+        total += sum(right.value)
+    }
+    return total
+}
+
+struct Big {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+}
+
+fn turned(x: Big) -> Big {
+    return Big { a: x.d, b: x.a, c: x.b, d: x.c }
+}
+
+fn main() {
+    println("{sum(tree(1, 10))}")         // out: 2096128
+
+    // The old box is read by the call that fills the new one.
+    var b = Box(Big { a: 1, b: 2, c: 3, d: 4 })
+    for _ in 0..3 {
+        b = Box(turned(b.value))
+    }
+    println("{b.value.a} {b.value.b} {b.value.c} {b.value.d}")  // out: 2 3 4 1
+
+    var list: List<Box<Big>> = []
+    for i in 0..3i64 {
+        list.push(Box(turned(Big { a: i, b: 0, c: 0, d: i * 10 })))
+    }
+    println("{list[2].value.a} {list[2].value.b}")              // out: 20 2
+}

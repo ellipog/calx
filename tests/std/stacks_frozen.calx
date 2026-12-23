@@ -12,6 +12,10 @@ import std.thread
 import std.thread.{Task}
 
 const COPIES: usize = 12
+// What stops the main thread on Linux and macOS: SIGWINCH, which a look's handler blocks. On a busy
+// machine it can still be on its way as the look's signal arrives. The system can then start both
+// handlers at once, this one over the look's, which would never get to run.
+const STOP: i32 = 28
 
 // A handler that never comes back.
 @export_c("stacks_frozen_stop")
@@ -28,10 +32,9 @@ fn main_thread() -> u64 {
     }
     unsafe {
         let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
-        // SIGUSR2.
         let signal = c.symbol("signal").to_fn<extern "C" fn(i32, usize) -> usize>()
         let handler: extern "C" fn(i32) = stop
-        _ = signal(if os() == "macos" { 31 } else { 12 }, handler.addr())
+        _ = signal(STOP, handler.addr())
         return c.symbol("pthread_self").to_fn<extern "C" fn() -> u64>()()
     }
 }
@@ -47,7 +50,7 @@ fn freeze(t: u64) {
         } else {
             let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
             let kill = c.symbol("pthread_kill").to_fn<extern "C" fn(u64, i32) -> i32>()
-            _ = kill(t, if os() == "macos" { 31 } else { 12 })
+            _ = kill(t, STOP)
         }
     }
 }

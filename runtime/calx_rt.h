@@ -364,6 +364,9 @@ __attribute__((cold, noinline)) void cx_trace_place(void* at, char* out, cx_usiz
 /* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
  * the runtime only. */
 __attribute__((cold, noinline)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
+/* Whether it's in one of the runtime's inline functions, which a debug build doesn't inline
+ * (CLX-760). Called in the runtime only. */
+__attribute__((cold, noinline)) int cx_trace_inline_pc(__UINTPTR_TYPE__ pc);
 /* A thread's context (std.panic), as it's kept for a panic or by a look at the thread: its frames,
  * the innermost first, and how many more there were (calx_rt.c). Used in the runtime only. */
 typedef struct {
@@ -454,8 +457,9 @@ CX_FN(void, cx_pool_close, (cx_u64 pool));
 
 /* Memory, in calx_alloc.c (D95). A block is freed, or reallocated, with the size it was last
  * given, which the compiler always knows, so blocks have no header. Freeing a null pointer does
- * nothing. Running out panics. */
-__attribute__((malloc, alloc_size(1))) CX_FN(void*, cx_alloc, (cx_usize size));
+ * nothing. Running out panics, so `cx_alloc` never gives null: with that, clang has a function's
+ * result written straight into the block, as in `Box(f())`, not on the stack and then copied. */
+__attribute__((malloc, alloc_size(1), returns_nonnull)) CX_FN(void*, cx_alloc, (cx_usize size));
 CX_FN(void*, cx_realloc, (void* p, cx_usize old, cx_usize size));
 CX_FN(void, cx_free, (void* p, cx_usize size));
 /* As cx_realloc, but only the first `keep` bytes need to come with it, for a list's growing: what
@@ -1819,6 +1823,11 @@ CX_FN(void, cx_sqlite_column_name_copy, (cx_i64 s, cx_i32 col, cx_u8* out));
 CX_FN(cx_i32, cx_sqlite_exec, (cx_i64 h, const cx_u8* sql, cx_usize n));
 CX_FN(cx_i64, cx_sqlite_last_insert_id, (cx_i64 h));
 CX_FN(cx_i32, cx_sqlite_autocommit, (cx_i64 h));
+CX_FN(cx_i64, cx_sqlite_backup_start, (cx_i64 h, cx_i64 target));
+CX_FN(cx_i32, cx_sqlite_backup_step, (cx_i64 h, cx_i64 b, cx_i32 pages));
+CX_FN(cx_i32, cx_sqlite_backup_pages, (cx_i64 b));
+CX_FN(cx_i32, cx_sqlite_backup_remaining, (cx_i64 b));
+CX_FN(void, cx_sqlite_backup_finish, (cx_i64 h, cx_i64 b));
 CX_FN(cx_usize, cx_sqlite_version_len, (void));
 CX_FN(void, cx_sqlite_version_copy, (cx_u8* out));
 

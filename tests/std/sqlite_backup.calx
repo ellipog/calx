@@ -1,0 +1,127 @@
+import std.fs.{remove_dir_all, temp_dir}
+import std.sqlite.{Database, SqliteError, Value}
+
+// A database of `rows` rows of 1,000 bytes each, some 250 pages for 1,000 of them.
+fn filled(path: String, rows: i64) -> Database ! SqliteError {
+    let db = try Database.open(path)
+    _ = try db.execute("CREATE TABLE t (n INTEGER PRIMARY KEY, body BLOB)")
+    try add(db, 0, rows)
+    return db
+}
+
+fn add(db: Database, from: i64, to: i64) ! SqliteError {
+    let sql = "WITH RECURSIVE seq(n) AS (VALUES (?) UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?) INSERT INTO t SELECT n, randomblob(1000) FROM seq"
+    _ = try db.execute(sql, [Value.Int(from), Value.Int(to)])
+}
+
+fn count(db: Database) -> String ! SqliteError {
+    let row = try db.query_one("SELECT count(*), sum(n) FROM t")
+    let check = try db.query_one("PRAGMA integrity_check")
+    return "{row} {check}"
+}
+
+fn whole(dir: String) ! SqliteError {
+    let db = try filled("{dir}/whole.db", 100)
+    let to = try Database.open("{dir}/whole-copy.db")
+    // What the target held goes.
+    _ = try to.execute("CREATE TABLE old (x)")
+    try db.backup(to)
+    println("{try count(to)}")    // out: some([100, 4950]) some([ok])
+    println("{try to.query("SELECT name FROM sqlite_schema")}")    // out: [[t]]
+    let memory = try Database.open(":memory:")
+    try to.backup(memory)
+    println("{try count(memory)}")    // out: some([100, 4950]) some([ok])
+    if let err(e) = db.backup(db) {
+        println("{e.code} {e.message}")    // out: 1 source and destination must be distinct
+    }
+    try memory.close()
+    try to.close()
+    try db.close()
+}
+
+// What the connection writes between the steps is in the copy, before and after where it is.
+fn in_steps(dir: String, journal: str) ! SqliteError {
+    let name = "{dir}/steps-{journal}"
+    let db = try filled("{name}.db", 1000)
+    let mode = try db.query("PRAGMA journal_mode = {journal}")
+    let copy = try db.start_backup(try Database.open("{name}-copy.db"))
+    var steps: i64 = 0
+    var over = false
+    var last = copy.remaining()
+    while try copy.step(16) {
+        over = over or (steps > 0 and copy.remaining() >= last)
+        last = copy.remaining()
+        _ = try db.execute("UPDATE t SET n = -1 - n WHERE n = ?", [Value.Int(steps)])
+        _ = try db.execute("UPDATE t SET body = x'00' WHERE n = ?", [Value.Int(999 - steps)])
+        steps += 1
+    }
+    println("{mode} {steps > 10} {over} {copy.remaining()} {copy.pages() > 200}")
+    let to = copy.finish()
+    let both = "SELECT count(*), sum(n), sum(length(body)) FROM t"
+    println("{try db.query(both) == try to.query(both)} {try to.query("PRAGMA integrity_check")}")
+    // out: [[delete]] true false 0 true
+    // out: true [[ok]]
+    // out: [[wal]] true false 0 true
+    // out: true [[ok]]
+    try to.close()
+    try db.close()
+}
+
+// A write in a transaction holds the copy up. One by another connection makes it start over.
+fn held_up(dir: String) ! SqliteError {
+    let db = try filled("{dir}/held.db", 1000)
+    let other = try Database.open("{dir}/held.db")
+    let copy = try db.start_backup(try Database.open("{dir}/held-copy.db"))
+    println("{try copy.step(100)}")    // out: true
+    try db.begin()
+    _ = try db.execute("DELETE FROM t WHERE n = 5")
+    if let err(e) = copy.step(100) {
+        println("{e.code} {e.message}")    // out: 5 database is locked
+    }
+    // The state before the transaction is there for another connection.
+    let before = try Database.open(":memory:")
+    try other.backup(before)
+    println("{try count(before)}")    // out: some([1000, 499500]) some([ok])
+    try before.close()
+    try db.rollback()
+    println("{try copy.step(100)}")    // out: true
+    let left = copy.remaining()
+    _ = try other.execute("DELETE FROM t WHERE n = 6")
+    println("{try copy.step(100)} {copy.remaining() > left}")    // out: true true
+    println("{try copy.step()} {copy.remaining()}")    // out: false 0
+    let to = copy.finish()
+    println("{try count(to)}")    // out: some([999, 499494]) some([ok])
+    try to.close()
+    try other.close()
+    try db.close()
+}
+
+fn ended_early(dir: String) ! SqliteError {
+    let db = try filled("{dir}/early.db", 1000)
+    let to = try filled("{dir}/early-copy.db", 10)
+    let copy = try db.start_backup(to)
+    println("{try copy.step(100)}")    // out: true
+    let back = copy.finish()
+    println("{try count(back)}")    // out: some([10, 45]) some([ok])
+
+    // A database closed before its copy is finished.
+    let again = try db.start_backup(back)
+    println("{try again.step(100)}")    // out: true
+    try db.close()
+    if let err(e) = again.step(100) {
+        println("{e.code} {e.message}")    // out: 21 the database is closed
+    }
+    let end = again.finish()
+    println("{try count(end)}")    // out: some([10, 45]) some([ok])
+    try end.close()
+}
+
+fn main() ! SqliteError {
+    let dir = temp_dir()!
+    try whole(dir)
+    try in_steps(dir, "delete")
+    try in_steps(dir, "wal")
+    try held_up(dir)
+    try ended_early(dir)
+    remove_dir_all(dir)!
+}

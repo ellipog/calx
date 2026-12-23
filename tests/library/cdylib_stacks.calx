@@ -115,7 +115,7 @@ fn main() {
             let waiter = Thread.spawn(Waiter { r: go.share(), ready: ready.sender() })
             _ = ready.wait()
             let looker = Thread.spawn(Looker { stop: stop.share(), wrong: wrong.sender() })
-            println("{mode}: the library's looks: {look(200)} right")
+            println("{mode}: the library's looks: {look(2000)} right")
             tell.send(1)
             looker.join()
             let_go.send(1)
@@ -123,9 +123,9 @@ fn main() {
             println("the program's: {wrong.wait() ?? -1} wrong, its handlers are there: {handlers() == before}, {shutdown()}")
         }
     }
-    // out: debug: the library's looks: 200 right
+    // out: debug: the library's looks: 2000 right
     // out: the program's: 0 wrong, its handlers are there: true, 0
-    // out: release: the library's looks: 200 right
+    // out: release: the library's looks: 2000 right
     // out: the program's: 0 wrong, its handlers are there: true, 0
 }
 

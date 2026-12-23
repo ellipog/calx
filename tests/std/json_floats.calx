@@ -1,0 +1,147 @@
+// A number with a fraction or an exponent is made from its digits as they're read. It's the float
+// `f64.parse` gives for the same text, whether it's read into a tree or into a struct's field, and
+// where it ends and what's wrong with it are what they were.
+import std.json.{json_read_f64, parse, Json}
+
+// The bits of `text` in a tree, and where it isn't a float there, of nothing.
+fn in_tree(text: String) -> u64? {
+    return match parse(text) {
+        ok(v) => match v {
+            Json.Float(f) => some(f.to_bits()),
+            _ => none,
+        },
+        err(_) => none,
+    }
+}
+
+// Whether both ways of reading `text` give `f64.parse`'s float and stop at its end.
+fn same(text: String) -> bool {
+    let want = f64.parse(text)!.to_bits()
+    var at: usize = 0
+    let field = json_read_f64(text, mut at)
+    if at != text.len() or field == none or field!.to_bits() != want {
+        println("{text}: the field is {field ?? 0.0}")
+        return false
+    }
+    // With more after it, it ends in the same place.
+    at = 1
+    let inside = json_read_f64("[{text},1]", mut at)
+    if at != text.len() + 1 or inside == none or inside!.to_bits() != want {
+        println("{text}: with more after it, {inside ?? 0.0}")
+        return false
+    }
+    if in_tree(text) != some(want) {
+        println("{text}: the tree's differs")
+        return false
+    }
+    return true
+}
+
+fn next(state: mut u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    return state
+}
+
+fn digits(state: mut u64, n: usize) -> String {
+    var out = String()
+    for _ in 0..n {
+        out.push(rune(b'0' + u8.wrap(next(mut state) % 10)))
+    }
+    return out
+}
+
+fn main() {
+    let fixed = [
+        "0.0", "-0.0", "0e0", "-0e5", "0.000", "0e999", "-0.0e-999", "1.5", "-1.5", "1e5", "1E+5",
+        "1e-5", "0.1", "0.3", "123456789012345678.9", "1234567890123456789.0", "0.1234567890123456789",
+        "0.12345678901234567891", "12345678901234567890.5", "12345678901234567890e3",
+        "9007199254740993.0", "9007199254740992.5", "9007199254740993e0", "4.9e-324", "2.4703282292062327e-324",
+        "2.4703282292062328e-324", "2.2250738585072011e-308", "2.2250738585072014e-308", "1.7976931348623157e308",
+        "1.7976931348623159e308", "1e308", "1e309", "-1e400", "1e401", "1e-342", "1e-343", "1e-400", "1e-401",
+        "1e99999999999999999999", "1e-99999999999999999999", "10000000000000000000e289", "0.0000000000000000000000001",
+        "1.0e0000000000000000000000005", "8.5e22", "8.5e23", "3.0e-22", "3.0e-23",
+    ]
+    var right = 0
+    for text in fixed {
+        if same(String(text)) {
+            right += 1
+        }
+    }
+    println("{right} of {fixed.len()}")    // out: 47 of 47
+
+    var state: u64 = 88172645463325252
+    right = 0
+    for i in 0..60000 {
+        var text = String()
+        if next(mut state) % 2 == 0 {
+            text.push('-')
+        }
+        let whole = usize.wrap(next(mut state) % 21)
+        if whole == 0 {
+            text.push('0')
+        } else {
+            text.push(rune(b'1' + u8.wrap(next(mut state) % 9)))
+            text.push_str(digits(mut state, whole - 1))
+        }
+        let kind = next(mut state) % 3
+        if kind != 0 {
+            text.push('.')
+            let places = usize.wrap(next(mut state) % 21) + 1
+            text.push_str(digits(mut state, places))
+        }
+        if kind != 1 {
+            let span: u64 = if i % 2 == 0 { 30 } else { 360 }
+            text.push_str(["e", "E", "e-", "E-", "e+"][usize.wrap(next(mut state) % 5)])
+            text.push_str("{next(mut state) % span}")
+        }
+        if same(text) {
+            right += 1
+        }
+    }
+    println("{right}")    // out: 60000
+
+    // Every float's own text reads back as itself.
+    right = 0
+    for _ in 0..60000 {
+        let f = f64.from_bits(next(mut state))
+        if not f.is_finite() or same("{f}") {
+            right += 1
+        }
+    }
+    println("{right}")    // out: 60000
+
+    // Whole numbers in an `f64` field.
+    var read: List<String> = []
+    for text in ["0", "-0", "7", "-12", "999999999999999999", "9223372036854775807", "-9223372036854775808", "18446744073709551615", "123456789012345678901234567890"] {
+        var at: usize = 0
+        let f = json_read_f64(text, mut at)!
+        assert(at == text.len())
+        read.push("{f}")
+    }
+    println(read.join(" "))    // out: 0.0 0.0 7.0 -12.0 1.0E18 9.223372036854776E18 -9.223372036854776E18 1.8446744073709552E19 1.2345678901234568E29
+
+    // What isn't JSON is none, and in a tree the error says what's wrong with it.
+    for text in ["-", "-.5", ".5", "1.", "1.e5", "1e", "1e+", "01.5", "-01.5", "00", "1.5e-", "+1.5"] {
+        var at: usize = 0
+        assert(json_read_f64(text, mut at) == none)
+        let message = match parse(text) {
+            ok(_) => String("read"),
+            err(e) => e.message.copy(),
+        }
+        println("{text}: {message}")
+    }
+    // out: -: a number with no digits after its `-`
+    // out: -.5: a number with no digits after its `-`
+    // out: .5: `.` where a value should be
+    // out: 1.: a number with no digits after its `.`
+    // out: 1.e5: a number with no digits after its `.`
+    // out: 1e: a number with no digits in its exponent
+    // out: 1e+: a number with no digits in its exponent
+    // out: 01.5: a number that starts with `0` and goes on, which JSON doesn't allow
+    // out: -01.5: a number that starts with `0` and goes on, which JSON doesn't allow
+    // out: 00: a number that starts with `0` and goes on, which JSON doesn't allow
+    // out: 1.5e-: a number with no digits in its exponent
+    // out: +1.5: `+` where a value should be
+}

@@ -5311,6 +5311,8 @@ $dropall    m->len = 0;
         o.sig = signature(f);
         uses_ = &o.uses;
         out_ += " {\n";
+        const std::size_t top = out_.size() - 1;
+        starts_again_ = false;
         indent_ = 1;
         copies_.clear();
         copying_ = false;
@@ -5341,6 +5343,7 @@ $dropall    m->len = 0;
                 if (s.empty()) out_.erase(hints[i].at - 4, 4);  // the line's indent
                 else out_.insert(hints[i].at, s);
             }
+            if (starts_again_) out_.insert(top, " cx_top:;");
             indent_ = 0;
             out_ += "}\n\n";
             o.body = out_;
@@ -5792,6 +5795,30 @@ $dropall    m->len = 0;
         return false;
     }
 
+    // Whether an expression gives the view `l` on, whole, to the function being emitted.
+    bool given_to_self(Expr* e, const Local* l) const {
+        auto is_l = [&](const Expr* x) { return x && (x->kind == ExprKind::name || x->kind == ExprKind::self) && x->local == l; };
+        if (e->kind == ExprKind::call && e->item == fn_ && std::any_of(e->ordered_args.begin(), e->ordered_args.end(), is_l)) return true;
+        bool found = false;
+        each_child(e, [&](Expr* x) { found = found || given_to_self(x, l); },
+                   [&](Block* b) { found = found || given_to_self(b, l); });
+        return found;
+    }
+
+    bool given_to_self(Block* b, const Local* l) const {
+        bool found = false;
+        each_child(b, [&](Expr* x) { found = found || given_to_self(x, l); },
+                   [&](Block* c) { found = found || given_to_self(c, l); });
+        return found;
+    }
+
+    bool given_to_self(Stmt* s, const Local* l) const {
+        for (Expr* x : {s->value, s->cond, s->range_of, s->step}) {
+            if (x && given_to_self(x, l)) return true;
+        }
+        return (s->body && given_to_self(s->body, l)) || (s->else_block && given_to_self(s->else_block, l));
+    }
+
     // Whether a statement is a loop, or a loop given to a name, so a copy can go around it.
     static bool loop_stmt(const Stmt* s) {
         if (s->kind == StmtKind::while_ || s->kind == StmtKind::for_) return true;
@@ -5869,11 +5896,25 @@ $dropall    m->len = 0;
             if (tail) emit_tail();
         } else {
             for (std::size_t i = 0; i < first; i++) stmt(b->stmts[i]);
+            // A loop that gives the view to its own function, as a walk of a tree does, gains
+            // nothing from a copy: the call isn't put inline and is given the copy's address, so
+            // clang keeps the copy in memory, and each level copies the value in and out. So the
+            // view isn't copied if every loop here that names it does that.
             auto names = [&](const Local* l) {
+                bool named = false, to_self = false;
                 for (std::size_t i = first; i < n && i <= last; i++) {
-                    if (stmt_names(b->stmts[i], l)) return true;
+                    if (!stmt_names(b->stmts[i], l)) continue;
+                    named = true;
+                    if (!loop_stmt(b->stmts[i])) continue;
+                    if (!given_to_self(b->stmts[i], l)) return true;
+                    to_self = true;
                 }
-                return tail_loop && expr_names(b->tail, l);
+                if (tail_loop && expr_names(b->tail, l)) {
+                    named = true;
+                    if (!given_to_self(b->tail, l)) return true;
+                    to_self = true;
+                }
+                return named && !to_self;
             };
             around_loop(names, [&] {
                 for (std::size_t i = first; i < n && i <= last; i++) stmt(b->stmts[i]);
@@ -6195,8 +6236,137 @@ $dropall    m->len = 0;
         }
     }
 
+    // --- a call of itself as the last thing a function does ---------------------------------------
+    //
+    // `return walk(node.left!.value, n + 1)` in `walk` gives the parameters their next values and
+    // starts the function again, in a release build. Clang does the same for a call whose result
+    // it keeps in one register, but an optional or a struct comes back in parts, which it puts
+    // together again after the call, so the call stays, and with it the function is never inlined.
+
+    // The call `s` returns, if the function can start again in place of it, or null.
+    Expr* self_call(const Stmt* s) const {
+        if (!opt_.release || opt_.fuel || opt_.plugin_stack || opt_.plugin_interrupt || s->kind != StmtKind::return_ || !s->value) {
+            return nullptr;
+        }
+        const Item* f = fn_;
+        if (copying_ || in_par_body_ || f->is_closure || f->track_caller || f->is_unsafe || f->isolate) return nullptr;
+        switch (f->result_type->kind) {
+            case TypeKind::optional: case TypeKind::struct_: case TypeKind::tuple: case TypeKind::enum_: break;
+            default: return nullptr;
+        }
+        Expr* e = s->value;
+        if (f->result_type->is_result) {
+            // `return try f()`: what the call gives is what this one does, an error too.
+            if (e->kind != ExprKind::try_ || e->item || !e->exit_drops.empty() || s->convert) return nullptr;
+            e = e->lhs;
+        }
+        if (e->kind != ExprKind::call || (e->call != CallKind::fn && e->call != CallKind::method) || e->item != f) return nullptr;
+        if (exit_needs_drops(0, s->drops)) return nullptr;
+        for (std::size_t i = 0; i < f->params.size(); i++) {
+            const Expr* x = e->ordered_args[i];
+            const Local* l = f->params[i].local;
+            if (l->is_view ? !outlives_turn(x) : !(same_param(x, l) || !holds_address(l->type))) return nullptr;
+        }
+        // Unsafe code can keep the address of a local the call then reads.
+        return has_unsafe(f->body) ? nullptr : e;
+    }
+
+    static bool same_param(const Expr* x, const Local* l) {
+        return (x->kind == ExprKind::name || x->kind == ExprKind::self) && x->ref == Ref::local && x->local == l && !x->temp && !x->str_view;
+    }
+
+    // Whether the place `x` is the caller's memory or on the heap, not one of this turn's locals.
+    static bool outlives_turn(const Expr* x) {
+        if (!is_place(x) || x->temp || x->str_view || x->to_dyn) return false;
+        for (; x->kind != ExprKind::name && x->kind != ExprKind::self; x = x->lhs) {
+            if (x->temp) return false;
+            // Nothing is dropped as the function returns, so what a local still leads to on the
+            // heap is someone else's.
+            if (x->kind == ExprKind::index && x->lhs->type->kind == TypeKind::list && !x->lhs->type->shared) {
+                const Expr* root = x;
+                while (root->kind != ExprKind::name && root->kind != ExprKind::self) root = root->lhs;
+                return !root->local->stack_parts;
+            }
+        }
+        return x->local->is_param && x->local->is_view;
+    }
+
+    // Whether a value of type `t` can hold an address of a local. What isn't known to be free of
+    // them might.
+    static bool holds_address(const Type* t, int depth = 0) {
+        if (!t || depth > 8) return true;
+        switch (t->kind) {
+            case TypeKind::unit: case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune:
+            case TypeKind::float_: case TypeKind::simd: case TypeKind::string: case TypeKind::handle:
+                return false;
+            case TypeKind::list: case TypeKind::optional: case TypeKind::array: return holds_address(t->elem, depth + 1);
+            case TypeKind::tuple:
+                for (const Type* x : t->elems) if (holds_address(x, depth + 1)) return true;
+                return false;
+            case TypeKind::struct_:
+                if (!t->item) return true;
+                for (const FieldDecl& f : t->item->fields) if (holds_address(f.resolved, depth + 1)) return true;
+                return false;
+            case TypeKind::enum_:
+                if (!t->has_data) return false;
+                if (!t->item) return true;
+                for (const VariantDecl& v : t->item->variants) {
+                    for (const Type* x : v.types) if (holds_address(x, depth + 1)) return true;
+                }
+                return false;
+            default: return true;
+        }
+    }
+
+    static bool has_unsafe(Expr* e) {
+        if (e->kind == ExprKind::unsafe_block) return true;
+        bool v = false;
+        each_child(e, [&](Expr* x) { v = v || has_unsafe(x); }, [&](Block* b) { v = v || has_unsafe(b); });
+        return v;
+    }
+
+    static bool has_unsafe(Block* b) {
+        bool v = false;
+        each_child(b, [&](Expr* x) { v = v || has_unsafe(x); }, [&](Block* c) { v = v || has_unsafe(c); });
+        return v;
+    }
+
+    // The parameters' next values, all worked out before any is changed, and the jump to the start.
+    std::string next_turn(const std::string& decls, const std::vector<std::string>& v) {
+        std::string s = "{ " + decls, sets;
+        for (std::size_t i = 0; i < v.size(); i++) {
+            const Local* l = fn_->params[i].local;
+            std::string name = local_name(l);
+            if (v[i] == name || v[i] == "&(*" + name + ")") continue;
+            std::string t = tmp();
+            s += (l->is_view ? (l->mode == ParamMode::mut ? "" : "const ") + pointee(l->type) + "*" : ctype(l->type)) + " " + t + " = " +
+                 v[i] + "; ";
+            // A view the loops copy starts again from the parameter, as at the function's start.
+            bool copied = false;
+            for (const Copy& c : copies_) copied = copied || c.local == l;
+            sets += (copied ? "cx_in_" : "") + name + " = " + t + "; ";
+        }
+        starts_again_ = true;
+        return s + sets + "goto cx_top; }";
+    }
+
     // `return`: its value, then what's dropped, then the jump.
     void ret(Stmt* s) {
+        if (Expr* e = self_call(s)) {
+            // An argument can need a temporary that's dropped after the call.
+            std::uint32_t t = tmp_;
+            frames_.emplace_back();
+            const Expr* outer = std::exchange(again_, e);
+            std::string next = fn_call(e);
+            again_ = outer;
+            bool plain = frames_.back().temps.empty();
+            frames_.pop_back();
+            if (plain) {
+                line(next);
+                return;
+            }
+            tmp_ = t;
+        }
         if (s->value && s->value->type->kind == TypeKind::never) {
             full([&] { expr_stmt(s->value); });
             return;
@@ -6391,6 +6561,78 @@ $dropall    m->len = 0;
         }
     }
 
+    // --- loops that go round a small table ---
+
+    // How many turns `for (i, b) in data.enumerate() { let at = i % 8 .. }` takes to come round to
+    // the same `at`: 2, 4, 8 or 16, or 0 for a loop that doesn't, or whose body is too big to
+    // repeat. clang doesn't look for this. Written as blocks of that many turns, with a loop for
+    // those left over, each turn of a block has a constant for `i % 8`, so its checks go, and turns
+    // that don't wait for each other become vector code.
+    static unsigned round_turns(const Stmt* s) {
+        const Local* count = s->local;
+        if (s->rev || s->step) return 0;
+        if (s->enumerate) {
+            const Pattern* p = s->pattern;
+            if (!p || p->kind != PatternKind::tuple || p->elems.size() != 2 || p->elems[0]->kind != PatternKind::binding) return 0;
+            count = p->elems[0]->local;
+        } else if (s->value->kind != ExprKind::range || s->value->inclusive || !s->value->lhs || !s->value->lhs->has_bits) {
+            return 0;
+        }
+        if (!count || count->is_var) return 0;
+        unsigned turns = 0, size = 0;
+        if (!round_block(s->body, count, turns, size)) return 0;
+        return turns && size * turns <= 640 ? turns : 0;
+    }
+
+    // Adds what `b` holds to `size`, and the most turns a remainder of `count` in it takes to
+    // `turns`. False for code that isn't plain arithmetic on variables and elements.
+    static bool round_block(const Block* b, const Local* count, unsigned& turns, unsigned& size) {
+        if (!b) return true;
+        for (const Stmt* s : b->stmts) {
+            if (s->drop_old || s->drop_value || s->else_ || s->else_block) return false;
+            switch (s->kind) {
+                case StmtKind::let: case StmtKind::expr: break;
+                case StmtKind::assign:
+                    if (!round_expr(s->target, count, turns, size)) return false;
+                    break;
+                default: return false;
+            }
+            if (!round_expr(s->value, count, turns, size)) return false;
+        }
+        return round_expr(b->tail, count, turns, size);
+    }
+
+    static bool round_expr(const Expr* e, const Local* count, unsigned& turns, unsigned& size) {
+        if (!e) return true;
+        size++;
+        if (e->has_bits) return true;
+        if (e->temp) return false;
+        switch (e->kind) {
+            case ExprKind::int_lit: case ExprKind::float_lit: case ExprKind::char_lit: case ExprKind::bool_lit: case ExprKind::name:
+            case ExprKind::self:
+                return true;
+            case ExprKind::unary: case ExprKind::field: return round_expr(e->lhs, count, turns, size);
+            case ExprKind::index:
+                if (e->lhs->type->kind != TypeKind::list && e->lhs->type->kind != TypeKind::array) return false;
+                return round_expr(e->lhs, count, turns, size) && round_expr(e->rhs, count, turns, size);
+            case ExprKind::binary:
+                if (e->lhs->kind == ExprKind::name && e->lhs->ref == Ref::local && e->lhs->local == count && e->rhs->has_bits &&
+                    (e->op == Op::rem || e->op == Op::bit_and)) {
+                    std::uint64_t n = e->rhs->const_bits + (e->op == Op::bit_and ? 1 : 0);
+                    if ((n == 2 || n == 4 || n == 8 || n == 16) && n > turns) turns = static_cast<unsigned>(n);
+                }
+                return round_expr(e->lhs, count, turns, size) && round_expr(e->rhs, count, turns, size);
+            case ExprKind::if_:
+                return !e->let_pattern && round_expr(e->cond, count, turns, size) && round_block(e->block, count, turns, size) &&
+                       round_expr(e->else_, count, turns, size);
+            case ExprKind::block: return round_block(e->block, count, turns, size);
+            case ExprKind::call:
+                if (e->call != CallKind::convert) return false;
+                return round_expr(e->args[0].value, count, turns, size);
+            default: return false;
+        }
+    }
+
     void for_loop(Stmt* s) {
         std::string id = std::to_string(s->loop_id);
         Type* elem = s->elem_type;
@@ -6416,6 +6658,8 @@ $dropall    m->len = 0;
         // plain loop clang can vectorize, and looks at the host's flag between them.
         bool charge = opt_.fuel && !may_exit(s->body);
         bool charged = false;
+        unsigned turns = opt_.release && !opt_.wasm32 && !opt_.fuel && !s->iter_mut ? round_turns(s) : 0;
+        std::string unroll = turns ? "#pragma clang loop unroll_count(" + std::to_string(turns) + ")" : "";
         std::string more;  // in such a loop, whether another batch follows
         // Begins the batches, and a batch, of the loop over `k` in `from..to`, `left` turns of which
         // are to come.
@@ -6492,6 +6736,19 @@ $dropall    m->len = 0;
                 batches(ct, k, lo, hi, s->rev ? diff(k, lo) : diff(hi, k));
             } else if (!s->rev && !s->step && !it->inclusive) {
                 line(ct + " " + k + " = " + lo + ";");
+                bool whole = turns && !s->enumerate && it->lhs->has_bits && it->lhs->const_bits <= 1024 && it->lhs->const_bits % turns == 0;
+                if (whole) {
+                    std::string at = tmp(), end = tmp(), size = std::to_string(turns);
+                    line(ct + " " + end + " = " + hi + " > " + lo + " ? (" + ct + ")(" + hi + " & ~(" + ct + ")" + std::to_string(turns - 1) + ") : " + lo + ";");
+                    line("for (; " + k + " < " + end + "; " + k + " += " + size + ") for (" + ct + " " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                    indent_++;
+                    bind_item("((" + ct + ")(" + k + " + " + at + "))", false);
+                    stmts(s->body, false);
+                    indent_--;
+                    line("}");
+                } else if (turns) {
+                    line(unroll);
+                }
                 line("for (; " + k + " < " + hi + "; " + k + "++) {");
             } else if (!s->rev) {
                 // `a..=MAX` and a step stop without stepping past the end.
@@ -6767,7 +7024,24 @@ $dropall    m->len = 0;
                 } else if (s->rev) {
                     line("for (cx_usize " + i + " = " + n + "; " + i + "-- > 0;) {");
                 } else {
-                    line("for (cx_usize " + i + " = 0; " + i + " < " + n + "; " + i + "++) {");
+                    std::string first = "0";
+                    if (turns) {
+                        first = tmp();
+                        std::string at = tmp(), size = std::to_string(turns), passes = count;
+                        line("cx_usize " + first + " = 0;");
+                        line("for (; " + first + " < (" + n + " & ~(cx_usize)" + std::to_string(turns - 1) + "); " + first + " += " + size +
+                             ") for (cx_usize " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                        indent_++;
+                        line("cx_usize " + i + " = " + first + " + " + at + ";");
+                        count = i;
+                        bind_item(elem_at, false);
+                        stmts(s->body, false);
+                        indent_--;
+                        line("}");
+                        count = passes;
+                        if (s->enumerate == 1) line(count + " = " + first + ";");
+                    }
+                    line("for (cx_usize " + i + " = " + first + "; " + i + " < " + n + "; " + i + "++) {");
                 }
                 if (s->enumerate == 2) count = i;
                 indent_++;
@@ -7737,6 +8011,32 @@ $dropall    m->len = 0;
         Pass pass = Pass::value;
     };
 
+    // `s.to_bytes()` of text in a variable, or in a field of one, found with no effects.
+    bool bytes_of_place(const Expr* e) const {
+        if (e->kind != ExprKind::call || e->call != CallKind::builtin_method || e->bmethod != BMethod::to_bytes) return false;
+        const Expr* s = e->callee->lhs;
+        return is_place(s) && !s->temp && !s->str_view && place_root_local(s) && !place_has_effects(s);
+    }
+
+    // Whether operand `i` is `s.to_bytes()` for a list that's only looked at, as in
+    // `sha256(s.to_bytes())`, and the text stays as it is until the call is over: then the list is a
+    // view of the text's own bytes, not a copy. No other operand may change the text, take it, or
+    // run code that could.
+    bool views_bytes(const std::vector<Operand>& ops, std::size_t i) const {
+        const Operand& o = ops[i];
+        if (o.pass != Pass::address || o.e->to_dyn || o.want != o.e->type || !bytes_of_place(o.e)) return false;
+        const Local* text = place_root_local(o.e->callee->lhs);
+        for (std::size_t j = 0; j < ops.size(); j++) {
+            const Operand& p = ops[j];
+            if (j == i || (p.pass == Pass::address && bytes_of_place(p.e))) continue;
+            if (effects(p.e) || p.e->to_dyn || (p.want && (p.want->kind == TypeKind::closure || p.want->kind == TypeKind::fn_))) return false;
+            if (p.pass == Pass::address || p.pass == Pass::text || p.e->has_bits || (p.pass == Pass::value && is_copy(p.want))) continue;
+            const Local* root = is_place(p.e) ? place_root_local(p.e) : nullptr;
+            if (!root || root == text) return false;
+        }
+        return true;
+    }
+
     // Emits operands in Java's order: when a later operand has an effect, every earlier one that
     // isn't a constant is evaluated into a temporary first. Returns the C for each, and the
     // declarations that must come first in `decls`.
@@ -7762,6 +8062,13 @@ $dropall    m->len = 0;
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
             if (is_addr && o.e->to_dyn) {
                 out.push_back(dyn_view(o.e, in_order, decls));
+                continue;
+            }
+            if (views_bytes(ops, static_cast<std::size_t>(i))) {
+                std::string s = tmp(), t = tmp();
+                decls += "cx_str " + s + " = " + text_view(o.e->callee->lhs) + "; const " + ctype(o.want) + " " + t + " = { .ptr = (cx_u8*)" +
+                         s + ".ptr, .len = " + s + ".len }; ";
+                out.push_back("&" + t);
                 continue;
             }
             if (is_addr) {
@@ -7844,6 +8151,17 @@ $dropall    m->len = 0;
         bool v = false;
         each_child(b, [&](Expr* x) { v = v || may_exit(x); }, [&](Block* c) { v = v || may_exit(c); });
         return v;
+    }
+
+    // The value of `e`, which goes in a block of memory of its own that's allocated first, so it can
+    // be written straight there. When working it out can leave the statement, as in `Box(try f())`,
+    // it's worked out before that, into a variable `first` declares, or the block would be lost.
+    std::string value_before_block(Expr* e, Type* t, std::string& first) {
+        std::string v = value(e, t);
+        if (!may_exit(e)) return v;
+        std::string held = tmp();
+        first = ctype(t) + " " + held + " = " + v + "; ";
+        return held;
     }
 
     static std::string wrap(const std::string& decls, const std::string& e) {
@@ -8751,6 +9069,7 @@ $dropall    m->len = 0;
             }
         }
         if (uses_) uses_->add_fn(f);
+        if (again_ == e) return next_turn(decls, by_param);
         std::string s = std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < by_param.size(); i++) {
             if (i) s += ", ";
@@ -9696,7 +10015,7 @@ $dropall    m->len = 0;
     }
 
     // Fast path for plain interpolated strings containing only literal text, str/String,
-    // integers (no custom Display), and bools with no format specs. Bypasses TLS `fmt_to` and
+    // integers (no custom Display), runes and bools with no format specs. Bypasses TLS `fmt_to` and
     // pre-sizes the destination String in a single allocation.
     bool direct_string_parts(Expr* m, const std::string& target, std::string& decls, std::string& out, bool fresh) {
         if (!m || m->kind != ExprKind::string_lit) return false;
@@ -9708,7 +10027,7 @@ $dropall    m->len = 0;
             const Type* t = x->type;
             if (hand(t, prop_display)) return false;
             bool ok = is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string ||
-                      t->kind == TypeKind::bool_ || is_int(t);
+                      t->kind == TypeKind::bool_ || t->kind == TypeKind::rune || is_int(t);
             if (!ok) return false;
         }
         std::vector<Operand> ops;
@@ -9724,13 +10043,13 @@ $dropall    m->len = 0;
             values[i] = t;
             break;
         }
-        // Hoist text and non-name bool operands so each is evaluated exactly once when computing
+        // Hoist text and non-name bool and rune operands so each is evaluated exactly once when computing
         // the exact length and copying bytes.
         if (fresh) {
             for (std::size_t i = 0; i < ops.size(); i++) {
                 const Type* t = ops[i].e->type;
                 if ((ops[i].pass == Pass::text && !(ops[i].e->kind == ExprKind::name && t->kind == TypeKind::str)) ||
-                    (t->kind == TypeKind::bool_ && ops[i].e->kind != ExprKind::name)) {
+                    ((t->kind == TypeKind::bool_ || t->kind == TypeKind::rune) && ops[i].e->kind != ExprKind::name)) {
                     std::string tn = tmp();
                     std::string ct = ops[i].pass == Pass::text ? "cx_str" : ctype(t);
                     decls += ct + " " + tn + " = " + values[i] + "; ";
@@ -9762,6 +10081,9 @@ $dropall    m->len = 0;
             } else if (t->kind == TypeKind::bool_) {
                 if (fresh) add_dyn("((cx_usize)((" + v + ") ? 4 : 5))");
                 else const_cap += 5;
+            } else if (t->kind == TypeKind::rune) {
+                if (fresh) add_dyn("(cx_usize)(1 + (" + v + " >= 0x80) + (" + v + " >= 0x800) + (" + v + " >= 0x10000))");
+                else const_cap += 4;
             } else if (is_int(t)) {
                 if (fresh) {
                     std::string b = tmp(), n = tmp(), vv = tmp();
@@ -9805,6 +10127,8 @@ $dropall    m->len = 0;
                 out += "cx_string_push_str(" + target + ", " + v + "); ";
             } else if (t->kind == TypeKind::bool_) {
                 out += "cx_string_push_bool(" + target + ", " + v + "); ";
+            } else if (t->kind == TypeKind::rune) {
+                out += "cx_string_push_rune(" + target + ", " + v + "); ";
             } else if (is_int(t)) {
                 if (fresh) {
                     out += "cx_string_push_bytes(" + target + ", (const cx_u8*)(" + fmt_buf[idx] + " + 24 - " + fmt_len[idx] + "), (cx_usize)" + fmt_len[idx] + "); ";
@@ -9910,16 +10234,16 @@ $dropall    m->len = 0;
         }
         if (e->elems.empty()) return "((" + l + "){0})";
         if (t->shared) {
-            std::string b = tmp(), p = tmp();
-            std::string sh = shared_head(t->elem);
-            return "({ char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
-                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
-                   l + "){ " + p + " }; })";
+            std::string b = tmp(), p = tmp(), first;
+            std::string sh = shared_head(t->elem), v = value_before_block(e->elems[0], t->elem, first);
+            return "({ " + first + "char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
+                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + v + "; (" + l + "){ " + p + " }; })";
         }
         if (t->boxed) {
-            std::string p = tmp();
-            return "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " +
-                   value(e->elems[0], t->elem) + "; (" + l + "){ " + p + " }; })";
+            std::string p = tmp(), first;
+            std::string v = value_before_block(e->elems[0], t->elem, first);
+            return "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " + v + "; (" + l +
+                   "){ " + p + " }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
@@ -9948,10 +10272,18 @@ $dropall    m->len = 0;
                 return s;
             }
         }
-        std::string p = tmp(), n = std::to_string(e->elems.size());
-        std::string s = "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
+        std::string p = tmp(), n = std::to_string(e->elems.size()), first;
+        std::vector<std::string> v;
+        if (std::any_of(e->elems.begin(), e->elems.end(), [](Expr* x) { return may_exit(x); })) {
+            // An element whose working out can leave the statement, as in `[a(), try b()]`: they're
+            // all worked out before there's a block, and those before it wait where they're dropped.
+            std::vector<Operand> ops;
+            for (Expr* x : e->elems) ops.push_back({x, t->elem});
+            v = sequence(ops, first);
+        }
+        std::string s = "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
         for (std::size_t k = 0; k < e->elems.size(); k++) {
-            s += p + "[" + std::to_string(k) + "] = " + value(e->elems[k], t->elem) + "; ";
+            s += p + "[" + std::to_string(k) + "] = " + (v.empty() ? value(e->elems[k], t->elem) : v[k]) + "; ";
         }
         return s + "(" + l + "){ " + p + ", " + n + ", " + n + " }; })";
     }
@@ -10287,8 +10619,9 @@ $dropall    m->len = 0;
         if (uses_) uses_->add_fn(run);
         helpers_ += "static void " + name + "(void* p) {\n    " + c + " t = *(" + c + "*)p;\n    cx_free(p, sizeof(" + c +
                     "));\n    " + std::string(run->c_name) + "(t);\n}\n\n";
-        std::string b = tmp();
-        return "({ " + c + "* " + b + " = (" + c + "*)cx_alloc(sizeof(" + c + ")); *" + b + " = " + value(a, at) +
+        std::string b = tmp(), first;
+        std::string v = value_before_block(a, at, first);
+        return "({ " + first + c + "* " + b + " = (" + c + "*)cx_alloc(sizeof(" + c + ")); *" + b + " = " + v +
                "; cx_thread_spawn(" + name + ", " + b + "); })";
     }
 
@@ -10872,6 +11205,16 @@ $dropall    m->len = 0;
                            p + "->cap - " + p + "->len) " + grow(n) + " __builtin_memcpy(" + p + "->ptr + " + p + "->len, " + b +
                            (farr ? "->v" : "->ptr") + " + " + lo + ", " + n + " * sizeof(" + el + ")); " + p + "->len += " + n + "; } })";
                 }
+                if (from->kind == ExprKind::call && from->call == CallKind::builtin_method && from->bmethod == BMethod::to_bytes) {
+                    // `xs.extend(s.to_bytes())`: the text's bytes are copied from where they are, with
+                    // no list made of them first.
+                    Expr* text = from->callee->lhs;
+                    std::string decls, b = tmp(), n = tmp();
+                    std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {text, text->type, Pass::text}}, decls);
+                    return "({ " + decls + l + "* " + p + " = " + v[0] + "; cx_str " + b + " = " + v[1] + "; cx_usize " + n + " = " + b +
+                           ".len; if (" + n + ") { if (" + n + " > " + p + "->cap - " + p + "->len) " + grow(n) + " __builtin_memcpy(" + p +
+                           "->ptr + " + p + "->len, " + b + ".ptr, " + n + "); " + p + "->len += " + n + "; } })";
+                }
                 std::string decls, s = tmp(), n = tmp();
                 std::vector<std::string> ops = sequence({{recv, t, Pass::mut_address}, {from, at, Pass::address}}, decls);
                 std::string src = s + (at->kind == TypeKind::array ? "->v" : "->ptr");
@@ -11150,6 +11493,8 @@ $dropall    m->len = 0;
     std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
     std::unordered_map<const Local*, std::string> aliases_;
+    const Expr* again_ = nullptr;  // the call of the function itself being written as a jump to its start
+    bool starts_again_ = false;    // whether the function has one
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer

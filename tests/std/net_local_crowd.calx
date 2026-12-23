@@ -1,0 +1,131 @@
+// std.net: a local listener with many clients at once. Each that connects is accepted and answered,
+// also one that comes before the listener waits for it; and clients that leave as soon as they've
+// come, before it waits, don't stop it from accepting the next.
+import std.env.{os}
+import std.fs.{open_read}
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+import std.uuid.{Uuid}
+
+const CLIENTS: i32 = 4
+const ROUNDS: i32 = 50
+
+// Connects three times at once, says a word on each and waits for it to come back, `ROUNDS` times or
+// until one doesn't.
+struct Client {
+    name: String
+    out: Sender<i32>
+}
+
+impl Task for Client {
+    fn run(own self) {
+        var out = self.out
+        let net = Net.new()!
+        var events = List<Event>()
+        var answered = 0
+        for round in 0..ROUNDS {
+            if answered < round * 3 { break }
+            var open = List<Conn>()
+            for _ in 0..3 {
+                match net.connect_local(self.name) {
+                    ok(c) => {
+                        net.write(c, "ping".to_bytes())
+                        open.push(c)
+                    },
+                    err(_) => break,
+                }
+            }
+            for _ in 0..100 {
+                if open.is_empty() { break }
+                net.poll(50, mut events)
+                for e in events {
+                    match e {
+                        Received(c) => {
+                            var buf = List<u8>()
+                            _ = net.read(c, mut buf)
+                            if open.contains(c) {
+                                answered += 1
+                                open.retain(|o| o != c)
+                                net.close(c, 0)
+                            }
+                        },
+                        Closed(c) => open.retain(|o| o != c),
+                        _ => {},
+                    }
+                }
+            }
+        }
+        out.send(answered)
+    }
+}
+
+// Opens the listener's pipe and closes it again at once, over and over.
+struct Passer {
+    name: String
+    out: Sender<i32>
+}
+
+impl Task for Passer {
+    fn run(own self) {
+        var out = self.out
+        var came = 0
+        for _ in 0..2000 {
+            match open_read("\\\\.\\pipe\\{self.name}") {
+                ok(_) => came += 1,
+                err(_) => {},
+            }
+        }
+        out.send(came)
+    }
+}
+
+// Sends back what comes until each of `CLIENTS` threads has sent its number, and adds those up.
+fn serve(net: Net, done: mut Receiver<i32>) -> i32 {
+    var events = List<Event>()
+    var left = CLIENTS
+    var sum = 0
+    while left > 0 {
+        net.poll(5, mut events)
+        for e in events {
+            if let Event.Received(c) = e {
+                var buf = List<u8>()
+                _ = net.read(c, mut buf)
+                net.write(c, buf)
+            }
+        }
+        net.flush()
+        while let n = done.next() {
+            sum += n
+            left -= 1
+        }
+    }
+    return sum
+}
+
+fn crowd(net: Net, name: String) -> i32 {
+    var done = Receiver<i32>()
+    var threads = List<Thread>()
+    for _ in 0..CLIENTS {
+        threads.push(unsafe { Thread.spawn(Client { name: name.copy(), out: done.sender() }) })
+    }
+    let sum = serve(net, mut done)
+    while let t = threads.pop() { t.join() }
+    return sum
+}
+
+fn main() {
+    let net = Net.new()!
+    let name = "calx-crowd-{Uuid.random().simple()}"
+    net.listen_local(name.copy())!
+    println("answered: {crowd(net, name)} of {CLIENTS * ROUNDS * 3}")    // out: answered: 600 of 600
+    if os() == "windows" {
+        var done = Receiver<i32>()
+        var threads = List<Thread>()
+        for _ in 0..CLIENTS {
+            threads.push(unsafe { Thread.spawn(Passer { name: name.copy(), out: done.sender() }) })
+        }
+        _ = serve(net, mut done)
+        while let t = threads.pop() { t.join() }
+    }
+    println("after: {crowd(net, name)} of {CLIENTS * ROUNDS * 3}")       // out: after: 600 of 600
+}

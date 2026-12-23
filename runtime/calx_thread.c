@@ -62,6 +62,7 @@ struct cx_queue {
  * keeps for itself, in calx_alloc.c (CLX-117). */
 #define IDLE_NS 2000000000ull
 void cx_alloc_idle(void);
+int cx_alloc_idle_step(void);
 
 /* A host callback is still inside the call, even when allocating outside its heap. */
 int cx_in_plugin(void);
@@ -124,8 +125,9 @@ static cx_u64 now_ns(void) {
 
 /* Waits, with `q` locked, while it's empty and some sender is left, or, with `limit`, until the
  * clock passes it. A thread whose wait goes on IDLE_NS is idle: it gives back what memory it keeps,
- * without the queue's lock, then waits on. A timed wait is woken early, as a condition's can be,
- * so it's counted again from the clock each time round. */
+ * without the queue's lock, a step at a time while the queue stays empty, then waits on. A timed
+ * wait is woken early, as a condition's can be, so it's counted again from the clock each time
+ * round. */
 #ifdef CX_STATICLIB
 /* A static library's thread stops waiting once the library has stopped, and gets `none`. */
 #define Q_TOLD() cx_staticlib_told()
@@ -136,14 +138,21 @@ static cx_u64 now_ns(void) {
 static void q_wait_until(cx_queue* q, int limited, cx_u64 limit) {
     cx_u64 idle_at = 0;
     int idle = 0;
+    int more = 0;
     while (!q->len && q->senders && !Q_TOLD()) {
         cx_u64 now = now_ns();
         if (!idle_at) idle_at = now + IDLE_NS;
         if (limited && now >= limit) return;
         if (!idle && now >= idle_at) {
-            idle = 1;
+            idle = more = 1;
             q_unlock(q);
             cx_alloc_idle();
+            q_lock(q);
+            continue;
+        }
+        if (more) {
+            q_unlock(q);
+            more = cx_alloc_idle_step();
             q_lock(q);
             continue;
         }

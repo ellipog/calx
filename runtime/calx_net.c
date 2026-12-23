@@ -1124,8 +1124,10 @@ static void accept_pipe(net* n, net_slot* l, HANDLE h) {
     op_reset(&l->cop, l, OP_ACCEPT);
     if (!ConnectNamedPipe(h, &l->cop.ov)) {
         DWORD e = GetLastError();
-        if (e == ERROR_PIPE_CONNECTED) {
-            /* A client came before the wait, which then queues nothing: say so as it would. */
+        if (e == ERROR_PIPE_CONNECTED || e == ERROR_NO_DATA) {
+            /* A client came before the wait, and may have left again. The wait then queues nothing
+             * and leaves the operation's status as pending: say that one came, as it would. */
+            l->cop.ov.Internal = 0;
             PostQueuedCompletionStatus(n->iocp, 0, 0, &l->cop.ov);
         } else if (e != ERROR_IO_PENDING) {
             CloseHandle(h);
