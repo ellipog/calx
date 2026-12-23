@@ -1,5 +1,5 @@
 // Direct interpolated strings and `String.push_str("...{x}...")` fast paths:
-// literal text containing `&cx_s`, integer extremes, bools, string views, and side-effect order.
+// literal text containing `&cx_s`, integer extremes, bools, runes, string views, and side-effect order.
 
 fn bump(log: mut String, tag: str, v: i64) -> i64 {
     log.push_str(tag)
@@ -9,6 +9,11 @@ fn bump(log: mut String, tag: str, v: i64) -> i64 {
 fn make_text(log: mut String, tag: str, s: str) -> String {
     log.push_str(tag)
     return String(s)
+}
+
+fn next_rune(log: mut String, c: rune) -> rune {
+    log.push(c)
+    return c
 }
 
 fn ok_text(tag: str) -> String ! String {
@@ -144,6 +149,21 @@ fn main() {
     var out = String("p:")
     out.push_str("{make_text(mut log2, "1", "x")}:{bump(mut log2, "2", -9)}:{make_text(mut log2, "3", "y")}")
     println("{out} {log2}")                                      // out: p:x:-9:y 123
+
+    // Runes of every length, each worked out once.
+    let one = 'a'
+    let four = '😀'
+    println("[{one}{'é'}{'€'}{four}]")                           // out: [aé€😀]
+    var log3 = String()
+    let runes = "{next_rune(mut log3, 'x')}{make_text(mut log3, "2", "-")}{next_rune(mut log3, '😀')}"
+    println("{runes.len()} {runes} {log3}")                      // out: 6 x-😀 x2😀
+    var line = String()
+    var places = 0
+    for c in "aé€😀".runes() {
+        line.push_str("{c}{places};")
+        places += 1
+    }
+    println(line)                                                // out: a0;é1;€2;😀3;
 
     // Regression (CLX-812): borrowed String / non-copy operands before `try` must neither be
     // emptied across length+copy evaluation nor double-freed when `try` exits early.

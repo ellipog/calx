@@ -9674,7 +9674,7 @@ $dropall    m->len = 0;
     }
 
     // Fast path for plain interpolated strings containing only literal text, str/String,
-    // integers (no custom Display), and bools with no format specs. Bypasses TLS `fmt_to` and
+    // integers (no custom Display), runes and bools with no format specs. Bypasses TLS `fmt_to` and
     // pre-sizes the destination String in a single allocation.
     bool direct_string_parts(Expr* m, const std::string& target, std::string& decls, std::string& out, bool fresh) {
         if (!m || m->kind != ExprKind::string_lit) return false;
@@ -9686,7 +9686,7 @@ $dropall    m->len = 0;
             const Type* t = x->type;
             if (hand(t, prop_display)) return false;
             bool ok = is_part(x) || t->kind == TypeKind::str || t->kind == TypeKind::string ||
-                      t->kind == TypeKind::bool_ || is_int(t);
+                      t->kind == TypeKind::bool_ || t->kind == TypeKind::rune || is_int(t);
             if (!ok) return false;
         }
         std::vector<Operand> ops;
@@ -9702,13 +9702,13 @@ $dropall    m->len = 0;
             values[i] = t;
             break;
         }
-        // Hoist text and non-name bool operands so each is evaluated exactly once when computing
+        // Hoist text and non-name bool and rune operands so each is evaluated exactly once when computing
         // the exact length and copying bytes.
         if (fresh) {
             for (std::size_t i = 0; i < ops.size(); i++) {
                 const Type* t = ops[i].e->type;
                 if ((ops[i].pass == Pass::text && !(ops[i].e->kind == ExprKind::name && t->kind == TypeKind::str)) ||
-                    (t->kind == TypeKind::bool_ && ops[i].e->kind != ExprKind::name)) {
+                    ((t->kind == TypeKind::bool_ || t->kind == TypeKind::rune) && ops[i].e->kind != ExprKind::name)) {
                     std::string tn = tmp();
                     std::string ct = ops[i].pass == Pass::text ? "cx_str" : ctype(t);
                     decls += ct + " " + tn + " = " + values[i] + "; ";
@@ -9740,6 +9740,9 @@ $dropall    m->len = 0;
             } else if (t->kind == TypeKind::bool_) {
                 if (fresh) add_dyn("((cx_usize)((" + v + ") ? 4 : 5))");
                 else const_cap += 5;
+            } else if (t->kind == TypeKind::rune) {
+                if (fresh) add_dyn("(cx_usize)(1 + (" + v + " >= 0x80) + (" + v + " >= 0x800) + (" + v + " >= 0x10000))");
+                else const_cap += 4;
             } else if (is_int(t)) {
                 if (fresh) {
                     std::string b = tmp(), n = tmp(), vv = tmp();
@@ -9783,6 +9786,8 @@ $dropall    m->len = 0;
                 out += "cx_string_push_str(" + target + ", " + v + "); ";
             } else if (t->kind == TypeKind::bool_) {
                 out += "cx_string_push_bool(" + target + ", " + v + "); ";
+            } else if (t->kind == TypeKind::rune) {
+                out += "cx_string_push_rune(" + target + ", " + v + "); ";
             } else if (is_int(t)) {
                 if (fresh) {
                     out += "cx_string_push_bytes(" + target + ", (const cx_u8*)(" + fmt_buf[idx] + " + 24 - " + fmt_len[idx] + "), (cx_usize)" + fmt_len[idx] + "); ";
@@ -10858,6 +10863,16 @@ $dropall    m->len = 0;
                            location(from->span) + "); cx_usize " + n + " = " + end + " - " + lo + "; if (" + n + ") { if (" + n + " > " +
                            p + "->cap - " + p + "->len) " + grow(n) + " __builtin_memcpy(" + p + "->ptr + " + p + "->len, " + b +
                            (farr ? "->v" : "->ptr") + " + " + lo + ", " + n + " * sizeof(" + el + ")); " + p + "->len += " + n + "; } })";
+                }
+                if (from->kind == ExprKind::call && from->call == CallKind::builtin_method && from->bmethod == BMethod::to_bytes) {
+                    // `xs.extend(s.to_bytes())`: the text's bytes are copied from where they are, with
+                    // no list made of them first.
+                    Expr* text = from->callee->lhs;
+                    std::string decls, b = tmp(), n = tmp();
+                    std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {text, text->type, Pass::text}}, decls);
+                    return "({ " + decls + l + "* " + p + " = " + v[0] + "; cx_str " + b + " = " + v[1] + "; cx_usize " + n + " = " + b +
+                           ".len; if (" + n + ") { if (" + n + " > " + p + "->cap - " + p + "->len) " + grow(n) + " __builtin_memcpy(" + p +
+                           "->ptr + " + p + "->len, " + b + ".ptr, " + n + "); " + p + "->len += " + n + "; } })";
                 }
                 std::string decls, s = tmp(), n = tmp();
                 std::vector<std::string> ops = sequence({{recv, t, Pass::mut_address}, {from, at, Pass::address}}, decls);
