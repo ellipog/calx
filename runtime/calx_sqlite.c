@@ -8,7 +8,8 @@
  * given back, reset and with its values cleared; the same SQL asked for while it's busy gets a
  * statement of its own, which is finalized when it's given back. Closing finalizes the idle
  * statements and closes SQLite's connection with sqlite3_close_v2, which keeps it for the
- * statements still out; the conn is freed when the last of them comes back.
+ * statements still out, and for the copies being made of it; the conn is freed when the last of
+ * them comes back.
  *
  * A call that fails keeps SQLite's extended result code and a copy of its message in the conn, for
  * std.sqlite to copy out. Pointers std.sqlite gives for empty text or bytes may be null, which
@@ -48,7 +49,7 @@ typedef struct {
     int restricted;
     enum { PRAGMA_NORMAL, PRAGMA_CHECK, PRAGMA_DEFERRED } pragma;
     int closed;
-    int out;       /* statements handed out and not given back */
+    int out;       /* statements handed out and not given back, and copies being made of it */
     int code;      /* the last error's extended result code, 0 if the last call didn't fail */
     char* message; /* and its message */
     cx_u64 clock;
@@ -612,6 +613,46 @@ cx_i32 cx_sqlite_exec(cx_i64 h, const cx_u8* sql, cx_usize n) {
 cx_i64 cx_sqlite_last_insert_id(cx_i64 h) { return sqlite3_last_insert_rowid(CONN(h)->db); }
 
 cx_i32 cx_sqlite_autocommit(cx_i64 h) { return sqlite3_get_autocommit(CONN(h)->db); }
+
+#define BACKUP(h) ((sqlite3_backup*)(intptr_t)(h))
+
+/* Starts a copy of `h`'s database into `target`'s, or gives 0 with the error in `h`. The copy counts
+ * as a statement handed out, so `h` stays till cx_sqlite_backup_finish. `target` must stay open. */
+cx_i64 cx_sqlite_backup_start(cx_i64 h, cx_i64 target) {
+    conn* c = CONN(h);
+    conn* to = CONN(target);
+    sqlite3_backup* b = sqlite3_backup_init(to->db, "main", c->db, "main");
+    if (!b) {
+        fail_with(c, sqlite3_extended_errcode(to->db), sqlite3_errmsg(to->db));
+        return 0;
+    }
+    c->out++;
+    return (cx_i64)(intptr_t)b;
+}
+
+/* Copies up to `pages` more pages, all that are left if it's negative: 1 if there are more, 0 when
+ * the copy is whole, -1 if it failed. */
+cx_i32 cx_sqlite_backup_step(cx_i64 h, cx_i64 b, cx_i32 pages) {
+    conn* c = CONN(h);
+    if (closed(c)) return -1;
+    int rc = sqlite3_backup_step(BACKUP(b), pages);
+    if (rc == SQLITE_OK) return 1;
+    if (rc == SQLITE_DONE) return 0;
+    /* SQLite sets no message on either connection before the copy is finished. */
+    fail_with(c, rc, sqlite3_errstr(rc));
+    return -1;
+}
+
+cx_i32 cx_sqlite_backup_pages(cx_i64 b) { return sqlite3_backup_pagecount(BACKUP(b)); }
+
+cx_i32 cx_sqlite_backup_remaining(cx_i64 b) { return sqlite3_backup_remaining(BACKUP(b)); }
+
+void cx_sqlite_backup_finish(cx_i64 h, cx_i64 b) {
+    conn* c = CONN(h);
+    sqlite3_backup_finish(BACKUP(b));
+    c->out--;
+    if (c->closed && c->out == 0) free_conn(c);
+}
 
 cx_usize cx_sqlite_version_len(void) { return strlen(sqlite3_libversion()); }
 

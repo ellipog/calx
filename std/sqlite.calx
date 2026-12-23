@@ -50,6 +50,11 @@ extern "C" {
     fn cx_sqlite_exec(c: i64, sql: *const u8, n: usize) -> i32
     fn cx_sqlite_last_insert_id(c: i64) -> i64
     fn cx_sqlite_autocommit(c: i64) -> i32
+    fn cx_sqlite_backup_start(c: i64, target: i64) -> i64
+    fn cx_sqlite_backup_step(c: i64, b: i64, pages: i32) -> i32
+    fn cx_sqlite_backup_pages(b: i64) -> i32
+    fn cx_sqlite_backup_remaining(b: i64) -> i32
+    fn cx_sqlite_backup_finish(c: i64, b: i64)
     fn cx_sqlite_version_len() -> usize
     fn cx_sqlite_version_copy(out: *u8)
 }
@@ -487,8 +492,35 @@ impl Database {
         return unsafe { cx_sqlite_last_insert_id(self.conn) }
     }
 
+    /// Copies the whole database into `target`, in place of what it holds, as Python's
+    /// `Connection.backup` does. The copy is the database as it is at one moment, whatever other
+    /// connections write meanwhile. It fails with code 5 while this connection has a transaction
+    /// open that writes, or another holds a lock for longer than the busy timeout.
+    pub fn backup(self, target: Database) ! SqliteError {
+        let b = try start(self.conn, target.conn)
+        let r = unsafe { cx_sqlite_backup_step(self.conn, b, -1) }
+        unsafe { cx_sqlite_backup_finish(self.conn, b) }
+        if r < 0 {
+            fail error(self.conn)
+        }
+    }
+
+    /// Starts copying the database into `target`, in place of what it holds, for `Backup.step` to
+    /// copy a few pages at a time. This connection can read and write meanwhile, and what it writes
+    /// goes into the copy too. What another connection writes makes the copy start over at its
+    /// next step, and so does any write to a database in memory.
+    pub fn start_backup(self, target: own Database) -> Backup ! SqliteError {
+        match start(self.conn, target.conn) {
+            ok(b) => return Backup { conn: self.conn, handle: b, target: target },
+            err(e) => {
+                _ = unsafe { cx_sqlite_close(target.conn) }
+                fail e
+            },
+        }
+    }
+
     /// Closes the database, rolling back a transaction left open. A statement still out fails
-    /// after it, and only needs its `finish`.
+    /// after it, and only needs its `finish`, and so does a `Backup`.
     pub fn close(own self) ! SqliteError {
         let rc = unsafe { cx_sqlite_close(self.conn) }
         if rc != 0 {
@@ -508,6 +540,14 @@ fn connect(path: String, read_only: bool, no_follow: bool, restricted: bool) -> 
         fail e
     }
     return Database { conn: c }
+}
+
+fn start(conn: i64, target: i64) -> i64 ! SqliteError {
+    let b = unsafe { cx_sqlite_backup_start(conn, target) }
+    if b == 0 {
+        fail error(conn)
+    }
+    return b
 }
 
 // The error the connection's last call left.
@@ -636,6 +676,48 @@ fn blob(s: i64, col: i32) -> List<u8> {
         bytes.set_len(n)
     }
     return bytes
+}
+
+// --- copies --------------------------------------------------------------------------------------
+
+/// A copy of a database that's being made a few pages at a time, from `Database.start_backup`. It
+/// has the database it copies into to itself until `finish` gives it back. It's a handle.
+@handle
+pub struct Backup {
+    conn: i64
+    handle: i64
+    target: Database
+}
+
+impl Backup {
+    /// Copies up to `pages` more pages, all that are left for -1, and gives whether there are more.
+    /// The copy is whole once it gives false. A step that fails with code 5 or 6 found the database
+    /// locked, or this connection writing in a transaction, and can be tried again. After any other
+    /// failure the copy can't be finished.
+    pub fn step(self, pages: i32 = -1) -> bool ! SqliteError {
+        let r = unsafe { cx_sqlite_backup_step(self.conn, self.handle, pages) }
+        if r < 0 {
+            fail error(self.conn)
+        }
+        return r == 1
+    }
+
+    /// How many pages the database had at the last step.
+    pub fn pages(self) -> usize {
+        return usize.wrap(unsafe { cx_sqlite_backup_pages(self.handle) })
+    }
+
+    /// How many pages the last step left to copy.
+    pub fn remaining(self) -> usize {
+        return usize.wrap(unsafe { cx_sqlite_backup_remaining(self.handle) })
+    }
+
+    /// Ends the copy and gives back the database it went into. Before the copy is whole, that's as
+    /// it was before it began.
+    pub fn finish(own self) -> Database {
+        unsafe { cx_sqlite_backup_finish(self.conn, self.handle) }
+        return self.target
+    }
 }
 
 // --- statements ----------------------------------------------------------------------------------

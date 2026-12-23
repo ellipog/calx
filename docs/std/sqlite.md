@@ -56,6 +56,8 @@ Text that isn't UTF-8, which SQLite stores as it's given, comes back with U+FFFD
 | `db.begin()`, `db.commit()`, `db.rollback()` | A transaction: what runs between `begin` and `commit` is saved together or not at all |
 | `db.in_transaction()` | Whether one is open, Python's `in_transaction` |
 | `db.last_insert_id()` | The rowid of the last row an `INSERT` added, Python's `lastrowid` |
+| `db.backup(target)` | Copies the whole database into the open database `target`, in place of what it holds, as Python's `Connection.backup` does ([below](#copying-a-database)) |
+| `db.start_backup(target)` | Starts that copy, to make a few pages at a time |
 | `db.close()` | Closes it, rolling back a transaction left open |
 | `version()` | The SQLite that's built in, `3.54.1`, Python's `sqlite3.sqlite_version` |
 
@@ -125,6 +127,41 @@ The budget covers preparation and execution, including scripts, cached statement
 
 SQLite checks progress cooperatively. The instruction limit counts approximate VM steps, not rows. Cancellation and elapsed time since installation are checked before preparation and execution and about every 1,000 steps during long queries. They don't interrupt a lock wait, a single slow operation or result copying. An interruption doesn't guarantee that a write hasn't taken effect. Check `in_transaction()` before rolling back.
 
+## Copying a database
+
+A database that's open can't be copied safely as a file: a write may land between two reads of it, and what's in its journal or log belongs to it too. On Linux and macOS, closing the file again also drops the locks SQLite holds on it in the same process. `db.backup(target)` copies it as it is at one moment.
+
+`db.start_backup(target)` makes the same copy a few pages at a time, so a program with a large database can do other work between the steps. It gives a `Backup`, a handle that keeps `target` until it's done:
+
+```calx
+import std.sqlite.{Database, SqliteError}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:")
+    try db.execute_script("CREATE TABLE mobs (name TEXT); INSERT INTO mobs VALUES ('zombie');")
+    let copy = try db.start_backup(try Database.open(":memory:"))
+    while try copy.step(1) {
+        println("{copy.remaining()} of {copy.pages()} pages left")    // out: 1 of 2 pages left
+    }
+    let target = copy.finish()
+    println("{try target.query("SELECT name FROM mobs")}")    // out: [[zombie]]
+}
+```
+
+| Method | Does |
+| --- | --- |
+| `step(pages: -1) -> bool` | Copies up to `pages` more pages, or all that are left for -1, and gives whether there are more. The copy is whole once it gives `false` |
+| `pages()`, `remaining()` | How many pages the database had at the last step, and how many of them that step left to copy |
+| `finish() -> Database` | Ends the copy and gives back `target`. Before the copy is whole, `target` is as it was before it began |
+
+Between the steps:
+
+- What the same connection writes goes into the copy too, and the copy carries on. While that connection has a transaction open that writes, `step` fails with code 5 (`SQLITE_BUSY`). Try it again after the commit.
+- What another connection or another program writes makes the copy start over at the next step, and so does any write to a database in memory. `step()` without a number copies the rest in one go, with the database locked against other writers until it's done, unless it has a write-ahead log.
+- No lock is held on the database, so others can write to it.
+
+A step also fails with code 5 when another connection holds a lock for longer than the busy timeout. It can be tried again. After any failure but codes 5 and 6, the copy can't be finished.
+
 ## Differences from Python
 
 - **Each statement is its own transaction** unless it's between `begin` and `commit`, as with Python 3.12's `autocommit=True`. Python's default opens a transaction before an `INSERT`, `UPDATE` or `DELETE` and waits for a `commit`, so a script that forgets it loses its changes. A program that writes many rows one at a time puts them between `begin` and `commit`, which is much faster, since SQLite then waits for the disk once instead of once a row. `execute_many` does that by itself.
@@ -193,7 +230,7 @@ fn main() ! SqliteError {
 }
 ```
 
-A database keeps the last 32 statements it prepared, keyed by their SQL, as Python keeps its own, so `execute` and `query` with the same SQL again skip SQLite's parser and planner. `prepare` takes from the same cache, and `finish` gives a statement back to it. While a statement is out, the same SQL prepared again gets a statement of its own, so the same query can run inside its own loop. After `close`, a statement still out fails, and only needs its `finish`.
+A database keeps the last 32 statements it prepared, keyed by their SQL, as Python keeps its own, so `execute` and `query` with the same SQL again skip SQLite's parser and planner. `prepare` takes from the same cache, and `finish` gives a statement back to it. While a statement is out, the same SQL prepared again gets a statement of its own, so the same query can run inside its own loop. After `close`, a statement still out fails, and only needs its `finish`, and so does a `Backup`.
 
 ## How it's built
 

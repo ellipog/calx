@@ -1817,6 +1817,11 @@ CX_FN(void, cx_sqlite_column_name_copy, (cx_i64 s, cx_i32 col, cx_u8* out));
 CX_FN(cx_i32, cx_sqlite_exec, (cx_i64 h, const cx_u8* sql, cx_usize n));
 CX_FN(cx_i64, cx_sqlite_last_insert_id, (cx_i64 h));
 CX_FN(cx_i32, cx_sqlite_autocommit, (cx_i64 h));
+CX_FN(cx_i64, cx_sqlite_backup_start, (cx_i64 h, cx_i64 target));
+CX_FN(cx_i32, cx_sqlite_backup_step, (cx_i64 h, cx_i64 b, cx_i32 pages));
+CX_FN(cx_i32, cx_sqlite_backup_pages, (cx_i64 b));
+CX_FN(cx_i32, cx_sqlite_backup_remaining, (cx_i64 b));
+CX_FN(void, cx_sqlite_backup_finish, (cx_i64 h, cx_i64 b));
 CX_FN(cx_usize, cx_sqlite_version_len, (void));
 CX_FN(void, cx_sqlite_version_copy, (cx_u8* out));
 
