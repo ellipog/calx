@@ -4,7 +4,7 @@
 // here is one run of it, with every message written at once and the answers read at the end.
 // mode: once
 import std.env.{variable}
-import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.fs.{remove_dir_all, remove_file, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.process.{Command}
 import std.url.{encode}
@@ -314,6 +314,150 @@ fn typing(dir: String) {
     println(text_at(answers[3], "/error/message"))
 }
 
+const LIB: str = #"
+    pub fn area(width: i32, height: i32) -> i32 {
+        return width * height
+    }
+
+    pub fn read(n: i32) -> i32 {
+        return n
+    }
+
+    extern "C" fn abs(n: i32) -> i32
+
+    pub fn size(n: i32) -> i32 {
+        return unsafe { abs(n) }
+    }
+    "#
+
+const USER: str = #"
+    import lib.{area, read as fetch}
+
+    fn wide() -> i32 {
+        return 3
+    }
+
+    fn main() {
+        println("{area(width: wide(), height: 2)} {fetch(1)}")
+    }
+    "#
+
+// The answer to a rename: its edits, or why not.
+fn renamed(m: Json) -> String {
+    let e = get(m, "/error/message")
+    return if e.is_null() { edits(get(m, "/result/changes")) } else { e.as_str() ?? String("?") }
+}
+
+// A rename in one file is checked in every file it changes, on the disk or open.
+fn renaming_across(dir: String) {
+    write_text("{dir}/lib.calx", LIB)!
+    write_text("{dir}/user.calx", USER)!
+    var s = Session.new(dir)
+    s.open("lib.calx", LIB)
+    s.ask("rename", "lib.calx", LIB, "(width", #","newName":"across""#)    // named in a call
+    s.ask("rename", "lib.calx", LIB, "fn read", #","newName":"load""#)     // `fetch` stays
+    s.ask("rename", "lib.calx", LIB, "fn area", #","newName":"wide""#)     // taken in user.calx
+    s.ask("rename", "lib.calx", LIB, "fn abs", #","newName":"magnitude""#)
+    s.open("user.calx", USER)
+    s.ask("rename", "user.calx", USER, #"{fetch"#, #","newName":"get""#)     // only this file's name for it
+    s.ask("prepareRename", "user.calx", USER, #"{fetch"#)
+    // A line that isn't finished could have the name in it.
+    s.open("typed.calx", "import lib.\{area\}\n\nfn main() \{\n    println(area(\n\}\n")
+    s.ask("rename", "lib.calx", LIB, "fn area", #","newName":"extent""#)
+    let answers = s.run()
+    for m in answers[1..6] { println(renamed(m)) }
+    println(text_at(answers[6], "/result/placeholder"))
+    println(renamed(answers[7]))
+    for file in ["lib.calx", "user.calx"] { remove_file("{dir}/{file}")! }
+}
+
+const SCRIPT: str = "#!/usr/bin/env calx\nfn main() \{\n    println(\"\{exists(\"a\")\}\")\n\}\n"
+const DOCUMENTED: str = "/// Says whether it's there.\nfn main() \{\n    println(\"\{exists(\"a\")\}\")\n\}\n"
+
+const UNUSED: str = #"
+    struct Point {
+        x: i32
+        y: i32
+    }
+
+    impl Point {
+        fn add(mut self, other: mut Point) {
+            other.x += self.x + self.y
+        }
+    }
+
+    fn main() {
+        var points = [Point { x: 1, y: 2 }]
+        for p in mut points { println("{p.x}") }
+        var last = 0
+        last = 1
+        let Point { x, y } = points[0]
+        var other = Point { x: y, y: y }
+        points[0].add(mut other)
+    }
+    "#
+
+// Where a fix goes, when what it's about isn't the only thing like it nearby.
+fn placing(dir: String) {
+    var s = Session.new(dir)
+    s.open("script.calx", SCRIPT)
+    s.ask("codeAction", "script.calx", SCRIPT, #"{exi"#)
+    s.open("documented.calx", DOCUMENTED)
+    s.ask("codeAction", "documented.calx", DOCUMENTED, #"{exi"#)
+    s.open("unused.calx", UNUSED)
+    for after in ["mut self", "for p", "var last", #"let Point { x"#] {
+        s.ask("codeAction", "unused.calx", UNUSED, after)
+    }
+    let answers = s.run()
+    for m in answers[1..7] {
+        for a in elements(get(m, "/result")) {
+            println("{text_at(a, "/title")}: {edits(get(a, "/edit/changes"))}")
+        }
+    }
+}
+
+fn greeting(word: String) -> String {
+    return #"
+        import std.meta.{StructDecl, Generated}
+
+        @attribute
+        pub fn greets(decl: StructDecl) -> Generated {
+            var g = Generated.new()
+            g.add("impl {decl.name} \{ pub fn greet(self) -> i32 \{ return self.#{word} \} \}")
+            return g
+        }
+        "#
+}
+
+const GREETER: str = #"
+    import greets.{greets}
+
+    @greets
+    struct Pair {
+        old: i32
+        new: i32
+    }
+
+    fn main() {
+        println("{Pair { old: 1, new: 2 }.greet()}")
+    }
+    "#
+
+// An attribute that's changed but not saved runs as it's written in the editor, and what it
+// generates is what a build has once it's saved.
+fn unsaved_attribute(dir: String) {
+    write_text("{dir}/greets.calx", greeting("old"))!
+    write_text("{dir}/greeter.calx", GREETER)!
+    var s = Session.new(dir)
+    s.open("greets.calx", greeting("new"))
+    s.open("greeter.calx", GREETER)
+    s.ask("hover", "greeter.calx", GREETER, "\}.gre")
+    println(text_at(s.run()[1], "/result/contents/value").replace("\n", " / "))
+    write_text("{dir}/greets.calx", greeting("new"))!
+    let out = Command.new(variable("CALX") ?? String("calx")).arg("run").arg("{dir}/greeter.calx".replace("\\", "/")).output()!
+    println("{out.text().trim()}{out.error_text()}")
+}
+
 fn main() {
     let dir = temp_dir()!
     write_text("{dir}/shapes.calx", SHAPES)!
@@ -370,5 +514,29 @@ fn main() {
     // out: --
     // out: [2:9-2:13, 3:19-3:23] [{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":1}},"newText":"}\n"}]
     // out: `textDocument/teleport` isn't something this server does
+    println("--")
+    renaming_across(dir)
+    // out: --
+    // out: lib.calx 1:13-1:18 "across"; lib.calx 2:12-2:17 "across"; user.calx 8:20-8:25 "across"
+    // out: lib.calx 5:8-5:12 "load"; user.calx 1:19-1:23 "load"
+    // out: `wide` would clash with another name in user.calx.
+    // out: `abs` can't be renamed: code outside Calx has it by that name.
+    // out: user.calx 1:27-1:32 "get"; user.calx 8:48-8:53 "get"
+    // out: fetch
+    // out: `area` can't be renamed until the syntax errors in typed.calx are fixed.
+    println("--")
+    placing(dir)
+    // out: --
+    // out: Import `exists` from std.fs: script.calx 2:1-2:1 "\nimport std.fs.{exists}\n\n"
+    // out: Import `exists` from std.fs: documented.calx 1:1-1:1 "import std.fs.{exists}\n\n"
+    // out: Take out `mut`: unused.calx 7:12-7:16 ""
+    // out: Take out `mut`: unused.calx 14:14-14:18 ""
+    // out: Name it `_last`: unused.calx 15:9-15:13 "_last"; unused.calx 16:5-16:9 "_last"
+    // out: Name it `_x`: unused.calx 17:17-17:18 "x: _x"
+    println("--")
+    unsaved_attribute(dir)
+    // out: --
+    // out: ```calx / pub fn greet(self) -> i32 / ```
+    // out: 2
     remove_dir_all(dir)!
 }

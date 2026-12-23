@@ -40,6 +40,7 @@ public:
     bool read(const std::string& path, std::string& out) const;
     // Unsaved text, by each file's path as `open_key` gives it, which outlives this (`calx lsp`).
     void use_open(const std::unordered_map<std::string, std::string>* open) { open_ = open; }
+    const std::unordered_map<std::string, std::string>* open() const { return open_; }
     // A path with `/`s and without `.` and `..`, and on Windows in lowercase, so one file has one key.
     static std::string open_key(const std::string& path);
 

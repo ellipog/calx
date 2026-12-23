@@ -94,6 +94,7 @@ struct Checked {
             ExpandOptions xo;
             xo.home = home;
             xo.home_error = home_error;
+            xo.seconds = 10;
             whole = expand_attributes(pc, sources, *loader, xo) && !diags.has_errors();
         }
         shown = diags.all().size();
@@ -274,9 +275,26 @@ private:
         if (it->module && it->module != c_.main) n.where = c_.module_name(it->module);
         place(n, it->name_span, n.name);
         n.local = it->module == c_.main && !it->is_pub && !it->interface_item && it->kind != ItemKind::interface;
-        if (!n.fixed && it->interface_item) n.fixed = "an interface and each type that implements it have to agree on it";
+        if (!n.fixed && it->interface_item) n.fixed = kAgreed;
         if (!n.fixed && n.name == "main") n.fixed = "a program starts at `main`";
+        if (!n.fixed && is_symbol(it)) n.fixed = "code outside Calx has it by that name";
         return add(it, std::move(n));
+    }
+
+    static constexpr const char* kAgreed = "an interface and each type that implements it have to agree on it";
+
+    // Whether a function's name is also the one a linker has for it, which no attribute gives.
+    bool is_symbol(const Item* it) const {
+        if (it->is_extern) return it->link_name.empty();
+        if (it->exported) return true;
+        if (!it->export_c) return false;
+        for (const Attribute& a : it->attributes) {
+            if (c_.text(a.name.parts[0]) != "export_c") continue;
+            for (const Arg& g : a.args) {
+                if (!g.name) return false;
+            }
+        }
+        return true;
     }
 
     std::uint32_t named(const Module* m) {
@@ -500,7 +518,10 @@ private:
         }
         OutlineItem o{std::string(c_.text(it->name)), {}, kind_of(it), it->span, it->name_span, {}};
         if (it->name) use(it->name_span, named(it), true);
-        for (const Param& p : it->params) param(p, false);
+        for (const Param& p : it->params) {
+            param(p, false);
+            if (p.local) named_argument(it, p);
+        }
         type(it->result);
         type(it->error);
         for (const FieldDecl& f : it->fields) {
@@ -772,7 +793,10 @@ private:
     // A parameter that calls can name is known outside its file, unlike any other local.
     std::uint32_t named_argument(const Item* fn, const Param& p) {
         std::uint32_t id = named(p.local);
-        if (id != kNone && (fn->is_pub || fn->module != c_.main)) out_.named[id].local = false;
+        if (id == kNone) return id;
+        Named& n = out_.named[id];
+        if (fn->is_pub || fn->interface_item || fn->module != c_.main) n.local = false;
+        if (!n.fixed && fn->interface_item) n.fixed = kAgreed;
         return id;
     }
 

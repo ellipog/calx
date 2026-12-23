@@ -53,7 +53,16 @@ class Client {
             this.waiting.clear();
             onExit(this.started);
         };
-        this.child = childProcess.spawn(compiler, ['lsp'], { windowsHide: true });
+        try {
+            this.child = childProcess.spawn(compiler, ['lsp'], { windowsHide: true });
+        } catch {
+            // What isn't a program, such as a `.cmd` on Windows, is refused here and not by an event.
+            this.child = null;
+            this.ready = Promise.reject(new Error('the Calx language server stopped'));
+            this.ready.catch(() => {});
+            process.nextTick(gone);
+            return;
+        }
         this.child.on('error', gone);
         this.child.on('close', gone);
         this.child.stdin.on('error', () => {});
@@ -91,7 +100,7 @@ class Client {
     }
 
     write(message) {
-        if (!this.stopped) this.child.stdin.write(frame({ jsonrpc: '2.0', ...message }));
+        if (!this.stopped && this.child) this.child.stdin.write(frame({ jsonrpc: '2.0', ...message }));
     }
 
     notify(method, params) {
@@ -115,6 +124,10 @@ class Client {
     stop() {
         if (this.stopped) return;
         const child = this.child;
+        if (!child) {
+            this.stopped = true;
+            return;
+        }
         const timer = setTimeout(() => child.kill(), 2000);
         child.on('close', () => clearTimeout(timer));
         this.request('shutdown', null).then(() => {

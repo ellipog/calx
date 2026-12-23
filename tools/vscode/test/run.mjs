@@ -302,8 +302,9 @@ test('messageReader finds messages wherever the chunks split them', () => {
     assert.throws(() => messageReader(() => {})(Buffer.from('Hello\r\n\r\n')), /without its length/);
 });
 
-// A compiler that isn't there, and one from before `calx lsp`, both stop before they answer.
-for (const compiler of [path.join(HERE, 'no-such-calx'), process.execPath]) {
+// A compiler that isn't there, one from before `calx lsp`, and a file that isn't a program, which
+// Windows refuses to start at all, stop before they answer.
+for (const compiler of [path.join(HERE, 'no-such-calx'), process.execPath, path.join(EXT, 'package.json')]) {
     const started = await new Promise((resolve) => {
         const client = new Client(compiler, { onExit: resolve });
         client.ready.catch(() => {});

@@ -105,10 +105,12 @@ These pieces aren't tied to one editor:
 - **Completion** of fields, methods, variants, types, names in scope, named arguments, the fields a literal still needs, modules in an `import`, and keywords. A name another module has comes with its import.
 - **Hovers** with a name's declaration and its `///` comment, and **parameter hints** inside a call.
 - **Go to definition**, into the standard library too, **find references**, and the other uses of the name at the cursor highlighted.
-- **Rename**, through every open file and the files they import. It checks the program with the new name first, and refuses one that's taken or would mean something else.
+- **Rename**, in every file of the project that has the name. It checks each of them with the new name first, and refuses one that's taken or would mean something else. It also refuses while one of them has a syntax error, since the name could be in the part that can't be read.
 - **Quick fixes**: import an unknown name, take out an unused import, `let` for a `var` that never changes, drop a `mut` that isn't needed, and `_name` for a value that isn't used.
 - **Types shown in place** where a `let` or a closure's parameter leaves its type out.
 - **The outline**, **symbol search**, and colors by what a name is rather than how it looks.
 - **Formatting**, as `calx fmt` does it. A file with errors is left as it is.
 
-It works a file at a time: the file, and what it imports. So references and rename see the files that are open and those they import, and not a file that's closed and imports this one. An open file whose program has over 4 MB of source is checked again when a file it imports is saved, not at each pause in typing.
+It checks a file at a time, with what it imports. References and rename also look through the project's other files, open or not: those under the folder its modules start from and the editor's own folders, though not in folders called `build` or `node_modules` or that start with a `.`. Past 200 files with the name, or 20,000 files and folders, references gives what it found, and rename changes nothing.
+
+An attribute that takes more than 10 seconds to run is stopped, with an error where it's used. An open file whose program has over 4 MB of source is checked again when a file it imports is saved, not at each pause in typing.

@@ -9,6 +9,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -76,6 +77,8 @@ std::string whole_path(const std::string& path) {
     fs::path p = fs::absolute(fs::path(path), ec);
     return ec ? path : p.lexically_normal().generic_string();
 }
+
+std::string file_name(const std::string& path) { return path.substr(path.find_last_of("/\\") + 1); }
 
 bool is_keyword(std::string_view s) {
 #define X(name, text) \
@@ -329,6 +332,7 @@ private:
         const Json& id = m["id"];
         const Json& params = m["params"];
         bool request = !id.is_null();
+        asking_ = id;
         try {
             if (!request) {
                 if (initialized_) notification(method, params);
@@ -460,7 +464,7 @@ private:
         d.uri = uri;
         d.path = path_of_uri(uri);
         // A file not saved yet is checked as one in the project's folder, where its imports would be.
-        if (d.path.empty()) d.path = (folders_.empty() ? std::string(".") : folders_[0]) + "/" + unsaved_name(uri);
+        if (d.path.empty()) d.path = whole_path((folders_.empty() ? std::string(".") : folders_[0]) + "/" + unsaved_name(uri));
         d.key = Sources::open_key(d.path);
         d.version = item["version"];
         set_text(d, item["text"].text());
@@ -628,9 +632,15 @@ private:
         return Json::array(std::move(out));
     }
 
+    // Leaves a request that reads many files once the editor has taken it back.
+    void stop_if_cancelled() {
+        if (inbox_.cancelled(asking_)) throw Refused{kCancelled, "cancelled"};
+    }
+
     // A place one name is written, in any file.
     struct Found {
         std::string path;
+        std::string text;  // as it's written, which is another name where an import gave it one
         TextRange range;
         bool declares = false;
         bool shorthand = false;  // as the field in `Point { x }`
@@ -645,23 +655,31 @@ private:
             auto [l1, c1] = f.editor_position(u.end);
             bool paired = !u.shorthand && ((i + 1 < index.uses.size() && index.uses[i + 1].begin == u.begin && index.uses[i + 1].shorthand) ||
                                            (i > 0 && index.uses[i - 1].begin == u.begin && index.uses[i - 1].shorthand));
-            out.push_back({f.path, {{l0, c0}, {l1, c1}}, u.declares, u.shorthand, paired});
+            out.push_back({f.path, f.text.substr(u.begin, u.end - u.begin), {{l0, c0}, {l1, c1}}, u.declares, u.shorthand, paired});
         }
     }
 
+    struct Everywhere {
+        std::vector<Found> places;
+        bool all = true;                      // false if there were too many files to read
+        std::string broken;                   // a file with syntax errors, where more could be
+        std::map<std::string, Index> closed;  // what each file that isn't open has, by its key
+    };
+
     // Everywhere what `u` names is written. A name other files can use is looked for in each file
-    // of the project that has it, with `all` false if there were too many to read.
-    std::vector<Found> everywhere(Document& d, const NameUse& u, bool& all) {
-        std::vector<Found> out;
-        all = true;
+    // of the project that has it.
+    Everywhere everywhere(Document& d, const NameUse& u) {
+        Everywhere out;
         const Named target = d.index.named[u.named];
         if (target.local || target.at.path.empty()) {
-            find_uses(d.index, u.named, *d.file, out);
+            find_uses(d.index, u.named, *d.file, out.places);
+            if (syntax_errors(d.path, d.file->text) > 0) out.broken = d.path;
             return out;
         }
         std::string at = Sources::open_key(whole_path(target.at.path));
-        std::vector<std::string> files = project_files(d);
+        std::vector<std::string> files = project_files(d, &out.all);
         for (const std::string& f : {d.path, target.at.path}) files.push_back(whole_path(f));
+        for (const auto& [_, o] : open_) files.push_back(whole_path(o.path));  // one not saved yet isn't on the disk
         std::set<std::string> seen;
         std::size_t read = 0;
         for (const std::string& path : files) {
@@ -672,28 +690,29 @@ private:
             else if (!read_file(path, text)) continue;
             if (!has_word(text, target.name)) continue;
             if (++read > kMostSearched) {
-                all = false;
+                out.all = false;
                 break;
             }
-            Index other;
-            const Index* index = &other;
+            stop_if_cancelled();
             SourceFile f(path, text);
             const Document* o = open_at(key);
-            if (o && o->checked) index = &o->index;
-            else other = index_file({path, text, &texts_, {}});
-            for (std::uint32_t id = 0; id < index->named.size(); id++) {
-                const Named& n = index->named[id];
+            const Index& index = o && o->checked ? o->index : (out.closed[key] = index_file({path, text, &texts_, {}}));
+            for (std::uint32_t id = 0; id < index.named.size(); id++) {
+                const Named& n = index.named[id];
                 if (n.name == target.name && n.at.range == target.at.range && Sources::open_key(whole_path(n.at.path)) == at) {
-                    find_uses(*index, id, f, out);
+                    find_uses(index, id, f, out.places);
                 }
             }
+            bool could = key == at || std::find(index.files.begin(), index.files.end(), at) != index.files.end();
+            if (could && syntax_errors(path, text) > 0) out.broken = path;
         }
         return out;
     }
 
     // The `.calx` files of the project `d` is in: those under the folder its modules start from,
-    // and the editor's own folders that hold it.
-    std::vector<std::string> project_files(const Document& d) const {
+    // and the editor's own folders that hold it. `all` is set to false if there's more than that to
+    // look through.
+    std::vector<std::string> project_files(const Document& d, bool* all = nullptr) const {
         std::vector<std::string> roots, out;
         if (!d.index.root.empty() || d.checked) roots.push_back(whole_path(d.index.root.empty() ? "." : d.index.root));
         for (const std::string& f : folders_) {
@@ -712,6 +731,7 @@ private:
                     out.push_back(it->path().generic_string());
                 }
             }
+            if (all && !ec && it != end) *all = false;
         }
         std::sort(out.begin(), out.end());
         return out;
@@ -720,14 +740,14 @@ private:
     Json references(Document& d, const Json& params) {
         const NameUse* u = named_at(d, params);
         if (!u) return Json();
-        bool all = true, declared = params["context"]["includeDeclaration"].truth();
+        bool declared = params["context"]["includeDeclaration"].truth();
         std::vector<Json> out;
-        for (const Found& f : everywhere(d, *u, all)) {
+        Everywhere found = everywhere(d, *u);
+        for (const Found& f : found.places) {
             if (!f.declares || declared) out.push_back(location({f.path, f.range}));
         }
-        if (!all) {
-            notify("window/showMessage", Json::object({{"type", 3}, {"message", "Only the first " + std::to_string(kMostSearched) +
-                                                                                    " files with that name were searched."}}));
+        if (!found.all) {
+            notify("window/showMessage", Json::object({{"type", 3}, {"message", "The project has too many files to search, so some uses can be missing."}}));
         }
         return Json::array(std::move(out));
     }
@@ -737,20 +757,34 @@ private:
     const NameUse& renamed(Document& d, const Json& params) {
         const NameUse* u = named_at(d, params);
         if (!u) throw Refused{kRequestFailed, "There's no name here to change."};
+        if (is_alias(d, *u)) return *u;
         const Named& n = d.index.named[u->named];
         if (n.fixed) throw Refused{kRequestFailed, "`" + n.name + "` can't be renamed: " + n.fixed + "."};
         std::string home_error, home = find_home(home_error);
         std::string key = Sources::open_key(whole_path(n.at.path));
-        std::string std_folder = home.empty() ? std::string() : Sources::open_key(whole_path(home + "/std")) + "/";
-        if (!std_folder.empty() && key.compare(0, std_folder.size(), std_folder) == 0 && d.key.compare(0, std_folder.size(), std_folder) != 0) {
+        auto in = [](const std::string& file, const std::string& folder) {
+            std::string start = Sources::open_key(whole_path(folder)) + "/";
+            return file.compare(0, start.size(), start) == 0;
+        };
+        if (!home.empty() && in(key, home + "/std") && !in(d.key, home + "/std")) {
             throw Refused{kRequestFailed, "`" + n.name + "` can't be renamed: it's part of the standard library."};
         }
+        // Each project that uses the package at that commit reads the same files.
+        if (in(key, cache_dir())) throw Refused{kRequestFailed, "`" + n.name + "` can't be renamed: it's in a package from git."};
         return *u;
+    }
+
+    static std::string written_as(const Document& d, const NameUse& u) { return d.file->text.substr(u.begin, u.end - u.begin); }
+
+    // Whether it's written as `b`, which `import m.{a as b}` or `import a as b` calls it in this file.
+    static bool is_alias(const Document& d, const NameUse& u) {
+        std::string as = written_as(d, u);
+        return is_name(as) && as != d.index.named[u.named].name;
     }
 
     Json prepare_rename(Document& d, const Json& params) {
         const NameUse& u = renamed(d, params);
-        return Json::object({{"range", range_of(*d.file, u.begin, u.end)}, {"placeholder", d.index.named[u.named].name}});
+        return Json::object({{"range", range_of(*d.file, u.begin, u.end)}, {"placeholder", written_as(d, u)}});
     }
 
     static std::size_t errors_in(const Index& i) {
@@ -771,13 +805,24 @@ private:
     Json rename(Document& d, const Json& params) {
         const std::string& to = params["newName"].text();
         const NameUse u = renamed(d, params);
-        const std::string from = d.index.named[u.named].name;
+        const std::string from = written_as(d, u);
         if (!is_name(to)) throw Refused{kRequestFailed, "`" + to + "` isn't a name Calx allows."};
         if (to == from) return Json();
-        bool all = true;
-        std::vector<Found> places = everywhere(d, u, all);
-        if (!all) {
-            throw Refused{kRequestFailed, "`" + from + "` is in more than " + std::to_string(kMostSearched) + " files, too many to rename at once."};
+        Everywhere where;
+        if (is_alias(d, u)) {
+            find_uses(d.index, u.named, *d.file, where.places);
+            if (syntax_errors(d.path, d.file->text) > 0) where.broken = d.path;
+        } else {
+            where = everywhere(d, u);
+        }
+        std::vector<Found>& places = where.places;
+        // Another name for it stays: only what's written as this one changes.
+        std::erase_if(places, [&](const Found& f) { return f.text != from; });
+        if (!where.all) {
+            throw Refused{kRequestFailed, "`" + from + "` can't be renamed: the project has too many files to look for it in."};
+        }
+        if (!where.broken.empty()) {
+            throw Refused{kRequestFailed, "`" + from + "` can't be renamed until the syntax errors in " + file_name(where.broken) + " are fixed."};
         }
         std::vector<std::pair<std::string, std::vector<const Found*>>> files;
         for (const Found& f : places) {
@@ -801,9 +846,16 @@ private:
             for (const auto& [begin, x] : at) text.replace(begin, from.size(), written(*x));
             after[key] = std::move(text);
         }
-        Index then = index_file({d.path, after.at(d.key), &after, {}});
-        if (errors_in(then) > errors_in(d.index) || !same_names(d.index, then)) {
-            throw Refused{kRequestFailed, "`" + to + "` would clash with another name here."};
+        for (const auto& [uri, found] : files) {
+            stop_if_cancelled();
+            const std::string& path = found[0]->path;
+            std::string key = Sources::open_key(path);
+            auto closed = where.closed.find(key);
+            const Index& now = closed != where.closed.end() ? closed->second : open_at(key)->index;
+            Index then = index_file({path, after.at(key), &after, {}});
+            if (errors_in(then) > errors_in(now) || !same_names(now, then)) {
+                throw Refused{kRequestFailed, "`" + to + "` would clash with another name " + (key == d.key ? "here" : "in " + file_name(path)) + "."};
+            }
         }
         Json changes = Json::object();
         for (const auto& [uri, found] : files) {
@@ -1023,7 +1075,10 @@ private:
     static Json import_edit(const SourceFile& f, const std::string& text, const std::string& module, const std::string& name) {
         std::uint32_t after = 0;
         bool imports = false;
-        for (std::size_t i = 0; i < text.size();) {
+        std::size_t start_at = 0;
+        // A script's `#!` line stays the first.
+        if (text.compare(0, 2, "#!") == 0) start_at = after = static_cast<std::uint32_t>(std::min(text.find('\n'), text.size() - 1) + 1);
+        for (std::size_t i = start_at; i < text.size();) {
             std::size_t stop = text.find('\n', i);
             if (stop == std::string::npos) stop = text.size();
             std::string_view line = std::string_view(text).substr(i, stop - i);
@@ -1045,7 +1100,8 @@ private:
                 }
                 imports = true;
                 after = static_cast<std::uint32_t>(std::min(stop + 1, text.size()));
-            } else if (!imports && (line.compare(0, 7, "module ") == 0 || line.compare(0, 2, "//") == 0)) {
+            } else if (!imports && (line.compare(0, 7, "module ") == 0 || (line.compare(0, 2, "//") == 0 && line.compare(0, 3, "///") != 0))) {
+                // `///` lines stay with what's after them.
                 after = static_cast<std::uint32_t>(std::min(stop + 1, text.size()));
             } else if (!line.empty() && line != "\r" && line.compare(0, 2, "//") != 0) {
                 break;
@@ -1258,13 +1314,14 @@ private:
             std::uint32_t begin = d.file->offset_of(p.range.begin.line, p.range.begin.character);
             std::uint32_t end = d.file->offset_of(p.range.end.line, p.range.end.character);
             if (end < from || begin > to) continue;
-            auto offer = [&](std::string title, Json change) {
+            auto offer_all = [&](std::string title, std::vector<Json> edits) {
                 Json changes = Json::object();
-                changes.set(d.uri, Json::array({std::move(change)}));
+                changes.set(d.uri, Json::array(std::move(edits)));
                 Json problem = Json::object({{"range", range(p.range)}, {"severity", 1}, {"source", "calx"}, {"message", p.message}});
                 out.push_back(Json::object({{"title", std::move(title)}, {"kind", "quickfix"}, {"diagnostics", Json::array({std::move(problem)})},
                                             {"edit", Json::object({{"changes", std::move(changes)}})}}));
             };
+            auto offer = [&](std::string title, Json change) { offer_all(std::move(title), {std::move(change)}); };
             auto says = [&](std::string_view s) { return p.message.find(s) != std::string::npos; };
             std::size_t q0 = p.message.find('`'), q1 = q0 == std::string::npos ? q0 : p.message.find('`', q0 + 1);
             std::string name = q1 == std::string::npos ? std::string() : p.message.substr(q0 + 1, q1 - q0 - 1);
@@ -1279,9 +1336,8 @@ private:
                     offer("Declare `" + name + "` with `let`", edit(range_of(*d.file, v, v + 3), "let"));
                 }
             } else if (says("take it without `mut`") || says("go over them without `mut`")) {
-                std::size_t line_end = text.find('\n', at), line = text.rfind('\n', at);
-                std::size_t mut = says("take it") ? text.find("mut ", at) : text.rfind("mut ", at);
-                if (mut != std::string::npos && mut < line_end && (line == std::string::npos || mut > line)) {
+                std::size_t mut = says("take it") ? parameter_mut(text, at, name_end) : loop_mut(text, name_end);
+                if (mut != std::string::npos) {
                     auto m = static_cast<std::uint32_t>(mut);
                     offer("Take out `mut`", edit(range_of(*d.file, m, m + 4), ""));
                 }
@@ -1289,9 +1345,14 @@ private:
                 offer("Take out the import of `" + name + "`", drop_import(*d.file, text, at, name_end));
             } else if (says("is never used") && is_name(name) && !says("function `") && text.compare(at, name.size(), name) == 0) {
                 const NameUse* u = d.index.at(at);
-                if (u && d.index.named[u->named].local && u->begin == at &&
+                if (u && u->begin == at &&
                     (d.index.named[u->named].kind == NamedKind::variable || d.index.named[u->named].kind == NamedKind::parameter)) {
-                    offer("Name it `_" + name + "`", edit(range_of(*d.file, at, at), "_"));
+                    // Never read, it can still be assigned, or be a field's name too in `Point { x }`.
+                    std::vector<Found> found;
+                    find_uses(d.index, u->named, *d.file, found);
+                    std::vector<Json> edits;
+                    for (const Found& f : found) edits.push_back(edit(range(f.range), (f.paired ? name + ": _" : "_") + name));
+                    offer_all("Name it `_" + name + "`", std::move(edits));
                 }
             } else if (p.message.compare(0, 8, "unknown ") == 0 && is_name(name)) {
                 bool type = says("unknown type");
@@ -1304,6 +1365,29 @@ private:
             }
         }
         return Json::array(std::move(out));
+    }
+
+    static std::size_t skip_spaces(const std::string& text, std::size_t i) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) i++;
+        return i;
+    }
+
+    // Where the `mut ` of a parameter is, whose name is from `begin` to `end`: in `mut self` or
+    // `name: mut T`.
+    static std::size_t parameter_mut(const std::string& text, std::size_t begin, std::size_t end) {
+        if (begin >= 4 && text.compare(begin - 4, 8, "mut self") == 0) return begin - 4;
+        std::size_t i = skip_spaces(text, end);
+        if (i >= text.size() || text[i] != ':') return std::string::npos;
+        i = skip_spaces(text, i + 1);
+        return text.compare(i, 4, "mut ") == 0 ? i : std::string::npos;
+    }
+
+    // Where the `mut ` of `for x in mut xs` is, whose variable's name ends at `end`.
+    static std::size_t loop_mut(const std::string& text, std::size_t end) {
+        std::size_t i = text.find(" in ", end);
+        if (i == std::string::npos || i > text.find('\n', end)) return std::string::npos;
+        i = skip_spaces(text, i + 4);
+        return text.compare(i, 4, "mut ") == 0 ? i : std::string::npos;
     }
 
     // Takes a name out of its import's braces, or the whole line when it's the only one.
@@ -1341,6 +1425,7 @@ private:
     std::unordered_map<std::string, Outside> outside_;
     std::vector<std::string> std_files_;
     SignatureAsked asked_;
+    Json asking_;  // the request being answered, by its id
 };
 
 }  // namespace

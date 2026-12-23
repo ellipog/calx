@@ -31,10 +31,12 @@ function activate(context) {
         ...server.register(),
         vscode.workspace.onDidOpenTextDocument((doc) => server.open(doc)),
         vscode.workspace.onDidChangeTextDocument((e) => {
+            if (e.document.languageId !== 'calx') return;
             if (server.has(e.document)) server.change(e);
             else if (setting(e.document, 'checkOnType')) schedule(e.document, CHECK_DELAY_MS);
         }),
         vscode.workspace.onDidSaveTextDocument((doc) => {
+            if (doc.languageId !== 'calx') return;
             if (server.has(doc)) server.save(doc);
             else schedule(doc, 0);
         }),
