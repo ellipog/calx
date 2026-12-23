@@ -123,7 +123,10 @@ enum { CONN_CONNECTING, CONN_OPEN, CONN_CLOSING, CONN_CLOSED };
 #define NET_TURN 262144 /* and from one connection before the others have their turn (CLX-693) */
 #define NET_POLL 16777216 /* and from all of them before a poll returns, give or take 64 turns */
 #define NET_SEND 1048576 /* the most Windows is given to send at a time, as it takes any length whole */
+#define NET_SEND_LOCAL 65536 /* and on a local connection, which doesn't say how much of it has been read */
 #define NET_KEEP 65536 /* the most memory a connection keeps for what arrives once it's read */
+#define NET_SPARE 1048576 /* and for what it sends, once all of it has gone */
+#define NET_GONE 65536 /* how much of a queue has gone before what's left moves to its front */
 #define NET_UDP_MAX 65536 /* the most a datagram can hold, and more */
 #define NET_UDP_KEEP (1 << 20) /* bytes of datagrams a UDP socket keeps waiting, either way */
 #define UDP_HEAD 27 /* before each datagram that arrived: its length, then its address (addr_parts) */
@@ -161,8 +164,15 @@ static void* net_grow(void* p, size_t* cap, size_t need, size_t size) {
 /* Bytes waiting: the live ones are [at, len). It's how calx_tls.c takes them too. */
 typedef cx_tls_buf net_buf;
 
+/* What has gone makes room for more once it's half of the queue, as one that's never empty, such as
+ * a client's that reads as fast as it's answered, would keep all it ever held (CLX-883). */
 static void buf_append(net_buf* b, const cx_u8* p, size_t n) {
     if (b->at && b->at == b->len) b->at = b->len = 0;
+    if (b->at >= NET_GONE && b->at >= b->len - b->at) {
+        memmove(b->p, b->p + b->at, b->len - b->at);
+        b->len -= b->at;
+        b->at = 0;
+    }
     b->p = net_grow(b->p, &b->cap, b->len + n, 1);
     memcpy(b->p + b->len, p, n);
     b->len += n;
@@ -173,6 +183,12 @@ static size_t buf_live(const net_buf* b) { return b->len - b->at; }
 static void buf_free(net_buf* b) {
     free(b->p);
     memset(b, 0, sizeof *b);
+}
+
+/* A queue all of which has gone. A connection that was sent a lot once doesn't keep the memory. */
+static void buf_empty(net_buf* b) {
+    b->at = b->len = 0;
+    if (b->cap > NET_SPARE) buf_free(b);
 }
 
 typedef struct net_slot net_slot;
@@ -219,6 +235,7 @@ struct net_slot {
     net_buf after;  /* what was queued while a file is being sent, which goes after it */
     int has_file;   /* a file is being sent: `file`, from `file_at`, `file_left` bytes */
     cx_u64 file_at, file_left;
+    cx_u64 sent;    /* how many bytes the system has taken to send, files' too */
 #ifdef _WIN32
     HANDLE file;
 #else
@@ -984,6 +1001,13 @@ static void post_recv(net* n, net_slot* s) {
     s->receiving = 1;
 }
 
+/* How much of `n` bytes the system is given to send at a time. It takes a send whole, however long
+ * it is and whether or not the other end reads, so in parts what's left of it can be told. */
+static DWORD send_part(const net_slot* s, size_t n) {
+    size_t most = s->pipe || s->family == AF_UNIX ? NET_SEND_LOCAL : NET_SEND;
+    return (DWORD)(n < most ? n : most);
+}
+
 /* The next part of the file being sent, at its offset: with TransmitFile, at most 1 GiB at a
  * time. Where files go in parts, the rest of the part that was read is sent, or the next one read,
  * NET_FILE_CHUNK bytes, into `fbuf`. The file stays the one being sent until its last part has
@@ -993,7 +1017,7 @@ static void post_file(net* n, net_slot* s) {
     if (files_in_parts || s->pipe || s->family == AF_UNIX) {
         if (s->fbuf_at < s->fbuf_len) {
             op_reset(&s->sop, s, OP_FSEND);
-            if (!send_from(s, s->fbuf + s->fbuf_at, s->fbuf_len - s->fbuf_at, &s->sop.ov)) {
+            if (!send_from(s, s->fbuf + s->fbuf_at, send_part(s, s->fbuf_len - s->fbuf_at), &s->sop.ov)) {
                 lost(n, s);
                 return;
             }
@@ -1032,6 +1056,8 @@ static void post_send(net* n, net_slot* s) {
     if (s->sending || s->state == CONN_CONNECTING || s->state == CONN_CLOSED) return;
     if (!buf_live(&s->fly)) {
         if (!buf_live(&s->out)) {
+            buf_empty(&s->fly);
+            buf_empty(&s->out);
             if (s->has_file) post_file(n, s);
             return;
         }
@@ -1041,9 +1067,7 @@ static void post_send(net* n, net_slot* s) {
         s->out.len = s->out.at = 0;
     }
     op_reset(&s->sop, s, OP_SEND);
-    size_t part = buf_live(&s->fly);
-    if (part > NET_SEND) part = NET_SEND;
-    if (!send_from(s, s->fly.p + s->fly.at, (DWORD)part, &s->sop.ov)) {
+    if (!send_from(s, s->fly.p + s->fly.at, send_part(s, buf_live(&s->fly)), &s->sop.ov)) {
         lost(n, s);
         return;
     }
@@ -1256,6 +1280,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                 lost(n, s);
                 break;
             }
+            s->sent += bytes;
             s->fly.at += bytes;
             if (s->fly.at >= s->fly.len) s->fly.at = s->fly.len = 0;
             post_send(n, s);
@@ -1269,6 +1294,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                 lost(n, s);
                 break;
             }
+            s->sent += bytes;
             s->file_at += bytes;
             s->file_left -= bytes < s->file_left ? bytes : s->file_left;
             if (!s->file_left) {
@@ -1299,6 +1325,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                 lost(n, s);
                 break;
             }
+            s->sent += bytes;
             s->fbuf_at += bytes;
             if (s->fbuf_at >= s->fbuf_len) {
                 s->fbuf_at = s->fbuf_len = 0;
@@ -1886,6 +1913,7 @@ static void flush(net* n, net_slot* s) {
         while (s->writable && buf_live(&s->out)) {
             ssize_t r = send(s->fd, s->out.p + s->out.at, buf_live(&s->out), MSG_NOSIGNAL);
             if (r > 0) {
+                s->sent += (cx_u64)r;
                 s->out.at += (size_t)r;
             } else if (r < 0 && errno == EINTR) {
                 continue;
@@ -1895,12 +1923,13 @@ static void flush(net* n, net_slot* s) {
             }
         }
         if (buf_live(&s->out) || !s->has_file) break;
-        s->out.at = s->out.len = 0;
+        buf_empty(&s->out);
         while (s->writable && s->file_left) {
             off_t at = (off_t)s->file_at;
             size_t want = s->file_left > ((cx_u64)1 << 30) ? (size_t)1 << 30 : (size_t)s->file_left;
             ssize_t r = sendfile_quiet(s->fd, s->file, &at, want);
             if (r > 0) {
+                s->sent += (cx_u64)r;
                 s->file_at += (cx_u64)r;
                 s->file_left -= (cx_u64)r;
             } else if (r < 0 && errno == EINTR) {
@@ -1916,7 +1945,7 @@ static void flush(net* n, net_slot* s) {
         file_done(s);
     }
     if (!buf_live(&s->out) && !s->has_file) {
-        s->out.at = s->out.len = 0;
+        buf_empty(&s->out);
         if (s->state == CONN_CLOSING) finish(n, s);
     }
 }
@@ -2460,7 +2489,7 @@ static void tls_begin(net_slot* s, void* cert, const cx_u8* alpn, size_t alpn_le
 static void tls_seal_clear(net_slot* s) {
     if (!buf_live(&s->clear) || !s->tls_ops->ready(s->tls)) return;
     s->tls_ops->seal(s->tls, s->clear.p + s->clear.at, buf_live(&s->clear), &s->out);
-    s->clear.at = s->clear.len = 0;
+    buf_empty(&s->clear);
 }
 
 static void close_slot(net* n, net_slot* s, cx_i64 linger_ms);
@@ -2647,7 +2676,9 @@ static cx_usize queued(const net_slot* s) {
 
 cx_usize cx_net_queued(cx_u64 h, cx_u32 id) {
     net* n = net_enter(h);
-    cx_usize left = queued(conn_of(n, id));
+    net_slot* s = conn_of(n, id);
+    /* What a connection that has closed still holds goes with its slot. */
+    cx_usize left = s && s->state != CONN_CLOSED ? queued(s) : 0;
     net_leave(n);
     return left;
 }
@@ -2668,6 +2699,49 @@ cx_bool cx_net_unread(cx_u64 h, cx_u32 id) {
     }
     net_leave(n);
     return more != 0;
+}
+
+/* How many bytes of what was sent on the connection the other end's system has: what was given to
+ * this one, but for what waits in it to be sent or to be acknowledged. A client that stops reading
+ * stops that once its buffers are full, and one that reads slowly doesn't, though this system may
+ * take nothing more for it for minutes. Negative where the system doesn't say. */
+static cx_i64 delivered(const net_slot* s) {
+#ifdef _WIN32
+    /* A local connection is given little enough at a time that what it has taken says it. */
+    if (s->pipe || s->family == AF_UNIX) return (cx_i64)s->sent;
+    /* TCP_INFO_v0, which Windows has from 10's 1703 on, and not every SDK. */
+    struct {
+        int state;
+        ULONG mss;
+        ULONG64 connected_ms;
+        BOOLEAN timestamps;
+        ULONG rtt, min_rtt, in_flight, cwnd, snd_wnd, rcv_wnd, rcv_buf;
+        ULONG64 out, in;
+        ULONG reordered, retransmitted, fast_retransmits, dup_acks, timeouts;
+        UCHAR syn_retransmits;
+    } info;
+    DWORD version = 0, got = 0;
+    if (WSAIoctl(s->s, _WSAIORW(IOC_VENDOR, 39), &version, sizeof version, &info, sizeof info, &got, NULL, NULL) != 0) return -1;
+    return info.out > info.in_flight ? (cx_i64)(info.out - info.in_flight) : 0;
+#else
+    int left = 0;
+#ifdef __APPLE__
+    socklen_t len = sizeof left;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_NWRITE, &left, &len) != 0) return -1;
+#else
+    if (ioctl(s->fd, TIOCOUTQ, &left) != 0) return -1;
+#endif
+    /* A Unix socket on Linux counts the memory it uses, which is more than the bytes in it. */
+    return left > 0 && (cx_u64)left >= s->sent ? 0 : (cx_i64)(s->sent - (cx_u64)(left > 0 ? left : 0));
+#endif
+}
+
+cx_i64 cx_net_delivered(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_i64 has = s && s->state != CONN_CONNECTING && s->state != CONN_CLOSED ? delivered(s) : -1;
+    net_leave(n);
+    return has;
 }
 
 void cx_net_send(cx_u64 h, cx_u32 id, const cx_u8* p, cx_usize len) {

@@ -164,6 +164,12 @@ static CX_COLD void out_of_memory(void) { cx_panic_text("<memory>", "out of memo
 /* Room for `n` more bytes at the end of `b`, which the caller fills and counts. */
 static cx_u8* reserve(cx_tls_buf* b, cx_usize n) {
     if (b->at && b->at == b->len) b->at = b->len = 0;
+    /* As buf_append in calx_net.c does: a queue that's never empty makes room of what has gone. */
+    if (b->at >= 65536 && b->at >= b->len - b->at) {
+        memmove(b->p, b->p + b->at, b->len - b->at);
+        b->len -= b->at;
+        b->at = 0;
+    }
     if (b->len + n > b->cap) {
         cx_usize c = b->cap ? b->cap : 256;
         while (c < b->len + n) c *= 2;

@@ -33,6 +33,7 @@ extern "C" {
     fn cx_net_send(net: u64, conn: u32, from: *const u8, n: usize)
     fn cx_net_queued(net: u64, conn: u32) -> usize
     fn cx_net_unread(net: u64, conn: u32) -> bool
+    fn cx_net_delivered(net: u64, conn: u32) -> i64
     fn cx_net_send_file(net: u64, conn: u32, file: i64, at: u64, len: u64) -> bool
     fn cx_net_close(net: u64, conn: u32, linger_ms: i64)
     fn cx_net_abort(net: u64, conn: u32)
@@ -878,6 +879,21 @@ impl Net {
     @track_caller
     pub fn unread(self, conn: Conn) -> bool {
         return unsafe { cx_net_unread(self.handle, self.id_of(conn)) }
+    }
+
+    /// How much of what was sent on the connection the other end's system has said it got, in
+    /// bytes, files' too, and with TLS as it's encrypted. While something is `queued` it grows for
+    /// a client that reads slowly and stays the same for one that has stopped, though this system
+    /// may take no more for either for minutes, so a server can tell them apart. On Windows it can
+    /// grow by a byte now and then for one that has stopped, as the system asks whether there's
+    /// room. On a local socket it grows by about 64 KiB at a time, and on Linux, which counts the
+    /// memory it takes for the bytes there, it can stay at 0 for the first of them and go down a
+    /// little later on. `none` for a connection that isn't open, and on Windows before 10's
+    /// version 1703, which doesn't say.
+    @track_caller
+    pub fn delivered(self, conn: Conn) -> u64? {
+        let has = unsafe { cx_net_delivered(self.handle, self.id_of(conn)) }
+        return if has < 0 { none } else { some(u64.wrap(has)) }
     }
 
     /// Queues `n` bytes of `file`, from byte `at`, to send on the connection after what's queued

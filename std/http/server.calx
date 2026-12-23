@@ -268,13 +268,20 @@ const BODY_CHUNKED: u8 = 2
 const BODY_CLOSE: u8 = 3
 /// What a streamed body may have queued for `can_write` to say it has room, 1 MiB, as much as
 /// `std.http`'s `Stream` keeps of a body the program hasn't read, and what's left queued when
-/// `Writable` says it has room again, 512 KiB.
+/// `Writable` says it has room again, 512 KiB. A connection's next request waits for its answers
+/// to go by the same two.
 const BODY_FULL: usize = 1048576
 const BODY_ROOM: usize = 524288
-/// How long a poll waits at most while a streamed body waits for room, from 1 ms just after
-/// `can_write` said it had none to 20 ms once it has waited 160 ms, as a client that stops
-/// reading, as a video player does once it has enough, may for minutes.
+/// How long a poll waits at most while a streamed body or a request waits for room, from 1 ms
+/// just after it began to 20 ms once it has waited 160 ms, as a client that stops reading, as a
+/// video player does once it has enough, may for all of `send_timeout_ms`.
 const BODY_WAIT_MS: u64 = 20
+/// The longest between two looks at what clients have taken of their answers, 15 s, or a quarter
+/// of `send_timeout_ms` if that's less.
+const SENDS_MS: u64 = 15000
+/// The least a client that reads takes between two looks, in bytes. The system asks one that has
+/// stopped whether it has room by sending it a byte now and then, and Windows counts those.
+const TAKES: u64 = 64
 /// How long `close_socket` waits for the client's close before it closes the connection, 5 s.
 const CLOSE_WAIT_MS: u64 = 5000
 /// What RFC 6455 adds to a handshake's key before it's hashed for the answer.
@@ -309,6 +316,20 @@ const SMALL: usize = 65536
 /// requests that were coming.
 const AWAY_MS: u64 = 1000
 
+// How far a client has come with what it's sent: how much of it had reached the client when it last
+// took some, and when a look found that, on `read_clock`, or `u64.MAX` while nothing is queued for it.
+struct Taking {
+    has: u64
+    since: u64
+}
+
+// A connection the server has closed and let go, whose client has the rest of what it was sent to
+// take.
+struct Leaving {
+    conn: Conn
+    taking: Taking
+}
+
 // A connection and what's come on it that isn't a request yet, or a WebSocket's frames.
 struct Client {
     conn: Conn
@@ -338,6 +359,9 @@ struct Client {
     // A request was handed out and has no response yet, or the connection is closing, or it's
     // a WebSocket or an event stream now.
     busy: bool
+    // Its next request waits, since `waited_at`, for its answers to go.
+    paused: bool
+    taking: Taking
 
     kind: u8
     // A WebSocket's message coming in frames: its opcode, or 0 when none is, and its bytes.
@@ -356,7 +380,7 @@ struct Client {
     ping_n: u32
     // A streamed body: its number, which counts the server's, how it ends, what its
     // `Content-Length` has left, and whether the connection stays open after it. Whether
-    // `can_write` said it had no room, at `waited_at` on the keepalive's clock, so it waits for
+    // `can_write` said it had no room, at `waited_at` on the server's clock, so it waits for
     // its `Writable`, and whether a `Writable` for it waits for `next_event` already, so a
     // program that only calls `next` doesn't pile them up.
     body_n: u64
@@ -410,6 +434,12 @@ pub struct Server {
     /// How long a request's body may take to come, in milliseconds: 10 minutes to start with, and
     /// 0 for no limit. One that takes longer gets `408 Request Timeout`.
     pub body_timeout_ms: u64
+    /// How long a client may take nothing of what it's being sent, in milliseconds, before its
+    /// connection is closed, an answer, a file, a stream or a WebSocket's messages: 60 s to start
+    /// with, as nginx's `send_timeout`, and 0 for no limit. One that takes about 1,000 bytes a
+    /// second all along isn't closed in 60 s. One that read fast before has a larger buffer, and
+    /// may have to take more, as its system says that there's room only once a part of it is free.
+    pub send_timeout_ms: u64
     /// Whether `next_event` gives a request that has a body as `Headers` first, before the body
     /// is read. `next` and `serve` don't, whatever it says. It's off to start with.
     pub headers_first: bool
@@ -451,10 +481,17 @@ pub struct Server {
     local: bool
     // It serves HTTPS, from `listen_https`.
     secure: bool
-    // The connections whose streamed body waits for room, and how many streamed bodies it has
+    // The connections whose streamed body or next request waits for room, when to look at them
+    // next, on the server's clock, `u64.MAX` for not at all, and how many streamed bodies it has
     // started.
     filling: List<u32>
+    fill_due: u64
     bodies: u64
+    // The connections let go that are still being sent something, by their numbers, when it last
+    // looked at what each client has taken, and when the next of them has taken nothing for too long.
+    leaving: Map<u32, Leaving>
+    looked_at: u64
+    send_due: u64
     // The bytes that count towards `max_buffered`, and the longest body coming in that may be
     // longer than that and than `max_body`, by its `read_body`, or 0 for none. When the next
     // request coming in is too late, on `read_clock`, `u64.MAX` for none, how long the program
@@ -468,9 +505,28 @@ pub struct Server {
     idles: u64
 }
 
+// When the client on `c` last took some of what's queued for it, by what has reached it since then,
+// on the clock that says `now`, or `u64.MAX` if nothing is queued. A system that doesn't say what
+// has reached it counts as one that takes it.
+fn watch(net: Net, c: Conn, now: u64, t: mut Taking) -> u64 {
+    if net.queued(c) == 0 {
+        t.since = u64.MAX
+        return u64.MAX
+    }
+    let has = net.delivered(c) else {
+        t.since = now
+        return now
+    }
+    if t.since == u64.MAX or has >= t.has + TAKES {
+        t.has = has
+        t.since = now
+    }
+    return t.since
+}
+
 // A server on `net`, which listens already.
 fn on(net: Net, port: u16, host: String, local: bool, secure: bool) -> Server {
-    return Server { port: port, host: host.copy(), max_body: 67108864, max_buffered: 536870912, max_connections: 0, head_timeout_ms: 30000, body_timeout_ms: 600000, headers_first: false, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), bodies: 0, held: 0, widest: 0, read_due: u64.MAX, away: 0, polled_at: 0, idles: 0 }
+    return Server { port: port, host: host.copy(), max_body: 67108864, max_buffered: 536870912, max_connections: 0, head_timeout_ms: 30000, body_timeout_ms: 600000, send_timeout_ms: 60000, headers_first: false, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), fill_due: u64.MAX, bodies: 0, leaving: Map<u32, Leaving>(), looked_at: 0, send_due: u64.MAX, held: 0, widest: 0, read_due: u64.MAX, away: 0, polled_at: 0, idles: 0 }
 }
 
 // A file `serve` is sending in parts after its response's head: where the next part starts, how
@@ -687,7 +743,9 @@ impl Server {
                 }
             }
             self.pump()
-            if self.clients.is_empty() {
+            // Those let go still have their time to take the rest, as before.
+            self.let_go()
+            if self.clients.is_empty() and (self.leaving.is_empty() or self.send_timeout_ms == 0) {
                 break
             }
             let left = self.wait_left(start, timeout_ms)
@@ -861,22 +919,30 @@ impl Server {
         // a program's own loop sends them as `serve` does, polling again soon while they last.
         self.pump()
         var soon: i64 = if not self.streams.is_empty() and (wait < 0 or wait > 1) { 1 } else { wait }
-        // A streamed body waiting for room is looked at again soon, as nothing says when the
-        // system has taken what was queued.
-        if not self.filling.is_empty() {
-            let cap = self.fill_cap()
-            if soon < 0 or soon > cap {
-                soon = cap
-            }
-        }
         // Time the program spent elsewhere, reading nothing, isn't the clients' doing.
         let began = self.clock()
+        // A streamed body or a request waiting for room is looked at again soon, as nothing says
+        // when the system has taken what was queued.
+        if not self.filling.is_empty() {
+            let until = if self.fill_due > began { i64.wrap((self.fill_due - began).min(BODY_WAIT_MS)) } else { 0 }
+            if soon < 0 or soon > until {
+                soon = until
+            }
+        }
         if began - self.polled_at > AWAY_MS {
             self.away += began - self.polled_at
         }
         if self.read_due != u64.MAX {
             let now = began - self.away
             let until = if self.read_due > now { i64.wrap((self.read_due - now).min(1000000000)) } else { 0 }
+            if soon < 0 or soon > until {
+                soon = until
+            }
+        }
+        if self.send_timeout_ms > 0 and not (self.clients.is_empty() and self.leaving.is_empty()) {
+            let now = began - self.away
+            let next = self.next_look()
+            let until = if next > now { i64.wrap((next - now).min(1000000000)) } else { 0 }
             if soon < 0 or soon > until {
                 soon = until
             }
@@ -901,9 +967,11 @@ impl Server {
         for i in 0..self.events.len() {
             match self.events[i] {
                 Accepted(c) => {
+                    // One let go before may have had its number, and what that took isn't its own.
+                    _ = self.leaving.remove(c.id())
                     if self.make_room(came) {
                         self.idles += 1
-                        self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), stage: AT_LINE, coming: none, at: 0, looked: 0, head: 0, headers: 0, length: 0, limit: 0, chunked: false, expect: false, due: u64.MAX, counted: 0, deaf: false, idle_at: self.idles, busy: false, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0, body_n: 0, body_mode: 0, body_left: 0, body_keep: false, waiting: false, waited_at: 0, told: false })
+                        self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), stage: AT_LINE, coming: none, at: 0, looked: 0, head: 0, headers: 0, length: 0, limit: 0, chunked: false, expect: false, due: u64.MAX, counted: 0, deaf: false, idle_at: self.idles, busy: false, paused: false, taking: Taking { has: 0, since: u64.MAX }, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0, body_n: 0, body_mode: 0, body_left: 0, body_keep: false, waiting: false, waited_at: 0, told: false })
                     } else {
                         self.net.abort(c)
                     }
@@ -940,24 +1008,46 @@ impl Server {
             self.end_client(id, 1006, String())
         }
         self.expire_reads()
+        self.expire_sends()
         self.check_filling()
         self.keep_alive(sockets)
     }
 
-    // The connection `id` gone from the server, with what it held no longer counted.
+    // The connection `id` gone from the server, with what it held no longer counted. If its client
+    // still has some of what it was sent to take, how that goes is watched on.
     fn forget(mut self, id: u32) -> Client? {
         let gone = self.clients.remove(id) else return none
         self.held -= gone.counted
         self.narrow(gone.limit)
+        if self.net.queued(gone.conn) > 0 {
+            self.leaving.insert(id, Leaving { conn: gone.conn, taking: gone.taking })
+        }
         return some(gone)
+    }
+
+    // The connections let go that have nothing left to be sent forgotten.
+    fn let_go(mut self) {
+        var done = List<u32>()
+        for (id, gone) in self.leaving {
+            if self.net.queued(gone.conn) == 0 {
+                done.push(id)
+            }
+        }
+        for id in done {
+            _ = self.leaving.remove(id)
+        }
     }
 
     // Whether there's room for another connection, once the one that has waited longest for its
     // next request has made way for it if there wasn't. One that's still being sent an answer
-    // doesn't: it would stay open for as long as its client takes to read that, uncounted. Nor
-    // does one of `came`, whose next request has begun to come.
+    // doesn't, as it would stay open for as long as its client takes to read that. Nor does one of
+    // `came`, whose next request has begun to come. Those let go count while they're sent the rest.
     fn make_room(mut self, came: Set<u32>) -> bool {
-        if self.max_connections == 0 or self.clients.len() < self.max_connections {
+        if self.max_connections == 0 or self.clients.len() + self.leaving.len() < self.max_connections {
+            return true
+        }
+        self.let_go()
+        if self.clients.len() + self.leaving.len() < self.max_connections {
             return true
         }
         var longest = u64.MAX
@@ -993,7 +1083,7 @@ impl Server {
                 _ = self.net.read(c, mut junk)
                 return
             }
-            waits = client.busy
+            waits = client.busy or client.paused
             if client.stage == AT_BODY {
                 // A body goes straight where it's kept, but for what's behind it.
                 if let req = mut client.coming {
@@ -1009,10 +1099,22 @@ impl Server {
             }
         }
         // A request sent behind one that's being answered waits for that to end.
-        if not waits {
+        if not waits and not self.holds(id) {
             self.advance(id)
         }
         self.recount(id)
+    }
+
+    // Whether the next request on the connection `id` waits, as its client has more than
+    // `BODY_FULL` of its answers to take still. `check_filling` goes on with it once most of that
+    // has gone, so a client that sends requests and reads nothing is answered only so far.
+    fn holds(mut self, id: u32) -> bool {
+        if not self.clients.contains(id) or self.clients[id].stage != AT_LINE or self.net.queued(self.clients[id].conn) <= BODY_FULL {
+            return false
+        }
+        self.clients[id].paused = true
+        self.wait_for_room(id)
+        return true
     }
 
     // The request the connection `id` is sending read as far as its bytes go, and given to `ready`
@@ -1137,7 +1239,7 @@ impl Server {
                     has += head + req.body.len()
                 }
                 // A line of them that hasn't come whole is one of its headers too.
-                if client.stage <= AT_HEADERS and not client.busy {
+                if client.stage <= AT_HEADERS and not client.busy and not client.paused {
                     head += behind
                 }
             }
@@ -1151,7 +1253,7 @@ impl Server {
                 // Small ones have an eighth more to themselves.
                 full = has > SMALL or (has > 0 and over - room > room / 8)
             }
-            if client.busy or client.stage == AT_END {
+            if client.busy or client.paused or client.stage == AT_END {
                 let most = self.max_body.max(client.limit)
                 cut = (full and behind > 0 and not asked) or (behind > HEAD_MAX and behind - HEAD_MAX > most)
                 full = full and asked
@@ -1225,28 +1327,102 @@ impl Server {
         }
     }
 
-    // How long a poll may wait while streamed bodies wait for room: 1 ms for one that has just
-    // begun to wait, and longer the longer the longest has, to `BODY_WAIT_MS`.
-    fn fill_cap(self) -> i64 {
-        let now = self.clock()
-        var cap = BODY_WAIT_MS
-        for id in self.filling {
-            if self.clients.contains(id) {
-                let waited = if now > self.clients[id].waited_at { now - self.clients[id].waited_at } else { 0 }
-                cap = cap.min((waited / 8).max(1))
-            }
-        }
-        return i64.wrap(cap)
+    // When to look at what clients have taken of their answers next, on `read_clock`.
+    fn next_look(self) -> u64 {
+        return self.send_due.min(later(self.looked_at, (self.send_timeout_ms / 4).min(SENDS_MS).max(1)))
     }
 
-    // Each streamed body that waits for room and has it now told to `next_event`, as `Writable`.
-    // One whose connection closed, or whose body ended, is let be.
+    // Each connection whose client has taken nothing of what's queued for it for `send_timeout_ms`
+    // closed, with what was queued dropped. It looks at them only every so often, so that comes up
+    // to a quarter of that late.
+    fn expire_sends(mut self) {
+        let timeout = self.send_timeout_ms
+        if timeout == 0 {
+            // With `max_connections` they count still, and `make_room` lets go of those that are done.
+            if self.max_connections == 0 {
+                self.leaving.clear()
+            }
+            return
+        }
+        let now = self.read_clock()
+        if now < self.next_look() {
+            return
+        }
+        self.looked_at = now
+        var due = u64.MAX
+        var ids = List<u32>()
+        for (id, client) in self.clients {
+            if client.taking.since != u64.MAX or self.net.queued(client.conn) > 0 {
+                ids.push(id)
+            }
+        }
+        var late = List<u32>()
+        for id in ids {
+            let c = self.clients[id].conn
+            let since = watch(self.net, c, now, mut self.clients[id].taking)
+            if since == u64.MAX {
+                continue
+            }
+            if now >= later(since, timeout) {
+                late.push(id)
+            } else {
+                due = due.min(later(since, timeout))
+            }
+        }
+        for id in late {
+            self.net.abort(self.clients[id].conn)
+            self.end_client(id, 1006, String())
+        }
+        ids.clear()
+        for (id, _) in self.leaving {
+            ids.push(id)
+        }
+        for id in ids {
+            let c = self.leaving[id].conn
+            let since = watch(self.net, c, now, mut self.leaving[id].taking)
+            if since != u64.MAX and now < later(since, timeout) {
+                due = due.min(later(since, timeout))
+                continue
+            }
+            if since != u64.MAX {
+                self.net.abort(c)
+            }
+            _ = self.leaving.remove(id)
+        }
+        self.send_due = due
+    }
+
+    // The connection `id` looked at till it has room for its streamed body or next request: 1 ms
+    // from now, and less often the longer it has waited, to every `BODY_WAIT_MS`.
+    fn wait_for_room(mut self, id: u32) {
+        let now = self.clock()
+        self.clients[id].waited_at = now
+        self.filling.push(id)
+        self.fill_due = self.fill_due.min(now + 1)
+    }
+
+    // Each streamed body that waits for room and has it now told to `next_event`, as `Writable`,
+    // and each request that does gone on with. One whose connection closed, or whose body ended,
+    // is let be. It looks at them only when the time it worked out comes, so clients that stop
+    // reading don't add to every poll.
     fn check_filling(mut self) {
+        let now = self.clock()
+        if self.filling.is_empty() or now < self.fill_due {
+            return
+        }
+        self.fill_due = u64.MAX
+        var free = List<u32>()
         var i: usize = 0
         while i < self.filling.len() {
             let id = self.filling[i]
             var keep = false
-            if self.clients.contains(id) and self.clients[id].kind == KIND_BODY and self.clients[id].waiting {
+            if self.clients.contains(id) and self.clients[id].paused {
+                if self.net.queued(self.clients[id].conn) <= BODY_ROOM {
+                    free.push(id)
+                } else {
+                    keep = true
+                }
+            } else if self.clients.contains(id) and self.clients[id].kind == KIND_BODY and self.clients[id].waiting {
                 let c = self.clients[id].conn
                 if self.net.queued(c) <= BODY_ROOM {
                     self.clients[id].waiting = false
@@ -1260,9 +1436,15 @@ impl Server {
             }
             if keep {
                 i += 1
+                let waited = now - self.clients[id].waited_at.min(now)
+                self.fill_due = self.fill_due.min(now + (waited / 8).max(1).min(BODY_WAIT_MS))
             } else {
                 _ = self.filling.swap_remove(i)
             }
+        }
+        for id in free {
+            self.clients[id].paused = false
+            self.go_on(id)
         }
     }
 
@@ -1355,7 +1537,9 @@ impl Server {
         self.clients[id].busy = false
         self.clients[id].idle_at = self.idles
         if not self.clients[id].buf.is_empty() {
-            self.advance(id)
+            if not self.holds(id) {
+                self.advance(id)
+            }
             self.recount(id)
         }
     }
@@ -1952,8 +2136,7 @@ impl Server {
         let id = s.id()
         if not self.clients[id].waiting {
             self.clients[id].waiting = true
-            self.clients[id].waited_at = self.clock()
-            self.filling.push(id)
+            self.wait_for_room(id)
         }
         return false
     }
@@ -2096,7 +2279,7 @@ impl Server {
     // The head of `res`, the response to `req`, sent, then `size` bytes of the file `f` from `at`:
     // by the system from the file, or in parts if it can't open the file again. The system's way,
     // the runtime queues the file, and what's written after it, behind what the connection is
-    // sending already, so the connection's next request can be answered at once.
+    // sending already, so the connection's next request can be answered before it has all gone.
     fn start_stream(mut self, req: Request, res: Response, f: own File, at: u64, size: u64) {
         let id = req.conn.id()
         if not self.answerable(id) {
