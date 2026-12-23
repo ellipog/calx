@@ -32,6 +32,7 @@ extern "C" {
     fn cx_net_read(net: u64, conn: u32, to: *u8, n: usize) -> usize
     fn cx_net_send(net: u64, conn: u32, from: *const u8, n: usize)
     fn cx_net_queued(net: u64, conn: u32) -> usize
+    fn cx_net_unread(net: u64, conn: u32) -> bool
     fn cx_net_send_file(net: u64, conn: u32, file: i64, at: u64, len: u64) -> bool
     fn cx_net_close(net: u64, conn: u32, linger_ms: i64)
     fn cx_net_abort(net: u64, conn: u32)
@@ -808,7 +809,10 @@ impl Net {
     /// Waits up to `timeout_ms` milliseconds for something to happen, or forever if it's
     /// negative, and puts what happened in `events`, replacing what was there. It returns as soon
     /// as there's an event, so `events` is empty only once the time is up. A connection gets at
-    /// most one `Received` per poll, however many times bytes arrived.
+    /// most one `Received` per poll, however many times bytes arrived, and one that sends a lot is
+    /// read about 256 KiB at a time, so it doesn't keep the others waiting, and all of them together
+    /// about 16 MiB, or up to twice that where many send at once: the rest comes with the next poll,
+    /// which waits for nothing.
     pub fn poll(self, timeout_ms: i64, events: mut List<Event>) {
         events.clear()
         unsafe {
@@ -828,8 +832,9 @@ impl Net {
         }
     }
 
-    /// Takes in what the system has now without waiting, bytes into each connection's buffer for
-    /// `read`, and holds the events for the next `poll`, which then waits for nothing.
+    /// Takes in what the system has now without waiting, as much of it as a poll does, bytes into
+    /// each connection's buffer for `read`, and holds the events for the next `poll`, which then
+    /// waits for nothing.
     pub fn pump(self) {
         unsafe { cx_net_pump(self.handle) }
     }
@@ -865,6 +870,14 @@ impl Net {
     @track_caller
     pub fn queued(self, conn: Conn) -> usize {
         return unsafe { cx_net_queued(self.handle, self.id_of(conn)) }
+    }
+
+    /// Whether bytes have come on the connection that no poll has taken from the system yet. A
+    /// poll takes only so many at a time, so a server that has been busy asks before it says that
+    /// a client hasn't answered. `false` for a connection that isn't open.
+    @track_caller
+    pub fn unread(self, conn: Conn) -> bool {
+        return unsafe { cx_net_unread(self.handle, self.id_of(conn)) }
     }
 
     /// Queues `n` bytes of `file`, from byte `at`, to send on the connection after what's queued

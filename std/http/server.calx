@@ -48,6 +48,8 @@ pub struct Request {
     conn: Conn
     keep: bool
     line: String
+    // Its body has been read, or it has none: `false` for one `next_event` gave as `Headers`.
+    whole: bool
 }
 
 impl Request {
@@ -64,6 +66,22 @@ impl Request {
     /// The body as text, or `none` if it isn't UTF-8.
     pub fn text(self) -> String? {
         return String.from_utf8(self.body.copy())
+    }
+
+    /// How many bytes its body has, as its `Content-Length` says, before the body is read too, or
+    /// `none` for one in chunks, which doesn't say, and for one with no `Content-Length`. One too
+    /// long for a `u64` is `u64.MAX`.
+    pub fn content_length(self) -> u64? {
+        var length: u64? = none
+        for h in self.headers {
+            if same_name(h.name, "transfer-encoding") and has_token(h.value, "chunked") {
+                return none
+            }
+            if same_name(h.name, "content-length") {
+                length = length_of(h.value)
+            }
+        }
+        return length
     }
 }
 
@@ -183,6 +201,10 @@ impl BodyStream {
 pub enum ServerEvent {
     /// A request, as `next` gives it.
     Request(Request)
+    /// A request whose body hasn't been read, which comes before its `Request` when
+    /// `headers_first` is on, so the program can look at who sent it and how long it says it is.
+    /// `read_body` reads the body, and any other answer closes the connection after it.
+    Headers(Request)
     /// A whole message from a WebSocket, its frames joined: text, which the server has checked
     /// is UTF-8, or bytes.
     Message(ServerSocket, Message)
@@ -258,15 +280,65 @@ const CLOSE_WAIT_MS: u64 = 5000
 /// What RFC 6455 adds to a handshake's key before it's hashed for the answer.
 const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+// How far the request a connection is sending has come: its first line, its headers, waiting for
+// the program to say whether its body is read, a body by `Content-Length`, a chunk's size, its
+// bytes and its line's end, the lines after the last chunk, or all of it.
+const AT_LINE: u8 = 0
+const AT_HEADERS: u8 = 1
+const AT_ASKED: u8 = 2
+const AT_BODY: u8 = 3
+const AT_SIZE: u8 = 4
+const AT_CHUNK: u8 = 5
+const AT_CHUNK_END: u8 = 6
+const AT_TRAILERS: u8 = 7
+const AT_END: u8 = 8
+// What `read_on` found: it needs more bytes, the headers are in and a body comes after them, the
+// request is whole, or it's wrong.
+const READ_MORE: u8 = 0
+const READ_HEAD: u8 = 1
+const READ_WHOLE: u8 = 2
+const READ_WRONG: u8 = 3
+/// The longest line in a request, 64 KiB, as Python's `http.server` takes, and the most its first
+/// line and headers may be together, 1 MiB, as Go's `net/http` takes.
+const LINE_MAX: usize = 65536
+const HEAD_MAX: usize = 1048576
+/// A request this long or shorter, 64 KiB, is taken though larger ones have reached
+/// `max_buffered`, until those like it hold an eighth more, so small ones still get their answers.
+const SMALL: usize = 65536
+/// How long the server has to have been left alone, 1 s, for that time not to count against the
+/// requests that were coming.
+const AWAY_MS: u64 = 1000
+
 // A connection and what's come on it that isn't a request yet, or a WebSocket's frames.
 struct Client {
     conn: Conn
     buf: List<u8>
+    // The request coming in: how far it has come, what's read of it, where its next line starts
+    // in `buf`, how far that line's end has been looked for, and how long its head is so far.
+    stage: u8
+    coming: Request?
+    at: usize
+    looked: usize
+    head: usize
+    headers: u32
+    // Its body: the bytes its `Content-Length` says, or what's left of its chunk, and the most
+    // it may be. Whether it comes in chunks, and whether the client waits for `100 Continue`.
+    length: u64
+    limit: usize
+    chunked: bool
+    expect: bool
+    // When it's too late for the rest of it, on `read_clock`, or `u64.MAX`. How many bytes of
+    // it, and of what came behind it, `held` counts.
+    due: u64
+    counted: usize
+    // What it sends is dropped, as it's closed after its answer.
+    deaf: bool
+    // When it last had nothing to do, in the server's count of such times.
+    idle_at: u64
     // A request was handed out and has no response yet, or the connection is closing, or it's
     // a WebSocket or an event stream now.
     busy: bool
-    // `100 Continue` went out for the request coming in.
-    continued: bool
+
     kind: u8
     // A WebSocket's message coming in frames: its opcode, or 0 when none is, and its bytes.
     op: u8
@@ -322,6 +394,25 @@ pub struct Server {
     /// The longest body it takes, in bytes. A longer one gets `413 Content Too Large`. 64 MB to
     /// start with.
     pub max_body: usize
+    /// The most it holds of requests that haven't come whole, over all connections, in bytes, or
+    /// the longest body that may come if that's more, and an eighth more for requests of up to
+    /// 64 KB. One that takes it past that gets `503 Service Unavailable`, with `Retry-After`.
+    /// 512 MB to start with.
+    pub max_buffered: usize
+    /// The most connections it keeps open, or 0 for no limit, as to start with. Past it, a new
+    /// one takes the place of the one that has waited longest for its next request, its last
+    /// answer read, or is closed at once if none is waiting.
+    pub max_connections: usize
+    /// How long a request's first line and headers may take to come, in milliseconds, from their
+    /// first byte: 30 s to start with, and 0 for no limit. One that takes longer gets
+    /// `408 Request Timeout`.
+    pub head_timeout_ms: u64
+    /// How long a request's body may take to come, in milliseconds: 10 minutes to start with, and
+    /// 0 for no limit. One that takes longer gets `408 Request Timeout`.
+    pub body_timeout_ms: u64
+    /// Whether `next_event` gives a request that has a body as `Headers` first, before the body
+    /// is read. `next` and `serve` don't, whatever it says. It's off to start with.
+    pub headers_first: bool
     /// Whether `serve` says where it's serving and logs each request to standard error, as
     /// Python does. It does to start with.
     pub log: bool
@@ -364,11 +455,22 @@ pub struct Server {
     // started.
     filling: List<u32>
     bodies: u64
+    // The bytes that count towards `max_buffered`, and the longest body coming in that may be
+    // longer than that and than `max_body`, by its `read_body`, or 0 for none. When the next
+    // request coming in is too late, on `read_clock`, `u64.MAX` for none, how long the program
+    // left the server alone, which that clock leaves out, and when the last poll ended.
+    held: usize
+    widest: usize
+    read_due: u64
+    away: u64
+    polled_at: u64
+    // How many times a connection has begun to wait for its next request.
+    idles: u64
 }
 
 // A server on `net`, which listens already.
 fn on(net: Net, port: u16, host: String, local: bool, secure: bool) -> Server {
-    return Server { port: port, host: host.copy(), max_body: 67108864, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), bodies: 0 }
+    return Server { port: port, host: host.copy(), max_body: 67108864, max_buffered: 536870912, max_connections: 0, head_timeout_ms: 30000, body_timeout_ms: 600000, headers_first: false, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), bodies: 0, held: 0, widest: 0, read_due: u64.MAX, away: 0, polled_at: 0, idles: 0 }
 }
 
 // A file `serve` is sending in parts after its response's head: where the next part starts, how
@@ -508,8 +610,8 @@ impl Server {
                 }
                 return some(h)
             }
-            if let r = self.take_ready() {
-                return some(ServerEvent.Request(r))
+            if let r = self.take_ready(true) {
+                return some(if r.whole { ServerEvent.Request(r) } else { ServerEvent.Headers(r) })
             }
             if self.woken {
                 self.woken = false
@@ -662,9 +764,11 @@ impl Server {
 
     // Each open WebSocket pinged when its time has come, and closed with 1011 if its last ping
     // has waited `ping_timeout_ms` for its pong. It runs after a poll has read what came, so a
-    // pong that came while the program was busy counts. It looks at the sockets only when the
-    // time it worked out comes, or the interval or the timeout has changed since.
-    fn keep_alive(mut self) {
+    // pong that came while the program was busy counts. One of `heard`, which the poll brought
+    // something from, may have its pong behind that still, and one the poll didn't get to has it
+    // unread, so they're looked at again after the next. It looks at the sockets only when the time
+    // it worked out comes, or the interval or the timeout has changed since.
+    fn keep_alive(mut self, heard: List<u32>) {
         let interval = self.ping_interval_ms
         let timeout = self.ping_timeout_ms
         let now = self.clock()
@@ -689,7 +793,7 @@ impl Server {
             let waiting = self.clients[id].awaiting and timeout > 0
             if waiting {
                 let end = later(self.clients[id].pinged_at, timeout)
-                if now >= end {
+                if now >= end and not heard.contains(id) and not self.net.unread(self.clients[id].conn) {
                     late.push(id)
                     continue
                 }
@@ -725,12 +829,27 @@ impl Server {
         self.ping_due = due
     }
 
-    // The next request a connection has ready, if one has.
-    fn take_ready(mut self) -> Request? {
+    // The next request a connection has ready, if one has: a whole one, or with `ask` one whose
+    // body the program decides about. Without `ask`, that body is read as any other.
+    fn take_ready(mut self, ask: bool = false) -> Request? {
         while let id = self.ready.pop_first() {
-            if let r = self.take(id) {
-                return some(r)
+            if not self.clients.contains(id) or self.clients[id].busy {
+                continue
             }
+            if self.clients[id].stage == AT_END {
+                if let r = self.take(id) {
+                    return some(r)
+                }
+                continue
+            }
+            if self.clients[id].stage != AT_ASKED {
+                continue
+            }
+            if ask {
+                return self.ask(id)
+            }
+            let limit = self.max_body
+            self.begin_body(id, limit)
         }
         return none
     }
@@ -750,32 +869,55 @@ impl Server {
                 soon = cap
             }
         }
+        // Time the program spent elsewhere, reading nothing, isn't the clients' doing.
+        let began = self.clock()
+        if began - self.polled_at > AWAY_MS {
+            self.away += began - self.polled_at
+        }
+        if self.read_due != u64.MAX {
+            let now = began - self.away
+            let until = if self.read_due > now { i64.wrap((self.read_due - now).min(1000000000)) } else { 0 }
+            if soon < 0 or soon > until {
+                soon = until
+            }
+        }
         self.net.poll(soon, mut self.events)
+        self.polled_at = self.clock()
         // WebSockets with bytes to read as frames, and sockets and streams that ended, which are
         // seen to after the events, since their frames come before their end.
         var sockets = List<u32>()
         var ended = List<u32>()
-        for e in self.events {
-            match e {
+        // The connections it brought something from, which aren't waiting for that any more when a
+        // new one needs a place.
+        var came = Set<u32>()
+        if self.max_connections > 0 {
+            for e in self.events {
+                if let Received(c) = e {
+                    came.insert(c.id())
+                }
+            }
+        }
+        // By its index, as what an event leads to changes the server.
+        for i in 0..self.events.len() {
+            match self.events[i] {
                 Accepted(c) => {
-                    self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), busy: false, continued: false, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0, body_n: 0, body_mode: 0, body_left: 0, body_keep: false, waiting: false, waited_at: 0, told: false })
+                    if self.make_room(came) {
+                        self.idles += 1
+                        self.clients.insert(c.id(), Client { conn: c, buf: List<u8>(), stage: AT_LINE, coming: none, at: 0, looked: 0, head: 0, headers: 0, length: 0, limit: 0, chunked: false, expect: false, due: u64.MAX, counted: 0, deaf: false, idle_at: self.idles, busy: false, kind: KIND_HTTP, op: 0, message: List<u8>(), protocol: String(), closing: false, closed_at: unsafe { Instant.now() }, pinged_at: 0, awaiting: false, ping_n: 0, body_n: 0, body_mode: 0, body_left: 0, body_keep: false, waiting: false, waited_at: 0, told: false })
+                    } else {
+                        self.net.abort(c)
+                    }
                 }
                 Received(c) => {
                     let id = c.id()
-                    if let client = mut self.clients.find(id) {
-                        _ = self.net.read(c, mut client.buf)
-                        // A request sent behind one whose body is streaming waits for it to end.
-                        if client.kind == KIND_HTTP or client.kind == KIND_BODY {
-                            self.ready.push_last(id)
-                        } else if client.kind == KIND_SOCKET {
-                            sockets.push(id)
-                        } else {
-                            // A browser sends nothing on an event stream.
-                            client.buf.clear()
-                        }
-                    } else {
+                    if not self.clients.contains(id) {
                         var junk = List<u8>()
                         _ = self.net.read(c, mut junk)
+                    } else if self.clients[id].kind == KIND_SOCKET {
+                        _ = self.net.read(c, mut self.clients[id].buf)
+                        sockets.push(id)
+                    } else {
+                        self.receive(id)
                     }
                 }
                 Closed(c) => {
@@ -783,7 +925,7 @@ impl Server {
                     if self.clients.contains(id) and self.clients[id].kind != KIND_HTTP {
                         ended.push(id)
                     } else {
-                        _ = self.clients.remove(id)
+                        _ = self.forget(id)
                     }
                 }
                 Connected(_) => {}
@@ -797,8 +939,290 @@ impl Server {
         for id in ended {
             self.end_client(id, 1006, String())
         }
+        self.expire_reads()
         self.check_filling()
-        self.keep_alive()
+        self.keep_alive(sockets)
+    }
+
+    // The connection `id` gone from the server, with what it held no longer counted.
+    fn forget(mut self, id: u32) -> Client? {
+        let gone = self.clients.remove(id) else return none
+        self.held -= gone.counted
+        self.narrow(gone.limit)
+        return some(gone)
+    }
+
+    // Whether there's room for another connection, once the one that has waited longest for its
+    // next request has made way for it if there wasn't. One that's still being sent an answer
+    // doesn't: it would stay open for as long as its client takes to read that, uncounted. Nor
+    // does one of `came`, whose next request has begun to come.
+    fn make_room(mut self, came: Set<u32>) -> bool {
+        if self.max_connections == 0 or self.clients.len() < self.max_connections {
+            return true
+        }
+        var longest = u64.MAX
+        var idle: u32? = none
+        for (id, client) in self.clients {
+            if client.kind == KIND_HTTP and not client.busy and client.stage == AT_LINE and client.buf.is_empty() and
+                not came.contains(id) and client.idle_at < longest and self.net.queued(client.conn) == 0 {
+                longest = client.idle_at
+                idle = some(id)
+            }
+        }
+        let id = idle else return false
+        self.net.close(self.clients[id].conn, 0)
+        _ = self.forget(id)
+        return true
+    }
+
+    // The clock requests are timed on as they come in: the server's, less the time the program
+    // was elsewhere.
+    fn read_clock(self) -> u64 {
+        return self.clock() - self.away
+    }
+
+    // What came on the connection `id`, which isn't a WebSocket, read, and the request it's
+    // sending as far as that goes.
+    fn receive(mut self, id: u32) {
+        var waits = false
+        if let client = mut self.clients.find(id) {
+            let c = client.conn
+            if client.deaf or client.kind == KIND_STREAM {
+                // A browser sends nothing on an event stream. What comes isn't kept, nor counted.
+                var junk = List<u8>()
+                _ = self.net.read(c, mut junk)
+                return
+            }
+            waits = client.busy
+            if client.stage == AT_BODY {
+                // A body goes straight where it's kept, but for what's behind it.
+                if let req = mut client.coming {
+                    _ = self.net.read(c, mut req.body)
+                    if u64(req.body.len()) > client.length {
+                        let end = usize.wrap(client.length)
+                        client.buf.extend(req.body[end..])
+                        req.body.truncate(end)
+                    }
+                }
+            } else {
+                _ = self.net.read(c, mut client.buf)
+            }
+        }
+        // A request sent behind one that's being answered waits for that to end.
+        if not waits {
+            self.advance(id)
+        }
+        self.recount(id)
+    }
+
+    // The request the connection `id` is sending read as far as its bytes go, and given to `ready`
+    // once it's whole or the program is to say whether its body is read. One that's wrong gets its
+    // error, and the connection is closed.
+    fn advance(mut self, id: u32) {
+        var p = Parse { status: 0, message: String() }
+        var got = READ_MORE
+        var starts = false
+        if let client = mut self.clients.find(id) {
+            starts = client.stage <= AT_HEADERS and client.due == u64.MAX
+            got = read_on(mut client, mut p)
+        }
+        if got == READ_WRONG {
+            self.turn_away(id, p.status, p.message)
+        } else if got == READ_WHOLE {
+            self.clients[id].due = u64.MAX
+            self.ready.push_last(id)
+        } else if got == READ_HEAD {
+            self.clients[id].due = u64.MAX
+            if self.headers_first {
+                self.clients[id].stage = AT_ASKED
+                self.ready.push_last(id)
+            } else {
+                let limit = self.max_body
+                self.begin_body(id, limit)
+            }
+        } else if starts and (self.clients[id].stage == AT_HEADERS or not self.clients[id].buf.is_empty()) {
+            let ms = self.head_timeout_ms
+            self.time_reads(id, ms)
+        }
+    }
+
+    // The request on the connection `id` too late after `ms` milliseconds from now, or never for 0.
+    fn time_reads(mut self, id: u32, ms: u64) {
+        let due = if ms == 0 { u64.MAX } else { later(self.read_clock(), ms) }
+        self.clients[id].due = due
+        self.read_due = self.read_due.min(due)
+    }
+
+    // The body of the request on the connection `id`, whose headers are in, read from now on, if
+    // it's no longer than `limit` and there's room for it.
+    fn begin_body(mut self, id: u32, limit: usize) {
+        let usual = self.room()
+        let room = usual.max(limit)
+        var refused: u16 = 0
+        if let client = mut self.clients.find(id) {
+            client.busy = false
+            client.limit = limit
+            if client.chunked {
+                client.stage = AT_SIZE
+            } else if client.length > u64(limit) {
+                refused = 413
+            } else {
+                // What the others hold, beside what this one says it will send.
+                let length = usize.wrap(client.length)
+                if length > SMALL and self.held - client.counted > room - length {
+                    refused = 503
+                }
+                client.stage = AT_BODY
+            }
+        }
+        if refused != 0 {
+            self.turn_away(id, refused, String())
+            return
+        }
+        if limit > usual {
+            self.widest = limit
+        }
+        let ms = self.body_timeout_ms
+        self.time_reads(id, ms)
+        self.advance(id)
+        // Told once, so a client that waits for it sends the body.
+        if let still = mut self.clients.find(id) {
+            if still.expect and not still.busy and still.stage != AT_END {
+                still.expect = false
+                self.net.write(still.conn, "HTTP/1.1 100 Continue\r\n\r\n".to_bytes())
+                self.net.flush()
+            }
+        }
+        self.recount(id)
+    }
+
+    // The most bytes `held` may be: `max_buffered`, or the longest body that may come if that's
+    // more.
+    fn room(self) -> usize {
+        return self.max_buffered.max(self.max_body).max(self.widest)
+    }
+
+    // A body that could be `limit` bytes long isn't coming in any more, so if it was the widest,
+    // the next one is.
+    fn narrow(mut self, limit: usize) {
+        if self.widest == 0 or limit < self.widest {
+            return
+        }
+        self.widest = 0
+        let usual = self.room()
+        for (_, client) in self.clients {
+            if client.limit > usual {
+                self.widest = self.widest.max(client.limit)
+            }
+        }
+    }
+
+    // What the connection `id` holds counted again, after it has changed. One that takes the
+    // server past `max_buffered` is turned away, or closed if what it holds is behind a request
+    // that's still to be answered. So is one that sends more behind a request than one can be.
+    fn recount(mut self, id: u32) {
+        let room = self.room()
+        var cut = false
+        var full = false
+        if let client = mut self.clients.find(id) {
+            let behind = client.buf.len()
+            var has = behind
+            var head: usize = 0
+            if client.kind == KIND_SOCKET {
+                // A WebSocket's frames have a limit of their own.
+                has = 0
+            } else {
+                if let req = client.coming {
+                    head = client.head
+                    has += head + req.body.len()
+                }
+                // A line of them that hasn't come whole is one of its headers too.
+                if client.stage <= AT_HEADERS and not client.busy {
+                    head += behind
+                }
+            }
+            self.held = self.held - client.counted + has
+            client.counted = has
+            // Its own headers aren't held against it, so the longest body fits with them, nor is
+            // anything of a request the program hasn't decided about: its limit isn't known yet.
+            let asked = client.stage == AT_ASKED
+            let over = self.held - (if asked { has } else { head })
+            if over > room {
+                // Small ones have an eighth more to themselves.
+                full = has > SMALL or (has > 0 and over - room > room / 8)
+            }
+            if client.busy or client.stage == AT_END {
+                let most = self.max_body.max(client.limit)
+                cut = (full and behind > 0 and not asked) or (behind > HEAD_MAX and behind - HEAD_MAX > most)
+                full = full and asked
+            }
+        }
+        if cut {
+            self.cut(id)
+        } else if full {
+            self.turn_away(id, 503, String())
+        }
+    }
+
+    // What the connection `id` holds of requests let go, and what it still sends dropped.
+    fn drop_reads(mut self, id: u32) {
+        var limit: usize = 0
+        if let client = mut self.clients.find(id) {
+            client.deaf = true
+            client.due = u64.MAX
+            client.coming = none
+            client.buf = List<u8>()
+            self.held -= client.counted
+            client.counted = 0
+            limit = client.limit
+            client.limit = 0
+        }
+        self.narrow(limit)
+    }
+
+    // The connection `id` closed, though a request on it is still being answered.
+    fn cut(mut self, id: u32) {
+        self.clients[id].busy = true
+        self.net.close(self.clients[id].conn)
+        self.drop_reads(id)
+    }
+
+    // The request coming in on the connection `id` answered with an error, and the connection
+    // closed.
+    fn turn_away(mut self, id: u32, status: u16, message: String) {
+        self.clients[id].busy = true
+        self.drop_reads(id)
+        var res = Response.error(status, message)
+        if status == 503 {
+            res.headers.push(Header { name: "Retry-After", value: "5" })
+        }
+        let c = self.clients[id].conn
+        self.send(c, String("GET"), false, res)
+    }
+
+    // Each request that has taken too long to come turned away. It looks at the connections only
+    // when the time it worked out comes.
+    fn expire_reads(mut self) {
+        if self.read_due == u64.MAX {
+            return
+        }
+        let now = self.read_clock()
+        if now < self.read_due {
+            return
+        }
+        var due = u64.MAX
+        var late = List<u32>()
+        for (id, client) in self.clients {
+            if client.due <= now {
+                late.push(id)
+            } else {
+                due = due.min(client.due)
+            }
+        }
+        self.read_due = due
+        for id in late {
+            self.turn_away(id, 408, String())
+        }
     }
 
     // How long a poll may wait while streamed bodies wait for room: 1 ms for one that has just
@@ -845,7 +1269,7 @@ impl Server {
     // The client `id` let go, if it's still here, and its end told to `next_event`: a socket's
     // close with `code` and `reason`, a stream's end, or a streamed body cut short.
     fn end_client(mut self, id: u32, code: u16, why: String) {
-        if let client = self.clients.remove(id) {
+        if let client = self.forget(id) {
             if client.kind == KIND_SOCKET {
                 if client.closing {
                     self.closing -= 1
@@ -878,38 +1302,62 @@ impl Server {
         }
     }
 
-    // The request in a connection's bytes, if they hold one yet. A request that's wrong gets its
-    // error, and the connection is closed.
+    // The whole request the connection `id` has sent, which it now waits for the answer to.
     fn take(mut self, id: u32) -> Request? {
-        if not self.clients.contains(id) or self.clients[id].busy {
-            return none
-        }
-        let c = self.clients[id].conn
-        var req = Request { method: String(), target: String(), path: String(), query: String(), version: String(), headers: List<Header>(), body: List<u8>(), client: String(), conn: c, keep: false, line: String() }
-        var p = Parse { status: 0, message: String(), used: 0, expect: false }
-        let state = parse_request(self.clients[id].buf, self.max_body, mut req, mut p)
-        if state == 0 {
-            if p.expect and not self.clients[id].continued {
-                let cont = "HTTP/1.1 100 Continue\r\n\r\n"
-                self.net.write(c, cont.to_bytes())
-                self.clients[id].continued = true
+        var req = self.clients[id].coming.take() else return none
+        let limit = self.clients[id].limit
+        if let client = mut self.clients.find(id) {
+            client.busy = true
+            client.stage = AT_LINE
+            client.head = 0
+            client.headers = 0
+            client.limit = 0
+            if let a = self.net.peer(client.conn) {
+                req.client = a.ip.to_string()
             }
-            return none
         }
-        if state == 2 {
-            self.clients[id].busy = true
-            let res = Response.error(p.status, p.message)
-            self.send(c, String("GET"), false, res)
-            return none
-        }
-        let rest = self.clients[id].buf[p.used..]
-        self.clients[id].buf = rest
-        self.clients[id].busy = true
-        self.clients[id].continued = false
-        if let a = self.net.peer(c) {
+        self.narrow(limit)
+        self.recount(id)
+        return some(req)
+    }
+
+    // The headers of the request the connection `id` is sending, whose body waits for
+    // `read_body`. The connection closes after any other answer, with the body unread.
+    fn ask(mut self, id: u32) -> Request? {
+        let client = mut self.clients.find(id) else return none
+        client.busy = true
+        let coming = client.coming else return none
+        var req = coming.copy()
+        req.keep = false
+        req.whole = false
+        if let a = self.net.peer(client.conn) {
             req.client = a.ip.to_string()
         }
         return some(req)
+    }
+
+    /// Reads the body of `req`, which `next_event` gave as `Headers`, up to `max` bytes, whatever
+    /// `max_body` is. Once it's here, the whole request comes as `Request`. A longer body gets
+    /// `413 Content Too Large`, and one there's no room for `503 Service Unavailable`, and then
+    /// no `Request` comes, as when the client goes before it has sent it all. A client that sent
+    /// `Expect: 100-continue` is told to go on. It does nothing for a request that has been
+    /// answered, or that `Headers` didn't give.
+    pub fn read_body(mut self, req: Request, max: usize) {
+        let id = req.conn.id()
+        if self.answerable(id) and self.clients[id].stage == AT_ASKED {
+            self.begin_body(id, max)
+        }
+    }
+
+    // The connection `id`, whose answer has gone, on to its next request, which may be here.
+    fn go_on(mut self, id: u32) {
+        self.idles += 1
+        self.clients[id].busy = false
+        self.clients[id].idle_at = self.idles
+        if not self.clients[id].buf.is_empty() {
+            self.advance(id)
+            self.recount(id)
+        }
     }
 
     /// `res` sent as the response to `req`, with `Content-Length`, `Date` and `Server` headers
@@ -920,12 +1368,19 @@ impl Server {
         if not self.answerable(id) {
             return
         }
-        let keep = keeps_open(req, res)
+        let keep = keeps_open(req, res) and self.reads_on(id)
         self.send(req.conn, req.method, keep, res)
         if keep {
-            self.clients[id].busy = false
-            self.ready.push_last(id)
+            self.go_on(id)
+        } else {
+            self.drop_reads(id)
         }
+    }
+
+    // Whether the connection `id` can take another request after this one: not if this one's body
+    // is still unread, whatever the request the program answers with says.
+    fn reads_on(self, id: u32) -> bool {
+        return self.clients[id].stage != AT_ASKED
     }
 
     /// The file at `path` sent as the response to `req`, as Go's `http.ServeContent` sends one
@@ -980,7 +1435,7 @@ impl Server {
     // Whether the request on the connection `id` waits for its answer: the connection is open,
     // has handed out a request, and is still HTTP's.
     fn answerable(self, id: u32) -> bool {
-        return self.clients.contains(id) and self.clients[id].busy and self.clients[id].kind == KIND_HTTP
+        return self.clients.contains(id) and self.clients[id].busy and self.clients[id].kind == KIND_HTTP and not self.clients[id].deaf
     }
 
     /// `req` answered by making its connection a WebSocket (RFC 6455), as Python's
@@ -1003,7 +1458,7 @@ impl Server {
         let upgrade = req.header("Upgrade") ?? String()
         let connection = req.header("Connection") ?? String()
         if req.method != "GET" or req.version != "HTTP/1.1" or not has_token(upgrade, "websocket") or
-            not has_token(connection, "upgrade") or key_bytes.len() != 16 {
+            not has_token(connection, "upgrade") or key_bytes.len() != 16 or not self.reads_on(id) {
             self.respond(req, Response.error(400, "This address is a WebSocket, which takes a WebSocket handshake."))
             fail UpgradeError.NotWebSocket
         }
@@ -1050,6 +1505,7 @@ impl Server {
         if self.ping_interval_ms > 0 {
             self.ping_due = self.ping_due.min(later(now, self.ping_interval_ms))
         }
+        self.recount(id)
         // Frames the client sent right behind its handshake.
         if not self.clients[id].buf.is_empty() {
             self.read_frames(id)
@@ -1291,7 +1747,7 @@ impl Server {
         let head = self.head_of(res, false, false)
         self.net.write(req.conn, head.to_bytes())
         self.clients[id].kind = KIND_STREAM
-        self.clients[id].buf.clear()
+        self.drop_reads(id)
         if req.method == "HEAD" {
             self.end_stream(s)
         } else {
@@ -1397,7 +1853,7 @@ impl Server {
         let reads_chunks = numbers.0 == 1 and numbers.1 >= 1
         let no_body = req.method == "HEAD" or res.status < 200 or res.status == 204 or res.status == 304
         var mode = BODY_LENGTH
-        var keep = keeps_open(req, res)
+        var keep = keeps_open(req, res) and self.reads_on(id)
         if not no_body and length == none {
             if reads_chunks {
                 mode = BODY_CHUNKED
@@ -1427,6 +1883,9 @@ impl Server {
         self.clients[id].body_left = length ?? 0
         self.clients[id].body_keep = keep
         self.clients[id].waiting = false
+        if not keep {
+            self.drop_reads(id)
+        }
         let s = BodyStream { conn: req.conn, n: n }
         if no_body or (mode == BODY_LENGTH and self.clients[id].body_left == 0) {
             self.finish_body(id)
@@ -1533,11 +1992,11 @@ impl Server {
         self.clients[id].told = false
         self.filling.retain(|x| x != id)
         if self.clients[id].body_keep {
-            self.clients[id].busy = false
-            self.ready.push_last(id)
             self.net.flush()
+            self.go_on(id)
         } else {
             self.net.close(self.clients[id].conn)
+            self.drop_reads(id)
         }
     }
 
@@ -1644,16 +2103,18 @@ impl Server {
             close_quietly(f)
             return
         }
-        let keep = keeps_open(req, res)
+        let keep = keeps_open(req, res) and self.reads_on(id)
         let head = self.head_of(res, keep)
         self.net.write(req.conn, head.to_bytes())
+        if not keep {
+            self.drop_reads(id)
+        }
         if self.net.send_file(req.conn, f, at, size) {
             close_quietly(f)
             if not keep {
                 self.net.close(req.conn)
             } else {
-                self.clients[id].busy = false
-                self.ready.push_last(id)
+                self.go_on(id)
             }
             return
         }
@@ -1688,8 +2149,7 @@ impl Server {
                 if not keep {
                     self.net.close(c)
                 } else if self.clients.contains(c.id()) {
-                    self.clients[c.id()].busy = false
-                    self.ready.push_last(c.id())
+                    self.go_on(c.id())
                 }
             } else {
                 i += 1
@@ -1887,58 +2347,122 @@ fn keeps_open(req: Request, res: Response) -> bool {
     return keep
 }
 
-// What reading a request found wrong, and how far it got.
+// What was wrong with a request: the status to answer it with, and what its page says.
 struct Parse {
     status: u16
     message: String
-    used: usize
-    expect: bool
 }
 
-// The request at the start of `buf`, into `req`: 0 if it isn't all there yet, 1 if it is, and 2
-// if it's wrong, with the status to answer in `p`.
-fn parse_request(buf: List<u8>, max_body: usize, req: mut Request, p: mut Parse) -> u8 {
-    let n = buf.len()
-    var at: usize = 0
-    // Blank lines before a request are left out, as RFC 9112 says a server should.
-    while at < n and (buf[at] == 13 or buf[at] == 10) {
-        at += 1
+// A request nothing of which has come yet.
+fn blank_request(c: Conn) -> Request {
+    return Request { method: String(), target: String(), path: String(), query: String(), version: String(), headers: List<Header>(), body: List<u8>(), client: String(), conn: c, keep: false, line: String(), whole: true }
+}
+
+// The request `client` is sending, read on from where it was as far as its bytes go, so each is
+// looked at once however many reads they come in: `READ_MORE` if there's more to come,
+// `READ_HEAD` once its headers are in and a body comes after them, `READ_WHOLE` once it's all
+// here, or `READ_WRONG`, with the status to answer in `p`.
+fn read_on(client: mut Client, p: mut Parse) -> u8 {
+    if client.stage == AT_ASKED or client.stage == AT_END {
+        return READ_MORE
     }
-    let e = line_end(buf, at)
-    if e == n {
-        if n - at > 65536 {
-            return refuse(mut p, 414, String())
+    var req = client.coming.take() ?? blank_request(client.conn)
+    let got = if client.stage <= AT_HEADERS {
+        read_head(mut client, mut req, mut p)
+    } else if client.stage == AT_BODY {
+        read_length(mut client, mut req)
+    } else {
+        read_chunks(mut client, mut req, mut p)
+    }
+    client.coming = some(req)
+    // What has been read is let go, and the memory of a long read with it.
+    if client.at == client.buf.len() {
+        if client.buf.capacity() > LINE_MAX {
+            client.buf = List<u8>()
+        } else {
+            client.buf.clear()
         }
-        return 0
+        client.looked = 0
+    } else if client.at > 0 {
+        let rest = client.buf[client.at..]
+        client.buf = rest
+        client.looked = client.looked.max(client.at) - client.at
     }
-    if e - at > 65536 {
-        return refuse(mut p, 414, String())
+    client.at = 0
+    return got
+}
+
+// Where the line from `client.at` ends, at its `\n`, or `none` until that has come.
+fn next_line(client: mut Client) -> usize? {
+    let e = line_end(client.buf, client.looked.max(client.at))
+    client.looked = e
+    return if e == client.buf.len() { none } else { some(e) }
+}
+
+// The first line and the headers of the request `client` is sending, into `req`, as `read_on`
+// reads it.
+fn read_head(client: mut Client, req: mut Request, p: mut Parse) -> u8 {
+    if client.stage == AT_LINE {
+        // Blank lines before a request are left out, as RFC 9112 says a server should.
+        while client.at < client.buf.len() and (client.buf[client.at] == 13 or client.buf[client.at] == 10) {
+            client.at += 1
+        }
     }
-    let first = text_of(buf, at, trim_cr(buf, at, e))
+    loop {
+        let from = client.at
+        let line = next_line(mut client)
+        let to = line ?? client.buf.len()
+        if to - from > LINE_MAX {
+            return if client.stage == AT_LINE { refuse(mut p, 414, String()) } else { refuse(mut p, 431, String("Line too long")) }
+        }
+        if client.head + (to - from) > HEAD_MAX {
+            return refuse(mut p, 431, String("Headers too long"))
+        }
+        if line == none {
+            return READ_MORE
+        }
+        client.at = to + 1
+        client.head += to + 1 - from
+        let end = trim_cr(client.buf, from, to)
+        if client.stage == AT_LINE {
+            if not read_first(client.buf, from, end, mut req, mut p) {
+                return READ_WRONG
+            }
+            client.stage = AT_HEADERS
+        } else if end == from {
+            return head_done(mut client, mut req, mut p)
+        } else if not read_header(mut client, from, end, mut req, mut p) {
+            return READ_WRONG
+        }
+    }
+}
+
+// A request's first line, `buf` from `from` to `end`, into `req`, or `false` with what's wrong.
+fn read_first(buf: List<u8>, from: usize, end: usize, req: mut Request, p: mut Parse) -> bool {
+    let first = text_of(buf, from, end)
     if first == none {
-        return refuse(mut p, 400, String("The request line isn't UTF-8."))
+        return wrong(mut p, 400, String("The request line isn't UTF-8."))
     }
     let line = first ?? String()
     let words = line.split_whitespace()
-    var keep = false
     if words.len() >= 3 {
         let v = words[words.len() - 1].copy()
         let numbers = version_of(v)
         if numbers == none {
-            return refuse(mut p, 400, "Bad request version ({v})")
+            return wrong(mut p, 400, "Bad request version ({v})")
         }
         let (major, minor) = numbers ?? (0u64, 0u64)
         if major >= 2 {
-            return refuse(mut p, 505, "Invalid HTTP version ({v})")
+            return wrong(mut p, 505, "Invalid HTTP version ({v})")
         }
-        keep = major == 1 and minor >= 1
+        req.keep = major == 1 and minor >= 1
         req.version = v
     }
     if words.len() == 2 {
-        return refuse(mut p, 400, String("HTTP/0.9 requests aren't served."))
+        return wrong(mut p, 400, String("HTTP/0.9 requests aren't served."))
     }
     if words.len() != 3 {
-        return refuse(mut p, 400, "Bad request syntax ({line})")
+        return wrong(mut p, 400, "Bad request syntax ({line})")
     }
     req.method = words[0].copy()
     var target = words[1].copy()
@@ -1952,175 +2476,6 @@ fn parse_request(buf: List<u8>, max_body: usize, req: mut Request, p: mut Parse)
         target = fixed
     }
     req.line = line.copy()
-    // The headers, to a blank line.
-    var pos = e + 1
-    var count = 0
-    loop {
-        let le = line_end(buf, pos)
-        if le == n {
-            if n - pos > 65536 or n - at > 100 * 65536 {
-                return refuse(mut p, 431, String("Line too long"))
-            }
-            return 0
-        }
-        if le - pos > 65536 {
-            return refuse(mut p, 431, String("Line too long"))
-        }
-        let end = trim_cr(buf, pos, le)
-        if end == pos {
-            pos = le + 1
-            break
-        }
-        if (buf[pos] == 32 or buf[pos] == 9) and not req.headers.is_empty() {
-            // A line that goes on from the one before.
-            let more = text_of(buf, pos, end) ?? String()
-            let last = req.headers.len() - 1
-            req.headers[last].value.push(' ')
-            req.headers[last].value.push_str(more.trim())
-            pos = le + 1
-            continue
-        }
-        count += 1
-        if count > 100 {
-            return refuse(mut p, 431, String("Too many headers"))
-        }
-        var colon = pos
-        while colon < end and buf[colon] != 58 {
-            colon += 1
-        }
-        if colon == end or colon == pos {
-            let what = text_of(buf, pos, end) ?? String("?")
-            return refuse(mut p, 400, "Bad header line ({what})")
-        }
-        let name = text_of(buf, pos, colon) ?? String()
-        let value = text_of(buf, colon + 1, end) ?? String()
-        req.headers.push(Header { name: name.trim().copy(), value: value.trim().copy() })
-        pos = le + 1
-    }
-    var chunked = false
-    var length: usize? = none
-    var expect = false
-    for h in req.headers {
-        if same_name(h.name, "connection") {
-            if has_token(h.value, "close") {
-                keep = false
-            } else if has_token(h.value, "keep-alive") {
-                keep = true
-            }
-        } else if same_name(h.name, "transfer-encoding") {
-            if has_token(h.value, "chunked") {
-                chunked = true
-            }
-        } else if same_name(h.name, "content-length") {
-            let digits = h.value.trim().copy()
-            if digits.is_empty() {
-                return refuse(mut p, 400, String("Bad Content-Length"))
-            }
-            var x: u64 = 0
-            for i in 0..digits.len() {
-                let b = digits.byte_at(i)
-                if b < 48 or b > 57 {
-                    return refuse(mut p, 400, String("Bad Content-Length"))
-                }
-                // Past the most a body can be, the rest of the digits don't matter.
-                if x <= u64(max_body) {
-                    x = x * 10 + u64(b - 48)
-                }
-            }
-            if x > u64(max_body) {
-                return refuse(mut p, 413, String())
-            }
-            length = some(usize.wrap(x))
-        } else if same_name(h.name, "expect") and h.value.trim().to_lower_root() == "100-continue" {
-            expect = req.version != "HTTP/1.0"
-        }
-    }
-    req.keep = keep
-    if chunked {
-        var body = List<u8>()
-        var q = pos
-        loop {
-            let le = line_end(buf, q)
-            if le == n {
-                p.expect = expect
-                return 0
-            }
-            var size: usize = 0
-            var digits = 0
-            var k = q
-            let stop = trim_cr(buf, q, le)
-            while k < stop and buf[k] != 59 {
-                let b = buf[k]
-                var dv: usize = 99
-                if b >= 48 and b <= 57 {
-                    dv = usize(b - 48)
-                } else if b >= 97 and b <= 102 {
-                    dv = usize(b - 87)
-                } else if b >= 65 and b <= 70 {
-                    dv = usize(b - 55)
-                } else if b == 32 or b == 9 {
-                    k += 1
-                    continue
-                }
-                if dv == 99 or digits >= 15 {
-                    return refuse(mut p, 400, String("Bad chunk size"))
-                }
-                size = size * 16 + dv
-                digits += 1
-                k += 1
-            }
-            if digits == 0 {
-                return refuse(mut p, 400, String("Bad chunk size"))
-            }
-            q = le + 1
-            if size == 0 {
-                // The trailers, to a blank line.
-                loop {
-                    let te = line_end(buf, q)
-                    if te == n {
-                        return 0
-                    }
-                    let blank = trim_cr(buf, q, te) == q
-                    q = te + 1
-                    if blank {
-                        break
-                    }
-                }
-                break
-            }
-            if body.len() + size > max_body {
-                return refuse(mut p, 413, String())
-            }
-            if n < q + size + 1 {
-                p.expect = expect
-                return 0
-            }
-            body.extend(buf[q..q + size])
-            q += size
-            if buf[q] == 13 {
-                if q + 1 >= n {
-                    return 0
-                }
-                q += 1
-            }
-            if buf[q] != 10 {
-                return refuse(mut p, 400, String("Bad chunk end"))
-            }
-            q += 1
-        }
-        req.body = body
-        pos = q
-    } else if let len = length {
-        if len > max_body {
-            return refuse(mut p, 413, String())
-        }
-        if n < pos + len {
-            p.expect = expect
-            return 0
-        }
-        req.body = buf[pos..pos + len]
-        pos += len
-    }
     // The target's parts: the path, decoded, and the query.
     var path_end = target.len()
     var query = String()
@@ -2142,14 +2497,186 @@ fn parse_request(buf: List<u8>, max_body: usize, req: mut Request, p: mut Parse)
     req.path = decode(target[0..path_end].copy())
     req.query = query
     req.target = target
-    p.used = pos
-    return 1
+    return true
+}
+
+// A header, the line of `client`'s bytes from `from` to `end`, into `req`, or `false` with what's
+// wrong.
+fn read_header(client: mut Client, from: usize, end: usize, req: mut Request, p: mut Parse) -> bool {
+    if (client.buf[from] == 32 or client.buf[from] == 9) and not req.headers.is_empty() {
+        // A line that goes on from the one before.
+        let more = text_of(client.buf, from, end) ?? String()
+        let last = req.headers.len() - 1
+        req.headers[last].value.push(' ')
+        req.headers[last].value.push_str(more.trim())
+        return true
+    }
+    client.headers += 1
+    if client.headers > 100 {
+        return wrong(mut p, 431, String("Too many headers"))
+    }
+    var colon = from
+    while colon < end and client.buf[colon] != 58 {
+        colon += 1
+    }
+    if colon == end or colon == from {
+        let what = text_of(client.buf, from, end) ?? String("?")
+        return wrong(mut p, 400, "Bad header line ({what})")
+    }
+    let name = text_of(client.buf, from, colon) ?? String()
+    let value = text_of(client.buf, colon + 1, end) ?? String()
+    req.headers.push(Header { name: name.trim().copy(), value: value.trim().copy() })
+    return true
+}
+
+// What the headers in `req` say of its connection and its body, once they're all in.
+fn head_done(client: mut Client, req: mut Request, p: mut Parse) -> u8 {
+    var length: u64? = none
+    client.chunked = false
+    client.expect = false
+    for h in req.headers {
+        if same_name(h.name, "connection") {
+            if has_token(h.value, "close") {
+                req.keep = false
+            } else if has_token(h.value, "keep-alive") {
+                req.keep = true
+            }
+        } else if same_name(h.name, "transfer-encoding") {
+            if has_token(h.value, "chunked") {
+                client.chunked = true
+            }
+        } else if same_name(h.name, "content-length") {
+            let x = length_of(h.value) else return refuse(mut p, 400, String("Bad Content-Length"))
+            // Two that differ could mean one body to a proxy and another here.
+            if (length ?? x) != x {
+                return refuse(mut p, 400, String("Bad Content-Length"))
+            }
+            length = some(x)
+        } else if same_name(h.name, "expect") and h.value.trim().to_lower_root() == "100-continue" {
+            client.expect = req.version != "HTTP/1.0"
+        }
+    }
+    client.length = length ?? 0
+    if not client.chunked and client.length == 0 {
+        client.stage = AT_END
+        return READ_WHOLE
+    }
+    client.stage = AT_ASKED
+    return READ_HEAD
+}
+
+// The body by `Content-Length` of the request `client` is sending, into `req`, from what came
+// with its headers. The rest is read straight into it.
+fn read_length(client: mut Client, req: mut Request) -> u8 {
+    let left = client.length - u64(req.body.len())
+    let here = client.buf.len() - client.at
+    let n = if u64(here) < left { here } else { usize.wrap(left) }
+    if n > 0 {
+        req.body.extend(client.buf[client.at..client.at + n])
+        client.at += n
+    }
+    if u64(n) < left {
+        return READ_MORE
+    }
+    client.stage = AT_END
+    return READ_WHOLE
+}
+
+// The chunks of the request `client` is sending, into `req`, as `read_on` reads it.
+fn read_chunks(client: mut Client, req: mut Request, p: mut Parse) -> u8 {
+    loop {
+        let from = client.at
+        if client.stage == AT_CHUNK {
+            let here = client.buf.len() - from
+            let n = if u64(here) < client.length { here } else { usize.wrap(client.length) }
+            if n > 0 {
+                req.body.extend(client.buf[from..from + n])
+                client.at += n
+                client.length -= u64(n)
+            }
+            if client.length > 0 {
+                return READ_MORE
+            }
+            client.stage = AT_CHUNK_END
+            continue
+        }
+        let line = next_line(mut client)
+        let to = line ?? client.buf.len()
+        let end = trim_cr(client.buf, from, to)
+        if client.stage == AT_CHUNK_END {
+            // Nothing but the line's end belongs after a chunk.
+            if end > from or to - from > 1 {
+                return refuse(mut p, 400, String("Bad chunk end"))
+            }
+        } else if to - from > LINE_MAX or client.head + (to - from) > HEAD_MAX {
+            return if client.stage == AT_SIZE { refuse(mut p, 400, String("Bad chunk size")) } else { refuse(mut p, 431, String("Line too long")) }
+        }
+        if line == none {
+            return READ_MORE
+        }
+        client.at = to + 1
+        if client.stage == AT_CHUNK_END {
+            client.stage = AT_SIZE
+        } else if client.stage == AT_TRAILERS {
+            // The lines after the last chunk, to a blank one.
+            client.head += to + 1 - from
+            if end == from {
+                client.stage = AT_END
+                return READ_WHOLE
+            }
+        } else {
+            let size = chunk_size(client.buf, from, end) else return refuse(mut p, 400, String("Bad chunk size"))
+            if size == 0 {
+                client.stage = AT_TRAILERS
+            } else if req.body.len() + size > client.limit {
+                return refuse(mut p, 413, String())
+            } else {
+                client.length = u64(size)
+                client.stage = AT_CHUNK
+            }
+        }
+    }
+}
+
+// A chunk's size, the hex digits at the start of its line, before any `;`, or `none` if that
+// isn't one.
+fn chunk_size(buf: List<u8>, from: usize, end: usize) -> usize? {
+    var size: usize = 0
+    var digits = 0
+    var k = from
+    while k < end and buf[k] != 59 {
+        let b = buf[k]
+        var dv: usize = 99
+        if b >= 48 and b <= 57 {
+            dv = usize(b - 48)
+        } else if b >= 97 and b <= 102 {
+            dv = usize(b - 87)
+        } else if b >= 65 and b <= 70 {
+            dv = usize(b - 55)
+        } else if b == 32 or b == 9 {
+            k += 1
+            continue
+        }
+        if dv == 99 or digits >= 15 {
+            return none
+        }
+        size = size * 16 + dv
+        digits += 1
+        k += 1
+    }
+    return if digits == 0 { none } else { some(size) }
 }
 
 fn refuse(p: mut Parse, status: u16, message: String) -> u8 {
     p.status = status
     p.message = message.copy()
-    return 2
+    return READ_WRONG
+}
+
+// As `refuse`, for what gives whether a line was right.
+fn wrong(p: mut Parse, status: u16, message: String) -> bool {
+    _ = refuse(mut p, status, message)
+    return false
 }
 
 // The index of the `\n` that ends the line from `from`, or the end of `buf`.
@@ -2202,10 +2729,11 @@ fn version_of(v: String) -> (u64, u64)? {
     return some((nums[0], nums[1]))
 }
 
-// A `Content-Length`'s bytes, or `none` if it isn't a number that fits in a `u64`.
+// A `Content-Length`'s bytes, or `none` if it isn't a number. One past what a `u64` holds is
+// `u64.MAX`, which is longer than any body can be all the same.
 fn length_of(value: String) -> u64? {
     let digits = value.trim()
-    if digits.is_empty() or digits.len() > 19 {
+    if digits.is_empty() {
         return none
     }
     var x: u64 = 0
@@ -2214,7 +2742,7 @@ fn length_of(value: String) -> u64? {
         if b < 48 or b > 57 {
             return none
         }
-        x = x * 10 + u64(b - 48)
+        x = if x > (u64.MAX - 9) / 10 { u64.MAX } else { x * 10 + u64(b - 48) }
     }
     return some(x)
 }

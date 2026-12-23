@@ -67,6 +67,7 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -115,6 +116,10 @@ enum { CONN_CONNECTING, CONN_OPEN, CONN_CLOSING, CONN_CLOSED };
 /* On macOS, the udata of a file `net_watch` added, which no slot's index is. */
 #define NET_WATCHED ((void*)~(uintptr_t)0)
 #define NET_RECV 16384 /* bytes read at a time */
+#define NET_TURN 262144 /* and from one connection before the others have their turn (CLX-693) */
+#define NET_POLL 16777216 /* and from all of them before a poll returns, give or take 64 turns */
+#define NET_SEND 1048576 /* the most Windows is given to send at a time, as it takes any length whole */
+#define NET_KEEP 65536 /* the most memory a connection keeps for what arrives once it's read */
 #define NET_UDP_MAX 65536 /* the most a datagram can hold, and more */
 #define NET_UDP_KEEP (1 << 20) /* bytes of datagrams a UDP socket keeps waiting, either way */
 #define UDP_HEAD 27 /* before each datagram that arrived: its length, then its address (addr_parts) */
@@ -285,6 +290,7 @@ typedef struct {
     size_t ndirty, dirty_cap;
     cx_u32* linger; /* connections closing gracefully, reading and dropping until the other end closes */
     size_t nlinger, linger_cap;
+    size_t taken;   /* bytes this poll has read, at least NET_RECV for each read of a connection */
     int woken;      /* a wake is on its way, set and cleared atomically, so wakes come as one */
     int woke;       /* this poll's events have a Woken already */
     int has_waker;  /* other threads may wake it */
@@ -1031,7 +1037,9 @@ static void post_send(net* n, net_slot* s) {
         s->out.len = s->out.at = 0;
     }
     op_reset(&s->sop, s, OP_SEND);
-    if (!send_from(s, s->fly.p + s->fly.at, (DWORD)buf_live(&s->fly), &s->sop.ov)) {
+    size_t part = buf_live(&s->fly);
+    if (part > NET_SEND) part = NET_SEND;
+    if (!send_from(s, s->fly.p + s->fly.at, (DWORD)part, &s->sop.ov)) {
         lost(n, s);
         return;
     }
@@ -1200,6 +1208,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
             opened(n, s);
             break;
         case OP_RECV:
+            n->taken += NET_RECV;
             s->receiving = 0;
             if (s->state == CONN_CLOSED) {
                 /* A connection closing gracefully drops what came, and reads on until the end. */
@@ -1316,6 +1325,7 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
  * the runtime's own, such as a send or a cancelled receive finishing, and give no event, so
  * those don't end the wait. */
 static void wait_events(net* n, cx_i64 timeout_ms) {
+    n->taken = 0;
     ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
     DWORD wait = timeout_ms < 0 ? INFINITE : timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)timeout_ms;
     for (;;) {
@@ -1329,8 +1339,9 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
                 if (entries[i].lpOverlapped) completed(n, &entries[i]);
                 else woke(n);
             }
-            if (got == 64) {
-                /* There may be more already. */
+            if (got == 64 && n->taken < NET_POLL) {
+                /* There may be more already, but no more than a poll's share: enough connections
+                 * that send as fast as they're read would never let it end (CLX-693). */
                 wait = 0;
                 continue;
             }
@@ -1759,16 +1770,31 @@ static void linger_end(net* n, net_slot* s) {
     }
 }
 
+static void read_later(net* n, net_slot* s);
+
+/* Counts one read of a connection, of `turn` bytes, towards what the poll may take. */
+static void took(net* n, size_t turn) { n->taken += turn > NET_RECV ? turn : NET_RECV; }
+
 /* Reads and drops what arrived on a connection closing gracefully, and closes it at the end. */
 static void linger_read(net* n, net_slot* s) {
     cx_u8 drop[NET_RECV];
+    size_t turn = 0;
     for (;;) {
+        if (turn >= NET_TURN) {
+            read_later(n, s);
+            break;
+        }
         ssize_t r = recv(s->fd, drop, sizeof drop, 0);
-        if (r > 0 || (r < 0 && errno == EINTR)) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        linger_end(n, s);
-        return;
+        if (r > 0) {
+            turn += (size_t)r;
+        } else if (r == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            linger_end(n, s);
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
     }
+    took(n, turn);
 }
 
 /* Closes a connection the program closed, once what it queued is sent: gracefully (see
@@ -1871,6 +1897,10 @@ static void flush(net* n, net_slot* s) {
  * end to read, room to write, or an error or hang-up. */
 enum { RD_IN = 1, RD_OUT = 2, RD_ERR = 4 };
 
+#ifndef __APPLE__
+#define NET_CONN_EVENTS (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)
+#endif
+
 /* Watches the socket, edge-triggered: a listener for connections, a connection for reads and
  * writes. */
 static int watch(net* n, net_slot* s, int fd, int conn) {
@@ -1882,7 +1912,7 @@ static int watch(net* n, net_slot* s, int fd, int conn) {
 #else
     struct epoll_event e;
     memset(&e, 0, sizeof e);
-    e.events = conn ? EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET : EPOLLIN | EPOLLET;
+    e.events = conn ? NET_CONN_EVENTS : EPOLLIN | EPOLLET;
     e.data.u32 = s->index;
     return epoll_ctl(n->ep, EPOLL_CTL_ADD, fd, &e);
 #endif
@@ -1924,13 +1954,37 @@ static void opened(net* n, net_slot* s) {
     flush(n, s);
 }
 
+/* Leaves the rest of what a connection has sent for the next poll, once this one has taken
+ * NET_TURN of it: a connection that sends as fast as it's read would never be done, and would fill
+ * the memory before the program could say it's too much. Asking again for what an edge-triggered
+ * socket is watched for reports what's there already. */
+static void read_later(net* n, net_slot* s) {
+#ifdef __APPLE__
+    struct kevent e;
+    EV_SET(&e, s->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void*)(uintptr_t)s->index);
+    kevent(n->ep, &e, 1, NULL, 0, NULL);
+#else
+    struct epoll_event e;
+    memset(&e, 0, sizeof e);
+    e.events = NET_CONN_EVENTS;
+    e.data.u32 = s->index;
+    epoll_ctl(n->ep, EPOLL_CTL_MOD, s->fd, &e);
+#endif
+}
+
 /* What arrived on a TLS connection, through TLS, while it's open. */
 static void tls_readable(net* n, net_slot* s) {
     cx_u8 buf[NET_RECV];
     int end = 0;
+    size_t turn = 0;
     while (s->state == CONN_OPEN || s->state == CONN_CLOSING) {
+        if (turn >= NET_TURN) {
+            read_later(n, s);
+            break;
+        }
         ssize_t r = recv(s->fd, buf, sizeof buf, 0);
         if (r > 0) {
+            turn += (size_t)r;
             tls_arrived(n, s, buf, (size_t)r);
         } else if (r == 0) {
             /* After the client's close_notify, the end of its stream leaves what the program may
@@ -1942,6 +1996,7 @@ static void tls_readable(net* n, net_slot* s) {
             break;
         }
     }
+    took(n, turn);
     if (end) lost(n, s);
 }
 
@@ -1951,11 +2006,18 @@ static void readable(net* n, net_slot* s) {
         return;
     }
     int got = 0, end = 0;
+    size_t turn = 0;
     for (;;) {
+        if (turn >= NET_TURN) {
+            read_later(n, s);
+            break;
+        }
         s->in.p = net_grow(s->in.p, &s->in.cap, s->in.len + NET_RECV, 1);
-        ssize_t r = recv(s->fd, s->in.p + s->in.len, s->in.cap - s->in.len, 0);
+        size_t room = s->in.cap - s->in.len, left = NET_TURN - turn;
+        ssize_t r = recv(s->fd, s->in.p + s->in.len, room < left ? room : left, 0);
         if (r > 0) {
             s->in.len += (size_t)r;
+            turn += (size_t)r;
             got = 1;
         } else if (r == 0) {
             end = 1;
@@ -1967,6 +2029,7 @@ static void readable(net* n, net_slot* s) {
             break;
         }
     }
+    took(n, turn);
     if (got && !s->received) {
         s->received = 1;
         emit(n, EV_RECEIVED, s);
@@ -2092,6 +2155,7 @@ static void ready(net* n, net_slot* s, cx_u32 e) {
  * runtime's own, such as a socket taking more of what's queued, and gives no event, so that
  * doesn't end the wait. */
 static void wait_events(net* n, cx_i64 timeout_ms) {
+    n->taken = 0;
     cx_i64 deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
     int wait = timeout_ms < 0 ? -1 : timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)timeout_ms;
     for (;;) {
@@ -2134,8 +2198,9 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
                 woke(n);
             }
 #endif
-            if (got == 64) {
-                /* There may be more already. */
+            if (got == 64 && n->taken < NET_POLL) {
+                /* There may be more already, but no more than a poll's share: enough connections
+                 * that send as fast as they're read would never let it end (CLX-693). */
                 wait = 0;
                 continue;
             }
@@ -2543,7 +2608,15 @@ cx_usize cx_net_read(cx_u64 h, cx_u32 id, cx_u8* to, cx_usize max) {
         if (k > max) k = max;
         memcpy(to, s->in.p + s->in.at, k);
         s->in.at += k;
-        if (s->in.at == s->in.len) s->in.at = s->in.len = 0;
+        if (s->in.at == s->in.len) {
+            s->in.at = s->in.len = 0;
+            /* A connection that sent a lot once doesn't keep the memory for it. */
+            if (s->in.cap > NET_KEEP) {
+                free(s->in.p);
+                s->in.p = NULL;
+                s->in.cap = 0;
+            }
+        }
     }
     net_leave(n);
     return k;
@@ -2566,6 +2639,24 @@ cx_usize cx_net_queued(cx_u64 h, cx_u32 id) {
     cx_usize left = queued(conn_of(n, id));
     net_leave(n);
     return left;
+}
+
+/* Whether bytes have come on the connection that no poll has read yet, as one that has taken its
+ * share leaves the rest with the system. */
+cx_bool cx_net_unread(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    int more = 0;
+    if (s && s->state != CONN_CLOSED) {
+#ifdef _WIN32
+        more = s->receiving && HasOverlappedIoCompleted(&s->rop.ov);
+#else
+        int k = 0;
+        more = ioctl(s->fd, FIONREAD, &k) == 0 && k > 0;
+#endif
+    }
+    net_leave(n);
+    return more != 0;
 }
 
 void cx_net_send(cx_u64 h, cx_u32 id, const cx_u8* p, cx_usize len) {

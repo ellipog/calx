@@ -16,6 +16,7 @@ struct App {
 
 fn handle(app: mut App, e: own ServerEvent) {
     match e {
+        Headers(_) => {},
         Request(req) => {
             if req.path == "/ws" {
                 match app.server.upgrade(req, ["chat", "json"], ["https://allowed.example"]) {

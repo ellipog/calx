@@ -1,0 +1,528 @@
+// The limits std.http.server keeps on what its clients can make it hold (CLX-693): the bytes of
+// requests that haven't come whole, over all connections; the time a request may take to come;
+// how many connections there are; and Headers, which lets the program decide whether a body is
+// read. And what a client sends behind a request that's still being answered (CLX-791). The
+// clients are std.net's, in the same program.
+import std.http.server.{Request, Response, Server, ServerEvent}
+import std.net.{Conn, Event, Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+// A client's end of a connection: what came on it, and whether it has closed.
+struct Peer {
+    conn: Conn
+    got: List<u8>
+    closed: bool
+}
+
+struct Test {
+    server: Server
+    net: Net
+    peers: List<Peer>
+    // Whether requests are answered as they come, or kept.
+    answers: bool
+    kept: List<Request>
+    log: List<String>
+}
+
+fn started() -> Test {
+    var server = Server.listen(0)!
+    server.log = false
+    return Test { server: server, net: Net.new()!, peers: List<Peer>(), answers: true, kept: List<Request>(), log: List<String>() }
+}
+
+impl Test {
+    // A new connection, by its place in `peers`, once the server has it.
+    fn connect(mut self) -> usize {
+        let c = self.net.connect("127.0.0.1", self.server.port)!
+        self.peers.push(Peer { conn: c, got: List<u8>(), closed: false })
+        self.turn(20)
+        return self.peers.len() - 1
+    }
+
+    fn send(self, peer: usize, text: String) {
+        self.net.write(self.peers[peer].conn, text.to_bytes())
+    }
+
+    // Both ends looked after for `ms` milliseconds.
+    fn turn(mut self, ms: u64) {
+        let start = unsafe { Instant.now() }
+        var events = List<Event>()
+        while unsafe { Instant.now() }.nanos_since(start) / 1000000 < ms {
+            self.net.poll(1, mut events)
+            for e in events {
+                match e {
+                    Received(c) => {
+                        for i in 0..self.peers.len() {
+                            if self.peers[i].conn.id() == c.id() {
+                                _ = self.net.read(c, mut self.peers[i].got)
+                            }
+                        }
+                    },
+                    Closed(c) => {
+                        for i in 0..self.peers.len() {
+                            if self.peers[i].conn.id() == c.id() {
+                                self.peers[i].closed = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if let e = self.server.next_event(1) {
+                self.handle(e)
+            }
+        }
+    }
+
+    fn handle(mut self, e: own ServerEvent) {
+        match e {
+            Headers(req) => {
+                let size = req.content_length()
+                self.log.push("headers {req.path} {if let n = size { "{n}" } else { String("chunks") }} body {req.body.len()}")
+                if req.path == "/closed" {
+                    self.server.respond(req, Response.text("no", 401))
+                } else {
+                    self.server.read_body(req, if req.path == "/big" { 10000000 } else { 1000 })
+                }
+            },
+            Request(req) => {
+                self.log.push("{req.method} {req.path} {req.body.len()}")
+                if req.path == "/page" {
+                    self.server.respond(req, Response.text("p".repeat(20000000)))
+                } else if self.answers {
+                    self.server.respond(req, Response.text("{req.path} {req.body.len()}"))
+                } else {
+                    self.kept.push(req)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // What came on a connection since the last time: each answer's status, a `Retry-After`, and
+    // the last line, then whether it has closed.
+    fn said(mut self, peer: usize) -> String {
+        let text = String.from_utf8(self.peers[peer].got.copy()) ?? String("not UTF-8")
+        self.peers[peer].got.clear()
+        var out = List<String>()
+        for line in text.split("\r\n") {
+            if line.starts_with("HTTP/1.1 ") {
+                out.push(line[9..].copy())
+            } else if line.starts_with("Retry-After") or line.starts_with("/") or line == "no" {
+                out.push(line.copy())
+            }
+        }
+        if self.peers[peer].closed {
+            out.push(String("closed"))
+        }
+        return if out.is_empty() { String("nothing") } else { out.join(" | ") }
+    }
+
+    fn logged(mut self) -> String {
+        let all = self.log.join(", ")
+        self.log.clear()
+        return all
+    }
+
+    // Turns until the connection has an answer or closed, up to 5 s, then its `said`.
+    fn answer(mut self, peer: usize) -> String {
+        for _ in 0..1000 {
+            self.turn(5)
+            if not self.peers[peer].got.is_empty() or self.peers[peer].closed {
+                break
+            }
+        }
+        self.turn(20)
+        return self.said(peer)
+    }
+}
+
+fn post(path: String, length: usize, body: String = "") -> String {
+    return "POST {path} HTTP/1.1\r\nHost: h\r\nContent-Length: {length}\r\n\r\n{body}"
+}
+
+// What the server holds of requests that are still coming has a limit over all connections.
+fn buffered() {
+    var t = started()
+    t.server.max_body = 200000
+    t.server.max_buffered = 300000
+    let a = t.connect()
+    let b = t.connect()
+    t.send(a, post("/a", 200000, "a".repeat(150000)))
+    t.turn(30)
+    // Refused from its headers, as it can't fit beside the first.
+    t.send(b, post("/b", 200000))
+    println(t.answer(b))    // out: 503 Service Unavailable | Retry-After: 5 | closed
+    // A small one is taken, and one as large as there's room for.
+    let c = t.connect()
+    t.send(c, post("/c", 60000, "c".repeat(60000)))
+    println(t.answer(c))    // out: 200 OK | /c 60000
+    t.send(c, post("/c", 149900, "c".repeat(149900)))
+    println(t.answer(c))    // out: 200 OK | /c 149900
+    // Chunks don't say how much they are, so that one is refused once it's too much.
+    let d = t.connect()
+    t.send(d, "POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1d4c0\r\n{"d".repeat(120000)}\r\n")
+    t.turn(30)
+    println(t.said(d))    // out: nothing
+    t.send(d, "11170\r\n{"d".repeat(70000)}")
+    println(t.answer(d))    // out: 503 Service Unavailable | Retry-After: 5 | closed
+    // The first goes on as if nothing happened, and then there's room again.
+    t.send(a, "a".repeat(50000))
+    println(t.answer(a))    // out: 200 OK | /a 200000
+    let e = t.connect()
+    t.send(e, post("/e", 200000, "e".repeat(200000)))
+    println(t.answer(e))    // out: 200 OK | /e 200000
+    // A connection that goes before its request is whole leaves its room too.
+    for _ in 0..3 {
+        let f = t.connect()
+        t.send(f, post("/f", 200000, "f".repeat(190000)))
+        t.turn(30)
+        t.net.close(t.peers[f].conn, 0)
+        t.turn(30)
+    }
+    t.send(e, post("/e", 200000, "e".repeat(200000)))
+    println(t.answer(e))    // out: 200 OK | /e 200000
+    // Small ones have a limit too, an eighth more: these are 33 of 10,000 bytes, and one that's
+    // too many.
+    var small = List<usize>()
+    for _ in 0..34 {
+        let s = t.connect()
+        t.send(s, post("/s", 10001, "s".repeat(10000)))
+        small.push(s)
+    }
+    t.turn(50)
+    var refused = 0
+    for s in small {
+        refused += if t.said(s) == "nothing" { 0 } else { 1 }
+    }
+    println("{refused}")    // out: 1
+    for s in small {
+        t.net.close(t.peers[s].conn, 0)
+    }
+    t.turn(50)
+    // Headers count as well as bodies: 6 of 60,000 bytes, and one that's too many. It's the same
+    // when a line comes in pieces.
+    var heads = List<usize>()
+    for _ in 0..7 {
+        let h = t.connect()
+        t.send(h, "GET /h HTTP/1.1\r\nX: {"h".repeat(50000)}")
+        t.turn(30)
+        t.send(h, "{"h".repeat(10000)}\r\n")
+        t.turn(30)
+        heads.push(h)
+    }
+    t.turn(50)
+    refused = 0
+    for h in heads {
+        refused += if t.said(h) == "nothing" { 0 } else { 1 }
+    }
+    println("{refused}")    // out: 1
+    for h in heads {
+        t.net.close(t.peers[h].conn, 0)
+    }
+    t.turn(50)
+    // The limit is never less than the longest body.
+    t.server.max_buffered = 1000
+    t.send(e, post("/e", 200000, "e".repeat(200000)))
+    println(t.answer(e))    // out: 200 OK | /e 200000
+}
+
+// A body longer than `max_buffered`, as `max_body` or `read_body` lets it be, leaves the others
+// as much room as if it weren't there while it comes.
+fn wide() {
+    var t = started()
+    t.server.max_buffered = 100000
+    t.server.max_body = 1000000
+    let big = t.connect()
+    let small = t.connect()
+    for first in [false, true] {
+        t.server.headers_first = first
+        t.send(big, post("/big", 1000000, "b".repeat(500000)))
+        t.turn(50)
+        t.send(small, post("/small", 4, "12"))
+        t.turn(20)
+        t.send(small, String("34"))
+        println(t.answer(small))
+        t.send(small, String("GET /small HTTP/1.1\r\n"))
+        t.turn(20)
+        t.send(small, String("\r\n"))
+        println(t.answer(small))
+        t.send(big, "b".repeat(500000))
+        println("{t.answer(big)}; {t.logged()}")
+        t.server.max_body = 1000
+    }
+    // out: 200 OK | /small 4
+    // out: 200 OK | /small 0
+    // out: 200 OK | /big 1000000; POST /small 4, GET /small 0, POST /big 1000000
+    // out: 200 OK | /small 4
+    // out: 200 OK | /small 0
+    // out: 200 OK | /big 1000000; headers /big 1000000 body 0, headers /small 4 body 0, POST /small 4, GET /small 0, POST /big 1000000
+    // What `read_body` allowed was for that body: what comes behind the next request goes by
+    // `max_body` again.
+    t.server.max_buffered = 100000000
+    t.answers = false
+    t.send(big, "GET /slow HTTP/1.1\r\n\r\n")
+    t.turn(20)
+    for _ in 0..3 {
+        t.send(big, "x".repeat(500000))
+        t.turn(20)
+    }
+    println(t.answer(big))    // out: closed
+}
+
+// What comes behind a request that's still being answered has one too.
+fn behind() {
+    var t = started()
+    t.server.max_body = 1000
+    t.answers = false
+    let a = t.connect()
+    t.send(a, "GET /one HTTP/1.1\r\n\r\nGET /two HTTP/1.1\r\n\r\n")
+    t.turn(30)
+    println("{t.kept.len()} {t.said(a)}")    // out: 1 nothing
+    t.server.respond(t.kept[0], Response.text("/first"))
+    println("{t.answer(a)}, {t.kept.len()}")    // out: 200 OK | /first, 2
+    t.send(a, "x".repeat(1000000))
+    t.turn(50)
+    println(t.said(a))    // out: nothing
+    t.send(a, "x".repeat(100000))
+    println(t.answer(a))    // out: closed
+    // The answer is dropped, as for any connection that has closed.
+    t.server.respond(t.kept[1], Response.text("late"))
+    t.server.max_buffered = 100000
+    let b = t.connect()
+    t.send(b, "GET /three HTTP/1.1\r\n\r\n{"x".repeat(200000)}")
+    println(t.answer(b))    // out: closed
+}
+
+// A request that takes too long to come is refused, however it's sent.
+fn late() {
+    var t = started()
+    t.server.head_timeout_ms = 150
+    t.server.body_timeout_ms = 150
+    let quiet = t.connect()
+    let head = t.connect()
+    let body = t.connect()
+    let slow = t.connect()
+    t.send(head, "GET /a HTTP/1.1\r\n")
+    t.send(body, post("/b", 10, "12345"))
+    t.send(slow, post("/c", 1000))
+    for _ in 0..20 {
+        t.turn(10)
+        t.send(slow, String("c"))
+    }
+    t.turn(50)
+    println("{t.said(head)}; {t.said(body)}; {t.said(slow)}")
+    // out: 408 Request Timeout | closed; 408 Request Timeout | closed; 408 Request Timeout | closed
+    // One that has sent nothing isn't late, nor is what comes in time, the next request included.
+    println(t.said(quiet))    // out: nothing
+    for _ in 0..3 {
+        t.send(quiet, post("/d", 4, "12"))
+        t.turn(80)
+        t.send(quiet, String("34"))
+        println(t.answer(quiet))    // out: 200 OK | /d 4
+    }
+    // out: 200 OK | /d 4
+    // out: 200 OK | /d 4
+    // The time the program is elsewhere doesn't count.
+    t.send(quiet, post("/e", 4, "12"))
+    t.turn(30)
+    unsafe { sleep(1200000000) }
+    t.turn(20)
+    println(t.said(quiet))    // out: nothing
+    t.send(quiet, String("34"))
+    println(t.answer(quiet))    // out: 200 OK | /e 4
+    // The program's own time to answer isn't the client's.
+    t.answers = false
+    t.send(quiet, "GET /f HTTP/1.1\r\n\r\nGET /g")
+    t.turn(300)
+    t.server.respond(t.kept[0], Response.text("/late"))
+    println(t.answer(quiet))    // out: 200 OK | /late
+    println(t.answer(quiet))    // out: 408 Request Timeout | closed
+    // 0 is no limit.
+    t.server.head_timeout_ms = 0
+    let ever = t.connect()
+    t.send(ever, String("GET"))
+    t.turn(300)
+    println(t.said(ever))    // out: nothing
+}
+
+// Past `max_connections`, one waiting for its next request makes way, the longest waiting first.
+fn crowded() {
+    var t = started()
+    t.server.max_connections = 3
+    let a = t.connect()
+    let b = t.connect()
+    let c = t.connect()
+    for peer in [b, a, c] {
+        t.send(peer, "GET /{peer} HTTP/1.1\r\n\r\n")
+        println(t.answer(peer))
+    }
+    // out: 200 OK | /1 0
+    // out: 200 OK | /0 0
+    // out: 200 OK | /2 0
+    let d = t.connect()
+    t.turn(30)
+    println("{t.said(a)}, {t.said(b)}, {t.said(c)}, {t.said(d)}")    // out: nothing, closed, nothing, nothing
+    // One that's sending a request, or waits for its answer, doesn't make way.
+    t.answers = false
+    t.send(a, String("GET /a"))
+    t.send(c, "GET /c HTTP/1.1\r\n\r\n")
+    t.send(d, post("/d", 10, "1"))
+    t.turn(30)
+    let e = t.connect()
+    println("{t.answer(e)}: {t.said(a)}, {t.said(c)}, {t.said(d)}")    // out: closed: nothing, nothing, nothing
+    t.server.respond(t.kept[0], Response.text("/c"))
+    println(t.answer(c))    // out: 200 OK | /c
+    let f = t.connect()
+    t.turn(30)
+    println("{t.said(c)}, {t.said(f)}")    // out: closed, nothing
+}
+
+// A client that asks for a page of 20 MB and reads nothing, on a `Net` of its own.
+fn reader(port: u16) -> Net {
+    let net = Net.new()!
+    var events = List<Event>()
+    let c = net.connect("127.0.0.1", port)!
+    net.poll(5000, mut events)
+    net.write(c, "GET /page HTTP/1.1\r\n\r\n".to_bytes())
+    net.flush()
+    return net
+}
+
+// A connection that's still being sent an answer doesn't make way, as it would stay open past the
+// limit until its client had read that.
+fn unread() {
+    var t = started()
+    t.server.max_connections = 2
+    let slow = reader(t.server.port)
+    t.turn(50)
+    let a = t.connect()
+    t.send(a, "GET /a HTTP/1.1\r\n\r\n")
+    println(t.answer(a))    // out: 200 OK | /a 0
+    // The second makes way for a third, though the first has waited longer, and with two that
+    // read nothing there's no room for a fourth.
+    let never = reader(t.server.port)
+    t.turn(50)
+    let b = t.connect()
+    println("{t.said(a)}, {t.answer(b)}")    // out: closed, closed
+    println(t.logged())    // out: GET /page 0, GET /a 0, GET /page 0
+    // Once one has read its answer, it makes way like any other.
+    var events = List<Event>()
+    var got = List<u8>()
+    while got.len() < 20000000 {
+        slow.poll(1, mut events)
+        for e in events {
+            if let Received(c) = e {
+                _ = slow.read(c, mut got)
+            }
+        }
+        t.turn(1)
+    }
+    let d = t.connect()
+    t.send(d, "GET /d HTTP/1.1\r\n\r\n")
+    println(t.answer(d))    // out: 200 OK | /d 0
+    _ = never.drain(0)
+}
+
+// The program sees a request's headers before its body, and says whether it's read.
+fn asked() {
+    var t = started()
+    t.server.headers_first = true
+    t.server.max_body = 10
+    let a = t.connect()
+    t.send(a, "GET /none HTTP/1.1\r\n\r\n")
+    println("{t.answer(a)}; {t.logged()}")    // out: 200 OK | /none 0; GET /none 0
+    // `read_body`'s limit goes, whatever `max_body` is.
+    t.send(a, post("/some", 500, "s".repeat(500)))
+    println("{t.answer(a)}; {t.logged()}")    // out: 200 OK | /some 500; headers /some 500 body 0, POST /some 500
+    t.send(a, "POST /parts HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n")
+    println("{t.answer(a)}; {t.logged()}")
+    // out: 200 OK | /parts 3HTTP/1.1 200 OK | /next 0; headers /parts chunks body 0, POST /parts 3, GET /next 0
+    // The client is told to go on once the body is wanted.
+    t.send(a, "POST /wait HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+    println("{t.answer(a)}; {t.logged()}")    // out: 100 Continue; headers /wait 2 body 0
+    t.send(a, String("ab"))
+    println("{t.answer(a)}; {t.logged()}")    // out: 200 OK | /wait 2; POST /wait 2
+    t.send(a, post("/much", 1001))
+    println("{t.answer(a)}; {t.logged()}")    // out: 413 Content Too Large | closed; headers /much 1001 body 0
+    // An answer in its place closes the connection, and nothing sent behind it is a request.
+    let b = t.connect()
+    t.send(b, post("/closed", 99999999, "GET /in HTTP/1.1\r\n\r\n"))
+    println("{t.answer(b)}; {t.logged()}")    // out: 401 Unauthorized | no | closed; headers /closed 99999999 body 0
+    let c = t.connect()
+    t.send(c, "POST /closed HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")
+    println("{t.answer(c)}; {t.logged()}")    // out: 401 Unauthorized | no | closed; headers /closed chunks body 0
+    // One that says it's longer than any number of bytes is too long for any limit.
+    let e = t.connect()
+    t.send(e, "POST /huge HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n")
+    println("{t.answer(e)}; {t.logged()}")    // out: 413 Content Too Large | closed; headers /huge 18446744073709551615 body 0
+    // `next` gives only whole requests.
+    let d = t.connect()
+    t.send(d, post("/next", 3, "abc"))
+    t.net.flush()
+    for _ in 0..500 {
+        if let req = t.server.next(10) {
+            println("{req.path} {req.body.len()}")    // out: /next 3
+            break
+        }
+    }
+}
+
+// A request is read the same however many reads it comes in.
+fn split() {
+    var t = started()
+    let requests = [
+        "GET /a?b=c HTTP/1.1\r\nHost: h\r\n\r\n",
+        "\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 5\r\nX: 1\r\n  2\r\n\r\nhello",
+        "POST /c HTTP/1.1\nTransfer-Encoding: chunked\n\n3;x=y\nabc\n2\r\nde\r\n0\r\nTrailer: t\r\n\r\n",
+        "POST /d HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+    ]
+    let a = t.connect()
+    t.send(a, requests.join(""))
+    t.turn(50)
+    let once = "{t.said(a)}; {t.logged()}"
+    for r in requests {
+        for i in 0..r.len() {
+            t.send(a, String(r[i..i + 1]))
+            t.net.flush()
+            t.turn(1)
+        }
+    }
+    t.turn(50)
+    let bits = "{t.said(a)}; {t.logged()}"
+    println(once.split("; ")[1])    // out: GET /a 0, POST /b 5, POST /c 5, POST /d 0
+    println("{once.split("; ")[1] == bits.split("; ")[1]}")    // out: true
+    for (raw, _) in [
+        ("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", 0),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n", 0),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n;\r\n", 0),
+        ("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 0),
+    ] {
+        let b = t.connect()
+        t.send(b, String(raw))
+        println(t.answer(b))
+    }
+    // out: 400 Bad Request | closed
+    // out: 400 Bad Request | closed
+    // out: 400 Bad Request | closed
+    // out: 413 Content Too Large | closed
+    // A head has a limit of its own, over all its lines.
+    let c = t.connect()
+    t.send(c, "GET / HTTP/1.1\r\n")
+    for i in 0..18 {
+        t.send(c, "X{i}: {"x".repeat(60000)}\r\n")
+    }
+    println(t.answer(c))    // out: 431 Request Header Fields Too Large | closed
+}
+
+fn main() {
+    buffered()
+    wide()
+    behind()
+    late()
+    crowded()
+    unread()
+    asked()
+    split()
+}
