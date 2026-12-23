@@ -2403,9 +2403,6 @@ impl Dfa {
         return t
     }
 
-    // Where the leftmost-first match from `from` ends, `NO_MATCH` if there's none, or `GAVE_UP`.
-    // With `earliest`, where the first match it sees ends, for `is_match`; `anchored`, only a
-    // match that starts at `from`. `stopped` is left where it stopped reading.
     // Notes a skip over `n` bytes to where a search is anchored. When the skips are short, there's
     // no more skipping, and it's true: starting a search every few bytes costs more than reading
     // them once.
@@ -2425,6 +2422,9 @@ impl Dfa {
         return short
     }
 
+    // Where the leftmost-first match from `from` ends, `NO_MATCH` if there's none, or `GAVE_UP`.
+    // With `earliest`, where the first match it sees ends, for `is_match`; `anchored`, only a
+    // match that starts at `from`. `stopped` is left where it stopped reading.
     fn forward(mut self, text: String, from: usize, earliest: bool, anchored: bool) -> u64 {
         let n = text.len()
         self.stopped = n
