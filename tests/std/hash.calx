@@ -4,7 +4,8 @@
 // than one block. build/scratch's wider checks compared 3000 random inputs with Java, and 2510 of
 // every hash and HMAC with Python, whole and in two pieces (CLX-149).
 
-import std.fs.{exists, remove_dir_all, temp_dir, write}
+import std.env
+import std.fs.{exists, make_dir, open_read, remove_dir_all, rename, temp_dir, try_lock, write}
 import std.hash.{Algorithm, Digest, file_digest, hkdf, hkdf_expand, hkdf_extract, hmac, hmac_sha256, md5, sha1, sha256, sha384, sha512}
 
 fn hex(bytes: List<u8>) -> String {
@@ -17,6 +18,22 @@ fn hex(bytes: List<u8>) -> String {
         s.push_str(digits[lo..lo + 1])
     }
     return s
+}
+
+// The number the system gives a file opened now. On Linux and macOS that's the lowest one free, so
+// it's the same again only if everything opened since is closed.
+fn next_number(path: String) -> i64 ! Error {
+    let f = try open_read(path)
+    let n = f.raw()
+    try f.close()
+    return n
+}
+
+fn readable(path: String) -> bool {
+    return match file_digest(Algorithm.Sha256, path) {
+        ok(_) => true,
+        err(_) => false,
+    }
 }
 
 // n bytes of i * mul + 3, as the Java program made them.
@@ -136,6 +153,26 @@ fn main() {
         ok(_) => println("hashed"),
         err(e) => println("{e} {exists("{dir}/missing.bin")}"),    // out: not found false
     }
+
+    // The file is closed again, read or not (CLX-784). Windows moves no folder with an open file in
+    // it. A read fails there while another handle has the file locked, and on Linux at the start of
+    // a process's memory, which no program has.
+    let windows = env.os() == "windows"
+    let number = next_number("{dir}/data.bin")!
+    make_dir("{dir}/new")!
+    write("{dir}/new/file.bin", [1, 2, 3])!
+    println("{readable("{dir}/new/file.bin")} {windows or next_number("{dir}/data.bin")! == number}")    // out: true true
+    rename("{dir}/new", "{dir}/moved")!
+    var read = false
+    if windows {
+        let held = try_lock("{dir}/moved/file.bin", [])! else panic("not locked")
+        read = readable("{dir}/moved/file.bin")
+        held.release()!
+    } else if env.os() == "linux" {
+        read = readable("/proc/self/mem")
+    }
+    println("{read} {windows or next_number("{dir}/data.bin")! == number}")    // out: false true
+    rename("{dir}/moved", "{dir}/again")!
     remove_dir_all(dir)!
 
     // HKDF (CLX-576), RFC 5869's tests A.1, A.3 and A.4: SHA-256 with a salt and info, SHA-256
