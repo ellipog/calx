@@ -359,6 +359,9 @@ __attribute__((cold, noinline)) void cx_trace_place(void* at, char* out, cx_usiz
 /* Whether the instruction at `pc` is in code compiled from Calx, by its line (CLX-535). Called in
  * the runtime only. */
 __attribute__((cold, noinline)) int cx_trace_calx_pc(__UINTPTR_TYPE__ pc);
+/* Whether it's in one of the runtime's inline functions, which a debug build doesn't inline
+ * (CLX-760). Called in the runtime only. */
+__attribute__((cold, noinline)) int cx_trace_inline_pc(__UINTPTR_TYPE__ pc);
 /* A thread's context (std.panic), as it's kept for a panic or by a look at the thread: its frames,
  * the innermost first, and how many more there were (calx_rt.c). Used in the runtime only. */
 typedef struct {

@@ -319,6 +319,29 @@ int cx_trace_calx_pc(uintptr_t pc) {
     return calx;
 }
 
+#ifdef _WIN32
+static int unnamed_function(uintptr_t pc);
+#endif
+
+/* Whether the instruction at `pc` is in one of the runtime's inline functions (`CX_INLINE`), such
+ * as `cx_index`, which checks an index. A release build inlines them, and their code has the line of
+ * the Calx that calls them. In a debug build each is a function of its own, with no lines. */
+int cx_trace_inline_pc(uintptr_t pc) {
+    found f;
+    if (!found_begin(&f)) return 0;
+    void* frames[1] = {(void*)(pc + 1)};
+    name_frames(&f, frames, 1);
+    int lined = f.n > 0 && f.list[0].file[0];
+#ifdef _WIN32
+    free(f.list);
+    return !lined && unnamed_function(pc);
+#else
+    int named = f.n > 0 && strncmp(f.list[0].c_name, "cx_", 3) == 0;
+    free(f.list);
+    return !lined && named;
+#endif
+}
+
 /* --- std.stacks (CLX-850) ----------------------------------------------------------------- */
 
 /* The file the instruction at `at` is in, the last part of its path, and how far in, or an empty
@@ -662,6 +685,23 @@ static void place_of(uintptr_t at, place* p) {
     utf8_path(path, file, sizeof file);
     snprintf(p->file, sizeof p->file, "%s", base_name(file));
     p->offset = at - (uintptr_t)m;
+}
+
+/* Whether the PDB has no name for the function `pc` is in, or one of the runtime's. It has none for
+ * a static function without debug information, and dbghelp gives the nearest before it instead. A C
+ * library's functions have theirs. After `name_frames`, which starts dbghelp. */
+static int unnamed_function(uintptr_t pc) {
+    DWORD64 base = 0, offset = 0;
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, &base, NULL);
+    HMODULE dbghelp = GetModuleHandleW(L"dbghelp.dll");
+    from_addr_fn from_addr = dbghelp ? (from_addr_fn)(void*)GetProcAddress(dbghelp, "SymFromAddrW") : NULL;
+    if (!fn || !from_addr) return 0;
+    symbol sym;
+    clear_symbol(&sym);
+    AcquireSRWLockExclusive(&trace_lock);
+    BOOL named = from_addr(GetCurrentProcess(), base + fn->BeginAddress, &offset, &sym.info);
+    ReleaseSRWLockExclusive(&trace_lock);
+    return !named || offset != 0 || wcsncmp(sym.info.Name, L"cx_", 3) == 0;
 }
 
 int cx_trace_is_chkstk(uintptr_t pc) {

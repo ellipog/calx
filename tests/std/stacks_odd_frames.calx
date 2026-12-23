@@ -2,8 +2,9 @@
 // function whose tables say its frame is where a register that leads nowhere points, so that following
 // them reads memory that isn't there, twice in one look on Linux, and one that has moved the stack
 // pointer far down and used none of it, where Windows has no memory yet and the page that makes the
-// stack grow, which a read would use up. Each look says at least where the thread was, and the thread
-// goes on, with all of its stack to use.
+// stack grow, which a read would use up. The third has no tables, and what calls it has none either,
+// as the kernel's clock_gettime on Arm Linux, where a frame pointer still leads out. Each look says at
+// least where the thread was, and the thread goes on, with all of its stack to use.
 // file: main.calx
 import std.stacks
 import std.thread
@@ -36,7 +37,7 @@ impl Task for Odd {
 
 fn main() {
     var ids = Receiver<u64>()
-    for which in 0..2 {
+    for which in 0..3 {
         unsafe {
             let t = Thread.spawn(Odd { which: which, ids: ids.sender() })
             let id = ids.wait() ?? 0
@@ -66,6 +67,8 @@ fn main() {
 // out: used 700 pages of stack
 // out: 1: read 50, with its caller 50
 // out: used 700 pages of stack
+// out: 2: read 50, with its caller 50
+// out: used 700 pages of stack
 
 // file: calx.toml
 [package]
@@ -79,6 +82,7 @@ sources = ["odd.c"]
 /* Each sets `*there`, then goes round until `*stop`. */
 void odd_bad_frame(volatile int* stop, volatile int* there);
 void odd_unused(volatile int* stop, volatile int* there);
+void odd_no_tables(volatile int* stop, volatile int* there);
 
 #ifdef __APPLE__
 #define FUNCTION(name) ".text\n.globl _" name "\n.p2align 2\n_" name ":\n.cfi_startproc\n"
@@ -89,6 +93,11 @@ void odd_unused(volatile int* stop, volatile int* there);
 #else
 #define FUNCTION(name) ".text\n.globl " name "\n.type " name ", @function\n" name ":\n.cfi_startproc\n"
 #define END ".cfi_endproc\n"
+#endif
+#ifdef __APPLE__
+#define BARE(name) ".text\n.globl _" name "\n.p2align 2\n_" name ":\n"
+#else
+#define BARE(name) ".text\n.globl " name "\n" name ":\n"
 #endif
 
 #if defined(__x86_64__) && defined(_WIN32)
@@ -105,6 +114,8 @@ __asm__(FUNCTION("odd_unused") ENTER "subq $262144, %rsp\n" ROUND "leaq 0(%rbp),
 __asm__(FUNCTION("odd_bad_frame") ENTER "leaq 1f(%rip), %rax\npushq %rax\nmovq $16, %rbp\n" ROUND
         "addq $8, %rsp\npopq %rbp\n.cfi_def_cfa %rsp, 8\nretq\n" END);
 __asm__(FUNCTION("odd_unused") ENTER "subq $262144, %rsp\n" ROUND "movq %rbp, %rsp\npopq %rbp\n.cfi_def_cfa %rsp, 8\nretq\n" END);
+__asm__(BARE("odd_no_tables") "pushq %rbp\nmovq %rsp, %rbp\ncallq 2f\npopq %rbp\nretq\n2: " ROUND "retq\n");
+#define NO_TABLES
 #elif defined(__aarch64__) && !defined(_WIN32)
 #define ENTER                                                                                           \
     "stp x29, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset w30, -8\n.cfi_offset w29, -16\n" \
@@ -113,6 +124,9 @@ __asm__(FUNCTION("odd_unused") ENTER "subq $262144, %rsp\n" ROUND "movq %rbp, %r
 #define LEAVE "ldp x29, x30, [sp], #16\n.cfi_def_cfa wsp, 0\n.cfi_restore w30\n.cfi_restore w29\nret\n"
 __asm__(FUNCTION("odd_bad_frame") ENTER "adr x30, 1f\nmov x29, #16\n" ROUND LEAVE END);
 __asm__(FUNCTION("odd_unused") ENTER "sub sp, sp, #64, lsl #12\n" ROUND "mov sp, x29\n" LEAVE END);
+/* `hint #25` signs where it returns to, and `hint #29` takes the signature off, on processors that do. */
+__asm__(BARE("odd_no_tables") "hint #25\nstp x29, x30, [sp, #-16]!\nmov x29, sp\nbl 2f\nldp x29, x30, [sp], #16\nhint #29\nret\n2: " ROUND "ret\n");
+#define NO_TABLES
 #else
 void odd_bad_frame(volatile int* stop, volatile int* there) {
     *there = 1;
@@ -122,11 +136,16 @@ void odd_bad_frame(volatile int* stop, volatile int* there) {
 void odd_unused(volatile int* stop, volatile int* there) { odd_bad_frame(stop, there); }
 #endif
 
+#ifndef NO_TABLES
+/* Windows finds no frame without tables. */
+void odd_no_tables(volatile int* stop, volatile int* there) { odd_unused(stop, there); }
+#endif
+
 static volatile int stop, there;
 
 void odd_run(int which) {
     stop = 0;
-    (which ? odd_unused : odd_bad_frame)(&stop, &there);
+    (which == 0 ? odd_bad_frame : which == 1 ? odd_unused : odd_no_tables)(&stop, &there);
 }
 
 int odd_is_there(void) { return there; }

@@ -171,7 +171,7 @@ pkg_config = ["gtk+-3.0", "webkit2gtk-4.1"]
 frameworks = ["WebKit"]
 ```
 
-- Each file is compiled with the build's clang, for the build's system, mode and processor, as the program's own C is, but as plain C or C++: its own standard and semantics, with no warnings shown. A system's table comes after `[c]`, so its `define` and `flags` add to those.
+- Each file is compiled with the build's clang, for the build's system, mode and processor, as the program's own C is, but as plain C or C++: its own standard and semantics, with no warnings shown. A system's table comes after `[c]`, so its `define` and `flags` add to those. A release build optimizes it with the rest of the program when it links, except for macOS and iOS, where each file is optimized alone.
 - A program that has C++ in it links the C++ library, as `clang++` does: on Linux the system's libstdc++ and GCC's unwinder, which installing g++ gives, and on macOS and Windows the one the toolchain has.
 - Each object is cached under a hash of its file, its options and the headers in its package's own folders, those its `include` names and those beside it, so only a file whose text or headers changed is compiled again. A header from elsewhere, such as the system's, isn't in the hash.
 - The program's own calx.toml can have `[c]` too, for C it keeps beside its Calx.

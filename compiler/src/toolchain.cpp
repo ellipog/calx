@@ -2968,8 +2968,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // processor and debug info, but as C is otherwise compiled, without the semantics the
     // generated C counts on, and each cached under a hash of its text, its options and the
     // headers in its package's folders.
+    // For macOS and iOS they're machine code in release builds too (CLX-856). Mach-O's names start
+    // with '_', so clang keeps a name an asm label gives, as Calx's calls and `@export_c` functions
+    // have, apart from the plain one the C has, and ThinLTO took the two for two functions, and
+    // dropped the one it found no call to. A linker finds machine code's by their real names.
     std::vector<std::string> foreign_flags;
     for (const std::string& f : flags) {
+        if (apple(tc.target) && f.rfind("-flto=", 0) == 0) continue;
         if (f == "-std=gnu17" || f == "-fwrapv" || f == "-ffp-contract=off" || f == "-fno-math-errno" ||
             f == "-fsigned-char" || f.rfind("-DCX_", 0) == 0) {
             continue;
