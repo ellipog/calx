@@ -1217,9 +1217,11 @@ fn look_holds(kind: u32, c: Around) -> bool {
     }
 }
 
-// What the Pike VM keeps between searches, so a search allocates nothing. It has two lists of
-// threads, the ones at this place in the text and the ones at the next, side by side in the same
-// arrays: list `w` is sparse set `w` of the program's instructions, in the order its threads are
+// What the Pike VM keeps between searches, so a search allocates nothing once it has run. Most
+// patterns never need it, since the backtracker finds the groups of any match that isn't long, so
+// the lists that grow with the program are made by the first search. It has two lists of threads,
+// the ones at this place in the text and the ones at the next, side by side in the same arrays:
+// list `w` is sparse set `w` of the program's instructions, in the order its threads are
 // preferred, and each thread's slots.
 struct Pike {
     n: usize
@@ -1236,12 +1238,11 @@ struct Pike {
 }
 
 fn new_pike(prog: Prog) -> Pike {
-    let n = prog.op.len()
     return Pike {
-        n: n,
-        dense: [0; n * 2],
-        sparse: [0; n * 2],
-        caps: [0; n * 2 * prog.slots],
+        n: prog.op.len(),
+        dense: List<u32>(),
+        sparse: List<u32>(),
+        caps: List<u64>(),
         lens: [0, 0],
         stack_pc: List<u32>(),
         stack_slot: List<usize>(),
@@ -1313,6 +1314,14 @@ fn add_thread(prog: Prog, p: mut Pike, w: usize, pc0: u32, at: usize, c: Around,
 // a thread that matches sooner just ends, so the most preferred way that reaches `limit` is the
 // one taken, as with `\A(?:p)\z`.
 fn pike_search(prog: Prog, p: mut Pike, text: String, from: usize, limit: usize, anchored: bool, whole: bool, slots: usize) -> bool {
+    let threads = p.n * 2
+    if p.dense.len() < threads {
+        p.dense = [0; threads]
+        p.sparse = [0; threads]
+    }
+    if p.caps.len() < threads * slots {
+        p.caps = [0; threads * slots]
+    }
     var now: usize = 0
     p.lens[0] = 0
     p.lens[1] = 0
@@ -1897,6 +1906,8 @@ fn new_dfa(node: Node, rev: bool) -> Dfa {
     let loop_split = prog.emit(B_SPLIT, 0, 0, 0)
     let any = prog.emit(B_RANGE, 0, 255, loop_split)
     prog.prefer(loop_split, any, start, false)
+    // Only compiling looks in it, and for a pattern with `\w` or `\d` it's about half the memory.
+    prog.shared = Map<u64, u32>()
     let fits = not prog.too_big
     let looks = prog.looks
     var need: u32 = 0
