@@ -642,14 +642,7 @@ fn write_json(out: mut String, v: Json, indented: bool, indent: usize, level: us
         Json.Int(n) => out.push_str("{n}"),
         Json.UInt(n) => out.push_str("{n}"),
         Json.Big(digits) => out.push_str(digits),
-        Json.Float(f) => {
-            // JSON has no NaN or infinity; JavaScript writes them as null too.
-            if f - f == 0.0 {
-                out.push_str("{f}")
-            } else {
-                out.push_str("null")
-            }
-        },
+        Json.Float(f) => json_write_f64(mut out, f),
         Json.Str(s) => write_string(mut out, s),
         Json.Array(items) => {
             if items.is_empty() {
@@ -741,6 +734,31 @@ fn write_string(out: mut String, s: String) {
     }
     out.push_str(s[start..])
     out.push('"')
+}
+
+// --- writing straight to text --------------------------------------------------------------------
+
+// What `write_json_text`'s code calls, which `@json` writes. Each adds a value to `out` as
+// compact text, as `write_json` writes the same value from a tree.
+
+/// A `Json` as it is.
+pub fn json_write_value(out: mut String, value: Json) {
+    write_json(mut out, value, false, 0, 0)
+}
+
+/// A string, in quotes and with its escapes.
+pub fn json_write_string(out: mut String, s: String) {
+    write_string(mut out, s)
+}
+
+/// A number, or `null` for one JSON doesn't have.
+pub fn json_write_f64(out: mut String, f: f64) {
+    // JSON has no NaN or infinity; JavaScript writes them as null too.
+    if f - f == 0.0 {
+        out.push_str("{f}")
+    } else {
+        out.push_str("null")
+    }
 }
 
 // --- reading values ------------------------------------------------------------------------------
@@ -1348,6 +1366,8 @@ pub fn json(decl: StructDecl) -> Generated ! String {
     }
     var w = Writer { owner: decl.name.copy(), helpers: String(), next: 0, uses: List<String>() }
     var to = String()
+    var keys = List<String>()
+    var text = String()
     var from = String()
     // `read_json`'s parts: a slot for each field, the code that reads each member into its slot,
     // and the struct made from the slots.
@@ -1361,6 +1381,14 @@ pub fn json(decl: StructDecl) -> Generated ! String {
         let put = try w.to_json(f.ty, "self.{f.name}")
         to.push_str(#"        out.insert("#{key}", #{put})"#)
         to.push('\n')
+        if keys.contains(key) {
+            fail "`@json` can't write two fields as the member `{key}`; give one another name with `@json_key`"
+        }
+        keys.push(key.copy())
+        let before = if text.is_empty() { "\{" } else { "," }
+        text.push_str(write_key(before, key))
+        text.push_str(try w.write_text(f.ty, "self.{f.name}"))
+        text.push('\n')
         let get = try w.from_json(f.ty, #"members["#{key}"]"#, at)
         // A missing member is `none` for an optional, the field's default if it has one, and an
         // error otherwise.
@@ -1413,6 +1441,8 @@ pub fn json(decl: StructDecl) -> Generated ! String {
         "json_read_empty", "json_read_key", "json_read_more", "json_read_skip"] {
         w.use_name(name)
     }
+    text.push_str("out.push('\}')")
+    let body = "        {text.replace("\n", "\n        ")}"
     var g = Generated.new()
     g.add(w.imports())
     g.add(#"
@@ -1425,7 +1455,14 @@ pub fn json(decl: StructDecl) -> Generated ! String {
 
             /// This, as compact JSON text.
             pub fn to_json_text(self) -> String {
-                return "{self.to_json()}"
+                var out = String()
+                self.write_json_text(mut out)
+                return out
+            }
+
+            /// Adds this to `out` as compact JSON text, without making a `Json` first.
+            pub fn write_json_text(self, out: mut String) {
+        #{body}
             }
 
             /// The value JSON text describes, read straight from the text, as `from_text` reads
@@ -1486,6 +1523,7 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
         fail "`@json_enum` writes an enum as the name of its variant, and `{decl.name}` has none"
     }
     var to = String()
+    var text = String()
     var from = String()
     var read = String()
     var names = String()
@@ -1495,6 +1533,8 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
         }
         to.push_str(#"                    #{decl.name}.#{v.name} => "#{v.name}","#)
         to.push('\n')
+        text.push_str(#"                    #{decl.name}.#{v.name} => "\"#{v.name}\"","#)
+        text.push('\n')
         from.push_str(#"                    if s == "#{v.name}" { return #{decl.name}.#{v.name} }"#)
         from.push('\n')
         read.push_str(#"                if text[json_start..json_end] == "#{v.name}" { return some(#{decl.name}.#{v.name}) }"#)
@@ -1512,6 +1552,12 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
             pub fn to_json(self) -> Json {
                 return Json.Str(match self {
         #{to}            })
+            }
+
+            /// Adds the name of this one's variant to `out`, as JSON text.
+            pub fn write_json_text(self, out: mut String) {
+                out.push_str(match self {
+        #{text}            })
             }
         }
 
@@ -1550,6 +1596,18 @@ fn json_key(f: Field) -> String ! String {
         }
     }
     return f.name.copy()
+}
+
+// A statement that adds `before`, the key `key` as JSON, and `:` to `out`. `key` is what's between a
+// Calx string's quotes, so one with an escape or an escaped character in it is left to run time.
+fn write_key(before: String, key: String) -> String {
+    for b in key.to_bytes() {
+        if b < 0x20 or b == 34 or b == 92 or b == 123 or b == 125 {
+            return "out.push_str(\"\\{before}\")\njson_write_string(mut out, \"{key}\")\nout.push(':')\n"
+        }
+    }
+    let open = if before == "," { "," } else { "\\\{" }
+    return "out.push_str(\"{open}\\\"{key}\\\":\")\n"
 }
 
 // What `@json` has written so far for one declaration: helper functions for lists, maps and
@@ -1669,6 +1727,86 @@ impl Writer {
         }
         // A type with `@json` of its own.
         return "{value}.to_json()"
+    }
+
+    // A statement that adds `value`, of type `t`, to `out` as compact text, as `to_json`'s would be.
+    fn write_text(mut self, t: TypeRef, value: String) -> String ! String {
+        if t.kind == TypeKind.Optional {
+            let inner = try self.write_text(t.args[0], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    if let x = v {
+                        #{inner}
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        let n = t.name.copy()
+        if n == "bool" {
+            return "out.push_str(if {value} \{ \"true\" \} else \{ \"false\" \})"
+        }
+        if int_range(n) != none or n == "u64" or n == "usize" {
+            return "out.push_str(\"\{{value}\}\")"
+        }
+        if n == "f64" or n == "f32" {
+            self.use_name("json_write_f64")
+            return if n == "f64" { "json_write_f64(mut out, {value})" } else { "json_write_f64(mut out, f64({value}))" }
+        }
+        if n == "String" {
+            self.use_name("json_write_string")
+            return "json_write_string(mut out, {value})"
+        }
+        if n == "Json" {
+            self.use_name("json_write_value")
+            return "json_write_value(mut out, {value})"
+        }
+        if n == "List" {
+            let inner = try self.write_text(t.args[0], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    out.push('[')
+                    var more = false
+                    for x in v {
+                        if more {
+                            out.push(',')
+                        }
+                        more = true
+                        #{inner}
+                    }
+                    out.push(']')
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        if n == "Map" or n == "LinkedMap" or n == "SortedMap" {
+            self.use_name("json_write_string")
+            let inner = try self.write_text(t.args[1], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    out.push('{')
+                    var more = false
+                    for (k, x) in v {
+                        if more {
+                            out.push(',')
+                        }
+                        more = true
+                        json_write_string(mut out, k)
+                        out.push(':')
+                        #{inner}
+                    }
+                    out.push('}')
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        // A type with `@json` of its own.
+        return "{value}.write_json_text(mut out)"
     }
 
     // Statements that read a `t` straight from the text at `at`, nested `depth` deep, where `depth`

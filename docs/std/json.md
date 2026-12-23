@@ -59,8 +59,8 @@ fn main() ! JsonError {
 | `v.keys() -> List<String>` | An object's keys, in order |
 | `v.kind() -> String` | `null`, `a bool`, `a number`, `a string`, `an array` or `an object`, for messages |
 | `v.walk(f)` | Calls `f` with each value in `v` and its JSON Pointer, `v` first, then depth first in order, without copying them. See [Walking](#walking) |
-| `@json` | On a struct: its `to_json`, `to_json_text` and `from_json_text`, and its `FromJson`. See [`@json`](#json) |
-| `@json_enum` | On an enum whose variants hold nothing: its `to_json` and its `FromJson`, as the variants' names |
+| `@json` | On a struct: its `to_json`, `to_json_text`, `write_json_text` and `from_json_text`, and its `FromJson`. See [`@json`](#json) |
+| `@json_enum` | On an enum whose variants hold nothing: its `to_json`, `write_json_text` and `FromJson`, as the variants' names |
 | `FromJson` | What a type with `@json` or `@json_enum` has, and a `List` of them: `from_json`, `from_json_at` and `read_json`. See [Typed reads](#typed-reads) |
 | `from_text<T: FromJson>(text: String) -> T ! JsonError` | The `T` the text describes, read straight from it: `from_text<List<Player>>(text)` |
 
@@ -195,13 +195,14 @@ fn main() {
 | Function | Does |
 | --- | --- |
 | `s.to_json() -> Json` | The struct as an object with a member for each field, in the fields' order |
-| `s.to_json_text() -> String` | That, as compact text |
+| `s.to_json_text() -> String` | That, as compact text, written straight from the fields without making a `Json` |
+| `s.write_json_text(out: mut String)` | The same, added to the end of `out` |
 | `T.from_json_text(text: String) -> T ! JsonError` | The struct JSON text describes, read straight from the text, as `from_text<T>` reads it |
 | `T.from_json(value: Json) -> T ! JsonError` | The struct an object describes. Members it has no field for are passed over |
 | `T.from_json_at(value: Json, path: String) -> T ! JsonError` | The same for a value deep in a document, whose errors start with `path` |
 | `T.read_json(text: String, at: mut usize, depth: usize) -> T?` | The struct at byte `at` of the text, nested `depth` deep, with `at` moved past it, or `none` where the text isn't plainly one. See [Typed reads](#typed-reads) |
 
-`@json_enum` on an enum whose variants hold nothing writes `to_json` and `FromJson` for it, as the names of its variants, so a struct with `@json` can have a field of its type: `"Survival"`. A string that names no variant is an error that lists them, `` `Player.mode` should be one of `Survival`, `Creative`, not `Adventure` ``.
+`@json_enum` on an enum whose variants hold nothing writes `to_json`, `write_json_text` and `FromJson` for it, as the names of its variants, so a struct with `@json` can have a field of its type: `"Survival"`. A string that names no variant is an error that lists them, `` `Player.mode` should be one of `Survival`, `Creative`, not `Adventure` ``.
 
 The fields can be of these types:
 
@@ -220,7 +221,7 @@ The fields can be of these types:
 - **A member that isn't there** is `none` for an optional field, and the field's default if it has one, as `port` has above. For any other field it's an error, `` `Server.name` is missing ``.
 - **`@json_key("...")` on a field** names its member in JSON, for the names a format already has, such as `maxPlayers`. A field is written under its own name otherwise.
 - **An error names the path to what's wrong**: the struct's name, then a member's key after a `.` and an array's index in `[]`, through the structs inside it: `` `Server.tags[2]` should be a string, not a number ``, `` `Player.pos.z` is missing ``.
-- `@json` refuses a generic struct, a map whose keys aren't `String`, and a field of any other type, such as a tuple, with why, at the `@json`. A struct field whose type has no `@json` of its own is an error in the code `@json` writes, that the type has no `to_json`; give that type `@json` too.
+- `@json` refuses a generic struct, two fields with one member's name, a map whose keys aren't `String`, and a field of any other type, such as a tuple, with why, at the `@json`. A struct field whose type has no `@json` of its own is an error in the code `@json` writes, that the type has no `to_json`; give that type `@json` too.
 - `calx expand` prints the code `@json` writes, which is ordinary Calx.
 
 ```calx

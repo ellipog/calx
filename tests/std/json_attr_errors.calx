@@ -22,4 +22,11 @@ struct Keyed {
     port: u16
 }
 
+@json    // error: `@json` can't write two fields as the member `port`; give one another name with `@json_key`
+struct Twice {
+    @json_key("port")
+    game_port: u16
+    port: u16
+}
+
 fn main() {}
