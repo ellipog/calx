@@ -59,6 +59,21 @@ fn main() {
     // out: <1>a<2>b<3><4>d<5> 5
     // out: <1>a<2>b<3>d<4> 4
 
+    // Each match's groups are its own: what the closure keeps of one stays as it was, longer or
+    // shorter than the next's, there or not.
+    for python in [false, true] {
+        var words = if python { Regex.python(#"(\w)(\d+)?(-)?"#)! } else { Regex.new(#"(\w)(\d+)?(-)?"#)! }
+        var kept: List<String?> = []
+        let out = words.replace_all_with("a b123- c4 d-", |c| {
+            kept.push(c.get(0))
+            kept.push(c.get(2))
+            "{c.len()}{c.get(3) ?? "."}"
+        })
+        println("{out} {kept}")
+    }
+    // out: 4. 4- 4. 4- [some(a), none, some(b123-), some(123), some(c4), some(4), some(d-), none]
+    // out: 4. 4- 4. 4- [some(a), none, some(b123-), some(123), some(c4), some(4), some(d-), none]
+
     // A repeat whose body can match nothing: Python takes one more empty pass, Rust doesn't.
     var py_rep = Regex.python("(a?)+")!
     var rust_rep = Regex.new("(a?)+")!

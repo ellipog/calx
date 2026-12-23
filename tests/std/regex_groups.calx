@@ -20,6 +20,35 @@ fn main() {
     // out: plain plain
     println(rx.replace(text, "<$2>"))    // out: <ab> 7-c
 
+    // Groups with one place to be, once the match's ends are known, and ones that look alike but
+    // could be in more places, or in none.
+    for (pattern, words) in [
+        (#""(.*?)""#, #"say "héllo" and "" "#), ("<(é|ü)((.+)€)>", "<éab€> <üé€>"), ("(a)(b*)(cd)", "abbcd acd"),
+        (#"\b((\w+):)x"#, "ab:x é:x"), ("(?i:(k))(1*)", "k11 \u{212A}1"), ("(a|bc)(x)", "ax bcx"), (#"(a){0}(b)"#, "ab"),
+        (#"(a){1}(b)"#, "ab"), ("(a|())(b)", "ab b"), ("(x*)(y*)z", "xxyz z"),
+    ] {
+        var r = Regex.new(pattern)!
+        for c in r.captures_all(words) {
+            for g in 1..c.len() {
+                print("{c.span(g)} ")
+            }
+        }
+        println("[{r.replace_all(words, "$1,$2")}]")
+    }
+    // out: some((5, 11)) some((18, 18)) [say héllo, and , ]
+    // out: some((1, 3)) some((3, 18)) some((3, 15)) [é,ab€> <üé€]
+    // out: some((0, 1)) some((1, 3)) some((3, 5)) some((6, 7)) some((7, 7)) some((7, 9)) [a,bb a,]
+    // out: some((0, 3)) some((0, 2)) some((5, 8)) some((5, 7)) [ab:,ab é:,é]
+    // out: some((0, 1)) some((1, 3)) some((4, 7)) some((7, 8)) [k,11 K,1]
+    // out: some((0, 1)) some((1, 2)) some((3, 5)) some((5, 6)) [a,x bc,x]
+    // out: none some((1, 2)) [a,b]
+    // out: some((0, 1)) some((1, 2)) [a,b]
+    // out: some((0, 1)) none some((1, 2)) some((3, 3)) some((3, 3)) some((3, 4)) [a, ,]
+    // out: some((0, 2)) some((2, 3)) some((5, 5)) some((5, 5)) [xx,y ,]
+    var whole = Regex.new("<(.*?)>")!
+    println("{whole.full_captures("<a>b>")!.span(1)} {whole.captures("<a>b>")!.span(1)} {whole.full_captures("<a>b") != none}")
+    // out: some((1, 4)) some((1, 2)) false
+
     // A group that takes no part, and one inside a repeat, which keeps its last pass.
     var opt = Regex.new("(a)?(b)|(c)+")!
     for c in opt.captures_all("b ab ccc") {
