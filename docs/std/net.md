@@ -140,7 +140,7 @@ A `close` is graceful: the other side gets every byte queued before it, then the
 
 ## Sending files
 
-`send_file` sends part of a file the way Python's `socket.sendfile` and Java's `FileChannel.transferTo` do: the system copies it from the file to the connection, so the program neither reads it nor holds it in memory, however big it is.
+`send_file` sends part of a file the way Python's `socket.sendfile` and Java's `FileChannel.transferTo` do: the system copies it from the file to the connection, so the program neither reads it nor holds it in memory, however big it is. On Windows for desktops the runtime does the copying, 256 KiB at a time ([below](#how-it-works)).
 
 ```calx
 import std.fs.{open_read, remove_dir_all, temp_dir, write}
