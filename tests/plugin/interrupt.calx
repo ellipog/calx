@@ -19,8 +19,8 @@ fn main() {
     }
     let plain = run(calx.copy(), ["emit-c", "--plugin", "fixture.calx"])
     let polled = run(calx.copy(), ["emit-c", "--plugin", "--plugin-interrupt", "fixture.calx"])
-    assert(plain.contains("CX_FUEL_CHARGE(") and not plain.contains("CX_PLUGIN_POLL();"))
-    assert(polled.contains("CX_FUEL_CHARGE(") and polled.contains("CX_PLUGIN_POLL();"))
+    assert(plain.contains("CX_FUEL_CHARGE(") and not plain.contains("CX_PLUGIN_TICK();"))
+    assert(polled.contains("CX_PLUGIN_CHARGE(") and polled.contains("CX_PLUGIN_TICK();"))
     for release in [false, true] {
         let mode: List<String> = if release { ["--release"] } else { [] }
         let path = "./fixture{ext}"
@@ -55,6 +55,26 @@ fn bulk(n: i64) -> i64 {
     return x
 }
 
+// Each loop that is charged as it starts, over 700 turns or fewer than a batch of 256: every turn
+// once, in its order, whatever the interrupts do to the loop.
+@export_c
+fn loops(n: i64) -> i64 {
+    var seen = List<i64>()
+    for i in 0..n { seen.push(i) }
+    var sum = 0i64
+    for x in seen { sum = sum * 31 % 1000003 + x }
+    for x in seen.rev() { sum = sum * 31 % 1000003 + x }
+    for (i, x) in seen.enumerate() { sum = sum * 31 % 1000003 + i64.wrap(i) * x }
+    for (i, x) in seen.enumerate().rev() { sum = sum * 31 % 1000003 + i64.wrap(i) - x }
+    for (a, b) in seen.zip(seen) { sum = sum * 31 % 1000003 + a * b }
+    for x in mut seen { x += 1 }
+    for i in (0..n).rev() { sum = sum * 31 % 1000003 + i * seen[usize.wrap(i)] }
+    for b in 0u8..200u8 { sum = sum * 31 % 1000003 + i64(b) }
+    for b in (3i8..120i8).rev() { sum = sum * 31 % 1000003 + i64(b) }
+    for _ in n..0 { sum = 0 }
+    return sum
+}
+
 // file: host.calx
 import std.c.{CLibrary}
 import std.env.{args}
@@ -82,15 +102,42 @@ fn call(f: extern "C" fn(i64) -> i64, n: i64) -> i64 {
     return unsafe { f(n) }
 }
 
+// What `loops` gives, with `while` loops, which tick each turn.
+fn walked(n: i64) -> i64 {
+    var sum = 0i64
+    var i = 0i64
+    let add = |s: i64, x: i64| s * 31 % 1000003 + x
+    while i < n { sum = add(sum, i); i += 1 }
+    while i > 0 { i -= 1; sum = add(sum, i) }
+    while i < n { sum = add(sum, i * i); i += 1 }
+    while i > 0 { i -= 1; sum = add(sum, 0) }
+    while i < n { sum = add(sum, i * i); i += 1 }
+    while i > 0 { i -= 1; sum = add(sum, i * (i + 1)) }
+    while i < 200 { sum = add(sum, i); i += 1 }
+    i = 120
+    while i > 3 { i -= 1; sum = add(sum, i) }
+    return sum
+}
+
 fn main() {
     let lib = unsafe { CLibrary.open(args()[0].copy())! }
     unsafe { bind(lib)! }
+    let loops = unsafe { lib.symbol("loops").to_fn<extern "C" fn(i64) -> i64>() }
     let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
     let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
     let spin = unsafe { lib.symbol("spin").to_fn<extern "C" fn(i64) -> i64>() }
     let bulk = unsafe { lib.symbol("bulk").to_fn<extern "C" fn(i64) -> i64>() }
     unsafe { init() }
     let heap = Heap.new()
+    for n in [0i64, 1, 255, 256, 257, 512, 700] {
+        // Eight loops of `n` turns, two of 200 and 117, and the function.
+        let turns = n * 8 + 318
+        assert(heap.run(|| call(loops, n), turns)! == walked(n))
+        match heap.run(|| call(loops, n), turns - 1) {
+            err(Stop.OutOfFuel(_)) => {},
+            _ => panic("the loops over {n} took fewer than {turns} ticks"),
+        }
+    }
     let want = heap.run(|| call(bulk, 100), 101)!
     unsafe {
         let previous = set_interrupt(flag())

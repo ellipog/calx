@@ -166,9 +166,12 @@ void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
  * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
-_Thread_local const cx_u32* cx_plugin_interrupt;
-_Thread_local cx_u64 cx_plugin_poll_count;
-_Thread_local cx_u64 cx_plugin_poll_target;
+/* An interrupting plugin's looks at its host's flag (CX_PLUGIN_TICK): the fuel at which the next is
+ * due, how many the bound call has made, and in a replay, the one to stop at. */
+_Thread_local cx_i64 cx_plugin_poll_at;
+static _Thread_local const cx_u32* cx_plugin_interrupt;
+static _Thread_local cx_u64 cx_plugin_poll_count;
+static _Thread_local cx_u64 cx_plugin_poll_target;
 static _Thread_local cx_u64* plugin_poll_result;
 static _Thread_local cx_u64* host_poll_position;
 static _Thread_local cx_u64* host_interrupt_timing;
@@ -4184,8 +4187,13 @@ void cx_fuel_restore(void) {
     }
 }
 
+/* The next look at the host's flag, counted from the fuel there is now: after a look, and wherever
+ * the fuel changes other than by ticks. */
+static void poll_later(void) { cx_plugin_poll_at = cx_fuel > CX_POLL_TICKS ? cx_fuel - CX_POLL_TICKS : 0; }
+
 void cx_fuel_set(cx_i64 fuel) {
     cx_fuel = fuel < 0 ? CX_FUEL_NONE : fuel;
+    poll_later();
     fuel_given = fuel < 0 ? -1 : fuel;
 }
 
@@ -4202,7 +4210,7 @@ static CX_COLD void fuel_trap(const char* text) {
     cx_panic_end();
 }
 
-void cx_plugin_interrupted(void) {
+static CX_COLD void plugin_interrupted(void) {
     if (fuel_disarmed) return;
     if (plugin_poll_result) *plugin_poll_result = cx_plugin_poll_count;
 #ifdef CX_PLUGIN
@@ -4212,11 +4220,38 @@ void cx_plugin_interrupted(void) {
     fuel_trap("the host interrupted the plugin");
 }
 
+void cx_plugin_poll(void) {
+    poll_later();
+    cx_u64 poll = ++cx_plugin_poll_count;
+    if (cx_plugin_poll_target) {
+        if (poll == cx_plugin_poll_target) plugin_interrupted();
+    } else if (cx_plugin_interrupt && __atomic_load_n(cx_plugin_interrupt, __ATOMIC_RELAXED)) {
+        plugin_interrupted();
+    }
+}
+
+/* A tick that took `cx_fuel` below `cx_plugin_poll_at`. */
+void cx_plugin_ticked(void) {
+    if (cx_fuel < 0) cx_fuel_out();
+    else cx_plugin_poll();
+}
+
+/* The `n` ticks of a loop, when they're more than there are, or a look is due among them. */
+void cx_plugin_charged(cx_u64 n) {
+    if (n > (cx_u64)cx_fuel) {
+        cx_fuel_out();
+        return;
+    }
+    cx_fuel -= (cx_i64)n;
+    cx_plugin_poll();
+}
+
 void cx_fuel_out(void) {
     if (fuel_given < 0) {
         /* No budget is set: a charged loop of more than `i64::MAX` turns, or a program whose
          * counter reached 0, refills and goes on. */
         cx_fuel = CX_FUEL_NONE;
+        poll_later();
         return;
     }
     char text[96];
@@ -6113,6 +6148,7 @@ static cx_bool plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     if (tighter && outer_given >= 0) fuel_reserved += outer - budget;
 #endif
     cx_fuel = budget;
+    poll_later();
     if (tighter) fuel_given = fuel;
     cx_usize floor_was = cx_stack_floor, end = stack_end();
     if (end && end + CX_PLUGIN_STACK_ROOM > floor_was) cx_stack_floor = end + CX_PLUGIN_STACK_ROOM;
@@ -6130,6 +6166,7 @@ static cx_bool plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void (*
     fuel_ran_out = 0;
     if (spent < 0) spent = 0;
     cx_fuel = outer_given < 0 ? CX_FUEL_NONE : (outer > spent ? outer - spent : 0);
+    poll_later();
     fuel_given = outer_given;
 #ifdef CX_PLUGIN
     fuel_reserved = reserved_was;
@@ -6452,6 +6489,7 @@ typedef struct {
     cx_i64 fuel_saved;
     int fuel_ran_out;
     const cx_u32* interrupt;
+    cx_i64 poll_at;
     cx_u64 poll_count;
     cx_u64 poll_target;
     cx_u64* poll_result;
@@ -6483,6 +6521,7 @@ static void plug_abandon(void) {
     plug_out_of_fuel = r.plug_out_of_fuel;
     fuel_ran_out = r.fuel_ran_out;
     cx_plugin_interrupt = r.interrupt;
+    cx_plugin_poll_at = r.poll_at;
     cx_plugin_poll_count = r.poll_count;
     cx_plugin_poll_target = r.poll_target;
     plugin_poll_result = r.poll_result;
@@ -6539,6 +6578,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.fuel_saved = fuel_saved;
     saved.fuel_ran_out = fuel_ran_out;
     saved.interrupt = cx_plugin_interrupt;
+    saved.poll_at = cx_plugin_poll_at;
     saved.poll_count = cx_plugin_poll_count;
     saved.poll_target = cx_plugin_poll_target;
     saved.poll_result = plugin_poll_result;
@@ -6560,6 +6600,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     saved.plug_out_of_fuel = plug_out_of_fuel;
     cx_i64 start_fuel = hc.fuel < 0 ? 0 : hc.fuel;
     cx_fuel = start_fuel;
+    poll_later();
     fuel_given = hc.fuel_given;
     fuel_reserved = 0;
     if (host->struct_size >= offsetof(host_table, scope) && host->meter) host->meter(&cx_fuel);
@@ -6598,6 +6639,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     if (tracked) plug_saved_depth--;
     cx_fuel = saved.fuel;
     cx_plugin_interrupt = saved.interrupt;
+    cx_plugin_poll_at = saved.poll_at;
     cx_plugin_poll_count = saved.poll_count;
     cx_plugin_poll_target = saved.poll_target;
     plugin_poll_result = saved.poll_result;
