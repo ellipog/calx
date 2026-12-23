@@ -7813,6 +7813,17 @@ $dropall    m->len = 0;
         return v;
     }
 
+    // The value of `e`, which goes in a block of memory of its own that's allocated first, so it can
+    // be written straight there. When working it out can leave the statement, as in `Box(try f())`,
+    // it's worked out before that, into a variable `first` declares, or the block would be lost.
+    std::string value_before_block(Expr* e, Type* t, std::string& first) {
+        std::string v = value(e, t);
+        if (!may_exit(e)) return v;
+        std::string held = tmp();
+        first = ctype(t) + " " + held + " = " + v + "; ";
+        return held;
+    }
+
     static std::string wrap(const std::string& decls, const std::string& e) {
         if (decls.empty()) return e;
         return "({ " + decls + e + "; })";
@@ -9877,16 +9888,16 @@ $dropall    m->len = 0;
         }
         if (e->elems.empty()) return "((" + l + "){0})";
         if (t->shared) {
-            std::string b = tmp(), p = tmp();
-            std::string sh = shared_head(t->elem);
-            return "({ char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
-                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + value(e->elems[0], t->elem) + "; (" +
-                   l + "){ " + p + " }; })";
+            std::string b = tmp(), p = tmp(), first;
+            std::string sh = shared_head(t->elem), v = value_before_block(e->elems[0], t->elem, first);
+            return "({ " + first + "char* " + b + " = (char*)cx_alloc(" + sh + " + sizeof(" + el + ")); *(cx_usize*)" + b + " = 1; " + el +
+                   "* " + p + " = (" + el + "*)(" + b + " + " + sh + "); " + p + "[0] = " + v + "; (" + l + "){ " + p + " }; })";
         }
         if (t->boxed) {
-            std::string p = tmp();
-            return "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " +
-                   value(e->elems[0], t->elem) + "; (" + l + "){ " + p + " }; })";
+            std::string p = tmp(), first;
+            std::string v = value_before_block(e->elems[0], t->elem, first);
+            return "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " + v + "; (" + l +
+                   "){ " + p + " }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
@@ -9915,10 +9926,18 @@ $dropall    m->len = 0;
                 return s;
             }
         }
-        std::string p = tmp(), n = std::to_string(e->elems.size());
-        std::string s = "({ " + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
+        std::string p = tmp(), n = std::to_string(e->elems.size()), first;
+        std::vector<std::string> v;
+        if (std::any_of(e->elems.begin(), e->elems.end(), [](Expr* x) { return may_exit(x); })) {
+            // An element whose working out can leave the statement, as in `[a(), try b()]`: they're
+            // all worked out before there's a block, and those before it wait where they're dropped.
+            std::vector<Operand> ops;
+            for (Expr* x : e->elems) ops.push_back({x, t->elem});
+            v = sequence(ops, first);
+        }
+        std::string s = "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
         for (std::size_t k = 0; k < e->elems.size(); k++) {
-            s += p + "[" + std::to_string(k) + "] = " + value(e->elems[k], t->elem) + "; ";
+            s += p + "[" + std::to_string(k) + "] = " + (v.empty() ? value(e->elems[k], t->elem) : v[k]) + "; ";
         }
         return s + "(" + l + "){ " + p + ", " + n + ", " + n + " }; })";
     }
@@ -10254,8 +10273,9 @@ $dropall    m->len = 0;
         if (uses_) uses_->add_fn(run);
         helpers_ += "static void " + name + "(void* p) {\n    " + c + " t = *(" + c + "*)p;\n    cx_free(p, sizeof(" + c +
                     "));\n    " + std::string(run->c_name) + "(t);\n}\n\n";
-        std::string b = tmp();
-        return "({ " + c + "* " + b + " = (" + c + "*)cx_alloc(sizeof(" + c + ")); *" + b + " = " + value(a, at) +
+        std::string b = tmp(), first;
+        std::string v = value_before_block(a, at, first);
+        return "({ " + first + c + "* " + b + " = (" + c + "*)cx_alloc(sizeof(" + c + ")); *" + b + " = " + v +
                "; cx_thread_spawn(" + name + ", " + b + "); })";
     }
 
