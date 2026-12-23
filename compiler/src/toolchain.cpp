@@ -928,13 +928,32 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
 }
 
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
-                   const std::string& errors, bool any_repository) {
+                   const std::string& errors, bool any_repository, int seconds) {
     Redirect r{&input, &output, &errors, any_repository};
     auto h = start(argv, r);
 #ifdef _WIN32
     if (!h) return -1;
+    if (seconds > 0 && WaitForSingleObject(h, static_cast<DWORD>(seconds) * 1000) == WAIT_TIMEOUT) {
+        TerminateProcess(h, 1);
+        finish(h);
+        return kOutOfTime;
+    }
 #else
     if (h < 0) return -1;
+    if (seconds > 0) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        for (;;) {
+            siginfo_t info{};
+            // Only looks, so that `finish` still has a status to read.
+            if (waitid(P_PID, static_cast<id_t>(h), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid != 0) break;
+            if (std::chrono::steady_clock::now() >= until) {
+                kill(h, SIGKILL);
+                finish(h);
+                return kOutOfTime;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
 #endif
     return finish(h);
 }

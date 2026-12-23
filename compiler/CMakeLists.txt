@@ -33,6 +33,11 @@ add_executable(calx
     src/update.cpp
     src/manage.cpp
     src/format.cpp
+    src/builtins.cpp
+    src/index.cpp
+    src/jsonrpc.cpp
+    src/cursor.cpp
+    src/lsp.cpp
     src/doctor.cpp
     src/term.cpp
     src/winres.cpp

@@ -5,7 +5,8 @@ This folder is a plugin for Vim and Neovim. It gives Calx:
 - Filetype detection, for `.calx` files and scripts whose `#!` line runs `calx`.
 - Highlighting. Neovim uses the [tree-sitter grammar](../tree-sitter-calx/README.md) once its parser is installed, and `syntax/calx.vim` until then, as Vim does.
 - Indentation in the layout `calx fmt` writes, and comments that `gc` and `gq` know, `///` included.
-- `:CalxFormat`, which runs `calx fmt` on the buffer. A buffer with errors is left as it is, and the errors shown. Set `g:calx_command` if `calx` isn't on `PATH`.
+- The [language server](../../docs/reference/editors.md#the-language-server) in Neovim 0.11 or newer: errors as you type, completion, hovers, go to definition, rename and quick fixes. Start it with `vim.lsp.enable('calx')` in `init.lua`.
+- `:CalxFormat`, which runs `calx fmt` on the buffer. A buffer with errors is left as it is, and the errors shown. Set `g:calx_command` if `calx` isn't on `PATH`; the language server uses it too.
 
 ## Install
 

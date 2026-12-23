@@ -1,6 +1,10 @@
 # Add these to ~/.config/helix/languages.toml, then run `hx --grammar fetch` and
 # `hx --grammar build`, and copy queries/calx to ~/.config/helix/runtime/queries/calx.
 
+[language-server.calx]
+command = "calx"
+args = ["lsp"]
+
 [[language]]
 name = "calx"
 scope = "source.calx"
@@ -11,6 +15,7 @@ comment-tokens = ["//", "///"]
 indent = { tab-width = 4, unit = "    " }
 formatter = { command = "calx", args = ["fmt", "--stdin", "%{buffer_name}"] }
 auto-format = true
+language-servers = ["calx"]
 
 [[grammar]]
 name = "calx"

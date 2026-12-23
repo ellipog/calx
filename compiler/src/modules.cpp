@@ -456,7 +456,7 @@ private:
             if (io_threads <= 1) {
                 for (LoadJob& j : batch) {
                     std::string buf;
-                    if (read_file(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
+                    if (sources_.read(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
                 }
             } else {
                 std::atomic<std::size_t> next{0};
@@ -468,7 +468,7 @@ private:
                             std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
                             if (i >= batch.size()) break;
                             std::string buf;
-                            if (read_file(batch[i].file_path, buf)) {
+                            if (sources_.read(batch[i].file_path, buf)) {
                                 batch[i].sf = std::make_unique<SourceFile>(batch[i].file_path, std::move(buf));
                             }
                         }
