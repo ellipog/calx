@@ -452,8 +452,9 @@ CX_FN(void, cx_pool_close, (cx_u64 pool));
 
 /* Memory, in calx_alloc.c (D95). A block is freed, or reallocated, with the size it was last
  * given, which the compiler always knows, so blocks have no header. Freeing a null pointer does
- * nothing. Running out panics. */
-__attribute__((malloc, alloc_size(1))) CX_FN(void*, cx_alloc, (cx_usize size));
+ * nothing. Running out panics, so `cx_alloc` never gives null: with that, clang has a function's
+ * result written straight into the block, as in `Box(f())`, not on the stack and then copied. */
+__attribute__((malloc, alloc_size(1), returns_nonnull)) CX_FN(void*, cx_alloc, (cx_usize size));
 CX_FN(void*, cx_realloc, (void* p, cx_usize old, cx_usize size));
 CX_FN(void, cx_free, (void* p, cx_usize size));
 /* As cx_realloc, but only the first `keep` bytes need to come with it, for a list's growing: what

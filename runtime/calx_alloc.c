@@ -509,16 +509,20 @@ void cx_ph_range(cx_usize* lo, cx_usize* span, cx_usize* limit) {
     *limit = h ? cx_plugin_heap_info((cx_u64)(uintptr_t)h, 4) : 0;
 }
 
+static void* ph_cur_alloc(cx_usize n);
+
 /* And how it allocates in the heap: as cx_alloc and cx_realloc_keep, but null for a block the heap
- * can't give, for the library to panic over. */
+ * can't give, for the library to panic over. The heap is asked straight: clang takes cx_alloc's
+ * promise never to give null, so a null must not come through it. */
 void* cx_ph_lend(cx_usize n) {
     ph_trying = 1;
-    void* p = cx_alloc(n);
+    void* p = cx_ph_cur ? ph_cur_alloc(n) : cx_alloc(n);
     ph_trying = 0;
     return p;
 }
 
 void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    if (!p) return cx_ph_lend(n);
     ph_trying = 1;
     void* q = cx_realloc_keep(p, old, n, keep);
     ph_trying = 0;
