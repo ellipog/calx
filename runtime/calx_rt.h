@@ -1146,6 +1146,10 @@ CX_FN(cx_usize, cx_rx_skip, (const cx_u8* hay, cx_usize len, cx_usize from, cons
 /* For std.regex: the first place from `from` where one of `count` strings of `k` bytes in `grams`
  * starts, or `len` (CLX-297). */
 CX_FN(cx_usize, cx_rx_find_grams, (const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* grams, cx_u32 count, cx_u32 k));
+/* For std.regex: the first place from `from` where `k` bytes, 2 to 4, are each in the sets `tables`
+ * has for them, or `len`; and whether it tests many places at once here. */
+CX_FN(cx_usize, cx_rx_find_sets, (const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k));
+CX_FN(cx_u32, cx_rx_sets_fast, (void));
 /* For std.csv: the first byte from `from` that's `a`, `b` or `c`, or `len`. */
 CX_FN(cx_usize, cx_bytes_find3, (const cx_u8* hay, cx_usize len, cx_usize from, cx_u8 a, cx_u8 b, cx_u8 c));
 /* For std.html: the same for five bytes. */
