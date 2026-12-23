@@ -53,6 +53,7 @@ fn main() {
 - Decoding is strict: anything outside the alphabet, a length no bytes have, or padding where it can't be gives `none`. Python's `b64decode` drops characters it doesn't know unless told to check.
 - Base64 bits left over that don't make a whole byte give `none` too, so each text means one list of bytes. Base32's are dropped, as Python's `b32decode` and authenticator apps drop them, since some seeds are random digits rather than bytes encoded.
 - The text functions take a `String` that they only read, so a `str` literal works too.
+- Base64 goes 32 digits at a time with [vectors](../reference/simd.md), and the last few one at a time.
 
 ## Finding
 

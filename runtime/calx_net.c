@@ -1124,8 +1124,10 @@ static void accept_pipe(net* n, net_slot* l, HANDLE h) {
     op_reset(&l->cop, l, OP_ACCEPT);
     if (!ConnectNamedPipe(h, &l->cop.ov)) {
         DWORD e = GetLastError();
-        if (e == ERROR_PIPE_CONNECTED) {
-            /* A client came before the wait, which then queues nothing: say so as it would. */
+        if (e == ERROR_PIPE_CONNECTED || e == ERROR_NO_DATA) {
+            /* A client came before the wait, and may have left again. The wait then queues nothing
+             * and leaves the operation's status as pending: say that one came, as it would. */
+            l->cop.ov.Internal = 0;
             PostQueuedCompletionStatus(n->iocp, 0, 0, &l->cop.ov);
         } else if (e != ERROR_IO_PENDING) {
             CloseHandle(h);
@@ -2925,6 +2927,32 @@ static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
 void cx_net_close(cx_u64 h, cx_u32 id, cx_i64 linger_ms) {
     net* n = net_enter(h);
     close_conn(n, id, linger_ms);
+    net_leave(n);
+}
+
+/* Closes the connection at once, one `cx_net_close` is still sending for too, and drops what's
+ * queued on it, files unread: `cx_net_close` waits for the other end to take that, which one that
+ * has stopped reading never does (CLX-823). With no time to linger the system drops what it had
+ * taken and sends a reset, unless the socket was handed to another program, whose connection it
+ * still is. The queue is freed with the slot, on Windows once the system gives back its part. */
+void cx_net_abort(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    if (s && (s->lingering || s->state != CONN_CLOSED)) {
+        struct linger none;
+        none.l_onoff = 1;
+        none.l_linger = 0;
+#ifdef _WIN32
+        /* A pipe has no such setting: a write waiting in it would go on past the close, for the
+         * other end to read, so it's cancelled first. */
+        if (s->pipe) CancelIoEx((HANDLE)s->s, NULL);
+        else setsockopt(s->s, SOL_SOCKET, SO_LINGER, (const char*)&none, sizeof none);
+#else
+        if (!s->shared) setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+#endif
+        if (s->lingering) linger_end(n, s);
+        else lost(n, s);
+    }
     net_leave(n);
 }
 

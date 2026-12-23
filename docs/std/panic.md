@@ -242,7 +242,7 @@ fn main() {
 These end the program as they would without `isolate`:
 
 - **A panic with one of the runtime's locks held**, such as its allocator's or a queue's. The lock would stay held, and the next thread to take it would wait for good. Only running out of memory inside the runtime can panic there.
-- **A stack that overflows outside code compiled from Calx**, such as in the runtime's C, a C library's, or the system's, where a lock may be held or the runtime's own state half changed. One that overflows in Calx code is caught, as many times as it happens. A parser that recurses on what it reads should still limit its depth, since where the stack runs out isn't up to it.
+- **A stack that overflows outside code compiled from Calx**, such as in the runtime's C, a C library's, or the system's, where a lock may be held or the runtime's own state half changed. One that overflows in Calx code is caught, as many times as it happens, and so is one that ends in a check Calx code makes, such as an index's. A parser that recurses on what it reads should still limit its depth, since where the stack runs out isn't up to it.
 - **A panic while a panic is being written**, as in a `Display` that panics inside a panic's message.
 
 ### What it leaves
@@ -266,7 +266,7 @@ A call costs a `setjmp` and a few stores, tens of nanoseconds, so it suits a pac
 
 ### In C
 
-The compiler writes each instance of `isolate`, `isolate_owned` and `isolate_unsafe` itself. What it's given goes into a struct on the stack, and a function of its own calls the closure or the function and keeps what it gives back there. The runtime's `cx_isolate` runs that function after a `setjmp`, with the thread's runtime state saved: what it's printing into, its `parallel for` bookkeeping, and how many of the runtime's locks it holds. A panic inside writes its text into a buffer instead of standard error, puts the state back and `longjmp`s to it, and the instance builds the `Panic` from the buffer. A stack that overflowed comes back from its signal handler, whose signal is unblocked then, and on Windows the page that catches the next overflow is put back with `_resetstkoflw`. Whether the overflow was in Calx code is read from the line tables a panic's trace reads, at the faulting instruction. The static library's catch around each `@export_c` call is the same machinery ([embedding](../reference/embedding.md#panics)).
+The compiler writes each instance of `isolate`, `isolate_owned` and `isolate_unsafe` itself. What it's given goes into a struct on the stack, and a function of its own calls the closure or the function and keeps what it gives back there. The runtime's `cx_isolate` runs that function after a `setjmp`, with the thread's runtime state saved: what it's printing into, its `parallel for` bookkeeping, and how many of the runtime's locks it holds. A panic inside writes its text into a buffer instead of standard error, puts the state back and `longjmp`s to it, and the instance builds the `Panic` from the buffer. A stack that overflowed comes back from its signal handler, whose signal is unblocked then, and on Windows the page that catches the next overflow is put back with `_resetstkoflw`. Whether the overflow was in Calx code is read from the line tables a panic's trace reads, at the faulting instruction. In a debug build the runtime's small checks, such as an index's, are functions of their own with no lines, so there it's read at the call. The static library's catch around each `@export_c` call is the same machinery ([embedding](../reference/embedding.md#panics)).
 
 ## In other languages
 
@@ -274,6 +274,7 @@ The compiler writes each instance of `isolate`, `isolate_owned` and `isolate_uns
 | --- | --- |
 | Python's `sys.excepthook`, `threading.excepthook` | `on_panic`, for every thread, on a thread of its own |
 | Python's `faulthandler.enable()` | `on_panic` takes SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT too |
+| Python's `faulthandler.dump_traceback(all_threads=True)` | `look` from [`std.stacks`](stacks.md), for a program that's stuck rather than one that crashed |
 | Rust's `std::panic::set_hook` | `on_panic`, but the hook runs on its own thread, and the program ends after it, since Calx doesn't unwind |
 | Java's `Thread.setDefaultUncaughtExceptionHandler` | `on_panic`, but the thread that panicked never goes on |
 | Python's `contextvars`, or a log's `MDC` read in a handler | `push_context` and `pop_context`, which a panic prints and the hook is given |

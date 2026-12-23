@@ -6,13 +6,15 @@
 // `start_tls` after a plain line; data and close_notify at once, which still get their answer;
 // 0-RTT data around a HelloRetryRequest; the alerts for a second hello that changes its session
 // id or has a change_cipher_spec inside, and for a plaintext record over 2^14 bytes; a line
-// written and the connection closed before the handshake; and a GET to `Server.listen_https`.
+// written and the connection closed before the handshake, and one aborted then, whose client never
+// starts it; and a GET to `Server.listen_https`.
 import std.crypto.{AesGcm, ChaCha20Poly1305, P256Key, P256PublicKey, X25519Key, X25519PublicKey}
 import std.hash.{Algorithm, hmac, sha256}
 import std.fs.{remove_dir_all, separator, temp_dir, write}
 import std.http.server.{Response, Server}
-import std.net.{Certificate, Event, Net, Stream}
+import std.net.{Certificate, Conn, Event, Net, Stream}
 import std.thread.{Task}
+import std.time.{Instant}
 
 const AES: u16 = 0x1301
 const CHACHA: u16 = 0x1303
@@ -685,6 +687,29 @@ fn main() {
     }
     greeted.join()
 
+    // One whose client never starts the handshake, which that close gives ten seconds, ends at
+    // `abort`.
+    _ = net.connect("127.0.0.1", greet)!
+    let start = unsafe { Instant.now() }
+    var aborted: Conn? = none
+    var ended = false
+    while not ended and unsafe { Instant.now() }.nanos_since(start) < 8000000000 {
+        net.poll(50, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => {
+                    net.write(c, "hello\n".to_bytes())
+                    net.close(c)
+                    net.abort(c)
+                    aborted = some(c)
+                },
+                Closed(c) => { ended = ended or aborted == some(c) },
+                _ => {},
+            }
+        }
+    }
+    println("aborted {ended}")
+
     var server = Server.listen_https(0, cert)!
     let url = server.url()
     let https = unsafe { Thread.spawn(HttpsClient { port: server.port, done: done.sender() }) }
@@ -788,6 +813,7 @@ fn main() {
 // out: hello
 // out: alert 1 0
 // out: closed
+// out: aborted true
 // out: suite 1301
 // out: alpn http/1.1
 // out: certificate verify 0403 true

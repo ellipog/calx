@@ -70,6 +70,7 @@ fn main() {
 | `net.flush()` | Sends what was queued on every connection now, rather than at the next poll |
 | `net.queued(conn: Conn) -> usize` | How many bytes queued on the connection the system hasn't taken yet, a file's too, so something big can be sent in parts, the next queued once most of the last has gone. 0 once it's closed |
 | `net.close(conn: Conn, linger_ms: i64 = 5000)` | Sends what was queued on the connection, then closes it [gracefully](#closing), reading and dropping what comes for up to `linger_ms` milliseconds until the other side closes too: forever if it's negative, not at all if it's 0 |
+| `net.abort(conn: Conn)` | Closes the connection at once and [drops what was queued on it](#closing), bytes and files, as asyncio's `transport.abort()` does |
 | `net.drain(timeout_ms: i64) -> bool` | Waits up to `timeout_ms` milliseconds, or forever if it's negative, until what was written has gone and what was closed has closed, for a program about to end, as asyncio's `drain()` and `wait_closed()` do. `false` if the time ran out ([below](#stopping-at-a-signal)) |
 | `net.wake_on_signal() ! NetError` | Wakes the poll at each signal the program handles with [`std.signal`](signal.md), which reports `Woken` ([below](#stopping-at-a-signal)) |
 | `net.signalled() -> bool` | Whether a signal has woken the `Net` since `wake_on_signal`, or since `signalled` last said so, which it then forgets. Each `Net` hears of each signal, so loops on several threads each stop at one, though only one thread `take`s it ([below](#stopping-at-a-signal)) |
@@ -118,11 +119,11 @@ fn main() {
 | `Accepted(c)` | A listening socket accepted the new connection `c` |
 | `Connected(c)` | The connection `c` from `connect` is open |
 | `Received(c)` | Bytes arrived on `c`, and `read` takes them. A connection gets at most one `Received` per poll, however many times bytes arrived |
-| `Closed(c)` | `c` ended: the other side closed it, it failed, `connect` couldn't open it, or `close` finished. It's the last event for `c` |
+| `Closed(c)` | `c` ended: the other side closed it, it failed, `connect` couldn't open it, `close` finished, or `abort` ended it. It's the last event for `c` |
 | `Woken` | A `Waker` woke the poll, or a signal did after `wake_on_signal`. However many wakes came before the poll reported one, it reports one `Woken` |
 | `Datagram(u)` | Datagrams arrived on the UDP socket `u`, and `receive_from` takes them, one at a time. A socket gets at most one `Datagram` per poll, however many came |
 
-What arrived before a `Closed` can still be read until the next poll. After that, `read`, `write` and `close` on the connection do nothing, and a new connection can get its slot. A `Conn` kept past then never names the new connection: the id holds a generation as well as the slot, so the runtime ignores the old one.
+What arrived before a `Closed` can still be read until the next poll. After that, `read`, `write`, `close` and `abort` on the connection do nothing, and a new connection can get its slot. A `Conn` kept past then never names the new connection: the id holds a generation as well as the slot, so the runtime ignores the old one.
 
 Bytes written before `Connected` wait until the connection opens. Bytes written to a connection that has closed are dropped.
 
@@ -135,6 +136,7 @@ A `close` is graceful: the other side gets every byte queued before it, then the
 - **`Closed` comes when the write side is shut**, so the program is done with the connection then. The socket stays open until the other side closes, or `linger_ms` runs out, 5 seconds unless `close` is given another; `drain` waits for it.
 - **`close(conn, 0)`** closes the socket as soon as what was queued has gone, as before: on Windows by cancelling the receive the runtime keeps pending and closing the socket once it comes back.
 - **A socket handed out with [`socket`](#handing-sockets-to-another-program)** isn't shut down, since the other program's connection is the same one: only this program's descriptor closes. A named pipe on Windows has no write side to shut, so it closes as `close(conn, 0)` does.
+- **`abort(conn)`** doesn't wait for the other side. A `close` sends what was queued first, however long that takes and whatever its `linger_ms`, so a client that stops reading and stays connected keeps its connection, and the bytes queued for it, for as long as it likes. A server that gives its clients a deadline calls `abort` once that has passed, on an open connection or one it has already closed: what's queued is dropped, files included, the other side is sent a reset, and `Closed` comes with the next poll (CLX-823). A reset can get lost, on macOS while bytes sent just before it are still arriving, and the other side then finds out when it next sends something.
 
 ## Sending files
 

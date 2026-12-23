@@ -1,0 +1,287 @@
+// A call of itself as the last thing a function does. A release build starts the function again
+// in its place where the result is an optional, a struct, a tuple or an enum.
+
+struct Node {
+    value: i32
+    left: Box<Node>? = none
+    right: Box<Node>? = none
+}
+
+fn leaf(value: i32) -> Box<Node> {
+    return Box(Node { value: value })
+}
+
+// Down a tree, a view of a part each time.
+fn find(node: Node, bits: u32, steps: mut i32) -> i32? {
+    steps += 1
+    if bits & 1 == 1 {
+        if node.right == none {
+            return some(node.value)
+        }
+        return find(node.right!.value, bits >> 1, mut steps)
+    }
+    if let left = node.left {
+        return find(left.value, bits >> 1, mut steps)
+    }
+    return none
+}
+
+// The next values are worked out from the old ones before any is set.
+fn gcd_steps(a: u64, b: u64, steps: i32) -> (u64, i32) {
+    if b == 0 {
+        return (a, steps)
+    }
+    return gcd_steps(b, a % b, steps + 1)
+}
+
+struct Counts {
+    small: i32
+    large: i32
+}
+
+// Two views that change places.
+fn swap_down(a: mut Counts, b: mut Counts, n: i32) -> Counts {
+    if n == 0 {
+        return Counts { small: a.small, large: b.large }
+    }
+    a.small += n
+    b.large += 1
+    return swap_down(mut b, mut a, n - 1)
+}
+
+// A view of a local, which has to last through the call.
+fn from_local(at: Counts, n: i32) -> Counts? {
+    if n == 0 {
+        return some(Counts { small: at.small, large: at.large })
+    }
+    let next = Counts { small: at.small + n, large: at.large - n }
+    return from_local(next, n - 1)
+}
+
+// A view of a new value.
+fn from_new(at: Counts, n: i32) -> Counts? {
+    if n == 0 {
+        return some(Counts { small: at.small, large: at.large })
+    }
+    return from_new(Counts { small: at.small * 2, large: at.small }, n - 1)
+}
+
+@handle
+struct Loud {
+    name: String
+}
+
+impl Loud {
+    fn drop(mut self) {
+        print(" -{self.name}")
+    }
+}
+
+// Something to drop after the call.
+fn with_drop(n: i32) -> i32? {
+    if n == 0 {
+        print(" end")
+        return some(7)
+    }
+    let loud = Loud { name: "{n}" }
+    if loud.name == "never" {
+        return none
+    }
+    return with_drop(n - 1)
+}
+
+// Something it owns, moved into the call.
+fn collect(items: own List<String>, n: i32) -> (List<String>, i32) {
+    if n == 0 {
+        let count = i32.wrap(items.len())
+        return (items, count)
+    }
+    var more = items
+    more.push("n{n}")
+    return collect(more, n - 1)
+}
+
+enum Failure {
+    Odd(i32)
+    Empty
+}
+
+fn halve(n: i32, times: i32) -> i32 ! Failure {
+    if n == 0 {
+        fail Failure.Empty
+    }
+    if n == 1 {
+        return times
+    }
+    if n % 2 == 1 {
+        fail Failure.Odd(n)
+    }
+    return try halve(n / 2, times + 1)
+}
+
+fn told(n: i32) -> String {
+    return match halve(n, 0) {
+        ok(times) => "{times}",
+        err(e) => match e {
+            Odd(at) => "odd {at}",
+            Empty => "empty",
+        },
+    }
+}
+
+// Out of loops and matches, past the values they hold.
+fn hop(xs: List<i32>, at: usize, hops: i32) -> i32? {
+    for i in 0..xs.len() {
+        if i != at {
+            continue
+        }
+        match xs[i] {
+            0 => return some(hops),
+            -1 => return none,
+            next => {
+                let words = "to {next}"
+                if words.len() > 100 {
+                    return none
+                }
+            },
+        }
+        return hop(xs, usize.wrap(xs[i]), hops + 1)
+    }
+    return none
+}
+
+// An argument that calls it too.
+fn nested(n: i32, sum: i32) -> i32? {
+    if n <= 0 {
+        return some(sum)
+    }
+    return nested(n - 2, nested(n - 1, sum + 1) ?? 0)
+}
+
+impl Node {
+    fn rightmost(self) -> i32? {
+        if let right = self.right {
+            return right.value.rightmost()
+        }
+        return some(self.value)
+    }
+}
+
+// A closure's captures are addresses of this turn's locals.
+fn with_closure(f: Fn(i32) -> i32, n: i32) -> i32? {
+    if n == 0 {
+        return some(f(1))
+    }
+    return with_closure(f, n - 1)
+}
+
+fn deep(n: i32, sum: i64) -> i64? {
+    if n == 0 {
+        return some(sum)
+    }
+    return deep(n - 1, sum + i64(n))
+}
+
+// Loops work on a copy of a list they change, so the next turn starts from the lists it's given.
+fn fill(a: mut List<i32>, b: mut List<i32>, n: i32) -> i32? {
+    if n == 0 {
+        return some(i32.wrap(a.len()) * 100 + i32.wrap(b.len()))
+    }
+    for i in 0..n {
+        a.push(i)
+    }
+    return fill(mut b, mut a, n - 1)
+}
+
+// From inside such a loop, and after one that may not have run.
+fn early(a: mut List<i32>, b: mut List<i32>, n: i32) -> (i32, i32) {
+    if n > 3 {
+        for i in 0..n {
+            a.push(i)
+            if a.len() > 6 {
+                return early(mut b, mut a, n - 1)
+            }
+        }
+    }
+    if n <= 0 {
+        return (i32.wrap(a.len()), i32.wrap(b.len()))
+    }
+    b.push(n)
+    return early(mut b, mut a, n - 1)
+}
+
+struct Chain {
+    items: List<i32>
+    next: Box<Chain>? = none
+}
+
+impl Chain {
+    fn grow(mut self, n: i32) -> i32? {
+        for i in 0..n {
+            self.items.push(i)
+        }
+        if let next = mut self.next {
+            return next.value.grow(n + 1)
+        }
+        return some(n)
+    }
+}
+
+fn main() {
+    var root = leaf(1)
+    root.value.left = some(leaf(2))
+    root.value.right = some(Box(Node { value: 3, left: some(leaf(4)), right: some(leaf(5)) }))
+    for bits in 0u32..8 {
+        var steps = 0
+        let found = find(root.value, bits, mut steps)
+        println("{bits}: {found ?? -1} after {steps}")
+        // out: 0: -1 after 2
+        // out: 1: -1 after 3
+        // out: 2: 2 after 2
+        // out: 3: -1 after 3
+        // out: 4: -1 after 2
+        // out: 5: 4 after 3
+        // out: 6: 2 after 2
+        // out: 7: 5 after 3
+    }
+    println("{root.value.rightmost() ?? 0}")    // out: 5
+
+    let (g, n) = gcd_steps(1071, 462, 0)
+    println("{g} {n}")    // out: 21 3
+
+    var a = Counts { small: 0, large: 0 }
+    var b = Counts { small: 100, large: 100 }
+    let c = swap_down(mut a, mut b, 5)
+    println("{c.small} {c.large}, {a.small} {a.large}, {b.small} {b.large}")
+    // out: 106 2, 9 2, 106 103
+
+    let d = from_local(Counts { small: 1, large: 1 }, 10)!
+    println("{d.small} {d.large}")    // out: 56 -54
+    let e = from_new(Counts { small: 1, large: 0 }, 10)!
+    println("{e.small} {e.large}")    // out: 1024 512
+
+    let seven = with_drop(3)
+    println(" {seven ?? 0}")    // out:  end -1 -2 -3 7
+
+    let (items, count) = collect(["first"], 3)
+    println("{items} {count}")    // out: [first, n3, n2, n1] 4
+
+    println("{told(64)}, {told(48)}, {told(0)}")    // out: 6, odd 3, empty
+    println("{hop([2, 0, 3, 1], 0, 0) ?? -1} {hop([1, -1], 0, 0) ?? -1} {hop([], 0, 0) ?? -1}")
+    // out: 3 -1 -1
+    println("{nested(6, 0) ?? -1}")    // out: 20
+    println("{with_closure(|x| x + n, 3) ?? -1}")    // out: 4
+    println("{deep(1000, 0) ?? -1}")    // out: 500500
+
+    var evens: List<i32> = []
+    var odds: List<i32> = []
+    println("{fill(mut evens, mut odds, 4) ?? -1} {evens} {odds}")
+    // out: 604 [0, 1, 2, 3, 0, 1] [0, 1, 2, 0]
+    var x: List<i32> = []
+    var y: List<i32> = []
+    println("{early(mut x, mut y, 9)} {x} {y}")
+    // out: (11, 10) [0, 1, 2, 3, 4, 5, 6, 0, 0, 2] [0, 1, 2, 3, 4, 5, 6, 0, 0, 3, 1]
+    var chain = Chain { items: [], next: some(Box(Chain { items: [7], next: some(Box(Chain { items: [] })) })) }
+    println("{chain.grow(1) ?? -1} {chain.items} {chain.next!.value.items} {chain.next!.value.next!.value.items}")
+    // out: 3 [0] [7, 0, 1] [0, 1, 2]
+}

@@ -20,9 +20,13 @@ struct Expansion {
 
 struct ExpandOptions {
     std::string home, home_error;
+    std::string calx_version, calx_commit;  // for an attribute that asks `std.build_info`
     bool verbose = false;  // print the clang commands that build the attributes
     bool json = false;     // print errors in the attributes' own code as JSON lines
     bool color = false;
+    // The most seconds the attributes can take, or 0 for no limit. An editor's server has one, since
+    // one that never ends would stop everything else it does (`calx lsp`).
+    int seconds = 0;
     std::vector<Expansion>* shown = nullptr;  // filled in with what each use generated
     std::string* answer_file = nullptr;       // cached expansion file path, for BuildRecord
     bool* printed = nullptr;                  // true if an attribute printed to stderr during this run

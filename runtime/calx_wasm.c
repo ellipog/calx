@@ -526,7 +526,7 @@ void* cx_alloc(cx_usize size) {
     for (cx_wasm_large* cur = large_free; cur; prev = &cur->next, cur = cur->next) {
         if (cur->size >= bsize) {
             cx_usize rem = cur->size - bsize;
-            if (rem >= 64) {
+            if (rem) {
                 cx_wasm_large* tail = (cx_wasm_large*)((cx_u8*)cur + bsize);
                 tail->next = cur->next;
                 tail->size = rem;
@@ -555,11 +555,39 @@ void cx_free(void* p, cx_usize size) {
         small_free[cls] = f;
         return;
     }
+    /* In address order, each joined with the free block before and after it. A program that frees
+     * large blocks of many sizes would else keep only small pieces of them, and take more memory for
+     * each large one it makes (CLX-825). */
     cx_usize bsize = (size + 15u) & ~(cx_usize)15u;
     cx_wasm_large* blk = (cx_wasm_large*)p;
+    cx_wasm_large* before = NULL;
+    cx_wasm_large* after = large_free;
+    while (after && after < blk) {
+        before = after;
+        after = after->next;
+    }
     blk->size = bsize;
-    blk->next = large_free;
-    large_free = blk;
+    blk->next = after;
+    if (after && (cx_u8*)blk + bsize == (cx_u8*)after) {
+        blk->size += after->size;
+        blk->next = after->next;
+    }
+    if (before && (cx_u8*)before + before->size == (cx_u8*)blk) {
+        before->size += blk->size;
+        before->next = blk->next;
+        blk = before;
+    } else if (before) {
+        before->next = blk;
+    } else {
+        large_free = blk;
+    }
+    /* The last one goes back to the end, for blocks of any size. */
+    if ((cx_u8*)blk + blk->size == heap_cur) {
+        cx_wasm_large** at = &large_free;
+        while (*at != blk) at = &(*at)->next;
+        *at = NULL;
+        heap_cur = (cx_u8*)blk;
+    }
 }
 
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize size, cx_usize keep) {
@@ -1332,6 +1360,17 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
     }
     return len;
 }
+
+cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
+    if (len < k || from > len - k) return len;
+    for (cx_usize i = from; i <= len - k; i++) {
+        cx_u8 m = 0xFF;
+        for (cx_u32 j = 0; j < k; j++) m &= tables[32 * j + (hay[i + j] & 15)] & tables[32 * j + 16 + (hay[i + j] >> 4)];
+        if (m) return i;
+    }
+    return len;
+}
+cx_u32 cx_rx_sets_fast(void) { return 0; }
 
 /* --- hash tables (Map, Set, LinkedMap, LinkedSet) ------------------------------------------ */
 

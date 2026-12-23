@@ -26,6 +26,7 @@
 #include "expand.h"
 #include "format.h"
 #include "incr.h"
+#include "lsp.h"
 #include "manage.h"
 #include "modules.h"
 #include "parser.h"
@@ -104,6 +105,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"eval", "CODE", "run code and print its last value: `calx eval \"1 << 20\"`"}}},
         {"tools",
          {{"fmt", "PATHS", "format .calx files, or a folder's (`--check` changes nothing, `--stdin` reads standard input)"},
+          {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
           {"expand", "FILE", "print the code a program's attributes generate"}}},
@@ -800,6 +802,8 @@ struct Front {
             ExpandOptions xo;
             xo.home = home;
             xo.home_error = home_error;
+            xo.calx_version = CALX_VERSION;
+            xo.calx_commit = CALX_COMMIT;
             xo.verbose = opt.verbose;
             xo.json = opt.json;
             xo.color = color;
@@ -1185,6 +1189,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("CALX_LTO"),
                                     opt.mode == BuildMode::release ? pgo_cache_key(env("CALX_PGO")) : std::string(),
                                     env("CALX_CPU"),
+                                    env("SOURCE_DATE_EPOCH"),
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());
     for (const std::string& m : opt.allow_unsafe_modules) key.push_back("--allow-unsafe-module=" + m);
@@ -1358,6 +1363,7 @@ int main(int argc, char** argv) {
     if (opt.command == "completions") return run_completions(rest);
     if (opt.command == "new") return run_new(rest);
     if (opt.command == "fmt") return run_fmt(rest);
+    if (opt.command == "lsp") return run_lsp(rest);
     bool serve = opt.command == "serve";
     if (serve) {
         int status = serve_options(rest, opt);
@@ -1550,11 +1556,14 @@ int main(int argc, char** argv) {
     // program it made, which is still in the cache, without reading or checking anything.
     std::int64_t started = stamp_now();
     std::string record;
+    // Nothing's checked out around code given on the command line or by an editor (CLX-847).
+    std::string main_file = opt.command == "eval" || serve || opt.stdin_text ? std::string() : opt.input;
     if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
         !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);
         BuildRecord found;
-        if (!record.empty() && load_record(record, found)) {
+        if (!record.empty() && load_record(record, found) &&
+            (found.checkout.empty() || found.checkout == checkout_of(main_file))) {
             if (opt.command == "check") {
                 double check_ms = ms(t0);
                 if (opt.timings) std::fprintf(stderr, "check: %.1f ms (cached)\n", check_ms);
@@ -2008,7 +2017,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "calx: %s\n", error.c_str());
                 return 1;
             }
-            BuildResult r = build_program(t, c_sources, opt.mode, BuildKind::staticlib, opt.verbose, level, {}, linking);
+            BuildResult r = build_program(t, c_sources, opt.mode, BuildKind::staticlib, opt.verbose, level, {}, linking, {}, "", {},
+                                          BuiltFrom{CALX_VERSION, CALX_COMMIT, main_file});
             if (!r.ok) return 1;
             built[i] = r.exe;
             reused = reused && r.reused;
@@ -2104,7 +2114,8 @@ int main(int argc, char** argv) {
         release_free_memory();
     };
     BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking,
-                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname, before_compile);
+                                  used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname, before_compile,
+                                  BuiltFrom{CALX_VERSION, CALX_COMMIT, main_file});
     building.reset();
     if (!b.ok) return 1;
     if (front) keep_for_cache(b);
@@ -2120,6 +2131,7 @@ int main(int argc, char** argv) {
     }
     if (!record.empty()) {
         made.exe = b.exe;
+        made.checkout = b.checkout;
         save_record(record, made, started);
     }
     if (save_manifest) save_incr_manifest(incr_path, incr_manifest, write_stubs);

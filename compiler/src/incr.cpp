@@ -1481,6 +1481,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             out_incr_emit->dirty_modules.insert(mods[idx]);
             if (auto pit = plan.partial.find(idx); pit != plan.partial.end() && pit->second.is_partial) {
                 out_incr_emit->dirty_shards[mods[idx]] = {manifest.modules[idx].shard_count, pit->second.dirty_shards};
+                for (const IncrFnEntry& fe : manifest.modules[idx].fn_entries) out_incr_emit->fn_shards[fe.c_name] = fe.shard_idx;
             } else if (manifest.modules[idx].units.size() == 1 &&
                        manifest.modules[idx].units[0].name.compare(0, 9, "__cx_grp_") == 0) {
                 out_incr_emit->mod_groups[mods[idx]] = manifest.modules[idx].units[0].name;

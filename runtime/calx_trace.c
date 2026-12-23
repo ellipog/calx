@@ -115,13 +115,31 @@ typedef struct {
 
 typedef struct {
     found_frame* list;
-    int n;
+    int n, room;
+    int* starts; /* or null: for each address named, the first frame in `list` that's at it or after */
     char cwd[4096];
     char split[256]; /* the function the last call's was split from, or "" */
 } found;
 
+/* 0 if there isn't the memory. */
+static int found_begin(found* f) {
+    f->n = 0;
+    f->room = MAX_FOUND;
+    f->starts = NULL;
+    f->cwd[0] = 0;
+    f->split[0] = 0;
+    f->list = malloc(MAX_FOUND * sizeof *f->list);
+    return f->list != NULL;
+}
+
 static void frame(found* f, const char* c_name, const char* file, unsigned long long line) {
-    if (f->n >= MAX_FOUND) return;
+    if (f->n >= f->room) {
+        if (!f->starts) return;
+        found_frame* more = realloc(f->list, 2 * (size_t)f->room * sizeof *more);
+        if (!more) return;
+        f->list = more;
+        f->room *= 2;
+    }
     found_frame* x = &f->list[f->n++];
     snprintf(x->c_name, sizeof x->c_name, "%s", c_name);
     snprintf(x->file, sizeof x->file, "%s", file);
@@ -138,8 +156,10 @@ static int is_named(const char* c, const char* name) {
  * move the code of a function X that seldom runs, such as a panic's, into a function of its own,
  * `X.cold.1`, which X calls, as Apple's clang does (CLX-278). That call's frames go out to X
  * already, each inlined call at its line, so X's own call, the next, is the same line again and is
- * left out. One split off for its place in memory, `X.cold`, is jumped to, not called. */
+ * left out. One split off for its place in memory, `X.cold`, is jumped to, not called. With
+ * `starts`, the addresses aren't one stack's, and `cx_trace_stacks` leaves the call out. */
 static int keep_call(found* f, const char* c) {
+    if (f->starts) return 1;
     int keep = !(f->split[0] && is_named(c, f->split));
     f->split[0] = 0;
     const char* cold = strstr(c, ".cold.");
@@ -259,11 +279,7 @@ static void show_mode(void (*text)(const char*), const found* f, int mode, int e
  *      this one's is the `ending`th from the innermost. */
 void cx_trace_write(void (*text)(const char*), int mode, int ending) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     found_frames(&f);
     show_mode(text, &f, mode, ending);
     free(f.list);
@@ -273,11 +289,7 @@ void cx_trace_write(void (*text)(const char*), int mode, int ending) {
  * `ending` rules as `cx_trace_write`. */
 void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n, int mode, int ending) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     name_frames(&f, frames, n);
     show_mode(text, &f, mode, ending);
     free(f.list);
@@ -287,11 +299,7 @@ void cx_trace_write_frames(void (*text)(const char*), void* const* frames, int n
  * trace writes them: where a debug build's leaked blocks were allocated (CLX-261). */
 void cx_trace_frames(void (*text)(const char*), void* const* frames, int n) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return;
+    if (!found_begin(&f)) return;
     name_frames(&f, frames, n);
     show_range(text, &f, 0, f.n);
     free(f.list);
@@ -302,11 +310,7 @@ void cx_trace_frames(void (*text)(const char*), void* const* frames, int n) {
  * isn't. For std.panic's `isolate`, which catches a stack that overflowed only there (CLX-535). */
 int cx_trace_calx_pc(uintptr_t pc) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return 0;
+    if (!found_begin(&f)) return 0;
     /* As a return address, which `name_frames` looks a byte back from. */
     void* frames[1] = {(void*)(pc + 1)};
     name_frames(&f, frames, 1);
@@ -315,6 +319,146 @@ int cx_trace_calx_pc(uintptr_t pc) {
     return calx;
 }
 
+#ifdef _WIN32
+static int unnamed_function(uintptr_t pc);
+#endif
+
+/* Whether the instruction at `pc` is in one of the runtime's inline functions (`CX_INLINE`), such
+ * as `cx_index`, which checks an index. A release build inlines them, and their code has the line of
+ * the Calx that calls them. In a debug build each is a function of its own, with no lines. */
+int cx_trace_inline_pc(uintptr_t pc) {
+    found f;
+    if (!found_begin(&f)) return 0;
+    void* frames[1] = {(void*)(pc + 1)};
+    name_frames(&f, frames, 1);
+    int lined = f.n > 0 && f.list[0].file[0];
+#ifdef _WIN32
+    free(f.list);
+    return !lined && unnamed_function(pc);
+#else
+    int named = f.n > 0 && strncmp(f.list[0].c_name, "cx_", 3) == 0;
+    free(f.list);
+    return !lined && named;
+#endif
+}
+
+/* --- std.stacks (CLX-850) ----------------------------------------------------------------- */
+
+/* The file the instruction at `at` is in, the last part of its path, and how far in, or an empty
+ * name and the address. */
+typedef struct {
+    char file[64];
+    unsigned long long offset;
+} place;
+static void place_of(uintptr_t at, place* p);
+
+static void place_text(uintptr_t at, char* out, size_t cap) {
+    place p;
+    place_of(at, &p);
+    if (p.file[0]) snprintf(out, cap, "%s+0x%llx", p.file, p.offset);
+    else snprintf(out, cap, "0x%llx", p.offset);
+}
+
+/* The last part of a path. */
+static const char* base_name(const char* path) {
+    const char* b = path;
+    for (const char* p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') b = p + 1;
+    }
+    return b;
+}
+
+void cx_trace_place(void* at, char* out, cx_usize cap) { place_text((uintptr_t)at - 1, out, cap); }
+
+/* A frame's line: as a panic's trace shows it if it's Calx's, and otherwise the C function's name
+ * with its line, or with its place if that isn't known. `x` is null for one with no name found. */
+static void whole_line(const found* f, const found_frame* x, uintptr_t at, char* out, size_t cap) {
+    char name[512], where[128];
+    if (x && ends_with(x->file, ".calx") && calx_name(x->c_name, x->file, name, sizeof name)) {
+        snprintf(out, cap, "\tat %s(%s:%llu)\n", name, shorten(x->file, f->cwd), x->line);
+        return;
+    }
+    /* Without what the optimizer adds after a '.'. */
+    snprintf(name, sizeof name, "%.*s", x ? (int)strcspn(x->c_name, ".") : 0, x ? x->c_name : "");
+    if (name[0] && x->file[0]) {
+        snprintf(out, cap, "\tat %s(%s:%llu)\n", name, base_name(x->file), x->line);
+        return;
+    }
+    place_text(at, where, sizeof where);
+    if (name[0]) snprintf(out, cap, "\tat %s(%s)\n", name, where);
+    else snprintf(out, cap, "\tat %s\n", where);
+}
+
+static _Thread_local struct {
+    void (*text)(void* to, cx_usize stack, const char* line);
+    void* to;
+    cx_usize stack;
+} stacks_out;
+
+static void stacks_text(const char* line) { stacks_out.text(stacks_out.to, stacks_out.stack, line); }
+
+/* Threads share most of their calls, as a pool's workers do while they wait, so each address is
+ * named once, and all of them together, which reads each file once. */
+void cx_trace_stacks(void (*text)(void* to, cx_usize stack, const char* line), void* to, void* const* frames,
+                     const cx_u32* counts, cx_usize n) {
+    size_t total = 0, room = 64;
+    for (cx_usize i = 0; i < n; i++) total += counts[i];
+    if (!total || total > 1 << 24) return;
+    while (room < 2 * total) room *= 2;
+    int* table = calloc(room, sizeof *table); /* an address's number, from 1, by its hash */
+    int* number = malloc(total * sizeof *number);
+    void** once = malloc(total * sizeof *once);
+    int* starts = calloc(total + 1, sizeof *starts);
+    found f, stack;
+    int ok = found_begin(&f);
+    if (table && number && once && starts && ok) {
+        int kinds = 0;
+        for (size_t i = 0; i < total; i++) {
+            size_t h = (size_t)(((cx_u64)(uintptr_t)frames[i] * 0x9E3779B97F4A7C15ull) >> 32) & (room - 1);
+            while (table[h] && once[table[h] - 1] != frames[i]) h = (h + 1) & (room - 1);
+            if (!table[h]) {
+                once[kinds] = frames[i];
+                table[h] = ++kinds;
+            }
+            number[i] = table[h] - 1;
+        }
+        f.starts = starts;
+        name_frames(&f, once, kinds);
+        starts[kinds] = f.n;
+        stack.starts = NULL;
+        stacks_out.text = text;
+        stacks_out.to = to;
+        size_t at = 0;
+        for (cx_usize s = 0; s < n; s++) {
+            char last[1536] = "", line[1536];
+            int same = 0;
+            stacks_out.stack = s;
+            stack.split[0] = 0;
+            for (cx_u32 k = 0; k < counts[s]; k++, at++) {
+                int from = starts[number[at]], to_frame = starts[number[at] + 1];
+                /* The function the call is in is the last, after those inlined into it. */
+                if (from < to_frame && !keep_call(&stack, f.list[to_frame - 1].c_name)) continue;
+                for (int j = from; j < to_frame || j == from; j++) {
+                    whole_line(&f, j < to_frame ? &f.list[j] : NULL, (uintptr_t)frames[at] - 1, line, sizeof line);
+                    if (strcmp(line, last) == 0) {
+                        same++;
+                        continue;
+                    }
+                    repeated(stacks_text, last, same);
+                    same = 0;
+                    stacks_text(line);
+                    memcpy(last, line, sizeof last);
+                }
+            }
+            repeated(stacks_text, last, same);
+        }
+    }
+    free(table);
+    free(number);
+    free(once);
+    free(starts);
+    if (ok) free(f.list);
+}
 
 #ifdef _WIN32
 
@@ -356,10 +500,10 @@ static void clear_symbol(symbol* s) {
 
 /* The folders of the program and of each library the frames are in, for dbghelp to find their
  * PDBs in: `calx build` puts a PDB beside what it built (D123). */
-static void module_folders(void* const* frames, USHORT n, wchar_t* out, size_t cap) {
+static void module_folders(void* const* frames, int n, wchar_t* out, size_t cap) {
     size_t len = 0;
     out[0] = 0;
-    for (USHORT i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         HMODULE m;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                 (LPCWSTR)frames[i], &m)) {
@@ -449,7 +593,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     }
     /* Set before any symbols load, which deferred loading leaves until a frame needs them. */
     static wchar_t folders[8192];
-    module_folders(frames, (USHORT)n, folders, sizeof folders / sizeof folders[0]);
+    module_folders(frames, n, folders, sizeof folders / sizeof folders[0]);
     if (set_search && folders[0]) set_search(process, folders);
     wchar_t wcwd[MAX_PATH];
     if (GetCurrentDirectoryW(MAX_PATH, wcwd) == 0) wcwd[0] = 0;
@@ -458,6 +602,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     module_fn module_info = debug ? (module_fn)(void*)GetProcAddress(dbghelp, "SymGetModuleInfoW64") : NULL;
     if (debug) fprintf(stderr, "trace: %d frames, symbols searched for in %ls\n", n, folders);
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         DWORD64 at = (DWORD64)(uintptr_t)frames[i] - 1;
         symbol sym;
@@ -495,6 +640,9 @@ static void name_frames(found* f, void* const* frames, int n) {
                 continue;
             }
         }
+        /* Of a library with no PDB, dbghelp has only the functions it exports, and gives the nearest
+         * before the address, which this far from it is likely another. */
+        if (f->starts && (outer.info.Flags & SYMFLAG_EXPORT) && offset > 1024) continue;
         char outer_name[768];
         utf8_path(outer.info.Name, outer_name, sizeof outer_name);
         if (!keep_call(f, outer_name)) continue;
@@ -522,13 +670,43 @@ done:
     ReleaseSRWLockExclusive(&trace_lock);
 }
 
+static void place_of(uintptr_t at, place* p) {
+    HMODULE m;
+    wchar_t path[MAX_PATH + 1];
+    char file[3 * MAX_PATH];
+    p->file[0] = 0;
+    p->offset = at;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)at, &m)) {
+        return;
+    }
+    DWORD k = GetModuleFileNameW(m, path, MAX_PATH);
+    if (k == 0 || k >= MAX_PATH) return;
+    utf8_path(path, file, sizeof file);
+    snprintf(p->file, sizeof p->file, "%s", base_name(file));
+    p->offset = at - (uintptr_t)m;
+}
+
+/* Whether the PDB has no name for the function `pc` is in, or one of the runtime's. It has none for
+ * a static function without debug information, and dbghelp gives the nearest before it instead. A C
+ * library's functions have theirs. After `name_frames`, which starts dbghelp. */
+static int unnamed_function(uintptr_t pc) {
+    DWORD64 base = 0, offset = 0;
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, &base, NULL);
+    HMODULE dbghelp = GetModuleHandleW(L"dbghelp.dll");
+    from_addr_fn from_addr = dbghelp ? (from_addr_fn)(void*)GetProcAddress(dbghelp, "SymFromAddrW") : NULL;
+    if (!fn || !from_addr) return 0;
+    symbol sym;
+    clear_symbol(&sym);
+    AcquireSRWLockExclusive(&trace_lock);
+    BOOL named = from_addr(GetCurrentProcess(), base + fn->BeginAddress, &offset, &sym.info);
+    ReleaseSRWLockExclusive(&trace_lock);
+    return !named || offset != 0 || wcsncmp(sym.info.Name, L"cx_", 3) == 0;
+}
+
 int cx_trace_is_chkstk(uintptr_t pc) {
     found f;
-    f.n = 0;
-    f.cwd[0] = 0;
-    f.split[0] = 0;
-    f.list = malloc(MAX_FOUND * sizeof *f.list);
-    if (!f.list) return 0;
+    if (!found_begin(&f)) return 0;
     void* frames[1] = {(void*)(pc + 1)};
     name_frames(&f, frames, 1);
     int yes = f.n > 0 && (strcmp(f.list[0].c_name, "__chkstk") == 0 || strcmp(f.list[0].c_name, "_chkstk") == 0 ||
@@ -903,27 +1081,26 @@ static int run_program(const line_header* h, cx_u64 at, cx_u64* file_out, cx_u64
     return 0;
 }
 
-/* The file and line of `at`, from whichever line table covers it. */
-static int find_line(const dwarf* d, cx_u64 at, char* path, size_t cap, cx_u64* line) {
-    cx_u64 offset = 0;
-    while (offset < d->line.n) {
-        line_header h;
-        if (read_header(d, offset, &h) != 0) return 0;
-        cx_u64 file;
-        int found = run_program(&h, at, &file, line);
-        if (found) file_path(&h, file, path, cap);
-        offset = (cx_u64)(h.end - d->line.p);
-        free_header(&h);
-        if (found) return 1;
-    }
-    return 0;
+/* The file and line of `at` from the line table at `offset`, if it covers it. *end is where the
+ * next table starts, or the end of them all after a malformed one. */
+static int table_line(const dwarf* d, cx_u64 offset, cx_u64 at, char* path, size_t cap, cx_u64* line, cx_u64* end) {
+    line_header h;
+    *end = d->line.n;
+    if (read_header(d, offset, &h) != 0) return 0;
+    cx_u64 file;
+    int found = run_program(&h, at, &file, line);
+    if (found) file_path(&h, file, path, cap);
+    *end = (cx_u64)(h.end - d->line.p);
+    free_header(&h);
+    return found;
 }
 
-/* --- inlined calls, .debug_info ---------------------------------------------------------- */
+/* --- compile units and inlined calls, .debug_info ---------------------------------------- */
 
-/* What release builds inline is in .debug_info: each function's entry holds an entry for each
- * call inlined into it, with the addresses its code took and the line of the call. Only DWARF 5
- * compile units are read, which is what clang writes. */
+/* Each compile unit's entry says which addresses its code took and where its line table is. What
+ * release builds inline is there too: each function's entry holds an entry for each call inlined
+ * into it, with the addresses its code took and the line of the call. Only DWARF 5 compile units
+ * are read, which is what clang writes. */
 
 enum {
     TAG_COMPILE_UNIT = 0x11,
@@ -960,6 +1137,8 @@ typedef struct {
     size_t n, room;
     attr_spec* attrs;
     size_t n_attrs, attr_room;
+    cx_u64 offset; /* the table's, once it's read */
+    int read;
 } abbrevs;
 
 static void free_abbrevs(abbrevs* a) {
@@ -967,19 +1146,27 @@ static void free_abbrevs(abbrevs* a) {
     free(a->attrs);
 }
 
+/* Reads the table at `offset`, unless it's the one *a has, as units optimized together share one. */
 static int read_abbrevs(const dwarf* d, cx_u64 offset, abbrevs* a) {
-    memset(a, 0, sizeof *a);
+    if (a->read && a->offset == offset) return 0;
+    a->read = 0;
+    a->n = a->n_attrs = 0;
     if (offset >= d->abbrev.n) return -1;
     reader r = {d->abbrev.p + offset, d->abbrev.p + d->abbrev.n, 0};
     for (;;) {
         cx_u64 code = uleb(&r);
         if (r.bad) return -1;
-        if (code == 0) return 0;
+        if (code == 0) {
+            a->offset = offset;
+            a->read = 1;
+            return 0;
+        }
         if (a->n == a->room) {
-            a->room = a->room ? a->room * 2 : 64;
-            abbrev* more = realloc(a->list, a->room * sizeof *more);
+            size_t room = a->room ? a->room * 2 : 64;
+            abbrev* more = realloc(a->list, room * sizeof *more);
             if (!more) return -1;
             a->list = more;
+            a->room = room;
         }
         abbrev* ab = &a->list[a->n++];
         ab->code = code;
@@ -993,10 +1180,11 @@ static int read_abbrevs(const dwarf* d, cx_u64 offset, abbrevs* a) {
             if (r.bad) return -1;
             if (attr == 0 && form == 0) break;
             if (a->n_attrs == a->attr_room) {
-                a->attr_room = a->attr_room ? a->attr_room * 2 : 256;
-                attr_spec* more = realloc(a->attrs, a->attr_room * sizeof *more);
+                size_t room = a->attr_room ? a->attr_room * 2 : 256;
+                attr_spec* more = realloc(a->attrs, room * sizeof *more);
                 if (!more) return -1;
                 a->attrs = more;
+                a->attr_room = room;
             }
             a->attrs[a->n_attrs++] = (attr_spec){attr, form, implicit};
             ab->count++;
@@ -1018,10 +1206,10 @@ typedef struct {
     const cx_u8* end;
     int dwarf64, addr_size;
     cx_u64 str_offsets_base, addr_base, rnglists_base, low_pc, stmt_list;
-    abbrevs ab;
+    const abbrevs* ab;
 } unit;
 
-enum { V_NONE, V_CONST, V_ADDR, V_ADDRX, V_STR, V_STRX, V_REF, V_OFFSET, V_RNGLISTX };
+enum { V_NONE, V_CONST, V_ADDR, V_ADDRX, V_STR, V_STRX, V_REF, V_FAR_REF, V_OFFSET, V_RNGLISTX };
 
 typedef struct {
     int kind;
@@ -1048,7 +1236,7 @@ static int read_value(reader* r, const unit* u, cx_u64 form, cx_i64 implicit, co
     case 0x0d: v->kind = V_CONST; v->u = (cx_u64)sleb(r); break;
     case 0x0e: v->kind = V_STR; v->s = string_at(d->str, fixed(r, off)); break;
     case 0x0f: v->kind = V_CONST; v->u = uleb(r); break;
-    case 0x10: fixed(r, off); break;
+    case 0x10: v->kind = V_FAR_REF; v->u = fixed(r, off); break;
     case 0x11: v->kind = V_REF; v->u = fixed(r, 1); break;
     case 0x12: v->kind = V_REF; v->u = fixed(r, 2); break;
     case 0x13: v->kind = V_REF; v->u = fixed(r, 4); break;
@@ -1103,12 +1291,12 @@ static int read_entry(reader* r, const unit* u, const dwarf* d, entry* e) {
     memset(e, 0, sizeof *e);
     if (r->bad) return -1;
     if (code == 0) return 0;
-    const abbrev* ab = find_abbrev(&u->ab, code);
+    const abbrev* ab = find_abbrev(u->ab, code);
     if (!ab) return -1;
     e->tag = ab->tag;
     e->children = ab->children;
     for (size_t i = 0; i < ab->count; i++) {
-        const attr_spec* s = &u->ab.attrs[ab->first + i];
+        const attr_spec* s = &u->ab->attrs[ab->first + i];
         value v;
         if (read_value(r, u, s->form, s->implicit, d, &v) != 0) return -1;
         switch (s->attr) {
@@ -1140,56 +1328,301 @@ static const char* text_of(const dwarf* d, const unit* u, value v) {
     return NULL;
 }
 
-/* Whether an entry's code takes in `at`: one range, or a list in .debug_rnglists. */
-static int covers(const dwarf* d, const unit* u, const entry* e, cx_u64 at) {
+/* The addresses an entry's code took: one range, or a list in .debug_rnglists. */
+typedef struct {
+    int one;
+    cx_u64 low, high; /* the one */
+    cx_u64 base;
+    reader list;
+    int bad; /* some can't be read, as when a tool took out .debug_rnglists or .debug_addr */
+} ranges;
+
+/* An address the ranges give, by its place in .debug_addr. */
+static cx_u64 range_addr(const dwarf* d, const unit* u, ranges* g, cx_u64 index) {
+    cx_u64 at = u->addr_base + index * (cx_u64)u->addr_size;
+    if (at > d->addr.n || d->addr.n - at < (cx_u64)u->addr_size) g->bad = 1;
+    return indexed_addr(d, u, index);
+}
+
+static ranges ranges_of(const dwarf* d, const unit* u, const entry* e) {
+    ranges g;
+    memset(&g, 0, sizeof g);
     if (e->low.kind != V_NONE && e->high.kind != V_NONE) {
-        cx_u64 low = address_of(d, u, e->low);
-        cx_u64 high = e->high.kind == V_CONST ? low + e->high.u : address_of(d, u, e->high);
-        return low <= at && at < high;
+        g.one = 1;
+        g.low = e->low.kind == V_ADDRX ? range_addr(d, u, &g, e->low.u) : e->low.u;
+        if (e->high.kind == V_CONST) g.high = g.low + e->high.u;
+        else g.high = e->high.kind == V_ADDRX ? range_addr(d, u, &g, e->high.u) : e->high.u;
+        return g;
     }
-    if (e->ranges.kind == V_NONE) return 0;
+    if (e->ranges.kind == V_NONE) return g;
+    g.bad = 1;
     cx_u64 offset;
     int off = u->dwarf64 ? 8 : 4;
     if (e->ranges.kind == V_RNGLISTX) {
         cx_u64 slot = u->rnglists_base + e->ranges.u * (cx_u64)off;
-        if (slot > d->rnglists.n || d->rnglists.n - slot < (cx_u64)off) return 0;
+        if (slot > d->rnglists.n || d->rnglists.n - slot < (cx_u64)off) return g;
         reader t = {d->rnglists.p + slot, d->rnglists.p + d->rnglists.n, 0};
         offset = u->rnglists_base + fixed(&t, off);
     } else {
         offset = e->ranges.u;
     }
-    if (offset >= d->rnglists.n) return 0;
-    reader r = {d->rnglists.p + offset, d->rnglists.p + d->rnglists.n, 0};
-    cx_u64 base = u->low_pc;
-    while (!r.bad) {
-        int kind = (int)fixed(&r, 1);
-        cx_u64 a = 0, b = 0;
+    if (offset >= d->rnglists.n) return g;
+    g.bad = 0;
+    if (e->low.kind == V_ADDRX) range_addr(d, u, &g, e->low.u);
+    g.list = (reader){d->rnglists.p + offset, d->rnglists.p + d->rnglists.n, 0};
+    g.base = u->low_pc;
+    return g;
+}
+
+/* The next of the ranges, from *a up to *b, or 0 past the last. */
+static int next_range(const dwarf* d, const unit* u, ranges* g, cx_u64* a, cx_u64* b) {
+    if (g->one) {
+        g->one = 0;
+        *a = g->low;
+        *b = g->high;
+        return 1;
+    }
+    reader* r = &g->list;
+    while (r->p < r->end) {
+        int kind = (int)fixed(r, 1);
         switch (kind) {
-        case 0: return 0;                                                                  /* end_of_list */
-        case 1: base = indexed_addr(d, u, uleb(&r)); continue;                              /* base_addressx */
-        case 2: a = indexed_addr(d, u, uleb(&r)); b = indexed_addr(d, u, uleb(&r)); break;  /* startx_endx */
-        case 3: a = indexed_addr(d, u, uleb(&r)); b = a + uleb(&r); break;                  /* startx_length */
-        case 4: a = base + uleb(&r); b = base + uleb(&r); break;                            /* offset_pair */
-        case 5: base = fixed(&r, u->addr_size); continue;                                   /* base_address */
-        case 6: a = fixed(&r, u->addr_size); b = fixed(&r, u->addr_size); break;            /* start_end */
-        case 7: a = fixed(&r, u->addr_size); b = a + uleb(&r); break;                       /* start_length */
-        default: return 0;
+        case 1: g->base = range_addr(d, u, g, uleb(r)); break;                                          /* base_addressx */
+        case 2: *a = range_addr(d, u, g, uleb(r)); *b = range_addr(d, u, g, uleb(r)); break;            /* startx_endx */
+        case 3: *a = range_addr(d, u, g, uleb(r)); *b = *a + uleb(r); break;                            /* startx_length */
+        case 4: *a = g->base + uleb(r); *b = g->base + uleb(r); break;                                  /* offset_pair */
+        case 5: g->base = fixed(r, u->addr_size); break;                                                /* base_address */
+        case 6: *a = fixed(r, u->addr_size); *b = fixed(r, u->addr_size); break;                        /* start_end */
+        case 7: *a = fixed(r, u->addr_size); *b = *a + uleb(r); break;                                  /* start_length */
+        default: g->bad |= kind != 0; r->p = r->end; return 0;                                          /* end_of_list */
         }
+        if (r->bad) break;
+        if (kind != 1 && kind != 5) return 1;
+    }
+    /* The list ran out with no end. */
+    if (r->p) g->bad = 1;
+    return 0;
+}
+
+/* Whether an entry's code takes in `at`. */
+static int covers(const dwarf* d, const unit* u, const entry* e, cx_u64 at) {
+    ranges g = ranges_of(d, u, e);
+    cx_u64 a, b;
+    while (next_range(d, u, &g, &a, &b)) {
         if (a <= at && at < b) return 1;
     }
     return 0;
 }
 
+static const char* far_name(const dwarf* d, cx_u64 at, int depth);
+
 /* The C name of a function's entry, following what it's a copy of. */
 static const char* entry_name(const dwarf* d, const unit* u, const entry* e, int depth) {
     const char* s = text_of(d, u, e->linkage);
     if (!s) s = text_of(d, u, e->name);
-    if (s || e->origin.kind != V_REF || depth > 4) return s;
-    if (e->origin.u >= (cx_u64)(u->end - u->start)) return NULL;
+    if (s || depth > 4) return s;
+    if (e->origin.kind == V_FAR_REF) return far_name(d, e->origin.u, depth + 1);
+    if (e->origin.kind != V_REF || e->origin.u >= (cx_u64)(u->end - u->start)) return NULL;
     reader r = {u->start + e->origin.u, u->end, 0};
     entry o;
     if (read_entry(&r, u, d, &o) != 1) return NULL;
     return entry_name(d, u, &o, depth + 1);
+}
+
+#define NO_TABLE (~(cx_u64)0)
+
+/* Reads the header of the unit at `r` and its own entry, *e, and moves `r` to the next unit. 1 with
+ * *c at the entries in it, or 0 for one that isn't read. Its abbreviations go in *ab, which the
+ * caller frees after the last unit. */
+static int read_unit(const dwarf* d, reader* r, unit* u, abbrevs* ab, reader* c, entry* e) {
+    memset(u, 0, sizeof *u);
+    u->ab = ab;
+    u->start = r->p;
+    cx_u64 length = fixed(r, 4);
+    if (length == 0xffffffffu) {
+        length = fixed(r, 8);
+        u->dwarf64 = 1;
+    }
+    if (r->bad || length > (cx_u64)(r->end - r->p)) {
+        r->p = r->end;
+        return 0;
+    }
+    u->end = r->p + length;
+    *c = (reader){r->p, u->end, 0};
+    r->p = u->end;
+    int version = (int)fixed(c, 2);
+    if (version != 5 || fixed(c, 1) != 1) return 0; /* DW_UT_compile */
+    u->addr_size = (int)fixed(c, 1);
+    cx_u64 abbrev_offset = fixed(c, u->dwarf64 ? 8 : 4);
+    if (c->bad || u->addr_size != 8 || read_abbrevs(d, abbrev_offset, ab) != 0) return 0;
+    if (read_entry(c, u, d, e) != 1 || e->tag != TAG_COMPILE_UNIT) return 0;
+    u->str_offsets_base = e->str_base.u;
+    u->addr_base = e->addr_base.u;
+    u->rnglists_base = e->rng_base.u;
+    u->stmt_list = e->stmt_list.kind == V_OFFSET ? e->stmt_list.u : NO_TABLE;
+    u->low_pc = e->low.kind != V_NONE ? address_of(d, u, e->low) : 0;
+    return 1;
+}
+
+/* The name of the entry at `at` in .debug_info, in whichever unit: a call that a release build
+ * inlined from another file has its function's entry in that file's unit (CLX-850). */
+static const char* far_name(const dwarf* d, cx_u64 at, int depth) {
+    reader r = {d->info.p, d->info.p + d->info.n, 0};
+    while (r.p < r.end) {
+        const cx_u8* start = r.p;
+        cx_u64 length = fixed(&r, 4);
+        if (length == 0xffffffffu) length = fixed(&r, 8);
+        if (r.bad || length > (cx_u64)(r.end - r.p) || at < (cx_u64)(r.p - d->info.p)) return NULL;
+        r.p += length;
+        if (at >= (cx_u64)(r.p - d->info.p)) continue;
+        const char* s = NULL;
+        unit u;
+        abbrevs ab;
+        memset(&ab, 0, sizeof ab);
+        reader c;
+        entry e;
+        r.p = start;
+        if (read_unit(d, &r, &u, &ab, &c, &e)) {
+            c = (reader){d->info.p + at, u.end, 0};
+            if (read_entry(&c, &u, d, &e) == 1) s = entry_name(d, &u, &e, depth);
+        }
+        free_abbrevs(&ab);
+        return s;
+    }
+    return NULL;
+}
+
+/* Addresses a unit's code took: from `low` up to `high`. */
+typedef struct {
+    cx_u64 low, high;
+    const cx_u8* unit; /* its header */
+    cx_u64 table;      /* its line table */
+} code_range;
+
+/* Which unit's code each address is in. A trace reads it from an object once, for the first frame
+ * there, so naming each frame reads its own unit and line table and no others. A large program has
+ * thousands of units, and running all of their line programs takes tens of milliseconds (CLX-815). */
+typedef struct {
+    code_range* list; /* in .debug_info's order */
+    size_t n, room;
+    cx_u64* tables; /* the line tables whose code is all in `list`, in order of offset */
+    size_t n_tables, table_room;
+    int others; /* whether .debug_line has tables besides, such as those of DWARF 4 units */
+} code_map;
+
+static void free_map(code_map* m) {
+    free(m->list);
+    free(m->tables);
+    memset(m, 0, sizeof *m);
+}
+
+/* `list`, or one it's moved to, with room for one more than `n`, or NULL if there isn't the memory. */
+static void* room_for_one(void* list, size_t n, size_t* room, size_t each) {
+    if (n < *room) return list;
+    size_t more = *room ? *room * 2 : 256;
+    void* grown = realloc(list, more * each);
+    if (grown) *room = more;
+    return grown;
+}
+
+static int by_offset(const void* a, const void* b) {
+    cx_u64 x = *(const cx_u64*)a, y = *(const cx_u64*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The offset of the line table after the one at `offset`, or the end of them all. */
+static cx_u64 next_table(const dwarf* d, cx_u64 offset) {
+    reader r = {d->line.p + offset, d->line.p + d->line.n, 0};
+    cx_u64 length = fixed(&r, 4);
+    if (length == 0xffffffffu) length = fixed(&r, 8);
+    return r.bad || length > (cx_u64)(r.end - r.p) ? d->line.n : (cx_u64)(r.p - d->line.p) + length;
+}
+
+/* Whether the line table at `offset` has no program, so no lines. */
+static int table_empty(const dwarf* d, cx_u64 offset) {
+    if (offset >= d->line.n) return 0;
+    reader r = {d->line.p + offset, d->line.p + next_table(d, offset), 0};
+    int wide = fixed(&r, 4) == 0xffffffffu;
+    if (wide) fixed(&r, 8);
+    int version = (int)fixed(&r, 2);
+    if (version >= 5) fixed(&r, 2); /* address and segment selector sizes */
+    cx_u64 header = fixed(&r, wide ? 8 : 4);
+    return !r.bad && header == (cx_u64)(r.end - r.p);
+}
+
+/* The next line table from `offset` on that isn't one of the map's. *k, which starts at 0, is how far
+ * along the map's tables that is. */
+static cx_u64 other_table(const dwarf* d, const code_map* m, cx_u64 offset, size_t* k) {
+    for (; offset < d->line.n; offset = next_table(d, offset)) {
+        while (*k < m->n_tables && m->tables[*k] < offset) ++*k;
+        if (*k == m->n_tables || m->tables[*k] != offset) break;
+    }
+    return offset;
+}
+
+/* Adds the unit whose entry is `e`. 0 if there isn't the memory. */
+static int map_unit(const dwarf* d, const unit* u, const entry* e, code_map* m) {
+    ranges g = ranges_of(d, u, e);
+    cx_u64 low, high;
+    while (next_range(d, u, &g, &low, &high)) {
+        /* The linker puts the functions it left out at 0. */
+        if (low == 0 || low >= high) continue;
+        code_range* list = room_for_one(m->list, m->n, &m->room, sizeof *list);
+        if (!list) return 0;
+        m->list = list;
+        m->list[m->n++] = (code_range){low, high, u->start, u->stmt_list};
+    }
+    /* A unit that doesn't say where its code is has its table looked through with the others. One
+     * with no code, as most are in a release build, has an empty table. */
+    int silent = e->ranges.kind == V_NONE && (e->low.kind == V_NONE || e->high.kind == V_NONE);
+    if (g.bad || u->stmt_list == NO_TABLE || (silent && !table_empty(d, u->stmt_list))) return 1;
+    cx_u64* tables = room_for_one(m->tables, m->n_tables, &m->table_room, sizeof *tables);
+    if (!tables) return 0;
+    m->tables = tables;
+    m->tables[m->n_tables++] = u->stmt_list;
+    return 1;
+}
+
+/* Without the memory for it, the map is empty: then every line table is looked through for each
+ * frame, and the calls inlined there aren't told apart. */
+static void read_map(const dwarf* d, code_map* m) {
+    memset(m, 0, sizeof *m);
+    abbrevs ab;
+    memset(&ab, 0, sizeof ab);
+    reader r = {d->info.p, d->info.p + d->info.n, 0};
+    while (r.p < r.end) {
+        unit u;
+        reader c;
+        entry e;
+        if (read_unit(d, &r, &u, &ab, &c, &e) && !map_unit(d, &u, &e, m)) {
+            free_map(m);
+            break;
+        }
+    }
+    free_abbrevs(&ab);
+    if (m->n_tables) qsort(m->tables, m->n_tables, sizeof *m->tables, by_offset);
+    size_t k = 0;
+    m->others = other_table(d, m, 0, &k) < d->line.n;
+}
+
+/* The next range from the `i`th on that takes in `at`, or the count of them. */
+static size_t next_covering(const code_map* m, size_t i, cx_u64 at) {
+    while (i < m->n && !(m->list[i].low <= at && at < m->list[i].high)) i++;
+    return i;
+}
+
+/* The file and line of `at`: from the line table of the unit it's in, or, if no unit's has it, from
+ * whichever other table does. */
+static int find_line(const dwarf* d, const code_map* m, cx_u64 at, char* path, size_t cap, cx_u64* line) {
+    cx_u64 end;
+    for (size_t i = next_covering(m, 0, at); i < m->n; i = next_covering(m, i + 1, at)) {
+        if (table_line(d, m->list[i].table, at, path, cap, line, &end)) return 1;
+    }
+    if (!m->others) return 0;
+    size_t k = 0;
+    for (cx_u64 offset = other_table(d, m, 0, &k); offset < d->line.n; offset = other_table(d, m, end, &k)) {
+        if (table_line(d, offset, at, path, cap, line, &end)) return 1;
+    }
+    return 0;
 }
 
 #define MAX_INLINED 32
@@ -1199,72 +1632,54 @@ typedef struct {
     cx_u64 call_file, call_line;
 } level;
 
-/* The functions whose code `at` is in, outermost first: the function, then each call inlined
- * into it down to the innermost. Gives the count, with the line table of their unit in *h, or 0. */
-static int inline_levels(const dwarf* d, cx_u64 at, level* levels, line_header* h) {
-    reader r = {d->info.p, d->info.p + d->info.n, 0};
-    while (r.p < r.end && !r.bad) {
-        unit u;
-        memset(&u, 0, sizeof u);
-        u.start = r.p;
-        cx_u64 length = fixed(&r, 4);
-        if (length == 0xffffffffu) {
-            length = fixed(&r, 8);
-            u.dwarf64 = 1;
-        }
-        if (r.bad || length > (cx_u64)(r.end - r.p)) return 0;
-        u.end = r.p + length;
-        reader c = {r.p, u.end, 0};
-        r.p = u.end;
-        int version = (int)fixed(&c, 2);
-        if (version != 5 || fixed(&c, 1) != 1) continue; /* DW_UT_compile */
-        u.addr_size = (int)fixed(&c, 1);
-        cx_u64 abbrev_offset = fixed(&c, u.dwarf64 ? 8 : 4);
-        if (c.bad || u.addr_size != 8 || read_abbrevs(d, abbrev_offset, &u.ab) != 0) {
-            free_abbrevs(&u.ab);
+/* The functions of the unit at `start` whose code `at` is in, outermost first: the function, then
+ * each call inlined into it down to the innermost. Gives the count, with the line table of the unit
+ * in *h, or 0, or -1 if the unit has a function there but no line table that can be read. */
+static int unit_levels(const dwarf* d, const cx_u8* start, cx_u64 at, level* levels, line_header* h) {
+    reader r = {start, d->info.p + d->info.n, 0};
+    unit u;
+    abbrevs ab;
+    memset(&ab, 0, sizeof ab);
+    reader c;
+    entry e;
+    if (!read_unit(d, &r, &u, &ab, &c, &e) || !e.children) {
+        free_abbrevs(&ab);
+        return 0;
+    }
+    /* The entries in order, each function or inlined call that covers `at` one level in from the
+     * last, to the end of the function. */
+    int n = 0, depth = 1, first_depth = 0, last_depth = 0;
+    while (c.p < c.end && depth > first_depth) {
+        int got = read_entry(&c, &u, d, &e);
+        if (got < 0) break;
+        if (got == 0) {
+            depth--;
             continue;
         }
-        entry e;
-        if (read_entry(&c, &u, d, &e) != 1 || e.tag != TAG_COMPILE_UNIT) {
-            free_abbrevs(&u.ab);
-            continue;
+        if ((e.tag == TAG_SUBPROGRAM || e.tag == TAG_INLINED) && depth > last_depth && n < MAX_INLINED &&
+            (n > 0 || e.tag == TAG_SUBPROGRAM) && covers(d, &u, &e, at)) {
+            levels[n].name = entry_name(d, &u, &e, 0);
+            levels[n].call_file = e.call_file.u;
+            levels[n].call_line = e.call_line.u;
+            if (n == 0) first_depth = depth;
+            n++;
+            last_depth = depth;
         }
-        u.str_offsets_base = e.str_base.u;
-        u.addr_base = e.addr_base.u;
-        u.rnglists_base = e.rng_base.u;
-        u.stmt_list = e.stmt_list.u;
-        u.low_pc = e.low.kind != V_NONE ? address_of(d, &u, e.low) : 0;
-        if (!covers(d, &u, &e, at) || !e.children) {
-            free_abbrevs(&u.ab);
-            continue;
-        }
-        /* The entries in order, each function or inlined call that covers `at` one level in from
-         * the last. */
-        int n = 0, depth = 1, last_depth = 0;
-        while (c.p < c.end && depth > 0) {
-            int got = read_entry(&c, &u, d, &e);
-            if (got < 0) break;
-            if (got == 0) {
-                depth--;
-                continue;
-            }
-            if ((e.tag == TAG_SUBPROGRAM || e.tag == TAG_INLINED) && depth > last_depth && n < MAX_INLINED &&
-                (n > 0 || e.tag == TAG_SUBPROGRAM) && covers(d, &u, &e, at)) {
-                levels[n].name = entry_name(d, &u, &e, 0);
-                levels[n].call_file = e.call_file.u;
-                levels[n].call_line = e.call_line.u;
-                n++;
-                last_depth = depth;
-            }
-            if (e.children) depth++;
-        }
-        int ok = n > 0 && read_header(d, u.stmt_list, h) == 0;
-        free_abbrevs(&u.ab);
+        if (e.children) depth++;
+    }
+    int ok = n > 0 && read_header(d, u.stmt_list, h) == 0;
+    free_abbrevs(&ab);
+    return ok ? n : n > 0 ? -1 : 0;
+}
+
+/* The functions whose code `at` is in, as `unit_levels` gives them, from the unit they're in. */
+static int inline_levels(const dwarf* d, const code_map* m, cx_u64 at, level* levels, line_header* h) {
+    for (size_t i = next_covering(m, 0, at); i < m->n; i = next_covering(m, i + 1, at)) {
+        int n = unit_levels(d, m->list[i].unit, at, levels, h);
         /* A unit's one range can take in other units' code: on macOS the linker puts a function's
          * split-off part, `X.cold.1`, at the end of the program, and the unit's range reaches it
          * over every unit between. One with no function at `at` isn't the one. */
-        if (n == 0) continue;
-        return ok ? n : 0;
+        if (n != 0) return n > 0 ? n : 0;
     }
     return 0;
 }
@@ -1274,16 +1689,16 @@ static int inline_levels(const dwarf* d, cx_u64 at, level* levels, line_header* 
  * from. With `dwarf_name`, or no `name`, the function's own name is the one its DWARF gives, as
  * macOS's nearest symbol may be another function's. One with no line is kept for its name, such
  * as a frame in the runtime. */
-static void dwarf_frames(found* f, const dwarf* d, cx_u64 at, const char* name, int dwarf_name) {
+static void dwarf_frames(found* f, const dwarf* d, const code_map* m, cx_u64 at, const char* name, int dwarf_name) {
     char path[4096];
     cx_u64 line;
-    if (!find_line(d, at, path, sizeof path, &line)) {
+    if (!find_line(d, m, at, path, sizeof path, &line)) {
         if (name && *name && keep_call(f, name)) frame(f, name, "", 0);
         return;
     }
     level levels[MAX_INLINED];
     line_header h;
-    int depth = d->info.p ? inline_levels(d, at, levels, &h) : 0;
+    int depth = inline_levels(d, m, at, levels, &h);
     if (trace_debug()) {
         fprintf(stderr, "trace: at 0x%llx %s, %s:%llu, %d levels\n", (unsigned long long)at, name ? name : "?", path,
                 (unsigned long long)line, depth);
@@ -1316,9 +1731,10 @@ typedef struct {
     size_t size;
     span symtab, strtab;
     dwarf d;
+    code_map map;
 } object;
 
-#define MAX_OBJECTS 8
+#define MAX_OBJECTS 32
 
 int cx_trace_capture(void** frames, int cap) {
     if (cap > MAX_FRAMES) cap = MAX_FRAMES;
@@ -1459,6 +1875,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     int count = 0;
     if (!getcwd(f->cwd, sizeof f->cwd)) f->cwd[0] = 0;
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         uintptr_t ret = (uintptr_t)frames[i] - 1;
         Dl_info info;
@@ -1471,21 +1888,35 @@ static void name_frames(found* f, void* const* frames, int n) {
             if (count == MAX_OBJECTS) continue;
             headers[count] = info.dli_fbase;
             usable[count] = open_image(&objects[count], info.dli_fbase, info.dli_fname);
+            if (usable[count]) read_map(&objects[count].d, &objects[count].map);
             count++;
         }
         if (trace_debug()) {
             fprintf(stderr, "trace: frame %d %p in %s, %s\n", i, frames[i], info.dli_fname,
                     usable[k] ? "with its DWARF" : "with no DWARF found");
         }
-        if (!usable[k]) continue;
+        if (!usable[k]) {
+            if (f->starts && info.dli_sname) frame(f, info.dli_sname, "", 0);
+            continue;
+        }
         /* dladdr's name is the nearest symbol, without macOS's leading '_'. */
-        dwarf_frames(f, &objects[k].d, (cx_u64)(ret - objects[k].base), info.dli_sname, 1);
+        dwarf_frames(f, &objects[k].d, &objects[k].map, (cx_u64)(ret - objects[k].base), info.dli_sname, 1);
     }
     for (int k = 0; k < count; k++) {
+        free_map(&objects[k].map);
         if (objects[k].image) munmap((void*)objects[k].image, objects[k].size);
     }
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
+}
+
+static void place_of(uintptr_t at, place* p) {
+    Dl_info info;
+    p->file[0] = 0;
+    p->offset = at;
+    if (!dladdr((const void*)at, &info) || !info.dli_fbase || !info.dli_fname) return;
+    snprintf(p->file, sizeof p->file, "%s", base_name(info.dli_fname));
+    p->offset = at - (uintptr_t)info.dli_fbase;
 }
 
 #if defined(__aarch64__)
@@ -1559,7 +1990,8 @@ static int open_object(object* o, const char* path, uintptr_t base) {
         if (sh[i].sh_flags & SHF_COMPRESSED) continue;
         span sec = {image + sh[i].sh_offset, sh[i].sh_size};
         const char* name = string_at(names, sh[i].sh_name);
-        if (sh[i].sh_type == SHT_SYMTAB) {
+        /* A library that was stripped, as the C library is, still names the functions it exports. */
+        if (sh[i].sh_type == SHT_SYMTAB || (sh[i].sh_type == SHT_DYNSYM && !o->symtab.p)) {
             o->symtab = sec;
             if (sh[i].sh_link < eh->e_shnum) {
                 const Elf64_Shdr* l = &sh[sh[i].sh_link];
@@ -1586,7 +2018,7 @@ static int open_object(object* o, const char* path, uintptr_t base) {
             d->rnglists = sec;
         }
     }
-    return o->symtab.p && d->line.p;
+    return o->symtab.p != NULL;
 }
 
 /* Which loaded object an address is in: its base and its file. */
@@ -1627,6 +2059,7 @@ static void name_frames(found* f, void* const* frames, int n) {
     int count = 0;
     if (!getcwd(f->cwd, sizeof f->cwd)) f->cwd[0] = 0;
     for (int i = 0; i < n; i++) {
+        if (f->starts) f->starts[i] = f->n;
         /* A return address is just past its call, which may end the call's line. */
         uintptr_t ret = (uintptr_t)frames[i] - 1;
         containing c;
@@ -1641,7 +2074,8 @@ static void name_frames(found* f, void* const* frames, int n) {
         }
         if (k == count) {
             if (count == MAX_OBJECTS) continue;
-            usable[count] = open_object(&objects[count], c.path, c.base);
+            usable[count] = open_object(&objects[count], c.path, c.base) && (objects[count].d.line.p || f->starts);
+            if (usable[count]) read_map(&objects[count].d, &objects[count].map);
             count++;
         }
         if (!usable[k]) continue;
@@ -1658,13 +2092,30 @@ static void name_frames(found* f, void* const* frames, int n) {
             }
         }
         if (!name || !*name) continue;
-        dwarf_frames(f, &o->d, at, name, 0);
+        dwarf_frames(f, &o->d, &o->map, at, name, 0);
     }
     for (int k = 0; k < count; k++) {
+        free_map(&objects[k].map);
         if (objects[k].image) munmap((void*)objects[k].image, objects[k].size);
     }
     CX_CRIT_LEAVE();
     pthread_mutex_unlock(&trace_lock);
+}
+
+static void place_of(uintptr_t at, place* p) {
+    containing c;
+    c.at = at;
+    c.found = 0;
+    p->file[0] = 0;
+    p->offset = at;
+    dl_iterate_phdr(find_object, &c);
+    if (!c.found) return;
+    if (strcmp(c.path, "/proc/self/exe") == 0) {
+        ssize_t n = readlink("/proc/self/exe", c.path, sizeof c.path - 1);
+        if (n > 0) c.path[n] = 0;
+    }
+    snprintf(p->file, sizeof p->file, "%s", base_name(c.path));
+    p->offset = at - c.base;
 }
 
 typedef struct {

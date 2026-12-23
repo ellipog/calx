@@ -154,14 +154,19 @@ static wchar_t* wide(const cx_u8* p, size_t n) {
  * form if it's 248 units or more, since Windows' file functions refuse such paths otherwise, and
  * CreateDirectoryW's limit is 248. That form turns off the rest of Windows' path handling, so the
  * path is made absolute by GetFullPathNameW first, with `.` and `..` taken out and each `/` a `\`;
- * a share's `\\server\share` becomes `\\?\UNC\server\share` (CLX-209). */
+ * a share's `\\server\share` becomes `\\?\UNC\server\share` (CLX-209). A path that isn't absolute counts
+ * from the current folder, so how long it is, is known only then. */
 static wchar_t* wide_long(const cx_u8* p, size_t n) {
     wchar_t* w = wide(p, n);
     if (!w) return NULL;
     size_t units = wcslen(w);
-    if (units < 248 || (w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\')) return w;
+    if (w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\') return w;
+    int drive = units > 2 && w[1] == L':' && (w[2] == L'\\' || w[2] == L'/');
+    int share = units > 1 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/');
+    if (units < 248 && (drive || share)) return w;
+    /* With the NUL, which Windows counts here. */
     DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
-    if (need == 0) return w;
+    if (need == 0 || (units < 248 && need <= 248)) return w;
     wchar_t* full = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
     if (!full) fs_out_of_memory();
     DWORD got = GetFullPathNameW(w, need, full, NULL);

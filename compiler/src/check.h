@@ -98,6 +98,37 @@ struct IncrementalCheck {
     std::unordered_map<std::string, std::vector<std::string>> fn_used_refs;
 };
 
+// A name that could be written at an editor's cursor.
+struct Candidate {
+    enum class Kind : std::uint8_t {
+        local, parameter, function, method, field, struct_, enum_, variant, interface, constant, alias, type_parameter, module,
+    };
+    Kind kind;
+    std::string name;
+    std::string detail;          // a value's type, or a method's signature with this value's types in it
+    const Item* item = nullptr;  // what it names, or the enum a variant is of
+    std::string_view doc;        // a field's or a variant's
+};
+
+// What the language server asks the checker (`calx lsp`): what could be written where `marker` is.
+// The server puts that name in the text at the cursor, and where the checker comes to it, it fills
+// in the rest and gives the marker no type.
+struct Completion {
+    enum class Place : std::uint8_t {
+        none,    // the checker never came to the marker: the code around it doesn't parse
+        value,   // `x`, where a value or a statement goes
+        type,    // `let v: x`
+        bound,   // `T: x`, where an interface goes
+        member,  // `v.x`, on a value of type `on`
+        name,    // `T.x`, `fs.x`, `Shape { x }` or a pattern: only the names in `found`
+    };
+    Name marker;
+    Place place = Place::none;
+    const Type* on = nullptr;     // member: the value's type, which can have methods the compiler has built in
+    const Type* named = nullptr;  // name: the type before the `.`
+    std::vector<Candidate> found;
+};
+
 // Checking rules for the program kind and safety policy.
 struct CheckOptions {
     bool need_main = true;
@@ -108,6 +139,7 @@ struct CheckOptions {
     bool safe_only = false;       // `--safe-only` (default for `--plugin`): forbid `unsafe`/`extern` outside `std` and blessed modules
     std::vector<std::string> allow_unsafe_modules;  // blessed SDK ABI glue module names or prefixes
     Target target = kHost;        // `--target`: target OS and architecture (CLX-7)
+    Completion* completion = nullptr;  // `calx lsp`: what an editor asks for, or null
 };
 
 // Checks a program: its modules, from `load_program`, as one. With `need_main`, the main module

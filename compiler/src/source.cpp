@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace calx {
 
@@ -45,6 +46,17 @@ std::pair<std::uint32_t, std::uint32_t> SourceFile::editor_position(std::uint32_
     return {line - 1, units};
 }
 
+std::uint32_t SourceFile::offset_of(std::uint32_t line, std::uint32_t character) const {
+    if (line >= line_starts.size()) return static_cast<std::uint32_t>(text.size());
+    std::uint32_t at = line_starts[line];
+    for (std::uint32_t units = 0; units < character && at < text.size() && text[at] != '\n' && text[at] != '\r';) {
+        units += static_cast<unsigned char>(text[at]) >= 0xF0 ? 2 : 1;
+        at++;
+        while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) at++;
+    }
+    return at;
+}
+
 std::string_view SourceFile::line_text(std::uint32_t line) const {
     std::uint32_t begin = line_starts[line - 1];
     std::uint32_t end = line < line_starts.size() ? line_starts[line] : static_cast<std::uint32_t>(text.size());
@@ -52,9 +64,29 @@ std::string_view SourceFile::line_text(std::uint32_t line) const {
     return std::string_view(text).substr(begin, end - begin);
 }
 
+std::string Sources::open_key(const std::string& path) {
+    std::string key = std::filesystem::path(path).lexically_normal().generic_string();
+#ifdef _WIN32
+    for (char& c : key) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    }
+#endif
+    return key;
+}
+
+bool Sources::read(const std::string& path, std::string& out) const {
+    if (open_ && !open_->empty()) {
+        if (auto it = open_->find(open_key(path)); it != open_->end()) {
+            out = it->second;
+            return true;
+        }
+    }
+    return read_file(path, out);
+}
+
 std::uint32_t Sources::load(const std::string& path) {
     std::string text;
-    if (!read_file(path, text)) return 0;
+    if (!read(path, text)) return 0;
     loaded_.push_back(path);
     return add(path, std::move(text));
 }
@@ -218,21 +250,25 @@ static std::string json_string(std::string_view s) {
     return out + "\"";
 }
 
-// `"file": ..., "range": ...` for a span. An empty span covers the character it's at, so an
-// editor has something to underline.
+// A span an editor has something to underline in: an empty one covers the character it's at.
+Span Diagnostics::visible(Span span) const {
+    if (span.file == 0 || span.end > span.begin) return span;
+    const SourceFile& f = sources_.file(span.file);
+    span.end = span.begin;
+    if (span.end < f.text.size() && f.text[span.end] != '\n' && f.text[span.end] != '\r') {
+        span.end++;
+        while (span.end < f.text.size() && (static_cast<unsigned char>(f.text[span.end]) & 0xC0) == 0x80) span.end++;
+    }
+    return span;
+}
+
+// `"file": ..., "range": ...` for a span.
 std::string Diagnostics::json_location(Span span) const {
     if (span.file == 0) {
         return "\"file\":null,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}";
     }
     const SourceFile& f = sources_.file(span.file);
-    std::uint32_t end = span.end;
-    if (end <= span.begin) {
-        end = span.begin;
-        if (end < f.text.size() && f.text[end] != '\n' && f.text[end] != '\r') {
-            end++;
-            while (end < f.text.size() && (static_cast<unsigned char>(f.text[end]) & 0xC0) == 0x80) end++;
-        }
-    }
+    std::uint32_t end = visible(span).end;
     auto [l0, c0] = f.editor_position(span.begin);
     auto [l1, c1] = f.editor_position(end);
     auto pos = [](std::uint32_t l, std::uint32_t c) {
@@ -241,19 +277,24 @@ std::string Diagnostics::json_location(Span span) const {
     return "\"file\":" + json_string(f.path) + ",\"range\":{\"start\":" + pos(l0, c0) + ",\"end\":" + pos(l1, c1) + "}";
 }
 
+// Where an editor shows `d`. It shows one in a file someone wrote, so one in code an attribute
+// generated is put on the attribute, with the place in the generated code in `message`.
+Span Diagnostics::written_at(const Diagnostic& d, std::string& message) const {
+    Span at = d.span;
+    message = d.message;
+    if (at.file != 0 && sources_.file(at.file).generated_at.file != 0) {
+        const SourceFile& g = sources_.file(at.file);
+        auto [line, col] = g.position(at.begin);
+        message = g.generated_by + ", at " + g.path + ":" + std::to_string(line) + ":" + std::to_string(col) + ": " + message;
+        while (sources_.file(at.file).generated_at.file != 0) at = sources_.file(at.file).generated_at;
+    }
+    return at;
+}
+
 void Diagnostics::print_json(std::FILE* out) const {
     for (const Diagnostic* d : sorted()) {
-        // An editor shows a diagnostic in a file someone wrote, so one in code an attribute
-        // generated is put on the attribute, with the place in the generated code in its message.
-        Span at = d->span;
-        std::string message = d->message;
-        if (at.file != 0 && sources_.file(at.file).generated_at.file != 0) {
-            const SourceFile& g = sources_.file(at.file);
-            auto [line, col] = g.position(at.begin);
-            message = g.generated_by + ", at " + g.path + ":" + std::to_string(line) + ":" + std::to_string(col) + ": " +
-                      message;
-            while (sources_.file(at.file).generated_at.file != 0) at = sources_.file(at.file).generated_at;
-        }
+        std::string message;
+        Span at = written_at(*d, message);
         std::string s = "{\"severity\":\"" + std::string(label(d->severity)) + "\"," + json_location(at) +
                         ",\"message\":" + json_string(message) + ",\"notes\":[";
         for (std::size_t i = 0; i < d->notes.size(); i++) {
