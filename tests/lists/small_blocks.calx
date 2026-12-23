@@ -1,0 +1,68 @@
+// Lists and boxes of every small size at once, grown, freed and made again, never share a byte, and a
+// value that needs 16 or 32 bytes of alignment gets it when it comes between blocks of 24.
+
+struct Three {
+    a: i64
+    b: i64
+    c: i64
+}
+
+fn filled(n: usize, tag: u8) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(tag)
+    }
+    return out
+}
+
+fn check(rows: List<List<u8>>) -> usize {
+    var bytes: usize = 0
+    for (i, row) in rows.enumerate() {
+        for b in row {
+            assert(b == u8.wrap(i))
+        }
+        bytes += row.len()
+    }
+    return bytes
+}
+
+fn main() {
+    var rows: List<List<u8>> = []
+    for i in 0..4000usize {
+        rows.push(filled(i % 160 + 1, u8.wrap(i)))
+    }
+    println("{check(rows)}") // out: 322000
+    // Every third one grows by a few bytes, into the next size or not, and every fifth is made again.
+    for i in 0..4000usize {
+        if i % 3 == 0 {
+            for _ in 0..i % 11 {
+                rows[i].push(u8.wrap(i))
+            }
+        }
+        if i % 5 == 0 {
+            rows[i] = filled(i % 40 + 1, u8.wrap(i))
+        }
+    }
+    println("{check(rows)}") // out: 279332
+
+    var threes: List<Box<Three>> = []
+    var fours: List<List<f32x4>> = []
+    var eights: List<List<f32x8>> = []
+    for i in 0..3000i64 {
+        threes.push(Box(Three { a: i, b: i + 1, c: i + 2 }))
+        fours.push([f32x4.splat(f32.nearest(i))])
+        eights.push([f32x8.splat(f32.nearest(i))])
+    }
+    var sum: i64 = 0
+    for i in 0..3000usize {
+        let t = threes[i].value
+        assert(t.b == t.a + 1 and t.c == t.a + 2)
+        sum += t.a
+        assert(fours[i][0].reduce_add() == f32.nearest(i) * 4.0)
+        assert(eights[i][0].reduce_add() == f32.nearest(i) * 8.0)
+        assert(unsafe { fours[i].as_ptr().addr() } % 16 == 0)
+        assert(unsafe { eights[i].as_ptr().addr() } % 32 == 0)
+    }
+    println("{sum}") // out: 4498500
+}

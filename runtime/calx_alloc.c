@@ -4,8 +4,10 @@
  * elements, a String `cap` bytes, a table what its mask gives. So a block has no header, and a
  * free never has to find out what an address belongs to.
  *
- * Small blocks, up to 32 KiB, come in 40 sizes: steps of 16 bytes up to 128, then four steps for
- * each doubling, so less than a fifth of a block goes unused. Each thread keeps a list of free
+ * Small blocks, up to 32 KiB, come in 41 sizes: steps of 16 bytes up to 128 and one of 24, then
+ * four steps for each doubling, so less than a fifth of a bigger block goes unused. One of 24 is
+ * aligned to 8 bytes: a type that needs 16 has a size that's a multiple of 16, so it never asks
+ * for one. Each thread keeps a list of free
  * blocks of each size, and takes from and gives to it with no lock. A thread that frees more than
  * it takes shares its list, about 64 KiB of blocks, as one batch, and a thread that runs out
  * takes one batch before it cuts new blocks, so memory freed by one thread goes back to the
@@ -61,21 +63,21 @@
 #define TOO_BIG (((cx_usize)-1 >> 1) + 1)
 
 #define SMALL_MAX 32768
-#define CLASSES 40
+#define CLASSES 41
 #define LARGE_CLASSES 192
 
 /* --- sizes ------------------------------------------------------------------------------ */
 
-/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16 to 128 in steps of 16, then for
- * each doubling from 2^b, four steps of 2^(b - 2). */
+/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16, 24, then 32 to 128 in steps of 16,
+ * then for each doubling from 2^b, four steps of 2^(b - 2). */
 static inline unsigned small_class(cx_usize n) {
-    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) : 0;
+    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) + (n > 24) : 0;
     unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
-    return 8u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
+    return 9u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
 }
 
 static const cx_u32 sizes[CLASSES] = {
-    16,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
+    16,   24,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
     448,  512,  640,  768,  896,  1024,  1280,  1536,  1792,  2048,  2560,  3072,  3584,  4096,
     5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
 };
@@ -119,7 +121,7 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
  * is at the start of its slot. A block of the program's stays the program's when a plugin's
  * call grows it, as runtime buffers that grow while a plugin prints must.
  *
- * In its slot, a heap cuts blocks from the front, in the program's 40 small sizes and its big
+ * In its slot, a heap cuts blocks from the front, in the program's 41 small sizes and its big
  * sizes above 32 KiB, and keeps a list of freed blocks of each size, so a heap that lives long,
  * as a global instance's does, takes back what it frees; a block freed at the front goes back to
  * it. Its memory is committed PH_STEP at a time as the front moves, up to the limit it was made
@@ -259,7 +261,8 @@ static void* ph_bump(cx_ph* h, cx_usize span) {
     return p;
 }
 
-static inline cx_usize ph_span(cx_usize n) { return n <= SMALL_MAX ? class_size(small_class(n)) : large_size(large_class(n)); }
+/* A block of 24 takes 32 here, so the ones cut after it stay aligned to 16. */
+static inline cx_usize ph_span(cx_usize n) { return n <= SMALL_MAX ? (class_size(small_class(n)) + 15) & ~(cx_usize)15 : large_size(large_class(n)); }
 
 static inline void** ph_list(cx_ph* h, cx_usize n) {
     return n <= SMALL_MAX ? &h->small[small_class(n)] : &h->large[large_class(n)];
@@ -1192,7 +1195,7 @@ static shared_list shared[CLASSES];
  * at least 16. With 256 KiB, Calcite's 31 chunk workers peaked at 1,204 MB generating a world,
  * and at 1,132 MB with 64 KiB, as fast; less than 64 KiB saved little more (CLX-120). */
 static const cx_u32 kept[CLASSES] = {
-    4096, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
+    4096, 2730, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
     146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
     16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
 };
