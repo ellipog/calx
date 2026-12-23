@@ -5615,27 +5615,103 @@ static int catch_job(void) {
 }
 
 #ifndef CX_STATICLIB
-/* Whether the faulting instruction `pc` is in code compiled from Calx, or in the compiler's
- * stack-probe helper (`__chkstk` / `___chkstk_darwin`) called from a Calx function's prologue. */
+#ifdef _WIN32
+/* Takes `c` from the function `pc` is in to its caller, and gives where that goes on, or 0 for a
+ * function with no unwind data. `module` is where the file the function is in was loaded. */
+static uintptr_t overflow_caller(uintptr_t pc, CONTEXT* c, DWORD64* module) {
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, module, NULL);
+    if (!fn) return 0;
+    void* data;
+    DWORD64 frame;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, *module, (DWORD64)pc, fn, c, &data, &frame, NULL);
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return (uintptr_t)c->Pc;
+#else
+    return (uintptr_t)c->Rip;
+#endif
+}
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* The instruction before the one the faulting function returns to, if it has made no call yet. */
+static uintptr_t overflow_caller(void* context) {
+    ucontext_t* u = (ucontext_t*)context;
+#ifdef __darwin_arm_thread_state64_get_lr
+    uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(u->uc_mcontext->__ss);
+#else
+    uintptr_t lr = (uintptr_t)u->uc_mcontext->__ss.__lr;
+#endif
+    return lr >= 4 ? lr - 4 : 0;
+}
+
+/* The thread's frame pointer: where the faulting function kept its caller's and where it returns
+ * to, or its caller did if it hasn't yet. */
+static const uintptr_t* overflow_frame(void* context) {
+    ucontext_t* u = (ucontext_t*)context;
+#ifdef __darwin_arm_thread_state64_get_fp
+    return (const uintptr_t*)__darwin_arm_thread_state64_get_fp(u->uc_mcontext->__ss);
+#else
+    return (const uintptr_t*)u->uc_mcontext->__ss.__fp;
+#endif
+}
+#endif
+
+/* Whether `pc` is in one of the runtime's inline functions, called from Calx code or from another of
+ * them that is. A debug build doesn't inline them, but they're as much a part of the Calx that calls
+ * them there: where a stack ends is chance, and in one test it was in the check of an index 1 time in
+ * 25 (CLX-760). */
+static int overflow_in_inline(uintptr_t pc, void* context) {
+    if (!context || !cx_trace_inline_pc(pc)) return 0;
+#if defined(_WIN32)
+    CONTEXT c = *(CONTEXT*)context;
+    DWORD64 module = 0, first = 0;
+    for (int i = 0; i < 8; i++) {
+        uintptr_t to = overflow_caller(pc, &c, &module);
+        if (!to) return 0;
+        if (i == 0) first = module;
+        DWORD64 its = 0;
+        if (!RtlLookupFunctionEntry((DWORD64)to, &its, NULL) || its != first) return 0;
+        if (cx_trace_calx_pc(to - 1)) return 1;
+        if (!cx_trace_inline_pc(to - 1)) return 0;
+        pc = to;
+    }
+    return 0;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    /* By hand, as the system's unwinder takes each function to have made its frame already. */
+    uintptr_t call = overflow_caller(context);
+    const uintptr_t* fp = overflow_frame(context);
+    for (int i = 0; i < 8; i++) {
+        if (cx_trace_calx_pc(call)) return 1;
+        if (!cx_trace_inline_pc(call)) return 0;
+        if (fp && fp[1] == call + 4) fp = (const uintptr_t*)fp[0];
+        if (!fp || fp[1] < 4) return 0;
+        call = fp[1] - 4;
+        fp = (const uintptr_t*)fp[0];
+    }
+    return 0;
+#else
+    void* frames[64];
+    int n = cx_trace_capture(frames, 64), i = 0;
+    while (i < n && (uintptr_t)frames[i] != pc) i++;
+    for (i++; i < n; i++) {
+        uintptr_t call = (uintptr_t)frames[i] - 1;
+        if (cx_trace_calx_pc(call)) return 1;
+        if (!cx_trace_inline_pc(call)) return 0;
+    }
+    return 0;
+#endif
+}
+
+/* Whether the faulting instruction `pc` is in code compiled from Calx, with the runtime's inline
+ * functions it calls, or in the compiler's stack-probe helper (`__chkstk` / `___chkstk_darwin`)
+ * called from a Calx function's prologue. */
 static int overflow_is_calx(uintptr_t pc, void* context) {
     if (!pc) return 0;
-    if (cx_trace_calx_pc(pc)) return 1;
+    if (cx_trace_calx_pc(pc) || overflow_in_inline(pc, context)) return 1;
 #if defined(_WIN32)
     if (context && cx_trace_is_chkstk(pc)) {
         CONTEXT c = *(CONTEXT*)context;
-        DWORD64 base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, &base, NULL);
-        uintptr_t caller = 0;
-        if (fn) {
-            void* data;
-            DWORD64 frame;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, (DWORD64)pc, fn, &c, &data, &frame, NULL);
-#if defined(_M_ARM64) || defined(__aarch64__)
-            if (c.Pc) caller = (uintptr_t)c.Pc - 1;
-#else
-            if (c.Rip) caller = (uintptr_t)c.Rip - 1;
-#endif
-        }
+        DWORD64 module = 0;
+        uintptr_t caller = overflow_caller(pc, &c, &module);
+        if (caller) caller--;
 #if defined(_M_ARM64) || defined(__aarch64__)
         else if (c.Lr) {
             caller = (uintptr_t)c.Lr - 1;
@@ -5651,17 +5727,7 @@ static int overflow_is_calx(uintptr_t pc, void* context) {
         if (caller) return cx_trace_calx_pc(caller);
     }
 #elif defined(__APPLE__) && defined(__aarch64__)
-    if (context && cx_trace_is_chkstk(pc)) {
-        ucontext_t* u = (ucontext_t*)context;
-#ifdef __darwin_arm_thread_state64_get_lr
-        uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(u->uc_mcontext->__ss);
-#else
-        uintptr_t lr = (uintptr_t)u->uc_mcontext->__ss.__lr;
-#endif
-        if (lr >= 4) return cx_trace_calx_pc(lr - 4);
-    }
-#else
-    (void)context;
+    if (context && cx_trace_is_chkstk(pc)) return cx_trace_calx_pc(overflow_caller(context));
 #endif
     return 0;
 }
