@@ -10,7 +10,7 @@
 /// `hashlib.blake2s`, and the hash of WireGuard and of Noise's `BLAKE2s` handshakes.
 module std.hash
 
-import std.fs.{FsError, open_read}
+import std.fs.{File, FsError, open_read}
 
 extern "C" {
     fn cx_digest_start(ctx: *u8, kind: u32)
@@ -118,20 +118,37 @@ pub fn digest(algorithm: Algorithm, bytes: List<u8>) -> List<u8> {
 
 /// The hash of the file at `path`, read a mebibyte at a time so a file of any size takes no more
 /// memory than that, as Python's `hashlib.file_digest(f, name).digest()`. `std.bytes.hex` writes
-/// it as `sha256sum` and `hexdigest` do.
+/// it as `sha256sum` and `hexdigest` do. The file is closed again, whether it could be read or not.
 pub fn file_digest(algorithm: Algorithm, path: String) -> List<u8> ! FsError {
     let f = try open_read(path)
     var d = Digest.new(algorithm)
+    match add_file(mut d, f) {
+        ok => {
+            if let err(_) = f.close() {
+                // It was only read, and what was read is whole.
+            }
+            return d.finish()
+        },
+        err(e) => {
+            if let err(_) = f.close() {
+                // The error before is the one that matters.
+            }
+            fail e
+        },
+    }
+}
+
+// Adds what the open file `f` holds, from its start.
+fn add_file(d: mut Digest, f: File) ! FsError {
     var at: u64 = 0
     loop {
         let chunk = try f.read_part(at, 1048576)
         if chunk.is_empty() {
-            break
+            return
         }
         at += u64(chunk.len())
         d.add(chunk)
     }
-    return d.finish()
 }
 
 /// The MD5 of the bytes, 16 of them.
