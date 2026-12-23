@@ -315,19 +315,24 @@ extern _Thread_local cx_usize cx_stack_floor;
 #define CX_STACK_ENTER() \
     (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
 #define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
-extern _Thread_local const cx_u32* cx_plugin_interrupt;
-extern _Thread_local cx_u64 cx_plugin_poll_count;
-extern _Thread_local cx_u64 cx_plugin_poll_target;
-__attribute__((cold, noinline)) void cx_plugin_interrupted(void);
-#define CX_PLUGIN_POLL() do { \
-    cx_u64 cx_poll = ++cx_plugin_poll_count; \
-    if (cx_plugin_poll_target) { \
-        if (__builtin_expect(cx_poll == cx_plugin_poll_target, 0)) cx_plugin_interrupted(); \
-    } else { \
-        const cx_u32* cx_flag = cx_plugin_interrupt; \
-        if (cx_flag && __builtin_expect(__atomic_load_n(cx_flag, __ATOMIC_RELAXED), 0)) cx_plugin_interrupted(); \
-    } \
-} while (0)
+/* A plugin library built with `--plugin-interrupt` also looks at its host's flag, once in
+ * `CX_POLL_TICKS` ticks, which is well under a microsecond of ordinary code, so that a tick costs it what it costs
+ * any plugin. `cx_plugin_poll_at` is what `cx_fuel` is at the last tick before the next look, never
+ * below 0, so one comparison finds both a look that's due and fuel that's gone. The looks are so many
+ * ticks from the call's start, whatever its budget, so a replay stops at the same one. */
+#define CX_POLL_TICKS 256
+extern _Thread_local cx_i64 cx_plugin_poll_at;
+__attribute__((cold, noinline)) void cx_plugin_ticked(void);
+__attribute__((cold, noinline)) void cx_plugin_charged(cx_u64 n);
+__attribute__((cold, noinline)) void cx_plugin_poll(void);
+#define CX_PLUGIN_TICK() (__builtin_expect(--cx_fuel < cx_plugin_poll_at, 0) ? cx_plugin_ticked() : (void)0)
+#define CX_PLUGIN_ENTER() (CX_PLUGIN_TICK(), CX_STACK_ENTER())
+/* `n` ticks at once. The turns they pay for tick no more, so the loop calls `cx_plugin_poll` between
+ * each `CX_POLL_TICKS` of them. */
+#define CX_PLUGIN_CHARGE(n) \
+    (__builtin_expect((cx_u64)(n) > (cx_u64)cx_fuel || cx_fuel - (cx_i64)(n) < cx_plugin_poll_at, 0) \
+         ? cx_plugin_charged((cx_u64)(n)) \
+         : (void)(cx_fuel -= (cx_i64)(n)))
 #endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for

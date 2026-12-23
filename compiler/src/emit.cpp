@@ -5439,9 +5439,8 @@ $dropall    m->len = 0;
         }
         // A tick as the function starts, so recursion runs out of fuel too (CLX-6), and a check of
         // the stack inside a plugin's call (CLX-74).
-        if (opt_.fuel) line("CX_FUEL_ENTER();");
+        if (opt_.fuel) line(opt_.plugin_interrupt ? "CX_PLUGIN_ENTER();" : "CX_FUEL_ENTER();");
         else if (opt_.plugin_stack) line("CX_STACK_ENTER();");
-        interrupt_poll();
         std::vector<std::pair<std::string, const Type*>> views;
         for (const Param& p : f->params) {
             if (!p.local->is_view) continue;
@@ -5511,14 +5510,14 @@ $dropall    m->len = 0;
     // With `--fuel`, a tick: one turn of a loop, written where `continue` goes, or a function
     // entered. `CX_FUEL_TICK` takes one from the thread's fuel and panics when it's gone, which
     // std.plugin's calls catch (CLX-6). Without it, nothing is written, so the code is as fast as
-    // before.
+    // before. With `--plugin-interrupt`, a tick now and then looks at the host's flag too.
     void fuel_tick() {
-        if (opt_.fuel) line("CX_FUEL_TICK();");
-        interrupt_poll();
+        if (opt_.fuel) line(opt_.plugin_interrupt ? "CX_PLUGIN_TICK();" : "CX_FUEL_TICK();");
     }
 
-    void interrupt_poll() {
-        if (opt_.plugin_interrupt) line("CX_PLUGIN_POLL();");
+    // The ticks of a loop of `n` turns, at once as it starts.
+    std::string fuel_charge(const std::string& n) const {
+        return (opt_.plugin_interrupt ? "CX_PLUGIN_CHARGE(" : "CX_FUEL_CHARGE(") + n + ");";
     }
 
     // An instance of std.panic's `isolate`, `isolate_owned` or `isolate_unsafe` (CLX-535): what it
@@ -6733,14 +6732,38 @@ $dropall    m->len = 0;
         // its body can leave early, is charged them all then, rather than a tick a turn, which
         // would keep clang from vectorizing it. It runs out at the same count, only before the
         // first turn rather than during the last (CLX-6).
+        // With `--plugin-interrupt`, such a loop goes in batches of `CX_POLL_TICKS` turns, each a
+        // plain loop clang can vectorize, and looks at the host's flag between them.
         bool charge = opt_.fuel && !may_exit(s->body);
         bool charged = false;
         unsigned turns = opt_.release && !opt_.wasm32 && !opt_.fuel && !s->iter_mut ? round_turns(s) : 0;
         std::string unroll = turns ? "#pragma clang loop unroll_count(" + std::to_string(turns) + ")" : "";
+        std::string more;  // in such a loop, whether another batch follows
+        // Begins the batches, and a batch, of the loop over `k` in `from..to`, `left` turns of which
+        // are to come.
+        auto batches = [&](const std::string& ct, const std::string& k, const std::string& from, const std::string& to,
+                           const std::string& left) {
+            std::string end = tmp(), last = s->rev ? from : to;
+            more = k + (s->rev ? " > " : " < ") + last;
+            line(ct + " " + k + " = " + (s->rev ? to : from) + ";");
+            line("while (" + more + ") {");
+            indent_++;
+            line("const " + ct + " " + end + " = (cx_u64)" + left + " > CX_POLL_TICKS ? (" + ct + ")(" + k + (s->rev ? " - " : " + ") +
+                 "CX_POLL_TICKS) : " + last + ";");
+            // What clang needs to know to leave out the bounds checks it would in one loop.
+            line("__builtin_assume(" + end + (s->rev ? " >= " : " <= ") + last + ");");
+            if (s->rev) {
+                line("while (" + k + " > " + end + ") {");
+                indent_++;
+                line(k + "--;");
+                indent_--;
+            } else {
+                line("for (; " + k + " < " + end + "; " + k + "++) {");
+            }
+        };
         auto cont = [&] {
             line("cx_cont" + id + ":;");
-            if (charged) interrupt_poll();
-            else fuel_tick();
+            if (!charged) fuel_tick();
             if (s->enumerate == 1) line(count + "++;");
         };
         // Binds the pattern to `item`, the element's value, which may have effects to run when
@@ -6784,10 +6807,12 @@ $dropall    m->len = 0;
             if (s->enumerate == 2) count = "(cx_usize)" + (s->step ? "(" + from_lo + " / (" + ut + ")" + st + ")" : from_lo);
             std::string go = it->inclusive ? lo + " <= " + hi : lo + " < " + hi;
             if (charge && !s->step && !it->inclusive) {
-                line("if (" + lo + " < " + hi + ") CX_FUEL_CHARGE(" + diff(hi, lo) + ");");
+                line("if (" + lo + " < " + hi + ") " + fuel_charge(diff(hi, lo)));
                 charged = true;
             }
-            if (!s->rev && !s->step && !it->inclusive) {
+            if (charged && opt_.plugin_interrupt) {
+                batches(ct, k, lo, hi, s->rev ? diff(k, lo) : diff(hi, k));
+            } else if (!s->rev && !s->step && !it->inclusive) {
                 line(ct + " " + k + " = " + lo + ";");
                 bool whole = turns && !s->enumerate && it->lhs->has_bits && it->lhs->const_bits <= 1024 && it->lhs->const_bits % turns == 0;
                 if (whole) {
@@ -6839,6 +6864,11 @@ $dropall    m->len = 0;
             }
             indent_--;
             line("}");
+            if (!more.empty()) {
+                line("if (" + more + ") cx_plugin_poll();");
+                indent_--;
+                line("}");
+            }
         } else if (s->iter_next) {
             // Over an `Iterator`: `next` until it gives `none`. Each value is the pass's own, dropped
             // at its end unless the body moved it, or at once when nothing names it (CLX-101).
@@ -7064,10 +7094,12 @@ $dropall    m->len = 0;
                     elem_at = "((" + ctype(item_t) + "){ .f0 = " + elem_at + ", .f1 = " + arr2 + (zlist ? "->ptr[" : "->v[") + i + "] })";
                 }
                 if (charge) {
-                    line("CX_FUEL_CHARGE(" + n + ");");
+                    line(fuel_charge(n));
                     charged = true;
                 }
-                if (s->rev) {
+                if (charged && opt_.plugin_interrupt) {
+                    batches("cx_usize", i, "0", n, s->rev ? i : "(" + n + " - " + i + ")");
+                } else if (s->rev) {
                     line("for (cx_usize " + i + " = " + n + "; " + i + "-- > 0;) {");
                 } else {
                     std::string first = "0";
@@ -7120,7 +7152,8 @@ $dropall    m->len = 0;
             cont();
             indent_--;
             line("}");
-            if (bins) {
+            if (!more.empty()) line("if (" + more + ") cx_plugin_poll();");
+            if (bins || !more.empty()) {
                 indent_--;
                 line("}");
             }
