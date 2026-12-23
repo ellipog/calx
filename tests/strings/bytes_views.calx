@@ -1,0 +1,94 @@
+// `f(s.to_bytes())` where `f` only looks at the list: it reads the text's own bytes, with no copy
+// made, unless something in the call could change the text or take it.
+import std.bytes.{hex}
+import std.hash.{sha256}
+
+struct Note {
+    title: String
+    seen: usize
+}
+
+impl Note {
+    fn size(self) -> usize {
+        return total(self.title.to_bytes())
+    }
+
+    fn note(mut self, bytes: List<u8>) {
+        self.title.push_str("+{bytes.len()}")
+        self.seen += bytes.len()
+    }
+}
+
+fn total(bytes: List<u8>) -> usize {
+    var n = 0usize
+    for b in bytes {
+        n += usize(b)
+    }
+    return n
+}
+
+fn first(bytes: List<u8>) -> List<u8> {
+    if bytes.is_empty() {
+        return bytes.copy()
+    }
+    return bytes[..1]
+}
+
+fn both(a: List<u8>, b: List<u8>) -> usize {
+    return a.len() * 100 + b.len()
+}
+
+// Runs `f`, which may change the text, between two looks at its bytes.
+fn around(bytes: List<u8>, f: FnMut()) -> usize {
+    let before = bytes.len()
+    f()
+    return before * 1000 + bytes.len() * 100 + usize(bytes[0])
+}
+
+fn take(bytes: List<u8>, s: own String) -> usize {
+    var mine = s
+    mine.push_str("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+    return bytes.len() * 1000 + mine.len()
+}
+
+fn grow(s: mut String) -> usize {
+    s.push_str(" and more, until its memory has to move somewhere else")
+    return s.len()
+}
+
+fn with_size(bytes: List<u8>, n: usize) -> usize {
+    return total(bytes) * 1000 + n
+}
+
+fn keep(bytes: own List<u8>) -> List<u8> {
+    return bytes
+}
+
+fn main() {
+    var s = String("abc")
+    println("{total(s.to_bytes())} {hex(sha256(s.to_bytes()))[..8]}")    // out: 294 ba7816bf
+    println("{both(s.to_bytes(), s.to_bytes())}")                        // out: 303
+    println("{first(s.to_bytes())} {first(String().to_bytes())}")        // out: [97] []
+    println("{total("é".to_bytes())}")                                   // out: 364
+
+    var kept = first(s.to_bytes())
+    kept.push(1)
+    var whole = keep(s.to_bytes())
+    whole[0] = 0
+    println("{s} {kept} {whole}")                                        // out: abc [97, 1] [0, 98, 99]
+
+    var log = String("abc")
+    let n = around(s.to_bytes(), || log.push_str(" something longer, so its memory moves"))
+    println("{n} {log.len()}")                                           // out: 3397 41
+    s = "abc"
+    println("{with_size(s.to_bytes(), grow(mut s))} {s.len()}")          // out: 294057 57
+    s = "abc"
+    println("{take(s.to_bytes(), s)}")                                   // out: 3051
+
+    var note = Note { title: "ab", seen: 0 }
+    println("{note.size()}")                                             // out: 195
+    let title = note.title.copy()
+    note.note(title.to_bytes())
+    note.note("xyz".to_bytes())
+    println("{note.title} {note.seen}")                                  // out: ab+2+3 5
+}
