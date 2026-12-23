@@ -97,6 +97,66 @@ public:
         return 32;
     }
 
+    static std::size_t shard_by_name(const Item* f, std::size_t k) { return static_cast<std::size_t>(fnv1a(f->c_name) % k); }
+
+    // Which of a large module's `k` files each of its functions goes in. Clang puts far less inline
+    // from another file than from the same one, even with thin LTO, so a release build keeps
+    // functions beside the ones they call: they're put in the order a walk of the calls meets them,
+    // and that's cut into `k` parts of about the same size, where a new walk starts if one does
+    // nearby. A debug build puts nothing inline, so it goes by the name, which moves no function
+    // when another is added.
+    std::vector<std::size_t> shards_of(const std::vector<Item*>& own, std::size_t k) const {
+        std::vector<std::size_t> shard(own.size());
+        if (!opt_.release) {
+            for (std::size_t i = 0; i < own.size(); i++) shard[i] = shard_by_name(own[i], k);
+            return shard;
+        }
+        std::unordered_map<const Item*, std::size_t> at;
+        std::size_t left = 0;
+        for (std::size_t i = 0; i < own.size(); i++) {
+            const FnOut& o = fns_.at(own[i]);
+            at[own[i]] = i;
+            left += o.body.size() + o.helpers.size();
+        }
+        std::vector<char> called(own.size(), 0), seen(own.size(), 0);
+        for (Item* f : own) {
+            for (Item* g : fns_.at(f).uses.fns) {
+                if (auto it = at.find(g); g != f && it != at.end()) called[it->second] = 1;
+            }
+        }
+        std::size_t s = 0, size = 0, most = left / k;
+        std::vector<std::size_t> stack;
+        auto walk = [&](std::size_t from) {
+            if (seen[from]) return;
+            bool start = true;
+            stack.push_back(from);
+            while (!stack.empty()) {
+                std::size_t i = stack.back();
+                stack.pop_back();
+                if (seen[i]) continue;
+                seen[i] = 1;
+                if (s + 1 < k && size >= (start ? most - most / 4 : most + most / 4)) {
+                    s++;
+                    size = 0;
+                    most = left / (k - s);
+                }
+                start = false;
+                const FnOut& o = fns_.at(own[i]);
+                shard[i] = s;
+                size += o.body.size() + o.helpers.size();
+                left -= o.body.size() + o.helpers.size();
+                for (std::size_t j = o.uses.fns.size(); j-- > 0;) {
+                    if (auto it = at.find(o.uses.fns[j]); it != at.end() && !seen[it->second]) stack.push_back(it->second);
+                }
+            }
+        };
+        for (std::size_t i = 0; i < own.size(); i++) {
+            if (!called[i]) walk(i);
+        }
+        for (std::size_t i = 0; i < own.size(); i++) walk(i);
+        return shard;
+    }
+
     // Whether outlining this glue function into a shared unit pays off (keeps tiny 1-line
     // primitive List/Optional drop/copy inline everywhere).
     static bool is_shareable_glue(const Type* t, int gk) {
@@ -482,8 +542,22 @@ public:
                     units.push_back(std::move(u));
                 }
                 if (own) {
-                    for (Item* f : *own) {
-                        std::size_t s = static_cast<std::size_t>(fnv1a(f->c_name) % k);
+                    std::vector<std::size_t> shard;
+                    if (!has_dirty_shards) shard = shards_of(*own, k);
+                    for (std::size_t i = 0; i < own->size(); i++) {
+                        Item* f = (*own)[i];
+                        std::size_t s = 0;
+                        if (!has_dirty_shards) {
+                            s = shard[i];
+                        } else if (!opt_.release) {
+                            s = shard_by_name(f, k);
+                        } else if (auto was = incr->fn_shards.find(std::string(f->c_name)); was != incr->fn_shards.end()) {
+                            s = was->second;
+                        } else {
+                            // Its file isn't known, so the whole program is emitted.
+                            incr->out_needs_full = std::string(f->c_name);
+                            return {};
+                        }
                         if (incr) incr->out_fn_shards[std::string(f->c_name)] = s;
                         if (shard_uid[s] == SIZE_MAX) continue;
                         units[shard_uid[s]].own.push_back(f);
@@ -885,7 +959,7 @@ public:
             p.has_main = u.has_main;
             p.has_exports = u.has_exports;
             p.has_wasm_hooks = u.has_wasm_hooks;
-            p.sharded = u.sharded;
+            p.all_external = u.sharded && !opt_.release;
             p.is_main_mod = u.is_main_mod;
             for (int gk = 0; gk < gk_count; gk++) p.own_glue[gk] = u.own_glue[gk];
             std::unordered_set<const Item*> seen;
@@ -977,17 +1051,19 @@ public:
         }
         if (incr) {
             // An incremental build links these files with objects made earlier, so the two have to
-            // agree on which functions are `static`. A call from a module's own files doesn't count,
-            // since they're all external while it has several, and made together when that changes.
+            // agree on which functions are `static`. In a debug build a call from a module's own files
+            // doesn't count, since they're all external while it has several, and made together when
+            // that changes.
             std::unordered_set<const Item*> noted;
             for (std::size_t uid = 0; uid < units.size(); uid++) {
                 if (!plan_used[uid]) continue;
                 for (const Item* g : plans[uid].externs) {
-                    if (g->origin || g->is_closure || g->module->builtin || g->module == plans[uid].module) continue;
+                    if (g->origin || g->is_closure || g->module->builtin) continue;
+                    if (g->module == plans[uid].module && !opt_.release) continue;
                     if (always_external(g, false, g->module == main_module) || !noted.insert(g).second) continue;
                     std::string name(g->c_name);
                     if (inc && incr->external_fns.count(name)) continue;
-                    if (inc && !owner_unit.count(g) && !incr->sharded_modules.count(g->module)) {
+                    if (inc && !owner_unit.count(g) && (opt_.release || !incr->sharded_modules.count(g->module))) {
                         incr->out_needs_full = std::move(name);
                         return {};
                     }
@@ -1217,7 +1293,7 @@ private:
         bool has_main = false;
         bool has_exports = false;    // a library's main module, which lists what it exports (D123)
         bool has_wasm_hooks = false; // CLX-7: wasm32 optional host hook overrides (`calx_panic`, `calx_write`, `calx_random`)
-        bool sharded = false;
+        bool all_external = false;  // one of a large module's files, in a debug build
         bool is_main_mod = false;
         std::vector<Item*> defs;     // defined here: its own functions, then the instances they reach
         std::vector<Item*> externs;  // written in another module, and called from here
@@ -1771,9 +1847,11 @@ private:
     // incremental rebuild without recompiling this unit (a sharded module's helpers, or another
     // module's `pub` / interface / drop functions). Keeping private functions in unsharded entry
     // units `static` lets clang inline and drop them without leaving dead-stripped external
-    // symbols that break Apple dsymutil's inlined-frame DWARF on macOS.
+    // symbols that break Apple dsymutil's inlined-frame DWARF on macOS. A release build keeps a
+    // sharded module's helpers `static` too, and if a later edit calls one from another file, the
+    // program is emitted in full (`out_needs_full`).
     static std::string linkage(const Item* f, const Plan& p, const std::unordered_set<const Item*>& external) {
-        return external.count(f) || always_external(f, p.sharded, p.is_main_mod) ? "" : "static ";
+        return external.count(f) || always_external(f, p.all_external, p.is_main_mod) ? "" : "static ";
     }
 
     // Whether a function isn't `static` whatever calls it, given how its module is emitted.
