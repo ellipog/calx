@@ -387,12 +387,38 @@ static int is_others(const handler* h, const struct sigaction* a) {
     return 1;
 }
 
-/* What handles the signal now, in `*now`, once that isn't another look's, or by `limit`: then 0. */
+#ifdef __APPLE__
+/* Linux sets a handler and gives the one from before in one step. macOS does it in several, with no
+ * lock (setsigvec in xnu's bsd/kern/kern_sig.c). Of two threads at it at once, one can be told of a
+ * handler that's gone by then, and put that back over the other's. And with one taking its handler out
+ * while the other puts its own in, the system can go on ignoring the signal with that one in. So looks
+ * take turns at it. The runtimes in a process share nothing of Calx's, but they do share C's stdin,
+ * whose lock is what they take. A thread that waits for input with C's functions holds it for as long
+ * as that takes, so a look doesn't wait for it for long. */
+static int has_turn;
+
+static void turn_start(void) {
+    cx_u64 until = cx_clock_ns() + 10000000;
+    while (!(has_turn = ftrylockfile(stdin) == 0) && cx_clock_ns() < until) nap(20000);
+}
+
+static void turn_end(void) {
+    if (has_turn) funlockfile(stdin);
+}
+#else
+static void turn_start(void) {}
+static void turn_end(void) {}
+#endif
+
+/* What handles the signal now, in `*now`, once that isn't another look's, or by `limit`: then 0. Either
+ * way it's this look's turn to change that, which the caller ends. */
 static int others_out(const handler* h, struct sigaction* now, cx_u64 limit) {
     for (;;) {
+        turn_start();
         sigaction(h->sig, NULL, now);
         if (!is_others(h, now)) return 1;
         if (cx_clock_ns() >= limit) return 0;
+        turn_end();
         nap(100000);
     }
 }
@@ -404,7 +430,10 @@ static void handler_in(handler* h) {
     struct sigaction mine, now;
     int others = !others_out(h, &now, cx_clock_ns() + 10000000);
     /* It's under the other's, which passes on what isn't its own. */
-    if (others && h->in) return;
+    if (others && h->in) {
+        turn_end();
+        return;
+    }
     memset(&mine, 0, sizeof mine);
     mine.sa_sigaction = h->mine;
     mine.sa_flags = SA_SIGINFO | SA_ONSTACK | h->flags;
@@ -415,6 +444,7 @@ static void handler_in(handler* h) {
     sigaction(h->sig, &mine, &now);
     /* One that came in between. */
     if (!is_mine(h, &now)) h->was = now;
+    turn_end();
 }
 
 /* Puts back what was there, unless the process has given the signal another handler since. */
@@ -422,13 +452,15 @@ static void handler_out(handler* h, cx_u64 limit) {
     struct sigaction now;
     while (others_out(h, &now, limit)) {
         h->in = 0;
-        if (!is_mine(h, &now)) return;
+        if (!is_mine(h, &now)) break;
         sigaction(h->sig, &h->was, &now);
-        if (is_mine(h, &now)) return;
+        if (is_mine(h, &now)) break;
         /* Another's came in between: it goes back over this one. */
         h->in = 1;
         sigaction(h->sig, &now, NULL);
+        turn_end();
     }
+    turn_end();
 }
 
 /* A signal that isn't a look's: to the handler from before, or 0 if there was none. */
