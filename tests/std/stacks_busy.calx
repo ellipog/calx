@@ -76,12 +76,15 @@ fn look_often(looks: usize) -> usize {
         for s in all {
             if not s.read or s.places().lines().len() < 2 {
                 missed += 1
+                println("look {i}, {s.name} {s.context}: read {s.read} {s.state}\n{s.places()}{s.trace()}")
             }
         }
         if i % 25 == 0 {
-            for t in stacks.traces(all) {
+            let traces = stacks.traces(all)
+            for (s, t) in all.zip(traces) {
                 if not t.contains("(") {
                     missed += 1
+                    println("look {i}, {s.name} {s.context}, without a trace: {t}\n{s.places()}")
                 }
             }
         }

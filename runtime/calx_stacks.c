@@ -572,39 +572,75 @@ static int walk_from(cx_look* s, uintptr_t pc) {
     return n - from;
 }
 
+/* The same from the call that returns to `to`, with the thread's own place, whose function has no
+ * tables, before it. One if that call isn't known either. The context has to say `to - 1`, which is in
+ * the call: at `to` itself, the tables can be for the function's end already, or for the next one. */
+static int walk_after(cx_look* s, uintptr_t to) {
+    int n = walk_from(s, to - 1);
+    if (n == 1) return 1;
+    if (n == WALK_FRAMES) n--;
+    memmove(s->frames + 1, s->frames, (size_t)n * sizeof *s->frames);
+    s->frames[1] = (void*)to;
+    return n + 1;
+}
+
+/* A return address without the signature that Arm's processors can keep in its top bits. */
+static uintptr_t unsigned_return(uintptr_t to) {
+#if defined(__aarch64__)
+    __asm__("mov x30, %0\n\thint #7\n\tmov %0, x30" : "+r"(to) : : "x30");
+#endif
+    return to;
+}
+
 static void walk_frames(cx_look* s, const cx_thread_rec* t, void* context) {
     uintptr_t pc = cx_signal_pc(context);
     int n = walk_from(s, pc);
-    /* The linker's jumps to libraries' functions have no tables. Nothing is on the stack there but
-     * where the call returns to, so the walk starts again from that. The unwinder takes the
-     * registers from the signal's context, which is put back before the thread goes on. */
     mcontext_t* m = &((ucontext_t*)context)->uc_mcontext;
 #if defined(__x86_64__)
-    greg_t* at = &m->gregs[REG_RIP];
-    uintptr_t sp = (uintptr_t)m->gregs[REG_RSP];
-    uintptr_t to = n == 1 && sp >= t->low && sp <= t->high - 8 && sp % 8 == 0 ? *(uintptr_t*)sp : 0;
+    greg_t *at = &m->gregs[REG_RIP], *sp = &m->gregs[REG_RSP], *fp = &m->gregs[REG_RBP];
 #else
-    unsigned long long* at = &m->pc;
-    uintptr_t to = n == 1 ? (uintptr_t)m->regs[30] : 0;
-    (void)t;
+    unsigned long long *at = &m->pc, *sp = &m->sp, *fp = &m->regs[29];
 #endif
-    if (to) {
-        *at = (__typeof__(*at))to;
+    /* The unwinder takes the registers from the signal's context, so to start somewhere else they're
+     * changed there, and put back before the thread goes on. */
+    const uintptr_t low = (uintptr_t)*sp, frame = (uintptr_t)*fp;
+#define GO_ON(to, stack)                 \
+    do {                                 \
+        *at = (__typeof__(*at))((to)-1); \
+        *sp = (__typeof__(*sp))(stack);  \
+        n = walk_after(s, to);           \
+    } while (0)
+    if (n == 1) {
+        /* The linker's jumps to libraries' functions have no tables. Nothing is on the stack there but
+         * where the call returns to, so the walk goes on from that. */
 #if defined(__x86_64__)
-        m->gregs[REG_RSP] = (greg_t)(sp + 8);
+        uintptr_t to = low >= t->low && low <= t->high - 8 && low % 8 == 0 ? *(uintptr_t*)low : 0;
+        if (to) GO_ON(to, low + 8);
+#else
+        uintptr_t to = unsigned_return((uintptr_t)m->regs[30]);
+        if (to) GO_ON(to, low);
 #endif
-        n = walk_from(s, to);
-        *at = (__typeof__(*at))pc;
-#if defined(__x86_64__)
-        m->gregs[REG_RSP] = (greg_t)sp;
-#endif
-        /* If there's no call from there on either, it wasn't where one returns to. */
-        if (n > 1) {
-            if (n == WALK_FRAMES) n--;
-            memmove(s->frames + 1, s->frames, (size_t)n * sizeof *s->frames);
-            n++;
-        }
     }
+    /* Nor has what the kernel puts in every process for clock_gettime on Arm, where one function calls
+     * another. Code that has none keeps a frame pointer: a function's points to its caller's, with
+     * where it returns to after. */
+    for (int i = 0; n == 1 && i < 4; i++) {
+        uintptr_t f = (uintptr_t)*fp;
+        if (f < low || f > t->high - 16 || f % 8 != 0) break;
+        uintptr_t to = unsigned_return(((uintptr_t*)f)[1]);
+        if (!to) break;
+        *fp = (__typeof__(*fp))((uintptr_t*)f)[0];
+#if defined(__x86_64__)
+        GO_ON(to, f + 16);
+#else
+        /* A frame is at the bottom of what its function keeps on the stack. */
+        GO_ON(to, (uintptr_t)*fp);
+#endif
+    }
+#undef GO_ON
+    *at = (__typeof__(*at))pc;
+    *sp = (__typeof__(*sp))low;
+    *fp = (__typeof__(*fp))frame;
     if (n > LOOK_FRAMES) s->more = 1;
     s->n = (cx_u32)(n < LOOK_FRAMES ? n : LOOK_FRAMES);
     s->frames[0] = (void*)(pc + 1);
@@ -752,10 +788,23 @@ static int look_begin(cx_u64 limit) {
 static void look_end(void) { __atomic_store_n(&look_lock, 0, __ATOMIC_RELEASE); }
 
 #ifndef _WIN32
+/* Asks the threads that haven't answered once more. */
+static void look_ask_again(void) {
+    if (!cx_threads_lock(1000000)) return;
+    for (cx_thread_rec* t = cx_threads_first(); t; t = t->next) {
+        if (t->look && __atomic_load_n(&t->look->step, __ATOMIC_ACQUIRE) == LOOK_ASKED) look_ask(t);
+    }
+    cx_threads_unlock();
+}
+
 /* Waits for the `n` threads asked, until `limit`, and sees to those that haven't answered. Gives
- * whether one is still reading its stack. */
+ * whether one is still reading its stack. They're asked again now and then, since a signal can be
+ * lost: another runtime's look that ends as this one's begins can have the handler from before both
+ * in for a moment (`handler_out`), and the system drops a SIGURG nothing handles. One too many does
+ * no harm, and a thread that has one waiting doesn't get a second. */
 static int look_wait(cx_look** asked, cx_usize n, cx_u64 limit) {
     int reading = 0;
+    cx_u64 gap = 10000000, again = cx_clock_ns() + gap;
     for (cx_u64 wait = 20000;; wait = wait < 1000000 ? wait * 2 : wait) {
         int left = 0;
         for (cx_usize i = 0; i < n && !left; i++) {
@@ -764,6 +813,11 @@ static int look_wait(cx_look** asked, cx_usize n, cx_u64 limit) {
         }
         cx_u64 at = cx_clock_ns();
         if (!left || at >= limit) break;
+        if (at >= again) {
+            look_ask_again();
+            gap *= 2;
+            again = at + gap;
+        }
         nap(wait < limit - at ? wait : limit - at);
     }
     for (cx_usize i = 0; i < n; i++) {
