@@ -1,0 +1,60 @@
+// A float with up to 15 digits prints as those digits, wherever its point is and however many
+// zeros are among them or after them, and any `f64` prints as a text that reads back as it.
+fn next(state: mut u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    return state
+}
+
+// `count` digits, the first and the last not 0, those between often 0.
+fn digits(state: mut u64, count: usize) -> String {
+    var out = String()
+    for i in 0..count {
+        let r = next(mut state)
+        let ends = i == 0 or i + 1 == count
+        out.push(rune(b'0' + if ends { u8.wrap(r % 9) + 1 } else if (r >> 8) % 2 == 0 { 0 } else { u8.wrap(r % 10) }))
+    }
+    return out
+}
+
+fn main() {
+    var state: u64 = 88172645463325252
+    var right = 0
+    var tried = 0
+    for _ in 0..400 {
+        for count in 1usize..=15 {
+            let d = digits(mut state, count)
+            // With the point before them, after up to two zeros, and after each of the first seven.
+            var texts: List<String> = ["0.{d}", "0.0{d}", "-0.00{d}"]
+            for whole in 1usize..=7 {
+                if whole < count {
+                    texts.push("{d[0..whole]}.{d[whole..]}")
+                } else {
+                    texts.push("-{d}{"0".repeat(whole - count)}.0")
+                }
+            }
+            // And as a power of ten.
+            texts.push("{d[0..1]}.{if count > 1 { d[1..].copy() } else { String("0") }}E{next(mut state) % 280 + 10}")
+            for text in texts {
+                tried += 1
+                let got = "{f64.parse(text)!}"
+                if got == text {
+                    right += 1
+                } else {
+                    println("{text} prints as {got}")
+                }
+            }
+        }
+    }
+    println("{right} of {tried}")    // out: 66000 of 66000
+
+    right = 0
+    for _ in 0..100000 {
+        let f = f64.from_bits(next(mut state))
+        if not f.is_finite() or f64.parse("{f}")!.to_bits() == f.to_bits() {
+            right += 1
+        }
+    }
+    println("{right}")    // out: 100000
+}
