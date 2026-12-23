@@ -741,7 +741,7 @@ void select_targets(ParseContext ctx, Module* m) {
             }
             seen = true;
             const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
-            if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() != 1 ||
+            if (!e || e->kind != ExprKind::string_lit || !e->parts->interpolations.empty() || e->literal->parts.size() != 1 ||
                 (e->literal->parts[0].text != "native" && e->literal->parts[0].text != "wasm32")) {
                 ctx.diags.error(a.span, "use `@target(\"native\")` or `@target(\"wasm32\")`");
                 continue;

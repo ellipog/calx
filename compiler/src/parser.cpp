@@ -1154,7 +1154,7 @@ private:
         expect(Tok::kw_let, "");
         Expr* test = new_expr(ExprKind::if_, start);
         test->from_while = true;
-        test->let_pattern = pattern();
+        test->add(ctx_.arena).let_pattern = pattern();
         expect(Tok::eq, "after the pattern in `while let`");
         if (accept(Tok::kw_mut)) test->by_mut = true;
         test->cond = expr_no_struct();
@@ -1166,7 +1166,7 @@ private:
         stop_block->span = start;
         Expr* otherwise = new_expr(ExprKind::block, start);
         otherwise->block = stop_block;
-        test->else_ = otherwise;
+        test->add(ctx_.arena).else_ = otherwise;
         test->span = span;
         auto* body = ctx_.arena.make<Block>();
         body->tail = test;
@@ -1653,11 +1653,11 @@ private:
                     f->lhs = e;
                     if (at(Tok::int_lit)) {
                         f->is_tuple_index = true;
-                        f->tuple_index = static_cast<std::uint32_t>(next().int_value);
+                        f->add(ctx_.arena).tuple_index = static_cast<std::uint32_t>(next().int_value);
                     } else {
                         f->member = ident("after `.`");
                         // A method's own generic arguments: `a.list<i32>()`.
-                        if (generic_args_ahead()) f->type_args = slice(type_args());
+                        if (generic_args_ahead()) f->add(ctx_.arena).type_args = slice(type_args());
                     }
                     f->span = Span::join(start, prev_span());
                     e = f;
@@ -1678,7 +1678,7 @@ private:
                     Expr* c = new_expr(ExprKind::call, start);
                     c->callee = e;
                     c->args = slice(arg_list());
-                    if (trailing_closure_ahead()) c->trailing = closure();
+                    if (trailing_closure_ahead()) c->add(ctx_.arena).trailing = closure();
                     c->span = Span::join(start, prev_span());
                     e = c;
                     break;
@@ -1747,11 +1747,11 @@ private:
 
     Expr* struct_literal(Expr* type_expr) {
         Expr* s = new_expr(ExprKind::struct_lit, type_expr->span);
-        s->type_path = to_path(type_expr);
+        s->add(ctx_.arena).type_path = to_path(type_expr);
         // The generic arguments are on the type's name: `Pair<i32> { ... }`, and on the part
         // after a module's name, `shapes.Pair<i32> { ... }`.
         for (const Expr* part = type_expr;; part = part->lhs) {
-            if (!part->type_args.empty()) s->type_args = part->type_args;
+            if (!part->parts->type_args.empty()) s->add(ctx_.arena).type_args = part->parts->type_args;
             if (part->kind != ExprKind::field) break;
         }
         next();  // `{`
@@ -1775,7 +1775,7 @@ private:
         }
         no_struct_ = saved;
         expect(Tok::rbrace, "to end the struct literal");
-        s->fields = slice(fields);
+        s->add(ctx_.arena).fields = slice(fields);
         s->span = Span::join(s->span, prev_span());
         return s;
     }
@@ -1794,10 +1794,10 @@ private:
             if (!accept(Tok::comma)) break;
         }
         expect(Tok::pipe, "to end the closure's parameters");
-        c->params = slice(params);
+        c->add(ctx_.arena).params = slice(params);
         bool saved = no_struct_;
         no_struct_ = false;
-        c->body = at(Tok::lbrace) ? block_expr() : expr();
+        c->add(ctx_.arena).body = at(Tok::lbrace) ? block_expr() : expr();
         no_struct_ = saved;
         c->span = Span::join(start, prev_span());
         return c;
@@ -1818,7 +1818,7 @@ private:
         Span start = expect(Tok::kw_if, "").span;
         Expr* e = new_expr(ExprKind::if_, start);
         if (accept(Tok::kw_let)) {
-            e->let_pattern = pattern();
+            e->add(ctx_.arena).let_pattern = pattern();
             expect(Tok::eq, "after the pattern in `if let`");
             if (accept(Tok::kw_mut)) e->by_mut = true;
         }
@@ -1828,7 +1828,7 @@ private:
         std::size_t save = pos_;
         skip_newlines();
         if (accept(Tok::kw_else)) {
-            e->else_ = at(Tok::kw_if) ? if_expr() : block_expr();
+            e->add(ctx_.arena).else_ = at(Tok::kw_if) ? if_expr() : block_expr();
         } else {
             pos_ = save;
         }
@@ -1848,7 +1848,7 @@ private:
         Span start = expect(Tok::kw_match, "").span;
         Expr* e = new_expr(ExprKind::match, start);
         if (accept(Tok::kw_mut)) e->by_mut = true;
-        e->scrutinee = expr_no_struct();
+        e->add(ctx_.arena).scrutinee = expr_no_struct();
         expect(Tok::lbrace, "to start the match arms");
         bool saved = no_struct_;
         no_struct_ = false;
@@ -1873,7 +1873,7 @@ private:
         }
         no_struct_ = saved;
         expect(Tok::rbrace, "to end the match");
-        e->arms = slice(arms);
+        e->add(ctx_.arena).arms = slice(arms);
         e->span = Span::join(start, prev_span());
         return e;
     }
@@ -1896,7 +1896,7 @@ private:
             if (!inner) inner = new_expr(ExprKind::none_lit, part.span);
             parts.push_back(inner);
         }
-        e->interpolations = slice(parts);
+        if (!parts.empty()) e->add(ctx_.arena).interpolations = slice(parts);
         return e;
     }
 
@@ -1931,7 +1931,7 @@ private:
                 e->path.parts = ctx_.arena.make_slice(next().name);
                 e->path.span = start;
                 if (!simple && generic_args_ahead()) {
-                    e->type_args = slice(type_args());
+                    e->add(ctx_.arena).type_args = slice(type_args());
                     e->span = Span::join(start, prev_span());
                 }
                 return e;
@@ -1976,7 +1976,7 @@ private:
                 no_struct_ = saved;
                 expect(Tok::rparen, "to close the parenthesis");
                 Expr* e = new_expr(ExprKind::tuple, Span::join(start, prev_span()));
-                e->elems = overflow.empty() ? Slice<Expr*>(ctx_.arena.copy(buf, n)) : slice(overflow);
+                e->add(ctx_.arena).elems = overflow.empty() ? Slice<Expr*>(ctx_.arena.copy(buf, n)) : slice(overflow);
                 return e;
             }
             case Tok::lbracket: {
@@ -1988,7 +1988,7 @@ private:
                 if (!at(Tok::rbracket)) {
                     elems.push_back(expr());
                     if (accept(Tok::semicolon)) {
-                        e->repeat = expr();
+                        e->add(ctx_.arena).repeat = expr();
                     } else {
                         while (accept(Tok::comma)) {
                             if (at(Tok::rbracket)) break;
@@ -1998,7 +1998,7 @@ private:
                 }
                 no_struct_ = saved;
                 expect(Tok::rbracket, "to end the array");
-                e->elems = slice(elems);
+                e->add(ctx_.arena).elems = slice(elems);
                 e->span = Span::join(start, prev_span());
                 return e;
             }

@@ -757,13 +757,13 @@ private:
             case ExprKind::call: call(e); break;
             case ExprKind::struct_lit: literal(e); break;
             case ExprKind::closure:
-                for (const Param& p : e->params) param(p, true);
+                for (const Param& p : e->parts->params) param(p, true);
                 break;
             default: break;
         }
-        for (const TypeExpr* t : e->type_args) type(t);
-        pattern(e->let_pattern);
-        for (const MatchArm& a : e->arms) pattern(a.pattern);
+        for (const TypeExpr* t : e->parts->type_args) type(t);
+        pattern(e->parts->let_pattern);
+        for (const MatchArm& a : e->parts->arms) pattern(a.pattern);
         each_child(const_cast<Expr*>(e), [&](Expr* x) { expr(x); }, [&](Block* b) { block(b); });
     }
 
@@ -773,10 +773,10 @@ private:
         if (f && !e->from_operator && !e->from_index) {
             if (f->kind == ExprKind::name && seen_.insert(f).second) {
                 name(f, e->item);
-                for (const TypeExpr* t : f->type_args) type(t);
+                for (const TypeExpr* t : f->parts->type_args) type(t);
             } else if ((f->kind == ExprKind::field || f->kind == ExprKind::optional_field) && seen_.insert(f).second) {
                 member(f, e);
-                for (const TypeExpr* t : f->type_args) type(t);
+                for (const TypeExpr* t : f->parts->type_args) type(t);
                 expr(f->lhs);
             }
         }
@@ -801,7 +801,7 @@ private:
     }
 
     void literal(const Expr* e) {
-        auto path = words(e->type_path.span);
+        auto path = words(e->parts->type_path.span);
         const Type* t = e->type;
         const VariantDecl* v = nullptr;
         if (t && t->kind == TypeKind::enum_ && path.size() > 1) {
@@ -814,7 +814,7 @@ private:
             path.pop_back();
         }
         path_start(path);
-        for (const FieldInit& f : e->fields) {
+        for (const FieldInit& f : e->parts->fields) {
             Span at = c_.find(f.span, c_.text(f.name));
             std::uint32_t id = kNone;
             if (v) {

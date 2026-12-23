@@ -466,7 +466,7 @@ private:
             case ExprKind::name: return std::string(text(e->path.parts[0]));
             case ExprKind::self: return "self";
             case ExprKind::field:
-                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->tuple_index) : std::string(text(e->member)));
+                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->parts->tuple_index) : std::string(text(e->member)));
             case ExprKind::index: return place_text(e->lhs) + (e->box_value ? ".value" : e->map_find ? ".find(...)" : "[...]");
             case ExprKind::unwrap: return place_text(e->lhs) + "!";
             default: return "...";
@@ -718,7 +718,7 @@ private:
         *lasting = false;
         if (Local* r = place_root(text)) return r;
         bool constant = (text->kind == ExprKind::name || text->kind == ExprKind::field) && text->ref == Ref::const_;
-        bool literal = text->kind == ExprKind::string_lit && text->interpolations.empty();
+        bool literal = text->kind == ExprKind::string_lit && text->parts->interpolations.empty();
         *lasting = (constant || literal) && text->type && text->type->kind == TypeKind::str;
         return nullptr;
     }
@@ -778,12 +778,12 @@ private:
     // at most 16 parts, its elements can be on the stack (CLX-314).
     void split_first(Expr* v, Local* l) {
         if (v->kind != ExprKind::call || v->call != CallKind::builtin_method || v->bmethod != BMethod::split) return;
-        v->split_first = 0;
+        if (v->parts->split_first) v->add(ctx_.arena).split_first = 0;
         l->stack_parts = nullptr;
         if (l->is_var || whole_.count(l) || touched(l)) return;
         auto it = indexed_.find(l);
         if (it == indexed_.end()) return;
-        v->split_first = it->second;
+        v->add(ctx_.arena).split_first = it->second;
         if (it->second <= kStackParts) l->stack_parts = v;
     }
 
@@ -858,7 +858,7 @@ private:
         // Only a var given a view needs its parts and moves looked at.
         std::vector<Expr*> views, own_parts;
         for (Expr* v : it->second) {
-            v->part_of_var = nullptr;
+            if (v->parts->part_of_var) v->add(ctx_.arena).part_of_var = nullptr;
             if (v->kind == ExprKind::call && v->call == CallKind::builtin_method && v->bmethod == BMethod::copy) {
                 Expr* x = v->callee->lhs;
                 v->view_parts = false;
@@ -874,7 +874,7 @@ private:
         }
         if (views.empty()) return;
         for (Expr* v : views) v->view_parts = true;
-        for (Expr* v : own_parts) v->part_of_var = l;
+        for (Expr* v : own_parts) v->add(ctx_.arena).part_of_var = l;
         var_views_.insert(l);
     }
 
@@ -1190,7 +1190,7 @@ private:
             block(e->block, Use::view);
             return;
         }
-        st_ = walk_loop(e->loop_id, scopes_.size(), [&] {
+        st_ = walk_loop(e->parts->loop_id, scopes_.size(), [&] {
             block(e->block, Use::view);
             return st_;
         }, nullptr);
@@ -1223,13 +1223,13 @@ private:
                 // A part that's a place and owns memory is held until the string is made, so the
                 // parts after it can't move it.
                 std::size_t held = borrows_.size();
-                for (Expr* x : e->interpolations) {
+                for (Expr* x : e->parts->interpolations) {
                     expr(x, Use::view);
                     Local* root = place_root(x);
                     if (root && !copyable(x->type)) borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
                 }
                 borrows_.resize(held);
-                if (!e->interpolations.empty()) rvalue(e, u);
+                if (!e->parts->interpolations.empty()) rvalue(e, u);
                 return;
             }
             case ExprKind::name:
@@ -1258,7 +1258,9 @@ private:
             case ExprKind::try_:
                 // The error path leaves the function, dropping what a `return` here would.
                 expr(e->lhs, Use::consume);
-                e->exit_drops = drops_from(0);
+                if (Slice<Local*> drops = drops_from(0); !drops.empty() || !e->parts->exit_drops.empty()) {
+                    e->add(ctx_.arena).exit_drops = drops;
+                }
                 rvalue(e, u);
                 return;
             case ExprKind::optional_field:
@@ -1268,16 +1270,16 @@ private:
                 }
                 return;
             case ExprKind::struct_lit:
-                for (FieldInit& f : e->fields) expr(f.value, Use::consume);
+                for (FieldInit& f : e->parts->fields) expr(f.value, Use::consume);
                 rvalue(e, u);
                 return;
             case ExprKind::array_lit:
-                for (Expr* x : e->elems) expr(x, Use::consume);
-                expr(e->repeat, Use::view);
+                for (Expr* x : e->parts->elems) expr(x, Use::consume);
+                expr(e->parts->repeat, Use::view);
                 rvalue(e, u);
                 return;
             case ExprKind::tuple:
-                for (Expr* x : e->elems) expr(x, Use::consume);
+                for (Expr* x : e->parts->elems) expr(x, Use::consume);
                 rvalue(e, u);
                 return;
             case ExprKind::block:
@@ -1617,7 +1619,7 @@ private:
 
     void if_expr(Expr* e, Use u) {
         Use bu = branch_use(e, u);
-        if (e->let_pattern) {
+        if (e->parts->let_pattern) {
             if_let(e, bu);
             return;
         }
@@ -1626,7 +1628,7 @@ private:
         block(e->block, bu);
         State then = st_;
         st_ = before;
-        if (e->else_) expr(e->else_, bu);
+        if (e->parts->else_) expr(e->parts->else_, bu);
         st_ = join(then, st_);
     }
 
@@ -1639,11 +1641,11 @@ private:
         bool by_mut = e->by_mut && root;
         if (scan_) {
             scopes_.emplace_back();
-            bind(e->let_pattern, false, nullptr, "");
+            bind(e->parts->let_pattern, false, nullptr, "");
             block(e->block, bu);
             end_scope();
-            if (e->else_) expr(e->else_, bu);
-            e->let_consumes = !by_mut && binds_moved(e->let_pattern);
+            if (e->parts->else_) expr(e->parts->else_, bu);
+            e->let_consumes = !by_mut && binds_moved(e->parts->let_pattern);
             bool whole = root && is_local_name(v);
             if (e->let_consumes && whole) {
                 moved_any_.insert(root);
@@ -1661,8 +1663,8 @@ private:
         } else {
             expr(v, Use::consume);
             if (!copyable(v->type)) {
-                if (!e->hidden) e->hidden = make_hidden(v);
-                hidden = e->hidden;
+                if (!e->parts->hidden) e->add(ctx_.arena).hidden = make_hidden(v);
+                hidden = e->parts->hidden;
                 declare(hidden);
             }
         }
@@ -1671,16 +1673,16 @@ private:
         e->let_consumes = e->let_consumes && (whole || hidden);
         scopes_.emplace_back();
         if (e->let_consumes) take(whole ? root : hidden, v->span);
-        bind(e->let_pattern, e->let_consumes, e->let_consumes || !root ? nullptr : root, place_text(v),
+        bind(e->parts->let_pattern, e->let_consumes, e->let_consumes || !root ? nullptr : root, place_text(v),
              by_mut ? ViewOf::mut_part : ViewOf::part, v);
-        if (!by_mut) keep_parts(v, e->let_pattern);
+        if (!by_mut) keep_parts(v, e->parts->let_pattern);
         block(e->block, bu);
-        e->let_drops = drops_from(scopes_.size() - 1);
+        e->add(ctx_.arena).let_drops = drops_from(scopes_.size() - 1);
         unborrow_scope();
         end_scope();
         State then = st_;
         st_ = start;
-        if (e->else_) expr(e->else_, bu);
+        if (e->parts->else_) expr(e->parts->else_, bu);
         st_ = join(then, st_);
         finish_hidden(e, hidden);
         end_scope();
@@ -1695,13 +1697,13 @@ private:
 
     void match_expr(Expr* e, Use u) {
         Use bu = branch_use(e, u);
-        Expr* v = e->scrutinee;
+        Expr* v = e->parts->scrutinee;
         Local* root = place_root(v);
         // `match mut place` (CLX-233): the names are `mut` views of its parts, so no arm takes it apart.
         bool by_mut = e->by_mut && root;
         if (scan_) {
             bool any = false;
-            for (MatchArm& a : e->arms) {
+            for (MatchArm& a : e->parts->arms) {
                 scopes_.emplace_back();
                 bind(a.pattern, false, nullptr, "");
                 if (a.guard) condition(a.guard);
@@ -1726,15 +1728,15 @@ private:
         } else {
             expr(v, Use::consume);
             if (!copyable(v->type)) {
-                if (!e->hidden) e->hidden = make_hidden(v);
-                hidden = e->hidden;
+                if (!e->parts->hidden) e->add(ctx_.arena).hidden = make_hidden(v);
+                hidden = e->parts->hidden;
                 declare(hidden);
             }
         }
         bool whole = root && is_local_name(v) && owns_local(root);
         State start = st_;
         State out = dead_state();
-        for (MatchArm& a : e->arms) {
+        for (MatchArm& a : e->parts->arms) {
             st_ = start;
             scopes_.emplace_back();
             a.consumes = a.consumes && (whole || hidden);

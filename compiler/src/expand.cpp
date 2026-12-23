@@ -447,7 +447,7 @@ private:
         std::string where = attr_name(u) + "'s " + q(text(p.name));
         switch (p.kind) {
             case ArgKind::text: {
-                bool plain = e->kind == ExprKind::string_lit && e->interpolations.empty();
+                bool plain = e->kind == ExprKind::string_lit && e->parts->interpolations.empty();
                 if (!plain) {
                     error(e->span, where + " is a `String`, so it takes a string literal");
                     return false;

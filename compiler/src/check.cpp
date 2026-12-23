@@ -1737,7 +1737,7 @@ private:
         if (!e) return;
         // `fs.read`, as a value or called: the name of the hidden import, with any generic
         // arguments, `fs.parse<i32>`, now the name's.
-        if (e->kind == ExprKind::field && !e->is_tuple_index && e->lhs->kind == ExprKind::name && e->lhs->type_args.empty()) {
+        if (e->kind == ExprKind::field && !e->is_tuple_index && e->lhs->kind == ExprKind::name && e->lhs->parts->type_args.empty()) {
             if (Name n = qualify(here, e->lhs->path.parts[0], e->member, e->span)) {
                 e->kind = ExprKind::name;
                 std::vector<Name> one{n};
@@ -1747,29 +1747,29 @@ private:
                 e->member = Name{};
             }
         }
-        for (Expr* i : e->interpolations) qualify_expr(here, i);
-        for (TypeExpr* t : e->type_args) qualify_type(here, t);
+        for (Expr* i : e->parts->interpolations) qualify_expr(here, i);
+        for (TypeExpr* t : e->parts->type_args) qualify_type(here, t);
         qualify_expr(here, e->lhs);
         qualify_expr(here, e->rhs);
         qualify_expr(here, e->callee);
         for (Arg& a : e->args) qualify_expr(here, a.value);
-        qualify_expr(here, e->trailing);
-        if (e->kind == ExprKind::struct_lit) qualify_path(here, e->type_path);
-        for (FieldInit& f : e->fields) qualify_expr(here, f.value);
-        for (Expr* x : e->elems) qualify_expr(here, x);
-        qualify_expr(here, e->repeat);
+        qualify_expr(here, e->parts->trailing);
+        if (e->kind == ExprKind::struct_lit) qualify_path(here, e->add(ctx_.arena).type_path);
+        for (FieldInit& f : e->parts->fields) qualify_expr(here, f.value);
+        for (Expr* x : e->parts->elems) qualify_expr(here, x);
+        qualify_expr(here, e->parts->repeat);
         qualify_block(here, e->block);
         qualify_expr(here, e->cond);
-        qualify_pattern(here, e->let_pattern);
-        qualify_expr(here, e->else_);
-        qualify_expr(here, e->scrutinee);
-        for (MatchArm& arm : e->arms) {
+        qualify_pattern(here, e->parts->let_pattern);
+        qualify_expr(here, e->parts->else_);
+        qualify_expr(here, e->parts->scrutinee);
+        for (MatchArm& arm : e->parts->arms) {
             qualify_pattern(here, arm.pattern);
             qualify_expr(here, arm.guard);
             qualify_expr(here, arm.body);
         }
-        qualify_params(here, e->params);
-        qualify_expr(here, e->body);
+        qualify_params(here, e->parts->params);
+        qualify_expr(here, e->parts->body);
     }
 
     void qualify_block(Scope* here, Block* b) {
@@ -2019,7 +2019,7 @@ private:
                     std::vector<std::string_view>& reads = attribute_reads_[it];
                     for (const Arg& arg : a.args) {
                         const Expr* e = arg.value;
-                        bool plain = !arg.name && e->kind == ExprKind::string_lit && e->interpolations.empty() &&
+                        bool plain = !arg.name && e->kind == ExprKind::string_lit && e->parts->interpolations.empty() &&
                                      e->literal->parts.size() == 1;
                         if (!plain) {
                             error(arg.span, "`@attribute` takes the names of the attributes it reads on fields, as "
@@ -4709,14 +4709,14 @@ private:
     Expr* clone(const Expr* e) { return clone(e, ctx_.arena); }
     Expr* clone(const Expr* e, Arena& a) {
         if (!e) return nullptr;
-        Expr* c = a.make<Expr>(*e);
+        Expr* c = a.make<Expr>(*e, a);
         // Fast path for common leaf expressions that carry no child AST nodes.
         switch (e->kind) {
             case ExprKind::int_lit: case ExprKind::float_lit: case ExprKind::char_lit:
             case ExprKind::bool_lit: case ExprKind::none_lit: case ExprKind::self:
             case ExprKind::name:
-                if (!e->type_args.empty()) {
-                    c->type_args = clone_slice(e->type_args, a, [&](TypeExpr* x) { return clone(x, a); });
+                if (!e->parts->type_args.empty()) {
+                    c->add(a).type_args = clone_slice(e->parts->type_args, a, [&](TypeExpr* x) { return clone(x, a); });
                 }
                 c->type = nullptr;
                 c->ref = Ref::none;
@@ -4732,54 +4732,56 @@ private:
                 c->is_const = c->has_bits = false;
                 c->const_bits = 0;
                 c->is_nan_const = false;
-                c->loop_id = 0;
                 c->let_unwraps = false;
                 return c;
             default: break;
         }
-        if (!e->type_args.empty()) {
-            c->type_args = clone_slice(e->type_args, a, [&](TypeExpr* x) { return clone(x, a); });
-        }
-        c->interpolations = clone(e->interpolations, a);
         c->lhs = clone(e->lhs, a);
         c->rhs = clone(e->rhs, a);
         c->callee = clone(e->callee, a);
-        c->trailing = clone(e->trailing, a);
         c->args = clone_slice(e->args, a, [&](Arg x) {
             x.value = clone(x.value, a);
             return x;
         });
-        c->fields = clone_slice(e->fields, a, [&](FieldInit f) {
-            f.value = clone(f.value, a);
-            return f;
-        });
-        // A struct literal's `elems` are its field values, which the checker fills in again.
-        c->elems = e->kind == ExprKind::struct_lit ? Slice<Expr*>{} : clone(e->elems, a);
         // `Box(v)` and `Shared(v)`, which `box_call` made a list of one, are calls again, so a
         // generic function's instance checks them as its definition did.
-        if (e->kind == ExprKind::array_lit && e->callee) {
-            c->kind = ExprKind::call;
-            c->elems = {};
-        }
-        c->repeat = clone(e->repeat, a);
+        bool box = e->kind == ExprKind::array_lit && e->callee;
+        if (box) c->kind = ExprKind::call;
         c->block = clone(e->block, a);
         c->cond = clone(e->cond, a);
-        c->let_pattern = clone(e->let_pattern, a);
-        c->else_ = clone(e->else_, a);
-        c->scrutinee = clone(e->scrutinee, a);
-        c->arms = clone_slice(e->arms, a, [&](MatchArm x) {
-            x.pattern = clone(x.pattern, a);
-            x.guard = clone(x.guard, a);
-            x.body = clone(x.body, a);
-            return x;
-        });
-        c->params = clone_slice(e->params, a, [&](Param p) {
-            p.local = nullptr;
-            p.type = clone(p.type, a);
-            p.default_value = clone(p.default_value, a);
-            return p;
-        });
-        c->body = clone(e->body, a);
+        if (e->parts != &no_parts) {
+            const ExprParts& from = *e->parts;
+            ExprParts& to = c->add(a);
+            if (!from.type_args.empty()) {
+                to.type_args = clone_slice(from.type_args, a, [&](TypeExpr* x) { return clone(x, a); });
+            }
+            to.interpolations = clone(from.interpolations, a);
+            to.trailing = clone(from.trailing, a);
+            to.fields = clone_slice(from.fields, a, [&](FieldInit f) {
+                f.value = clone(f.value, a);
+                return f;
+            });
+            // A struct literal's `elems` are its field values, which the checker fills in again.
+            to.elems = box || e->kind == ExprKind::struct_lit ? Slice<Expr*>{} : clone(from.elems, a);
+            to.repeat = clone(from.repeat, a);
+            to.let_pattern = clone(from.let_pattern, a);
+            to.else_ = clone(from.else_, a);
+            to.scrutinee = clone(from.scrutinee, a);
+            to.arms = clone_slice(from.arms, a, [&](MatchArm x) {
+                x.pattern = clone(x.pattern, a);
+                x.guard = clone(x.guard, a);
+                x.body = clone(x.body, a);
+                return x;
+            });
+            to.params = clone_slice(from.params, a, [&](Param p) {
+                p.local = nullptr;
+                p.type = clone(p.type, a);
+                p.default_value = clone(p.default_value, a);
+                return p;
+            });
+            to.body = clone(from.body, a);
+            to.loop_id = 0;
+        }
         c->type = nullptr;
         c->ref = Ref::none;
         c->local = nullptr;
@@ -4794,7 +4796,6 @@ private:
         c->is_const = c->has_bits = false;
         c->const_bits = 0;
         c->is_nan_const = false;
-        c->loop_id = 0;
         c->let_unwraps = false;
         // An operator the checker made a call of goes back to being one, so an instance works it
         // out for its own types: a number's `+` is its own, a struct's calls `Add` (CLX-143).
@@ -4804,7 +4805,7 @@ private:
             c->rhs = e->args.empty() ? nullptr : c->args[0].value;
             c->callee = nullptr;
             c->args = {};
-            c->only_interface = nullptr;
+            if (c->parts->only_interface) c->add(a).only_interface = nullptr;
             c->from_operator = false;
         }
         // So does `m.find(k)`, which the checker made an index (CLX-228).
@@ -4876,7 +4877,7 @@ private:
             return;
         }
         auto plain = [](const Expr* e) {
-            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal->parts.size() == 1;
+            return e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() == 1;
         };
         static const char* kShape = "`@link` takes the C library's name, as in `@link(\"mpv\")` for libmpv, or a macOS "
                                     "framework's, as in `@link(framework: \"Cocoa\")`, then `os:` and the one system it's "
@@ -4944,7 +4945,7 @@ private:
             return;
         }
         const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
-        if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() > 1) {
+        if (!e || e->kind != ExprKind::string_lit || !e->parts->interpolations.empty() || e->literal->parts.size() > 1) {
             error(a.span, "`@link_name` takes the name of the C function it calls, as a string literal, such as "
                           "`@link_name(\"memmove\")`");
             return;
@@ -4980,7 +4981,7 @@ private:
             return;
         }
         auto plain = [](const Expr* e) {
-            return e->kind == ExprKind::string_lit && e->interpolations.empty() && e->literal->parts.size() <= 1;
+            return e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() <= 1;
         };
         if (a.args.empty() || a.args.size() > 2 || a.args[0].name || !plain(a.args[0].value)) {
             error(a.span, "`@import_module` takes the WebAssembly module name as a string literal, such as "
@@ -5017,7 +5018,7 @@ private:
         std::size_t i = 0;
         if (i < a.args.size() && !a.args[i].name) {
             const Expr* e = a.args[i].value;
-            if (e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() != 1) return false;
+            if (e->kind != ExprKind::string_lit || !e->parts->interpolations.empty() || e->literal->parts.size() != 1) return false;
             i++;
         }
         if (i < a.args.size() && a.args[i].name) {
@@ -5467,7 +5468,7 @@ private:
             case TypeExprKind::array: {
                 Type* elem = resolve_type(t->inner);
                 // `[T; N]`, where `N` is a length parameter, or what an instance has for it (CLX-323).
-                if (t->length->kind == ExprKind::name && t->length->path.parts.size() == 1 && t->length->type_args.empty()) {
+                if (t->length->kind == ExprKind::name && t->length->path.parts.size() == 1 && t->length->parts->type_args.empty()) {
                     Type* n = env_type(t->length->path.parts[0]);
                     if (n && (n->kind == TypeKind::length || n->length_param)) {
                         if (is_bad(elem)) return T.error;
@@ -5678,18 +5679,19 @@ private:
         if (t->kind == TypeKind::dyn || t->kind == TypeKind::never) return false;
         if (t->scoped || t->kind == TypeKind::closure || handle_inside(t)) return false;
         if (!satisfies(t, want->item)) return false;
-        e->to_dyn = want;
-        e->dyn_fns = {};
+        ExprParts& parts = e->add(ctx_.arena);
+        parts.to_dyn = want;
+        parts.dyn_fns = {};
         if (!t->open && !want->open) {
             std::vector<Item*> fns = dyn_table(t, want->item, e->span);
-            e->dyn_fns = ctx_.arena.copy(fns);
+            parts.dyn_fns = ctx_.arena.copy(fns);
         }
         return true;
     }
 
     // A `mut dyn I` parameter can be given a new value, so its argument must be a `dyn I` already.
     void mut_dyn(Expr* v) {
-        error(v->span, "a `mut` parameter of type " + name_of(v->to_dyn) + " takes a variable of that type, since it can be given "
+        error(v->span, "a `mut` parameter of type " + name_of(v->parts->to_dyn) + " takes a variable of that type, since it can be given "
                        "a value of another; this is " + a_type(v->type));
         if (Local* root = place_root(v)) root->used = root->mutated = true;
     }
@@ -5721,7 +5723,7 @@ private:
             s[g->type_params[k]] = iface->type_args[k - 1];
         }
         dyn_self_ = true;
-        Type* result = fn_call(e, f, callee->lhs, expected, std::move(s), callee->type_args);
+        Type* result = fn_call(e, f, callee->lhs, expected, std::move(s), callee->parts->type_args);
         e->call = CallKind::dyn;
         e->item = f;
         e->field_index = static_cast<std::uint32_t>(at - table.begin());
@@ -5880,7 +5882,7 @@ private:
         // Nothing a call passes for it owns memory: a literal's `String` points at the program's
         // text, and an empty list, `[]`, has nothing to point at (CLX-108).
         const Type* inner = t->kind == TypeKind::optional ? t->elem : t;
-        bool empty_list = t->kind == TypeKind::list && v->kind == ExprKind::array_lit && v->elems.size() == 0 && !v->repeat;
+        bool empty_list = t->kind == TypeKind::list && v->kind == ExprKind::array_lit && v->parts->elems.size() == 0 && !v->parts->repeat;
         if (!empty_list && !is_copy(inner) && inner != T.string) {
             error(v->span, a_type(t) + " parameter can't have a default; give it a `Copy` type, a `String`, an optional of one, or a "
                                        "list whose default is `[]`");
@@ -5982,14 +5984,14 @@ private:
     static bool known(const Expr* e) {
         if (e->is_const) return true;
         if (e->kind == ExprKind::struct_lit) {
-            for (const Expr* x : e->elems) {
+            for (const Expr* x : e->parts->elems) {
                 if (x && !known(x)) return false;
             }
             return true;
         }
         if (e->kind != ExprKind::array_lit && e->kind != ExprKind::tuple) return false;
-        if (e->repeat) return !e->elems.empty() && known(e->elems[0]);
-        for (const Expr* x : e->elems) {
+        if (e->parts->repeat) return !e->parts->elems.empty() && known(e->parts->elems[0]);
+        for (const Expr* x : e->parts->elems) {
             if (!known(x)) return false;
         }
         return true;
@@ -6017,9 +6019,9 @@ private:
                 return l;
             }
             case ExprKind::array_lit: {
-                if (v->repeat || v->elems.empty()) return "";
-                std::string e = const_type_hint(v->elems[0]);
-                return e.empty() ? "" : "[" + e + "; " + std::to_string(v->elems.size()) + "]";
+                if (v->parts->repeat || v->parts->elems.empty()) return "";
+                std::string e = const_type_hint(v->parts->elems[0]);
+                return e.empty() ? "" : "[" + e + "; " + std::to_string(v->parts->elems.size()) + "]";
             }
             default: return "";
         }
@@ -6073,7 +6075,7 @@ private:
                                          " a `String`, which owns its memory; write `str`, which is a `String` where one is wanted");
             } else if (!const_type(t)) {
                 not_yet(c->type->span, "constants of this type");
-            } else if (c->value->kind == ExprKind::string_lit && !c->value->interpolations.empty()) {
+            } else if (c->value->kind == ExprKind::string_lit && !c->value->parts->interpolations.empty()) {
                 error(c->value->span, "a constant's text must be known at compile time, so it can't interpolate `{...}`; "
                                       "write `\\{` for a brace");
             } else {
@@ -6597,7 +6599,7 @@ private:
             as.push_back(a);
         }
         e->args = ctx_.arena.copy(as);
-        e->only_interface = iface;
+        e->add(ctx_.arena).only_interface = iface;
         return e;
     }
 
@@ -6612,7 +6614,7 @@ private:
             check_args(e);
             return T.error;
         }
-        if (t->kind == TypeKind::param && !mem.ambiguous) e->only_interface = mem.iface;
+        if (t->kind == TypeKind::param && !mem.ambiguous) e->add(ctx_.arena).only_interface = mem.iface;
         use_item(mem.fn);
         return fn_call(e, mem.fn, recv, expected, std::move(mem.s), {});
     }
@@ -6655,7 +6657,7 @@ private:
             check_args(call);
             return;
         }
-        if (t->kind == TypeKind::param && !mem.ambiguous) call->only_interface = mem.iface;
+        if (t->kind == TypeKind::param && !mem.ambiguous) call->add(ctx_.arena).only_interface = mem.iface;
         use_item(mem.fn);
         call->type = fn_call(call, mem.fn, recv, nullptr, std::move(mem.s), {});
     }
@@ -6668,11 +6670,11 @@ private:
             case ExprKind::name:
             case ExprKind::self:
             case ExprKind::int_lit:
-                return ctx_.arena.make<Expr>(*e);
+                return ctx_.arena.make<Expr>(*e, ctx_.arena);
             case ExprKind::field: {
                 Expr* base = copy_place(e->lhs);
                 if (!base) return nullptr;
-                Expr* c = ctx_.arena.make<Expr>(*e);
+                Expr* c = ctx_.arena.make<Expr>(*e, ctx_.arena);
                 c->lhs = base;
                 return c;
             }
@@ -6680,7 +6682,7 @@ private:
                 Expr* base = copy_place(e->lhs);
                 Expr* i = e->rhs ? copy_place(e->rhs) : nullptr;
                 if (!base || !i) return nullptr;
-                Expr* c = ctx_.arena.make<Expr>(*e);
+                Expr* c = ctx_.arena.make<Expr>(*e, ctx_.arena);
                 c->lhs = base;
                 c->rhs = i;
                 return c;
@@ -6934,7 +6936,7 @@ private:
             case ExprKind::name: return std::string(text(e->path.parts[0]));
             case ExprKind::self: return "self";
             case ExprKind::field:
-                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->tuple_index) : std::string(text(e->member)));
+                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->parts->tuple_index) : std::string(text(e->member)));
             case ExprKind::index: return place_text(e->lhs) + (e->box_value ? ".value" : e->map_find ? ".find(...)" : "[...]");
             default: return "...";
         }
@@ -7366,8 +7368,8 @@ private:
                                        : m == "step_by" ? " takes one argument, the step, as in `(0..n).step_by(2)`"
                                                         : " takes no arguments"));
                 check_args(v);
-            } else if (v->trailing) {
-                error(v->trailing->span, q(m) + " doesn't take a closure");
+            } else if (v->parts->trailing) {
+                error(v->parts->trailing->span, q(m) + " doesn't take a closure");
             } else if (m == "enumerate") {
                 if (s->enumerate) {
                     error(v->callee->span, "the loop already counts with `enumerate`");
@@ -7691,7 +7693,7 @@ private:
         c.place = Completion::Place::name;
         for (const FieldDecl& f : t->item->fields) {
             bool given = !field_visible(t->item, f);
-            for (const FieldInit& i : e->fields) given = given || i.name == f.name;
+            for (const FieldInit& i : e->parts->fields) given = given || i.name == f.name;
             if (given) continue;
             c.found.push_back({Candidate::Kind::field, std::string(text(f.name)),
                                f.resolved ? std::string(f.resolved->name) : std::string(), nullptr, f.doc});
@@ -7716,7 +7718,7 @@ private:
         }
         if (t->is_result && e != result_ok_) t = result_value(e);
         e->type = t;
-        e->to_dyn = nullptr;
+        if (e->parts->to_dyn) e->add(ctx_.arena).to_dyn = nullptr;
         // CLX-72: a value whose type implements `I`, where a `dyn I` is wanted, becomes one.
         if (expected && expected->kind == TypeKind::dyn && !is_bad(t) && t != expected && to_dyn(e, t, expected)) {
             return expected;
@@ -8242,8 +8244,8 @@ private:
         std::size_t held = loop_borrows_.size();
         std::size_t next = 0;
         for (const StringPart& sp : e->literal->parts) {
-            if (!sp.is_expr || next >= e->interpolations.size()) continue;
-            Expr* part = e->interpolations[next++];
+            if (!sp.is_expr || next >= e->parts->interpolations.size()) continue;
+            Expr* part = e->parts->interpolations[next++];
             Type* t = check(part, nullptr);
             if (!is_bad(t) && !printable(t)) error(part->span, name_of(t) + " can't be shown in a string" + lacking(t, true));
             else check_format(sp.spec, t);
@@ -8251,9 +8253,9 @@ private:
             if (root && !is_bad(t) && !is_copy(t)) loop_borrows_.push_back({root, field_path(part), part, true});
         }
         loop_borrows_.resize(held);
-        e->is_const = e->interpolations.empty();
+        e->is_const = e->parts->interpolations.empty();
         if (printed) return T.str;
-        if (!e->interpolations.empty() || expected == T.string) return T.string;
+        if (!e->parts->interpolations.empty() || expected == T.string) return T.string;
         return T.str;
     }
 
@@ -8733,17 +8735,17 @@ private:
     }
 
     Type* type_of_name(Expr* n, const Resolved& r) {
-        if (r.kind == NameKind::item) return alias_value(r.item, n->type_args, n->span);
+        if (r.kind == NameKind::item) return alias_value(r.item, n->parts->type_args, n->span);
         return type_of_name(n, r.type);
     }
 
     Type* type_of_name(Expr* n, Type* t) {
-        if (n->type_args.empty()) return t;
+        if (n->parts->type_args.empty()) return t;
         if (!is_identity(t)) {
-            error(n->type_args[0]->span, name_of(t) + " doesn't take generic arguments");
+            error(n->parts->type_args[0]->span, name_of(t) + " doesn't take generic arguments");
             return T.error;
         }
-        return generic_type(t->generic, n->type_args, n->span);
+        return generic_type(t->generic, n->parts->type_args, n->span);
     }
 
     // After inference: the instance of `g` that `s` gives, or an error if a parameter is unknown.
@@ -8778,8 +8780,8 @@ private:
             use_item(r.item);
             return fn_value(e, r.item, expected);
         }
-        if (!e->type_args.empty() && !names_a_type(r)) {
-            error(e->type_args[0]->span, q(text(n)) + " doesn't take generic arguments here");
+        if (!e->parts->type_args.empty() && !names_a_type(r)) {
+            error(e->parts->type_args[0]->span, q(text(n)) + " doesn't take generic arguments here");
             return T.error;
         }
         switch (r.kind) {
@@ -8878,11 +8880,11 @@ private:
         e->item = f;
         const Slice<Type*>& vars = f->type_params;
         if (vars.empty()) {
-            if (!e->type_args.empty()) error(e->type_args[0]->span, q(n) + " isn't generic");
+            if (!e->parts->type_args.empty()) error(e->parts->type_args[0]->span, q(n) + " isn't generic");
             return t;
         }
         // `f<...>` gives the types, and the lengths too or else the variable's type does.
-        if (!e->type_args.empty() && bind_written(f, n, e->type_args, s) != Written::ok) return T.error;
+        if (!e->parts->type_args.empty() && bind_written(f, n, e->parts->type_args, s) != Written::ok) return T.error;
         if (expected && expected->kind == TypeKind::fn_) {
             Subst trial = s;
             if (unify(t, expected, trial, vars)) s = std::move(trial);
@@ -8946,7 +8948,7 @@ private:
             }
             Type* got = check(a.value, ft->elems[i]);
             if (is_bad(got)) ok = false;
-            if (ft->modes[i] == static_cast<std::uint8_t>(ParamMode::mut) && a.value->to_dyn) {
+            if (ft->modes[i] == static_cast<std::uint8_t>(ParamMode::mut) && a.value->parts->to_dyn) {
                 mut_dyn(a.value);
                 is_mut[i] = true;
             } else if (ft->modes[i] == static_cast<std::uint8_t>(ParamMode::mut)) {
@@ -9265,7 +9267,7 @@ private:
             e->args = ctx_.arena.copy(std::vector<Arg>{a});
         }
         Item* iface = op_iface_[k];
-        e->only_interface = iface;
+        e->add(ctx_.arena).only_interface = iface;
         Member mem = lookup(t, name, iface);
         if (!mem.fn) {
             if (t->kind == TypeKind::param) {
@@ -9280,7 +9282,7 @@ private:
             check_args(e);
             return T.error;
         }
-        if (t->kind == TypeKind::param && !mem.ambiguous) e->only_interface = mem.iface;
+        if (t->kind == TypeKind::param && !mem.ambiguous) e->add(ctx_.arena).only_interface = mem.iface;
         use_item(mem.fn);
         return fn_call(e, mem.fn, recv, expected, std::move(mem.s), {});
     }
@@ -9470,8 +9472,8 @@ private:
     // --- fields and indexes ----------------------------------------------------------------
 
     Type* field(Expr* e, Type* expected) {
-        if (!e->type_args.empty()) {
-            error(e->type_args[0]->span, "generic arguments after a name with a `.` are for calling a method: `x.f<i32>()`");
+        if (!e->parts->type_args.empty()) {
+            error(e->parts->type_args[0]->span, "generic arguments after a name with a `.` are for calling a method: `x.f<i32>()`");
             return T.error;
         }
         // `i32.MAX` and other names inside a type.
@@ -9518,12 +9520,12 @@ private:
                 error(e->span, name_of(base) + " has no numbered fields");
                 return T.error;
             }
-            if (e->tuple_index >= base->elems.size()) {
-                error(e->span, name_of(base) + " has no element " + std::to_string(e->tuple_index));
+            if (e->parts->tuple_index >= base->elems.size()) {
+                error(e->span, name_of(base) + " has no element " + std::to_string(e->parts->tuple_index));
                 return T.error;
             }
-            e->field_index = e->tuple_index;
-            return base->elems[e->tuple_index];
+            e->field_index = e->parts->tuple_index;
+            return base->elems[e->parts->tuple_index];
         }
         if (base->kind == TypeKind::optional) {
             error(e->span, name_of(base) + " is an optional; read its field with `?.`, or unwrap it first");
@@ -9631,8 +9633,8 @@ private:
                 return t;
             }
         }
-        Member mem = lookup(t, e->member, e->only_interface);
-        if (t->kind == TypeKind::param && mem.konst && !mem.ambiguous) e->only_interface = mem.iface;
+        Member mem = lookup(t, e->member, e->parts->only_interface);
+        if (t->kind == TypeKind::param && mem.konst && !mem.ambiguous) e->add(ctx_.arena).only_interface = mem.iface;
         if (mem.ambiguous) {
             error(e->span, q(m) + " is in more than one interface " + name_of(t) + " implements");
             return T.error;
@@ -9758,7 +9760,7 @@ private:
             return T.list_of(base->elem);
         }
         // In a literal, the offsets are checked here.
-        if (e->lhs->kind == ExprKind::string_lit && e->lhs->interpolations.empty()) {
+        if (e->lhs->kind == ExprKind::string_lit && e->lhs->parts->interpolations.empty()) {
             std::string s;
             for (const StringPart& p : e->lhs->literal->parts) s += p.text;
             auto check_at = [&](std::uint64_t at, Expr* where) {
@@ -9782,19 +9784,19 @@ private:
     // --- optionals and tuples -------------------------------------------------------------------
 
     Type* tuple_literal(Expr* e, Type* expected) {
-        if (e->elems.empty()) return T.unit;
-        if (e->elems.size() < 2) {
+        if (e->parts->elems.empty()) return T.unit;
+        if (e->parts->elems.size() < 2) {
             error(e->span, "a tuple needs at least two elements");
-            for (Expr* x : e->elems) check(x, nullptr);
+            for (Expr* x : e->parts->elems) check(x, nullptr);
             return T.error;
         }
-        bool fit = expected && expected->kind == TypeKind::tuple && expected->elems.size() == e->elems.size();
+        bool fit = expected && expected->kind == TypeKind::tuple && expected->elems.size() == e->parts->elems.size();
         std::vector<Type*> types;
         bool bad = false;
-        for (std::size_t i = 0; i < e->elems.size(); i++) {
-            Type* t = check(e->elems[i], fit ? expected->elems[i] : nullptr);
+        for (std::size_t i = 0; i < e->parts->elems.size(); i++) {
+            Type* t = check(e->parts->elems[i], fit ? expected->elems[i] : nullptr);
             if (t->kind == TypeKind::unit || t->kind == TypeKind::never) {
-                error(e->elems[i]->span, "a tuple can't hold " + name_of(t));
+                error(e->parts->elems[i]->span, "a tuple can't hold " + name_of(t));
                 bad = true;
             }
             bad = bad || is_bad(t);
@@ -9884,7 +9886,7 @@ private:
         f->span = callee->span;
         f->lhs = recv;
         f->member = callee->member;
-        Expr* call = ctx_.arena.make<Expr>(*e);
+        Expr* call = ctx_.arena.make<Expr>(*e, ctx_.arena);
         call->callee = f;
         Pattern* p = ctx_.arena.make<Pattern>();
         p->kind = PatternKind::binding;
@@ -9907,11 +9909,11 @@ private:
         e->kind = ExprKind::if_;
         e->callee = nullptr;
         e->args = {};
-        e->trailing = nullptr;
-        e->let_pattern = p;
+        if (e->parts->trailing) e->add(ctx_.arena).trailing = nullptr;
+        e->add(ctx_.arena).let_pattern = p;
         e->cond = value;
         e->block = then;
-        e->else_ = other;
+        e->add(ctx_.arena).else_ = other;
         e->optional_call = true;
         return check_if(e, expected, false);
     }
@@ -9924,7 +9926,7 @@ private:
         if (t->kind == TypeKind::never || t->kind == TypeKind::optional) return t;
         // After an error in the call, the `none` would be a second one, of a type it can't tell.
         if (is_bad(t) || t->kind == TypeKind::unit) {
-            e->else_->block->tail = nullptr;
+            e->parts->else_->block->tail = nullptr;
             return t;
         }
         Expr* call = e->block->tail;
@@ -9952,62 +9954,62 @@ private:
     // --- literals of structs and arrays ------------------------------------------------------
 
     Type* struct_literal(Expr* e, Type* expected) {
-        if (e->type_path.parts.size() == 2) {
-            Resolved r = resolve_name(e->type_path.parts[0]);
+        if (e->parts->type_path.parts.size() == 2) {
+            Resolved r = resolve_name(e->parts->type_path.parts[0]);
             if (r.kind == NameKind::type && r.type->kind == TypeKind::enum_) {
-                if (!e->type_args.empty()) {
-                    r.type = is_identity(r.type) ? generic_type(r.type->generic, e->type_args, e->type_path.span) : T.error;
+                if (!e->parts->type_args.empty()) {
+                    r.type = is_identity(r.type) ? generic_type(r.type->generic, e->parts->type_args, e->parts->type_path.span) : T.error;
                     if (is_bad(r.type)) {
-                        for (FieldInit& f : e->fields) if (f.value) check(f.value, nullptr);
+                        for (FieldInit& f : e->parts->fields) if (f.value) check(f.value, nullptr);
                         return T.error;
                     }
                 }
-                std::uint32_t i = find_variant(r.type, e->type_path.parts[1]);
+                std::uint32_t i = find_variant(r.type, e->parts->type_path.parts[1]);
                 if (i != UINT32_MAX && r.type->item->variants[i].has_fields) return record_literal(e, r.type, i, expected);
-                error(e->type_path.span, i == UINT32_MAX ? name_of(r.type) + " has no variant " + q(text(e->type_path.parts[1]))
+                error(e->parts->type_path.span, i == UINT32_MAX ? name_of(r.type) + " has no variant " + q(text(e->parts->type_path.parts[1]))
                                                          : q(variant_text(r.type, i)) + " has no named fields");
-                for (FieldInit& f : e->fields) if (f.value) check(f.value, nullptr);
+                for (FieldInit& f : e->parts->fields) if (f.value) check(f.value, nullptr);
                 return T.error;
             }
         }
-        if (e->type_path.parts.size() != 1) {
-            error(e->type_path.span, "unknown type " + q(path_text(e->type_path)));
+        if (e->parts->type_path.parts.size() != 1) {
+            error(e->parts->type_path.span, "unknown type " + q(path_text(e->parts->type_path)));
             return T.error;
         }
-        Resolved r = resolve_name(e->type_path.parts[0]);
+        Resolved r = resolve_name(e->parts->type_path.parts[0]);
         // `W<i32> { v: 1 }` for `type W<T> = Wrapper<T>`: the instance it names (CLX-436).
         bool alias_applied = false;
         if (r.kind == NameKind::item && r.item->kind == ItemKind::type_alias) {
             r.kind = NameKind::type;
-            r.type = alias_value(r.item, e->type_args, e->type_path.span);
+            r.type = alias_value(r.item, e->parts->type_args, e->parts->type_path.span);
             alias_applied = true;
             if (is_bad(r.type)) {
-                for (FieldInit& f : e->fields) if (f.value) check(f.value, nullptr);
+                for (FieldInit& f : e->parts->fields) if (f.value) check(f.value, nullptr);
                 return T.error;
             }
         }
         if (r.kind == NameKind::type && r.type->kind == TypeKind::enum_) {
-            error(e->type_path.span, "name the variant: " + q(std::string(r.type->name) + ".Variant { ... }"));
-            for (FieldInit& f : e->fields) if (f.value) check(f.value, nullptr);
+            error(e->parts->type_path.span, "name the variant: " + q(std::string(r.type->name) + ".Variant { ... }"));
+            for (FieldInit& f : e->parts->fields) if (f.value) check(f.value, nullptr);
             return T.error;
         }
         if (r.kind != NameKind::type || r.type->kind != TypeKind::struct_) {
-            if (r.kind != NameKind::none || (!module_item_error(e->type_path.span, e->type_path.parts[0]) &&
-                                             !module_name_error(e->type_path.span, e->type_path.parts[0], "a struct"))) {
-                error(e->type_path.span, q(path_text(e->type_path)) + " isn't a struct");
+            if (r.kind != NameKind::none || (!module_item_error(e->parts->type_path.span, e->parts->type_path.parts[0]) &&
+                                             !module_name_error(e->parts->type_path.span, e->parts->type_path.parts[0], "a struct"))) {
+                error(e->parts->type_path.span, q(path_text(e->parts->type_path)) + " isn't a struct");
             }
-            for (FieldInit& f : e->fields) {
+            for (FieldInit& f : e->parts->fields) {
                 if (f.value) check(f.value, nullptr);
                 else if (Local* l = find_local(f.name)) l->used = true;
             }
             return T.error;
         }
         Type* t = r.type;
-        if (!alias_applied && !e->type_args.empty()) {
-            t = is_identity(t) ? generic_type(t->generic, e->type_args, e->type_path.span) : T.error;
+        if (!alias_applied && !e->parts->type_args.empty()) {
+            t = is_identity(t) ? generic_type(t->generic, e->parts->type_args, e->parts->type_path.span) : T.error;
             if (is_bad(t)) {
-                if (!is_identity(r.type)) error(e->type_args[0]->span, name_of(r.type) + " doesn't take generic arguments");
-                for (FieldInit& f : e->fields) if (f.value) check(f.value, nullptr);
+                if (!is_identity(r.type)) error(e->parts->type_args[0]->span, name_of(r.type) + " doesn't take generic arguments");
+                for (FieldInit& f : e->parts->fields) if (f.value) check(f.value, nullptr);
                 return T.error;
             }
         }
@@ -10022,7 +10024,7 @@ private:
         std::vector<Expr*> values(s->fields.size(), nullptr);
         std::vector<bool> given(s->fields.size(), false);
         std::vector<Expr*> order;  // the values in the order they're written, which is the order they run
-        for (FieldInit& f : e->fields) {
+        for (FieldInit& f : e->parts->fields) {
             if (at_cursor(f.name)) {
                 complete_literal(e, t);
                 return T.error;
@@ -10069,9 +10071,9 @@ private:
                 missing = true;
             }
         }
-        e->elems = ctx_.arena.copy(values);
+        e->add(ctx_.arena).elems = ctx_.arena.copy(values);
         if (infer && missing) return T.error;
-        if (infer) return inferred_instance(s, sub, e->type_path.span, std::string(text(s->name)) + "<...> { ... }");
+        if (infer) return inferred_instance(s, sub, e->parts->type_path.span, std::string(text(s->name)) + "<...> { ... }");
         return t;
     }
 
@@ -10084,8 +10086,8 @@ private:
         // `[7, 8, 9]` for a `[i64; N]` whose `N` is still unknown: its elements are `i64`s, and
         // its length is the literal's (CLX-323).
         if (w->kind == TypeKind::array && w->size && !unresolved(w->elem, vars, s) && v->kind == ExprKind::array_lit &&
-            !v->repeat && !v->elems.empty()) {
-            Type* got = check(v, T.array_of(w->elem, v->elems.size()));
+            !v->parts->repeat && !v->parts->elems.empty()) {
+            Type* got = check(v, T.array_of(w->elem, v->parts->elems.size()));
             if (!is_bad(got) && !unify(want, got, s, vars)) {
                 mismatch(v, subst(want, s), got);
                 return T.error;
@@ -10112,7 +10114,7 @@ private:
         e->ref = Ref::variant;
         e->field_index = vi;
         std::vector<Expr*> values(v.fields.size(), nullptr);
-        for (FieldInit& f : e->fields) {
+        for (FieldInit& f : e->parts->fields) {
             std::uint32_t index = UINT32_MAX;
             for (std::uint32_t i = 0; i < v.fields.size(); i++) {
                 if (v.fields[i].name == f.name) index = i;
@@ -10145,10 +10147,10 @@ private:
                 missing = true;
             }
         }
-        e->elems = ctx_.arena.copy(values);
+        e->add(ctx_.arena).elems = ctx_.arena.copy(values);
         if (infer && missing) return T.error;
         if (infer) {
-            return inferred_instance(t->generic, sub, e->type_path.span,
+            return inferred_instance(t->generic, sub, e->parts->type_path.span,
                                      std::string(text(t->generic->name)) + "<...>." + std::string(text(v.name)) + " { ... }");
         }
         return t;
@@ -10156,48 +10158,48 @@ private:
 
     Type* array_literal(Expr* e, Type* expected) {
         if (expected && expected->boxed) {
-            for (Expr* x : e->elems) check(x, expected->elem);
-            if (e->repeat) check(e->repeat, T.usize);
+            for (Expr* x : e->parts->elems) check(x, expected->elem);
+            if (e->parts->repeat) check(e->parts->repeat, T.usize);
             error(e->span, "a " + box_word(expected) + " isn't written as a list; make it with " +
                                (expected->shared ? "`Shared(value)`" : "`Box(value)`"));
             return T.error;
         }
         if (expected && expected->heap) {
-            for (Expr* x : e->elems) check(x, expected->elem);
-            if (e->repeat) check(e->repeat, T.usize);
+            for (Expr* x : e->parts->elems) check(x, expected->elem);
+            if (e->parts->repeat) check(e->parts->repeat, T.usize);
             error(e->span, "a `PriorityQueue` isn't written as a list; make it with `PriorityQueue<T>()` and `push` each element");
             return T.error;
         }
         if (expected && expected->kind == TypeKind::slot_map) {
-            for (Expr* x : e->elems) check(x, expected->elem);
-            if (e->repeat) check(e->repeat, T.usize);
+            for (Expr* x : e->parts->elems) check(x, expected->elem);
+            if (e->parts->repeat) check(e->parts->repeat, T.usize);
             error(e->span, "a `SlotMap` isn't written as a list, since each value's handle comes from its `insert`; make it with "
                            "`SlotMap<T>()` and `insert` each value");
             return T.error;
         }
         if (expected && (expected->kind == TypeKind::list || expected->kind == TypeKind::deque)) return list_literal(e, expected);
         Type* want = expected && expected->kind == TypeKind::array ? expected->elem : nullptr;
-        if (e->repeat) {
-            Type* elem = check(e->elems[0], want);
-            Type* n = check(e->repeat, T.usize);
+        if (e->parts->repeat) {
+            Type* elem = check(e->parts->elems[0], want);
+            Type* n = check(e->parts->repeat, T.usize);
             if (is_bad(elem) || is_bad(n)) return T.error;
-            if (!e->repeat->has_bits) {
+            if (!e->parts->repeat->has_bits) {
                 // `[x; N]` in a generic function is `[T; N]` (CLX-323).
-                if (e->repeat->kind == ExprKind::name && e->repeat->path.parts.size() == 1 && e->repeat->type_args.empty()) {
-                    Type* p = env_type(e->repeat->path.parts[0]);
+                if (e->parts->repeat->kind == ExprKind::name && e->parts->repeat->path.parts.size() == 1 && e->parts->repeat->parts->type_args.empty()) {
+                    Type* p = env_type(e->parts->repeat->path.parts[0]);
                     if (p && p->length_param) return T.array_sized(elem, p);
                 }
-                error(e->repeat->span, "the length of `[x; n]` must be a constant, or a length parameter such as `N`");
+                error(e->parts->repeat->span, "the length of `[x; n]` must be a constant, or a length parameter such as `N`");
                 return T.error;
             }
-            if (e->repeat->const_bits == 0) {
-                error(e->repeat->span, "an array holds at least one element; for none, use an empty list, " +
+            if (e->parts->repeat->const_bits == 0) {
+                error(e->parts->repeat->span, "an array holds at least one element; for none, use an empty list, " +
                                            q("List<" + std::string(elem->name) + ">()"));
                 return T.error;
             }
-            return T.array_of(elem, e->repeat->const_bits);
+            return T.array_of(elem, e->parts->repeat->const_bits);
         }
-        if (e->elems.empty()) {
+        if (e->parts->elems.empty()) {
             if (expected && is_bad(expected)) return T.error;
             if (!want) {
                 error(e->span, "can't tell what this empty array holds; give it a type");
@@ -10205,30 +10207,30 @@ private:
             }
             return T.array_of(want, 0);
         }
-        Type* elem = check(e->elems[0], want);
-        for (std::size_t i = 1; i < e->elems.size(); i++) check(e->elems[i], is_bad(elem) ? nullptr : elem);
+        Type* elem = check(e->parts->elems[0], want);
+        for (std::size_t i = 1; i < e->parts->elems.size(); i++) check(e->parts->elems[i], is_bad(elem) ? nullptr : elem);
         if (is_bad(elem)) return T.error;
         if (elem->kind == TypeKind::unit || elem->kind == TypeKind::never) {
             error(e->span, "an array can't hold " + name_of(elem));
             return T.error;
         }
-        return T.array_of(elem, e->elems.size());
+        return T.array_of(elem, e->parts->elems.size());
     }
 
     // `[a, b]` where a list is expected. `[]` is an empty list, which allocates nothing.
     Type* list_literal(Expr* e, Type* list) {
         Type* want = list->elem;
-        if (e->repeat) {
-            Type* elem = check(e->elems[0], want);
-            check(e->repeat, T.usize);
+        if (e->parts->repeat) {
+            Type* elem = check(e->parts->elems[0], want);
+            check(e->parts->repeat, T.usize);
             if (!is_bad(elem) && !is_copy(elem) && !instance_mode_) {
-                error(e->elems[0]->span, "`[x; n]` copies `x`, but " + name_of(elem) +
+                error(e->parts->elems[0]->span, "`[x; n]` copies `x`, but " + name_of(elem) +
                                              " isn't `Copy`; push copies in a loop instead");
             }
             return list;
         }
-        for (Expr* x : e->elems) check(x, want);
-        e->is_const = e->elems.empty();
+        for (Expr* x : e->parts->elems) check(x, want);
+        e->is_const = e->parts->elems.empty();
         return list;
     }
 
@@ -10236,9 +10238,9 @@ private:
 
     Type* check_if(Expr* e, Type* expected, bool stmt) {
         Type* a = nullptr;
-        if (e->let_pattern) {
+        if (e->parts->let_pattern) {
             // `if let p = v`: the pattern's names are visible in the first block only.
-            Pattern* p = e->let_pattern;
+            Pattern* p = e->parts->let_pattern;
             find_at_ = e->cond;
             Type* vt = handled(e->cond);
             find_at_ = nullptr;
@@ -10290,20 +10292,20 @@ private:
         }
         if (stmt) {
             if (!a) a = check_block(e->block, nullptr, BlockUse::stmt);
-            if (!e->else_) return T.unit;
-            Type* b = e->else_->kind == ExprKind::if_ ? check_if(e->else_, nullptr, true)
-                                                      : check_block(e->else_->block, nullptr, BlockUse::stmt);
-            e->else_->type = b;
+            if (!e->parts->else_) return T.unit;
+            Type* b = e->parts->else_->kind == ExprKind::if_ ? check_if(e->parts->else_, nullptr, true)
+                                                      : check_block(e->parts->else_->block, nullptr, BlockUse::stmt);
+            e->parts->else_->type = b;
             return a->kind == TypeKind::never && b->kind == TypeKind::never ? T.never : T.unit;
         }
-        if (!e->else_) {
+        if (!e->parts->else_) {
             if (!a) check_block(e->block, expected, BlockUse::value);
             error(e->span, "an `if` used as a value needs an `else`");
             return T.error;
         }
         if (!a) a = check_block(e->block, expected, BlockUse::value);
         Type* want = expected ? expected : (a->kind == TypeKind::never || is_bad(a) ? nullptr : a);
-        Type* b = check(e->else_, want);
+        Type* b = check(e->parts->else_, want);
         if (is_bad(a) || is_bad(b)) return T.error;
         if (a->kind == TypeKind::never) return b;
         return a;
@@ -10311,7 +10313,7 @@ private:
 
     Type* check_loop(Expr* e, Type* expected, bool stmt) {
         push_loop(!e->from_while, stmt, expected);
-        e->loop_id = loops_.back().id;
+        e->add(ctx_.arena).loop_id = loops_.back().id;
         check_block(e->block, nullptr, BlockUse::stmt);
         LoopCtx loop = loops_.back();
         loops_.pop_back();
@@ -10323,24 +10325,24 @@ private:
     // --- match ------------------------------------------------------------------------------
 
     Type* check_match(Expr* e, Type* expected, bool stmt) {
-        Type* st = handled(e->scrutinee);
+        Type* st = handled(e->parts->scrutinee);
         if (st->kind == TypeKind::never) st = T.error;
-        e->loop_id = next_loop_++;
-        if (e->arms.empty()) {
+        e->add(ctx_.arena).loop_id = next_loop_++;
+        if (e->parts->arms.empty()) {
             error(e->span, "a `match` needs at least one arm");
             return T.error;
         }
         bool patterns_ok = !is_bad(st);
         Type* result = nullptr;
         bool all_never = true, any_bad = false;
-        Local* root = e->by_mut && !is_bad(st) ? part_view_place(e->scrutinee, "match mut") : nullptr;
+        Local* root = e->by_mut && !is_bad(st) ? part_view_place(e->parts->scrutinee, "match mut") : nullptr;
         PartViews views{"match mut", {}};
-        for (MatchArm& arm : e->arms) {
+        for (MatchArm& arm : e->parts->arms) {
             push_scope();
             if (e->by_mut) part_views_ = &views;
             patterns_ok = check_pattern(arm.pattern, st) && patterns_ok;
             part_views_ = nullptr;
-            if (root) hold_part_views(root, e->scrutinee, "match mut");
+            if (root) hold_part_views(root, e->parts->scrutinee, "match mut");
             if (arm.guard) check_condition(arm.guard);
             Type* t;
             if (stmt) {
@@ -10354,7 +10356,7 @@ private:
             if (t->kind != TypeKind::never) all_never = false;
             pop_scope();
         }
-        if (root && patterns_ok && !any_bad) part_views_changed(views, e->scrutinee);
+        if (root && patterns_ok && !any_bad) part_views_changed(views, e->parts->scrutinee);
         if (patterns_ok) check_arms(e, st);
         if (stmt) return all_never ? T.never : T.unit;
         if (any_bad) return T.error;
@@ -10405,7 +10407,7 @@ private:
         pool_.clear();
         std::vector<Row> rows;
         std::vector<Type*> types{st};
-        for (MatchArm& arm : e->arms) {
+        for (MatchArm& arm : e->parts->arms) {
             Row q{reduce(arm.pattern)};
             if (!useful(rows, q, types, nullptr)) {
                 error(arm.pattern->span, "this arm never matches: the arms before it cover every value it would");
@@ -10414,7 +10416,7 @@ private:
         }
         Row w;
         if (useful(rows, Row{wild()}, types, &w)) {
-            Span at{e->span.file, e->span.begin, e->scrutinee->span.end};
+            Span at{e->span.file, e->span.begin, e->parts->scrutinee->span.end};
             error(at, "this `match` doesn't cover " + q(render(w[0], st)) + "; add an arm for it, or `_ =>` for the rest");
         }
     }
@@ -10768,7 +10770,7 @@ private:
             while ((v->kind == ExprKind::name || v->kind == ExprKind::field) && v->ref == Ref::const_ && v->item->value) {
                 v = v->item->value;
             }
-            if (v->kind != ExprKind::string_lit || !v->interpolations.empty()) {
+            if (v->kind != ExprKind::string_lit || !v->parts->interpolations.empty()) {
                 error(p->value->span, "a string pattern must be a string literal or a `str` constant");
                 return false;
             }
@@ -11280,7 +11282,7 @@ private:
         it->checked_signature = true;
         it->used = true;
         e->item = it;
-        std::vector<Param> ps(e->params.begin(), e->params.end());
+        std::vector<Param> ps(e->parts->params.begin(), e->parts->params.end());
         if (ps.size() != params.size()) {
             error(e->span, "this closure takes " + std::to_string(ps.size()) + " parameter" + (ps.size() == 1 ? "" : "s") +
                                ", but " + std::to_string(params.size()) + (params.size() == 1 ? " is" : " are") + " wanted");
@@ -11326,7 +11328,7 @@ private:
         for (Param& p : it->params) declare(p.local);
         // One that gives nothing back is a statement, as a function's body is, so it can end
         // with an `if` that has no `else`.
-        Type* body = result && result->kind == TypeKind::unit ? check_expr_stmt(e->body, false) : check(e->body, result);
+        Type* body = result && result->kind == TypeKind::unit ? check_expr_stmt(e->parts->body, false) : check(e->parts->body, result);
         pop_scope();
         if (unsafe_used_) {
             it->uses_unsafe = true;
@@ -11362,11 +11364,11 @@ private:
         it->captures = ctx_.arena.copy(caps);
         // Its value, given back: the body, or a statement of it for a closure that gives nothing.
         auto* st = ctx_.arena.make<Stmt>();
-        st->span = e->body->span;
+        st->span = e->parts->body->span;
         st->kind = r->kind == TypeKind::unit ? StmtKind::expr : StmtKind::return_;
-        st->value = e->body;
+        st->value = e->parts->body;
         auto* b = ctx_.arena.make<Block>();
-        b->span = e->body->span;
+        b->span = e->parts->body->span;
         std::vector<Stmt*> one{st};
         b->stmts = ctx_.arena.copy(one);
         it->body = b;
@@ -11399,7 +11401,7 @@ private:
     void check_args(Expr* e) {
         for (Arg& a : e->args) {
             if (a.value->kind == ExprKind::closure && fn_) {
-                closure_fn(a.value, std::vector<Type*>(a.value->params.size(), T.error), nullptr, false, true);
+                closure_fn(a.value, std::vector<Type*>(a.value->parts->params.size(), T.error), nullptr, false, true);
             } else {
                 check(a.value, nullptr);
             }
@@ -11439,7 +11441,7 @@ private:
         }
         // Where an error left what's wanted unknown, its body is checked for the names it uses.
         if (expected && is_bad(expected)) {
-            closure_fn(e, std::vector<Type*>(e->params.size(), T.error), nullptr, false, true);
+            closure_fn(e, std::vector<Type*>(e->parts->params.size(), T.error), nullptr, false, true);
             return T.error;
         }
         if (expected && expected->kind == TypeKind::fn_) {
@@ -11467,7 +11469,7 @@ private:
             return expected;
         }
         std::vector<Type*> params;
-        for (const Param& p : e->params) {
+        for (const Param& p : e->parts->params) {
             if (!p.type) {
                 error(p.span, "can't tell what " + q(text(p.name)) + " is; give it a type, as in " +
                                   q("|" + std::string(text(p.name)) + ": i32| ...") +
@@ -11497,19 +11499,19 @@ private:
         std::vector<Type*> params;
         for (std::size_t i = 0; i < sig->elems.size(); i++) {
             Type* want = sig->elems[i];
-            if (i < e->params.size() && e->params[i].type && unresolved(want, vars, s)) {
-                Type* written = resolve_type(e->params[i].type);
+            if (i < e->parts->params.size() && e->parts->params[i].type && unresolved(want, vars, s)) {
+                Type* written = resolve_type(e->parts->params[i].type);
                 if (is_bad(written)) return T.error;
                 unify(sig->elems[i], written, s, vars);
                 want = subst(want, s);
             }
             if (unresolved(want, vars, s) && quiet) {
-                closure_fn(e, std::vector<Type*>(e->params.size(), T.error), nullptr, false, true);
+                closure_fn(e, std::vector<Type*>(e->parts->params.size(), T.error), nullptr, false, true);
                 return T.error;
             }
             if (unresolved(want, vars, s)) {
-                std::string name = i < e->params.size() ? std::string(text(e->params[i].name)) : "x";
-                error(i < e->params.size() ? e->params[i].span : e->span,
+                std::string name = i < e->parts->params.size() ? std::string(text(e->parts->params[i].name)) : "x";
+                error(i < e->parts->params.size() ? e->parts->params[i].span : e->span,
                       "can't tell what " + q(name) + " is yet; give it a type, as in " + q("|" + name + ": i32| ...") +
                           ", or the arguments before the closure that say");
                 return T.error;
@@ -11519,9 +11521,9 @@ private:
         Type* want_result = subst(sig->elem, s);
         bool infer_result = unresolved(want_result, vars, s);
         Item* it = closure_fn(e, params, infer_result ? nullptr : want_result, false, f->call_mut);
-        if (is_bad(it->result_type) || e->params.size() != params.size()) return T.error;
+        if (is_bad(it->result_type) || e->parts->params.size() != params.size()) return T.error;
         if (infer_result && !unify(sig->elem, it->result_type, s, vars)) {
-            error(e->body->span, "this closure gives back " + a_type(it->result_type) + ", which doesn't fit " +
+            error(e->parts->body->span, "this closure gives back " + a_type(it->result_type) + ", which doesn't fit " +
                                      q(callable_text(f->call, f->call_mut)));
             return T.error;
         }
@@ -11536,14 +11538,14 @@ private:
     Type* call(Expr* e, Type* expected) {
         Expr* callee = e->callee;
         // `f(a) |x| { ... }`: a closure after the call is its last argument (CLX-98).
-        if (e->trailing) {
+        if (e->parts->trailing) {
             std::vector<Arg> args(e->args.begin(), e->args.end());
             Arg a;
-            a.value = e->trailing;
-            a.span = e->trailing->span;
+            a.value = e->parts->trailing;
+            a.span = e->parts->trailing->span;
             args.push_back(a);
             e->args = ctx_.arena.copy(args);
-            e->trailing = nullptr;
+            e->add(ctx_.arena).trailing = nullptr;
         }
         // `v.x(1)` with the cursor at `x`: what could be there is what could be without the call.
         if (S_.check_opt.completion && cursor_in_callee(callee)) {
@@ -11607,7 +11609,7 @@ private:
                             return T.error;
                         }
                         use_item(r.item);
-                        return fn_call(e, r.item, nullptr, expected, Subst{}, callee->type_args);
+                        return fn_call(e, r.item, nullptr, expected, Subst{}, callee->parts->type_args);
                     }
                     // `Tagged<i32>()`: a generic type alias builds what it names (CLX-436).
                     [[fallthrough]];
@@ -11619,9 +11621,12 @@ private:
                     struct Restore {
                         Expr* callee;
                         Slice<TypeExpr*> args;
-                        ~Restore() { callee->type_args = args; }
-                    } restore{callee, callee->type_args};
-                    if (r.kind == NameKind::item) callee->type_args = {};
+                        Arena& arena;
+                        ~Restore() {
+                            if (!args.empty()) callee->add(arena).type_args = args;
+                        }
+                    } restore{callee, callee->parts->type_args, ctx_.arena};
+                    if (r.kind == NameKind::item && !restore.args.empty()) callee->add(ctx_.arena).type_args = {};
                     if (is_bad(t)) {
                         check_args(e);
                         return T.error;
@@ -11633,7 +11638,7 @@ private:
                     if (t == T.string) return string_call(e);
                     // A type alias of a collection builds one as its own name does: `Names()`
                     // for `type Names = Map<String, i32>` is `Map<String, i32>()` (CLX-436).
-                    if (callee->type_args.empty()) {
+                    if (callee->parts->type_args.empty()) {
                         if (t->kind == TypeKind::map || t->kind == TypeKind::set) {
                             return table_call(e, t, t->kind == TypeKind::map, t->table);
                         }
@@ -11688,7 +11693,7 @@ private:
             // Single `resolve_name` for interface calls (`I.m(...)`) and static/type calls (`T.m(...)`).
             if (callee->lhs->kind == ExprKind::name) {
                 Resolved r = resolve_name(callee->lhs->path.parts[0]);
-                if (!e->only_interface && r.kind == NameKind::item && r.item->kind == ItemKind::interface) {
+                if (!e->parts->only_interface && r.kind == NameKind::item && r.item->kind == ItemKind::interface) {
                     return interface_call(e, r.item);
                 }
                 if (names_a_type(r)) {
@@ -11703,7 +11708,7 @@ private:
                 }
             }
             // `f().context(text)` takes the result of a call that can fail (CLX-95).
-            bool context = callee->member == n_context_ && error_item_ && callee->type_args.empty() && !e->only_interface;
+            bool context = callee->member == n_context_ && error_item_ && callee->parts->type_args.empty() && !e->parts->only_interface;
             Type* recv = context ? handled(callee->lhs) : check(callee->lhs, nullptr);
             if (context && recv->is_result) return context_call(e, recv);
             if (is_bad(recv)) {
@@ -11719,7 +11724,7 @@ private:
             if (recv->kind == TypeKind::dyn && callee->member != n_copy_) return dyn_call(e, recv, expected);
             // `p.cast<T>()` and `p.to_fn<F>()` (CLX-332, CLX-333).
             if (recv->kind == TypeKind::pointer && callee->member != n_copy_) return pointer_method(e, recv);
-            if (recv->kind == TypeKind::fn_ && recv->c_abi && text(callee->member) == "addr" && !e->only_interface) {
+            if (recv->kind == TypeKind::fn_ && recv->c_abi && text(callee->member) == "addr" && !e->parts->only_interface) {
                 if (unsafe_depth_ == 0) {
                     error(callee->span, "taking a C function's address needs `unsafe`; write `unsafe { f.addr() }`");
                     check_args(e);
@@ -11730,34 +11735,34 @@ private:
             }
             // `addr.to_ptr<T>()` and `addr.to_fn<F>()` (CLX-389). A method of the program's own of
             // that name, from an interface the number implements, comes first.
-            if (is_int(recv) && (text(callee->member) == "to_ptr" || text(callee->member) == "to_fn") && !e->only_interface &&
+            if (is_int(recv) && (text(callee->member) == "to_ptr" || text(callee->member) == "to_fn") && !e->parts->only_interface &&
                 !lookup(recv, callee->member).fn) {
                 return address_method(e, recv);
             }
-            if (recv->kind == TypeKind::simd && text(callee->member) == "bitcast" && !e->only_interface) {
+            if (recv->kind == TypeKind::simd && text(callee->member) == "bitcast" && !e->parts->only_interface) {
                 return simd_method(e, recv);
             }
-            if (!callee->type_args.empty() && !lookup(recv, callee->member, e->only_interface).fn) {
-                error(callee->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
+            if (!callee->parts->type_args.empty() && !lookup(recv, callee->member, e->parts->only_interface).fn) {
+                error(callee->parts->type_args[0]->span, q(text(callee->member)) + " doesn't take generic arguments");
                 check_args(e);
                 return T.error;
             }
-            if (callee->member == n_copy_ && !e->only_interface) return copy_call(e, recv);
-            if (callee->member == n_cmp_ && !e->only_interface) return cmp_call(e, recv);
-            if (callee->member == n_java_hash_ && !e->only_interface) return java_hash_call(e, recv);
-            if (callee->member == n_add_ && recv == hasher_type_ && !e->only_interface) return hash_add(e);
-            Member mem = lookup(recv, callee->member, e->only_interface);
+            if (callee->member == n_copy_ && !e->parts->only_interface) return copy_call(e, recv);
+            if (callee->member == n_cmp_ && !e->parts->only_interface) return cmp_call(e, recv);
+            if (callee->member == n_java_hash_ && !e->parts->only_interface) return java_hash_call(e, recv);
+            if (callee->member == n_add_ && recv == hasher_type_ && !e->parts->only_interface) return hash_add(e);
+            Member mem = lookup(recv, callee->member, e->parts->only_interface);
             // Through a parameter, the bound says which interface answers, and an instance, whose
             // type could have the name in another interface too, keeps to it.
-            if (recv->kind == TypeKind::param && mem.fn && !mem.ambiguous) e->only_interface = mem.iface;
+            if (recv->kind == TypeKind::param && mem.fn && !mem.ambiguous) e->add(ctx_.arena).only_interface = mem.iface;
             if (mem.ambiguous) {
                 error(callee->span, q(text(callee->member)) + " is in more than one interface " + name_of(recv) +
                                         " implements; say which, as in " + q(ambiguity_example(recv, callee->member)));
                 check_args(e);
                 return T.error;
             }
-            if (!mem.fn && e->only_interface) {
-                error(callee->lhs->span, name_of(recv) + " doesn't implement " + q(iface_text(e->only_interface)));
+            if (!mem.fn && e->parts->only_interface) {
+                error(callee->lhs->span, name_of(recv) + " doesn't implement " + q(iface_text(e->parts->only_interface)));
                 check_args(e);
                 return T.error;
             }
@@ -11775,7 +11780,7 @@ private:
                     return T.error;
                 }
                 use_item(mem.fn);
-                return fn_call(e, mem.fn, callee->lhs, expected, std::move(mem.s), callee->type_args);
+                return fn_call(e, mem.fn, callee->lhs, expected, std::move(mem.s), callee->parts->type_args);
             }
             if (recv->kind == TypeKind::param) {
                 error(callee->span, name_of(recv) + " has no method " + q(text(callee->member)) +
@@ -11854,13 +11859,13 @@ private:
             return T.error;
         }
         Expr* recv = e->args[0].value;
-        Expr* f = ctx_.arena.make<Expr>(*callee);
+        Expr* f = ctx_.arena.make<Expr>(*callee, ctx_.arena);
         f->lhs = recv;
         f->span = callee->span;
         std::vector<Arg> rest(e->args.begin() + 1, e->args.end());
         e->callee = f;
         e->args = ctx_.arena.copy(rest);
-        e->only_interface = iface;
+        e->add(ctx_.arena).only_interface = iface;
         return call(e, nullptr);
     }
 
@@ -11945,8 +11950,8 @@ private:
             if (i != UINT32_MAX) return variant_call(e, t, i, expected);
             if (m == "try_from") return try_from(e, t);
         }
-        Member mem = lookup(t, e->callee->member, e->only_interface);
-        if (t->kind == TypeKind::param && mem.fn && !mem.ambiguous) e->only_interface = mem.iface;
+        Member mem = lookup(t, e->callee->member, e->parts->only_interface);
+        if (t->kind == TypeKind::param && mem.fn && !mem.ambiguous) e->add(ctx_.arena).only_interface = mem.iface;
         if (mem.ambiguous) {
             error(e->callee->span, q(m) + " is in more than one " + (is_identity(t) ? "impl of " : "interface ") + name_of(t) +
                                        (is_identity(t) ? "; give its types, as in " + q(std::string(text(t->generic->name)) + "<...>." + std::string(m) + "(...)")
@@ -11962,7 +11967,7 @@ private:
                 return T.error;
             }
             use_item(mem.fn);
-            return fn_call(e, mem.fn, nullptr, expected, std::move(mem.s), e->callee->type_args);
+            return fn_call(e, mem.fn, nullptr, expected, std::move(mem.s), e->callee->parts->type_args);
         }
         error(e->callee->span, name_of(t) + " has no function " + q(m));
         check_args(e);
@@ -12159,7 +12164,7 @@ private:
                 error(a.value->span, "`isolate_owned` gives its input to a function that takes it with `own`, as "
                                      "`fn parse(bytes: own List<u8>) -> Packet` does, and a closure's parameters are only "
                                      "read; pass a function, or give a closure that only reads to `isolate`");
-                if (fn_) closure_fn(a.value, std::vector<Type*>(a.value->params.size(), T.error), nullptr, false, true);
+                if (fn_) closure_fn(a.value, std::vector<Type*>(a.value->parts->params.size(), T.error), nullptr, false, true);
                 ordered[index] = a.value;
                 ok = false;
                 continue;
@@ -12189,7 +12194,7 @@ private:
                 str_view_ok_ = saved_view;
                 if (is_bad(got)) bad_arg = true;
             }
-            if (p.mode == ParamMode::mut && a.value->to_dyn) {
+            if (p.mode == ParamMode::mut && a.value->parts->to_dyn) {
                 mut_dyn(a.value);
             } else if (p.mode == ParamMode::mut) {
                 if (!a.is_mut) {
@@ -12479,12 +12484,12 @@ private:
         if ((e->kind == ExprKind::name || e->kind == ExprKind::self) && e->local == l) return true;
         if (mentions(e->lhs, l, part) || mentions(e->rhs, l, part) || mentions(e->callee, l, part)) return true;
         for (const Arg& a : e->args) if (mentions(a.value, l, part)) return true;
-        for (const Expr* x : e->elems) if (mentions(x, l, part)) return true;
-        for (const FieldInit& f : e->fields) if (mentions(f.value, l, part)) return true;
-        for (const Expr* x : e->interpolations) if (mentions(x, l, part)) return true;
-        if (mentions(e->repeat, l, part) || mentions(e->cond, l, part) || mentions(e->else_, l, part)) return true;
-        if (mentions(e->block, l, part) || mentions(e->scrutinee, l, part) || mentions(e->body, l, part)) return true;
-        for (const MatchArm& a : e->arms) if (mentions(a.guard, l, part) || mentions(a.body, l, part)) return true;
+        for (const Expr* x : e->parts->elems) if (mentions(x, l, part)) return true;
+        for (const FieldInit& f : e->parts->fields) if (mentions(f.value, l, part)) return true;
+        for (const Expr* x : e->parts->interpolations) if (mentions(x, l, part)) return true;
+        if (mentions(e->parts->repeat, l, part) || mentions(e->cond, l, part) || mentions(e->parts->else_, l, part)) return true;
+        if (mentions(e->block, l, part) || mentions(e->parts->scrutinee, l, part) || mentions(e->parts->body, l, part)) return true;
+        for (const MatchArm& a : e->parts->arms) if (mentions(a.guard, l, part) || mentions(a.body, l, part)) return true;
         return false;
     }
 
@@ -12555,7 +12560,7 @@ private:
                     par_place(pl, e->callee->lhs, len, out);
                 }
                 for (Arg& a : e->args) par_walk(pl, a.value, out);
-                if (e->trailing) par_walk(pl, e->trailing, out);
+                if (e->parts->trailing) par_walk(pl, e->parts->trailing, out);
                 return;
             default:
                 each_child(e, [&](Expr* x) { par_walk(pl, x, out); }, [&](Block* b) { par_walk(pl, b, out); });
@@ -12843,7 +12848,7 @@ private:
             return T.error;
         }
         if (e->args.size() != 1 || e->args[0].value->kind != ExprKind::string_lit ||
-            !e->args[0].value->interpolations.empty()) {
+            !e->args[0].value->parts->interpolations.empty()) {
             error(e->span, "`embed` takes the file's path, as a string with no `{...}` in it, from the folder of the "
                            "file it's in: `embed(\"data.bin\")`");
             check_args(e);
@@ -13006,19 +13011,19 @@ private:
             check_args(e);
             return T.error;
         }
-        if (callee->type_args.size() > 1) {
-            error(callee->type_args[1]->span, "`null_ptr` takes one generic argument, the type it points to: `null_ptr<u8>()`");
+        if (callee->parts->type_args.size() > 1) {
+            error(callee->parts->type_args[1]->span, "`null_ptr` takes one generic argument, the type it points to: `null_ptr<u8>()`");
             return T.error;
         }
-        if (callee->type_args.empty()) {
+        if (callee->parts->type_args.empty()) {
             if (expected && expected->kind == TypeKind::pointer) return expected;
             error(e->span, "can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`");
             return T.error;
         }
-        Type* to = resolve_type(callee->type_args[0], true);
+        Type* to = resolve_type(callee->parts->type_args[0], true);
         if (is_bad(to)) return T.error;
         if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
-            error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+            error(callee->parts->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
             return T.error;
         }
         return T.pointer_of(to, false);
@@ -13041,7 +13046,7 @@ private:
             check_args(e);
             return T.error;
         }
-        if (callee->type_args.size() != 1) {
+        if (callee->parts->type_args.size() != 1) {
             error(callee->span, q(m) + " takes one generic argument, the type: " + example);
             check_args(e);
             return T.error;
@@ -13051,18 +13056,18 @@ private:
             check_args(e);
             return T.error;
         }
-        Type* to = resolve_type(callee->type_args[0], true);
+        Type* to = resolve_type(callee->parts->type_args[0], true);
         if (is_bad(to)) return T.error;
         Type* result = to;
         if (fn) {
             if (to->kind != TypeKind::fn_ || !to->c_abi) {
-                error(callee->type_args[0]->span, "`to_fn` makes a C function from an address, so its type is an "
+                error(callee->parts->type_args[0]->span, "`to_fn` makes a C function from an address, so its type is an "
                                                   "`extern \"C\" fn(...)`, not " + a_type(to));
                 return T.error;
             }
         } else {
             if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
-                error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+                error(callee->parts->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
                 return T.error;
             }
             result = T.pointer_of(to, false);
@@ -13122,15 +13127,15 @@ private:
         Expr* callee = e->callee;
         callee->ref = Ref::type;
         Type* t = nullptr;
-        if (callee->type_args.size() == 1) {
-            Type* elem = resolve_type(callee->type_args[0]);
+        if (callee->parts->type_args.size() == 1) {
+            Type* elem = resolve_type(callee->parts->type_args[0]);
             if (is_bad(elem)) return T.error;
             if (elem->kind == TypeKind::unit || elem->kind == TypeKind::never) {
-                error(callee->type_args[0]->span, "a list can't hold " + name_of(elem));
+                error(callee->parts->type_args[0]->span, "a list can't hold " + name_of(elem));
                 return T.error;
             }
             t = T.list_of(elem);
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, "`List` takes one generic argument, the type of its elements: `List<i32>()`");
             return T.error;
         } else if (expected && expected->kind == TypeKind::list && !expected->heap && !expected->boxed) {
@@ -13157,15 +13162,15 @@ private:
         Expr* callee = e->callee;
         callee->ref = Ref::type;
         Type* t = nullptr;
-        if (callee->type_args.size() == 1) {
-            Type* elem = resolve_type(callee->type_args[0]);
+        if (callee->parts->type_args.size() == 1) {
+            Type* elem = resolve_type(callee->parts->type_args[0]);
             if (is_bad(elem)) return T.error;
             if (elem->kind == TypeKind::unit || elem->kind == TypeKind::never) {
-                error(callee->type_args[0]->span, "a deque can't hold " + name_of(elem));
+                error(callee->parts->type_args[0]->span, "a deque can't hold " + name_of(elem));
                 return T.error;
             }
             t = T.deque_of(elem);
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, "`Deque` takes one generic argument, the type of its elements: `Deque<i32>()`");
             return T.error;
         } else if (expected && expected->kind == TypeKind::deque) {
@@ -13202,11 +13207,11 @@ private:
         Expr* callee = e->callee;
         callee->ref = Ref::type;
         Type* t = nullptr;
-        if (callee->type_args.size() == 1) {
-            Type* elem = resolve_type(callee->type_args[0]);
-            if (is_bad(elem) || !slot_elem(elem, callee->type_args[0]->span)) return T.error;
+        if (callee->parts->type_args.size() == 1) {
+            Type* elem = resolve_type(callee->parts->type_args[0]);
+            if (is_bad(elem) || !slot_elem(elem, callee->parts->type_args[0]->span)) return T.error;
             t = T.slot_map_of(elem);
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, "`SlotMap` takes one generic argument, the type of its values: `SlotMap<Entity>()`");
             return T.error;
         } else if (expected && expected->kind == TypeKind::slot_map) {
@@ -13232,8 +13237,8 @@ private:
     Type* arena_call(Expr* e) {
         Expr* callee = e->callee;
         callee->ref = Ref::type;
-        if (!callee->type_args.empty()) {
-            error(callee->type_args[0]->span, "`Arena` doesn't take generic arguments; the lists made from it do: `a.list<i32>()`");
+        if (!callee->parts->type_args.empty()) {
+            error(callee->parts->type_args[0]->span, "`Arena` doesn't take generic arguments; the lists made from it do: `a.list<i32>()`");
             check_args(e);
             return T.error;
         }
@@ -13259,11 +13264,11 @@ private:
         e->call = CallKind::builtin_method;
         if (m == "list") {
             Type* elem = nullptr;
-            if (callee->type_args.size() == 1) {
-                elem = resolve_type(callee->type_args[0]);
-                if (is_bad(elem) || !arena_elem(elem, callee->type_args[0]->span)) elem = T.error;
-            } else if (!callee->type_args.empty()) {
-                error(callee->type_args[0]->span, "`list` takes one generic argument, the type of its elements: `a.list<i32>()`");
+            if (callee->parts->type_args.size() == 1) {
+                elem = resolve_type(callee->parts->type_args[0]);
+                if (is_bad(elem) || !arena_elem(elem, callee->parts->type_args[0]->span)) elem = T.error;
+            } else if (!callee->parts->type_args.empty()) {
+                error(callee->parts->type_args[0]->span, "`list` takes one generic argument, the type of its elements: `a.list<i32>()`");
                 elem = T.error;
             } else if (expected && expected->arena_list) {
                 elem = expected->elem;
@@ -13314,7 +13319,7 @@ private:
             return T.error;
         }
         e->bmethod = b;
-        if (!callee->type_args.empty()) error(callee->type_args[0]->span, q(m) + " doesn't take generic arguments");
+        if (!callee->parts->type_args.empty()) error(callee->parts->type_args[0]->span, q(m) + " doesn't take generic arguments");
         check_args(e);
         if (!e->args.empty()) {
             error(e->span, q(m) + " takes no arguments");
@@ -13437,10 +13442,10 @@ private:
         Expr* callee = e->callee;
         callee->ref = Ref::type;
         Type* t = nullptr;
-        if (callee->type_args.size() == 1) {
-            Type* elem = resolve_type(callee->type_args[0]);
-            if (!is_bad(elem) && queue_elem(elem, callee->type_args[0]->span)) t = T.receiver_of(elem);
-        } else if (!callee->type_args.empty()) {
+        if (callee->parts->type_args.size() == 1) {
+            Type* elem = resolve_type(callee->parts->type_args[0]);
+            if (!is_bad(elem) && queue_elem(elem, callee->parts->type_args[0]->span)) t = T.receiver_of(elem);
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, "`Receiver` takes one generic argument, the type of its messages: `Receiver<i32>()`");
         } else if (expected && expected->kind == TypeKind::receiver) {
             t = expected;
@@ -13482,7 +13487,7 @@ private:
             error(callee->span, "`Thread.spawn` starts a thread, whose timing nothing safe may depend on, so calling it needs `unsafe`");
         }
         unsafe_used_ = true;
-        if (!callee->type_args.empty()) error(callee->type_args[0]->span, "`spawn` doesn't take generic arguments");
+        if (!callee->parts->type_args.empty()) error(callee->parts->type_args[0]->span, "`spawn` doesn't take generic arguments");
         if (e->args.size() != 1 || e->args[0].name || e->args[0].is_mut) {
             check_args(e);
             error(e->span, "`Thread.spawn` takes one argument, the task the thread runs, which moves to it");
@@ -13550,7 +13555,7 @@ private:
             return T.error;
         }
         e->bmethod = b;
-        if (!callee->type_args.empty()) error(callee->type_args[0]->span, q(m) + " doesn't take generic arguments");
+        if (!callee->parts->type_args.empty()) error(callee->parts->type_args[0]->span, q(m) + " doesn't take generic arguments");
         if (arg) {
             if (e->args.size() != 1 || e->args[0].name || e->args[0].is_mut) {
                 check_args(e);
@@ -13615,7 +13620,7 @@ private:
                                 "needs `unsafe`");
         }
         unsafe_used_ = true;
-        if (!callee->type_args.empty()) error(callee->type_args[0]->span, "`open` doesn't take generic arguments");
+        if (!callee->parts->type_args.empty()) error(callee->parts->type_args[0]->span, "`open` doesn't take generic arguments");
         if (e->args.size() != 1 || e->args[0].name || e->args[0].is_mut) {
             check_args(e);
             error(e->span, "`Library.open` takes one argument, the library's path");
@@ -13656,15 +13661,15 @@ private:
         e->bmethod = b;
         Type* f = nullptr;
         if (b == BMethod::lib_find) {
-            if (callee->type_args.size() == 1) {
-                f = resolve_type(callee->type_args[0]);
+            if (callee->parts->type_args.size() == 1) {
+                f = resolve_type(callee->parts->type_args[0]);
                 if (!is_bad(f) && f->kind != TypeKind::fn_) {
-                    error(callee->type_args[0]->span, "`find` gives a function, so what it finds is a `fn(...)`, not " +
+                    error(callee->parts->type_args[0]->span, "`find` gives a function, so what it finds is a `fn(...)`, not " +
                                                          a_type(f));
                     f = T.error;
                 }
-            } else if (callee->type_args.size() > 1) {
-                error(callee->type_args[1]->span, "`find` takes one generic argument, the function's type: "
+            } else if (callee->parts->type_args.size() > 1) {
+                error(callee->parts->type_args[1]->span, "`find` takes one generic argument, the function's type: "
                                                   "`find<fn(i32) -> i32>(name)`");
                 f = T.error;
             } else if (expected && expected->kind == TypeKind::fn_) {
@@ -13686,8 +13691,8 @@ private:
                                         a_type(f) + "; a C function's address comes from C, as a pointer, and `to_fn` makes it one");
                 f = T.error;
             }
-        } else if (!callee->type_args.empty()) {
-            error(callee->type_args[0]->span, q(m) + " doesn't take generic arguments");
+        } else if (!callee->parts->type_args.empty()) {
+            error(callee->parts->type_args[0]->span, q(m) + " doesn't take generic arguments");
         }
         if (b == BMethod::lib_close) {
             check_args(e);
@@ -13726,13 +13731,13 @@ private:
         callee->ref = Ref::type;
         const char* word = shared ? "`Shared`" : "`Box`";
         Type* want = expected && expected->kind == TypeKind::list && expected->boxed && expected->shared == shared ? expected->elem : nullptr;
-        if (callee->type_args.size() == 1) {
-            want = resolve_type(callee->type_args[0]);
+        if (callee->parts->type_args.size() == 1) {
+            want = resolve_type(callee->parts->type_args[0]);
             if (is_bad(want)) {
                 check_args(e);
                 return T.error;
             }
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, std::string(word) + " takes one generic argument, the type of the value it holds: " +
                                     (shared ? "`Shared<Config>(c)`" : "`Box<Node>(n)`"));
             check_args(e);
@@ -13755,8 +13760,8 @@ private:
         callee->named_type = box;
         std::vector<Expr*> one{value};
         e->kind = ExprKind::array_lit;
-        e->elems = ctx_.arena.copy(one);
-        e->repeat = nullptr;
+        e->add(ctx_.arena).elems = ctx_.arena.copy(one);
+        if (e->parts->repeat) e->add(ctx_.arena).repeat = nullptr;
         e->is_const = false;
         return box;
     }
@@ -13798,11 +13803,11 @@ private:
         Expr* callee = e->callee;
         callee->ref = Ref::type;
         Type* t = nullptr;
-        if (callee->type_args.size() == 1) {
-            Type* elem = resolve_type(callee->type_args[0]);
-            if (is_bad(elem) || !heap_elem(elem, callee->type_args[0]->span)) return T.error;
+        if (callee->parts->type_args.size() == 1) {
+            Type* elem = resolve_type(callee->parts->type_args[0]);
+            if (is_bad(elem) || !heap_elem(elem, callee->parts->type_args[0]->span)) return T.error;
             t = T.heap_of(elem);
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, "`PriorityQueue` takes one generic argument, the type of its elements: `PriorityQueue<i32>()`");
             return T.error;
         } else if (expected && expected->kind == TypeKind::list && expected->heap) {
@@ -14093,16 +14098,16 @@ private:
         std::string example = name + (map ? "<String, i32>()" : "<i32>()");
         Type* t = nullptr;
         std::size_t want = map ? 2 : 1;
-        if (callee->type_args.size() == want) {
+        if (callee->parts->type_args.size() == want) {
             std::vector<Type*> args;
-            for (TypeExpr* a : callee->type_args) {
+            for (TypeExpr* a : callee->parts->type_args) {
                 Type* x = resolve_type(a);
                 if (is_bad(x)) return T.error;
                 args.push_back(x);
             }
-            check_key(args[0], callee->type_args[0]->span, table);
+            check_key(args[0], callee->parts->type_args[0]->span, table);
             t = map ? T.map_of(args[0], args[1], table) : T.set_of(args[0], table);
-        } else if (!callee->type_args.empty()) {
+        } else if (!callee->parts->type_args.empty()) {
             error(callee->span, map ? q(name) + " takes two generic arguments, the types of its keys and values: " + q(example)
                                     : q(name) + " takes one generic argument, the type of its values: " + q(example));
             return T.error;
@@ -14728,7 +14733,7 @@ private:
                     error(e->args[0].value->span, q(text(root->name)) + " is changed by `push_str`, so it can't be "
                                                   "what's pushed; push a copy");
                 } else if (b == BMethod::push_str && e->args[0].value->kind == ExprKind::string_lit &&
-                           !e->args[0].value->interpolations.empty()) {
+                           !e->args[0].value->parts->interpolations.empty()) {
                     // Nothing pushed mentions the string, so the parts print straight into it.
                     e->print_into = true;
                 }
@@ -14755,7 +14760,7 @@ private:
         Expr* v = a.value;
         Type* want = nullptr;
         if (v->kind == ExprKind::array_lit) {
-            want = v->repeat || v->elems.empty() ? T.list_of(el) : T.array_of(el, v->elems.size());
+            want = v->parts->repeat || v->parts->elems.empty() ? T.list_of(el) : T.array_of(el, v->parts->elems.size());
         }
         Type* at = check(v, want);
         if (is_bad(at) || is_bad(el)) return T.error;
@@ -14869,7 +14874,7 @@ private:
                 return nullptr;
             }
             Item* it = closure_fn(arg, params, result, false);
-            if (arg->params.size() != params.size() || is_bad(it->result_type)) return nullptr;
+            if (arg->parts->params.size() != params.size() || is_bad(it->result_type)) return nullptr;
             arg->type = closure_type(it);
             return arg->type->call;
         }
@@ -15049,32 +15054,32 @@ private:
         Expr* callee = e->callee;
         if (b == BMethod::ptr_cast || b == BMethod::ptr_to_fn) {
             const char* example = b == BMethod::ptr_cast ? "`p.cast<i32>()`" : "`p.to_fn<extern \"C\" fn(i32) -> i32>()`";
-            if (callee->type_args.size() != 1) {
+            if (callee->parts->type_args.size() != 1) {
                 error(callee->span, q(m) + " takes one generic argument, the type: " + example);
                 check_args(e);
                 return T.error;
             }
-            Type* to = resolve_type(callee->type_args[0], true);
+            Type* to = resolve_type(callee->parts->type_args[0], true);
             if (is_bad(to)) {
                 check_args(e);
                 return T.error;
             }
             if (b == BMethod::ptr_cast) {
                 if (to->kind == TypeKind::unit || to->kind == TypeKind::never) {
-                    error(callee->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
+                    error(callee->parts->type_args[0]->span, "a pointer can't point to " + name_of(to) + "; point to a `u8`");
                     return T.error;
                 }
                 result = T.pointer_of(to, recv->is_const);
             } else {
                 if (to->kind != TypeKind::fn_ || !to->c_abi) {
-                    error(callee->type_args[0]->span, "`to_fn` makes a C function's address, so its type is an `extern \"C\" fn(...)`, "
+                    error(callee->parts->type_args[0]->span, "`to_fn` makes a C function's address, so its type is an `extern \"C\" fn(...)`, "
                                                       "not " + a_type(to));
                     return T.error;
                 }
                 result = to;
             }
-        } else if (!callee->type_args.empty()) {
-            error(callee->type_args[0]->span, q(m) + " isn't generic");
+        } else if (!callee->parts->type_args.empty()) {
+            error(callee->parts->type_args[0]->span, q(m) + " isn't generic");
             return T.error;
         }
         e->bmethod = b;
@@ -15133,8 +15138,8 @@ private:
     Type* simd_static(Expr* e, Type* t) {
         std::string_view m = text(e->callee->member);
         e->call = CallKind::builtin_method;
-        if (!e->callee->type_args.empty()) {
-            error(e->callee->type_args[0]->span, q(m) + " isn't generic");
+        if (!e->callee->parts->type_args.empty()) {
+            error(e->callee->parts->type_args[0]->span, q(m) + " isn't generic");
             check_args(e);
             return T.error;
         }
@@ -15297,7 +15302,7 @@ private:
         e->call = CallKind::builtin_method;
         Expr* callee = e->callee;
         if (m == "bitcast") {
-            if (callee->type_args.size() != 1) {
+            if (callee->parts->type_args.size() != 1) {
                 error(callee->span, "`bitcast` takes one generic SIMD type argument, such as `v.bitcast<i32x8>()`");
                 check_args(e);
                 return T.error;
@@ -15307,18 +15312,18 @@ private:
                 check_args(e);
                 return T.error;
             }
-            Type* to = resolve_type(callee->type_args[0]);
+            Type* to = resolve_type(callee->parts->type_args[0]);
             if (is_bad(to)) return T.error;
             if (!is_simd(to) || simd_bytes(to) != simd_bytes(recv)) {
-                error(callee->type_args[0]->span, "`bitcast` needs a SIMD type of the same byte size (" +
+                error(callee->parts->type_args[0]->span, "`bitcast` needs a SIMD type of the same byte size (" +
                                                       std::to_string(simd_bytes(recv)) + " bytes), not " + a_type(to));
                 return T.error;
             }
             e->bmethod = BMethod::simd_bitcast;
             return to;
         }
-        if (!callee->type_args.empty()) {
-            error(callee->type_args[0]->span, q(m) + " isn't generic");
+        if (!callee->parts->type_args.empty()) {
+            error(callee->parts->type_args[0]->span, q(m) + " isn't generic");
             check_args(e);
             return T.error;
         }
@@ -15764,11 +15769,11 @@ private:
                         note_item(e->named_type->generic ? e->named_type->generic : e->named_type->item);
                     }
                     if (!e->path.parts.empty()) note_name(e->path.parts[0]);
-                    if (!e->type_path.parts.empty()) note_name(e->type_path.parts[0]);
-                    for (const TypeExpr* ta : e->type_args) walk_type(walk_type, ta);
-                    for (const Param& p : e->params) walk_type(walk_type, p.type);
-                    walk_pat(walk_pat, e->let_pattern);
-                    for (const MatchArm& a : e->arms) walk_pat(walk_pat, a.pattern);
+                    if (!e->parts->type_path.parts.empty()) note_name(e->parts->type_path.parts[0]);
+                    for (const TypeExpr* ta : e->parts->type_args) walk_type(walk_type, ta);
+                    for (const Param& p : e->parts->params) walk_type(walk_type, p.type);
+                    walk_pat(walk_pat, e->parts->let_pattern);
+                    for (const MatchArm& a : e->parts->arms) walk_pat(walk_pat, a.pattern);
                     each_child(const_cast<Expr*>(e),
                                [&](Expr* ch) { self_e(self_e, ch); },
                                [&](Block* bl) { walk_block(walk_block, self_e, bl); });
@@ -16317,7 +16322,7 @@ private:
             std::vector<const Item*>& out = callees[f];
             collect_body(f, [&](Expr* e) {
                 if (e->item && e->item->kind == ItemKind::fn) out.push_back(e->item);
-                for (Item* df : e->dyn_fns) if (df) out.push_back(df);
+                for (Item* df : e->parts->dyn_fns) if (df) out.push_back(df);
                 if (e->type && e->type->kind == TypeKind::closure && e->type->item) out.push_back(e->type->item);
             });
         }
