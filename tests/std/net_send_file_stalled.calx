@@ -1,0 +1,70 @@
+// A file sent while two other clients take nothing of theirs still gets there. Windows for desktops
+// runs two TransmitFile calls at once, in the whole system, and queues the rest, so where the runtime
+// used it, the last client here got nothing until one of the two had read its file or gone. It was
+// used past those two when the last call had been quick, as the first client's is. Editions for
+// servers, such as CI's, have no such limit, and pass either way.
+import std.fs.{open_read, remove_dir_all, temp_dir, write}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+const SIZE: usize = 8 << 20
+
+// A client with a `Net` of its own, which takes nothing in while that isn't polled.
+struct Client {
+    net: Net
+    conn: Conn
+}
+
+// A client that has connected, and is being sent the file at `path`.
+fn sending(server: Net, port: u16, path: String) -> Client {
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    loop {
+        net.poll(1, mut events)
+        server.poll(1, mut events)
+        for e in events {
+            if let Accepted(c) = e {
+                let f = open_read(path)!
+                assert(server.send_file(c, f, 0, u64(SIZE)))
+                f.close()!
+                server.close(c)
+                server.flush()
+                return Client { net: net, conn: conn }
+            }
+        }
+    }
+}
+
+// How much of its file `client` has after at most five seconds.
+fn taken(server: Net, client: Client) -> usize {
+    let began = unsafe { Instant.now() }
+    var got = List<u8>()
+    var events = List<Event>()
+    while got.len() < SIZE and unsafe { Instant.now() }.nanos_since(began) < 5000000000 {
+        server.poll(0, mut events)
+        client.net.poll(1, mut events)
+        _ = client.net.read(client.conn, mut got)
+    }
+    return got.len()
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let path = "{dir}/data.bin"
+    var data = List<u8>()
+    for i in 0usize..SIZE {
+        data.push(u8.wrap(i))
+    }
+    write(path, data)!
+    let server = Net.new()!
+    let port = server.listen("127.0.0.1", 0)!
+
+    println("alone: {taken(server, sending(server, port, path)) == SIZE}")               // out: alone: true
+    let first = sending(server, port, path)
+    let second = sending(server, port, path)
+    println("past two that wait: {taken(server, sending(server, port, path)) == SIZE}")   // out: past two that wait: true
+    println("the first of them: {taken(server, first) == SIZE}")                          // out: the first of them: true
+    println("the second: {taken(server, second) == SIZE}")                                // out: the second: true
+    remove_dir_all(dir)!
+}

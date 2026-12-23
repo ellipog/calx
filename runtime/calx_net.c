@@ -183,7 +183,7 @@ typedef struct net_wait {
 
 #ifdef _WIN32
 /* OP_FILE is a TransmitFile; OP_FREAD and OP_FSEND read a part of a file and send it, where
- * TransmitFile is limited (see post_file). */
+ * TransmitFile is limited (see files_in_parts). */
 enum { OP_ACCEPT = 1, OP_RECV, OP_SEND, OP_CONNECT, OP_FILE, OP_FREAD, OP_FSEND, OP_URECV, OP_USEND };
 #define NET_FILE_CHUNK (256 * 1024) /* bytes of a file read and sent at a time, without TransmitFile */
 typedef struct {
@@ -249,8 +249,6 @@ struct net_slot {
     net_buf fly;  /* what the send in flight is sending */
     cx_u8* fbuf;  /* the part of the file read and being sent, [fbuf_at, fbuf_len), without TransmitFile */
     DWORD fbuf_len, fbuf_at;
-    int tf_turn;  /* its TransmitFile in flight counts in tf_busy */
-    ULONGLONG tf_since;  /* when that TransmitFile started, in GetTickCount64's milliseconds */
     SOCKET accept_s;
     /* A local connection or listener (CLX-480): a named pipe, whose handle is in `s`, and for a
      * listener in `accept_s` the instance waiting for the next client, its name and the security
@@ -301,12 +299,12 @@ typedef struct {
 
 static cx_u32 slot_id(const net_slot* s) { return ((cx_u32)s->gen << NET_INDEX_BITS) | s->index; }
 
-/* Each poller is one thread's at a time (CLX-386). Pollers share nothing but the TransmitFile
- * turns below, so each thread can have its own, polling at once with no lock between them. One
- * can move to another thread, as a value that's sent does, but two threads in its calls at once
- * would tear its slots and buffers, so each call holds it, and a second thread that finds it held
- * panics rather than race. The acquire and release also hand what one thread did to the next to
- * hold it. A waker's wake holds nothing, since any thread may wake it. */
+/* Each poller is one thread's at a time (CLX-386). Pollers share nothing, so each thread can have
+ * its own, polling at once with no lock between them. One can move to another thread, as a value
+ * that's sent does, but two threads in its calls at once would tear its slots and buffers, so each
+ * call holds it, and a second thread that finds it held panics rather than race. The acquire and
+ * release also hand what one thread did to the next to hold it. A waker's wake holds nothing, since
+ * any thread may wake it. */
 static net* net_enter(cx_u64 h) {
     net_check_thread();
     net* n = (net*)(uintptr_t)h;
@@ -399,10 +397,6 @@ static void net_number(net* n) {
     do n->number = __atomic_add_fetch(&net_count, 1, __ATOMIC_RELAXED);
     while (n->number == 0);
 }
-
-#ifdef _WIN32
-static void tf_release(net_slot* s);
-#endif
 
 /* TLS's side of a connection's bytes (CLX-374), below the platforms' parts that call it. */
 static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len);
@@ -529,7 +523,6 @@ static void release_slot(net* n, net_slot* s) {
     s->fbuf_at = s->fbuf_len = 0;
     free(s->ubuf);
     s->ubuf = NULL;
-    tf_release(s);
     free(s->pname);
     s->pname = NULL;
     if (s->psd) LocalFree(s->psd);
@@ -836,23 +829,12 @@ static size_t deliver(net* n) {
 static LPFN_ACCEPTEX accept_ex;
 static LPFN_CONNECTEX connect_ex;
 static LPFN_TRANSMITFILE transmit_file;
-/* Windows for desktops runs only two TransmitFile calls at once, system-wide, and queues the
- * rest, so a third connection sent a big file got nothing until one of the first two was done
- * (CLX-199). There each call sends at most 4 MiB, so a slow reader gives its turn back between
- * calls. Past two in flight, a connection still queues a TransmitFile while the calls are going
- * quickly: the last to finish took at most NET_TF_FAST_MS and finished within NET_TF_RECENT_MS,
- * as on a fast network, where waiting for a turn costs less than copying. Otherwise it reads the
- * file a part at a time and sends that, which copies each byte twice on this thread but waits
- * for no one. Server editions have no such limit. */
-static int transmit_limited;
-static int parts_only; /* CALX_NET_FILE_PARTS=1: always parts, to test them where TransmitFile isn't limited */
-static volatile LONG tf_busy;       /* this program's TransmitFile calls in flight, where limited */
-static volatile LONG tf_fast;       /* the last to finish was quick */
-static volatile LONG64 tf_done_at;  /* when it finished */
-#define NET_TF_TURNS 2
-#define NET_TF_LIMITED_PART ((cx_u64)4 << 20)
-#define NET_TF_FAST_MS 50
-#define NET_TF_RECENT_MS 100
+/* Windows for desktops runs only two TransmitFile calls at once, in the whole system, and queues the
+ * rest. So a file sent with it waits for as long as any two clients of any programs read nothing, and
+ * a program can't see that coming, nor take a call back: one that's cancelled doesn't say how much of
+ * the file went. There files go in parts instead, each read and then sent, which copies each byte
+ * twice on this thread but waits for no one. Server editions have no such limit. (CLX-199) */
+static int files_in_parts; /* also with CALX_NET_FILE_PARTS=1, to test that where TransmitFile isn't limited */
 static volatile LONG wsa_ready; /* 0, 1 while starting, 2 when started */
 
 static int net_start(void) {
@@ -872,10 +854,9 @@ static int net_start(void) {
         OSVERSIONINFOEXW v = {0};
         v.dwOSVersionInfoSize = sizeof v;
         v.wProductType = VER_NT_WORKSTATION;
-        transmit_limited = VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)) != 0;
+        files_in_parts = VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)) != 0;
         char parts[4];
-        parts_only = GetEnvironmentVariableA("CALX_NET_FILE_PARTS", parts, sizeof parts) == 1 && parts[0] == '1';
-        if (parts_only) transmit_limited = 1;
+        if (GetEnvironmentVariableA("CALX_NET_FILE_PARTS", parts, sizeof parts) == 1 && parts[0] == '1') files_in_parts = 1;
         InterlockedExchange(&wsa_ready, 2);
     }
     /* Acquire, so a thread that waited sees the functions the starting one found: volatile
@@ -915,35 +896,6 @@ static int send_from(const net_slot* s, const cx_u8* p, DWORD n, OVERLAPPED* ov)
     if (s->pipe) return WriteFile((HANDLE)s->s, p, n, NULL, ov) || GetLastError() == ERROR_IO_PENDING;
     WSABUF b = {n, (char*)p};
     return WSASend(s->s, &b, 1, NULL, 0, ov, NULL) == 0 || WSAGetLastError() == WSA_IO_PENDING;
-}
-
-/* Whether the next part goes by TransmitFile: if one of NET_TF_TURNS is free, or the calls are
- * going quickly. The turn is given back when the call finishes, with tf_release. */
-static int tf_take(net_slot* s) {
-    if (parts_only) return 0;
-    ULONGLONG now = GetTickCount64();
-    if (InterlockedIncrement(&tf_busy) > NET_TF_TURNS &&
-        !(tf_fast && now - (ULONGLONG)InterlockedCompareExchange64(&tf_done_at, 0, 0) <= NET_TF_RECENT_MS)) {
-        InterlockedDecrement(&tf_busy);
-        return 0;
-    }
-    s->tf_turn = 1;
-    s->tf_since = now;
-    return 1;
-}
-
-static void tf_release(net_slot* s) {
-    if (!s->tf_turn) return;
-    s->tf_turn = 0;
-    InterlockedDecrement(&tf_busy);
-}
-
-/* A TransmitFile finished, how quickly. */
-static void tf_finished(net_slot* s) {
-    if (!s->tf_turn) return;
-    ULONGLONG now = GetTickCount64();
-    InterlockedExchange(&tf_fast, now - s->tf_since <= NET_TF_FAST_MS);
-    InterlockedExchange64(&tf_done_at, (LONG64)now);
 }
 
 /* The memory for a file's parts goes once no file is left to send, so a connection that sent
@@ -1023,14 +975,12 @@ static void post_recv(net* n, net_slot* s) {
 }
 
 /* The next part of the file being sent, at its offset: with TransmitFile, at most 1 GiB at a
- * time, or 4 MiB where it's limited. Where it's limited and both turns are taken, or a part read
- * is still being sent, the rest of that part is sent, or the next part read, NET_FILE_CHUNK
- * bytes, into `fbuf`. The file stays the one being sent until its last part has gone, so what's
- * written after it still waits. */
+ * time. Where files go in parts, the rest of the part that was read is sent, or the next one read,
+ * NET_FILE_CHUNK bytes, into `fbuf`. The file stays the one being sent until its last part has
+ * gone, so what's written after it still waits. */
 static void post_file(net* n, net_slot* s) {
     /* A pipe has no TransmitFile, and a Unix socket's isn't documented, so their files go in parts. */
-    int parts = s->pipe || s->family == AF_UNIX;
-    if ((transmit_limited || parts) && (s->fbuf_at < s->fbuf_len || parts || !tf_take(s))) {
+    if (files_in_parts || s->pipe || s->family == AF_UNIX) {
         if (s->fbuf_at < s->fbuf_len) {
             op_reset(&s->sop, s, OP_FSEND);
             if (!send_from(s, s->fbuf + s->fbuf_at, s->fbuf_len - s->fbuf_at, &s->sop.ov)) {
@@ -1055,13 +1005,12 @@ static void post_file(net* n, net_slot* s) {
         s->sending = 1;
         return;
     }
-    cx_u64 most = transmit_limited ? NET_TF_LIMITED_PART : (cx_u64)1 << 30;
+    cx_u64 most = (cx_u64)1 << 30;
     DWORD want = (DWORD)(s->file_left > most ? most : s->file_left);
     op_reset(&s->sop, s, OP_FILE);
     s->sop.ov.Offset = (DWORD)s->file_at;
     s->sop.ov.OffsetHigh = (DWORD)(s->file_at >> 32);
     if (!transmit_file(s->s, s->file, want, 0, &s->sop.ov, NULL, 0) && WSAGetLastError() != WSA_IO_PENDING) {
-        tf_release(s);
         lost(n, s);
         return;
     }
@@ -1301,8 +1250,6 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
             break;
         case OP_FILE:
             s->sending = 0;
-            if (ok && bytes) tf_finished(s);
-            tf_release(s);
             if (s->state == CONN_CLOSED) break;
             /* A file shorter than the range would leave the other end waiting for the rest. */
             if (!ok || bytes == 0) {
@@ -1780,7 +1727,6 @@ static void close_all(net* n) {
         for (ULONG i = 0; i < got; i++) {
             net_op* op = (net_op*)entries[i].lpOverlapped;
             if (!op) continue;
-            if (op->op == OP_FILE) tf_release(op->slot);
             op->slot->pending--;
         }
     }
@@ -2538,7 +2484,6 @@ void cx_net_free(cx_u64 h) {
         buf_free(&s->fly);
         free(s->fbuf);
         free(s->ubuf);
-        tf_release(s);
 #endif
         free(s);
     }
@@ -2656,7 +2601,7 @@ static cx_bool send_file(net* n, cx_u32 id, cx_i64 file, cx_u64 at, cx_u64 len) 
                              FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
     if (copy == INVALID_HANDLE_VALUE) return 0;
     /* Where its parts may be read, those reads finish on the connections' completion port. */
-    if (transmit_limited && !CreateIoCompletionPort(copy, n->iocp, 0, 0)) {
+    if (files_in_parts && !CreateIoCompletionPort(copy, n->iocp, 0, 0)) {
         CloseHandle(copy);
         return 0;
     }
@@ -4121,7 +4066,6 @@ void cx_net_release(cx_u64 h) {
         buf_free(&s->fly);
         free(s->fbuf);
         free(s->ubuf);
-        tf_release(s);
 #endif
         free(s);
     }

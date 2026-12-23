@@ -4,8 +4,8 @@
 // connection where the file ends; and a client that goes while a file is sent to it, which ends
 // the connection, not the program, as Linux's SIGPIPE would. Then all of it again in a copy of the
 // program with CALX_NET_FILE_PARTS=1, which makes Windows read each file a part at a time and
-// send that, as Windows for desktops does when its TransmitFile calls are taken, and editions for
-// servers, such as CI's, never do (CLX-199). Linux takes no notice of it.
+// send that, as Windows for desktops always does, and editions for servers, such as CI's, never do
+// (CLX-199). Linux takes no notice of it.
 import std.env.{variable}
 import std.fs.{open_read, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
