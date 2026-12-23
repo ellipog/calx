@@ -50,6 +50,8 @@ pub struct Request {
     line: String
     // Its body has been read, or it has none: `false` for one `next_event` gave as `Headers`.
     whole: bool
+    // Which of those given as `Headers` it is, by the server's count, or 0 for one that wasn't.
+    number: u64
 }
 
 impl Request {
@@ -501,8 +503,10 @@ pub struct Server {
     read_due: u64
     away: u64
     polled_at: u64
-    // How many times a connection has begun to wait for its next request.
+    // How many times a connection has begun to wait for its next request, and how many requests it
+    // has given as `Headers`.
     idles: u64
+    asked: u64
 }
 
 // When the client on `c` last took some of what's queued for it, by what has reached it since then,
@@ -526,7 +530,7 @@ fn watch(net: Net, c: Conn, now: u64, t: mut Taking) -> u64 {
 
 // A server on `net`, which listens already.
 fn on(net: Net, port: u16, host: String, local: bool, secure: bool) -> Server {
-    return Server { port: port, host: host.copy(), max_body: 67108864, max_buffered: 536870912, max_connections: 0, head_timeout_ms: 30000, body_timeout_ms: 600000, send_timeout_ms: 60000, headers_first: false, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), fill_due: u64.MAX, bodies: 0, leaving: Map<u32, Leaving>(), looked_at: 0, send_due: u64.MAX, held: 0, widest: 0, read_due: u64.MAX, away: 0, polled_at: 0, idles: 0 }
+    return Server { port: port, host: host.copy(), max_body: 67108864, max_buffered: 536870912, max_connections: 0, head_timeout_ms: 30000, body_timeout_ms: 600000, send_timeout_ms: 60000, headers_first: false, log: true, max_message: 67108864, ping_interval_ms: 20000, ping_timeout_ms: 20000, net: net, clients: Map<u32, Client>(), ready: Deque<u32>(), events: List<Event>(), date: String(), date_second: -1, streams: List<Stream>(), happened: Deque<ServerEvent>(), closing: 0, on_signal: false, woken: false, born: unsafe { Instant.now() }, ping_due: u64.MAX, due_interval: 20000, due_timeout: 20000, local: local, secure: secure, filling: List<u32>(), fill_due: u64.MAX, bodies: 0, leaving: Map<u32, Leaving>(), looked_at: 0, send_due: u64.MAX, held: 0, widest: 0, read_due: u64.MAX, away: 0, polled_at: 0, idles: 0, asked: 0 }
 }
 
 // A file `serve` is sending in parts after its response's head: where the next part starts, how
@@ -1506,8 +1510,13 @@ impl Server {
     // The headers of the request the connection `id` is sending, whose body waits for
     // `read_body`. The connection closes after any other answer, with the body unread.
     fn ask(mut self, id: u32) -> Request? {
+        self.asked += 1
+        let number = self.asked
         let client = mut self.clients.find(id) else return none
         client.busy = true
+        if let begun = mut client.coming {
+            begun.number = number
+        }
         let coming = client.coming else return none
         var req = coming.copy()
         req.keep = false
@@ -1529,6 +1538,15 @@ impl Server {
         if self.answerable(id) and self.clients[id].stage == AT_ASKED {
             self.begin_body(id, max)
         }
+    }
+
+    /// Whether the body of `req`, which `read_body` was called for, is still coming, so a program
+    /// can tell how many a user sends at a time. Once it isn't, the whole request has been given
+    /// as `Request`, or none will be: the body was refused, or took too long, or the client went.
+    pub fn reading(self, req: Request) -> bool {
+        let client = self.clients.find(req.conn.id()) else return false
+        let coming = client.coming else return false
+        return client.stage > AT_ASKED and not client.busy and req.number != 0 and coming.number == req.number
     }
 
     // The connection `id`, whose answer has gone, on to its next request, which may be here.
@@ -2538,7 +2556,7 @@ struct Parse {
 
 // A request nothing of which has come yet.
 fn blank_request(c: Conn) -> Request {
-    return Request { method: String(), target: String(), path: String(), query: String(), version: String(), headers: List<Header>(), body: List<u8>(), client: String(), conn: c, keep: false, line: String(), whole: true }
+    return Request { method: String(), target: String(), path: String(), query: String(), version: String(), headers: List<Header>(), body: List<u8>(), client: String(), conn: c, keep: false, line: String(), whole: true, number: 0 }
 }
 
 // The request `client` is sending, read on from where it was as far as its bytes go, so each is
