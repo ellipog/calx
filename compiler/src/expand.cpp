@@ -811,7 +811,8 @@ private:
         std::vector<CFile> files = emit_c(program, sources, names, EmitOptions{});
         std::vector<std::string> c_sources;
         for (CFile& f : files) c_sources.push_back(std::move(f.text));
-        BuildResult b = build_program(tc_, c_sources, BuildMode::debug, BuildKind::program, opt_.verbose);
+        BuildResult b = build_program(tc_, c_sources, BuildMode::debug, BuildKind::program, opt_.verbose, "", {}, {}, {}, "", {},
+                                      BuiltFrom{opt_.calx_version, opt_.calx_commit, ""});
         if (!b.ok) {
             error(uses_[0].attr->span, "can't build the attributes");
             return false;
@@ -826,7 +827,7 @@ private:
             error(uses_[0].attr->span, "can't write " + in);
             return false;
         }
-        int status = run_redirected({b.exe}, in, out, err, opt_.seconds);
+        int status = run_redirected({b.exe}, in, out, err, false, opt_.seconds);
         std::string output;
         read_file(out, output);
         answer = take_printed(output);

@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -382,7 +383,7 @@ static _Thread_local int hook_thread;
 /* The thread's name, which a panic gives the hook: "main", "thread 3" for the third `Thread.spawn`
  * started, "worker 2" for a `parallel for`'s, or what std.thread's `set_name` gave it. Empty on a
  * thread C started. */
-#define NAME_CAP 32
+#define NAME_CAP CX_NAME_CAP
 static _Thread_local char thread_name[NAME_CAP];
 
 static void take_exit_as(int normal) {
@@ -458,6 +459,7 @@ void cx_signal_exit(void) {
     take_exit();
     flush_out();
     fflush(stderr);
+    cx_looks_end();
     ExitProcess(0xC000013A);
 }
 #endif
@@ -511,8 +513,20 @@ static void catch_overflow(uintptr_t pc, void* context);
 static int catch_return(void* context);
 #endif
 
+/* This thread's stack: its lowest address, and the end it grows down from. */
+static _Thread_local uintptr_t stack_low, stack_high;
+
+#ifndef __APPLE__
+_Thread_local void* cx_fault_to;
+#endif
+
 #ifdef _WIN32
 static LONG WINAPI overflow_handler(EXCEPTION_POINTERS* e) {
+    if (cx_fault_to && e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        *e->ContextRecord = *(CONTEXT*)cx_fault_to;
+        cx_fault_to = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
 #if defined(_M_ARM64) || defined(__aarch64__)
         catch_overflow((uintptr_t)e->ContextRecord->Pc, e->ContextRecord);
@@ -528,6 +542,10 @@ static LONG WINAPI overflow_handler(EXCEPTION_POINTERS* e) {
 static void overflow_thread_begin(void) {
     ULONG keep = (ULONG)CX_PANIC_STACK;
     SetThreadStackGuarantee(&keep);
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    stack_low = (uintptr_t)low;
+    stack_high = (uintptr_t)high;
 }
 
 static void overflow_thread_end(void) {}
@@ -537,8 +555,7 @@ static void overflow_start(void) {
     overflow_thread_begin();
 }
 #else
-/* The lowest address of this thread's stack, and the stack the signal is taken on. */
-static _Thread_local uintptr_t stack_low;
+/* The stack the signal is taken on. */
 static _Thread_local void* signal_stack;
 
 #ifndef CX_STATICLIB
@@ -570,7 +587,17 @@ static uintptr_t fault_pc(void* context) {
 #endif
 }
 
+uintptr_t cx_signal_pc(void* context) { return fault_pc(context); }
+
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
+#ifndef __APPLE__
+    /* A look at a stack read memory that isn't there (calx_stacks.c). */
+    if (cx_fault_to && info->si_code > 0) {
+        sigjmp_buf* to = (sigjmp_buf*)cx_fault_to;
+        cx_fault_to = 0;
+        siglongjmp(*to, 1);
+    }
+#endif
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
     if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
         catch_overflow(fault_pc(context), context);
@@ -595,13 +622,17 @@ static void overflow_thread_begin(void) {
 #if defined(__APPLE__)
     /* macOS gives a thread's stack by its top. */
     pthread_t self = pthread_self();
-    stack_low = (uintptr_t)pthread_get_stackaddr_np(self) - pthread_get_stacksize_np(self);
+    stack_high = (uintptr_t)pthread_get_stackaddr_np(self);
+    stack_low = stack_high - pthread_get_stacksize_np(self);
 #else
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void* low;
         size_t size;
-        if (pthread_attr_getstack(&attr, &low, &size) == 0) stack_low = (uintptr_t)low;
+        if (pthread_attr_getstack(&attr, &low, &size) == 0) {
+            stack_low = (uintptr_t)low;
+            stack_high = stack_low + size;
+        }
         pthread_attr_destroy(&attr);
     }
 #endif
@@ -632,53 +663,176 @@ static void overflow_start(void) {
 }
 #endif
 
+/* --- the program's threads (CLX-850) --------------------------------------------------------
+ * A list of the threads std.stacks can look at, which each thread is in while it runs. */
+
+static cx_thread_rec* threads_first;
+static _Thread_local cx_thread_rec* thread_mine;
+#ifdef _WIN32
+static SRWLOCK threads_lock = SRWLOCK_INIT;
+static void threads_take(void) { AcquireSRWLockExclusive(&threads_lock); }
+void cx_threads_unlock(void) { ReleaseSRWLockExclusive(&threads_lock); }
+#else
+static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static void threads_take(void) { pthread_mutex_lock(&threads_lock); }
+void cx_threads_unlock(void) { pthread_mutex_unlock(&threads_lock); }
+#endif
+
+/* Takes the list's lock, or gives 0 if it can't within `ns` nanoseconds. */
+int cx_threads_lock(cx_u64 ns) {
+    for (cx_u64 start = cx_clock_ns();;) {
+#ifdef _WIN32
+        if (TryAcquireSRWLockExclusive(&threads_lock)) return 1;
+        if (cx_clock_ns() - start >= ns) return 0;
+        Sleep(1);
+#else
+        if (pthread_mutex_trylock(&threads_lock) == 0) return 1;
+        if (cx_clock_ns() - start >= ns) return 0;
+        struct timespec t = {0, 100000};
+        nanosleep(&t, NULL);
+#endif
+    }
+}
+
+cx_thread_rec* cx_threads_first(void) { return threads_first; }
+cx_thread_rec* cx_thread_mine(void) { return thread_mine; }
+
+static const void* ctx_of_thread(void);
+
+/* This thread joins the list, once its stack is known, with a record that lasts until it leaves. */
+static void thread_join_list(cx_thread_rec* t) {
+    t->prev = 0;
+    t->look = 0;
+    t->os = 0;
+    t->name = thread_name;
+    t->context = ctx_of_thread();
+    t->low = stack_low;
+    t->high = stack_high;
+#if defined(_WIN32)
+    HANDLE me = 0;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, 0, FALSE, DUPLICATE_SAME_ACCESS)) t->os = me;
+    t->id = GetCurrentThreadId();
+#elif defined(__APPLE__)
+    uint64_t id = 0;
+    pthread_threadid_np(NULL, &id);
+    t->id = id;
+    t->os = (void*)pthread_self();
+#else
+    t->id = (cx_u64)syscall(SYS_gettid);
+#endif
+    /* First, since a look asks a thread as soon as it's in the list, and its handler reads this. */
+    thread_mine = t;
+    threads_take();
+    t->next = threads_first;
+    if (t->next) t->next->prev = t;
+    threads_first = t;
+    cx_threads_unlock();
+}
+
+/* Set by calx_stacks.c once it's ready to look: what a look keeps for a thread is given back, or left
+ * to the look that's under way. */
+void (*cx_look_thread_ends)(struct cx_look* look);
+
+static void thread_leave_list(void) {
+    cx_thread_rec* t = thread_mine;
+    if (!t) return;
+    /* First, so that a look's signal that still comes finds nothing. */
+    thread_mine = 0;
+    threads_take();
+    if (t->prev) t->prev->next = t->next;
+    else threads_first = t->next;
+    if (t->next) t->next->prev = t->prev;
+    if (t->look) cx_look_thread_ends(t->look);
+    cx_threads_unlock();
+#ifdef _WIN32
+    if (t->os) CloseHandle(t->os);
+#endif
+}
+
+int cx_looks_over;
+
+void cx_looks_end(void) {
+#ifdef _WIN32
+    /* With no thread in the list there's nothing to look at. A library that C called before it started
+     * ends the process like that, and there's no clock to wait by then. */
+    if (!__atomic_load_n(&threads_first, __ATOMIC_ACQUIRE)) return;
+    if (!cx_threads_lock(2000000000)) return;
+    cx_looks_over = 1;
+    cx_threads_unlock();
+#endif
+}
+
+/* Ends the process at once, as the program ending itself. */
+static __attribute__((noreturn)) void end_now(int status) {
+    cx_looks_end();
+    _Exit(status);
+}
+
 /* Starts a thread on `run(arg)` with that stack, giving it in `*thread`: 0, or the error,
- * `GetLastError`'s or `pthread_create`'s. */
+ * `GetLastError`'s or `pthread_create`'s. A look leaves out one that's `hidden`. */
 #ifdef _WIN32
 typedef struct {
     LPTHREAD_START_ROUTINE run;
     void* arg;
+    cx_thread_rec rec;
 } os_start;
 
 static DWORD WINAPI os_thread_main(LPVOID p) {
-    os_start s = *(os_start*)p;
-    free(p);
+    os_start* s = (os_start*)p;
     overflow_thread_begin();
-    DWORD r = s.run(s.arg);
+    thread_join_list(&s->rec);
+    DWORD r = s->run(s->arg);
+    thread_leave_list();
     overflow_thread_end();
+    free(s);
     return r;
 }
 
-int cx_os_thread(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg) {
+static int start_thread(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg, int hidden) {
     os_start* s = (os_start*)malloc(sizeof *s);
     if (!s) return ERROR_NOT_ENOUGH_MEMORY;
     s->run = run;
     s->arg = arg;
+    s->rec.hidden = hidden;
     *thread = CreateThread(NULL, CX_THREAD_STACK, os_thread_main, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (*thread) return 0;
     free(s);
     return (int)GetLastError();
 }
+
+int cx_os_thread(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg) { return start_thread(thread, run, arg, 0); }
+int cx_os_thread_hidden(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg) { return start_thread(thread, run, arg, 1); }
 #else
 typedef struct {
     void* (*run)(void*);
     void* arg;
+    cx_thread_rec rec;
 } os_start;
 
-static void* os_thread_main(void* p) {
-    os_start s = *(os_start*)p;
-    free(p);
-    overflow_thread_begin();
-    void* r = s.run(s.arg);
+/* However the thread ends, by returning or by C code's `pthread_exit`. */
+static void os_thread_end(void* p) {
+    thread_leave_list();
     overflow_thread_end();
+    free(p);
+}
+
+static void* os_thread_main(void* p) {
+    os_start* s = (os_start*)p;
+    void* r;
+    overflow_thread_begin();
+    thread_join_list(&s->rec);
+    pthread_cleanup_push(os_thread_end, s);
+    r = s->run(s->arg);
+    pthread_cleanup_pop(1);
     return r;
 }
 
-int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg) {
+static int start_thread(pthread_t* thread, void* (*run)(void*), void* arg, int hidden) {
     os_start* s = (os_start*)malloc(sizeof *s);
     if (!s) return ENOMEM;
     s->run = run;
     s->arg = arg;
+    s->rec.hidden = hidden;
     pthread_attr_t attr;
     int e = pthread_attr_init(&attr);
     if (!e) {
@@ -689,6 +843,9 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg) {
     if (e) free(s);
     return e;
 }
+
+int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg) { return start_thread(thread, run, arg, 0); }
+int cx_os_thread_hidden(pthread_t* thread, void* (*run)(void*), void* arg) { return start_thread(thread, run, arg, 1); }
 #endif
 
 /* Text for a panic message, or anything else written the way `print` writes. */
@@ -1354,6 +1511,8 @@ void cx_start(int argc, char** argv) {
     take_script();
     overflow_start();
     memcpy(thread_name, "main", 5);
+    static cx_thread_rec main_rec;
+    thread_join_list(&main_rec);
     __atomic_store_n(&rt_state, 1, __ATOMIC_RELEASE);
 }
 
@@ -1371,7 +1530,7 @@ static CX_COLD void refuse_call(const char* name, int state) {
             state == 0 ? "before `calx_init`" : "after `calx_shutdown`",
             state == 0 ? "hasn't started; call `calx_init` first" : "has ended; call `calx_init` again first");
     fflush(stderr);
-    _Exit(101);
+    end_now(101);
 }
 
 void cx_export_enter(const char* name) {
@@ -2118,7 +2277,7 @@ void cx_process_exit(cx_u8 code) {
     take_exit_as(1);
     flush_out();
     fflush(stderr);
-    _Exit(code);
+    end_now(code);
 }
 
 /* --- std.thread: sleeping ------------------------------------------------------------------ */
@@ -3046,11 +3205,9 @@ void cx_fmt_end(cx_String* previous) { fmt_to = previous; }
 #define CTX_VALUES 4
 #define CTX_LIST 32 /* kept for a panic, the loop owners' frames too */
 
-typedef struct {
-    cx_u32 len, values;
-    cx_u8 text[CTX_TEXT];
-    cx_i64 value[CTX_VALUES];
-} ctx_frame;
+typedef cx_ctx_frame ctx_frame;
+_Static_assert(sizeof(((ctx_frame*)0)->text) == CTX_TEXT && sizeof(((ctx_frame*)0)->value) == CTX_VALUES * sizeof(cx_i64),
+               "cx_ctx_frame holds CTX_TEXT bytes and CTX_VALUES numbers");
 
 typedef struct ctx_stack {
     cx_u32 depth;
@@ -3060,12 +3217,11 @@ typedef struct ctx_stack {
 } ctx_stack;
 
 static _Thread_local ctx_stack my_ctx;
+static const void* ctx_of_thread(void) { return &my_ctx; }
 
 /* Frames as a panic keeps them, the innermost first, and how many more there were. */
-typedef struct {
-    cx_u32 n, more;
-    ctx_frame f[CTX_LIST];
-} ctx_list;
+typedef cx_ctx_list ctx_list;
+_Static_assert(sizeof(((ctx_list*)0)->f) == CTX_LIST * sizeof(ctx_frame), "cx_ctx_list holds CTX_LIST frames");
 
 /* Declared by std/panic.calx. */
 void cx_panic_push(const cx_u8* text, cx_usize len, cx_u32 values, cx_i64 a, cx_i64 b, cx_i64 c, cx_i64 d) {
@@ -3092,15 +3248,15 @@ cx_bool cx_panic_pop(void) {
     return 1;
 }
 
-/* The `i`th of this thread's frames, innermost first, and then those of the owners of the loops
- * it's running a chunk of; null past the last that's kept. Gives how many are kept and how many
- * more there were. Only reads memory, so a signal handler can call it. */
-static const ctx_frame* ctx_walk(cx_usize i, cx_usize* count, cx_usize* more) {
+/* The `i`th of the frames of the thread whose they are, `s`, innermost first, and then those of the
+ * owners of the loops it's running a chunk of, as far out as `limit` of them; null past the last
+ * that's kept. Gives how many are kept and how many more there were. Only reads memory, so a signal
+ * handler can call it. */
+static const ctx_frame* ctx_walk_from(const ctx_stack* s, int limit, cx_usize i, cx_usize* count, cx_usize* more) {
     const ctx_frame* got = 0;
     cx_usize n = 0, extra = 0;
-    const ctx_stack* s = &my_ctx;
-    cx_u32 depth = my_ctx.depth;
-    for (int hops = 0; s && hops < 64; hops++) {
+    cx_u32 depth = s->depth;
+    for (int hops = 0; s && hops <= limit; hops++) {
         cx_u32 kept = depth < CTX_FRAMES ? depth : CTX_FRAMES;
         extra += depth - kept;
         for (cx_u32 k = kept; k-- > 0;) {
@@ -3119,12 +3275,33 @@ static const ctx_frame* ctx_walk(cx_usize i, cx_usize* count, cx_usize* more) {
     return got;
 }
 
-static void ctx_collect(ctx_list* out) {
+#define CTX_OWNERS 63
+
+/* This thread's. */
+static const ctx_frame* ctx_walk(cx_usize i, cx_usize* count, cx_usize* more) {
+    return ctx_walk_from(&my_ctx, CTX_OWNERS, i, count, more);
+}
+
+static void ctx_collect_from(const ctx_stack* s, int limit, ctx_list* out) {
     cx_usize count, more;
-    ctx_walk(0, &count, &more);
+    ctx_walk_from(s, limit, 0, &count, &more);
     out->n = (cx_u32)count;
     out->more = (cx_u32)more;
-    for (cx_usize i = 0; i < count; i++) out->f[i] = *ctx_walk(i, 0, 0);
+    for (cx_usize i = 0; i < count; i++) out->f[i] = *ctx_walk_from(s, limit, i, 0, 0);
+}
+
+static void ctx_collect(ctx_list* out) { ctx_collect_from(&my_ctx, CTX_OWNERS, out); }
+
+/* For a look (calx_stacks.c): the frames of a thread in the list, which it may be in the middle of
+ * changing. With `owners`, those of the loops it's running chunks of too, which takes a thread that's
+ * stopped: the owner's memory stays while the chunk runs. */
+void cx_thread_context(const cx_thread_rec* t, int owners, ctx_list* out) {
+    ctx_stack s = *(const ctx_stack*)t->context;
+    ctx_collect_from(&s, owners ? CTX_OWNERS : 0, out);
+    for (cx_u32 i = 0; i < out->n; i++) {
+        if (out->f[i].len > CTX_TEXT) out->f[i].len = CTX_TEXT;
+        if (out->f[i].values > CTX_VALUES) out->f[i].values = CTX_VALUES;
+    }
 }
 
 static size_t put_u64(char* to, cx_u64 v) {
@@ -3183,6 +3360,9 @@ static void ctx_lines(void (*text)(const char*), const ctx_list* l) {
         text(line);
     }
 }
+
+void cx_ctx_lines(void (*text)(const char*), const ctx_list* l) { ctx_lines(text, l); }
+void cx_out_give_up(void) { flush_out_if_free(1); }
 
 /* --- std.thread: a thread's name ----------------------------------------------------------- */
 
@@ -3556,7 +3736,7 @@ static CX_COLD void hook_panic_end(void) {
         if (hook_thread) take_exit_as(0);
         flush_out();
         fflush(stderr);
-        _Exit(101);
+        end_now(101);
     }
     hook_text_give();
     if (how == 2) {
@@ -3579,7 +3759,7 @@ static __attribute__((cold)) void hook_fault(const char* what) {
         raw_err("panic at <signal>: ");
         raw_err(what);
         raw_err("\n");
-        _Exit(101);
+        end_now(101);
     }
     if (__atomic_load_n(&exit_taken, __ATOMIC_ACQUIRE)) return;
     if (__atomic_exchange_n(&hook_fired, 1, __ATOMIC_ACQ_REL)) {
@@ -3741,7 +3921,7 @@ void cx_panic_hook_done(void) {
 #endif
     flush_out();
     fflush(stderr);
-    _Exit(101);
+    end_now(101);
 }
 
 /* For a debug build's leak check, as the program ends without a panic: the hook's thread, if it's
@@ -4549,7 +4729,7 @@ static CX_COLD void par_fail(const char* what) {
     take_exit();
     fputs(what, stderr);
     fflush(stderr);
-    _Exit(101);
+    end_now(101);
 }
 
 static void par_write(int stream, const void* p, size_t n) {
@@ -4907,7 +5087,7 @@ static CX_COLD void par_end_panic(par_pool* p) {
         hook_panic_end();
     }
 #endif
-    _Exit(101);
+    end_now(101);
 }
 
 static CX_COLD void par_panicked(void);
@@ -5386,7 +5566,7 @@ static void par_give(par_pool* p);
 static CX_COLD void lib_give_up(const char* at, const char* why) {
     fprintf(stderr, "panic at %s: %s\n", at, why);
     fflush(stderr);
-    _Exit(101);
+    end_now(101);
 }
 
 static void lib_panic_begin(const char* at) {
@@ -5435,27 +5615,103 @@ static int catch_job(void) {
 }
 
 #ifndef CX_STATICLIB
-/* Whether the faulting instruction `pc` is in code compiled from Calx, or in the compiler's
- * stack-probe helper (`__chkstk` / `___chkstk_darwin`) called from a Calx function's prologue. */
+#ifdef _WIN32
+/* Takes `c` from the function `pc` is in to its caller, and gives where that goes on, or 0 for a
+ * function with no unwind data. `module` is where the file the function is in was loaded. */
+static uintptr_t overflow_caller(uintptr_t pc, CONTEXT* c, DWORD64* module) {
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, module, NULL);
+    if (!fn) return 0;
+    void* data;
+    DWORD64 frame;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, *module, (DWORD64)pc, fn, c, &data, &frame, NULL);
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return (uintptr_t)c->Pc;
+#else
+    return (uintptr_t)c->Rip;
+#endif
+}
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* The instruction before the one the faulting function returns to, if it has made no call yet. */
+static uintptr_t overflow_caller(void* context) {
+    ucontext_t* u = (ucontext_t*)context;
+#ifdef __darwin_arm_thread_state64_get_lr
+    uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(u->uc_mcontext->__ss);
+#else
+    uintptr_t lr = (uintptr_t)u->uc_mcontext->__ss.__lr;
+#endif
+    return lr >= 4 ? lr - 4 : 0;
+}
+
+/* The thread's frame pointer: where the faulting function kept its caller's and where it returns
+ * to, or its caller did if it hasn't yet. */
+static const uintptr_t* overflow_frame(void* context) {
+    ucontext_t* u = (ucontext_t*)context;
+#ifdef __darwin_arm_thread_state64_get_fp
+    return (const uintptr_t*)__darwin_arm_thread_state64_get_fp(u->uc_mcontext->__ss);
+#else
+    return (const uintptr_t*)u->uc_mcontext->__ss.__fp;
+#endif
+}
+#endif
+
+/* Whether `pc` is in one of the runtime's inline functions, called from Calx code or from another of
+ * them that is. A debug build doesn't inline them, but they're as much a part of the Calx that calls
+ * them there: where a stack ends is chance, and in one test it was in the check of an index 1 time in
+ * 25 (CLX-760). */
+static int overflow_in_inline(uintptr_t pc, void* context) {
+    if (!context || !cx_trace_inline_pc(pc)) return 0;
+#if defined(_WIN32)
+    CONTEXT c = *(CONTEXT*)context;
+    DWORD64 module = 0, first = 0;
+    for (int i = 0; i < 8; i++) {
+        uintptr_t to = overflow_caller(pc, &c, &module);
+        if (!to) return 0;
+        if (i == 0) first = module;
+        DWORD64 its = 0;
+        if (!RtlLookupFunctionEntry((DWORD64)to, &its, NULL) || its != first) return 0;
+        if (cx_trace_calx_pc(to - 1)) return 1;
+        if (!cx_trace_inline_pc(to - 1)) return 0;
+        pc = to;
+    }
+    return 0;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    /* By hand, as the system's unwinder takes each function to have made its frame already. */
+    uintptr_t call = overflow_caller(context);
+    const uintptr_t* fp = overflow_frame(context);
+    for (int i = 0; i < 8; i++) {
+        if (cx_trace_calx_pc(call)) return 1;
+        if (!cx_trace_inline_pc(call)) return 0;
+        if (fp && fp[1] == call + 4) fp = (const uintptr_t*)fp[0];
+        if (!fp || fp[1] < 4) return 0;
+        call = fp[1] - 4;
+        fp = (const uintptr_t*)fp[0];
+    }
+    return 0;
+#else
+    void* frames[64];
+    int n = cx_trace_capture(frames, 64), i = 0;
+    while (i < n && (uintptr_t)frames[i] != pc) i++;
+    for (i++; i < n; i++) {
+        uintptr_t call = (uintptr_t)frames[i] - 1;
+        if (cx_trace_calx_pc(call)) return 1;
+        if (!cx_trace_inline_pc(call)) return 0;
+    }
+    return 0;
+#endif
+}
+
+/* Whether the faulting instruction `pc` is in code compiled from Calx, with the runtime's inline
+ * functions it calls, or in the compiler's stack-probe helper (`__chkstk` / `___chkstk_darwin`)
+ * called from a Calx function's prologue. */
 static int overflow_is_calx(uintptr_t pc, void* context) {
     if (!pc) return 0;
-    if (cx_trace_calx_pc(pc)) return 1;
+    if (cx_trace_calx_pc(pc) || overflow_in_inline(pc, context)) return 1;
 #if defined(_WIN32)
     if (context && cx_trace_is_chkstk(pc)) {
         CONTEXT c = *(CONTEXT*)context;
-        DWORD64 base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)pc, &base, NULL);
-        uintptr_t caller = 0;
-        if (fn) {
-            void* data;
-            DWORD64 frame;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, (DWORD64)pc, fn, &c, &data, &frame, NULL);
-#if defined(_M_ARM64) || defined(__aarch64__)
-            if (c.Pc) caller = (uintptr_t)c.Pc - 1;
-#else
-            if (c.Rip) caller = (uintptr_t)c.Rip - 1;
-#endif
-        }
+        DWORD64 module = 0;
+        uintptr_t caller = overflow_caller(pc, &c, &module);
+        if (caller) caller--;
 #if defined(_M_ARM64) || defined(__aarch64__)
         else if (c.Lr) {
             caller = (uintptr_t)c.Lr - 1;
@@ -5471,17 +5727,7 @@ static int overflow_is_calx(uintptr_t pc, void* context) {
         if (caller) return cx_trace_calx_pc(caller);
     }
 #elif defined(__APPLE__) && defined(__aarch64__)
-    if (context && cx_trace_is_chkstk(pc)) {
-        ucontext_t* u = (ucontext_t*)context;
-#ifdef __darwin_arm_thread_state64_get_lr
-        uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(u->uc_mcontext->__ss);
-#else
-        uintptr_t lr = (uintptr_t)u->uc_mcontext->__ss.__lr;
-#endif
-        if (lr >= 4) return cx_trace_calx_pc(lr - 4);
-    }
-#else
-    (void)context;
+    if (context && cx_trace_is_chkstk(pc)) return cx_trace_calx_pc(overflow_caller(context));
 #endif
     return 0;
 }
@@ -5599,7 +5845,7 @@ static void lib_deliver(panic_capture* c, const char* function, int fatal) {
     if (fatal) {
         flush_out();
         fflush(stderr);
-        _Exit(101);
+        end_now(101);
     }
 }
 #endif
@@ -5775,7 +6021,7 @@ static CX_COLD void catch_fatal_end(void) {
     ctx_lines(catch_fatal_line, &c->context);
     fputs(c->trace, stderr);
     fflush(stderr);
-    _Exit(101);
+    end_now(101);
 }
 
 static void lib_save(lib_state* s) {

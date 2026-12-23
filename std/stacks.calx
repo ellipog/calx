@@ -1,0 +1,251 @@
+/// The stacks of the program's threads, read while it runs, as Java's `jstack` and Python's
+/// `faulthandler.dump_traceback` give them, for a program that has to say what it's stuck on.
+///
+/// A panic's trace says which calls the thread that panicked was in. A program that has stopped
+/// answering doesn't panic: a thread of it waits for something that never comes, or goes round a
+/// loop for ever. Another of its threads can look at that one, and say which calls it's in.
+///
+/// `look` gives each of the program's other threads, with the calls it was in, the context std.panic's
+/// `push_context` gave it, and the processor time it had used. `look_at` looks at one. The threads
+/// go on from where they were. A thread's calls are addresses, which take microseconds to read, and
+/// `traces` names them, which reads the program's line tables and takes longer.
+///
+/// `prepare` does early what the first look would do, and `exit_in` ends the program after a while
+/// whatever its threads are doing, so that a report that can't be finished doesn't keep it from
+/// ending. A watchdog calls both.
+module std.stacks
+
+import std.panic.{Context}
+import std.text.utf8
+
+extern "C" {
+    fn cx_stacks_prepare()
+    fn cx_stacks_id() -> u64
+    fn cx_stacks_look(only: u64, ns: u64) -> *u8
+    fn cx_stacks_free(set: *u8)
+    fn cx_stacks_count(set: *const u8) -> usize
+    fn cx_stacks_number(set: *const u8, i: usize, which: u32) -> u64
+    fn cx_stacks_call(set: *const u8, i: usize, k: usize) -> u64
+    fn cx_stacks_text(set: *const u8, i: usize, which: u32) -> *const u8
+    fn cx_stacks_text_len(set: *const u8, i: usize, which: u32) -> usize
+    fn cx_stacks_context_text(set: *const u8, i: usize, k: usize) -> *const u8
+    fn cx_stacks_context_len(set: *const u8, i: usize, k: usize) -> usize
+    fn cx_stacks_context_values(set: *const u8, i: usize, k: usize) -> u32
+    fn cx_stacks_context_value(set: *const u8, i: usize, k: usize, j: u32) -> i64
+    fn cx_stacks_settle(calls: *u64, n: usize) -> usize
+    fn cx_stacks_names(calls: *const u64, counts: *const u32, n: usize) -> *u8
+    fn cx_stacks_names_text(names: *const u8, i: usize) -> *const u8
+    fn cx_stacks_names_len(names: *const u8, i: usize) -> usize
+    fn cx_stacks_names_free(names: *u8)
+    fn cx_stacks_place(at: u64, out: *u8, cap: usize) -> usize
+    fn cx_stacks_exit_in(ms: u32, status: i32)
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// A thread, as a look found it.
+pub struct Stack {
+    /// The system's number for the thread, which `thread_id` gives, and which `top -H` and
+    /// debuggers show.
+    pub id: u64,
+    /// Its name: `main`, `thread 2`, `worker 3`, or what std.thread's `set_name` gave it.
+    pub name: String,
+    /// Whether its calls could be read. A thread that waits in the system for something no signal
+    /// can interrupt, such as a disk that doesn't answer, can't say where it is on Linux and macOS.
+    pub read: bool,
+    /// What the system says such a thread is doing, as `state D in nfs_wait_bit_killable, system
+    /// call 0` on Linux. Empty for one whose calls were read.
+    pub state: String,
+    /// The processor time it had used since it started, in nanoseconds. Of two looks, it tells a
+    /// thread that's working from one that waits.
+    pub cpu_ns: u64,
+    /// The context it had pushed (std.panic), innermost first.
+    pub context: List<Context>,
+    /// Whether it had more calls than the innermost 128, which are all a look keeps.
+    pub cut: bool,
+    calls: List<u64>,
+}
+
+impl Stack {
+    /// The calls it was in, innermost first, a line each, as a panic's trace has them:
+    /// `\tat game.tick(game.calx:12)`. C's functions are there too, those of the runtime and of
+    /// libraries, with a line if the file they're in says it, and otherwise their place in it, as
+    /// `\tat pthread_cond_wait(libc.so.6+0x9b2d5)`. `traces` is faster for several stacks.
+    pub fn trace(self) -> String {
+        var one = traces([self.copy()])
+        return one.remove(0)
+    }
+
+    /// The same calls as places in the files they're in, a line each, as `\tat game+0x12f0`,
+    /// without a name read. With the same build of the program, a debugger or `llvm-symbolizer`
+    /// names them later.
+    pub fn places(self) -> String {
+        var out = String()
+        var room = List<u8>()
+        room.reserve(256)
+        for at in calls_of(self) {
+            unsafe {
+                let n = cx_stacks_place(at, room.as_mut_ptr(), 256)
+                room.set_len(n)
+                out.push_str("\tat {utf8.decode_lossy_unicode(room, 0, n)}\n")
+            }
+        }
+        if self.cut {
+            out.push_str("\t... more\n")
+        }
+        return out
+    }
+}
+
+// A stack's calls, without what a look on Arm macOS couldn't tell from one in the thread's
+// registers, and which only the names near it can. Finding those takes the loader's lock, so it
+// waits until the calls are shown.
+fn calls_of(s: Stack) -> List<u64> {
+    var calls = s.calls.copy()
+    unsafe {
+        let n = cx_stacks_settle(calls.as_mut_ptr(), calls.len())
+        calls.set_len(n)
+    }
+    return calls
+}
+
+// `n` bytes at `p`, as text.
+unsafe fn text_at(p: *const u8, n: usize) -> String {
+    var bytes = List<u8>()
+    if n > 0 {
+        unsafe {
+            bytes.reserve(n)
+            _ = memcpy(bytes.as_mut_ptr(), p, n)
+            bytes.set_len(n)
+        }
+    }
+    return utf8.decode_lossy_unicode(bytes, 0, n)
+}
+
+// The threads one look found.
+unsafe fn looked(only: u64, within_ns: u64) -> List<Stack> {
+    var out = List<Stack>()
+    unsafe {
+        let set = cx_stacks_look(only, within_ns)
+        if set.is_null() {
+            return out
+        }
+        for i in 0..cx_stacks_count(set) {
+            var calls = List<u64>()
+            for k in 0..usize.wrap(cx_stacks_number(set, i, 3)) {
+                calls.push(cx_stacks_call(set, i, k))
+            }
+            var context = List<Context>()
+            for k in 0..usize.wrap(cx_stacks_number(set, i, 5)) {
+                var values = List<i64>()
+                for j in 0..cx_stacks_context_values(set, i, k) {
+                    values.push(cx_stacks_context_value(set, i, k, j))
+                }
+                let what = text_at(cx_stacks_context_text(set, i, k), cx_stacks_context_len(set, i, k))
+                context.push(Context { what: what, values: values })
+            }
+            let more = cx_stacks_number(set, i, 6)
+            if more > 0 {
+                context.push(Context { what: "({more} more)", values: [] })
+            }
+            let read = cx_stacks_number(set, i, 2) != 0
+            out.push(Stack {
+                id: cx_stacks_number(set, i, 0),
+                name: text_at(cx_stacks_text(set, i, 0), cx_stacks_text_len(set, i, 0)),
+                read: read,
+                state: if read { String() } else { text_at(cx_stacks_text(set, i, 1), cx_stacks_text_len(set, i, 1)) },
+                cpu_ns: cx_stacks_number(set, i, 1),
+                context: context,
+                cut: cx_stacks_number(set, i, 4) != 0,
+                calls: calls,
+            })
+        }
+        cx_stacks_free(set)
+    }
+    return out
+}
+
+/// This thread's number, for another to look at it with `look_at`.
+pub fn thread_id() -> u64 {
+    return unsafe { cx_stacks_id() }
+}
+
+/// Gets looks and `exit_in` ready, which the first of them does otherwise. A watchdog calls it while
+/// the program is well: it allocates, loads a library on Linux, and starts the threads that wait to
+/// end the program, none of which may work once a thread is stuck with the allocator's lock.
+///
+/// Starting a thread depends on timing, so it's `unsafe`, as `Thread.spawn` is.
+pub unsafe fn prepare() {
+    unsafe {
+        cx_stacks_prepare()
+    }
+}
+
+/// Every thread of the program but this one, with the calls each was in: `main`, those
+/// `Thread.spawn` and std's modules started, and `parallel for`'s workers. Not those C code started,
+/// and in a static library not `main` either, which is its host's.
+///
+/// All of them are asked at once, and have `within_ns` nanoseconds between them to answer, which
+/// takes a healthy program well under a millisecond. One that hasn't by then has `read` false, and
+/// one that ends before it has answered is left out.
+/// Each goes on where it was: a sleep still lasts as long, and a call that waits for the disk or
+/// the network is started again where the system can. C code that a library brings must take an
+/// interrupted wait, `EINTR`, as any code that shares a process with signals does.
+///
+/// What a look finds depends on timing, so it's `unsafe`.
+pub unsafe fn look(within_ns: u64) -> List<Stack> {
+    return unsafe { looked(0, within_ns) }
+}
+
+/// The thread whose `thread_id` is `id`, looked at within `within_ns` nanoseconds. `none` if it has
+/// ended, if it's this one, or if another look kept this one waiting all that time.
+pub unsafe fn look_at(id: u64, within_ns: u64) -> Stack? {
+    if id == 0 {
+        return none
+    }
+    var one = unsafe { looked(id, within_ns) }
+    if one.is_empty() {
+        return none
+    }
+    return some(one.remove(0))
+}
+
+/// Each stack's `trace`. The program's line tables are read once for all of them, and a call that
+/// several threads are in is named once, so it's much faster than one at a time.
+pub fn traces(stacks: List<Stack>) -> List<String> {
+    var calls = List<u64>()
+    var counts = List<u32>()
+    for s in stacks {
+        let its = calls_of(s)
+        counts.push(u32.wrap(its.len()))
+        calls.extend(its)
+    }
+    var out = List<String>()
+    unsafe {
+        let names = cx_stacks_names(calls.as_ptr(), counts.as_ptr(), counts.len())
+        for i in 0..stacks.len() {
+            var text = text_at(cx_stacks_names_text(names, i), cx_stacks_names_len(names, i))
+            if stacks[i].cut {
+                text.push_str("\t... more\n")
+            }
+            out.push(text)
+        }
+        cx_stacks_names_free(names)
+    }
+    return out
+}
+
+/// Ends the program with `status` once `ms` milliseconds have gone by, whatever its threads are
+/// doing, unless it has ended by then. A later call sets the time and the status again. It writes to
+/// standard error that the program didn't end in time, and each thread's calls as the last look found
+/// them, as `places` gives them. If that can't be written in 2 seconds, the program ends without it.
+///
+/// It's for a watchdog, before it makes its report: what stopped the program can stop the report too,
+/// as a thread that's stuck with a lock does. Nothing is cleaned up as the program ends, and a file
+/// that was being written stays as it was. A panic hook has a time limit of its own (std.panic).
+///
+/// Panics in a static library, which can't end its host's process.
+pub unsafe fn exit_in(ms: u32, status: i32) {
+    unsafe {
+        cx_stacks_exit_in(ms, status)
+    }
+}

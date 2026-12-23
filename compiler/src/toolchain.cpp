@@ -1,4 +1,5 @@
 #include "toolchain.h"
+#include "record.h"
 #include "target.h"
 #include "term.h"
 
@@ -140,6 +141,20 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
+// Whether the environment's `NAME=value` says which repository git works in. Git sets these for a
+// hook and for what `git rebase --exec` runs, and a git started there takes them over the folder
+// it's told to look in (CLX-847). They're those of `git rev-parse --local-env-vars` that aren't
+// settings, which may be what lets it read the repository at all.
+bool names_repository(std::string_view var) {
+    static constexpr std::string_view kNames[] = {
+        "GIT_DIR=", "GIT_WORK_TREE=", "GIT_IMPLICIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_COMMON_DIR=", "GIT_OBJECT_DIRECTORY=",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES=", "GIT_PREFIX=", "GIT_SHALLOW_FILE=", "GIT_GRAFT_FILE="};
+    for (std::string_view name : kNames) {
+        if (var.substr(0, name.size()) == name) return true;
+    }
+    return false;
+}
+
 #ifdef _WIN32
 // Quotes one argument the way CommandLineToArgvW and the C runtime read it back.
 std::wstring quote_arg(const std::wstring& a) {
@@ -203,6 +218,7 @@ struct Redirect {
     const std::string* input = nullptr;
     const std::string* output = nullptr;
     const std::string* errors = nullptr;
+    bool any_repository = false;  // without what `names_repository`
 };
 
 // Shared for deleting, too: a linker that has finished can hold its log open a while longer as
@@ -261,7 +277,19 @@ HANDLE start(const std::vector<std::string>& argv, Redirect r = {}, HANDLE job =
     }
     PROCESS_INFORMATION pi{};
     std::wstring app = widen(argv[0]);
-    BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, job ? CREATE_SUSPENDED : 0, nullptr, nullptr, &si, &pi);
+    std::wstring vars;
+    if (r.any_repository) {
+        if (wchar_t* all = GetEnvironmentStringsW()) {
+            for (const wchar_t* v = all; *v; v += std::wcslen(v) + 1) {
+                if (!names_repository(narrow(v))) vars.append(v, std::wcslen(v) + 1);
+            }
+            FreeEnvironmentStringsW(all);
+        }
+        vars += L'\0';
+    }
+    DWORD flags = (job ? CREATE_SUSPENDED : 0) | (vars.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
+    BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, vars.empty() ? nullptr : vars.data(), nullptr,
+                             &si, &pi);
     start_error = ok ? 0 : GetLastError();
     close_all();
     if (!ok) return nullptr;
@@ -324,6 +352,7 @@ struct Redirect {
     const std::string* input = nullptr;
     const std::string* output = nullptr;
     const std::string* errors = nullptr;
+    bool any_repository = false;  // without what `names_repository`
 };
 
 // Starts a program, with its streams where `r` says.
@@ -343,8 +372,15 @@ pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::st
             posix_spawn_file_actions_adddup2(&actions, 1, 2);
         }
     }
+    std::vector<char*> vars;
+    if (r.any_repository) {
+        for (char** v = environ; *v; v++) {
+            if (!names_repository(*v)) vars.push_back(*v);
+        }
+        vars.push_back(nullptr);
+    }
     pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0].c_str(), &actions, nullptr, args.data(), environ);
+    int rc = posix_spawnp(&pid, argv[0].c_str(), &actions, nullptr, args.data(), vars.empty() ? environ : vars.data());
     posix_spawn_file_actions_destroy(&actions);
     return rc == 0 ? pid : -1;
 }
@@ -892,8 +928,8 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
 }
 
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
-                   const std::string& errors, int seconds) {
-    Redirect r{&input, &output, &errors};
+                   const std::string& errors, bool any_repository, int seconds) {
+    Redirect r{&input, &output, &errors, any_repository};
     auto h = start(argv, r);
 #ifdef _WIN32
     if (!h) return -1;
@@ -2313,10 +2349,64 @@ void RunPath::started() {
     held_ = nullptr;
 }
 
+// `text` as it's written between a C string's quotes: a branch's name can have a quote in it.
+static std::string c_text(const std::string& text) {
+    std::string out;
+    for (unsigned char c : text) {
+        if (std::isalnum(c) || c == ' ' || c == '.' || c == '-' || c == '_' || c == '/') {
+            out += static_cast<char>(c);
+        } else {
+            out += '\\';
+            for (int shift : {6, 3, 0}) out += static_cast<char>('0' + ((c >> shift) & 7));
+        }
+    }
+    return out;
+}
+
+std::string checkout_of(const std::string& main_file) {
+    const std::string none = "\t\t";
+    if (main_file.empty()) return none;
+    std::string git = which("git");
+    if (git.empty()) return none;
+    std::string full = absolute_path(main_file);
+    std::u8string folder = fs::path(std::u8string(full.begin(), full.end())).parent_path().u8string();
+    std::string dir(folder.begin(), folder.end());
+    std::error_code ec;
+    std::string base = (fs::temp_directory_path(ec) / ("calx-git-" + unique_stamp())).string();
+    write_file_atomic(base + ".in", "");
+    // Without the locks a status takes to save what it found, which another git command in the
+    // repository would trip over, or a file watcher the repository's settings name.
+    int status = run_redirected({git, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir, "status", "--porcelain=v2",
+                                 "--branch", "--untracked-files=no"},
+                                base + ".in", base + ".out", base + ".err", true);
+    std::string out;
+    if (status == 0) read_file(base + ".out", out);
+    for (const char* end : {".in", ".out", ".err"}) fs::remove(base + end, ec);
+    std::string commit, branch;
+    bool changed = false;
+    for (std::size_t at = 0; at < out.size();) {
+        std::size_t end = std::min(out.find('\n', at), out.size());
+        std::string_view line = std::string_view(out).substr(at, end - at);
+        at = end + 1;
+        auto value = [&](std::string_view name, std::string& to) {
+            if (line.substr(0, name.size()) == name) to = std::string(line.substr(name.size()));
+        };
+        value("# branch.oid ", commit);
+        value("# branch.head ", branch);
+        changed = changed || (!line.empty() && line[0] != '#');
+    }
+    // In a repository with no commit yet, and one with no branch checked out.
+    if (commit == "(initial)") commit.clear();
+    if (branch == "(detached)") branch.clear();
+    if (commit.empty() && branch.empty()) return none;
+    return commit + "\t" + branch + "\t" + (changed ? "1" : "0");
+}
+
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
                           const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname,
-                          const std::function<void(const BuildResult&)>& before_compile) {
+                          const std::function<void(const BuildResult&)>& before_compile,
+                          const BuiltFrom& from) {
     bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
     auto tb0 = std::chrono::steady_clock::now();
     BuildResult r;
@@ -2347,7 +2437,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Any file may include the sort's template, the sorted tables' (D112), the queues' (D113) or the
     // slot maps' (CLX-69), so the keys cover them as they cover the header.
     std::vector<std::string> extra_sources;
-    extra_sources.reserve(2);
+    extra_sources.reserve(3);
     std::vector<std::string_view> c_sources;
     c_sources.reserve(c_sources_in.size() + 2);
     for (const std::string& c : c_sources_in) c_sources.push_back(c);
@@ -2534,12 +2624,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         rt_opens = 0, rt_wants_id, rt_clib, rt_net, rt_jtable, rt_ohtable, rt_case, rt_float, rt_fparse,
         rt_format, rt_text, rt_tls, rt_digest, rt_crypto, rt_argon2, rt_ed25519, rt_p256, rt_aead,
         rt_zlib, rt_http, rt_keyring, rt_lz4, rt_log, rt_xz, rt_xzenc, rt_zstd, rt_zstdenc, rt_bz2,
-        rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus
+        rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus, rt_wants_info,
+        rt_stacks
     };
     auto rt_bit = [](RtPartBit b) -> std::uint64_t { return std::uint64_t{1} << static_cast<int>(b); };
     auto scan_rt_mask = [&](std::string_view s) -> std::uint64_t {
         std::uint64_t mask = 0;
         if (s.find("\"cx_build_id\"") != std::string_view::npos) mask |= rt_bit(rt_wants_id);
+        if (s.find("\"cx_build_info\"") != std::string_view::npos) mask |= rt_bit(rt_wants_info);
         auto starts = [](std::string_view id, std::string_view p) {
             return id.size() >= p.size() && id.compare(0, p.size(), p) == 0;
         };
@@ -2619,6 +2711,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     break;
                 case 's':
                     if (starts(id, "cx_signal_")) mask |= rt_bit(rt_signal);
+                    else if (starts(id, "cx_stacks_")) mask |= rt_bit(rt_stacks);
                     else if (starts(id, "cx_sqlite_")) mask |= rt_bit(rt_sqlite);
                     else if (starts(id, "cx_sort_i8(") || starts(id, "cx_sort_i16(") || starts(id, "cx_sort_i32(") ||
                              starts(id, "cx_sort_i64(") || starts(id, "cx_sort_u8(") || starts(id, "cx_sort_u16(") ||
@@ -2704,6 +2797,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     for (const PrebuiltUnit& pu : prebuilt) combined_rt_mask |= pu.rt_mask;
     bool opens = !library && ((combined_rt_mask & rt_bit(rt_opens)) != 0);
     bool wants_id = (combined_rt_mask & rt_bit(rt_wants_id)) != 0;
+    bool wants_info = (combined_rt_mask & rt_bit(rt_wants_info)) != 0;
     // A library takes the runtime's functions from the program that opens it, and a program that
     // opens libraries has every one of them to give (D123).
     if (library || opens) {
@@ -2777,6 +2871,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && !wasm && has_part(rt_fs)) parts_ok = part("calx_fs.c");
     if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
     if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
+    if (parts_ok && !wasm && has_part(rt_stacks)) parts_ok = part("calx_stacks.c");
     if (parts_ok && !wasm && has_part(rt_thread)) parts_ok = part("calx_thread.c", true);
     if (parts_ok && has_part(rt_sort)) parts_ok = part("calx_sort.c");
     // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to
@@ -2892,8 +2987,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // processor and debug info, but as C is otherwise compiled, without the semantics the
     // generated C counts on, and each cached under a hash of its text, its options and the
     // headers in its package's folders.
+    // For macOS and iOS they're machine code in release builds too (CLX-856). Mach-O's names start
+    // with '_', so clang keeps a name an asm label gives, as Calx's calls and `@export_c` functions
+    // have, apart from the plain one the C has, and ThinLTO took the two for two functions, and
+    // dropped the one it found no call to. A linker finds machine code's by their real names.
     std::vector<std::string> foreign_flags;
     for (const std::string& f : flags) {
+        if (apple(tc.target) && f.rfind("-flto=", 0) == 0) continue;
         if (f == "-std=gnu17" || f == "-fwrapv" || f == "-ffp-contract=off" || f == "-fno-math-errno" ||
             f == "-fsigned-char" || f.rfind("-DCX_", 0) == 0) {
             continue;
@@ -2936,8 +3036,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // native object (without -flto=thin) so changing the build ID never triggers ThinLTO cache
     // misses in unrelated modules.
     std::size_t build_id_idx = SIZE_MAX;
-    std::vector<std::string> build_id_flags;
-    if (wants_id) {
+    std::string code_id;
+    if (wants_id || wants_info) {
         std::vector<std::string_view> unit_hashes;
         unit_hashes.reserve(base_content_hashes.size() + prebuilt.size());
         for (const std::string& h : base_content_hashes) unit_hashes.push_back(h);
@@ -2946,15 +3046,41 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::vector<std::string_view> id_parts = {"build-id", rt_h_all, rt_c, alloc_c};
         for (const std::string& t : part_texts) id_parts.push_back(t);
         for (std::string_view h : unit_hashes) id_parts.push_back(h);
+        code_id = hash_hex(id_parts);
+    }
+    if (wants_id) {
         extra_sources.push_back("// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n"
                                 "const cx_u8* cx_build_id(void) __asm__(CX_SYMBOL(\"cx_build_id\"));\n"
                                 "const cx_u8* cx_build_id(void) { return (const cx_u8*)\"" +
-                                hash_hex(id_parts) + "\"; }\n");
+                                code_id + "\"; }\n");
         build_id_idx = c_sources.size();
         c_sources.push_back(extra_sources.back());
         unit_flavor.push_back(lto ? 1 : 0);
         base_keys.push_back(hash_hex({"module", c_sources.back(), rt_hash, lto ? native_flag_text : flag_text, tc.identity}));
     }
+    // What the program was built from (std.build_info, CLX-847), in a file of its own too. Its key
+    // has the code, the checkout and this compiler, but not the time, so the program that's reused
+    // while they're the same keeps the time it was built.
+    std::size_t build_info_idx = SIZE_MAX;
+    if (wants_info) {
+        r.checkout = checkout_of(from.main_file);
+        long long now = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::system_clock::now().time_since_epoch())
+                                                   .count());
+        std::string fixed = env("SOURCE_DATE_EPOCH");
+        bool dated = !fixed.empty() && fixed.size() <= 12 && fixed.find_first_not_of("0123456789") == std::string::npos;
+        std::string facts = from.calx_version + "\t" + from.calx_commit + "\t" + (mode == BuildMode::release ? "1" : "0") + "\t" + r.checkout;
+        extra_sources.push_back("// Generated by calx. Do not edit.\n#include \"calx_rt.h\"\n\n"
+                                "const cx_u8* cx_build_info(void) __asm__(CX_SYMBOL(\"cx_build_info\"));\n"
+                                "const cx_u8* cx_build_info(void) { return (const cx_u8*)\"" +
+                                c_text((dated ? fixed + "000" : std::to_string(now)) + "\t" + facts) + "\"; }\n");
+        build_info_idx = c_sources.size();
+        c_sources.push_back(extra_sources.back());
+        unit_flavor.push_back(lto ? 1 : 0);
+        base_keys.push_back(hash_hex({"build-info", code_id, facts, dated ? fixed : std::string(), rt_hash,
+                                      lto ? native_flag_text : flag_text, tc.identity}));
+    }
+    auto is_build_unit = [&](std::size_t i) { return i == build_id_idx || i == build_info_idx; };
     keys = std::move(base_keys);
     objs.reserve(keys.size());
     std::vector<std::string> unit_key_list;
@@ -3333,7 +3459,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             if (file_exists(objs[i])) touch(objs[i]);
             else {
                 missing.push_back(i);
-                if (i != build_id_idx && !is_embed_unit(c_sources[i])) {
+                if (!is_build_unit(i) && !is_embed_unit(c_sources[i])) {
                     if (unit_flavor[i] == 2) need_glue_pch = true;
                     else if (unit_flavor[i] == 1) need_native_pch = true;
                     else need_main_pch = true;
@@ -3375,7 +3501,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (std::size_t k = 0; k < missing.size(); k++) {
             std::size_t i = missing[k];
             c_paths[k] = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
-            if (i == build_id_idx && lto) {
+            if (is_build_unit(i) && lto) {
                 compile(c_paths[k], objs[i], {}, &native_flags, c_sources[i].size());
             } else if (is_embed_unit(c_sources[i])) {
                 compile(c_paths[k], objs[i], {}, lto ? &native_flags : nullptr, c_sources[i].size());

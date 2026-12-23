@@ -1,0 +1,56 @@
+// `isolate` catches a stack that overflows in Calx code wherever in it the stack ends (CLX-760). In
+// a debug build the check of an index is a function of the runtime's own, and a stack that ended in
+// there ended the program. Here the stack starts 16 bytes further down each time, over more than a
+// frame of `deep`, so it ends at each place in there once.
+
+import std.panic.{isolate}
+
+const WAYS: str = "north"
+
+// Each frame holds an array the frame below changes, so a release build can't make it a loop. The
+// check of a slice calls another of the runtime's functions.
+fn deep(n: u64, above: mut [u64; 64]) -> u64 {
+    above[usize.wrap(n % 64)] += u64(WAYS[usize.wrap(n % 2)..5].len())
+    if n == 0 {
+        return above[0]
+    }
+    var mine = [n; 64]
+    let below = deep(n - 1, mut mine)
+    return below + mine[usize.wrap(n % 64)] % 7
+}
+
+// `left` frames, `wide` of them 16 bytes larger than the others.
+fn shifted(left: usize, wide: usize) -> u64 {
+    if left == 0 {
+        var start = [1u64; 64]
+        return deep(100000000, mut start)
+    }
+    if wide > 0 {
+        return larger(left, wide)
+    }
+    return smaller(left)
+}
+
+fn smaller(left: usize) -> u64 {
+    var room = [u64(left); 2]
+    room[left % 2] += 1
+    return shifted(left - 1, 0) + room[0]
+}
+
+fn larger(left: usize, wide: usize) -> u64 {
+    var room = [u64(left); 4]
+    room[left % 2] += 1
+    return shifted(left - 1, wide - 1) + room[0]
+}
+
+fn main() {
+    var caught = 0
+    for wide in 0usize..96 {
+        if let err(p) = isolate(|| shifted(96, wide)) {
+            if p.location == "<stack>" {
+                caught += 1
+            }
+        }
+    }
+    println("{caught} caught")    // out: 96 caught
+}

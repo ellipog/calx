@@ -484,6 +484,14 @@ jobs:
         env:
           CALX_LTO: 1
         run: '"$CALX_BIN" run bench/build.calx -- --modules 16 --runs 1'
+      # ThinLTO on macOS once lost a package's own C (CLX-856), which only the package job after a
+      # merge showed, as the tests above are built without it.
+      - name: C sources with ThinLTO
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CALX_LTO: 1
+        run: '"$CALX_BIN" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" tests/packages/c_sources.calx tests/library/cdylib_stacks.calx'
       # The VS Code extension, packaged as a .vsix, kept as an artifact, so it can be installed
       # without a checkout. The vscode job tests it.
       - name: Package the VS Code extension

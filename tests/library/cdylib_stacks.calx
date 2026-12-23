@@ -1,0 +1,226 @@
+// std.stacks in a C library with a runtime of its own, built with `calx build --cdylib` and opened by
+// a program that looks at its own threads at the same time (CLX-850): each finds only its own, though
+// both ask with the same signal, the library's looks at a thread whose frame leads nowhere don't end
+// the program, and what handled the signals before is there again after.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.stacks
+import std.thread.{Task}
+
+const LONG: u64 = 20000000000
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+struct Waiter {
+    r: Receiver<i32>
+    ready: Sender<i32>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        var r = self.r.share()
+        var ready = self.ready.share()
+        ready.send(1)
+        _ = r.wait()
+    }
+}
+
+// Looks at the program's threads until it's told to stop, and says how many looks found another
+// number of them than two, or one they couldn't read.
+struct Looker {
+    stop: Receiver<i32>
+    wrong: Sender<i32>
+}
+
+impl Task for Looker {
+    fn run(own self) {
+        var stop = self.stop.share()
+        var wrong = self.wrong.share()
+        var bad = 0
+        var looks = 0
+        while stop.next() == none or looks < 50 {
+            let all = unsafe { stacks.look(LONG) }
+            if all.len() != 2 or not all.all(|s| s.read) {
+                bad += 1
+            }
+            looks += 1
+        }
+        wrong.send(bad)
+    }
+}
+
+// What handles SIGSEGV and SIGURG.
+fn handlers() -> List<usize> {
+    var out = List<usize>()
+    if os() == "windows" {
+        return out
+    }
+    unsafe {
+        let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
+        let action = c.symbol("sigaction").to_fn<extern "C" fn(i32, usize, *usize) -> i32>()
+        for sig in [11, if os() == "macos" { 16 } else { 23 }] {
+            var was = [0usize; 32]
+            _ = action(sig, 0, was.as_mut_ptr())
+            out.push(was[0])
+        }
+    }
+    return out
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    let file = match os() {
+        "windows" => "looks.dll",
+        "macos" => "liblooks.dylib",
+        _ => "liblooks.so",
+    }
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--cdylib"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        words.extend(["looks/looks.calx", "-o", "out/{mode}/{file}"])
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("building the {mode} library: {built}")
+            continue
+        }
+        unsafe {
+            stacks.prepare()
+            let before = handlers()
+            let lib = CLibrary.open(join(dir.copy(), "out/{mode}/{file}"))!
+            let init = lib.symbol("calx_init").to_fn<extern "C" fn()>()
+            let shutdown = lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>()
+            let look = lib.symbol("looks_at_its_own").to_fn<extern "C" fn(i32) -> i32>()
+            init()
+            let go = Receiver<i32>()
+            var let_go = go.sender()
+            let stop = Receiver<i32>()
+            var tell = stop.sender()
+            var wrong = Receiver<i32>()
+            var ready = Receiver<i32>()
+            let waiter = Thread.spawn(Waiter { r: go.share(), ready: ready.sender() })
+            _ = ready.wait()
+            let looker = Thread.spawn(Looker { stop: stop.share(), wrong: wrong.sender() })
+            println("{mode}: the library's looks: {look(2000)} right")
+            tell.send(1)
+            looker.join()
+            let_go.send(1)
+            waiter.join()
+            println("the program's: {wrong.wait() ?? -1} wrong, its handlers are there: {handlers() == before}, {shutdown()}")
+        }
+    }
+    // out: debug: the library's looks: 2000 right
+    // out: the program's: 0 wrong, its handlers are there: true, 0
+    // out: release: the library's looks: 2000 right
+    // out: the program's: 0 wrong, its handlers are there: true, 0
+}
+
+// file: looks/calx.toml
+[package]
+name = "looks"
+version = "0.1.0"
+
+[c]
+sources = ["odd.c"]
+
+// file: looks/looks.calx
+import std.stacks
+import std.thread
+import std.thread.{Task}
+
+extern "C" {
+    fn odd_run()
+    fn odd_is_there() -> i32
+    fn odd_let_go()
+}
+
+const LONG: u64 = 20000000000
+
+struct Odd {}
+
+impl Task for Odd {
+    fn run(own self) {
+        thread.set_name("odd")
+        unsafe {
+            odd_run()
+        }
+    }
+}
+
+/// Looks `looks` times at a thread of its own, and gives how many of them found it alone and read it.
+@export_c
+fn looks_at_its_own(looks: i32) -> i32 {
+    var right: i32 = 0
+    unsafe {
+        let t = Thread.spawn(Odd {})
+        while odd_is_there() == 0 {
+            thread.sleep(1000000)
+        }
+        for _ in 0..looks {
+            let all = stacks.look(LONG)
+            if all.len() == 1 and all[0].read and all[0].name == "odd" and all[0].places().starts_with("\tat ") {
+                right += 1
+            }
+        }
+        odd_let_go()
+        t.join()
+    }
+    return right
+}
+
+// file: looks/odd.c
+/* Sets `*there`, then goes round until `*stop`, in a function whose tables say its frame is where a
+ * register that leads nowhere points. As in tests/std/stacks_odd_frames.calx. */
+void odd_bad_frame(volatile int* stop, volatile int* there);
+
+#if defined(__x86_64__) && defined(_WIN32)
+__asm__(".text\n.globl odd_bad_frame\n.def odd_bad_frame; .scl 2; .type 32; .endef\n.seh_proc odd_bad_frame\nodd_bad_frame:\n"
+        "pushq %rbp\n.seh_pushreg %rbp\nmovq %rsp, %rbp\n.seh_setframe %rbp, 0\n.seh_endprologue\n"
+        "movq $16, %rbp\nmovl $1, (%rdx)\n1: pause\ncmpl $0, (%rcx)\nje 1b\n"
+        "movq %rsp, %rbp\npopq %rbp\nretq\n.seh_endproc\n");
+#elif defined(__x86_64__) && defined(__linux__)
+__asm__(".text\n.globl odd_bad_frame\n.hidden odd_bad_frame\n.type odd_bad_frame, @function\nodd_bad_frame:\n.cfi_startproc\n"
+        "pushq %rbp\n.cfi_def_cfa_offset 16\n.cfi_offset %rbp, -16\nmovq %rsp, %rbp\n.cfi_def_cfa_register %rbp\n"
+        "leaq 1f(%rip), %rax\npushq %rax\nmovq $16, %rbp\nmovl $1, (%rsi)\n1: pause\ncmpl $0, (%rdi)\nje 1b\n"
+        "addq $8, %rsp\npopq %rbp\n.cfi_def_cfa %rsp, 8\nretq\n.cfi_endproc\n");
+#elif defined(__aarch64__) && defined(__linux__)
+__asm__(".text\n.globl odd_bad_frame\n.hidden odd_bad_frame\n.type odd_bad_frame, @function\nodd_bad_frame:\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset w30, -8\n.cfi_offset w29, -16\n"
+        "mov x29, sp\n.cfi_def_cfa w29, 16\nadr x30, 1f\nmov x29, #16\nmov w9, #1\nstr w9, [x1]\n"
+        "1: yield\nldr w9, [x0]\ncbz w9, 1b\n"
+        "ldp x29, x30, [sp], #16\n.cfi_def_cfa wsp, 0\n.cfi_restore w30\n.cfi_restore w29\nret\n.cfi_endproc\n");
+#else
+void odd_bad_frame(volatile int* stop, volatile int* there) {
+    *there = 1;
+    while (!*stop) {
+    }
+}
+#endif
+
+static volatile int stop, there;
+
+void odd_run(void) {
+    stop = 0;
+    odd_bad_frame(&stop, &there);
+}
+
+int odd_is_there(void) { return there; }
+
+void odd_let_go(void) {
+    there = 0;
+    stop = 1;
+}

@@ -1,0 +1,56 @@
+// `pub` items can have function types that can fail (CLX-842).
+// file: main.calx
+import hooks.{Failed, Hooks, Job, Step, call, pick}
+
+fn half(n: i32) -> i32 ! Failed {
+    if n % 2 != 0 {
+        fail Failed { code: n }
+    }
+    return n / 2
+}
+
+fn stop(n: i32) ! Failed {
+    fail Failed { code: n }
+}
+
+fn main() {
+    let h = Hooks { run: half, stop: stop }
+    println("{(h.run)(8)!}")    // out: 4
+    match (h.run)(3) {
+        ok(n) => println("{n}"),
+        err(e) => println("failed with {e.code}"),    // out: failed with 3
+    }
+    if let err(e) = (h.stop)(5) {
+        println("stopped with {e.code}")    // out: stopped with 5
+    }
+    println("{call(Job.One(half), 6)!}")    // out: 3
+    let f: Step = pick(half)
+    println("{f(20)!}")    // out: 10
+}
+
+// file: hooks.calx
+module hooks
+
+pub struct Failed {
+    pub code: i32
+}
+
+pub type Step = fn(i32) -> i32 ! Failed
+
+pub struct Hooks {
+    pub run: fn(i32) -> i32 ! Failed
+    pub stop: fn(i32) ! Failed
+}
+
+pub enum Job {
+    One(fn(i32) -> i32 ! Failed)
+}
+
+pub fn call(j: Job, n: i32) -> i32 ! Failed {
+    let One(f) = j
+    return try f(n)
+}
+
+pub fn pick(f: fn(i32) -> i32 ! Failed) -> fn(i32) -> i32 ! Failed {
+    return f
+}

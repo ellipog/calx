@@ -66,6 +66,8 @@ A `Thread` that's dropped without `join()` carries on by itself, and ends with t
 
 A panic on any thread ends the whole program, as one on the main thread does. Its message and [stack trace](../reference/printing.md#stack-traces) are the panicking thread's, and everything printed before it is written first. Lines printed from different threads never mix: each `println` is written whole. A program with a [panic hook](panic.md#the-hook) runs it first, on a thread of its own, while the thread that panicked stops and the others keep running.
 
+Which calls each thread is in can be read while they run, with [`std.stacks`](stacks.md), for a program that has to say what it's stuck on.
+
 In a [static library](../reference/embedding.md#panics), a panic goes to the host instead, and ends only the thread it happened on, which `join` then sees end. It stops the library, and its other threads are told: `wait` and `wait_for` give `none` from then on, so a service's loop ends, and `stopping()` turns `true`, for a thread that loops on something else to ask between turns (CLX-407).
 
 ```calx
