@@ -15816,7 +15816,8 @@ private:
     void collect_c_exports() {
         for (Module* m : prog_.modules) {
             for (Item* f : m->items) {
-                if (f->kind != ItemKind::fn || !f->export_c) continue;
+                // One without a body has an error already, and no types.
+                if (f->kind != ItemKind::fn || !f->export_c || !f->body) continue;
                 const char* what = "an `@export_c` function";
                 if (!f->type_params.empty()) {
                     error(f->name_span, std::string(what) + " can't be generic: C calls it by a name, which has one type");
