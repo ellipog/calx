@@ -6562,6 +6562,78 @@ $dropall    m->len = 0;
         }
     }
 
+    // --- loops that go round a small table ---
+
+    // How many turns `for (i, b) in data.enumerate() { let at = i % 8 .. }` takes to come round to
+    // the same `at`: 2, 4, 8 or 16, or 0 for a loop that doesn't, or whose body is too big to
+    // repeat. clang doesn't look for this. Written as blocks of that many turns, with a loop for
+    // those left over, each turn of a block has a constant for `i % 8`, so its checks go, and turns
+    // that don't wait for each other become vector code.
+    static unsigned round_turns(const Stmt* s) {
+        const Local* count = s->local;
+        if (s->rev || s->step) return 0;
+        if (s->enumerate) {
+            const Pattern* p = s->pattern;
+            if (!p || p->kind != PatternKind::tuple || p->elems.size() != 2 || p->elems[0]->kind != PatternKind::binding) return 0;
+            count = p->elems[0]->local;
+        } else if (s->value->kind != ExprKind::range || s->value->inclusive || !s->value->lhs || !s->value->lhs->has_bits) {
+            return 0;
+        }
+        if (!count || count->is_var) return 0;
+        unsigned turns = 0, size = 0;
+        if (!round_block(s->body, count, turns, size)) return 0;
+        return turns && size * turns <= 640 ? turns : 0;
+    }
+
+    // Adds what `b` holds to `size`, and the most turns a remainder of `count` in it takes to
+    // `turns`. False for code that isn't plain arithmetic on variables and elements.
+    static bool round_block(const Block* b, const Local* count, unsigned& turns, unsigned& size) {
+        if (!b) return true;
+        for (const Stmt* s : b->stmts) {
+            if (s->drop_old || s->drop_value || s->else_ || s->else_block) return false;
+            switch (s->kind) {
+                case StmtKind::let: case StmtKind::expr: break;
+                case StmtKind::assign:
+                    if (!round_expr(s->target, count, turns, size)) return false;
+                    break;
+                default: return false;
+            }
+            if (!round_expr(s->value, count, turns, size)) return false;
+        }
+        return round_expr(b->tail, count, turns, size);
+    }
+
+    static bool round_expr(const Expr* e, const Local* count, unsigned& turns, unsigned& size) {
+        if (!e) return true;
+        size++;
+        if (e->has_bits) return true;
+        if (e->temp) return false;
+        switch (e->kind) {
+            case ExprKind::int_lit: case ExprKind::float_lit: case ExprKind::char_lit: case ExprKind::bool_lit: case ExprKind::name:
+            case ExprKind::self:
+                return true;
+            case ExprKind::unary: case ExprKind::field: return round_expr(e->lhs, count, turns, size);
+            case ExprKind::index:
+                if (e->lhs->type->kind != TypeKind::list && e->lhs->type->kind != TypeKind::array) return false;
+                return round_expr(e->lhs, count, turns, size) && round_expr(e->rhs, count, turns, size);
+            case ExprKind::binary:
+                if (e->lhs->kind == ExprKind::name && e->lhs->ref == Ref::local && e->lhs->local == count && e->rhs->has_bits &&
+                    (e->op == Op::rem || e->op == Op::bit_and)) {
+                    std::uint64_t n = e->rhs->const_bits + (e->op == Op::bit_and ? 1 : 0);
+                    if ((n == 2 || n == 4 || n == 8 || n == 16) && n > turns) turns = static_cast<unsigned>(n);
+                }
+                return round_expr(e->lhs, count, turns, size) && round_expr(e->rhs, count, turns, size);
+            case ExprKind::if_:
+                return !e->let_pattern && round_expr(e->cond, count, turns, size) && round_block(e->block, count, turns, size) &&
+                       round_expr(e->else_, count, turns, size);
+            case ExprKind::block: return round_block(e->block, count, turns, size);
+            case ExprKind::call:
+                if (e->call != CallKind::convert) return false;
+                return round_expr(e->args[0].value, count, turns, size);
+            default: return false;
+        }
+    }
+
     void for_loop(Stmt* s) {
         std::string id = std::to_string(s->loop_id);
         Type* elem = s->elem_type;
@@ -6585,6 +6657,8 @@ $dropall    m->len = 0;
         // first turn rather than during the last (CLX-6).
         bool charge = opt_.fuel && !may_exit(s->body);
         bool charged = false;
+        unsigned turns = opt_.release && !opt_.wasm32 && !opt_.fuel && !s->iter_mut ? round_turns(s) : 0;
+        std::string unroll = turns ? "#pragma clang loop unroll_count(" + std::to_string(turns) + ")" : "";
         auto cont = [&] {
             line("cx_cont" + id + ":;");
             if (charged) interrupt_poll();
@@ -6637,6 +6711,19 @@ $dropall    m->len = 0;
             }
             if (!s->rev && !s->step && !it->inclusive) {
                 line(ct + " " + k + " = " + lo + ";");
+                bool whole = turns && !s->enumerate && it->lhs->has_bits && it->lhs->const_bits <= 1024 && it->lhs->const_bits % turns == 0;
+                if (whole) {
+                    std::string at = tmp(), end = tmp(), size = std::to_string(turns);
+                    line(ct + " " + end + " = " + hi + " > " + lo + " ? (" + ct + ")(" + hi + " & ~(" + ct + ")" + std::to_string(turns - 1) + ") : " + lo + ";");
+                    line("for (; " + k + " < " + end + "; " + k + " += " + size + ") for (" + ct + " " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                    indent_++;
+                    bind_item("((" + ct + ")(" + k + " + " + at + "))", false);
+                    stmts(s->body, false);
+                    indent_--;
+                    line("}");
+                } else if (turns) {
+                    line(unroll);
+                }
                 line("for (; " + k + " < " + hi + "; " + k + "++) {");
             } else if (!s->rev) {
                 // `a..=MAX` and a step stop without stepping past the end.
@@ -6905,7 +6992,24 @@ $dropall    m->len = 0;
                 if (s->rev) {
                     line("for (cx_usize " + i + " = " + n + "; " + i + "-- > 0;) {");
                 } else {
-                    line("for (cx_usize " + i + " = 0; " + i + " < " + n + "; " + i + "++) {");
+                    std::string first = "0";
+                    if (turns) {
+                        first = tmp();
+                        std::string at = tmp(), size = std::to_string(turns), passes = count;
+                        line("cx_usize " + first + " = 0;");
+                        line("for (; " + first + " < (" + n + " & ~(cx_usize)" + std::to_string(turns - 1) + "); " + first + " += " + size +
+                             ") for (cx_usize " + at + " = 0; " + at + " < " + size + "; " + at + "++) {");
+                        indent_++;
+                        line("cx_usize " + i + " = " + first + " + " + at + ";");
+                        count = i;
+                        bind_item(elem_at, false);
+                        stmts(s->body, false);
+                        indent_--;
+                        line("}");
+                        count = passes;
+                        if (s->enumerate == 1) line(count + " = " + first + ";");
+                    }
+                    line("for (cx_usize " + i + " = " + first + "; " + i + " < " + n + "; " + i + "++) {");
                 }
                 if (s->enumerate == 2) count = i;
                 indent_++;
