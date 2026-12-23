@@ -5311,6 +5311,8 @@ $dropall    m->len = 0;
         o.sig = signature(f);
         uses_ = &o.uses;
         out_ += " {\n";
+        const std::size_t top = out_.size() - 1;
+        starts_again_ = false;
         indent_ = 1;
         copies_.clear();
         copying_ = false;
@@ -5341,6 +5343,7 @@ $dropall    m->len = 0;
                 if (s.empty()) out_.erase(hints[i].at - 4, 4);  // the line's indent
                 else out_.insert(hints[i].at, s);
             }
+            if (starts_again_) out_.insert(top, " cx_top:;");
             indent_ = 0;
             out_ += "}\n\n";
             o.body = out_;
@@ -6234,8 +6237,137 @@ $dropall    m->len = 0;
         }
     }
 
+    // --- a call of itself as the last thing a function does ---------------------------------------
+    //
+    // `return walk(node.left!.value, n + 1)` in `walk` gives the parameters their next values and
+    // starts the function again, in a release build. Clang does the same for a call whose result
+    // it keeps in one register, but an optional or a struct comes back in parts, which it puts
+    // together again after the call, so the call stays, and with it the function is never inlined.
+
+    // The call `s` returns, if the function can start again in place of it, or null.
+    Expr* self_call(const Stmt* s) const {
+        if (!opt_.release || opt_.fuel || opt_.plugin_stack || opt_.plugin_interrupt || s->kind != StmtKind::return_ || !s->value) {
+            return nullptr;
+        }
+        const Item* f = fn_;
+        if (copying_ || in_par_body_ || f->is_closure || f->track_caller || f->is_unsafe || f->isolate) return nullptr;
+        switch (f->result_type->kind) {
+            case TypeKind::optional: case TypeKind::struct_: case TypeKind::tuple: case TypeKind::enum_: break;
+            default: return nullptr;
+        }
+        Expr* e = s->value;
+        if (f->result_type->is_result) {
+            // `return try f()`: what the call gives is what this one does, an error too.
+            if (e->kind != ExprKind::try_ || e->item || !e->exit_drops.empty() || s->convert) return nullptr;
+            e = e->lhs;
+        }
+        if (e->kind != ExprKind::call || (e->call != CallKind::fn && e->call != CallKind::method) || e->item != f) return nullptr;
+        if (exit_needs_drops(0, s->drops)) return nullptr;
+        for (std::size_t i = 0; i < f->params.size(); i++) {
+            const Expr* x = e->ordered_args[i];
+            const Local* l = f->params[i].local;
+            if (l->is_view ? !outlives_turn(x) : !(same_param(x, l) || !holds_address(l->type))) return nullptr;
+        }
+        // Unsafe code can keep the address of a local the call then reads.
+        return has_unsafe(f->body) ? nullptr : e;
+    }
+
+    static bool same_param(const Expr* x, const Local* l) {
+        return (x->kind == ExprKind::name || x->kind == ExprKind::self) && x->ref == Ref::local && x->local == l && !x->temp && !x->str_view;
+    }
+
+    // Whether the place `x` is the caller's memory or on the heap, not one of this turn's locals.
+    static bool outlives_turn(const Expr* x) {
+        if (!is_place(x) || x->temp || x->str_view || x->to_dyn) return false;
+        for (; x->kind != ExprKind::name && x->kind != ExprKind::self; x = x->lhs) {
+            if (x->temp) return false;
+            // Nothing is dropped as the function returns, so what a local still leads to on the
+            // heap is someone else's.
+            if (x->kind == ExprKind::index && x->lhs->type->kind == TypeKind::list && !x->lhs->type->shared) {
+                const Expr* root = x;
+                while (root->kind != ExprKind::name && root->kind != ExprKind::self) root = root->lhs;
+                return !root->local->stack_parts;
+            }
+        }
+        return x->local->is_param && x->local->is_view;
+    }
+
+    // Whether a value of type `t` can hold an address of a local. What isn't known to be free of
+    // them might.
+    static bool holds_address(const Type* t, int depth = 0) {
+        if (!t || depth > 8) return true;
+        switch (t->kind) {
+            case TypeKind::unit: case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune:
+            case TypeKind::float_: case TypeKind::simd: case TypeKind::string: case TypeKind::handle:
+                return false;
+            case TypeKind::list: case TypeKind::optional: case TypeKind::array: return holds_address(t->elem, depth + 1);
+            case TypeKind::tuple:
+                for (const Type* x : t->elems) if (holds_address(x, depth + 1)) return true;
+                return false;
+            case TypeKind::struct_:
+                if (!t->item) return true;
+                for (const FieldDecl& f : t->item->fields) if (holds_address(f.resolved, depth + 1)) return true;
+                return false;
+            case TypeKind::enum_:
+                if (!t->has_data) return false;
+                if (!t->item) return true;
+                for (const VariantDecl& v : t->item->variants) {
+                    for (const Type* x : v.types) if (holds_address(x, depth + 1)) return true;
+                }
+                return false;
+            default: return true;
+        }
+    }
+
+    static bool has_unsafe(Expr* e) {
+        if (e->kind == ExprKind::unsafe_block) return true;
+        bool v = false;
+        each_child(e, [&](Expr* x) { v = v || has_unsafe(x); }, [&](Block* b) { v = v || has_unsafe(b); });
+        return v;
+    }
+
+    static bool has_unsafe(Block* b) {
+        bool v = false;
+        each_child(b, [&](Expr* x) { v = v || has_unsafe(x); }, [&](Block* c) { v = v || has_unsafe(c); });
+        return v;
+    }
+
+    // The parameters' next values, all worked out before any is changed, and the jump to the start.
+    std::string next_turn(const std::string& decls, const std::vector<std::string>& v) {
+        std::string s = "{ " + decls, sets;
+        for (std::size_t i = 0; i < v.size(); i++) {
+            const Local* l = fn_->params[i].local;
+            std::string name = local_name(l);
+            if (v[i] == name || v[i] == "&(*" + name + ")") continue;
+            std::string t = tmp();
+            s += (l->is_view ? (l->mode == ParamMode::mut ? "" : "const ") + pointee(l->type) + "*" : ctype(l->type)) + " " + t + " = " +
+                 v[i] + "; ";
+            // A view the loops copy starts again from the parameter, as at the function's start.
+            bool copied = false;
+            for (const Copy& c : copies_) copied = copied || c.local == l;
+            sets += (copied ? "cx_in_" : "") + name + " = " + t + "; ";
+        }
+        starts_again_ = true;
+        return s + sets + "goto cx_top; }";
+    }
+
     // `return`: its value, then what's dropped, then the jump.
     void ret(Stmt* s) {
+        if (Expr* e = self_call(s)) {
+            // An argument can need a temporary that's dropped after the call.
+            std::uint32_t t = tmp_;
+            frames_.emplace_back();
+            const Expr* outer = std::exchange(again_, e);
+            std::string next = fn_call(e);
+            again_ = outer;
+            bool plain = frames_.back().temps.empty();
+            frames_.pop_back();
+            if (plain) {
+                line(next);
+                return;
+            }
+            tmp_ = t;
+        }
         if (s->value && s->value->type->kind == TypeKind::never) {
             full([&] { expr_stmt(s->value); });
             return;
@@ -8800,6 +8932,7 @@ $dropall    m->len = 0;
             }
         }
         if (uses_) uses_->add_fn(f);
+        if (again_ == e) return next_turn(decls, by_param);
         std::string s = std::string(f->c_name) + "(";
         for (std::size_t i = 0; i < by_param.size(); i++) {
             if (i) s += ", ";
@@ -11223,6 +11356,8 @@ $dropall    m->len = 0;
     std::unordered_map<const Type*, std::string>& compound_names_;
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
     std::unordered_map<const Local*, std::string> aliases_;
+    const Expr* again_ = nullptr;  // the call of the function itself being written as a jump to its start
+    bool starts_again_ = false;    // whether the function has one
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
