@@ -48,6 +48,10 @@ impl Display for JsonError {
 /// How deep arrays and objects may nest, so that hostile text can't run the stack out.
 const MAX_DEPTH: usize = 512
 
+// The most members an object in an array gets room for because the one before it had them, so a small
+// one after a big one takes little more than it needs.
+const MOST_ROOM: usize = 64
+
 // --- parsing -------------------------------------------------------------------------------------
 
 /// The JSON value in `text`, with nothing but white space around it, as RFC 8259 defines it: no
@@ -92,7 +96,22 @@ fn found(text: String, at: usize) -> String {
     return "`{text[at..at + n]}`"
 }
 
+// The error for what's at byte `at` of `text` where something else should be, which `wanted` says.
+@cold
+fn unexpected(text: String, at: usize, wanted: String) -> JsonError {
+    return error_at(text, at, "{found(text, at)} {wanted}")
+}
+
+@inline
 fn skip_space(text: String, at: mut usize) {
+    // Nothing above a space is one, and most JSON has none.
+    if at < text.len() and text.byte_at(at) <= 32 {
+        skip_spaces(text, mut at)
+    }
+}
+
+@noinline
+fn skip_spaces(text: String, at: mut usize) {
     while at < text.len() {
         let b = text.byte_at(at)
         if b != 32 and b != 10 and b != 13 and b != 9 {
@@ -103,38 +122,46 @@ fn skip_space(text: String, at: mut usize) {
 }
 
 fn parse_value(text: String, at: mut usize, depth: usize) -> Json ! JsonError {
+    var v = Json.Null
+    try read_value(text, mut at, depth, 0, mut v)
+    return v
+}
+
+// Reads the value at `at` into `out`, which is `Null`, so a value goes straight where it's kept.
+// `room` is how many members to make room for if it's an object, or 0 if nothing says.
+fn read_value(text: String, at: mut usize, depth: usize, room: usize, out: mut Json) ! JsonError {
     if at >= text.len() {
         fail error_at(text, at, "the end, where a value should be")
     }
     let b = text.byte_at(at)
     if b == 34 {
-        return Json.Str(try parse_string(text, mut at))
-    }
-    if b == 123 or b == 91 {
+        out = Json.Str(try parse_string(text, mut at))
+    } else if b == 123 or b == 91 {
         if depth >= MAX_DEPTH {
             fail error_at(text, at, "arrays and objects nested more than {MAX_DEPTH} deep")
         }
         if b == 123 {
-            return Json.Object(try parse_object(text, mut at, depth + 1))
+            var members = LinkedMap<String, Json>()
+            try read_object(text, mut at, depth + 1, room, mut members)
+            out = Json.Object(members)
+        } else {
+            var items = List<Json>()
+            try read_array(text, mut at, depth + 1, mut items)
+            out = Json.Array(items)
         }
-        return Json.Array(try parse_array(text, mut at, depth + 1))
-    }
-    if b == 45 or (b >= 48 and b <= 57) {
-        return try parse_number(text, mut at)
-    }
-    if word(text, at, "true") {
+    } else if b == 45 or (b >= 48 and b <= 57) {
+        out = try parse_number(text, mut at)
+    } else if word(text, at, "true") {
         at += 4
-        return Json.Bool(true)
-    }
-    if word(text, at, "false") {
+        out = Json.Bool(true)
+    } else if word(text, at, "false") {
         at += 5
-        return Json.Bool(false)
-    }
-    if word(text, at, "null") {
+        out = Json.Bool(false)
+    } else if word(text, at, "null") {
         at += 4
-        return Json.Null
+    } else {
+        fail unexpected(text, at, "where a value should be")
     }
-    fail error_at(text, at, "{found(text, at)} where a value should be")
 }
 
 // Whether `w` is at byte `at`.
@@ -150,16 +177,23 @@ fn word(text: String, at: usize, w: String) -> bool {
     return true
 }
 
-fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonError {
+fn read_array(text: String, at: mut usize, depth: usize, items: mut List<Json>) ! JsonError {
     at += 1
-    var items = List<Json>()
     skip_space(text, mut at)
     if at < text.len() and text.byte_at(at) == 93 {
         at += 1
-        return items
+        return
     }
+    // The objects in an array mostly have the same members, so each gets room for as many as the
+    // one before it had, and its table doesn't grow as it's read.
+    var room: usize = 0
     loop {
-        items.push(try parse_value(text, mut at, depth))
+        items.push(Json.Null)
+        let last = items.len() - 1
+        try read_value(text, mut at, depth, room, mut items[last])
+        if let Json.Object(members) = items[last] {
+            room = members.len().min(MOST_ROOM)
+        }
         skip_space(text, mut at)
         if at < text.len() {
             let b = text.byte_at(at)
@@ -170,34 +204,47 @@ fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonEr
             }
             if b == 93 {
                 at += 1
-                return items
+                return
             }
         }
-        fail error_at(text, at, "{found(text, at)} in an array, where `,` or `]` should be")
+        fail unexpected(text, at, "in an array, where `,` or `]` should be")
     }
 }
 
-fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, Json> ! JsonError {
+fn read_object(text: String, at: mut usize, depth: usize, room: usize, members: mut LinkedMap<String, Json>) ! JsonError {
     at += 1
-    var members = LinkedMap<String, Json>()
     skip_space(text, mut at)
     if at < text.len() and text.byte_at(at) == 125 {
         at += 1
-        return members
+        return
     }
+    members.reserve(room)
     loop {
         if at >= text.len() or text.byte_at(at) != 34 {
-            fail error_at(text, at, "{found(text, at)} in an object, where a key in double quotes should be")
+            fail unexpected(text, at, "in an object, where a key in double quotes should be")
         }
-        let key = try parse_key(text, mut at)
+        // A key without escapes goes from the text into the table, which keeps a copy of its own.
+        let start = at + 1
+        let end = key_end(text, start)
+        var key = String()
+        if end > 0 {
+            at = end + 1
+        } else {
+            key = try parse_string(text, mut at)
+        }
         skip_space(text, mut at)
         if at >= text.len() or text.byte_at(at) != 58 {
-            fail error_at(text, at, "{found(text, at)} after a key, where `:` should be")
+            fail unexpected(text, at, "after a key, where `:` should be")
         }
         at += 1
         skip_space(text, mut at)
-        let v = try parse_value(text, mut at, depth)
-        members.insert(key, v)
+        var v = Json.Null
+        try read_value(text, mut at, depth, 0, mut v)
+        if end > 0 {
+            members.insert(text[start..end].copy(), v)
+        } else {
+            put_member(mut members, key, v)
+        }
         skip_space(text, mut at)
         if at < text.len() {
             let b = text.byte_at(at)
@@ -208,32 +255,32 @@ fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, 
             }
             if b == 125 {
                 at += 1
-                return members
+                return
             }
         }
-        fail error_at(text, at, "{found(text, at)} in an object, where `,` or `\}` should be")
+        fail unexpected(text, at, "in an object, where `,` or `\}` should be")
     }
 }
 
-// A key, from its opening quote at `at`, interned: an array of objects repeats the same keys,
-// which then share one copy, as Python's parser shares them (CLX-202). A key without escapes is
-// interned straight from the text.
-fn parse_key(text: String, at: mut usize) -> String ! JsonError {
-    var end = at + 1
-    while end < text.len() {
-        let b = text.byte_at(end)
+// Where the key whose text starts at `start` ends, at its closing quote, or 0 if it has an escape or
+// something is wrong with it, for `parse_string` to see to.
+fn key_end(text: String, start: usize) -> usize {
+    for i in start..text.len() {
+        let b = text.byte_at(i)
         if b == 34 {
-            let key = text[at + 1..end].interned()
-            at = end + 1
-            return key
+            return i
         }
         if b == 92 or b < 0x20 {
-            break
+            return 0
         }
-        end += 1
     }
-    let key = try parse_string(text, mut at)
-    return key.interned()
+    return 0
+}
+
+// Apart from the rest of `read_object`, as few keys have escapes.
+@noinline
+fn put_member(members: mut LinkedMap<String, Json>, key: own String, v: own Json) {
+    members.insert(key, v)
 }
 
 // A string, from its opening quote at `at`, with its escapes decoded. The text is UTF-8 already,
