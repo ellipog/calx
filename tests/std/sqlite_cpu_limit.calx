@@ -1,0 +1,51 @@
+import std.sqlite.{Database, SqliteError, Value}
+import std.thread.{sleep}
+import std.time.{ThreadClock}
+
+fn main() ! SqliteError {
+    let db = try Database.open(":memory:")
+    let sql = String("WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<?) SELECT sum(x) FROM seq")
+
+    // Time the thread waits isn't counted, before the first step or between two.
+    _ = try db.set_progress(cpu_ms: 200)
+    let rows = try db.prepare("SELECT 1 UNION ALL SELECT 2")
+    unsafe { sleep(300000000) }
+    println("{try rows.step()} {rows.int(0)}")    // out: true 1
+    unsafe { sleep(300000000) }
+    println("{try rows.step()} {rows.int(0)}")    // out: true 2
+    println("{try rows.step()}")    // out: false
+    rows.finish()
+
+    // The same wait uses up a limit on the time that passes.
+    _ = try db.set_progress(timeout_ms: 200)
+    unsafe { sleep(300000000) }
+    match db.execute("SELECT 1") {
+        ok(_) => println("missed timeout"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+
+    // A query that never ends is stopped once it has run for that long, not before.
+    let from = unsafe { ThreadClock.now() }
+    _ = try db.set_progress(cpu_ms: 50)
+    match db.query(sql.copy(), [Value.Int(i64.MAX)]) {
+        ok(_) => println("ran past its limit"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    let ran = unsafe { ThreadClock.now() }.nanos_since(from)
+    println("{ran >= 50000000}")    // out: true
+    println("{try db.query(sql.copy(), [Value.Int(10)])}")    // out: [[55]]
+
+    // With both, the first one reached stops it.
+    _ = try db.set_progress(timeout_ms: 200, cpu_ms: 60000)
+    unsafe { sleep(300000000) }
+    match db.execute("SELECT 1") {
+        ok(_) => println("missed timeout"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    _ = try db.set_progress(instructions: 5000, cpu_ms: 60000)
+    match db.query(sql, [Value.Int(10000000)]) {
+        ok(_) => println("ran past budget"),
+        err(e) => println("{e.code}"),    // out: 9
+    }
+    try db.close()
+}
