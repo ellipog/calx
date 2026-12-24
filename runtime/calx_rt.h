@@ -1590,6 +1590,16 @@ CX_FN(cx_i32, cx_http_ws_code, (cx_u64 h));
 CX_FN(cx_usize, cx_http_ws_text_len, (cx_u64 h, cx_u32 which));
 CX_FN(void, cx_http_ws_text, (cx_u64 h, cx_u32 which, cx_u8* out));
 CX_FN(void, cx_http_ws_close, (cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reason_len));
+/* A client's side of TLS for any protocol, behind std.net.tls (CLX-556), in calx_http.c: a
+ * WebSocket's connection without the WebSocket, so the calls above wait for it, take what came,
+ * wake it and close it, and `cx_http_ws_text` gives the server's certificates for 2, each in DER
+ * after its length in 3 bytes. `trust` has certificates in that form, or none for the system's.
+ * `cx_http_tls_send` gives 0, or what the connection ended with, and `cx_http_tls_agreed` TLS's
+ * number for the version for 0 and for the cipher for 1. */
+CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len));
+CX_FN(cx_i32, cx_http_tls_send, (cx_u64 h, const cx_u8* p, cx_usize n));
+CX_FN(cx_usize, cx_http_tls_unsent, (cx_u64 h));
+CX_FN(cx_u32, cx_http_tls_agreed, (cx_u64 h, cx_u32 which));
 
 /* The system's credential store, behind std.keyring (CLX-380), in calx_keyring.c: Credential
  * Manager, the Keychain, or the Secret Service through libsecret. Each call gives std.keyring's

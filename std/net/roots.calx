@@ -1,0 +1,43 @@
+/// The certificates a program trusts in place of the system's, as `std.http`'s requests and
+/// `std.net.tls`'s connections take them. It's a module of its own so that one needs nothing of the
+/// other; programs have no use for it.
+module std.net.roots
+
+import std.bytes.{from_base64}
+
+/// The certificates in `trust`, PEM texts of one or more each, as the runtime takes them: each
+/// after its length in 3 bytes, as `std.net`'s `Certificate.from_pem` lists a chain, or none for
+/// the system's roots (CLX-707). It panics if a text has no certificate block, or one that isn't
+/// base64.
+@track_caller
+pub fn trust_roots(trust: List<String>) -> List<u8> {
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let end = "-----END CERTIFICATE-----"
+    var list = List<u8>()
+    for pem in trust {
+        var at: usize = 0
+        var found = false
+        while let from = pem[at..].find(begin) {
+            let body = at + from + begin.len()
+            let stop = pem[body..].find(end) else {
+                panic("a certificate to trust has no -----END CERTIFICATE----- line")
+            }
+            let der = from_base64(pem[body..body + stop].split_whitespace().join("")) else {
+                panic("a certificate to trust isn't base64")
+            }
+            if der.is_empty() or der.len() > 0xFFFFFF {
+                panic("a certificate to trust is empty or longer than 16 MiB")
+            }
+            list.push(u8.wrap(der.len() >> 16))
+            list.push(u8.wrap(der.len() >> 8))
+            list.push(u8.wrap(der.len()))
+            list.extend(der)
+            at = body + stop + end.len()
+            found = true
+        }
+        if not found {
+            panic("a certificate to trust has no -----BEGIN CERTIFICATE----- block")
+        }
+    }
+    return list
+}

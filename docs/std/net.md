@@ -244,6 +244,8 @@ fn main() {
 
 ## TLS
 
+This is the server's side. A connection to a TLS server is [`std.net.tls`](net-tls.md)'s.
+
 `listen_tls` serves TLS 1.3 on a port, as Python's `SSLContext.wrap_socket(sock, server_side=True)` and Go's `tls.Listen` do (CLX-374). The runtime does the handshake and the encryption, so the program reads and writes plaintext with the same `read`, `write` and events as on any connection: a connection is `Accepted` at once, what the client sends comes as `Received` once it's decrypted, and what's written waits until the handshake is done, then goes encrypted. A client that fails the handshake is sent an alert, and its connection comes as `Closed`.
 
 ```
