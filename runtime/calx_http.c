@@ -6420,7 +6420,8 @@ cx_u32 cx_http_tls_agreed(cx_u64 h, cx_u32 which) {
     wsock* w = ws_of(h);
     if (!w) return 0;
     ws_lock(w);
-    cx_u32 n = w->state == WS_CONNECTING ? 0 : which ? w->tls_cipher : w->tls_version;
+    /* Known once the handshake is done, which it is while the program is asked too. */
+    cx_u32 n = w->state == WS_CONNECTING && !w->asking ? 0 : which ? w->tls_cipher : w->tls_version;
     ws_unlock(w);
     return n;
 }
