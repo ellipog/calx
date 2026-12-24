@@ -38,6 +38,26 @@ const std::unordered_set<std::string_view>& c_reserved() {
     return words;
 }
 
+// Text put together from its first part to its last: `InOrder() << "(" << expr(a) << " + " << expr(b) << ")"`.
+//
+// C++ doesn't say which side of a `+`, or which argument of a call, is worked out first. Clang takes the
+// last one first when it builds for Windows' MSVC target, as calx.exe is, and g++ does everywhere. The
+// left side of a `<<` always comes first. So where two parts each write code, they're joined with this:
+// what the first one holds, such as a string a call made, has to be known when the second one is
+// written, since a `try` in it drops all that's held on its way out (CLX-905).
+class InOrder {
+public:
+    template <typename T>
+    InOrder&& operator<<(const T& part) && {
+        text_ += part;
+        return std::move(*this);
+    }
+    operator std::string() && { return std::move(text_); }
+
+private:
+    std::string text_;
+};
+
 std::string c_string_literal(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -3248,9 +3268,9 @@ private:
             case BMethod::remove: {
                 // Java's `remove(o)`: the first equal one along the array.
                 std::string drop = is_copy(et) ? "" : drop_fn(et) + "(&" + p + "->ptr[" + i + "]); ";
-                return head + el + " " + v + " = " + value(e->args[0].value, et) + "; cx_bool " + r + " = 0; for (cx_usize " + i + " = 0; " + i +
-                       " < " + p + "->len; " + i + "++) if (" + equal(et, p + "->ptr[" + i + "]", v, true) + ") { " + drop + "(void)" + l +
-                       "_take(" + p + ", " + i + "); " + r + " = 1; break; } " + r + "; })";
+                return InOrder() << head << el << " " << v << " = " << value(e->args[0].value, et) << "; cx_bool " << r << " = 0; for (cx_usize " << i << " = 0; " << i <<
+                       " < " << p << "->len; " << i << "++) if (" << equal(et, p + "->ptr[" + i + "]", v, true) << ") { " << drop << "(void)" << l <<
+                       "_take(" << p << ", " << i << "); " << r << " = 1; break; } " << r << "; })";
             }
             case BMethod::remove_marked: {
                 Type* mt = e->args[0].value->type;
@@ -3852,8 +3872,8 @@ $dropall    cx_jt_clear(&m->t);
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
-        auto found = [&](Expr* a) {
-            return look(a) + "cx_i32 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, a) + "); ";
+        auto found = [&](Expr* a) -> std::string {
+            return InOrder() << look(a) << "cx_i32 " << i << " = " << table_fn("find", t) << "(" << p << ", " << key << ", " << lookup_hash(t, key, a) << "); ";
         };
         std::string slot = p + "->nodes[" + i + "].v";
         std::string release = "cx_jt_release(&" + p + "->t, sizeof(" + jnode(t) + "), " + i + "); ";
@@ -3884,8 +3904,8 @@ $dropall    cx_jt_clear(&m->t);
                 return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : " + opt_some_init(e->type, o, slot + ".f1") + "; })";
             }
             case BMethod::remove: {
-                std::string s = head + look(e->args[0].value) + "cx_i32 " + i + " = " + table_fn("take", t) + "(" + p + ", " + key + ", " +
-                                lookup_hash(t, key, e->args[0].value) + "); ";
+                std::string s = InOrder() << head << look(e->args[0].value) << "cx_i32 " << i << " = " << table_fn("take", t) << "(" << p << ", " << key << ", " <<
+                                lookup_hash(t, key, e->args[0].value) << "); ";
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " >= 0) { " + drop_key + release + "} })";
                 std::string o = ctype(e->type), r = tmp();
@@ -4314,8 +4334,8 @@ $dropall    m->len = 0;
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
-        auto found = [&](Expr* a) {
-            return look(a) + "cx_i64 " + i + " = " + table_fn("find", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, a) + "); ";
+        auto found = [&](Expr* a) -> std::string {
+            return InOrder() << look(a) << "cx_i64 " << i << " = " << table_fn("find", t) << "(" << p << ", " << key << ", " << lookup_hash(t, key, a) << "); ";
         };
         switch (e->bmethod) {
             case BMethod::len: return "((cx_usize)(" + expr(recv) + ").len)";
@@ -4337,8 +4357,8 @@ $dropall    m->len = 0;
             case BMethod::remove: {
                 // The slot comes out whole, since taking a key out moves others into its place.
                 std::string sl = tmp();
-                std::string s = head + look(e->args[0].value) + ctype(slot_type(t)) + " " + sl + "; cx_bool " + i + " = " +
-                                table_fn("take", t) + "(" + p + ", " + key + ", " + lookup_hash(t, key, e->args[0].value) + ", &" + sl + "); ";
+                std::string s = InOrder() << head << look(e->args[0].value) << ctype(slot_type(t)) << " " << sl << "; cx_bool " << i << " = " <<
+                                table_fn("take", t) << "(" << p << ", " << key << ", " << lookup_hash(t, key, e->args[0].value) << ", &" << sl << "); ";
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, sl) + "); ";
                 if (!map) return s + "if (" + i + ") { " + drop_key + "} })";
                 std::string o = ctype(e->type), r = tmp();
@@ -4374,9 +4394,9 @@ $dropall    m->len = 0;
         std::string tc = ctype(t), p = tmp(), key = tmp(), i = tmp();
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
-        auto found = [&](Expr* a) {
-            return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; cx_usize " + i + " = " + table_fn("find", t) + "(" + p +
-                   ", " + key + ", " + lookup_hash(t, key, a) + "); ";
+        auto found = [&](Expr* a) -> std::string {
+            return InOrder() << lookup_ctype(t) << " " << key << " = " << lookup_value(a, t) << "; cx_usize " << i << " = " << table_fn("find", t) << "(" << p <<
+                   ", " << key << ", " << lookup_hash(t, key, a) << "); ";
         };
         std::string slot = own_slot(t, p + "->", i);
         // A linked table's key comes off its list first (D109).
@@ -6877,7 +6897,7 @@ $dropall    m->len = 0;
             // Over an `Iterator`: `next` until it gives `none`. Each value is the pass's own, dropped
             // at its end unless the body moved it, or at once when nothing names it (CLX-101).
             Type* at = it->type;
-            if (s->hidden) line(ctype(at) + " " + local_name(s->hidden) + " = " + value(it, at) + ";");
+            if (s->hidden) line(InOrder() << ctype(at) << " " << local_name(s->hidden) << " = " << value(it, at) << ";");
             std::string o = tmp();
             line("for (;;) {");
             indent_++;
@@ -6901,7 +6921,7 @@ $dropall    m->len = 0;
                 // body, so its length and memory stay as they are (D116).
                 line(ctype(at) + "* " + arr + " = &" + place(it) + ";");
             } else if (s->hidden) {
-                line(ctype(at) + " " + local_name(s->hidden) + " = " + value(it, at) + ";");
+                line(InOrder() << ctype(at) << " " << local_name(s->hidden) << " = " << value(it, at) << ";");
                 line("const " + ctype(at) + "* " + arr + " = &" + local_name(s->hidden) + ";");
             } else if (is_place(it) && !effects(it)) {
                 line("const " + ctype(at) + "* " + arr + " = &" + place(it) + ";");
@@ -7495,8 +7515,8 @@ $dropall    m->len = 0;
             const Type* lt = place_then->lhs->type;
             line("{");
             indent_++;
-            line("cx_bool " + c + " = " + condition_expr(e->cond) + "; cx_usize " + i + " = " + expr(place_then->rhs) + ", " + n + " = " +
-                 (lt->kind == TypeKind::array ? std::to_string(lt->length) + "u" : place(place_then->lhs) + ".len") + ";");
+            line(InOrder() << "cx_bool " << c << " = " << condition_expr(e->cond) << "; cx_usize " << i << " = " << expr(place_then->rhs) << ", " << n << " = " <<
+                 (lt->kind == TypeKind::array ? std::to_string(lt->length) + "u" : place(place_then->lhs) + ".len") << ";");
             line("if (__builtin_expect(" + i + " >= " + n + ", 0)) {");
             indent_++;
             for (const Expr* x : {place_then, place_else}) {
@@ -7798,7 +7818,7 @@ $dropall    m->len = 0;
     // anything, or a temporary. Declares the temporary at the current indent.
     std::string scrutinee(Expr* v, bool may_change, Local* hidden) {
         if (hidden) {
-            line(ctype(v->type) + " " + local_name(hidden) + " = " + value(v, v->type) + ";");
+            line(InOrder() << ctype(v->type) << " " << local_name(hidden) << " = " << value(v, v->type) << ";");
             return local_name(hidden);
         }
         // A value that owns memory isn't copied: the names bound are views into it, or take it apart.
@@ -7966,9 +7986,9 @@ $dropall    m->len = 0;
             if (is_panic_trace(target)) {
                 if (uses_) uses_->add_type(target->lhs->type);
                 std::string bc = ctype(target->lhs->type), b = tmp(), v = tmp();
-                line("{ " + bc + "* " + b + " = &" + mut_place(target->lhs) + "; cx_String " + v + " = " +
-                     value(s->value, t) + "; cx_drop_String(&" + b + "->trace); cx_panic_trace_release(" + b +
-                     "->raw_trace); " + b + "->raw_trace = 0; " + b + "->trace = " + v + "; }");
+                line(InOrder() << "{ " << bc << "* " << b << " = &" << mut_place(target->lhs) << "; cx_String " << v << " = " <<
+                     value(s->value, t) << "; cx_drop_String(&" << b << "->trace); cx_panic_trace_release(" << b <<
+                     "->raw_trace); " << b << "->raw_trace = 0; " << b << "->trace = " << v << "; }");
                 return;
             }
             const Local* root = place_root_local(target);
@@ -7976,8 +7996,8 @@ $dropall    m->len = 0;
                 drop_old_value_independent(s->value, local_name(root))) {
                 if (place_has_effects(target)) {
                     std::string p = tmp();
-                    line("{ " + ctype(t) + "* " + p + " = &" + mut_place(target) + "; " + drop_fn(t) + "(" + p +
-                         "); *" + p + " = " + value(s->value, t) + "; }");
+                    line(InOrder() << "{ " << ctype(t) << "* " << p << " = &" << mut_place(target) << "; " << drop_fn(t) << "(" << p <<
+                         "); *" << p << " = " << value(s->value, t) << "; }");
                 } else {
                     std::string p = mut_place(target);
                     line(drop_fn(t) + "(&" + p + "); " + p + " = " + value(s->value, t) + ";");
@@ -7988,8 +8008,8 @@ $dropall    m->len = 0;
             std::string c = ctype(t), v = tmp();
             if (place_has_effects(target)) {
                 std::string p = tmp();
-                line("{ " + c + "* " + p + " = &" + mut_place(target) + "; " + c + " " + v + " = " + value(s->value, t) + "; " +
-                     drop_fn(t) + "(" + p + "); *" + p + " = " + v + "; }");
+                line(InOrder() << "{ " << c << "* " << p << " = &" << mut_place(target) << "; " << c << " " << v << " = " << value(s->value, t) << "; " <<
+                     drop_fn(t) << "(" << p << "); *" << p << " = " << v << "; }");
             } else {
                 std::string p = mut_place(target);
                 line("{ " + c + " " + v + " = " + value(s->value, t) + "; " + drop_fn(t) + "(&" + p + "); " + p + " = " + v +
@@ -8002,23 +8022,23 @@ $dropall    m->len = 0;
             bool finds = place_has_effects(target);
             if (finds && (effects(s->value) || in_turn({{target, t, Pass::mut_address}, {s->value, t}}, 0)[0])) {
                 std::string p = tmp(), v = tmp();
-                line("{ " + ctype(t) + "* " + p + " = &" + place(target) + "; " + ctype(t) + " " + v + " = " +
-                     value(s->value, t) + "; *" + p + " = " + v + "; }");
+                line(InOrder() << "{ " << ctype(t) << "* " << p << " = &" << place(target) << "; " << ctype(t) << " " << v << " = " <<
+                     value(s->value, t) << "; *" << p << " = " << v << "; }");
             } else if (!finds && through_memory(target) && effects(s->value)) {
                 // A box's value: the new value can give the box other memory.
                 std::string v = tmp();
-                line("{ " + ctype(t) + " " + v + " = " + value(s->value, t) + "; " + place(target) + " = " + v + "; }");
+                line(InOrder() << "{ " << ctype(t) << " " << v << " = " << value(s->value, t) << "; " << place(target) << " = " << v << "; }");
             } else {
-                line(place(target) + " = " + value(s->value, t) + ";");
+                line(InOrder() << place(target) << " = " << value(s->value, t) << ";");
             }
             return;
         }
         // `a op= b`: the place's parts, then its old value, then `b`.
         if (effects(s->value) || place_has_effects(target)) {
             std::string p = tmp(), old = tmp(), v = tmp();
-            line("{ " + ctype(t) + "* " + p + " = &" + place(target) + "; " + ctype(t) + " " + old + " = *" + p + "; " +
-                 ctype(s->value->type) + " " + v + " = " + value(s->value, s->value->type) + "; *" + p + " = " +
-                 operate(s->op, t, s->value->type, old, v, s->value, s->span) + "; }");
+            line(InOrder() << "{ " << ctype(t) << "* " << p << " = &" << place(target) << "; " << ctype(t) << " " << old << " = *" << p << "; " <<
+                 ctype(s->value->type) << " " << v << " = " << value(s->value, s->value->type) << "; *" << p << " = " <<
+                 operate(s->op, t, s->value->type, old, v, s->value, s->span) << "; }");
         } else {
             std::string p = place(target);
             line(p + " = " + operate(s->op, t, s->value->type, p, expr(s->value), s->value, s->span) + ";");
@@ -8935,13 +8955,13 @@ $dropall    m->len = 0;
         if (at->kind == TypeKind::slot_map) {
             if (uses_) uses_->add_slots(at);
             std::string b = tmp();
-            return "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_find(" + b + ", " +
-                   value(e->rhs, e->rhs->type) + "); })";
+            return InOrder() << "({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << ctype(at) << "_find(" << b << ", " <<
+                   value(e->rhs, e->rhs->type) << "); })";
         }
         std::string vp = ctype(at->elem) + "*";
         std::string b = tmp(), k = tmp(), i = tmp();
-        std::string head = "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k +
-                           " = " + lookup_value(e->rhs, at) + "; ";
+        std::string head = InOrder() << "({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k <<
+                           " = " << lookup_value(e->rhs, at) << "; ";
         if (at->table == TableKind::sorted) {
             if (uses_) uses_->add_table(at);
             return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
@@ -9068,38 +9088,38 @@ $dropall    m->len = 0;
         if (at->kind == TypeKind::map && at->table == TableKind::sorted) {
             if (uses_) uses_->add_table(at);
             std::string b = tmp(), k = tmp(), v = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
-                   lookup_value(e->rhs, at) + "; " + ctype(at->elem) + "* " + v + " = " + ctype(at) + "_at(" + b + ", " + k +
-                   "); if (__builtin_expect(!" + v + ", 0)) cx_panic_key(" + location(e->rhs->span) + "); " + v + "; }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k << " = " <<
+                   lookup_value(e->rhs, at) << "; " << ctype(at->elem) << "* " << v << " = " << ctype(at) << "_at(" << b << ", " << k <<
+                   "); if (__builtin_expect(!" << v << ", 0)) cx_panic_key(" << location(e->rhs->span) << "); " << v << "; }))";
         }
         if (at->kind == TypeKind::map && at->table == TableKind::fastutil) {
             std::string b = tmp(), k = tmp(), i = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
-                   lookup_value(e->rhs, at) + "; cx_i64 " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
-                   b + "->slots[" + i + "].f1; }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k << " = " <<
+                   lookup_value(e->rhs, at) << "; cx_i64 " << i << " = " << table_fn("find", at) << "(" << b << ", " << k << ", " <<
+                   lookup_hash(at, k, e->rhs) << "); if (__builtin_expect(" << i << " < 0, 0)) cx_panic_key(" << location(e->rhs->span) << "); &" <<
+                   b << "->slots[" << i << "].f1; }))";
         }
         if (at->kind == TypeKind::map && at->table == TableKind::java) {
             std::string b = tmp(), k = tmp(), i = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
-                   lookup_value(e->rhs, at) + "; cx_i32 " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " < 0, 0)) cx_panic_key(" + location(e->rhs->span) + "); &" +
-                   b + "->nodes[" + i + "].v.f1; }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k << " = " <<
+                   lookup_value(e->rhs, at) << "; cx_i32 " << i << " = " << table_fn("find", at) << "(" << b << ", " << k << ", " <<
+                   lookup_hash(at, k, e->rhs) << "); if (__builtin_expect(" << i << " < 0, 0)) cx_panic_key(" << location(e->rhs->span) << "); &" <<
+                   b << "->nodes[" << i << "].v.f1; }))";
         }
         if (at->kind == TypeKind::map) {
             // The map is found first, then the key. A key that isn't there panics.
             std::string b = tmp(), k = tmp(), i = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + lookup_ctype(at) + " " + k + " = " +
-                   lookup_value(e->rhs, at) + "; cx_usize " + i + " = " + table_fn("find", at) + "(" + b + ", " + k + ", " +
-                   lookup_hash(at, k, e->rhs) + "); if (__builtin_expect(" + i + " == CX_NOT_FOUND, 0)) cx_panic_key(" +
-                   location(e->rhs->span) + "); &" + own_slot(at, b + "->", i) + ".f1; }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k << " = " <<
+                   lookup_value(e->rhs, at) << "; cx_usize " << i << " = " << table_fn("find", at) << "(" << b << ", " << k << ", " <<
+                   lookup_hash(at, k, e->rhs) << "); if (__builtin_expect(" << i << " == CX_NOT_FOUND, 0)) cx_panic_key(" <<
+                   location(e->rhs->span) << "); &" << own_slot(at, b + "->", i) << ".f1; }))";
         }
         if (at->kind == TypeKind::slot_map) {
             if (uses_) uses_->add_slots(at);
             // The map is found first, then the handle. A handle whose value was removed panics.
             std::string b = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + ctype(at) + "_at(" + b + ", " +
-                   value(e->rhs, e->rhs->type) + ", " + location(e->rhs->span) + "); }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << ctype(at) << "_at(" << b << ", " <<
+                   value(e->rhs, e->rhs->type) << ", " << location(e->rhs->span) << "); }))";
         }
         if (at->kind == TypeKind::deque) {
             // The deque is found first, then the index, which counts from its first element round
@@ -9131,8 +9151,8 @@ $dropall    m->len = 0;
             }
             // The list is found first, then the index, and the list's length read after.
             std::string b = tmp(), i = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; cx_usize " + i + " = " +
-                   value(e->rhs, e->rhs->type) + "; &" + b + "->ptr[cx_index(" + i + ", " + b + "->len, " + loc + ")]; }))";
+            return InOrder() << "(*({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; cx_usize " << i << " = " <<
+                   value(e->rhs, e->rhs->type) << "; &" << b << "->ptr[cx_index(" << i << ", " << b << "->len, " << loc << ")]; }))";
         }
         std::string base;
         std::string decls;
@@ -9203,8 +9223,8 @@ $dropall    m->len = 0;
 
     std::string binary(Expr* e) {
         Op op = e->op;
-        if (op == Op::log_and) return "(" + expr(e->lhs) + " && " + expr(e->rhs) + ")";
-        if (op == Op::log_or) return "(" + expr(e->lhs) + " || " + expr(e->rhs) + ")";
+        if (op == Op::log_and) return InOrder() << "(" << expr(e->lhs) << " && " << expr(e->rhs) << ")";
+        if (op == Op::log_or) return InOrder() << "(" << expr(e->lhs) << " || " << expr(e->rhs) << ")";
         if (op == Op::coalesce) return coalesce(e);
         Type* lt = e->lhs->type;
         Type* rt = e->rhs->type;
@@ -9395,9 +9415,9 @@ $dropall    m->len = 0;
                 // if it isn't given (D107).
                 if (!e->args.empty() && is_table(e->type) && e->type->table == TableKind::fastutil) {
                     std::string n = tmp(), f = tmp();
-                    return "({ cx_usize " + n + " = " + value(e->args[0].value, e->args[0].value->type) + "; cx_f32 " + f + " = " +
-                           (e->args.size() > 1 ? value(e->args[1].value, e->args[1].value->type) : std::string("0.75f")) + "; (" +
-                           ctype(e->type) + "){ .h = cx_oh_new(" + n + ", " + f + ", " + location(e->span) + ") }; })";
+                    return InOrder() << "({ cx_usize " << n << " = " << value(e->args[0].value, e->args[0].value->type) << "; cx_f32 " << f << " = " <<
+                           (e->args.size() > 1 ? value(e->args[1].value, e->args[1].value->type) : std::string("0.75f")) << "; (" <<
+                           ctype(e->type) << "){ .h = cx_oh_new(" << n << ", " << f << ", " << location(e->span) << ") }; })";
                 }
                 // `JavaHashMap<K, V>(n)`: Java's first table has room for `n`.
                 if (!e->args.empty() && is_table(e->type) && e->type->table == TableKind::java) {
@@ -9569,8 +9589,8 @@ $dropall    m->len = 0;
         } else {
             const Type* kt = closure ? ft->call->elem : ft->elem;
             std::string k = ctype(kt);
-            less_text = "({ " + k + " cx_ka = " + call_given(ft, fv, {a("cx_sa")}) + "; " + k + " cx_kb = " +
-                        call_given(ft, fv, {a("cx_sb")}) + "; " + less(kt, "cx_ka", "cx_kb") + "; })";
+            less_text = InOrder() << "({ " << k << " cx_ka = " << call_given(ft, fv, {a("cx_sa")}) << "; " << k << " cx_kb = " <<
+                        call_given(ft, fv, {a("cx_sb")}) << "; " << less(kt, "cx_ka", "cx_kb") << "; })";
         }
         if (uses_) uses_->add_sort_by(key);
         std::string body = "#define CX_SORT_STABLE\n#define CX_SORT_ENV\n#define CX_SORT_T " + ctype(et) + "\n#define CX_SORT_NAME " +
@@ -9853,8 +9873,8 @@ $dropall    m->len = 0;
         Type* lt = e->lhs->type;
         bool flat = e->type == lt;
         std::string t = tmp();
-        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + opt_has(lt, t) + " ? " + t + (flat ? "" : ".v") +
-               " : " + value(e->rhs, e->type) + "; })";
+        return InOrder() << "({ " << ctype(lt) << " " << t << " = " << expr(e->lhs) << "; " << opt_has(lt, t) << " ? " << t << (flat ? "" : ".v") <<
+               " : " << value(e->rhs, e->type) << "; })";
     }
 
     // `a?.b`: `none`, or the field as an optional. A field that's an optional already isn't wrapped.
@@ -10035,7 +10055,7 @@ $dropall    m->len = 0;
         if (!e->parts->let_pattern && e->block->stmts.empty() && e->block->tail && el->kind == ExprKind::block && el->block->stmts.empty() &&
             el->block->tail && e->block->tail->type->kind != TypeKind::never &&
             el->block->tail->type->kind != TypeKind::never) {
-            return "(" + condition_expr(e->cond) + " ? " + value(e->block->tail, t) + " : " + value(el->block->tail, t) + ")";
+            return InOrder() << "(" << condition_expr(e->cond) << " ? " << value(e->block->tail, t) << " : " << value(el->block->tail, t) << ")";
         }
         std::string r = tmp();
         std::string body = capture([&] {
@@ -10250,8 +10270,8 @@ $dropall    m->len = 0;
         if (e->prim == PrimMethod::div_wide) {
             // The checks first, then one division twice as wide as the type.
             std::string c = ctype(t), h = tmp(), l = tmp(), d = tmp(), q = tmp(), at = location(e->span);
-            std::string s = "({ " + c + " " + h + " = " + value(e->args[0].value, t) + "; " + c + " " + l + " = " +
-                            value(e->args[1].value, t) + "; " + c + " " + d + " = " + value(e->args[2].value, t) + "; ";
+            std::string s = InOrder() << "({ " << c << " " << h << " = " << value(e->args[0].value, t) << "; " << c << " " << l << " = " <<
+                            value(e->args[1].value, t) << "; " << c << " " << d << " = " << value(e->args[2].value, t) << "; ";
             s += "if (__builtin_expect(" + d + " == 0, 0)) cx_panic_div_zero(" + at + "); ";
             s += "if (__builtin_expect(" + h + " >= " + d + ", 0)) cx_panic_text(" + at +
                  ", \"the quotient doesn't fit, since the high half isn't less than what it's divided by\"); ";
@@ -10630,10 +10650,10 @@ $dropall    m->len = 0;
         std::string l = ctype(t), el = ctype(t->elem);
         if (e->parts->repeat) {
             std::string v = tmp(), n = tmp(), r = tmp(), i = tmp();
-            return "({ " + el + " " + v + " = " + value(e->parts->elems[0], t->elem) + "; cx_usize " + n + " = " +
-                   value(e->parts->repeat, e->parts->repeat->type) + "; " + l + " " + r + " = {0}; if (" + n + ") { " + r + ".ptr = (" + el +
-                   "*)cx_grow(0, &" + r + ".cap, 0, " + n + ", sizeof(" + el + ")); for (cx_usize " + i + " = 0; " + i + " < " +
-                   n + "; " + i + "++) " + r + ".ptr[" + i + "] = " + v + "; " + r + ".len = " + n + "; } " + r + "; })";
+            return InOrder() << "({ " << el << " " << v << " = " << value(e->parts->elems[0], t->elem) << "; cx_usize " << n << " = " <<
+                   value(e->parts->repeat, e->parts->repeat->type) << "; " << l << " " << r << " = {0}; if (" << n << ") { " << r << ".ptr = (" << el <<
+                   "*)cx_grow(0, &" << r << ".cap, 0, " << n << ", sizeof(" << el << ")); for (cx_usize " << i << " = 0; " << i << " < " <<
+                   n << "; " << i << "++) " << r << ".ptr[" << i << "] = " << v << "; " << r << ".len = " << n << "; } " << r << "; })";
         }
         if (e->parts->elems.empty()) return "((" + l + "){0})";
         if (t->shared) {
@@ -10746,8 +10766,8 @@ $dropall    m->len = 0;
                 return head + "cx_usize " + v + " = " + arg(0, e->args[0].value->type) + "; if (" + v + " > " + p + "->cap - " + p +
                        "->len) " + grow(v) + "})";
             case BMethod::contains:
-                return view + el + " " + v + " = " + arg(0, et) + "; cx_bool " + r + " = 0; " +
-                       each("if (" + equal(et, p + "->ptr[$j]", v, true) + ") { " + r + " = 1; break; }") + r + "; })";
+                return InOrder() << view << el << " " << v << " = " << arg(0, et) << "; cx_bool " << r << " = 0; " <<
+                       each("if (" + equal(et, p + "->ptr[$j]", v, true) + ") { " + r + " = 1; break; }") << r << "; })";
             default: return "0";
         }
     }
@@ -10987,8 +11007,8 @@ $dropall    m->len = 0;
         Type* rt = e->type;
         if (e->bmethod == BMethod::lib_open) {
             std::string l = tmp(), m = tmp();
-            return "({ cx_Library " + l + "; cx_String " + m + "; cx_lib_open(" + text_view(e->args[0].value) + ", &" + l +
-                   ", &" + m + ") ? " + variant_value(rt, 0, {l}) + " : " + variant_value(rt, 1, {m}) + "; })";
+            return InOrder() << "({ cx_Library " << l << "; cx_String " << m << "; cx_lib_open(" << text_view(e->args[0].value) << ", &" << l <<
+                   ", &" << m << ") ? " << variant_value(rt, 0, {l}) << " : " << variant_value(rt, 1, {m}) << "; })";
         }
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
@@ -10996,15 +11016,15 @@ $dropall    m->len = 0;
             case BMethod::lib_find: {
                 std::string r = tmp(), n = tmp(), m = tmp(), p = tmp();
                 const Type* f = rt->args[0];
-                return "({ const cx_Library* " + r + " = " + address(recv) + "; cx_str " + n + " = " +
-                       text_view(e->args[0].value) + "; cx_String " + m + "; void* " + p + " = cx_lib_find(" + r + ", " + n +
-                       ", " + c_string_literal(f->name) + ", " + shape_hash(f) + ", &" + m + "); " + p + " ? " +
-                       variant_value(rt, 0, {"(" + ctype(f) + ")" + p}) + " : " + variant_value(rt, 1, {m}) + "; })";
+                return InOrder() << "({ const cx_Library* " << r << " = " << address(recv) << "; cx_str " << n << " = " <<
+                       text_view(e->args[0].value) << "; cx_String " << m << "; void* " << p << " = cx_lib_find(" << r << ", " << n <<
+                       ", " << c_string_literal(f->name) << ", " << shape_hash(f) << ", &" << m << "); " << p << " ? " <<
+                       variant_value(rt, 0, {"(" + ctype(f) + ")" + p}) << " : " << variant_value(rt, 1, {m}) << "; })";
             }
             case BMethod::lib_has: {
                 std::string r = tmp();
-                return "({ const cx_Library* " + r + " = " + address(recv) + "; cx_lib_has(" + r + ", " +
-                       text_view(e->args[0].value) + "); })";
+                return InOrder() << "({ const cx_Library* " << r << " = " << address(recv) << "; cx_lib_has(" << r << ", " <<
+                       text_view(e->args[0].value) << "); })";
             }
             case BMethod::lib_close: {
                 std::string h = tmp();
@@ -11086,8 +11106,8 @@ $dropall    m->len = 0;
             }
             case BMethod::simd_from_halves: {
                 std::string lo = tmp(), hi = tmp(), hc = ctype(e->args[0].value->type);
-                std::string s = "({ " + hc + " " + lo + " = " + arg(0, e->args[0].value->type) + "; " + hc + " " + hi +
-                                " = " + arg(1, e->args[1].value->type) + "; __builtin_shufflevector(" + lo + ", " + hi;
+                std::string s = InOrder() << "({ " << hc << " " << lo << " = " << arg(0, e->args[0].value->type) << "; " << hc << " " << hi <<
+                                " = " << arg(1, e->args[1].value->type) << "; __builtin_shufflevector(" << lo << ", " << hi;
                 for (std::uint64_t i = 0; i < rt->length; i++) s += ", " + std::to_string(i);
                 return s + "); })";
             }
@@ -11111,8 +11131,8 @@ $dropall    m->len = 0;
                 return "cx_simd_from_u32_bytes_i32x4(" + arg(0, e->args[0].value->type) + ")";
             case BMethod::simd_shuffle: {
                 std::string a = tmp(), b = tmp(), vc = ctype(rt);
-                std::string s = "({ " + vc + " " + a + " = " + arg(0, rt) + "; " + vc + " " + b + " = " + arg(1, rt) +
-                                "; __builtin_shufflevector(" + a + ", " + b;
+                std::string s = InOrder() << "({ " << vc << " " << a << " = " << arg(0, rt) << "; " << vc << " " << b << " = " << arg(1, rt) <<
+                                "; __builtin_shufflevector(" << a << ", " << b;
                 for (std::size_t i = 2; i < e->args.size(); i++) {
                     s += ", " + std::to_string(static_cast<std::int64_t>(e->args[i].value->const_bits));
                 }
@@ -11126,8 +11146,8 @@ $dropall    m->len = 0;
         std::string r = tmp();
         switch (e->bmethod) {
             case BMethod::simd_store:
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_simd_store_" + std::string(t->name) + "(" +
-                       arg(0, e->args[0].value->type) + ", " + r + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; cx_simd_store_" << std::string(t->name) << "(" <<
+                       arg(0, e->args[0].value->type) << ", " << r << "); })";
             case BMethod::simd_to_array: {
                 std::string a = tmp(), at = ctype(rt);
                 return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + at + " " + a + "; cx_simd_store_" +
@@ -11145,9 +11165,9 @@ $dropall    m->len = 0;
                 std::string ix = e->args[0].value->has_bits && e->args[0].value->const_bits < t->length
                     ? std::to_string(e->args[0].value->const_bits)
                     : "cx_index(" + idx + ", " + std::to_string(t->length) + "u, " + location(e->args[0].value->span) + ")";
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_usize " + idx + " = " +
-                       arg(0, e->args[0].value->type) + "; " + ctype(t->elem) + " " + val + " = " + arg(1, t->elem) +
-                       "; " + r + "[" + ix + "] = " + val + "; " + r + "; })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; cx_usize " << idx << " = " <<
+                       arg(0, e->args[0].value->type) << "; " << ctype(t->elem) << " " << val << " = " << arg(1, t->elem) <<
+                       "; " << r << "[" << ix << "] = " << val << "; " << r << "; })";
             }
             case BMethod::simd_abs:
                 if (is_simd_float(t)) return "__builtin_elementwise_abs(" + value(recv, t) + ")";
@@ -11162,37 +11182,37 @@ $dropall    m->len = 0;
             case BMethod::simd_rint: return "__builtin_elementwise_rint(" + value(recv, t) + ")";
             case BMethod::simd_mul_add: {
                 std::string a = tmp(), b = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + a + " = " + arg(0, t) + "; " +
-                       vc + " " + b + " = " + arg(1, t) + "; __builtin_elementwise_fma(" + r + ", " + a + ", " + b + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << a << " = " << arg(0, t) << "; " <<
+                       vc << " " << b << " = " << arg(1, t) << "; __builtin_elementwise_fma(" << r << ", " << a << ", " << b << "); })";
             }
             case BMethod::simd_min: {
                 std::string b = tmp();
                 std::string fn = is_simd_float(t) ? "cx_simd_min_" + std::string(t->name) : "__builtin_elementwise_min";
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
-                       fn + "(" + r + ", " + b + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) << "; " <<
+                       fn << "(" << r << ", " << b << "); })";
             }
             case BMethod::simd_max: {
                 std::string b = tmp();
                 std::string fn = is_simd_float(t) ? "cx_simd_max_" + std::string(t->name) : "__builtin_elementwise_max";
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) + "; " +
-                       fn + "(" + r + ", " + b + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) << "; " <<
+                       fn << "(" << r << ", " << b << "); })";
             }
             case BMethod::simd_fast_min: {
                 std::string b = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
-                       "; (" + r + " < " + b + ") ? " + r + " : " + b + "; })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) <<
+                       "; (" << r << " < " << b << ") ? " << r << " : " << b << "; })";
             }
             case BMethod::simd_fast_max: {
                 std::string b = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
-                       "; (" + r + " > " + b + ") ? " + r + " : " + b + "; })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) <<
+                       "; (" << r << " > " << b << ") ? " << r << " : " << b << "; })";
             }
             case BMethod::simd_clamp: {
                 std::string lo = tmp(), hi = tmp();
                 std::string fn_min = is_simd_float(t) ? "cx_simd_min_" + std::string(t->name) : "__builtin_elementwise_min";
                 std::string fn_max = is_simd_float(t) ? "cx_simd_max_" + std::string(t->name) : "__builtin_elementwise_max";
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + lo + " = " + arg(0, t) + "; " +
-                       vc + " " + hi + " = " + arg(1, t) + "; " + fn_min + "(" + fn_max + "(" + r + ", " + lo + "), " + hi + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << lo << " = " << arg(0, t) << "; " <<
+                       vc << " " << hi << " = " << arg(1, t) << "; " << fn_min << "(" << fn_max << "(" << r << ", " << lo << "), " << hi << "); })";
             }
             case BMethod::simd_eq: case BMethod::simd_ne:
             case BMethod::simd_lt: case BMethod::simd_le:
@@ -11201,13 +11221,13 @@ $dropall    m->len = 0;
                                : e->bmethod == BMethod::simd_lt ? " < "  : e->bmethod == BMethod::simd_le ? " <= "
                                : e->bmethod == BMethod::simd_gt ? " > "  : " >= ";
                 std::string b = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
-                       "; (" + ctype(rt) + ")(" + r + op + b + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) <<
+                       "; (" << ctype(rt) << ")(" << r << op << b << "); })";
             }
             case BMethod::simd_select: {
                 std::string a = tmp(), b = tmp(), mc = simd_signed_c(t), tc = ctype(rt);
-                return "({ " + mc + " " + r + " = (" + mc + ")" + value(recv, t) + "; " + tc + " " + a + " = " +
-                       arg(0, rt) + "; " + tc + " " + b + " = " + arg(1, rt) + "; (" + r + " < (" + mc + ")(0)) ? " + a + " : " + b + "; })";
+                return InOrder() << "({ " << mc << " " << r << " = (" << mc << ")" << value(recv, t) << "; " << tc << " " << a << " = " <<
+                       arg(0, rt) << "; " << tc << " " << b << " = " << arg(1, rt) << "; (" << r << " < (" << mc << ")(0)) ? " << a << " : " << b << "; })";
             }
             case BMethod::simd_movemask:
                 return "cx_simd_movemask_" + std::string(t->name) + "(" + value(recv, t) + ")";
@@ -11217,13 +11237,13 @@ $dropall    m->len = 0;
                 return "(cx_simd_movemask_" + std::string(t->name) + "(" + value(recv, t) + ") == " + simd_all_mask(t) + ")";
             case BMethod::simd_permute: {
                 std::string idx = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; cx_i32x8 " + idx + " = " + arg(0, e->args[0].value->type) +
-                       "; cx_simd_permute_" + std::string(t->name) + "(" + r + ", " + idx + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; cx_i32x8 " << idx << " = " << arg(0, e->args[0].value->type) <<
+                       "; cx_simd_permute_" << std::string(t->name) << "(" << r << ", " << idx << "); })";
             }
             case BMethod::simd_madd: {
                 std::string b = tmp();
-                return "({ " + vc + " " + r + " = " + value(recv, t) + "; " + vc + " " + b + " = " + arg(0, t) +
-                       "; cx_simd_madd_" + std::string(t->name) + "(" + r + ", " + b + "); })";
+                return InOrder() << "({ " << vc << " " << r << " = " << value(recv, t) << "; " << vc << " " << b << " = " << arg(0, t) <<
+                       "; cx_simd_madd_" << std::string(t->name) << "(" << r << ", " << b << "); })";
             }
             case BMethod::simd_reduce_add:
             case BMethod::simd_reduce_min:
@@ -11369,36 +11389,36 @@ $dropall    m->len = 0;
                 case BMethod::ptr_read: return "(*" + expr(recv) + ")";
                 case BMethod::ptr_write: {
                     std::string v = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
-                           "; *" + p + " = " + v + "; })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
+                           "; *" << p << " = " << v << "; })";
                 }
                 case BMethod::ptr_read_at: {
                     std::string i = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + i + " = " + arg(0, e->args[0].value->type) +
-                           "; " + p + "[" + i + "]; })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
+                           "; " << p << "[" << i << "]; })";
                 }
                 case BMethod::ptr_write_at: {
                     std::string i = tmp(), v = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + i + " = " + arg(0, e->args[0].value->type) +
-                           "; " + ctype(t->elem) + " " + v + " = " + arg(1, t->elem) + "; " + p + "[" + i + "] = " + v + "; })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
+                           "; " << ctype(t->elem) << " " << v << " = " << arg(1, t->elem) << "; " << p << "[" << i << "] = " << v << "; })";
                 }
                 case BMethod::ptr_add: {
                     std::string n = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + n + " = " + arg(0, e->args[0].value->type) +
-                           "; " + p + " + " + n + "; })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << n << " = " << arg(0, e->args[0].value->type) <<
+                           "; " << p << " + " << n << "; })";
                 }
                 case BMethod::ptr_copy_from:
                 case BMethod::ptr_copy_overlapping: {
                     std::string s = tmp(), n = tmp();
                     const char* fn = e->bmethod == BMethod::ptr_copy_from ? "__builtin_memcpy" : "__builtin_memmove";
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; const " + ctype(t->elem) + "* " + s + " = " +
-                           arg(0, e->args[0].value->type) + "; cx_usize " + n + " = " + arg(1, e->args[1].value->type) +
-                           "; if (" + n + ") " + fn + "(" + p + ", " + s + ", " + n + " * sizeof(" + ctype(t->elem) + ")); })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; const " << ctype(t->elem) << "* " << s << " = " <<
+                           arg(0, e->args[0].value->type) << "; cx_usize " << n << " = " << arg(1, e->args[1].value->type) <<
+                           "; if (" << n << ") " << fn << "(" << p << ", " << s << ", " << n << " * sizeof(" << ctype(t->elem) << ")); })";
                 }
                 case BMethod::ptr_zero: {
                     std::string n = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; cx_usize " + n + " = " + arg(0, e->args[0].value->type) +
-                           "; if (" + n + ") __builtin_memset(" + p + ", 0, " + n + " * sizeof(" + ctype(t->elem) + ")); })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << n << " = " << arg(0, e->args[0].value->type) <<
+                           "; if (" << n << ") __builtin_memset(" << p << ", 0, " << n << " * sizeof(" << ctype(t->elem) << ")); })";
                 }
                 case BMethod::ptr_atomic_load_relaxed:
                     return "__atomic_load_n(" + expr(recv) + ", __ATOMIC_RELAXED)";
@@ -11408,22 +11428,22 @@ $dropall    m->len = 0;
                 case BMethod::ptr_atomic_store_release: {
                     std::string v = tmp();
                     const char* ord = e->bmethod == BMethod::ptr_atomic_store_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_RELEASE";
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
-                           "; __atomic_store_n(" + p + ", " + v + ", " + ord + "); })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
+                           "; __atomic_store_n(" << p << ", " << v << ", " << ord << "); })";
                 }
                 case BMethod::ptr_atomic_cas_acq_rel: {
                     std::string ex = tmp(), des = tmp();
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + ex + " = " + arg(0, t->elem) +
-                           "; " + ctype(t->elem) + " " + des + " = " + arg(1, t->elem) +
-                           "; (cx_bool)__atomic_compare_exchange_n(" + p + ", &" + ex + ", " + des +
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << ex << " = " << arg(0, t->elem) <<
+                           "; " << ctype(t->elem) << " " << des << " = " << arg(1, t->elem) <<
+                           "; (cx_bool)__atomic_compare_exchange_n(" << p << ", &" << ex << ", " << des <<
                            ", 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); })";
                 }
                 case BMethod::ptr_atomic_fetch_add_relaxed:
                 case BMethod::ptr_atomic_fetch_add_acq_rel: {
                     std::string v = tmp();
                     const char* ord = e->bmethod == BMethod::ptr_atomic_fetch_add_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_ACQ_REL";
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) +
-                           "; __atomic_fetch_add(" + p + ", " + v + ", " + ord + "); })";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
+                           "; __atomic_fetch_add(" << p << ", " << v << ", " << ord << "); })";
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.
@@ -11509,23 +11529,23 @@ $dropall    m->len = 0;
                 case BMethod::split_once: {
                     std::string o = ctype(e->type), pair = ctype(e->type->elem), sep = tmp(), k = tmp();
                     std::string rest = "(cx_str){" + p + ".ptr + " + k + " + " + sep + ".len, " + p + ".len - " + k + " - " + sep + ".len}";
-                    return view + "cx_str " + sep + " = " + text_arg(0) + "; cx_usize " + k + " = cx_text_find(" + p + ", " + sep + "); " +
-                           k + " == CX_NOT_FOUND ? (" + o + "){ .has = 0 } : (" + o + "){ .has = 1, .v = (" + pair + "){ .f0 = " +
-                           keep_part(e, "(cx_str){" + p + ".ptr, " + k + "}") + ", .f1 = " + keep_part(e, rest) + " } }; })";
+                    return InOrder() << view << "cx_str " << sep << " = " << text_arg(0) << "; cx_usize " << k << " = cx_text_find(" << p << ", " << sep << "); " <<
+                           k << " == CX_NOT_FOUND ? (" << o << "){ .has = 0 } : (" << o << "){ .has = 1, .v = (" << pair << "){ .f0 = " <<
+                           keep_part(e, "(cx_str){" + p + ".ptr, " + k + "}") << ", .f1 = " << keep_part(e, rest) << " } }; })";
                 }
                 case BMethod::text_replace: {
                     // The arguments are worked out in order, as Java works them out.
                     std::string a = tmp(), b = tmp();
-                    return view + "cx_str " + a + " = " + text_arg(0) + "; cx_str " + b + " = " + text_arg(1) + "; cx_text_replace(" + p +
-                           ", " + a + ", " + b + ", " + location(e->span) + "); })";
+                    return InOrder() << view << "cx_str " << a << " = " << text_arg(0) << "; cx_str " << b << " = " << text_arg(1) << "; cx_text_replace(" << p <<
+                           ", " << a << ", " << b << ", " << location(e->span) << "); })";
                 }
                 case BMethod::repeat:
                     return view + "cx_text_repeat(" + p + ", " + arg(0, e->args[0].value->type) + ", " + location(e->span) + "); })";
                 case BMethod::pad_start: case BMethod::pad_end: {
                     std::string w = tmp(), f = tmp();
-                    return view + "cx_usize " + w + " = " + arg(0, e->args[0].value->type) + "; cx_rune " + f + " = " +
-                           arg(1, e->args[1].value->type) + "; cx_text_pad(" + p + ", " + w + ", " + f + ", " +
-                           (e->bmethod == BMethod::pad_start ? "1" : "0") + ", " + location(e->span) + "); })";
+                    return InOrder() << view << "cx_usize " << w << " = " << arg(0, e->args[0].value->type) << "; cx_rune " << f << " = " <<
+                           arg(1, e->args[1].value->type) << "; cx_text_pad(" << p << ", " << w << ", " << f << ", " <<
+                           (e->bmethod == BMethod::pad_start ? "1" : "0") << ", " << location(e->span) << "); })";
                 }
                 case BMethod::to_bytes: {
                     // A copy, which has a list's layout.
@@ -11658,17 +11678,17 @@ $dropall    m->len = 0;
                 return out + p + "->len += " + n + "; } })";
             }
             case BMethod::truncate:
-                return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; if (" + i + " < " + p + "->len) { " +
-                       drop_from(i) + p + "->len = " + i + "; } })";
+                return InOrder() << head << "cx_usize " << i << " = " << arg(0, e->args[0].value->type) << "; if (" << i << " < " << p << "->len) { " <<
+                       drop_from(i) << p << "->len = " << i << "; } })";
             case BMethod::reserve:
                 return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; if (" + i + " > " + p + "->cap - " + p +
                        "->len) " + grow(i) + " })";
             case BMethod::insert:
-                return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; " + el + " " + v + " = " + arg(1, et) +
-                       "; if (__builtin_expect(" + i + " > " + p + "->len, 0)) cx_panic_insert(" + i + ", " + p + "->len, " +
-                       index_at(0) + "); if (__builtin_expect(" + p + "->len >= " + p + "->cap, 0)) " + grow("1") + " __builtin_memmove(" + p + "->ptr + " +
-                       i + " + 1, " + p + "->ptr + " + i + ", (" + p + "->len - " + i +
-                       ") * sizeof(" + el + ")); " + p + "->ptr[" + i + "] = " + v + "; " + p + "->len++; })";
+                return InOrder() << head << "cx_usize " << i << " = " << arg(0, e->args[0].value->type) << "; " << el << " " << v << " = " << arg(1, et) <<
+                       "; if (__builtin_expect(" << i << " > " << p << "->len, 0)) cx_panic_insert(" << i << ", " << p << "->len, " <<
+                       index_at(0) << "); if (__builtin_expect(" << p << "->len >= " << p << "->cap, 0)) " << grow("1") << " __builtin_memmove(" << p << "->ptr + " <<
+                       i << " + 1, " << p << "->ptr + " << i << ", (" << p << "->len - " << i <<
+                       ") * sizeof(" << el << ")); " << p << "->ptr[" << i << "] = " << v << "; " << p << "->len++; })";
             case BMethod::remove: {
                 std::string n = arg_first("cx_usize", arg(0, e->args[0].value->type));
                 return head + first + "cx_usize " + i + " = cx_index(" + n + ", " + p + "->len, " +
@@ -11684,11 +11704,11 @@ $dropall    m->len = 0;
             }
             case BMethod::swap:
                 // Both indexes are worked out before either is checked, as Java's `Collections.swap` does.
-                return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; cx_usize " + j + " = " +
-                       arg(1, e->args[1].value->type) + "; if (__builtin_expect((" + i + " >= " + len + ") | (" + j + " >= " + len + "), 0)) { " +
-                       "(void)cx_index(" + i + ", " + len + ", " + index_at(0) + "); (void)cx_index(" + j + ", " + len + ", " + index_at(1) + "); } " +
-                       el + " " + v + " = " + ptr + "[" + i +
-                       "]; " + ptr + "[" + i + "] = " + ptr + "[" + j + "]; " + ptr + "[" + j + "] = " + v + "; })";
+                return InOrder() << head << "cx_usize " << i << " = " << arg(0, e->args[0].value->type) << "; cx_usize " << j << " = " <<
+                       arg(1, e->args[1].value->type) << "; if (__builtin_expect((" << i << " >= " << len << ") | (" << j << " >= " << len << "), 0)) { " <<
+                       "(void)cx_index(" << i << ", " << len << ", " << index_at(0) << "); (void)cx_index(" << j << ", " << len << ", " << index_at(1) << "); } " <<
+                       el << " " << v << " = " << ptr << "[" << i <<
+                       "]; " << ptr << "[" << i << "] = " << ptr << "[" << j << "]; " << ptr << "[" << j << "] = " << v << "; })";
             case BMethod::sort: return head + sort_call(et, ptr, len, location(e->span)) + "; })";
             case BMethod::reverse: {
                 // From both ends to the middle, each pair swapped once: 16 bytes at a time for
