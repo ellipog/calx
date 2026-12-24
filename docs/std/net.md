@@ -688,13 +688,21 @@ let conn = net.adopt(socket)!   // each connection, open: what was waiting comes
 | `net.unsent(conn: Conn) -> List<u8>` | Takes the bytes queued on the connection that the system hasn't taken yet, files queued with `send_file` read in, in the order they'd have gone, for the program the connection is handed to, which sends them first (CLX-528). Nothing queued is sent here after. Empty for one with TLS, and on Windows |
 | `net.pause_listening(port: u16) -> bool`, `net.resume_listening(port: u16) -> bool` | Stops accepting on `port` without closing the listener, so connections wait in the system's backlog, and takes up again, what waited coming as `Accepted`. `false` if this `Net` doesn't listen there, and on Windows |
 | `net.free()` | Closes every socket the `Net` holds, without sending what's queued, and frees what it kept, for a `Net` made for a while, such as a control channel. A copy used after panics, and so does freeing one with a `Waker` or woken by signals |
-| `close_socket(socket: i64)` | Closes a socket no `Net` holds: the end of a `pair` once the child has it, or one this program was handed and won't take in |
+| `close_socket(socket: i64)` | Closes a socket no `Net` holds: the end of a `pair` once the child has it, one this program was handed and won't take in, or one [`let_go`](#letting-a-connection-go) gave that nothing took |
 
 - **Only one program reads and writes a socket at a time.** The `Net` that had it still has it after `socket` gives it, so it isn't polled again unless the new program never took it, which is how a server goes on as it was when the new program fails to start. The channel to the child goes in a `Net` of its own, `control` above, which can be polled while the other waits. Bytes the runtime had read but the program hadn't are in the old `Net`: `read` them before handing over.
 - **The old program stops accepting** with `stop_listening` once the new one has the listener, before anything that polls again, such as `drain`, so the next client is the new program's. Ending, or putting another program in its place with [`exec`](process.md#putting-another-program-in-this-ones-place), closes its sockets too.
 - **A connection closes once both programs have closed it**, so the old program's end doesn't reach the client while the new one has it. `close` sends what was queued first; a program that ends lets its sockets go without that.
 - **Close the child's end of a `pair`** here with `close_socket` once the child has started, so the connection reports `Closed` when the child ends.
-- **Windows** has none of this: its sockets cross to another process only through `WSADuplicateSocket`, and its named pipes not at all. There `socket` and `listen_socket` give `none`, `adopt`, `adopt_listener` and `pair` fail with `Os`, `stop_listening` gives `false`, and `Command.pass` fails with `Unsupported`.
+- **Windows** has none of this: its sockets cross to another process only through `WSADuplicateSocket`, and its named pipes not at all. There `socket` and `listen_socket` give `none`, `adopt`, `adopt_listener` and `pair` fail with `Os`, `stop_listening` gives `false`, and `Command.pass` fails with `Unsupported`. `let_go`, whose socket stays in the program, works there.
+
+## Letting a connection go
+
+`net.let_go(conn: Conn) -> i64?` is the opposite of `adopt`: the `Net` watches the connection's socket no more and gives it to the program. [`std.net.tls`'s `start`](net-tls.md#over-an-open-connection) makes a client's side of TLS over it, for a protocol that begins in the clear and switches.
+
+- **The `Conn` is done with.** Nothing more is reported of it, `Closed` neither, and the socket is the program's to hand on or to close with `close_socket`.
+- **Nothing is lost on the way or read by two.** It's `none`, with the connection as it was, while something written to it hasn't gone, as `queued` says, and once something has come that the program hasn't read. What was written just before goes first. On Windows it takes a poll more until it has gone, so a program calls it again after one.
+- **It's `none` too** for a connection that isn't open, one with TLS, and on Windows a local one, which is a named pipe.
 
 ## How it works
 

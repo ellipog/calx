@@ -3,17 +3,22 @@
 /// databases, or a protocol of one's own. The system's TLS makes it, so certificates are checked
 /// as `std.http`'s are: the server's must chain to a root the system trusts, or to one the program
 /// gives, be for the host it asked for, and be in date, before anything is sent. Nothing turns
-/// that off. Each connection runs on a thread of its own, which sends what the program queued and
+/// that off, but a program can take the decision itself, for one certificate at a time, with `judge`.
+/// Each connection runs on a thread of its own, which sends what the program queued and
 /// keeps what comes until the program takes it.
 ///
 /// `std.net` has the server's side, `listen_tls` and `start_tls`.
 module std.net.tls
 
+import std.hash.{sha256}
 import std.net.roots.{trust_roots}
 import std.net.waker.{Waker as NetWaker}
 
 extern "C" {
-    fn cx_http_tls_open(host: *const u8, host_len: usize, port: u32, timeout_ms: u32, trust: *const u8, trust_len: usize) -> u64
+    fn cx_http_tls_open(host: *const u8, host_len: usize, port: u32, timeout_ms: u32, trust: *const u8, trust_len: usize, judge: bool) -> u64
+    fn cx_http_tls_start(socket: i64, host: *const u8, host_len: usize, timeout_ms: u32, trust: *const u8, trust_len: usize, judge: bool) -> u64
+    fn cx_http_tls_asking(h: u64, wait: bool) -> bool
+    fn cx_http_tls_accept(h: u64)
     fn cx_http_tls_send(h: u64, p: *const u8, n: usize) -> i32
     fn cx_http_tls_unsent(h: u64) -> usize
     fn cx_http_tls_agreed(h: u64, which: u32) -> u32
@@ -56,14 +61,15 @@ pub enum Error {
     /// Nothing answered at the host and port.
     Connect
     /// The TLS handshake failed: the server doesn't speak TLS, or its certificate isn't trusted, is
-    /// for another host or is out of date.
+    /// for another host or is out of date. Or for `start`, something had come before it.
     Tls
     /// It didn't open within the time.
     Timeout
     /// The server ended the connection, or it broke. What came before the end was given first.
     Closed
     /// The system has nothing to make the connection with: on Linux, libcurl isn't installed, or
-    /// with `trust`, it's older than 7.77 or its TLS library takes no certificates from memory.
+    /// with `trust`, it's older than 7.77 or its TLS library takes no certificates from memory. On
+    /// iOS, it's what `start` gives.
     Unavailable
     /// Something else, with the system's error code.
     Os(i32)
@@ -128,17 +134,32 @@ fn error_of(h: u64, kind: i32) -> Error {
 /// trusts those certificates in place of the system's roots, for a server with a certificate of its
 /// own, as `std.http`'s requests do. The name and the dates are still checked.
 ///
+/// With `judge`, the program decides whether it takes the server's certificate, and nothing else
+/// checks it, for a server the program knows by something other than a signature: the SHA-256 of its
+/// certificate, or where it is. The connection doesn't open by itself then. Once the handshake is
+/// done, `asked` gives what the server showed, and only `accept` with the SHA-256 of that certificate
+/// opens it. Nothing has been sent by then, and nothing the server sent is given out. If it's closed
+/// instead, or the time runs out first, it never opens.
+///
 /// The handshake offers no application protocol (ALPN), and no certificate of the client's. It
 /// panics if the timeout is 0, or a text in `trust` has no certificate block, or one that isn't
-/// base64.
+/// base64, or it's given both `trust` and `judge`.
 @track_caller
-pub fn open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn {
+pub fn open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = [], judge: bool = false) -> TlsConn {
+    let roots = roots_for(timeout_ms, trust, judge)
+    let h = unsafe { cx_http_tls_open(host.as_ptr(), host.len(), u32(port), timeout_ms, roots.as_ptr(), roots.len(), judge) }
+    return TlsConn { handle: h }
+}
+
+@track_caller
+fn roots_for(timeout_ms: u32, trust: List<String>, judge: bool) -> List<u8> {
     if timeout_ms == 0 {
         panic("a TLS connection's timeout is at least 1 ms")
     }
-    let roots = trust_roots(trust)
-    let h = unsafe { cx_http_tls_open(host.as_ptr(), host.len(), u32(port), timeout_ms, roots.as_ptr(), roots.len()) }
-    return TlsConn { handle: h }
+    if judge and not trust.is_empty() {
+        panic("with `judge` the program checks the certificate itself, so `trust` would do nothing")
+    }
+    return trust_roots(trust)
 }
 
 /// Opens a connection to `host` at `port` and waits until it's open, as a script wants it: `open`,
@@ -148,6 +169,30 @@ pub fn connect(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<Str
     let conn = open(host, port, timeout_ms, trust)
     try conn.wait_open()
     return conn
+}
+
+/// Makes a client's side of TLS over a connection that's open already, for a protocol that begins
+/// in the clear and switches, as STARTTLS does in mail and as MySQL's and PostgreSQL's have it, and
+/// as Python's `wrap_socket(sock, server_hostname=host)` does. `socket` is the system's, as `Net`'s
+/// `let_go` gives a connection's. It's the `TlsConn`'s from this call on, whatever comes of it: closed
+/// with it, or as soon as it doesn't open. It's never the plain connection again.
+///
+/// `host` is who the server's certificate has to be for, the name the program connected to, and
+/// nothing is looked up or connected to with it. The rest is as for `open`: it gives the connection
+/// at once, the handshake may take `timeout_ms`, and nothing is sent before the certificate has been
+/// checked.
+///
+/// The program starts it once it has read the server's answer to the switch, and all of it. The
+/// server then has nothing to say until the client's first message, so if something more has come,
+/// this fails with `Tls` rather than skip it or take it for part of the handshake: it came
+/// unencrypted, and anyone on the way can have put it there.
+///
+/// On iOS it fails with `Unavailable`, as the system's TLS there only makes connections of its own.
+@track_caller
+pub fn start(socket: i64, host: String, timeout_ms: u32 = 30000, trust: List<String> = [], judge: bool = false) -> TlsConn {
+    let roots = roots_for(timeout_ms, trust, judge)
+    let h = unsafe { cx_http_tls_start(socket, host.as_ptr(), host.len(), timeout_ms, roots.as_ptr(), roots.len(), judge) }
+    return TlsConn { handle: h }
 }
 
 impl TlsConn {
@@ -165,13 +210,51 @@ impl TlsConn {
         }
     }
 
+    /// For one opened with `judge`: what the server showed, its certificates first of all, once the
+    /// handshake is done and until the program has said whether it takes them. `none` before that and
+    /// after, and for any other connection. `wake_on` wakes a loop for it.
+    pub fn asked(self) -> Agreed? {
+        if not unsafe { cx_http_tls_asking(self.handle, false) } {
+            return none
+        }
+        return self.facts()
+    }
+
+    /// Waits for what `asked` gives, as a script wants it, and fails with why if the handshake didn't
+    /// get that far.
+    pub fn wait_asked(self) -> Agreed ! Error {
+        if not unsafe { cx_http_tls_asking(self.handle, true) } {
+            try self.wait_open()
+            fail Error.Closed
+        }
+        return self.facts() ?? Agreed { certificates: [], version: 0, cipher: 0 }
+    }
+
+    /// Takes the certificate the program was `asked` about, so that the connection opens. `fingerprint`
+    /// is the SHA-256 of the one it judged, the server's own, in DER. If the server showed another, or
+    /// nothing was asked, it gives `false` and changes nothing.
+    pub fn accept(self, fingerprint: List<u8>) -> bool {
+        let shown = self.asked() else return false
+        if shown.certificates.is_empty() or sha256(shown.certificates[0]) != fingerprint {
+            return false
+        }
+        unsafe {
+            cx_http_tls_accept(self.handle)
+        }
+        return true
+    }
+
     /// What the handshake agreed, or `none` while it opens or if it didn't open.
     pub fn agreed(self) -> Agreed? {
-        let version = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 0) })
-        let cipher = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 1) })
         if unsafe { cx_http_ws_state(self.handle) } == 0 {
             return none
         }
+        return self.facts()
+    }
+
+    fn facts(self) -> Agreed? {
+        let version = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 0) })
+        let cipher = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 1) })
         var list = List<u8>()
         unsafe {
             let n = cx_http_ws_text_len(self.handle, 2)

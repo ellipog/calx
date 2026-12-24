@@ -66,6 +66,7 @@ extern "C" {
     fn cx_net_pair(net: u64, other: *i64) -> u32
     fn cx_net_stop_listening(net: u64, port: u16) -> bool
     fn cx_net_close_socket(fd: i64)
+    fn cx_net_let_go(net: u64, conn: u32) -> i64
     fn cx_net_unsent(net: u64, conn: u32) -> usize
     fn cx_net_unsent_copy(to: *u8)
     fn cx_net_pause_listening(net: u64, port: u16) -> bool
@@ -1038,6 +1039,24 @@ impl Net {
         return Conn { number: id, net: self.number }
     }
 
+    /// Lets an open connection go and gives its socket, for `std.net.tls`'s `start` to make a
+    /// client's side of TLS over, as a protocol that begins in the clear and switches has it:
+    /// STARTTLS in mail, or a database's own. The opposite of `adopt`: this `Net` watches the socket
+    /// no more, reports nothing more of the connection, no `Closed` either, and its `Conn` is done
+    /// with. The socket is the program's from then on, to give to something that closes it, or to
+    /// close with `close_socket`. It works on Windows too.
+    ///
+    /// Nothing is lost on the way or read by two: it's `none`, and the connection stays as it was,
+    /// while something written to it hasn't gone, as `queued` says, once something has come that
+    /// the program hasn't read, and for a connection that isn't open, has TLS already, or on
+    /// Windows is a local one. A call right after `write` sends what was written first, and on
+    /// Windows it takes a poll more until it has gone.
+    @track_caller
+    pub fn let_go(self, conn: Conn) -> i64? {
+        let fd = unsafe { cx_net_let_go(self.handle, self.id_of(conn)) }
+        return if fd < 0 { none } else { some(fd) }
+    }
+
     /// Takes in a listening socket this program was handed, and returns its port, 0 for a Unix
     /// socket's. What it accepts is reported as `Accepted`, connections that were waiting to be
     /// accepted too. Fails with `Os`, the socket left as it was, if it isn't listening, and on
@@ -1115,8 +1134,8 @@ impl Net {
     }
 }
 
-/// Closes a socket that no `Net` holds: the end of a `pair` once the program it was for has it,
-/// or one this program was handed and won't take in (CLX-527). Nothing on Windows.
+/// Closes a socket that no `Net` holds: the end of a `pair` once the program it was for has it, one
+/// this program was handed and won't take in (CLX-527), or one `let_go` gave that nothing took.
 pub fn close_socket(socket: i64) {
     unsafe {
         cx_net_close_socket(socket)

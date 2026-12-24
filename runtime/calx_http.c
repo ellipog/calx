@@ -4077,6 +4077,11 @@ typedef struct {
      * open: the certificates the server sent, its own first, in DER each after its length in 3
      * bytes, and TLS's own numbers for the version and the cipher, 0 where the system won't say. */
     int raw;
+    cx_i64 given;        /* a connected socket to make TLS over, until what makes it has it; or -1 (see cx_http_tls_start) */
+    /* `judge`: the program says whether it takes the server's certificate, in place of the system's checks. `asking`
+     * is 1 once the handshake is done and it's to say, and 2 once it took it. Nothing has been sent by then, and
+     * nothing that came is given out. */
+    int judge, asking;
     cx_u8* trust;
     size_t trust_len;
     bytes certs;
@@ -4158,6 +4163,44 @@ static int ws_sleep(wsock* w, cx_u64 deadline) {
 }
 #endif
 
+/* Closes the socket the program gave, unless whatever makes TLS over it has it by now and closes it
+ * itself: one of the two does, and only one. */
+static void ws_drop_given(wsock* w) {
+    if (w->given < 0) return;
+#ifdef _WIN32
+    closesocket((SOCKET)w->given);
+#else
+    close((int)w->given);
+#endif
+    w->given = -1;
+}
+
+/* What's wrong with the socket the program gave, before anything is sent on it: 0, or an error. The
+ * server has nothing to say between agreeing to TLS, which the program has read, and the
+ * handshake's first message, which is the client's. Bytes that are there all the same would be
+ * lost or taken for something they aren't: they came unencrypted, from anyone on the way. */
+static int ws_early(wsock* w, cx_i32* code) {
+    if (w->given < 0) return 0;
+#ifdef _WIN32
+    u_long waiting = 0;
+    if (ioctlsocket((SOCKET)w->given, FIONREAD, &waiting) != 0) {
+        *code = (cx_i32)WSAGetLastError();
+        return E_OS;
+    }
+    return waiting ? E_TLS : 0;
+#else
+    char b;
+    ssize_t n;
+    do n = recv((int)w->given, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    while (n < 0 && errno == EINTR);
+    if (n > 0) return E_TLS;
+    if (n == 0) return E_CLOSED;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    *code = errno;
+    return E_OS;
+#endif
+}
+
 static void ws_free(wsock* w) {
     for (ws_message* m = w->first; m;) {
         ws_message* next = m->next;
@@ -4167,6 +4210,7 @@ static void ws_free(wsock* w) {
     free(w->url), free(w->host), free(w->target), free(w->head);
     free(w->close_reason.p), free(w->protocol.p), free(w->taken.p), free(w->out.p), free(w->my_reason.p);
     free(w->trust), free(w->certs.p);
+    ws_drop_given(w);
 #ifdef _WIN32
     if (w->wake) CloseHandle(w->wake);
 #else
@@ -4565,6 +4609,11 @@ static void tls_trust_only(nw_protocol_options_t options, NSArray* anchors, NSSt
 
 static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     l->conn = NULL, l->queue = NULL;
+    /* Network.framework only makes connections of its own. */
+    if (w->given >= 0) {
+        *code = 0;
+        return E_UNAVAILABLE;
+    }
     CFMutableArrayRef anchors = NULL;
     if (w->trust && !(anchors = trust_anchors(w->trust, w->trust_len))) {
         *code = 0;
@@ -4592,6 +4641,17 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     if (anchors) {
         secured = ^(nw_protocol_options_t options) {
             tls_trust_only(options, (NSArray*)anchors, named);
+        };
+    }
+    if (w->judge) {
+        /* The program is asked before anything is sent (see raw_talk). */
+        secured = ^(nw_protocol_options_t options) {
+            sec_protocol_options_t tls = nw_tls_copy_sec_protocol_options(options);
+            sec_protocol_options_set_verify_block(tls, ^(sec_protocol_metadata_t about, sec_trust_t given, sec_protocol_verify_complete_t done) {
+                (void)about, (void)given;
+                done(true);
+            }, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+            sec_release(tls);
         };
     }
     nw_parameters_t params = nw_parameters_create_secure_tcp(secured, NW_PARAMETERS_DEFAULT_CONFIGURATION);
@@ -4770,7 +4830,7 @@ static void ws_poll(wsock* w, ws_link* l, int reading, int writing, cx_u64 deadl
 /* --- WebSockets' connections on libcurl ----------------------------------------------------- */
 
 enum {
-    O_CONNECT_ONLY = 141, O_CERTINFO = 172, O_SSL_ENABLE_ALPN = 226, I_LASTSOCKET = 0x200000 + 29, I_CERTINFO = 0x400000 + 34,
+    O_CONNECT_ONLY = 141, O_SSL_VERIFYPEER = 64, O_SSL_VERIFYHOST = 81, O_CERTINFO = 172, O_SSL_ENABLE_ALPN = 226, O_SOCKOPTFUNCTION = 20148, O_RESOLVE = 10203, I_LASTSOCKET = 0x200000 + 29, I_CERTINFO = 0x400000 + 34,
     I_TLS_SSL_PTR = 0x400000 + 45, I_ACTIVESOCKET = 0x500000 + 44, E_CURL_AGAIN = 81
 };
 
@@ -4840,6 +4900,21 @@ static void tls_facts(wsock* w, void* h) {
     if (c) w->tls_cipher = (cx_u32)cipher_id(c) & 0xFFFF;
 }
 
+/* CURLOPT_OPENSOCKETFUNCTION and CURLOPT_SOCKOPTFUNCTION for TLS over a socket the program gave:
+ * libcurl asks for a socket and is given that one, which it closes from then on, and is told it's
+ * connected. It gets one only once. */
+static int give_socket(void* data, int purpose, curl_sockaddr* a) {
+    wsock* w = data;
+    (void)purpose, (void)a;
+    int fd = (int)w->given;
+    w->given = -1;
+    return fd;
+}
+static int is_connected(void* data, int fd, int purpose) {
+    (void)data, (void)fd, (void)purpose;
+    return 2; /* CURL_SOCKOPT_ALREADY_CONNECTED */
+}
+
 static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     (void)deadline; /* libcurl's own timeout is the same */
     l->sock = -1;
@@ -4860,12 +4935,31 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
         /* What goes over it needn't be HTTP, so nothing says it is. */
         curl.easy_setopt(h, O_SSL_ENABLE_ALPN, 0L);
         curl.easy_setopt(h, O_CERTINFO, 1L);
+        if (w->judge) {
+            curl.easy_setopt(h, O_SSL_VERIFYPEER, 0L);
+            curl.easy_setopt(h, O_SSL_VERIFYHOST, 0L);
+        }
         if (w->trust && !trust_only(h, w->trust, w->trust_len)) {
             curl.easy_cleanup(h);
             return E_UNAVAILABLE;
         }
     }
+    curl_slist* known = NULL;
+    if (w->given >= 0) {
+        curl.easy_setopt(h, O_OPENSOCKETFUNCTION, give_socket);
+        curl.easy_setopt(h, O_OPENSOCKETDATA, w);
+        curl.easy_setopt(h, O_SOCKOPTFUNCTION, is_connected);
+        /* No name is looked up: any address does for one, as nothing connects to it. */
+        if (!strchr(w->host, ':')) {
+            char line[300];
+            snprintf(line, sizeof line, "%s:%u:127.0.0.1", w->host, w->port);
+            known = curl.slist_append(NULL, line);
+            curl.easy_setopt(h, O_RESOLVE, known);
+        }
+    }
     int e = curl.easy_perform(h);
+    curl.easy_setopt(h, O_RESOLVE, NULL);
+    curl.slist_free_all(known);
     if (e != 0) {
         *code = e;
         curl.easy_cleanup(h);
@@ -4882,6 +4976,12 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
         return E_OS;
     }
     if (w->raw) tls_facts(w, h);
+    if (w->judge && !w->certs.len) {
+        /* A TLS library that doesn't show the certificate leaves nothing to judge. */
+        curl.easy_cleanup(h);
+        *code = 0;
+        return E_UNAVAILABLE;
+    }
     l->sock = sock;
     return 0;
 }
@@ -5203,7 +5303,7 @@ static int ws_trusted(wsock* w, PCCERT_CONTEXT cert, wchar_t* target) {
 static int ws_tls_facts(wsock* w, ws_link* l) {
     once(&c32_state, c32_load);
     PCCERT_CONTEXT cert = NULL;
-    if (!c32_loaded || sspi.query(&l->ctx, SSPI_REMOTE_CERT, &cert) != SSPI_OK || !cert) return w->trust ? E_TLS : 0;
+    if (!c32_loaded || sspi.query(&l->ctx, SSPI_REMOTE_CERT, &cert) != SSPI_OK || !cert) return w->trust || w->judge ? E_TLS : 0;
     if (w->trust && !ws_trusted(w, cert, l->target)) {
         c32.free_cert(cert);
         return E_TLS;
@@ -5250,8 +5350,8 @@ static int ws_tls_handshake(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code)
         return E_OS;
     }
     /* With roots of its own, it's ws_tls_facts that checks the server's certificate, before
-     * anything is sent over the connection. */
-    DWORD checked = w->trust ? SSPI_MANUAL_CRED_VALIDATION : SSPI_AUTO_CRED_VALIDATION;
+     * anything is sent over the connection, and where the program judges it, the program does. */
+    DWORD checked = w->trust || w->judge ? SSPI_MANUAL_CRED_VALIDATION : SSPI_AUTO_CRED_VALIDATION;
     ws_sch_credentials creds = {0};
     creds.version = SSPI_SCH_CREDENTIALS_VERSION;
     creds.flags = SSPI_NO_DEFAULT_CREDS | checked;
@@ -5331,6 +5431,23 @@ static int ws_wait_connect(SOCKET s, cx_u64 deadline) {
     return FD_ISSET(s, &ex) && !err ? WSAECONNREFUSED : err;
 }
 
+/* The rest once the socket is connected: its event, and the TLS handshake over it. The socket is
+ * closed if that fails. */
+static int ws_connected(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
+    *code = 0;
+    BOOL nodelay = TRUE;
+    setsockopt(l->s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof nodelay);
+    l->ev = WSACreateEvent();
+    if (l->ev == WSA_INVALID_EVENT || WSAEventSelect(l->s, l->ev, FD_READ | FD_WRITE | FD_CLOSE) != 0) {
+        *code = (cx_i32)WSAGetLastError();
+        ws_disconnect(l);
+        return E_OS;
+    }
+    int e = l->tls ? ws_tls_handshake(w, l, deadline, code) : 0;
+    if (e) ws_disconnect(l);
+    return e;
+}
+
 static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     memset(l, 0, sizeof *l);
     l->s = INVALID_SOCKET;
@@ -5340,6 +5457,14 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     if (!wsa_started) {
         *code = (cx_i32)WSAGetLastError();
         return E_OS;
+    }
+    if (w->given >= 0) {
+        /* Connected already, and closed by `ws_disconnect` from here on. */
+        l->s = (SOCKET)w->given;
+        w->given = -1;
+        u_long on = 1;
+        ioctlsocket(l->s, FIONBIO, &on);
+        return ws_connected(w, l, deadline, code);
     }
     char port[8];
     ws_port_text(w->port, port);
@@ -5377,23 +5502,7 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     }
     freeaddrinfo(found);
     if (l->s == INVALID_SOCKET) return failed;
-    *code = 0;
-    BOOL nodelay = TRUE;
-    setsockopt(l->s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof nodelay);
-    l->ev = WSACreateEvent();
-    if (l->ev == WSA_INVALID_EVENT || WSAEventSelect(l->s, l->ev, FD_READ | FD_WRITE | FD_CLOSE) != 0) {
-        *code = (cx_i32)WSAGetLastError();
-        ws_disconnect(l);
-        return E_OS;
-    }
-    if (l->tls) {
-        e = ws_tls_handshake(w, l, deadline, code);
-        if (e) {
-            ws_disconnect(l);
-            return e;
-        }
-    }
-    return 0;
+    return ws_connected(w, l, deadline, code);
 }
 
 static int ws_send_some(ws_link* l, bytes* out, size_t* at) {
@@ -5807,11 +5916,24 @@ static void ws_talk(wsock* w, ws_link* l, cx_u64 deadline) {
 #define RAW_MOST ((size_t)1 << 20)
 
 /* Reads and writes a TLS connection's bytes as they are, until it ends (CLX-556). */
-static void raw_talk(wsock* w, ws_link* l) {
+static void raw_talk(wsock* w, ws_link* l, cx_u64 deadline) {
     bytes out = {0}, in = {0};
     size_t sent = 0;
     cx_u64 close_by = WS_FOREVER;
     ws_lock(w);
+    if (w->judge) {
+        /* Its program says yes, closes it, or runs out of the time it gave the whole opening. */
+        w->asking = 1;
+        ws_signal(w);
+        ws_tell(w);
+        while (w->asking == 1 && !w->closing && ws_sleep(w, deadline)) {
+        }
+        if (w->asking != 2) {
+            ws_end_locked(w, w->closing ? E_CLOSED : E_TIMEOUT, 0, NULL, 0);
+            ws_unlock(w);
+            return;
+        }
+    }
     if (w->state == WS_CONNECTING) w->state = WS_OPEN;
     ws_signal(w);
     ws_tell(w);
@@ -5864,12 +5986,14 @@ static void ws_run(wsock* w) {
     cx_u64 deadline = ws_now_ms() + w->timeout_ms;
     ws_link link;
     cx_i32 code = 0;
-    int e = ws_connect(w, &link, deadline, &code);
+    int e = ws_early(w, &code);
+    if (!e) e = ws_connect(w, &link, deadline, &code);
     if (e) {
+        ws_drop_given(w);
         ws_fail(w, e, code);
         return;
     }
-    if (w->raw) raw_talk(w, &link);
+    if (w->raw) raw_talk(w, &link, deadline);
     else ws_talk(w, &link, deadline);
     ws_disconnect(&link);
 }
@@ -5893,6 +6017,7 @@ static wsock* ws_new(cx_u32 timeout_ms) {
     ws_init_lock(w);
     w->timeout_ms = timeout_ms;
     w->state = WS_CONNECTING;
+    w->given = -1;
 #ifndef _WIN32
     w->wake[0] = w->wake[1] = -1;
 #endif
@@ -6159,6 +6284,7 @@ void cx_http_ws_close(cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reaso
         w->my_code = code;
         if (reason_len && !add(&w->my_reason, reason, reason_len > 123 ? 123 : reason_len)) cx_panic_capacity_held();
     }
+    if (w->asking == 1) ws_signal(w); /* its thread waits for the program's word */
     ws_unlock(w);
     ws_wake(w);
     if (w->started) {
@@ -6187,11 +6313,14 @@ void cx_http_ws_close(cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reaso
  * and closed by the same calls, and what comes is queued as a WebSocket's binary messages are,
  * though how the bytes are cut up says nothing. */
 
-/* Starts connecting to `host`, a name or an address, at `port`. With `trust`, as a request's
- * (CLX-707), it trusts those certificates in place of the system's. */
-cx_u64 cx_http_tls_open(const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len) {
+/* A connection to `host` at `port`, or over the connected socket `given`, for which `port` says
+ * nothing. */
+static cx_u64 tls_begin_to(cx_i64 given, const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust,
+                           cx_usize trust_len, cx_bool judge) {
     wsock* w = ws_new(timeout_ms);
     w->raw = 1;
+    w->given = given;
+    w->judge = judge;
     if (trust_len) {
         w->trust = malloc(trust_len);
         if (!w->trust) cx_panic_capacity();
@@ -6220,7 +6349,44 @@ cx_u64 cx_http_tls_open(const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u3
         ok = parse_url(&r, url.p, url.len);
         free(url.p);
     }
+    if (!ok) ws_drop_given(w);
     return ws_begin(w, &r, ok ? 0 : E_BAD_URL);
+}
+
+/* Starts connecting to `host`, a name or an address, at `port`. With `trust`, as a request's
+ * (CLX-707), it trusts those certificates in place of the system's. */
+cx_u64 cx_http_tls_open(const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len,
+                        cx_bool judge) {
+    return tls_begin_to(-1, host, host_len, port, timeout_ms, trust, trust_len, judge);
+}
+
+/* The same over `socket`, connected already and the connection's from here on: closed with it, or as
+ * soon as it doesn't open. `host` is who the server's certificate has to be for. */
+cx_u64 cx_http_tls_start(cx_i64 socket, const cx_u8* host, cx_usize host_len, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len,
+                         cx_bool judge) {
+    return tls_begin_to(socket, host, host_len, 443, timeout_ms, trust, trust_len, judge);
+}
+
+/* Whether the program is to say if it takes the server's certificate: 1 if so, 0 while the handshake goes on or
+ * once that's over. With `wait`, it waits for that first. */
+cx_bool cx_http_tls_asking(cx_u64 h, cx_bool wait) {
+    wsock* w = ws_of(h);
+    if (!w) return 0;
+    ws_lock(w);
+    while (wait && w->judge && !w->asking && w->state == WS_CONNECTING) ws_sleep(w, WS_FOREVER);
+    int asks = w->asking == 1 && w->state == WS_CONNECTING;
+    ws_unlock(w);
+    return asks;
+}
+
+/* It takes it, so the connection opens. */
+void cx_http_tls_accept(cx_u64 h) {
+    wsock* w = ws_of(h);
+    if (!w) return;
+    ws_lock(w);
+    if (w->asking == 1) w->asking = 2;
+    ws_signal(w);
+    ws_unlock(w);
 }
 
 /* Sends bytes, or queues them while the connection opens: 0, or what the connection ended with. */
@@ -6254,7 +6420,8 @@ cx_u32 cx_http_tls_agreed(cx_u64 h, cx_u32 which) {
     wsock* w = ws_of(h);
     if (!w) return 0;
     ws_lock(w);
-    cx_u32 n = w->state == WS_CONNECTING ? 0 : which ? w->tls_cipher : w->tls_version;
+    /* Known once the handshake is done, which it is while the program is asked too. */
+    cx_u32 n = w->state == WS_CONNECTING && !w->asking ? 0 : which ? w->tls_cipher : w->tls_version;
     ws_unlock(w);
     return n;
 }

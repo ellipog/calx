@@ -1484,6 +1484,8 @@ CX_FN(cx_i32, cx_net_adopt_listener, (cx_u64 h, cx_i64 fd));
 CX_FN(cx_u32, cx_net_pair, (cx_u64 h, cx_i64* other));
 CX_FN(cx_bool, cx_net_stop_listening, (cx_u64 h, cx_u16 port));
 CX_FN(void, cx_net_close_socket, (cx_i64 fd));
+/* A connection's socket out of its poller, for std.net.tls to go on with. */
+CX_FN(cx_i64, cx_net_let_go, (cx_u64 h, cx_u32 id));
 /* What a connection hasn't sent, listeners paused, and a poller freed (CLX-528). */
 CX_FN(cx_usize, cx_net_unsent, (cx_u64 h, cx_u32 id));
 CX_FN(void, cx_net_unsent_copy, (cx_u8* to));
@@ -1596,7 +1598,10 @@ CX_FN(void, cx_http_ws_close, (cx_u64 h, cx_u32 code, const cx_u8* reason, cx_us
  * after its length in 3 bytes. `trust` has certificates in that form, or none for the system's.
  * `cx_http_tls_send` gives 0, or what the connection ended with, and `cx_http_tls_agreed` TLS's
  * number for the version for 0 and for the cipher for 1. */
-CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len));
+CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_u64, cx_http_tls_start, (cx_i64 socket, const cx_u8* host, cx_usize host_len, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_bool, cx_http_tls_asking, (cx_u64 h, cx_bool wait));
+CX_FN(void, cx_http_tls_accept, (cx_u64 h));
 CX_FN(cx_i32, cx_http_tls_send, (cx_u64 h, const cx_u8* p, cx_usize n));
 CX_FN(cx_usize, cx_http_tls_unsent, (cx_u64 h));
 CX_FN(cx_u32, cx_http_tls_agreed, (cx_u64 h, cx_u32 which));
