@@ -21,6 +21,7 @@ Everything the tree points at lives in one arena per compile (`common.h`), and n
 - **Errors don't cascade.** After an error, mark whatever it touched as used and give it the error type, so each mistake gets one message. `is_bad(t)` checks for the error type before reporting anything about it.
 - **Messages say what to write.** An error names the fix when there's one, such as "declare it with `let`". Messages use backticks for code and say "an `i64`", not "a `i64`" (`a_type`).
 - **Java's semantics live in the emitter and the runtime**, never in clang's defaults. Integer arithmetic goes through unsigned types, division through helpers that check for zero and `MIN / -1`, and float conversions through range checks.
+- **Where two parts of a text each write code, join them with `InOrder() << ... << ...`**, never with `+` or as two arguments of one call. C++ leaves open which of those is worked out first, and a part has to know what the ones before it hold (CLX-905).
 - **Every feature comes with tests and a reference page** (D40, D41). The examples in the reference are tests too.
 
 ## Building
