@@ -1,4 +1,5 @@
 #include "modules.h"
+#include "jobs.h"
 #include "toolchain.h"
 
 #include <algorithm>
@@ -388,6 +389,7 @@ private:
             std::uint32_t file_id = 0;
             std::unique_ptr<SourceFile> sf;
             Module* mod = nullptr;
+            std::vector<SkippedBody> later;
             std::unique_ptr<Arena> arena;
             std::unique_ptr<Diagnostics> diags;
         };
@@ -395,7 +397,7 @@ private:
         std::vector<std::pair<Module*, std::size_t>> frontier = {{root, package_of(root)}};
         std::unordered_set<Module*> scanned;
         scanned.insert(root);
-        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
+        unsigned max_threads = job_count();
         while (!frontier.empty()) {
             std::vector<LoadJob> batch;
             for (std::size_t fi = 0; fi < frontier.size(); fi++) {
@@ -512,12 +514,19 @@ private:
                             LoadJob& j = batch[ready[k]];
                             j.arena = std::make_unique<Arena>();
                             j.diags = std::make_unique<Diagnostics>(sources_);
-                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
+                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id, &j.later);
                         }
                     });
                 }
                 for (auto& w : workers) w.join();
                 ctx_.names.set_parallel(false);
+                std::vector<DeferredFile> large;
+                for (std::size_t idx : ready) {
+                    LoadJob& j = batch[idx];
+                    if (j.later.empty()) continue;
+                    large.push_back({ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id, std::move(j.later)});
+                }
+                parse_deferred_bodies(large);
             }
 
             std::vector<std::pair<Module*, std::size_t>> next_frontier;

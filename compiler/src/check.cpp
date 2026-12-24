@@ -1,4 +1,5 @@
 #include "check.h"
+#include "jobs.h"
 #include "moves.h"
 
 #include <algorithm>
@@ -433,11 +434,8 @@ public:
         bool detail = std::getenv("CALX_TIMINGS_DETAIL") != nullptr;
         auto now = [] { return std::chrono::steady_clock::now(); };
         auto since = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
-        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
-        if (const char* env_t = std::getenv("CALX_CHECK_THREADS")) {
-            int v = std::atoi(env_t);
-            if (v >= 1) max_threads = static_cast<unsigned>(v);
-        }
+        unsigned max_threads = job_count();
+        if (std::size_t n = jobs_in("CALX_CHECK_THREADS")) max_threads = static_cast<unsigned>(std::min<std::size_t>(max_threads, n));
         auto tc0 = now();
         prog_.modules = modules;
         std::size_t total_items = 0;
@@ -747,48 +745,52 @@ public:
             defaults_ready_ = false;
             ctx_.names.set_parallel(true);
             T.set_parallel(true);
-            std::vector<std::thread> threads;
-            threads.reserve(nt);
-            for (unsigned w = 0; w < nt; w++) {
-                threads.emplace_back([&, w] {
-                    WorkerOut& wk = workers[w];
-                    Diagnostics d(ctx_.sources);
-                    CheckContext wctx{ctx_.sources, ctx_.names, wk.arena, d, T};
-                    Checker wc(S_, wctx, false);
-                    wc.instance_mode_ = is_inst;
-                    const std::size_t kChunk = is_inst ? 2 : 16;
-                    for (;;) {
-                        std::size_t lo = next.fetch_add(kChunk, std::memory_order_relaxed);
-                        if (lo >= batch.size()) break;
-                        std::size_t hi = std::min(lo + kChunk, batch.size());
-                        for (std::size_t i = lo; i < hi; i++) {
-                            Item* f = batch[i];
-                            wc.current_fn_idx_ = i;
-                            std::size_t before = d.error_count();
-                            if (is_inst) f->body = wc.clone(f->origin->body);
-                            wc.check_fn(f);
-                            if (failed_flags && !f->type_params.empty() && d.error_count() != before) {
-                                (*failed_flags)[i] = 1;
-                            }
-                            if (!d.all().empty()) {
-                                auto saved = std::make_unique<Diagnostics>(std::move(d));
-                                wk.diags.emplace_back(i, std::move(saved));
-                                std::destroy_at(&d);
-                                std::construct_at(&d, ctx_.sources);
-                            }
-                            if (!wc.local_closures_emit_.empty()) {
-                                wk.closures_emit.emplace_back(i, std::move(wc.local_closures_emit_));
-                                wc.local_closures_emit_.clear();
-                            }
-                            if (!wc.local_closures_moves_.empty()) {
-                                wk.closures_moves.emplace_back(i, std::move(wc.local_closures_moves_));
-                                wc.local_closures_moves_.clear();
-                            }
+            auto work = [&](unsigned w) {
+                WorkerOut& wk = workers[w];
+                Diagnostics d(ctx_.sources);
+                CheckContext wctx{ctx_.sources, ctx_.names, wk.arena, d, T};
+                Checker wc(S_, wctx, false);
+                wc.instance_mode_ = is_inst;
+                const std::size_t kChunk = is_inst ? 2 : 16;
+                for (;;) {
+                    std::size_t lo = next.fetch_add(kChunk, std::memory_order_relaxed);
+                    if (lo >= batch.size()) break;
+                    std::size_t hi = std::min(lo + kChunk, batch.size());
+                    for (std::size_t i = lo; i < hi; i++) {
+                        Item* f = batch[i];
+                        wc.current_fn_idx_ = i;
+                        std::size_t before = d.error_count();
+                        if (is_inst) f->body = wc.clone(f->origin->body);
+                        wc.check_fn(f);
+                        if (failed_flags && !f->type_params.empty() && d.error_count() != before) {
+                            (*failed_flags)[i] = 1;
+                        }
+                        if (!d.all().empty()) {
+                            auto saved = std::make_unique<Diagnostics>(std::move(d));
+                            wk.diags.emplace_back(i, std::move(saved));
+                            std::destroy_at(&d);
+                            std::construct_at(&d, ctx_.sources);
+                        }
+                        if (!wc.local_closures_emit_.empty()) {
+                            wk.closures_emit.emplace_back(i, std::move(wc.local_closures_emit_));
+                            wc.local_closures_emit_.clear();
+                        }
+                        if (!wc.local_closures_moves_.empty()) {
+                            wk.closures_moves.emplace_back(i, std::move(wc.local_closures_moves_));
+                            wc.local_closures_moves_.clear();
                         }
                     }
-                });
+                }
+            };
+            // One worker is this thread, and works as they do, so the C is the same on any number.
+            if (nt == 1) {
+                work(0);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(nt);
+                for (unsigned w = 0; w < nt; w++) threads.emplace_back(work, w);
+                for (auto& th : threads) th.join();
             }
-            for (auto& th : threads) th.join();
             T.set_parallel(false);
             ctx_.names.set_parallel(false);
             S_.parallel = false;
@@ -840,7 +842,7 @@ public:
         } else {
             fns_to_check = all_fns_;
         }
-        if (max_threads > 1 && fns_to_check.size() >= 128) {
+        if (fns_to_check.size() >= 128) {
             used_parallel = true;
             // Bytes, not `std::vector<bool>`: the checking threads set them at once, and bits in one word
             // are one memory location, so a write could undo another's.
@@ -879,37 +881,13 @@ public:
             instance_mode_ = true;
         };
         instance_mode_ = true;
-        if (max_threads > 1) {
-            std::size_t wave_start = 0;
-            while (wave_start < pending_fns_.size()) {
-                std::size_t wave_end = pending_fns_.size();
-                check_needed_stub_generics(wave_start, wave_end);
-                std::vector<Item*> active;
-                active.reserve(wave_end - wave_start);
-                for (std::size_t i = wave_start; i < wave_end; i++) {
-                    Item* f = pending_fns_[i];
-                    if (failed_generics_.count(f->origin)) continue;
-                    if (f->isolate) {
-                        prog_.fns.push_back(f);
-                        continue;
-                    }
-                    active.push_back(f);
-                }
-                if (active.size() >= 8) {
-                    used_parallel = true;
-                    run_parallel_batch(active, true, nullptr);
-                    for (Item* f : active) prog_.fns.push_back(f);
-                } else {
-                    for (Item* f : active) {
-                        f->body = clone(f->origin->body);
-                        check_fn(f);
-                    }
-                }
-                wave_start = wave_end;
-            }
-        } else {
-            for (std::size_t i = 0; i < pending_fns_.size(); i++) {
-                check_needed_stub_generics(i, i + 1);
+        std::size_t wave_start = 0;
+        while (wave_start < pending_fns_.size()) {
+            std::size_t wave_end = pending_fns_.size();
+            check_needed_stub_generics(wave_start, wave_end);
+            std::vector<Item*> active;
+            active.reserve(wave_end - wave_start);
+            for (std::size_t i = wave_start; i < wave_end; i++) {
                 Item* f = pending_fns_[i];
                 if (failed_generics_.count(f->origin)) continue;
                 // std.panic's `isolate` and the rest: the emitter writes their bodies (CLX-535), so only
@@ -919,11 +897,21 @@ public:
                     prog_.fns.push_back(f);
                     continue;
                 }
-                // Copied now, after its definition was checked, so the copy keeps what that check
-                // worked out, such as which interface each call through a bound keeps to.
-                f->body = clone(f->origin->body);
-                check_fn(f);
+                active.push_back(f);
             }
+            if (active.size() >= 8) {
+                used_parallel = true;
+                run_parallel_batch(active, true, nullptr);
+                for (Item* f : active) prog_.fns.push_back(f);
+            } else {
+                for (Item* f : active) {
+                    // Copied now, after its definition was checked, so the copy keeps what that check
+                    // worked out, such as which interface each call through a bound keeps to.
+                    f->body = clone(f->origin->body);
+                    check_fn(f);
+                }
+            }
+            wave_start = wave_end;
         }
         instance_mode_ = false;
         double t_inst = since(tc3);
@@ -15792,7 +15780,7 @@ private:
                 }
             }
         };
-        unsigned nt = target_mods.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(target_mods.size()), std::max(1u, std::thread::hardware_concurrency())) : 1;
+        unsigned nt = target_mods.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(target_mods.size()), job_count()) : 1;
         if (nt <= 1) {
             for (std::size_t i = 0; i < target_mods.size(); i++) run_mod(i);
         } else {

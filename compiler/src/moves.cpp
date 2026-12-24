@@ -1,4 +1,5 @@
 #include "moves.h"
+#include "jobs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1910,7 +1911,7 @@ void check_moves(MoveContext ctx, Item* fn, bool report) {
 
 void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources) {
     if (fns.empty()) return;
-    unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), job_count()) : 1;
     if (nthreads <= 1) {
         for (auto [fn, report] : fns) {
             if (fn->body) Pass(ctx, report).run(fn);

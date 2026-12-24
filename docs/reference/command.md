@@ -48,6 +48,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--release` | Optimize. Without it, programs build in debug mode, which builds fastest |
 | `--cpu LEVEL` | The processor a release build counts on: `x86-64-v2` for one without AVX2, and the others [below](#processor-levels). `--cpu=LEVEL` is the same |
 | `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
+| `--jobs N` | Use at most N processors, a number from 1 up: calx's own threads, the clangs a build runs at once, lld's threads and ThinLTO jobs, and the tests `calx test` runs at once. Otherwise all this process may use, which `taskset` on Linux and `start /affinity` on Windows limit. Fewer take less memory too. What it makes is the same either way. `--jobs=N` is the same, and so is [`CALX_JOBS`](#environment), which it sets for the programs calx runs |
 | `-o PATH` | Where `build` writes the executable, or `emit-c` the C: a file for one module, a folder for several. Folders on the way are made if they aren't there. `build` defaults to the file's name in the current folder |
 | `-l NAME` | Link the C library NAME, as an [`@link`](unsafe.md#linking-a-c-library) does: `-l mpv` for libmpv. `-lNAME` is the same |
 | `-L FOLDER` | Look for C libraries in FOLDER too. `calx run`, `calx test` and `calx eval` start the program so it finds them there as well. `-LFOLDER` is the same |
@@ -96,7 +97,7 @@ calx tool.calx --release -o out.txt   # tool.calx gets --release, -o and out.txt
 calx --release tool.calx input.txt    # built optimized; tool.calx gets input.txt
 ```
 
-The program sees the file as its `argv[0]`, as a Python script sees `sys.argv[0]`, rather than the path of the program built from it, so [`std.env.program()`](../std/env.md) names it after the file, as `calx run` does too, and [`std.env.script()`](../std/env.md) gives its full path, as Python's `__file__` does. The options before the file are `--release`, `--cpu`, `-l`, `-L`, `--timings` and `--verbose`. The file is one whose name ends in `.calx`, or any file that's there, for a script without the extension. A name that's neither a command nor a file is an error, with status 2, so `calx biuld x.calx` says so instead of running anything.
+The program sees the file as its `argv[0]`, as a Python script sees `sys.argv[0]`, rather than the path of the program built from it, so [`std.env.program()`](../std/env.md) names it after the file, as `calx run` does too, and [`std.env.script()`](../std/env.md) gives its full path, as Python's `__file__` does. The options before the file are `--release`, `--cpu`, `--jobs`, `-l`, `-L`, `--timings` and `--verbose`. The file is one whose name ends in `.calx`, or any file that's there, for a script without the extension. A name that's neither a command nor a file is an error, with status 2, so `calx biuld x.calx` says so instead of running anything.
 
 A first line that starts with `#!` is the system's, and the compiler skips it, so on Linux a program runs by its own name, as a shell or Python script does:
 
@@ -122,7 +123,7 @@ A program that [handles](../std/signal.md) Ctrl+C, SIGTERM or SIGHUP gets to, un
 
 ## Testing
 
-`calx test` runs the tests in a file: its functions marked `@test`. Each test runs in a process of its own, as many at once as there are processors, so a panic or a crash fails only that test. They're reported in the order they're written, each as soon as those before it are done:
+`calx test` runs the tests in a file: its functions marked `@test`. Each test runs in a process of its own, as many at once as there are processors, or as `--jobs` says, so a panic or a crash fails only that test. They're reported in the order they're written, each as soon as those before it are done:
 
 ```calx
 fn double(x: i32) -> i32 {
@@ -505,8 +506,8 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_LEAKS` | Set to `1`, a program built in debug keeps where each block of memory was allocated, so if it ends with blocks still allocated, it says where each came from ([build modes](#build-modes)). The program reads it, not `calx` |
 | `CALX_TRACE_DEBUG` | Set to `1`, a program on Windows writes what dbghelp says of each frame of a stack trace to standard error: its address, its name and line or the error, and the PDB it came from. For bringing traces up on a new system. The program reads it, not `calx` |
 | `CALX_LTO` | Set to `0`, release builds leave out ThinLTO and optimize each file alone, as they do without lld. Each file's machine code is then kept in the object cache, so a build that finds all its files there only links, where ThinLTO makes the machine code again in every link. That suits a test run that builds many programs and keeps its cache. Their code can be slower, since a call to another module no longer inlines. Set to `2` (or `full`), release builds use whole-program Full LTO (`-flto=full`) across all modules and runtime units instead of ThinLTO; `1` selects ThinLTO |
-| `CALX_JOBS` | How many clangs a build runs at once, and ThinLTO jobs unless `CALX_LTO_JOBS` is set, a number from 1 up. Otherwise one for each logical processor. Fewer take less memory, for a machine doing other things, and longer. The program is the same either way |
-| `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise as many as `CALX_JOBS` says, or else one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
+| `CALX_JOBS` | How many processors calx uses at most, a number from 1 up, when [`--jobs`](#options) doesn't say: its own threads, the clangs a build runs at once, lld's threads, and ThinLTO jobs unless `CALX_LTO_JOBS` is set. Otherwise one for each logical processor this process may use. Fewer take less memory, for a machine doing other things, and longer. The program is the same either way |
+| `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise as many as `--jobs` or `CALX_JOBS` says, or else one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
 | `CALX_PGO` | Set to `generate` to instrument a release build with `-fprofile-generate`, or to a `.profdata` file path to optimize with `-fprofile-use=<path>` |
 | `CALX_ALLOC_LOW_MEM` | Set to `1`, the program's allocator trims large-block caches (16 MiB cap, 10 ms purge delay) and lowers per-thread small-block retention to trade throughput for lower resident memory. The program reads it, not `calx` |
 | `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages for large allocations (`MADV_HUGEPAGE` for `>= 2 MiB` on Linux, `MEM_LARGE_PAGES` for `> 64 MiB` on Windows), falling back silently when unavailable. The program reads it, not `calx` |
