@@ -32,6 +32,17 @@ impl Task for Source {
     }
 }
 
+// How many connections ended.
+fn endings(events: List<Event>) -> i32 {
+    var n = 0
+    for e in events {
+        if let Closed(_) = e {
+            n += 1
+        }
+    }
+    return n
+}
+
 // 200 connections that each have sent 600,000 bytes before any is read.
 fn crowd() {
     let net = Net.new()!
@@ -59,14 +70,18 @@ fn crowd() {
     for c in conns {
         clients.write(c, part)
     }
+    var lost = 0
     for _ in 0..200 {
         clients.poll(1, mut events)
+        lost += endings(events)
     }
     var most: usize = 0
     var total: usize = 0
+    var last = 0.0
     let start = unsafe { Instant.now() }
     while total < 120000000 and unsafe { Instant.now() }.secs_since(start) < 60.0 {
         clients.poll(0, mut events)
+        lost += endings(events)
         net.poll(1, mut events)
         var part_of = List<u8>()
         for e in events {
@@ -74,10 +89,20 @@ fn crowd() {
                 _ = net.read(c, mut part_of)
             }
         }
+        if not part_of.is_empty() {
+            last = unsafe { Instant.now() }.secs_since(start)
+        }
         most = most.max(part_of.len())
         total += part_of.len()
     }
     println("{total} {most <= 33554432}")    // out: 120000000 true
+    if total != 120000000 {
+        var left: usize = 0
+        for c in conns {
+            left += clients.queued(c)
+        }
+        println("{accepted} accepted, {lost} ended, {left} bytes not sent, the last came after {last:.1} s")
+    }
 }
 
 fn main() {

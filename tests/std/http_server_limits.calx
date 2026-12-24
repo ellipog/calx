@@ -36,7 +36,7 @@ impl Test {
     fn connect(mut self) -> usize {
         let c = self.net.connect("127.0.0.1", self.server.port)!
         self.peers.push(Peer { conn: c, got: List<u8>(), closed: false })
-        self.turn(20)
+        self.turn(20, 3)
         return self.peers.len() - 1
     }
 
@@ -44,11 +44,14 @@ impl Test {
         self.net.write(self.peers[peer].conn, text.to_bytes())
     }
 
-    // Both ends looked after for `ms` milliseconds.
-    fn turn(mut self, ms: u64) {
+    // Both ends looked after for `ms` milliseconds, and at least `rounds` times, as a wait of 1 ms
+    // takes 15 on Windows, or as long as it likes on a busy machine.
+    fn turn(mut self, ms: u64, rounds: i32 = 1) {
         let start = unsafe { Instant.now() }
         var events = List<Event>()
-        while unsafe { Instant.now() }.nanos_since(start) / 1000000 < ms {
+        var done = 0
+        while done < rounds or unsafe { Instant.now() }.nanos_since(start) / 1000000 < ms {
+            done += 1
             self.net.poll(1, mut events)
             for e in events {
                 match e {
@@ -73,6 +76,11 @@ impl Test {
                 self.handle(e)
             }
         }
+    }
+
+    // Turns until what was sent has come, and what the server says to it.
+    fn settle(mut self) {
+        self.turn(50, 10)
     }
 
     fn handle(mut self, e: own ServerEvent) {
@@ -133,7 +141,7 @@ impl Test {
                 break
             }
         }
-        self.turn(20)
+        self.turn(20, 4)
         return self.said(peer)
     }
 }
@@ -150,7 +158,7 @@ fn buffered() {
     let a = t.connect()
     let b = t.connect()
     t.send(a, post("/a", 200000, "a".repeat(150000)))
-    t.turn(30)
+    t.settle()
     // Refused from its headers, as it can't fit beside the first.
     t.send(b, post("/b", 200000))
     println(t.answer(b))    // out: 503 Service Unavailable | Retry-After: 5 | closed
@@ -163,7 +171,7 @@ fn buffered() {
     // Chunks don't say how much they are, so that one is refused once it's too much.
     let d = t.connect()
     t.send(d, "POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1d4c0\r\n{"d".repeat(120000)}\r\n")
-    t.turn(30)
+    t.settle()
     println(t.said(d))    // out: nothing
     t.send(d, "11170\r\n{"d".repeat(70000)}")
     println(t.answer(d))    // out: 503 Service Unavailable | Retry-After: 5 | closed
@@ -177,9 +185,9 @@ fn buffered() {
     for _ in 0..3 {
         let f = t.connect()
         t.send(f, post("/f", 200000, "f".repeat(190000)))
-        t.turn(30)
+        t.settle()
         t.net.close(t.peers[f].conn, 0)
-        t.turn(30)
+        t.settle()
     }
     t.send(e, post("/e", 200000, "e".repeat(200000)))
     println(t.answer(e))    // out: 200 OK | /e 200000
@@ -191,7 +199,7 @@ fn buffered() {
         t.send(s, post("/s", 10001, "s".repeat(10000)))
         small.push(s)
     }
-    t.turn(50)
+    t.settle()
     var refused = 0
     for s in small {
         refused += if t.said(s) == "nothing" { 0 } else { 1 }
@@ -200,19 +208,19 @@ fn buffered() {
     for s in small {
         t.net.close(t.peers[s].conn, 0)
     }
-    t.turn(50)
+    t.settle()
     // Headers count as well as bodies: 6 of 60,000 bytes, and one that's too many. It's the same
     // when a line comes in pieces.
     var heads = List<usize>()
     for _ in 0..7 {
         let h = t.connect()
         t.send(h, "GET /h HTTP/1.1\r\nX: {"h".repeat(50000)}")
-        t.turn(30)
+        t.settle()
         t.send(h, "{"h".repeat(10000)}\r\n")
-        t.turn(30)
+        t.settle()
         heads.push(h)
     }
-    t.turn(50)
+    t.settle()
     refused = 0
     for h in heads {
         refused += if t.said(h) == "nothing" { 0 } else { 1 }
@@ -221,7 +229,7 @@ fn buffered() {
     for h in heads {
         t.net.close(t.peers[h].conn, 0)
     }
-    t.turn(50)
+    t.settle()
     // The limit is never less than the longest body.
     t.server.max_buffered = 1000
     t.send(e, post("/e", 200000, "e".repeat(200000)))
@@ -239,7 +247,7 @@ fn wide() {
     for first in [false, true] {
         t.server.headers_first = first
         t.send(big, post("/big", 1000000, "b".repeat(500000)))
-        t.turn(50)
+        t.settle()
         t.send(small, post("/small", 4, "12"))
         t.turn(20)
         t.send(small, String("34"))
@@ -278,12 +286,12 @@ fn behind() {
     t.answers = false
     let a = t.connect()
     t.send(a, "GET /one HTTP/1.1\r\n\r\nGET /two HTTP/1.1\r\n\r\n")
-    t.turn(30)
+    t.settle()
     println("{t.kept.len()} {t.said(a)}")    // out: 1 nothing
     t.server.respond(t.kept[0], Response.text("/first"))
     println("{t.answer(a)}, {t.kept.len()}")    // out: 200 OK | /first, 2
     t.send(a, "x".repeat(1000000))
-    t.turn(50)
+    t.settle()
     println(t.said(a))    // out: nothing
     t.send(a, "x".repeat(100000))
     println(t.answer(a))    // out: closed
@@ -298,8 +306,8 @@ fn behind() {
 // A request that takes too long to come is refused, however it's sent.
 fn late() {
     var t = started()
-    t.server.head_timeout_ms = 150
-    t.server.body_timeout_ms = 150
+    t.server.head_timeout_ms = 500
+    t.server.body_timeout_ms = 500
     let quiet = t.connect()
     let head = t.connect()
     let body = t.connect()
@@ -307,18 +315,18 @@ fn late() {
     t.send(head, "GET /a HTTP/1.1\r\n")
     t.send(body, post("/b", 10, "12345"))
     t.send(slow, post("/c", 1000))
-    for _ in 0..20 {
+    for _ in 0..60 {
         t.turn(10)
         t.send(slow, String("c"))
     }
-    t.turn(50)
+    t.settle()
     println("{t.said(head)}; {t.said(body)}; {t.said(slow)}")
     // out: 408 Request Timeout | closed; 408 Request Timeout | closed; 408 Request Timeout | closed
     // One that has sent nothing isn't late, nor is what comes in time, the next request included.
     println(t.said(quiet))    // out: nothing
     for _ in 0..3 {
         t.send(quiet, post("/d", 4, "12"))
-        t.turn(80)
+        t.turn(200)
         t.send(quiet, String("34"))
         println(t.answer(quiet))    // out: 200 OK | /d 4
     }
@@ -326,7 +334,7 @@ fn late() {
     // out: 200 OK | /d 4
     // The time the program is elsewhere doesn't count.
     t.send(quiet, post("/e", 4, "12"))
-    t.turn(30)
+    t.turn(40)
     unsafe { sleep(1200000000) }
     t.turn(20)
     println(t.said(quiet))    // out: nothing
@@ -335,7 +343,7 @@ fn late() {
     // The program's own time to answer isn't the client's.
     t.answers = false
     t.send(quiet, "GET /f HTTP/1.1\r\n\r\nGET /g")
-    t.turn(300)
+    t.turn(700)
     t.server.respond(t.kept[0], Response.text("/late"))
     println(t.answer(quiet))    // out: 200 OK | /late
     println(t.answer(quiet))    // out: 408 Request Timeout | closed
@@ -343,7 +351,7 @@ fn late() {
     t.server.head_timeout_ms = 0
     let ever = t.connect()
     t.send(ever, String("GET"))
-    t.turn(300)
+    t.turn(700)
     println(t.said(ever))    // out: nothing
 }
 
@@ -362,20 +370,20 @@ fn crowded() {
     // out: 200 OK | /0 0
     // out: 200 OK | /2 0
     let d = t.connect()
-    t.turn(30)
+    t.settle()
     println("{t.said(a)}, {t.said(b)}, {t.said(c)}, {t.said(d)}")    // out: nothing, closed, nothing, nothing
     // One that's sending a request, or waits for its answer, doesn't make way.
     t.answers = false
     t.send(a, String("GET /a"))
     t.send(c, "GET /c HTTP/1.1\r\n\r\n")
     t.send(d, post("/d", 10, "1"))
-    t.turn(30)
+    t.settle()
     let e = t.connect()
     println("{t.answer(e)}: {t.said(a)}, {t.said(c)}, {t.said(d)}")    // out: closed: nothing, nothing, nothing
     t.server.respond(t.kept[0], Response.text("/c"))
     println(t.answer(c))    // out: 200 OK | /c
     let f = t.connect()
-    t.turn(30)
+    t.settle()
     println("{t.said(c)}, {t.said(f)}")    // out: closed, nothing
 }
 
@@ -387,6 +395,10 @@ fn reader(port: u16) -> Net {
     net.poll(5000, mut events)
     net.write(c, "GET /page HTTP/1.1\r\n\r\n".to_bytes())
     net.flush()
+    // The system may have had no memory for it, which only a poll finds out about.
+    while net.queued(c) > 0 {
+        net.poll(1, mut events)
+    }
     return net
 }
 
@@ -396,15 +408,16 @@ fn unread() {
     var t = started()
     t.server.max_connections = 2
     let slow = reader(t.server.port)
-    t.turn(50)
+    t.settle()
     let a = t.connect()
     t.send(a, "GET /a HTTP/1.1\r\n\r\n")
     println(t.answer(a))    // out: 200 OK | /a 0
     // The second makes way for a third, though the first has waited longer, and with two that
     // read nothing there's no room for a fourth.
     let never = reader(t.server.port)
-    t.turn(50)
+    t.settle()
     let b = t.connect()
+    t.settle()
     println("{t.said(a)}, {t.answer(b)}")    // out: closed, closed
     println(t.logged())    // out: GET /page 0, GET /a 0, GET /page 0
     // Once one has read its answer, it makes way like any other.
@@ -460,8 +473,9 @@ fn asked() {
     // `next` gives only whole requests.
     let d = t.connect()
     t.send(d, post("/next", 3, "abc"))
-    t.net.flush()
+    var events = List<Event>()
     for _ in 0..500 {
+        t.net.poll(0, mut events)
         if let req = t.server.next(10) {
             println("{req.path} {req.body.len()}")    // out: /next 3
             break
@@ -480,7 +494,7 @@ fn split() {
     ]
     let a = t.connect()
     t.send(a, requests.join(""))
-    t.turn(50)
+    t.settle()
     let once = "{t.said(a)}; {t.logged()}"
     for r in requests {
         for i in 0..r.len() {
@@ -489,7 +503,7 @@ fn split() {
             t.turn(1)
         }
     }
-    t.turn(50)
+    t.settle()
     let bits = "{t.said(a)}; {t.logged()}"
     println(once.split("; ")[1])    // out: GET /a 0, POST /b 5, POST /c 5, POST /d 0
     println("{once.split("; ")[1] == bits.split("; ")[1]}")    // out: true

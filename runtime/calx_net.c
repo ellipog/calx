@@ -115,6 +115,10 @@ enum { CONN_CONNECTING, CONN_OPEN, CONN_CLOSING, CONN_CLOSED };
 #define NET_INDEX_BITS 24
 /* On macOS, the udata of a file `net_watch` added, which no slot's index is. */
 #define NET_WATCHED ((void*)~(uintptr_t)0)
+#ifndef __APPLE__
+/* What epoll watches a connection for. */
+#define NET_CONN_EVENTS (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)
+#endif
 #define NET_RECV 16384 /* bytes read at a time */
 #define NET_TURN 262144 /* and from one connection before the others have their turn (CLX-693) */
 #define NET_POLL 16777216 /* and from all of them before a poll returns, give or take 64 turns */
@@ -1848,6 +1852,34 @@ static ssize_t sendfile_quiet(int out, int in, off_t* at, size_t n) {
 #endif
 }
 
+/* Asks the system again for what an edge-triggered socket is watched for: to have bytes to read,
+ * or room to write with `out`. The next wait reports what's there already. */
+static void again(net* n, net_slot* s, int out) {
+#ifdef __APPLE__
+    struct kevent e;
+    EV_SET(&e, s->fd, out ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void*)(uintptr_t)s->index);
+    kevent(n->ep, &e, 1, NULL, 0, NULL);
+#else
+    (void)out;
+    struct epoll_event e;
+    memset(&e, 0, sizeof e);
+    e.events = NET_CONN_EVENTS;
+    e.data.u32 = s->index;
+    epoll_ctl(n->ep, EPOLL_CTL_MOD, s->fd, &e);
+#endif
+}
+
+/* Whether a send that failed can go on later: once the socket has room again, or, as macOS says
+ * with ENOBUFS of a connection that's fine, once the system has memory for it. That's no change of
+ * the socket's own, so nothing would report it. */
+static int send_later(net* n, net_slot* s) {
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) return 0;
+    int memory = errno == ENOBUFS;
+    s->writable = 0;
+    if (memory) again(n, s, 1);
+    return 1;
+}
+
 static void flush(net* n, net_slot* s) {
     if (s->state == CONN_CONNECTING || s->state == CONN_CLOSED) return;
     for (;;) {
@@ -1855,11 +1887,9 @@ static void flush(net* n, net_slot* s) {
             ssize_t r = send(s->fd, s->out.p + s->out.at, buf_live(&s->out), MSG_NOSIGNAL);
             if (r > 0) {
                 s->out.at += (size_t)r;
-            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                s->writable = 0;
             } else if (r < 0 && errno == EINTR) {
                 continue;
-            } else {
+            } else if (r == 0 || !send_later(n, s)) {
                 lost(n, s);
                 return;
             }
@@ -1873,11 +1903,9 @@ static void flush(net* n, net_slot* s) {
             if (r > 0) {
                 s->file_at += (cx_u64)r;
                 s->file_left -= (cx_u64)r;
-            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                s->writable = 0;
             } else if (r < 0 && errno == EINTR) {
                 continue;
-            } else {
+            } else if (r == 0 || !send_later(n, s)) {
                 /* An error, or a file shorter than the range, which would leave the other end
                  * waiting for the rest. */
                 lost(n, s);
@@ -1896,10 +1924,6 @@ static void flush(net* n, net_slot* s) {
 /* What a socket is ready for, as `ready` takes it from epoll's or kqueue's events: bytes or the
  * end to read, room to write, or an error or hang-up. */
 enum { RD_IN = 1, RD_OUT = 2, RD_ERR = 4 };
-
-#ifndef __APPLE__
-#define NET_CONN_EVENTS (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)
-#endif
 
 /* Watches the socket, edge-triggered: a listener for connections, a connection for reads and
  * writes. */
@@ -1956,21 +1980,8 @@ static void opened(net* n, net_slot* s) {
 
 /* Leaves the rest of what a connection has sent for the next poll, once this one has taken
  * NET_TURN of it: a connection that sends as fast as it's read would never be done, and would fill
- * the memory before the program could say it's too much. Asking again for what an edge-triggered
- * socket is watched for reports what's there already. */
-static void read_later(net* n, net_slot* s) {
-#ifdef __APPLE__
-    struct kevent e;
-    EV_SET(&e, s->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void*)(uintptr_t)s->index);
-    kevent(n->ep, &e, 1, NULL, 0, NULL);
-#else
-    struct epoll_event e;
-    memset(&e, 0, sizeof e);
-    e.events = NET_CONN_EVENTS;
-    e.data.u32 = s->index;
-    epoll_ctl(n->ep, EPOLL_CTL_MOD, s->fd, &e);
-#endif
-}
+ * the memory before the program could say it's too much. */
+static void read_later(net* n, net_slot* s) { again(n, s, 0); }
 
 /* What arrived on a TLS connection, through TLS, while it's open. */
 static void tls_readable(net* n, net_slot* s) {
