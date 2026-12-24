@@ -3,7 +3,7 @@
 // what the program holds never depends on how fast a client is. All of it comes, in order, and the
 // end after it. However many send at once, a poll takes about 16 MiB of them all, and 64 more
 // turns at the most.
-import std.net.{Event, Net}
+import std.net.{Conn, Event, Net}
 import std.thread.{Task}
 import std.time.{Instant}
 
@@ -37,11 +37,28 @@ fn crowd() {
     let net = Net.new()!
     let port = net.listen("127.0.0.1", 0)!
     let clients = Net.new()!
-    let part = "x".repeat(600000).to_bytes()
-    for _ in 0..200 {
-        clients.write(clients.connect("127.0.0.1", port)!, part)
-    }
     var events = List<Event>()
+    // Each is accepted as it comes, as macOS lets no more than 128 wait for that.
+    var conns = List<Conn>()
+    var accepted = 0
+    for i in 0..3000 {
+        if i < 200 {
+            conns.push(clients.connect("127.0.0.1", port)!)
+        } else if accepted == 200 {
+            break
+        }
+        clients.poll(1, mut events)
+        net.poll(1, mut events)
+        for e in events {
+            if let Accepted(_) = e {
+                accepted += 1
+            }
+        }
+    }
+    let part = "x".repeat(600000).to_bytes()
+    for c in conns {
+        clients.write(c, part)
+    }
     for _ in 0..200 {
         clients.poll(1, mut events)
     }
