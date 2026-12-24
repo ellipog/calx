@@ -1,0 +1,128 @@
+// calx runs on no more threads than the process may use processors, or than --jobs or CALX_JOBS says
+// if that's fewer, and makes the same C on any number of them (CLX-372). It took every processor of
+// the machine for its own threads, whatever its affinity and CALX_JOBS were. The threads are counted
+// in /proc as calx runs, so on Linux only; tests/basics/lto_jobs.calx has the affinity on Windows.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{append_text, list, read, remove_dir_all, temp_dir, write_text}
+import std.process.{Command, Stdio}
+
+const MODULES: i32 = 24
+
+// A module of 40 functions with something to check and emit in each. They use its structs in the
+// opposite order to the one they're declared in, in types made by the functions. `padding` is a
+// comment in each function, as only the functions of a file over 256 KB are parsed on several threads.
+fn module_text(name: String, padding: usize) -> String {
+    let filler = "x".repeat(padding)
+    var s = String()
+    for i in 0..8 {
+        s.push_str("pub struct Kept{i} \{ n: i64, name: String \}\n\n")
+    }
+    s.push_str("fn paired<T>(value: own T, n: i64) -> (T, i64)? \{\n    return if n > 0 \{ some((value, n)) \} else \{ none \}\n\}\n\n")
+    for i in 0..40 {
+        let kept = "Kept{7 - i % 8}"
+        s.push_str("pub fn {name}_{i}(n: i64) -> usize \{\n    // {filler}\n    var kept = List<({kept}, i64)>()\n")
+        s.push_str("    for k in 0..n \{\n        if let pair = paired({kept} \{ n: k, name: String(\"{name}\") \}, k % {i + 2}) \{\n")
+        s.push_str("            kept.push(pair)\n        \}\n    \}\n    return kept.len()\n\}\n\n")
+    }
+    return s
+}
+
+// A program of many modules, four of them large.
+fn write_project(dir: String) {
+    var text = String()
+    var sums = String()
+    for m in 0..MODULES {
+        write_text("{dir}/part{m}.calx", module_text("part{m}", if m % 6 == 0 { 8000 } else { 10 }))!
+        text.push_str("import part{m}\n")
+        sums.push_str("    sum += part{m}.part{m}_{m}(20)\n")
+    }
+    write_text("{dir}/main.calx", "{text}\nfn main() \{\n    var sum = 0usize\n{sums}    println(\"\{sum\}\")\n\}\n")!
+}
+
+// The most threads `cmd` had at once, seen from outside as it ran.
+fn most_threads(cmd: own Command) -> usize {
+    let child = cmd.stdin(Stdio.Null).stdout(Stdio.Null).spawn()!
+    let tasks = "/proc/{child.id()}/task"
+    var most: usize = 0
+    loop {
+        if let status = child.try_wait() {
+            if not status.success() {
+                println("calx ended with {status}")
+            }
+            return most
+        }
+        // There's nothing to list once it has ended.
+        if let ok(ids) = list(tasks.copy()) {
+            most = most.max(ids.len())
+        }
+    }
+}
+
+// Says when `cmd`, a check of the project, had more threads than `limit`. Each has a cache of its
+// own, named `cache`, as a check that finds nothing changed since the last one does nothing.
+fn check(cmd: own Command, dir: String, cache: str, limit: usize) {
+    let most = most_threads(cmd.env("CALX_CACHE", "{dir}/{cache}"))
+    if most == 0 or most > limit {
+        println("{cache}: {most} threads, where {limit} is the most")
+    }
+}
+
+// The C that calx writes for the project, file by file, with `options`.
+fn emitted(calx: String, dir: String, out: String, options: List<String>) -> List<List<u8>> {
+    let o = Command.new(calx).args(["emit-c", "{dir}/main.calx", "-o", out.copy()]).args(options).env_remove("CALX_JOBS").output()!
+    if not o.status.success() {
+        println(o.error_text())
+    }
+    var files = List<List<u8>>()
+    for name in list(out.copy())! {
+        files.push(read("{out}/{name}")!)
+    }
+    return files
+}
+
+// What calx says of `args`, which it doesn't take.
+fn refused(calx: String, args: List<String>) -> String {
+    let o = Command.new(calx).args(args).output()!
+    return "[{o.status}] {o.error_text().trim_end()}"
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    write_project(dir.copy())
+
+    let all = emitted(calx.copy(), dir.copy(), "{dir}/all", List())
+    let one = emitted(calx.copy(), dir.copy(), "{dir}/one", ["--jobs", "1"])
+    let two = emitted(calx.copy(), dir.copy(), "{dir}/two", ["--jobs=2"])
+    println("{all.len() > 24}, the same with 1: {one == all}, with 2: {two == all}")    // out: true, the same with 1: true, with 2: true
+
+    // With one processor calx's own thread does the work. With two it waits for two that do, and the
+    // last two can still be ending as the next ones start.
+    if os() == "linux" {
+        let cmd = Command.new(calx.copy()).args(["check", "{dir}/main.calx"]).env_remove("CALX_JOBS")
+        check(cmd.copy().env("CALX_JOBS", "1"), dir.copy(), "calx-jobs-1", 1)
+        check(cmd.copy().env("CALX_JOBS", "2"), dir.copy(), "calx-jobs-2", 5)
+        check(cmd.copy().args(["--jobs", "1"]), dir.copy(), "jobs-1", 1)
+        check(cmd.copy().arg("--jobs=2").env("CALX_JOBS", "1000"), dir.copy(), "jobs-2", 5)
+        check(cmd.copy().affinity([0]), dir.copy(), "affinity", 1)
+        check(cmd.copy().affinity([0]).env("CALX_JOBS", "8"), dir.copy(), "affinity-and-calx-jobs-8", 1)
+        // A check that has the last one to go by.
+        for m in [0, 6, 7] {
+            append_text("{dir}/part{m}.calx", "pub fn more() -> i32 \{\n    return {m}\n\}\n")!
+        }
+        check(cmd.copy().env("CALX_JOBS", "1"), dir.copy(), "calx-jobs-1", 1)
+        check(cmd.copy().env("CALX_JOBS", "2"), dir.copy(), "calx-jobs-2", 5)
+    }
+
+    for n in ["0", "two", "-1", ""] {
+        println(refused(calx.copy(), ["check", "--jobs", String(n), "{dir}/main.calx"]))
+    }
+    // out: [exited with status 2] calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`
+    // out: [exited with status 2] calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`
+    // out: [exited with status 2] calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`
+    // out: [exited with status 2] calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`
+    println(refused(calx.copy(), ["check", "{dir}/main.calx", "--jobs"]))
+    // out: [exited with status 2] calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`
+    remove_dir_all(dir)!
+}

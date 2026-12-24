@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "jobs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2052,20 +2053,22 @@ Module* parse_file_skip_bodies(ParseContext ctx, std::uint32_t file_id, BodySkip
     return p.module();
 }
 
-void parse_deferred_bodies(ParseContext ctx, std::uint32_t file_id, const std::vector<SkippedBody>& bodies) {
-    if (bodies.empty()) return;
-    const SourceFile& f = ctx.sources.file(file_id);
-    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    if (hw <= 1 || bodies.size() < 32) {
-        for (const SkippedBody& b : bodies) {
-            std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, ctx.arena, ctx.diags);
-            Parser p(ctx, file_id, std::move(toks));
-            b.fn->body = p.lone_block();
+void parse_deferred_bodies(const std::vector<DeferredFile>& files) {
+    std::vector<std::pair<const DeferredFile*, const SkippedBody*>> bodies;
+    for (const DeferredFile& file : files) {
+        for (const SkippedBody& b : file.bodies) bodies.emplace_back(&file, &b);
+    }
+    unsigned nt = bodies.size() >= 32 ? std::min(job_count(), static_cast<unsigned>(bodies.size() / 8)) : 1;
+    if (nt <= 1) {
+        for (auto [file, b] : bodies) {
+            const ParseContext& ctx = file->ctx;
+            std::vector<Token> toks = lex(ctx.sources.file(file->file_id), file->file_id, b->begin, b->end, ctx.names, ctx.arena, ctx.diags);
+            Parser p(ctx, file->file_id, std::move(toks));
+            b->fn->body = p.lone_block();
         }
         return;
     }
-    unsigned nt = std::min(hw, static_cast<unsigned>(bodies.size() / 8));
-    if (nt < 1) nt = 1;
+    const ParseContext& ctx = files[0].ctx;
     struct Worker {
         Arena arena;
         std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
@@ -2079,17 +2082,17 @@ void parse_deferred_bodies(ParseContext ctx, std::uint32_t file_id, const std::v
         threads.emplace_back([&, w] {
             Worker& wk = workers[w];
             Diagnostics d(ctx.sources);
-            ParseContext wctx{ctx.sources, ctx.names, wk.arena, d, nullptr};
+            ParseContext wctx{ctx.sources, ctx.names, wk.arena, d, nullptr, ctx.wasm32};
             constexpr std::size_t kChunk = 8;
             for (;;) {
                 std::size_t lo = next.fetch_add(kChunk, std::memory_order_relaxed);
                 if (lo >= bodies.size()) break;
                 std::size_t hi = std::min(lo + kChunk, bodies.size());
                 for (std::size_t i = lo; i < hi; i++) {
-                    const SkippedBody& b = bodies[i];
-                    std::vector<Token> toks = lex(f, file_id, b.begin, b.end, ctx.names, wk.arena, d);
-                    Parser p(wctx, file_id, std::move(toks));
-                    b.fn->body = p.lone_block();
+                    auto [file, b] = bodies[i];
+                    std::vector<Token> toks = lex(ctx.sources.file(file->file_id), file->file_id, b->begin, b->end, ctx.names, wk.arena, d);
+                    Parser p(wctx, file->file_id, std::move(toks));
+                    b->fn->body = p.lone_block();
                     if (!d.all().empty()) {
                         wk.diags.emplace_back(i, std::make_unique<Diagnostics>(std::move(d)));
                         std::destroy_at(&d);
@@ -2107,15 +2110,16 @@ void parse_deferred_bodies(ParseContext ctx, std::uint32_t file_id, const std::v
         for (auto& p : wk.diags) all_d.push_back(std::move(p));
     }
     std::sort(all_d.begin(), all_d.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (auto& p : all_d) ctx.diags.adopt(std::move(*p.second));
+    for (auto& p : all_d) bodies[p.first].first->ctx.diags.adopt(std::move(*p.second));
 }
 
-Module* parse_file(ParseContext ctx, std::uint32_t file_id) {
+Module* parse_file(ParseContext ctx, std::uint32_t file_id, std::vector<SkippedBody>* later) {
     const SourceFile& f = ctx.sources.file(file_id);
-    if (!ctx.binary_ops && f.text.size() > 256 * 1024 && std::thread::hardware_concurrency() > 1) {
+    if (!ctx.binary_ops && f.text.size() > 256 * 1024) {
         std::vector<SkippedBody> skipped;
         Module* m = parse_file_skip_bodies(ctx, file_id, BodySkip::all, skipped);
-        parse_deferred_bodies(ctx, file_id, skipped);
+        if (later) *later = std::move(skipped);
+        else parse_deferred_bodies({{ctx, file_id, std::move(skipped)}});
         return m;
     }
     std::vector<Token> toks = lex(f, file_id, 0, static_cast<std::uint32_t>(f.text.size()), ctx.names, ctx.arena, ctx.diags);

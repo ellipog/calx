@@ -30,6 +30,7 @@ add_executable(calx
     src/clib.cpp
     src/record.cpp
     src/incr.cpp
+    src/jobs.cpp
     src/update.cpp
     src/manage.cpp
     src/format.cpp

@@ -1,4 +1,5 @@
 #include "toolchain.h"
+#include "jobs.h"
 #include "record.h"
 #include "target.h"
 #include "term.h"
@@ -54,18 +55,11 @@ std::string env(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
-// The environment variable `name` when it's a number from 1 up, and otherwise 0.
-std::size_t jobs_in(const char* name) {
-    std::string v = env(name);
-    bool number = !v.empty() && v.size() <= 6 && v.find_first_not_of("0123456789") == std::string::npos;
-    return number ? std::stoul(v) : 0;
-}
-
 // How many ThinLTO jobs a release link runs: `CALX_LTO_JOBS`, or else `CALX_JOBS`, and otherwise
-// `all`, one for each logical processor (CLX-496).
+// `all`, one for each logical processor lld may use (CLX-496).
 std::string lto_jobs() {
     std::size_t n = jobs_in("CALX_LTO_JOBS");
-    if (n == 0) n = jobs_in("CALX_JOBS");
+    if (n == 0 && jobs_in("CALX_JOBS") > 0) n = job_count();
     return n > 0 ? std::to_string(n) : "all";
 }
 
@@ -1038,6 +1032,8 @@ public:
     static constexpr int kUnlocked = -2;
 
     Slots() {
+        // The machine's processors, not only those this process may use, as every build has the
+        // same slots.
         unsigned n = std::max(1u, std::thread::hardware_concurrency());
 #ifdef _WIN32
         n = std::min<unsigned>(n, MAXIMUM_WAIT_OBJECTS);  // what WaitForMultipleObjects waits for
@@ -1168,9 +1164,9 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
 #endif
     };
     Slots slots;
-    // `CALX_JOBS` runs fewer at once, for a machine whose memory or processors are wanted elsewhere.
-    std::size_t most = slots.size();
-    if (std::size_t n = jobs_in("CALX_JOBS")) most = std::min<std::size_t>(most, n);
+    // `CALX_JOBS` runs fewer at once, for a machine whose memory or processors are wanted elsewhere,
+    // and so does an affinity.
+    std::size_t most = std::min<std::size_t>(slots.size(), job_count());
     std::vector<Running> running;
     int result = 0;
     std::size_t next = 0;
@@ -2774,7 +2770,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         base_content_hashes[i] = hash_hex({s});
         base_rt_masks[i] = scan_rt_mask(s);
     };
-    unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), job_count()) : 1;
     if (nthreads <= 1) {
         for (std::size_t i = 0; i < base_n; i++) scan_one(i);
     } else {
@@ -3323,6 +3319,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         link_flags.push_back("--thinlto-jobs=" + jobs);
 #endif
     }
+    // lld's own threads, for the rest of the link. It has up to 16, and no more than its affinity
+    // has room for. They aren't in the key either.
+    if (jobs_in("CALX_JOBS") > 0 && (wasm || (tc.lld && !staticlib))) {
+        if (!wasm) link_flags.push_back("-Xlinker");
+        bool link_exe = kHost.os == Os::windows && !tc.mingw && !wasm;
+        link_flags.push_back((link_exe ? "/threads:" : "--threads=") + std::to_string(job_count()));
+    }
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     bool cache_hit = file_exists(r.exe);
@@ -3515,7 +3518,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         std::atomic<bool> write_failed{false};
         std::string failed_path;
-        unsigned wthreads = missing.size() >= 16 ? std::min<unsigned>(static_cast<unsigned>(missing.size()), std::min(8u, std::max(1u, std::thread::hardware_concurrency()))) : 1;
+        unsigned wthreads = missing.size() >= 16 ? std::min<unsigned>(static_cast<unsigned>(missing.size()), std::min(8u, job_count())) : 1;
         if (wthreads <= 1) {
             for (std::size_t k = 0; k < missing.size(); k++) {
                 if (!write_file_direct(c_paths[k], c_sources[missing[k]])) {

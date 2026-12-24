@@ -19,6 +19,7 @@
 #include <unordered_set>
 
 #include "incr.h"
+#include "jobs.h"
 
 namespace calx {
 
@@ -336,7 +337,7 @@ public:
         }
         std::size_t n_fns = to_emit.size();
         fns_.reserve(n_fns);
-        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
+        unsigned max_threads = job_count();
         unsigned fn_threads = n_fns >= 64 ? std::min<unsigned>(static_cast<unsigned>(n_fns / 16), max_threads) : 1;
         if (fn_threads <= 1) {
             for (Item* f : to_emit) fns_.emplace(f, emit_fn(f));
