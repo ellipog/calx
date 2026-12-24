@@ -6344,6 +6344,9 @@ $dropall    m->len = 0;
             const Expr* x = e->ordered_args[i];
             const Local* l = f->params[i].local;
             if (l->is_view ? !outlives_turn(x) : !(same_param(x, l) || !holds_address(l->type))) return nullptr;
+            if (!l->is_view || !is_copy(x->type)) continue;
+            // `sequence` passes a copy of one that another argument changes, and that's this turn's.
+            for (Expr* y : e->ordered_args) if (y != x && disturbs(y, x)) return nullptr;
         }
         // Unsafe code can keep the address of a local the call then reads.
         return has_unsafe(f->body) ? nullptr : e;
@@ -7995,10 +7998,15 @@ $dropall    m->len = 0;
         }
         if (!s->compound) {
             // Java evaluates the place's parts, then the value, then stores.
-            if (effects(s->value) && place_has_effects(target)) {
+            bool finds = place_has_effects(target);
+            if (finds && (effects(s->value) || in_turn({{target, t, Pass::mut_address}, {s->value, t}}, 0)[0])) {
                 std::string p = tmp(), v = tmp();
                 line("{ " + ctype(t) + "* " + p + " = &" + place(target) + "; " + ctype(t) + " " + v + " = " +
                      value(s->value, t) + "; *" + p + " = " + v + "; }");
+            } else if (!finds && through_memory(target) && effects(s->value)) {
+                // A box's value: the new value can give the box other memory.
+                std::string v = tmp();
+                line("{ " + ctype(t) + " " + v + " = " + value(s->value, t) + "; " + place(target) + " = " + v + "; }");
             } else {
                 line(place(target) + " = " + value(s->value, t) + ";");
             }
@@ -8045,8 +8053,7 @@ $dropall    m->len = 0;
                 return false;
             case ExprKind::call:
                 if (e->call == CallKind::convert || e->call == CallKind::try_from) return effects(e->args[0].value);
-                if (e->call == CallKind::construct) return false;
-                if (e->call == CallKind::some || e->call == CallKind::variant) {
+                if (e->call == CallKind::some || e->call == CallKind::variant || e->call == CallKind::construct) {
                     for (const Arg& a : e->args) if (effects(a.value)) return true;
                     return false;
                 }
@@ -8145,6 +8152,15 @@ $dropall    m->len = 0;
         return false;
     }
 
+    // Whether the place is in memory another value holds, so finding it reads that value.
+    static bool through_memory(const Expr* e) {
+        for (; e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap; e = e->lhs) {
+            if (e->kind == ExprKind::index && e->rhs->has_bits && e->lhs->type->kind == TypeKind::array) continue;
+            if (e->kind != ExprKind::field) return true;
+        }
+        return false;
+    }
+
     // `text`: a `str` or a `String` that's only looked at, as a `cx_str`, so a part of a `String`
     // isn't copied.
     enum class Pass { value, address, mut_address, text };
@@ -8153,6 +8169,7 @@ $dropall    m->len = 0;
         Expr* e;
         Type* want;
         Pass pass = Pass::value;
+        bool copied = false;  // `address` or `text`: of a copy, as an operand after it changes the place
     };
 
     // `s.to_bytes()` of text in a variable, or in a field of one, found with no effects.
@@ -8181,31 +8198,248 @@ $dropall    m->len = 0;
         return true;
     }
 
+    // --- what an operand reads, changes and takes (CLX-572) ----------------------------------------
+
+    // What working out an expression does with a place: reads it, changes it, moves its value out and
+    // leaves it empty, or moves it out and leaves it as it was, where nothing uses it again. `make` is
+    // no place's: a value that owns memory is made.
+    enum class Touch { read, change, clear, take, make };
+
+    // Whether `e`, which `effects` says nothing about, makes a value that owns memory.
+    static bool makes(const Expr* e) {
+        if (e->parts->to_dyn || e->own_view) return true;
+        switch (e->kind) {
+            case ExprKind::string_lit: return !e->parts->interpolations.empty();
+            case ExprKind::array_lit: return e->type->kind != TypeKind::array && !e->parts->elems.empty();
+            case ExprKind::call:
+                // `String("text")` is a view of the literal.
+                if (e->call == CallKind::convert) return e->type->kind == TypeKind::string && !is_constant(e->args[0].value);
+                return e->call == CallKind::construct && (!e->args.empty() || e->type->kind == TypeKind::receiver || e->type->kind == TypeKind::arena);
+            default: return false;
+        }
+    }
+
+    // Calls `f(root, place, touch)` for each place of a local that working out `e` touches. A place
+    // is null when it's the whole local, which a closure captures. With `address`, `e` is a place
+    // whose address is taken, so only the indexes in it are read.
+    template <class F>
+    static void touches(Expr* e, const F& f, bool address = false) {
+        if (!address && makes(e)) f(static_cast<const Local*>(nullptr), static_cast<const Expr*>(nullptr), Touch::make);
+        if (e->has_bits) return;
+        if (is_place(e)) {
+            const Expr* root = e;
+            while (root->kind != ExprKind::name && root->kind != ExprKind::self) root = root->lhs;
+            if (!address) f(root->local, e, Touch::read);
+            for (Expr* x = e;; x = x->lhs) {
+                if (x->changes && !address) f(root->local, x, Touch::change);
+                if (x->moves) f(root->local, x, x->kind == ExprKind::field || root->local->clear_on_move ? Touch::clear : Touch::take);
+                if (x == root) return;
+                if (x->kind == ExprKind::index) touches(x->rhs, f);
+            }
+        }
+        auto expr = [&](Expr* x) { touches(x, f); };
+        auto block = [&](Block* b) { touches(b, f); };
+        if (e->kind == ExprKind::closure && e->item) {
+            for (const Local* l : e->item->captures) f(l, nullptr, Touch::read);
+            for (const Local* l : e->item->changes) f(l, nullptr, Touch::change);
+        } else if (e->kind == ExprKind::call) {
+            // A method's callee is a field of its receiver.
+            if (e->callee) expr(e->call != CallKind::value && e->callee->kind == ExprKind::field ? e->callee->lhs : e->callee);
+            for (const Arg& a : e->args) expr(a.value);
+        } else {
+            each_child(e, expr, block);
+        }
+    }
+
+    template <class F>
+    static void touches(Block* b, const F& f) {
+        for (Stmt* s : b->stmts) if (s->iter_next) touches(s->iter_next, f);
+        each_child(b, [&](Expr* x) { touches(x, f); }, [&](Block* x) { touches(x, f); });
+    }
+
+    // Whether two places of one local are the same, or one is part of the other, as far as the fields
+    // on the way to them tell. An element is all of its list.
+    static bool overlap(const Expr* a, const Expr* b) {
+        auto fields = [](const Expr* e) {
+            std::vector<std::uint32_t> v;
+            for (; e && e->kind != ExprKind::name && e->kind != ExprKind::self; e = e->lhs) {
+                if (e->kind == ExprKind::field) v.push_back(e->field_index);
+                else v.clear();
+            }
+            return v;
+        };
+        std::vector<std::uint32_t> x = fields(a), y = fields(b);
+        return std::equal(x.rbegin(), x.rbegin() + static_cast<std::ptrdiff_t>(std::min(x.size(), y.size())), y.rbegin());
+    }
+
+    // Whether operand `o` is a place that's passed where it is.
+    static bool in_place(const Operand& o) {
+        return (o.pass == Pass::address || o.pass == Pass::mut_address) && is_place(o.e) && !o.e->temp && !o.e->str_view;
+    }
+
+    template <class F>
+    static void touches(const Operand& o, const F& f) {
+        // A closure takes the addresses of what it captures, which only a call of it reads.
+        if (o.e->kind != ExprKind::closure) touches(o.e, f, in_place(o) && !o.copied);
+    }
+
+    // Whether working out `e` changes or clears what's at `at`, or a part of it, or moves away the
+    // memory it's in, which what it's given to can free.
+    static bool disturbs(Expr* e, const Expr* at) {
+        const Local* root = place_root_local(at);
+        if (root->addressed && effects(e)) return true;
+        bool in_memory = at->type->kind == TypeKind::string || through_memory(at), v = false;
+        touches(e, [&](const Local* l, const Expr* x, Touch t) {
+            v = v || (l == root && (t == Touch::change || t == Touch::clear || (t == Touch::take && in_memory)) && overlap(at, x));
+        });
+        return v;
+    }
+
+    // Whether operand `i` is passed as a copy, the value it has when its turn comes, as one after it
+    // changes or clears it: a `Copy` value that would be passed where it is, or one that's only looked
+    // at, as a side of `==` is, of whose memory a view would be taken before that.
+    static bool changed_later(const std::vector<Operand>& ops, std::size_t i) {
+        const Expr* at = ops[i].e;
+        if (ops[i].pass == Pass::text) {
+            at = text_of(at);
+            if (at->type->kind != TypeKind::string || !is_place(at) || at->temp) return false;
+        } else if (ops[i].pass == Pass::value) {
+            if (is_copy(at->type) || at->temp || owned(at)) return false;
+        } else if (ops[i].pass != Pass::address || !is_copy(at->type) || !in_place(ops[i])) {
+            return false;
+        }
+        for (std::size_t j = i + 1; j < ops.size(); j++) {
+            if (ops[j].e->kind != ExprKind::closure && disturbs(ops[j].e, at)) return true;
+        }
+        return false;
+    }
+
+    // The text that `e` is a part of, as `s` for `s[a..b].trim()`, or `e` itself.
+    static const Expr* text_of(const Expr* e) {
+        while (is_part(e)) e = e->kind == ExprKind::slice ? e->lhs : e->callee->lhs;
+        return e;
+    }
+
+    // Whether a copy of a `t` can be made: not of what stands for something of the system's, or holds
+    // it, as `.copy()` has it.
+    static bool can_copy(const Type* type) {
+        std::vector<const Type*> types{type};
+        for (std::size_t i = 0; i < types.size(); i++) {
+            const Type* t = types[i];
+            if (t->kind == TypeKind::receiver || t->kind == TypeKind::thread || t->kind == TypeKind::library) return false;
+            if (t->kind == TypeKind::struct_ && t->item->is_handle) return false;
+            if (t->shared) continue;
+            for (const Type* x : held(t)) {
+                if (std::find(types.begin(), types.end(), x) == types.end()) types.push_back(x);
+            }
+        }
+        return true;
+    }
+
+    // A copy of what operand `o` looks at, which is kept until the statement ends.
+    std::string kept_copy(const Operand& o, std::string& decls) {
+        bool text = o.pass == Pass::text;
+        const Type* type = text ? text_of(o.e)->type : o.e->type;
+        std::string t = tmp(), v = text ? "cx_string_from(" + text_view(o.e) + ")" : copy_fn(type) + "(&" + place(o.e) + ")";
+        frames_.back().temps.emplace_back(t, type);
+        decls += t + " = " + v + "; ";
+        return text ? "cx_sv(" + t + ")" : t;
+    }
+
+    // Before the place `e` is found, when `x` is worked out after its indexes and before it's used:
+    // the indexes go into variables `decls` declares, which stand for them until `keys` are taken out
+    // of `held_indexes_`, unless none of them has an effect or depends on `x`. `x` can give a list or
+    // a map on the way other memory, so the place is found after it.
+    void hold_indexes(Expr* e, Expr* x, std::string& decls, std::vector<const Expr*>& keys) {
+        bool needed = false;
+        std::vector<Expr*> found;
+        for (; e->kind != ExprKind::name && e->kind != ExprKind::self; e = e->lhs) {
+            if (e->kind != ExprKind::index || e->box_value || e->rhs->has_bits || is_constant(e->rhs)) continue;
+            found.push_back(e);
+            needed = needed || effects(e->rhs);
+            touches(e->rhs, [&](const Local* l, const Expr* y, Touch) {
+                if (!needed && l && y) needed = disturbs(x, y);
+            });
+        }
+        for (std::size_t i = needed ? found.size() : 0; i-- > 0;) {
+            const Type* at = found[i]->lhs->type;
+            Expr* k = found[i]->rhs;
+            bool text = is_table(at) && str_key(at);
+            std::vector<Operand> ops{{k, k->type, text ? Pass::text : Pass::value}, {x, x->type}};
+            for (std::size_t j = 0; j < i; j++) ops.push_back({found[j]->rhs, found[j]->rhs->type});
+            std::string t;
+            if (changed_later(ops, 0) && can_copy(k->type)) {
+                t = kept_copy(ops[0], decls);
+            } else {
+                t = tmp();
+                std::string v = text ? text_view(k) : value(k, k->type);
+                decls += (text ? "cx_str" : ctype(k->type)) + " " + t + " = " + v + "; ";
+            }
+            held_indexes_[k] = t;
+            keys.push_back(k);
+        }
+    }
+
+    // The operands from `last` on, the last one with an effect, that must be worked out before the
+    // ones after them, which only read, or move a value out. C leaves the order open, and clang
+    // takes a call's arguments from the right when it compiles for MSVC.
+    static std::vector<char> in_turn(const std::vector<Operand>& ops, int last) {
+        std::vector<char> v(ops.size());
+        std::size_t from = last < 0 ? 0 : static_cast<std::size_t>(last);
+        for (std::size_t j = from + 1; j < ops.size(); j++) {
+            touches(ops[j], [&](const Local* l, const Expr* x, Touch t) {
+                bool clears = t == Touch::clear;
+                // What was moved out or made is lost when an operand before it leaves the statement.
+                if (last >= 0 && !v[from] && (clears || t == Touch::make) && may_exit(ops[from].e)) v[from] = 1;
+                if (!l || (!clears && last < 0)) return;
+                for (std::size_t i = from; i < (clears ? j : from + 1); i++) {
+                    if (l->addressed && last >= 0 && i == from) v[i] = 1;
+                    if (v[i]) continue;
+                    touches(ops[i], [&](const Local* m, const Expr* y, Touch u) {
+                        if (m == l && (clears || u == Touch::change) && overlap(x, y)) v[i] = 1;
+                    });
+                }
+            });
+        }
+        return v;
+    }
+
+    // Whether an operand's value is its own, to be dropped if nothing takes it: it isn't a place that's
+    // only looked at, or a value the statement keeps. A `dyn` made of one is, in memory of its own.
+    static bool owned(const Expr* e) {
+        if (e->parts->to_dyn) return true;
+        if (e->temp) return false;
+        if (!is_place(e)) return true;
+        while (e->kind == ExprKind::unwrap && !e->moves) e = e->lhs;
+        return e->moves;
+    }
+
     // Emits operands in Java's order: when a later operand has an effect, every earlier one that
-    // isn't a constant is evaluated into a temporary first. Returns the C for each, and the
-    // declarations that must come first in `decls`.
-    std::vector<std::string> sequence(const std::vector<Operand>& ops, std::string& decls, bool hold_all = false) {
+    // isn't a constant is evaluated into a temporary first, and so is one that a later one with no
+    // effect of its own depends on. Returns the C for each, and the declarations that must come
+    // first in `decls`. With `held`, no effect is left in the C for them.
+    std::vector<std::string> sequence(std::vector<Operand> ops, std::string& decls, bool held = false) {
         int last = -1;
         for (int i = 0; i < static_cast<int>(ops.size()); i++) {
-            const Operand& o = ops[i];
+            Operand& o = ops[i];
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
             bool temp_view =
                 is_addr && (!is_place(o.e) || o.e->str_view) && !o.e->temp && !const_array(o.e);
             if (effects(o.e) || temp_view) last = i;
+            o.copied = changed_later(ops, static_cast<std::size_t>(i));
         }
-        if (hold_all) last = static_cast<int>(ops.size());
+        std::vector<char> turn = in_turn(ops, last);
         std::vector<std::string> out;
         // An owned operand waits in a statement temporary when a later one can leave early (see
         // below). Then the last operand with an effect is worked out in order too, so the C
         // arguments have no effects left but the moves out of those temporaries, and C's
         // unspecified argument order can't run a move before the operand that leaves.
-        bool held = false;
         for (int i = 0; i < static_cast<int>(ops.size()); i++) {
             const Operand& o = ops[i];
-            bool in_order = i < last || (i == last && held);
+            bool in_order = i < last || (i == last && held) || turn[static_cast<std::size_t>(i)];
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
             if (is_addr && o.e->parts->to_dyn) {
-                out.push_back(dyn_view(o.e, in_order, decls));
+                out.push_back(dyn_view(o.e, in_order, o.copied, decls));
                 continue;
             }
             if (views_bytes(ops, static_cast<std::size_t>(i))) {
@@ -8221,12 +8455,12 @@ $dropall    m->len = 0;
                 // loop it does need it, for the hint that lets clang read the view once before the
                 // loop when the function it's passed to is inlined.
                 if (loop_depth_ == 0 && (o.e->kind == ExprKind::name || o.e->kind == ExprKind::self) && o.e->ref == Ref::local &&
-                    !o.e->temp && !o.e->str_view && is_pointer(o.e->local)) {
+                    !o.e->temp && !o.e->str_view && !o.copied && is_pointer(o.e->local)) {
                     out.push_back("&(*" + local_name(o.e->local) + ")");
                     continue;
                 }
                 // A `str` for a `String` is a new `String` viewing its bytes, kept in a temporary.
-                if ((is_place(o.e) || o.e->temp) && !o.e->str_view) {
+                if ((is_place(o.e) || o.e->temp) && !o.e->str_view && !o.copied) {
                     // A temporary is a place that lasts until the statement ends.
                     std::string a = "&" + (is_mut ? mut_place(o.e) : place(o.e));
                     if (in_order && (o.e->temp || place_has_effects(o.e))) {
@@ -8246,13 +8480,21 @@ $dropall    m->len = 0;
                 continue;
             }
             bool text = o.pass == Pass::text;
+            if (o.copied) {
+                // The memory it would view can be gone when it's read. One that can't be copied is
+                // read after them all, as a function reads what it's passed a view of.
+                bool copy = text || can_copy(o.e->type);
+                held = held || !copy;
+                out.push_back(copy ? kept_copy(o, decls) : place(o.e));
+                continue;
+            }
             std::string v = text ? text_view(o.e) : value(o.e, o.want);
             if (in_order && !is_constant(o.e)) {
                 std::string t = tmp();
                 if (text) {
                     decls += "cx_str " + t + " = " + v + "; ";
                     v = t;
-                } else if (i < last && !is_copy(o.want) && exits_after(ops, i)) {
+                } else if (i < last && !is_copy(o.want) && owned(o.e) && exits_after(ops, i)) {
                     // A later operand can leave the statement, and this value must be dropped
                     // then: it waits in one of the statement's temporaries, zeroed as it moves on.
                     held = true;
@@ -8395,6 +8637,9 @@ $dropall    m->len = 0;
     // An expression, with what the ownership pass decided about it: a new value kept for the
     // statement, a move that zeroes what it leaves, or a field moved out of a new value.
     std::string expr(Expr* e) {
+        if (!held_indexes_.empty()) {
+            if (auto it = held_indexes_.find(e); it != held_indexes_.end()) return it->second;
+        }
         if (e->parts->to_dyn) return dyn_box(e);
         return expr_plain(e);
     }
@@ -8442,10 +8687,10 @@ $dropall    m->len = 0;
 
     // `e`, passed as a `dyn` that's only looked at: the address of a `dyn` of where it is, or of a
     // temporary it's kept in for the statement, so nothing is moved or allocated.
-    std::string dyn_view(Expr* e, bool in_order, std::string& decls) {
+    std::string dyn_view(Expr* e, bool in_order, bool copied, std::string& decls) {
         const DynTable& d = dyn_table(e);
         std::string c = ctype(e->type), a;
-        if (is_place(e) || e->temp) {
+        if ((is_place(e) || e->temp) && !copied) {
             a = "&" + place(e);
             if (in_order && (e->temp || place_has_effects(e))) {
                 std::string t = tmp();
@@ -8759,7 +9004,7 @@ $dropall    m->len = 0;
         return value && value->kind == ExprKind::name ? value->local : nullptr;
     }
 
-    const Local* place_root_local(const Expr* e) const {
+    static const Local* place_root_local(const Expr* e) {
         while (e) {
             if (e->kind == ExprKind::name || e->kind == ExprKind::self)
                 return e->ref == Ref::local ? e->local : nullptr;
@@ -8858,9 +9103,15 @@ $dropall    m->len = 0;
         if (at->kind == TypeKind::deque) {
             // The deque is found first, then the index, which counts from its first element round
             // its ring (D110).
-            std::string b = tmp(), i = tmp();
-            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; cx_usize " + i + " = " + b + "->head + cx_index(" +
-                   value(e->rhs, e->rhs->type) + ", " + b + "->len, " + location(e->rhs->span) + "); &" + b + "->ptr[" + i + " >= " + b +
+            std::string b = tmp(), i = tmp(), k = value(e->rhs, e->rhs->type), first;
+            if (effects(e->rhs)) {
+                // The index can move the first element, so that's read after.
+                std::string t = tmp();
+                first = "cx_usize " + t + " = " + k + "; ";
+                k = t;
+            }
+            return "(*({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; " + first + "cx_usize " + i + " = " + b +
+                   "->head + cx_index(" + k + ", " + b + "->len, " + location(e->rhs->span) + "); &" + b + "->ptr[" + i + " >= " + b +
                    "->cap ? " + i + " - " + b + "->cap : " + i + "]; }))";
         }
         if (e->box_value) {
@@ -8886,7 +9137,15 @@ $dropall    m->len = 0;
         std::string decls;
         if (is_place(e->lhs)) {
             base = place(e->lhs);
-        } else if (effects(e->lhs) && effects(e->rhs)) {
+            if (effects(e->rhs) && through_memory(e->lhs)) {
+                // The array is found first, then the index.
+                std::string c = ctype(at), b = tmp(), i = tmp();
+                bool simd = at->kind == TypeKind::simd;
+                return std::string(simd ? "({ " : "(*({ ") + c + "* " + b + " = (" + c + "*)&" + base + "; cx_usize " + i + " = " +
+                       value(e->rhs, e->rhs->type) + "; " + (simd ? "(*" + b + ")[" : "&" + b + "->v[") + "cx_index(" + i + ", " +
+                       std::to_string(at->length) + "u, " + location(e->rhs->span) + ")]; })" + (simd ? "" : ")");
+            }
+        } else if (effects(e->rhs) ? !const_array(e->lhs) : effects(e->lhs) && in_turn({{e->lhs, at}, {e->rhs, e->rhs->type}}, 0)[0]) {
             std::string t = tmp();
             decls = ctype(at) + " " + t + " = " + expr(e->lhs) + "; ";
             base = t;
@@ -9458,18 +9717,8 @@ $dropall    m->len = 0;
                 }
             }
         }
-        std::vector<std::size_t> layout = field_layout(t);
-        std::vector<std::size_t> rank(s->fields.size());
-        for (std::size_t k = 0; k < layout.size(); k++) rank[layout[k]] = k;
-        bool c_order = true;
-        for (std::size_t i = 1; i < index.size(); i++) {
-            if (rank[index[i - 1]] >= rank[index[i]]) {
-                c_order = false;
-                break;
-            }
-        }
         std::string decls;
-        std::vector<std::string> v = sequence(ops, decls, !c_order);
+        std::vector<std::string> v = sequence(ops, decls);
         std::vector<std::string> by_field(s->fields.size());
         for (std::size_t i = 0; i < v.size(); i++) by_field[index[i]] = v[i];
         std::string out = "((" + ctype(t) + "){";
@@ -10015,10 +10264,19 @@ $dropall    m->len = 0;
             return s + "(" + o + "){ (" + c + ")" + q + ", (" + c + ")" + r + " }; })";
         }
         if (e->prim == PrimMethod::parse_radix) {
-            // The base is checked first, as Java's `parseInt` checks it before the text.
-            std::string text = text_view(a), b = tmp();
-            std::string s = "({ cx_u32 " + b + " = " + value(e->args[1].value, e->args[1].value->type) + "; if (__builtin_expect(" + b +
-                            " - 2 > 34, 0)) cx_panic_radix(" + b + ", " + location(e->span) + "); ";
+            // The text, then the base, which is checked before the text is read, as Java's
+            // `parseInt` does.
+            Expr* base = e->args[1].value;
+            std::string decls, b = tmp();
+            std::vector<std::string> ops = sequence({{a, a->type, Pass::text}, {base, base->type}}, decls);
+            std::string text = ops[0], s = "({ " + decls;
+            if (effects(a) && !effects(base) && !base->has_bits) {
+                std::string x = tmp();
+                s += "cx_str " + x + " = " + text + "; ";
+                text = x;
+            }
+            s += "cx_u32 " + b + " = " + ops[1] + "; if (__builtin_expect(" + b + " - 2 > 34, 0)) cx_panic_radix(" + b + ", " +
+                 location(e->span) + "); ";
             if (t->is_signed) {
                 std::string lo = t->bits == 64 ? "(-9223372036854775807LL - 1)" : "(-" + std::to_string(1ull << (t->bits - 1)) + "LL)";
                 std::string hi = std::to_string((1ull << (t->bits - 1)) - 1) + "LL";
@@ -10423,7 +10681,7 @@ $dropall    m->len = 0;
             // all worked out before there's a block, and those before it wait where they're dropped.
             std::vector<Operand> ops;
             for (Expr* x : e->parts->elems) ops.push_back({x, t->elem});
-            v = sequence(ops, first);
+            v = sequence(ops, first, true);
         }
         std::string s = "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
         for (std::size_t k = 0; k < e->parts->elems.size(); k++) {
@@ -10533,6 +10791,7 @@ $dropall    m->len = 0;
 
     // Text that's only looked at, as a `cx_str`: a part of a `String` isn't copied.
     std::string text_view(Expr* e) {
+        if (auto it = held_indexes_.find(e); it != held_indexes_.end()) return it->second;
         if (is_part(e)) return part_view(e);
         return e->type->kind == TypeKind::string ? "cx_sv(" + expr(e) + ")" : expr(e);
     }
@@ -10575,7 +10834,8 @@ $dropall    m->len = 0;
         Type* bt = base->type;
         Type* et = bt->elem;
         std::string lt = ctype(e->type), el = ctype(et);
-        std::vector<Operand> ops = {{base, bt, Pass::address}};
+        // An array isn't copied either: it's read as the ends leave it, as an index leaves it.
+        std::vector<Operand> ops = {{base, bt, bt->kind == TypeKind::array ? Pass::mut_address : Pass::address}};
         if (r->lhs) ops.push_back({r->lhs, r->lhs->type});
         if (r->rhs) ops.push_back({r->rhs, r->rhs->type});
         std::string decls;
@@ -10815,12 +11075,13 @@ $dropall    m->len = 0;
             case BMethod::simd_splat:
                 return "((" + ctype(rt) + ")(" + arg(0, rt->elem) + "))";
             case BMethod::simd_new: {
+                std::vector<Operand> ops;
+                for (const Arg& a : e->args) ops.push_back({a.value, rt->elem});
+                std::string decls;
+                std::vector<std::string> v = sequence(ops, decls);
                 std::string s = "((" + ctype(rt) + "){";
-                for (std::size_t i = 0; i < e->args.size(); i++) {
-                    if (i) s += ", ";
-                    s += arg(i, rt->elem);
-                }
-                return s + "})";
+                for (std::size_t i = 0; i < v.size(); i++) s += (i ? ", " : "") + v[i];
+                return wrap(decls, s + "})");
             }
             case BMethod::simd_from_halves: {
                 std::string lo = tmp(), hi = tmp(), hc = ctype(e->args[0].value->type);
@@ -11027,22 +11288,35 @@ $dropall    m->len = 0;
         }
         if (e->bmethod == BMethod::take || e->bmethod == BMethod::replace) {
             // The value moves out whole, and the place holds `none` or the new value, so nothing
-            // is freed twice. A new value is made before the place is looked at.
+            // is freed twice. The indexes in the place are worked out, then the new value, and then
+            // the place is found, since the value can give a list it's in other memory.
             std::string o = ctype(t), p = tmp(), r = tmp();
             if (e->bmethod == BMethod::take) {
                 std::string empty = handle_inside(recv) ? "__builtin_memset(" + p + ", 0, sizeof(*" + p + "))" : opt_clear(t, "(*" + p + ")");
                 return "({ " + o + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = *" + p + "; " + empty + "; " + r +
                        "; })";
             }
-            std::string v = tmp();
-            return "({ " + ctype(t->elem) + " " + v + " = " + arg(0, t->elem) + "; " + o + "* " + p + " = " + address(recv) + "; " + o +
-                   " " + r + " = *" + p + "; *" + p + " = " + opt_some_init(t, o, v) + "; " + r + "; })";
+            std::string v = tmp(), indexes;
+            std::vector<const Expr*> keys;
+            if (is_place(recv)) hold_indexes(recv, e->args[0].value, indexes, keys);
+            std::string find = o + "* " + p + " = " + address(recv) + "; ";
+            for (const Expr* k : keys) held_indexes_.erase(k);
+            std::string make = ctype(t->elem) + " " + v + " = " + arg(0, t->elem) + "; ";
+            return "({ " + indexes + (is_place(recv) ? make + find : find + make) + o + " " + r + " = *" + p + "; *" + p + " = " +
+                   opt_some_init(t, o, v) + "; " + r + "; })";
         }
         if (e->bmethod == BMethod::hash_add) {
             Type* at = e->args[0].value->type;
             if (uses_ && hash_glue(at)) uses_->add_hash(at);
             std::string decls;
-            std::vector<std::string> v = sequence({{e->args[0].value, at}}, decls);
+            std::vector<Operand> ops{{e->args[0].value, at}, {recv, t}};
+            std::vector<std::string> v = sequence({ops[0]}, decls);
+            if (in_turn(ops, 0)[0]) {
+                // What's added changes the hash too, so it's worked out before the hash is read.
+                std::string x = tmp();
+                decls += ctype(at) + " " + x + " = " + v[0] + "; ";
+                v[0] = x;
+            }
             std::string h = "(" + address(recv) + ")->" + member(t, 0).substr(1);
             return wrap(decls, "(" + h + " = cx_hash_word(" + h + ", " + hash_word(at, v[0]) + "))");
         }
@@ -11298,6 +11572,15 @@ $dropall    m->len = 0;
         };
         std::string i = tmp(), j = tmp(), v = tmp();
         auto index_at = [&](std::size_t k) { return location(e->args[k].value->span); };
+        // The first argument, beside what's read of the list: worked out before that, into a
+        // variable `first` declares, if it has an effect, which can change the list.
+        std::string first;
+        auto arg_first = [&](const std::string& c, const std::string& x) {
+            if (!effects(e->args[0].value)) return x;
+            std::string n = tmp();
+            first = c + " " + n + " = " + x + "; ";
+            return n;
+        };
         // An array has the methods that keep the length, and its elements are `v`, `N` of them (CLX-142).
         bool array = t->kind == TypeKind::array;
         std::string n_text = array ? "((cx_usize)" + std::to_string(t->length) + ")" : "";
@@ -11385,15 +11668,19 @@ $dropall    m->len = 0;
                        index_at(0) + "); if (__builtin_expect(" + p + "->len >= " + p + "->cap, 0)) " + grow("1") + " __builtin_memmove(" + p + "->ptr + " +
                        i + " + 1, " + p + "->ptr + " + i + ", (" + p + "->len - " + i +
                        ") * sizeof(" + el + ")); " + p + "->ptr[" + i + "] = " + v + "; " + p + "->len++; })";
-            case BMethod::remove:
-                return head + "cx_usize " + i + " = cx_index(" + arg(0, e->args[0].value->type) + ", " + p + "->len, " +
+            case BMethod::remove: {
+                std::string n = arg_first("cx_usize", arg(0, e->args[0].value->type));
+                return head + first + "cx_usize " + i + " = cx_index(" + n + ", " + p + "->len, " +
                        index_at(0) + "); " + el + " " + v + " = " + p + "->ptr[" + i + "]; __builtin_memmove(" + p + "->ptr + " +
                        i + ", " + p + "->ptr + " + i + " + 1, (" + p + "->len - " + i + " - 1) * sizeof(" + el + ")); " + p +
                        "->len--; " + v + "; })";
-            case BMethod::swap_remove:
-                return head + "cx_usize " + i + " = cx_index(" + arg(0, e->args[0].value->type) + ", " + p + "->len, " +
+            }
+            case BMethod::swap_remove: {
+                std::string n = arg_first("cx_usize", arg(0, e->args[0].value->type));
+                return head + first + "cx_usize " + i + " = cx_index(" + n + ", " + p + "->len, " +
                        index_at(0) + "); " + el + " " + v + " = " + p + "->ptr[" + i + "]; " + p + "->ptr[" + i + "] = " + p +
                        "->ptr[--" + p + "->len]; " + v + "; })";
+            }
             case BMethod::swap:
                 // Both indexes are worked out before either is checked, as Java's `Collections.swap` does.
                 return head + "cx_usize " + i + " = " + arg(0, e->args[0].value->type) + "; cx_usize " + j + " = " +
@@ -11411,14 +11698,16 @@ $dropall    m->len = 0;
                        ") { " + j + "--; " + el + " " + v + " = " + ptr + "[" + i + "]; " + ptr + "[" + i + "] = " + ptr + "[" + j + "]; " +
                        ptr + "[" + j + "] = " + v + "; " + i + "++; } } })";
             }
-            case BMethod::join:
+            case BMethod::join: {
                 if (recv->kind == ExprKind::call && recv->call == CallKind::builtin_method &&
                     (recv->bmethod == BMethod::split || recv->bmethod == BMethod::lines || recv->bmethod == BMethod::split_whitespace)) {
                     return join_parts(e);
                 }
-                return "({ const " + l + "* " + p + " = " + address(recv) + "; " +
-                       (et->kind == TypeKind::string ? "cx_text_join(" : "cx_text_join_str(") + ptr + ", " + len + ", " + text_arg(0) +
+                std::string sep = arg_first("cx_str", text_arg(0));
+                return "({ const " + l + "* " + p + " = " + address(recv) + "; " + first +
+                       (et->kind == TypeKind::string ? "cx_text_join(" : "cx_text_join_str(") + ptr + ", " + len + ", " + sep +
                        ", " + location(e->span) + "); })";
+            }
             case BMethod::to_list: {
                 std::string r = tmp(), lt = ctype(e->type);
                 if (array) {
@@ -11435,8 +11724,9 @@ $dropall    m->len = 0;
                        "->len; __builtin_memcpy(" + r + ".ptr, " + p + "->ptr, " + p + "->len * sizeof(" + el + ")); } " + r + "; })";
             }
             case BMethod::contains: {
-                std::string r = tmp();
-                return "({ const " + l + "* " + p + " = " + address(recv) + "; " + el + " " + v + " = " + arg(0, et) +
+                std::string r = tmp(), decls;
+                std::vector<std::string> ops = sequence({{recv, t, Pass::address}, {e->args[0].value, et}}, decls);
+                return "({ " + decls + "const " + l + "* " + p + " = " + ops[0] + "; " + el + " " + v + " = " + ops[1] +
                        "; cx_bool " + r + " = 0; for (cx_usize " + i + " = 0; " + i + " < " + len + "; " + i + "++) if (" +
                        equal(et, ptr + "[" + i + "]", v, true) + ") { " + r + " = 1; break; } " + r + "; })";
             }
@@ -11639,6 +11929,7 @@ $dropall    m->len = 0;
     std::unordered_map<const Local*, std::string> aliases_;
     const Expr* again_ = nullptr;  // the call of the function itself being written as a jump to its start
     bool starts_again_ = false;    // whether the function has one
+    std::unordered_map<const Expr*, std::string> held_indexes_;  // indexes already in a variable (`hold_indexes`)
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer

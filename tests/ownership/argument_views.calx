@@ -1,0 +1,116 @@
+// An argument that's a view looks at the value until the call is done, so a later argument can't move
+// it, nor what it's a part of (CLX-572).
+
+struct Msg {
+    name: String
+    n: i32
+}
+
+struct Node {
+    name: String
+    kids: List<Node>
+}
+
+struct Pair {
+    a: Msg
+    b: Msg
+}
+
+struct Rules {
+    names: List<String>
+}
+
+interface Reads {
+    fn read(self, name: String, m: own Msg) -> i32
+}
+
+impl Reads for Rules {
+    fn read(self, name: String, m: own Msg) -> i32 {
+        return if self.names.contains(name) { 0 } else { m.n }
+    }
+}
+
+impl Msg {
+    fn both(self, m: own Msg) -> i32 {
+        return self.n + m.n
+    }
+}
+
+fn both(name: String, m: own Msg) -> i32 {
+    return i32.wrap(name.len()) + m.n
+}
+
+fn given(m: own Msg) -> i32 {
+    return m.n
+}
+
+struct Held {
+    opt: Msg?
+    other: String
+}
+
+fn taken(name: String, m: own Msg?) -> bool {
+    return name.is_empty() or m == none
+}
+
+fn kept(name: String, other: own String) -> String {
+    return "{name} {other}"
+}
+
+enum Then {
+    Chat(String)
+    Other
+}
+
+fn two(then: Then, text: String) -> String {
+    return match then {
+        Then.Chat(c) => "{c} {text}"
+        Then.Other => text.copy()
+    }
+}
+
+fn msg(n: i32) -> Msg {
+    return Msg { name: "msg{n}", n: n }
+}
+
+fn main() {
+    let m = msg(1)
+    println("{both(m.name, m)}")                      // error: can't move `m` after `m.name` in the same expression, which looks at it until it's done; use a copy with `m.name.copy()`
+    let n = msg(2)
+    println("{n.both(n)}")                            // error: can't move `n` after `n` in the same expression
+    let p = Pair { a: msg(5), b: msg(6) }
+    println("{both(p.a.name, p.a)}")                  // error: can't move `p.a` after `p.a.name` in the same expression
+    let r: dyn Reads = Rules { names: [] }
+    let d = msg(7)
+    println("{r.read(d.name, d)}")                    // error: can't move `d` after `d.name` in the same expression
+    let f: fn(String, own Msg) -> i32 = both
+    let v = msg(8)
+    println("{f(v.name, v)}")                         // error: can't move `v` after `v.name` in the same expression
+    let e = msg(9)
+    println("{e.name == "msg{given(e)}"}")            // error: can't move `e` after `e.name` in the same expression
+    var node = Node { name: "root", kids: [] }
+    node.kids.push(node)                              // error: can't move `node` into a call that changes `node.kids`; move a copy with `node.copy()`
+
+    let g = Held { opt: some(msg(20)), other: "free" }
+    println("{taken(g.opt!.name, g.opt)}")            // error: can't move `g.opt` after `g.opt!.name` in the same expression
+    let h = msg(21)
+    println("{i32.parse_radix(h.name, u32.wrap(given(h)))}")                // error: can't move `h` after `h.name` in the same expression
+    let w = Then.Chat("hey")
+    println(two(w, match w {                          // error: can't take `w` apart after `w` in the same expression, which looks at it until it's done
+        Then.Chat(c) => c
+        Then.Other => String("none")
+    }))
+    var names: List<String> = ["a", "b"]
+    let x = msg(1)
+    names[usize.wrap(given(x))] = x.name.copy()       // error: `x` was moved, so it can't be used here
+    println("{names}")
+
+    // Another part, a number, a copy, or a value taken before it's viewed.
+    println("{kept(g.opt!.name, g.other)}")
+    let q = Pair { a: msg(10), b: msg(11) }
+    println("{both(q.a.name, q.b)}")
+    let s = msg(12)
+    println("{both(s.name.copy(), s)} {msg(13).n + given(msg(14))}")
+    let t = msg(15)
+    println("{t.n + given(t)}")
+}

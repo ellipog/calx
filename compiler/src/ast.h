@@ -146,6 +146,7 @@ struct Local {
     // Filled in by the ownership pass (D76).
     bool owns = false;           // it owns its value, so it's dropped when its scope ends
     bool clear_on_move = false;  // it might be moved where it's dropped, so a move zeroes it
+    bool addressed = false;      // unsafe code has a pointer to it that it can be changed through
     // A `let` of a `split` that stops after its first few parts (CLX-309), at most 16: that split,
     // which puts the list's elements in a buffer on the stack declared with it, so dropping it
     // drops only the parts, and nothing where they're views (CLX-314).
@@ -355,6 +356,7 @@ struct Expr {
     bool temp = false;           // a new value that isn't `Copy`, only looked at: it's kept in a
                                  // temporary that's dropped at the end of the statement
     bool part_move = false;      // field: moved out of a new value, whose other parts are dropped
+    bool changes = false;        // a place: this use can change what's in it (CLX-572)
     // A part of text, or `split`, `lines`, `split_whitespace` or `split_once`, whose parts a `let`
     // or `if let` keeps: they're views of the text, not copies, since nothing moves them and the
     // text stays as it is while they're in scope (CLX-293).

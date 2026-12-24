@@ -1,0 +1,226 @@
+// An argument that leaves the function early, with a `try`: what the ones before it made is dropped
+// once, and what the ones after it move or make isn't lost (CLX-572). A debug build says when a block is
+// never freed, or freed twice.
+
+struct Msg {
+    name: String
+    n: i32
+}
+
+struct Count {
+    n: i32
+}
+
+interface Named {
+    fn named(self) -> String
+}
+
+impl Named for Count {
+    fn named(self) -> String {
+        return "count {self.n}"
+    }
+}
+
+fn msg(n: i32) -> Msg {
+    return Msg { name: "msg{n}", n: n }
+}
+
+fn tried(n: i32, fine: bool) -> Msg ! String {
+    if not fine {
+        fail "no {n}"
+    }
+    return msg(n)
+}
+
+fn number(n: i32, fine: bool) -> i32 ! String {
+    if not fine {
+        fail "no {n}"
+    }
+    return n
+}
+
+fn three(a: own Msg, b: own Msg, c: own Msg) -> String {
+    return "{a.name} {b.name} {c.name}"
+}
+
+fn keep(n: i32, m: own Msg, note: own String, list: own List<i32>) -> String {
+    return "{n} {m.name} {note} {list}"
+}
+
+fn boxed(n: i32, d: own dyn Named) -> String {
+    return "{n} {d.named()}"
+}
+
+fn last_of_three(fine: bool) -> String ! String {
+    return three(msg(1), msg(2), try tried(3, fine))
+}
+
+fn middle_of_three(m: own Msg, fine: bool) -> String ! String {
+    if m.n > 100 {
+        return m.name
+    }
+    return three(msg(1), try tried(2, fine), m)
+}
+
+fn before_what_is_made(m: own Msg, fine: bool) -> String ! String {
+    if m.n > 100 {
+        return m.name
+    }
+    return keep(try number(m.n, fine), m, "note {fine}", [1, 2, 3])
+}
+
+fn before_a_box(n: i32, fine: bool) -> String ! String {
+    let count = Count { n: n }
+    return boxed(try number(n, fine), count)
+}
+
+fn boxed_first(d: own dyn Named, n: i32) -> String {
+    return "{d.named()} {n}"
+}
+
+struct Held {
+    d: dyn Named
+    n: i32
+}
+
+// A box made of a number that's still the variable's is dropped all the same.
+fn boxes_before(n: i32, fine: bool) -> String ! String {
+    let count = Count { n: n }
+    let given = boxed_first(count, try number(n, true))
+    let all: List<dyn Named> = [count, Count { n: try number(n, fine) }]
+    let held = Held { d: count, n: try number(n, fine) }
+    return "{given} {all.len()} {held.d.named()} {held.n} {boxed_first(count, try number(n, fine))}"
+}
+
+fn one_box_before(n: i32) -> String ! String {
+    let count = Count { n: n }
+    return boxed_first(count, try number(n, false))
+}
+
+// An argument that leaves can take what the ones before it look at, as the call is never made.
+fn until_text(xs: List<String>) -> List<i32> {
+    var out = List<i32>()
+    for x in xs {
+        out.push(match i32.parse(x) {
+            some(n) => n
+            none => return out
+        })
+    }
+    return out
+}
+
+fn first_three(xs: List<i32>) -> List<i32> {
+    var out = List<i32>()
+    let r = loop {
+        out.push(if out.len() > 2 { break out } else { xs[out.len()] })
+    }
+    return r
+}
+
+fn below(xs: List<i32>, most: i32) -> i32 ! List<i32> {
+    var out = List<i32>()
+    for x in xs {
+        out.push(if x > most { fail out } else { x })
+    }
+    return i32.wrap(out.len())
+}
+
+fn length(name: String, n: i32) -> i32 {
+    return n + i32.wrap(name.len())
+}
+
+fn measured(m: own Msg, way: i32?) -> Msg {
+    let n = length(m.name, match way {
+        some(w) => w
+        none => return m
+    })
+    return Msg { name: "of {n}", n: m.n }
+}
+
+fn leaves() {
+    println("{until_text(["1", "2", "x"])} {first_three([1, 2, 3, 4])}")    // out: [1, 2] [1, 2, 3]
+    match below([1, 2, 3], 2) {
+        ok(n) => println("{n}")
+        err(out) => println("{out}")                  // out: [1, 2]
+    }
+    println("{measured(msg(8), none).name} {measured(msg(8), some(1)).name}")                               // out: msg8 of 5
+}
+
+// A value that's only compared is still the variable's, or the statement's.
+fn compared(m: own Msg, fine: bool) -> String ! String {
+    let same = m == try tried(m.n, fine)
+    let made = msg(6) == try tried(6, fine)
+    let some_made = some(msg(7)) == some(try tried(8, fine))
+    return "{same} {made} {some_made} {m.name}"
+}
+
+fn compared_made(fine: bool) -> bool ! String {
+    return msg(9) == try tried(9, fine)
+}
+
+// A list's block isn't made before an element that leaves.
+fn listed(n: i32, fine: bool) -> String ! String {
+    let xs: List<i32> = [1, try number(n, fine)]
+    let d: Deque<i32> = [1, try number(n, fine), 3]
+    return "{xs} {d}"
+}
+
+fn length_after(n: i32, name: own String) -> String {
+    return "{n} {name.len()}"
+}
+
+// A `var` that's a view of a part gives it an owner where it moves.
+fn part_moved(name: String, fine: bool) -> String ! String {
+    var part = name.copy()
+    if part.len() > 10 {
+        part = part[0..10]
+    }
+    return length_after(try number(8, fine), part)
+}
+
+fn told(way: i32, fine: bool) -> String ! String {
+    return match way {
+        0 => try last_of_three(fine)
+        1 => try middle_of_three(msg(4), fine)
+        2 => try before_what_is_made(msg(5), fine)
+        3 => try before_a_box(5, fine)
+        4 => try compared(msg(5), fine)
+        5 => try boxes_before(6, fine)
+        6 => if fine { "" } else { try one_box_before(7) }
+        7 => "{try compared_made(fine)}"
+        8 => try listed(2, fine)
+        _ => try part_moved("a name that's long enough", fine)
+    }
+}
+
+fn main() {
+    leaves()
+    for fine in [true, false] {
+        for way in 0..10 {
+            match told(way, fine) {
+                ok(s) => println(s),
+                err(e) => println("err {e}"),
+            }
+        }
+    }
+    // out: msg1 msg2 msg3
+    // out: msg1 msg2 msg4
+    // out: 5 msg5 note true [1, 2, 3]
+    // out: 5 count 5
+    // out: true true false msg5
+    // out: count 6 6 2 count 6 6 count 6 6
+    // out:
+    // out: true
+    // out: [1, 2] [1, 2, 3]
+    // out: 8 10
+    // out: err no 3
+    // out: err no 2
+    // out: err no 5
+    // out: err no 5
+    // out: err no 5
+    // out: err no 6
+    // out: err no 7
+    // out: err no 9
+    // out: err no 2
+    // out: err no 8
+}
