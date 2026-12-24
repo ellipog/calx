@@ -16,7 +16,7 @@ extern "C" {
     fn cx_sqlite_limit(c: i64, category: i32, value: i32) -> i32
     fn cx_sqlite_busy_timeout(c: i64, ms: i32) -> i32
     fn cx_sqlite_read_only(s: i64) -> bool
-    fn cx_sqlite_progress(c: i64, instructions: u64, timeout_ms: u32) -> i64
+    fn cx_sqlite_progress(c: i64, instructions: u64, timeout_ms: u32, cpu_ms: u32) -> i64
     fn cx_sqlite_clear_progress(c: i64)
     fn cx_sqlite_cancel(token: i64)
     fn cx_sqlite_token_drop(token: i64)
@@ -263,8 +263,10 @@ impl Database {
 
     /// Replaces the connection's progress handler. Zero disables that limit. The budget spans
     /// statements until interrupted, cleared or replaced. Interruption gives code 9.
-    pub fn set_progress(self, instructions: u64 = 0, timeout_ms: u32 = 0) -> Cancellation ! SqliteError {
-        let token = unsafe { cx_sqlite_progress(self.conn, instructions, timeout_ms) }
+    /// `timeout_ms` is the time that passes. `cpu_ms` is only the time this thread runs, as
+    /// `std.time.ThreadClock` counts it, so waiting for the disk or for a processor doesn't use it.
+    pub fn set_progress(self, instructions: u64 = 0, timeout_ms: u32 = 0, cpu_ms: u32 = 0) -> Cancellation ! SqliteError {
+        let token = unsafe { cx_sqlite_progress(self.conn, instructions, timeout_ms, cpu_ms) }
         if token == 0 {
             fail SqliteError { code: 7, message: String("out of memory") }
         }
