@@ -1,0 +1,170 @@
+// Trims that give back the free system pages of pages still in use, over and over, while other
+// threads free those pages' last blocks and take the pages for blocks of other sizes (CLX-607). A
+// trim that gave back a part of a page another thread had taken meanwhile would zero its blocks, or
+// on Windows leave them unreadable, so every block is checked whole before it's freed.
+//
+//     calx run --release tests/std/memory_trim_reuse.calx -- 60    # for 60 seconds, not 2
+
+import std.env.{args}
+import std.memory.{trim}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+
+extern "C" fn cx_alloc_idle()
+
+// How many words the blocks of each size have: from 8 to a 64 KiB page of the allocator's down to
+// 128, so blocks on a system page of 4 KiB are free together often.
+const WORDS: [usize; 6] = [64, 125, 250, 380, 700, 1000]
+// One block in this many is kept a while, so each page keeps a few when the rest are freed.
+const KEEP: usize = 11
+// How many blocks a thread makes of a size at a time, and how many batches it keeps blocks of.
+const BATCH: usize = 700
+const BATCHES: usize = 24
+
+// The words of block `i` of `seed`, each of which says whose it is and where.
+fn made(seed: u64, i: usize, n: usize) -> List<u64> {
+    var b = List<u64>()
+    b.reserve(n)
+    let first = (seed.wrapping_mul(1000003) + u64(i)).wrapping_mul(6364136223846793005) | 1
+    for k in 0..n {
+        b.push(first.wrapping_add(u64(k)))
+    }
+    return b
+}
+
+// Blocks of one size and seed: every `step`th from `from`.
+struct Blocks {
+    seed: u64
+    words: usize
+    from: usize
+    step: usize
+    blocks: List<List<u64>>
+}
+
+impl Blocks {
+    fn check(self, what: str) {
+        for j in 0..self.blocks.len() {
+            if self.blocks[j] != made(self.seed, self.from + j * self.step, self.words) {
+                panic("{what}: block {j} of {self.words} words from {self.seed} changed")
+            }
+        }
+    }
+}
+
+// Makes batches of blocks, a size after another, frees most of each at once, and hands the few it
+// kept on to the next thread, which frees them later: the last blocks of their pages.
+struct Churns {
+    seed: u64
+    stop: Receiver<bool>
+    from: Receiver<Blocks>
+    to: Sender<Blocks>
+    done: Sender<usize>
+}
+
+impl Task for Churns {
+    fn run(own self) {
+        var held = List<Blocks>()
+        var round: usize = 0
+        while self.stop.next() == none {
+            let seed = self.seed + u64(round)
+            let words = WORDS[(round / 3 + usize.wrap(self.seed)) % WORDS.len()]
+            var kept = Blocks { seed: seed, words: words, from: 0, step: KEEP, blocks: List<List<u64>>() }
+            var freed = List<List<u64>>()
+            for i in 0..BATCH {
+                let b = made(seed, i, words)
+                if i % KEEP == 0 { kept.blocks.push(b) } else { freed.push(b) }
+            }
+            var i: usize = 0
+            for b in freed {
+                if i % KEEP == 0 { i += 1 }
+                if b != made(seed, i, words) {
+                    panic("just made: block {i} of {words} words from {seed} changed")
+                }
+                i += 1
+            }
+            freed.clear()
+            self.to.send(kept)
+            while let other = self.from.next() {
+                held.push(other)
+            }
+            while held.len() > BATCHES {
+                let old = held.swap_remove(round % held.len())
+                old.check("kept")
+            }
+            // Its own free blocks go to the shared lists, where the trims find them.
+            if round % 4 == 0 {
+                unsafe { cx_alloc_idle() }
+            }
+            round += 1
+        }
+        for old in held {
+            old.check("kept to the end")
+        }
+        self.done.send(round)
+    }
+}
+
+// Trims without a pause, as a server that asks for it on a timer would now and then.
+struct Trims {
+    stop: Receiver<bool>
+    done: Sender<usize>
+}
+
+impl Task for Trims {
+    fn run(own self) {
+        var n: usize = 0
+        while self.stop.next() == none {
+            trim()
+            n += 1
+        }
+        self.done.send(n)
+    }
+}
+
+fn main() {
+    let given = args()
+    let seconds = if given.is_empty() { 2u64 } else { u64.parse(given[0])! }
+    var stops = List<Sender<bool>>()
+    var threads = List<Thread>()
+    var rounds = Receiver<usize>()
+    var trims = Receiver<usize>()
+    var boxes = List<Receiver<Blocks>>()
+    let churners: usize = 5
+    for _ in 0..churners { boxes.push(Receiver<Blocks>()) }
+    var senders = List<Sender<Blocks>>()
+    for b in boxes { senders.push(b.sender()) }
+    for t in 0..churners {
+        let stop = Receiver<bool>()
+        stops.push(stop.sender())
+        let next = senders[(t + 1) % churners].share()
+        threads.push(unsafe { Thread.spawn(Churns { seed: u64(t) * 1000000007 + 1, stop: stop, from: boxes[t].share(), to: next, done: rounds.sender() }) })
+    }
+    for _ in 0..2 {
+        let stop = Receiver<bool>()
+        stops.push(stop.sender())
+        threads.push(unsafe { Thread.spawn(Trims { stop: stop, done: trims.sender() }) })
+    }
+    let began = unsafe { Instant.now() }
+    unsafe { thread.sleep(seconds * 1000000000) }
+    for s in mut stops {
+        s.send(true)
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    var made_rounds: usize = 0
+    while let n = rounds.next() { made_rounds += n }
+    var made_trims: usize = 0
+    while let n = trims.next() { made_trims += n }
+    if not given.is_empty() {
+        println("{made_rounds} rounds and {made_trims} trims in {unsafe { Instant.now() }.secs_since(began):.1} seconds")
+    }
+    if made_rounds < 5 or made_trims < 2 {
+        panic("only {made_rounds} rounds and {made_trims} trims")
+    }
+    if given.is_empty() {
+        println("every block as it was made")
+    }
+    // out: every block as it was made
+}
