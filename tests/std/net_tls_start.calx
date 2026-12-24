@@ -66,6 +66,7 @@ struct Both {
     came: List<u8> = []
     ended: u32 = 0
     odd: List<u32> = []
+    quiet: List<u32> = []
 }
 
 fn ms_since(at: Instant) -> u64 {
@@ -100,6 +101,10 @@ impl Both {
     }
 
     fn answer(mut self, c: Conn, bytes: mut List<u8>) {
+        if self.quiet.contains(c.id()) {
+            bytes = []
+            return
+        }
         if self.odd.contains(c.id()) {
             self.net.write(c, "what?\n".to_bytes())
             bytes = []
@@ -116,6 +121,8 @@ impl Both {
                 self.net.write(c, "go\n".to_bytes())
                 if what == "odd" {
                     self.odd.push(c.id())
+                } else {
+                    self.quiet.push(c.id())
                 }
             } else if what == "take" {
                 let n = usize.parse(rest)!
@@ -279,7 +286,7 @@ fn main() {
     early.close()
 
     // What's written goes first. While it hasn't all gone, as the server doesn't read, it's kept.
-    let full = b.asked("quiet")
+    let full = b.asked("echo go")
     b.net.write(full, "take {4 * most}\n".to_bytes())
     b.net.write(full, [1; 33554432])
     println("{b.net.let_go(full) == none} {b.net.queued(full) > 0}")    // out: true true
