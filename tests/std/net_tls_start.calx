@@ -5,6 +5,7 @@
 // handshake is never skipped: `let_go` waits for the program to read it, and `start` refuses it.
 
 import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
+import std.hash.{sha256}
 import std.net.{Certificate, Conn, Event, Ip, Net, close_socket}
 import std.net.tls.{TlsConn, start}
 import std.thread.{sleep}
@@ -237,6 +238,21 @@ fn main() {
     println("no host: {b.opening("quiet", "a b", [root.copy()])}")    // out: no host: not a host and port
     // Each of them ended for the server too.
     b.until_ended(10)
+
+    // With `judge` it's the program that takes the certificate, here one that's out of date and for
+    // another name.
+    let theirs = b.asked("start 2")
+    let judged = start(b.let_go(theirs), "db.example", judge: true)
+    while judged.asked() == none {
+        b.turn(1)
+        assert(judged.receive(0)! == none, "nothing comes before it's taken")
+    }
+    let shown = judged.asked()!
+    println("{judged.accept(sha256(shown.certificates[0]))} {b.opened(judged)}")    // out: true open
+    judged.send("echo taken\n".to_bytes())!
+    println(b.line_from(judged))    // out: taken
+    judged.close()
+    b.until_ended(11)
 
     // Bytes both ways over the connection that began in the clear, the first sent before it's open.
     let c = b.asked("start 0")

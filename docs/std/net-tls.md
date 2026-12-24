@@ -7,7 +7,7 @@ description: "A client's side of TLS for any protocol: a connection to a host an
 
 A client's side of TLS for any protocol, as Python's `ssl.create_default_context().wrap_socket(sock, server_hostname=host)` gives one: mail, a database, or a protocol of the program's own. For HTTPS and `wss://` there's [`std.http`](http.md) and [`std.http.websocket`](http-websocket.md), and for the server's side [`std.net`'s TLS](net.md#tls).
 
-The system's own TLS makes the connection, so certificates are checked as `std.http`'s are: before anything the program sends goes out, the server's must chain to a root the system trusts, be for the host it was asked for, and be in date. Nothing turns that off. A server whose certificate comes from an authority of its own is reached with [`trust`](#a-certificate-of-ones-own).
+The system's own TLS makes the connection, so certificates are checked as `std.http`'s are: before anything the program sends goes out, the server's must chain to a root the system trusts, be for the host it was asked for, and be in date. Nothing turns that off as a whole. A server whose certificate comes from an authority of its own is reached with [`trust`](#a-certificate-of-ones-own), and a program can [judge a certificate](#a-certificate-the-program-judges) itself, one at a time.
 
 ```
 import std.net.tls.{connect}
@@ -41,8 +41,10 @@ fn main() {
 | Item | Gives |
 | --- | --- |
 | `connect(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn ! Error` | A connection to `host`, a name or an IP address, once it's open. Opening, TCP and the handshake both, may take `timeout_ms` |
-| `open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn` | The same, at once, while it opens on its own thread, for a program with a loop of its own |
-| `start(socket: i64, host: String, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn` | TLS over a connection that's open already, whose socket `Net.let_go` gave: see [below](#over-an-open-connection) |
+| `open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = [], judge: bool = false) -> TlsConn` | The same, at once, while it opens on its own thread, for a program with a loop of its own |
+| `start(socket: i64, host: String, timeout_ms: u32 = 30000, trust: List<String> = [], judge: bool = false) -> TlsConn` | TLS over a connection that's open already, whose socket `Net.let_go` gave: see [below](#over-an-open-connection) |
+| `conn.asked() -> Agreed?`, `conn.wait_asked() -> Agreed ! Error` | With `judge`: what the server showed, once the program is to say whether it takes that: see [below](#a-certificate-the-program-judges) |
+| `conn.accept(fingerprint: List<u8>) -> bool` | Takes the certificate with that SHA-256, so the connection opens. `false` if the server showed another |
 | `conn.is_open() -> bool` | Whether the handshake is done and it hasn't closed |
 | `conn.wait_open() ! Error` | Waits while it opens, and fails with why if it didn't |
 | `conn.agreed() -> Agreed?` | What the handshake agreed, or `none` while it opens |
@@ -69,6 +71,27 @@ let conn = try connect("db.internal", 5433, trust: [root])
 ```
 
 The host's name and the dates are checked as ever. `trust` panics on a text that has no certificate in it, or one that isn't base64.
+
+## A certificate the program judges
+
+Some servers have a certificate nobody signed, made as they were installed, which a program can only know by the certificate itself or by where the server is. With `judge` the program takes that decision, in place of all the checks:
+
+```
+let conn = open("192.168.1.20", 5433, judge: true)
+let shown = try conn.wait_asked()
+if sha256(shown.certificates[0]) != known or not conn.accept(known) {
+    conn.close()
+    fail NotOurServer
+}
+try conn.wait_open()
+```
+
+- **It never opens by itself.** The connection stops once the handshake is done, and only `accept` opens it, with the SHA-256 of the certificate the program judged. A program that forgets to ask gets a connection that times out, not one that trusts anybody. With another certificate's SHA-256, `accept` gives `false` and changes nothing.
+- **Until then nothing goes either way.** What `send` was given waits, and nothing the server sent is given out. If the program closes it instead, or `timeout_ms` runs out first, none of it ever goes.
+- **It's one decision for one connection.** The next one asks again, so a server that shows something else tomorrow is noticed.
+- In a loop, `wake_on` wakes the poll when `asked` has something.
+- With a `trust` too it panics, as that would do nothing.
+- **On Linux with a libcurl that doesn't show certificates**, there's nothing to judge, and it fails with `Unavailable`.
 
 ## Over an open connection
 
@@ -145,5 +168,7 @@ What came before the end is given first, and then `receive` fails with how it en
 | iOS | Network.framework, and with `trust`, SecTrust with only those certificates as its anchors |
 
 `start` gives libcurl the socket when it asks for one, with `CURLOPT_OPENSOCKETFUNCTION`, and tells it with `CURLOPT_SOCKOPTFUNCTION` that it's connected. On Windows the handshake begins on it where a new connection's would. [tests/std/net_tls_start.calx](../../tests/std/net_tls_start.calx) checks that against a server that begins in the clear: each way the certificate can be wrong, bytes both ways, a socket that's closed only once, and what came too early.
+
+With `judge`, the system's checks are off for that connection, and its thread waits for the program's word before it sends or hands out anything. [tests/std/net_tls_judge.calx](../../tests/std/net_tls_judge.calx) checks that.
 
 [tests/std/net_tls_client.calx](../../tests/std/net_tls_client.calx) checks the rest against servers of `std.net`'s on loopback, each with a certificate an authority made in the test signed: refused without `trust`, by another authority, for another name and out of date, then 48 MiB one way and 20 MiB the other, and each way a connection ends.

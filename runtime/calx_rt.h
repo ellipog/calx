@@ -1598,8 +1598,10 @@ CX_FN(void, cx_http_ws_close, (cx_u64 h, cx_u32 code, const cx_u8* reason, cx_us
  * after its length in 3 bytes. `trust` has certificates in that form, or none for the system's.
  * `cx_http_tls_send` gives 0, or what the connection ended with, and `cx_http_tls_agreed` TLS's
  * number for the version for 0 and for the cipher for 1. */
-CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len));
-CX_FN(cx_u64, cx_http_tls_start, (cx_i64 socket, const cx_u8* host, cx_usize host_len, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len));
+CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_u64, cx_http_tls_start, (cx_i64 socket, const cx_u8* host, cx_usize host_len, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_bool, cx_http_tls_asking, (cx_u64 h, cx_bool wait));
+CX_FN(void, cx_http_tls_accept, (cx_u64 h));
 CX_FN(cx_i32, cx_http_tls_send, (cx_u64 h, const cx_u8* p, cx_usize n));
 CX_FN(cx_usize, cx_http_tls_unsent, (cx_u64 h));
 CX_FN(cx_u32, cx_http_tls_agreed, (cx_u64 h, cx_u32 which));
