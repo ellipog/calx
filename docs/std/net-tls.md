@@ -42,6 +42,7 @@ fn main() {
 | --- | --- |
 | `connect(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn ! Error` | A connection to `host`, a name or an IP address, once it's open. Opening, TCP and the handshake both, may take `timeout_ms` |
 | `open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn` | The same, at once, while it opens on its own thread, for a program with a loop of its own |
+| `start(socket: i64, host: String, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn` | TLS over a connection that's open already, whose socket `Net.let_go` gave: see [below](#over-an-open-connection) |
 | `conn.is_open() -> bool` | Whether the handshake is done and it hasn't closed |
 | `conn.wait_open() ! Error` | Waits while it opens, and fails with why if it didn't |
 | `conn.agreed() -> Agreed?` | What the handshake agreed, or `none` while it opens |
@@ -68,6 +69,24 @@ let conn = try connect("db.internal", 5433, trust: [root])
 ```
 
 The host's name and the dates are checked as ever. `trust` panics on a text that has no certificate in it, or one that isn't base64.
+
+## Over an open connection
+
+Some protocols begin in the clear and switch: mail with STARTTLS, PostgreSQL and MySQL. `start` makes TLS over the connection the two began on, as Python's `wrap_socket` does with a socket that's connected. The connection is one of a [`Net`](net.md)'s, which lets its socket go with [`let_go`](net.md#letting-a-connection-go):
+
+```
+let net = Net.new()!
+let plain = net.connect("mail.example.com", 587)!
+// ...read the greeting, write "STARTTLS\r\n", and read the server's answer that it's ready...
+let socket = net.let_go(plain) ?? panic("something of it is still on its way")
+let conn = start(socket, "mail.example.com")
+try conn.wait_open()
+```
+
+- **The certificate is checked as for `open`**, against the system's roots or `trust`, and nothing is sent before that. `host` is the name the program connected to, which the certificate has to be for. It's not looked up again, and nothing connects to it.
+- **The socket is the `TlsConn`'s from the call on**, whatever comes of it: it's closed with it, or as soon as the handshake fails or runs out of time. It's never the plain connection again, so a program that fails here can't go on in the clear by accident.
+- **Bytes that came before the handshake are refused.** The program starts once it has read the server's whole answer to the switch. The server then has nothing to say until the client's first message, so if more has come, `start` fails with `Tls`. Those bytes came unencrypted, and anyone on the way can have put them there. Programs that kept them and read them as part of the encrypted conversation have been tricked that way into taking an attacker's words for the server's, and to skip them would lose what an honest but odd server said. `let_go` gives `none` while something waits that the program hasn't read, so it's seen there first.
+- **On iOS** it fails with `Unavailable`: Network.framework, the system's TLS there, only makes connections of its own.
 
 ## In a loop
 
@@ -107,10 +126,10 @@ The handshake offers no application protocol (ALPN), so a server that insists on
 | `BadHost` | The host is empty or has something in it other than ASCII letters, digits, `.`, `-`, `_` and an IPv6 address's `:`, or the port is 0 |
 | `Resolve` | No name server knows the host |
 | `Connect` | Nothing answered at the host and port |
-| `Tls` | The handshake failed: the server doesn't speak TLS, or its certificate isn't trusted, is for another host or is out of date |
+| `Tls` | The handshake failed: the server doesn't speak TLS, or its certificate isn't trusted, is for another host or is out of date. For `start`, also that something had come before it |
 | `Timeout` | It didn't open in time |
 | `Closed` | The server ended the connection, or it broke, once it was open |
-| `Unavailable` | On Linux, libcurl isn't installed, or with `trust` it can't take certificates from memory, as one older than 7.77 can't |
+| `Unavailable` | On Linux, libcurl isn't installed, or with `trust` it can't take certificates from memory, as one older than 7.77 can't. On iOS, for `start` |
 | `Os(code)` | Something else, with the system's error code |
 
 What came before the end is given first, and then `receive` fails with how it ended, and so does each call after.
@@ -125,4 +144,6 @@ What came before the end is given first, and then `receive` fails with how it en
 | Linux, macOS | libcurl, in its connect-only mode, told to offer no ALPN protocol |
 | iOS | Network.framework, and with `trust`, SecTrust with only those certificates as its anchors |
 
-[tests/std/net_tls_client.calx](../../tests/std/net_tls_client.calx) checks it against servers of `std.net`'s on loopback, each with a certificate an authority made in the test signed: refused without `trust`, by another authority, for another name and out of date, then 48 MiB one way and 20 MiB the other, and each way a connection ends.
+`start` gives libcurl the socket when it asks for one, with `CURLOPT_OPENSOCKETFUNCTION`, and tells it with `CURLOPT_SOCKOPTFUNCTION` that it's connected. On Windows the handshake begins on it where a new connection's would. [tests/std/net_tls_start.calx](../../tests/std/net_tls_start.calx) checks that against a server that begins in the clear: each way the certificate can be wrong, bytes both ways, a socket that's closed only once, and what came too early.
+
+[tests/std/net_tls_client.calx](../../tests/std/net_tls_client.calx) checks the rest against servers of `std.net`'s on loopback, each with a certificate an authority made in the test signed: refused without `trust`, by another authority, for another name and out of date, then 48 MiB one way and 20 MiB the other, and each way a connection ends.

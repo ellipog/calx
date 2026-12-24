@@ -271,6 +271,7 @@ struct net_slot {
     int pending;  /* operations the system still holds */
     int sending;
     int receiving;  /* a receive is pending */
+    int letting;    /* `cx_net_let_go` cancelled the receive, and waits for the system to return it */
     net_op rop, sop, cop;
     net_buf fly;  /* what the send in flight is sending */
     cx_u8* fbuf;  /* the part of the file read and being sent, [fbuf_at, fbuf_len), without TransmitFile */
@@ -1238,6 +1239,19 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
         case OP_RECV:
             n->taken += NET_RECV;
             s->receiving = 0;
+            if (s->letting) {
+                /* Cancelled, unless it was done first: with bytes, the other end's, or an error. */
+                if (ok && bytes) {
+                    buf_append(&s->in, s->rbuf, bytes);
+                    if (!s->received) {
+                        s->received = 1;
+                        emit(n, EV_RECEIVED, s);
+                    }
+                } else if ((cx_u32)op->ov.Internal != 0xC0000120u /* STATUS_CANCELLED */) {
+                    lost(n, s);
+                }
+                break;
+            }
             if (s->state == CONN_CLOSED) {
                 /* A connection closing gracefully drops what came, and reads on until the end. */
                 if (s->lingering && ok && bytes) {
@@ -3841,7 +3855,8 @@ void cx_net_resolve_copy(cx_u8* to) {
  * poller of its own. Nothing is read or written in the meantime, so the stream goes on where it
  * was. A socket is a file descriptor on Linux and macOS. Windows' sockets can only cross to
  * another process through WSADuplicateSocket, and its named pipes not at all, so none of this is
- * there: each call fails as the system would at something it doesn't do. */
+ * there: each call fails as the system would at something it doesn't do. Within the process a
+ * connection's socket can be let go on Windows too, for std.net.tls to go on with. */
 
 #ifdef _WIN32
 
@@ -3879,9 +3894,59 @@ cx_bool cx_net_stop_listening(cx_u64 h, cx_u16 port) {
     return 0;
 }
 
-void cx_net_close_socket(cx_i64 fd) { (void)fd; }
+void cx_net_close_socket(cx_i64 fd) { closesocket((SOCKET)fd); }
+
+/* The socket out of the port's hands: the system returns the receive it holds, which can have got
+ * something first, and then no operation is left. The port still has the socket, as nothing takes
+ * one out of it, but it only hears of operations with an OVERLAPPED, and whoever has the socket now
+ * makes none. */
+static cx_i64 let_go_os(net* n, net_slot* s) {
+    if (s->pipe) return -1;
+    s->letting = 1;
+    CancelIoEx((HANDLE)s->s, &s->rop.ov);
+    while (s->pending) {
+        OVERLAPPED_ENTRY entries[64];
+        ULONG got = 0;
+        if (!GetQueuedCompletionStatusEx(n->iocp, entries, 64, &got, INFINITE, FALSE)) break;
+        for (ULONG i = 0; i < got; i++) {
+            if (entries[i].lpOverlapped) completed(n, &entries[i]);
+            else woke(n);
+        }
+    }
+    s->letting = 0;
+    if (s->state != CONN_OPEN) return -1;
+    u_long waiting = 0;
+    if (s->pending || buf_live(&s->in) || ioctlsocket(s->s, FIONREAD, &waiting) != 0 || waiting) {
+        if (!s->receiving) post_recv(n, s);
+        return -1;
+    }
+    SOCKET fd = s->s;
+    s->s = INVALID_SOCKET;
+    return (cx_i64)fd;
+}
 
 #else
+
+/* The socket out of the epoll or kqueue, if nothing waits in it to be read and the other end is
+ * still there. */
+static cx_i64 let_go_os(net* n, net_slot* s) {
+    cx_u8 b;
+    ssize_t r;
+    do r = recv(s->fd, &b, 1, MSG_PEEK);
+    while (r < 0 && errno == EINTR);
+    if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
+#ifdef __APPLE__
+    struct kevent e[2];
+    EV_SET(&e[0], s->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&e[1], s->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    if (kevent(n->ep, e, 2, NULL, 0, NULL) != 0) return -1;
+#else
+    if (epoll_ctl(n->ep, EPOLL_CTL_DEL, s->fd, NULL) != 0) return -1;
+#endif
+    cx_i64 fd = s->fd;
+    s->fd = -1;
+    return fd;
+}
 
 /* The open connection's socket, or -1. It stays the poller's. */
 cx_i64 cx_net_socket(cx_u64 h, cx_u32 id) {
@@ -4099,6 +4164,34 @@ void cx_net_close_socket(cx_i64 fd) {
 }
 
 #endif
+
+/* An open connection's socket, which is the caller's from then on: the poller watches it no more,
+ * reports nothing more of it and forgets the connection. -1, with everything as it was, if it isn't
+ * open, has TLS, still has something of the program's to send, or has got something the program
+ * hasn't read, so nothing is lost on the way or read by two. */
+cx_i64 cx_net_let_go(cx_u64 h, cx_u32 id) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_i64 fd = -1;
+    if (s && s->state == CONN_OPEN && !s->tls && !s->has_file) {
+        send_now(n, s);
+        if (s->state == CONN_OPEN && !queued(s) && !buf_live(&s->in)) fd = let_go_os(n, s);
+    }
+    if (fd >= 0) {
+        /* What a pump has noted of it for the next poll. */
+        size_t kept = 0;
+        for (size_t i = 0; i < n->nev; i += 2) {
+            if (n->ev[i] != EV_WOKEN && n->ev[i + 1] == id) continue;
+            n->ev[kept] = n->ev[i];
+            n->ev[kept + 1] = n->ev[i + 1];
+            kept += 2;
+        }
+        n->nev = kept;
+        release_slot(n, s);
+    }
+    net_leave(n);
+    return fd;
+}
 
 /* --- What a connection hasn't sent, listeners paused, and a poller freed (CLX-528) ------------ *
  *
