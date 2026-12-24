@@ -1,0 +1,50 @@
+// A release build compiles a module of over 2 MB of C alone, for a faster link, and CALX_LTO=all puts
+// it in ThinLTO with the rest. The program does the same either way.
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, separator, temp_dir, write_text}
+import std.process.{Command}
+
+// How many of the program's own C files `--verbose` showed clang compile, and how many of those for ThinLTO.
+fn compiled(said: String) -> (i32, i32) {
+    var files: i32 = 0
+    var thin: i32 = 0
+    for line in said.split("\n") {
+        // The runtime's files aren't in the cache's `obj`, and a header isn't compiled with `-c`.
+        if line.find(" -c ") == none or line.find("{separator()}calx_") != none { continue }
+        files += 1
+        if line.find("-flto=thin") != none { thin += 1 }
+    }
+    return (files, thin)
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let s = separator()
+    let exe = if os() == "windows" { ".exe" } else { "" }
+
+    // The folder's name makes them programs no build has in its cache.
+    let tail = "    println(#\"{dir}\"#)\n\}\n"
+    write_text("{dir}{s}small.calx", "fn main() \{\n    let text = \"xx\"\n    println(\"\{text.len()\}\")\n{tail}")!
+    write_text("{dir}{s}big.calx", "fn main() \{\n    let text = \"{"x".repeat(2200000)}\"\n    println(\"\{text.len()\}\")\n{tail}")!
+    var thin = List<i32>()
+    var alone = List<i32>()
+    for (name, size) in [("small", 2), ("big", 2200000), ("all", 2200000)] {
+        let from = if name == "small" { String("small.calx") } else { String("big.calx") }
+        var cmd = Command.new(calx.copy()).args(["build", "--release", "--verbose", from, "-o", "{name}{exe}"]).dir(dir.copy()).env_remove("CALX_PGO")
+        cmd = if name == "all" { cmd.env("CALX_LTO", "all") } else { cmd.env_remove("CALX_LTO") }
+        let built = cmd.output()!
+        let (files, lto) = compiled(built.error_text())
+        thin.push(lto)
+        alone.push(files - lto)
+        let ran = Command.new("{dir}{s}{name}{exe}").output()!
+        println("{built.status.success()} {ran.text().split("\n")[0].trim_end() == "{size}"}")
+    }
+    // out: true true
+    // out: true true
+    // out: true true
+
+    // Without lld the small one isn't in ThinLTO, and neither is the other then.
+    println("{alone[1] > 0} {if thin[0] > 0 { thin[2] > 0 and alone[2] == 0 } else { thin[2] == 0 }}")   // out: true true
+    remove_dir_all(dir)!
+}

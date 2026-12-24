@@ -24,10 +24,14 @@ fn main() {
     write_text(prof.copy(), "profile-v1")!
     let rel1 = Command.new(calx.copy()).args(["build", "--release", "--verbose", "alloc_env.calx", "-o", "p1{exe}"]).dir(dir.copy()).env("CALX_PGO", prof.copy()).output()!
     let rel1_has = rel1.error_text().find("-fprofile-use=") != none
+    // A static function's counts are found by its file's name, so that's the same in every build.
+    let rel1_name = rel1.error_text().find("{s}calx.c") != none and rel1.error_text().find("-static-func-full-module-prefix=false") != none
     write_text(prof.copy(), "profile-v2")!
     let rel2 = Command.new(calx.copy()).args(["build", "--release", "--verbose", "alloc_env.calx", "-o", "p2{exe}"]).dir(dir.copy()).env("CALX_PGO", prof.copy()).output()!
     let rel2_has = rel2.error_text().find("-fprofile-use=") != none
+    let rel2_name = rel2.error_text().find("{s}calx.c") != none
     println("{rel1_has} {rel2_has}")                             // out: true true
+    println("{rel1_name} {rel2_name}")                           // out: true true
 
     // Release build runs cleanly with CALX_ALLOC_LOW_MEM and CALX_HUGEPAGES (and non-"1" values).
     let built = Command.new(calx.copy()).args(["build", "--release", "alloc_env.calx", "-o", "rel{exe}"]).dir(dir.copy()).output()!
