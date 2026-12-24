@@ -60,6 +60,9 @@ struct Serving {
     conns: List<Conn>
     ended: u32
     woken: u32
+    // What's still to go to the last client that asked for more than goes at once, and who that is.
+    left: usize = 0
+    to: Conn? = none
 }
 
 fn ms_since(start: Instant) -> u64 {
@@ -101,10 +104,24 @@ impl Serving {
                 _ => {},
             }
         }
+        self.feed()
         self.net.flush()
     }
 
-    fn answer(self, c: Conn, bytes: mut List<u8>) {
+    // Sends the next part once the system has taken the last, as Windows takes a write of any size
+    // whole while its buffer is empty.
+    fn feed(mut self) {
+        let part: usize = 1 << 20
+        if let c = self.to {
+            while self.left > 0 and self.net.queued(c) == 0 {
+                self.net.write(c, steps(part.min(self.left)))
+                self.left -= part.min(self.left)
+                self.net.flush()
+            }
+        }
+    }
+
+    fn answer(mut self, c: Conn, bytes: mut List<u8>) {
         while let end = bytes.position(|b| b == b'\n') {
             let line = String.from_utf8(bytes[..end].copy()) ?? String("?")
             let (what, rest) = line.split_once(" ") ?? (line.copy(), String())
@@ -112,7 +129,8 @@ impl Serving {
             if what == "echo" {
                 self.net.write(c, rest.to_bytes())
             } else if what == "send" {
-                self.net.write(c, steps(usize.parse(rest)!))
+                self.left = usize.parse(rest)!
+                self.to = some(c)
             } else if what == "take" {
                 let n = usize.parse(rest)!
                 if bytes.len() < used + n {
@@ -208,8 +226,7 @@ fn main() {
     while ms_since(start) < 400 {
         s.turn(5)
     }
-    let waiting = s.net.queued(s.conns[s.conns.len() - 1])
-    assert(waiting > most / 4, "only {waiting} bytes waited at the server")
+    assert(s.to != none and s.left > most / 4, "only {s.left} bytes waited at the server")
     let (all, how) = s.wait_for(conn, most)
     println("{all.len() == most and all == steps(most)} {how}")    // out: true open
     let mine = steps(20 << 20)

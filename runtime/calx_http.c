@@ -5456,8 +5456,12 @@ static int ws_unseal(ws_link* l, bytes* in) {
         LONG st = sspi.decrypt(&l->ctx, &d, 0, NULL);
         if (st == SSPI_INCOMPLETE) break;
         if (st != SSPI_OK && st != SSPI_RENEGOTIATE && st != SSPI_CONTEXT_EXPIRED) return -1;
+        /* The server has ended the TLS session. That record is left as it came, encrypted, in the
+         * first buffer, so there are no bytes of the server's in it. */
+        if (st == SSPI_CONTEXT_EXPIRED) return -1;
+        /* What came is in one of the others: the first has the record's header now. */
         size_t rest = 0;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 1; i < 4; i++) {
             if (b[i].type == SSPI_DATA && b[i].size) {
                 if (!add(in, b[i].p, b[i].size)) cx_panic_capacity();
                 got = 1;
@@ -5465,7 +5469,6 @@ static int ws_unseal(ws_link* l, bytes* in) {
                 rest = b[i].size;
             }
         }
-        if (st == SSPI_CONTEXT_EXPIRED) return -1;
         if (rest > l->raw.len) rest = l->raw.len;
         memmove(l->raw.p, l->raw.p + l->raw.len - rest, rest);
         l->raw.len = rest;
