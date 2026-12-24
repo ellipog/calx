@@ -92,7 +92,7 @@ Wakes that come before a poll are one, so after one the loop takes all that's th
 
 | Field of `Agreed` | What it is |
 | --- | --- |
-| `certificates: List<List<u8>>` | The certificates the server sent, in DER: its own first, then each that signed the one before it. [`std.crypto`'s `X509Certificate`](crypto.md#x509-certificates) reads one, as for pinning a key |
+| `certificates: List<List<u8>>` | The certificates the server sent, in DER: its own first, then each that signed the one before it. [`sha256`](hash.md) of one is its fingerprint, to know a server by |
 | `version: u16` | TLS's number for its version: `0x0304` is TLS 1.3 and `0x0303` is TLS 1.2 |
 | `cipher: u16` | TLS's number for the cipher suite, as [IANA lists them](https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml): `0x1301` is TLS_AES_128_GCM_SHA256 |
 
