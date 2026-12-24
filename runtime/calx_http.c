@@ -1064,6 +1064,8 @@ static struct {
     BOOL(WINAPI* get_chain)(HCERTCHAINENGINE, PCCERT_CONTEXT, LPFILETIME, HCERTSTORE, PCERT_CHAIN_PARA, DWORD, LPVOID, PCCERT_CHAIN_CONTEXT*);
     void(WINAPI* free_chain)(PCCERT_CHAIN_CONTEXT);
     BOOL(WINAPI* free_cert)(PCCERT_CONTEXT);
+    BOOL(WINAPI* verify_policy)(LPCSTR, PCCERT_CHAIN_CONTEXT, PCERT_CHAIN_POLICY_PARA, PCERT_CHAIN_POLICY_STATUS);
+    PCCERT_CONTEXT(WINAPI* next_cert)(HCERTSTORE, PCCERT_CONTEXT);
 } c32;
 static int c32_loaded;
 static cx_u32 c32_state;
@@ -1071,13 +1073,16 @@ static cx_u32 c32_state;
 static void c32_load(void) {
     HMODULE m = LoadLibraryW(L"crypt32.dll");
     if (!m) return;
-    const char* names[8] = {"CertOpenStore", "CertAddEncodedCertificateToStore", "CertCloseStore", "CertCreateCertificateChainEngine",
-                            "CertFreeCertificateChainEngine", "CertGetCertificateChain", "CertFreeCertificateChain", "CertFreeCertificateContext"};
-    FARPROC fns[8];
-    for (int i = 0; i < 8; i++) {
+    const char* names[10] = {"CertOpenStore", "CertAddEncodedCertificateToStore", "CertCloseStore", "CertCreateCertificateChainEngine",
+                             "CertFreeCertificateChainEngine", "CertGetCertificateChain", "CertFreeCertificateChain", "CertFreeCertificateContext",
+                             "CertVerifyCertificateChainPolicy", "CertEnumCertificatesInStore"};
+    FARPROC fns[10];
+    for (int i = 0; i < 10; i++) {
         fns[i] = GetProcAddress(m, names[i]);
         if (!fns[i]) return;
     }
+    memcpy(&c32.verify_policy, &fns[8], sizeof(FARPROC));
+    memcpy(&c32.next_cert, &fns[9], sizeof(FARPROC));
     memcpy(&c32.open_store, &fns[0], sizeof(FARPROC));
     memcpy(&c32.add_encoded, &fns[1], sizeof(FARPROC));
     memcpy(&c32.close_store, &fns[2], sizeof(FARPROC));
@@ -1089,18 +1094,19 @@ static void c32_load(void) {
     c32_loaded = 1;
 }
 
-/* The request's certificates in a store, and the chain engine whose only roots they are. 0, or
- * E_TLS if Windows can't read one as a certificate, or E_UNAVAILABLE if it can't make the engine. */
-static int win_trust_open(request* r) {
+/* The certificates in `trust` in a store, and the chain engine whose only roots they are, both the
+ * caller's to let go. 0, or E_TLS if Windows can't read one as a certificate, or E_UNAVAILABLE if
+ * it can't make the engine. */
+static int win_own_roots(const cx_u8* trust, size_t trust_len, HCERTSTORE* roots, HCERTCHAINENGINE* engine) {
     once(&c32_state, c32_load);
     if (!c32_loaded) return E_UNAVAILABLE;
-    r->roots = c32.open_store(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
-    if (!r->roots) return E_UNAVAILABLE;
-    for (size_t at = 0; at + 3 <= r->trust_len;) {
-        size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
+    *roots = c32.open_store(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    if (!*roots) return E_UNAVAILABLE;
+    for (size_t at = 0; at + 3 <= trust_len;) {
+        size_t n = (size_t)trust[at] << 16 | (size_t)trust[at + 1] << 8 | trust[at + 2];
         at += 3;
-        if (n > r->trust_len - at) return E_TLS;
-        if (!c32.add_encoded(r->roots, X509_ASN_ENCODING, r->trust + at, (DWORD)n, CERT_STORE_ADD_ALWAYS, NULL)) {
+        if (n > trust_len - at) return E_TLS;
+        if (!c32.add_encoded(*roots, X509_ASN_ENCODING, trust + at, (DWORD)n, CERT_STORE_ADD_ALWAYS, NULL)) {
             return E_TLS;
         }
         at += n;
@@ -1121,14 +1127,36 @@ static int win_trust_open(request* r) {
     /* Nothing is fetched: the chain is built from what the server sent and the certificates the
      * system has. */
     config.dwFlags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
-    config.hExclusiveRoot = r->roots;
+    config.hExclusiveRoot = *roots;
     /* An authority's certificate that isn't self-signed is trusted as a root too, as libcurl's
      * OpenSSL takes one in a CA file. */
     config.dwExclusiveFlags = CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG;
-    if (!c32.create_engine((PCERT_CHAIN_ENGINE_CONFIG)&config, &r->engine)) {
-        r->engine = NULL;
+    if (!c32.create_engine((PCERT_CHAIN_ENGINE_CONFIG)&config, engine)) {
+        *engine = NULL;
         return E_UNAVAILABLE;
     }
+    return 0;
+}
+
+/* The chain `engine` builds from `cert`, for a server's use, with nothing fetched, or NULL. */
+static PCCERT_CHAIN_CONTEXT win_chain(HCERTCHAINENGINE engine, PCCERT_CONTEXT cert) {
+    char server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+    LPSTR usage = server_auth;
+    CERT_CHAIN_PARA para;
+    memset(&para, 0, sizeof para);
+    para.cbSize = sizeof para;
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    para.RequestedUsage.Usage.cUsageIdentifier = 1;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    DWORD flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA;
+    return c32.get_chain(engine, cert, NULL, cert->hCertStore, &para, flags, NULL, &chain) ? chain : NULL;
+}
+
+/* The request's own roots, and what its thread and WinHTTP's tell each other by. */
+static int win_trust_open(request* r) {
+    int e = win_own_roots(r->trust, r->trust_len, &r->roots, &r->engine);
+    if (e) return e;
     r->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     r->gone = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!r->wake || !r->gone) {
@@ -1229,18 +1257,8 @@ static int win_trusted(request* r, HINTERNET q) {
     PCCERT_CONTEXT cert = NULL;
     DWORD size = sizeof cert;
     if (!WinHttpQueryOption(q, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &size) || !cert) return !r->https;
-    char server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
-    LPSTR usage = server_auth;
-    CERT_CHAIN_PARA para;
-    memset(&para, 0, sizeof para);
-    para.cbSize = sizeof para;
-    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
-    para.RequestedUsage.Usage.cUsageIdentifier = 1;
-    para.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
-    PCCERT_CHAIN_CONTEXT chain = NULL;
-    int ok = c32.get_chain(r->engine, cert, NULL, cert->hCertStore, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA,
-                                     NULL, &chain) &&
-             chain->TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
+    PCCERT_CHAIN_CONTEXT chain = win_chain(r->engine, cert);
+    int ok = chain && chain->TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
     if (chain) c32.free_chain(chain);
     c32.free_cert(cert);
     return ok;
@@ -1647,6 +1665,28 @@ static void transfer_done(request* r) {
     pthread_mutex_unlock(&done_lock);
 }
 
+/* The certificates in `trust`, each in DER after its length in 3 bytes, for SecTrust to take as its
+ * anchors, or NULL if one can't be read as a certificate. */
+static CFMutableArrayRef trust_anchors(const cx_u8* trust, size_t trust_len) {
+    CFMutableArrayRef anchors = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (!anchors) cx_panic_capacity();
+    for (size_t at = 0; at + 3 <= trust_len;) {
+        size_t n = (size_t)trust[at] << 16 | (size_t)trust[at + 1] << 8 | trust[at + 2];
+        at += 3;
+        CFDataRef der = n <= trust_len - at ? CFDataCreate(NULL, trust + at, (CFIndex)n) : NULL;
+        SecCertificateRef cert = der ? SecCertificateCreateWithData(NULL, der) : NULL;
+        if (der) CFRelease(der);
+        if (!cert) {
+            CFRelease(anchors);
+            return NULL;
+        }
+        CFArrayAppendValue(anchors, cert);
+        CFRelease(cert);
+        at += n;
+    }
+    return anchors;
+}
+
 /* What an NSURLErrorDomain code means to std.http. */
 static int url_error(NSInteger e) {
     switch (e) {
@@ -1972,23 +2012,11 @@ static int transfer(request* r) {
         if (r->trust) {
             /* Its certificates, as SecTrust's anchors, and a session of its own, so no connection
              * or TLS session is shared with a request that trusts other roots (CLX-707). */
-            CFMutableArrayRef anchors = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-            if (!anchors) cx_panic_capacity();
-            r->anchors = anchors;
-            for (size_t at = 0; at + 3 <= r->trust_len;) {
-                size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
-                at += 3;
-                CFDataRef der = n <= r->trust_len - at ? CFDataCreate(NULL, r->trust + at, (CFIndex)n) : NULL;
-                SecCertificateRef cert = der ? SecCertificateCreateWithData(NULL, der) : NULL;
-                if (der) CFRelease(der);
-                if (!cert) {
-                    r->error = E_TLS;
-                    transfer_done(r);
-                    return 1;
-                }
-                CFArrayAppendValue(anchors, cert);
-                CFRelease(cert);
-                at += n;
+            r->anchors = trust_anchors(r->trust, r->trust_len);
+            if (!r->anchors) {
+                r->error = E_TLS;
+                transfer_done(r);
+                return 1;
             }
             s = [NSURLSession sessionWithConfiguration:http_session.configuration delegate:http_session.delegate delegateQueue:http_queue];
             r->session = [s retain];
@@ -2091,6 +2119,7 @@ static struct {
     /* For streams, from libcurl 7.18; NULL before. */
     int (*easy_pause)(void*, int);
 } curl;
+static void* curl_lib;
 static int curl_loaded;
 static int curl_http2; /* whether it's built with HTTP/2, nghttp2 */
 static cx_u32 curl_state;
@@ -2115,6 +2144,7 @@ static void curl_load(void) {
     void* lib = NULL;
     for (int i = 0; i < 3 && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
+    curl_lib = lib;
     void** fns[] = {(void**)&curl.easy_init, (void**)&curl.easy_setopt, (void**)&curl.easy_perform, (void**)&curl.easy_getinfo,
                     (void**)&curl.easy_cleanup, (void**)&curl.slist_append, (void**)&curl.slist_free_all, (void**)&curl.global_init};
     const char* syms[] = {"curl_easy_init", "curl_easy_setopt", "curl_easy_perform", "curl_easy_getinfo",
@@ -2166,16 +2196,16 @@ static void ws_base64(const cx_u8* p, size_t n, char* out);
 
 /* The certificates of a request with `trust`, in DER each after its length in 3 bytes, as PEM
  * blocks, which CURLOPT_CAINFO_BLOB takes as a CA file's (CLX-707). */
-static int trust_pem(const request* r, bytes* out) {
+static int trust_pem(const cx_u8* trust, size_t trust_len, bytes* out) {
     static const char begin[] = "-----BEGIN CERTIFICATE-----\n", end[] = "-----END CERTIFICATE-----\n";
-    for (size_t at = 0; at + 3 <= r->trust_len;) {
-        size_t n = (size_t)r->trust[at] << 16 | (size_t)r->trust[at + 1] << 8 | r->trust[at + 2];
+    for (size_t at = 0; at + 3 <= trust_len;) {
+        size_t n = (size_t)trust[at] << 16 | (size_t)trust[at + 1] << 8 | trust[at + 2];
         at += 3;
-        if (n > r->trust_len - at) return 0;
+        if (n > trust_len - at) return 0;
         if (!add(out, begin, sizeof begin - 1)) return 0;
         for (size_t i = 0; i < n; i += 48) {
             char line[66];
-            ws_base64(r->trust + at + i, n - i < 48 ? n - i : 48, line);
+            ws_base64(trust + at + i, n - i < 48 ? n - i : 48, line);
             size_t k = strlen(line);
             line[k] = '\n';
             if (!add(out, line, k + 1)) return 0;
@@ -2184,6 +2214,22 @@ static int trust_pem(const request* r, bytes* out) {
         at += n;
     }
     return 1;
+}
+
+/* Has the transfer `h` trust these certificates and no others: CURLOPT_CAINFO_BLOB is read in
+ * place of the CA file, which is cleared too, and a CA directory, which Debian's and Ubuntu's
+ * libcurl read beside it, is cleared. A TLS library that reads no CA directory, such as Secure
+ * Transport or Rustls, has libcurl refuse CURLOPT_CAPATH with CURLE_NOT_BUILT_IN, 4, whatever it's
+ * given, and has none to clear. 0 if libcurl can't. */
+static int trust_only(void* h, const cx_u8* trust, size_t trust_len) {
+    bytes pem = {0};
+    int set = trust_pem(trust, trust_len, &pem);
+    curl_blob blob = {pem.p, pem.len, BLOB_COPY};
+    int path = set ? curl.easy_setopt(h, O_CAPATH, (const char*)NULL) : -1;
+    set = set && (path == 0 || path == 4) && curl.easy_setopt(h, O_CAINFO, (const char*)NULL) == 0 &&
+          curl.easy_setopt(h, O_CAINFO_BLOB, &blob) == 0;
+    free(pem.p);
+    return set;
 }
 
 static int curl_error(int e) {
@@ -2440,21 +2486,10 @@ static void* curl_begin(request* r) {
         curl.easy_setopt(h, O_FORBID_REUSE, 1L);
     }
     if (r->trust) {
-        /* Its certificates, and no others: CURLOPT_CAINFO_BLOB is read in place of the CA file,
-         * which is cleared too, and a CA directory, which Debian's and Ubuntu's libcurl read
-         * beside it, is cleared. A TLS library that reads no CA directory, such as Secure
-         * Transport or Rustls, has libcurl refuse CURLOPT_CAPATH with CURLE_NOT_BUILT_IN, 4,
-         * whatever it's given, and has none to clear. libcurl keeps a connection, and a TLS
-         * session, for a request whose CA blob and paths are the same, so none is shared with a
-         * request that trusts others, redirects' connections included (CLX-707). */
-        bytes pem = {0};
-        int set = trust_pem(r, &pem);
-        curl_blob blob = {pem.p, pem.len, BLOB_COPY};
-        int path = set ? curl.easy_setopt(h, O_CAPATH, (const char*)NULL) : -1;
-        set = set && (path == 0 || path == 4) && curl.easy_setopt(h, O_CAINFO, (const char*)NULL) == 0 &&
-              curl.easy_setopt(h, O_CAINFO_BLOB, &blob) == 0;
-        free(pem.p);
-        if (!set) {
+        /* libcurl keeps a connection, and a TLS session, for a request whose CA blob and paths are
+         * the same, so none is shared with a request that trusts others, redirects' connections
+         * included (CLX-707). */
+        if (!trust_only(h, r->trust, r->trust_len)) {
             r->error = E_UNAVAILABLE;
             curl.easy_cleanup(h);
             curl.slist_free_all(list);
@@ -4034,7 +4069,26 @@ typedef struct {
      * to wake it with (CLX-440). */
     cx_usize wake_hooks;
     cx_u64 wake_net;
+    size_t held;         /* bytes queued for the program */
+    size_t sending;      /* bytes the program sent that the connection hasn't taken yet */
+    /* For std.net.tls (CLX-556): the connection's bytes go as they are, with no WebSocket made over
+     * it. The certificates it trusts in place of the system's are as a request's (CLX-707). Then
+     * what its handshake agreed, which each system's ws_connect finds before the connection is
+     * open: the certificates the server sent, its own first, in DER each after its length in 3
+     * bytes, and TLS's own numbers for the version and the cipher, 0 where the system won't say. */
+    int raw;
+    cx_u8* trust;
+    size_t trust_len;
+    bytes certs;
+    cx_u32 tls_version, tls_cipher;
 } wsock;
+
+/* One more certificate the server sent. */
+static void tls_cert(wsock* w, const void* der, size_t n) {
+    cx_u8 head[3] = {(cx_u8)(n >> 16), (cx_u8)(n >> 8), (cx_u8)n};
+    if (n >> 24) return;
+    if (!add(&w->certs, head, 3) || !add(&w->certs, der, n)) cx_panic_capacity();
+}
 
 static cx_u64 ws_now_ms(void) {
 #ifdef _WIN32
@@ -4112,6 +4166,7 @@ static void ws_free(wsock* w) {
     }
     free(w->url), free(w->host), free(w->target), free(w->head);
     free(w->close_reason.p), free(w->protocol.p), free(w->taken.p), free(w->out.p), free(w->my_reason.p);
+    free(w->trust), free(w->certs.p);
 #ifdef _WIN32
     if (w->wake) CloseHandle(w->wake);
 #else
@@ -4164,6 +4219,7 @@ static void ws_deliver(wsock* w, int kind, const cx_u8* p, size_t n) {
     if (w->last) w->last->next = m;
     else w->first = m;
     w->last = m;
+    w->held += n;
     ws_signal(w);
     ws_tell(w);
     ws_unlock(w);
@@ -4362,10 +4418,13 @@ static int ws_has_token(const char* list, size_t n, const char* token) {
  *   ws_send_some(l, out, &at)          sends what's in `out` from `at`, as far as the connection
  *                                      takes it now: 0 if it failed
  *   ws_unsent(l)                       whether the connection holds bytes it hasn't sent yet
- *   ws_recv_some(l, in)                reads what has come onto `in`: 1 if anything came, 0 if
- *                                      nothing has, -1 if the server ended the connection or it
- *                                      failed, after what came before the end
- *   ws_poll(w, l, writing, deadline)   waits for the connection, to read, or to write too, for
+ *   ws_recv_some(l, in)                reads what has come onto `in`, about a MiB of it at most, so
+ *                                      a server that never pauses doesn't hold up what's to be
+ *                                      sent: 1 if anything came, 0 if nothing has, -1 if the server
+ *                                      ended the connection or it failed, after what came before
+ *                                      the end
+ *   ws_poll(w, l, reading, writing, deadline)
+ *                                      waits for the connection, to read, to write, or both, for
  *                                      the program's wake, or for `deadline`
  *   ws_disconnect(l)                   closes it and lets it go */
 
@@ -4383,10 +4442,14 @@ static int ws_has_token(const char* list, size_t n, const char* token) {
 
 __asm__(".linker_option \"-framework\", \"Network\"");
 
+/* The most that's kept of what came: past it the server's bytes wait until the thread has read. */
+#define LINK_MOST ((size_t)4 << 20)
+
 typedef struct ws_link_state {
     pthread_mutex_t mu;
     bytes in;        /* what's come and not been read */
     size_t sending;  /* bytes handed to a send that hasn't gone */
+    int resting;     /* `in` is full, so nothing more is asked for until it's read */
     int ended;       /* the server ended its side, or the connection failed: nothing more will come */
     int broken;      /* the connection failed or was cancelled, or a send failed: nothing more goes */
     int pipe[2];     /* a byte down it says one of those happened */
@@ -4437,9 +4500,11 @@ static void link_receive(nw_connection_t conn, ws_link_state* s) {
         int over = error != NULL || complete;
         if (over) s->ended = 1;
         if (error) s->broken = 1;
+        s->resting = !over && s->in.len >= LINK_MOST;
+        int more = !over && !s->resting;
         pthread_mutex_unlock(&s->mu);
         link_poke(s);
-        if (!over) link_receive(conn, s);
+        if (more) link_receive(conn, s);
         link_release(s);
     });
 }
@@ -4460,8 +4525,51 @@ static int link_error(nw_error_t e, cx_i32* code) {
     }
 }
 
+/* What the handshake of `conn` agreed (CLX-556). */
+static void tls_facts(wsock* w, nw_connection_t conn) {
+    nw_protocol_definition_t tls = nw_protocol_copy_tls_definition();
+    nw_protocol_metadata_t about = nw_connection_copy_protocol_metadata(conn, tls);
+    nw_release(tls);
+    if (!about) return;
+    sec_protocol_metadata_t agreed = nw_tls_copy_sec_protocol_metadata(about);
+    nw_release(about);
+    w->tls_version = (cx_u32)sec_protocol_metadata_get_negotiated_tls_protocol_version(agreed);
+    w->tls_cipher = (cx_u32)sec_protocol_metadata_get_negotiated_tls_ciphersuite(agreed);
+    sec_protocol_metadata_access_peer_certificate_chain(agreed, ^(sec_certificate_t one) {
+        SecCertificateRef cert = sec_certificate_copy_ref(one);
+        CFDataRef der = SecCertificateCopyData(cert);
+        tls_cert(w, CFDataGetBytePtr(der), (size_t)CFDataGetLength(der));
+        CFRelease(der);
+        CFRelease(cert);
+    });
+    sec_release(agreed);
+}
+
+/* Has TLS trust `anchors`, which the block keeps, and nothing else, for the host. */
+static void tls_trust_only(nw_protocol_options_t options, NSArray* anchors, NSString* host) {
+    sec_protocol_options_t tls = nw_tls_copy_sec_protocol_options(options);
+    sec_protocol_options_set_verify_block(tls, ^(sec_protocol_metadata_t about, sec_trust_t given, sec_protocol_verify_complete_t done) {
+        (void)about;
+        SecTrustRef trust = sec_trust_copy_ref(given);
+        SecPolicyRef policy = SecPolicyCreateSSL(true, (CFStringRef)host);
+        bool ok = trust && policy && SecTrustSetPolicies(trust, policy) == errSecSuccess &&
+                  SecTrustSetAnchorCertificates(trust, (CFArrayRef)anchors) == errSecSuccess &&
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess &&
+                  SecTrustEvaluateWithError(trust, NULL);
+        if (policy) CFRelease(policy);
+        if (trust) CFRelease(trust);
+        done(ok);
+    }, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    sec_release(tls);
+}
+
 static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     l->conn = NULL, l->queue = NULL;
+    CFMutableArrayRef anchors = NULL;
+    if (w->trust && !(anchors = trust_anchors(w->trust, w->trust_len))) {
+        *code = 0;
+        return E_TLS;
+    }
     ws_link_state* s = calloc(1, sizeof *s);
     if (!s) cx_panic_capacity();
     if (pipe(s->pipe) != 0) {
@@ -4479,8 +4587,16 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     char port[8];
     ws_port_text(w->port, port);
     nw_endpoint_t at = nw_endpoint_create_host(w->host, port);
-    nw_parameters_t params = w->tls ? nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION, NW_PARAMETERS_DEFAULT_CONFIGURATION)
-                                    : nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    nw_parameters_configure_protocol_block_t secured = w->tls ? NW_PARAMETERS_DEFAULT_CONFIGURATION : NW_PARAMETERS_DISABLE_PROTOCOL;
+    NSString* named = anchors ? [[NSString alloc] initWithUTF8String:w->host] : nil;
+    if (anchors) {
+        secured = ^(nw_protocol_options_t options) {
+            tls_trust_only(options, (NSArray*)anchors, named);
+        };
+    }
+    nw_parameters_t params = nw_parameters_create_secure_tcp(secured, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    [named release];
+    if (anchors) CFRelease(anchors);
     /* No proxy, as the other systems' connections take none. */
     nw_parameters_set_prefer_no_proxy(params, true);
     l->conn = nw_connection_create(at, params);
@@ -4537,6 +4653,7 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
         link_release(s);
         return e;
     }
+    if (w->raw) tls_facts(w, l->conn);
     link_receive(l->conn, s);
     return 0;
 }
@@ -4620,12 +4737,15 @@ static int ws_recv_some(ws_link* l, bytes* in) {
         if (!add(in, s->in.p, s->in.len)) cx_panic_capacity_held();
         s->in.len = 0;
     }
+    int rested = s->resting;
+    s->resting = 0;
     pthread_mutex_unlock(&s->mu);
+    if (rested) link_receive(l->conn, s);
     return got ? 1 : ended ? -1 : 0;
 }
 
-static void ws_poll(wsock* w, ws_link* l, int writing, cx_u64 deadline) {
-    (void)writing; /* a send that goes pokes the pipe too */
+static void ws_poll(wsock* w, ws_link* l, int reading, int writing, cx_u64 deadline) {
+    (void)reading, (void)writing; /* what comes and a send that goes each poke the pipe */
     struct pollfd fds[2] = {{l->s->pipe[0], POLLIN, 0}, {w->wake[0], POLLIN, 0}};
     int ms = -1;
     if (deadline != WS_FOREVER) {
@@ -4649,12 +4769,76 @@ static void ws_poll(wsock* w, ws_link* l, int writing, cx_u64 deadline) {
 
 /* --- WebSockets' connections on libcurl ----------------------------------------------------- */
 
-enum { O_CONNECT_ONLY = 141, I_ACTIVESOCKET = 0x500000 + 44, I_LASTSOCKET = 0x200000 + 29, E_CURL_AGAIN = 81 };
+enum {
+    O_CONNECT_ONLY = 141, O_CERTINFO = 172, O_SSL_ENABLE_ALPN = 226, I_LASTSOCKET = 0x200000 + 29, I_CERTINFO = 0x400000 + 34,
+    I_TLS_SSL_PTR = 0x400000 + 45, I_ACTIVESOCKET = 0x500000 + 44, E_CURL_AGAIN = 81
+};
 
 typedef struct {
     void* h;
     int sock;
 } ws_link;
+
+/* struct curl_slist, curl_certinfo and curl_tlssessioninfo, as curl.h lays them out. */
+typedef struct curl_line {
+    char* text;
+    struct curl_line* next;
+} curl_line;
+typedef struct {
+    int count;
+    curl_line** certs;
+} curl_certs;
+typedef struct {
+    int backend; /* 1, CURLSSLBACKEND_OPENSSL, for OpenSSL, LibreSSL and BoringSSL */
+    void* session;
+} curl_tls;
+
+/* The certificate in `pem`, between its BEGIN and END lines, as one of those the server sent. */
+static void tls_cert_pem(wsock* w, const char* pem) {
+    const char* p = strstr(pem, "-----BEGIN CERTIFICATE-----");
+    if (!p) return;
+    bytes der = {0};
+    cx_u32 bits = 0;
+    int n = 0;
+    for (p += 27; *p && *p != '-' && *p != '='; p++) {
+        char c = *p;
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (v < 0) continue;
+        bits = bits << 6 | (cx_u32)v;
+        if ((n = n + 6) >= 8) {
+            n -= 8;
+            cx_u8 b = (cx_u8)(bits >> n);
+            if (!add(&der, &b, 1)) cx_panic_capacity();
+        }
+    }
+    if (der.len) tls_cert(w, der.p, der.len);
+    free(der.p);
+}
+
+/* What the handshake agreed (CLX-556): the certificates from libcurl, and the version and the
+ * cipher from its TLS library where that's OpenSSL or one with its names, found beside libcurl. */
+static void tls_facts(wsock* w, void* h) {
+    curl_certs* all = NULL;
+    if (curl.easy_getinfo(h, I_CERTINFO, &all) == 0 && all) {
+        for (int i = 0; i < all->count; i++) {
+            for (curl_line* at = all->certs[i]; at; at = at->next) {
+                if (at->text && strncmp(at->text, "Cert:", 5) == 0) tls_cert_pem(w, at->text + 5);
+            }
+        }
+    }
+    curl_tls* tls = NULL;
+    if (curl.easy_getinfo(h, I_TLS_SSL_PTR, &tls) != 0 || !tls || tls->backend != 1 || !tls->session) return;
+    int (*version)(const void*);
+    const void* (*cipher)(const void*);
+    unsigned long (*cipher_id)(const void*);
+    *(void**)&version = dlsym(curl_lib, "SSL_version");
+    *(void**)&cipher = dlsym(curl_lib, "SSL_get_current_cipher");
+    *(void**)&cipher_id = dlsym(curl_lib, "SSL_CIPHER_get_id");
+    if (version) w->tls_version = (cx_u32)version(tls->session) & 0xFFFF;
+    const void* c = cipher && cipher_id ? cipher(tls->session) : NULL;
+    /* Its number is TLS's in the low 16 bits. */
+    if (c) w->tls_cipher = (cx_u32)cipher_id(c) & 0xFFFF;
+}
 
 static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     (void)deadline; /* libcurl's own timeout is the same */
@@ -4672,6 +4856,15 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     curl.easy_setopt(h, O_PROTOCOLS, 3L);
     curl.easy_setopt(h, O_CONNECT_ONLY, 1L);
     curl.easy_setopt(h, O_TIMEOUT_MS, (long)w->timeout_ms);
+    if (w->raw) {
+        /* What goes over it needn't be HTTP, so nothing says it is. */
+        curl.easy_setopt(h, O_SSL_ENABLE_ALPN, 0L);
+        curl.easy_setopt(h, O_CERTINFO, 1L);
+        if (w->trust && !trust_only(h, w->trust, w->trust_len)) {
+            curl.easy_cleanup(h);
+            return E_UNAVAILABLE;
+        }
+    }
     int e = curl.easy_perform(h);
     if (e != 0) {
         *code = e;
@@ -4688,6 +4881,7 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
         curl.easy_cleanup(h);
         return E_OS;
     }
+    if (w->raw) tls_facts(w, h);
     l->sock = sock;
     return 0;
 }
@@ -4713,19 +4907,21 @@ static int ws_unsent(ws_link* l) {
 
 static int ws_recv_some(ws_link* l, bytes* in) {
     int got_any = 0;
-    for (;;) {
+    for (size_t most = in->len + (1u << 20); in->len < most;) {
         if (!grow(in, 65536)) cx_panic_capacity();
         size_t n = 0;
         int e = curl.easy_recv(l->h, in->p + in->len, 65536, &n);
-        if (e == E_CURL_AGAIN) return got_any;
+        if (e == E_CURL_AGAIN) break;
         if (e != 0 || n == 0) return -1;
         in->len += n;
         got_any = 1;
     }
+    return got_any;
 }
 
-static void ws_poll(wsock* w, ws_link* l, int writing, cx_u64 deadline) {
-    struct pollfd fds[2] = {{l->sock, (short)(POLLIN | (writing ? POLLOUT : 0)), 0}, {w->wake[0], POLLIN, 0}};
+static void ws_poll(wsock* w, ws_link* l, int reading, int writing, cx_u64 deadline) {
+    /* A negative descriptor is one poll leaves out. */
+    struct pollfd fds[2] = {{reading || writing ? l->sock : -1, (short)((reading ? POLLIN : 0) | (writing ? POLLOUT : 0)), 0}, {w->wake[0], POLLIN, 0}};
     int ms = -1;
     if (deadline != WS_FOREVER) {
         cx_u64 now = ws_now_ms();
@@ -4785,6 +4981,7 @@ enum {
     SSPI_SCHANNEL_CRED_VERSION = 4,
     SSPI_SCH_CREDENTIALS_VERSION = 5,
     SSPI_NO_DEFAULT_CREDS = 0x10,
+    SSPI_MANUAL_CRED_VALIDATION = 0x8,
     SSPI_AUTO_CRED_VALIDATION = 0x20,
     SSPI_USE_STRONG_CRYPTO = 0x00400000,
     /* ISC_REQ_SEQUENCE_DETECT, _REPLAY_DETECT, _CONFIDENTIALITY, _ALLOCATE_MEMORY, _EXTENDED_ERROR, _STREAM */
@@ -4797,7 +4994,21 @@ enum {
     SSPI_HEADER = 7,
     SSPI_ALERT = 17,
     SSPI_STREAM_SIZES = 4,
+    SSPI_REMOTE_CERT = 0x53,
+    SSPI_CIPHER_INFO = 0x64,
 };
+/* SecPkgContext_CipherInfo, from Windows Vista. */
+typedef struct {
+    DWORD version, protocol, suite, base_suite;
+    WCHAR suite_name[64], cipher_name[64];
+    DWORD cipher_len, block_len;
+    WCHAR hash_name[64];
+    DWORD hash_len;
+    WCHAR exchange_name[64];
+    DWORD exchange_min, exchange_max;
+    WCHAR cert_name[64];
+    DWORD key_type;
+} ws_cipher_info;
 #define SSPI_OK 0L
 #define SSPI_CONTINUE ((LONG)0x00090312L)
 #define SSPI_INCOMPLETE ((LONG)0x80090318L)
@@ -4860,9 +5071,12 @@ typedef struct {
     int renegotiating; /* TLS 1.3 sent a message after the handshake, which Schannel is reading */
 } ws_link;
 
-static void ws_poll(wsock* w, ws_link* l, int writing, cx_u64 deadline) {
-    /* The socket's event says it has room only after a send found it full, so a writer that
-     * hasn't found it full yet goes and tries. */
+static void ws_poll(wsock* w, ws_link* l, int reading, int writing, cx_u64 deadline) {
+    /* The socket's event says once that something has come, until it's read, so one who doesn't
+     * read isn't woken for it again and again. */
+    (void)reading;
+    /* It says it has room only after a send found it full, so a writer that hasn't found it full
+     * yet goes and tries. */
     if (writing && !l->blocked) return;
     DWORD ms = INFINITE;
     if (deadline != WS_FOREVER) {
@@ -4901,7 +5115,7 @@ static int ws_send_all(wsock* w, ws_link* l, const void* p, size_t n, cx_u64 dea
         if (!ws_flush(l)) return 0;
         if (l->sealed.len == 0) return 1;
         if (ws_now_ms() >= deadline) return 0;
-        ws_poll(w, l, 1, deadline);
+        ws_poll(w, l, 1, 1, deadline);
     }
 }
 
@@ -4917,7 +5131,7 @@ static int ws_read_raw(wsock* w, ws_link* l, cx_u64 deadline) {
         }
         if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return -1;
         if (ws_now_ms() >= deadline) return 0;
-        ws_poll(w, l, 0, deadline);
+        ws_poll(w, l, 1, 0, deadline);
     }
 }
 
@@ -4951,6 +5165,83 @@ static LONG ws_tls_step(ws_link* l, int first) {
     return st;
 }
 
+/* Whether `cert`, with the others the server sent in its store, chains to one of `w`'s own
+ * certificates and is for the host `target`, with nothing else wrong, such as a date: what
+ * Schannel checks itself where the system's roots are trusted. */
+static int ws_trusted(wsock* w, PCCERT_CONTEXT cert, wchar_t* target) {
+    HCERTSTORE roots = NULL;
+    HCERTCHAINENGINE engine = NULL;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    int ok = win_own_roots(w->trust, w->trust_len, &roots, &engine) == 0;
+    if (ok) {
+        chain = win_chain(engine, cert);
+        ok = chain && chain->TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
+    }
+    if (ok) {
+        HTTPSPolicyCallbackData https;
+        memset(&https, 0, sizeof https);
+        https.cbStruct = sizeof https;
+        https.dwAuthType = AUTHTYPE_SERVER;
+        https.pwszServerName = target;
+        CERT_CHAIN_POLICY_PARA para;
+        memset(&para, 0, sizeof para);
+        para.cbSize = sizeof para;
+        para.pvExtraPolicyPara = &https;
+        CERT_CHAIN_POLICY_STATUS status;
+        memset(&status, 0, sizeof status);
+        status.cbSize = sizeof status;
+        ok = c32.verify_policy(CERT_CHAIN_POLICY_SSL, chain, &para, &status) && status.dwError == 0;
+    }
+    if (chain) c32.free_chain(chain);
+    if (engine) c32.free_engine(engine);
+    if (roots) c32.close_store(roots, 0);
+    return ok;
+}
+
+/* What the handshake agreed (CLX-556), once `w`'s own roots, if it has them, trust the server: 0,
+ * or E_TLS if they don't. */
+static int ws_tls_facts(wsock* w, ws_link* l) {
+    once(&c32_state, c32_load);
+    PCCERT_CONTEXT cert = NULL;
+    if (!c32_loaded || sspi.query(&l->ctx, SSPI_REMOTE_CERT, &cert) != SSPI_OK || !cert) return w->trust ? E_TLS : 0;
+    if (w->trust && !ws_trusted(w, cert, l->target)) {
+        c32.free_cert(cert);
+        return E_TLS;
+    }
+    tls_cert(w, cert->pbCertEncoded, cert->cbCertEncoded);
+    /* The others it sent are in the certificate's store, in no order that's said: each is the one
+     * that signed the one before it. */
+    PCCERT_CONTEXT last = cert;
+    for (int depth = 0; depth < 10; depth++) {
+        CERT_NAME_BLOB* by = &last->pCertInfo->Issuer;
+        PCCERT_CONTEXT at = NULL;
+        while ((at = c32.next_cert(cert->hCertStore, at))) {
+            CERT_NAME_BLOB* name = &at->pCertInfo->Subject;
+            if (name->cbData == by->cbData && memcmp(name->pbData, by->pbData, by->cbData) == 0) break;
+        }
+        int same = at && at->cbCertEncoded == last->cbCertEncoded && memcmp(at->pbCertEncoded, last->pbCertEncoded, at->cbCertEncoded) == 0;
+        if (last != cert) c32.free_cert(last);
+        last = cert;
+        if (at && !same) {
+            tls_cert(w, at->pbCertEncoded, at->cbCertEncoded);
+            last = at;
+        } else {
+            if (at) c32.free_cert(at);
+            break;
+        }
+    }
+    if (last != cert) c32.free_cert(last);
+    c32.free_cert(cert);
+    ws_cipher_info info;
+    memset(&info, 0, sizeof info);
+    info.version = 1;
+    if (sspi.query(&l->ctx, SSPI_CIPHER_INFO, &info) == SSPI_OK) {
+        w->tls_version = info.protocol & 0xFFFF;
+        w->tls_cipher = info.suite & 0xFFFF;
+    }
+    return 0;
+}
+
 /* The TLS handshake, by `deadline`: 0, or what went wrong. */
 static int ws_tls_handshake(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     once(&sspi_state, sspi_load);
@@ -4958,15 +5249,18 @@ static int ws_tls_handshake(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code)
         *code = (cx_i32)GetLastError();
         return E_OS;
     }
+    /* With roots of its own, it's ws_tls_facts that checks the server's certificate, before
+     * anything is sent over the connection. */
+    DWORD checked = w->trust ? SSPI_MANUAL_CRED_VALIDATION : SSPI_AUTO_CRED_VALIDATION;
     ws_sch_credentials creds = {0};
     creds.version = SSPI_SCH_CREDENTIALS_VERSION;
-    creds.flags = SSPI_NO_DEFAULT_CREDS | SSPI_AUTO_CRED_VALIDATION;
+    creds.flags = SSPI_NO_DEFAULT_CREDS | checked;
     wchar_t package[] = L"Microsoft Unified Security Protocol Provider";
     LONG st = sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &creds, NULL, NULL, &l->cred, NULL);
     if (st != SSPI_OK) {
         ws_schannel_cred old = {0};
         old.version = SSPI_SCHANNEL_CRED_VERSION;
-        old.flags = SSPI_NO_DEFAULT_CREDS | SSPI_AUTO_CRED_VALIDATION | SSPI_USE_STRONG_CRYPTO;
+        old.flags = SSPI_NO_DEFAULT_CREDS | checked | SSPI_USE_STRONG_CRYPTO;
         st = sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &old, NULL, NULL, &l->cred, NULL);
     }
     if (st != SSPI_OK) {
@@ -5005,7 +5299,7 @@ static int ws_tls_handshake(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code)
         *code = (cx_i32)st;
         return E_TLS;
     }
-    return 0;
+    return w->raw ? ws_tls_facts(w, l) : 0;
 }
 
 static void ws_disconnect(ws_link* l) {
@@ -5185,7 +5479,7 @@ static int ws_unseal(ws_link* l, bytes* in) {
 static int ws_recv_some(ws_link* l, bytes* in) {
     int got_any = 0, ended = 0;
     bytes* to = l->tls ? &l->raw : in;
-    for (;;) {
+    for (size_t most = to->len + (1u << 20); to->len < most;) {
         if (!grow(to, 65536)) cx_panic_capacity();
         int n = recv(l->s, to->p + to->len, 65536, 0);
         if (n > 0) {
@@ -5258,7 +5552,7 @@ static void ws_talk(wsock* w, ws_link* l, cx_u64 deadline) {
             failed = E_TIMEOUT;
             break;
         }
-        if (r == 0) ws_poll(w, l, out.len > 0 || ws_unsent(l), deadline);
+        if (r == 0) ws_poll(w, l, 1, out.len > 0 || ws_unsent(l), deadline);
     }
     if (!failed) {
         /* "HTTP/1.1 101 Switching Protocols", the upgrade, and the key's answer. */
@@ -5455,7 +5749,7 @@ static void ws_talk(wsock* w, ws_link* l, cx_u64 deadline) {
             /* What the frames above added goes now, as Network.framework's poll waits for news, not
              * for room to write. */
             if (out.len && !ws_send_some(l, &out, &sent)) continue;
-            if (out.len || ws_unsent(l)) ws_poll(w, l, 1, close_by);
+            if (out.len || ws_unsent(l)) ws_poll(w, l, 1, 1, close_by);
             continue;
         }
         if (r < 0) {
@@ -5499,10 +5793,67 @@ static void ws_talk(wsock* w, ws_link* l, cx_u64 deadline) {
         if (r == 0) {
             /* A pong the frames above added goes before the wait, as in the close's case. */
             if (out.len && !ws_send_some(l, &out, &sent)) continue;
-            ws_poll(w, l, out.len > 0 || ws_unsent(l), wake_at);
+            ws_poll(w, l, 1, out.len > 0 || ws_unsent(l), wake_at);
         }
     }
     free(out.p), free(in.p), free(message.p), free(queued.p);
+}
+
+/* The most a TLS connection (CLX-556) reads ahead of the program: past it the server's bytes wait
+ * in the network, and then at the server, until the program takes some. */
+#define RAW_MOST ((size_t)1 << 20)
+
+/* Reads and writes a TLS connection's bytes as they are, until it ends (CLX-556). */
+static void raw_talk(wsock* w, ws_link* l) {
+    bytes out = {0}, in = {0};
+    size_t sent = 0;
+    cx_u64 close_by = WS_FOREVER;
+    ws_lock(w);
+    if (w->state == WS_CONNECTING) w->state = WS_OPEN;
+    ws_signal(w);
+    ws_tell(w);
+    ws_unlock(w);
+    for (;;) {
+        ws_lock(w);
+        if (w->out.len && out.len == 0) {
+            bytes t = out;
+            out = w->out;
+            w->out = t;
+        } else if (w->out.len) {
+            if (!add(&out, w->out.p, w->out.len)) cx_panic_capacity_held();
+            w->out.len = 0;
+        }
+        int closing = w->closing, full = w->held >= RAW_MOST;
+        ws_unlock(w);
+        /* What the server sent before a connection failed is still the program's. */
+        int lost = !ws_send_some(l, &out, &sent);
+        if (sent > RAW_MOST) {
+            memmove(out.p, out.p + sent, out.len - sent);
+            out.len -= sent, sent = 0;
+        }
+        int writing = !lost && (out.len > 0 || ws_unsent(l));
+        ws_lock(w);
+        w->sending = lost ? 0 : out.len - sent;
+        ws_unlock(w);
+        if (closing) {
+            /* What the program sent goes, for a while at most, and the server isn't heard any more. */
+            if (close_by == WS_FOREVER) close_by = ws_now_ms() + (w->timeout_ms < 10000 ? w->timeout_ms : 10000);
+            if (!writing || ws_now_ms() >= close_by) break;
+            ws_poll(w, l, 0, 1, close_by);
+            continue;
+        }
+        if (full && !lost) {
+            ws_poll(w, l, 0, writing, WS_FOREVER);
+            continue;
+        }
+        int r = ws_recv_some(l, &in);
+        if (in.len) ws_deliver(w, OP_BINARY, (const cx_u8*)in.p, in.len);
+        in.len = 0;
+        if (r < 0 || (r == 0 && lost)) break;
+        if (r == 0) ws_poll(w, l, 1, writing, WS_FOREVER);
+    }
+    ws_end(w, E_CLOSED, 0, NULL, 0);
+    free(out.p), free(in.p);
 }
 
 /* Connects, makes the handshake, then reads and writes frames until the connection ends. */
@@ -5515,7 +5866,8 @@ static void ws_run(wsock* w) {
         ws_fail(w, e, code);
         return;
     }
-    ws_talk(w, &link, deadline);
+    if (w->raw) raw_talk(w, &link);
+    else ws_talk(w, &link, deadline);
     ws_disconnect(&link);
 }
 
@@ -5531,44 +5883,23 @@ static void* ws_thread_main(void* p) {
 }
 #endif
 
-/* Starts connecting to `url`, `ws://` or `wss://`, with the caller's header lines, each ending in
- * "\r\n", which std.http.websocket has checked. The connection may take `timeout_ms` to open, a
- * message may be `limit` bytes long, and with a ping interval it's pinged when it's been quiet
- * that long, and ends if it stays quiet for the ping timeout after. */
-cx_u64 cx_http_ws_open(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, cx_u32 timeout_ms, cx_usize limit,
-                       cx_u32 ping_interval_ms, cx_u32 ping_timeout_ms) {
+/* A connection that hasn't started, which may take `timeout_ms` to open. */
+static wsock* ws_new(cx_u32 timeout_ms) {
     wsock* w = calloc(1, sizeof(wsock));
     if (!w) cx_panic_capacity();
     ws_init_lock(w);
     w->timeout_ms = timeout_ms;
-    w->limit = limit;
-    w->ping_interval_ms = ping_interval_ms;
-    w->ping_timeout_ms = ping_timeout_ms;
-    w->head = dup_text((const char*)head, head_len);
     w->state = WS_CONNECTING;
 #ifndef _WIN32
     w->wake[0] = w->wake[1] = -1;
 #endif
-    /* ws:// is http:// and wss:// is https:// to std.http's URL reader. */
-    request r = {0};
-    int ok = 0;
-    if (url_len >= 6 && starts_ci((const char*)url, url_len, "wss://")) {
-        char* u = malloc(url_len + 3);
-        if (!u) cx_panic_capacity();
-        memcpy(u, "https://", 8);
-        memcpy(u + 8, url + 6, url_len - 6);
-        ok = parse_url(&r, u, url_len + 2);
-        free(u);
-    } else if (url_len >= 5 && starts_ci((const char*)url, url_len, "ws://")) {
-        char* u = malloc(url_len + 3);
-        if (!u) cx_panic_capacity();
-        memcpy(u, "http://", 7);
-        memcpy(u + 7, url + 5, url_len - 5);
-        ok = parse_url(&r, u, url_len + 2);
-        free(u);
-    }
-    w->url = r.url, w->host = r.host, w->target = r.target, w->port = r.port, w->tls = r.https;
-    int error = ok ? 0 : E_BAD_URL;
+    return w;
+}
+
+/* Starts the thread of a connection to what `r` was read from, unless there was an error, which
+ * it then ends with. */
+static cx_u64 ws_begin(wsock* w, const request* r, int error) {
+    w->url = r->url, w->host = r->host, w->target = r->target, w->port = r->port, w->tls = r->https;
 #ifdef _WIN32
     if (!error) {
         w->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -5578,7 +5909,7 @@ cx_u64 cx_http_ws_open(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx
 #ifndef CX_IOS
     if (!error) {
         once(&curl_state, curl_load);
-        if (!curl_loaded || !curl.easy_send || !curl.easy_recv) error = E_UNAVAILABLE;
+        if (!curl_loaded || !curl.easy_send || !curl.easy_recv || (w->trust && !curl_blobs)) error = E_UNAVAILABLE;
     }
 #endif
     if (!error) {
@@ -5603,6 +5934,38 @@ cx_u64 cx_http_ws_open(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx
         w->error = error;
     }
     return table_add(&sockets, w);
+}
+
+/* Starts connecting to `url`, `ws://` or `wss://`, with the caller's header lines, each ending in
+ * "\r\n", which std.http.websocket has checked. The connection may take `timeout_ms` to open, a
+ * message may be `limit` bytes long, and with a ping interval it's pinged when it's been quiet
+ * that long, and ends if it stays quiet for the ping timeout after. */
+cx_u64 cx_http_ws_open(const cx_u8* url, cx_usize url_len, const cx_u8* head, cx_usize head_len, cx_u32 timeout_ms, cx_usize limit,
+                       cx_u32 ping_interval_ms, cx_u32 ping_timeout_ms) {
+    wsock* w = ws_new(timeout_ms);
+    w->limit = limit;
+    w->ping_interval_ms = ping_interval_ms;
+    w->ping_timeout_ms = ping_timeout_ms;
+    w->head = dup_text((const char*)head, head_len);
+    /* ws:// is http:// and wss:// is https:// to std.http's URL reader. */
+    request r = {0};
+    int ok = 0;
+    if (url_len >= 6 && starts_ci((const char*)url, url_len, "wss://")) {
+        char* u = malloc(url_len + 3);
+        if (!u) cx_panic_capacity();
+        memcpy(u, "https://", 8);
+        memcpy(u + 8, url + 6, url_len - 6);
+        ok = parse_url(&r, u, url_len + 2);
+        free(u);
+    } else if (url_len >= 5 && starts_ci((const char*)url, url_len, "ws://")) {
+        char* u = malloc(url_len + 3);
+        if (!u) cx_panic_capacity();
+        memcpy(u, "http://", 7);
+        memcpy(u + 7, url + 5, url_len - 5);
+        ok = parse_url(&r, u, url_len + 2);
+        free(u);
+    }
+    return ws_begin(w, &r, ok ? 0 : E_BAD_URL);
 }
 
 static wsock* ws_of(cx_u64 h) { return table_find(&sockets, h); }
@@ -5688,8 +6051,12 @@ cx_i32 cx_http_ws_receive(cx_u64 h, cx_u32 timeout_ms) {
             w->taken.len = 0;
             if (m->len && !add(&w->taken, m->data, m->len)) cx_panic_capacity_held();
             int kind = m->kind;
+            /* A TLS connection's thread that stopped reading, as the program was far behind, goes on. */
+            int more = w->raw && w->held >= RAW_MOST && w->held - m->len < RAW_MOST;
+            w->held -= m->len;
             free(m);
             ws_unlock(w);
+            if (more) ws_wake(w);
             return kind;
         }
         if (w->state == WS_CLOSED) {
@@ -5755,11 +6122,14 @@ cx_i32 cx_http_ws_code(cx_u64 h) {
     return c;
 }
 
-/* The close's reason, or the protocol the server chose: 0 for the reason, 1 for the protocol. */
+/* The close's reason for 0, the protocol the server chose for 1, or the certificates it sent for
+ * 2, each in DER after its length in 3 bytes. */
+static bytes* ws_text_of(wsock* w, cx_u32 which) { return which == 0 ? &w->close_reason : which == 1 ? &w->protocol : &w->certs; }
+
 cx_usize cx_http_ws_text_len(cx_u64 h, cx_u32 which) {
     wsock* w = ws_of(h);
     ws_lock(w);
-    size_t n = which ? w->protocol.len : w->close_reason.len;
+    size_t n = ws_text_of(w, which)->len;
     ws_unlock(w);
     return n;
 }
@@ -5767,7 +6137,7 @@ cx_usize cx_http_ws_text_len(cx_u64 h, cx_u32 which) {
 void cx_http_ws_text(cx_u64 h, cx_u32 which, cx_u8* out) {
     wsock* w = ws_of(h);
     ws_lock(w);
-    bytes* b = which ? &w->protocol : &w->close_reason;
+    bytes* b = ws_text_of(w, which);
     if (b->len) memcpy(out, b->p, b->len);
     ws_unlock(w);
 }
@@ -5803,4 +6173,85 @@ void cx_http_ws_close(cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reaso
 #endif
     }
     ws_free(w);
+}
+
+/* --- TLS connections, behind std.net.tls (CLX-556) ------------------------------------------ *
+ *
+ * A client's side of TLS for any protocol, over the connections WebSockets have: libcurl's on
+ * Linux and macOS, Network.framework's on iOS, and Winsock's with Schannel on Windows. Each checks
+ * the server's certificate and its name before the connection is open, against the system's roots
+ * or the caller's own. It runs on a thread of its own as a WebSocket does, is waited for, woken
+ * and closed by the same calls, and what comes is queued as a WebSocket's binary messages are,
+ * though how the bytes are cut up says nothing. */
+
+/* Starts connecting to `host`, a name or an address, at `port`. With `trust`, as a request's
+ * (CLX-707), it trusts those certificates in place of the system's. */
+cx_u64 cx_http_tls_open(const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len) {
+    wsock* w = ws_new(timeout_ms);
+    w->raw = 1;
+    if (trust_len) {
+        w->trust = malloc(trust_len);
+        if (!w->trust) cx_panic_capacity();
+        memcpy(w->trust, trust, trust_len);
+        w->trust_len = trust_len;
+    }
+    /* std.http's URL reader reads the host, an IPv6 address in brackets there, once nothing in it
+     * can end the host early. */
+    int ok = host_len > 0 && host_len <= 255 && port > 0 && port < 65536, colon = 0;
+    for (cx_usize i = 0; i < host_len && ok; i++) {
+        cx_u8 c = host[i];
+        colon = colon || c == ':';
+        ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '.' || c == '_' || c == ':';
+    }
+    request r = {0};
+    if (ok) {
+        char digits[8];
+        ws_port_text(port, digits);
+        bytes url = {0};
+        const char* before = colon ? "https://[" : "https://";
+        const char* after = colon ? "]:" : ":";
+        if (!add(&url, before, strlen(before)) || !add(&url, host, host_len) || !add(&url, after, strlen(after)) ||
+            !add(&url, digits, strlen(digits)) || !add(&url, "/", 1)) {
+            cx_panic_capacity();
+        }
+        ok = parse_url(&r, url.p, url.len);
+        free(url.p);
+    }
+    return ws_begin(w, &r, ok ? 0 : E_BAD_URL);
+}
+
+/* Sends bytes, or queues them while the connection opens: 0, or what the connection ended with. */
+cx_i32 cx_http_tls_send(cx_u64 h, const cx_u8* p, cx_usize n) {
+    wsock* w = ws_of(h);
+    if (!w) return -1;
+    ws_lock(w);
+    if (w->state == WS_CLOSED) {
+        int error = w->error;
+        ws_unlock(w);
+        return error;
+    }
+    if (n && !add(&w->out, p, n)) cx_panic_capacity_held();
+    ws_unlock(w);
+    if (n) ws_wake(w);
+    return 0;
+}
+
+/* How many of the bytes sent wait for the connection to take them. */
+cx_usize cx_http_tls_unsent(cx_u64 h) {
+    wsock* w = ws_of(h);
+    if (!w) return 0;
+    ws_lock(w);
+    size_t n = w->state == WS_CLOSED ? 0 : w->out.len + w->sending;
+    ws_unlock(w);
+    return n;
+}
+
+/* What the handshake agreed, in TLS's numbers: the version for 0, the cipher for 1. */
+cx_u32 cx_http_tls_agreed(cx_u64 h, cx_u32 which) {
+    wsock* w = ws_of(h);
+    if (!w) return 0;
+    ws_lock(w);
+    cx_u32 n = w->state == WS_CONNECTING ? 0 : which ? w->tls_cipher : w->tls_version;
+    ws_unlock(w);
+    return n;
 }

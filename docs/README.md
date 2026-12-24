@@ -153,6 +153,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 78. [std.plugin.file](std/plugin-file.md): a plugin library's descriptor head, `abi_version`, `struct_size`, `trusted_required` and `fuel`, read from its bytes without loading or running it
 79. [std.build_info](std/build-info.md): what a program was built from, the commit, branch and Calx version, and when, so it can say which build it is
 80. [std.stacks](std/stacks.md): the calls each of the program's threads is in, read while it runs, for a program that has to say what it's stuck on, as Java's `jstack` and Python's `faulthandler.dump_traceback` give them, and an end to the program that works whatever its threads are doing
+81. [std.net.tls](std/net-tls.md): a client's side of TLS for any protocol, as Python's `ssl` gives one: a connection to a host and port on the system's own TLS, with its certificate checks, whose bytes are the program's own
 
 ### Java compatibility
 

@@ -1,0 +1,262 @@
+/// A client's side of TLS for any protocol: a connection to a host and port whose bytes are the
+/// program's own, as Python's `ssl.create_default_context().wrap_socket(...)` gives one, for mail,
+/// databases, or a protocol of one's own. The system's TLS makes it, so certificates are checked
+/// as `std.http`'s are: the server's must chain to a root the system trusts, or to one the program
+/// gives, be for the host it asked for, and be in date, before anything is sent. Nothing turns
+/// that off. Each connection runs on a thread of its own, which sends what the program queued and
+/// keeps what comes until the program takes it.
+///
+/// `std.net` has the server's side, `listen_tls` and `start_tls`.
+module std.net.tls
+
+import std.net.roots.{trust_roots}
+import std.net.waker.{Waker as NetWaker}
+
+extern "C" {
+    fn cx_http_tls_open(host: *const u8, host_len: usize, port: u32, timeout_ms: u32, trust: *const u8, trust_len: usize) -> u64
+    fn cx_http_tls_send(h: u64, p: *const u8, n: usize) -> i32
+    fn cx_http_tls_unsent(h: u64) -> usize
+    fn cx_http_tls_agreed(h: u64, which: u32) -> u32
+    fn cx_http_ws_state(h: u64) -> i32
+    fn cx_http_ws_wait_open(h: u64) -> i32
+    fn cx_http_ws_receive(h: u64, timeout_ms: u32) -> i32
+    fn cx_http_ws_taken_len(h: u64) -> usize
+    fn cx_http_ws_taken(h: u64, out: *u8)
+    fn cx_http_ws_code(h: u64) -> i32
+    fn cx_http_ws_text_len(h: u64, which: u32) -> usize
+    fn cx_http_ws_text(h: u64, which: u32, out: *u8)
+    fn cx_http_ws_close(h: u64, code: u32, reason: *const u8, reason_len: usize)
+    fn cx_http_ws_wake(h: u64)
+    fn cx_http_ws_wake_on(h: u64, hooks: usize, net: u64)
+}
+
+/// Wakes a `TlsConn`'s `receive` from another thread, so a thread waiting for the server hears that
+/// another has something for it: the `receive` waiting gives `none` at once, or the next one does
+/// if none is waiting, and wakes that come before it are one. It's `Copy` and `Send`, every copy
+/// wakes the same connection, and once that's closed a wake does nothing.
+pub struct Waker {
+    handle: u64,
+}
+
+impl Waker {
+    /// Wakes the connection's `receive`. Any thread can.
+    pub fn wake(self) {
+        unsafe {
+            cx_http_ws_wake(self.handle)
+        }
+    }
+}
+
+/// Why a connection didn't open, or what it ended with.
+pub enum Error {
+    /// The host isn't a name or an address in ASCII, or the port is 0.
+    BadHost
+    /// No name server knows the host.
+    Resolve
+    /// Nothing answered at the host and port.
+    Connect
+    /// The TLS handshake failed: the server doesn't speak TLS, or its certificate isn't trusted, is
+    /// for another host or is out of date.
+    Tls
+    /// It didn't open within the time.
+    Timeout
+    /// The server ended the connection, or it broke. What came before the end was given first.
+    Closed
+    /// The system has nothing to make the connection with: on Linux, libcurl isn't installed, or
+    /// with `trust`, it's older than 7.77 or its TLS library takes no certificates from memory.
+    Unavailable
+    /// Something else, with the system's error code.
+    Os(i32)
+}
+
+/// What went wrong, in words.
+impl Display for Error {
+    fn show(self) {
+        match self {
+            BadHost => print("not a host and port"),
+            Resolve => print("can't find the host"),
+            Connect => print("can't connect: nothing answered at the host and port"),
+            Tls => print("the TLS handshake failed"),
+            Timeout => print("timed out"),
+            Closed => print("the connection is closed"),
+            Unavailable => print("there's no TLS client on this system; on Linux, install libcurl"),
+            Os(code) => print("system error {code}"),
+        }
+    }
+}
+
+/// What a connection's handshake agreed.
+pub struct Agreed {
+    /// The certificates the server sent, in DER, its own first and then each one that signed the
+    /// one before it. `std.crypto`'s `X509Certificate.from_der` reads them.
+    pub certificates: List<List<u8>>
+    /// TLS's number for its version: `0x0304` for TLS 1.3 and `0x0303` for TLS 1.2, or 0 where the
+    /// system won't say.
+    pub version: u16
+    /// TLS's number for the cipher suite, as IANA lists them: `0x1301` for
+    /// TLS_AES_128_GCM_SHA256, or 0 where the system won't say.
+    pub cipher: u16
+}
+
+/// A TLS connection to a server: opening, open, or closed and keeping what it ended with. It's a
+/// handle, so it can't be copied. It's open until `close`, the server ends it, or the program ends.
+@handle
+pub struct TlsConn {
+    handle: u64
+}
+
+fn error_of(h: u64, kind: i32) -> Error {
+    return match kind {
+        1 => Error.BadHost,
+        2 => Error.Resolve,
+        3 => Error.Connect,
+        4 => Error.Tls,
+        5 => Error.Timeout,
+        8 => Error.Unavailable,
+        11 => Error.Closed,
+        _ => Error.Os(unsafe { cx_http_ws_code(h) }),
+    }
+}
+
+/// Starts opening a connection to `host`, a name or an IP address, at `port`, and gives it at once,
+/// while it opens on its own thread, for a program with a loop of its own: what's sent while it
+/// opens goes once it's open, and `receive` gives none until then. Opening, TCP and the handshake
+/// both, may take `timeout_ms` milliseconds. If it can't open, `receive`, `send` and `wait_open`
+/// fail with why.
+///
+/// With `trust`, PEM texts of one or more `-----BEGIN CERTIFICATE-----` blocks each, the connection
+/// trusts those certificates in place of the system's roots, for a server with a certificate of its
+/// own, as `std.http`'s requests do. The name and the dates are still checked.
+///
+/// The handshake offers no application protocol (ALPN), and no certificate of the client's. It
+/// panics if the timeout is 0, or a text in `trust` has no certificate block, or one that isn't
+/// base64.
+@track_caller
+pub fn open(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn {
+    if timeout_ms == 0 {
+        panic("a TLS connection's timeout is at least 1 ms")
+    }
+    let roots = trust_roots(trust)
+    let h = unsafe { cx_http_tls_open(host.as_ptr(), host.len(), u32(port), timeout_ms, roots.as_ptr(), roots.len()) }
+    return TlsConn { handle: h }
+}
+
+/// Opens a connection to `host` at `port` and waits until it's open, as a script wants it: `open`,
+/// then `wait_open`.
+@track_caller
+pub fn connect(host: String, port: u16, timeout_ms: u32 = 30000, trust: List<String> = []) -> TlsConn ! Error {
+    let conn = open(host, port, timeout_ms, trust)
+    try conn.wait_open()
+    return conn
+}
+
+impl TlsConn {
+    /// Whether it's open: the handshake is done and it hasn't closed.
+    pub fn is_open(self) -> bool {
+        return unsafe { cx_http_ws_state(self.handle) } == 1
+    }
+
+    /// Waits while it opens, and fails with why if it didn't, or with what it ended with if it has
+    /// closed since.
+    pub fn wait_open(self) ! Error {
+        let kind = unsafe { cx_http_ws_wait_open(self.handle) }
+        if kind != 0 {
+            fail error_of(self.handle, kind)
+        }
+    }
+
+    /// What the handshake agreed, or `none` while it opens or if it didn't open.
+    pub fn agreed(self) -> Agreed? {
+        let version = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 0) })
+        let cipher = u16.wrap(unsafe { cx_http_tls_agreed(self.handle, 1) })
+        if unsafe { cx_http_ws_state(self.handle) } == 0 {
+            return none
+        }
+        var list = List<u8>()
+        unsafe {
+            let n = cx_http_ws_text_len(self.handle, 2)
+            list.reserve(n)
+            cx_http_ws_text(self.handle, 2, list.as_mut_ptr())
+            list.set_len(n)
+        }
+        if list.is_empty() {
+            return none
+        }
+        // Each after its length in 3 bytes.
+        var all = List<List<u8>>()
+        var at: usize = 0
+        while at + 3 <= list.len() {
+            let n = usize(list[at]) << 16 | usize(list[at + 1]) << 8 | usize(list[at + 2])
+            all.push(list[at + 3..at + 3 + n].copy())
+            at += 3 + n
+        }
+        return some(Agreed { certificates: all, version: version, cipher: cipher })
+    }
+
+    /// Sends `bytes`, or queues them while the connection opens. It doesn't wait: what the server
+    /// takes slowly is kept, and `unsent` says how much that is. Fails with what the connection
+    /// ended with, if it has.
+    pub fn send(self, bytes: List<u8>) ! Error {
+        let kind = unsafe { cx_http_tls_send(self.handle, bytes.as_ptr(), bytes.len()) }
+        if kind != 0 {
+            fail error_of(self.handle, kind)
+        }
+    }
+
+    /// How many of the bytes sent the connection hasn't taken yet, for a program that sends more
+    /// than it wants kept in memory.
+    pub fn unsent(self) -> usize {
+        return unsafe { cx_http_tls_unsent(self.handle) }
+    }
+
+    /// The next bytes from the server, as many as have come, waiting up to `timeout_ms`
+    /// milliseconds for some, or `none` if none came in that time, or a `Waker` woke it first. With
+    /// 0 it doesn't wait, for a loop that does other work. How the bytes are cut up says nothing:
+    /// what the server sent at once can come in several parts, or with what it sent before. About
+    /// 1 MiB is read ahead, and a server that sends more waits until the program takes some. What
+    /// came before the connection ended is given first; after it, this fails with what it ended
+    /// with: `Closed`, or why it didn't open.
+    pub fn receive(self, timeout_ms: u32) -> List<u8>? ! Error {
+        let kind = unsafe { cx_http_ws_receive(self.handle, timeout_ms) }
+        if kind == 0 {
+            return none
+        }
+        if kind < 0 {
+            fail error_of(self.handle, -kind)
+        }
+        var bytes = List<u8>()
+        unsafe {
+            let n = cx_http_ws_taken_len(self.handle)
+            bytes.reserve(n)
+            cx_http_ws_taken(self.handle, bytes.as_mut_ptr())
+            bytes.set_len(n)
+        }
+        return some(bytes)
+    }
+
+    /// A `Waker` another thread can wake `receive` with, so one thread can wait for the server with
+    /// a long timeout while others wake it when they've queued something for it.
+    pub fn waker(self) -> Waker {
+        return Waker { handle: self.handle }
+    }
+
+    /// Wakes `waker`'s `Net` each time bytes come, and as the connection opens or ends, so a loop
+    /// waiting on a `Net`'s `poll` hears of it then and takes them with `receive(0)`, rather than at
+    /// the wait's timeout. It wakes it at once if some are waiting or the connection has ended.
+    /// Wakes that come before a poll are one, so after one the loop takes all that's waiting. A
+    /// later call wakes the `Net` it's given instead.
+    pub fn wake_on(self, waker: NetWaker) {
+        let (net, hooks) = unsafe { waker.parts() }
+        unsafe {
+            cx_http_ws_wake_on(self.handle, hooks, net)
+        }
+    }
+
+    /// Closes it, once what was sent has gone: it waits for that for as long as the timeout it was
+    /// opened with, up to 10 seconds. What the server still sends isn't read.
+    pub fn close(own self) {
+        unsafe {
+            cx_http_ws_close(self.handle, 0, "".as_ptr(), 0)
+        }
+    }
+}
