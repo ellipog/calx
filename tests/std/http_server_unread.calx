@@ -1,0 +1,453 @@
+// What std.http.server keeps for clients that don't read their answers (CLX-883): a connection's
+// next request waits while more than about 1 MiB of its answers has yet to go, and a connection
+// whose client takes nothing for `send_timeout_ms` is closed. One that reads slowly isn't, and
+// requests sent one behind another get the same answers in the same order. The clients are
+// std.net's, in the same program: one that isn't polled reads nothing.
+import std.fs.{remove_dir_all, temp_dir, write}
+import std.http.server.{BodyStream, EventStream, Request, Response, Server}
+import std.net.{Conn, Event, Net}
+import std.process.{memory}
+import std.time.{Instant}
+
+// A client's connection, and what it has read.
+struct Client {
+    net: Net
+    conn: Conn
+    got: List<u8>
+    closed: bool
+}
+
+fn connected(port: u16) -> Client {
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    net.poll(5000, mut events)
+    return Client { net: net, conn: conn, got: List<u8>(), closed: false }
+}
+
+impl Client {
+    fn send(self, text: String) {
+        self.net.write(self.conn, text.to_bytes())
+        self.net.flush()
+    }
+
+    // Reads what has come, for one poll of up to `ms` milliseconds.
+    fn read(mut self, ms: i64) {
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for e in events {
+            match e {
+                Received(c) => _ = self.net.read(c, mut self.got),
+                Closed(_) => self.closed = true,
+                _ => {},
+            }
+        }
+    }
+
+    // Reads all that's here now, over as many polls as it takes: one gives 16 KB on Windows.
+    fn read_all(mut self) {
+        loop {
+            let had = self.got.len()
+            self.read(0)
+            if self.got.len() == had {
+                return
+            }
+        }
+    }
+}
+
+// `count` requests at once, for `/0` and so on. The last one asks for the connection to close.
+fn requests(count: usize) -> String {
+    var out = String()
+    for n in 0..count {
+        let last = if n + 1 == count { "Connection: close\r\n" } else { "" }
+        out.push_str("GET /{n} HTTP/1.1\r\n{last}\r\n")
+    }
+    return out
+}
+
+fn number(req: Request) -> usize {
+    return usize.parse(req.path[1..]) ?? 0
+}
+
+// The body of the answer to `/{n}`: `n` tells it from the others, and its length differs too.
+fn body_of(n: usize, size: usize) -> String {
+    let mark = "<{n}>"
+    return mark.repeat((size + n * 7) / mark.len() + 1)
+}
+
+// The bodies of the answers in `bytes`, one after another, by their `Content-Length`.
+fn bodies(bytes: List<u8>) -> List<String> {
+    var out = List<String>()
+    var at: usize = 0
+    while at < bytes.len() {
+        var end = at
+        while end + 4 <= bytes.len() and bytes[end..end + 4] != "\r\n\r\n".to_bytes()[..] {
+            end += 1
+        }
+        let head = String.from_utf8(bytes[at..end].copy()) ?? String()
+        var length: usize = 0
+        for line in head.split("\r\n") {
+            if line.starts_with("Content-Length: ") {
+                length = usize.parse(line[16..]) ?? 0
+            }
+        }
+        let from = end + 4
+        if length == 0 or from + length > bytes.len() {
+            out.push("cut short: {head}")
+            break
+        }
+        out.push(String.from_utf8(bytes[from..from + length].copy()) ?? String("not UTF-8"))
+        at = from + length
+    }
+    return out
+}
+
+fn started() -> Server {
+    var server = Server.listen(0)!
+    server.log = false
+    return server
+}
+
+fn since(start: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(start) / 1000000
+}
+
+// 40 requests at once from a client that reads nothing are answered only so far, a third of them
+// with a file. Once it reads, the rest are, and it has every answer in order.
+fn waits(dir: String) {
+    var server = started()
+    var client = connected(server.port)
+    for n in 0..40usize {
+        if n % 3 == 0 {
+            write("{dir}/{n}.txt", body_of(n, 1048576).to_bytes())!
+        }
+    }
+    client.send(requests(40))
+    var answered: usize = 0
+    let start = unsafe { Instant.now() }
+    while since(start) < 1000 {
+        if let req = server.next(10) {
+            answer(mut server, req, dir)
+            answered += 1
+        }
+    }
+    println("{answered > 0} {answered < 25}")    // out: true true
+    while since(start) < 60000 and not client.closed {
+        client.read_all()
+        if let req = server.next(1) {
+            answer(mut server, req, dir)
+            answered += 1
+        }
+    }
+    let got = bodies(client.got)
+    var same = got.len() == 40
+    for n in 0..got.len() {
+        same = same and got[n] == body_of(n, 1048576)
+    }
+    println("{answered} {got.len()} {same}")    // out: 40 40 true
+}
+
+fn answer(server: mut Server, req: Request, dir: String) {
+    let n = number(req)
+    if n % 3 == 0 {
+        server.respond_file(req, "{dir}/{n}.txt")!
+    } else {
+        server.respond(req, Response.text(body_of(n, 1048576)))
+    }
+}
+
+// 500 requests at once from a client that reads as the answers come, small ones and large.
+fn read_as_they_come() {
+    var server = started()
+    var client = connected(server.port)
+    var want = List<String>()
+    for n in 0..500usize {
+        want.push(body_of(n, n * n % 90001))
+    }
+    client.send(requests(500))
+    let start = unsafe { Instant.now() }
+    while since(start) < 60000 and not client.closed {
+        if let req = server.next(1) {
+            server.respond(req, Response.text(want[number(req)].copy()))
+        }
+        client.read_all()
+    }
+    println("{bodies(client.got) == want}")    // out: true
+}
+
+// A client whose next requests are always there and that reads all it's sent costs no more the
+// longer it goes on, though what's queued for it never quite runs out: 240 MB of answers here.
+fn steady() {
+    var server = started()
+    var client = connected(server.port)
+    client.send(requests(400))
+    let body = "x".repeat(600000)
+    let before = unsafe { memory() }
+    var most: u64 = 0
+    var total: usize = 0
+    let start = unsafe { Instant.now() }
+    while since(start) < 60000 and not client.closed {
+        if let req = server.next(1) {
+            server.respond(req, Response.text(body))
+        }
+        // 256 KB at most, which is one poll on Linux and 16 on Windows.
+        for _ in 0..16 {
+            if client.got.len() < 262144 {
+                client.read(0)
+            }
+        }
+        total += client.got.len()
+        client.got.clear()
+        most = most.max(unsafe { memory() })
+    }
+    println("{total > 240000000} {most < before + 80000000}")    // out: true true
+}
+
+// What the client asked for answered with 30 MB in the way its path says.
+fn answer_much(server: mut Server, req: Request, streams: mut List<EventStream>, parts: mut List<BodyStream>) {
+    let much = "x".repeat(30000000)
+    if req.path == "/events" {
+        let s = server.stream(req)
+        _ = server.send_event(s, much)
+        streams.push(s)
+    } else if req.path == "/ended" {
+        let s = server.stream(req)
+        _ = server.send_event(s, much)
+        server.end_stream(s)
+    } else if req.path == "/body" {
+        let s = server.respond_stream(req, Response.text(""))
+        _ = server.write_body(s, much.to_bytes())
+        parts.push(s)
+    } else {
+        server.respond(req, Response.text(much))
+    }
+}
+
+// A client that takes nothing for `send_timeout_ms` has its connection closed, whatever it's being
+// sent, and the program hears of its stream's or body's end.
+fn stops(dir: String) {
+    let file = "{dir}/much.txt"
+    write(file, "x".repeat(30000000).to_bytes())!
+    for path in ["/page", "/last", "/file", "/events", "/ended", "/body"] {
+        var server = started()
+        server.send_timeout_ms = 600
+        server.max_connections = 1
+        var client = connected(server.port)
+        let more = if path == "/last" { "Connection: close\r\n" } else { "" }
+        client.send("GET {path} HTTP/1.1\r\n{more}\r\n")
+        var streams = List<EventStream>()
+        var parts = List<BodyStream>()
+        var said = String("nothing said")
+        let start = unsafe { Instant.now() }
+        while since(start) < 4000 {
+            if let e = server.next_event(20) {
+                match e {
+                    Request(req) => {
+                        if path == "/file" {
+                            server.respond_file(req, file)!
+                        } else {
+                            answer_much(mut server, req, mut streams, mut parts)
+                        }
+                    }
+                    Ended(_) => said = "ended {since(start) >= 600 or path == "/ended"}",
+                    Gone(_) => said = "gone {since(start) >= 600}",
+                    _ => {},
+                }
+            }
+        }
+        // Its place is free for another.
+        let next = connected(server.port)
+        next.send("GET /next HTTP/1.1\r\n\r\n")
+        var let_in = false
+        while since(start) < 9000 and not let_in {
+            if let req = server.next(20) {
+                let_in = req.path == "/next"
+            }
+        }
+        while since(start) < 14000 and not client.closed {
+            client.read(100)
+        }
+        println("{path}: {said}, {let_in}, closed {client.closed}, whole {client.got.len() > 30000000}")
+    }
+    // out: /page: nothing said, true, closed true, whole false
+    // out: /last: nothing said, true, closed true, whole false
+    // out: /file: nothing said, true, closed true, whole false
+    // out: /events: ended true, true, closed true, whole false
+    // out: /ended: ended true, true, closed true, whole false
+    // out: /body: gone true, true, closed true, whole false
+}
+
+// A connection that was closed after its answer counts towards `max_connections` until its client
+// has that, or has taken nothing for too long, so one that reads nothing keeps its place.
+fn counted() {
+    var server = started()
+    server.send_timeout_ms = 1500
+    server.max_connections = 1
+    var streams = List<EventStream>()
+    var parts = List<BodyStream>()
+    let start = unsafe { Instant.now() }
+    let client = connected(server.port)
+    client.send("GET /page HTTP/1.1\r\nConnection: close\r\n\r\n")
+    let req = server.next(5000)!
+    answer_much(mut server, req, mut streams, mut parts)
+    var refused = connected(server.port)
+    refused.send("GET /refused HTTP/1.1\r\n\r\n")
+    var asked = false
+    while since(start) < 1000 and not refused.closed {
+        asked = asked or server.next(5) != none
+        refused.read(5)
+    }
+    while since(start) < 3000 {
+        asked = asked or server.next(20) != none
+    }
+    let next = connected(server.port)
+    next.send("GET /next HTTP/1.1\r\n\r\n")
+    let taken = if let r = server.next(5000) { r.path.copy() } else { String("nobody") }
+    println("{refused.closed} {asked} {taken}")    // out: true false /next
+}
+
+// A client that keeps reading, far more slowly than its answer could go, isn't closed. Neither is
+// one that reads nothing with no limit set.
+fn slow() {
+    var server = started()
+    server.send_timeout_ms = 1500
+    var other = started()
+    other.send_timeout_ms = 0
+    var client = connected(server.port)
+    var never = connected(other.port)
+    client.send("GET /page HTTP/1.1\r\n\r\n")
+    never.send("GET /page HTTP/1.1\r\n\r\n")
+    var streams = List<EventStream>()
+    var parts = List<BodyStream>()
+    let start = unsafe { Instant.now() }
+    var step: u64 = 0
+    // A few hundred KB each 0.4 s, for four times as long as one that stops has.
+    while since(start) < 6000 {
+        if let req = server.next(5) {
+            answer_much(mut server, req, mut streams, mut parts)
+        }
+        if let req = other.next(5) {
+            answer_much(mut other, req, mut streams, mut parts)
+        }
+        if since(start) >= step * 400 {
+            step += 1
+            let had = client.got.len()
+            for _ in 0..50 {
+                if client.got.len() < had + 200000 {
+                    client.read(0)
+                }
+            }
+        }
+    }
+    println("{client.closed} {client.got.len() > 1000000} {client.got.len() < 25000000}")    // out: false true true
+    while since(start) < 60000 and not (client.closed or client.got.len() > 30000000) {
+        client.read_all()
+        _ = server.next(1)
+    }
+    while since(start) < 90000 and not (never.closed or never.got.len() > 30000000) {
+        never.read_all()
+        _ = other.next(1)
+    }
+    println("{client.got.len() > 30000000} {never.got.len() > 30000000}")    // out: true true
+}
+
+// The server's turns with nothing asked of it.
+fn turns(server: mut Server, count: i32) {
+    for _ in 0..count {
+        _ = server.next(1)
+    }
+}
+
+// A new connection can get the number of one the server let go. What that one's client took, and
+// when, doesn't count for the new one's, so one that reads isn't closed for it.
+fn numbered_again() {
+    var server = started()
+    server.send_timeout_ms = 4000
+    let much = "x".repeat(30000000)
+    var first = connected(server.port)
+    first.send("GET /first HTTP/1.1\r\n\r\n")
+    let asked = server.next(5000)!
+    let let_go = server.stream(asked)
+    _ = server.send_event(let_go, much)
+    server.end_stream(let_go)
+    // It reads a third for long enough that the server has seen that, and goes.
+    var start = unsafe { Instant.now() }
+    while since(start) < 1500 {
+        if first.got.len() < 10000000 {
+            first.read(0)
+        }
+        _ = server.next(1)
+    }
+    first.net.abort(first.conn)
+    first.read(10)
+    turns(mut server, 10)
+    server.send_timeout_ms = 60000
+    // Others come and go in its place until one has its number, which is the 255th. The last place
+    // to be free is the first to be taken, so the server first sees that one is.
+    for _ in 0..600 {
+        var client = connected(server.port)
+        client.send("GET /next HTTP/1.1\r\n\r\n")
+        let req = server.next(5000)!
+        let s = server.stream(req)
+        if s.id() != let_go.id() {
+            client.net.abort(client.conn)
+            client.read(1)
+            var gone = false
+            while not gone {
+                if let Ended(e) = server.next_event(100) {
+                    gone = e.id() == s.id()
+                }
+            }
+            turns(mut server, 2)
+            continue
+        }
+        server.send_timeout_ms = 1000
+        _ = server.send_event(s, much)
+        start = unsafe { Instant.now() }
+        while since(start) < 2500 {
+            if u64(client.got.len()) < since(start) * 1000 {
+                client.read(0)
+            }
+            _ = server.next(1)
+        }
+        println("{client.closed} {client.got.len() > 1000000}")    // out: false true
+        return
+    }
+    println("no other had the number")
+}
+
+// `shutdown` waits for clients that still read, and for one that takes nothing no longer than
+// `send_timeout_ms`, whatever it was being sent.
+fn shut_down() {
+    for path in ["/page", "/events", "/ended", "/body"] {
+        var server = started()
+        server.send_timeout_ms = 600
+        let client = connected(server.port)
+        client.send("GET {path} HTTP/1.1\r\n\r\n")
+        var streams = List<EventStream>()
+        var parts = List<BodyStream>()
+        let req = server.next(5000)!
+        answer_much(mut server, req, mut streams, mut parts)
+        let start = unsafe { Instant.now() }
+        server.shutdown(15000)
+        println("{path} {since(start) >= 500} {since(start) < 10000}")
+    }
+    // out: /page true true
+    // out: /events true true
+    // out: /ended true true
+    // out: /body true true
+}
+
+fn main() {
+    let dir = temp_dir()!
+    waits(dir)
+    read_as_they_come()
+    steady()
+    stops(dir)
+    counted()
+    slow()
+    numbered_again()
+    shut_down()
+    remove_dir_all(dir)!
+}
