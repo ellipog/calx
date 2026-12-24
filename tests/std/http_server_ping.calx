@@ -233,11 +233,11 @@ fn main() {
     app.server.ping_interval_ms = 100
     app.server.ping_timeout_ms = 2000
     var peers = List<Peer>()
+    let start = unsafe { Instant.now() }
     peers.push(connect(net, port, true))
     peers.push(connect(net, port, false))
     run(mut app, net, mut peers, 20)
     let quiet = app.sockets[1]
-    let start = unsafe { Instant.now() }
     run(mut app, net, mut peers, 10000, until_closed: true)
     let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
     // It was pinged once, at 100 ms, and closed 2 s later.

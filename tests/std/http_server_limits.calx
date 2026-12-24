@@ -22,13 +22,15 @@ struct Test {
     // Whether requests are answered as they come, or kept.
     answers: bool
     kept: List<Request>
+    // Those `read_body` was called for.
+    begun: List<Request>
     log: List<String>
 }
 
 fn started() -> Test {
     var server = Server.listen(0)!
     server.log = false
-    return Test { server: server, net: Net.new()!, peers: List<Peer>(), answers: true, kept: List<Request>(), log: List<String>() }
+    return Test { server: server, net: Net.new()!, peers: List<Peer>(), answers: true, kept: List<Request>(), begun: List<Request>(), log: List<String>() }
 }
 
 impl Test {
@@ -91,7 +93,11 @@ impl Test {
                 if req.path == "/closed" {
                     self.server.respond(req, Response.text("no", 401))
                 } else {
+                    if self.server.reading(req) {
+                        self.log.push("read before it's asked for")
+                    }
                     self.server.read_body(req, if req.path == "/big" { 10000000 } else { 1000 })
+                    self.begun.push(req)
                 }
             },
             Request(req) => {
@@ -106,6 +112,15 @@ impl Test {
             },
             _ => {},
         }
+    }
+
+    // Whether the body of each request in `begun` is still coming.
+    fn coming(self) -> String {
+        var all = List<String>()
+        for r in self.begun {
+            all.push(if self.server.reading(r) { String("yes") } else { String("no") })
+        }
+        return all.join(" ")
     }
 
     // What came on a connection since the last time: each answer's status, a `Retry-After`, and
@@ -530,6 +545,46 @@ fn split() {
     println(t.answer(c))    // out: 431 Request Header Fields Too Large | closed
 }
 
+// The program can ask whether a body is still coming, which ends when it's whole, when it's
+// refused, when the client goes and when it has taken too long.
+fn reading() {
+    var t = started()
+    t.server.headers_first = true
+    t.answers = false
+    let whole = t.connect()
+    let long = t.connect()
+    let gone = t.connect()
+    t.send(whole, post("/whole", 6, "abc"))
+    t.settle()
+    t.send(long, "POST /long HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+    t.settle()
+    t.send(gone, post("/gone", 6, "abc"))
+    t.settle()
+    println(t.coming())    // out: yes yes yes
+    t.send(whole, String("def"))
+    t.settle()
+    println("{t.coming()}, {t.kept.len()}")    // out: no yes yes, 1
+    t.server.respond(t.kept[0], Response.text("/whole"))
+    println("{t.answer(whole)}, {t.coming()}")    // out: 200 OK | /whole, no yes yes
+    // The connection's next body is another request's.
+    t.send(whole, post("/again", 6, "abc"))
+    t.settle()
+    println(t.coming())    // out: no yes yes yes
+    t.send(long, String("3e8\r\n"))
+    println("{t.answer(long)}, {t.coming()}")    // out: 413 Content Too Large | closed, no no yes yes
+    t.net.close(t.peers[gone].conn, 0)
+    t.settle()
+    println(t.coming())    // out: no no no yes
+    t.server.body_timeout_ms = 1500
+    let slow = t.connect()
+    t.send(slow, post("/slow", 6, "abc"))
+    t.settle()
+    println(t.coming())    // out: no no no yes yes
+    println("{t.answer(slow)}, {t.coming()}")    // out: 408 Request Timeout | closed, no no no yes no
+    println(t.logged())
+    // out: headers /whole 6 body 0, headers /long chunks body 0, headers /gone 6 body 0, POST /whole 6, headers /again 6 body 0, headers /slow 6 body 0
+}
+
 fn main() {
     buffered()
     wide()
@@ -539,4 +594,5 @@ fn main() {
     unread()
     asked()
     split()
+    reading()
 }

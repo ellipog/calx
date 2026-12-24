@@ -66,6 +66,7 @@ fn main() ! Error {
 | `server.send_timeout_ms: u64` | How long a client may take nothing of what it's being sent before its connection is closed: 60 seconds to start with, and 0 for no limit ([below](#limits)) |
 | `server.headers_first: bool` | Whether `next_event` gives a request that has a body as `Headers` before the body is read. It's `false` to start with ([below](#deciding-before-the-body)) |
 | `server.read_body(req: Request, max: usize)` | Reads the body of a request that came as `Headers`, up to `max` bytes. The whole request then comes as `Request` ([below](#deciding-before-the-body)) |
+| `server.reading(req: Request) -> bool` | Whether the body `read_body` was called for is still coming ([below](#deciding-before-the-body)) (CLX-895) |
 | `server.log: bool` | Whether `serve` prints where it's serving and logs each request to standard error, as Python does: `true` to start with |
 | `Server.listen_https(port: u16, cert: Certificate, host: String = "127.0.0.1") -> Server ! NetError` | A server listening as `listen` does, that speaks [HTTPS](#https) with the [`Certificate`](net.md#tls) `cert` (CLX-374) |
 | `server.url() -> String` | The address to open in a browser: `http://127.0.0.1:8000/`, or `https://127.0.0.1:8443/` for one from `listen_https` |
@@ -198,7 +199,7 @@ fn main() ! Error {
 - **`read_body(req, max)`** goes by `max` alone, so one route can take more than `max_body` and another less. A longer body gets `413`. To say so in its own words, a program compares [`content_length`](#items) with its limit and answers instead (CLX-689); a body in chunks doesn't say how long it is.
 - **An answer in place of `read_body`** closes the connection once it has been sent, since what the client still sends is the body nobody wants. A WebSocket can't be made of such a request.
 - **`Expect: 100-continue`.** A client that asks before it sends its body is told to go on by `read_body`.
-- **No `Request`** comes for one that's refused after `read_body`, or whose client goes before all of it has come.
+- **No `Request`** comes for one that's refused after `read_body`, or whose client goes before all of it has come. `server.reading(req)` says whether the body is still coming, so a program that takes only so many of a user's bodies at a time keeps those requests, and drops each one it says `false` for.
 - **Answer soon.** Until the program has answered `Headers`, the server keeps what comes of the body up to `max_body` and 1 MB more, and then closes the connection. A program that answers from a worker thread, for bodies longer than that, sets `max_body` to the longest it takes.
 - **`next` and `serve`** give only whole requests, so `headers_first` changes nothing for them. A request with no body comes as `Request` alone.
 
