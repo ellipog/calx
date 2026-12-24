@@ -1,0 +1,142 @@
+// A connection that sends faster than it's read gets its turn in a poll like any other (CLX-693):
+// a poll takes about 256 KiB of it and leaves the rest for the next, which has it at once, so
+// what the program holds never depends on how fast a client is. All of it comes, in order, and the
+// end after it. However many send at once, a poll takes about 16 MiB of them all, and 64 more
+// turns at the most.
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+import std.time.{Instant}
+
+const TOTAL: usize = 64 * 1024 * 1024
+
+// Sends `TOTAL` bytes from a thread of its own, then closes.
+struct Source {
+    port: u16
+}
+
+impl Task for Source {
+    fn run(own self) {
+        let net = Net.new()!
+        let c = net.connect("127.0.0.1", self.port)!
+        var events = List<Event>()
+        net.poll(30000, mut events)
+        var part = List<u8>()
+        for i in 0..1048576usize {
+            part.push(u8.wrap(i / 251 + i))
+        }
+        for _ in 0..TOTAL / part.len() {
+            net.write(c, part)
+        }
+        net.close(c)
+        _ = net.drain(60000)
+    }
+}
+
+// How many connections ended.
+fn endings(events: List<Event>) -> i32 {
+    var n = 0
+    for e in events {
+        if let Closed(_) = e {
+            n += 1
+        }
+    }
+    return n
+}
+
+// 200 connections that each have sent 600,000 bytes before any is read.
+fn crowd() {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let clients = Net.new()!
+    var events = List<Event>()
+    // Each is accepted as it comes, as macOS lets no more than 128 wait for that.
+    var conns = List<Conn>()
+    var accepted = 0
+    for i in 0..3000 {
+        if i < 200 {
+            conns.push(clients.connect("127.0.0.1", port)!)
+        } else if accepted == 200 {
+            break
+        }
+        clients.poll(1, mut events)
+        net.poll(1, mut events)
+        for e in events {
+            if let Accepted(_) = e {
+                accepted += 1
+            }
+        }
+    }
+    let part = "x".repeat(600000).to_bytes()
+    for c in conns {
+        clients.write(c, part)
+    }
+    var lost = 0
+    for _ in 0..200 {
+        clients.poll(1, mut events)
+        lost += endings(events)
+    }
+    var most: usize = 0
+    var total: usize = 0
+    var last = 0.0
+    let start = unsafe { Instant.now() }
+    while total < 120000000 and unsafe { Instant.now() }.secs_since(start) < 60.0 {
+        clients.poll(0, mut events)
+        lost += endings(events)
+        net.poll(1, mut events)
+        var part_of = List<u8>()
+        for e in events {
+            if let Received(c) = e {
+                _ = net.read(c, mut part_of)
+            }
+        }
+        if not part_of.is_empty() {
+            last = unsafe { Instant.now() }.secs_since(start)
+        }
+        most = most.max(part_of.len())
+        total += part_of.len()
+    }
+    println("{total} {most <= 33554432}")    // out: 120000000 true
+    if total != 120000000 {
+        var left: usize = 0
+        for c in conns {
+            left += clients.queued(c)
+        }
+        println("{accepted} accepted, {lost} ended, {left} bytes not sent, the last came after {last:.1} s")
+    }
+}
+
+fn main() {
+    crowd()
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let source = unsafe { Thread.spawn(Source { port: port }) }
+    var events = List<Event>()
+    var most: usize = 0
+    var total: usize = 0
+    var right = true
+    var ended = false
+    while not ended {
+        net.poll(30000, mut events)
+        if events.is_empty() {
+            panic("nothing came for 30 s after {total} bytes")
+        }
+        for e in events {
+            match e {
+                Received(c) => {
+                    var part = List<u8>()
+                    let n = net.read(c, mut part)
+                    most = most.max(n)
+                    for k in [0usize, n / 2, n - 1] {
+                        let i = (total + k) % 1048576
+                        right = right and part[k] == u8.wrap(i / 251 + i)
+                    }
+                    total += n
+                },
+                Closed(_) => ended = true,
+                _ => {},
+            }
+        }
+    }
+    source.join()
+    println("{total == TOTAL} {right} {most <= 1048576}")    // out: true true true
+}
