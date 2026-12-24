@@ -8924,8 +8924,15 @@ $dropall    m->len = 0;
         }
     }
 
-    // The address of a place, or of a temporary.
-    std::string address(Expr* e) { return "&" + place(e); }
+    // The address of a place, or of a temporary. An array that is neither, as one a call gives, or one with a call
+    // among its elements, may be a C value that has no address. It's kept in a compound literal, which lasts as long
+    // as the block around it.
+    std::string address(Expr* e) {
+        if (e->type->kind == TypeKind::array && !is_place(e) && !e->temp && !const_array(e)) {
+            return "((" + ctype(e->type) + "[1]){ " + expr(e) + " })";
+        }
+        return "&" + place(e);
+    }
 
     // `m.find(k)`: a pointer to the key's value, or a null one when the key isn't there, from one
     // lookup (CLX-228). The map is found first, then the key, as for `m[k]`. The pointer isn't
