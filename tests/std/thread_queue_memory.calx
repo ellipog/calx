@@ -1,0 +1,65 @@
+// A queue gives back the memory of a burst once its last message is taken, and goes on after it
+// (CLX-916). Each burst's messages come out whole and in order, by `next`, `wait` and `wait_for`, and
+// the queues that are kept and empty hold next to nothing.
+
+import std.fs.{read_text}
+import std.memory.{trim}
+
+struct Message {
+    n: usize
+    text: String
+    pad: [u64; 28]
+}
+
+// The process's memory in KiB, where the system says it in /proc, as Linux does.
+fn memory() -> i64? {
+    let text = match read_text("/proc/self/status") {
+        ok(some(t)) => t,
+        _ => return none,
+    }
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            for word in line.split_whitespace() {
+                if let n = i64.parse(word.copy()) { return some(n) }
+            }
+        }
+    }
+    return none
+}
+
+fn burst(to: mut Sender<Message>, from: mut Receiver<Message>, count: usize, way: usize) {
+    for n in 0..count {
+        to.send(Message { n: n, text: "message {n}", pad: [u64(n); 28] })
+    }
+    for n in 0..count {
+        let got = match way {
+            0 => from.next(),
+            1 => from.wait(),
+            _ => unsafe { from.wait_for(1000000000) },
+        }
+        let m = got ?? panic("message {n} of {count} is missing")
+        if m.n != n or m.text != "message {n}" or m.pad[27] != u64(n) { panic("message {n} of {count} changed") }
+    }
+    if from.next() != none { panic("a message too many") }
+}
+
+fn main() {
+    // 24 queues, each with a burst of about 5 MB behind it, and a few messages after it.
+    var queues = List<(Sender<Message>, Receiver<Message>)>()
+    var bursts = 0
+    for i in 0usize..24 {
+        var from = Receiver<Message>()
+        var to = from.sender()
+        for count in [3usize, 20000, 1, 40, 1100] {
+            burst(mut to, mut from, count, i % 3)
+            bursts += 1
+        }
+        queues.push((to, from))
+    }
+    trim()
+    // Kept, their rings would be 200 MB.
+    if let kib = memory() {
+        if kib > 60000 { panic("{kib} KiB with {queues.len()} empty queues") }
+    }
+    println("{bursts} bursts, {queues.len()} queues")    // out: 120 bursts, 24 queues
+}

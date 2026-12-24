@@ -114,7 +114,7 @@ A queue carries messages of one type, `T`, which must be `Send`. Each message mo
 | `s.copy()` | The same as `s.share()`: a copy of a sending end is another end of the same queue |
 | `s.close()`, `r.close()` | Drops the end now, as going out of scope would |
 
-`send`, `next`, `wait` and `wait_for` change the queue, so they're called on a `var`, or a `mut` or `own` parameter. A queue grows as messages come, so `send` never waits.
+`send`, `next`, `wait` and `wait_for` change the queue, so they're called on a `var`, or a `mut` or `own` parameter. A queue grows as messages come, so `send` never waits. One that grew past 256 KiB gives that memory back once its last message is taken.
 
 Since a copy of a `Sender` is another end, a value that holds one copies with it: a struct with a field that sends to a service can be copied, and each copy sends to the same queue. That's how every worker reading one value from a `Shared<T>` can ask one service for what they all want, such as a table made once:
 
