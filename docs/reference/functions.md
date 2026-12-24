@@ -172,6 +172,53 @@ fn main() {
 
 Calx evaluates operands and arguments left to right, as Java does, including the cases C leaves unspecified. In `f(a(), b())` and `a() + b()`, `a` always runs before `b`. In `x += f()`, the old value of `x` is read before `f` runs.
 
+- What a method is called on comes before its arguments, and what's indexed before the index.
+- The elements of a struct, an enum's variant, a tuple, an array and a list are evaluated as arguments are, in the order they're written, whatever order the fields are declared in.
+- Each is evaluated once.
+
+So one call can read a value and then move it, or change one and then read it (CLX-572):
+
+```calx
+struct Message {
+    text: String
+    id: i32
+}
+
+fn send(id: i32, m: own Message) -> String {
+    return "{id} {m.text}"
+}
+
+fn next(n: mut i32) -> i32 {
+    n += 1
+    return n
+}
+
+fn main() {
+    let m = Message { text: "hello", id: 7 }
+    println(send(m.id, m))         // out: 7 hello
+    var n = 1
+    println("{next(mut n) + n}")   // out: 4
+}
+```
+
+An argument the function only looks at isn't copied: the function sees the caller's value as it is when the call starts, after every argument. So a later argument can't move it, or what it's a part of. A `Copy` argument is always the value it had in its turn, and so is each side of a comparison. What's indexed isn't copied either: `xs[next(mut xs)]` reads `xs` as `next` leaves it.
+
+```calx
+struct Message {
+    text: String
+    id: i32
+}
+
+fn send(text: String, m: own Message) -> String {
+    return "{text} {m.id}"
+}
+
+fn main() {
+    let m = Message { text: "hello", id: 7 }
+    println(send(m.text, m))    // error: can't move `m` after `m.text` in the same expression
+}
+```
+
 ## Functions as values
 
 A function's name without a call is the function as a value (D122). Its type is written as the function is declared, without the names: `fn(i32) -> i32`, `fn(mut List<i32>, own String)`, `fn(str) -> u32 ! ParseError`. The modes are part of the type, so a `fn(mut List<i32>)` and a `fn(List<i32>)` are different types.

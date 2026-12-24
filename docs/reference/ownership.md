@@ -224,6 +224,7 @@ Ownership is checked after everything else, so these errors appear once a progra
 - Using a variable whole while one of its fields is moved out.
 - Binding a `var` with a pattern from a part of a value, which a pattern can't take apart.
 - Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)).
+- Moving a value after an earlier argument of the same call that's a view of it, or of a part of it ([evaluation order](functions.md#evaluation-order)).
 
 Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound `Copy`.
 
