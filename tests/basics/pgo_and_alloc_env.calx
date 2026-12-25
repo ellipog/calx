@@ -67,5 +67,34 @@ fn main() {
     let off = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", "0").output()!.text().trim_end()
     println("{on == "100 true true" or on == "100 false false"} {off.ends_with(" false")}")   // out: true true
 
+    // On Linux, CALX_HUGEPAGES asks for huge pages for the range small blocks are cut from: a program
+    // that takes only small blocks then has a mapping with the flag `hg`, and none without the
+    // setting. Other systems, kernels without huge pages, and allocators other than Calx's have none.
+    let huge_prog = #"
+        import std.fs.{exists, read_text}
+
+        extern "C" {
+            fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+        }
+
+        fn main() {
+            let block = Box(7u64)
+            let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
+            if not real or not exists("/sys/kernel/mm/transparent_hugepage/enabled") {
+                println("{block.value} none")
+                return
+            }
+            let asked = (read_text("/proc/self/smaps")! ?? "").lines().any(|line| line.starts_with("VmFlags:") and line.contains(" hg"))
+            println("{block.value} {asked}")
+        }
+        "#
+    write_text("{dir}{s}huge_env.calx", huge_prog)!
+    let huge_built = Command.new(calx.copy()).args(["build", "--release", "huge_env.calx", "-o", "huge{exe}"]).dir(dir.copy()).output()!
+    assert(huge_built.status.success())
+    let huge = "{dir}{s}huge{exe}"
+    let asked = Command.new(huge.copy()).env("CALX_HUGEPAGES", "1").output()!.text().trim_end()
+    let plain = Command.new(huge.copy()).env("CALX_HUGEPAGES", "0").output()!.text().trim_end()
+    println("{asked == "7 true" or asked == "7 none"} {plain == "7 false" or plain == "7 none"}")   // out: true true
+
     remove_dir_all(dir)!
 }
