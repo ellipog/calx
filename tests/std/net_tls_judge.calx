@@ -1,0 +1,151 @@
+// std.net.tls with `judge`: the program takes the decision about the server's certificate itself, here
+// one nobody signed, that's for another name and out of date. Until it has said yes, to that certificate
+// by its SHA-256, nothing it sent goes and nothing the server sent is given out.
+
+import std.crypto.{P256Key, X509Builder, X509Name}
+import std.hash.{sha256}
+import std.net.{Certificate, Event, Net}
+import std.net.tls.{Agreed, Error, TlsConn, open}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+
+const HOUR: i64 = 3600000
+
+// A server that greets, and says back what it gets.
+struct Echo {
+    net: Net
+    got: List<u8> = []
+    ended: u32 = 0
+}
+
+fn ms_since(at: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(at) / 1000000
+}
+
+impl Echo {
+    fn turn(mut self) {
+        var events = List<Event>()
+        self.net.poll(1, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => self.net.write(c, "hi\n".to_bytes()),
+                Received(c) => {
+                    var bytes = List<u8>()
+                    _ = self.net.read(c, mut bytes)
+                    self.got.extend(bytes)
+                    self.net.write(c, bytes)
+                },
+                Closed(_) => self.ended += 1,
+                _ => {},
+            }
+        }
+        self.net.flush()
+    }
+
+    fn asked(mut self, conn: TlsConn) -> Agreed {
+        let at = unsafe { Instant.now() }
+        loop {
+            self.turn()
+            if let shown = conn.asked() {
+                return shown
+            }
+            if let err(e) = conn.receive(0) {
+                panic("it never asked: {e}")
+            }
+            assert(ms_since(at) < 20000, "it never asked")
+        }
+    }
+
+    fn text(mut self, conn: TlsConn, n: usize) -> String {
+        var got = List<u8>()
+        let at = unsafe { Instant.now() }
+        while got.len() < n {
+            self.turn()
+            if let more = conn.receive(0)! {
+                got.extend(more)
+            }
+            assert(ms_since(at) < 20000, "only {got.len()} bytes came")
+        }
+        return String.from_utf8(got)!.trim().replace("\n", ", ")
+    }
+
+    fn until_ended(mut self, n: u32) {
+        let at = unsafe { Instant.now() }
+        while self.ended < n {
+            self.turn()
+            assert(ms_since(at) < 20000, "the server never heard that it ended")
+        }
+    }
+}
+
+fn main() {
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let key = P256Key.generate()
+    let leaf = X509Builder {
+        subject: X509Name { common_name: "Made at install" },
+        not_before: Timestamp { unix_ms: now - 2 * HOUR },
+        not_after: Timestamp { unix_ms: now - HOUR },
+    }.sign(key)
+    let cert = Certificate.from_pem(leaf.pem(), key.pem())!
+    let net = Net.new()!
+    let port = net.listen_tls("127.0.0.1", 0, cert)!
+    var s = Echo { net: net }
+
+    let conn = open("127.0.0.1", port, judge: true)
+    println("{conn.accept(sha256(leaf.der()))}")    // out: false
+    conn.send("password\n".to_bytes())!
+    let shown = s.asked(conn)
+    println("{shown.certificates.len()} {shown.certificates[0] == leaf.der()} {conn.is_open()} {conn.agreed() == none}")    // out: 1 true false true
+    // For a while nothing goes either way, whatever is waiting.
+    for _ in 0..20 {
+        s.turn()
+        unsafe { sleep(5000000) }
+    }
+    println("{s.got.len()} {conn.receive(0)! == none}")    // out: 0 true
+    println("{conn.accept(sha256("another".to_bytes()))} {conn.asked() == none}")    // out: false false
+    println("{conn.accept(sha256(shown.certificates[0]))}")    // out: true
+    conn.wait_open()!
+    println("{conn.asked() == none} {conn.agreed() == some(shown)}")    // out: true true
+    println(s.text(conn, 12))    // out: hi, password
+    conn.close()
+    s.until_ended(1)
+
+    // Closed instead, or left without an answer, nothing that was sent goes.
+    s.got = []
+    let refused = open("127.0.0.1", port, judge: true)
+    refused.send("password\n".to_bytes())!
+    _ = s.asked(refused)
+    refused.close()
+    s.until_ended(2)
+    let left = open("127.0.0.1", port, timeout_ms: 700, judge: true)
+    left.send("password\n".to_bytes())!
+    _ = s.asked(left)
+    match left.wait_open() {
+        ok => println("it opened by itself"),
+        err(e) => println("{e} {left.asked() == none} {left.accept(sha256(leaf.der()))}"),    // out: timed out true false
+    }
+    left.close()
+    s.until_ended(3)
+    println("{s.got.len()}")    // out: 0
+
+    // Anything else asks nothing.
+    let checked = open("127.0.0.1", port)
+    let at = unsafe { Instant.now() }
+    loop {
+        s.turn()
+        assert(checked.asked() == none and ms_since(at) < 20000, "it asked, or goes on")
+        if let err(e) = checked.receive(0) {
+            println("{e}")    // out: the TLS handshake failed
+            break
+        }
+    }
+    checked.close()
+    // Nor does one that gets nowhere.
+    let gone = open("127.0.0.1", 1, timeout_ms: 5000, judge: true)
+    match gone.wait_asked() {
+        ok(_) => println("it asked"),
+        err(Error.Connect) | err(Error.Timeout) => println("nobody there"),    // out: nobody there
+        err(e) => println("{e}"),
+    }
+    gone.close()
+}

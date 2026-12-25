@@ -738,6 +738,79 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
     }
 }
 
+/* For std.regex: the first place from `from` where a match of a pattern such as `(?i)get|post` or
+ * ` [45][0-9]{2} ` can start, by its first `k` bytes, 2 to 4, or `len` if there's none. The ways a
+ * match can start are in 8 groups or fewer, a bit each, and each group has a set of bytes for each
+ * of the `k` places. `tables` has 32 bytes for a place: for each low half of a byte the groups with
+ * a byte like that there, then for each high half. A byte can be in a group's set only where both
+ * have the group's bit, so a place that passes at every byte is one a match may start at, and the
+ * regex looks there. A shuffle looks up 32 or 16 bytes at once, as in Hyperscan's Teddy. */
+static inline int rx_sets_at(const cx_u8* at, const cx_u8* tables, cx_u32 k) {
+    cx_u8 m = 0xFF;
+    for (cx_u32 j = 0; j < k; j++) m &= tables[32 * j + (at[j] & 15)] & tables[32 * j + 16 + (at[j] >> 4)];
+    return m != 0;
+}
+#if defined(__AVX2__)
+#define RX_LOOKUP(t, i) ((rx_sets_v)__builtin_ia32_pshufb256((rx_sets_c)(t), (rx_sets_c)(i)))
+#elif defined(__SSSE3__)
+#define RX_LOOKUP(t, i) ((rx_sets_v)__builtin_ia32_pshufb128((rx_sets_c)(t), (rx_sets_c)(i)))
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define RX_LOOKUP(t, i) ((rx_sets_v)vqtbl1q_u8((uint8x16_t)(t), (uint8x16_t)(i)))
+#endif
+#if defined(RX_LOOKUP)
+typedef cx_u8 rx_sets_v __attribute__((vector_size(FIND_STEP), aligned(1)));
+typedef char rx_sets_c __attribute__((vector_size(FIND_STEP))); /* what the builtins take */
+#endif
+static inline __attribute__((always_inline)) cx_usize rx_sets_k(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, const cx_u32 k) {
+    cx_usize last = len - k;  // the last place one can start
+    cx_usize p = from;
+#if defined(RX_LOOKUP)
+    rx_sets_v lo[4], hi[4];
+    for (cx_u32 j = 0; j < k; j++) {
+        for (cx_u32 at = 0; at < FIND_STEP; at += 16) {
+            memcpy((cx_u8*)&lo[j] + at, tables + 32 * j, 16);
+            memcpy((cx_u8*)&hi[j] + at, tables + 32 * j + 16, 16);
+        }
+    }
+    /* Each step's loads end at p + k - 1 + FIND_STEP - 1, inside the text while the places it tests,
+     * up to p + FIND_STEP - 1, are no later than `last`. */
+    while (p <= last && last - p >= FIND_STEP - 1) {
+        rx_sets_v w = *(const rx_sets_v*)(hay + p);
+        rx_sets_v m = RX_LOOKUP(lo[0], w & 15) & RX_LOOKUP(hi[0], w >> 4);
+        for (cx_u32 j = 1; j < k; j++) {
+            w = *(const rx_sets_v*)(hay + p + j);
+            m &= RX_LOOKUP(lo[j], w & 15) & RX_LOOKUP(hi[j], w >> 4);
+        }
+        find_m hit = FIND_MASK((find_v)(m != 0));
+        if (hit) return p + FIND_AT(hit);
+        p += FIND_STEP;
+    }
+#endif
+    for (; p <= last; p++) {
+        if (rx_sets_at(hay + p, tables, k)) return p;
+    }
+    return len;
+}
+
+cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
+    if (len < k || from > len - k) return len;
+    switch (k) {
+    case 2: return rx_sets_k(hay, len, from, tables, 2);
+    case 3: return rx_sets_k(hay, len, from, tables, 3);
+    default: return rx_sets_k(hay, len, from, tables, 4);
+    }
+}
+
+/* Whether `cx_rx_find_sets` has a shuffle to test many places at once with, which plain x86-64
+ * doesn't: a byte at a time it's no faster than the regex. */
+cx_u32 cx_rx_sets_fast(void) {
+#if defined(RX_LOOKUP)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* For std.csv: the first byte from `from` that's `a`, `b` or `c`, or `len`, which ends a field
  * without quotes at the delimiter or a line break (CLX-188). A field is short, so the first step
  * mostly decides it: 16 or 32 bytes compared at once, the place taken from the mask, with no byte

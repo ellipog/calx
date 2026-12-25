@@ -38,6 +38,7 @@
 #define lib_ever_panicked cx_rt_lib_ever_panicked
 #define lib_tell_threads cx_rt_lib_tell_threads
 #define flush_out cx_rt_flush_out
+#define poll_later cx_rt_poll_later
 #define out_bytes cx_rt_out_bytes
 #define err_bytes cx_rt_err_bytes
 #define take_exit cx_rt_take_exit
@@ -239,6 +240,9 @@ void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
  * down, CX_FUEL_NONE when it has no budget; the budget it was given, for the panic's message, or
  * -1; and whether it has just run out, for the catch it goes to (see "catching panics" below). */
 _Thread_local cx_i64 cx_fuel = CX_FUEL_NONE;
+/* An interrupting plugin's looks at its host's flag (CX_PLUGIN_TICK): the fuel at which the next is
+ * due, how many the bound call has made, and in a replay, the one to stop at. */
+_Thread_local cx_i64 cx_plugin_poll_at;
 _Thread_local const cx_u32* cx_plugin_interrupt;
 _Thread_local cx_u64 cx_plugin_poll_count;
 _Thread_local cx_u64 cx_plugin_poll_target;
@@ -371,7 +375,9 @@ void out_bytes(const void* p, size_t n) {
     if (n > sizeof out_buf - out_len) {
         flush_locked();
         if (n > sizeof out_buf) {
-            out_put(p, n, 0);
+            /* Flushed, since the end of it would stay in C's buffer, where nothing that asks whether
+             * output waits (`out_len`) sees it: not a program that goes on to read its input. */
+            out_put(p, n, 1);
             out_unlock(l);
             return;
         }
@@ -2637,8 +2643,13 @@ void cx_fuel_restore(void) {
     }
 }
 
+/* The next look at the host's flag, counted from the fuel there is now: after a look, and wherever
+ * the fuel changes other than by ticks. */
+void poll_later(void) { cx_plugin_poll_at = cx_fuel > CX_POLL_TICKS ? cx_fuel - CX_POLL_TICKS : 0; }
+
 void cx_fuel_set(cx_i64 fuel) {
     cx_fuel = fuel < 0 ? CX_FUEL_NONE : fuel;
+    poll_later();
     fuel_given = fuel < 0 ? -1 : fuel;
 }
 
@@ -2655,7 +2666,7 @@ static CX_COLD void fuel_trap(const char* text) {
     cx_panic_end();
 }
 
-void cx_plugin_interrupted(void) {
+static CX_COLD void plugin_interrupted(void) {
     if (fuel_disarmed) return;
     if (plugin_poll_result) *plugin_poll_result = cx_plugin_poll_count;
 #ifdef CX_PLUGIN
@@ -2665,11 +2676,38 @@ void cx_plugin_interrupted(void) {
     fuel_trap("the host interrupted the plugin");
 }
 
+void cx_plugin_poll(void) {
+    poll_later();
+    cx_u64 poll = ++cx_plugin_poll_count;
+    if (cx_plugin_poll_target) {
+        if (poll == cx_plugin_poll_target) plugin_interrupted();
+    } else if (cx_plugin_interrupt && __atomic_load_n(cx_plugin_interrupt, __ATOMIC_RELAXED)) {
+        plugin_interrupted();
+    }
+}
+
+/* A tick that took `cx_fuel` below `cx_plugin_poll_at`. */
+void cx_plugin_ticked(void) {
+    if (cx_fuel < 0) cx_fuel_out();
+    else cx_plugin_poll();
+}
+
+/* The `n` ticks of a loop, when they're more than there are, or a look is due among them. */
+void cx_plugin_charged(cx_u64 n) {
+    if (n > (cx_u64)cx_fuel) {
+        cx_fuel_out();
+        return;
+    }
+    cx_fuel -= (cx_i64)n;
+    cx_plugin_poll();
+}
+
 void cx_fuel_out(void) {
     if (fuel_given < 0) {
         /* No budget is set: a charged loop of more than `i64::MAX` turns, or a program whose
          * counter reached 0, refills and goes on. */
         cx_fuel = CX_FUEL_NONE;
+        poll_later();
         return;
     }
     char text[96];

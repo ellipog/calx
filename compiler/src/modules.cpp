@@ -1,4 +1,5 @@
 #include "modules.h"
+#include "jobs.h"
 #include "toolchain.h"
 
 #include <algorithm>
@@ -430,12 +431,13 @@ private:
             std::uint32_t file_id = 0;
             std::unique_ptr<SourceFile> sf;
             Module* mod = nullptr;
+            std::vector<SkippedBody> later;
             std::unique_ptr<Arena> arena;
             std::unique_ptr<Diagnostics> diags;
         };
         std::unordered_set<std::string> queued;
         std::vector<LoadJob> all_jobs;
-        unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
+        unsigned max_threads = job_count();
 
         auto enqueue_import = [&](std::size_t pkg, const std::vector<Name>& parts_in, std::vector<LoadJob>& batch) {
             if (parts_in.empty()) return;
@@ -498,7 +500,7 @@ private:
             if (io_threads <= 1) {
                 for (LoadJob& j : wave) {
                     std::string buf;
-                    if (read_file(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
+                    if (sources_.read(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
                 }
             } else {
                 std::atomic<std::size_t> next{0};
@@ -510,7 +512,7 @@ private:
                             std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
                             if (i >= wave.size()) break;
                             std::string buf;
-                            if (read_file(wave[i].file_path, buf)) {
+                            if (sources_.read(wave[i].file_path, buf)) {
                                 wave[i].sf = std::make_unique<SourceFile>(wave[i].file_path, std::move(buf));
                             }
                         }
@@ -564,12 +566,19 @@ private:
                         LoadJob& j = all_jobs[order[k]];
                         j.arena = std::make_unique<Arena>();
                         j.diags = std::make_unique<Diagnostics>(sources_);
-                        j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
+                        j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id, &j.later);
                     }
                 });
             }
             for (auto& w : workers) w.join();
             ctx_.names.set_parallel(false);
+            std::vector<DeferredFile> large;
+            for (std::size_t idx : order) {
+                LoadJob& j = all_jobs[idx];
+                if (j.later.empty()) continue;
+                large.push_back({ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id, std::move(j.later)});
+            }
+            parse_deferred_bodies(large);
         }
         for (LoadJob& j : all_jobs) {
             if (!j.mod) continue;
@@ -786,7 +795,7 @@ void select_targets(ParseContext ctx, Module* m) {
             }
             seen = true;
             const Expr* e = a.args.size() == 1 && !a.args[0].name ? a.args[0].value : nullptr;
-            if (!e || e->kind != ExprKind::string_lit || !e->interpolations.empty() || e->literal->parts.size() != 1 ||
+            if (!e || e->kind != ExprKind::string_lit || !e->parts->interpolations.empty() || e->literal->parts.size() != 1 ||
                 (e->literal->parts[0].text != "native" && e->literal->parts[0].text != "wasm32")) {
                 ctx.diags.error(a.span, "use `@target(\"native\")` or `@target(\"wasm32\")`");
                 continue;

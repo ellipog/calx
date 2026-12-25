@@ -27,7 +27,7 @@
 /// `requests.get(url, verify="ca.pem")` does (CLX-707). See `get`.
 module std.http
 
-import std.bytes.{from_base64}
+import std.net.roots.{trust_roots}
 import std.net.waker.{Waker}
 import std.text.utf8.{decode_lossy_unicode}
 
@@ -664,41 +664,6 @@ fn header_lines(headers: List<Header>) -> String {
         s.push_str("\r\n")
     }
     return s
-}
-
-// The certificates in `trust`, each after its length in 3 bytes, as std.net's
-// `Certificate.from_pem` lists a chain, or none for the system's roots (CLX-707).
-@track_caller
-fn trust_roots(trust: List<String>) -> List<u8> {
-    let begin = "-----BEGIN CERTIFICATE-----"
-    let end = "-----END CERTIFICATE-----"
-    var list = List<u8>()
-    for pem in trust {
-        var at: usize = 0
-        var found = false
-        while let from = pem[at..].find(begin) {
-            let body = at + from + begin.len()
-            let stop = pem[body..].find(end) else {
-                panic("a certificate to trust has no -----END CERTIFICATE----- line")
-            }
-            let der = from_base64(pem[body..body + stop].split_whitespace().join("")) else {
-                panic("a certificate to trust isn't base64")
-            }
-            if der.is_empty() or der.len() > 0xFFFFFF {
-                panic("a certificate to trust is empty or longer than 16 MiB")
-            }
-            list.push(u8.wrap(der.len() >> 16))
-            list.push(u8.wrap(der.len() >> 8))
-            list.push(u8.wrap(der.len()))
-            list.extend(der)
-            at = body + stop + end.len()
-            found = true
-        }
-        if not found {
-            panic("a certificate to trust has no -----BEGIN CERTIFICATE----- block")
-        }
-    }
-    return list
 }
 
 // The runtime's number for the version.

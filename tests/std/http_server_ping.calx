@@ -16,6 +16,7 @@ struct App {
 
 fn handle(app: mut App, e: own ServerEvent) {
     match e {
+        Headers(_) => {},
         Request(req) => {
             match app.server.upgrade(req) {
                 ok(s) => app.sockets.push(s),
@@ -168,7 +169,59 @@ fn shown(p: Peer) -> String {
     return if p.closed { "{f} [closed]" } else { f }
 }
 
+// Runs the network alone for `ms` milliseconds, while the server's program is busy.
+fn busy_for(net: Net, ms: u64) {
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) / 1000000 < ms {
+        net.poll(1, mut events)
+    }
+}
+
+// A pong that came in time counts too where one poll doesn't get to its connection, as 100 other
+// clients sent more than a poll takes in all while the program was busy.
+fn crowded() {
+    var app = App { server: Server.listen(0)!, log: List<String>(), sockets: List<ServerSocket>() }
+    let port = app.server.port
+    app.server.ping_interval_ms = 0
+    app.server.ping_timeout_ms = 300
+    let net = Net.new()!
+    var quiet = List<Peer>()
+    quiet.push(connect(net, port, false))
+    while app.sockets.is_empty() {
+        run(mut app, net, mut quiet, 5)
+    }
+    let crowd = Net.new()!
+    var others = List<Conn>()
+    for _ in 0..100 {
+        let c = crowd.connect("127.0.0.1", port)!
+        crowd.write(c, "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 4000000\r\n\r\n".to_bytes())
+        others.push(c)
+    }
+    for _ in 0..50 {
+        busy_for(crowd, 2)
+        run(mut app, net, mut quiet, 2)
+    }
+    app.server.ping_interval_ms = 50
+    while quiet[0].pings == 0 {
+        run(mut app, net, mut quiet, 5)
+    }
+    app.server.ping_interval_ms = 100000
+    let got = quiet[0].got.len()
+    let part = "x".repeat(1000000).to_bytes()
+    for c in others {
+        crowd.write(c, part)
+    }
+    busy_for(crowd, 100)
+    net.write(quiet[0].conn, frame(10, quiet[0].got[got - 4..]))
+    net.flush()
+    busy_for(crowd, 500)
+    run(mut app, net, mut quiet, 300)
+    println("{app.server.is_open(app.sockets[0])} {said(mut app).is_empty()}")    // out: true true
+}
+
 fn main() {
+    crowded()
     var app = App { server: Server.listen(0)!, log: List<String>(), sockets: List<ServerSocket>() }
     let net = Net.new()!
     let port = app.server.port
@@ -180,11 +233,11 @@ fn main() {
     app.server.ping_interval_ms = 100
     app.server.ping_timeout_ms = 2000
     var peers = List<Peer>()
+    let start = unsafe { Instant.now() }
     peers.push(connect(net, port, true))
     peers.push(connect(net, port, false))
     run(mut app, net, mut peers, 20)
     let quiet = app.sockets[1]
-    let start = unsafe { Instant.now() }
     run(mut app, net, mut peers, 10000, until_closed: true)
     let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
     // It was pinged once, at 100 ms, and closed 2 s later.
@@ -255,4 +308,36 @@ fn main() {
     off.push(connect(net, port, false))
     run(mut app, net, mut off, 700)
     println("{off[0].pings} {off[0].closed} {app.server.is_open(app.sockets[app.sockets.len() - 1])} {said(mut app).is_empty()}")    // out: 0 false true true
+
+    // A pong that came while the program was busy counts, though more came before it than one poll
+    // reads of a connection. It's behind 500 KB of other pongs, if the system takes that much of
+    // what nothing reads, which it does of a connection that has carried a lot.
+    var lot = List<u8>()
+    let other = frame(10, "x".repeat(120).to_bytes())
+    while lot.len() < 500000 {
+        lot.extend(other)
+    }
+    for _ in 0..20 {
+        net.write(off[0].conn, lot)
+        while net.queued(off[0].conn) > 0 {
+            run(mut app, net, mut off, 1)
+        }
+    }
+    app.server.ping_timeout_ms = 200
+    app.server.ping_interval_ms = 50
+    while off[0].pings == 0 {
+        run(mut app, net, mut off, 5)
+    }
+    app.server.ping_interval_ms = 100000
+    let got = off[0].got.len()
+    lot.extend(frame(10, off[0].got[got - 4..]))
+    net.write(off[0].conn, lot)
+    let busy = unsafe { Instant.now() }
+    var events = List<Event>()
+    while unsafe { Instant.now() }.nanos_since(busy) / 1000000 < 400 {
+        net.poll(1, mut events)
+    }
+    let here = net.queued(off[0].conn) == 0
+    run(mut app, net, mut off, 300)
+    println("{not here or app.server.is_open(app.sockets[app.sockets.len() - 1])} {not here or said(mut app).is_empty()}")    // out: true true
 }

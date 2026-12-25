@@ -1,0 +1,511 @@
+// A call's arguments, and the elements of a literal, are worked out left to right, where a later one
+// moves a value an earlier one reads, or reads one an earlier one changes (CLX-572).
+//
+// C leaves that order open, and clang takes the right one first when it compiles for MSVC, so most of
+// these came out right elsewhere before they were put in order. `arguments_c.calx` checks the C.
+
+struct Msg {
+    name: String
+    n: i32
+}
+
+struct Merge {
+    first: i32
+    into: Msg
+    rest: Msg
+}
+
+struct Pos {
+    x: i32
+    y: i32
+}
+
+struct Spot {
+    pos: Pos
+    name: String
+}
+
+struct Kept {
+    n: i32
+    name: String
+    of: Msg
+}
+
+enum Then {
+    Chat(String, Msg)
+    Named { copy: String, n: i32, msg: Msg }
+    Other
+}
+
+struct Store {
+    n: i32
+    slots: List<i32>
+}
+
+interface Takes {
+    fn take(self, n: i32, m: own Msg) -> String
+}
+
+impl Takes for Store {
+    fn take(self, n: i32, m: own Msg) -> String {
+        return "{self.n} {n} {m.name}"
+    }
+}
+
+impl Add<Pos> for Pos {
+    fn add(self, other: Pos) -> Pos {
+        return Pos { x: self.x + other.x, y: self.y * 100 + other.y }
+    }
+}
+
+impl Store {
+    fn bump(mut self) -> i32 {
+        self.n += 1
+        return self.n
+    }
+
+    fn two(self, a: i32, b: i32) -> String {
+        return "{self.n} {a} {b}"
+    }
+
+    fn fields(mut self) -> String {
+        let a = two(self.bump(), self.n)
+        let b = self.bump() + self.n
+        let c = (self.bump(), self.n)
+        return "{a}, {b}, {c}"
+    }
+}
+
+@export_c
+fn less(a: i32, b: i32) -> i32 {
+    return a - b
+}
+
+extern "C" {
+    fn ldexp(x: f64, n: i32) -> f64
+}
+
+fn msg(n: i32) -> Msg {
+    return Msg { name: "msg{n}", n: n }
+}
+
+fn bump(n: mut i32) -> i32 {
+    n += 1
+    return n
+}
+
+fn bump_pos(p: mut Pos) -> i32 {
+    p.x += 10
+    return p.x
+}
+
+fn two(a: i32, b: i32) -> String {
+    return "{a} {b}"
+}
+
+fn keep(n: i32, m: own Msg) -> String {
+    return "{n} {m.name}"
+}
+
+fn keep_first(m: own Msg, n: i32) -> String {
+    return "{n} {m.name}"
+}
+
+fn link(first: i32, n: i32, m: own Msg?) -> String {
+    return "{first} {n} {if let v = m { v.name.copy() } else { String() }}"
+}
+
+fn words(texts: List<String>, then: own Then) -> String {
+    return match then {
+        Then.Chat(a, m) => "{texts} {a} {m.name}"
+        Then.Named { copy: c, n: n, msg: m } => "{texts} {c} {n} {m.name}"
+        Then.Other => "{texts}"
+    }
+}
+
+fn either<T: Display, U: Display>(a: T, b: own U) -> String {
+    return "{a} {b}"
+}
+
+impl Display for Msg {
+    fn show(self) {
+        print("<{self.name}>")
+    }
+}
+
+fn at(p: Pos, n: i32) -> String {
+    return "{p.x} {p.y} {n}"
+}
+
+interface Shown {
+    fn shown(self) -> String
+}
+
+impl Shown for Pos {
+    fn shown(self) -> String {
+        return "{self.x} {self.y}"
+    }
+}
+
+fn shown_at(d: dyn Shown, n: i32) -> String {
+    return "{d.shown()} {n}"
+}
+
+fn eat(m: own Msg) -> i32 {
+    return m.n
+}
+
+fn eat_spot(s: own Spot) -> i32 {
+    return i32.wrap(s.name.len())
+}
+
+fn each(xs: List<i32>, f: FnMut(i32)) -> i32 {
+    for x in xs {
+        f(x)
+    }
+    return 0
+}
+
+fn step(k: mut usize) -> usize {
+    k += 1
+    return k
+}
+
+fn say(s: mut String, part: String, n: usize) -> usize {
+    s.push_str(part)
+    return n
+}
+
+// `m` is moved on some ways through and dropped at the end on the others, so a move clears it.
+fn moved_beside_a_read(m: own Msg, way: i32) {
+    if way == 0 {
+        println(keep(m.n, m))                         // out: 1 msg1
+    } else if way == 1 {
+        println(keep_first(n: m.n, m: m))             // out: 1 msg1
+    } else if way == 2 {
+        println(words([m.name.copy()], Then.Chat(m.name.copy(), m)))        // out: [msg1] msg1 msg1
+    } else if way == 3 {
+        println(words([], Then.Named { copy: m.name.copy(), n: m.n, msg: m })) // out: [] msg1 1 msg1
+    } else if way == 4 {
+        let k = Kept { name: m.name.copy(), n: m.n, of: m }
+        println("{k.n} {k.name} {k.of.name}")         // out: 1 msg1 msg1
+    } else if way == 5 {
+        let t = (m.n, m.name.len(), m)
+        println("{t.0} {t.1} {t.2.name}")             // out: 1 4 msg1
+    } else if way == 6 {
+        println("{Takes.take(Store { n: 7, slots: [] }, m.n, m)}")          // out: 7 1 msg1
+    } else if way == 7 {
+        let d: dyn Takes = Store { n: 8, slots: [] }
+        println(d.take(m.n, m))                       // out: 8 1 msg1
+    } else if way == 8 {
+        println(either(m.n, m))                       // out: 1 <msg1>
+    } else if way == 9 {
+        let f: fn(i32, own Msg) -> String = keep
+        println(f(m.n, m))                            // out: 1 msg1
+    } else if way == 10 {
+        println("{m.n - eat(m)}")                     // out: 0
+    } else if way == 11 {
+        let list = [some(m.n), some(eat(m))]
+        println("{list}")                             // out: [some(1), some(1)]
+    } else if way == 12 {
+        println("{m.n} {eat(m)}")                     // out: 1 1
+    } else if way == 13 {
+        println("{m.n.max(eat(m))} {[1, 2, 3][usize.wrap(way - 12)]}")     // out: 1 2
+    }
+}
+
+// A field moved out is always cleared.
+fn field_moved_beside_a_read() {
+    let merge = Merge { first: 4, into: msg(5), rest: msg(6) }
+    println(link(merge.first, merge.into.n, some(merge.into)))              // out: 4 5 msg5
+    println(keep(merge.first, merge.rest))            // out: 4 msg6
+    let again = Merge { first: 4, into: msg(5), rest: msg(6) }
+    println(keep(again.into.n + again.rest.n, again.into))                  // out: 11 msg5
+}
+
+// A value that's `Copy` is passed as it is in its turn, also when a later argument moves or changes
+// what it's in.
+fn copies(s: own Spot, way: i32) {
+    if way == 0 {
+        println(at(s.pos, eat(Msg { name: s.name, n: 3 })))                 // out: 1 2 3
+    } else if way == 1 {
+        println(shown_at(s.pos, eat_spot(s)))         // out: 1 2 5
+    } else {
+        var p = s.pos
+        println(at(p, bump_pos(mut p)))               // out: 1 2 11
+        println(shown_at(p, bump_pos(mut p)))         // out: 11 2 21
+        println(at(Pos { x: bump(mut p.y), y: p.y }, p.y))                  // out: 3 3 3
+    }
+}
+
+fn read_after_a_change() {
+    var n = 0
+    println(two(bump(mut n), n))                      // out: 1 1
+    println(two(b: bump(mut n), a: n))                // out: 2 2
+    println("{bump(mut n) + n} {bump(mut n) * n}")    // out: 6 16
+    println("{bump(mut n) == n} {bump(mut n) < n}")   // out: true false
+    let t = (bump(mut n), n, [bump(mut n), n], some(n))
+    println("{t}")                                    // out: (7, 7, [8, 8], some(8))
+    let array: [i32; 3] = [n, bump(mut n), n]
+    println("{array}")                                // out: [8, 9, 9]
+    let p = Pos { y: bump(mut n), x: n }
+    println("{p.x} {p.y} {bump(mut n).min(n)} {n}")   // out: 10 10 11 11
+    println(two({ n = 20; 1 }, n))                    // out: 1 20
+    println(two(if n > 3 { n += 1; 2 } else { 3 }, n))                      // out: 2 21
+    println(two(each([1, 2], |x| { n += x }), n))     // out: 0 24
+    println("{less(bump(mut n), n)}")                 // out: 0
+    let sum = Pos { x: bump(mut n), y: n } + Pos { x: n, y: bump(mut n) }
+    println("{sum.x} {sum.y}")                        // out: 52 2627
+    println("{unsafe { ldexp(1.0, bump(mut n) - n) }}")                     // out: 1.0
+    var s = Store { n: 0, slots: [10, 20, 30, 40, 50] }
+    println(s.fields())                               // out: 1 1, 4, (3, 3)
+    println(Store { n: s.bump(), slots: [] }.two(s.n, s.bump()))            // out: 4 4 5
+    var i: usize = 0
+    s.slots[step(mut i)] = i32.wrap(i)
+    s.slots[i] += i32.wrap(step(mut i))
+    println("{s.slots} {[i, i + 1][step(mut i) - 3]}")                      // out: [10, 3, 30, 40, 50] 2
+}
+
+// What a method is called on comes before its arguments.
+fn receiver_first() {
+    var said = String()
+    var slots: List<i32?> = [some(1), none]
+    println("{slots[say(mut said, "slot ", 0)].replace(i32.wrap(say(mut said, "value ", 2)))} {slots[0]}") // out: some(1) some(2)
+    let text = ["12", "34"]
+    println("{i32.parse_radix(text[say(mut said, "text ", 0)], u32.wrap(say(mut said, "base ", 8)))}")     // out: some(10)
+    let rows: List<[i32; 2]> = [[1, 2], [3, 4]]
+    println("{rows[say(mut said, "row ", 1)][say(mut said, "column", 0)]}")                                // out: 3
+    println(said)                                     // out: slot value text base row column
+    var xs: List<i32> = [1, 2, 3]
+    println("{xs.remove({ xs.push(4); xs.len() - 1 })} {xs}")               // out: 4 [1, 2, 3]
+}
+
+struct Node {
+    pos: Pos
+    kids: List<Node>
+}
+
+// Each kid is moved by where its parent is. The call of itself is a jump in a release build.
+fn walk(from: Pos, n: i32, sum: i32, q: mut Node) -> (i32, i32) {
+    if n <= 0 {
+        return (sum, from.x)
+    }
+    return walk(q.pos, n - 1, sum + move_by(mut q.pos, from.x), mut q.kids[0])
+}
+
+fn move_by(p: mut Pos, by: i32) -> i32 {
+    p.x += by
+    return p.x
+}
+
+fn node(depth: i32) -> Node {
+    return Node { pos: Pos { x: depth * 10, y: depth }, kids: if depth > 0 { [node(depth - 1)] } else { [] } }
+}
+
+struct Slots {
+    list: List<i32?>
+    at: usize
+}
+
+impl Slots {
+    fn more(mut self) -> i32 {
+        for i in 0..50 {
+            self.list.push(some(i))
+        }
+        self.at += 1
+        return 77
+    }
+
+    fn put(mut self) -> i32 {
+        return self.list[self.at].replace(self.more()) ?? -1
+    }
+
+    fn step(mut self) -> usize {
+        self.at += 1
+        return self.at
+    }
+
+    fn put_next(mut self) -> i32 {
+        return self.list[self.step()].replace(self.more()) ?? -1
+    }
+}
+
+fn grown(s: mut String) -> String {
+    for i in 0..100 {
+        s.push_str("more {i} ")
+    }
+    return "text that was long enough"
+}
+
+fn base_of(s: mut String) -> u32 {
+    _ = grown(mut s)
+    return 10
+}
+
+fn name_of(m: own Msg) -> String {
+    return "msg{m.n}"
+}
+
+struct Trip {
+    name: String
+    stops: List<Pos>
+}
+
+fn stops(t: own Trip) -> i32 {
+    return i32.wrap(t.stops.len())
+}
+
+// What an argument reads isn't lost when a later one gives a list or text other memory, or frees it.
+fn memory_that_goes() {
+    var root = node(5)
+    println("{walk(Pos { x: 1, y: 0 }, 3, 0, mut root)}")                   // out: (211, 30)
+    var s = Slots { list: [some(1), some(2), some(3)], at: 1 }
+    println("{s.put()} {s.list[1] ?? 0} {s.list[2] ?? 0} {s.at}")           // out: 2 77 3 2
+    s.at = 0
+    println("{s.put_next()} {s.list[1] ?? 0} {s.at}")                       // out: 77 77 2
+    let trip = Trip { name: "away", stops: [Pos { x: 5, y: 6 }] }
+    println(at(trip.stops[0], stops(trip)))           // out: 5 6 1
+    var text = String("text that was long ")
+    text.push_str("enough")
+    println("{text == grown(mut text)} {text.len() > 100}")                 // out: true true
+    let a = msg(3)
+    println("{a.name.trim() == name_of(a)}")          // out: true
+    let b = msg(4)
+    println("{b.name[0..4] < name_of(b)}")            // out: false
+    var digits = "{1234}5"
+    println("{i64.parse_radix(digits, base_of(mut digits))}")               // out: some(12345)
+}
+
+impl Trip {
+    fn finish(own self) -> i32 {
+        return stops(self)
+    }
+}
+
+// A pattern that takes a variable apart takes what an earlier argument reads.
+fn taken_apart(pair: own (Pos, String), trip: own Trip?, way: i32) {
+    if way == 0 {
+        println(at(pair.0, { let (_, name) = pair; eat(Msg { name: name, n: 3 }) }))                        // out: 1 2 3
+    } else if way == 1 {
+        println(at(pair.0, match pair { (_, name) => eat(Msg { name: name, n: 4 }) }))                      // out: 1 2 4
+    } else if way == 2 {
+        println(at(trip!.stops[0], if let t = trip { stops(t) } else { 0 }))                                // out: 5 6 1
+    } else if way == 3 {
+        println(at(trip!.stops[0], trip?.finish() ?? 0))                    // out: 5 6 1
+    } else {
+        println("{pair.1}")                           // out: pair
+    }
+}
+
+fn more(xs: mut List<i32>) -> List<i32> {
+    let was = xs.copy()
+    for i in 0..100 {
+        xs.push(i)
+    }
+    return was
+}
+
+fn set(o: mut String?) -> String? {
+    let was = o.copy()
+    o = some("another text")
+    return was
+}
+
+fn rename(m: mut Msg) -> Msg {
+    let was = m.copy()
+    m.name = "a new name"
+    return was
+}
+
+// Each side of a comparison is the value it was in its turn.
+fn compared() {
+    var xs: List<i32> = [1, 2, 3]
+    println("{xs == more(mut xs)} {xs.len()}")        // out: true 103
+    var o: String? = some("text {xs.len()}")
+    println("{o == set(mut o)} {o ?? ""}")            // out: true another text
+    var m = msg(1)
+    println("{m == rename(mut m)} {m.name}")          // out: true a new name
+    var text = "text {xs.len()}"
+    let order = text.cmp({ text = "a{xs.len()}"; "text 103" })
+    println("{order == Ordering.Equal} {text}")       // out: true a103
+}
+
+fn more_keys(m: mut Map<String, String?>, names: mut List<String>) -> String {
+    for i in 0..100 {
+        m.insert("more {i}", none)
+        names.push("more {i}")
+    }
+    names[0] = "gone"
+    return "new"
+}
+
+fn more_pairs(m: mut Map<(i32, i32), i32?>) -> i32 {
+    for i in 10..100 {
+        m.insert((i, i), some(i))
+    }
+    return 77
+}
+
+fn next(d: mut Deque<i32>) -> usize {
+    _ = d.pop_first()
+    return 0
+}
+
+fn count(a: mut [i32; 3]) -> usize {
+    a[0] += 10
+    return 0
+}
+
+struct Hold {
+    of: Msg?
+    n: i32?
+}
+
+// `take` and `replace` leave something else in the variable another argument reads.
+fn taken_out() {
+    var h = Hold { of: some(msg(1)), n: some(1) }
+    println("{link(h.n ?? 0, h.n.take() ?? 0, h.of.take())} {h.n ?? 0}")    // out: 1 1 msg1 0
+    println(two(h.n.replace(5) ?? 0, h.n ?? 0))       // out: 0 5
+    println(two(h.n ?? 0, h.n.replace(6) ?? 0))       // out: 5 5
+    let t = (h.n.take() ?? 0, h.n ?? 0, h.n == none)
+    println("{t}")                                    // out: (6, 0, true)
+    println("{h.n == h.n.replace(7)} {h.n == some(7)}")                     // out: true true
+}
+
+// A key or an index is the value it was in its turn, and finds its place in what it leaves.
+fn indexes() {
+    var names: List<String> = ["ann", "bob"]
+    var m = Map<String, String?>()
+    m.insert("ann", some("old"))
+    println("{m[names[0]].replace(more_keys(mut m, mut names)) ?? ""} {m["ann"] == some("new")} {m.len()}") // out: old true 101
+    var pairs = Map<(i32, i32), i32?>()
+    pairs.insert((1, 2), some(1))
+    var i = 1
+    println("{pairs[(i, 2)].replace({ i = 5; more_pairs(mut pairs) }) ?? 0} {pairs[(1, 2)] ?? 0}")          // out: 1 77
+    var d: Deque<i32> = [1, 2, 3, 4]
+    println("{d[next(mut d)]}")                       // out: 2
+    d[next(mut d)] = 40
+    d[next(mut d)] += 1
+    println("{d}")                                    // out: [5]
+    var a: [i32; 3] = [1, 2, 3]
+    println("{a[count(mut a)]} {a[count(mut a)..2]}") // out: 11 [21, 2]
+}
+
+fn main() {
+    for way in 0..14 {
+        moved_beside_a_read(msg(1), way)
+    }
+    field_moved_beside_a_read()
+    for way in 0..3 {
+        copies(Spot { pos: Pos { x: 1, y: 2 }, name: "here{way}" }, way)
+    }
+    read_after_a_change()
+    receiver_first()
+    memory_that_goes()
+    for way in 0..5 {
+        taken_apart((Pos { x: 1, y: 2 }, "pair"), some(Trip { name: "away", stops: [Pos { x: 5, y: 6 }] }), way)
+    }
+    compared()
+    taken_out()
+    indexes()
+}

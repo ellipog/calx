@@ -40,6 +40,8 @@ typedef struct {
     cx_u64 remaining;
     cx_u64 started;
     cx_u64 timeout;
+    cx_u64 cpu_started; /* by the clock of the thread that runs the connection */
+    cx_u64 cpu;
     unsigned ticks;
 } progress;
 
@@ -70,8 +72,13 @@ void cx_sqlite_token_drop(cx_i64 token) {
 }
 
 static int stopped(progress* p) {
-    return __atomic_load_n(&p->cancelled, __ATOMIC_RELAXED) ||
-           (p->timeout && cx_clock_ns() - p->started >= p->timeout);
+    if (__atomic_load_n(&p->cancelled, __ATOMIC_RELAXED)) return 1;
+    if (!p->timeout && !p->cpu) return 0;
+    cx_u64 passed = cx_clock_ns() - p->started;
+    if (p->timeout && passed >= p->timeout) return 1;
+    /* A thread can't have run for longer than has passed, so its clock, which is slower to read,
+     * is left alone until then. */
+    return p->cpu && passed >= p->cpu && cx_clock_thread_cpu_ns() - p->cpu_started >= p->cpu;
 }
 
 static int check_progress(void* data) {
@@ -95,14 +102,16 @@ void cx_sqlite_clear_progress(cx_i64 h) {
     c->limit = NULL;
 }
 
-cx_i64 cx_sqlite_progress(cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms) {
+cx_i64 cx_sqlite_progress(cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms, cx_u32 cpu_ms) {
     conn* c = CONN(h);
     progress* p = calloc(1, sizeof *p);
     if (!p) return 0;
     p->refs = 2; /* Connection and Calx token, released in either order. */
     p->remaining = instructions;
     p->timeout = (cx_u64)timeout_ms * 1000000;
-    if (p->timeout) p->started = cx_clock_ns();
+    p->cpu = (cx_u64)cpu_ms * 1000000;
+    if (p->cpu) p->cpu_started = cx_clock_thread_cpu_ns();
+    if (p->timeout || p->cpu) p->started = cx_clock_ns();
     cx_sqlite_clear_progress(h);
     c->limit = p;
     /* Count even short statements in a script, not just multiples of the polling interval. */

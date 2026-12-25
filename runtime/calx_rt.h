@@ -315,19 +315,24 @@ extern _Thread_local cx_usize cx_stack_floor;
 #define CX_STACK_ENTER() \
     (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
 #define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
-extern _Thread_local const cx_u32* cx_plugin_interrupt;
-extern _Thread_local cx_u64 cx_plugin_poll_count;
-extern _Thread_local cx_u64 cx_plugin_poll_target;
-__attribute__((cold, noinline)) void cx_plugin_interrupted(void);
-#define CX_PLUGIN_POLL() do { \
-    cx_u64 cx_poll = ++cx_plugin_poll_count; \
-    if (cx_plugin_poll_target) { \
-        if (__builtin_expect(cx_poll == cx_plugin_poll_target, 0)) cx_plugin_interrupted(); \
-    } else { \
-        const cx_u32* cx_flag = cx_plugin_interrupt; \
-        if (cx_flag && __builtin_expect(__atomic_load_n(cx_flag, __ATOMIC_RELAXED), 0)) cx_plugin_interrupted(); \
-    } \
-} while (0)
+/* A plugin library built with `--plugin-interrupt` also looks at its host's flag, once in
+ * `CX_POLL_TICKS` ticks, which is well under a microsecond of ordinary code, so that a tick costs it what it costs
+ * any plugin. `cx_plugin_poll_at` is what `cx_fuel` is at the last tick before the next look, never
+ * below 0, so one comparison finds both a look that's due and fuel that's gone. The looks are so many
+ * ticks from the call's start, whatever its budget, so a replay stops at the same one. */
+#define CX_POLL_TICKS 256
+extern _Thread_local cx_i64 cx_plugin_poll_at;
+__attribute__((cold, noinline)) void cx_plugin_ticked(void);
+__attribute__((cold, noinline)) void cx_plugin_charged(cx_u64 n);
+__attribute__((cold, noinline)) void cx_plugin_poll(void);
+#define CX_PLUGIN_TICK() (__builtin_expect(--cx_fuel < cx_plugin_poll_at, 0) ? cx_plugin_ticked() : (void)0)
+#define CX_PLUGIN_ENTER() (CX_PLUGIN_TICK(), CX_STACK_ENTER())
+/* `n` ticks at once. The turns they pay for tick no more, so the loop calls `cx_plugin_poll` between
+ * each `CX_POLL_TICKS` of them. */
+#define CX_PLUGIN_CHARGE(n) \
+    (__builtin_expect((cx_u64)(n) > (cx_u64)cx_fuel || cx_fuel - (cx_i64)(n) < cx_plugin_poll_at, 0) \
+         ? cx_plugin_charged((cx_u64)(n)) \
+         : (void)(cx_fuel -= (cx_i64)(n)))
 #endif
 /* A `@track_caller` function's hidden parameter as a `str`: the place that called it, a zero byte,
  * and the name of the function that call is in, which std.core's `caller_from` takes apart for
@@ -452,8 +457,9 @@ CX_FN(void, cx_pool_close, (cx_u64 pool));
 
 /* Memory, in calx_alloc.c (D95). A block is freed, or reallocated, with the size it was last
  * given, which the compiler always knows, so blocks have no header. Freeing a null pointer does
- * nothing. Running out panics. */
-__attribute__((malloc, alloc_size(1))) CX_FN(void*, cx_alloc, (cx_usize size));
+ * nothing. Running out panics, so `cx_alloc` never gives null: with that, clang has a function's
+ * result written straight into the block, as in `Box(f())`, not on the stack and then copied. */
+__attribute__((malloc, alloc_size(1), returns_nonnull)) CX_FN(void*, cx_alloc, (cx_usize size));
 CX_FN(void*, cx_realloc, (void* p, cx_usize old, cx_usize size));
 CX_FN(void, cx_free, (void* p, cx_usize size));
 /* As cx_realloc, but only the first `keep` bytes need to come with it, for a list's growing: what
@@ -1303,6 +1309,10 @@ CX_FN(cx_usize, cx_rx_skip, (const cx_u8* hay, cx_usize len, cx_usize from, cons
 /* For std.regex: the first place from `from` where one of `count` strings of `k` bytes in `grams`
  * starts, or `len` (CLX-297). */
 CX_FN(cx_usize, cx_rx_find_grams, (const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* grams, cx_u32 count, cx_u32 k));
+/* For std.regex: the first place from `from` where `k` bytes, 2 to 4, are each in the sets `tables`
+ * has for them, or `len`; and whether it tests many places at once here. */
+CX_FN(cx_usize, cx_rx_find_sets, (const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k));
+CX_FN(cx_u32, cx_rx_sets_fast, (void));
 /* For std.csv: the first byte from `from` that's `a`, `b` or `c`, or `len`. */
 CX_FN(cx_usize, cx_bytes_find3, (const cx_u8* hay, cx_usize len, cx_usize from, cx_u8 a, cx_u8 b, cx_u8 c));
 /* For std.html: the same for five bytes. */
@@ -1547,6 +1557,8 @@ CX_FN(cx_usize, cx_net_available, (cx_u64 h, cx_u32 id));
 CX_FN(cx_usize, cx_net_read, (cx_u64 h, cx_u32 id, cx_u8* to, cx_usize max));
 CX_FN(void, cx_net_send, (cx_u64 h, cx_u32 id, const cx_u8* p, cx_usize len));
 CX_FN(cx_usize, cx_net_queued, (cx_u64 h, cx_u32 id));
+CX_FN(cx_bool, cx_net_unread, (cx_u64 h, cx_u32 id));
+CX_FN(cx_i64, cx_net_delivered, (cx_u64 h, cx_u32 id));
 CX_FN(cx_bool, cx_net_send_file, (cx_u64 h, cx_u32 id, cx_i64 file, cx_u64 at, cx_u64 len));
 CX_FN(void, cx_net_close, (cx_u64 h, cx_u32 id, cx_i64 linger_ms));
 CX_FN(void, cx_net_abort, (cx_u64 h, cx_u32 id));
@@ -1630,6 +1642,8 @@ CX_FN(cx_i32, cx_net_adopt_listener, (cx_u64 h, cx_i64 fd));
 CX_FN(cx_u32, cx_net_pair, (cx_u64 h, cx_i64* other));
 CX_FN(cx_bool, cx_net_stop_listening, (cx_u64 h, cx_u16 port));
 CX_FN(void, cx_net_close_socket, (cx_i64 fd));
+/* A connection's socket out of its poller, for std.net.tls to go on with. */
+CX_FN(cx_i64, cx_net_let_go, (cx_u64 h, cx_u32 id));
 /* What a connection hasn't sent, listeners paused, and a poller freed (CLX-528). */
 CX_FN(cx_usize, cx_net_unsent, (cx_u64 h, cx_u32 id));
 CX_FN(void, cx_net_unsent_copy, (cx_u8* to));
@@ -1736,6 +1750,19 @@ CX_FN(cx_i32, cx_http_ws_code, (cx_u64 h));
 CX_FN(cx_usize, cx_http_ws_text_len, (cx_u64 h, cx_u32 which));
 CX_FN(void, cx_http_ws_text, (cx_u64 h, cx_u32 which, cx_u8* out));
 CX_FN(void, cx_http_ws_close, (cx_u64 h, cx_u32 code, const cx_u8* reason, cx_usize reason_len));
+/* A client's side of TLS for any protocol, behind std.net.tls (CLX-556), in calx_http.c: a
+ * WebSocket's connection without the WebSocket, so the calls above wait for it, take what came,
+ * wake it and close it, and `cx_http_ws_text` gives the server's certificates for 2, each in DER
+ * after its length in 3 bytes. `trust` has certificates in that form, or none for the system's.
+ * `cx_http_tls_send` gives 0, or what the connection ended with, and `cx_http_tls_agreed` TLS's
+ * number for the version for 0 and for the cipher for 1. */
+CX_FN(cx_u64, cx_http_tls_open, (const cx_u8* host, cx_usize host_len, cx_u32 port, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_u64, cx_http_tls_start, (cx_i64 socket, const cx_u8* host, cx_usize host_len, cx_u32 timeout_ms, const cx_u8* trust, cx_usize trust_len, cx_bool judge));
+CX_FN(cx_bool, cx_http_tls_asking, (cx_u64 h, cx_bool wait));
+CX_FN(void, cx_http_tls_accept, (cx_u64 h));
+CX_FN(cx_i32, cx_http_tls_send, (cx_u64 h, const cx_u8* p, cx_usize n));
+CX_FN(cx_usize, cx_http_tls_unsent, (cx_u64 h));
+CX_FN(cx_u32, cx_http_tls_agreed, (cx_u64 h, cx_u32 which));
 
 /* The system's credential store, behind std.keyring (CLX-380), in calx_keyring.c: Credential
  * Manager, the Keychain, or the Secret Service through libsecret. Each call gives std.keyring's
@@ -1940,7 +1967,7 @@ CX_FN(cx_i32, cx_sqlite_close, (cx_i64 h));
 CX_FN(cx_i32, cx_sqlite_limit, (cx_i64 h, cx_i32 category, cx_i32 value));
 CX_FN(cx_i32, cx_sqlite_busy_timeout, (cx_i64 h, cx_i32 ms));
 CX_FN(cx_bool, cx_sqlite_read_only, (cx_i64 s));
-CX_FN(cx_i64, cx_sqlite_progress, (cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms));
+CX_FN(cx_i64, cx_sqlite_progress, (cx_i64 h, cx_u64 instructions, cx_u32 timeout_ms, cx_u32 cpu_ms));
 CX_FN(void, cx_sqlite_clear_progress, (cx_i64 h));
 CX_FN(void, cx_sqlite_cancel, (cx_i64 token));
 CX_FN(void, cx_sqlite_token_drop, (cx_i64 token));

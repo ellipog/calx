@@ -566,7 +566,7 @@ private:
 
     Flow eval_expr(const Expr* e, Env& env, Val& out) {
         if (!e || !step()) { bailed_ = true; return Flow::bail; }
-        if (e->to_dyn) { bailed_ = true; return Flow::bail; }
+        if (e->parts->to_dyn) { bailed_ = true; return Flow::bail; }
         if (!supported_type(e->type)) { bailed_ = true; return Flow::bail; }
         if (e->has_bits) {
             if (e->type->kind == TypeKind::float_) {
@@ -629,12 +629,12 @@ private:
                     if (!part.is_expr) {
                         s.append(part.text);
                     } else {
-                        if (part.spec.present || interp_i >= e->interpolations.size()) {
+                        if (part.spec.present || interp_i >= e->parts->interpolations.size()) {
                             bailed_ = true;
                             return Flow::bail;
                         }
                         Val iv;
-                        if (eval_expr(e->interpolations[interp_i++], env, iv) != Flow::normal) return Flow::bail;
+                        if (eval_expr(e->parts->interpolations[interp_i++], env, iv) != Flow::normal) return Flow::bail;
                         if (!format_val(iv, s, false)) { bailed_ = true; return Flow::bail; }
                     }
                 }
@@ -738,10 +738,10 @@ private:
             }
             case ExprKind::tuple: {
                 Val v;
-                v.kind = e->elems.empty() ? Val::Kind::unit : Val::Kind::tuple;
+                v.kind = e->parts->elems.empty() ? Val::Kind::unit : Val::Kind::tuple;
                 v.type = e->type;
-                v.elems.reserve(e->elems.size());
-                for (const Expr* el : e->elems) {
+                v.elems.reserve(e->parts->elems.size());
+                for (const Expr* el : e->parts->elems) {
                     Val ev;
                     if (eval_expr(el, env, ev) != Flow::normal) return Flow::bail;
                     v.elems.push_back(std::move(ev));
@@ -753,15 +753,15 @@ private:
                 Val v;
                 v.kind = Val::Kind::list;
                 v.type = e->type;
-                if (e->repeat) {
+                if (e->parts->repeat) {
                     Val val, cnt;
-                    if (eval_expr(e->elems[0], env, val) != Flow::normal || eval_expr(e->repeat, env, cnt) != Flow::normal) return Flow::bail;
+                    if (eval_expr(e->parts->elems[0], env, val) != Flow::normal || eval_expr(e->parts->repeat, env, cnt) != Flow::normal) return Flow::bail;
                     std::uint64_t n = as_u64(cnt);
                     if (n > 100000) { bailed_ = true; return Flow::bail; }
                     v.elems.assign(static_cast<std::size_t>(n), val);
                 } else {
-                    v.elems.reserve(e->elems.size());
-                    for (const Expr* el : e->elems) {
+                    v.elems.reserve(e->parts->elems.size());
+                    for (const Expr* el : e->parts->elems) {
                         Val ev;
                         if (eval_expr(el, env, ev) != Flow::normal) return Flow::bail;
                         v.elems.push_back(std::move(ev));
@@ -798,11 +798,11 @@ private:
             case ExprKind::block:
                 return eval_block(e->block, env, out);
             case ExprKind::if_: {
-                if (e->let_pattern || e->by_mut) { bailed_ = true; return Flow::bail; }
+                if (e->parts->let_pattern || e->by_mut) { bailed_ = true; return Flow::bail; }
                 Val c;
                 if (eval_expr(e->cond, env, c) != Flow::normal) return Flow::bail;
                 if (c.bits) return eval_block(e->block, env, out);
-                if (e->else_) return eval_expr(e->else_, env, out);
+                if (e->parts->else_) return eval_expr(e->parts->else_, env, out);
                 out = Val{};
                 return Flow::normal;
             }
@@ -822,8 +822,8 @@ private:
             case ExprKind::match: {
                 if (e->by_mut) { bailed_ = true; return Flow::bail; }
                 Val scr;
-                if (eval_expr(e->scrutinee, env, scr) != Flow::normal) return Flow::bail;
-                for (const MatchArm& arm : e->arms) {
+                if (eval_expr(e->parts->scrutinee, env, scr) != Flow::normal) return Flow::bail;
+                for (const MatchArm& arm : e->parts->arms) {
                     std::vector<std::pair<const Local*, Val>> binds;
                     bool ok = false;
                     if (!match_pat(arm.pattern, scr, env, binds, ok)) { bailed_ = true; return Flow::bail; }

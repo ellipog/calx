@@ -4,8 +4,10 @@
  * elements, a String `cap` bytes, a table what its mask gives. So a block has no header, and a
  * free never has to find out what an address belongs to.
  *
- * Small blocks, up to 32 KiB, come in 40 sizes: steps of 16 bytes up to 128, then four steps for
- * each doubling, so less than a fifth of a block goes unused. Each thread keeps a list of free
+ * Small blocks, up to 32 KiB, come in 41 sizes: steps of 16 bytes up to 128 and one of 24, then
+ * four steps for each doubling, so less than a fifth of a bigger block goes unused. One of 24 is
+ * aligned to 8 bytes: a type that needs 16 has a size that's a multiple of 16, so it never asks
+ * for one. Each thread keeps a list of free
  * blocks of each size, and takes from and gives to it with no lock. A thread that frees more than
  * it takes shares its list, about 64 KiB of blocks, as one batch, and a thread that runs out
  * takes one batch before it cuts new blocks, so memory freed by one thread goes back to the
@@ -20,7 +22,8 @@
  * size's lock held: a page whose every block is there leaves the lists and goes back to the
  * system, and then to whichever size needs a page next. So memory that held one size goes to
  * others, and to the system, as it's freed. A thread that takes a new page trims the size whose
- * shared lists hold the most, now and then, and a program can trim every size when it's quiet.
+ * shared lists hold the most, now and then, and an idle one every size, a step at a time, and a
+ * program can trim every size at once when it's quiet.
  * A page with blocks still in use gives back each 4 KiB of it that holds only free blocks, and
  * those blocks leave the lists as holes, which count as free when the page's last block is.
  *
@@ -61,21 +64,21 @@
 #define TOO_BIG (((cx_usize)-1 >> 1) + 1)
 
 #define SMALL_MAX 32768
-#define CLASSES 40
+#define CLASSES 41
 #define LARGE_CLASSES 192
 
 /* --- sizes ------------------------------------------------------------------------------ */
 
-/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16 to 128 in steps of 16, then for
- * each doubling from 2^b, four steps of 2^(b - 2). */
+/* The size a request of `n` bytes is cut as, 1 to 32 KiB: 16, 24, then 32 to 128 in steps of 16,
+ * then for each doubling from 2^b, four steps of 2^(b - 2). */
 static inline unsigned small_class(cx_usize n) {
-    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) : 0;
+    if (n <= 128) return n ? (unsigned)((n - 1) >> 4) + (n > 24) : 0;
     unsigned b = 63u - (unsigned)__builtin_clzll((unsigned long long)(n - 1));
-    return 8u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
+    return 9u + (b - 7u) * 4u + (unsigned)(((n - 1) >> (b - 2)) & 3);
 }
 
 static const cx_u32 sizes[CLASSES] = {
-    16,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
+    16,   24,   32,   48,   64,   80,   96,    112,   128,   160,   192,   224,   256,   320,   384,
     448,  512,  640,  768,  896,  1024,  1280,  1536,  1792,  2048,  2560,  3072,  3584,  4096,
     5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
 };
@@ -123,7 +126,7 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
  * is at the start of its slot. A block of the program's stays the program's when a plugin's
  * call grows it, as runtime buffers that grow while a plugin prints must.
  *
- * In its slot, a heap cuts blocks from the front, in the program's 40 small sizes and its big
+ * In its slot, a heap cuts blocks from the front, in the program's 41 small sizes and its big
  * sizes above 32 KiB, and keeps a list of freed blocks of each size, so a heap that lives long,
  * as a global instance's does, takes back what it frees; a block freed at the front goes back to
  * it. Its memory is committed PH_STEP at a time as the front moves, up to the limit it was made
@@ -263,7 +266,8 @@ static void* ph_bump(cx_ph* h, cx_usize span) {
     return p;
 }
 
-static inline cx_usize ph_span(cx_usize n) { return n <= SMALL_MAX ? class_size(small_class(n)) : large_size(large_class(n)); }
+/* A block of 24 takes 32 here, so the ones cut after it stay aligned to 16. */
+static inline cx_usize ph_span(cx_usize n) { return n <= SMALL_MAX ? (class_size(small_class(n)) + 15) & ~(cx_usize)15 : large_size(large_class(n)); }
 
 static inline void** ph_list(cx_ph* h, cx_usize n) {
     return n <= SMALL_MAX ? &h->small[small_class(n)] : &h->large[large_class(n)];
@@ -306,9 +310,12 @@ static void* ph_realloc(cx_ph* h, void* p, cx_usize old, cx_usize n, cx_usize ke
     if (n <= PH_SLOT) {
         cx_usize span = ph_span(n);
         if (span == was) return p;
-        /* The block at the front grows or shrinks where it is, keeping 32-byte alignment when needed. */
+        /* The block at the front grows or shrinks where it is, keeping 32-byte alignment when needed.
+         * It grows only when no freed block of its new size waits: taking new memory past one would
+         * leave a block behind each time something small lands after a list that grew, and a heap
+         * that lives as long as a player stays would never stop growing. */
         if ((cx_u8*)p + was == h->bump && ((span & 31) != 0 || ((uintptr_t)p & 31) == 0) &&
-            span <= (cx_usize)(h->end - (cx_u8*)p)) {
+            span <= (cx_usize)(h->end - (cx_u8*)p) && (span < was || !*ph_list(h, n))) {
             if ((cx_u8*)p + span > h->committed && !ph_commit(h, (cx_u8*)p + span)) return ph_short(h, 1);
             h->bump = (cx_u8*)p + span;
             cx_usize live = h->live - was + span;
@@ -513,16 +520,20 @@ void cx_ph_range(cx_usize* lo, cx_usize* span, cx_usize* limit) {
     *limit = h ? cx_plugin_heap_info((cx_u64)(uintptr_t)h, 4) : 0;
 }
 
+static void* ph_cur_alloc(cx_usize n);
+
 /* And how it allocates in the heap: as cx_alloc and cx_realloc_keep, but null for a block the heap
- * can't give, for the library to panic over. */
+ * can't give, for the library to panic over. The heap is asked straight: clang takes cx_alloc's
+ * promise never to give null, so a null must not come through it. */
 void* cx_ph_lend(cx_usize n) {
     ph_trying = 1;
-    void* p = cx_alloc(n);
+    void* p = cx_ph_cur ? ph_cur_alloc(n) : cx_alloc(n);
     ph_trying = 0;
     return p;
 }
 
 void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    if (!p) return cx_ph_lend(n);
     ph_trying = 1;
     void* q = cx_realloc_keep(p, old, n, keep);
     ph_trying = 0;
@@ -854,6 +865,7 @@ cx_usize cx_alloc_live(void) { return __atomic_load_n(&live, __ATOMIC_RELAXED); 
 /* malloc keeps what it keeps. */
 cx_usize cx_alloc_trim(void) { return 0; }
 void cx_alloc_idle(void) {}
+int cx_alloc_idle_step(void) { return 0; }
 cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     (void)what;
     (void)n;
@@ -1196,6 +1208,7 @@ typedef struct {
     int lock;
     cx_u32 count; /* blocks in all the batches */
     cx_u32 n;
+    cx_usize put; /* blocks threads have shared, ever, to tell whether a sweep can find more */
     batch* b; /* BATCHES of them, from the system when the size is first shared, as `page_of` */
 } shared_list;
 
@@ -1206,7 +1219,7 @@ static shared_list shared[CLASSES];
  * at least 16. With 256 KiB, Calcite's 31 chunk workers peaked at 1,204 MB generating a world,
  * and at 1,132 MB with 64 KiB, as fast; less than 64 KiB saved little more (CLX-120). */
 static const cx_u32 kept[CLASSES] = {
-    4096, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
+    4096, 2730, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
     146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
     16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
 };
@@ -1231,6 +1244,7 @@ static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
         b->head = h->free[c];
         b->count += h->count[c];
     }
+    __atomic_store_n(&s->put, s->put + h->count[c], __ATOMIC_RELAXED);
     /* Atomic, since `refill` reads it without the lock to see whether to take any. */
     __atomic_store_n(&s->count, s->count + h->count[c], __ATOMIC_RELAXED);
     unlock(&s->lock);
@@ -1315,6 +1329,23 @@ static void* trim_scratch(unsigned c, cx_usize n) {
     return os_try_alloc(n);
 }
 
+/* For tests: a trim of the class watched, or a step of its sweep, is a pass, and waits here where
+ * it's to, with blocks taken out. */
+static void watch_pass(unsigned c) {
+    if ((int)c != __atomic_load_n(&watch_class, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&watch_passes, 1, __ATOMIC_ACQ_REL);
+    if (!__atomic_load_n(&watch_hold, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&watch_waiting, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&watch_hold, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    __atomic_store_n(&watch_waiting, 0, __ATOMIC_RELEASE);
+}
+
 /* Gives back each sealed page of class `c` whose every block is in the shared lists: it takes
  * the lists out with the class's lock held, so none of those blocks can be taken while it counts
  * them, and walks them without it, so a thread that shares or runs out meanwhile doesn't wait for
@@ -1322,11 +1353,11 @@ static void* trim_scratch(unsigned c, cx_usize n) {
  * and the rest go back. A page that still has blocks in use, but whose free blocks fill a
  * system page or more, has its free blocks mapped, and each system page that holds only free
  * blocks, or none, goes back: its blocks leave the lists as holes, which count as free when the
- * rest of the page is (CLX-119). That's only `with_holes`, for a program gone quiet: while it's
- * busy, free blocks are kept for the next ones. One trim at a time a class: see `trim_class`.
+ * rest of the page is (CLX-119). It's for a program gone quiet: while it's busy, free blocks are
+ * kept for the next ones, and `sweep_step` trims. One trim at a time a class: see `trim_class`.
  * Where the system has no memory for it to work in, it gives back less, or nothing, and leaves
  * the lists as they were. Returns the bytes given back. */
-static cx_usize trim_pass(unsigned c, int with_holes) {
+static cx_usize trim_pass(unsigned c) {
     shared_list* s = &shared[c];
     if (!__atomic_load_n(&s->count, __ATOMIC_RELAXED)) return 0;
     cx_u32 most = __atomic_load_n(&next_page, __ATOMIC_ACQUIRE);
@@ -1338,8 +1369,8 @@ static cx_usize trim_pass(unsigned c, int with_holes) {
     /* The batches taken out, which only this trim sees till they're put back. */
     cx_usize taken_bytes = pages(BATCHES * sizeof(batch));
     cx_u32* seen = (cx_u32*)trim_scratch(c, list_bytes);
-    cx_u32* part = seen && with_holes ? (cx_u32*)trim_scratch(c, list_bytes) : NULL;
-    batch* taken = seen && (part || !with_holes) ? (batch*)trim_scratch(c, taken_bytes) : NULL;
+    cx_u32* part = seen ? (cx_u32*)trim_scratch(c, list_bytes) : NULL;
+    batch* taken = part ? (batch*)trim_scratch(c, taken_bytes) : NULL;
     if (!taken) {
         if (part) os_free(part, list_bytes);
         if (seen) os_free(seen, list_bytes);
@@ -1378,7 +1409,7 @@ static cx_usize trim_pass(unsigned c, int with_holes) {
         if (pi->cut && pi->seen + pi->holes == pi->cut) {
             pi->state = PAGE_FREE;
             seen[going++] = n;
-        } else if (with_holes && (cx_usize)pi->seen * size >= OS_PAGE) {
+        } else if ((cx_usize)pi->seen * size >= OS_PAGE) {
             part[parts++] = n;
         }
         pi->seen = 0;
@@ -1461,20 +1492,7 @@ static cx_usize trim_pass(unsigned c, int with_holes) {
         }
         nb = kept_batches;
     }
-    if ((int)c == __atomic_load_n(&watch_class, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&watch_passes, 1, __ATOMIC_ACQ_REL);
-        if (__atomic_load_n(&watch_hold, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&watch_waiting, 1, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&watch_hold, __ATOMIC_ACQUIRE)) {
-#ifdef _WIN32
-                SwitchToThread();
-#else
-                sched_yield();
-#endif
-            }
-            __atomic_store_n(&watch_waiting, 0, __ATOMIC_RELEASE);
-        }
-    }
+    watch_pass(c);
     lock(&s->lock);
     put_back(s, taken, nb, total);
     unlock(&s->lock);
@@ -1501,7 +1519,7 @@ static cx_usize trim_pass(unsigned c, int with_holes) {
         os_free(free_bits, bits_bytes);
         os_free(gone, gone_bytes);
     }
-    if (part) os_free(part, list_bytes);
+    os_free(part, list_bytes);
     os_free(seen, list_bytes);
     return ((cx_usize)going << PAGE_SHIFT) + holed;
 }
@@ -1509,21 +1527,311 @@ static cx_usize trim_pass(unsigned c, int with_holes) {
 /* At most how many times a trim goes over a class while others leave it blocks. */
 #define TRIM_PASSES 4
 
-/* Trims class `c` (see `trim_pass`), one trim at a time: many threads that go idle together
- * would each walk the same blocks (CLX-606). Where another trim has the class, it waits for it
- * where `must`, and otherwise leaves what it would have done to it: it says so before it looks,
- * and the trim looks after it lets the class go, so one of them sees the other. The lists of a
- * class being trimmed are taken out, and look empty, so a trim that must trim one waits for it
- * however empty it looks. Holding a class is as holding a lock: a panic meanwhile can't be
- * caught, as the class would stay held (CLX-535). */
-static cx_usize trim_class(unsigned c, int with_holes, int must) {
-    if (!arena) return 0;
-    if (!must) {
-        __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&shared[c].count, __ATOMIC_SEQ_CST)) return 0;
+/* A sweep trims a class while the program's busy, a step at a time, so no thread waits for more than
+ * a step, and the lists keep what others may want. It walks them twice. The first walk counts each
+ * page's free blocks, and leaves them there, so by its end some may be in use again, and the count
+ * says only which pages look whole. The second takes those pages' blocks out, where no thread can
+ * take them, and keeps them by page, so a page whose blocks it has all of is free, and goes. The
+ * rest go back, at the end, or as soon as a thread runs out of blocks of the class. */
+typedef struct {
+    void* head; /* its blocks taken out */
+    void* last;
+    cx_u32 held; /* how many */
+    cx_u32 free; /* how many the first walk met */
+} sweep_page;
+
+/* A step walks about this many blocks, a few milliseconds where each is a cache miss, or gives back
+ * this many pages. */
+#define SWEEP_BLOCKS ((cx_u32)1 << 15)
+#define SWEEP_PAGES 256u
+
+enum { SWEEP_COUNTS, SWEEP_TAKES, SWEEP_GIVES };
+
+/* The sweep under way, one at a time. All but `cls` is for whoever holds its class. `cls` is set by a
+ * thread that has `sweep_busy` and the class, and cleared by one that has the class. */
+static struct {
+    unsigned cls; /* its class and 1, or 0 with none under way */
+    int phase;
+    int pressed;    /* started or met by a thread taking pages, which take steps of it too */
+    cx_u32 most;    /* the pages it looks at are below this */
+    cx_u32 whole;   /* pages that looked whole */
+    cx_u32 at;      /* the batch its walk goes on from, counted from the oldest */
+    cx_u32 left;    /* blocks its walk still has to see: those shared meanwhile are the next sweep's */
+    cx_u32 held;    /* pages it has blocks of, in `list` */
+    cx_u32 given;   /* and how many of them it has looked at to give back */
+    cx_usize bytes; /* what the next three take, from the system at once */
+    sweep_page* page;
+    batch* taken;
+    cx_u32* list;
+} sweep;
+static int sweep_busy;
+
+/* Which classes an idle thread asked to have swept, and how many blocks had been shared in each when
+ * its last sweep started. */
+static int sweep_due[CLASSES];
+static cx_usize swept[CLASSES];
+
+/* Ends the sweep, with its class held: blocks it still has go back, about as many to a batch as a
+ * thread shares. */
+static void sweep_end(unsigned c) {
+    shared_list* s = &shared[c];
+    batch* out = sweep.taken;
+    cx_u32 n = 0, blocks = 0;
+    for (cx_u32 i = 0; i < sweep.held; i++) {
+        sweep_page* p = &sweep.page[sweep.list[i]];
+        if (!p->head) continue;
+        if (n && (out[n - 1].count < kept[c] || n == BATCHES)) {
+            *(void**)p->last = out[n - 1].head;
+            out[n - 1].head = p->head;
+            out[n - 1].count += p->held;
+        } else {
+            out[n].head = p->head;
+            out[n].last = p->last;
+            out[n++].count = p->held;
+        }
+        blocks += p->held;
     }
+    if (n) {
+        lock(&s->lock);
+        put_back(s, out, n, blocks);
+        unlock(&s->lock);
+    }
+    os_free(sweep.page, sweep.bytes);
+    __atomic_store_n(&sweep.cls, 0, __ATOMIC_SEQ_CST);
+}
+
+/* Starts a sweep of class `c`, with it held, or doesn't, where the system has no memory for it. */
+static void sweep_start(unsigned c) {
+    shared_list* s = &shared[c];
+    __atomic_store_n(&sweep_due[c], 0, __ATOMIC_SEQ_CST);
+    cx_u32 most = __atomic_load_n(&next_page, __ATOMIC_ACQUIRE);
+    cx_u32 blocks = __atomic_load_n(&s->count, __ATOMIC_RELAXED);
+    if (!most || !blocks) return;
+    cx_usize bytes = pages((cx_usize)most * (sizeof(sweep_page) + sizeof(cx_u32)) + BATCHES * sizeof(batch));
+    sweep_page* page = (sweep_page*)trim_scratch(c, bytes);
+    if (!page) return;
+    __atomic_store_n(&swept[c], __atomic_load_n(&s->put, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    sweep.phase = SWEEP_COUNTS;
+    sweep.pressed = 0;
+    sweep.most = most;
+    sweep.whole = sweep.at = sweep.held = sweep.given = 0;
+    sweep.left = blocks;
+    sweep.bytes = bytes;
+    sweep.page = page;
+    sweep.taken = (batch*)(page + most);
+    sweep.list = (cx_u32*)(sweep.taken + BATCHES);
+    __atomic_store_n(&sweep.cls, c + 1, __ATOMIC_SEQ_CST);
+}
+
+/* Puts `n` batches a walk took out back where it is in `s`, and moves it past them. Where there's no
+ * room for more, they join the batch before, which it's been through, or, at the start, the end of
+ * the one after, so it comes to the rest of that first. With the lock held. */
+static void walked(shared_list* s, batch* b, cx_u32 n) {
+    if (sweep.at > s->n) sweep.at = s->n;
+    cx_u32 at = sweep.at;
+    cx_u32 fit = BATCHES - s->n < n ? BATCHES - s->n : n;
+    cx_u32 blocks = 0;
+    memmove(&s->b[at + fit], &s->b[at], (cx_usize)(s->n - at) * sizeof(batch));
+    memcpy(&s->b[at], b, (cx_usize)fit * sizeof(batch));
+    s->n += fit;
+    sweep.at = at + fit;
+    for (cx_u32 i = 0; i < n; i++) {
+        blocks += b[i].count;
+        if (i < fit) continue;
+        batch* into = &s->b[sweep.at ? sweep.at - 1 : 0];
+        if (sweep.at) {
+            *(void**)b[i].last = into->head;
+            into->head = b[i].head;
+        } else {
+            *(void**)into->last = b[i].head;
+            into->last = b[i].last;
+        }
+        into->count += b[i].count;
+    }
+    __atomic_store_n(&s->count, s->count + blocks, __ATOMIC_SEQ_CST);
+}
+
+/* Takes batches out of `s` for the sweep to walk, up to `room` blocks or one batch, and no more than
+ * SWEEP_BLOCKS of that one, the rest of which goes back at once. Returns how many. */
+static cx_u32 walk_takes(shared_list* s, cx_u32 room) {
+    batch* taken = sweep.taken;
+    cx_u32 n = 0, blocks = 0;
+    lock(&s->lock);
+    if (sweep.at > s->n) sweep.at = s->n;
+    cx_u32 at = sweep.at;
+    while (at + n < s->n && (!n || blocks + s->b[at + n].count <= room)) {
+        taken[n] = s->b[at + n];
+        blocks += taken[n++].count;
+    }
+    memmove(&s->b[at], &s->b[at + n], (cx_usize)(s->n - at - n) * sizeof(batch));
+    s->n -= n;
+    __atomic_store_n(&s->count, s->count - blocks, __ATOMIC_SEQ_CST);
+    unlock(&s->lock);
+    if (n == 1 && blocks > SWEEP_BLOCKS) {
+        void* q = taken[0].head;
+        for (cx_u32 i = 1; i < SWEEP_BLOCKS; i++) q = *(void**)q;
+        batch rest = {*(void**)q, taken[0].last, blocks - SWEEP_BLOCKS};
+        *(void**)q = NULL;
+        taken[0].last = q;
+        taken[0].count = SWEEP_BLOCKS;
+        lock(&s->lock);
+        if (sweep.at > s->n) sweep.at = s->n;
+        batch* next = &s->b[sweep.at];
+        if (s->n < BATCHES) {
+            memmove(next + 1, next, (cx_usize)(s->n - sweep.at) * sizeof(batch));
+            *next = rest;
+            s->n++;
+        } else {
+            /* Others shared meanwhile, so it joins the batch the walk comes to next. */
+            if (sweep.at == s->n) next--;
+            *(void**)rest.last = next->head;
+            next->head = rest.head;
+            next->count += rest.count;
+        }
+        __atomic_store_n(&s->count, s->count + rest.count, __ATOMIC_SEQ_CST);
+        unlock(&s->lock);
+    }
+    return n;
+}
+
+/* Counts the free blocks of the pages in the `n` batches taken out. */
+static void walk_counts(cx_u32 n) {
+    for (cx_u32 i = 0; i < n; i++) {
+        for (void* q = sweep.taken[i].head; q; q = *(void**)q) {
+            cx_u32 k = page_number(q);
+            if (k >= sweep.most || __atomic_load_n(&page_of[k].state, __ATOMIC_ACQUIRE) != PAGE_SEALED) continue;
+            if (++sweep.page[k].free + page_of[k].holes == page_of[k].cut) sweep.whole++;
+        }
+    }
+}
+
+/* Keeps the blocks of pages that looked whole from the `n` batches taken out, and returns how many
+ * batches the others leave. */
+static cx_u32 walk_keeps(cx_u32 n) {
+    batch* taken = sweep.taken;
+    cx_u32 out = 0;
+    for (cx_u32 i = 0; i < n; i++) {
+        batch b = {NULL, NULL, 0};
+        for (void* q = taken[i].head; q;) {
+            void* next = *(void**)q;
+            cx_u32 k = page_number(q);
+            sweep_page* p = k < sweep.most ? &sweep.page[k] : NULL;
+            if (p && p->free && p->free + page_of[k].holes >= page_of[k].cut) {
+                if (!p->head) {
+                    p->last = q;
+                    sweep.list[sweep.held++] = k;
+                }
+                *(void**)q = p->head;
+                p->head = q;
+                p->held++;
+            } else {
+                if (b.last) *(void**)b.last = q;
+                else b.head = q;
+                b.last = q;
+                b.count++;
+            }
+            q = next;
+        }
+        if (!b.count) continue;
+        *(void**)b.last = NULL;
+        taken[out++] = b;
+    }
+    return out;
+}
+
+/* The next step of the sweep, with its class held. A small class is done in one. Returns how much it
+ * did, out of SWEEP_BLOCKS: what a page takes to give back counts as some blocks. */
+static cx_u32 sweep_goes_on(unsigned c) {
+    shared_list* s = &shared[c];
+    cx_u32 room = SWEEP_BLOCKS;
+    int seen = 0;
+    while (sweep.phase != SWEEP_GIVES) {
+        cx_u32 n = sweep.left ? walk_takes(s, room < sweep.left ? room : sweep.left) : 0;
+        if (!seen) watch_pass(c);
+        seen = 1;
+        if (!n) {
+            if (sweep.phase == SWEEP_COUNTS && !sweep.whole) {
+                sweep_end(c);
+                return SWEEP_BLOCKS - room;
+            }
+            sweep.phase++;
+            sweep.at = 0;
+            sweep.left = __atomic_load_n(&s->count, __ATOMIC_RELAXED);
+            continue;
+        }
+        cx_u32 blocks = 0;
+        for (cx_u32 i = 0; i < n; i++) blocks += sweep.taken[i].count;
+        if (sweep.phase == SWEEP_COUNTS) walk_counts(n);
+        else n = walk_keeps(n);
+        lock(&s->lock);
+        walked(s, sweep.taken, n);
+        unlock(&s->lock);
+        sweep.left -= blocks < sweep.left ? blocks : sweep.left;
+        if (blocks >= room) return SWEEP_BLOCKS;
+        room -= blocks;
+    }
+    cx_u32 gone = 0;
+    for (; sweep.given < sweep.held; sweep.given++) {
+        cx_u32 k = sweep.list[sweep.given];
+        if (sweep.page[k].held + page_of[k].holes != page_of[k].cut) continue;
+        if (gone == SWEEP_PAGES) return SWEEP_BLOCKS;
+        gone++;
+        sweep.page[k].head = NULL;
+        give_page(k);
+    }
+    sweep_end(c);
+    return SWEEP_BLOCKS - room + gone * (SWEEP_BLOCKS / SWEEP_PAGES);
+}
+
+/* Takes the next step of the sweep under way, or starts one of class `c`. Leaves it where another
+ * thread is taking one, or trims the class: that one looks at `trim_again` once it's done. Returns
+ * how much it did, out of SWEEP_BLOCKS, which it is too where another thread is taking one. */
+static cx_u32 sweep_step(unsigned c, int pressed) {
+    if (!arena || __atomic_exchange_n(&sweep_busy, 1, __ATOMIC_SEQ_CST)) return SWEEP_BLOCKS;
+    cx_u32 did = 0;
+    unsigned under_way = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST);
+    if (under_way) c = under_way - 1;
+    __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&sweep_due[c], 0, __ATOMIC_SEQ_CST);
+    } else {
+        CX_CRIT_ENTER();
+        /* A trim of the class can have ended it since. */
+        if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST) == under_way) {
+            if (!under_way) sweep_start(c);
+            if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST)) {
+                if (pressed) __atomic_store_n(&sweep.pressed, 1, __ATOMIC_RELAXED);
+                did = sweep_goes_on(c);
+            }
+        }
+        __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
+        CX_CRIT_LEAVE();
+    }
+    __atomic_store_n(&sweep_busy, 0, __ATOMIC_SEQ_CST);
+    return did;
+}
+
+/* A thread has run out of blocks of class `c`, and the lists have none: where a sweep has some, it
+ * ends, and gives them back. Returns whether it did. */
+static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
+    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return 0;
+    CX_CRIT_ENTER();
+    int has = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST) == c + 1 && sweep.held;
+    if (has) sweep_end(c);
+    __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
+    CX_CRIT_LEAVE();
+    return has;
+}
+
+/* Trims all of class `c` at once (see `trim_pass`), one trim at a time: many threads that trim
+ * together would each walk the same blocks (CLX-606). It waits for one that has the class, however
+ * empty the class looks, as the lists one has taken out do, and ends a sweep of it. A thread that
+ * goes idle leaves the class to this, and says so before it looks, and this looks after it lets the
+ * class go, so one of them sees the other. Holding a class is as holding a lock: a panic meanwhile
+ * can't be caught, as the class would stay held (CLX-535). */
+static cx_usize trim_class(unsigned c) {
+    if (!arena) return 0;
     while (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
-        if (!must) return 0;
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -1533,8 +1841,9 @@ static cx_usize trim_class(unsigned c, int with_holes, int must) {
     CX_CRIT_ENTER();
     cx_usize bytes = 0;
     for (int pass = 1;; pass++) {
+        if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST) == c + 1) sweep_end(c);
         __atomic_store_n(&trim_again[c], 0, __ATOMIC_SEQ_CST);
-        bytes += trim_pass(c, with_holes);
+        bytes += trim_pass(c);
         __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
         CX_CRIT_LEAVE();
         if (pass == TRIM_PASSES || !__atomic_load_n(&trim_again[c], __ATOMIC_SEQ_CST)) return bytes;
@@ -1544,8 +1853,10 @@ static cx_usize trim_class(unsigned c, int with_holes, int must) {
 }
 
 /* How often a thread taking a page trims: after this many pages, 64 MiB, and then only the class
- * whose shared lists hold the most, if that's at least 16 MiB. */
+ * whose shared lists hold the most, if that's at least 16 MiB. The sweep it starts goes on each
+ * SWEEP_EVERY pages from then, so it's done before much more is taken. */
 #define TRIM_EVERY 1024
+#define SWEEP_EVERY 8
 #define TRIM_AT ((cx_usize)16 << 20)
 
 static cx_u32 trimming_now = 0;
@@ -1560,7 +1871,7 @@ static void trim_some(void) {
             most = c;
         }
     }
-    if (bytes >= TRIM_AT) (void)trim_class(most, 0, 0);
+    if (bytes >= TRIM_AT) (void)sweep_step(most, 1);
 }
 
 static void purge_now(void);
@@ -1570,13 +1881,17 @@ static void purge_now(void);
  * gone on to small blocks only. */
 static void new_page(heap* h, unsigned c) {
     seal(h, c);
-    if (__atomic_add_fetch(&taken_since_trim, 1, __ATOMIC_RELAXED) >= TRIM_EVERY) {
+    cx_u32 taken = __atomic_add_fetch(&taken_since_trim, 1, __ATOMIC_RELAXED);
+    if (taken >= TRIM_EVERY) {
         __atomic_store_n(&taken_since_trim, 0, __ATOMIC_RELAXED);
         if (!__atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL)) {
             trim_some();
             purge_now();
             __atomic_store_n(&trimming_now, 0, __ATOMIC_RELEASE);
         }
+    } else if (taken % SWEEP_EVERY == 0) {
+        unsigned under_way = __atomic_load_n(&sweep.cls, __ATOMIC_RELAXED);
+        if (under_way && __atomic_load_n(&sweep.pressed, __ATOMIC_RELAXED)) (void)sweep_step(under_way - 1, 1);
     }
     cx_u32 n;
     cx_u8* p = take_page(c, &n);
@@ -1679,6 +1994,7 @@ static void know(heap* h) {
 static __attribute__((noinline, cold)) void* refill(heap* h, unsigned c) {
     if (!h->known) know(h);
     shared_list* s = &shared[c];
+again:
     if (__atomic_load_n(&s->count, __ATOMIC_RELAXED)) {
         lock(&s->lock);
         void* p = NULL;
@@ -1693,6 +2009,7 @@ static __attribute__((noinline, cold)) void* refill(heap* h, unsigned c) {
         unlock(&s->lock);
         if (p) return p;
     }
+    if (__builtin_expect(__atomic_load_n(&sweep.cls, __ATOMIC_RELAXED) == c + 1, 0) && sweep_lets_go(c)) goto again;
     cx_usize size = class_size(c);
     if ((cx_usize)(h->end[c] - h->bump[c]) < size) new_page(h, c);
     void* p = h->bump[c];
@@ -2250,39 +2567,64 @@ void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
 cx_usize cx_alloc_live(void) { return 0; }
 int cx_alloc_report(void) { return 0; }
 
-/* Gives the system back what freed blocks hold that it can: this thread's free blocks are shared
- * first, then each small class's whole free pages go, with `with_holes` the free system pages of
- * those still in use too, and the big blocks the cache keeps. Free blocks other threads keep for
- * themselves, at most 64 KiB of each size each, stay. A class another thread is trimming is left
- * to it, unless `must`. Returns the bytes given back. */
-static cx_usize trim_all(int with_holes, int must) {
+/* The next step of the sweeps idle threads asked for, which one takes between looks at what it waits
+ * for. Returns whether there's more for it to do: another idle thread that has them does the rest. */
+int cx_alloc_idle_step(void) {
+    static int idle_sweeps;
+    if (__atomic_exchange_n(&idle_sweeps, 1, __ATOMIC_SEQ_CST)) return 0;
+    unsigned c = 0;
+    for (cx_u32 did = 0; did < SWEEP_BLOCKS; did += sweep_step(c, 0)) {
+        if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST)) continue;
+        while (c < CLASSES && !__atomic_load_n(&sweep_due[c], __ATOMIC_SEQ_CST)) c++;
+        if (c == CLASSES) break;
+    }
+    __atomic_store_n(&idle_sweeps, 0, __ATOMIC_SEQ_CST);
+    /* After it lets others have them, so one that left its own here is seen. */
+    if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST)) return 1;
+    for (c = 0; c < CLASSES; c++) {
+        if (__atomic_load_n(&sweep_due[c], __ATOMIC_SEQ_CST)) return 1;
+    }
+    return 0;
+}
+
+/* This thread has waited a while on a queue, with nothing to do: it cuts no more from its pages
+ * and shares its free blocks, as it would if it ended, so a trim can give back the pages they
+ * held up, and then asks for a sweep of each class that may have some, and takes the first step. A
+ * busy thread keeps them, so it takes and frees without a lock; an idle one's would only sit there
+ * (CLX-117). Other threads may be busy, so it gives back whole pages, and leaves the free blocks of
+ * pages in use for them. */
+void cx_alloc_idle(void) {
+    heap* h = &tls;
+    for (unsigned c = 0; c < CLASSES; c++) {
+        int sealed = h->cutting[c];
+        seal(h, c);
+        h->bump[c] = h->end[c] = NULL;
+        if (h->free[c]) share(h, c);
+        /* A trim that has the class looks at it again, for the page sealed here. */
+        __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&shared[c].count, __ATOMIC_SEQ_CST)) continue;
+        if (sealed || __atomic_load_n(&shared[c].put, __ATOMIC_RELAXED) != __atomic_load_n(&swept[c], __ATOMIC_RELAXED))
+            __atomic_store_n(&sweep_due[c], 1, __ATOMIC_SEQ_CST);
+    }
+    flush_tls_large(h);
+    (void)trim_large();
+    (void)cx_alloc_idle_step();
+}
+
+/* `std.memory.trim`: a program gone quiet gives the system back all it can. This thread's free
+ * blocks are shared first, then each small class's whole free pages go, with the free system pages
+ * of those still in use (CLX-119), and the big blocks the cache keeps. Free blocks other threads
+ * keep for themselves, at most 64 KiB of each size each, stay. Returns the bytes given back. */
+cx_usize cx_alloc_trim(void) {
     heap* h = &tls;
     for (unsigned c = 0; c < CLASSES; c++) {
         if (h->free[c]) share(h, c);
     }
     flush_tls_large(h);
     cx_usize bytes = 0;
-    for (unsigned c = 0; c < CLASSES; c++) bytes += trim_class(c, with_holes, must);
+    for (unsigned c = 0; c < CLASSES; c++) bytes += trim_class(c);
     return bytes + trim_large();
 }
-
-/* This thread has waited a while on a queue, with nothing to do: it cuts no more from its pages
- * and shares its free blocks, as it would if it ended, so a trim can give back the pages they
- * held up, and then trims. A busy thread keeps them, so it takes and frees without a lock; an
- * idle one's would only sit there (CLX-117). Other threads may be busy, so it gives back whole
- * pages, and leaves the free blocks of pages in use for them. */
-void cx_alloc_idle(void) {
-    heap* h = &tls;
-    for (unsigned c = 0; c < CLASSES; c++) {
-        seal(h, c);
-        h->bump[c] = h->end[c] = NULL;
-        if (h->free[c]) share(h, c);
-    }
-    (void)trim_all(0, 0);
-}
-
-/* `std.memory.trim`: a program gone quiet gives back all it can, holes too (CLX-119). */
-cx_usize cx_alloc_trim(void) { return trim_all(1, 1); }
 
 /* For the allocator's tests (CLX-606). `what` 0: 1, as this allocator trims. 1: watches the class
  * of blocks of `n` bytes, counting its trims' passes from 0, or none where `n` is 0. 2: has its

@@ -100,12 +100,23 @@ Import `Limit` from `std.sqlite`. `try db.set_limit(Limit.Column, 64)` returns t
 | `Limit.Column` | Columns in a table or result, and terms in lists such as `ORDER BY` |
 | `Limit.VdbeOp` | Instructions SQLite can allocate for a compiled program. Exceeding it gives `SQLITE_NOMEM` (7), not an interruption |
 | `Limit.VariableNumber` | Highest parameter number, so `?100` needs at least 100 |
+| `Limit.ExprDepth` | How deeply an expression nests, 1000 at most: `1+1+1` is 3 deep. Exceeding it gives `SQLITE_ERROR` (1) |
 
 Set limits before preparing SQL. Changing a limit clears the statement cache but doesn't recompile statements you already hold. Use `set_progress` to bound instructions executed, including repetitions in a loop.
 
 ## Cancelling work
 
-`db.set_progress(instructions: 50000, timeout_ms: 500)` starts a connection-wide budget and gives a `Cancellation` handle. Either limit can be omitted or zero for no limit. With neither limit, only `cancel()` interrupts work. The handle can move to another thread, not the database or its statements.
+`db.set_progress(instructions: 50000, timeout_ms: 500)` starts a connection-wide budget and gives a `Cancellation` handle. It takes three limits, and work stops at the first one it reaches:
+
+| Limit | What it bounds |
+| --- | --- |
+| `instructions` | The instructions SQLite runs |
+| `timeout_ms` | The time that passes |
+| `cpu_ms` | The time the thread that calls `set_progress` runs, as a [`ThreadClock`](time.md) counts it. Waiting for the disk or for a processor doesn't use it up |
+
+Any of them can be omitted or zero for no limit. With none, only `cancel()` interrupts work. The handle can move to another thread, not the database or its statements.
+
+On a busy machine a short query can take longer than its `timeout_ms` without doing much. To stop queries that work too long, limit `cpu_ms`, and give `timeout_ms` a larger number for those that wait: `db.set_progress(timeout_ms: 5000, cpu_ms: 500)`.
 
 ```calx
 import std.sqlite.{Database, SqliteError, Value}
@@ -125,7 +136,7 @@ fn main() ! SqliteError {
 
 The budget covers preparation and execution, including scripts, cached statements and successive calls to `step`. It lasts until `clear_progress()`, another `set_progress`, close or an interruption (`SqliteError.code` 9, `SQLITE_INTERRUPT`). Clear it after a successful query or other error if the next query shouldn't share it. Dropping the handle leaves the limits in place. Calling `cancel()` on an old handle never affects a new budget, even after close.
 
-SQLite checks progress cooperatively. The instruction limit counts approximate VM steps, not rows. Cancellation and elapsed time since installation are checked before preparation and execution and about every 1,000 steps during long queries. They don't interrupt a lock wait, a single slow operation or result copying. An interruption doesn't guarantee that a write hasn't taken effect. Check `in_transaction()` before rolling back.
+SQLite checks progress cooperatively. The instruction limit counts approximate VM steps, not rows. Cancellation and the time since installation, passed or run, are checked before preparation and execution and about every 1,000 steps during long queries. They don't interrupt a lock wait, a single slow operation or result copying. An interruption doesn't guarantee that a write hasn't taken effect. Check `in_transaction()` before rolling back.
 
 ## Copying a database
 

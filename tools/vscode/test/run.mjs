@@ -1,5 +1,5 @@
 // Tests for the VS Code extension: the grammar's scopes on chosen lines, every Calx example in the
-// repo tokenized without an `invalid` scope, and the helpers in compiler.js.
+// repo tokenized without an `invalid` scope, the helpers in compiler.js, and client.js.
 //
 //     npm ci && npm test        (in tools/vscode)
 
@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const vsctm = require('vscode-textmate');
 const oniguruma = require('vscode-oniguruma');
 const { parseDiagnostics, samePath, diagnosticsFor, findCompiler } = require('../compiler.js');
+const { Client, frame, messageReader } = require('../client.js');
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXT = path.resolve(HERE, '..');
@@ -286,6 +287,30 @@ test('findCompiler uses calx.exe and the windows folder on Windows', () => {
     const found = findCompiler({ starts: ['C:\\mc\\calx\\tests'], env: {}, platform: 'win32', exists: (p) => p === want });
     assert.equal(found, want);
 });
+
+// --- the language server's client -----------------------------------------------------------------
+
+test('messageReader finds messages wherever the chunks split them', () => {
+    const sent = [{ id: 1, result: 'é😀' }, { method: 'a', params: [] }, { id: 2, result: null }];
+    const bytes = Buffer.concat(sent.map(frame));
+    for (const size of [1, 2, 7, 64, bytes.length]) {
+        const got = [];
+        const read = messageReader((m) => got.push(m));
+        for (let i = 0; i < bytes.length; i += size) read(bytes.subarray(i, i + size));
+        assert.deepEqual(got, sent);
+    }
+    assert.throws(() => messageReader(() => {})(Buffer.from('Hello\r\n\r\n')), /without its length/);
+});
+
+// A compiler that isn't there, one from before `calx lsp`, and a file that isn't a program, which
+// Windows refuses to start at all, stop before they answer.
+for (const compiler of [path.join(HERE, 'no-such-calx'), process.execPath, path.join(EXT, 'package.json')]) {
+    const started = await new Promise((resolve) => {
+        const client = new Client(compiler, { onExit: resolve });
+        client.ready.catch(() => {});
+    });
+    test('Client says when a compiler has no server', () => assert.equal(started, false));
+}
 
 console.log(`${passed} passed, ${failures} failed (${sources} Calx examples tokenized)`);
 process.exit(failures ? 1 : 0);

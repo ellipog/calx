@@ -88,6 +88,7 @@ fn main() {
 - A method takes its value the same three ways: `self`, `mut self` and `own self`.
 - `mut` at the call site shows which arguments can change. Only a variable, or a field or element of one, can be passed as `mut`.
 - Within one call, a value passed as `mut` can't appear in any other argument, nor can any part of it (D48), so the views never overlap. The emitted C marks them `restrict`, and a function with a loop that's given a `mut` list, deque or `String`, or a struct that holds one, works on a copy of it in a local while the loop runs, written back as the loop ends, so clang keeps the list's fields in registers ([lists](lists.md#in-c), D159).
+- In a release build, `return f(x)` inside `f` itself starts the function again with the new values rather than calling it, so walking down a tree or a list this way takes no stack. Clang does that for a result it keeps in one register. Calx does it for an optional, a struct, a tuple or an enum, and for `return try f(x)`, when nothing is left to drop after the call and nothing passed to it is a view of a local.
 - Separate fields are separate values, so `mut w.blocks[k]` and `mut w.states[k]` can go in one call, and so can `mut s.due` and `s.scheduled`. Two elements of one list can't, as in `mut xs[i]` and `xs[j]`, since `i` and `j` may be equal.
 
 ```calx
@@ -170,6 +171,53 @@ fn main() {
 ## Evaluation order
 
 Calx evaluates operands and arguments left to right, as Java does, including the cases C leaves unspecified. In `f(a(), b())` and `a() + b()`, `a` always runs before `b`. In `x += f()`, the old value of `x` is read before `f` runs.
+
+- What a method is called on comes before its arguments, and what's indexed before the index.
+- The elements of a struct, an enum's variant, a tuple, an array and a list are evaluated as arguments are, in the order they're written, whatever order the fields are declared in.
+- Each is evaluated once.
+
+So one call can read a value and then move it, or change one and then read it (CLX-572):
+
+```calx
+struct Message {
+    text: String
+    id: i32
+}
+
+fn send(id: i32, m: own Message) -> String {
+    return "{id} {m.text}"
+}
+
+fn next(n: mut i32) -> i32 {
+    n += 1
+    return n
+}
+
+fn main() {
+    let m = Message { text: "hello", id: 7 }
+    println(send(m.id, m))         // out: 7 hello
+    var n = 1
+    println("{next(mut n) + n}")   // out: 4
+}
+```
+
+An argument the function only looks at isn't copied: the function sees the caller's value as it is when the call starts, after every argument. So a later argument can't move it, or what it's a part of. A `Copy` argument is always the value it had in its turn, and so is each side of a comparison. What's indexed isn't copied either: `xs[next(mut xs)]` reads `xs` as `next` leaves it.
+
+```calx
+struct Message {
+    text: String
+    id: i32
+}
+
+fn send(text: String, m: own Message) -> String {
+    return "{text} {m.id}"
+}
+
+fn main() {
+    let m = Message { text: "hello", id: 7 }
+    println(send(m.text, m))    // error: can't move `m` after `m.text` in the same expression
+}
+```
 
 ## Functions as values
 

@@ -1,0 +1,121 @@
+// An idle thread gives memory back a step at a time, and between two steps it can look at what it
+// waits for, and other threads can take the blocks in the shared lists. All the steps together give
+// back the free pages, as one walk of everything would: whatever order the blocks were freed in,
+// with some still in use, and with blocks taken and freed between the steps. Without the memory to
+// work in, they end, and leave it to the next time.
+
+extern "C" {
+    fn cx_alloc_trim() -> usize
+    fn cx_alloc_idle()
+    fn cx_alloc_idle_step() -> i32
+    fn cx_alloc_trim_test(what: i32, n: usize) -> usize
+}
+
+// A size of a class used here only, whose blocks take 192 bytes. There are more than the shared
+// lists' batches hold as they're shared, so the last one has many times what a step walks.
+const SIZE: usize = 180
+const COUNT: usize = 600000
+// One block kept in this many, more than the allocator's pages hold, so most pages are all free.
+const EVERY: usize = 4000
+
+fn block(i: usize) -> List<u8> {
+    var b = List<u8>()
+    b.reserve(SIZE)
+    b.push(u8.wrap(i))
+    b.push(u8.wrap(i >> 8))
+    b.push(u8.wrap(i >> 16))
+    return b
+}
+
+// Makes the blocks, and frees all but one in EVERY, in a mixed order if `mixed`. Gives those kept.
+fn some_kept(mixed: bool) -> List<List<u8>> {
+    var kept = List<List<u8>>()
+    var freed = List<List<u8>>()
+    for i in 0..COUNT {
+        if i % EVERY == 0 {
+            kept.push(block(i))
+        } else {
+            freed.push(block(i))
+        }
+    }
+    if mixed {
+        var x: u64 = 88172645463325252
+        for i in 1..freed.len() {
+            let k = freed.len() - i
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            freed.swap(k, usize.wrap(x % u64(k + 1)))
+        }
+    }
+    freed.clear()
+    return kept
+}
+
+// Goes idle and takes every step, with blocks taken and freed between them, as another thread's
+// would be. Gives how many times the size was walked.
+fn steps() -> usize {
+    _ = unsafe { cx_alloc_trim_test(1, SIZE) }
+    unsafe { cx_alloc_idle() }
+    let first = unsafe { cx_alloc_trim_test(4, 0) }
+    if first > 1 {
+        panic("going idle walked the size {first} times")
+    }
+    var n: usize = 1
+    while unsafe { cx_alloc_idle_step() } != 0 {
+        n += 1
+        if block(n) != block(n) {
+            panic("a block taken between steps changed")
+        }
+        if n > 10000 {
+            panic("the steps don't end")
+        }
+    }
+    return unsafe { cx_alloc_trim_test(4, 0) }
+}
+
+fn check(kept: List<List<u8>>) {
+    for j in 0..kept.len() {
+        if kept[j] != block(j * EVERY) {
+            panic("kept block {j} changed")
+        }
+    }
+}
+
+fn main() {
+    let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
+    for mixed in [false, true] {
+        _ = unsafe { cx_alloc_trim() }
+        let kept = some_kept(mixed)
+        let passes = steps()
+        if real and passes < 4 {
+            panic("the size was walked in {passes} steps, not in parts")
+        }
+        // What's left for a trim of everything is the free system pages of the pages still in use,
+        // 64 KiB for each block kept at most, and a few pages for what was taken between the steps.
+        let left = unsafe { cx_alloc_trim() }
+        if real and left > (kept.len() + 32) * 65536 {
+            panic("the steps left {left} bytes, freed in a mixed order: {mixed}")
+        }
+        check(kept)
+    }
+    println("all given back in steps")    // out: all given back in steps
+    let kept = some_kept(true)
+    _ = unsafe { cx_alloc_trim_test(1, SIZE) }
+    _ = unsafe { cx_alloc_trim_test(5, 1) }
+    unsafe { cx_alloc_idle() }
+    var more = 0
+    while unsafe { cx_alloc_idle_step() } != 0 {
+        more += 1
+        if more > 10000 {
+            panic("the steps without memory to work in don't end")
+        }
+    }
+    let left = unsafe { cx_alloc_trim() }
+    if real and left < COUNT * SIZE / 2 {
+        panic("the trim after gave back only {left} bytes")
+    }
+    check(kept)
+    _ = unsafe { cx_alloc_trim_test(1, 0) }
+    println("and later without memory")    // out: and later without memory
+}

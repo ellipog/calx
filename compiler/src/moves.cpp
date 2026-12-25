@@ -1,4 +1,5 @@
 #include "moves.h"
+#include "jobs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -93,6 +94,7 @@ private:
         std::uint32_t id;
         std::size_t depth;  // the scopes inside it start here
         std::vector<State> breaks, conts;
+        std::size_t held;  // the borrows from inside it start here
     };
 
     struct Borrow {
@@ -111,6 +113,9 @@ private:
         // `by` is a `mut` view of the part at `path`, which `match mut` bound, so the root's other
         // fields are free, as a `for` loop's are (CLX-233).
         bool part = false;
+        // `over` is an argument, or the receiver, of the call being worked out, which gets a view of
+        // it, until the call is done (CLX-572).
+        bool arg = false;
     };
 
     std::string_view text(Name n) const { return ctx_.names.text(n); }
@@ -314,6 +319,10 @@ private:
                 closure_reads(e, b);
                 return;
             }
+            if (b->arg) {
+                argument_views(e, b);
+                return;
+            }
             if (b->by && b->arena) {
                 error(e->span, "can't move " + name_of(l) + " while " + name_of(b->by) + " holds memory from it");
                 note(b->at, name_of(b->by) + " is made from " + (b->over ? q(place_text(b->over)) : name_of(l)) + " here");
@@ -334,12 +343,18 @@ private:
         e->own_view = !scan_ && var_views_.count(l);
     }
 
-    // A pattern takes the whole value of `l` apart.
-    void take(Local* l, Span at) {
-        if (!scan_) changed(l);
+    // A pattern takes the whole value of `l`, `e`, apart.
+    void take(Local* l, Expr* e) {
+        Span at = e->span;
+        if (!scan_) {
+            e->changes = true;
+            changed(l);
+        }
         if (const Borrow* b = borrowed(l)) {
             error(at, "can't take " + name_of(l) + " apart" +
-                          (b->by && b->arena ? " while " + name_of(b->by) + " holds memory from it"
+                          (b->arg && b->part ? " in a call that changes " + q(place_text(b->over))
+                           : b->arg          ? argument_after(b)
+                           : b->by && b->arena ? " while " + name_of(b->by) + " holds memory from it"
                            : b->by           ? " while " + name_of(b->by) + " is a view into it"
                            : b->shown ? shown_after(b)
                                       : " while a `for` loop goes over " + looped(b)));
@@ -438,11 +453,11 @@ private:
                " in the same string, which shows it as it is once every part is worked out; work this part out first, into a variable";
     }
 
-    // The fields from a place's root to its first index, as the checker's loop rule counts them.
+    // The fields from a place's root to its first index or `!`, as the checker's loop rule counts them.
     static std::vector<std::uint32_t> field_path(const Expr* e) {
         std::vector<std::uint32_t> path;
-        for (; e->kind == ExprKind::field || e->kind == ExprKind::index; e = e->lhs) {
-            if (e->kind == ExprKind::index) path.clear();
+        for (; e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap; e = e->lhs) {
+            if (e->kind != ExprKind::field) path.clear();
             else path.push_back(e->field_index);
         }
         std::reverse(path.begin(), path.end());
@@ -466,7 +481,7 @@ private:
             case ExprKind::name: return std::string(text(e->path.parts[0]));
             case ExprKind::self: return "self";
             case ExprKind::field:
-                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->tuple_index) : std::string(text(e->member)));
+                return place_text(e->lhs) + "." + (e->is_tuple_index ? std::to_string(e->parts->tuple_index) : std::string(text(e->member)));
             case ExprKind::index: return place_text(e->lhs) + (e->box_value ? ".value" : e->map_find ? ".find(...)" : "[...]");
             case ExprKind::unwrap: return place_text(e->lhs) + "!";
             default: return "...";
@@ -558,14 +573,14 @@ private:
             case StmtKind::expr: expr(s->value, Use::view); break;
             case StmtKind::return_:
             case StmtKind::fail:
-                if (s->value) expr(s->value, Use::consume);
+                if (s->value) leave_with(s->value, 0);
                 s->drops = drops_from(0);
                 st_ = dead_state();
                 break;
             case StmtKind::break_:
             case StmtKind::continue_: {
-                if (s->value) expr(s->value, Use::consume);
                 Loop* l = find_loop(s->loop_id);
+                if (s->value) leave_with(s->value, l ? l->held : borrows_.size());
                 if (l) {
                     s->drops = drops_from(l->depth);
                     (s->kind == StmtKind::break_ ? l->breaks : l->conts).push_back(st_);
@@ -577,6 +592,20 @@ private:
             case StmtKind::for_: for_loop(s); break;
             default: break;
         }
+    }
+
+    // The value of a `return`, `fail` or `break`, which leaves the calls whose borrows start at
+    // `from`: they're never made, so it can move what their arguments look at.
+    void leave_with(Expr* v, std::size_t from) {
+        auto first = borrows_.begin() + static_cast<std::ptrdiff_t>(from);
+        if (std::none_of(first, borrows_.end(), [](const Borrow& b) { return b.arg; })) {
+            expr(v, Use::consume);
+            return;
+        }
+        std::vector<Borrow> all = borrows_;
+        borrows_.erase(std::remove_if(first, borrows_.end(), [](const Borrow& b) { return b.arg; }), borrows_.end());
+        expr(v, Use::consume);
+        borrows_ = std::move(all);
     }
 
     Loop* find_loop(std::uint32_t id) {
@@ -667,7 +696,7 @@ private:
             return;
         }
         s->consumes = !by_mut && s->consumes && (whole || hidden);
-        if (s->consumes) take(whole ? root : hidden, v->span);
+        if (s->consumes) take(whole ? root : hidden, v);
         bind(p, s->consumes, s->consumes || !root ? nullptr : root, place_text(v), by_mut ? ViewOf::mut_part : ViewOf::part, v);
         if (!by_mut) keep_parts(v, p);
     }
@@ -718,7 +747,7 @@ private:
         *lasting = false;
         if (Local* r = place_root(text)) return r;
         bool constant = (text->kind == ExprKind::name || text->kind == ExprKind::field) && text->ref == Ref::const_;
-        bool literal = text->kind == ExprKind::string_lit && text->interpolations.empty();
+        bool literal = text->kind == ExprKind::string_lit && text->parts->interpolations.empty();
         *lasting = (constant || literal) && text->type && text->type->kind == TypeKind::str;
         return nullptr;
     }
@@ -778,12 +807,12 @@ private:
     // at most 16 parts, its elements can be on the stack (CLX-314).
     void split_first(Expr* v, Local* l) {
         if (v->kind != ExprKind::call || v->call != CallKind::builtin_method || v->bmethod != BMethod::split) return;
-        v->split_first = 0;
+        if (v->parts->split_first) v->add(ctx_.arena).split_first = 0;
         l->stack_parts = nullptr;
         if (l->is_var || whole_.count(l) || touched(l)) return;
         auto it = indexed_.find(l);
         if (it == indexed_.end()) return;
-        v->split_first = it->second;
+        v->add(ctx_.arena).split_first = it->second;
         if (it->second <= kStackParts) l->stack_parts = v;
     }
 
@@ -858,7 +887,7 @@ private:
         // Only a var given a view needs its parts and moves looked at.
         std::vector<Expr*> views, own_parts;
         for (Expr* v : it->second) {
-            v->part_of_var = nullptr;
+            if (v->parts->part_of_var) v->add(ctx_.arena).part_of_var = nullptr;
             if (v->kind == ExprKind::call && v->call == CallKind::builtin_method && v->bmethod == BMethod::copy) {
                 Expr* x = v->callee->lhs;
                 v->view_parts = false;
@@ -874,7 +903,7 @@ private:
         }
         if (views.empty()) return;
         for (Expr* v : views) v->view_parts = true;
-        for (Expr* v : own_parts) v->part_of_var = l;
+        for (Expr* v : own_parts) v->add(ctx_.arena).part_of_var = l;
         var_views_.insert(l);
     }
 
@@ -985,12 +1014,17 @@ private:
             }
             return;
         }
+        // The indexes in what's assigned to are worked out before the value.
+        bool part = !is_local_name(t) && place_root(t);
+        Where w = part ? locate(t) : Where{};
         if (s->compound) {
             expr(s->value, Use::view);
-            expr(t, Use::change);
+            if (part) place_at(t, Use::change, w);
+            else expr(t, Use::change);
             return;
         }
         expr(s->value, Use::consume);
+        t->changes = true;
         if (is_local_name(t)) {
             Local* l = t->local;
             if (scan_) {
@@ -1010,11 +1044,10 @@ private:
             clear_parts(l, {});
             return;
         }
-        if (!place_root(t)) {
+        if (!part) {
             expr(t, Use::change);
             return;
         }
-        Where w = locate(t);
         if (scan_) {
             touched_.insert(w.root);
             return;
@@ -1043,7 +1076,7 @@ private:
     State walk_loop(std::uint32_t id, std::size_t depth, F iteration, State* head_out) {
         State entry = st_;
         muted_++;
-        loops_.push_back({id, depth, {}, {}});
+        loops_.push_back({id, depth, {}, {}, borrows_.size()});
         State back = iteration();
         back = join(back, loops_.back().conts);
         loops_.pop_back();
@@ -1051,7 +1084,7 @@ private:
         State head = join(entry, back);
         st_ = head;
         if (head_out) *head_out = head;
-        loops_.push_back({id, depth, {}, {}});
+        loops_.push_back({id, depth, {}, {}, borrows_.size()});
         iteration();
         State breaks = join(dead_state(), loops_.back().breaks);
         loops_.pop_back();
@@ -1190,7 +1223,7 @@ private:
             block(e->block, Use::view);
             return;
         }
-        st_ = walk_loop(e->loop_id, scopes_.size(), [&] {
+        st_ = walk_loop(e->parts->loop_id, scopes_.size(), [&] {
             block(e->block, Use::view);
             return st_;
         }, nullptr);
@@ -1223,13 +1256,13 @@ private:
                 // A part that's a place and owns memory is held until the string is made, so the
                 // parts after it can't move it.
                 std::size_t held = borrows_.size();
-                for (Expr* x : e->interpolations) {
+                for (Expr* x : e->parts->interpolations) {
                     expr(x, Use::view);
                     Local* root = place_root(x);
                     if (root && !copyable(x->type)) borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
                 }
                 borrows_.resize(held);
-                if (!e->interpolations.empty()) rvalue(e, u);
+                if (!e->parts->interpolations.empty()) rvalue(e, u);
                 return;
             }
             case ExprKind::name:
@@ -1248,17 +1281,22 @@ private:
                 return;
             case ExprKind::index:
             case ExprKind::unwrap: project(e, u); return;
-            case ExprKind::slice:
+            case ExprKind::slice: {
                 // The text is only looked at; a `String`'s part is a new one.
-                expr(e->lhs, Use::view);
+                std::size_t held = borrows_.size();
+                look(e->lhs);
                 expr(e->rhs->lhs, Use::view);
                 expr(e->rhs->rhs, Use::view);
+                borrows_.resize(held);
                 rvalue(e, u);
                 return;
+            }
             case ExprKind::try_:
                 // The error path leaves the function, dropping what a `return` here would.
                 expr(e->lhs, Use::consume);
-                e->exit_drops = drops_from(0);
+                if (Slice<Local*> drops = drops_from(0); !drops.empty() || !e->parts->exit_drops.empty()) {
+                    e->add(ctx_.arena).exit_drops = drops;
+                }
                 rvalue(e, u);
                 return;
             case ExprKind::optional_field:
@@ -1268,16 +1306,16 @@ private:
                 }
                 return;
             case ExprKind::struct_lit:
-                for (FieldInit& f : e->fields) expr(f.value, Use::consume);
+                for (FieldInit& f : e->parts->fields) expr(f.value, Use::consume);
                 rvalue(e, u);
                 return;
             case ExprKind::array_lit:
-                for (Expr* x : e->elems) expr(x, Use::consume);
-                expr(e->repeat, Use::view);
+                for (Expr* x : e->parts->elems) expr(x, Use::consume);
+                expr(e->parts->repeat, Use::view);
                 rvalue(e, u);
                 return;
             case ExprKind::tuple:
-                for (Expr* x : e->elems) expr(x, Use::consume);
+                for (Expr* x : e->parts->elems) expr(x, Use::consume);
                 rvalue(e, u);
                 return;
             case ExprKind::block:
@@ -1365,8 +1403,9 @@ private:
     }
 
     // A variable, or a part of one.
-    void place(Expr* e, Use u) {
-        Where w = locate(e);
+    void place(Expr* e, Use u) { place_at(e, u, locate(e)); }
+
+    void place_at(Expr* e, Use u, const Where& w) {
         Local* l = w.root;
         bool keep = u == Use::consume && !copyable(e->type);
         bool whole = is_local_name(e);
@@ -1391,7 +1430,10 @@ private:
             return;
         }
         use(e, l, w.path);
-        if (u == Use::change) check_change(l, e->span);
+        if (u == Use::change) {
+            e->changes = true;
+            check_change(l, e->span);
+        }
         if (keep || u == Use::change) changed(l);
         if (!keep) return;
         if (whole) {
@@ -1421,6 +1463,10 @@ private:
         } else if (const Borrow* b = borrowed(l, &w.path)) {
             if (b->closure) {
                 closure_reads(e, b);
+                return;
+            }
+            if (b->arg) {
+                argument_views(e, b);
                 return;
             }
             std::string over = b->by || b->path.empty() ? r : place_text(b->over);
@@ -1457,10 +1503,13 @@ private:
                 rvalue(e, u);
                 return;
             }
-            default:
-                expr(e->lhs, Use::view);
+            default: {
+                std::size_t held = borrows_.size();
+                look(e->lhs);
                 expr(e->rhs, Use::view);
+                borrows_.resize(held);
                 return;
+            }
         }
     }
 
@@ -1482,6 +1531,7 @@ private:
                         if (e->ordered_args[i] == x) m = f->params[i].mode;
                     }
                     expr(x, m == ParamMode::own ? Use::consume : m == ParamMode::mut ? Use::change : Use::view);
+                    if (m != ParamMode::own) hold_argument(x, m == ParamMode::mut);
                 }
                 break;
             }
@@ -1492,6 +1542,7 @@ private:
                 for (std::size_t i = 0; i < e->args.size(); i++) {
                     auto m = static_cast<ParamMode>(ft && i < ft->modes.size() ? ft->modes[i] : 0);
                     expr(e->args[i].value, m == ParamMode::own ? Use::consume : m == ParamMode::mut ? Use::change : Use::view);
+                    if (m != ParamMode::own) hold_argument(e->args[i].value, m == ParamMode::mut);
                 }
                 break;
             }
@@ -1513,15 +1564,22 @@ private:
             // CLX-717: `addr_of` takes its place's address where it is, and `addr_of(mut x)` may
             // change it through the pointer, as `as_mut_ptr` does.
             case CallKind::builtin:
-                for (const Arg& a : e->args) expr(a.value, e->builtin == Builtin::addr_of && a.is_mut ? Use::change : Use::view);
+                for (const Arg& a : e->args) {
+                    bool pointed = e->builtin == Builtin::addr_of && a.is_mut;
+                    expr(a.value, pointed ? Use::change : Use::view);
+                    if (pointed) point_at(a.value);
+                }
                 break;
             case CallKind::prim_static:
                 // `String.from_utf8` takes the list's memory for the string.
-                for (const Arg& a : e->args) expr(a.value, e->prim == PrimMethod::from_utf8 ? Use::consume : Use::view);
+                for (const Arg& a : e->args) {
+                    if (e->prim == PrimMethod::from_utf8) expr(a.value, Use::consume);
+                    else look(a.value);
+                }
                 break;
             case CallKind::prim_method:
-                expr(e->callee->lhs, Use::view);
-                for (const Arg& a : e->args) expr(a.value, Use::view);
+                look(e->callee->lhs);
+                for (const Arg& a : e->args) look(a.value);
                 break;
             default:
                 for (const Arg& a : e->args) expr(a.value, Use::view);
@@ -1538,6 +1596,52 @@ private:
         note(b->at, "the closure is here");
     }
 
+    // `x`, an argument or a receiver that's passed as a view, is looked at or changed until the call
+    // is done, so an argument after it can't move it (CLX-572). One that's `Copy` and only read
+    // isn't held: the emitter passes a copy of it where a later argument moves what it's in.
+    void hold_argument(Expr* x, bool changes) {
+        if (scan_ || !x || (!changes && copyable(x->type))) return;
+        if (Local* root = place_root(x)) {
+            Borrow b{root, nullptr, x->span, x, field_path(x)};
+            b.arg = true;
+            b.part = changes;
+            borrows_.push_back(b);
+        }
+    }
+
+    // A pointer to `x` is made, for unsafe code to change it through. That changes nothing yet, but
+    // any call after it can change the local, if `x` is in it and not in memory it holds.
+    static void point_at(Expr* x) {
+        x->changes = false;
+        if (x->type && x->type->kind == TypeKind::list) return;
+        while (x->kind == ExprKind::field || (x->kind == ExprKind::index && x->lhs->type && x->lhs->type->kind == TypeKind::array)) x = x->lhs;
+        if (x->local) x->local->addressed = true;
+    }
+
+    // An operand that's only looked at, or changed, by the call or operator being worked out.
+    void look(Expr* x) {
+        expr(x, Use::view);
+        hold_argument(x, false);
+    }
+
+    void change(Expr* x) {
+        expr(x, Use::change);
+        hold_argument(x, true);
+    }
+
+    // A move of `e` after an argument of the same call that's a view of it, or of a part of it.
+    void argument_views(Expr* e, const Borrow* b) {
+        error(e->span, "can't move " + q(place_text(e)) + argument_after(b) +
+                           (b->part ? "; move a copy with " + q(place_text(e) + ".copy()") : "; use a copy with " + q(place_text(b->over) + ".copy()")));
+        note(b->at, q(place_text(b->over)) + " is used here");
+    }
+
+    // Why an argument before it keeps what's moved.
+    std::string argument_after(const Borrow* b) const {
+        std::string at = q(place_text(b->over));
+        return b->part ? " into a call that changes " + at : " after " + at + " in the same expression, which looks at it until it's done";
+    }
+
     // A closure passed to a method reads what it captures until the method is done (CLX-98).
     void builtin_method(Expr* e) {
         std::size_t held = borrows_.size();
@@ -1550,16 +1654,16 @@ private:
         auto arg = [&](std::size_t i) { return i < e->args.size() ? e->args[i].value : nullptr; };
         switch (e->bmethod) {
             case BMethod::push_first: case BMethod::push_last: case BMethod::replace:
-                expr(recv, Use::change);
+                change(recv);
                 expr(arg(0), Use::consume);
                 return;
             case BMethod::push:
-                expr(recv, Use::change);
+                change(recv);
                 expr(arg(0), recv->type && recv->type->kind == TypeKind::list ? Use::consume : Use::view);
                 return;
             case BMethod::insert: case BMethod::compute_if_absent: case BMethod::insert_first: case BMethod::insert_last: {
                 // A list's index is read; a map's key and value, and a set's value, move in.
-                expr(recv, Use::change);
+                change(recv);
                 bool list = recv->type && recv->type->kind == TypeKind::list;
                 expr(arg(0), list ? Use::view : Use::consume);
                 if (arg(1)) expr(arg(1), Use::consume);
@@ -1572,21 +1676,22 @@ private:
             case BMethod::pop_first: case BMethod::pop_last: case BMethod::move_to_first: case BMethod::move_to_last:
             case BMethod::remove_marked: case BMethod::extend: case BMethod::list_retain: case BMethod::sort_by:
             case BMethod::sort_by_key:
-                expr(recv, Use::change);
-                for (const Arg& a : e->args) expr(a.value, Use::view);
+                change(recv);
+                for (const Arg& a : e->args) look(a.value);
+                if (e->bmethod == BMethod::as_mut_ptr) point_at(recv);
                 return;
             // D121: a message moves into its queue; closing an end, or joining a thread, uses it up;
             // a task moves to its thread.
             case BMethod::queue_send:
-                expr(recv, Use::change);
+                change(recv);
                 expr(arg(0), Use::consume);
                 return;
             case BMethod::queue_next: case BMethod::queue_wait:
-                expr(recv, Use::change);
+                change(recv);
                 return;
             case BMethod::queue_wait_for:
-                expr(recv, Use::change);
-                expr(arg(0), Use::view);
+                change(recv);
+                look(arg(0));
                 return;
             // CLX-333: a box's `into_ptr` gives its value to C, which `to_box` takes back.
             case BMethod::queue_close: case BMethod::thread_join: case BMethod::box_into_ptr:
@@ -1597,7 +1702,7 @@ private:
                 return;
             // D123: closing a library uses it up.
             case BMethod::lib_open:
-                expr(arg(0), Use::view);
+                look(arg(0));
                 return;
             case BMethod::lib_close:
                 expr(recv, Use::consume);
@@ -1606,18 +1711,18 @@ private:
             case BMethod::simd_from_halves: case BMethod::simd_load: case BMethod::simd_load_array:
             case BMethod::simd_from_bits: case BMethod::simd_shuffle: case BMethod::simd_load_u8:
             case BMethod::simd_from_u64_bytes: case BMethod::simd_from_u32_bytes:
-                for (const Arg& a : e->args) expr(a.value, Use::view);
+                for (const Arg& a : e->args) look(a.value);
                 return;
             default:
-                expr(recv, Use::view);
-                for (const Arg& a : e->args) expr(a.value, Use::view);
+                look(recv);
+                for (const Arg& a : e->args) look(a.value);
                 return;
         }
     }
 
     void if_expr(Expr* e, Use u) {
         Use bu = branch_use(e, u);
-        if (e->let_pattern) {
+        if (e->parts->let_pattern) {
             if_let(e, bu);
             return;
         }
@@ -1626,7 +1731,7 @@ private:
         block(e->block, bu);
         State then = st_;
         st_ = before;
-        if (e->else_) expr(e->else_, bu);
+        if (e->parts->else_) expr(e->parts->else_, bu);
         st_ = join(then, st_);
     }
 
@@ -1639,11 +1744,11 @@ private:
         bool by_mut = e->by_mut && root;
         if (scan_) {
             scopes_.emplace_back();
-            bind(e->let_pattern, false, nullptr, "");
+            bind(e->parts->let_pattern, false, nullptr, "");
             block(e->block, bu);
             end_scope();
-            if (e->else_) expr(e->else_, bu);
-            e->let_consumes = !by_mut && binds_moved(e->let_pattern);
+            if (e->parts->else_) expr(e->parts->else_, bu);
+            e->let_consumes = !by_mut && binds_moved(e->parts->let_pattern);
             bool whole = root && is_local_name(v);
             if (e->let_consumes && whole) {
                 moved_any_.insert(root);
@@ -1661,8 +1766,8 @@ private:
         } else {
             expr(v, Use::consume);
             if (!copyable(v->type)) {
-                if (!e->hidden) e->hidden = make_hidden(v);
-                hidden = e->hidden;
+                if (!e->parts->hidden) e->add(ctx_.arena).hidden = make_hidden(v);
+                hidden = e->parts->hidden;
                 declare(hidden);
             }
         }
@@ -1670,17 +1775,17 @@ private:
         bool whole = root && is_local_name(v) && owns_local(root);
         e->let_consumes = e->let_consumes && (whole || hidden);
         scopes_.emplace_back();
-        if (e->let_consumes) take(whole ? root : hidden, v->span);
-        bind(e->let_pattern, e->let_consumes, e->let_consumes || !root ? nullptr : root, place_text(v),
+        if (e->let_consumes) take(whole ? root : hidden, v);
+        bind(e->parts->let_pattern, e->let_consumes, e->let_consumes || !root ? nullptr : root, place_text(v),
              by_mut ? ViewOf::mut_part : ViewOf::part, v);
-        if (!by_mut) keep_parts(v, e->let_pattern);
+        if (!by_mut) keep_parts(v, e->parts->let_pattern);
         block(e->block, bu);
-        e->let_drops = drops_from(scopes_.size() - 1);
+        e->add(ctx_.arena).let_drops = drops_from(scopes_.size() - 1);
         unborrow_scope();
         end_scope();
         State then = st_;
         st_ = start;
-        if (e->else_) expr(e->else_, bu);
+        if (e->parts->else_) expr(e->parts->else_, bu);
         st_ = join(then, st_);
         finish_hidden(e, hidden);
         end_scope();
@@ -1695,13 +1800,13 @@ private:
 
     void match_expr(Expr* e, Use u) {
         Use bu = branch_use(e, u);
-        Expr* v = e->scrutinee;
+        Expr* v = e->parts->scrutinee;
         Local* root = place_root(v);
         // `match mut place` (CLX-233): the names are `mut` views of its parts, so no arm takes it apart.
         bool by_mut = e->by_mut && root;
         if (scan_) {
             bool any = false;
-            for (MatchArm& a : e->arms) {
+            for (MatchArm& a : e->parts->arms) {
                 scopes_.emplace_back();
                 bind(a.pattern, false, nullptr, "");
                 if (a.guard) condition(a.guard);
@@ -1726,19 +1831,19 @@ private:
         } else {
             expr(v, Use::consume);
             if (!copyable(v->type)) {
-                if (!e->hidden) e->hidden = make_hidden(v);
-                hidden = e->hidden;
+                if (!e->parts->hidden) e->add(ctx_.arena).hidden = make_hidden(v);
+                hidden = e->parts->hidden;
                 declare(hidden);
             }
         }
         bool whole = root && is_local_name(v) && owns_local(root);
         State start = st_;
         State out = dead_state();
-        for (MatchArm& a : e->arms) {
+        for (MatchArm& a : e->parts->arms) {
             st_ = start;
             scopes_.emplace_back();
             a.consumes = a.consumes && (whole || hidden);
-            if (a.consumes) take(whole ? root : hidden, v->span);
+            if (a.consumes) take(whole ? root : hidden, v);
             bind(a.pattern, a.consumes, a.consumes || !root ? nullptr : root, place_text(v),
                  by_mut ? ViewOf::mut_part : ViewOf::part, v);
             if (a.guard) condition(a.guard);
@@ -1806,7 +1911,7 @@ void check_moves(MoveContext ctx, Item* fn, bool report) {
 
 void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources) {
     if (fns.empty()) return;
-    unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), job_count()) : 1;
     if (nthreads <= 1) {
         for (auto [fn, report] : fns) {
             if (fn->body) Pass(ctx, report).run(fn);

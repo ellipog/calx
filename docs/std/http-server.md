@@ -60,6 +60,13 @@ fn main() ! Error {
 | `Server.listen_local(name: String, allow: List<String> = []) -> Server ! NetError` | A server listening on the [local socket](net.md#local-sockets) `name`, which the confinements in `allow` may connect to too, so a program [confined](process.md#confining-it) by `std.process` reaches it. Its `port` is 0, its `host` the name, its `url()` `local://NAME/`, a path percent-encoded, which [`std.http`](http.md#local-sockets) takes, and each request's `client` is `""` (CLX-480) |
 | `server.port: u16`, `server.host: String` | The port and address it listens on |
 | `server.max_body: usize` | The longest body it takes, in bytes: 64 MB to start with. A longer one gets `413 Content Too Large` |
+| `server.max_buffered: usize` | The most it holds of requests that haven't come whole, over all connections, in bytes: 512 MB to start with ([below](#limits)) |
+| `server.max_connections: usize` | The most connections it keeps open, or 0 for no limit, as to start with ([below](#limits)) |
+| `server.head_timeout_ms: u64`, `server.body_timeout_ms: u64` | How long a request's first line and headers may take to come, 30 seconds to start with, and how long its body may, 10 minutes. 0 is no limit ([below](#limits)) |
+| `server.send_timeout_ms: u64` | How long a client may take nothing of what it's being sent before its connection is closed: 60 seconds to start with, and 0 for no limit ([below](#limits)) |
+| `server.headers_first: bool` | Whether `next_event` gives a request that has a body as `Headers` before the body is read. It's `false` to start with ([below](#deciding-before-the-body)) |
+| `server.read_body(req: Request, max: usize)` | Reads the body of a request that came as `Headers`, up to `max` bytes. The whole request then comes as `Request` ([below](#deciding-before-the-body)) |
+| `server.reading(req: Request) -> bool` | Whether the body `read_body` was called for is still coming ([below](#deciding-before-the-body)) (CLX-895) |
 | `server.log: bool` | Whether `serve` prints where it's serving and logs each request to standard error, as Python does: `true` to start with |
 | `Server.listen_https(port: u16, cert: Certificate, host: String = "127.0.0.1") -> Server ! NetError` | A server listening as `listen` does, that speaks [HTTPS](#https) with the [`Certificate`](net.md#tls) `cert` (CLX-374) |
 | `server.url() -> String` | The address to open in a browser: `http://127.0.0.1:8000/`, or `https://127.0.0.1:8443/` for one from `listen_https` |
@@ -77,6 +84,7 @@ fn main() ! Error {
 | `Request` | `method`, `GET` or `POST` or another, as it was sent. `target`, the path and query still percent-encoded: `/find?q=a%20b`. `path`, decoded, without the query: `/find`. `query`, what's after the `?`, as it was sent. `version`, `HTTP/1.1` or `HTTP/1.0`. `headers: List<Header>`, in the order they came. `body: List<u8>`. And `client`, the address it came from |
 | `req.header(name: String) -> String?` | The first header named `name`, in any case |
 | `req.text() -> String?` | The body as text, or `none` if it isn't UTF-8 |
+| `req.content_length() -> u64?` | How many bytes its body has, as its `Content-Length` says, whether or not it has been read. `none` for one in chunks, and for one with no `Content-Length` |
 | `Response` | `status: u16`, `headers: List<Header>` and `body: List<u8>` |
 | `Response.new(status: u16, type_name: String, body: List<u8>) -> Response` | A response with `body`, whose `Content-Type` is `type_name` |
 | `Response.text(body: String, status: u16 = 200)`, `html`, `json` | A response with `body` as `text/plain; charset=utf-8`, `text/html; charset=utf-8` or `application/json` |
@@ -92,8 +100,8 @@ For [pushing to a browser](#pushing-to-a-browser):
 
 | Item | Gives |
 | --- | --- |
-| `server.next_event(timeout_ms: i64 = -1) -> ServerEvent?` | The next thing that happens, waiting as `next` does: a request, a WebSocket's message or close, an event stream's end, or a streamed body with room again or whose client went |
-| `ServerEvent` | `Request(Request)`, `Message(ServerSocket, Message)`, `Closed(ServerSocket, u16, String)`, with the code and reason it ended with, `Ended(EventStream)`, `Writable(BodyStream)` or `Gone(BodyStream)` |
+| `server.next_event(timeout_ms: i64 = -1) -> ServerEvent?` | The next thing that happens, waiting as `next` does: a request, the headers of one if `headers_first` is on, a WebSocket's message or close, an event stream's end, or a streamed body with room again or whose client went |
+| `ServerEvent` | `Request(Request)`, `Headers(Request)`, `Message(ServerSocket, Message)`, `Closed(ServerSocket, u16, String)`, with the code and reason it ended with, `Ended(EventStream)`, `Writable(BodyStream)` or `Gone(BodyStream)` |
 | `server.upgrade(req: Request, protocols: List<String> = [], origins: List<String> = []) -> ServerSocket ! UpgradeError` | `req` answered by making its connection a WebSocket, with the first of `protocols` the request offers. A page from another site is turned away unless its origin is one of `origins` ([below](#websockets)) |
 | `server.send_text(s: ServerSocket, text: String) -> bool`, `send_binary(s, bytes: List<u8>) -> bool` | Sends a message. `false` if the socket has closed or is closing, so nothing was sent |
 | `server.close_socket(s: ServerSocket, code: u16 = 1000, why: String = "")` | Closes the socket with `code` and the reason `why`, once the client answers, or after 5 seconds |
@@ -114,18 +122,86 @@ The server runs on [std.net](net.md)'s event loop, in the thread that calls `nex
 
 - **One answer each.** A request gets one `respond`. Until it does, the next request on the same connection waits, while other connections' requests still come. A program can keep a request and answer it later, after `next` has given others.
 - **Kept open.** An HTTP/1.1 connection stays open for the next request, as browsers expect. It's closed after the answer if the request says `Connection: close`, if it came by HTTP/1.0 without `keep-alive`, or if the response has a `Connection: close` header. Requests sent one after another without waiting, as pipelining does, are answered in order.
-- **Bodies.** A body comes by `Content-Length` or in chunks, and the request's `body` has all of it, with chunked trailers left out. An HTTP/1.1 request that sends `Expect: 100-continue` is told `100 Continue` once its headers are in, so the client sends the body.
+- **Bodies.** A body comes by `Content-Length` or in chunks, and the request's `body` has all of it, with chunked trailers left out. One in chunks goes by those, whatever its `Content-Length` says. An HTTP/1.1 request that sends `Expect: 100-continue` is told `100 Continue` once its headers are in, so the client sends the body.
 - **What `respond` adds.** It adds `Content-Length` unless the response has one or the status has no body (1xx, 204 and 304). It also adds `Date` and `Server: Calx`. A `HEAD` request gets the headers without the body. Line breaks in a header's name or value are taken out, so a value from a request can't start a header of its own.
 
 Some requests are answered by the server itself, without coming from `next`, and their connections are closed:
 
 | Status | When |
 | --- | --- |
-| `400 Bad Request` | The request line isn't UTF-8, isn't a method, a target and `HTTP/` with two numbers, or is HTTP/0.9. Also a header line with no `:`, a `Content-Length` that isn't a number, or chunks that aren't written right |
-| `413 Content Too Large` | The body is longer than `max_body` |
+| `400 Bad Request` | The request line isn't UTF-8, isn't a method, a target and `HTTP/` with two numbers, or is HTTP/0.9. Also a header line with no `:`, a `Content-Length` that isn't a number, two that differ, or chunks that aren't written right |
+| `408 Request Timeout` | The request took longer to come than `head_timeout_ms` or `body_timeout_ms` |
+| `413 Content Too Large` | The body is longer than `max_body`, or than `read_body` was given |
 | `414 URI Too Long` | The request line is longer than 64 KB |
-| `431 Request Header Fields Too Large` | A header line is longer than 64 KB, or there are more than 100 |
+| `431 Request Header Fields Too Large` | A header line, or one after the last chunk, is longer than 64 KB, there are more than 100, or they're over 1 MB together |
+| `503 Service Unavailable` | The server holds as much as `max_buffered` of other requests. It has a `Retry-After` of 5 seconds |
 | `505 HTTP Version Not Supported` | HTTP/2 or later, which this server doesn't speak |
+
+## Limits
+
+A request is held in memory until all of it has come, and an answer until the system has taken it to send, which goes on as its client reads. So what clients can make a server hold has limits. They're set as fields, at any time:
+
+```calx
+import std.http.server.{Server}
+
+fn main() ! Error {
+    var server = try Server.listen(0)
+    server.max_body = 16 << 20           // the longest body, 16 MB
+    server.max_buffered = 128 << 20      // all that's held of requests still coming, 128 MB
+    server.max_connections = 1000
+    server.body_timeout_ms = 60000       // a minute for a body
+    println("{server.head_timeout_ms}")    // out: 30000
+}
+```
+
+- **`max_buffered`** counts what has come of every request that isn't whole, and what's sent behind one that isn't answered yet. A request whose `Content-Length` says it won't fit beside the others is refused with `503` before its body is read, and one in chunks once it's too much. The others go on. Requests of 64 KB or less have an eighth more to themselves, so they're answered while large ones fill the rest. Where `max_body` is more, that's the limit, or what `read_body` lets a longer body be while that comes. A body as long as the limit fits only when nothing else is held, so a server that takes long ones needs a `max_buffered` well above them, as it has to start with. A whole request is the program's once `next` has given it, and doesn't count. Nor do a WebSocket's messages, which have `max_message` for each socket.
+- **`head_timeout_ms` and `body_timeout_ms`** run from the first byte of a request and from the end of its headers. They're for the whole of it, so a client that sends a byte now and then runs out of time as one that stops does. A connection that has sent nothing of its next request can wait for as long as it likes. Time the program spends away from `next` for over a second doesn't count against the client.
+- **`max_connections`** counts WebSockets and streams too. When a new connection would pass it, the one that has waited longest for its next request is closed, as HTTP lets a server do at any time. One that hasn't read all of its last answer isn't waiting yet, and one the server has closed counts until the system has taken the last of what it was sent. If none is waiting, the new one is closed without an answer.
+- **Behind a request.** A client can send its next request before it has the answer to the last. Once it has sent more than one request can be, its connection is closed, as no client needs to (CLX-791).
+- **Answers that aren't read** (CLX-883). While more than 1 MiB of a connection's answers has yet to go, files too, its next request waits, until half of that is left. So a client that sends requests and doesn't read gets no more than about 1 MiB of answers ahead, beside the one that took it past that, and one that reads has its next answer before it's done with the last. Once all of them have gone, the connection keeps a few MiB of their memory at most for the next.
+- **`send_timeout_ms`** closes a connection whose client takes nothing of what it's being sent for that long, as nginx's `send_timeout` does, and drops the rest of it. What has reached the client counts, by what [`Net.delivered`](net.md#items) says. One that takes at least about 1,000 bytes a second all along is never closed in the 60 seconds it's set to. Its system says that it has room for more only once it has read a part of its buffer, which took up to 53 seconds at that speed on Linux, so a slower one can look like one that has stopped. One that read fast before has a larger buffer, and a sixteenth of it has to be free on Linux: 400 KB for one of 6 MB, the usual limit, which takes 7,000 bytes a second, and 2 MB for the 32 MB that newer kernels allow. A proxy that sends on to a slow client is such a client too. A server that has those sets a longer time, such as 5 minutes. Time the program spends away from `next` for over a second doesn't count here either. It's for whatever the connection is sent: `next_event` then gives a WebSocket's `Closed` with 1006, an event stream's `Ended` and a streamed body's `Gone`. A video player that has enough for now and stops reading is closed too, and asks for the rest with a `Range` when it goes on. The server looks four times in that long, and every 15 seconds at least, so it can come that much later.
+
+## Deciding before the body
+
+With `headers_first` on, `next_event` gives a request that has a body twice: as `Headers`, once its headers are in, and as `Request`, once its body is. In between, the program looks at who sent it and how long it says it is, and calls `read_body`, with a limit that fits the request, or answers it:
+
+```calx
+import std.http.{Header, post}
+import std.http.server.{Response, Server}
+
+fn main() ! Error {
+    var server = try Server.listen(0)
+    server.headers_first = true
+    for key in ["secret", "guess"] {
+        let auth = Header { name: "Authorization", value: "Bearer {key}" }
+        var r = post("{server.url()}upload", [auth], "a file".to_bytes(), 5000, 1024)
+        while not r.done() {
+            match server.next_event(10) {
+                some(Headers(req)) => {
+                    if req.header("Authorization") == some("Bearer secret") {
+                        server.read_body(req, 64 << 20)
+                    } else {
+                        server.respond(req, Response.text("who are you?", 401))
+                    }
+                },
+                some(Request(req)) => server.respond(req, Response.text("{req.body.len()} bytes")),
+                _ => {},
+            }
+        }
+        let resp = try r.wait()
+        println("{resp.status} {String.from_utf8(resp.body) ?? ""}")
+    }
+    // out: 200 6 bytes
+    // out: 401 who are you?
+}
+```
+
+- **`read_body(req, max)`** goes by `max` alone, so one route can take more than `max_body` and another less. A longer body gets `413`. To say so in its own words, a program compares [`content_length`](#items) with its limit and answers instead (CLX-689); a body in chunks doesn't say how long it is.
+- **An answer in place of `read_body`** closes the connection once it has been sent, since what the client still sends is the body nobody wants. A WebSocket can't be made of such a request.
+- **`Expect: 100-continue`.** A client that asks before it sends its body is told to go on by `read_body`.
+- **No `Request`** comes for one that's refused after `read_body`, or whose client goes before all of it has come. `server.reading(req)` says whether the body is still coming, so a program that takes only so many of a user's bodies at a time keeps those requests, and drops each one it says `false` for.
+- **Answer soon.** Until the program has answered `Headers`, the server keeps what comes of the body up to `max_body` and 1 MB more, and then closes the connection. A program that answers from a worker thread, for bodies longer than that, sets `max_body` to the longest it takes.
+- **`next` and `serve`** give only whole requests, so `headers_first` changes nothing for them. A request with no body comes as `Request` alone.
 
 ## Waking the loop from another thread
 
@@ -309,7 +385,7 @@ A client on a phone or a laptop can go without a close: the laptop sleeps, or th
 
 - **When.** A socket's first ping goes out `ping_interval_ms` after `upgrade`, and each one after that goes `ping_interval_ms` after the last was answered. Each ping carries 4 bytes, and only a pong with the same bytes answers it. A browser answers pings by itself, and so does [std.http.websocket](http-websocket.md)'s client.
 - **No answer.** A ping that has waited `ping_timeout_ms` closes the socket: the server sends a close with `1011` and `keepalive ping timeout`, in case the client is still there, closes the connection at once, and `next_event` gives the socket's `Closed` with that code and reason.
-- **In the loop.** Pings go out and time out while `next` or `next_event` waits, which wake for them, so a loop that calls either often keeps its sockets alive. A pong that came while the program was busy counts, since the server reads what came before it looks at the time.
+- **In the loop.** Pings go out and time out while `next` or `next_event` waits, which wake for them, so a loop that calls either often keeps its sockets alive. A pong that came while the program was busy counts, since the server reads what came before it looks at the time, and a socket that has sent more than one poll reads isn't closed before all of it is read.
 - **Setting them.** Both are 20 seconds to start with, and can be changed at any time; the next poll goes by the new values. A `ping_interval_ms` of 0 sends no pings, and a `ping_timeout_ms` of 0 keeps pinging but never closes a socket for not answering.
 
 A server for clients that may sleep for a while, with pings every 20 seconds and a minute to answer:
@@ -551,6 +627,7 @@ fn main() ! Error {
 ## Where it differs from Python
 
 - **Loopback.** It listens on `127.0.0.1` unless it's given another address, where `python -m http.server` listens on every address.
+- **Limits.** Python's server holds nothing of a body until the handler reads it, and waits for it without a limit unless the handler's `timeout` is set. aiohttp reads a body as the handler asks for it. Here a body is read before the program gets it, with [limits](#limits) on how much and how long, and `headers_first` to decide first.
 - **Threads.** A program's own loop gets requests one at a time, in the thread that calls `next`, so a slow answer holds up the rest. `serve_dir` reads files on up to 8 worker threads. Python's `ThreadingHTTPServer`, which `python -m http.server` runs, gives each connection a thread. A server is one thread's at a time, as its [`Net`](net.md#threads) is, so a program with servers on several threads makes one on each, and they serve at once; a server can be made on one thread and moved to another, and a [WebSocket client](http-websocket.md) to it can be on any thread.
 - **Kept open.** It speaks HTTP/1.1 and keeps connections open. Python's handler speaks HTTP/1.0 unless it's set otherwise, and closes each connection after one answer.
 - **Types.** They come from a table of 52 extensions, the same on every machine, and text types are given with `; charset=utf-8`. Python's come from `mimetypes`, which on Windows also reads the registry, so they can differ from machine to machine.
@@ -574,6 +651,9 @@ The [tests](../../tests/std/http_server.calx) send requests to a server in the s
 - `from_dir` on a folder of its own.
 - [`respond_file`](../../tests/std/http_respond_file.calx): each form of range, ranges past the end, several ranges and ones it doesn't read, `HEAD`, `If-Range` by date and `ETag`, `If-None-Match`, the program's own headers, a big file's part sent from the file, and a file that isn't there; and with [`serve`](../../tests/std/http_serve.calx), a range of a 9 MiB file sent from the file with a request behind it, and a range past its end.
 - [`respond_stream`](../../tests/std/http_respond_stream.calx): chunks, a `Content-Length` that ends the body, an HTTP/1.0 client read to the close, `HEAD` and `204`, the response's own body first, a request sent behind a streamed one, a body cut short, a `Transfer-Encoding` the program gives, an ended body kept while 300 connections come and go, so their ids come back, a client that goes, 48 MiB sent no faster than a client that reads every other round, `shutdown`, and [writing past the length](../../tests/std/http_respond_stream_panic.calx).
+
+- [The limits](../../tests/std/http_server_limits.calx): requests refused and taken at `max_buffered`, by `Content-Length` and in chunks, and its room given back; heads and bodies that stop or trickle past their timeouts, ones that come in time, and a program that's away; small requests beside a body longer than `max_buffered`; which connection makes way at `max_connections`, and that one with an answer to read doesn't; `Headers` answered, read and read past its limit, with and without `Expect: 100-continue`; too much sent behind a request; and the same requests sent whole and a byte at a time.
+- [Answers that aren't read](../../tests/std/http_server_unread.calx): 40 requests behind one another from a client that reads nothing, answered only so far, and the rest once it reads; 500 whose answers are read as they come, each the same and in order; an answer, an event stream and a streamed body sent to a client that has stopped reading, each closed at `send_timeout_ms`; and a client that reads slowly, which isn't.
 
 `serve_dir` was also run beside `python -m http.server` 3.14 on the same folder. Both were sent the same 65 requests, and their answers compared:
 
@@ -628,6 +708,6 @@ These numbers are from our benchmark, so take them as rough:
 | A 64 MB file | 397 | 97 | 58 |
 | Most memory: resident | 4.8 MB | 33.8 MB | 23.1 MB |
 
-- **Big files** go from the file to the connection by the system, so they cost Calx no copies and no memory. Python and Rust read each one through buffers of their own. Before `serve` sent files this way, it did 2,660 1 MB requests a second on Windows, and held 157 MB.
+- **Big files** go from the file to the connection by the system, so they cost Calx no copies and no memory, except on Windows for desktops, as below. Python and Rust read each one through buffers of their own. Before `serve` sent files this way, it did 2,660 1 MB requests a second on Windows, and held 157 MB.
 - **A small file** costs its open, its look and its close, which on Windows take most of the time. Each file is opened once, and asked its size and time.
-- **Many big files at once on Windows for desktops.** Those editions run only two `TransmitFile` calls at once, and queue the rest. So while two clients read slowly, the rest would wait for them. [`send_file`](net.md#sending-files) reads a file a part at a time for those connections and sends that, so none of them waits: the 64 MB row was 59 before it did. Python reads and sends on 16 threads, which is slower on 1 MB files and about as fast on 64 MB ones. Linux's `sendfile` has no such limit.
+- **Many big files at once on Windows for desktops.** Those editions run only two `TransmitFile` calls at once, and queue the rest. So while two clients of any program on the PC read slowly, the rest would wait for them. [`send_file`](net.md#sending-files) reads a file a part at a time there and sends that, so none of them waits. It's slower: `send_file` over loopback to 1, 2 and 16 clients went at 440 to 850 MB a second in all, where `TransmitFile` went at 800 to 2,300. The Windows rows above were measured while it still used `TransmitFile` for two files at a time. Python reads and sends on 16 threads, which is slower on 1 MB files and about as fast on 64 MB ones. Linux's `sendfile` has no such limit.

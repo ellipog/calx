@@ -28,6 +28,8 @@
 #include "expand.h"
 #include "format.h"
 #include "incr.h"
+#include "jobs.h"
+#include "lsp.h"
 #include "manage.h"
 #include "modules.h"
 #include "parser.h"
@@ -107,6 +109,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"eval", "CODE", "run code and print its last value: `calx eval \"1 << 20\"`"}}},
         {"tools",
          {{"fmt", "PATHS", "format .calx files, or a folder's (`--check` changes nothing, `--stdin` reads standard input)"},
+          {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
           {"expand", "FILE", "print the code a program's attributes generate"}}},
@@ -121,6 +124,7 @@ const std::vector<HelpGroup>& help_groups() {
          {{"--release", "", "optimize; the default, a debug build, builds fastest"},
           {"--cpu", "LEVEL", "the processor a release build counts on: `x86-64-v2` for one without AVX2"},
           {"--target", "TARGET", "the system to build for, such as `wasm32` or `aarch64-ios` from a Mac; the default is this one"},
+          {"--jobs", "N", "use at most N processors; the default is all this process may use"},
           {"--lib", "", "build a library, which a program opens while it runs"},
           {"--staticlib", "", "build a static library and its C header, for a C, C++ or Rust program to link"},
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
@@ -223,6 +227,8 @@ int usage(bool asked = false) {
         "            Linux and Windows. CALX_CPU says the same\n"
         "  --target TARGET\n"
         "            the system to build for: this one, wasm32, or from a Mac aarch64-ios and aarch64-ios-sim\n"
+        "  --jobs N    use at most N processors (the default is all this process may use).\n"
+        "            CALX_JOBS says the same\n"
         "  --lib       build a library, which a program opens while it runs\n"
         "  --staticlib build a static library, and its C header, for a C, C++ or Rust program to link\n"
         "  --cdylib    build a C-ABI shared library (.so, .dll + .lib, .dylib) and its C header\n"
@@ -371,6 +377,18 @@ int cpu_option(int argc, char** argv, int& i, Options& opt) {
     return 1;
 }
 
+// `--jobs N` or `--jobs=N` at `argv[i]` (CLX-372): 1 if it was one, 0 if it's something else, and 2,
+// the status to stop with, if it isn't a number from 1 up.
+int jobs_option(int argc, char** argv, int& i) {
+    std::string a = argv[i], n;
+    if (a.rfind("--jobs=", 0) == 0) n = a.substr(7);
+    else if (a != "--jobs") return 0;
+    else n = i + 1 < argc ? argv[++i] : "";
+    if (set_jobs(n)) return 1;
+    std::fprintf(stderr, "calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`\n");
+    return 2;
+}
+
 // `--target TARGET` or `--target=TARGET` at `argv[i]`, its target put in `opt` (CLX-409): 1 if it
 // was one, 0 if it's something else, and 2, the status to stop with, if it names no target, or
 // one this calx can't build for.
@@ -415,12 +433,14 @@ int direct_run(int argc, char** argv, Options& opt) {
             opt.timings = true;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
+        } else if (int got = jobs_option(argc, argv, i)) {
+            if (got == 2) return 2;
         } else if (a == "--verbose") {
             opt.verbose = true;
         } else if (int got = link_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
         } else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, -l, -L, --fuel, --plugin-stack, --timings and --verbose\n", a.c_str());
+            std::fprintf(stderr, "calx: %s isn't an option for running a file; the options before one are --release, --cpu, --jobs, -l, -L, --fuel, --plugin-stack, --timings and --verbose\n", a.c_str());
             return 2;
         } else {
             break;
@@ -856,7 +876,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             ready.notify_all();
         }
     };
-    unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    unsigned cores = job_count();
     std::size_t workers = use_batched ? std::min<std::size_t>(cores, std::max<std::size_t>(1, (chosen.size() + 3) / 4))
                                       : std::min<std::size_t>(cores, chosen.size());
     std::vector<std::thread> pool;
@@ -1719,6 +1739,7 @@ int main(int argc, char** argv) {
     if (opt.command == "check" && rest.size() == 3 && rest[0] == "--batch") {
         return run_check_batch(rest[1], rest[2]);
     }
+    if (opt.command == "lsp") return run_lsp(rest);
     bool serve = opt.command == "serve";
     if (serve) {
         int status = serve_options(rest, opt);
@@ -1771,6 +1792,8 @@ int main(int argc, char** argv) {
         } else if (int got = cpu_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
         } else if (int got = target_option(argc, argv, i, opt)) {
+            if (got == 2) return 2;
+        } else if (int got = jobs_option(argc, argv, i)) {
             if (got == 2) return 2;
         } else if (a == "-o" && i + 1 < argc) {
             opt.output = argv[++i];

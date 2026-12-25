@@ -1,4 +1,5 @@
 #include "incr.h"
+#include "jobs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -338,15 +339,15 @@ struct RefCollector {
     void walk_expr(const Expr* e) {
         if (!e) return;
         walk_path(e->path);
-        walk_path(e->type_path);
+        walk_path(e->parts->type_path);
         if (e->member) out.insert(e->member);
-        for (const TypeExpr* ta : e->type_args) walk_type(ta);
-        for (const Param& pm : e->params) {
+        for (const TypeExpr* ta : e->parts->type_args) walk_type(ta);
+        for (const Param& pm : e->parts->params) {
             walk_type(pm.type);
             walk_expr(pm.default_value);
         }
-        walk_pat(e->let_pattern);
-        for (const MatchArm& a : e->arms) walk_pat(a.pattern);
+        walk_pat(e->parts->let_pattern);
+        for (const MatchArm& a : e->parts->arms) walk_pat(a.pattern);
         each_child(const_cast<Expr*>(e),
                    [&](Expr* ch) { walk_expr(ch); },
                    [&](Block* bl) { walk_block(bl); });
@@ -956,7 +957,7 @@ IncrManifest build_incr_manifest(
         }
     };
 
-    unsigned nt = n >= 16 ? std::min<unsigned>(static_cast<unsigned>(n / 4), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    unsigned nt = n >= 16 ? std::min<unsigned>(static_cast<unsigned>(n / 4), job_count()) : 1;
     if (nt <= 1) {
         Names local_names;
         for (std::size_t i = 0; i < n; i++) process_mod(i, local_names);
@@ -1382,17 +1383,31 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
     core_mod->is_stub = true;
 
     std::vector<Module*> mods(n, nullptr);
-    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    unsigned hw = job_count();
     unsigned nt = n >= 8 ? std::min<unsigned>(static_cast<unsigned>(n / 2), hw) : 1;
 
+    // The functions of one file that are parsed once every file's declarations are.
+    struct Later {
+        std::size_t module = 0;
+        std::uint32_t file_id = 0;
+        std::vector<SkippedBody> bodies;
+    };
     struct ParseWorker {
         Arena arena;
         std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
+        std::vector<Later> later;
     };
     std::vector<ParseWorker> workers(nt);
-    auto parse_one = [&](std::size_t i, Arena& arena, Diagnostics& d) {
+    auto parse_one = [&](std::size_t i, Arena& arena, Diagnostics& d, std::vector<Later>* later) {
         ParseContext wctx{sources, ctx.names, arena, d, nullptr, ctx.wasm32};
         const IncrModule& im = manifest.modules[i];
+        auto parse_whole = [&](std::uint32_t file_id) {
+            if (!later) return parse_file(wctx, file_id);
+            Later l{i, file_id, {}};
+            Module* m = parse_file(wctx, file_id, &l.bodies);
+            if (!l.bodies.empty()) later->push_back(std::move(l));
+            return m;
+        };
         auto pit = plan.partial.find(i);
         if (pit != plan.partial.end() && pit->second.is_partial) {
             std::vector<SkippedBody> skipped;
@@ -1405,14 +1420,15 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
                     skipped[k].fn->body_skipped = true;
                 }
             }
-            parse_deferred_bodies(wctx, fids[i], dirty_bodies);
+            if (later) later->push_back({i, fids[i], std::move(dirty_bodies)});
+            else parse_deferred_bodies({{wctx, fids[i], std::move(dirty_bodies)}});
             m->is_stub = false;
             mods[i] = m;
         } else {
-            Module* m = parse_file(wctx, fids[i]);
+            Module* m = parse_whole(fids[i]);
             m->is_stub = !plan.dirty_set.count(i);
             if (gen_fids[i] != 0) {
-                Module* gm = parse_file(wctx, gen_fids[i]);
+                Module* gm = parse_whole(gen_fids[i]);
                 select_targets(wctx, gm);
                 std::vector<Item*> combined(m->items.begin(), m->items.end());
                 for (Item* git : gm->items) {
@@ -1439,7 +1455,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
     };
 
     if (nt <= 1) {
-        for (std::size_t i = 0; i < n; i++) parse_one(i, ctx.arena, ctx.diags);
+        for (std::size_t i = 0; i < n; i++) parse_one(i, ctx.arena, ctx.diags, nullptr);
     } else {
         // LPT order: parse largest files/stubs first to prevent tail stragglers.
         std::vector<std::size_t> order(n);
@@ -1459,7 +1475,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
                     std::size_t pos = next.fetch_add(1, std::memory_order_relaxed);
                     if (pos >= n) break;
                     std::size_t i = order[pos];
-                    parse_one(i, wk.arena, d);
+                    parse_one(i, wk.arena, d, &wk.later);
                     if (!d.all().empty()) {
                         wk.diags.emplace_back(i, std::make_unique<Diagnostics>(std::move(d)));
                         std::destroy_at(&d);
@@ -1475,7 +1491,15 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             ctx.arena.adopt(std::move(wk.arena));
             for (auto& p : wk.diags) all_d.push_back(std::move(p));
         }
-        std::sort(all_d.begin(), all_d.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<DeferredFile> files;
+        for (ParseWorker& wk : workers) {
+            for (Later& l : wk.later) {
+                all_d.emplace_back(l.module, std::make_unique<Diagnostics>(sources));
+                files.push_back({ParseContext{sources, ctx.names, ctx.arena, *all_d.back().second, nullptr, ctx.wasm32}, l.file_id, std::move(l.bodies)});
+            }
+        }
+        parse_deferred_bodies(files);
+        std::stable_sort(all_d.begin(), all_d.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (auto& p : all_d) ctx.diags.adopt(std::move(*p.second));
     }
 
@@ -1517,6 +1541,7 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             out_incr_emit->dirty_modules.insert(mods[idx]);
             if (auto pit = plan.partial.find(idx); pit != plan.partial.end() && pit->second.is_partial) {
                 out_incr_emit->dirty_shards[mods[idx]] = {manifest.modules[idx].shard_count, pit->second.dirty_shards};
+                for (const IncrFnEntry& fe : manifest.modules[idx].fn_entries) out_incr_emit->fn_shards[fe.c_name] = fe.shard_idx;
             } else if (manifest.modules[idx].units.size() == 1 &&
                        manifest.modules[idx].units[0].name.compare(0, 9, "__cx_grp_") == 0) {
                 out_incr_emit->mod_groups[mods[idx]] = manifest.modules[idx].units[0].name;

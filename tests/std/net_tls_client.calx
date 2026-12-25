@@ -1,0 +1,288 @@
+// std.net.tls (CLX-556): a client's side of TLS for any protocol, on the system's own TLS, against
+// servers of std.net's on loopback, each with a certificate a test authority signed for it. Without
+// `trust` the system refuses it, with the authority's it's opened, and with another authority's, for
+// another name or out of date it's refused again. Then bytes both ways, more than fit in memory's
+// share at once, what was sent before it opened, a server that ends it, a `close` that waits for
+// what was sent, a loop woken as bytes come, and a server that isn't TLS, says nothing or isn't
+// there.
+
+import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
+import std.net.{Certificate, Conn, Event, Ip, Net}
+import std.net.tls.{Error, TlsConn, connect, open}
+import std.time.{Instant, Timestamp}
+
+const HOUR: i64 = 3600000
+
+struct Authority {
+    name: X509Name
+    key: P256Key
+    cert: X509Certificate
+}
+
+fn authority(title: str, now: i64) -> Authority {
+    let key = P256Key.generate()
+    let subject = X509Name { common_name: String(title), organization: "Calx test" }
+    let cert = X509Builder {
+        subject: subject.copy(),
+        not_before: Timestamp { unix_ms: now - HOUR },
+        not_after: Timestamp { unix_ms: now + 24 * HOUR },
+        ca: true,
+    }.sign(key)
+    return Authority { name: subject, key: key, cert: cert }
+}
+
+// A certificate `by` signed for `localhost`, and for 127.0.0.1 too with `ip`, valid until `to`, and
+// itself in DER.
+fn signed(by: Authority, ip: bool, now: i64, to: i64) -> (Certificate, List<u8>) {
+    let key = P256Key.generate()
+    var ips = List<Ip>()
+    if ip {
+        ips.push(Ip.parse("127.0.0.1")!)
+    }
+    let leaf = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: Timestamp { unix_ms: now - 2 * HOUR },
+        not_after: Timestamp { unix_ms: to },
+        dns: ["localhost"],
+        ips: ips,
+        issuer: some(by.name.copy()),
+        public_key: some(key.public_key()),
+    }.sign(by.key)
+    return (Certificate.from_pem(leaf.pem(), key.pem())!, leaf.der())
+}
+
+// The servers' side: it answers a line `echo WORDS` with the words, `send N` with N bytes, each a
+// step up from the last, `bye` with a word and the end, and `take N`, once N bytes have come after
+// it, with their sum.
+struct Serving {
+    net: Net
+    had: Map<u32, List<u8>>
+    conns: List<Conn>
+    ended: u32
+    woken: u32
+    // What's still to go to the last client that asked for more than goes at once, and who that is.
+    left: usize = 0
+    to: Conn? = none
+}
+
+fn ms_since(start: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(start) / 1000000
+}
+
+fn steps(n: usize) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for i in 0..n {
+        out.push(u8.wrap(i))
+    }
+    return out
+}
+
+fn sum(bytes: List<u8>) -> u64 {
+    var all: u64 = 0
+    for b in bytes {
+        all += u64(b)
+    }
+    return all
+}
+
+impl Serving {
+    fn turn(mut self, ms: i64) {
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => self.conns.push(c),
+                Received(c) => {
+                    var bytes = self.had.remove(c.id()) ?? List<u8>()
+                    _ = self.net.read(c, mut bytes)
+                    self.answer(c, mut bytes)
+                    self.had.insert(c.id(), bytes)
+                },
+                Closed(_) => self.ended += 1,
+                Woken => self.woken += 1,
+                _ => {},
+            }
+        }
+        self.feed()
+        self.net.flush()
+    }
+
+    // Sends the next part once the system has taken the last, as Windows takes a write of any size
+    // whole while its buffer is empty.
+    fn feed(mut self) {
+        let part: usize = 1 << 20
+        if let c = self.to {
+            while self.left > 0 and self.net.queued(c) == 0 {
+                self.net.write(c, steps(part.min(self.left)))
+                self.left -= part.min(self.left)
+                self.net.flush()
+            }
+        }
+    }
+
+    fn answer(mut self, c: Conn, bytes: mut List<u8>) {
+        while let end = bytes.position(|b| b == b'\n') {
+            let line = String.from_utf8(bytes[..end].copy()) ?? String("?")
+            let (what, rest) = line.split_once(" ") ?? (line.copy(), String())
+            var used = end + 1
+            if what == "echo" {
+                self.net.write(c, rest.to_bytes())
+            } else if what == "send" {
+                self.left = usize.parse(rest)!
+                self.to = some(c)
+            } else if what == "take" {
+                let n = usize.parse(rest)!
+                if bytes.len() < used + n {
+                    return
+                }
+                self.net.write(c, "{sum(bytes[used..used + n].copy())}".to_bytes())
+                used += n
+            } else {
+                self.net.write(c, "bye".to_bytes())
+                self.net.close(c)
+            }
+            bytes = bytes[used..].copy()
+        }
+    }
+
+    // What comes until there are `n` bytes, or how the connection ended after them.
+    fn wait_for(mut self, conn: TlsConn, n: usize) -> (List<u8>, String) {
+        var got = List<u8>()
+        let start = unsafe { Instant.now() }
+        while got.len() < n {
+            assert(ms_since(start) < 20000, "only {got.len()} of {n} bytes came")
+            self.turn(1)
+            match conn.receive(0) {
+                ok(some(more)) => got.extend(more),
+                ok(none) => {},
+                err(e) => return (got, "{e}"),
+            }
+        }
+        return (got, "open")
+    }
+
+    // How opening goes, while the servers answer.
+    fn opening(mut self, conn: own TlsConn) -> String {
+        let start = unsafe { Instant.now() }
+        var how = String("open")
+        while not conn.is_open() {
+            assert(ms_since(start) < 20000, "it never opened")
+            self.turn(1)
+            if let err(e) = conn.receive(0) {
+                how = "{e}"
+                break
+            }
+        }
+        conn.close()
+        return how
+    }
+}
+
+fn main() {
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let ca = authority("Calx test root", now)
+    let stranger = authority("Another root", now)
+    let root = ca.cert.pem()
+    let net = Net.new()!
+    let (cert, leaf) = signed(ca, true, now, now + HOUR)
+    let port = net.listen_tls("127.0.0.1", 0, cert)!
+    let (nameless, _) = signed(ca, false, now, now + HOUR)
+    let other_name = net.listen_tls("127.0.0.1", 0, nameless)!
+    let (old, _) = signed(ca, true, now, now - HOUR)
+    let expired = net.listen_tls("127.0.0.1", 0, old)!
+    let plain = net.listen("127.0.0.1", 0)!
+    var s = Serving { net: net, had: Map(), conns: [], ended: 0, woken: 0 }
+
+    println("no trust: {s.opening(open("127.0.0.1", port))}")    // out: no trust: the TLS handshake failed
+    println("the root: {s.opening(open("127.0.0.1", port, trust: [root.copy()]))}")    // out: the root: open
+    println("another root: {s.opening(open("127.0.0.1", port, trust: [stranger.cert.pem()]))}")    // out: another root: the TLS handshake failed
+    println("both: {s.opening(open("127.0.0.1", port, trust: ["{stranger.cert.pem()}{root}"]))}")    // out: both: open
+    println("another name: {s.opening(open("127.0.0.1", other_name, trust: [root.copy()]))}")    // out: another name: the TLS handshake failed
+    println("out of date: {s.opening(open("127.0.0.1", expired, trust: [root.copy()]))}")    // out: out of date: the TLS handshake failed
+    // A server that takes the connection and says nothing, as this one isn't looked after meanwhile.
+    match connect("127.0.0.1", plain, timeout_ms: 300) {
+        ok(_) => println("a silent server opened"),
+        err(e) => println("silent: {e}"),    // out: silent: timed out
+    }
+
+    // Bytes both ways, the first sent before it's open.
+    let conn = open("127.0.0.1", port, trust: [root.copy()])
+    assert(conn.agreed() == none or conn.is_open(), "nothing is agreed before it's open")
+    conn.send("echo hello\n".to_bytes())!
+    let (first, _) = s.wait_for(conn, 5)
+    println(String.from_utf8(first)!)    // out: hello
+    conn.wait_open()!
+    let agreed = conn.agreed()!
+    assert(agreed.certificates[0] == leaf, "the server's own certificate comes first")
+    // The systems whose TLS says nothing of the rest give 0.
+    assert(agreed.version == 0x0304 or agreed.version == 0, "std.net's servers speak TLS 1.3, not {agreed.version:x}")
+    assert((agreed.cipher >= 0x1301 and agreed.cipher <= 0x1303) or agreed.cipher == 0, "a cipher of TLS 1.3's, not {agreed.cipher:x}")
+
+    // Far more than is read ahead: the server's bytes wait until the program takes them.
+    let most: usize = 48 << 20
+    conn.send("send {most}\n".to_bytes())!
+    let start = unsafe { Instant.now() }
+    while ms_since(start) < 400 {
+        s.turn(5)
+    }
+    assert(s.to != none and s.left > most / 4, "only {s.left} bytes waited at the server")
+    let (all, how) = s.wait_for(conn, most)
+    println("{all.len() == most and all == steps(most)} {how}")    // out: true open
+    let mine = steps(20 << 20)
+    conn.send("take {mine.len()}\n".to_bytes())!
+    conn.send(mine)!
+    let want = "{sum(mine)}"
+    let (told, _) = s.wait_for(conn, want.len())
+    println("{String.from_utf8(told)! == want} {conn.unsent()}")    // out: true 0
+
+    // A loop that waits on its `Net` hears of what comes.
+    conn.wake_on(s.net.waker()!)
+    let before = s.woken
+    conn.send("echo x\n".to_bytes())!
+    while s.woken == before {
+        s.turn(1000)
+    }
+    println("{conn.receive(0)!!.len()}")    // out: 1
+
+    // The server ends it: what it sent before is given first, then why there's no more.
+    conn.send("bye\n".to_bytes())!
+    let (last, ended) = s.wait_for(conn, 100)
+    println("{String.from_utf8(last)!}: {ended}, {conn.is_open()}")    // out: bye: the connection is closed, false
+    if let err(e) = conn.send("more".to_bytes()) {
+        println("{e}")    // out: the connection is closed
+    }
+    conn.close()
+
+    // Closed at once, what was sent still goes.
+    let short = open("127.0.0.1", port, trust: [root.copy()])
+    while not short.is_open() {
+        s.turn(1)
+    }
+    let over = s.ended
+    short.send("take 5\nabcde".to_bytes())!
+    short.close()
+    let it = s.conns[s.conns.len() - 1]
+    while s.ended == over {
+        s.turn(10)
+    }
+    assert(s.had.contains(it.id()) and s.had[it.id()].is_empty(), "all of it came")
+
+    // What isn't there, and what isn't a host.
+    let gone = open("127.0.0.1", 1, timeout_ms: 5000)
+    if let err(e) = gone.wait_open() {
+        println(match e {
+            Connect | Timeout => String("nobody there"),
+            _ => "{e}",
+        })    // out: nobody there
+    }
+    gone.close()
+    for host in ["", "a/b", "a@b", "a b"] {
+        match connect(String(host), 443) {
+            ok(_) => println("opened {host}"),
+            err(Error.BadHost) => {},
+            err(e) => println("{host}: {e}"),
+        }
+    }
+    println("done")    // out: done
+}

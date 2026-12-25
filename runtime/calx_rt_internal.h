@@ -61,6 +61,9 @@ extern _Thread_local int cx_rt_to_stderr;
 extern _Thread_local cx_String* cx_rt_fmt_to;
 extern _Thread_local int cx_rt_par_buffered;
 extern _Thread_local int cx_rt_par_depth;
+extern _Thread_local const cx_u32* cx_plugin_interrupt;
+extern _Thread_local cx_u64 cx_plugin_poll_count;
+extern _Thread_local cx_u64 cx_plugin_poll_target;
 extern _Thread_local cx_u64* cx_rt_plugin_poll_result;
 extern _Thread_local cx_u64* cx_rt_host_poll_position;
 extern _Thread_local cx_u64* cx_rt_host_interrupt_timing;
@@ -96,6 +99,7 @@ void cx_rt_lib_tell_threads(void);
 #endif
 
 int cx_rt_flush_out(void);
+void cx_rt_poll_later(void);
 void cx_rt_out_bytes(const void* p, size_t n);
 void cx_rt_err_bytes(const void* p, size_t n);
 void cx_rt_take_exit(void);

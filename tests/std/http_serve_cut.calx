@@ -1,0 +1,106 @@
+// std.http.server's serve over HTTPS, where it reads a file in parts and queues each: a client that
+// is being sent a large file and sends more behind its request than one request can be has its
+// connection closed, and the rest of the file isn't read, so another client is still answered
+// (CLX-909). The file has nothing in it but its last bytes, so it takes no room, except on Windows,
+// where it's a small one.
+import std.crypto.{P256Key, X509Builder, X509Name}
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_parts}
+import std.http.server.{Server}
+import std.net.{Certificate, Ip}
+import std.net.tls.{TlsConn, connect}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+
+const HOUR: i64 = 3600000
+
+struct Serving {
+    dir: String
+    cert: Certificate
+    port: Sender<u16>
+}
+
+impl Task for Serving {
+    fn run(own self) {
+        var server = Server.listen_https(0, self.cert)!
+        server.log = false
+        server.max_body = 1000
+        self.port.send(server.port)
+        server.serve(self.dir)
+    }
+}
+
+fn since(start: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(start) / 1000000
+}
+
+// Whether `/small.txt` is answered on `conn` within 20 seconds.
+fn answered(conn: TlsConn) -> bool {
+    conn.send("GET /small.txt HTTP/1.1\r\n\r\n".to_bytes())!
+    let start = unsafe { Instant.now() }
+    var got = List<u8>()
+    while since(start) < 20000 {
+        if let bytes = conn.receive(100)! {
+            got.extend(bytes[..])
+        }
+        if (String.from_utf8(got.copy()) ?? String()).ends_with("\r\n\r\nsmall") {
+            return true
+        }
+    }
+    return false
+}
+
+fn main() {
+    let temp = temp_dir()!
+    let dir = "{temp}/calx_http_serve_cut_test"
+    make_dir_all(dir)!
+    let size: u64 = if os() == "windows" { 67108864 } else { 8796093022208 }
+    write_parts("{dir}/large.bin", [(size - 3, "end".to_bytes())], false)!
+    write("{dir}/small.txt", "small".to_bytes())!
+
+    let key = P256Key.generate()
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let cert = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: Timestamp { unix_ms: now - HOUR },
+        not_after: Timestamp { unix_ms: now + HOUR },
+        dns: ["localhost"],
+        ips: [Ip.parse("127.0.0.1")!],
+        ca: true,
+    }.sign(key)
+    var ports = Receiver<u16>()
+    let serving = Serving { dir: dir.copy(), cert: Certificate.from_pem(cert.pem(), key.pem())!, port: ports.sender() }
+    _ = unsafe { Thread.spawn(serving) }
+    let port = ports.wait()!
+
+    let other = connect("127.0.0.1", port, trust: [cert.pem()])!
+    println("{answered(other)}")    // out: true
+
+    let client = connect("127.0.0.1", port, trust: [cert.pem()])!
+    client.send("GET /large.bin HTTP/1.1\r\n\r\n".to_bytes())!
+    var got: u64 = 0
+    while got == 0 {
+        if let bytes = client.receive(1000)! {
+            got += u64(bytes.len())
+        }
+    }
+    client.send([b'x'; 3145728])!
+
+    // The other client asks again and again until the first one's connection has ended.
+    let start = unsafe { Instant.now() }
+    var ended = false
+    var all = true
+    while all and not ended and since(start) < 40000 {
+        all = answered(other)
+        while not ended {
+            match client.receive(0) {
+                ok(some(bytes)) => got += u64(bytes.len()),
+                ok(none) => break,
+                err(_) => ended = true,
+            }
+        }
+    }
+    println("{all} {ended} {got < size}")    // out: true true true
+    println("{answered(other)}")    // out: true
+    remove_dir_all(temp)!
+}

@@ -447,7 +447,7 @@ private:
         std::string where = attr_name(u) + "'s " + q(text(p.name));
         switch (p.kind) {
             case ArgKind::text: {
-                bool plain = e->kind == ExprKind::string_lit && e->interpolations.empty();
+                bool plain = e->kind == ExprKind::string_lit && e->parts->interpolations.empty();
                 if (!plain) {
                     error(e->span, where + " is a `String`, so it takes a string literal");
                     return false;
@@ -768,6 +768,14 @@ private:
     }
 
     bool run_attributes(std::string runner, const std::string& request, std::string& answer) {
+        // What ran out of time would again, so an editor's server doesn't wait for it twice.
+        static std::unordered_set<std::string> out_of_time;
+        auto too_slow = [&](const Use& u) {
+            error(u.attr->span, attr_name(u) + " was stopped: it took over " + std::to_string(opt_.seconds) + " seconds to generate code for " +
+                                    q(text(u.item->name)));
+            return false;
+        };
+        if (opt_.seconds > 0 && out_of_time.count(key_)) return too_slow(uses_[0]);
         // Built as a program of its own, from the same files, beside the main file so its imports
         // find the same modules.
         Sources sources;
@@ -775,6 +783,8 @@ private:
         Arena arena;
         Types types(arena);
         Diagnostics diags(sources);
+        // What's cached is under the text the program was read as, so it's built from that too.
+        sources.use_open(sources_.open());
         std::string path = (fs::path(loader_.root()) / "calx_attributes.calx").generic_string();
         std::uint32_t file = sources.add(path, std::move(runner));
         // Select the program's source variants, but build and execute the driver on the host.
@@ -817,7 +827,7 @@ private:
             error(uses_[0].attr->span, "can't write " + in);
             return false;
         }
-        int status = run_redirected({b.exe}, in, out, err);
+        int status = run_redirected({b.exe}, in, out, err, false, opt_.seconds);
         std::string output;
         read_file(out, output);
         answer = take_printed(output);
@@ -830,6 +840,10 @@ private:
             // It answers each use as it goes, so the first without an answer is the one that stopped it.
             std::size_t done = count_answers(answer);
             const Use& u = uses_[done < uses_.size() ? done : uses_.size() - 1];
+            if (status == kOutOfTime) {
+                out_of_time.insert(key_);
+                return too_slow(u);
+            }
             // A panic writes `panic at PATH:LINE:COL: MESSAGE`, then a frame a line. The message is
             // the error, and each frame a note at its line, as far as the trace is the
             // attributes' own: it ends in the program that ran them, which isn't anyone's code.

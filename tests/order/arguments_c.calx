@@ -1,0 +1,237 @@
+// The C for `arguments.calx` leaves nothing to the order a C compiler takes a call's arguments, an
+// initializer's elements or an operator's sides in: none of them changes or clears a variable that
+// another one reads (CLX-572). Clang gives the right answer on Linux even where the C leaves it
+// open, so running a program there doesn't show it.
+// mode: once
+import std.env.{variable}
+import std.process.{Command}
+
+// The functions in it that change what they're given a pointer to.
+const CHANGERS: str = "bump bump_pos step say each push move_by more put put_next fields grown base_of set rename more_keys more_pairs next count"
+
+// A function's C as tokens, with the other end of each bracket, and the bracket each token is in.
+struct Code {
+    w: List<String>
+    ends: List<usize>
+    within: List<usize>
+}
+
+const NONE: usize = 4294967295
+
+fn is_one_of(word: String, of: str) -> bool {
+    return of.split(" ").contains(word)
+}
+
+fn is_word(b: u8) -> bool {
+    return b == b'_' or (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+}
+
+fn tokens(text: String) -> Code {
+    var code = Code { w: [], ends: [], within: [] }
+    var open: List<usize> = []
+    var i: usize = 0
+    while i < text.len() {
+        let c = text.byte_at(i)
+        let from = i
+        i += 1
+        if c == b' ' or c == b'\n' {
+            continue
+        }
+        if c == b'#' {
+            while i < text.len() and text.byte_at(i) != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == b'"' or c == b'\'' {
+            while text.byte_at(i) != c {
+                i += if text.byte_at(i) == b'\\' { 2 } else { 1 }
+            }
+            i += 1
+        } else if is_word(c) {
+            while i < text.len() and is_word(text.byte_at(i)) {
+                i += 1
+            }
+        } else if i < text.len() and is_one_of(text[from..i + 1], "-> && || == != <= >= << >> ++ --") {
+            i += 1
+        }
+        let at = code.w.len()
+        let word = text[from..i]
+        code.w.push(word.copy())
+        code.ends.push(NONE)
+        if is_one_of(word, ") ] \}") {
+            if let o = open.pop() {
+                code.ends[o] = at
+                code.ends[at] = o
+            }
+        }
+        code.within.push(if open.is_empty() { NONE } else { open[open.len() - 1] })
+        if is_one_of(word, "( [ \{") {
+            open.push(at)
+        }
+    }
+    return code
+}
+
+// The variable at token `i` and the fields after it, as in `n`, `m.name` or `(*self).n`, and the
+// token after them.
+fn place(code: Code, i: usize) -> (List<String>, usize)? {
+    let pointed = code.w[i] == "(" and i + 3 < code.w.len() and code.w[i + 1] == "*" and code.w[i + 3] == ")"
+    let name = if pointed { i + 2 } else { i }
+    let first = code.w[name].byte_at(0)
+    if not is_word(first) or first <= b'9' or (i > 0 and is_one_of(code.w[i - 1], ". ->")) {
+        return none
+    }
+    var names: List<String> = [code.w[name].copy()]
+    var at = if pointed { i + 4 } else { i + 1 }
+    while at + 1 < code.w.len() and code.w[at] == "." {
+        names.push(code.w[at + 1].copy())
+        at += 2
+    }
+    return some((names, at))
+}
+
+fn overlap(a: List<String>, b: List<String>) -> bool {
+    let n = a.len().min(b.len())
+    return a[0..n] == b[0..n]
+}
+
+// Whether the bracket at `o` is a block, not an initializer.
+fn is_block(code: Code, o: usize) -> bool {
+    return code.w[o] == "\{" and not (o > 0 and is_one_of(code.w[o - 1], ") = , \{ ]"))
+}
+
+// The parts of the bracket at `o`, or when that's a block, of the statement `at` is in, which C runs
+// in any order: each one's first token and the one after it.
+fn unordered(code: Code, o: usize, at: usize) -> List<(usize, usize)> {
+    var from = o + 1
+    var to = code.ends[o]
+    let block = is_block(code, o)
+    var plain = true
+    for k in o + 1..code.ends[o] {
+        if code.within[k] != o {
+            continue
+        }
+        if block and is_one_of(code.w[k], "; \}") {
+            if k >= at {
+                to = k
+                break
+            }
+            from = k + 1
+        }
+        plain = plain and not is_one_of(code.w[k], "? && || = ;")
+    }
+    var out: List<(usize, usize)> = []
+    var start = from
+    for k in from..to {
+        let splits = if block { code.w[k] == "=" } else { code.w[k] == "," or (plain and k > start and is_one_of(code.w[k], "+ - * / < > <= >= == !=")) }
+        if code.within[k] == o and splits {
+            out.push((start, k))
+            start = k + 1
+        }
+    }
+    out.push((start, to))
+    return out
+}
+
+// Notes each read of `what` in a part beside the one the token `at` is in, which changes it, at any
+// level around it.
+fn look_beside(code: Code, name: String, at: usize, what: List<String>, found: mut List<String>) {
+    var inner = at
+    while code.within[inner] != NONE {
+        let o = code.within[inner]
+        for (from, to) in unordered(code, o, inner) {
+            if inner >= from and inner < to {
+                continue
+            }
+            for k in from..to {
+                // An address isn't a read, and the `self` in `(*self).n` is part of that place.
+                if (k == from + 1 and code.w[from] == "&") or (code.w[k - 1] == "*" and code.w[k - 2] == "(" and code.w[k + 1] == ")") {
+                    continue
+                }
+                if let (read, _) = place(code, k) {
+                    if overlap(read, what) {
+                        found.push("{name}: `{what.join(".")}` changes beside a read of `{read.join(".")}`")
+                    }
+                }
+            }
+        }
+        inner = o
+    }
+}
+
+fn check(name: String, text: String, found: mut List<String>) {
+    let code = tokens(text)
+    for i in 1..code.w.len() - 1 {
+        // `T cx_t1 = m; m = (T){0}; cx_t1;`: `m` moves out, and is cleared.
+        if code.w[i] == "=" and code.w[i - 1].starts_with("cx_t") {
+            if let (moved, end) = place(code, i + 1) {
+                var next = end + 1
+                while code.w[end] == ";" and is_one_of(code.w[next], "& ( __builtin_memset") and place(code, next) == none {
+                    next += 1
+                }
+                if let (cleared, after) = place(code, next) {
+                    if code.w[end] == ";" and overlap(moved, cleared) and is_one_of(code.w[after], "= )") {
+                        look_beside(code, name, code.within[i], moved, mut found)
+                    }
+                }
+            }
+        }
+        // `T* cx_t1 = &m;`: what follows takes or changes `m` through the pointer, as `m.take()` does.
+        let points = i > 3 and code.w[i] == "=" and code.w[i + 1] == "&" and code.w[i - 1].starts_with("cx_t") and code.w[i - 2] == "*" and code.w[i - 4] != "const"
+        if points {
+            if let (changed, _) = place(code, i + 2) {
+                look_beside(code, name, code.within[i], changed, mut found)
+            }
+        }
+        // `n = 20;` in a block that's an argument, or `bump(&n)`.
+        if let (changed, end) = place(code, i) {
+            let o = code.within[i]
+            let given = code.w[i - 1] == "&" and o != NONE and o > 0 and CHANGERS.split(" ").any(|c| code.w[o - 1].ends_with("__{c}"))
+            if given {
+                look_beside(code, name, o - 1, changed, mut found)
+            } else if code.w[end] == "=" and is_one_of(code.w[i - 1], "; \{ \}") {
+                look_beside(code, name, code.within[i], changed, mut found)
+            }
+        }
+    }
+}
+
+fn main() {
+    for mode in ["debug", "release"] {
+        let file = String("tests/order/arguments.calx")
+        let exe = variable("CALX") ?? String("calx")
+        let o = Command.new(exe).args(if mode == "debug" { ["emit-c", file] } else { ["emit-c", "--release", file] }).output()!
+        if not o.status.success() {
+            eprintln(o.error_text())
+        }
+        var found: List<String> = []
+        var functions = 0
+        var name = String()
+        var body = String()
+        for line in o.text().lines() {
+            if name.is_empty() and line.ends_with(") \{") and line.contains("arguments__") {
+                let after = line.split("arguments__")
+                let words = after[1].split("(")
+                name = words[0].copy()
+            }
+            if name.is_empty() {
+                continue
+            }
+            body.push_str(line)
+            body.push_str("\n")
+            if line == "\}" {
+                check(name, body, mut found)
+                functions += 1
+                name = String()
+                body = String()
+            }
+        }
+        for f in found {
+            println("{mode}: {f}")
+        }
+        println("{mode}: {if functions > 20 { "looked" } else { "no functions" }}, {found.len()} found")
+    }
+    // out: debug: looked, 0 found
+    // out: release: looked, 0 found
+}

@@ -224,6 +224,7 @@ Ownership is checked after everything else, so these errors appear once a progra
 - Using a variable whole while one of its fields is moved out.
 - Binding a `var` with a pattern from a part of a value, which a pattern can't take apart.
 - Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)).
+- Moving a value after an earlier argument of the same call that's a view of it, or of a part of it ([evaluation order](functions.md#evaluation-order)).
 
 Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound `Copy`.
 
@@ -238,7 +239,7 @@ Ownership costs nothing at run time:
 
 Every free gives the size of the block, which the compiler always knows: a list frees `cap` elements, a `String` `cap` bytes, and a table what its mask gives. So blocks have no header, and freeing a small one is a push onto a list. The allocator, in [runtime/calx_alloc.c](../../runtime/calx_alloc.c) (D95):
 
-- Cuts blocks of up to 32 KiB in 40 sizes: steps of 16 bytes up to 128, then four for each doubling. Each thread keeps a list of free blocks of each size, and takes and gives them with no lock. A thread that frees more than it takes passes its blocks on in batches of about 64 KiB, and a thread that runs out takes one batch, so the blocks one thread frees go back to all the threads that allocate, not to the first that runs out.
+- Cuts blocks of up to 32 KiB in 41 sizes: steps of 16 bytes up to 128 and one of 24, then four for each doubling. Each thread keeps a list of free blocks of each size, and takes and gives them with no lock. A thread that frees more than it takes passes its blocks on in batches of about 64 KiB, and a thread that runs out takes one batch, so the blocks one thread frees go back to all the threads that allocate, not to the first that runs out.
 - Gets bigger blocks from the system, and keeps one that's freed, up to 256 MiB in all, for the next block of its size or a little smaller: a new block takes a kept one up to three sizes bigger, at most three-quarters bigger, since memory the program holds already costs nothing more, where a new block adds to it. A table or list that grows and is freed every tick reuses the same memory, without the page faults that getting it from the system again would cost.
 - Gives back the pages of a kept block that nothing takes for 100 ms, keeping its addresses, and takes them again when the block is next taken. A block freed in one tick and taken in the next keeps its pages, and one an earlier part of the program left, at a size nothing asks for now, stops counting as memory the program holds. With both, the hash map benchmark's most memory held fell from 281 MB to about 240 on Windows, in the same time (CLX-318).
 - Grows a big block into a kept one up to 16 times its size, whose pages are there already, and keeps the one it grew out of. With none kept, the block grows where it is, without a copy: on Linux by moving its pages, unless part of it has other flags, such as 2 MiB pages, and on Windows into the room it reserved when it last moved. So a string built and dropped over and over goes round the same few blocks, and holds about what it needs, where keeping each block it grew out of held twice that (CLX-264).

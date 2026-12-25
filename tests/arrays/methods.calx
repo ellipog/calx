@@ -12,6 +12,11 @@ fn made() -> [i32; 3] {
     return [9, 8, 7]
 }
 
+fn one_more(n: i32) -> i32 {
+    println("one more than {n}")
+    return n + 1
+}
+
 fn big(xs: [i32; 3]) -> usize {
     return xs.count(|x| x > 7)
 }
@@ -58,4 +63,18 @@ fn main() {
     // out: made
     // out: made
     // out: 3 2 [10, 9, 8]
+
+    // The methods that read an array through its address, on one that has none of its own in C: with a call among its
+    // elements, repeated, given by a call or chosen (its elements are worked out in order, and once).
+    println("{[4, one_more(4)].to_list()} {[one_more(1), 7].sum()} {[one_more(8), 3].min()} {[one_more(8), 3].max()}")
+    // out: one more than 4
+    // out: one more than 1
+    // out: one more than 8
+    // out: one more than 8
+    // out: [4, 5] 9 some(3) some(9)
+    let n = words.len()
+    println("{[n; 4].to_list()} {made().to_list()} {(if n > 2 { made() } else { [1, 2, 3] }).sum()}")
+    // out: made
+    // out: made
+    // out: [3, 3, 3, 3] [9, 8, 7] 24
 }

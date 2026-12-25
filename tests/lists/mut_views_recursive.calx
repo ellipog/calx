@@ -1,0 +1,99 @@
+// A loop that gives a view to its own function works on the caller's value, not on a copy, while
+// other loops still copy it. Either way, what each level changes is there for the others: before,
+// inside and after the loop, in a loop before one that recurses, by `return` out of the loop, in a
+// loop that gives a value, and through a method.
+
+struct Node {
+    name: i32
+    kids: List<Node>
+}
+
+struct Walk {
+    seen: List<i32>
+    depth: usize
+    deepest: usize
+}
+
+impl Walk {
+    fn visit(mut self, node: Node) {
+        self.depth += 1
+        self.deepest = self.deepest.max(self.depth)
+        self.seen.push(node.name)
+        for kid in node.kids {
+            self.visit(kid)
+            self.seen.push(-node.name)
+        }
+        self.depth -= 1
+    }
+
+    // Gives up at `name`, from inside the loop.
+    fn find(mut self, node: Node, name: i32) -> bool {
+        self.seen.push(node.name)
+        if node.name == name {
+            return true
+        }
+        for kid in node.kids {
+            self.depth += 1
+            if self.find(kid, name) {
+                self.seen.push(100 + node.name)
+                return true
+            }
+            self.depth -= 1
+        }
+        return false
+    }
+}
+
+// A loop with no call, then one with.
+fn fill(out: mut List<i32>, n: i32) {
+    for i in 0..n {
+        out.push(i)
+    }
+    out.push(-n)
+    for i in 1..n {
+        fill(mut out, n - i - 1)
+    }
+    out.push(-10 * n)
+}
+
+// The loop gives a value.
+fn countdown(out: mut List<i32>, n: i32) -> i32 {
+    var i = n
+    let at = loop {
+        if i == 0 {
+            break i32.wrap(out.len())
+        }
+        i -= 1
+        out.push(i)
+        let inner = countdown(mut out, i)
+        out.push(inner)
+    }
+    out.push(at)
+    return at
+}
+
+fn main() {
+    let tree = Node {
+        name: 1,
+        kids: [
+            Node { name: 2, kids: [Node { name: 3, kids: [] }, Node { name: 4, kids: [] }] },
+            Node { name: 5, kids: [Node { name: 6, kids: [] }] },
+        ],
+    }
+
+    var walk = Walk { seen: [], depth: 0, deepest: 0 }
+    walk.visit(tree)
+    println("{walk.seen} {walk.depth} {walk.deepest}") // out: [1, 2, 3, -2, 4, -2, -1, 5, 6, -5, -1] 0 3
+
+    walk.seen.clear()
+    let found = walk.find(tree, 4)
+    println("{found} {walk.seen} {walk.depth}") // out: true [1, 2, 3, 4, 102, 101] 2
+
+    var out: List<i32> = []
+    fill(mut out, 3)
+    println("{out}") // out: [0, 1, 2, -3, 0, -1, -10, 0, 0, -30]
+
+    out.clear()
+    let last = countdown(mut out, 2)
+    println("{last} {out}") // out: 9 [1, 0, 2, 2, 4, 4, 0, 7, 7, 9]
+}

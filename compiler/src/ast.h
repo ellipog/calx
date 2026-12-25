@@ -146,6 +146,7 @@ struct Local {
     // Filled in by the ownership pass (D76).
     bool owns = false;           // it owns its value, so it's dropped when its scope ends
     bool clear_on_move = false;  // it might be moved where it's dropped, so a move zeroes it
+    bool addressed = false;      // unsafe code has a pointer to it that it can be changed through
     // A `let` of a `split` that stops after its first few parts (CLX-309), at most 16: that split,
     // which puts the list's elements in a buffer on the stack declared with it, so dropping it
     // drops only the parts, and nothing where they're views (CLX-314).
@@ -264,6 +265,47 @@ enum class PrimMethod : std::uint8_t {
 // What `Expr::literal` is for any other expression.
 inline const Token no_token;
 
+// What few expressions have: most are names, literals, calls and fields, which need none of it.
+struct ExprParts {
+    std::uint32_t tuple_index = 0;  // field: the element, as written
+    std::uint32_t loop_id = 0;   // loop, match: its labels in C, filled in by the checker
+    // split: when a `let` keeps the list and its only uses are indexes by literals to look at a
+    // part, how many parts those reach, where the split stops; 0 for all of them (CLX-309).
+    std::uint32_t split_first = 0;
+    Slice<Expr*> interpolations;  // string_lit: the parsed `{expr}` parts, in order
+    Slice<TypeExpr*> type_args;  // name, struct_lit: generic arguments, `f<i32>(x)`, `Pair<i32, str> { ... }`
+    Expr* trailing = nullptr;  // call: a trailing closure
+    Path type_path;          // struct_lit
+    Slice<FieldInit> fields; // struct_lit
+    Slice<Expr*> elems;      // array_lit, tuple; struct_lit: the field values in declaration order
+    Expr* repeat = nullptr;  // array_lit `[x; n]`: the count
+    Pattern* let_pattern = nullptr;  // if_: `if let p = e`
+    Expr* else_ = nullptr;       // if_: a block expression or another if_
+    Expr* scrutinee = nullptr;   // match
+    Slice<MatchArm> arms;        // match
+    Slice<Param> params;         // closure
+    Expr* body = nullptr;        // closure
+    // Filled in by the checker.
+    // A value that becomes a `dyn I` where it's used: the `dyn` type, and for each of the methods
+    // in its table, the function its own type has (CLX-72). It keeps its own type, as `type`.
+    Type* to_dyn = nullptr;
+    Slice<Item*> dyn_fns;
+    // call: written `Iface.method(x, ...)` and rewritten as `x.method(...)` that looks only in
+    // that interface. A copy for an instance keeps the rewrite.
+    Item* only_interface = nullptr;
+    // Filled in by the ownership pass (D76), as `split_first` is.
+    // A `var` String that may hold a view (CLX-310). On a part of text given to it, the var itself:
+    // the part is a view where the var holds one, and a copy where it owns its bytes. On the var's
+    // name where it moves: a view becomes a string of its own. `view_parts` on `x.copy()` given
+    // to it makes the copy a view of `x`.
+    const Local* part_of_var = nullptr;
+    Local* hidden = nullptr;     // match, if let: the new value matched, held for the arms
+    Slice<Local*> let_drops;     // if let: what the first branch drops when it ends
+    Slice<Local*> exit_drops;    // try_: what's dropped when it passes the error up
+};
+
+inline const ExprParts no_parts;
+
 struct Expr {
     // The largest programs have millions of these, so the small fields are together: a pointer after
     // each flag would leave seven bytes unused.
@@ -314,6 +356,7 @@ struct Expr {
     bool temp = false;           // a new value that isn't `Copy`, only looked at: it's kept in a
                                  // temporary that's dropped at the end of the statement
     bool part_move = false;      // field: moved out of a new value, whose other parts are dropped
+    bool changes = false;        // a place: this use can change what's in it (CLX-572)
     // A part of text, or `split`, `lines`, `split_whitespace` or `split_once`, whose parts a `let`
     // or `if let` keeps: they're views of the text, not copies, since nothing moves them and the
     // text stays as it is while they're in scope (CLX-293).
@@ -324,36 +367,19 @@ struct Expr {
 
     Span span;
     Name member;        // field, optional_field: the field name (empty for a tuple index)
-    std::uint32_t tuple_index = 0;
     // Filled in by the checker.
     std::uint32_t field_index = 0;  // field: the field, or the tuple element; a variant: its index
-    std::uint32_t loop_id = 0;   // loop, match: its labels in C
-    // Filled in by the ownership pass (D76).
-    // split: when a `let` keeps the list and its only uses are indexes by literals to look at a
-    // part, how many parts those reach, where the split stops; 0 for all of them (CLX-309).
-    std::uint32_t split_first = 0;
 
+    // `no_parts` until `add` gives the expression its own.
+    const ExprParts* parts = &no_parts;
     const Token* literal = &no_token;  // int, float, char and string literals keep their token
-    Slice<Expr*> interpolations;  // string_lit: the parsed `{expr}` parts, in order
     Path path;          // name
-    Slice<TypeExpr*> type_args;  // name, struct_lit: generic arguments, `f<i32>(x)`, `Pair<i32, str> { ... }`
     Expr* lhs = nullptr;  // binary, range, index (the base), field (the base), unwrap, try_, unary
     Expr* rhs = nullptr;  // binary, range (null for an open end), index (the index)
     Expr* callee = nullptr;  // call
     Slice<Arg> args;         // call
-    Expr* trailing = nullptr;  // call: a trailing closure
-    Path type_path;          // struct_lit
-    Slice<FieldInit> fields; // struct_lit
-    Slice<Expr*> elems;      // array_lit, tuple; struct_lit: the field values in declaration order
-    Expr* repeat = nullptr;  // array_lit `[x; n]`: the count
     Block* block = nullptr;      // block, loop, unsafe_block; if_: the then-branch
     Expr* cond = nullptr;        // if_: the condition, or the optional for `if let`
-    Pattern* let_pattern = nullptr;  // if_: `if let p = e`
-    Expr* else_ = nullptr;       // if_: a block expression or another if_
-    Expr* scrutinee = nullptr;   // match
-    Slice<MatchArm> arms;        // match
-    Slice<Param> params;         // closure
-    Expr* body = nullptr;        // closure
     // Filled in by the checker.
     Type* type = nullptr;
     Local* local = nullptr;      // a name that's a local
@@ -361,22 +387,22 @@ struct Expr {
     Type* named_type = nullptr;  // a name or path that's a type, such as `i32` or `Point`
     Slice<Expr*> ordered_args;   // call: the arguments in parameter order, after names are matched
     std::uint64_t const_bits = 0;
-    // A value that becomes a `dyn I` where it's used: the `dyn` type, and for each of the methods
-    // in its table, the function its own type has (CLX-72). It keeps its own type, as `type`.
-    Type* to_dyn = nullptr;
-    Slice<Item*> dyn_fns;
-    // call: written `Iface.method(x, ...)` and rewritten as `x.method(...)` that looks only in
-    // that interface. A copy for an instance keeps the rewrite.
-    Item* only_interface = nullptr;
-    // Filled in by the ownership pass (D76).
-    // A `var` String that may hold a view (CLX-310). On a part of text given to it, the var itself:
-    // the part is a view where the var holds one, and a copy where it owns its bytes. On the var's
-    // name where it moves: a view becomes a string of its own. `view_parts` on `x.copy()` given
-    // to it makes the copy a view of `x`.
-    const Local* part_of_var = nullptr;
-    Local* hidden = nullptr;     // match, if let: the new value matched, held for the arms
-    Slice<Local*> let_drops;     // if let: what the first branch drops when it ends
-    Slice<Local*> exit_drops;    // try_: what's dropped when it passes the error up
+
+    Expr() = default;
+    // A copy has parts of its own, so that changing one leaves the other as it is.
+    Expr(const Expr& e, Arena& arena) : Expr(e) {
+        if (parts != &no_parts) parts = arena.make<ExprParts>(*parts);
+    }
+    Expr& operator=(const Expr&) = delete;
+
+    // The parts, to change.
+    ExprParts& add(Arena& arena) {
+        if (parts == &no_parts) parts = arena.make<ExprParts>();
+        return const_cast<ExprParts&>(*parts);
+    }
+
+private:
+    Expr(const Expr&) = default;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -709,15 +735,15 @@ struct Module {
 // Calls `fe` on each expression directly inside `e`, and `fb` on each block.
 template <class FE, class FB>
 void each_child(Expr* e, FE&& fe, FB&& fb) {
-    for (Expr* x : {e->lhs, e->rhs, e->callee, e->repeat, e->cond, e->else_, e->scrutinee, e->body, e->trailing}) {
+    for (Expr* x : {e->lhs, e->rhs, e->callee, e->parts->repeat, e->cond, e->parts->else_, e->parts->scrutinee, e->parts->body, e->parts->trailing}) {
         if (x) fe(x);
     }
     for (Arg& a : e->args) fe(a.value);
-    for (Expr* x : e->elems) if (x) fe(x);
-    for (FieldInit& f : e->fields) if (f.value) fe(f.value);
-    for (Expr* x : e->interpolations) fe(x);
+    for (Expr* x : e->parts->elems) if (x) fe(x);
+    for (FieldInit& f : e->parts->fields) if (f.value) fe(f.value);
+    for (Expr* x : e->parts->interpolations) fe(x);
     if (e->block) fb(e->block);
-    for (MatchArm& a : e->arms) {
+    for (MatchArm& a : e->parts->arms) {
         if (a.guard) fe(a.guard);
         if (a.body) fe(a.body);
     }

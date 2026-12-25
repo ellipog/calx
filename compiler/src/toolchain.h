@@ -121,9 +121,11 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
 // error written to the files `output` and `errors`. With `any_repository`, it's git, asked about the
-// repository of the folder it's told, not the one this process was started for, as from a hook.
+// repository of the folder it's told, not the one this process was started for, as from a hook. With
+// `seconds`, one that runs longer is stopped, and the status is `kOutOfTime`.
+constexpr int kOutOfTime = -2;
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
-                   const std::string& errors, bool any_repository = false);
+                   const std::string& errors, bool any_repository = false, int seconds = 0);
 
 // Runs several programs at once, at most one for each logical processor on the machine at a time,
 // counting those every other calx runs this way, and waits for all of them. Returns the first

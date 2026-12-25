@@ -1,13 +1,14 @@
-// The Calx extension. Highlighting comes from the grammars in syntaxes/. This file shows the
-// compiler's errors as you type, by running `calx check --json --stdin` on the open file, formats
-// files with `calx fmt --stdin`, and runs files through `calx run`. The language server (P9.2)
-// will take this over.
+// The Calx extension. Highlighting comes from the grammars in syntaxes/, and what the compiler
+// knows about a file from its language server, `calx lsp` (server.js). This file starts that, and
+// runs files through `calx run`. For a compiler from before the server it shows errors as you type
+// with `calx check --json --stdin`, as it formats every file with `calx fmt --stdin`.
 'use strict';
 
 const vscode = require('vscode');
 const childProcess = require('child_process');
 const os = require('os');
 const path = require('path');
+const { Server } = require('./server');
 const { parseDiagnostics, samePath, diagnosticsFor, findCompiler } = require('./compiler');
 
 // `calx check` takes milliseconds, so a short pause after typing is enough to skip keystrokes.
@@ -15,6 +16,7 @@ const CHECK_DELAY_MS = 150;
 const CHECK_TIMEOUT_MS = 10000;
 const FORMAT_TIMEOUT_MS = 10000;
 
+let server;
 let collection;
 const timers = new Map();   // document URI to its pending check
 const running = new Map();  // document URI to the compiler checking it
@@ -22,25 +24,44 @@ let warned = null;          // the compiler we last said couldn't run, so it's s
 
 function activate(context) {
     collection = vscode.languages.createDiagnosticCollection('calx');
+    server = new Server({ compilerFor, setting, onMissing: (doc) => schedule(doc, 0) });
     context.subscriptions.push(
         collection,
-        vscode.workspace.onDidOpenTextDocument((doc) => schedule(doc, 0)),
+        server,
+        ...server.register(),
+        vscode.workspace.onDidOpenTextDocument((doc) => server.open(doc)),
         vscode.workspace.onDidChangeTextDocument((e) => {
-            if (setting(e.document, 'checkOnType')) schedule(e.document, CHECK_DELAY_MS);
+            if (e.document.languageId !== 'calx') return;
+            if (server.has(e.document)) server.change(e);
+            else if (setting(e.document, 'checkOnType')) schedule(e.document, CHECK_DELAY_MS);
         }),
-        vscode.workspace.onDidSaveTextDocument((doc) => schedule(doc, 0)),
-        vscode.workspace.onDidCloseTextDocument(forget),
+        vscode.workspace.onDidSaveTextDocument((doc) => {
+            if (doc.languageId !== 'calx') return;
+            if (server.has(doc)) server.save(doc);
+            else schedule(doc, 0);
+        }),
+        vscode.workspace.onDidCloseTextDocument((doc) => {
+            server.close(doc);
+            forget(doc);
+        }),
         vscode.workspace.onDidChangeConfiguration((e) => {
             if (!e.affectsConfiguration('calx')) return;
-            warned = null;
-            for (const doc of vscode.workspace.textDocuments) schedule(doc, 0);
+            restart();
         }),
+        vscode.commands.registerCommand('calx.restartServer', restart),
         vscode.commands.registerCommand('calx.runFile', runFile),
         vscode.languages.registerDocumentFormattingEditProvider('calx', { provideDocumentFormattingEdits: format }),
         vscode.tasks.registerTaskProvider('calx', { provideTasks: () => [], resolveTask }),
         { dispose: stopAll },
     );
-    for (const doc of vscode.workspace.textDocuments) schedule(doc, 0);
+    for (const doc of vscode.workspace.textDocuments) server.open(doc);
+}
+
+function restart() {
+    warned = null;
+    stopAll();
+    collection.clear();
+    server.restart();
 }
 
 function deactivate() {

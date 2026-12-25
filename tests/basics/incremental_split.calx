@@ -1,0 +1,90 @@
+// A module with much code is split into several C files. In a release build each function goes beside
+// the ones it calls, and is `static` if only its own file calls it. So an edit to a function makes its
+// file again and no other, wherever its calls would put it now, and one that calls a `static` function
+// in another file takes a full build. A debug build splits by name, with none of them `static`.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+const PARTS: i32 = 40
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+// `part_0` to `part_39`, each with much code and a helper of its own, and `all`, which adds them up.
+fn big() -> String {
+    var text = String()
+    var calls = String("0")
+    var steps = String()
+    for i in 0..75 {
+        steps.push_str("    s = (s * 3 + {i}) % 1000\n")
+    }
+    for i in 0..PARTS {
+        text.push_str("fn helper_{i}(x: i32) -> i32 \{\n    return x + {i}\n\}\n\n")
+        text.push_str("fn part_{i}(n: i32) -> i32 \{\n    var s = n\n{steps}    return helper_{i}(s * 0)\n\}\n\n")
+        calls.push_str(" + part_{i}(n)")
+    }
+    text.push_str("pub fn all(n: i32) -> i32 \{\n    return {calls}\n\}\n")
+    return text
+}
+
+fn run(src: String, mode: String) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    let cmd = Command.new(exe).args(if mode == "release" { ["run", "--release", "main.calx", "--timings"] } else { ["run", "main.calx", "--timings"] }).dir(src.copy())
+    let o = cmd.env("CALX_CACHE", "{src}{separator()}cache").env("CALX_TIMINGS_DETAIL", "1").output()!
+    if not o.status.success() {
+        eprintln(o.error_text())
+        return String("failed")
+    }
+    let how = if o.error_text().contains("[incr] plan:") and not o.error_text().contains("[incr] fallback:") { "incremental" } else { "full" }
+    return "{how} {o.text().trim_end()}"
+}
+
+fn project(mode: String, versions: List<String>) {
+    let s = separator()
+    let src = temp_dir()!
+    make_dir_all("{src}{s}cache")!
+    write_text("{src}{s}main.calx", "import big.\{all\}\n\nfn main() \{\n    println(\"\{all(1)\}\")\n\}\n")!
+    age("{src}{s}main.calx", 60)
+    var minutes: i64 = 60
+    for text in versions {
+        write_text("{src}{s}big.calx", text)!
+        age("{src}{s}big.calx", minutes)
+        age(src.copy(), minutes)
+        println("{mode}: {run(src.copy(), mode)}")
+        minutes -= 1
+    }
+    remove_dir_all(src)!
+}
+
+fn main() {
+    let first = big()
+    // A change that calls nothing new.
+    let second = first.replace("return x + 0\n", "return x + 100\n")
+    // `part_0` calls the last one's helper, which is in another file.
+    let third = second.replace("return helper_0(s * 0)", "return helper_0(s * 0) + helper_39(1000)")
+    // Changes after that, to the caller, and to what it calls.
+    let fourth = third.replace("helper_39(1000)", "helper_39(2000)")
+    let fifth = fourth.replace("return x + 39\n", "return x + 40\n")
+    // `part_39` calls no helper, and `part_1` calls `part_38` too.
+    let sixth = fifth.replace("return helper_39(s * 0)", "return 0").replace("return helper_1(s * 0)", "return helper_1(s * 0) + part_38(n)")
+    let versions: List<String> = [first, second, third, fourth, fifth, sixth]
+    project("release", versions)
+    // out: release: full 780
+    // out: release: incremental 880
+    // out: release: full 1919
+    // out: release: incremental 2919
+    // out: release: incremental 2921
+    // out: release: incremental 2919
+    project("debug", versions)
+    // out: debug: full 780
+    // out: debug: incremental 880
+    // out: debug: incremental 1919
+    // out: debug: incremental 2919
+    // out: debug: incremental 2921
+    // out: debug: incremental 2919
+}

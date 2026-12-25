@@ -1,0 +1,210 @@
+// The left side of an expression holds a value while the right side leaves the function with a `try`:
+// what's held is dropped, once. A debug build says when a block is never freed, or freed twice. The
+// compiler has to write the C for the left side before the right one's, or the way out doesn't know
+// what's held, and C++ leaves that order to the compiler that built this one: Windows' takes the right
+// side first (CLX-905).
+
+const AT: usize = 1
+
+@handle
+struct Token {
+    n: i32
+}
+
+impl Token {
+    fn drop(mut self) {
+        println("drop {self.n}")
+    }
+}
+
+fn token(n: i32) -> Token {
+    return Token { n: n }
+}
+
+fn id(t: Token) -> i32 {
+    return t.n
+}
+
+fn word(n: i32) -> String {
+    return "word {n}"
+}
+
+fn size(s: String) -> usize {
+    return s.len()
+}
+
+fn size_i32(s: String) -> i32 {
+    return i32.wrap(s.len())
+}
+
+fn sized(s: String) -> i32? {
+    return if s.len() > 100 { some(1) } else { none }
+}
+
+fn number(n: i32, fine: bool) -> i32 ! String {
+    if not fine {
+        fail "no {n}"
+    }
+    return n
+}
+
+fn index(n: usize, fine: bool) -> usize ! String {
+    if not fine {
+        fail "no {n}"
+    }
+    return n
+}
+
+fn both(fine: bool) -> bool ! String {
+    return word(1) != "x" and try number(2, fine) == 2
+}
+
+fn either(fine: bool) -> bool ! String {
+    if word(1) == "x" or try number(3, fine) != 3 {
+        return false
+    }
+    return true
+}
+
+fn three_in_a_row(fine: bool) -> bool ! String {
+    return word(1) != "x" and (word(2) == "x" or word(3) != "x") and try number(4, fine) == 4
+}
+
+fn or_else(fine: bool) -> i32 ! String {
+    return sized(word(1)) ?? try number(5, fine)
+}
+
+fn put_in_list(fine: bool) -> List<i32> ! String {
+    var xs: List<i32> = [1, 2, 3, 4, 5, 6, 7]
+    xs[size(word(1))] = try number(60, fine)
+    xs[size(word(1)) - AT] += try number(6, fine)
+    return xs
+}
+
+fn put_text_in_list(fine: bool) -> List<String> ! String {
+    var xs: List<String> = [word(1), word(2), word(3)]
+    xs[size(word(1)) - 5] = "{try number(7, fine)}"
+    return xs
+}
+
+fn from_a_map(fine: bool) -> i32 ! String {
+    var inner = Map<i32, i32>()
+    inner.insert(8, 80)
+    var m = Map<i32, Map<i32, i32>>()
+    m.insert(6, inner)
+    return m[size_i32(word(1))][try number(8, fine)]
+}
+
+fn from_a_list(fine: bool) -> i32 ! String {
+    let xs: List<List<i32>> = [[1], [2], [3], [4], [5], [6], [7, 70]]
+    return xs[size(word(1))][try index(1, fine)]
+}
+
+fn found_in(fine: bool) -> bool ! String {
+    var inner = Set<i32>()
+    inner.insert(9)
+    var m = Map<i32, Set<i32>>()
+    m.insert(6, inner)
+    return m[size_i32(word(1))].contains(try number(9, fine))
+}
+
+fn repeated(fine: bool) -> List<i32> ! String {
+    return [size_i32(word(1)); try index(2, fine)]
+}
+
+fn inserted(fine: bool) -> List<i32> ! String {
+    var xs: List<i32> = [1, 2, 3, 4, 5, 6, 7]
+    xs.insert(size(word(1)), try number(10, fine))
+    return xs
+}
+
+fn swapped(fine: bool) -> List<i32> ! String {
+    var xs: List<i32> = [1, 2, 3, 4, 5, 6, 7]
+    xs.swap(size(word(1)), try index(0, fine))
+    return xs
+}
+
+fn replaced(fine: bool) -> String ! String {
+    return word(1).replace(word(1), "is {try number(11, fine)}")
+}
+
+fn padded(fine: bool) -> String ! String {
+    return "x".pad_start(size(word(1)), if try number(12, fine) == 12 { '-' } else { '+' })
+}
+
+fn vectors(fine: bool) -> i32x8 ! String {
+    return i32x8.splat(size_i32(word(1))).max(i32x8.splat(try number(13, fine)))
+}
+
+// What two sides hold is dropped from the last to the first.
+fn tokens(fine: bool) -> bool ! String {
+    return id(token(1)) == 1 and id(token(2)) == 2 and try number(14, fine) == 14
+}
+
+fn told(way: i32, fine: bool) -> String ! String {
+    return match way {
+        0 => "{try both(fine)}"
+        1 => "{try either(fine)}"
+        2 => "{try three_in_a_row(fine)}"
+        3 => "{try or_else(fine)}"
+        4 => "{try put_in_list(fine)}"
+        5 => "{try put_text_in_list(fine)}"
+        6 => "{try from_a_map(fine)}"
+        7 => "{try from_a_list(fine)}"
+        8 => "{try found_in(fine)}"
+        9 => "{try repeated(fine)}"
+        10 => "{try inserted(fine)}"
+        11 => "{try swapped(fine)}"
+        12 => try replaced(fine)
+        13 => try padded(fine)
+        14 => "{try vectors(fine)}"
+        _ => "{try tokens(fine)}"
+    }
+}
+
+fn main() {
+    for fine in [true, false] {
+        for way in 0..16 {
+            match told(way, fine) {
+                ok(s) => println(s),
+                err(e) => println("err {e}"),
+            }
+        }
+    }
+    // out: true
+    // out: true
+    // out: true
+    // out: 5
+    // out: [1, 2, 3, 4, 5, 12, 60]
+    // out: [word 1, 7, word 3]
+    // out: 80
+    // out: 70
+    // out: true
+    // out: [6, 6]
+    // out: [1, 2, 3, 4, 5, 6, 10, 7]
+    // out: [7, 2, 3, 4, 5, 6, 1]
+    // out: is 11
+    // out: -----x
+    // out: [13, 13, 13, 13, 13, 13, 13, 13]
+    // out: drop 2
+    // out: drop 1
+    // out: true
+    // out: err no 2
+    // out: err no 3
+    // out: err no 4
+    // out: err no 5
+    // out: err no 60
+    // out: err no 7
+    // out: err no 8
+    // out: err no 1
+    // out: err no 9
+    // out: err no 2
+    // out: err no 10
+    // out: err no 0
+    // out: err no 11
+    // out: err no 12
+    // out: err no 13
+    // out: drop 2
+    // out: drop 1
+    // out: err no 14
+}

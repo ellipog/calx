@@ -1,0 +1,35 @@
+// A program that has written more than the output buffer holds and then waits for input has written
+// all of it, so whoever asks gets an answer to its end before asking for the next. The child is this
+// program again, given an argument.
+
+import std.env.{args}
+import std.io.{Lines}
+import std.process.{Command, Stdio, current_exe}
+
+fn main() {
+    if args().len() > 0 {
+        var lines = Lines {}
+        while let line = lines.next() {
+            // One text, since an interpolation in `print` is written in its parts, the last one small.
+            let answer = "{line.repeat(100_000)}\n"
+            print(answer)
+        }
+        return
+    }
+    var c = Command.new(current_exe()).arg("child").stdin(Stdio.Pipe).stdout(Stdio.Pipe).spawn()!
+    for word in ["a", "bc", "def"] {
+        c.write_text("{word}\n")!
+        let answer = c.read_line(5000) else {
+            println("{word}: no whole answer")
+            c.kill()
+            return
+        }
+        println("{word}: {answer.len()}")
+    }
+    c.close_input()
+    println("{c.wait().status.success()}")
+    // out: a: 100000
+    // out: bc: 200000
+    // out: def: 300000
+    // out: true
+}

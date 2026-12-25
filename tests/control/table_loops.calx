@@ -1,0 +1,143 @@
+// Loops that go round a small table: in a release build each turn's `i % 8` is known, and what
+// they work out stays the same, whatever the length, with `break`, `continue` or a panic part way.
+
+fn sums(data: List<u8>) -> [u32; 8] {
+    var table: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for (i, b) in data.enumerate() {
+        let at = i % 8
+        var x = table[at]
+        x = (x << 5) + x + u32(b)
+        table[at] = (x + (x << 10)) ^ (x >> 6)
+    }
+    return table
+}
+
+// The same, a turn at a time in a loop that isn't in blocks.
+fn sums_slowly(data: List<u8>) -> [u32; 8] {
+    var table: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    var i = 0usize
+    while i < data.len() {
+        var x = table[i % 8]
+        x = (x << 5) + x + u32(data[i])
+        table[i % 8] = (x + (x << 10)) ^ (x >> 6)
+        i += 1
+    }
+    return table
+}
+
+fn from(start: i32, end: i32) -> i32 {
+    var table: [i32; 4] = [0; 4]
+    for i in 3..end {
+        table[usize.wrap(i & 3)] += i * start
+    }
+    for i in -5..end {
+        // Below zero the remainder is too.
+        table[usize.wrap((i % 4).abs())] += i % 4
+    }
+    return table[0] + table[1] * 3 + table[2] * 5 + table[3] * 7
+}
+
+// Ranges from a whole number of blocks, and to an end below their start.
+fn ranges(end: i32, last: u8) -> i64 {
+    var table: [i64; 8] = [0; 8]
+    for i in 0..end {
+        table[usize.wrap(i % 8)] = table[usize.wrap(i % 8)] * 3 + i64(i)
+    }
+    for i in 16..end {
+        table[usize.wrap(i & 7)] -= i64(i * i)
+    }
+    for i in 0u8..last {
+        table[usize(i % 4)] += i64(i)
+    }
+    var total: i64 = 0
+    for x in table {
+        total = total * 5 + x
+    }
+    return total
+}
+
+fn ranges_slowly(end: i32, last: u8) -> i64 {
+    var table: [i64; 8] = [0; 8]
+    var i = 0
+    while i < end {
+        table[usize.wrap(i % 8)] = table[usize.wrap(i % 8)] * 3 + i64(i)
+        i += 1
+    }
+    i = 16
+    while i < end {
+        table[usize.wrap(i % 8)] -= i64(i * i)
+        i += 1
+    }
+    i = 0
+    while i < i32(last) {
+        table[usize.wrap(i % 4)] += i64(i)
+        i += 1
+    }
+    var total: i64 = 0
+    for x in table {
+        total = total * 5 + x
+    }
+    return total
+}
+
+fn each_other(data: List<i32>) -> i32 {
+    var table: [i32; 2] = [0, 0]
+    for (i, x) in data.enumerate() {
+        table[i % 2] = table[1 - i % 2] * 3 + x
+    }
+    return table[0] - table[1]
+}
+
+fn until(data: List<i32>, stop: i32) -> i32 {
+    var table: [i32; 4] = [0; 4]
+    for (i, x) in data.enumerate() {
+        if x == stop {
+            break
+        }
+        if x % 3 == 0 {
+            continue
+        }
+        table[i % 4] += x
+    }
+    return table[0] + table[1] * 10 + table[2] * 100 + table[3] * 1000
+}
+
+fn past_end(data: List<i32>) -> i32 {
+    var table: [i32; 6] = [0; 6]
+    var turns = 0
+    for (i, x) in data.enumerate() {
+        table[i % 8] += x                // panic: index 6 is out of bounds for length 6
+        turns += 1
+    }
+    return table[0] + turns
+}
+
+fn main() {
+    var data: List<u8> = []
+    var same = 0
+    for i in 0..70u32 {
+        if sums(data) == sums_slowly(data) {
+            same += 1
+        }
+        data.push(u8.wrap(i * 37 + 11))
+    }
+    println("{same} of 70")              // out: 70 of 70
+    same = 0
+    for end in -9..60 {
+        for last in [0u8, 3, 4, 31, 252, 255] {
+            if ranges(end, last) == ranges_slowly(end, last) {
+                same += 1
+            }
+        }
+    }
+    println("{same} of 414")             // out: 414 of 414
+    println("{from(2, 3)} {from(2, 4)} {from(3, 21)} {from(1, -9)}")    // out: -24 39 2584 0
+
+    var numbers: List<i32> = []
+    for i in 1..=19 {
+        numbers.push(i)
+    }
+    println("{each_other(numbers)} {until(numbers, 14)} {until(numbers, 99)}")    // out: 581130733 13939 31996
+    println("{past_end(numbers[0..6])}")  // out: 7
+    println("{past_end(numbers)}")
+}

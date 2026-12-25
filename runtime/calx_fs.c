@@ -159,14 +159,19 @@ static wchar_t* wide(const cx_u8* p, size_t n) {
  * form if it's 248 units or more, since Windows' file functions refuse such paths otherwise, and
  * CreateDirectoryW's limit is 248. That form turns off the rest of Windows' path handling, so the
  * path is made absolute by GetFullPathNameW first, with `.` and `..` taken out and each `/` a `\`;
- * a share's `\\server\share` becomes `\\?\UNC\server\share` (CLX-209). */
+ * a share's `\\server\share` becomes `\\?\UNC\server\share` (CLX-209). A path that isn't absolute counts
+ * from the current folder, so how long it is, is known only then. */
 static wchar_t* wide_long(const cx_u8* p, size_t n) {
     wchar_t* w = wide(p, n);
     if (!w) return NULL;
     size_t units = wcslen(w);
-    if (units < 248 || (w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\')) return w;
+    if (w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\') return w;
+    int drive = units > 2 && w[1] == L':' && (w[2] == L'\\' || w[2] == L'/');
+    int share = units > 1 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/');
+    if (units < 248 && (drive || share)) return w;
+    /* With the NUL, which Windows counts here. */
     DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
-    if (need == 0) return w;
+    if (need == 0 || (units < 248 && need <= 248)) return w;
     wchar_t* full = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
     if (!full) fs_out_of_memory();
     DWORD got = GetFullPathNameW(w, need, full, NULL);
@@ -311,10 +316,10 @@ cx_i32 cx_fs_close(cx_i64 h) {
 }
 
 /* Opens the file to write, creating it if it's missing and keeping what it holds, writes `n` bytes
- * at its start and syncs them, then locks all of it without waiting: Java's FileChannel.open with
- * CREATE and WRITE, write, force(true) and tryLock, sharing the file as Java does. The range is
- * Java's, 0 to Long.MAX_VALUE. The handle, -1 for an error, or -2 if another handle holds a lock
- * on the file, which refuses the write too. */
+ * at its start and syncs them, if there are any, then locks all of it without waiting: Java's
+ * FileChannel.open with CREATE and WRITE, write, force(true) and tryLock, sharing the file as Java
+ * does. The range is Java's, 0 to Long.MAX_VALUE. The handle, -1 for an error, or -2 if another
+ * handle holds a lock on the file, which refuses the write too. */
 cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     wchar_t* w = wide_long(path, len);
     if (!w) return -1;
@@ -335,7 +340,7 @@ cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     OVERLAPPED at;
     memset(&at, 0, sizeof at);
     DWORD e = 0;
-    if (!cx_fs_write(handle, bytes, n) || !cx_fs_sync(handle)) {
+    if (n > 0 && (!cx_fs_write(handle, bytes, n) || !cx_fs_sync(handle))) {
         e = (DWORD)fs_err_code;
     } else if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFF, 0x7FFFFFFF, &at)) {
         e = GetLastError();
@@ -1109,11 +1114,11 @@ cx_i32 cx_fs_close(cx_i64 h) {
 }
 
 /* Opens the file to write, creating it if it's missing and keeping what it holds, writes `n` bytes
- * at its start and syncs them, then locks all of it without waiting, as Java's FileChannel.open
- * with CREATE and WRITE, write, force(true) and tryLock do. The lock is an open file description
- * lock, which conflicts with the fcntl locks Java takes, as they do with each other, and which,
- * unlike those, closing another descriptor of the file doesn't let go. The descriptor, -1 for an
- * error, or -2 if another holds a lock on the file. */
+ * at its start and syncs them, if there are any, then locks all of it without waiting, as Java's
+ * FileChannel.open with CREATE and WRITE, write, force(true) and tryLock do. The lock is an open
+ * file description lock, which conflicts with the fcntl locks Java takes, as they do with each
+ * other, and which, unlike those, closing another descriptor of the file doesn't let go. The
+ * descriptor, -1 for an error, or -2 if another holds a lock on the file. */
 cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     char* s = cpath(path, len);
     if (!s) return -1;
@@ -1124,7 +1129,7 @@ cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
         return -1;
     }
     free(s);
-    if (!cx_fs_write(fd, bytes, n) || !cx_fs_sync(fd)) {
+    if (n > 0 && (!cx_fs_write(fd, bytes, n) || !cx_fs_sync(fd))) {
         close(fd);
         return -1;
     }

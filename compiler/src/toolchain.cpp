@@ -1,4 +1,5 @@
 #include "toolchain.h"
+#include "jobs.h"
 #include "record.h"
 #include "target.h"
 #include "term.h"
@@ -54,18 +55,11 @@ std::string env(const char* name) {
     return v ? std::string(v) : std::string();
 }
 
-// The environment variable `name` when it's a number from 1 up, and otherwise 0.
-std::size_t jobs_in(const char* name) {
-    std::string v = env(name);
-    bool number = !v.empty() && v.size() <= 6 && v.find_first_not_of("0123456789") == std::string::npos;
-    return number ? std::stoul(v) : 0;
-}
-
 // How many ThinLTO jobs a release link runs: `CALX_LTO_JOBS`, or else `CALX_JOBS`, and otherwise
-// `all`, one for each logical processor (CLX-496).
+// `all`, one for each logical processor lld may use (CLX-496).
 std::string lto_jobs() {
     std::size_t n = jobs_in("CALX_LTO_JOBS");
-    if (n == 0) n = jobs_in("CALX_JOBS");
+    if (n == 0 && jobs_in("CALX_JOBS") > 0) n = job_count();
     return n > 0 ? std::to_string(n) : "all";
 }
 
@@ -928,13 +922,32 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
 }
 
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
-                   const std::string& errors, bool any_repository) {
+                   const std::string& errors, bool any_repository, int seconds) {
     Redirect r{&input, &output, &errors, any_repository};
     auto h = start(argv, r);
 #ifdef _WIN32
     if (!h) return -1;
+    if (seconds > 0 && WaitForSingleObject(h, static_cast<DWORD>(seconds) * 1000) == WAIT_TIMEOUT) {
+        TerminateProcess(h, 1);
+        finish(h);
+        return kOutOfTime;
+    }
 #else
     if (h < 0) return -1;
+    if (seconds > 0) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        for (;;) {
+            siginfo_t info{};
+            // Only looks, so that `finish` still has a status to read.
+            if (waitid(P_PID, static_cast<id_t>(h), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid != 0) break;
+            if (std::chrono::steady_clock::now() >= until) {
+                kill(h, SIGKILL);
+                finish(h);
+                return kOutOfTime;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
 #endif
     return finish(h);
 }
@@ -1019,6 +1032,8 @@ public:
     static constexpr int kUnlocked = -2;
 
     Slots() {
+        // The machine's processors, not only those this process may use, as every build has the
+        // same slots.
         unsigned n = std::max(1u, std::thread::hardware_concurrency());
 #ifdef _WIN32
         n = std::min<unsigned>(n, MAXIMUM_WAIT_OBJECTS);  // what WaitForMultipleObjects waits for
@@ -1158,8 +1173,9 @@ int run_parallel_dag(const std::vector<DagJob>& jobs) {
 #endif
     };
     Slots slots;
-    std::size_t most = slots.size();
-    if (std::size_t n = jobs_in("CALX_JOBS")) most = std::min<std::size_t>(most, n);
+    // `CALX_JOBS` runs fewer at once, for a machine whose memory or processors are wanted elsewhere,
+    // and so does an affinity.
+    std::size_t most = std::min<std::size_t>(slots.size(), job_count());
     std::vector<Running> running;
     // 0 = waiting, 1 = running, 2 = succeeded, 3 = failed/skipped
     std::vector<std::uint8_t> state(jobs.size(), 0);
@@ -2033,9 +2049,16 @@ Trimmed trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
     Trimmed r;
     for (const fs::directory_entry& e : fs::directory_iterator(dir, ec)) {
         std::string name = e.path().filename().string();
-        if (name.size() < 32 || !e.is_regular_file(ec)) continue;
-        std::string hash = name.substr(0, 32);
+        if (name.size() < 32) continue;
         fs::file_time_type t = e.last_write_time(ec);
+        // A folder with one C file is what a `CALX_PGO` build that was stopped left behind.
+        if (!ec && e.is_directory(ec) && t < fs::file_time_type::clock::now() - std::chrono::hours(1)) {
+            std::error_code gone;
+            fs::remove(e.path() / "calx.c", gone);
+            fs::remove(e.path(), gone);
+        }
+        if (!e.is_regular_file(ec)) continue;
+        std::string hash = name.substr(0, 32);
         std::uintmax_t size = e.file_size(ec);
         if (ec) size = 0;
         files.push_back({hash, e.path(), size});
@@ -2710,6 +2733,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string lto_env = env("CALX_LTO");
     bool full_lto = !wasm && mode == BuildMode::release && tc.lld && (lto_env == "2" || lto_env == "full") && !staticlib;
     bool lto = !wasm && mode == BuildMode::release && tc.lld && lto_env != "0" && !staticlib;
+    // `CALX_LTO=all` puts the files of over 2 MB in ThinLTO too, which below are compiled alone.
+    bool all_lto = lto && lto_env == "all";
     if (lto) flags.push_back(full_lto ? "-flto=full" : "-flto=thin");
     std::string pgo_env = env("CALX_PGO");
     bool pgo = !wasm && mode == BuildMode::release && !pgo_env.empty();
@@ -2717,6 +2742,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (pgo) {
         if (pgo_env == "generate") flags.push_back("-fprofile-generate");
         else flags.push_back("-fprofile-use=" + pgo_env);
+        // A static function's counts are kept under its file's name and its own. The C files have a
+        // name of their own in every build, so the build that uses a profile would find none of
+        // those functions in it. Here each file is `calx.c` in a folder of its own, and the folder
+        // doesn't count. Static functions of one name are copies of one helper, such as the sort of
+        // a `List<String>`, and their counts add up.
+        flags.push_back("-mllvm");
+        flags.push_back("-static-func-full-module-prefix=false");
     }
     if (library) {
         flags.push_back("-DCX_LIBRARY");
@@ -2787,7 +2819,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         return false;
     };
     auto is_native_unit = [&](std::string_view s) {
-        return lto && !full_lto && !is_glue_unit(s) && (s.size() > (2048u << 10) || is_embed_unit(s));
+        return lto && !full_lto && !is_glue_unit(s) && ((s.size() > (2048u << 10) && !all_lto) || is_embed_unit(s));
     };
 
     std::string obj_dir = (fs::path(tc.cache) / "obj").string();
@@ -2961,7 +2993,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         base_content_hashes[i] = hash_hex({s});
         base_rt_masks[i] = scan_rt_mask(s);
     };
-    unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    unsigned nthreads = base_n >= 8 ? std::min<unsigned>(static_cast<unsigned>(base_n), job_count()) : 1;
     if (nthreads <= 1) {
         for (std::size_t i = 0; i < base_n; i++) scan_one(i);
     } else {
@@ -3150,7 +3182,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         parts_ok = parts_ok && vendor("sqlite", "SQLite for std.sqlite", "about 15 seconds", src, {src},
                                       {"-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=2", "-DSQLITE_DEFAULT_MEMSTATUS=0",
                                        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1", "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                                       "-DSQLITE_MAX_EXPR_DEPTH=0", "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
+                                       "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
                                        "-DSQLITE_OMIT_SHARED_CACHE",
                                        "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_USE_ALLOCA", "-DSQLITE_ENABLE_FTS5",
                                        "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_MATH_FUNCTIONS"});
@@ -3530,6 +3562,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         link_flags.push_back("--thinlto-jobs=" + jobs);
 #endif
     }
+    // lld's own threads, for the rest of the link. It has up to 16, and no more than its affinity
+    // has room for. They aren't in the key either.
+    if (jobs_in("CALX_JOBS") > 0 && (wasm || (tc.lld && !staticlib))) {
+        if (!wasm) link_flags.push_back("-Xlinker");
+        bool link_exe = kHost.os == Os::windows && !tc.mingw && !wasm;
+        link_flags.push_back((link_exe ? "/threads:" : "--threads=") + std::to_string(job_count()));
+    }
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     bool cache_hit = file_exists(r.exe);
@@ -3720,7 +3759,12 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::vector<std::string> c_paths(missing.size());
         for (std::size_t k = 0; k < missing.size(); k++) {
             std::size_t i = missing[k];
-            c_paths[k] = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
+            fs::path c_path = fs::path(obj_dir) / (keys[i] + "." + c_stamp + (pgo ? "" : ".c"));
+            if (pgo) {
+                make_dirs(long_path(c_path.string()));
+                c_path /= "calx.c";
+            }
+            c_paths[k] = c_path.string();
             if (is_build_unit(i) && lto) {
                 compile(c_paths[k], objs[i], {}, &native_flags, c_sources[i].size(), -1, c_paths[k]);
             } else if (is_embed_unit(c_sources[i])) {
@@ -3733,9 +3777,16 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 compile(c_paths[k], objs[i], pch_main.extra, nullptr, c_sources[i].size(), pch_main.dep_id, c_paths[k]);
             }
         }
+        auto remove_c = [&] {
+            std::error_code ec;
+            for (const std::string& c_path : c_paths) {
+                fs::remove(c_path, ec);
+                if (pgo) fs::remove(fs::path(c_path).parent_path(), ec);
+            }
+        };
         std::atomic<bool> write_failed{false};
         std::string failed_path;
-        unsigned wthreads = missing.size() >= 16 ? std::min<unsigned>(static_cast<unsigned>(missing.size()), std::min(8u, std::max(1u, std::thread::hardware_concurrency()))) : 1;
+        unsigned wthreads = missing.size() >= 16 ? std::min<unsigned>(static_cast<unsigned>(missing.size()), std::min(8u, job_count())) : 1;
         if (wthreads <= 1) {
             for (std::size_t k = 0; k < missing.size(); k++) {
                 if (!write_file_direct(c_paths[k], c_sources[missing[k]])) {
@@ -3764,8 +3815,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         if (write_failed) {
             std::fprintf(stderr, "calx: can't write %s\n", failed_path.c_str());
-            std::error_code ec;
-            for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
+            remove_c();
             return false;
         }
         double write_c_ms = ms_since(tw0);
@@ -3825,7 +3875,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                              write_c_ms, c_paths.size(), clang_only_ms, dag_jobs.size());
             }
             std::error_code ec;
-            for (const std::string& c_path : c_paths) fs::remove(long_path(c_path), ec);
+            remove_c();
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);
             }

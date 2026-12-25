@@ -1,0 +1,120 @@
+// Both branches of an `if` that start by setting the same element: a release build checks the index
+// once before the branch, and a panic still names the branch's own line, after the condition has run.
+
+struct Pair {
+    items: List<i32>
+    at: usize
+}
+
+fn merge(a: List<i32>, b: List<i32>, out: mut List<i32>) -> usize {
+    var i = 0usize
+    var j = 0usize
+    var k = 0usize
+    while i < a.len() and j < b.len() {
+        if a[i] <= b[j] {
+            out[k] = a[i]
+            i += 1
+        } else {
+            out[k] = b[j]
+            j += 1
+        }
+        k += 1
+    }
+    while i < a.len() {
+        out[k] = a[i]
+        i += 1
+        k += 1
+    }
+    while j < b.len() {
+        out[k] = b[j]
+        j += 1
+        k += 1
+    }
+    return k
+}
+
+fn fields(p: mut Pair, big: bool) {
+    if big {
+        p.items[p.at + 1] = 100
+        p.at += 1
+    } else {
+        p.items[p.at + 1] = 1
+    }
+}
+
+// The condition changes the index and the list, so both are looked at after it.
+fn after_condition(p: mut Pair) {
+    if grow(mut p) {
+        p.items[p.at] = 7
+    } else {
+        p.items[p.at] = 8
+    }
+}
+
+fn grow(p: mut Pair) -> bool {
+    p.items.push(0)
+    p.at = p.items.len() - 1
+    return p.at % 2 == 0
+}
+
+fn compound(xs: mut [i32; 4], at: usize, up: bool) {
+    if up {
+        xs[at] += 5
+    } else {
+        xs[at] -= 5
+    }
+}
+
+// Different elements, or the value first: each branch checks its own.
+fn different(xs: mut List<i32>, i: usize, j: usize, up: bool) -> i32 {
+    if up {
+        xs[i] = 1
+    } else {
+        xs[j] = 2
+    }
+    return xs[0]
+}
+
+fn text(xs: mut List<String>, at: usize, up: bool) {
+    if up {
+        xs[at] = "up"
+    } else {
+        xs[at] = "down"
+    }
+}
+
+fn past_end(xs: mut List<i32>, at: usize, up: bool) {
+    if up {
+        xs[at] = 1
+    } else {
+        xs[at] = 2                        // panic: index 9 is out of bounds for length 3
+    }
+}
+
+fn main() {
+    var out: List<i32> = [0; 7]
+    let n = merge([1, 4, 4, 9], [2, 4, 10], mut out)
+    println("{n} {out}")                  // out: 7 [1, 2, 4, 4, 4, 9, 10]
+
+    var p = Pair { items: [0, 0, 0], at: 0 }
+    fields(mut p, true)
+    fields(mut p, false)
+    println("{p.items} {p.at}")           // out: [0, 100, 1] 1
+    after_condition(mut p)
+    after_condition(mut p)
+    println("{p.items} {p.at}")           // out: [0, 100, 1, 8, 7] 4
+
+    var four: [i32; 4] = [0; 4]
+    compound(mut four, 3, true)
+    compound(mut four, 0, false)
+    println("{four}")                     // out: [-5, 0, 0, 5]
+
+    var xs: List<i32> = [0, 0, 0]
+    println("{different(mut xs, 0, 9, true)} {different(mut xs, 9, 0, false)}")  // out: 1 2
+    var names: List<String> = ["a", "b"]
+    text(mut names, 0, true)
+    text(mut names, 1, false)
+    println("{names}")                    // out: [up, down]
+    past_end(mut xs, 2, true)
+    past_end(mut xs, 9, false)
+}

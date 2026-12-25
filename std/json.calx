@@ -5,6 +5,10 @@ module std.json
 
 import std.meta.{EnumDecl, Field, Generated, StructDecl, TypeKind, TypeRef}
 
+extern "C" {
+    fn cx_parse_float_wq(w: u64, q: i64, sig: *const u8, n: usize, exp10: i64, single: i32) -> u64
+}
+
 /// A JSON value.
 pub enum Json {
     Null
@@ -47,6 +51,10 @@ impl Display for JsonError {
 
 /// How deep arrays and objects may nest, so that hostile text can't run the stack out.
 const MAX_DEPTH: usize = 512
+
+// The most members an object in an array gets room for because the one before it had them, so a small
+// one after a big one takes little more than it needs.
+const MOST_ROOM: usize = 64
 
 // --- parsing -------------------------------------------------------------------------------------
 
@@ -92,7 +100,22 @@ fn found(text: String, at: usize) -> String {
     return "`{text[at..at + n]}`"
 }
 
+// The error for what's at byte `at` of `text` where something else should be, which `wanted` says.
+@cold
+fn unexpected(text: String, at: usize, wanted: String) -> JsonError {
+    return error_at(text, at, "{found(text, at)} {wanted}")
+}
+
+@inline
 fn skip_space(text: String, at: mut usize) {
+    // Nothing above a space is one, and most JSON has none.
+    if at < text.len() and text.byte_at(at) <= 32 {
+        skip_spaces(text, mut at)
+    }
+}
+
+@noinline
+fn skip_spaces(text: String, at: mut usize) {
     while at < text.len() {
         let b = text.byte_at(at)
         if b != 32 and b != 10 and b != 13 and b != 9 {
@@ -103,38 +126,46 @@ fn skip_space(text: String, at: mut usize) {
 }
 
 fn parse_value(text: String, at: mut usize, depth: usize) -> Json ! JsonError {
+    var v = Json.Null
+    try read_value(text, mut at, depth, 0, mut v)
+    return v
+}
+
+// Reads the value at `at` into `out`, which is `Null`, so a value goes straight where it's kept.
+// `room` is how many members to make room for if it's an object, or 0 if nothing says.
+fn read_value(text: String, at: mut usize, depth: usize, room: usize, out: mut Json) ! JsonError {
     if at >= text.len() {
         fail error_at(text, at, "the end, where a value should be")
     }
     let b = text.byte_at(at)
     if b == 34 {
-        return Json.Str(try parse_string(text, mut at))
-    }
-    if b == 123 or b == 91 {
+        out = Json.Str(try parse_string(text, mut at))
+    } else if b == 123 or b == 91 {
         if depth >= MAX_DEPTH {
             fail error_at(text, at, "arrays and objects nested more than {MAX_DEPTH} deep")
         }
         if b == 123 {
-            return Json.Object(try parse_object(text, mut at, depth + 1))
+            var members = LinkedMap<String, Json>()
+            try read_object(text, mut at, depth + 1, room, mut members)
+            out = Json.Object(members)
+        } else {
+            var items = List<Json>()
+            try read_array(text, mut at, depth + 1, mut items)
+            out = Json.Array(items)
         }
-        return Json.Array(try parse_array(text, mut at, depth + 1))
-    }
-    if b == 45 or (b >= 48 and b <= 57) {
-        return try parse_number(text, mut at)
-    }
-    if word(text, at, "true") {
+    } else if b == 45 or (b >= 48 and b <= 57) {
+        out = try parse_number(text, mut at)
+    } else if word(text, at, "true") {
         at += 4
-        return Json.Bool(true)
-    }
-    if word(text, at, "false") {
+        out = Json.Bool(true)
+    } else if word(text, at, "false") {
         at += 5
-        return Json.Bool(false)
-    }
-    if word(text, at, "null") {
+        out = Json.Bool(false)
+    } else if word(text, at, "null") {
         at += 4
-        return Json.Null
+    } else {
+        fail unexpected(text, at, "where a value should be")
     }
-    fail error_at(text, at, "{found(text, at)} where a value should be")
 }
 
 // Whether `w` is at byte `at`.
@@ -150,16 +181,23 @@ fn word(text: String, at: usize, w: String) -> bool {
     return true
 }
 
-fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonError {
+fn read_array(text: String, at: mut usize, depth: usize, items: mut List<Json>) ! JsonError {
     at += 1
-    var items = List<Json>()
     skip_space(text, mut at)
     if at < text.len() and text.byte_at(at) == 93 {
         at += 1
-        return items
+        return
     }
+    // The objects in an array mostly have the same members, so each gets room for as many as the
+    // one before it had, and its table doesn't grow as it's read.
+    var room: usize = 0
     loop {
-        items.push(try parse_value(text, mut at, depth))
+        items.push(Json.Null)
+        let last = items.len() - 1
+        try read_value(text, mut at, depth, room, mut items[last])
+        if let Json.Object(members) = items[last] {
+            room = members.len().min(MOST_ROOM)
+        }
         skip_space(text, mut at)
         if at < text.len() {
             let b = text.byte_at(at)
@@ -170,34 +208,47 @@ fn parse_array(text: String, at: mut usize, depth: usize) -> List<Json> ! JsonEr
             }
             if b == 93 {
                 at += 1
-                return items
+                return
             }
         }
-        fail error_at(text, at, "{found(text, at)} in an array, where `,` or `]` should be")
+        fail unexpected(text, at, "in an array, where `,` or `]` should be")
     }
 }
 
-fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, Json> ! JsonError {
+fn read_object(text: String, at: mut usize, depth: usize, room: usize, members: mut LinkedMap<String, Json>) ! JsonError {
     at += 1
-    var members = LinkedMap<String, Json>()
     skip_space(text, mut at)
     if at < text.len() and text.byte_at(at) == 125 {
         at += 1
-        return members
+        return
     }
+    members.reserve(room)
     loop {
         if at >= text.len() or text.byte_at(at) != 34 {
-            fail error_at(text, at, "{found(text, at)} in an object, where a key in double quotes should be")
+            fail unexpected(text, at, "in an object, where a key in double quotes should be")
         }
-        let key = try parse_key(text, mut at)
+        // A key without escapes goes from the text into the table, which keeps a copy of its own.
+        let start = at + 1
+        let end = key_end(text, start)
+        var key = String()
+        if end > 0 {
+            at = end + 1
+        } else {
+            key = try parse_string(text, mut at)
+        }
         skip_space(text, mut at)
         if at >= text.len() or text.byte_at(at) != 58 {
-            fail error_at(text, at, "{found(text, at)} after a key, where `:` should be")
+            fail unexpected(text, at, "after a key, where `:` should be")
         }
         at += 1
         skip_space(text, mut at)
-        let v = try parse_value(text, mut at, depth)
-        members.insert(key, v)
+        var v = Json.Null
+        try read_value(text, mut at, depth, 0, mut v)
+        if end > 0 {
+            members.insert(text[start..end].copy(), v)
+        } else {
+            put_member(mut members, key, v)
+        }
         skip_space(text, mut at)
         if at < text.len() {
             let b = text.byte_at(at)
@@ -208,32 +259,32 @@ fn parse_object(text: String, at: mut usize, depth: usize) -> LinkedMap<String, 
             }
             if b == 125 {
                 at += 1
-                return members
+                return
             }
         }
-        fail error_at(text, at, "{found(text, at)} in an object, where `,` or `\}` should be")
+        fail unexpected(text, at, "in an object, where `,` or `\}` should be")
     }
 }
 
-// A key, from its opening quote at `at`, interned: an array of objects repeats the same keys,
-// which then share one copy, as Python's parser shares them (CLX-202). A key without escapes is
-// interned straight from the text.
-fn parse_key(text: String, at: mut usize) -> String ! JsonError {
-    var end = at + 1
-    while end < text.len() {
-        let b = text.byte_at(end)
+// Where the key whose text starts at `start` ends, at its closing quote, or 0 if it has an escape or
+// something is wrong with it, for `parse_string` to see to.
+fn key_end(text: String, start: usize) -> usize {
+    for i in start..text.len() {
+        let b = text.byte_at(i)
         if b == 34 {
-            let key = text[at + 1..end].interned()
-            at = end + 1
-            return key
+            return i
         }
         if b == 92 or b < 0x20 {
-            break
+            return 0
         }
-        end += 1
     }
-    let key = try parse_string(text, mut at)
-    return key.interned()
+    return 0
+}
+
+// Apart from the rest of `read_object`, as few keys have escapes.
+@noinline
+fn put_member(members: mut LinkedMap<String, Json>, key: own String, v: own Json) {
+    members.insert(key, v)
 }
 
 // A string, from its opening quote at `at`, with its escapes decoded. The text is UTF-8 already,
@@ -363,6 +414,9 @@ fn parse_number(text: String, at: mut usize) -> Json ! JsonError {
     if at - digits > 1 and text.byte_at(digits) == 48 {
         fail error_at(text, digits, "a number that starts with `0` and goes on, which JSON doesn't allow")
     }
+    if let f = float_rest(text, mut at, digits, negative, mag) {
+        return Json.Float(f)
+    }
     var whole = true
     if at < text.len() and text.byte_at(at) == 46 {
         whole = false
@@ -400,6 +454,82 @@ fn parse_number(text: String, at: mut usize) -> Json ! JsonError {
         return Json.Big(text[start..at].copy())
     }
     return Json.Float(f64.parse(text[start..at]) ?? 0.0)
+}
+
+// The number whose digits before its point start at `digits`, end at `at` and make `whole`, when a
+// fraction or an exponent follows them: from the digits as they're read, where `f64.parse` would
+// read them again. None, with `at` as it was, for a whole number, and for one left to the slower
+// way: more than 19 digits, an exponent past an `f64`'s, or something JSON doesn't allow.
+fn float_rest(text: String, at: mut usize, digits: usize, negative: bool, whole: u64) -> f64? {
+    var i = at
+    var count = i - digits
+    if i >= text.len() or count > 19 {
+        return none
+    }
+    if text.byte_at(i) != 46 and text.byte_at(i) != 101 and text.byte_at(i) != 69 {
+        return none
+    }
+    var w = whole
+    var q: i64 = 0
+    if text.byte_at(i) == 46 {
+        i += 1
+        let frac = i
+        while i < text.len() {
+            let b = text.byte_at(i)
+            if b < 48 or b > 57 {
+                break
+            }
+            if count == 19 {
+                return none
+            }
+            w = w * 10 + u64(b - 48)
+            count += 1
+            i += 1
+        }
+        if i == frac {
+            return none
+        }
+        q = 0 - i64.wrap(i - frac)
+    }
+    let end = i
+    var exp10: i64 = 0
+    if i < text.len() and (text.byte_at(i) == 101 or text.byte_at(i) == 69) {
+        i += 1
+        var down = false
+        if i < text.len() and (text.byte_at(i) == 43 or text.byte_at(i) == 45) {
+            down = text.byte_at(i) == 45
+            i += 1
+        }
+        let exp = i
+        while i < text.len() {
+            let b = text.byte_at(i)
+            if b < 48 or b > 57 {
+                break
+            }
+            exp10 = exp10 * 10 + i64(b - 48)
+            if exp10 > 400 {
+                return none
+            }
+            i += 1
+        }
+        if i == exp {
+            return none
+        }
+        if down {
+            exp10 = 0 - exp10
+        }
+        q += exp10
+    }
+    var bits: u64 = 0
+    if w != 0 {
+        // The powers of ten the runtime's table has.
+        if q < -342 or q > 308 {
+            return none
+        }
+        bits = unsafe { cx_parse_float_wq(w, q, text.as_ptr().add(digits), end - digits, exp10, 0) }
+    }
+    at = i
+    return some(f64.from_bits(if negative { bits | (1 << 63) } else { bits }))
 }
 
 fn skip_digits(text: String, at: mut usize) {
@@ -512,14 +642,7 @@ fn write_json(out: mut String, v: Json, indented: bool, indent: usize, level: us
         Json.Int(n) => out.push_str("{n}"),
         Json.UInt(n) => out.push_str("{n}"),
         Json.Big(digits) => out.push_str(digits),
-        Json.Float(f) => {
-            // JSON has no NaN or infinity; JavaScript writes them as null too.
-            if f - f == 0.0 {
-                out.push_str("{f}")
-            } else {
-                out.push_str("null")
-            }
-        },
+        Json.Float(f) => json_write_f64(mut out, f),
         Json.Str(s) => write_string(mut out, s),
         Json.Array(items) => {
             if items.is_empty() {
@@ -611,6 +734,31 @@ fn write_string(out: mut String, s: String) {
     }
     out.push_str(s[start..])
     out.push('"')
+}
+
+// --- writing straight to text --------------------------------------------------------------------
+
+// What `write_json_text`'s code calls, which `@json` writes. Each adds a value to `out` as
+// compact text, as `write_json` writes the same value from a tree.
+
+/// A `Json` as it is.
+pub fn json_write_value(out: mut String, value: Json) {
+    write_json(mut out, value, false, 0, 0)
+}
+
+/// A string, in quotes and with its escapes.
+pub fn json_write_string(out: mut String, s: String) {
+    write_string(mut out, s)
+}
+
+/// A number, or `null` for one JSON doesn't have.
+pub fn json_write_f64(out: mut String, f: f64) {
+    // JSON has no NaN or infinity; JavaScript writes them as null too.
+    if f - f == 0.0 {
+        out.push_str("{f}")
+    } else {
+        out.push_str("null")
+    }
 }
 
 // --- reading values ------------------------------------------------------------------------------
@@ -1134,11 +1282,37 @@ pub fn json_read_u64(text: String, at: mut usize) -> u64? {
 
 /// A number, as an `f64`.
 pub fn json_read_f64(text: String, at: mut usize) -> f64? {
+    var i = at
+    let negative = i < text.len() and text.byte_at(i) == 45
+    if negative {
+        i += 1
+    }
+    let digits = i
+    var mag: u64 = 0
+    while i < text.len() and i - digits < 19 {
+        let b = text.byte_at(i)
+        if b < 48 or b > 57 {
+            break
+        }
+        mag = mag * 10 + u64(b - 48)
+        i += 1
+    }
+    if i > digits and (i - digits == 1 or text.byte_at(digits) != 48) {
+        if let f = float_rest(text, mut i, digits, negative, mag) {
+            at = i
+            return some(f)
+        }
+        if i - digits < 19 and (i >= text.len() or not number_goes_on(text.byte_at(i))) {
+            at = i
+            let n = i64.wrap(mag)
+            return some(f64.nearest(if negative { 0 - n } else { n }))
+        }
+    }
     let v = read_number(text, mut at) else return none
     return match v {
         Json.Int(n) => some(f64.nearest(n)),
         Json.UInt(n) => some(f64.nearest(n)),
-        Json.Big(digits) => some(f64.parse(digits) ?? 0.0),
+        Json.Big(whole) => some(f64.parse(whole) ?? 0.0),
         Json.Float(f) => some(f),
         _ => none,
     }
@@ -1164,11 +1338,104 @@ pub fn json_read_value(text: String, at: mut usize, depth: usize) -> Json? {
 }
 
 /// Whether a value nested `depth` deep is at `at`, which it moves past: a member no field reads.
+/// It takes what `parse` takes, and makes nothing.
 pub fn json_read_skip(text: String, at: mut usize, depth: usize) -> bool {
-    if let ok(_) = parse_value(text, mut at, depth) {
+    if at >= text.len() {
+        return false
+    }
+    let b = text.byte_at(at)
+    if b == 34 {
+        return skip_string(text, mut at)
+    }
+    if b == 123 or b == 91 {
+        if depth >= MAX_DEPTH {
+            return false
+        }
+        let close = if b == 123 { 125u8 } else { 93u8 }
+        at += 1
+        skip_space(text, mut at)
+        var more = not json_read_empty(text, mut at, close)
+        while more {
+            if b == 123 {
+                if at >= text.len() or text.byte_at(at) != 34 or not skip_string(text, mut at) {
+                    return false
+                }
+                skip_space(text, mut at)
+                if at >= text.len() or text.byte_at(at) != 58 {
+                    return false
+                }
+                at += 1
+                skip_space(text, mut at)
+            }
+            if not json_read_skip(text, mut at, depth + 1) {
+                return false
+            }
+            let next = json_read_more(text, mut at, close) else return false
+            more = next
+        }
         return true
     }
+    if b == 45 or (b >= 48 and b <= 57) {
+        return skip_number(text, mut at)
+    }
+    for w in ["true", "false", "null"] {
+        if word(text, at, w) {
+            at += w.len()
+            return true
+        }
+    }
     return false
+}
+
+// Whether a string starts at the quote at `at`, which it moves past, as `parse_string` reads it.
+fn skip_string(text: String, at: mut usize) -> bool {
+    var end = at + 1
+    while end < text.len() {
+        let b = text.byte_at(end)
+        if b == 34 {
+            at = end + 1
+            return true
+        }
+        if b == 92 {
+            // Escapes have rules of their own, so a string with one is read.
+            return json_read_str(text, mut at) != none
+        }
+        if b < 0x20 {
+            return false
+        }
+        end += 1
+    }
+    return false
+}
+
+// Whether a number is at `at`, which it moves past, by the grammar `parse_number` checks.
+fn skip_number(text: String, at: mut usize) -> bool {
+    if text.byte_at(at) == 45 {
+        at += 1
+    }
+    let digits = at
+    skip_digits(text, mut at)
+    if at == digits or (at - digits > 1 and text.byte_at(digits) == 48) {
+        return false
+    }
+    if at < text.len() and text.byte_at(at) == 46 {
+        at += 1
+        let frac = at
+        skip_digits(text, mut at)
+        if at == frac {
+            return false
+        }
+    }
+    if at < text.len() and (text.byte_at(at) == 101 or text.byte_at(at) == 69) {
+        at += 1
+        if at < text.len() and (text.byte_at(at) == 43 or text.byte_at(at) == 45) {
+            at += 1
+        }
+        let exp = at
+        skip_digits(text, mut at)
+        return at > exp
+    }
+    return true
 }
 
 // --- @json ---------------------------------------------------------------------------------------
@@ -1192,6 +1459,8 @@ pub fn json(decl: StructDecl) -> Generated ! String {
     }
     var w = Writer { owner: decl.name.copy(), helpers: String(), next: 0, uses: List<String>() }
     var to = String()
+    var keys = List<String>()
+    var text = String()
     var from = String()
     // `read_json`'s parts: a slot for each field, the code that reads each member into its slot,
     // and the struct made from the slots.
@@ -1205,6 +1474,14 @@ pub fn json(decl: StructDecl) -> Generated ! String {
         let put = try w.to_json(f.ty, "self.{f.name}")
         to.push_str(#"        out.insert("#{key}", #{put})"#)
         to.push('\n')
+        if keys.contains(key) {
+            fail "`@json` can't write two fields as the member `{key}`; give one another name with `@json_key`"
+        }
+        keys.push(key.copy())
+        let before = if text.is_empty() { "\{" } else { "," }
+        text.push_str(write_key(before, key))
+        text.push_str(try w.write_text(f.ty, "self.{f.name}"))
+        text.push('\n')
         let get = try w.from_json(f.ty, #"members["#{key}"]"#, at)
         // A missing member is `none` for an optional, the field's default if it has one, and an
         // error otherwise.
@@ -1257,6 +1534,8 @@ pub fn json(decl: StructDecl) -> Generated ! String {
         "json_read_empty", "json_read_key", "json_read_more", "json_read_skip"] {
         w.use_name(name)
     }
+    text.push_str("out.push('\}')")
+    let body = "        {text.replace("\n", "\n        ")}"
     var g = Generated.new()
     g.add(w.imports())
     g.add(#"
@@ -1269,7 +1548,14 @@ pub fn json(decl: StructDecl) -> Generated ! String {
 
             /// This, as compact JSON text.
             pub fn to_json_text(self) -> String {
-                return "{self.to_json()}"
+                var out = String()
+                self.write_json_text(mut out)
+                return out
+            }
+
+            /// Adds this to `out` as compact JSON text, without making a `Json` first.
+            pub fn write_json_text(self, out: mut String) {
+        #{body}
             }
 
             /// The value JSON text describes, read straight from the text, as `from_text` reads
@@ -1330,6 +1616,7 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
         fail "`@json_enum` writes an enum as the name of its variant, and `{decl.name}` has none"
     }
     var to = String()
+    var text = String()
     var from = String()
     var read = String()
     var names = String()
@@ -1339,6 +1626,8 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
         }
         to.push_str(#"                    #{decl.name}.#{v.name} => "#{v.name}","#)
         to.push('\n')
+        text.push_str(#"                    #{decl.name}.#{v.name} => "\"#{v.name}\"","#)
+        text.push('\n')
         from.push_str(#"                    if s == "#{v.name}" { return #{decl.name}.#{v.name} }"#)
         from.push('\n')
         read.push_str(#"                if text[json_start..json_end] == "#{v.name}" { return some(#{decl.name}.#{v.name}) }"#)
@@ -1356,6 +1645,12 @@ pub fn json_enum(decl: EnumDecl) -> Generated ! String {
             pub fn to_json(self) -> Json {
                 return Json.Str(match self {
         #{to}            })
+            }
+
+            /// Adds the name of this one's variant to `out`, as JSON text.
+            pub fn write_json_text(self, out: mut String) {
+                out.push_str(match self {
+        #{text}            })
             }
         }
 
@@ -1394,6 +1689,18 @@ fn json_key(f: Field) -> String ! String {
         }
     }
     return f.name.copy()
+}
+
+// A statement that adds `before`, the key `key` as JSON, and `:` to `out`. `key` is what's between a
+// Calx string's quotes, so one with an escape or an escaped character in it is left to run time.
+fn write_key(before: String, key: String) -> String {
+    for b in key.to_bytes() {
+        if b < 0x20 or b == 34 or b == 92 or b == 123 or b == 125 {
+            return "out.push_str(\"\\{before}\")\njson_write_string(mut out, \"{key}\")\nout.push(':')\n"
+        }
+    }
+    let open = if before == "," { "," } else { "\\\{" }
+    return "out.push_str(\"{open}\\\"{key}\\\":\")\n"
 }
 
 // What `@json` has written so far for one declaration: helper functions for lists, maps and
@@ -1513,6 +1820,86 @@ impl Writer {
         }
         // A type with `@json` of its own.
         return "{value}.to_json()"
+    }
+
+    // A statement that adds `value`, of type `t`, to `out` as compact text, as `to_json`'s would be.
+    fn write_text(mut self, t: TypeRef, value: String) -> String ! String {
+        if t.kind == TypeKind.Optional {
+            let inner = try self.write_text(t.args[0], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    if let x = v {
+                        #{inner}
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        let n = t.name.copy()
+        if n == "bool" {
+            return "out.push_str(if {value} \{ \"true\" \} else \{ \"false\" \})"
+        }
+        if int_range(n) != none or n == "u64" or n == "usize" {
+            return "out.push_str(\"\{{value}\}\")"
+        }
+        if n == "f64" or n == "f32" {
+            self.use_name("json_write_f64")
+            return if n == "f64" { "json_write_f64(mut out, {value})" } else { "json_write_f64(mut out, f64({value}))" }
+        }
+        if n == "String" {
+            self.use_name("json_write_string")
+            return "json_write_string(mut out, {value})"
+        }
+        if n == "Json" {
+            self.use_name("json_write_value")
+            return "json_write_value(mut out, {value})"
+        }
+        if n == "List" {
+            let inner = try self.write_text(t.args[0], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    out.push('[')
+                    var more = false
+                    for x in v {
+                        if more {
+                            out.push(',')
+                        }
+                        more = true
+                        #{inner}
+                    }
+                    out.push(']')
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        if n == "Map" or n == "LinkedMap" or n == "SortedMap" {
+            self.use_name("json_write_string")
+            let inner = try self.write_text(t.args[1], "x")
+            let name = self.fresh()
+            self.add_helper(#"
+                fn #{name}(out: mut String, v: #{t.text}) {
+                    out.push('{')
+                    var more = false
+                    for (k, x) in v {
+                        if more {
+                            out.push(',')
+                        }
+                        more = true
+                        json_write_string(mut out, k)
+                        out.push(':')
+                        #{inner}
+                    }
+                    out.push('}')
+                }
+                "#)
+            return "{name}(mut out, {value})"
+        }
+        // A type with `@json` of its own.
+        return "{value}.write_json_text(mut out)"
     }
 
     // Statements that read a `t` straight from the text at `at`, nested `depth` deep, where `depth`
@@ -1672,13 +2059,15 @@ impl Writer {
         }
         if n == "List" {
             let inner = try self.from_json(t.args[0], "x", #""{path}[{i}]""#)
+            // A `Json` is copied as it is, so nothing names its place.
+            let each = if t.args[0].text == "Json" { "x in items" } else { "(i, x) in items.enumerate()" }
             let name = self.fresh()
             self.add_helper(#"
                 fn #{name}(v: Json, path: String) -> #{t.text} ! JsonError {
                     if let Json.Array(items) = v {
                         var out = #{t.text}()
                         out.reserve(items.len())
-                        for (i, x) in items.enumerate() {
+                        for #{each} {
                             out.push(#{inner})
                         }
                         return out

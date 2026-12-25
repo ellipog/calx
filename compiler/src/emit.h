@@ -35,6 +35,8 @@ struct IncrementalEmit {
     std::unordered_set<const Module*> dirty_modules;
     // For Tier 2 partial sharded modules: maps module -> (fixed shard count k, dirty shard indices).
     std::unordered_map<const Module*, std::pair<std::size_t, std::unordered_set<std::size_t>>> dirty_shards;
+    // Which shard each function of those modules is in, by its C name.
+    std::unordered_map<std::string, std::size_t> fn_shards;
     // For grouped small modules: maps dirty module -> group CFile name (e.g. "__cx_grp_3.c").
     std::unordered_map<const Module*, std::string> mod_groups;
     std::unordered_set<std::string> cached_shared_gens;

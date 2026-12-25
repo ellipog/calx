@@ -59,10 +59,41 @@ pub fn from_hex(text: String) -> List<u8>? {
     return some(out)
 }
 
-fn encode64(bytes: List<u8>, alphabet: str, pad: bool) -> String {
+/// The 12 bytes at `p` as four numbers of 24 bits, each of three bytes. It reads 16 bytes.
+unsafe fn threes(p: *const u8) -> u8x16 {
+    let v = unsafe { u8x16.load(p) }
+    return u8x16.shuffle(v, v, 2, 1, 0, 0, 5, 4, 3, 3, 8, 7, 6, 6, 11, 10, 9, 9)
+}
+
+/// The 32 base64 digits of the 24 bytes at `p`, of which it reads 28.
+unsafe fn digits64(p: *const u8, url: bool) -> u8x32 {
+    let n = unsafe { u8x32.from_halves(threes(p), threes(p.add(12))) }.bitcast<u32x8>()
+    let sixes = ((n >> 18) & u32x8.splat(0x3f)) | ((n >> 4) & u32x8.splat(0x3f00)) | ((n << 10) & u32x8.splat(0x3f0000)) | ((n << 24) & u32x8.splat(0x3f000000))
+    // From `A`, with a step where the alphabet leaves off: at `a`, `0`, and each of the last two.
+    let v = sixes.bitcast<i8x32>()
+    let lower = v.gt(i8x32.splat(25)) & i8x32.splat(6)
+    let digit = v.gt(i8x32.splat(51)) & i8x32.splat(-75)
+    let next_to_last = v.gt(i8x32.splat(61)) & i8x32.splat(if url { -13 } else { -15 })
+    let last = v.gt(i8x32.splat(62)) & i8x32.splat(if url { 49 } else { 3 })
+    return (v + i8x32.splat(65) + lower + digit + next_to_last + last).bitcast<u8x32>()
+}
+
+fn encode64(bytes: List<u8>, url: bool) -> String {
     var s: List<u8> = []
     s.reserve((bytes.len() + 2) / 3 * 4)
     var i: usize = 0
+    unsafe {
+        let from = bytes.as_ptr()
+        let to = s.as_mut_ptr()
+        var o: usize = 0
+        while i + 28 <= bytes.len() {
+            digits64(from.add(i), url).store(to.add(o))
+            i += 24
+            o += 32
+        }
+        s.set_len(o)
+    }
+    let alphabet = if url { BASE64_URL } else { BASE64 }
     while i + 3 <= bytes.len() {
         let n = (u32(bytes[i]) << 16) | (u32(bytes[i + 1]) << 8) | u32(bytes[i + 2])
         for shift in [18u32, 12, 6, 0] {
@@ -81,7 +112,7 @@ fn encode64(bytes: List<u8>, alphabet: str, pad: bool) -> String {
         if left == 2 {
             s.push(alphabet.byte_at(usize((n >> 6) & 63)))
         }
-        if pad {
+        if not url {
             s.push(b'=')
             if left == 1 {
                 s.push(b'=')
@@ -89,6 +120,26 @@ fn encode64(bytes: List<u8>, alphabet: str, pad: bool) -> String {
         }
     }
     return String.from_utf8(s)!
+}
+
+/// The bits that 32 base64 digits stand for, six in each byte, or `none` when one isn't a digit.
+fn sixes64(text: u8x32, url: bool) -> u32x8? {
+    let v = text.bitcast<i8x32>()
+    let upper = v.ge(i8x32.splat(65)) & v.le(i8x32.splat(90))
+    let lower = v.ge(i8x32.splat(97)) & v.le(i8x32.splat(122))
+    let digit = v.ge(i8x32.splat(48)) & v.le(i8x32.splat(57))
+    let next_to_last = v.eq(i8x32.splat(if url { 45 } else { 43 }))
+    let last = v.eq(i8x32.splat(if url { 95 } else { 47 }))
+    if not (upper | lower | digit | next_to_last | last).all() {
+        return none
+    }
+    let sixes = (upper & (v - i8x32.splat(65))) | (lower & (v - i8x32.splat(71))) | (digit & (v + i8x32.splat(4))) | (next_to_last & i8x32.splat(62)) | (last & i8x32.splat(63))
+    return some(sixes.bitcast<u32x8>())
+}
+
+/// Writes the first 12 bytes of four numbers of 24 bits at `p`, and 4 more.
+unsafe fn put_threes(v: u8x16, p: *u8) {
+    unsafe { u8x16.shuffle(v, v, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 3, 3, 3, 3).store(p) }
 }
 
 fn decode64(text: String, url: bool) -> List<u8>? {
@@ -110,7 +161,24 @@ fn decode64(text: String, url: bool) -> List<u8>? {
     out.reserve(n / 4 * 3 + 2)
     var acc: u32 = 0
     var bits: u32 = 0
-    for i in 0..n {
+    var start: usize = 0
+    unsafe {
+        let from = text.as_ptr()
+        let to = out.as_mut_ptr()
+        var o: usize = 0
+        // 40 digits left are 30 bytes of room, and a turn writes 28.
+        while start + 40 <= n {
+            let v = sixes64(u8x32.load(from.add(start)), url) else return none
+            let numbers = ((v & u32x8.splat(0x3f)) << 18) | ((v & u32x8.splat(0x3f00)) << 4) | ((v & u32x8.splat(0x3f0000)) >> 10) | (v >> 24)
+            let b = numbers.bitcast<u8x32>()
+            put_threes(b.lo(), to.add(o))
+            put_threes(b.hi(), to.add(o + 12))
+            start += 32
+            o += 24
+        }
+        out.set_len(o)
+    }
+    for i in start..n {
         let c = text.byte_at(i)
         var v: u32 = 0
         if c >= b'A' and c <= b'Z' {
@@ -144,7 +212,7 @@ fn decode64(text: String, url: bool) -> List<u8>? {
 /// The bytes in base64, with `+`, `/` and `=` padding, as MIME, PEM and data URLs write them
 /// (RFC 4648).
 pub fn base64(bytes: List<u8>) -> String {
-    return encode64(bytes, BASE64, true)
+    return encode64(bytes, false)
 }
 
 /// The bytes that base64 text stands for, with or without its `=` padding, or `none` when it has
@@ -156,7 +224,7 @@ pub fn from_base64(text: String) -> List<u8>? {
 /// The bytes in URL-safe base64, with `-` and `_` and no padding, as JSON Web Tokens and URLs
 /// write them (RFC 4648, section 5).
 pub fn base64_url(bytes: List<u8>) -> String {
-    return encode64(bytes, BASE64_URL, false)
+    return encode64(bytes, true)
 }
 
 /// The bytes that URL-safe base64 text stands for, with or without padding, or `none`.

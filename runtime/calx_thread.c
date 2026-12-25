@@ -47,6 +47,9 @@ int cx_staticlib_told(void);
 extern void (*cx_staticlib_wake)(void);
 #endif
 
+/* How many messages a queue has room for at first. */
+#define RING_FIRST 16
+
 struct cx_queue {
 #ifdef _WIN32
     SRWLOCK lock;
@@ -66,6 +69,7 @@ struct cx_queue {
  * keeps for itself, in calx_alloc.c (CLX-117). */
 #define IDLE_NS 2000000000ull
 void cx_alloc_idle(void);
+int cx_alloc_idle_step(void);
 
 /* A host callback is still inside the call, even when allocating outside its heap. */
 int cx_in_plugin(void);
@@ -128,8 +132,9 @@ static cx_u64 now_ns(void) {
 
 /* Waits, with `q` locked, while it's empty and some sender is left, or, with `limit`, until the
  * clock passes it. A thread whose wait goes on IDLE_NS is idle: it gives back what memory it keeps,
- * without the queue's lock, then waits on. A timed wait is woken early, as a condition's can be,
- * so it's counted again from the clock each time round. */
+ * without the queue's lock, a step at a time while the queue stays empty, then waits on. A timed
+ * wait is woken early, as a condition's can be, so it's counted again from the clock each time
+ * round. */
 #ifdef CX_STATICLIB
 /* A static library's thread stops waiting once the library has stopped, and gets `none`. */
 #define Q_TOLD() cx_staticlib_told()
@@ -140,14 +145,21 @@ static cx_u64 now_ns(void) {
 static void q_wait_until(cx_queue* q, int limited, cx_u64 limit) {
     cx_u64 idle_at = 0;
     int idle = 0;
+    int more = 0;
     while (!q->len && q->senders && !Q_TOLD()) {
         cx_u64 now = now_ns();
         if (!idle_at) idle_at = now + IDLE_NS;
         if (limited && now >= limit) return;
         if (!idle && now >= idle_at) {
-            idle = 1;
+            idle = more = 1;
             q_unlock(q);
             cx_alloc_idle();
+            q_lock(q);
+            continue;
+        }
+        if (more) {
+            q_unlock(q);
+            more = cx_alloc_idle_step();
             q_lock(q);
             continue;
         }
@@ -263,7 +275,7 @@ void cx_queue_send(const cx_Sender* s, void* message, const char* at) {
         return;
     }
     if (q->len == q->cap) {
-        cx_usize cap = q->cap ? q->cap * 2 : 16;
+        cx_usize cap = q->cap ? q->cap * 2 : RING_FIRST;
         unsigned char* ring = (unsigned char*)cx_alloc(cap * q->size);
         for (cx_usize i = 0; i < q->len; i++) memcpy(ring + i * q->size, slot(q, i), q->size);
         if (q->cap) cx_free(q->ring, q->cap * q->size);
@@ -277,11 +289,26 @@ void cx_queue_send(const cx_Sender* s, void* message, const char* at) {
     q_unlock(q);
 }
 
-/* Takes the first message into `out`, under the lock. */
-static void take(cx_queue* q, void* out) {
+/* A ring of more bytes than this doesn't outlive the burst it grew for, unless it's one as it began. */
+#define RING_KEPT ((cx_usize)256 << 10)
+
+/* Takes the first message into `out`, under the lock. Gives the ring, to be freed with
+ * `free_ring` once the lock's given back, when that was the last message of a large one, or else a
+ * queue would hold the memory of its largest burst for good (CLX-916). */
+static unsigned char* take(cx_queue* q, void* out, cx_usize* bytes) {
     memcpy(out, q->ring + q->head * q->size, q->size);
     q->head = q->head + 1 == q->cap ? 0 : q->head + 1;
     q->len--;
+    if (q->len || q->cap <= RING_FIRST || q->cap * q->size <= RING_KEPT) return 0;
+    unsigned char* ring = q->ring;
+    *bytes = q->cap * q->size;
+    q->ring = 0;
+    q->cap = q->head = 0;
+    return ring;
+}
+
+static void free_ring(unsigned char* ring, cx_usize bytes) {
+    if (ring) cx_free(ring, bytes);
 }
 
 cx_bool cx_queue_next(const cx_Receiver* r, void* out, const char* at) {
@@ -289,8 +316,10 @@ cx_bool cx_queue_next(const cx_Receiver* r, void* out, const char* at) {
     cx_queue* q = r->q;
     q_lock(q);
     cx_bool got = q->len != 0;
-    if (got) take(q, out);
+    cx_usize bytes = 0;
+    unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
+    free_ring(ring, bytes);
     return got;
 }
 
@@ -362,8 +391,10 @@ cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
     q_lock(q);
     q_wait_until(q, 0, 0);
     cx_bool got = q->len != 0;
-    if (got) take(q, out);
+    cx_usize bytes = 0;
+    unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
+    free_ring(ring, bytes);
 #ifdef CX_STATICLIB
     q_waited(&me);
 #endif
@@ -386,8 +417,10 @@ cx_bool cx_queue_wait_for(const cx_Receiver* r, void* out, cx_u64 ns, const char
         q_wait_until(q, limit > now, limit);
     }
     cx_bool got = q->len != 0;
-    if (got) take(q, out);
+    cx_usize bytes = 0;
+    unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
+    free_ring(ring, bytes);
 #ifdef CX_STATICLIB
     q_waited(&me);
 #endif

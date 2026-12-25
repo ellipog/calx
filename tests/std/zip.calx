@@ -1,8 +1,9 @@
 // std.zip: archives written and read back, stored and deflated, with modes, dates, UTF-8 names
-// and Zip64's entry count; extracting, and refusing paths that climb out; and broken archives.
-import std.fs.{is_dir, metadata, read_text, remove_dir_all, separator, temp_dir}
+// and Zip64's entry count; extracting, and refusing paths that climb out; broken archives; and
+// archives in an open file, which read as the same ones in memory do, broken or not.
+import std.fs.{create, is_dir, list, metadata, open_read, read_text, remove_dir_all, separator, temp_dir, write, write_parts}
 import std.time.{DateTime}
-import std.zip.{Writer, Zip}
+import std.zip.{Entry, Writer, Zip, ZipFile}
 import std.zlib.{Format, compress, crc32}
 
 fn main() {
@@ -199,6 +200,183 @@ fn main() {
     match Zip.open(flipped)!.read(1) {
         ok(_) => println("read"),
         err(e) => println(e),    // out: invalid entry CRC in bin/tool
+    }
+
+    from_files(bytes)
+}
+
+// What `ZipFile` reads from a file, next to what `Zip` reads from the same bytes.
+fn from_files(bytes: List<u8>) {
+    let dir = temp_dir()!
+    let path = "{dir}/a.zip"
+    write(path, bytes)!
+    let z = ZipFile.open(open_read(path)!)!
+    println("{z.len()} {z.name(1)} {z.find("data/empty") ?? 99} {z.entries()[2].size}")    // out: 5 bin/tool 3 100000
+    println("{z.read_named("data/big.bin")!.len()} {z.read_named("data/empty")!.len()}")    // out: 100000 0
+    match z.read_named("nope") {
+        ok(_) => println("read"),
+        err(e) => println(e),    // out: no entry nope
+    }
+    z.extract("{dir}/out")!
+    println("{read_text("{dir}/out/bin/tool")!! == "#!/bin/sh\necho hi\n"} {is_dir("{dir}/out/data")}")    // out: true true
+    let mode = metadata("{dir}/out/bin/tool")!.mode
+    println("{if separator() == "\\" { mode == 0o666 } else { mode == 0o755 }}")    // out: true
+    // The file comes back open, wherever it was read to before.
+    let file = z.into_file()
+    println("{file.read_part(0, 2)! == "PK".to_bytes()} {file.size()!}")    // out: true 699
+    let again = ZipFile.open(file)!
+    println("{again.read(1)!.len()}")    // out: 18
+    again.close()!
+
+    var evil = Writer.new()
+    evil.add("fine.txt", [1u8])
+    evil.add("../escape.txt", [2u8])
+    write(path, evil.finish())!
+    let climbing = ZipFile.open(open_read(path)!)!
+    match climbing.extract("{dir}/evil") {
+        ok => println("extracted"),
+        err(e) => println(e),    // out: unsafe path ../escape.txt in the archive
+    }
+    println("{is_dir("{dir}/evil")}")    // out: false
+    climbing.close()!
+
+    // Every archive that's one byte off or cut short gives the same entries, data and errors.
+    var small = Writer.new()
+    small.add("a.txt", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_bytes())
+    small.add("b", "b".to_bytes(), level: 0)
+    var tried: usize = 0
+    var opened: usize = 0
+    for whole in [small.finish(), zip64_entry(0, 2), zip64_end(0, 44, 0)] {
+        for i in 0..whole.len() {
+            for flip in [0x01u8, 0xFF] {
+                var broken = whole.copy()
+                broken[i] = broken[i] ^ flip
+                opened += compare(path, broken)
+                tried += 1
+            }
+            opened += compare(path, whole[..i])
+            tried += 1
+        }
+    }
+    println("{tried} {opened > 100} {opened < tried}")    // out: 1596 true true
+
+    // An archive that can't be opened closes its file, which Linux can list.
+    write(path, [1u8, 2, 3])!
+    let fds = "/proc/self/fd"
+    let before = if is_dir(fds) { list(fds)!.len() } else { 0 }
+    match ZipFile.open(open_read(path)!) {
+        ok(_) => println("opened"),
+        err(e) => println(e),    // out: zip END header not found
+    }
+    println("{if is_dir(fds) { list(fds)!.len() == before } else { true }}")    // out: true
+
+    // A comment as long as one can be, behind a Zip64 archive's end too, and one byte too many.
+    for (long, zip64) in [(65535usize, false), (65535, true), (65536, false)] {
+        var out = if zip64 { zip64_entry(0, 2) } else { bytes.copy() }
+        let end = out.len() - 2
+        out[end] = 0xFF
+        out[end + 1] = 0xFF
+        for _ in 0..long {
+            out.push(b'c')
+        }
+        println("{long} {compare(path, out)}")
+    }
+    // out: 65535 1
+    // out: 65535 1
+    // out: 65536 0
+
+    // More than 65,535 entries, whose directory is far longer than the end that's read first.
+    var many = Writer.new()
+    for i in 0..70000 {
+        many.add("m/{i}", [])
+    }
+    println("{compare(path, many.finish())}")    // out: 1
+
+    // A file cut short while it's open.
+    write(path, bytes)!
+    let cut = ZipFile.open(open_read(path)!)!
+    create(path)!.close()!
+    match cut.read(1) {
+        ok(_) => println("read"),
+        err(e) => println("{e.ends_with("a.zip: it got shorter while it was open")}"),    // out: true
+    }
+    cut.close()!
+
+    // An entry past 4 GiB, in a file with a hole before it. Windows would fill the hole.
+    if separator() != "\\" {
+        let far: u64 = 5 << 30
+        var archive = zip64_entry(far, 2)
+        let directory = far + 57
+        // The Zip64 end record's directory, and the locator's record.
+        let end64 = archive.len() - 106
+        set_le(mut archive, end64 + 48, directory)
+        set_le(mut archive, end64 + 72, far + u64(end64))
+        write_parts("{dir}/far.zip", [(far, archive)], false)!
+        let past = ZipFile.open(open_read("{dir}/far.zip")!)!
+        println("{past.entries()[0].offset} {String.from_utf8(past.read(0)!) ?? "?"}")
+        past.close()!
+    } else {
+        println("5368709120 ok")
+    }
+    // out: 5368709120 ok
+    remove_dir_all(dir)!
+}
+
+// 1 if `bytes` open as an archive, from memory and from a file at `path`, or 0 if neither does.
+// Panics unless both give the same entries, the same data and the same errors.
+fn compare(path: String, bytes: List<u8>) -> usize {
+    write(path, bytes)!
+    let (opened, here) = from_bytes(bytes)
+    let (_, there) = from_file(path)
+    if here != there {
+        panic("from memory:\n{here}\nfrom the file:\n{there}")
+    }
+    return if opened { 1 } else { 0 }
+}
+
+fn from_bytes(bytes: List<u8>) -> (bool, String) {
+    let z = match Zip.open(bytes.copy()) {
+        ok(z) => z,
+        err(e) => return (false, e),
+    }
+    var lines = described(z.entries())
+    for i in 0..z.len().min(100) {
+        lines.push(match z.read(i) {
+            ok(b) => "{b.len()} {crc32(b)} {z.find(z.name(i)) ?? 0}",
+            err(e) => e,
+        })
+    }
+    return (true, lines.join("\n"))
+}
+
+fn from_file(path: String) -> (bool, String) {
+    let z = match ZipFile.open(open_read(path)!) {
+        ok(z) => z,
+        err(e) => return (false, e),
+    }
+    var lines = described(z.entries())
+    for i in 0..z.len().min(100) {
+        lines.push(match z.read(i) {
+            ok(b) => "{b.len()} {crc32(b)} {z.find(z.name(i)) ?? 0}",
+            err(e) => e,
+        })
+    }
+    z.close()!
+    return (true, lines.join("\n"))
+}
+
+fn described(entries: List<Entry>) -> List<String> {
+    var lines = List<String>()
+    for e in entries {
+        lines.push("{e.name} {e.size} {e.mode} {e.modified.year} {e.modified.second} {e.method} {e.crc} {e.compressed} {e.offset}")
+    }
+    return lines
+}
+
+// Puts `v` in the 8 bytes of `out` at `at`, little-endian.
+fn set_le(out: mut List<u8>, at: usize, v: u64) {
+    for k in 0usize..8 {
+        out[at + k] = u8.wrap(v >> u64(k * 8))
     }
 }
 

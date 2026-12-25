@@ -1,0 +1,74 @@
+// A member no field reads is passed over without its value being made (std.json's json_read_skip),
+// and takes the text that reading it takes and no other, ending at the same place. Every short
+// text of the characters JSON gives a meaning, longer ones, and nesting to the limit.
+
+import std.json.{json, json_read_skip, json_read_value, Json}
+
+@json
+struct Kept {
+    id: i32
+}
+
+// A list of `Json` had an item's index that nothing read, so this didn't compile.
+@json
+struct Loose {
+    items: List<Json>
+    rows: List<List<Json>>
+}
+
+/// Whether passing over what's at byte `from` of `text` does as reading it does.
+fn same(text: String, from: usize, depth: usize) -> bool {
+    var skipped = from
+    var read = from
+    let took = json_read_skip(text, mut skipped, depth)
+    let value = json_read_value(text, mut read, depth)
+    return took == (value != none) and (not took or skipped == read)
+}
+
+/// How many texts that go on from `text` with up to `left` more characters are passed over
+/// differently than they're read.
+fn differences(text: mut List<u8>, left: usize) -> i32 {
+    var n = if same(String.from_utf8(text.copy())!, 0, 0) { 0 } else { 1 }
+    if left > 0 {
+        for b in "\"\\\{\}[]:,01-.eu tn".to_bytes() {
+            text.push(b)
+            n += differences(mut text, left - 1)
+            _ = text.pop()
+        }
+    }
+    return n
+}
+
+fn main() {
+    var text: List<u8> = []
+    println("{differences(mut text, 3)} differences")    // out: 0 differences
+
+    let whole = #"{"a": [1, -0.5e+3, "x\n\u00e9\ud83d\ude00", {}, []], "a" : {"b":[true,false , null]}, "é": 12345678901234567890123} "#
+    var wrong = 0
+    let bytes = whole.to_bytes()
+    for at in 0..bytes.len() {
+        // Cut there, and with that byte left out or made another.
+        for b in " \"\\\{\}[]:,0-.ex\n".to_bytes() {
+            var changed = bytes.copy()
+            changed[at] = b
+            if let t = String.from_utf8(changed) {
+                wrong += if same(t, 0, 0) { 0 } else { 1 }
+            }
+        }
+        if let t = String.from_utf8(bytes[..at].copy()) {
+            wrong += if same(t, 0, 0) { 0 } else { 1 }
+        }
+    }
+    println("{wrong} wrong, {same(whole, 0, 0)}")    // out: 0 wrong, true
+    let deep = "[".repeat(600)
+    let closed = "{"[".repeat(512)}{"]".repeat(512)}"
+    println("{same(deep, 0, 0)} {same(closed, 0, 0)} {same(closed, 0, 1)}")    // out: true true true
+
+    println("{Kept.from_json_text(#"{"other": {"x": [1, "}"]}, "id": 7, "last": "\""}"#)!.id}")    // out: 7
+    match Kept.from_json_text(#"{"other": [1,], "id": 7}"#) {
+        ok(k) => println("read {k.id}"),
+        err(e) => println("{e}"),    // out: line 1, column 14: `]` where a value should be
+    }
+    let loose = Loose.from_json_text(#"{"items": [1, null], "rows": [[true], []]}"#)!
+    println(loose.to_json_text())    // out: {"items":[1,null],"rows":[[true],[]]}
+}
