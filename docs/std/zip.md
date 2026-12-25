@@ -1,11 +1,11 @@
 ---
 title: std.zip
-description: Zip archives read and written in memory - stored and deflated entries, Zip64, Unix file modes, and extracting to a folder that no path can climb out of.
+description: Zip archives read from memory or an open file and written in memory - stored and deflated entries, Zip64, Unix file modes, and extracting to a folder that no path can climb out of.
 ---
 
 # `std.zip`
 
-Zip archives, read from memory as Java's `ZipFile` reads them, and written as `zip` writes them. Calcite reads Mojang's server jar with it, and Calx's updater reads its Windows releases.
+Zip archives, read from memory or an open file as Java's `ZipFile` reads them, and written as `zip` writes them. Calcite reads Mojang's server jar with it, and Calx's updater reads its Windows releases.
 
 ```calx
 import std.zip.{Writer, Zip}
@@ -34,7 +34,7 @@ fn main() {
 }
 ```
 
-To work with a file, read it with [`std.fs.read`](fs.md) and write the archive with `std.fs.write`.
+To work with a file, read it with [`std.fs.read`](fs.md) or open it with [`ZipFile`](#from-an-open-file), and write the archive with `std.fs.write`.
 
 ## Reading
 
@@ -56,6 +56,42 @@ To work with a file, read it with [`std.fs.read`](fs.md) and write the archive w
 - **Methods:** stored (0) and deflated (8). Anything else, and encrypted entries, are errors.
 - **Zip64** is read wherever an archive uses it: sizes and offsets past 4 GiB, and more than 65,535 entries.
 - **Extracting is safe from hostile archives.** Before writing anything, `extract` checks every path and fails if one is absolute, names a drive, or has a `..` that climbs out of `to`. Backslashes count as separators, since some Windows tools wrote them.
+
+## From an open file
+
+`ZipFile` reads an archive without loading it, as Python's `zipfile.ZipFile(path)` does: it keeps the list of entries in memory, and reads an entry's data from the file when it's asked for. So reading one small file in an archive of 512 MiB takes memory for that file and the list, not for the archive.
+
+```calx
+import std.fs.{open_read, remove_dir_all, temp_dir, write}
+import std.zip.{Writer, ZipFile}
+
+fn main() {
+    let dir = temp_dir()!
+    var w = Writer.new()
+    w.add("plugin.toml", "id = \"homes\"".to_bytes())
+    w.add("assets/map.bin", [7u8; 100000].to_list(), level: 0)
+    write("{dir}/homes.zip", w.finish())!
+
+    let z = ZipFile.open(open_read("{dir}/homes.zip")!)!
+    println("{z.len()} {z.name(1)}")    // out: 2 assets/map.bin
+    println(String.from_utf8(z.read_named("plugin.toml")!)!)    // out: id = "homes"
+    z.close()!
+    remove_dir_all(dir)!
+}
+```
+
+| Item | Gives |
+| --- | --- |
+| `ZipFile.open(file: own File) -> ZipFile ! String` | The archive in a [`File`](fs.md#files-kept-open), such as `open_read` gives, or why it can't be read, and then the file is closed |
+| `z.entries()`, `z.len()`, `z.name(i)`, `z.find(name)`, `z.read(i)`, `z.read_named(name)`, `z.extract(to)` | What they give for a `Zip`, with the same checks and the same errors |
+| `z.into_file() -> File` | The file it was opened from, still open. It takes the archive with `own` |
+| `z.close() ! String` | Closes the file. It takes the archive with `own` |
+
+- **It's a [handle](../reference/ownership.md#handles)**, as `File` is: it can't be copied, and its file is open until `close`.
+- **The file must stay as it is while it's open.** The entries are the ones it had when it was opened. An entry whose bytes changed after that fails one of the checks, such as its CRC-32, and a file that got shorter fails with `can't read`.
+- **One thread at a time** may read from it, since reads move the file's place. Threads that each open the file read side by side.
+- **Reading an entry** takes memory for its compressed data and for what it holds, or only the latter if it's stored.
+- `walk` needs the bytes in memory.
 
 ## Writing
 

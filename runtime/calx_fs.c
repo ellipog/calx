@@ -311,10 +311,10 @@ cx_i32 cx_fs_close(cx_i64 h) {
 }
 
 /* Opens the file to write, creating it if it's missing and keeping what it holds, writes `n` bytes
- * at its start and syncs them, then locks all of it without waiting: Java's FileChannel.open with
- * CREATE and WRITE, write, force(true) and tryLock, sharing the file as Java does. The range is
- * Java's, 0 to Long.MAX_VALUE. The handle, -1 for an error, or -2 if another handle holds a lock
- * on the file, which refuses the write too. */
+ * at its start and syncs them, if there are any, then locks all of it without waiting: Java's
+ * FileChannel.open with CREATE and WRITE, write, force(true) and tryLock, sharing the file as Java
+ * does. The range is Java's, 0 to Long.MAX_VALUE. The handle, -1 for an error, or -2 if another
+ * handle holds a lock on the file, which refuses the write too. */
 cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     wchar_t* w = wide_long(path, len);
     if (!w) return -1;
@@ -335,7 +335,7 @@ cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     OVERLAPPED at;
     memset(&at, 0, sizeof at);
     DWORD e = 0;
-    if (!cx_fs_write(handle, bytes, n) || !cx_fs_sync(handle)) {
+    if (n > 0 && (!cx_fs_write(handle, bytes, n) || !cx_fs_sync(handle))) {
         e = (DWORD)fs_err_code;
     } else if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFF, 0x7FFFFFFF, &at)) {
         e = GetLastError();
@@ -1109,11 +1109,11 @@ cx_i32 cx_fs_close(cx_i64 h) {
 }
 
 /* Opens the file to write, creating it if it's missing and keeping what it holds, writes `n` bytes
- * at its start and syncs them, then locks all of it without waiting, as Java's FileChannel.open
- * with CREATE and WRITE, write, force(true) and tryLock do. The lock is an open file description
- * lock, which conflicts with the fcntl locks Java takes, as they do with each other, and which,
- * unlike those, closing another descriptor of the file doesn't let go. The descriptor, -1 for an
- * error, or -2 if another holds a lock on the file. */
+ * at its start and syncs them, if there are any, then locks all of it without waiting, as Java's
+ * FileChannel.open with CREATE and WRITE, write, force(true) and tryLock do. The lock is an open
+ * file description lock, which conflicts with the fcntl locks Java takes, as they do with each
+ * other, and which, unlike those, closing another descriptor of the file doesn't let go. The
+ * descriptor, -1 for an error, or -2 if another holds a lock on the file. */
 cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
     char* s = cpath(path, len);
     if (!s) return -1;
@@ -1124,7 +1124,7 @@ cx_i64 cx_fs_lock(const cx_u8* path, size_t len, const cx_u8* bytes, size_t n) {
         return -1;
     }
     free(s);
-    if (!cx_fs_write(fd, bytes, n) || !cx_fs_sync(fd)) {
+    if (n > 0 && (!cx_fs_write(fd, bytes, n) || !cx_fs_sync(fd))) {
         close(fd);
         return -1;
     }
