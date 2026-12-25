@@ -3740,7 +3740,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             // than building a PCH first and then deserializing it.
             if (count < 3) return {};
             std::string temp_pch = pch_path + ".tmp" + unique_stamp();
-            std::vector<std::string> pch_cmd = {tc.clang, "-x", "c-header"};
+            std::vector<std::string> pch_cmd = {tc.clang, "-c", "-x", "c-header"};
             pch_cmd.insert(pch_cmd.end(), fl.begin(), fl.end());
             pch_cmd.push_back("-I" + runtime.string());
             pch_cmd.push_back(hdr.string());

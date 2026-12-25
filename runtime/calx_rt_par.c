@@ -5,6 +5,7 @@
 #endif
 #include "calx_rt_internal.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
