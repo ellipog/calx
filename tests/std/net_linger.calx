@@ -1,7 +1,8 @@
 // std.net: a close is graceful when input is unread (CLX-530). The server closes a connection
 // whose last bytes the system still holds while input it hasn't read waits: the other end still
 // gets every byte and then the end, not a reset. `drain` waits for a connection closing gracefully
-// until the other end closes or the time `close` gave runs out.
+// until the other end closes or the time `close` gave runs out. A close given no time, of a
+// connection with nothing left to send, closes the socket without another poll (CLX-914).
 import std.net.{Conn, Event, Net}
 import std.thread.{sleep}
 
@@ -101,6 +102,32 @@ fn last_bytes(server: Net, client: Net, linger_ms: i64) -> String {
     return "{server_closed} {client_closed} {same}"
 }
 
+// The server sends `n` bytes, and once the system has taken them it closes with no time to linger
+// and isn't polled again. Whether the client, which starts reading after that, gets them all and
+// then the end.
+fn closed_unpolled(server: Net, client: Net, n: usize) -> bool {
+    let (s, c) = pair(server, client)
+    server.write(s, [7; n])
+    var events = List<Event>()
+    var rounds = 0
+    server.poll(0, mut events)
+    while server.queued(s) > 0 and rounds < 3000 {
+        server.poll(1, mut events)
+        rounds += 1
+    }
+    server.close(s, 0)
+    var got = List<u8>()
+    for _ in 0..300 {
+        client.poll(10, mut events)
+        _ = client.read(c, mut got)
+        if has_closed(events, c) {
+            client.close(c, 0)
+            return got.len() == n
+        }
+    }
+    return false
+}
+
 fn main() {
     let server = Net.new()!
     let client = Net.new()!
@@ -140,4 +167,12 @@ fn main() {
         }
     }
     println("{String.from_utf8(last) ?? "?"}")    // out: ok
+
+    var whole = 0
+    for i in 0usize..20 {
+        if closed_unpolled(server, client, 1 + i * 5000) {
+            whole += 1
+        }
+    }
+    println("{whole}")    // out: 20
 }

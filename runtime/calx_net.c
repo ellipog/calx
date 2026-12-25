@@ -959,21 +959,28 @@ static void linger_recv(net* n, net_slot* s) {
     s->receiving = 1;
 }
 
+/* Closes the handle, cancelling first the receive the system holds: closed while one is pending, a
+ * socket resets the connection, which can throw away what was sent before the peer read it. It
+ * doesn't wait for the receive to come back, as only a poll takes that in, and the program may
+ * never poll again (CLX-914). The slot does, before it's freed (see retire). */
+static void close_cancelled(net_slot* s) {
+    if (s->s == INVALID_SOCKET) return;
+    if (s->receiving) CancelIoEx((HANDLE)s->s, &s->rop.ov);
+    if (!s->pipe) shutdown(s->s, SD_SEND);
+    close_h(s, s->s);
+    s->s = INVALID_SOCKET;
+}
+
 static void linger_end(net* n, net_slot* s) {
     linger_stop(n, s);
-    if (s->receiving) {
-        CancelIoEx((HANDLE)s->s, &s->rop.ov); /* the socket closes when it comes back */
-    } else if (s->s != INVALID_SOCKET) {
-        close_h(s, s->s);
-        s->s = INVALID_SOCKET;
-    }
+    close_cancelled(s);
 }
 
 /* Closes a connection the program closed, once what it queued is sent. Closing a socket while a
  * receive is pending resets the connection, which can throw away what was sent before the peer
  * read it, so a socket's write side is shut and its receives go on, dropping what comes, until
  * the other end closes or the time runs out (see linger_start). A pipe, or a close given no time,
- * cancels the receive, and the handle closes when it comes back. */
+ * cancels the receive and closes at once. */
 static void finish(net* n, net_slot* s) {
     if (!s->pipe && s->linger_ms != 0) {
         if (shutdown(s->s, SD_SEND) != 0) {
@@ -986,13 +993,8 @@ static void finish(net* n, net_slot* s) {
         if (!s->receiving) linger_recv(n, s);
         return;
     }
-    if (!s->receiving) {
-        lost(n, s);
-        return;
-    }
-    s->state = CONN_CLOSED;
-    CancelIoEx((HANDLE)s->s, &s->rop.ov);
-    emit(n, EV_CLOSED, s);
+    close_cancelled(s);
+    lost(n, s);
 }
 
 static void post_recv(net* n, net_slot* s) {
@@ -1262,13 +1264,8 @@ static void completed(net* n, OVERLAPPED_ENTRY* e) {
                     break;
                 }
                 linger_stop(n, s);
-                /* The other end closed, the time ran out, or `finish` cancelled the receive: now
-                 * the socket closes. */
-                if (s->s != INVALID_SOCKET) {
-                    if (!s->pipe) shutdown(s->s, SD_SEND);
-                    close_h(s, s->s);
-                    s->s = INVALID_SOCKET;
-                }
+                /* The other end closed, so the socket does too, if it hasn't already. */
+                close_cancelled(s);
                 break;
             }
             if (!ok || bytes == 0) {
@@ -2968,8 +2965,7 @@ static const cx_net_hooks_t net_hooks = {cx_net_wake, net_watch};
 cx_usize cx_net_hooks(void) { return (cx_usize)(uintptr_t)&net_hooks; }
 
 /* Whether every connection has sent what was queued on it, and each the program closed has
- * closed: once a graceful close has seen the other end close or run out of time, and on Windows
- * once its receive has come back and the socket closed with it. */
+ * closed: once a graceful close has seen the other end close or run out of time. */
 static int settled(net* n) {
     if (n->nlinger) return 0;
     for (size_t i = 0; i < n->nslots; i++) {
