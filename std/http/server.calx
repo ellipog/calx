@@ -1286,11 +1286,18 @@ impl Server {
         self.narrow(limit)
     }
 
-    // The connection `id` closed, though a request on it is still being answered.
+    // The connection `id` closed, though a request on it is still being answered. The rest of a
+    // file it's being sent is left unread, as nothing written to it from now on goes.
     fn cut(mut self, id: u32) {
         self.clients[id].busy = true
         self.net.close(self.clients[id].conn)
         self.drop_reads(id)
+        for i in 0..self.streams.len() {
+            if self.streams[i].conn.id() == id {
+                close_quietly(self.streams.swap_remove(i).file)
+                break
+            }
+        }
     }
 
     // The request coming in on the connection `id` answered with an error, and the connection
