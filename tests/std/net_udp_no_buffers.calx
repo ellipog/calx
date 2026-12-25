@@ -1,0 +1,90 @@
+// A UDP socket whose system says ENOBUFS, that it has no memory for a datagram now, tries it again
+// a little later, and every datagram goes, in order (CLX-904). No readiness says when the system
+// has room again, so a socket that waited for one never sent another. The program runs itself with
+// a `sendto` that fails so 10 times running, which takes 9 waits, and then every third time. There's
+// no such error on Windows.
+// mode: once
+// file: main.calx
+import std.env.{args, os, script, variable}
+import std.net.{Address, Event, Ip, Net}
+import std.path.{join, parent_dir}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+
+fn send_and_count() {
+    let net = Net.new()!
+    let a = net.bind_udp("127.0.0.1", 0)!
+    let b = net.bind_udp("127.0.0.1", 0)!
+    let start = unsafe { Instant.now() }
+    for i in 0..20 {
+        a.send_to("{i}".to_bytes(), Address { ip: Ip.V4([127, 0, 0, 1]), port: b.port() })!
+    }
+    var got = List<String>()
+    var events = List<Event>()
+    while got.len() < 20 {
+        net.poll(5000, mut events)
+        if events.is_empty() {
+            break
+        }
+        while let d = b.receive_from() {
+            got.push(String.from_utf8(d.bytes.copy()) ?? String("?"))
+        }
+    }
+    let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
+    println("{got.join(" ")}")
+    println("waited between tries: {ms >= 45}")
+}
+
+fn main() {
+    if os() == "windows" {
+        println("0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\nwaited between tries: true")
+        return
+    }
+    if not args().is_empty() {
+        send_and_count()
+        return
+    }
+    let dir = parent_dir(script()!)!
+    let lib = join(dir.copy(), "nobufs.so")
+    let kind = if os() == "macos" { "-dynamiclib" } else { "-shared" }
+    Command.new(variable("CALX_CC") ?? String("clang")).args([String(kind), "-fPIC", "nobufs.c", "-o", lib.copy()]).dir(dir).run()!
+    let name = if os() == "macos" { "DYLD_INSERT_LIBRARIES" } else { "LD_PRELOAD" }
+    print(Command.new(current_exe()).arg("again").env(name, lib).read()!)
+    // out: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+    // out: waited between tries: true
+}
+
+// file: nobufs.c
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+
+static int calls;
+
+/* sendmsg sends what sendto does, and this library leaves it alone. */
+static ssize_t nobufs_sendto(int fd, const void* p, size_t n, int flags, const struct sockaddr* to, socklen_t len) {
+    calls++;
+    if (calls <= 10 || calls % 3 == 0) {
+        errno = ENOBUFS;
+        return -1;
+    }
+    struct iovec part = {(void*)p, n};
+    struct msghdr m = {0};
+    m.msg_name = (void*)to;
+    m.msg_namelen = len;
+    m.msg_iov = &part;
+    m.msg_iovlen = 1;
+    return sendmsg(fd, &m, flags);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+    const void *mine, *theirs;
+} swap = {(const void*)nobufs_sendto, (const void*)sendto};
+#else
+ssize_t sendto(int fd, const void* p, size_t n, int flags, const struct sockaddr* to, socklen_t len) {
+    return nobufs_sendto(fd, p, n, flags, to, len);
+}
+#endif

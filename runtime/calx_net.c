@@ -129,6 +129,7 @@ enum { CONN_CONNECTING, CONN_OPEN, CONN_CLOSING, CONN_CLOSED };
 #define NET_GONE 65536 /* how much of a queue has gone before what's left moves to its front */
 #define NET_UDP_MAX 65536 /* the most a datagram can hold, and more */
 #define NET_UDP_KEEP (1 << 20) /* bytes of datagrams a UDP socket keeps waiting, either way */
+#define NET_UDP_AGAIN 5        /* milliseconds until a datagram the system had no memory for is tried again */
 #define UDP_HEAD 27 /* before each datagram that arrived: its length, then its address (addr_parts) */
 
 static _Thread_local cx_u32 net_err_kind;
@@ -289,6 +290,7 @@ struct net_slot {
 #else
     int fd;
     int writable;
+    int again;  /* a UDP socket's send met ENOBUFS, and is tried again at the poller's `udp_again` */
 #endif
 };
 
@@ -297,6 +299,7 @@ typedef struct {
     HANDLE iocp;
 #else
     int ep;  /* the epoll, or on macOS the kqueue */
+    cx_i64 udp_again;  /* when sends that met ENOBUFS are tried again, a monotonic millisecond, or 0 */
 #endif
     net_slot** slots;
     size_t nslots, slots_cap;
@@ -2121,9 +2124,23 @@ static void accept_all(net* n, net_slot* l) {
     }
 }
 
+/* A UDP send failed with `error`: 1 if the datagram waits, 0 if it's lost. ENOBUFS, which macOS
+ * gives, says the system or the interface has no memory for it, not that the socket is full, so
+ * nothing becomes writable once there is some. It's tried again a little later instead, as asking
+ * at once would keep a poll spinning for as long as an interface is down (CLX-904). */
+static int udp_later(net* n, net_slot* s, int error) {
+    if (error != EAGAIN && error != EWOULDBLOCK && error != ENOBUFS) return 0;
+    s->writable = 0;
+    if (error == ENOBUFS) {
+        s->again = 1;
+        if (!n->udp_again) n->udp_again = now_ms() + NET_UDP_AGAIN;
+    }
+    return 1;
+}
+
 /* Sends the datagrams that waited for room, each on its own multicast interface, while the socket
  * takes them. One the system refuses is dropped, as one it can't deliver is. */
-static void udp_flush(net_slot* s) {
+static void udp_flush(net* n, net_slot* s) {
     while (s->writable && s->state != CONN_CLOSED && buf_live(&s->out)) {
         size_t len;
         cx_u32 mif;
@@ -2133,13 +2150,23 @@ static void udp_flush(net_slot* s) {
         udp_mif(s, mif);
         ssize_t r = sendto(s->fd, p, len, 0, (struct sockaddr*)&to, to_len);
         if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
-            s->writable = 0;
-            break;
-        }
+        if (r < 0 && udp_later(n, s, errno)) break;
         udp_pop(s, len, to_len);
     }
     if (!buf_live(&s->out)) s->out.at = s->out.len = 0;
+}
+
+/* Tries the sends that met ENOBUFS again, once it's time. One that meets it again sets the next. */
+static void udp_try_again(net* n) {
+    if (!n->udp_again || now_ms() < n->udp_again) return;
+    n->udp_again = 0;
+    for (size_t i = 0; i < n->nslots; i++) {
+        net_slot* s = n->slots[i];
+        if (s->kind != SLOT_UDP || !s->again) continue;
+        s->again = 0;
+        s->writable = 1;
+        udp_flush(n, s);
+    }
 }
 
 /* Takes every datagram that has arrived on a UDP socket. */
@@ -2178,7 +2205,7 @@ static void ready(net* n, net_slot* s, cx_u32 e) {
         if (e & (RD_IN | RD_ERR)) udp_readable(n, s);
         if (e & RD_OUT) {
             s->writable = 1;
-            udp_flush(s);
+            udp_flush(n, s);
         }
         return;
     }
@@ -2215,6 +2242,11 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
     for (;;) {
         /* A graceful close whose time runs out ends the wait, to close its socket. */
         int w = n->nlinger ? (int)linger_wait(n, wait) : wait;
+        if (n->udp_again) {
+            cx_i64 left = n->udp_again - now_ms();
+            if (left < 0) left = 0;
+            if (w < 0 || left < w) w = (int)left;
+        }
 #ifdef __APPLE__
         struct kevent evs[64];
         struct timespec ts = {w / 1000, (long)(w % 1000) * 1000000};
@@ -2259,6 +2291,7 @@ static void wait_events(net* n, cx_i64 timeout_ms) {
                 continue;
             }
         }
+        udp_try_again(n);
         linger_expire(n);
         if (n->nev || timeout_ms == 0) return;
         if (timeout_ms > 0) {
@@ -3423,10 +3456,7 @@ static cx_i32 udp_send(net* n, net_slot* s, const cx_u8* p, cx_usize len, const 
             if (WSAGetLastError() == WSAEWOULDBLOCK) break;
             if (WSAGetLastError() == WSAEINTR) continue;
 #else
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
-                s->writable = 0;
-                break;
-            }
+            if (udp_later(n, s, errno)) break;
             if (errno == EINTR) continue;
 #endif
             fail_os();
