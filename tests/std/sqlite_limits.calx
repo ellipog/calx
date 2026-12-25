@@ -29,6 +29,19 @@ fn limits() ! SqliteError {
     _ = try db.set_limit(Limit.Column, previous)
     println("{try db.query_one("SELECT 1, 2")}")    // out: some([1, 2])
 
+    // One more term than an expression may be deep is an error, as Python's is.
+    println("{db.limit(Limit.ExprDepth)}")    // out: 1000
+    _ = try db.execute("SELECT 1{"+1".repeat(999)}")
+    for sql in ["SELECT 1{"+1".repeat(1000)}", "SELECT 1{"+1".repeat(400000)}", "SELECT {"(".repeat(400000)}1"] {
+        if let err(e) = db.execute(sql) { println("{e.code}") }    // out: 1
+        // out: 1
+        // out: 1
+    }
+    let depth = try db.set_limit(Limit.ExprDepth, 3)
+    _ = try db.execute("SELECT 1+1+1")
+    rejected(db, "SELECT 1+1+1+1")    // out: 1
+    _ = try db.set_limit(Limit.ExprDepth, depth)
+
     _ = try db.set_limit(Limit.VariableNumber, 2)
     rejected(db, "SELECT ?3", [Value.Null, Value.Null, Value.Null])    // out: 1
     _ = try db.set_limit(Limit.Length, 32)

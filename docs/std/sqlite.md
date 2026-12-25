@@ -100,6 +100,7 @@ Import `Limit` from `std.sqlite`. `try db.set_limit(Limit.Column, 64)` returns t
 | `Limit.Column` | Columns in a table or result, and terms in lists such as `ORDER BY` |
 | `Limit.VdbeOp` | Instructions SQLite can allocate for a compiled program. Exceeding it gives `SQLITE_NOMEM` (7), not an interruption |
 | `Limit.VariableNumber` | Highest parameter number, so `?100` needs at least 100 |
+| `Limit.ExprDepth` | How deeply an expression nests, 1000 at most: `1+1+1` is 3 deep. Exceeding it gives `SQLITE_ERROR` (1) |
 
 Set limits before preparing SQL. Changing a limit clears the statement cache but doesn't recompile statements you already hold. Use `set_progress` to bound instructions executed, including repetitions in a loop.
 
