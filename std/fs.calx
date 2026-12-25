@@ -539,7 +539,8 @@ impl FileLock {
 /// waits until they're on the disk, then takes an exclusive lock on the whole file without
 /// waiting. That's what Java's `FileChannel` does as vanilla takes a world's `session.lock`, so
 /// vanilla and a Calx program refuse each other's lock. `none` if another lock is held on the
-/// file, by this program or another.
+/// file, by this program or another. With no `bytes` it writes nothing and doesn't wait for the
+/// disk.
 ///
 /// On Windows it's `LockFileEx`'s lock, which every program's reads and writes of the file
 /// respect, so while another program holds one, even the write is refused, and that's `none`
