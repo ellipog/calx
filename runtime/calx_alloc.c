@@ -1056,6 +1056,11 @@ static void reserve_arena(void) {
     cx_u8* tables = reserve((cx_usize)ARENA_PAGES * (sizeof(page_info) + sizeof(cx_u32)));
     if (!tables) return;
     arena = reserve((cx_usize)ARENA_PAGES << PAGE_SHIFT);
+#ifdef MADV_HUGEPAGE
+    /* Small blocks are most of what many programs read and write. A page given back takes only its
+     * own 64 KiB out of the huge page it's in. */
+    if (arena && alloc_hugepages) madvise(arena, (cx_usize)ARENA_PAGES << PAGE_SHIFT, MADV_HUGEPAGE);
+#endif
     page_of = (page_info*)tables;
     free_pages = (cx_u32*)(tables + (cx_usize)ARENA_PAGES * sizeof(page_info));
 }
