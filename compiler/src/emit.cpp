@@ -12244,7 +12244,7 @@ $dropall    m->len = 0;
         const Expr* recv = e->callee ? e->callee->lhs : nullptr;
         if (!recv || (recv->kind != ExprKind::name && recv->kind != ExprKind::self) || recv->ref != Ref::local || !recv->local)
             return nullptr;
-        if (!recv->type || recv->type->kind != TypeKind::list) return nullptr;
+        if (!recv->type || recv->type->kind != TypeKind::list || recv->type->shared) return nullptr;
         return recv->local;
     }
 
@@ -12365,15 +12365,16 @@ $dropall    m->len = 0;
         std::unordered_set<const Expr*> unchecked;
     };
 
-    // Whether `b` is compact and contains no nested loops/closures/items so versioning it cannot
-    // duplicate C loop labels or bloat code size.
+    // Whether `b` is compact and contains no nested loops/matches/closures/items so versioning it
+    // cannot duplicate C labels or bloat code size.
     static bool is_versionable_body(const Block* b) {
         if (!b) return false;
         std::size_t count = 0;
         bool ok = true;
         auto check_expr = [&](auto&& self, const Expr* e) -> void {
             if (!e || !ok) return;
-            if (e->kind == ExprKind::loop || e->kind == ExprKind::closure) {
+            if (e->kind == ExprKind::loop || e->kind == ExprKind::closure || e->kind == ExprKind::match ||
+                e->parts->loop_id != 0) {
                 ok = false;
                 return;
             }
@@ -12628,7 +12629,8 @@ $dropall    m->len = 0;
         };
         auto walk = [&](auto&& self, Expr* e) -> void {
             if (!e) return;
-            if (e->kind == ExprKind::index && e->lhs->type && e->lhs->type->kind == TypeKind::list &&
+            if (e->kind == ExprKind::index && !e->box_value && !e->map_find && e->lhs->type &&
+                e->lhs->type->kind == TypeKind::list && !e->lhs->type->shared &&
                 (e->lhs->kind == ExprKind::name || e->lhs->kind == ExprKind::self) && e->lhs->ref == Ref::local &&
                 e->lhs->local && is_place(e->lhs) && !place_has_effects(e->lhs) && !effects(e->rhs)) {
                 const Local* l = e->lhs->local;
