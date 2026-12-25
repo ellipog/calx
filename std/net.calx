@@ -969,7 +969,10 @@ impl Net {
     /// what the other end sends is read and dropped for up to `linger_ms` milliseconds, or until
     /// it closes too, before the socket closes, so the other end isn't sent a reset that could
     /// throw away the last bytes. A negative `linger_ms` waits for the other end however long
-    /// it takes; 0 closes the socket as soon as what was queued has gone.
+    /// it takes; 0 closes the socket as soon as what was queued has gone, at once if nothing was.
+    /// What's left to send, and the wait for the other end, go on only in `poll` and `drain`: if
+    /// neither is called again, the socket stays open until `free` or the end of the program,
+    /// also when the `Net` is dropped.
     @track_caller
     pub fn close(self, conn: Conn, linger_ms: i64 = 5000) {
         let id = self.id_of(conn)
