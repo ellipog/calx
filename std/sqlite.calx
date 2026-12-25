@@ -177,6 +177,7 @@ pub enum Limit {
     Column,
     VdbeOp,
     VariableNumber,
+    ExprDepth,
 }
 
 impl Limit {
@@ -188,6 +189,7 @@ impl Limit {
             Limit.Column => 2,
             Limit.VdbeOp => 5,
             Limit.VariableNumber => 9,
+            Limit.ExprDepth => 3,
         }
     }
 }

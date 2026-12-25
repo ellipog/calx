@@ -2958,7 +2958,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         parts_ok = parts_ok && vendor("sqlite", "SQLite for std.sqlite", "about 15 seconds", src, {src},
                                       {"-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=2", "-DSQLITE_DEFAULT_MEMSTATUS=0",
                                        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1", "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                                       "-DSQLITE_MAX_EXPR_DEPTH=0", "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
+                                       "-DSQLITE_OMIT_DECLTYPE", "-DSQLITE_OMIT_DEPRECATED",
                                        "-DSQLITE_OMIT_SHARED_CACHE",
                                        "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_USE_ALLOCA", "-DSQLITE_ENABLE_FTS5",
                                        "-DSQLITE_ENABLE_RTREE", "-DSQLITE_ENABLE_MATH_FUNCTIONS"});
