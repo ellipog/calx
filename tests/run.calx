@@ -123,6 +123,152 @@ struct Args {
     simulator_only: bool
     /// Build each runnable test once and run its program this many times.
     repeat: u32 = 1
+    /// Disable fusing pure single-file tests into shared test binaries.
+    no_fuse: bool
+}
+
+// Heavy driver/multi-build tests that dominate tail latency and shard balance.
+fn is_heavy_test(t: Test) -> bool {
+    if t.once or t.name.starts_with("tests/library/") or t.name.starts_with("tests/packages/") or t.name.starts_with("tests/plugin/") {
+        return true
+    }
+    return t.source.contains("CALX") or t.source.contains("Command.new")
+}
+
+// Whether a single-file runnable test is pure and safe to fuse into a shared multi-module binary.
+fn can_fuse(t: Test) -> bool {
+    if not t.files.is_empty() or not t.errors.is_empty() or t.panics != none or not t.stderr.is_empty() {
+        return false
+    }
+    if not t.stdin.is_empty() or not t.args.is_empty() or not t.libs.is_empty() or not t.flags.is_empty() {
+        return false
+    }
+    if t.firewall != none or not t.needs.is_empty() or t.simulator != none or t.status != 0 or not t.kind.is_empty() or t.once {
+        return false
+    }
+    let blocked = [
+        "unsafe", "extern", "global", "attr ", "module ", "eprint", "CALX", "@cli", "@export_c", "@link", "@test",
+        "std.env", "std.process", "std.io", "std.fs", "std.net", "std.http", "std.thread", "std.time", "std.sql",
+        "std.plugin", "std.c", "std.sys", "std.cli", "std.random", "std.log", "panic(", "todo(", "unreachable(",
+    ]
+    for b in blocked {
+        if t.source.contains(b) {
+            return false
+        }
+    }
+    var main_count: usize = 0
+    for line in t.source.lines() {
+        let tr = line.trim()
+        if tr == "fn main() \{" or tr == "pub fn main() \{" {
+            main_count += 1
+        } else if tr.starts_with("import ") and not tr.starts_with("import std.") {
+            return false
+        }
+    }
+    return main_count == 1
+}
+
+// Rewrites the single `fn main() {` line of a fuseable test to `pub fn __cx_test_main() {`.
+fn rewrite_for_fusion(source: String) -> String {
+    var out = String()
+    for line in source.lines() {
+        let tr = line.trim()
+        if tr == "fn main() \{" or tr == "pub fn main() \{" {
+            out.push_str("pub fn __cx_test_main() \{\n")
+        } else {
+            out.push_str(line)
+            out.push('\n')
+        }
+    }
+    return out
+}
+
+// Runs `cmds` up to `at_once` in parallel, launching highest-weight commands first (LPT) so slow
+// multi-build tests start immediately at t=0 and fast tests backfill the tail.
+fn output_all_lpt(cmds: List<Command>, weights: List<u32>, at_once: usize) -> List<Output> ! Error {
+    let n = cmds.len()
+    if n <= 1 {
+        return try output_all(cmds, at_once)
+    }
+    var order: List<usize> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by(|a, b| weights[b].cmp(weights[a]))
+    var sorted: List<Command> = []
+    for idx in order {
+        sorted.push(cmds[idx].copy())
+    }
+    let sorted_outs = try output_all(sorted, at_once)
+    var inv: List<usize> = [0usize; n]
+    for pos in 0..n {
+        inv[order[pos]] = pos
+    }
+    var result: List<Output> = []
+    for i in 0..n {
+        result.push(sorted_outs[inv[i]].copy())
+    }
+    return result
+}
+
+struct BatchCheckResult {
+    fallback: bool
+    status: i32
+    wall_ns: u64
+    text: String
+    json: String
+}
+
+// Parses length-framed records produced by `calx check --batch`.
+fn parse_batch_check(raw: List<u8>, count: usize) -> List<BatchCheckResult> {
+    var out: List<BatchCheckResult> = []
+    for _ in 0..count {
+        out.push(BatchCheckResult { fallback: true, status: 0, wall_ns: 0, text: String(), json: String() })
+    }
+    var off: usize = 0
+    let n = raw.len()
+    while off < n {
+        var nl = off
+        while nl < n and raw[nl] != 10u8 {
+            nl += 1
+        }
+        let hdr = decode_lossy(raw, off, nl).trim()
+        off = if nl < n { nl + 1 } else { n }
+        if not hdr.starts_with("JOB ") {
+            break
+        }
+        let parts = hdr.split_whitespace()
+        if parts.len() < 7 {
+            break
+        }
+        let id = usize.parse(parts[1].copy()) ?? count
+        let fb = (u64.parse(parts[2].copy()) ?? 1) != 0
+        let st = i32.parse(parts[3].copy()) ?? 1
+        let ns = u64.parse(parts[4].copy()) ?? 0
+        let tlen = usize.parse(parts[5].copy()) ?? 0
+        let jlen = usize.parse(parts[6].copy()) ?? 0
+        if off + tlen + jlen > n {
+            break
+        }
+        let text = if tlen > 0 { decode_lossy(raw, off, off + tlen) } else { String() }
+        off += tlen
+        let js = if jlen > 0 { decode_lossy(raw, off, off + jlen) } else { String() }
+        off += jlen
+        if off < n and raw[off] == 10u8 {
+            off += 1
+        }
+        if id < count {
+            out[id] = BatchCheckResult { fallback: fb, status: st, wall_ns: ns, text: text, json: js }
+        }
+    }
+    return out
+}
+
+struct FusedBatch {
+    release: bool
+    dir: String
+    job_indices: List<usize>
+    cmd_idx: usize
 }
 
 // 64-bit FNV-1a of `s`, as 16 lower-case hex digits, for stable per-test folders.
@@ -135,13 +281,19 @@ fn name_hash(s: String) -> String {
 }
 
 // Which part of the tests, from 0, a test is in when they're split into `n`, by its name, so a test
-// stays in one part however the others change. The iOS simulator's tests, `sims` by name, take
-// turns from the first part, so each part that has one has a simulator of its own, and runs on it
-// one at a time, as two at once on one simulator make http_ios fail.
-fn shard_of(t: Test, n: u64, sims: List<String>) -> u64 {
+// stays in one part however the others change. Simulator tests and heavy driver/library tests take
+// turns round-robin across shards so every shard finishes at roughly the same time.
+fn shard_of(t: Test, n: u64, sims: List<String>, heavies: List<String>) -> u64 {
     if t.simulator != none {
         for i in 0..sims.len() {
             if sims[i] == t.name {
+                return u64(i) % n
+            }
+        }
+    }
+    if is_heavy_test(t) {
+        for i in 0..heavies.len() {
+            if heavies[i] == t.name {
                 return u64(i) % n
             }
         }
@@ -417,6 +569,11 @@ struct Job {
     main_cmd: usize
     run_cmds: List<usize> // extra runs when --repeat > 1
     json_cmd: usize
+    batch_check_id: usize? // set when checked via in-process `calx check --batch`
+    fused_batch: usize?    // set when run inside a fused multi-module test binary
+    fused_slot: usize      // slot index inside `fused_batch`
+    check_flags: List<String>
+    check_only: bool
     problems: List<String>
     sim: bool            // main_cmd is in the simulator's runs
 }
@@ -459,13 +616,17 @@ fn main() {
     }
     if let s = shard {
         var sims: List<String> = []
+        var heavies: List<String> = []
         for t in tests {
             if t.simulator != none {
                 sims.push(t.name.copy())
+            } else if is_heavy_test(t) {
+                heavies.push(t.name.copy())
             }
         }
         sims.sort()
-        tests.retain(|t| shard_of(t, s.1, sims) == s.0)
+        heavies.sort()
+        tests.retain(|t| shard_of(t, s.1, sims, heavies) == s.0)
     }
     var skipped: usize = 0
     for t in tests {
@@ -546,21 +707,31 @@ fn main() {
     var jobs: List<Job> = []
     var lib_cmds: List<Command> = []
     var cmds: List<Command> = []
+    var cmd_weights: List<u32> = []
     // The runs on the iOS simulator, one at a time once the rest are done: a build cache lets them
     // all start at once, and with the simulator that busy, http_ios's connections sat idle past
     // their limit and closed.
     var sim_cmds: List<Command> = []
     var folders: List<Folder> = []
+    var batch_manifest_lines: List<String> = []
+    var fuse_debug_jobs: List<usize> = []
+    var fuse_release_jobs: List<usize> = []
+    let at_once = if a.jobs > 0 { usize(a.jobs) } else { usize(unsafe { process.processors() }) }
+    let limit_child_jobs = at_once >= 4 and env.variable("CALX_JOBS") == none
+    let allow_fuse = not a.no_fuse and repeat == 1
     var ti: usize = 0
     for t in tests {
         let count = if t.errors.is_empty() and not t.once { modes.len() } else { 1 }
         // A multi-file test that checks stderr (such as attribute expansion printing) expects a
         // fresh folder each run so compile-time expansion isn't skipped by the expand cache.
         let fresh_dir = fixed_work and not t.files.is_empty() and not t.stderr.is_empty()
+        let fuseable = allow_fuse and can_fuse(t)
+        let heavy = is_heavy_test(t)
         for mi in 0..count {
-            let mode_name = if modes[mi] == "release" { "release" } else { "debug" }
+            let is_rel = modes[mi] == "release"
+            let mode_name = if is_rel { "release" } else { "debug" }
             let dir = if fresh_dir { slashes(fs.temp_dir()!) } else if fixed_work { "{tmp}/{name_hash(t.name)}/{mode_name}" } else { "{tmp}/{jobs.len()}" }
-            var folder = Folder { dir: dir.copy(), files: [], temp: t.errors.is_empty() }
+            var folder = Folder { dir: dir.copy(), files: [], temp: t.errors.is_empty() and not fuseable }
             var source = String()
             if not t.files.is_empty() {
                 for f in t.files {
@@ -571,12 +742,15 @@ fn main() {
                 source = fp.copy()
             } else {
                 source = "{dir}/example.calx"
-                folder.files.push((source.copy(), t.source.copy()))
+                if not fuseable {
+                    folder.files.push((source.copy(), t.source.copy()))
+                }
             }
-            folders.push(folder)
-            var job = Job {
-                test: ti, release: modes[mi] == "release", dir: dir.copy(), source: source.copy(), libs: [], lib_cmds: [],
-                build_cmd: none, prog: String(), stdin_text: String(), main_cmd: 0, run_cmds: [], json_cmd: 0, problems: [], sim: false,
+            let check_only_kind = t.kind == "staticlib" or t.kind == "cdylib" or t.kind == "plugin" or t.kind == "plugin-unsafe" or t.kind == "wasm32"
+            let is_check_job = not t.errors.is_empty() or check_only_kind
+            // Batched checks without files and fuseable tests don't need per-test directories.
+            if not fuseable and (not is_check_job or not folder.files.is_empty()) {
+                folders.push(folder)
             }
             var lib_flag: List<String> = if t.kind == "library" {
                 ["--lib"]
@@ -598,24 +772,24 @@ fn main() {
             for flag in t.flags {
                 lib_flag.push(flag.copy())
             }
-            let check_only_kind = t.kind == "staticlib" or t.kind == "cdylib" or t.kind == "plugin" or t.kind == "plugin-unsafe" or t.kind == "wasm32"
+            var job = Job {
+                test: ti, release: is_rel, dir: dir.copy(), source: source.copy(), libs: [], lib_cmds: [],
+                build_cmd: none, prog: String(), stdin_text: String(), main_cmd: 0, run_cmds: [], json_cmd: 0,
+                batch_check_id: none, fused_batch: none, fused_slot: 0, check_flags: lib_flag.copy(),
+                check_only: check_only_kind, problems: [], sim: false,
+            }
             // Library and wasm32 check kinds have no native `main` to run, so they're checked, for no errors if none are expected.
-            if not t.errors.is_empty() or check_only_kind {
-                var check: List<String> = ["check"]
-                check.extend(lib_flag)
-                check.push(source.copy())
-                job.main_cmd = cmds.len()
-                cmds.push(calx_cmd(calx.copy(), root.copy(), check))
-                if not t.errors.is_empty() {
-                    var json_words: List<String> = ["check"]
-                    json_words.extend(lib_flag)
-                    json_words.push("--json")
-                    json_words.push("--stdin")
-                    json_words.push(source.copy())
-                    // The main file's text, as an editor would send it, from what was read already.
-                    let text = if t.files.is_empty() { t.source.copy() } else { t.files[0].1.copy() }
-                    job.json_cmd = cmds.len()
-                    cmds.push(calx_cmd(calx.copy(), root.copy(), json_words).input(text.to_bytes()))
+            if is_check_job {
+                let bid = batch_manifest_lines.len()
+                let want_json = if not t.errors.is_empty() { "1" } else { "0" }
+                batch_manifest_lines.push("{bid}\t{source}\t{want_json}\t{lib_flag.join(" ")}")
+                job.batch_check_id = some(bid)
+            } else if fuseable {
+                let jidx = jobs.len()
+                if is_rel {
+                    fuse_release_jobs.push(jidx)
+                } else {
+                    fuse_debug_jobs.push(jidx)
                 }
             } else {
                 for k in 0..t.libs.len() {
@@ -673,7 +847,10 @@ fn main() {
                     }
                     // The system's temporary folder, for the program, is one of its own in its test's
                     // folder, so what it leaves there is seen, and removed with the test's folder.
-                    let run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
+                    var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
+                    if limit_child_jobs and not t.name.ends_with("lto_jobs.calx") {
+                        run = run.env("CALX_JOBS", if heavy { "2" } else { "1" })
+                    }
                     if t.simulator != none {
                         job.sim = true
                         job.main_cmd = sim_cmds.len()
@@ -682,9 +859,11 @@ fn main() {
                         job.main_cmd = cmds.len()
                         let temp = "{dir}/tmp".replace("/", "\\")
                         cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+                        cmd_weights.push(if heavy { 40u32 } else if job.release { 20u32 } else { 10u32 })
                     } else {
                         job.main_cmd = cmds.len()
                         cmds.push(run.env("TMPDIR", "{dir}/tmp"))
+                        cmd_weights.push(if heavy { 40u32 } else if job.release { 20u32 } else { 10u32 })
                     }
                 }
             }
@@ -692,9 +871,100 @@ fn main() {
         }
         ti += 1
     }
+
+    // Build fused mega-binaries (up to 32 pure single-file tests per binary) so ~550 tests share
+    // ~18 links, process launches and Defender scans instead of 550.
+    var fused_batches: List<FusedBatch> = []
+    let fuse_size: usize = 32
+    for (is_rel, list) in [(false, fuse_debug_jobs), (true, fuse_release_jobs)] {
+        if list.len() < 4 {
+            // Too few to bother fusing: run normally.
+            for jidx in list {
+                let tidx = jobs[jidx].test
+                var folder = Folder { dir: jobs[jidx].dir.copy(), files: [], temp: true }
+                if tests[tidx].file_path == none {
+                    folder.files.push((jobs[jidx].source.copy(), tests[tidx].source.copy()))
+                }
+                folders.push(folder)
+                var words: List<String> = ["run"]
+                if is_rel {
+                    words.push("--release")
+                }
+                words.push(jobs[jidx].source.copy())
+                var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout(limit(tests[tidx]) * 1000)
+                if limit_child_jobs {
+                    run = run.env("CALX_JOBS", "1")
+                }
+                jobs[jidx].main_cmd = cmds.len()
+                if windows {
+                    let temp = "{jobs[jidx].dir}/tmp".replace("/", "\\")
+                    cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+                } else {
+                    cmds.push(run.env("TMPDIR", "{jobs[jidx].dir}/tmp"))
+                }
+                cmd_weights.push(if is_rel { 20u32 } else { 10u32 })
+            }
+            continue
+        }
+        var start: usize = 0
+        while start < list.len() {
+            let end = (start + fuse_size).min(list.len())
+            let bid = fused_batches.len()
+            let mname = if is_rel { "release" } else { "debug" }
+            // Deterministic folder name from the batch's member names so `--work-dir` hits the cache.
+            var key_str = String(mname)
+            for pos in start..end {
+                key_str.push('|')
+                key_str.push_str(tests[jobs[list[pos]].test].name)
+            }
+            let bdir = "{tmp}/fuse_{mname}_{name_hash(key_str)}"
+            var bfolder = Folder { dir: bdir.copy(), files: [], temp: true }
+            var driver = String()
+            var bjobs: List<usize> = []
+            for pos in start..end {
+                let slot = pos - start
+                let jidx = list[pos]
+                let tidx = jobs[jidx].test
+                bfolder.files.push(("{bdir}/t{slot}.calx", rewrite_for_fusion(tests[tidx].source.copy())))
+                driver.push_str("import t{slot}\n")
+                jobs[jidx].fused_batch = some(bid)
+                jobs[jidx].fused_slot = slot
+                bjobs.push(jidx)
+            }
+            driver.push_str("fn main() \{\n")
+            for slot in 0..bjobs.len() {
+                driver.push_str("    println(\"__CX_FUSE_BEGIN_{slot}__\")\n")
+                driver.push_str("    t{slot}.__cx_test_main()\n")
+            }
+            driver.push_str("    println(\"__CX_FUSE_END__\")\n\}\n")
+            let dpath = "{bdir}/driver.calx"
+            bfolder.files.push((dpath.copy(), driver))
+            folders.push(bfolder)
+            var words: List<String> = ["run"]
+            if is_rel {
+                words.push("--release")
+            }
+            words.push(dpath)
+            var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout(RUN_SECONDS * 1000)
+            if limit_child_jobs {
+                run = run.env("CALX_JOBS", "2")
+            }
+            let cidx = cmds.len()
+            if windows {
+                let temp = "{bdir}/tmp".replace("/", "\\")
+                cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+            } else {
+                cmds.push(run.env("TMPDIR", "{bdir}/tmp"))
+            }
+            cmd_weights.push(if is_rel { 32u32 } else { 28u32 })
+            fused_batches.push(FusedBatch { release: is_rel, dir: bdir, job_indices: bjobs, cmd_idx: cidx })
+            start = end
+        }
+    }
+
     // Each test that's one file and expects no errors must be formatted as `calx fmt` formats it,
     // so the tests show the style too (CLX-160). One of several files, or one that expects errors,
-    // which may not parse, is left as it's written. Checked a hundred to a command, in round two.
+    // which may not parse, is left as it's written. Checked in parallel chunks in round two.
     var fmt_paths: List<String> = []
     for t in tests {
         if let fp = t.file_path {
@@ -706,13 +976,14 @@ fn main() {
     var fmt_cmds: List<usize> = []
     var from: usize = 0
     while from < fmt_paths.len() {
-        let to = if from + 100 < fmt_paths.len() { from + 100 } else { fmt_paths.len() }
+        let to = if from + 250 < fmt_paths.len() { from + 250 } else { fmt_paths.len() }
         var words: List<String> = ["fmt", "--check"]
         for i in from..to {
             words.push(fmt_paths[i].copy())
         }
         fmt_cmds.push(cmds.len())
         cmds.push(calx_cmd(calx.copy(), root.copy(), words))
+        cmd_weights.push(15u32)
         from = to
     }
     // Written at once, as making files is slow on Windows, where each new one is scanned.
@@ -730,11 +1001,54 @@ fn main() {
             fs.write_text(w.0.copy(), w.1.copy())!
         }
     }
-    let at_once = if a.jobs > 0 { usize(a.jobs) } else { usize(unsafe { process.processors() }) }
+    // Run the in-process batch checker in round one alongside library builds.
+    let batch_in = "{tmp}/check_batch.in"
+    let batch_out = "{tmp}/check_batch.out"
+    var batch_cmd_idx: usize? = none
+    if not batch_manifest_lines.is_empty() {
+        fs.write_text(batch_in.copy(), "{batch_manifest_lines.join("\n")}\n")!
+        batch_cmd_idx = some(lib_cmds.len())
+        lib_cmds.push(calx_cmd(calx.copy(), root.copy(), ["check", "--batch", batch_in.copy(), batch_out.copy()]))
+    }
 
-    // Round one: the libraries (and programs built once when --repeat > 1). A test whose build
-    // didn't succeed doesn't run.
+    // Round one: the libraries, in-process batch checks (and programs built once when --repeat > 1).
     let lib_outs = output_all(lib_cmds, at_once)!
+    var batch_results: List<BatchCheckResult> = []
+    if let bci = batch_cmd_idx {
+        if lib_outs[bci].status.success() {
+            if let raw = match fs.read(batch_out.copy()) { ok(b) => some(b), err(_) => none } {
+                batch_results = parse_batch_check(raw, batch_manifest_lines.len())
+            }
+        }
+    }
+    // Any batch-checked job that requested fallback (e.g., custom `@` attribute expansion) runs
+    // via normal subprocesses in round two.
+    for job in mut jobs {
+        if let bid = job.batch_check_id {
+            let need_fb = bid >= batch_results.len() or batch_results[bid].fallback
+            if need_fb {
+                job.batch_check_id = none
+                let tidx = job.test
+                var check: List<String> = ["check"]
+                check.extend(job.check_flags.copy())
+                check.push(job.source.copy())
+                job.main_cmd = cmds.len()
+                cmds.push(calx_cmd(calx.copy(), root.copy(), check))
+                cmd_weights.push(12u32)
+                if not tests[tidx].errors.is_empty() {
+                    var json_words: List<String> = ["check"]
+                    json_words.extend(job.check_flags.copy())
+                    json_words.push("--json")
+                    json_words.push("--stdin")
+                    json_words.push(job.source.copy())
+                    let text = if tests[tidx].files.is_empty() { tests[tidx].source.copy() } else { tests[tidx].files[0].1.copy() }
+                    job.json_cmd = cmds.len()
+                    cmds.push(calx_cmd(calx.copy(), root.copy(), json_words).input(text.to_bytes()))
+                    cmd_weights.push(12u32)
+                }
+            }
+        }
+    }
     var broken: List<bool> = []
     for job in mut jobs {
         var failed = false
@@ -767,6 +1081,7 @@ fn main() {
                     } else {
                         cmds.push(run.env("TMPDIR", rtmp))
                     }
+                    cmd_weights.push(10u32)
                     if r == 0 {
                         job.main_cmd = ix
                     } else {
@@ -778,12 +1093,87 @@ fn main() {
         broken.push(failed)
     }
 
-    // Round two: every program and check, and after them the simulator's runs, one at a time.
-    // Run beside the rest, which keep every core busy, http_ios's servers and clients waited
-    // seconds to run: requests took 3 to 12 s, pings went unanswered, and connections weren't
-    // kept. Alone, the simulator has the machine.
-    let outs = output_all(cmds, at_once)!
+    // Round two: every program, fused batch and fallback check in LPT order, then the simulator's
+    // runs one at a time.
+    let outs = output_all_lpt(cmds, cmd_weights, at_once)!
     let sim_outs = if sim_cmds.is_empty() { List<Output>() } else { output_all(sim_cmds, 1)! }
+
+    // Inspect fused batches; any batch that failed to build/run or had a test mismatch falls back
+    // to running the affected test(s) individually so failure diagnostics stay 100% exact.
+    var fused_ok: List<bool> = [false; jobs.len()]
+    var fallback_jobs: List<usize> = []
+    var fallback_cmds: List<Command> = []
+    for batch in fused_batches {
+        let clean_tmp = match fs.list("{batch.dir}/tmp") { ok(l) => l.is_empty(), err(_) => false }
+        var whole_ok = outs[batch.cmd_idx].status.success() and outs[batch.cmd_idx].error_text().is_empty() and clean_tmp
+        if whole_ok {
+            let lines = outs[batch.cmd_idx].text().lines()
+            var sections: List<List<String>> = []
+            var cur: List<String> = []
+            var expected_slot: usize = 0
+            var started = false
+            var ended = false
+            for line in lines {
+                if not ended and expected_slot < batch.job_indices.len() and line == "__CX_FUSE_BEGIN_{expected_slot}__" {
+                    if started {
+                        sections.push(cur)
+                        cur = []
+                    }
+                    started = true
+                    expected_slot += 1
+                } else if started and not ended and expected_slot == batch.job_indices.len() and line == "__CX_FUSE_END__" {
+                    sections.push(cur)
+                    cur = []
+                    ended = true
+                } else if started and not ended {
+                    cur.push(line.copy())
+                }
+            }
+            if ended and sections.len() == batch.job_indices.len() {
+                for slot in 0..batch.job_indices.len() {
+                    let jidx = batch.job_indices[slot]
+                    if sections[slot] == tests[jobs[jidx].test].out {
+                        fused_ok[jidx] = true
+                    } else {
+                        fallback_jobs.push(jidx)
+                    }
+                }
+            } else {
+                whole_ok = false
+            }
+        }
+        if not whole_ok {
+            for jidx in batch.job_indices {
+                fallback_jobs.push(jidx)
+            }
+        }
+    }
+    for jidx in fallback_jobs {
+        let tidx = jobs[jidx].test
+        let fdir = jobs[jidx].dir.copy()
+        fs.make_dir_all("{fdir}/tmp")!
+        if tests[tidx].file_path == none {
+            fs.write_text(jobs[jidx].source.copy(), tests[tidx].source.copy())!
+        }
+        folders.push(Folder { dir: fdir.copy(), files: [], temp: true })
+        var words: List<String> = ["run"]
+        if jobs[jidx].release {
+            words.push("--release")
+        }
+        words.push(jobs[jidx].source.copy())
+        let run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout(limit(tests[tidx]) * 1000)
+        if windows {
+            let temp = "{fdir}/tmp".replace("/", "\\")
+            fallback_cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
+        } else {
+            fallback_cmds.push(run.env("TMPDIR", "{fdir}/tmp"))
+        }
+    }
+    let fb_outs = if fallback_cmds.is_empty() { List<Output>() } else { output_all(fallback_cmds, at_once)! }
+    var fb_map: List<usize?> = [none; jobs.len()]
+    for fi in 0..fallback_jobs.len() {
+        fb_map[fallback_jobs[fi]] = some(fi)
+    }
 
     // Round three: what each did against what its test expects.
     var failed: usize = 0
@@ -792,7 +1182,26 @@ fn main() {
     for job in jobs {
         var problems = job.problems.copy()
         if not broken[k] {
-            if not tests[job.test].errors.is_empty() {
+            if let bid = job.batch_check_id {
+                if not tests[job.test].errors.is_empty() {
+                    check_error_texts(tests[job.test], job, batch_results[bid].status == 0, batch_results[bid].text.copy(), some(batch_results[bid].status), batch_results[bid].json.copy(), mut p, mut problems)
+                } else if batch_results[bid].status != 0 {
+                    problems.push("exit status {batch_results[bid].status}")
+                    if not batch_results[bid].text.trim().is_empty() {
+                        problems.push("stderr:\n{indent(batch_results[bid].text.trim_end())}")
+                    }
+                }
+            } else if fused_ok[k] {
+                // Passed inside its fused mega-binary.
+            } else if let fi = fb_map[k] {
+                check_run(tests[job.test], job, fb_outs[fi], mut p, mut problems)
+                match fs.list("{job.dir}/tmp") {
+                    ok(left) => if not left.is_empty() {
+                        problems.push("left {left.join(", ")} in the temporary folder; remove what `fs.temp_dir()` gives, with `fs.remove_dir_all`, once it's done")
+                    },
+                    err(e) => problems.push("its temporary folder, {job.dir}/tmp, can't be listed: {e}"),
+                }
+            } else if not tests[job.test].errors.is_empty() {
                 check_errors(tests[job.test], job, outs[job.main_cmd], outs[job.json_cmd], mut p, mut problems)
             } else {
                 if job.sim {
@@ -838,7 +1247,13 @@ fn main() {
     // The slowest, which the run can't end before, for splitting the tests between machines.
     var slow: List<(u64, String)> = []
     for job in jobs {
-        let ns = if job.sim {
+        let ns = if let bid = job.batch_check_id {
+            batch_results[bid].wall_ns
+        } else if let fb = job.fused_batch {
+            let batch_ns = unsafe { outs[fused_batches[fb].cmd_idx].status.usage() }.wall_ns
+            let sz = u64(fused_batches[fb].job_indices.len())
+            if sz > 0 { batch_ns / sz } else { 0u64 }
+        } else if job.sim {
             unsafe { sim_outs[job.main_cmd].status.usage() }.wall_ns
         } else {
             unsafe { outs[job.main_cmd].status.usage() }.wall_ns
@@ -1124,13 +1539,17 @@ fn check_run(t: Test, job: Job, o: Output, p: mut Patterns, problems: mut List<S
 }
 
 fn check_errors(t: Test, job: Job, o: Output, js: Output, p: mut Patterns, problems: mut List<String>) {
-    if o.status.success() {
+    check_error_texts(t, job, o.status.success(), o.error_text(), js.status.code, js.text(), mut p, mut problems)
+}
+
+fn check_error_texts(t: Test, job: Job, ok_status: bool, err_text: String, js_code: i32?, js_text: String, p: mut Patterns, problems: mut List<String>) {
+    if ok_status {
         problems.push("expected compile errors, but it compiled")
         return
     }
     var actual: List<(usize, String)> = []
     var columns: List<(usize, usize, String)> = []
-    let out = o.error_text().lines()
+    let out = err_text.lines()
     for i in 0..out.len() {
         if let m = p.diag.captures(out[i]) {
             var line = usize.parse(m.get(2) ?? String()) ?? 0
@@ -1153,7 +1572,7 @@ fn check_errors(t: Test, job: Job, o: Output, js: Output, p: mut Patterns, probl
             columns.push((line, col, message))
         }
     }
-    check_json(t, job, js, columns, mut p, mut problems)
+    check_json_text(t, job, js_code, js_text, columns, mut p, mut problems)
     var remaining = actual.copy()
     for e in t.errors {
         var hit: usize? = none
@@ -1182,14 +1601,14 @@ fn check_errors(t: Test, job: Job, o: Output, js: Output, p: mut Patterns, probl
 
 // `calx check --json --stdin` must report the errors the text output does, at the same places
 // (docs/reference/command.md). `expected` holds (line, byte column, message), both from 1.
-fn check_json(t: Test, job: Job, js: Output, expected: List<(usize, usize, String)>, p: mut Patterns, problems: mut List<String>) {
-    if js.status.code != some(1) {
-        problems.push("--json: exit status {js.status.code ?? -1}, expected 1")
+fn check_json_text(t: Test, job: Job, js_code: i32?, js_text: String, expected: List<(usize, usize, String)>, p: mut Patterns, problems: mut List<String>) {
+    if js_code != some(1) {
+        problems.push("--json: exit status {js_code ?? -1}, expected 1")
     }
     // The test's text has the main file's lines where they are in the file.
     let lines = t.source.lines()
     var got: List<String> = []
-    for raw in js.text().lines() {
+    for raw in js_text.lines() {
         if let d = diagnostic(raw.copy()) {
             if d.severity != "error" {
                 continue

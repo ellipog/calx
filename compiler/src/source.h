@@ -81,9 +81,11 @@ public:
 
     // Prints everything collected so far, in source order.
     void print(std::FILE* out, bool color) const;
+    std::string format_all(bool color) const;
     std::string format(const Diagnostic& d, bool color) const;
     // The same, for editors: one JSON object per line (docs/reference/command.md).
     void print_json(std::FILE* out) const;
+    std::string format_json() const;
 
 private:
     std::vector<const Diagnostic*> sorted() const;

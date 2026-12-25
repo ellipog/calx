@@ -499,7 +499,7 @@ public:
             if (small_mods.size() >= 48) {
                 // About as many as this, with those that need the same big struct's layout together.
                 std::size_t by_bytes = (small_total_bytes + (256u << 10) - 1) / (256u << 10);
-                std::size_t wanted = std::min<std::size_t>(small_mods.size() / 4, std::max<std::size_t>(24, std::min<std::size_t>(32, by_bytes)));
+                std::size_t wanted = std::min<std::size_t>(small_mods.size() / 3, std::max<std::size_t>(24, std::min<std::size_t>(48, by_bytes)));
                 std::size_t unit_bytes = 256;
                 while (unit_bytes * wanted < small_total_bytes) unit_bytes *= 2;
                 // A tiny module counts as half an average one, so no file gets most of them: an edit
@@ -2971,7 +2971,7 @@ private:
             return "((cx_u64)" + std::to_string(const_hash_bytes(lit)) + "ULL)";
         }
         if (t->table == TableKind::fastutil) return open_hash(t, k, true);
-        if (t->table == TableKind::java) return "cx_jt_spread(" + (str_key(t) ? "cx_str_java_hash(" + k + ")" : java_hash_of(table_key(t), k)) + ")";
+        if (t->table == TableKind::java) return "cx_jt_spread(" + (str_key(t) ? "cx_str_java_hash_fast(" + k + ")" : java_hash_of(table_key(t), k)) + ")";
         return str_key(t) ? "cx_hash_str(" + k + ")" : hash_value(table_key(t), k);
     }
     // The hash fastutil places a key by (D107): `mix` of an integer key itself, as its `Int2...`
@@ -2980,7 +2980,7 @@ private:
     std::string open_hash(const Type* t, const std::string& k, bool lookup) {
         const Type* key = table_key(t);
         if (int_keys(t)) return key->kind == TypeKind::int_ && bits_of(key) == 64 ? "cx_oh_mix64((cx_u64)(" + k + "))" : "cx_oh_mix32((cx_i32)(" + k + "))";
-        return "cx_oh_mix32(" + (lookup && str_key(t) ? "cx_str_java_hash(" + k + ")" : java_hash_of(key, k)) + ")";
+        return "cx_oh_mix32(" + (lookup && str_key(t) ? "cx_str_java_hash_fast(" + k + ")" : java_hash_of(key, k)) + ")";
     }
     // The order a Java table's tree bins sort by: its keys' `Order`, or none (D105).
     std::string java_order(const Type* t) { return prog_.java_ordered.count(table_key(t)) ? table_fn("jorder", t) : "0"; }
@@ -3000,8 +3000,8 @@ private:
                 return "((cx_i32)(" + v + "))";
             case TypeKind::char_: case TypeKind::rune: return "((cx_i32)(" + v + "))";
             case TypeKind::float_: return std::string(t->bits == 32 ? "cx_java_float_hash(" : "cx_java_double_hash(") + v + ")";
-            case TypeKind::str: return "cx_str_java_hash(" + v + ")";
-            case TypeKind::string: return "cx_str_java_hash(cx_sv(" + v + "))";
+            case TypeKind::str: return "cx_str_java_hash_fast(" + v + ")";
+            case TypeKind::string: return "cx_str_java_hash_fast(cx_sv(" + v + "))";
             case TypeKind::list: {
                 // `31 * h` plus each element's, from 1.
                 std::string l = tmp(), h = tmp(), i = tmp();
@@ -3636,13 +3636,18 @@ $clearlist}
             {"$new", map ? "($S){ .f0 = k, .f1 = v }" : "k"},
         });
         std::string find_src = lookup_attr(t) + R"(cx_i32 $find(const $T* m, $KL k, cx_i32 h) {
-    if (!m->cap) return -1;
+    if (__builtin_expect(!m->cap, 0)) return -1;
     cx_i32 head = m->heads[(cx_u32)h & (m->cap - 1)];
-    if (__builtin_expect(head < 0, 0)) return $tfind(m, -head - 1, h, k);
-    for (cx_i32 i = head - 1; i >= 0; i = m->nodes[i].next) {
-        if (m->nodes[i].hash == h && $eqi) return i;
+    if (head == 0) return -1;
+    if (__builtin_expect(head > 0, 1)) {
+        cx_i32 i = head - 1;
+        if (__builtin_expect(m->nodes[i].hash == h && $eqi, 1)) return i;
+        for (i = m->nodes[i].next; i >= 0; i = m->nodes[i].next) {
+            if (m->nodes[i].hash == h && $eqi) return i;
+        }
+        return -1;
     }
-    return -1;
+    return $tfind(m, -head - 1, h, k);
 }
 )";
         if (ext_only) return fill(find_src, names);
@@ -3671,7 +3676,7 @@ $orderstep            // The same hash, and keys nothing orders: it could be on 
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b], x;
     if (head == 0) {
-        x = cx_jt_new_node(&m->t, sizeof($N));
+        x = cx_jt_alloc_node(&m->t, sizeof($N));
         m->nodes[x] = ($N){ h, -1, $new };
         m->heads[b] = x + 1;
     } else if (__builtin_expect(head > 0, 1)) {
@@ -3684,7 +3689,7 @@ $replace                return;
             j = m->nodes[j].next;
             n++;
         }
-        x = cx_jt_new_node(&m->t, sizeof($N));
+        x = cx_jt_alloc_node(&m->t, sizeof($N));
         m->nodes[x] = ($N){ h, -1, $new };
         m->nodes[j].next = x;
         if (__builtin_expect(n >= 7, 0)) cx_jt_treeify_bin(&m->t, sizeof($N), $ORD, h);
@@ -3693,26 +3698,26 @@ $replace                return;
         if (j >= 0) {
 $replace            return;
         }
-        x = cx_jt_new_node(&m->t, sizeof($N));
+        x = cx_jt_alloc_node(&m->t, sizeof($N));
         m->nodes[x] = ($N){ h, -1, $new };
         cx_jt_tree_put(&m->t, sizeof($N), $ORD, b, x);
     }
     if (__builtin_expect(m->order != 0, 0)) cx_jt_order_add(&m->t, x);
-    if (++m->len > m->thr) cx_jt_resize(&m->t, sizeof($N), $ORD);
+    if (__builtin_expect(++m->len > m->thr, 0)) cx_jt_resize(&m->t, sizeof($N), $ORD);
 }
 )";
         if (map) s += inl_lk + R"(cx_bool $cia($T* m, $K k, $V v) {
     return $ciah(m, k, v, $hash);
 }
 )" + inl_lk + R"(cx_bool $ciah($T* m, $K k, $V v, cx_i32 h) {
-    if (m->len > m->thr || !m->cap) cx_jt_resize(&m->t, sizeof($N), $ORD);
+    if (__builtin_expect(m->len > m->thr || !m->cap, 0)) cx_jt_resize(&m->t, sizeof($N), $ORD);
     cx_u32 b = (cx_u32)h & (m->cap - 1);
     cx_i32 head = m->heads[b], x;
-    if (head < 0) {
+    if (__builtin_expect(head < 0, 0)) {
         if ($tfind(m, -head - 1, h, $lookup) >= 0) {
 $dropboth            return 0;
         }
-        x = cx_jt_new_node(&m->t, sizeof($N));
+        x = cx_jt_alloc_node(&m->t, sizeof($N));
         m->nodes[x] = ($N){ h, -1, $new };
         cx_jt_tree_put(&m->t, sizeof($N), $ORD, b, x);
     } else {
@@ -3722,7 +3727,7 @@ $dropboth            return 0;
 $dropboth                return 0;
             }
         }
-        x = cx_jt_new_node(&m->t, sizeof($N));
+        x = cx_jt_alloc_node(&m->t, sizeof($N));
         m->nodes[x] = ($N){ h, head - 1, $new };
         m->heads[b] = x + 1;
         if (__builtin_expect(n >= 7, 0)) cx_jt_treeify_bin(&m->t, sizeof($N), $ORD, h);
@@ -4098,7 +4103,7 @@ $replace16                return;
         }
     }
     m->slots[pos] = $new;
-    if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
+    if (__builtin_expect(m->len++ >= m->max_fill, 0)) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
 )" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
@@ -4147,7 +4152,6 @@ $dropall    m->len = 0;
     cx_oh_ready(&m->h);
     cx_usize size = ((cx_usize)m->n + 1) * sizeof($S);
     m->slots = ($S*)cx_alloc(size);
-    __builtin_memset(m->slots, 0, size);
     m->hash = (cx_u32*)cx_alloc((cx_usize)m->n * sizeof(cx_u32));
     __builtin_memset(m->hash, 0, (cx_usize)m->n * sizeof(cx_u32));
 }
@@ -4158,7 +4162,6 @@ $dropall    m->len = 0;
         cx_u32* oh = m->hash;
         cx_usize size = ((cx_usize)nn + 1) * sizeof($S);
         $S* slots = ($S*)cx_alloc(size);
-        __builtin_memset(slots, 0, size);
         cx_u32* hash = (cx_u32*)cx_alloc((cx_usize)nn * sizeof(cx_u32));
         __builtin_memset(hash, 0, (cx_usize)nn * sizeof(cx_u32));
         cx_u32 i = m->n;
@@ -4191,7 +4194,7 @@ $replace16                return;
     }
     m->hash[pos] = tag;
     m->slots[pos] = $new;
-    if (m->len++ >= m->max_fill) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
+    if (__builtin_expect(m->len++ >= m->max_fill, 0)) $rehash(m, cx_oh_array_size((cx_u64)m->len + 1, m->f));
 }
 )" + lk + R"(void $shift($T* m, cx_u32 pos) {
     for (;;) {
@@ -4644,6 +4647,7 @@ $dropall    m->len = 0;
     }
     std::string copy_fn(const Type* t) const {
         (void)ctype(t);
+        if (t->kind == TypeKind::string) return "cx_copy_String_fast";
         if (uses_) uses_->add_copy(t);
         return "cx_copy_" + part(t);
     }
@@ -5293,6 +5297,13 @@ $dropall    m->len = 0;
         loop_frames_.clear();
         hidden_names_.clear();
         aliases_.clear();
+        local_max_.clear();
+        len_of_.clear();
+        loop_bounded_by_.clear();
+        unchecked_indices_.clear();
+        hoisted_list_ptrs_.clear();
+        cont_suffix_loop_ = 0;
+        cont_suffix_.clear();
         helpers_.clear();
         out_.clear();
         emitted_file_ = kNoFile;
@@ -6147,6 +6158,11 @@ $dropall    m->len = 0;
                     if (can_alias && initial == alias_to) aliases_[l] = alias_to;
                     else line(ctype(l->type) + " " + local_name(l) + " = " + initial + ";");
                 });
+                if (!l->is_var && !l->reassigned && !l->mutated) {
+                    std::uint64_t m = 0;
+                    if (expr_max_u64(s->value, m)) local_max_[l] = m;
+                    if (const Local* owner = len_call_owner(s->value)) len_of_[l] = owner;
+                }
                 stack_parts_ = {};
                 break;
             }
@@ -6169,7 +6185,8 @@ $dropall    m->len = 0;
             case StmtKind::continue_: {
                 std::size_t from = loop_frames_.count(s->loop_id) ? loop_frames_[s->loop_id] : frames_.size();
                 exit_drops(from, s->drops);
-                line("goto cx_cont" + std::to_string(s->loop_id) + ";");
+                std::string suf = (s->loop_id == cont_suffix_loop_) ? cont_suffix_ : std::string();
+                line("goto cx_cont" + std::to_string(s->loop_id) + suf + ";");
                 break;
             }
             case StmtKind::while_: {
@@ -6415,8 +6432,8 @@ $dropall    m->len = 0;
         // first turn rather than during the last (CLX-6).
         bool charge = opt_.fuel && !may_exit(s->body);
         bool charged = false;
-        auto cont = [&] {
-            line("cx_cont" + id + ":;");
+        auto cont = [&](const char* suf = "") {
+            line("cx_cont" + id + suf + ":;");
             if (charged) interrupt_poll();
             else fuel_tick();
             if (s->enumerate == 1) line(count + "++;");
@@ -6465,45 +6482,151 @@ $dropall    m->len = 0;
                 line("if (" + lo + " < " + hi + ") CX_FUEL_CHARGE(" + diff(hi, lo) + ");");
                 charged = true;
             }
-            if (!s->rev && !s->step && !it->inclusive) {
-                line(ct + " " + k + " = " + lo + ";");
-                line("for (; " + k + " < " + hi + "; " + k + "++) {");
-            } else if (!s->rev) {
-                // `a..=MAX` and a step stop without stepping past the end.
-                line(ct + " " + k + " = " + lo + ";");
-                line("if (" + go + ") for (;;) {");
-            } else if (!s->step && !it->inclusive) {
-                line(ct + " " + k + " = " + hi + ";");
-                line("while (" + k + " > " + lo + ") {");
-                indent_++;
-                line(k + "--;");
-                indent_--;
-            } else {
-                // Down from the last value it reaches: `hi`, or with a step the last whole step.
-                std::string last = hi;
-                if (s->step) {
-                    std::string dist = it->inclusive ? diff(hi, lo) : "((" + ut + ")(" + diff(hi, lo) + " - 1))";
-                    last = "(" + ct + ")((" + ut + ")" + lo + " + " + dist + " / (" + ut + ")" + st + " * (" + ut + ")" + st + ")";
+            bool iv_signed = rt->kind == TypeKind::int_ && !is_unsigned_int(rt);
+            bool can_version = !s->rev && !s->step && !it->inclusive && !s->enumerate &&
+                               s->local && !s->local->reassigned && rt->kind == TypeKind::int_ &&
+                               is_versionable_body(s->body);
+            bool added_max = false;
+            bool added_bound = false;
+            const Local* static_owner = nullptr;
+            if (s->local && !s->enumerate && !s->local->reassigned && is_unsigned_int(rt) &&
+                it->lhs->has_bits && it->lhs->const_bits == 0) {
+                if (it->rhs->has_bits) {
+                    if (!it->inclusive && it->rhs->const_bits > 0) {
+                        local_max_[s->local] = it->rhs->const_bits - 1;
+                        added_max = true;
+                    } else if (it->inclusive) {
+                        local_max_[s->local] = it->rhs->const_bits;
+                        added_max = true;
+                    }
+                } else if (!it->inclusive) {
+                    const Local* owner = len_call_owner(it->rhs);
+                    if (!owner && it->rhs->kind == ExprKind::name && it->rhs->ref == Ref::local && it->rhs->local) {
+                        auto lf = len_of_.find(it->rhs->local);
+                        if (lf != len_of_.end()) owner = lf->second;
+                    }
+                    if (owner && ((!owner->mutated && !owner->reassigned && owner->mode != ParamMode::mut) ||
+                                  list_len_unmodified_in(s->body, owner))) {
+                        loop_bounded_by_[s->local] = owner;
+                        static_owner = owner;
+                        added_bound = true;
+                    }
                 }
-                line(ct + " " + k + " = " + go + " ? " + last + " : " + lo + ";");
-                line("if (" + go + ") for (;;) {");
             }
-            indent_++;
-            bind_item(k, false);
-            stmts(s->body, false);
-            cont();
-            if (!s->rev && s->step) {
-                line("if (" + diff(hi, k) + (it->inclusive ? " < " : " <= ") + "(" + ut + ")" + st + ") break;");
-                line(k + " += " + st + ";");
-            } else if (!s->rev && it->inclusive) {
-                line("if (" + k + " == " + hi + ") break;");
-                line(k + "++;");
-            } else if (s->rev && (s->step || it->inclusive)) {
-                line("if (" + k + " == " + lo + ") break;");
-                line(k + " -= " + (s->step ? st : "1") + ";");
+            VersionPlan vp;
+            if (can_version) vp = plan_loop_versioning(s->body, s->local, static_owner, lo, hi, iv_signed);
+            if (!vp.unchecked.empty()) {
+                // Speculative loop versioning + affine BCE + restrict pointer hoisting:
+                // check all hoisted affine bounds once before the loop so the fast loop runs
+                // with zero per-element bounds checks and cached pointers (unlocking AVX2).
+                auto emit_fast_loop = [&] {
+                    std::unordered_map<const Local*, std::string> added_ptrs;
+                    for (const VersionedList& vl : vp.lists) {
+                        if (!vl.hoist_ptr) continue;
+                        std::string p = tmp();
+                        bool is_mut = vl.local->is_var || vl.local->mode == ParamMode::mut || vl.local->mutated;
+                        bool can_restrict = is_mut && (!fn_ || !fn_->is_closure) && !vl.local->type->shared;
+                        std::string elem_ct = ctype(vl.local->type->elem);
+                        line(elem_ct + (can_restrict ? "* restrict " : "* ") + p + " = (" + vl.place_c + ").ptr;");
+                        hoisted_list_ptrs_[vl.local] = p;
+                        added_ptrs[vl.local] = p;
+                    }
+                    for (const Expr* e : vp.unchecked) unchecked_indices_.insert(e);
+                    std::uint32_t saved_cl = cont_suffix_loop_;
+                    std::string saved_cs = cont_suffix_;
+                    cont_suffix_loop_ = s->loop_id;
+                    cont_suffix_ = "_f";
+                    line(ct + " " + k + " = " + lo + ";");
+                    line("for (; " + k + " < " + hi + "; " + k + "++) {");
+                    indent_++;
+                    bind_item(k, false);
+                    stmts(s->body, false);
+                    cont("_f");
+                    indent_--;
+                    line("}");
+                    cont_suffix_loop_ = saved_cl;
+                    cont_suffix_ = saved_cs;
+                    for (const Expr* e : vp.unchecked) unchecked_indices_.erase(e);
+                    for (const auto& [loc_k, _] : added_ptrs) hoisted_list_ptrs_.erase(loc_k);
+                };
+                if (vp.guards.empty()) {
+                    // All bounds already statically proven; hoist pointers with zero duplication.
+                    emit_fast_loop();
+                } else {
+                    std::string cond = lo + " >= " + hi + " || (";
+                    for (std::size_t gi = 0; gi < vp.guards.size(); gi++) {
+                        if (gi) cond += " && ";
+                        cond += vp.guards[gi];
+                    }
+                    cond += ")";
+                    line("if (__builtin_expect(" + cond + ", 1)) {");
+                    indent_++;
+                    auto saved_aliases = aliases_;
+                    auto saved_max = local_max_;
+                    auto saved_len = len_of_;
+                    emit_fast_loop();
+                    aliases_ = std::move(saved_aliases);
+                    local_max_ = std::move(saved_max);
+                    len_of_ = std::move(saved_len);
+                    indent_--;
+                    line("} else {");
+                    indent_++;
+                    line(ct + " " + k + " = " + lo + ";");
+                    line("for (; " + k + " < " + hi + "; " + k + "++) {");
+                    indent_++;
+                    bind_item(k, false);
+                    stmts(s->body, false);
+                    cont();
+                    indent_--;
+                    line("}");
+                    indent_--;
+                    line("}");
+                }
+                if (added_max) local_max_.erase(s->local);
+                if (added_bound) loop_bounded_by_.erase(s->local);
+            } else {
+                if (!s->rev && !s->step && !it->inclusive) {
+                    line(ct + " " + k + " = " + lo + ";");
+                    line("for (; " + k + " < " + hi + "; " + k + "++) {");
+                } else if (!s->rev) {
+                    // `a..=MAX` and a step stop without stepping past the end.
+                    line(ct + " " + k + " = " + lo + ";");
+                    line("if (" + go + ") for (;;) {");
+                } else if (!s->step && !it->inclusive) {
+                    line(ct + " " + k + " = " + hi + ";");
+                    line("while (" + k + " > " + lo + ") {");
+                    indent_++;
+                    line(k + "--;");
+                    indent_--;
+                } else {
+                    // Down from the last value it reaches: `hi`, or with a step the last whole step.
+                    std::string last = hi;
+                    if (s->step) {
+                        std::string dist = it->inclusive ? diff(hi, lo) : "((" + ut + ")(" + diff(hi, lo) + " - 1))";
+                        last = "(" + ct + ")((" + ut + ")" + lo + " + " + dist + " / (" + ut + ")" + st + " * (" + ut + ")" + st + ")";
+                    }
+                    line(ct + " " + k + " = " + go + " ? " + last + " : " + lo + ";");
+                    line("if (" + go + ") for (;;) {");
+                }
+                indent_++;
+                bind_item(k, false);
+                stmts(s->body, false);
+                if (added_max) local_max_.erase(s->local);
+                if (added_bound) loop_bounded_by_.erase(s->local);
+                cont();
+                if (!s->rev && s->step) {
+                    line("if (" + diff(hi, k) + (it->inclusive ? " < " : " <= ") + "(" + ut + ")" + st + ") break;");
+                    line(k + " += " + st + ";");
+                } else if (!s->rev && it->inclusive) {
+                    line("if (" + k + " == " + hi + ") break;");
+                    line(k + "++;");
+                } else if (s->rev && (s->step || it->inclusive)) {
+                    line("if (" + k + " == " + lo + ") break;");
+                    line(k + " -= " + (s->step ? st : "1") + ";");
+                }
+                indent_--;
+                line("}");
             }
-            indent_--;
-            line("}");
         } else if (s->iter_next) {
             // Over an `Iterator`: `next` until it gives `none`. Each value is the pass's own, dropped
             // at its end unless the body moved it, or at once when nothing names it (CLX-101).
@@ -8380,6 +8503,22 @@ $dropall    m->len = 0;
             std::string loc = location(e->rhs->span);
             if (is_place(e->lhs) && !place_has_effects(e->lhs) && !effects(e->rhs)) {
                 std::string b = place(e->lhs);
+                if (unchecked_indices_.count(e)) {
+                    if ((e->lhs->kind == ExprKind::name || e->lhs->kind == ExprKind::self) && e->lhs->ref == Ref::local) {
+                        auto hp = hoisted_list_ptrs_.find(e->lhs->local);
+                        if (hp != hoisted_list_ptrs_.end()) return hp->second + "[" + expr(e->rhs) + "]";
+                    }
+                    return b + ".ptr[" + expr(e->rhs) + "]";
+                }
+                if ((e->lhs->kind == ExprKind::name || e->lhs->kind == ExprKind::self) && e->lhs->ref == Ref::local &&
+                    e->rhs->kind == ExprKind::name && e->rhs->ref == Ref::local) {
+                    auto bf = loop_bounded_by_.find(e->rhs->local);
+                    if (bf != loop_bounded_by_.end() && bf->second == e->lhs->local) {
+                        auto hp = hoisted_list_ptrs_.find(e->lhs->local);
+                        if (hp != hoisted_list_ptrs_.end()) return hp->second + "[" + expr(e->rhs) + "]";
+                        return b + ".ptr[" + expr(e->rhs) + "]";
+                    }
+                }
                 return b + ".ptr[cx_index(" + expr(e->rhs) + ", " + b + ".len, " + loc + ")]";
             }
             // The list is found first, then the index, and the list's length read after.
@@ -8399,8 +8538,11 @@ $dropall    m->len = 0;
             base = "(" + expr(e->lhs) + ")";
         }
         std::string index;
+        std::uint64_t idx_max = 0;
         if (e->rhs->has_bits && e->rhs->const_bits < at->length) {
             index = std::to_string(e->rhs->const_bits);  // checked when compiling
+        } else if (expr_max_u64(e->rhs, idx_max) && idx_max < at->length) {
+            index = expr(e->rhs);  // statically proven in bounds
         } else {
             // A constant past the end is only in a generic function's instance, in code that may
             // not run for its length, so it's checked when it runs (CLX-323).
@@ -11115,8 +11257,664 @@ $dropall    m->len = 0;
     std::unordered_map<const void*, std::string>& sort_by_bodies_;  // and their sorts, by `sort_by_fn`
     std::mutex& sort_by_mu_;
     std::unordered_map<const Type*, std::string>& compound_names_;
+    static bool is_unsigned_int(const Type* t) {
+        return t && t->kind == TypeKind::int_ && !t->is_signed;
+    }
+
+    static std::uint64_t unsigned_type_max(const Type* t) {
+        if (t->is_usize) return 0xFFFFFFFFULL;  // conservative for both 32-bit and 64-bit usize
+        return t->bits >= 64 ? UINT64_MAX : ((1ULL << t->bits) - 1ULL);
+    }
+
+    // Statically proves an unsigned expression's value is always in [0, out] with no overflow.
+    bool expr_max_u64(const Expr* e, std::uint64_t& out) const {
+        if (!e || !is_unsigned_int(e->type)) return false;
+        if (e->has_bits) {
+            out = e->const_bits;
+            return true;
+        }
+        if (e->kind == ExprKind::name && e->ref == Ref::local && e->local) {
+            auto it = local_max_.find(e->local);
+            if (it != local_max_.end()) {
+                out = it->second;
+                return true;
+            }
+            return false;
+        }
+        if (e->kind == ExprKind::binary) {
+            std::uint64_t ml = 0, mr = 0;
+            std::uint64_t tmax = unsigned_type_max(e->type);
+            switch (e->op) {
+                case Op::bit_and: {
+                    bool hl = expr_max_u64(e->lhs, ml), hr = expr_max_u64(e->rhs, mr);
+                    if (hl && hr) { out = std::min(ml, mr); return true; }
+                    if (hl) { out = ml; return true; }
+                    if (hr) { out = mr; return true; }
+                    return false;
+                }
+                case Op::bit_or:
+                case Op::bit_xor: {
+                    if (expr_max_u64(e->lhs, ml) && expr_max_u64(e->rhs, mr) && ml <= tmax && mr <= tmax - ml) {
+                        out = ml + mr;
+                        return true;
+                    }
+                    return false;
+                }
+                case Op::add: {
+                    if (expr_max_u64(e->lhs, ml) && expr_max_u64(e->rhs, mr) && ml <= tmax && mr <= tmax - ml) {
+                        out = ml + mr;
+                        return true;
+                    }
+                    return false;
+                }
+                case Op::mul: {
+                    if (expr_max_u64(e->lhs, ml) && expr_max_u64(e->rhs, mr)) {
+                        if (ml == 0 || mr == 0) { out = 0; return true; }
+                        if (ml <= tmax / mr) { out = ml * mr; return true; }
+                    }
+                    return false;
+                }
+                case Op::shl: {
+                    unsigned w = e->type->is_usize ? 32u : e->type->bits;
+                    if (expr_max_u64(e->lhs, ml) && e->rhs->has_bits && e->rhs->const_bits < w &&
+                        ml <= (tmax >> e->rhs->const_bits)) {
+                        out = ml << e->rhs->const_bits;
+                        return true;
+                    }
+                    return false;
+                }
+                case Op::shr:
+                case Op::ushr: {
+                    unsigned w = e->type->is_usize ? 32u : e->type->bits;
+                    if (e->rhs->has_bits && e->rhs->const_bits < w) {
+                        if (expr_max_u64(e->lhs, ml)) {
+                            out = ml >> e->rhs->const_bits;
+                            return true;
+                        }
+                        if (!e->type->is_usize) {
+                            out = tmax >> e->rhs->const_bits;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                case Op::rem: {
+                    if (e->rhs->has_bits && e->rhs->const_bits > 0) {
+                        out = e->rhs->const_bits - 1;
+                        return true;
+                    }
+                    return false;
+                }
+                case Op::div: {
+                    if (e->rhs->has_bits && e->rhs->const_bits > 0 && expr_max_u64(e->lhs, ml)) {
+                        out = ml / e->rhs->const_bits;
+                        return true;
+                    }
+                    return false;
+                }
+                default: return false;
+            }
+        }
+        if (e->kind == ExprKind::call) {
+            if (e->call == CallKind::convert &&
+                (e->conv == Conv::exact || e->conv == Conv::wrap || e->conv == Conv::saturate)) {
+                const Expr* a = !e->ordered_args.empty() ? e->ordered_args[0] : (!e->args.empty() ? e->args[0].value : nullptr);
+                if (a && is_unsigned_int(a->type)) {
+                    std::uint64_t m = 0;
+                    std::uint64_t tmax = unsigned_type_max(e->type);
+                    if (expr_max_u64(a, m) && m <= tmax) {
+                        out = m;
+                        return true;
+                    }
+                    if (!a->type->is_usize && a->type->bits <= 16) {
+                        std::uint64_t amax = (1ULL << a->type->bits) - 1ULL;
+                        if (amax <= tmax) {
+                            out = amax;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (e->call == CallKind::prim_method && e->prim == PrimMethod::min) {
+                const Expr* recv = e->callee ? e->callee->lhs : nullptr;
+                const Expr* a = !e->ordered_args.empty() ? e->ordered_args[0] : (!e->args.empty() ? e->args[0].value : nullptr);
+                std::uint64_t mr = 0, ma = 0;
+                bool hr = expr_max_u64(recv, mr), ha = expr_max_u64(a, ma);
+                if (hr && ha) { out = std::min(mr, ma); return true; }
+                if (hr) { out = mr; return true; }
+                if (ha) { out = ma; return true; }
+            }
+            return false;
+        }
+        if (e->kind == ExprKind::if_ && !e->let_pattern && e->block && e->block->stmts.empty() && e->block->tail &&
+            e->else_ && e->else_->kind == ExprKind::block && e->else_->block && e->else_->block->stmts.empty() &&
+            e->else_->block->tail) {
+            std::uint64_t ml = 0, mr = 0;
+            if (expr_max_u64(e->block->tail, ml) && expr_max_u64(e->else_->block->tail, mr)) {
+                out = std::max(ml, mr);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static const Local* len_call_owner(const Expr* e) {
+        if (!e || e->kind != ExprKind::call || e->call != CallKind::builtin_method || e->bmethod != BMethod::len)
+            return nullptr;
+        const Expr* recv = e->callee ? e->callee->lhs : nullptr;
+        if (!recv || (recv->kind != ExprKind::name && recv->kind != ExprKind::self) || recv->ref != Ref::local || !recv->local)
+            return nullptr;
+        if (!recv->type || recv->type->kind != TypeKind::list) return nullptr;
+        return recv->local;
+    }
+
+    // Conservatively checks that a list local's length cannot change inside `b` (element writes like `a[i] = v` are allowed).
+    static bool list_len_unmodified_in(const Block* b, const Local* target) {
+        if (!b || !target || target->captured) return false;
+        bool ok = true;
+        auto check_expr = [&](auto&& self, const Expr* e) -> void {
+            if (!e || !ok) return;
+            if ((e->kind == ExprKind::name || e->kind == ExprKind::self) && e->local == target && e->moves) {
+                ok = false;
+                return;
+            }
+            if (e->kind == ExprKind::call) {
+                if (e->call == CallKind::builtin_method && e->callee && e->callee->lhs) {
+                    const Expr* recv = e->callee->lhs;
+                    if ((recv->kind == ExprKind::name || recv->kind == ExprKind::self) && recv->local == target) {
+                        switch (e->bmethod) {
+                            case BMethod::len:
+                            case BMethod::is_empty:
+                            case BMethod::capacity:
+                            case BMethod::get:
+                            case BMethod::copy:
+                            case BMethod::swap:
+                            case BMethod::reverse:
+                            case BMethod::sort:
+                            case BMethod::sort_by:
+                            case BMethod::sort_by_key:
+                            case BMethod::contains:
+                            case BMethod::list_sum:
+                            case BMethod::list_min:
+                            case BMethod::list_max:
+                                break;
+                            default:
+                                ok = false;
+                                return;
+                        }
+                    }
+                }
+                for (const Arg& a : e->args) {
+                    if (a.is_mut && a.value) {
+                        const Expr* r = a.value;
+                        while (r->kind == ExprKind::field || r->kind == ExprKind::index || r->kind == ExprKind::unwrap) r = r->lhs;
+                        if ((r->kind == ExprKind::name || r->kind == ExprKind::self) && r->local == target && a.value == r) {
+                            ok = false;
+                            return;
+                        }
+                    }
+                }
+                if (e->call == CallKind::method && e->callee && e->callee->lhs) {
+                    const Expr* r = e->callee->lhs;
+                    if ((r->kind == ExprKind::name || r->kind == ExprKind::self) && r->local == target) {
+                        ok = false;
+                        return;
+                    }
+                }
+            }
+            if (e->kind == ExprKind::closure) {
+                ok = false;
+                return;
+            }
+            self(self, e->lhs);
+            self(self, e->rhs);
+            self(self, e->callee);
+            self(self, e->cond);
+            self(self, e->else_);
+            self(self, e->scrutinee);
+            self(self, e->repeat);
+            self(self, e->trailing);
+            self(self, e->body);
+            for (const Arg& a : e->args) self(self, a.value);
+            for (const Expr* x : e->elems) self(self, x);
+            for (const Expr* x : e->interpolations) self(self, x);
+            for (const MatchArm& arm : e->arms) {
+                self(self, arm.guard);
+                self(self, arm.body);
+            }
+            if (e->block) {
+                if (!list_len_unmodified_in(e->block, target)) ok = false;
+            }
+        };
+        for (const Stmt* s : b->stmts) {
+            if (!ok) return false;
+            if (s->kind == StmtKind::assign && s->target) {
+                // Reject reassigning `target` itself, allow `target[i] = v`
+                if ((s->target->kind == ExprKind::name || s->target->kind == ExprKind::self) && s->target->local == target) {
+                    return false;
+                }
+                check_expr(check_expr, s->target);
+            }
+            check_expr(check_expr, s->value);
+            check_expr(check_expr, s->cond);
+            check_expr(check_expr, s->else_);
+            check_expr(check_expr, s->step);
+            if (s->body && !list_len_unmodified_in(s->body, target)) return false;
+            if (s->else_block && !list_len_unmodified_in(s->else_block, target)) return false;
+        }
+        check_expr(check_expr, b->tail);
+        return ok;
+    }
+
+    struct AffineIndex {
+        const Local* base = nullptr;  // optional loop-invariant unsigned local
+        std::uint64_t scale = 0;      // multiplier on iv (0 = loop-invariant)
+        std::uint64_t add_c = 0;      // non-negative constant offset
+        std::uint64_t sub_c = 0;      // negative constant offset (only when scale == 1 && !base)
+    };
+
+    struct VersionedList {
+        const Local* local = nullptr;
+        std::string place_c;
+        bool hoist_ptr = false;
+    };
+
+    struct VersionPlan {
+        std::vector<std::string> guards;
+        std::vector<VersionedList> lists;
+        std::unordered_set<const Expr*> unchecked;
+    };
+
+    // Whether `b` is compact and contains no nested loops/closures/items so versioning it cannot
+    // duplicate C loop labels or bloat code size.
+    static bool is_versionable_body(const Block* b) {
+        if (!b) return false;
+        std::size_t count = 0;
+        bool ok = true;
+        auto check_expr = [&](auto&& self, const Expr* e) -> void {
+            if (!e || !ok) return;
+            if (e->kind == ExprKind::loop || e->kind == ExprKind::closure) {
+                ok = false;
+                return;
+            }
+            self(self, e->lhs);
+            self(self, e->rhs);
+            self(self, e->callee);
+            self(self, e->cond);
+            self(self, e->else_);
+            self(self, e->scrutinee);
+            self(self, e->repeat);
+            self(self, e->trailing);
+            self(self, e->body);
+            for (const Arg& a : e->args) self(self, a.value);
+            for (const Expr* x : e->elems) self(self, x);
+            for (const Expr* x : e->interpolations) self(self, x);
+            for (const MatchArm& arm : e->arms) {
+                self(self, arm.guard);
+                self(self, arm.body);
+            }
+            if (e->block) {
+                for (const Stmt* st : e->block->stmts) {
+                    if (!ok) return;
+                    if (++count > 24 || st->kind == StmtKind::for_ || st->kind == StmtKind::while_ ||
+                        st->kind == StmtKind::item || st->kind == StmtKind::checkout) {
+                        ok = false;
+                        return;
+                    }
+                    self(self, st->target);
+                    self(self, st->value);
+                    self(self, st->cond);
+                    self(self, st->else_);
+                    self(self, st->step);
+                    if (st->body || st->else_block) {
+                        ok = false;
+                        return;
+                    }
+                }
+                self(self, e->block->tail);
+            }
+        };
+        for (const Stmt* st : b->stmts) {
+            if (!ok) return false;
+            if (++count > 24 || st->kind == StmtKind::for_ || st->kind == StmtKind::while_ ||
+                st->kind == StmtKind::item || st->kind == StmtKind::checkout) {
+                return false;
+            }
+            check_expr(check_expr, st->target);
+            check_expr(check_expr, st->value);
+            check_expr(check_expr, st->cond);
+            check_expr(check_expr, st->else_);
+            check_expr(check_expr, st->step);
+            if (st->body || st->else_block) return false;
+        }
+        check_expr(check_expr, b->tail);
+        return ok;
+    }
+
+    static void collect_body_locals(const Block* b, std::unordered_set<const Local*>& out) {
+        if (!b) return;
+        auto add_pat = [&](auto&& self, const Pattern* p) -> void {
+            if (!p) return;
+            if (p->local) out.insert(p->local);
+            for (const Pattern* sub : p->elems) self(self, sub);
+            for (const FieldPattern& fp : p->fields) self(self, fp.pattern);
+        };
+        auto walk_e = [&](auto&& self, const Expr* e) -> void {
+            if (!e) return;
+            if (e->let_pattern) add_pat(add_pat, e->let_pattern);
+            if (e->hidden) out.insert(e->hidden);
+            self(self, e->lhs);
+            self(self, e->rhs);
+            self(self, e->callee);
+            self(self, e->cond);
+            self(self, e->else_);
+            self(self, e->scrutinee);
+            self(self, e->repeat);
+            self(self, e->trailing);
+            self(self, e->body);
+            for (const Arg& a : e->args) self(self, a.value);
+            for (const Expr* x : e->elems) self(self, x);
+            for (const Expr* x : e->interpolations) self(self, x);
+            for (const MatchArm& arm : e->arms) {
+                add_pat(add_pat, arm.pattern);
+                self(self, arm.guard);
+                self(self, arm.body);
+            }
+            if (e->block) collect_body_locals(e->block, out);
+        };
+        for (const Stmt* st : b->stmts) {
+            if (st->local) out.insert(st->local);
+            if (st->pattern) add_pat(add_pat, st->pattern);
+            walk_e(walk_e, st->target);
+            walk_e(walk_e, st->value);
+            walk_e(walk_e, st->cond);
+            walk_e(walk_e, st->else_);
+            walk_e(walk_e, st->step);
+        }
+        walk_e(walk_e, b->tail);
+    }
+
+    bool match_affine_index(const Expr* e, const Local* iv, bool iv_signed,
+                            const std::unordered_set<const Local*>& body_locals, AffineIndex& out) const {
+        if (!e || !is_unsigned_int(e->type)) return false;
+        const std::uint64_t max_const = 1048576ull;
+        if (e->has_bits) {
+            if (e->const_bits > max_const) return false;
+            out = {nullptr, 0, e->const_bits, 0};
+            return true;
+        }
+        if (e->kind == ExprKind::name && e->ref == Ref::local && e->local) {
+            if (e->local == iv) {
+                out = {nullptr, 1, 0, 0};
+                return true;
+            }
+            const Local* l = e->local;
+            if (!body_locals.count(l) && !l->is_var && !l->reassigned && !l->mutated &&
+                l->mode != ParamMode::mut && !l->is_view && !aliases_.count(l) && is_unsigned_int(l->type)) {
+                out = {l, 0, 0, 0};
+                return true;
+            }
+            return false;
+        }
+        if (e->kind == ExprKind::call && e->call == CallKind::convert &&
+            (e->conv == Conv::exact || e->conv == Conv::wrap)) {
+            const Expr* a = !e->ordered_args.empty() ? e->ordered_args[0] : (!e->args.empty() ? e->args[0].value : nullptr);
+            if (!a) return false;
+            if (is_unsigned_int(a->type) && bits_of(a->type) <= bits_of(e->type)) {
+                return match_affine_index(a, iv, iv_signed, body_locals, out);
+            }
+            // Allow `usize.wrap(i)` or `usize(i)` on a signed induction variable `i` (guarded by `lo >= 0`).
+            if (iv_signed && a->kind == ExprKind::name && a->ref == Ref::local && a->local == iv &&
+                bits_of(a->type) <= bits_of(e->type)) {
+                out = {nullptr, 1, 0, 0};
+                return true;
+            }
+            return false;
+        }
+        if (e->kind == ExprKind::binary) {
+            if (e->op == Op::add) {
+                AffineIndex a, b;
+                if (!match_affine_index(e->lhs, iv, iv_signed, body_locals, a) ||
+                    !match_affine_index(e->rhs, iv, iv_signed, body_locals, b)) return false;
+                if (a.sub_c || b.sub_c) return false;
+                if (a.base && b.base) return false;
+                if (a.scale + b.scale > 4096 || a.add_c + b.add_c > max_const) return false;
+                out = {a.base ? a.base : b.base, a.scale + b.scale, a.add_c + b.add_c, 0};
+                return true;
+            }
+            if (e->op == Op::sub) {
+                AffineIndex a;
+                if (match_affine_index(e->lhs, iv, iv_signed, body_locals, a) && a.scale == 1 && !a.base && a.add_c == 0 &&
+                    a.sub_c == 0 && e->rhs->has_bits && e->rhs->const_bits > 0 && e->rhs->const_bits <= max_const) {
+                    out = {nullptr, 1, 0, e->rhs->const_bits};
+                    return true;
+                }
+                return false;
+            }
+            if (e->op == Op::mul) {
+                AffineIndex a;
+                if (e->rhs->has_bits && e->rhs->const_bits >= 1 && e->rhs->const_bits <= 4096 &&
+                    match_affine_index(e->lhs, iv, iv_signed, body_locals, a) && !a.base && a.scale == 1 && a.add_c == 0 && a.sub_c == 0) {
+                    out = {nullptr, e->rhs->const_bits, 0, 0};
+                    return true;
+                }
+                if (e->lhs->has_bits && e->lhs->const_bits >= 1 && e->lhs->const_bits <= 4096 &&
+                    match_affine_index(e->rhs, iv, iv_signed, body_locals, a) && !a.base && a.scale == 1 && a.add_c == 0 && a.sub_c == 0) {
+                    out = {nullptr, e->lhs->const_bits, 0, 0};
+                    return true;
+                }
+                return false;
+            }
+            if (e->op == Op::shl) {
+                AffineIndex a;
+                if (e->rhs->has_bits && e->rhs->const_bits <= 12 &&
+                    match_affine_index(e->lhs, iv, iv_signed, body_locals, a) && !a.base && a.scale == 1 && a.add_c == 0 && a.sub_c == 0) {
+                    out = {nullptr, 1ull << e->rhs->const_bits, 0, 0};
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Whether every mention of `target` in `b` is as the base of an expression in `unchecked`.
+    static bool list_only_indexed_in(const Block* b, const Local* target,
+                                     const std::unordered_set<const Expr*>& unchecked) {
+        if (!b) return true;
+        bool ok = true;
+        auto walk = [&](auto&& self, const Expr* e) -> void {
+            if (!e || !ok) return;
+            if (e->kind == ExprKind::index && unchecked.count(e)) {
+                // Skip `e->lhs` (the verified list access itself); still walk `e->rhs`.
+                self(self, e->rhs);
+                return;
+            }
+            if ((e->kind == ExprKind::name || e->kind == ExprKind::self) && e->ref == Ref::local && e->local == target) {
+                ok = false;
+                return;
+            }
+            self(self, e->lhs);
+            self(self, e->rhs);
+            self(self, e->callee);
+            self(self, e->cond);
+            self(self, e->else_);
+            self(self, e->scrutinee);
+            self(self, e->repeat);
+            self(self, e->trailing);
+            self(self, e->body);
+            for (const Arg& a : e->args) self(self, a.value);
+            for (const Expr* x : e->elems) self(self, x);
+            for (const Expr* x : e->interpolations) self(self, x);
+            for (const MatchArm& arm : e->arms) {
+                self(self, arm.guard);
+                self(self, arm.body);
+            }
+            if (e->block && !list_only_indexed_in(e->block, target, unchecked)) ok = false;
+        };
+        for (const Stmt* st : b->stmts) {
+            if (!ok) return false;
+            walk(walk, st->target);
+            walk(walk, st->value);
+            walk(walk, st->cond);
+            walk(walk, st->else_);
+            walk(walk, st->step);
+        }
+        walk(walk, b->tail);
+        return ok;
+    }
+
+    VersionPlan plan_loop_versioning(const Block* b, const Local* iv, const Local* static_owner,
+                                     const std::string& lo, const std::string& hi, bool iv_signed) {
+        VersionPlan plan;
+        std::unordered_set<const Local*> body_locals;
+        collect_body_locals(b, body_locals);
+        struct Req {
+            const Local* list;
+            std::string place_c;
+            AffineIndex aff;
+        };
+        std::vector<Req> reqs;
+        std::unordered_map<const Local*, bool> len_ok;
+        std::unordered_map<const Local*, std::string> list_places;
+        std::vector<const Local*> list_order;
+        auto check_len = [&](const Local* l) {
+            auto it = len_ok.find(l);
+            if (it != len_ok.end()) return it->second;
+            bool ok = !body_locals.count(l) &&
+                      ((!l->mutated && !l->reassigned && l->mode != ParamMode::mut) || list_len_unmodified_in(b, l));
+            len_ok[l] = ok;
+            return ok;
+        };
+        auto walk = [&](auto&& self, Expr* e) -> void {
+            if (!e) return;
+            if (e->kind == ExprKind::index && e->lhs->type && e->lhs->type->kind == TypeKind::list &&
+                (e->lhs->kind == ExprKind::name || e->lhs->kind == ExprKind::self) && e->lhs->ref == Ref::local &&
+                e->lhs->local && is_place(e->lhs) && !place_has_effects(e->lhs) && !effects(e->rhs)) {
+                const Local* l = e->lhs->local;
+                AffineIndex aff;
+                if (check_len(l) && match_affine_index(e->rhs, iv, iv_signed, body_locals, aff)) {
+                    std::string pc = place(e->lhs);
+                    if (list_places.emplace(l, pc).second) list_order.push_back(l);
+                    plan.unchecked.insert(e);
+                    // Skip guard only when already statically proven `i < l.len` with lo == 0.
+                    bool already_safe = (!iv_signed && l == static_owner && !aff.base && aff.scale == 1 && aff.add_c == 0 && aff.sub_c == 0);
+                    if (!already_safe) reqs.push_back({l, pc, aff});
+                }
+            }
+            self(self, e->lhs);
+            self(self, e->rhs);
+            self(self, e->callee);
+            self(self, e->cond);
+            self(self, e->else_);
+            self(self, e->scrutinee);
+            self(self, e->repeat);
+            self(self, e->trailing);
+            self(self, e->body);
+            for (const Arg& a : e->args) self(self, a.value);
+            for (Expr* x : e->elems) self(self, x);
+            for (Expr* x : e->interpolations) self(self, x);
+            for (const MatchArm& arm : e->arms) {
+                self(self, arm.guard);
+                self(self, arm.body);
+            }
+            if (e->block) {
+                for (Stmt* st : e->block->stmts) {
+                    self(self, st->target);
+                    self(self, st->value);
+                    self(self, st->cond);
+                    self(self, st->else_);
+                    self(self, st->step);
+                }
+                self(self, e->block->tail);
+            }
+        };
+        for (Stmt* st : b->stmts) {
+            walk(walk, st->target);
+            walk(walk, st->value);
+            walk(walk, st->cond);
+            walk(walk, st->else_);
+            walk(walk, st->step);
+        }
+        walk(walk, b->tail);
+        if (plan.unchecked.empty()) return plan;
+        if (iv_signed) plan.guards.push_back("(" + lo + " >= 0)");
+
+        // Deduplicate & subsume guards: for the same (list, base, scale, sub_c == 0), keep max add_c.
+        struct GKey {
+            const Local* list;
+            const Local* base;
+            std::uint64_t scale;
+            std::uint64_t sub_c;
+            bool operator<(const GKey& o) const {
+                if (list != o.list) return list < o.list;
+                if (base != o.base) return base < o.base;
+                if (scale != o.scale) return scale < o.scale;
+                return sub_c < o.sub_c;
+            }
+        };
+        std::map<GKey, std::pair<std::string, std::uint64_t>> merged;
+        for (const Req& r : reqs) {
+            GKey k{r.list, r.aff.base, r.aff.scale, r.aff.sub_c};
+            auto it = merged.find(k);
+            if (it == merged.end()) merged.emplace(k, std::make_pair(r.place_c, r.aff.add_c));
+            else if (r.aff.add_c > it->second.second) it->second.second = r.aff.add_c;
+        }
+        for (const auto& [k, val] : merged) {
+            std::string len = "(" + val.first + ").len";
+            std::uint64_t add_c = val.second;
+            std::string add_s = "(cx_usize)" + std::to_string(add_c) + "ULL";
+            if (k.scale == 0) {
+                if (!k.base) {
+                    plan.guards.push_back("(" + add_s + " < " + len + ")");
+                } else {
+                    std::string bs = "(cx_usize)" + local_name(k.base);
+                    if (add_c == 0) plan.guards.push_back("(" + bs + " < " + len + ")");
+                    else plan.guards.push_back("(" + bs + " <= " + len + " && " + add_s + " < " + len + " - " + bs + ")");
+                }
+            } else if (k.scale == 1 && !k.base && k.sub_c > 0) {
+                std::string sub_s = "(cx_usize)" + std::to_string(k.sub_c) + "ULL";
+                plan.guards.push_back("((cx_usize)" + lo + " >= " + sub_s + " && ((cx_usize)" + hi + " - " + sub_s + ") <= " + len + ")");
+            } else if (k.scale == 1 && !k.base) {
+                if (add_c == 0) plan.guards.push_back("((cx_usize)" + hi + " <= " + len + ")");
+                else plan.guards.push_back("(" + add_s + " <= " + len + " && (cx_usize)" + hi + " <= " + len + " - " + add_s + ")");
+            } else if (k.scale == 1 && k.base) {
+                std::string bs = "(cx_usize)" + local_name(k.base);
+                if (add_c == 0) plan.guards.push_back("(" + bs + " <= " + len + " && (cx_usize)" + hi + " <= " + len + " - " + bs + ")");
+                else plan.guards.push_back("(" + bs + " <= " + len + " && " + add_s + " <= " + len + " - " + bs +
+                                           " && (cx_usize)" + hi + " <= " + len + " - " + bs + " - " + add_s + ")");
+            } else if (!k.base) {
+                std::string ks = "(cx_usize)" + std::to_string(k.scale) + "ULL";
+                plan.guards.push_back("(" + add_s + " < " + len + " && ((cx_usize)" + hi + " - 1) <= (" + len +
+                                      " - 1 - " + add_s + ") / " + ks + ")");
+            } else {
+                std::string bs = "(cx_usize)" + local_name(k.base);
+                std::string ks = "(cx_usize)" + std::to_string(k.scale) + "ULL";
+                plan.guards.push_back("(" + bs + " <= " + len + " && " + add_s + " < " + len + " - " + bs +
+                                      " && ((cx_usize)" + hi + " - 1) <= (" + len + " - " + bs + " - 1 - " + add_s + ") / " + ks + ")");
+            }
+        }
+        bool any_hoist = false;
+        for (const Local* l : list_order) {
+            bool hp = list_only_indexed_in(b, l, plan.unchecked);
+            if (hp) any_hoist = true;
+            plan.lists.push_back({l, list_places[l], hp});
+        }
+        // If no guards and nothing to hoist, skip emitting a versioned block.
+        if (plan.guards.empty() && !any_hoist) plan.unchecked.clear();
+        return plan;
+    }
+
     mutable std::unordered_map<const Local*, std::string> hidden_names_;
     std::unordered_map<const Local*, std::string> aliases_;
+    std::unordered_map<const Local*, std::uint64_t> local_max_;
+    std::unordered_map<const Local*, const Local*> len_of_;
+    std::unordered_map<const Local*, const Local*> loop_bounded_by_;
+    std::unordered_set<const Expr*> unchecked_indices_;
+    std::unordered_map<const Local*, std::string> hoisted_list_ptrs_;
+    std::uint32_t cont_suffix_loop_ = 0;
+    std::string cont_suffix_;
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer

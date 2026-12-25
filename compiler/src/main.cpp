@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -23,6 +24,7 @@
 
 #include "check.h"
 #include "emit.h"
+#include "eval_fast.h"
 #include "expand.h"
 #include "format.h"
 #include "incr.h"
@@ -40,6 +42,7 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #define isatty _isatty
 #define fileno _fileno
 #else
@@ -462,10 +465,8 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
 #if !defined(_WIN32) && defined(__linux__)
     bool use_batched = chosen.size() > 4;
     if (use_batched) need_dir = false;
-#elif !defined(_WIN32)
-    bool use_batched = chosen.size() > 4;
 #else
-    bool use_batched = false;
+    bool use_batched = chosen.size() > 4;
 #endif
     if (need_dir) std::filesystem::create_directories(dir, ec);
     struct Result {
@@ -479,6 +480,185 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     std::condition_variable ready;
     std::atomic<std::size_t> next{0};
     auto work = [&](std::size_t worker_id) {
+#ifdef _WIN32
+        if (use_batched) {
+            // Adaptive ramp-up: worker 0 starts immediately and handles fast suites in a single
+            // process (~10 ms for 200 tests); extra workers join after a brief pause only if work
+            // remains, giving full multi-core parallelism for slow tests without paying 24x
+            // process-spawn latency on fast unit suites.
+            if (worker_id > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(worker_id <= 3 ? 4 : 12));
+                if (next.load(std::memory_order_relaxed) >= chosen.size()) return;
+            }
+            auto read_all_h = [](HANDLE h) -> std::string {
+                std::string out;
+                LARGE_INTEGER zero{};
+                SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
+                char buf[4096];
+                for (;;) {
+                    DWORD n = 0;
+                    if (!ReadFile(h, buf, sizeof buf, &n, nullptr) || n == 0) break;
+                    out.append(buf, n);
+                }
+                return out;
+            };
+            std::filesystem::path out_path = long_path((dir / ("w" + std::to_string(worker_id) + ".txt")).string());
+            SECURITY_ATTRIBUTES sa_file{sizeof sa_file, nullptr, FALSE};
+            HANDLE out_h = CreateFileW(out_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa_file, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (out_h != INVALID_HANDLE_VALUE) {
+                HANDLE proc = nullptr, req_w = INVALID_HANDLE_VALUE, rep_r = INVALID_HANDLE_VALUE;
+                auto stop_worker = [&]() -> int {
+                    int status = 0;
+                    if (req_w != INVALID_HANDLE_VALUE) { CloseHandle(req_w); req_w = INVALID_HANDLE_VALUE; }
+                    if (rep_r != INVALID_HANDLE_VALUE) { CloseHandle(rep_r); rep_r = INVALID_HANDLE_VALUE; }
+                    if (proc) {
+                        WaitForSingleObject(proc, INFINITE);
+                        DWORD code = 1;
+                        GetExitCodeProcess(proc, &code);
+                        CloseHandle(proc);
+                        proc = nullptr;
+                        status = static_cast<int>(code);
+                    }
+                    return status;
+                };
+                auto start_worker = [&]() -> bool {
+                    SECURITY_ATTRIBUTES sa_inh{sizeof sa_inh, nullptr, TRUE};
+                    HANDLE req_r = INVALID_HANDLE_VALUE, rw = INVALID_HANDLE_VALUE;
+                    HANDLE rr = INVALID_HANDLE_VALUE, rep_w = INVALID_HANDLE_VALUE;
+                    if (!CreatePipe(&req_r, &rw, &sa_inh, 0)) return false;
+                    if (!CreatePipe(&rr, &rep_w, &sa_inh, 0)) {
+                        CloseHandle(req_r); CloseHandle(rw);
+                        return false;
+                    }
+                    SetHandleInformation(rw, HANDLE_FLAG_INHERIT, 0);
+                    SetHandleInformation(rr, HANDLE_FLAG_INHERIT, 0);
+                    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa_inh,
+                                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    HANDLE child_out = INVALID_HANDLE_VALUE;
+                    DuplicateHandle(GetCurrentProcess(), out_h, GetCurrentProcess(), &child_out, 0, TRUE,
+                                    DUPLICATE_SAME_ACCESS);
+                    HANDLE inherit_list[4];
+                    DWORD inherit_n = 0;
+                    inherit_list[inherit_n++] = req_r;
+                    inherit_list[inherit_n++] = rep_w;
+                    if (nul_in != INVALID_HANDLE_VALUE) inherit_list[inherit_n++] = nul_in;
+                    if (child_out != INVALID_HANDLE_VALUE) inherit_list[inherit_n++] = child_out;
+
+                    SIZE_T attr_size = 0;
+                    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+                    std::vector<std::byte> attr_buf(attr_size);
+                    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+                    bool has_attr = attr_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) &&
+                                    UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                              inherit_list, inherit_n * sizeof(HANDLE), nullptr, nullptr);
+
+                    std::string arg = "--calx-test-worker=" + std::to_string(reinterpret_cast<std::uintptr_t>(req_r)) +
+                                      "," + std::to_string(reinterpret_cast<std::uintptr_t>(rep_w));
+                    std::wstring app = long_path(exe).wstring();
+                    std::wstring cmd = L"\"" + app + L"\" " + std::wstring(arg.begin(), arg.end());
+                    STARTUPINFOEXW si{};
+                    si.StartupInfo.cb = has_attr ? sizeof si : sizeof(STARTUPINFOW);
+                    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                    si.StartupInfo.hStdInput = nul_in != INVALID_HANDLE_VALUE ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+                    si.StartupInfo.hStdOutput = child_out != INVALID_HANDLE_VALUE ? child_out : GetStdHandle(STD_OUTPUT_HANDLE);
+                    si.StartupInfo.hStdError = si.StartupInfo.hStdOutput;
+                    if (has_attr) si.lpAttributeList = attr_list;
+                    PROCESS_INFORMATION pi{};
+                    BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                             has_attr ? EXTENDED_STARTUPINFO_PRESENT : 0, nullptr, nullptr,
+                                             &si.StartupInfo, &pi);
+                    if (has_attr) DeleteProcThreadAttributeList(attr_list);
+                    CloseHandle(req_r);
+                    CloseHandle(rep_w);
+                    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+                    if (child_out != INVALID_HANDLE_VALUE) CloseHandle(child_out);
+                    if (!ok) {
+                        CloseHandle(rw);
+                        CloseHandle(rr);
+                        return false;
+                    }
+                    CloseHandle(pi.hThread);
+                    proc = pi.hProcess;
+                    req_w = rw;
+                    rep_r = rr;
+                    return true;
+                };
+                for (;;) {
+                    std::size_t k = next++;
+                    if (k >= chosen.size()) break;
+                    if (!proc && !start_worker()) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = Result{true, -1, {}, 0};
+                        ready.notify_all();
+                        continue;
+                    }
+                    LARGE_INTEGER fsz{};
+                    if (GetFileSizeEx(out_h, &fsz) && fsz.QuadPart != 0) {
+                        LARGE_INTEGER zero{};
+                        SetFilePointerEx(out_h, zero, nullptr, FILE_BEGIN);
+                        SetEndOfFile(out_h);
+                    }
+                    auto started = std::chrono::steady_clock::now();
+                    std::int64_t idx = static_cast<std::int64_t>(chosen[k]);
+                    const char* wp = reinterpret_cast<const char*>(&idx);
+                    std::size_t wleft = sizeof idx;
+                    bool write_ok = true;
+                    while (wleft > 0) {
+                        DWORD n = 0;
+                        if (!WriteFile(req_w, wp, static_cast<DWORD>(wleft), &n, nullptr) || n == 0) {
+                            write_ok = false;
+                            break;
+                        }
+                        wp += n;
+                        wleft -= n;
+                    }
+                    struct Reply {
+                        std::int32_t status;
+                        std::int32_t recycle;
+                        double ms;
+                    } rep{};
+                    bool read_ok = write_ok;
+                    if (read_ok) {
+                        char* rp = reinterpret_cast<char*>(&rep);
+                        std::size_t rleft = sizeof rep;
+                        while (rleft > 0) {
+                            DWORD n = 0;
+                            if (!ReadFile(rep_r, rp, static_cast<DWORD>(rleft), &n, nullptr) || n == 0) {
+                                read_ok = false;
+                                break;
+                            }
+                            rp += n;
+                            rleft -= n;
+                        }
+                    }
+                    double took = ms(started);
+                    Result res;
+                    res.done = true;
+                    if (read_ok) {
+                        res.status = rep.status;
+                        res.ms = rep.ms;
+                        if (rep.status != 0) res.output = read_all_h(out_h);
+                        if (rep.recycle != 0) (void)stop_worker();
+                    } else {
+                        int st = stop_worker();
+                        res.status = st != 0 ? st : 1;
+                        res.ms = took;
+                        res.output = read_all_h(out_h);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        results[k] = std::move(res);
+                    }
+                    ready.notify_all();
+                }
+                (void)stop_worker();
+                CloseHandle(out_h);
+                return;
+            }
+        }
+#endif
 #ifndef _WIN32
         if (use_batched) {
             auto make_cloexec_pipe = [](int fds[2]) -> bool {
@@ -735,8 +915,9 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                 at = end + 1;
             }
         }
-        std::fflush(stdout);
+        if (c.color || r.status != 0) std::fflush(stdout);
     }
+    std::fflush(stdout);
     for (std::thread& t : pool) t.join();
     std::filesystem::remove_all(dir, ec);
     if (c.color) {
@@ -954,6 +1135,18 @@ EvalCode eval_code(const std::string& code, const std::string& home) {
         }
     }
     if (home.empty()) return e;
+    // Fast pre-check: only walk `std/` if the code actually contains `<ident>.<ident_start>`
+    // (skipping `..` / `..=` ranges and numeric literals like `1.5`).
+    auto has_dotted_ident = [](const std::string& s) -> bool {
+        for (std::size_t i = 1; i + 1 < s.size(); i++) {
+            if (s[i] != '.') continue;
+            unsigned char prev = static_cast<unsigned char>(s[i - 1]);
+            unsigned char next = static_cast<unsigned char>(s[i + 1]);
+            if ((std::isalpha(prev) || prev == '_') && (std::isalpha(next) || next == '_')) return true;
+        }
+        return false;
+    };
+    if (!has_dotted_ident(code)) return e;
     // Each module's last name, as code names it, and the module: the one nearest `std` where two
     // share a name, as `std.math` and `std.java.math` do.
     std::map<std::string, std::pair<std::size_t, std::string>> modules;
@@ -1342,6 +1535,168 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     return status;
 }
 
+// `calx check --batch <manifest> <out>`: runs many independent `calx check` jobs in parallel
+// inside one process, returning both text and JSON diagnostics per job without spawning a
+// subprocess per file. Manifest lines: `<id>\t<source_path>\t<want_json:0|1>\t<flags>`.
+int run_check_batch(const std::string& manifest_path, const std::string& out_path) {
+    std::ifstream in(std::filesystem::path(std::u8string(manifest_path.begin(), manifest_path.end())), std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "calx: can't read batch manifest %s\n", manifest_path.c_str());
+        return 2;
+    }
+    struct Job {
+        std::string id;
+        std::string source;
+        bool want_json = false;
+        std::vector<std::string> flags;
+    };
+    std::vector<Job> jobs;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::size_t t1 = line.find('\t');
+        std::size_t t2 = t1 == std::string::npos ? std::string::npos : line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        std::size_t t3 = line.find('\t', t2 + 1);
+        Job j;
+        j.id = line.substr(0, t1);
+        j.source = line.substr(t1 + 1, t2 - t1 - 1);
+        std::string want = t3 == std::string::npos ? line.substr(t2 + 1) : line.substr(t2 + 1, t3 - t2 - 1);
+        j.want_json = want == "1";
+        if (t3 != std::string::npos) {
+            std::string fl = line.substr(t3 + 1);
+            std::size_t p = 0;
+            while (p < fl.size()) {
+                while (p < fl.size() && fl[p] == ' ') p++;
+                if (p >= fl.size()) break;
+                std::size_t q = fl.find(' ', p);
+                if (q == std::string::npos) q = fl.size();
+                j.flags.push_back(fl.substr(p, q - p));
+                p = q;
+            }
+        }
+        jobs.push_back(std::move(j));
+    }
+
+    struct Result {
+        bool fallback = false;
+        int status = 0;
+        std::uint64_t wall_ns = 0;
+        std::string text;
+        std::string json;
+    };
+    std::vector<Result> results(jobs.size());
+    std::atomic<std::size_t> next{0};
+    unsigned nthreads = std::thread::hardware_concurrency();
+    if (nthreads == 0) nthreads = 4;
+    if (jobs.size() < nthreads) nthreads = static_cast<unsigned>(jobs.size());
+    auto worker = [&] {
+        for (;;) {
+            std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= jobs.size()) break;
+            const Job& j = jobs[idx];
+            Result& r = results[idx];
+            auto started = std::chrono::steady_clock::now();
+            Options opt;
+            opt.command = "check";
+            opt.input = j.source;
+            bool ok_flags = true;
+            for (std::size_t fi = 0; fi < j.flags.size(); fi++) {
+                const std::string& f = j.flags[fi];
+                if (f == "--lib") opt.library = true;
+                else if (f == "--staticlib") opt.staticlib = true;
+                else if (f == "--cdylib") opt.cdylib = true;
+                else if (f == "--plugin") { opt.plugin = true; opt.fuel = true; }
+                else if (f == "--allow-unsafe") opt.allow_unsafe = true;
+                else if (f == "--safe-only") opt.safe_only = true;
+                else if (f == "--fuel") opt.fuel = true;
+                else if (f == "--plugin-stack") opt.plugin_stack = true;
+                else if (f == "--plugin-interrupt") opt.plugin_interrupt = true;
+                else if (f.rfind("--allow-unsafe-module=", 0) == 0) opt.allow_unsafe_modules.push_back(f.substr(22));
+                else if (f == "--allow-unsafe-module" && fi + 1 < j.flags.size()) opt.allow_unsafe_modules.push_back(j.flags[++fi]);
+                else if (f == "--target" && fi + 1 < j.flags.size()) {
+                    std::string why;
+                    if (!parse_target(j.flags[++fi], opt.target, why) || !can_build(kHost, opt.target, why)) {
+                        ok_flags = false;
+                        break;
+                    }
+                    opt.target_given = true;
+                } else {
+                    ok_flags = false;
+                    break;
+                }
+            }
+            if (!ok_flags) {
+                r.fallback = true;
+                continue;
+            }
+            auto front = std::make_unique<Front>();
+            std::uint32_t file = front->sources.load(j.source);
+            if (file == 0) {
+                r.fallback = true;
+                continue;
+            }
+            // Fall back to subprocess for files that may invoke custom `@` attribute expansion
+            // (which compiles and runs an external expansion helper that writes to stdout/stderr).
+            const std::string& src_text = front->sources.file(file).text;
+            auto may_expand_attr = [&](const std::string& s) -> bool {
+                if (j.source.find("attributes") != std::string::npos) return true;
+                if (s.find("attr ") != std::string::npos) return true;
+                for (std::size_t pos = s.find('@'); pos != std::string::npos; pos = s.find('@', pos + 1)) {
+                    std::size_t q = pos + 1;
+                    while (q < s.size() && (std::isalnum(static_cast<unsigned char>(s[q])) || s[q] == '_')) q++;
+                    if (q == pos + 1) continue;
+                    std::string_view aname(s.data() + pos + 1, q - pos - 1);
+                    if (aname != "inline" && aname != "noinline" && aname != "cold" && aname != "test" &&
+                        aname != "export_c" && aname != "track_caller" && aname != "deprecated" &&
+                        aname != "repr" && aname != "link" && aname != "extern") {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (may_expand_attr(src_text)) {
+                r.fallback = true;
+                continue;
+            }
+            front->check(file, opt, false, true, false);
+            if (!front->expanded || front->sources.any_generated()) {
+                r.fallback = true;
+                continue;
+            }
+            r.status = front->diags.has_errors() ? 1 : 0;
+            r.text = front->diags.format_all(false);
+            if (r.status != 0) {
+                std::size_t n = front->diags.error_count();
+                r.text += std::to_string(n) + (n == 1 ? " error\n" : " errors\n");
+            }
+            if (j.want_json) r.json = front->diags.format_json();
+            auto elapsed = std::chrono::steady_clock::now() - started;
+            r.wall_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned t = 1; t < nthreads; t++) threads.emplace_back(worker);
+    if (nthreads > 0) worker();
+    for (std::thread& t : threads) t.join();
+
+    std::ofstream out(std::filesystem::path(std::u8string(out_path.begin(), out_path.end())), std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "calx: can't write batch output %s\n", out_path.c_str());
+        return 2;
+    }
+    for (std::size_t i = 0; i < jobs.size(); i++) {
+        const Result& r = results[i];
+        out << "JOB " << jobs[i].id << " " << (r.fallback ? 1 : 0) << " " << r.status << " " << r.wall_ns << " "
+            << r.text.size() << " " << r.json.size() << "\n";
+        if (!r.text.empty()) out.write(r.text.data(), static_cast<std::streamsize>(r.text.size()));
+        if (!r.json.empty()) out.write(r.json.data(), static_cast<std::streamsize>(r.json.size()));
+        out << "\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1361,6 +1716,9 @@ int main(int argc, char** argv) {
     if (opt.command == "completions") return run_completions(rest);
     if (opt.command == "new") return run_new(rest);
     if (opt.command == "fmt") return run_fmt(rest);
+    if (opt.command == "check" && rest.size() == 3 && rest[0] == "--batch") {
+        return run_check_batch(rest[1], rest[2]);
+    }
     bool serve = opt.command == "serve";
     if (serve) {
         int status = serve_options(rest, opt);
@@ -1824,6 +2182,15 @@ int main(int argc, char** argv) {
                          term::dim(c, term::duration(front_ms / 1000.0)).c_str());
         }
         return 0;
+    }
+
+    if (opt.command == "eval" && !opt.verbose && opt.libraries.empty() && opt.library_folders.empty()) {
+        int eval_status = 0;
+        if (try_fast_eval(program, sources, names, eval_status)) {
+            if (opt.timings) std::fprintf(stderr, "front end: %.1f ms, fast eval: %.1f ms\n", front_ms, ms(t0) - front_ms);
+            (void)front.release();
+            return eval_status;
+        }
     }
 
     // What a Windows program says it is, in its version resource (CLX-414), and what a `--plugin`

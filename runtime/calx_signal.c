@@ -23,8 +23,12 @@
  *
  * This file is compiled into a program only when it uses std.signal. */
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "synchronization.lib")
 #else

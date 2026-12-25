@@ -1135,7 +1135,15 @@ private:
 
 }  // namespace
 
-int run_parallel(const std::vector<std::vector<std::string>>& commands) {
+namespace {
+
+struct DagJob {
+    std::vector<std::string> cmd;
+    int dep = -1;  // index into jobs vector that must succeed first, or -1
+    std::function<bool(int)> on_done;  // called with exit status; return false to mark failure
+};
+
+int run_parallel_dag(const std::vector<DagJob>& jobs) {
 #ifdef _WIN32
     using Proc = HANDLE;
 #else
@@ -1144,64 +1152,96 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
     struct Running {
         Proc proc;
         int slot;
+        std::size_t idx;
 #ifdef __linux__
         int pidfd = -1;
 #endif
     };
     Slots slots;
-    // `CALX_JOBS` runs fewer at once, for a machine whose memory or processors are wanted elsewhere.
     std::size_t most = slots.size();
     if (std::size_t n = jobs_in("CALX_JOBS")) most = std::min<std::size_t>(most, n);
     std::vector<Running> running;
+    // 0 = waiting, 1 = running, 2 = succeeded, 3 = failed/skipped
+    std::vector<std::uint8_t> state(jobs.size(), 0);
+    std::size_t remaining = jobs.size();
     int result = 0;
-    std::size_t next = 0;
-    while (next < commands.size() || !running.empty()) {
-        // As many started as there are slots for: waiting for one only while none of this build's
-        // are running, as one of those ending frees one too.
-        while (next < commands.size() && running.size() < most) {
+
+    auto next_ready = [&]() -> std::size_t {
+        for (std::size_t i = 0; i < jobs.size(); i++) {
+            if (state[i] != 0) continue;
+            int d = jobs[i].dep;
+            if (d < 0) return i;
+            std::uint8_t ds = state[static_cast<std::size_t>(d)];
+            if (ds == 2) return i;
+            if (ds == 3) {
+                state[i] = 3;
+                remaining--;
+                if (result == 0) result = 1;
+            }
+        }
+        return SIZE_MAX;
+    };
+
+    while (remaining > 0 || !running.empty()) {
+        while (running.size() < most) {
+            std::size_t idx = next_ready();
+            if (idx == SIZE_MAX) break;
             int slot = slots.take(running.empty());
             if (slot == -1) break;
-            auto h = start(commands[next++]);
+            auto h = start(jobs[idx].cmd);
 #ifdef _WIN32
             if (!h) {
 #else
             if (h < 0) {
 #endif
                 slots.give(slot);
-                result = -1;
+                state[idx] = 3;
+                remaining--;
+                if (result == 0) result = -1;
+                if (jobs[idx].on_done) jobs[idx].on_done(-1);
                 continue;
             }
+            state[idx] = 1;
 #ifdef __linux__
             int pfd = -1;
 #ifdef SYS_pidfd_open
             pfd = static_cast<int>(syscall(SYS_pidfd_open, h, 0));
 #endif
-            running.push_back({h, slot, pfd});
+            running.push_back({h, slot, idx, pfd});
 #else
-            running.push_back({h, slot});
+            running.push_back({h, slot, idx});
 #endif
         }
-        if (running.empty()) continue;
-        // Wait for one or more children to finish.
+        if (running.empty()) {
+            // Drain any newly unblocked/skipped jobs if all dependencies failed.
+            if (next_ready() == SIZE_MAX && remaining > 0) break;
+            continue;
+        }
+        auto complete = [&](std::size_t ridx, int status) {
+            std::size_t jidx = running[ridx].idx;
+            bool ok = (status == 0);
+            if (jobs[jidx].on_done && !jobs[jidx].on_done(status)) ok = false;
+            if (!ok && result == 0) result = status != 0 ? status : 1;
+            state[jidx] = ok ? 2 : 3;
+            remaining--;
+            slots.give(running[ridx].slot);
+            running.erase(running.begin() + static_cast<std::ptrdiff_t>(ridx));
+        };
 #ifdef _WIN32
         std::size_t done = 0;
         std::vector<HANDLE> hs;
+        hs.reserve(running.size());
         for (const Running& r : running) hs.push_back(r.proc);
         DWORD w = WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), FALSE, INFINITE);
         if (w < WAIT_OBJECT_0 + hs.size()) done = w - WAIT_OBJECT_0;
         int status = finish(running[done].proc);
-        if (status != 0 && result == 0) result = status;
-        slots.give(running[done].slot);
-        running.erase(running.begin() + static_cast<std::ptrdiff_t>(done));
+        complete(done, status);
 #else
         bool reaped_any = false;
 #ifdef __linux__
         bool all_pidfd = true;
         for (const Running& r : running) {
-            if (r.pidfd < 0) {
-                all_pidfd = false;
-                break;
-            }
+            if (r.pidfd < 0) { all_pidfd = false; break; }
         }
         if (all_pidfd) {
             std::vector<struct pollfd> pfds(running.size());
@@ -1211,29 +1251,22 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
                 pfds[i].revents = 0;
             }
             int pr = 0;
-            do {
-                pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
-            } while (pr < 0 && errno == EINTR);
+            do { pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1); } while (pr < 0 && errno == EINTR);
             if (pr > 0) {
                 for (std::size_t i = running.size(); i-- > 0;) {
                     if (pfds[i].revents == 0) continue;
                     int st = 0;
                     pid_t got;
-                    do {
-                        got = waitpid(running[i].proc, &st, 0);
-                    } while (got < 0 && errno == EINTR);
+                    do { got = waitpid(running[i].proc, &st, 0); } while (got < 0 && errno == EINTR);
                     int status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
-                    if (status != 0 && result == 0) result = status;
                     ::close(running[i].pidfd);
-                    slots.give(running[i].slot);
-                    running.erase(running.begin() + static_cast<std::ptrdiff_t>(i));
+                    complete(i, status);
                     reaped_any = true;
                 }
             }
         }
 #endif
         if (!reaped_any) {
-            // waitpid for any child could take one another thread waits for, as `calx test`'s do.
             for (bool found = false; !found;) {
                 for (std::size_t i = running.size(); i-- > 0;) {
                     int st = 0;
@@ -1241,12 +1274,10 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
                     if (got == running[i].proc || (got < 0 && errno != EINTR)) {
                         found = true;
                         int status = got < 0 ? 1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
-                        if (status != 0 && result == 0) result = status;
 #ifdef __linux__
                         if (running[i].pidfd >= 0) ::close(running[i].pidfd);
 #endif
-                        slots.give(running[i].slot);
-                        running.erase(running.begin() + static_cast<std::ptrdiff_t>(i));
+                        complete(i, status);
                     }
                 }
                 if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1255,6 +1286,15 @@ int run_parallel(const std::vector<std::vector<std::string>>& commands) {
 #endif
     }
     return result;
+}
+
+}  // namespace
+
+int run_parallel(const std::vector<std::vector<std::string>>& commands) {
+    std::vector<DagJob> jobs;
+    jobs.reserve(commands.size());
+    for (const auto& c : commands) jobs.push_back({c, -1, {}});
+    return run_parallel_dag(jobs);
 }
 
 namespace {
@@ -1354,6 +1394,32 @@ std::string pgo_cache_key(const std::string& pgo_env) {
 bool write_file_atomic(const std::string& path, const std::string& data) {
     fs::path to = long_path(path);
     fs::path temp = long_path(path + ".tmp" + unique_stamp());
+#ifdef _WIN32
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const char* p = data.data();
+    std::size_t left = data.size();
+    bool ok = true;
+    while (left > 0) {
+        DWORD want = static_cast<DWORD>(std::min<std::size_t>(left, 1u << 30)), wrote = 0;
+        if (!WriteFile(h, p, want, &wrote, nullptr) || wrote == 0) {
+            ok = false;
+            break;
+        }
+        p += wrote;
+        left -= wrote;
+    }
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(temp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    return true;
+#else
     {
         std::ofstream out(temp, std::ios::binary);
         if (!out) return false;
@@ -1367,6 +1433,7 @@ bool write_file_atomic(const std::string& path, const std::string& data) {
         return false;
     }
     return true;
+#endif
 }
 
 bool file_exists(const std::string& path) { return plain_file(long_path(path)); }
@@ -1531,6 +1598,56 @@ static std::vector<std::string> fit_command(const std::vector<std::string>& args
 #endif
 }
 
+std::string link_template_path(const Toolchain& tc, const std::vector<std::string>& link_flags) {
+    std::vector<std::string> key_text = {"link", tc.identity};
+    key_text.insert(key_text.end(), link_flags.begin(), link_flags.end());
+    for (const char* name : kLinkEnv) key_text.push_back(std::string(name) + "=" + env(name));
+    std::vector<std::string_view> key_parts(key_text.begin(), key_text.end());
+    return (fs::path(tc.cache) / "link" / (hash_hex(key_parts) + ".txt")).string();
+}
+
+// Pre-probes `clang -###` with placeholder inputs/output so the cached linker template is ready
+// before `link_program` runs on a cold cache.
+void prewarm_link_template(const Toolchain& tc, const std::vector<std::string>& link_flags) {
+    std::string template_path = link_template_path(tc, link_flags);
+    if (file_exists(template_path)) return;
+    std::string fake_in = "__calx_probe_in__.o";
+    std::string fake_out = "__calx_probe_out__";
+    std::vector<std::string> ask = {tc.clang, fake_in, "-o", fake_out};
+    ask.insert(ask.end(), link_flags.begin(), link_flags.end());
+#ifdef __APPLE__
+    if (std::find(link_flags.begin(), link_flags.end(), "-flto=thin") != link_flags.end()) {
+        ask.push_back("-Wl,-object_path_lto," + fake_out + ".lto");
+    }
+#endif
+    ask.push_back("-###");
+    std::string log = (fs::path(tc.cache) / "link" / ("probe-" + unique_stamp() + ".log")).string();
+    make_dirs(fs::path(log).parent_path());
+    std::vector<std::vector<std::string>> commands;
+    if (run_to_file(ask, log) == 0) {
+        std::string text;
+        if (read_file(log, text)) commands = parse_commands(text);
+    }
+    std::error_code ec;
+    fs::remove(long_path(log), ec);
+    if (commands.size() != 1 || commands[0].empty()) return;
+    std::vector<std::string> args = commands[0];
+#ifdef _WIN32
+    if (!file_exists(args[0]) && file_exists(args[0] + ".exe")) args[0] += ".exe";
+#endif
+    auto first = std::find(args.begin(), args.end(), fake_in);
+    if (first == args.end()) return;
+    std::vector<std::string> tmpl(args.begin(), first);
+    tmpl.push_back(kLinkInputs);
+    tmpl.insert(tmpl.end(), first + 1, args.end());
+    if (std::count(tmpl.begin(), tmpl.end(), fake_in) != 0) return;
+    if (substitute(tmpl, fake_out, kLinkOutput) < 1) return;
+    std::string text;
+    for (const std::string& a : tmpl) text += a + "\n";
+    if (!text.empty()) text.pop_back();
+    write_cache_file(template_path, text);
+}
+
 bool link_program(const Toolchain& tc, const std::vector<std::string>& inputs, const std::string& output,
                   const std::vector<std::string>& link_flags, bool verbose) {
     // An object another build's trim deleted is made again by the caller, which links once more,
@@ -1552,11 +1669,7 @@ bool link_program(const Toolchain& tc, const std::vector<std::string>& inputs, c
     }
 #endif
 
-    std::vector<std::string> key_text = {"link", tc.identity};
-    key_text.insert(key_text.end(), link_flags.begin(), link_flags.end());
-    for (const char* name : kLinkEnv) key_text.push_back(std::string(name) + "=" + env(name));
-    std::vector<std::string_view> key_parts(key_text.begin(), key_text.end());
-    std::string template_path = (fs::path(tc.cache) / "link" / (hash_hex(key_parts) + ".txt")).string();
+    std::string template_path = link_template_path(tc, link_flags);
     std::string log = output + ".log";
     std::string rsp = output + ".rsp";
     std::error_code ec;
@@ -1705,7 +1818,25 @@ constexpr std::uintmax_t kObjectBytes = 256u << 20;
 // times while another build has it open.
 bool write_file_direct(const std::string& path, std::string_view data) {
 #ifdef _WIN32
-    return write_file_atomic(path, std::string(data));
+    fs::path to = long_path(path);
+    HANDLE h = CreateFileW(to.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const char* p = data.data();
+    std::size_t left = data.size();
+    bool ok = true;
+    while (left > 0) {
+        DWORD want = static_cast<DWORD>(std::min<std::size_t>(left, 1u << 30)), wrote = 0;
+        if (!WriteFile(h, p, want, &wrote, nullptr) || wrote == 0) {
+            ok = false;
+            break;
+        }
+        p += wrote;
+        left -= wrote;
+    }
+    CloseHandle(h);
+    if (!ok) DeleteFileW(to.c_str());
+    return ok;
 #else
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
@@ -1757,10 +1888,78 @@ const std::chrono::minutes kCacheGrace{10};
 
 namespace {
 
-// Marks a cached file as just used, for trim.
+// Marks a cached file as just used, for trim, skipping the write when it was already marked
+// within the last 5 minutes (kCacheGrace is 10 minutes).
 void touch(const std::string& path) {
+    Stamp s = stamp_of(path);
+    if (!s.ok) return;
+#ifdef _WIN32
+    constexpr std::int64_t kTouchAfter = 5LL * 60 * 10'000'000;
+#else
+    constexpr std::int64_t kTouchAfter = 5LL * 60 * 1'000'000'000;
+#endif
+    if (s.time >= stamp_now() - kTouchAfter) return;
     std::error_code ec;
-    fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    fs::last_write_time(long_path(path), fs::file_time_type::clock::now(), ec);
+}
+
+// Single-syscall existence + lazy touch check for cached objects.
+bool cache_hit_touch(const std::string& path) {
+    Stamp s = stamp_of(path);
+    if (!s.ok) return false;
+#ifdef _WIN32
+    constexpr std::int64_t kTouchAfter = 5LL * 60 * 10'000'000;
+#else
+    constexpr std::int64_t kTouchAfter = 5LL * 60 * 1'000'000'000;
+#endif
+    if (s.time < stamp_now() - kTouchAfter) {
+        std::error_code ec;
+        fs::last_write_time(long_path(path), fs::file_time_type::clock::now(), ec);
+    }
+    return true;
+}
+
+// A stamp-keyed digest of one or more runtime files, cached under `cache/abi/` so warm and
+// incremental builds avoid reading and hashing hundreds of KB of unchanged runtime C/H files.
+bool cached_files_digest(const std::string& cache, std::string_view tag, const std::vector<fs::path>& paths,
+                         std::string& out_digest, std::vector<std::string>* out_texts = nullptr) {
+    std::string id;
+    for (const fs::path& p : paths) {
+        Stamp s = stamp_of(p.string());
+        if (!s.ok) return false;
+        if (!id.empty()) id += '\n';
+        id += p.string() + "|" + std::to_string(s.size) + "|" + std::to_string(s.time);
+    }
+    if (!out_texts) {
+        fs::path saved = fs::path(cache) / "abi" / (hash_hex({"rt-dig", tag, id}) + ".txt");
+        if (read_file(saved.string(), out_digest) && out_digest.size() == 32) return true;
+        std::vector<std::string> texts;
+        texts.reserve(paths.size());
+        for (const fs::path& p : paths) {
+            texts.emplace_back();
+            if (!read_file(p.string(), texts.back())) return false;
+        }
+        std::vector<std::string_view> parts;
+        parts.reserve(texts.size() + 1);
+        parts.push_back(tag);
+        for (const std::string& t : texts) parts.push_back(t);
+        out_digest = hash_hex(parts);
+        make_dirs(saved.parent_path());
+        write_cache_file(saved.string(), out_digest);
+        return true;
+    }
+    out_texts->clear();
+    out_texts->reserve(paths.size());
+    for (const fs::path& p : paths) {
+        out_texts->emplace_back();
+        if (!read_file(p.string(), out_texts->back())) return false;
+    }
+    std::vector<std::string_view> parts;
+    parts.reserve(out_texts->size() + 1);
+    parts.push_back(tag);
+    for (const std::string& t : *out_texts) parts.push_back(t);
+    out_digest = hash_hex(parts);
+    return true;
 }
 
 enum class CompileLock { acquired, busy, unavailable };
@@ -2402,29 +2601,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // catches panics like a static library, and links into a `.so` / `.dll` / `.dylib`.
     bool cdylib = kind == BuildKind::cdylib || kind == BuildKind::plugin;
     fs::path runtime = fs::path(tc.home) / "runtime";
-    // Each of the runtime's files the keys hold, which a build's record names (CLX-242).
-    auto read_runtime = [&](const fs::path& file, std::string& text) {
-        r.inputs.push_back(file.string());
-        return read_file(file.string(), text);
-    };
-    std::string rt_h, rt_c, sort_h, btree_h, heap_h, slots_h;
     const char* rt_file = wasm ? "calx_wasm.c" : "calx_rt.c";
-    if (!read_runtime(runtime / "calx_rt.h", rt_h) || !read_runtime(runtime / rt_file, rt_c) ||
-        !read_runtime(runtime / "calx_sort.h", sort_h) || !read_runtime(runtime / "calx_btree.h", btree_h) ||
-        !read_runtime(runtime / "calx_heap.h", heap_h) || !read_runtime(runtime / "calx_slots.h", slots_h)) {
+    const std::vector<fs::path> rt_header_paths = {
+        runtime / "calx_rt.h",        runtime / "calx_sort.h",  runtime / "calx_btree.h",
+        runtime / "calx_heap.h",      runtime / "calx_slots.h", runtime / "calx_win32_min.h",
+        runtime / "calx_rt_internal.h"};
+    for (const fs::path& p : rt_header_paths) r.inputs.push_back(p.string());
+    r.inputs.push_back((runtime / rt_file).string());
+    // Cache the 180 KB runtime header digest and 300 KB calx_rt.c digest by stamp so warm and
+    // incremental builds avoid reading and hashing them on every invocation.
+    std::string rt_hash, rt_c_hash;
+    if (!cached_files_digest(tc.cache, "runtime-header-v2", rt_header_paths, rt_hash) ||
+        !cached_files_digest(tc.cache, "runtime-core-v2", {runtime / rt_file}, rt_c_hash)) {
         std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
         return r;
     }
-    // Any file may include the sort's template, the sorted tables' (D112), the queues' (D113) or the
-    // slot maps' (CLX-69), so the keys cover them as they cover the header.
     std::vector<std::string> extra_sources;
     extra_sources.reserve(3);
     std::vector<std::string_view> c_sources;
     c_sources.reserve(c_sources_in.size() + 2);
     for (const std::string& c : c_sources_in) c_sources.push_back(c);
-    std::string rt_h_all = rt_h + sort_h + btree_h + heap_h + slots_h;
-    // The headers' 160 KB are in every file's key, hashed once here rather than again for each.
-    const std::string rt_hash = hash_hex({"runtime-header", rt_h_all});
     // Java's semantics hold in every mode: wrapping, no contraction (D63, CALX_SPEC.md).
     // Line tables in both modes, so debuggers and profilers show Calx lines through `#line`.
     // They don't change the generated code.
@@ -2558,8 +2754,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // to native -O3 machine code (skipping -flto=thin) so ThinLTO focuses on small hot modules and
     // core runtime without re-optimizing and re-codegenning hundreds of MB on every link.
     // Shared glue units (drop/copy/eq/show/hash/cmp/table resize) compile at -O2 in release mode.
-    std::vector<std::string> native_flags, glue_flags;
-    std::string native_flag_text, glue_flag_text;
+    std::vector<std::string> native_flags, glue_flags, cold_flags;
+    std::string native_flag_text, glue_flag_text, cold_flag_text;
     if (lto) {
         for (const std::string& f : flags) {
             if (f != "-flto=thin" && f != "-flto=full") {
@@ -2575,8 +2771,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             std::string g = (f == "-O3") ? std::string("-O2") : f;
             glue_flags.push_back(g);
             glue_flag_text += g + " ";
+            std::string c = (f == "-O3") ? std::string("-O1") : f;
+            cold_flags.push_back(c);
+            cold_flag_text += c + " ";
         }
-        if (!pgo_key.empty()) glue_flag_text += "pgo:" + pgo_key + " ";
+        if (!pgo_key.empty()) {
+            glue_flag_text += "pgo:" + pgo_key + " ";
+            cold_flag_text += "pgo:" + pgo_key + " ";
+        }
     }
     auto is_embed_unit = [&](std::string_view s) {
         return s.compare(0, 27, "// Generated by calx (embed") == 0;
@@ -2589,7 +2791,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     };
 
     std::string obj_dir = (fs::path(tc.cache) / "obj").string();
-    std::string rt_key = hash_hex({"runtime", rt_hash, rt_c, flag_text, tc.identity});
+    // Core runtime (`calx_rt.c`) compiles as native -O2 in ThinLTO release builds (hot short-key
+    // hashing is inline in calx_rt.h, and the allocator stays in ThinLTO), avoiding re-optimizing
+    // 2,800 lines of startup/panic/io code on every ThinLTO link.
+    bool rt_native = !wasm && mode == BuildMode::release && !full_lto;
+    std::string rt_key = hash_hex({"runtime", rt_hash, rt_c_hash, rt_native ? glue_flag_text : flag_text, tc.identity});
     std::string rt_obj = (fs::path(obj_dir) / (rt_key + ".o")).string();
     std::vector<std::string> keys, objs;
     std::string all_keys = rt_key;
@@ -2782,6 +2988,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // A library takes the runtime's functions from the program that opens it, and a program that
     // opens libraries has every one of them to give (D123).
     if (library || opens) {
+        std::string rt_h;
+        if (!read_file((runtime / "calx_rt.h").string(), rt_h)) {
+            std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
+            return r;
+        }
         RuntimeApi api;
         if (!runtime_api(tc, rt_h, api)) {
             std::fprintf(stderr, "calx: can't read the runtime's functions in %s\n", runtime.string().c_str());
@@ -2801,24 +3012,36 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     struct RtPart {
         std::string file;
         std::string obj;
-        bool native = false;
+        // 0 = flags (LTO/debug), 1 = native_flags (-O3 no LTO), 2 = glue_flags (-O2 no LTO), 3 = cold_flags (-O1 no LTO)
+        std::uint8_t flag_mode = 0;
     };
     std::vector<RtPart> parts;               // each file and its object
-    std::vector<std::string> part_texts;     // and its source, for the build ID
-    auto part = [&](const char* file, bool keep_lto = false) {
-        std::string text;
-        if (!read_runtime(runtime / file, text)) return false;
-        bool nat = lto && !full_lto && !keep_lto;
-        std::string key = hash_hex({"runtime-part", file, rt_hash, text, nat ? native_flag_text : flag_text, tc.identity});
-        parts.push_back({file, (fs::path(obj_dir) / (key + ".o")).string(), nat});
+    std::vector<std::string> part_hashes;    // and its digest, for the build ID
+    auto part = [&](const char* file, bool keep_lto = false, std::uint8_t opt_tier = 1) {
+        fs::path p = runtime / file;
+        r.inputs.push_back(p.string());
+        std::string dig;
+        if (!cached_files_digest(tc.cache, "runtime-part-src", {p}, dig)) return false;
+        std::uint8_t fm = 0;
+        if (mode == BuildMode::release && !full_lto && !keep_lto) {
+            if (opt_tier == 3) fm = 3;
+            else if (opt_tier == 2) fm = 2;
+            else if (lto) fm = 1;
+        }
+        const std::string& ft = fm == 3 ? cold_flag_text : fm == 2 ? glue_flag_text : fm == 1 ? native_flag_text : flag_text;
+        std::string key = hash_hex({"runtime-part", file, rt_hash, dig, ft, tc.identity});
+        parts.push_back({file, (fs::path(obj_dir) / (key + ".o")).string(), fm});
         all_keys += " " + key;
-        part_texts.push_back(std::move(text));
+        part_hashes.push_back(std::move(dig));
         return true;
     };
     // Stack traces are in every program, since any can panic, in a file of their own since they
     // read debug information, which the rest of the runtime never does. On wasm32 the freestanding
     // runtime handles panics directly without DWARF stack unwinding.
-    bool parts_ok = wasm ? true : part("calx_trace.c");
+    // Cold runtime units (stack traces, OS/env/term/process wrappers) compile at -O1 in release;
+    // parallel-for/catch/plugin compiles at -O2 native; data (arenas/SIMD parsing) stays -O3 native.
+    bool parts_ok = wasm ? true : (part("calx_trace.c", false, 3) && part("calx_rt_data.c", false, 1) &&
+                                   part("calx_rt_sys.c", false, 3) && part("calx_rt_par.c", false, 2));
     if (parts_ok && !wasm && opens) parts_ok = part("calx_lib.c");
     // Loading a shared library, which `Library` does and std.c's `CLibrary` (CLX-477).
     if (parts_ok && !wasm && has_part(rt_clib)) parts_ok = part("calx_clib.c");
@@ -2954,13 +3177,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     // The allocator is a file of its own, linked into every program (D95). On wasm32 the
     // linear-memory allocator lives inside calx_wasm.c.
-    std::string alloc_c, alloc_obj;
+    std::string alloc_hash, alloc_obj;
     if (!wasm) {
-        if (!read_runtime(runtime / "calx_alloc.c", alloc_c)) {
+        fs::path ap = runtime / "calx_alloc.c";
+        r.inputs.push_back(ap.string());
+        if (!cached_files_digest(tc.cache, "runtime-alloc-src", {ap}, alloc_hash)) {
             std::fprintf(stderr, "calx: can't read the runtime in %s\n", runtime.string().c_str());
             return r;
         }
-        std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_c, flag_text, tc.identity});
+        std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_hash, flag_text, tc.identity});
         alloc_obj = (fs::path(obj_dir) / (alloc_key + ".o")).string();
         all_keys += " " + alloc_key;
     }
@@ -3024,8 +3249,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (const std::string& h : base_content_hashes) unit_hashes.push_back(h);
         for (const PrebuiltUnit& pu : prebuilt) unit_hashes.push_back(pu.content_hash);
         std::sort(unit_hashes.begin(), unit_hashes.end());
-        std::vector<std::string_view> id_parts = {"build-id", rt_h_all, rt_c, alloc_c};
-        for (const std::string& t : part_texts) id_parts.push_back(t);
+        std::vector<std::string_view> id_parts = {"build-id", rt_hash, rt_c_hash, alloc_hash};
+        for (const std::string& h : part_hashes) id_parts.push_back(h);
         for (std::string_view h : unit_hashes) id_parts.push_back(h);
         code_id = hash_hex(id_parts);
     }
@@ -3206,6 +3431,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             } else {
                 for (const std::string& f : {"--thinlto-cache-policy=" + lto_policy,
                                              "--thinlto-cache-dir=" + lto_cache,
+                                             std::string("--lto-O2"),
                                              std::string("--lto-CGO3"),
                                              std::string("-mllvm"), std::string("-import-instr-limit=80"),
                                              std::string("-mllvm"), std::string("-import-instr-evolution-factor=0.7")}) {
@@ -3325,6 +3551,18 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (before_compile) before_compile(r);
 
     auto t0 = std::chrono::steady_clock::now();
+    // On a cold cache, pre-warm the `clang -###` linker template in parallel with object compilation
+    // so the link step starts `ld.lld` directly with zero driver-probe latency.
+    std::thread link_prewarm;
+    if (!wasm && !staticlib && !cdylib && !file_exists(link_template_path(tc, link_flags))) {
+        link_prewarm = std::thread([&] { prewarm_link_template(tc, link_flags); });
+    }
+    struct PrewarmJoin {
+        std::thread& t;
+        ~PrewarmJoin() {
+            if (t.joinable()) t.join();
+        }
+    } prewarm_guard{link_prewarm};
     // Compiles every object that isn't in the cache, and marks the rest as just used. It runs again
     // when the link finds one gone: another build's `trim` can read an object's time before this
     // build marks it, and delete it after.
@@ -3332,11 +3570,18 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         struct CompileJob {
             std::vector<std::string> cmd;
             std::size_t weight = 0;
+            int pch_group = -1;  // -1 = no PCH dep; 0/1/2 = depends on PCH slot
+            bool is_pch = false;
+            int pch_id = -1;
+            std::string pch_temp;
+            std::string pch_final;
+            std::string rm_c_path;
         };
         std::vector<CompileJob> jobs;
         std::vector<std::pair<std::string, std::string>> renames;
         auto compile = [&](const std::string& src_path, const std::string& obj, const std::vector<std::string>& extra,
-                           const std::vector<std::string>* own_flags = nullptr, std::size_t weight = 0) {
+                           const std::vector<std::string>* own_flags = nullptr, std::size_t weight = 0,
+                           int pch_group = -1, const std::string& rm_c = "") {
             std::string temp = obj + ".tmp" + unique_stamp();
             std::vector<std::string> cmd = {tc.clang, "-c"};
             const std::vector<std::string>& base = own_flags ? *own_flags : flags;
@@ -3346,7 +3591,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             cmd.push_back(src_path);
             cmd.push_back("-o");
             cmd.push_back(temp);
-            jobs.push_back({std::move(cmd), weight});
+            jobs.push_back({std::move(cmd), weight, pch_group, false, -1, {}, {}, rm_c});
             renames.push_back({temp, obj});
         };
         bool runtime_too = false;
@@ -3359,22 +3604,21 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         auto lock_path = [&](const Vendored& v) { return lock_dir / fs::path(v.obj).filename(); };
         if (!library) {  // a library links none of the runtime
             constexpr std::size_t kVendoredWeight = ~std::size_t{0};
-            constexpr std::size_t kRuntimeWeight = kVendoredWeight - 1;
-            if (file_exists(rt_obj)) {
-                touch(rt_obj);
-            } else {
-                compile((runtime / rt_file).string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+            constexpr std::size_t kRuntimeWeight = kVendoredWeight - 2;
+            if (!cache_hit_touch(rt_obj)) {
+                compile((runtime / rt_file).string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, rt_native ? &glue_flags : nullptr, kRuntimeWeight);
                 runtime_too = true;
             }
-            if (!wasm) {
-                if (file_exists(alloc_obj)) touch(alloc_obj);
-                else compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+            if (!wasm && !cache_hit_touch(alloc_obj)) {
+                compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
             }
             for (const RtPart& rp : parts) {
-                const std::vector<std::string>* pflags = rp.native ? &native_flags : nullptr;
-                if (file_exists(rp.obj)) {
-                    touch(rp.obj);
-                } else if (rp.file == "calx_http.c" && tc.target.os == Os::ios) {
+                const std::vector<std::string>* pflags = rp.flag_mode == 3 ? &cold_flags
+                                                       : rp.flag_mode == 2 ? &glue_flags
+                                                       : rp.flag_mode == 1 ? &native_flags
+                                                                           : nullptr;
+                if (cache_hit_touch(rp.obj)) continue;
+                if (rp.file == "calx_http.c" && tc.target.os == Os::ios) {
                     // On iOS, HTTP is URLSession's and WebSockets' connections Network.framework's,
                     // so that part is Objective-C, which links its frameworks itself (CLX-410).
                     compile((runtime / rp.file).string(), rp.obj, {"-D_CRT_SECURE_NO_WARNINGS", "-x", "objective-c"}, pflags, kRuntimeWeight);
@@ -3384,15 +3628,12 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             for (std::size_t i = 0; i < vendored.size(); i++) {
                 const Vendored& v = vendored[i];
-                if (file_exists(v.obj)) {
-                    touch(v.obj);
-                    continue;
-                }
+                if (cache_hit_touch(v.obj)) continue;
                 auto lock = vendored_guards[i].try_acquire(lock_path(v));
                 if (lock == CompileLock::busy) {
                     vendored_wait.push_back(&v);
-                } else if (file_exists(v.obj)) {
-                    touch(v.obj);
+                } else if (cache_hit_touch(v.obj)) {
+                    continue;
                 } else if (lock == CompileLock::unavailable) {
                     std::fprintf(stderr, "calx: can't lock the cached object %s\n", v.obj.c_str());
                     return false;
@@ -3409,9 +3650,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         // Another build of a program of the same name may write the same file at the same time.
         if (!res_obj.empty()) {
-            if (file_exists(res_obj)) {
-                touch(res_obj);
-            } else if (!write_file_atomic(res_obj, res_text) && !file_exists(res_obj)) {
+            if (!cache_hit_touch(res_obj) && !write_file_atomic(res_obj, res_text) && !file_exists(res_obj)) {
                 std::fprintf(stderr, "calx: can't write %s\n", res_obj.c_str());
                 return false;
             }
@@ -3419,10 +3658,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // CLX-371: the files packages list under [c], in the language their extension names.
         std::size_t foreign_count = 0;
         for (const auto& [s, obj] : foreign) {
-            if (file_exists(obj)) {
-                touch(obj);
-                continue;
-            }
+            if (cache_hit_touch(obj)) continue;
             std::vector<std::string> extra = {"-x", s->language};
             // Visual Studio's C++ library stops a clang older than the one it was made with, and
             // the clang Calx carries isn't made to match whichever Visual Studio is installed.
@@ -3433,33 +3669,37 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             compile(s->path, obj, extra, &foreign_flags);
             foreign_count++;
         }
-        // Determine which module objects are missing (in parallel when many), then build PCH if needed.
+        // Determine which module objects are missing, and count how many use each PCH flavor.
         std::vector<std::size_t> missing;
-        bool need_main_pch = false, need_native_pch = false, need_glue_pch = false;
+        std::size_t flavor_counts[3] = {0, 0, 0};
         for (std::size_t i = 0; i < c_sources.size(); i++) {
-            if (file_exists(objs[i])) touch(objs[i]);
-            else {
-                missing.push_back(i);
-                if (!is_build_unit(i) && !is_embed_unit(c_sources[i])) {
-                    if (unit_flavor[i] == 2) need_glue_pch = true;
-                    else if (unit_flavor[i] == 1) need_native_pch = true;
-                    else need_main_pch = true;
-                }
+            if (cache_hit_touch(objs[i])) continue;
+            missing.push_back(i);
+            if (!is_build_unit(i) && !is_embed_unit(c_sources[i])) {
+                flavor_counts[unit_flavor[i]]++;
             }
         }
-        auto get_pch = [&](const std::vector<std::string>& fl, const std::string& fl_text) -> std::vector<std::string> {
-            std::error_code pch_ec;
+        // Use an existing PCH whenever present; only build a new PCH when 3+ modules need it, and
+        // schedule the PCH build inside the parallel DAG alongside runtime compilation so it adds
+        // zero serial latency to cold builds.
+        struct PchPlan {
+            std::vector<std::string> extra;
+            int dep_id = -1;  // 0/1/2 if building PCH in DAG, -1 if already cached or skipped
+        };
+        auto plan_pch = [&](int id, std::size_t count, const std::vector<std::string>& fl, const std::string& fl_text) -> PchPlan {
+            if (count == 0) return {};
             fs::path hdr = runtime / "calx_rt.h";
-            auto h_size = fs::file_size(hdr, pch_ec);
-            auto h_time = pch_ec ? 0LL : static_cast<long long>(fs::last_write_time(hdr, pch_ec).time_since_epoch().count());
-            if (pch_ec) return {};
-            std::string pch_key = hash_hex({"pch", hdr.string(), std::to_string(h_size), std::to_string(h_time),
+            Stamp hs = stamp_of(hdr.string());
+            if (!hs.ok) return {};
+            std::string pch_key = hash_hex({"pch", hdr.string(), std::to_string(hs.size), std::to_string(hs.time),
                                             rt_hash, fl_text, tc.identity});
             std::string pch_path = (fs::path(obj_dir) / (pch_key + ".pch")).string();
-            if (file_exists(pch_path)) {
-                touch(pch_path);
-                return {"-include-pch", pch_path};
+            if (cache_hit_touch(pch_path)) {
+                return {{"-include-pch", pch_path}, -1};
             }
+            // Skip building an uncached PCH for 1-2 files: parsing calx_rt.h directly is faster
+            // than building a PCH first and then deserializing it.
+            if (count < 3) return {};
             std::string temp_pch = pch_path + ".tmp" + unique_stamp();
             std::vector<std::string> pch_cmd = {tc.clang, "-x", "c-header"};
             pch_cmd.insert(pch_cmd.end(), fl.begin(), fl.end());
@@ -3467,15 +3707,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             pch_cmd.push_back(hdr.string());
             pch_cmd.push_back("-o");
             pch_cmd.push_back(temp_pch);
-            if (run_parallel({pch_cmd}) == 0 && place_new(temp_pch, pch_path) != Placed::failed) {
-                return {"-include-pch", pch_path};
-            }
-            fs::remove(temp_pch, pch_ec);
-            return {};
+            constexpr std::size_t kPchWeight = ~std::size_t{0} - 1;
+            jobs.push_back({std::move(pch_cmd), kPchWeight, -1, true, id, temp_pch, pch_path, {}});
+            return {{"-include-pch", pch_path}, id};
         };
-        std::vector<std::string> pch_extra = need_main_pch ? get_pch(flags, flag_text) : std::vector<std::string>{};
-        std::vector<std::string> native_pch_extra = need_native_pch ? get_pch(native_flags, native_flag_text) : std::vector<std::string>{};
-        std::vector<std::string> glue_pch_extra = need_glue_pch ? get_pch(glue_flags, glue_flag_text) : std::vector<std::string>{};
+        PchPlan pch_main = plan_pch(0, flavor_counts[0], flags, flag_text);
+        PchPlan pch_native = plan_pch(1, flavor_counts[1], native_flags, native_flag_text);
+        PchPlan pch_glue = plan_pch(2, flavor_counts[2], glue_flags, glue_flag_text);
+
         auto tw0 = std::chrono::steady_clock::now();
         std::string c_stamp = unique_stamp();
         std::vector<std::string> c_paths(missing.size());
@@ -3483,15 +3722,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             std::size_t i = missing[k];
             c_paths[k] = (fs::path(obj_dir) / (keys[i] + "." + c_stamp + ".c")).string();
             if (is_build_unit(i) && lto) {
-                compile(c_paths[k], objs[i], {}, &native_flags, c_sources[i].size());
+                compile(c_paths[k], objs[i], {}, &native_flags, c_sources[i].size(), -1, c_paths[k]);
             } else if (is_embed_unit(c_sources[i])) {
-                compile(c_paths[k], objs[i], {}, lto ? &native_flags : nullptr, c_sources[i].size());
+                compile(c_paths[k], objs[i], {}, lto ? &native_flags : nullptr, c_sources[i].size(), -1, c_paths[k]);
             } else if (unit_flavor[i] == 2) {
-                compile(c_paths[k], objs[i], glue_pch_extra, &glue_flags, c_sources[i].size());
+                compile(c_paths[k], objs[i], pch_glue.extra, &glue_flags, c_sources[i].size(), pch_glue.dep_id, c_paths[k]);
             } else if (unit_flavor[i] == 1) {
-                compile(c_paths[k], objs[i], native_pch_extra, &native_flags, c_sources[i].size());
+                compile(c_paths[k], objs[i], pch_native.extra, &native_flags, c_sources[i].size(), pch_native.dep_id, c_paths[k]);
             } else {
-                compile(c_paths[k], objs[i], pch_extra, nullptr, c_sources[i].size());
+                compile(c_paths[k], objs[i], pch_main.extra, nullptr, c_sources[i].size(), pch_main.dep_id, c_paths[k]);
             }
         }
         std::atomic<bool> write_failed{false};
@@ -3530,18 +3769,46 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             return false;
         }
         double write_c_ms = ms_since(tw0);
-        // LPT scheduling: start the largest compile jobs first so no single big shard sits at the tail.
+        // LPT scheduling: start PCH + runtime + largest compile jobs first so no single big shard sits at the tail.
         std::stable_sort(jobs.begin(), jobs.end(), [](const CompileJob& a, const CompileJob& b) { return a.weight > b.weight; });
-        std::vector<std::vector<std::string>> compiles;
-        compiles.reserve(jobs.size());
-        for (CompileJob& j : jobs) compiles.push_back(std::move(j.cmd));
+        int pch_job_idx[3] = {-1, -1, -1};
+        for (std::size_t j = 0; j < jobs.size(); j++) {
+            if (jobs[j].is_pch && jobs[j].pch_id >= 0 && jobs[j].pch_id < 3) {
+                pch_job_idx[jobs[j].pch_id] = static_cast<int>(j);
+            }
+        }
+        std::vector<DagJob> dag_jobs;
+        dag_jobs.reserve(jobs.size());
+        for (CompileJob& j : jobs) {
+            int dep = (j.pch_group >= 0 && j.pch_group < 3) ? pch_job_idx[j.pch_group] : -1;
+            std::function<bool(int)> on_done;
+            if (j.is_pch) {
+                std::string t_pch = j.pch_temp, f_pch = j.pch_final;
+                on_done = [t_pch = std::move(t_pch), f_pch = std::move(f_pch)](int st) {
+                    if (st != 0) {
+                        std::error_code ec;
+                        fs::remove(long_path(t_pch), ec);
+                        return false;
+                    }
+                    return place_new(t_pch, f_pch) != Placed::failed;
+                };
+            } else if (!j.rm_c_path.empty()) {
+                std::string rm = j.rm_c_path;
+                on_done = [rm = std::move(rm)](int st) {
+                    std::error_code ec;
+                    fs::remove(long_path(rm), ec);
+                    return st == 0;
+                };
+            }
+            dag_jobs.push_back({std::move(j.cmd), dep, std::move(on_done)});
+        }
         if (verbose) {
-            for (const auto& c : compiles) {
-                for (const std::string& a : c) std::fprintf(stderr, "%s ", a.c_str());
+            for (const auto& c : dag_jobs) {
+                for (const std::string& a : c.cmd) std::fprintf(stderr, "%s ", a.c_str());
                 std::fputc('\n', stderr);
             }
         }
-        if (!compiles.empty()) {
+        if (!dag_jobs.empty()) {
             std::size_t n = c_paths.size();
             std::string vendored_names;
             for (const Vendored* v : vendored_now) vendored_names += (vendored_names.empty() ? "" : " and ") + std::string(v->name);
@@ -3551,16 +3818,16 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                            ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
                            : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
             auto tc0 = std::chrono::steady_clock::now();
-            int status = run_parallel(compiles);
+            int status = run_parallel_dag(dag_jobs);
             double clang_only_ms = ms_since(tc0);
             if (detail) {
                 std::fprintf(stderr, "  [build] write_c: %.1f ms (%zu files), clang_parallel: %.1f ms (%zu jobs)\n",
-                             write_c_ms, c_paths.size(), clang_only_ms, compiles.size());
+                             write_c_ms, c_paths.size(), clang_only_ms, dag_jobs.size());
             }
             std::error_code ec;
-            for (const std::string& c_path : c_paths) fs::remove(c_path, ec);
+            for (const std::string& c_path : c_paths) fs::remove(long_path(c_path), ec);
             if (status != 0) {
-                for (auto& [temp, obj] : renames) fs::remove(temp, ec);
+                for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);
             }
             if (status != 0 && foreign_count > 0) {
                 std::fprintf(stderr, "calx: clang failed (status %d); what it said above is about the files a calx.toml lists "
@@ -3620,6 +3887,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         return true;
     };
     if (!make_objects()) return r;
+    if (link_prewarm.joinable()) link_prewarm.join();
     r.compile_ms = ms_since(t0);
 
     auto t1 = std::chrono::steady_clock::now();

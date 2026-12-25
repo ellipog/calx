@@ -2,8 +2,11 @@
 
 #include "toolchain.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -128,6 +131,13 @@ bool load_record(const std::string& path, BuildRecord& r) {
     };
     std::string_view line;
     if (!next(line) || line != kHeader) return false;
+    struct FileCheck {
+        std::string_view path;
+        std::int64_t size = 0;
+        std::int64_t time = 0;
+        std::uint8_t kind = 0;  // 0 = file, 1 = cache, 2 = dir, 3 = none
+    };
+    std::vector<FileCheck> checks;
     bool ended = false;
     while (next(line)) {
         std::size_t space = line.find(' ');
@@ -145,26 +155,57 @@ bool load_record(const std::string& path, BuildRecord& r) {
         } else if (kind == "file") {
             std::int64_t size, time;
             if (!number(arg, size) || !number(arg, time)) return false;
-            Stamp s = stamp_of(std::string(arg));
-            if (!s.ok || s.size != static_cast<std::uint64_t>(size) || s.time != time) return false;
+            checks.push_back({arg, size, time, 0});
         } else if (kind == "cache") {
-            if (!stamp_of(std::string(arg)).ok) return false;
+            checks.push_back({arg, 0, 0, 1});
         } else if (kind == "dir") {
             std::int64_t time;
             if (!number(arg, time)) return false;
-            Stamp s = stamp_of(std::string(arg));
-            if (!s.ok || s.time != time) return false;
+            checks.push_back({arg, 0, time, 2});
         } else if (kind == "checkout") {
             r.checkout = std::string(arg);
         } else if (kind == "libdir") {
             r.library_folders.emplace_back(arg);
         } else if (kind == "none") {
-            if (stamp_of(std::string(arg)).ok) return false;
+            checks.push_back({arg, 0, 0, 3});
         } else {
             return false;
         }
     }
     if (!ended) return false;
+    auto check_one = [&](const FileCheck& c) -> bool {
+        Stamp s = stamp_of(std::string(c.path));
+        if (c.kind == 0) return s.ok && s.size == static_cast<std::uint64_t>(c.size) && s.time == c.time;
+        if (c.kind == 1) return s.ok;
+        if (c.kind == 2) return s.ok && s.time == c.time;
+        return !s.ok;
+    };
+    unsigned rthreads = checks.size() >= 48 ? std::min<unsigned>(static_cast<unsigned>(checks.size() / 16), std::min(12u, std::max(1u, std::thread::hardware_concurrency()))) : 1;
+    if (rthreads <= 1) {
+        for (const FileCheck& c : checks) {
+            if (!check_one(c)) return false;
+        }
+    } else {
+        std::atomic<std::size_t> idx{0};
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(rthreads);
+        for (unsigned t = 0; t < rthreads; t++) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    if (!ok.load(std::memory_order_relaxed)) break;
+                    std::size_t i = idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= checks.size()) break;
+                    if (!check_one(checks[i])) {
+                        ok.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        if (!ok.load()) return false;
+    }
     if (r.check_only) return true;
     if (r.exe.empty()) return false;
     Stamp exe = stamp_of(r.exe);

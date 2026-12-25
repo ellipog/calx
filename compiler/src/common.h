@@ -126,7 +126,7 @@ struct Name {
 
 class Names {
 public:
-    Names() {
+    Names() : instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed)) {
         for (auto& c : chunks_) c.store(nullptr, std::memory_order_relaxed);
         auto first = std::make_unique<std::string_view[]>(kChunkSize);
         first[0] = {};
@@ -143,33 +143,32 @@ public:
     }
 
     Name intern(std::string_view s) {
-        std::size_t h = 14695981039346656037ull;
+        std::uint64_t h = 14695981039346656037ull;
         for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
-        bool par = parallel_depth_.load(std::memory_order_acquire) > 0;
-        Shard& sh = shards_[h & (kShards - 1)];
-        std::unique_lock<std::mutex> lock(sh.mu, std::defer_lock);
-        if (par) lock.lock();
-        auto it = sh.ids.find(s);
-        if (it != sh.ids.end()) return Name{it->second};
-        std::unique_lock<std::mutex> alock(alloc_mu_, std::defer_lock);
-        if (par) alock.lock();
-        std::string_view owned = arena_.copy(s);
-        std::uint32_t id = count_++;
-        std::size_t ci = id >> kChunkBits;
-        std::size_t si = id & (kChunkSize - 1);
-        std::string_view* chunk = chunks_[ci].load(std::memory_order_relaxed);
-        if (!chunk) {
-            auto fresh = std::make_unique<std::string_view[]>(kChunkSize);
-            chunk = fresh.get();
-            chunk_owner_.push_back(std::move(fresh));
-            chunk[si] = owned;
-            chunks_[ci].store(chunk, std::memory_order_release);
-        } else {
-            chunk[si] = owned;
+        if (h == 0) h = 1;
+        bool par = parallel_depth_.load(std::memory_order_relaxed) > 0;
+        if (!par) {
+            Shard& sh = shards_[(h >> 10) & (kShards - 1)];
+            std::uint32_t existing = sh.find(h, s);
+            if (existing != 0) return Name{existing};
+            std::string_view owned = arena_.copy(s);
+            std::uint32_t id = count_++;
+            std::size_t ci = id >> kChunkBits;
+            std::size_t si = id & (kChunkSize - 1);
+            std::string_view* chunk = chunks_[ci].load(std::memory_order_relaxed);
+            if (!chunk) {
+                auto fresh = std::make_unique<std::string_view[]>(kChunkSize);
+                chunk = fresh.get();
+                chunk_owner_.push_back(std::move(fresh));
+                chunk[si] = owned;
+                chunks_[ci].store(chunk, std::memory_order_release);
+            } else {
+                chunk[si] = owned;
+            }
+            sh.insert(h, owned, id);
+            return Name{id};
         }
-        if (par) alock.unlock();
-        sh.ids.emplace(owned, id);
-        return Name{id};
+        return intern_parallel(s, h);
     }
 
     std::string_view text(Name n) const {
@@ -178,14 +177,113 @@ public:
     }
 
 private:
+    // Lock-free thread-local direct-mapped cache during parallel parsing: eliminates mutex
+    // contention on hot identifiers (`self`, `i32`, `String`, `len`, etc.) across all threads.
+    struct TlSlot {
+        std::uint64_t owner;
+        std::uint64_t hash;
+        const char* ptr;
+        std::size_t len;
+        std::uint32_t id;
+    };
+    static constexpr std::size_t kTlSize = 1024;
+    static inline thread_local TlSlot tl_cache_[kTlSize] = {};
+
+    Name intern_parallel(std::string_view s, std::uint64_t h) {
+        TlSlot& tl = tl_cache_[h & (kTlSize - 1)];
+        if (tl.owner == instance_id_ && tl.hash == h && tl.len == s.size() &&
+            (s.empty() || std::memcmp(tl.ptr, s.data(), s.size()) == 0)) {
+            return Name{tl.id};
+        }
+        Shard& sh = shards_[(h >> 10) & (kShards - 1)];
+        std::unique_lock<std::mutex> lock(sh.mu);
+        std::uint32_t existing = sh.find(h, s);
+        if (existing != 0) {
+            std::string_view key = text_unlocked(existing);
+            tl = TlSlot{instance_id_, h, key.data(), key.size(), existing};
+            return Name{existing};
+        }
+        std::string_view owned;
+        std::uint32_t id;
+        {
+            std::lock_guard<std::mutex> alock(alloc_mu_);
+            owned = arena_.copy(s);
+            id = count_++;
+            std::size_t ci = id >> kChunkBits;
+            std::size_t si = id & (kChunkSize - 1);
+            std::string_view* chunk = chunks_[ci].load(std::memory_order_relaxed);
+            if (!chunk) {
+                auto fresh = std::make_unique<std::string_view[]>(kChunkSize);
+                chunk = fresh.get();
+                chunk_owner_.push_back(std::move(fresh));
+                chunk[si] = owned;
+                chunks_[ci].store(chunk, std::memory_order_release);
+            } else {
+                chunk[si] = owned;
+            }
+        }
+        sh.insert(h, owned, id);
+        tl = TlSlot{instance_id_, h, owned.data(), owned.size(), id};
+        return Name{id};
+    }
+    std::string_view text_unlocked(std::uint32_t id) const {
+        const std::string_view* chunk = chunks_[id >> kChunkBits].load(std::memory_order_acquire);
+        return chunk[id & (kChunkSize - 1)];
+    }
+
+    struct Slot {
+        std::uint64_t hash = 0;  // 0 = empty
+        std::string_view key;
+        std::uint32_t id = 0;
+    };
+
+    // Flat open-addressing table: single hash pass, zero per-node heap allocations.
+    struct Shard {
+        std::mutex mu;
+        std::vector<Slot> slots;
+        std::size_t used = 0;
+
+        std::uint32_t find(std::uint64_t h, std::string_view s) const {
+            if (slots.empty()) return 0;
+            std::size_t mask = slots.size() - 1;
+            std::size_t idx = static_cast<std::size_t>(h) & mask;
+            for (;;) {
+                const Slot& sl = slots[idx];
+                if (sl.hash == 0) return 0;
+                if (sl.hash == h && sl.key == s) return sl.id;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void grow() {
+            std::size_t next_cap = slots.empty() ? 64 : slots.size() * 2;
+            std::vector<Slot> fresh(next_cap);
+            std::size_t mask = next_cap - 1;
+            for (const Slot& sl : slots) {
+                if (sl.hash == 0) continue;
+                std::size_t idx = static_cast<std::size_t>(sl.hash) & mask;
+                while (fresh[idx].hash != 0) idx = (idx + 1) & mask;
+                fresh[idx] = sl;
+            }
+            slots = std::move(fresh);
+        }
+
+        void insert(std::uint64_t h, std::string_view key, std::uint32_t id) {
+            if ((used + 1) * 10 >= slots.size() * 7) grow();
+            std::size_t mask = slots.size() - 1;
+            std::size_t idx = static_cast<std::size_t>(h) & mask;
+            while (slots[idx].hash != 0) idx = (idx + 1) & mask;
+            slots[idx] = Slot{h, key, id};
+            used++;
+        }
+    };
+
+    static inline std::atomic<std::uint64_t> next_instance_id_{1};
     static constexpr std::size_t kShards = 64;
     static constexpr std::size_t kChunkBits = 12;
     static constexpr std::size_t kChunkSize = std::size_t{1} << kChunkBits;
     static constexpr std::size_t kMaxChunks = 1024;  // up to 4M unique names
-    struct Shard {
-        std::mutex mu;
-        std::unordered_map<std::string_view, std::uint32_t> ids;
-    };
+    std::uint64_t instance_id_ = 0;
     std::atomic<int> parallel_depth_{0};
     std::mutex alloc_mu_;
     Arena arena_;

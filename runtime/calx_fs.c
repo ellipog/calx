@@ -13,9 +13,14 @@
  *
  * This file is compiled into a program only when it uses std.fs. */
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#define CALX_WIN32_FS
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#endif
 #else
 #define _GNU_SOURCE
 #include <dirent.h>

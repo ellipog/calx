@@ -48,8 +48,12 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 #else
 #include <pthread.h>
 #endif

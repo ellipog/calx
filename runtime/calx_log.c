@@ -8,7 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #include <windows.h>
+#endif
 #else
 #include <pthread.h>
 #include <unistd.h>

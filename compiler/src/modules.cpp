@@ -377,9 +377,51 @@ private:
         return pkg + "." + dotted(rel);
     }
 
-    // Breadth-first wave preloader: reads, line-indexes, lexes, and parses newly discovered
-    // modules in parallel across cores, then hands them to `find` so DFS module order and
-    // diagnostics remain identical to serial loading.
+    // Fast lexical pre-scan for `import a.b.c` lines in raw source text (~3 us per file), so
+    // `preload` discovers the entire transitive import graph (including long linear import chains
+    // like `m63 -> m62 -> ... -> m0`) without waiting for full parsing between waves, then parses
+    // every module in a single parallel pass across all cores.
+    static std::vector<std::vector<std::string_view>> scan_imports_fast(std::string_view src) {
+        std::vector<std::vector<std::string_view>> out;
+        std::size_t i = 0, n = src.size();
+        if (n >= 3 && static_cast<unsigned char>(src[0]) == 0xEF && static_cast<unsigned char>(src[1]) == 0xBB &&
+            static_cast<unsigned char>(src[2]) == 0xBF) {
+            i = 3;
+        }
+        auto is_id = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+        while (i < n) {
+            std::size_t line_start = i;
+            const void* nl = std::memchr(src.data() + i, '\n', n - i);
+            std::size_t line_end = nl ? static_cast<std::size_t>(static_cast<const char*>(nl) - src.data()) : n;
+            i = nl ? line_end + 1 : n;
+            std::size_t p = line_start;
+            while (p < line_end && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r')) p++;
+            if (p + 7 > line_end || src.compare(p, 6, "import") != 0 || (src[p + 6] != ' ' && src[p + 6] != '\t')) continue;
+            p += 6;
+            while (p < line_end && (src[p] == ' ' || src[p] == '\t')) p++;
+            std::vector<std::string_view> parts;
+            while (p < line_end) {
+                if (src[p] == '{') break;
+                std::size_t s = p;
+                while (p < line_end && is_id(static_cast<unsigned char>(src[p]))) p++;
+                if (p == s) break;
+                parts.push_back(src.substr(s, p - s));
+                if (p < line_end && src[p] == '.') {
+                    p++;
+                    continue;
+                }
+                break;
+            }
+            if (!parts.empty()) out.push_back(std::move(parts));
+        }
+        return out;
+    }
+
+    // Two-phase parallel preloader:
+    //   1) Fast BFS file read + lightweight import scan discovers the entire reachable graph
+    //      without parsing between waves (handles both wide DAGs and deep chains).
+    //   2) Lex + parse every discovered module in one parallel batch (largest first) into
+    //      per-file arenas, then hand off to `find` so DFS order and diagnostics stay identical.
     void preload(Module* root) {
         struct LoadJob {
             std::string name;
@@ -392,69 +434,69 @@ private:
             std::unique_ptr<Diagnostics> diags;
         };
         std::unordered_set<std::string> queued;
-        std::vector<std::pair<Module*, std::size_t>> frontier = {{root, package_of(root)}};
-        std::unordered_set<Module*> scanned;
-        scanned.insert(root);
+        std::vector<LoadJob> all_jobs;
         unsigned max_threads = std::max(1u, std::thread::hardware_concurrency());
-        while (!frontier.empty()) {
-            std::vector<LoadJob> batch;
-            for (std::size_t fi = 0; fi < frontier.size(); fi++) {
-                Module* from = frontier[fi].first;
-                std::size_t pkg = frontier[fi].second;
+
+        auto enqueue_import = [&](std::size_t pkg, const std::vector<Name>& parts_in, std::vector<LoadJob>& batch) {
+            if (parts_in.empty()) return;
+            std::string written = dotted(parts_in);
+            bool is_std = text(parts_in[0]) == "std";
+            std::string first(text(parts_in[0]));
+            std::size_t target = pkg;
+            std::vector<Name> rel = parts_in;
+            if (!is_std && packages_.any()) {
+                const Package& here = packages_.packages[pkg];
+                int dep = -1;
+                if (auto d = here.deps.find(first); d != here.deps.end()) dep = static_cast<int>(d->second);
+                else if (package_options_.any && pkg == 0) dep = packages_.find(first);
+                if (dep > 0) {
+                    if (local(pkg, parts_in[0])) return;
+                    target = static_cast<std::size_t>(dep);
+                    rel.erase(rel.begin());
+                    if (rel.empty()) rel.push_back(parts_in[0]);
+                }
+            }
+            std::string name = is_std ? written : whole_name(target, rel);
+            if (by_name_.count(name) || preloaded_.count(name)) return;
+            if (is_std && home_.empty()) return;
+            fs::path base = is_std ? fs::path(home_) : base_of(target);
+            if (!exact_case(base, rel)) return;
+            if (!queued.insert(name).second) return;
+            fs::path file = base;
+            for (Name p : rel) file /= std::string(text(p));
+            file += ".calx";
+            LoadJob job;
+            job.name = std::move(name);
+            job.file_path = file.generic_string();
+            job.pkg = is_std ? 0 : target;
+            batch.push_back(std::move(job));
+        };
+
+        // Seed wave from root (and any already-linked modules).
+        std::vector<LoadJob> wave;
+        {
+            std::vector<std::pair<Module*, std::size_t>> mods = {{root, package_of(root)}};
+            std::unordered_set<Module*> scanned = {root};
+            for (std::size_t fi = 0; fi < mods.size(); fi++) {
+                Module* from = mods[fi].first;
+                std::size_t pkg = mods[fi].second;
                 for (Item* imp : from->items) {
                     if (imp->kind != ItemKind::import) continue;
                     if (imp->imported) {
-                        if (scanned.insert(imp->imported).second) {
-                            frontier.push_back({imp->imported, package_of(imp->imported)});
-                        }
+                        if (scanned.insert(imp->imported).second) mods.push_back({imp->imported, package_of(imp->imported)});
                         continue;
                     }
-                    const Slice<Name>& parts = imp->import_path.parts;
-                    if (parts.empty()) continue;
-                    std::string written = dotted(parts);
-                    bool is_std = text(parts[0]) == "std";
-                    std::string first(text(parts[0]));
-                    std::size_t target = pkg;
-                    std::vector<Name> rel(parts.begin(), parts.end());
-                    bool conflict = false;
-                    if (!is_std && packages_.any()) {
-                        const Package& here = packages_.packages[pkg];
-                        int dep = -1;
-                        if (auto d = here.deps.find(first); d != here.deps.end()) dep = static_cast<int>(d->second);
-                        else if (package_options_.any && pkg == 0) dep = packages_.find(first);
-                        if (dep > 0) {
-                            if (local(pkg, parts[0])) {
-                                conflict = true;
-                            } else {
-                                target = static_cast<std::size_t>(dep);
-                                rel.erase(rel.begin());
-                                if (rel.empty()) rel.push_back(parts[0]);
-                            }
-                        }
-                    }
-                    if (conflict) continue;
-                    std::string name = is_std ? written : whole_name(target, rel);
-                    if (by_name_.count(name) || preloaded_.count(name)) continue;
-                    if (is_std && home_.empty()) continue;
-                    fs::path base = is_std ? fs::path(home_) : base_of(target);
-                    if (!exact_case(base, rel)) continue;
-                    if (!queued.insert(name).second) continue;
-                    fs::path file = base;
-                    for (Name p : rel) file /= std::string(text(p));
-                    file += ".calx";
-                    LoadJob job;
-                    job.name = std::move(name);
-                    job.file_path = file.generic_string();
-                    job.pkg = is_std ? 0 : target;
-                    batch.push_back(std::move(job));
+                    std::vector<Name> parts(imp->import_path.parts.begin(), imp->import_path.parts.end());
+                    enqueue_import(pkg, parts, wave);
                 }
             }
-            if (batch.empty()) break;
+        }
 
-            // Wave step 1: read files and build line tables in parallel.
-            unsigned io_threads = batch.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(batch.size()), max_threads) : 1;
+        // Phase 1: discover & read all reachable files with zero parsing overhead between waves.
+        while (!wave.empty()) {
+            unsigned io_threads = wave.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(wave.size()), max_threads) : 1;
             if (io_threads <= 1) {
-                for (LoadJob& j : batch) {
+                for (LoadJob& j : wave) {
                     std::string buf;
                     if (read_file(j.file_path, buf)) j.sf = std::make_unique<SourceFile>(j.file_path, std::move(buf));
                 }
@@ -466,10 +508,10 @@ private:
                     workers.emplace_back([&] {
                         for (;;) {
                             std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                            if (i >= batch.size()) break;
+                            if (i >= wave.size()) break;
                             std::string buf;
-                            if (read_file(batch[i].file_path, buf)) {
-                                batch[i].sf = std::make_unique<SourceFile>(batch[i].file_path, std::move(buf));
+                            if (read_file(wave[i].file_path, buf)) {
+                                wave[i].sf = std::make_unique<SourceFile>(wave[i].file_path, std::move(buf));
                             }
                         }
                     });
@@ -477,59 +519,62 @@ private:
                 for (auto& w : workers) w.join();
             }
 
-            // Register successfully read files into Sources in deterministic batch order.
-            std::vector<std::size_t> ready;
-            ready.reserve(batch.size());
-            for (std::size_t i = 0; i < batch.size(); i++) {
-                if (!batch[i].sf) continue;
-                batch[i].file_id = sources_.adopt_loaded(std::move(batch[i].sf));
-                ready.push_back(i);
-            }
-            if (ready.empty()) break;
-
-            // Wave step 2: lex and parse ready files in parallel into per-file arenas, largest first.
-            std::sort(ready.begin(), ready.end(), [&](std::size_t a, std::size_t b) {
-                return sources_.file(batch[a].file_id).text.size() > sources_.file(batch[b].file_id).text.size();
-            });
-            unsigned pthreads = ready.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(ready.size()), max_threads) : 1;
-            if (pthreads <= 1) {
-                for (std::size_t idx : ready) {
-                    LoadJob& j = batch[idx];
-                    j.arena = std::make_unique<Arena>();
-                    j.diags = std::make_unique<Diagnostics>(sources_);
-                    j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
+            std::vector<LoadJob> next_wave;
+            for (LoadJob& j : wave) {
+                if (!j.sf) continue;
+                auto imps = scan_imports_fast(j.sf->text);
+                j.file_id = sources_.adopt_loaded(std::move(j.sf));
+                std::size_t pkg = j.pkg;
+                all_jobs.push_back(std::move(j));
+                for (const auto& imp_parts : imps) {
+                    std::vector<Name> names_vec;
+                    names_vec.reserve(imp_parts.size());
+                    for (std::string_view sv : imp_parts) names_vec.push_back(ctx_.names.intern(sv));
+                    enqueue_import(pkg, names_vec, next_wave);
                 }
-            } else {
-                ctx_.names.set_parallel(true);
-                std::atomic<std::size_t> next{0};
-                std::vector<std::thread> workers;
-                workers.reserve(pthreads);
-                for (unsigned t = 0; t < pthreads; t++) {
-                    workers.emplace_back([&] {
-                        for (;;) {
-                            std::size_t k = next.fetch_add(1, std::memory_order_relaxed);
-                            if (k >= ready.size()) break;
-                            LoadJob& j = batch[ready[k]];
-                            j.arena = std::make_unique<Arena>();
-                            j.diags = std::make_unique<Diagnostics>(sources_);
-                            j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
-                        }
-                    });
-                }
-                for (auto& w : workers) w.join();
-                ctx_.names.set_parallel(false);
             }
+            wave = std::move(next_wave);
+        }
+        if (all_jobs.empty()) return;
 
-            std::vector<std::pair<Module*, std::size_t>> next_frontier;
-            next_frontier.reserve(ready.size());
-            for (std::size_t idx : ready) {
-                LoadJob& j = batch[idx];
-                if (!j.mod) continue;
-                ctx_.arena.adopt(std::move(*j.arena));
-                next_frontier.push_back({j.mod, j.pkg});
-                preloaded_.emplace(j.name, Preloaded{j.file_id, j.mod, std::move(j.diags)});
+        // Phase 2: lex and parse EVERY discovered file in ONE parallel pass (largest first).
+        std::vector<std::size_t> order(all_jobs.size());
+        for (std::size_t i = 0; i < order.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return sources_.file(all_jobs[a].file_id).text.size() > sources_.file(all_jobs[b].file_id).text.size();
+        });
+        unsigned pthreads = order.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(order.size()), max_threads) : 1;
+        if (pthreads <= 1) {
+            for (std::size_t idx : order) {
+                LoadJob& j = all_jobs[idx];
+                j.arena = std::make_unique<Arena>();
+                j.diags = std::make_unique<Diagnostics>(sources_);
+                j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
             }
-            frontier = std::move(next_frontier);
+        } else {
+            ctx_.names.set_parallel(true);
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(pthreads);
+            for (unsigned t = 0; t < pthreads; t++) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        std::size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                        if (k >= order.size()) break;
+                        LoadJob& j = all_jobs[order[k]];
+                        j.arena = std::make_unique<Arena>();
+                        j.diags = std::make_unique<Diagnostics>(sources_);
+                        j.mod = parse_file(ParseContext{sources_, ctx_.names, *j.arena, *j.diags, nullptr, ctx_.wasm32}, j.file_id);
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            ctx_.names.set_parallel(false);
+        }
+        for (LoadJob& j : all_jobs) {
+            if (!j.mod) continue;
+            ctx_.arena.adopt(std::move(*j.arena));
+            preloaded_.emplace(j.name, Preloaded{j.file_id, j.mod, std::move(j.diags)});
         }
     }
 

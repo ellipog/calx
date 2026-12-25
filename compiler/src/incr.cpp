@@ -1038,32 +1038,68 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
         if (stamp_of(miss).ok) return fail("previously missing file appeared: " + miss);
     }
 
-    // 2. Stat every module file; read & content-hash any whose stamp changed or was racy.
+    // 2. Stat every module file in parallel; read & content-hash any whose stamp changed or was racy.
     std::string stdin_abs = stdin_path ? absolute_path(*stdin_path) : std::string();
-    std::vector<std::size_t> changed;
-    for (std::size_t i = 0; i < manifest.modules.size(); i++) {
+    std::size_t mod_n = manifest.modules.size();
+    struct ModCheck {
+        bool missing = false;
+        bool changed = false;
+        std::string text;
+        std::string hash;
+        Stamp stamp;
+    };
+    std::vector<ModCheck> checks(mod_n);
+    auto check_mod = [&](std::size_t i) {
         const IncrModule& mod = manifest.modules[i];
         if (stdin_text && mod.abs_path == stdin_abs) {
             std::string h = hash_hex({*stdin_text});
             if (h != mod.content_hash) {
-                changed.push_back(i);
-                plan.changed_texts[i] = *stdin_text;
-                plan.changed_hashes[i] = std::move(h);
-                plan.changed_stamps[i] = Stamp{0, -1, false};
+                checks[i].changed = true;
+                checks[i].text = *stdin_text;
+                checks[i].hash = std::move(h);
+                checks[i].stamp = Stamp{0, -1, false};
             }
-            continue;
+            return;
         }
         Stamp cur = stamp_of(mod.abs_path);
-        if (!cur.ok) return plan;  // deleted file -> full rebuild
-        if (mod.stamp.ok && cur.size == mod.stamp.size && cur.time == mod.stamp.time) continue;
+        if (!cur.ok) { checks[i].missing = true; return; }
+        if (mod.stamp.ok && cur.size == mod.stamp.size && cur.time == mod.stamp.time) return;
         std::string text;
-        if (!read_file(mod.abs_path, text)) return plan;
+        if (!read_file(mod.abs_path, text)) { checks[i].missing = true; return; }
         std::string h = hash_hex({text});
-        if (h == mod.content_hash) continue;
-        changed.push_back(i);
-        plan.changed_texts[i] = std::move(text);
-        plan.changed_hashes[i] = std::move(h);
-        plan.changed_stamps[i] = cur;
+        if (h == mod.content_hash) return;
+        checks[i].changed = true;
+        checks[i].text = std::move(text);
+        checks[i].hash = std::move(h);
+        checks[i].stamp = cur;
+    };
+    unsigned sthreads = mod_n >= 32 ? std::min<unsigned>(static_cast<unsigned>(mod_n / 8), std::min(12u, std::max(1u, std::thread::hardware_concurrency()))) : 1;
+    if (sthreads <= 1) {
+        for (std::size_t i = 0; i < mod_n; i++) check_mod(i);
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(sthreads);
+        for (unsigned t = 0; t < sthreads; t++) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= mod_n) break;
+                    check_mod(i);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
+    std::vector<std::size_t> changed;
+    for (std::size_t i = 0; i < mod_n; i++) {
+        if (checks[i].missing) return plan;  // deleted file -> full rebuild
+        if (checks[i].changed) {
+            changed.push_back(i);
+            plan.changed_texts[i] = std::move(checks[i].text);
+            plan.changed_hashes[i] = std::move(checks[i].hash);
+            plan.changed_stamps[i] = checks[i].stamp;
+        }
     }
 
     if (changed.empty()) {

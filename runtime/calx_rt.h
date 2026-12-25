@@ -741,6 +741,19 @@ CX_INLINE void cx_drop_String(cx_String* s) {
     if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
+/* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
+ * without a function call; owned strings allocate and memcpy inline. */
+CX_INLINE cx_String cx_copy_String_fast(const cx_String* s) {
+    if (s->cap == 0) return *s;
+    if (s->len == 0) {
+        cx_String z = {0, 0, 0};
+        return z;
+    }
+    cx_u8* p = (cx_u8*)cx_alloc(s->len);
+    __builtin_memcpy(p, s->ptr, s->len);
+    cx_String r = {p, s->len, s->len};
+    return r;
+}
 /* A `String` that owns a copy of the bytes. */
 CX_FN(cx_String, cx_string_from, (cx_str s));
 /* A `var` String that may hold a view of text that outlives it (CLX-310). Where it moves, a view's
@@ -939,9 +952,107 @@ CX_FN(cx_bool, cx_str_contains, (cx_str hay, cx_str needle));
 /* Whether the bytes are UTF-8: no overlong forms, surrogates, or values past U+10FFFF. */
 CX_FN(cx_bool, cx_utf8_valid, (const cx_u8* p, cx_usize n));
 CX_FN(cx_usize, cx_bytes_below, (const cx_u8* p, cx_usize n, cx_u8 limit));
+#if defined(__x86_64__)
+typedef char cx_v16 __attribute__((vector_size(16)));
+typedef short cx_v8i16 __attribute__((vector_size(16)));
+typedef int cx_v4i32 __attribute__((vector_size(16)));
+typedef cx_u32 cx_v4u32 __attribute__((vector_size(16)));
+#if defined(__AVX2__)
+typedef char cx_v32 __attribute__((vector_size(32)));
+typedef short cx_v16i16 __attribute__((vector_size(32)));
+typedef int cx_v8i32 __attribute__((vector_size(32)));
+typedef cx_u32 cx_v8u32 __attribute__((vector_size(32)));
+#endif
+#elif defined(__aarch64__)
+typedef cx_u8 cx_v16 __attribute__((vector_size(16)));
+typedef cx_u16 cx_v16h __attribute__((vector_size(16)));
+typedef cx_u8 cx_v8 __attribute__((vector_size(8)));
+#endif
+
 /* Java's String.hashCode and length(), over the UTF-16 units the text stands for. */
 __attribute__((pure)) CX_FN(cx_i32, cx_str_java_hash, (cx_str s));
 __attribute__((pure)) CX_FN(cx_usize, cx_str_utf16_len, (cx_str s));
+/* Inline SIMD (SSSE3/SSE4.1 16-byte pmaddubsw+pmaddwd+pmulld) + SWAR (8/4-byte radix-31 tree
+ * folding) fast path for Java's String.hashCode(). Falls back to `cx_str_java_hash` only if a
+ * non-ASCII byte is encountered. Bit-exact with Java's UTF-16 hashCode. */
+CX_INLINE cx_i32 cx_str_java_hash_fast(cx_str s) {
+    const cx_u8* p = s.ptr;
+    cx_usize n = s.len, i = 0;
+    cx_u32 h = 0;
+    const cx_u32 p4 = 923521u;         /* 31^4 */
+    const cx_u32 p8 = p4 * p4;         /* 31^8 mod 2^32 */
+#if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__)
+    const cx_u32 p12 = p8 * p4;        /* 31^12 mod 2^32 */
+    const cx_u32 p16 = p8 * p8;        /* 31^16 mod 2^32 */
+#if defined(__AVX2__)
+    if (n >= 32) {
+        const cx_u32 p20 = p16 * p4;
+        const cx_u32 p24 = p16 * p8;
+        const cx_u32 p28 = p16 * p12;
+        const cx_u32 p32 = p16 * p16;
+        const cx_v32 k32_pair = {31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1,
+                                 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1};
+        const cx_v16i16 k32_quad = {961, 1, 961, 1, 961, 1, 961, 1, 961, 1, 961, 1, 961, 1, 961, 1};
+        const cx_v8u32 k32_pow = {p28, p24, p20, p16, p12, p8, p4, 1u};
+        while (i + 32 <= n) {
+            cx_v32 v;
+            __builtin_memcpy(&v, p + i, 32);
+            if (__builtin_expect(__builtin_ia32_pmovmskb256(v) != 0, 0)) return cx_str_java_hash(s);
+            cx_v16i16 pairs = __builtin_ia32_pmaddubsw256(v, k32_pair);
+            cx_v8i32 quads = __builtin_ia32_pmaddwd256(pairs, k32_quad);
+            cx_v8u32 wq = (cx_v8u32)quads * k32_pow;
+            cx_u32 lo4 = (wq[0] + wq[4]) + (wq[1] + wq[5]);
+            cx_u32 hi4 = (wq[2] + wq[6]) + (wq[3] + wq[7]);
+            h = h * p32 + (lo4 + hi4);
+            i += 32;
+        }
+    }
+#endif
+    const cx_v16 k_pair = {31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1, 31, 1};
+    const cx_v8i16 k_quad = {961, 1, 961, 1, 961, 1, 961, 1};
+    const cx_v4u32 k_pow = {p12, p8, p4, 1u};
+    while (i + 16 <= n) {
+        cx_v16 v;
+        __builtin_memcpy(&v, p + i, 16);
+        if (__builtin_expect(__builtin_ia32_pmovmskb128(v) != 0, 0)) return cx_str_java_hash(s);
+        cx_v8i16 pairs = __builtin_ia32_pmaddubsw128(v, k_pair);
+        cx_v4i32 quads = __builtin_ia32_pmaddwd128(pairs, k_quad);
+        cx_v4u32 wq = (cx_v4u32)quads * k_pow;
+        h = h * p16 + ((wq[0] + wq[2]) + (wq[1] + wq[3]));
+        i += 16;
+    }
+#endif
+    while (i + 8 <= n) {
+        cx_u64 w;
+        __builtin_memcpy(&w, p + i, 8);
+        if (__builtin_expect((w & 0x8080808080808080ull) != 0, 0)) return cx_str_java_hash(s);
+        cx_u64 e = w & 0x00FF00FF00FF00FFull;
+        cx_u64 o = (w >> 8) & 0x00FF00FF00FF00FFull;
+        cx_u64 pairs = (e << 5) - e + o;
+        cx_u64 lo = pairs & 0x0000FFFF0000FFFFull;
+        cx_u64 hi = (pairs >> 16) & 0x0000FFFF0000FFFFull;
+        cx_u64 quads = lo * 961ull + hi;
+        h = h * p8 + (cx_u32)quads * p4 + (cx_u32)(quads >> 32);
+        i += 8;
+    }
+    if (i + 4 <= n) {
+        cx_u32 w4;
+        __builtin_memcpy(&w4, p + i, 4);
+        if (__builtin_expect((w4 & 0x80808080u) != 0, 0)) return cx_str_java_hash(s);
+        cx_u32 e4 = w4 & 0x00FF00FFu;
+        cx_u32 o4 = (w4 >> 8) & 0x00FF00FFu;
+        cx_u32 p4v = (e4 << 5) - e4 + o4;
+        h = h * p4 + (p4v & 0xFFFFu) * 961u + (p4v >> 16);
+        i += 4;
+    }
+    while (i < n) {
+        cx_u8 b = p[i];
+        if (__builtin_expect(b >= 0x80, 0)) return cx_str_java_hash(s);
+        h = h * 31u + b;
+        i++;
+    }
+    return (cx_i32)h;
+}
 /* The rune at `*i` in UTF-8 that's known to be valid, moving `*i` past it. */
 CX_INLINE cx_rune cx_utf8_next(const cx_u8* p, cx_usize* i) {
     cx_u32 b = p[*i];
@@ -1106,9 +1217,56 @@ CX_INLINE cx_bool cx_str_ends_with(cx_str s, cx_str p) {
 CX_FN(cx_String*, cx_fmt_begin, (cx_String* s));
 CX_FN(void, cx_fmt_end, (cx_String* previous));
 
-/* Whether two strings hold the same bytes, for string patterns. */
+/* Whether two strings hold the same bytes, for string patterns and map lookups. Short strings
+ * (<= 32 bytes, covering most identifiers and keys) compare inline with overlapping vector/word
+ * loads instead of calling out-of-line `memcmp`. */
 CX_INLINE cx_bool cx_str_eq(cx_str a, cx_str b) {
-    return a.len == b.len && (a.len == 0 || __builtin_memcmp(a.ptr, b.ptr, a.len) == 0);
+    cx_usize n = a.len;
+    if (n != b.len) return 0;
+    const cx_u8* p = a.ptr;
+    const cx_u8* q = b.ptr;
+    if (p == q || n == 0) return 1;
+    if (__builtin_expect(n <= 32, 1)) {
+        if (n >= 16) {
+#if defined(__x86_64__)
+            cx_v16 a0, a1, b0, b1;
+            __builtin_memcpy(&a0, p, 16);
+            __builtin_memcpy(&b0, q, 16);
+            __builtin_memcpy(&a1, p + n - 16, 16);
+            __builtin_memcpy(&b1, q + n - 16, 16);
+            return __builtin_ia32_pmovmskb128((cx_v16)((a0 == b0) & (a1 == b1))) == 0xFFFF;
+#else
+            cx_u64 a0, a1, a2, a3, b0, b1, b2, b3;
+            __builtin_memcpy(&a0, p, 8);
+            __builtin_memcpy(&b0, q, 8);
+            __builtin_memcpy(&a1, p + 8, 8);
+            __builtin_memcpy(&b1, q + 8, 8);
+            __builtin_memcpy(&a2, p + n - 16, 8);
+            __builtin_memcpy(&b2, q + n - 16, 8);
+            __builtin_memcpy(&a3, p + n - 8, 8);
+            __builtin_memcpy(&b3, q + n - 8, 8);
+            return (((a0 ^ b0) | (a1 ^ b1)) | ((a2 ^ b2) | (a3 ^ b3))) == 0;
+#endif
+        }
+        if (n >= 8) {
+            cx_u64 a0, a1, b0, b1;
+            __builtin_memcpy(&a0, p, 8);
+            __builtin_memcpy(&b0, q, 8);
+            __builtin_memcpy(&a1, p + n - 8, 8);
+            __builtin_memcpy(&b1, q + n - 8, 8);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if (n >= 4) {
+            cx_u32 a0, a1, b0, b1;
+            __builtin_memcpy(&a0, p, 4);
+            __builtin_memcpy(&b0, q, 4);
+            __builtin_memcpy(&a1, p + n - 4, 4);
+            __builtin_memcpy(&b1, q + n - 4, 4);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
+    }
+    return __builtin_memcmp(p, q, n) == 0;
 }
 
 /* `s[lo..hi]`, or `s[lo..=hi]` with `inclusive`: the bytes from `lo` up to `hi`, which must be in
@@ -2042,7 +2200,41 @@ CX_INLINE cx_u64 cx_hash_mix(cx_u64 a, cx_u64 b) {
 }
 CX_INLINE cx_u64 cx_hash_word(cx_u64 h, cx_u64 w) { return cx_hash_mix(h ^ w, CX_HASH_MUL); }
 __attribute__((pure)) CX_FN(cx_u64, cx_hash_bytes, (const cx_u8* p, cx_usize n));
-CX_INLINE cx_u64 cx_hash_str(cx_str s) { return cx_hash_bytes(s.ptr, s.len); }
+CX_INLINE cx_u64 cx_hash_str(cx_str s) {
+    cx_usize n = s.len;
+    const cx_u8* p = s.ptr;
+    if (__builtin_expect(n <= 16, 1)) {
+        cx_u64 h = CX_HASH_SEED ^ ((cx_u64)n * CX_HASH_MUL);
+        cx_u64 a, b;
+        if (n >= 8) {
+            __builtin_memcpy(&a, p, 8);
+            __builtin_memcpy(&b, p + n - 8, 8);
+        } else if (n >= 4) {
+            cx_u32 a32, b32;
+            __builtin_memcpy(&a32, p, 4);
+            __builtin_memcpy(&b32, p + n - 4, 4);
+            a = a32;
+            b = b32;
+        } else if (n > 0) {
+            a = ((cx_u64)p[0] << 16) | ((cx_u64)p[n >> 1] << 8) | p[n - 1];
+            b = 0;
+        } else {
+            a = b = 0;
+        }
+        return cx_hash_mix(a ^ 0xE7037ED1A0B428DBull, b ^ h);
+    }
+    if (__builtin_expect(n <= 32, 1)) {
+        cx_u64 h = CX_HASH_SEED ^ ((cx_u64)n * CX_HASH_MUL);
+        cx_u64 w0, w1, a, b;
+        __builtin_memcpy(&w0, p, 8);
+        __builtin_memcpy(&w1, p + 8, 8);
+        h = cx_hash_mix(w0 ^ 0xA0761D6478BD642Full, w1 ^ h);
+        __builtin_memcpy(&a, p + n - 16, 8);
+        __builtin_memcpy(&b, p + n - 8, 8);
+        return cx_hash_mix(a ^ 0xE7037ED1A0B428DBull, b ^ h);
+    }
+    return cx_hash_bytes(p, n);
+}
 
 /* The tables behind `Map` and `Set`: open addressing, with a control byte per slot that's EMPTY,
  * DELETED, or the top 7 bits of the hash of what's there. Lookups compare 16 control bytes at
@@ -2065,13 +2257,6 @@ CX_INLINE cx_u64 cx_hash_str(cx_str s) { return cx_hash_bytes(s.ptr, s.len); }
  * with SSE2, which every x86-64 has, or NEON, which every Arm64 has, so a short part costs no call,
  * as memchr's would. NEON has no pmovmskb: the 16 compares, as eight 16-bit lanes shifted down 4
  * and cut to their low bytes, which is shrn, give 4 bits a byte (CLX-281). */
-#if defined(__x86_64__)
-typedef char cx_v16 __attribute__((vector_size(16)));
-#elif defined(__aarch64__)
-typedef cx_u8 cx_v16 __attribute__((vector_size(16)));
-typedef cx_u16 cx_v16h __attribute__((vector_size(16)));
-typedef cx_u8 cx_v8 __attribute__((vector_size(8)));
-#endif
 CX_INLINE const cx_u8* cx_find2(const cx_u8* p, const cx_u8* end, cx_u8 a, cx_u8 b) {
 #if defined(__x86_64__)
     cx_v16 va = (cx_v16){0} + (char)a, vb = (cx_v16){0} + (char)b;
@@ -2448,6 +2633,10 @@ CX_INLINE cx_i32 cx_java_double_hash(cx_f64 d) {
 CX_FN(cx_u32, cx_jt_size_for, (cx_usize n));
 /* A node for a new key, with its hash and `next` still to set. The nodes can move. */
 CX_FN(cx_i32, cx_jt_new_node, (cx_jtable* m, cx_usize size));
+CX_INLINE cx_i32 cx_jt_alloc_node(cx_jtable* m, cx_usize size) {
+    if (__builtin_expect(!m->spare && m->used < m->room, 1)) return (cx_i32)m->used++;
+    return cx_jt_new_node(m, size);
+}
 CX_INLINE void cx_jt_release(cx_jtable* m, cx_usize size, cx_i32 i) {
     CX_JT_NEXT(m->nodes, size, i) = (cx_i32)m->spare - 1;
     m->spare = (cx_u32)i + 1;

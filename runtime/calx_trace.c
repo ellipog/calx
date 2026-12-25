@@ -462,8 +462,12 @@ void cx_trace_stacks(void (*text)(void* to, cx_usize stack, const char* line), v
 
 #ifdef _WIN32
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #include <windows.h>
 #include <dbghelp.h>
+#endif
 
 typedef DWORD(WINAPI* set_options_fn)(DWORD);
 typedef BOOL(WINAPI* initialize_fn)(HANDLE, PCWSTR, BOOL);

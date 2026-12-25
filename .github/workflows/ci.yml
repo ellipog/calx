@@ -36,6 +36,7 @@ jobs:
     outputs:
       code: ${{ steps.files.outputs.code }}
       windows-package: ${{ steps.files.outputs.windows-package }}
+      vscode: ${{ steps.files.outputs.vscode }}
     steps:
       - id: files
         env:
@@ -45,6 +46,7 @@ jobs:
         run: |
           code=true
           windows_package=true
+          vscode=true
           # GitHub lists at most 3000 of a pull request's files, so a bigger one runs everything.
           if [ "$COUNT" -le 3000 ] && files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'); then
             echo "$files"
@@ -54,22 +56,196 @@ jobs:
             if [ -n "$files" ] && ! grep -qE '^(compiler/|runtime/|std/|tests/|tools/(install|release|update)/|\.github/workflows/ci\.yml$|VERSION$|LICENSE$)' <<< "$files"; then
               windows_package=false
             fi
+            if [ "$code" = false ] && [ -n "$files" ] && ! grep -qE '^tools/vscode/' <<< "$files"; then
+              vscode=false
+            fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
           echo "windows-package=$windows_package" | tee -a "$GITHUB_OUTPUT"
+          echo "vscode=$vscode" | tee -a "$GITHUB_OUTPUT"
 
-  # Nothing here needs Python: the compiler is built with CMake and Ninja, and the test runner,
-  # the benchmarks and the VS Code packager are Calx programs it runs (CLX-104).
+  # Build the compiler once per OS/architecture (5 builds instead of 14 across shards + ios) and
+  # share the binary via a short-lived artifact so every test shard skips ccache, cmake and ninja.
+  build-compiler:
+    name: build (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            calx: build/compiler/windows/calx.exe
+          - os: ubuntu-26.04
+            calx: build/compiler/linux/calx
+          - os: ubuntu-24.04-arm
+            calx: build/compiler/linux/calx
+          - os: windows-11-arm
+            calx: build/compiler/windows/calx.exe
+          - os: xcode-27
+            calx: build/compiler/macos/calx
+            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+    runs-on: ${{ matrix.os }}
+    env:
+      CXX: clang++
+      CALX_BIN: ${{ matrix.calx }}
+      DEVELOPER_DIR: ${{ matrix.developer_dir }}
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 300M
+      CCACHE_SLOPPINESS: incbin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install clang, lld and Ninja
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          llvm=$(ls -d /usr/lib/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -n | tail -1 || true)
+          if [ -n "$llvm" ] && [ -x "$llvm/bin/clang" ] && [ -x "$llvm/bin/ld.lld" ]; then
+            bin="$RUNNER_TEMP/llvm-bin"
+            mkdir -p "$bin"
+            ln -sf "$llvm/bin/clang" "$bin/clang"
+            ln -sf "$llvm/bin/clang++" "$bin/clang++"
+            ln -sf "$llvm/bin/ld.lld" "$bin/ld.lld"
+            if ! command -v ninja > /dev/null; then
+              zip=ninja-linux.zip
+              sum=6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255
+              if [ "$(uname -m)" = aarch64 ]; then
+                zip=ninja-linux-aarch64.zip
+                sum=5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1
+              fi
+              if curl -fsSL --retry 2 -o "$RUNNER_TEMP/$zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$zip" \
+                && echo "$sum  $RUNNER_TEMP/$zip" | sha256sum -c; then
+                unzip -qo "$RUNNER_TEMP/$zip" -d "$bin"
+              fi
+            fi
+            if [ -x "$bin/ninja" ] || command -v ninja > /dev/null; then
+              echo "$bin" >> "$GITHUB_PATH"
+              exit 0
+            fi
+          fi
+          apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+          timeout 300 sudo apt-get $apt_opts update && timeout 600 sudo apt-get $apt_opts install -y clang lld ninja-build
+      - name: Install Ninja
+        if: runner.os == 'macOS'
+        run: command -v ninja || brew install ninja
+      - name: Install Ninja
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dir = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          if ($vs -and (Test-Path "$dir\ninja.exe")) {
+            $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            exit 0
+          }
+          $name = "ninja-win.zip"
+          $sum = "F550FEC705B6D6FF58F2DB3C374C2277A37691678D6ABA463ADCBB129108467A"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $name = "ninja-winarm64.zip"
+            $sum = "79C96A50E0DEAFEC212CFA85AA57C6B74003F52D9D1673DDCD1EAB1C958C5900"
+          }
+          $zip = "$env:RUNNER_TEMP\$name"
+          Invoke-WebRequest "https://github.com/ninja-build/ninja/releases/download/v1.12.1/$name" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sum) { throw "$name SHA-256 mismatch" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ninja"
+          "$env:RUNNER_TEMP\ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: MSVC environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          $vcvars = "vcvars64.bat"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $tools = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+            $vcvars = "vcvarsarm64.bat"
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $tools -property installationPath
+          if (-not $vs) { throw "there's no Visual Studio with the C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vs\VC\Auxiliary\Build\$vcvars`" > nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "$vcvars failed" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$matches[1]] -ne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
+          }
+      - name: Cache ccache binary
+        id: ccache-bin
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/ccache-bin
+          key: ccache-bin-4.14.3-${{ runner.os }}-${{ runner.arch }}
+      - name: Install ccache
+        continue-on-error: true
+        shell: bash
+        run: |
+          v=4.14.3
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) name=linux-x86_64-musl-static.tar.xz sum=d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6 ;;
+            Linux-ARM64) name=linux-aarch64-musl-static.tar.xz sum=f13e56bdb02f62b6f08f54ac527a0a7674dff22ea607167f33621fe2f2ded37b ;;
+            macOS-ARM64) name=darwin.tar.gz sum=764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5 ;;
+            Windows-X64) name=windows-x86_64.zip sum=c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd ;;
+            Windows-ARM64) name=windows-aarch64.zip sum=4c12ee652936c83b7730ff16f93c86e9e905a91aed9549ce1304185f33c8b3e4 ;;
+          esac
+          dir="${name%.zip}"
+          bin_dir="$RUNNER_TEMP/ccache-bin/ccache-$v-${dir%.tar.*}"
+          if [ ! -d "$bin_dir" ]; then
+            mkdir -p "$RUNNER_TEMP/ccache-bin"
+            cd "$RUNNER_TEMP/ccache-bin"
+            file="ccache-$v-$name"
+            curl -fsSL --retry 3 --retry-delay 10 -o "$file" "https://github.com/ccache/ccache/releases/download/v$v/$file"
+            if [ "$RUNNER_OS" != macOS ]; then echo "$sum  $file" | sha256sum -c; else echo "$sum  $file" | shasum -a 256 -c; fi
+            case "$name" in
+              *.zip) 7z x -y "$file" > /dev/null ;;
+              *) tar -xf "$file" ;;
+            esac
+            rm -f "$file"
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Restore the compiler's objects
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-tests-${{ matrix.os }}-${{ github.run_id }}
+          restore-keys: ccache-tests-${{ matrix.os }}-
+      - name: Build the compiler
+        shell: bash
+        run: |
+          dir=$(dirname "$CALX_BIN")
+          extra=()
+          if command -v ccache > /dev/null; then extra+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
+          if [ "$RUNNER_OS" = Linux ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
+          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}" > /dev/null
+          ninja -C "$dir"
+          if command -v ccache > /dev/null; then ccache -s; fi
+      - name: Save the compiler's objects
+        if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-tests-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: calx-bin-${{ matrix.os }}
+          path: ${{ matrix.calx }}
+          retention-days: 1
+
+  # Nothing here needs Python: the compiler is built once per OS in `build-compiler`, and the test
+  # runner, the benchmarks and the VS Code packager are Calx programs it runs (CLX-104).
   #
   # Linux and Windows split their tests in three (tests/run.calx --shard); macOS runs its
   # non-simulator tests in one job, while the dedicated `ios` job runs the iOS simulator tests
   # beside it so macOS tests never wait on a simulator boot and concurrent macOS runner demand
-  # stays within GitHub's hosted capacity (CLX-608). The compiler's objects come from ccache,
-  # and each part's build cache from the last run of main, pruned to entries used in that run so
-  # dead objects never accumulate past GitHub's 10 GB cache limit.
+  # stays within GitHub's hosted capacity (CLX-608). Each part's build cache comes from the last
+  # run of main, pruned to entries used in that run so dead objects never accumulate past 10 GB.
   test:
     name: tests (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: changes
+    needs: [changes, build-compiler]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     timeout-minutes: 45
     strategy:
@@ -281,41 +457,11 @@ jobs:
               "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
             }
           }
-      # ccache's own release, pinned and checked, for the compiler's objects. It only saves time, so
-      # if it can't be had, the compiler builds without it.
-      - name: Install ccache
-        continue-on-error: true
-        shell: bash
-        run: |
-          v=4.14.3
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) name=linux-x86_64-musl-static.tar.xz sum=d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6 ;;
-            Linux-ARM64) name=linux-aarch64-musl-static.tar.xz sum=f13e56bdb02f62b6f08f54ac527a0a7674dff22ea607167f33621fe2f2ded37b ;;
-            macOS-ARM64) name=darwin.tar.gz sum=764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5 ;;
-            Windows-X64) name=windows-x86_64.zip sum=c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd ;;
-            Windows-ARM64) name=windows-aarch64.zip sum=4c12ee652936c83b7730ff16f93c86e9e905a91aed9549ce1304185f33c8b3e4 ;;
-          esac
-          cd "$RUNNER_TEMP"
-          file="ccache-$v-$name"
-          curl -fsSL --retry 3 --retry-delay 10 -o "$file" "https://github.com/ccache/ccache/releases/download/v$v/$file"
-          if [ "$RUNNER_OS" != macOS ]; then
-            echo "$sum  $file" | sha256sum -c
-          else
-            echo "$sum  $file" | shasum -a 256 -c
-          fi
-          case "$name" in
-            *.zip) 7z x -y "$file" > /dev/null ;;
-            *) tar -xf "$file" ;;
-          esac
-          dir="${name%.zip}"
-          echo "$RUNNER_TEMP/ccache-$v-${dir%.tar.*}" >> "$GITHUB_PATH"
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
-      - name: Restore the compiler's objects
-        uses: actions/cache/restore@v6
+      # Download the prebuilt compiler from `build-compiler` instead of rebuilding per shard.
+      - uses: actions/download-artifact@v8
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-tests-${{ matrix.os }}-${{ github.run_id }}
-          restore-keys: ccache-tests-${{ matrix.os }}-
+          name: calx-bin-${{ matrix.os }}
+          path: ${{ runner.temp }}/calx-bin
       # The build cache of this part's tests from main's last run: a test whose C is the same as
       # then needs no clang, the same C, flags and clang making the same object.
       - name: Restore the build cache
@@ -329,19 +475,12 @@ jobs:
       - name: Toolchain
         shell: bash
         run: |
+          mkdir -p "$(dirname "$CALX_BIN")"
+          cp "$RUNNER_TEMP/calx-bin/$(basename "$CALX_BIN")" "$CALX_BIN"
+          chmod +x "$CALX_BIN"
           clang --version
           echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
           touch "$RUNNER_TEMP/cache-epoch"
-      - name: Build the compiler
-        shell: bash
-        run: |
-          dir=$(dirname "$CALX_BIN")
-          extra=()
-          if command -v ccache > /dev/null; then extra+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
-          if [ "$RUNNER_OS" = Linux ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
-          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}" > /dev/null
-          ninja -C "$dir"
-          if command -v ccache > /dev/null; then ccache -s; fi
       - name: Check the release tools and the art script
         if: matrix.shard == 1
         shell: bash
@@ -360,17 +499,25 @@ jobs:
       # The tree-sitter grammar that Zed, Neovim and Helix load (CLX-803): its parser is the one
       # grammar.js generates, its own tests pass, it parses every test and docs example without an
       # error the compiler doesn't also report, and the Zed and Helix highlights are up to date.
+      - name: Cache tree-sitter CLI
+        if: matrix.shard == 1 && runner.os == 'Linux' && runner.arch == 'X64'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/tree-sitter-cli
+          key: tree-sitter-cli-0.26.9-linux-x64
       - name: Tree-sitter grammar
         if: matrix.shard == 1 && runner.os == 'Linux' && runner.arch == 'X64'
         shell: bash
         run: |
           set -eu
           cli="$RUNNER_TEMP/tree-sitter-cli"
-          mkdir -p "$cli"
-          curl -fsSL -o "$cli/tree-sitter.gz" https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.9/tree-sitter-linux-x64.gz
-          echo "9ce82137caa65864e7ca8b869fd391cef88c9bd2a01c4371b9c4dd26c2585efb  $cli/tree-sitter.gz" | sha256sum -c -
-          gunzip "$cli/tree-sitter.gz"
-          chmod +x "$cli/tree-sitter"
+          if [ ! -x "$cli/tree-sitter" ]; then
+            mkdir -p "$cli"
+            curl -fsSL -o "$cli/tree-sitter.gz" https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.9/tree-sitter-linux-x64.gz
+            echo "9ce82137caa65864e7ca8b869fd391cef88c9bd2a01c4371b9c4dd26c2585efb  $cli/tree-sitter.gz" | sha256sum -c -
+            gunzip "$cli/tree-sitter.gz"
+            chmod +x "$cli/tree-sitter"
+          fi
           export PATH="$cli:$PATH"
           (cd tools/tree-sitter-calx && tree-sitter generate --abi 14 && tree-sitter test)
           git diff --exit-code -- tools/tree-sitter-calx
@@ -531,19 +678,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/calx-cache
           key: calx-tests-v2-${{ matrix.os }}-${{ matrix.shard }}-${{ matrix.shards }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Save the compiler's objects
-        if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1"
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-tests-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The iOS simulator tests (CLX-408, CLX-410), on their own macOS runner slot so they boot the
   # simulator from the start of the run in parallel with the macOS test shards instead of holding
   # them up. Swift's iOS SDK module cache is cached per Xcode version so swiftc doesn't rebuild it.
   ios:
     name: tests (ios-simulator)
-    needs: changes
+    needs: [changes, build-compiler]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     timeout-minutes: 30
     runs-on: xcode-27
@@ -553,34 +694,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       CALX_CACHE_MB: 4096
       CALX_LTO: 0
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 300M
-      CCACHE_SLOPPINESS: incbin
     steps:
       - uses: actions/checkout@v7
-      - name: Install Ninja
-        run: command -v ninja || brew install ninja
-      - name: Install ccache
-        continue-on-error: true
-        shell: bash
-        run: |
-          v=4.14.3
-          name=darwin.tar.gz
-          sum=764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5
-          cd "$RUNNER_TEMP"
-          file="ccache-$v-$name"
-          curl -fsSL --retry 3 --retry-delay 10 -o "$file" "https://github.com/ccache/ccache/releases/download/v$v/$file"
-          echo "$sum  $file" | shasum -a 256 -c
-          tar -xf "$file"
-          echo "$RUNNER_TEMP/ccache-$v-${name%.tar.*}" >> "$GITHUB_PATH"
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
-      - name: Restore the compiler's objects
-        uses: actions/cache/restore@v6
+      - uses: actions/download-artifact@v8
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-tests-xcode-27-${{ github.run_id }}
-          restore-keys: ccache-tests-xcode-27-
+          name: calx-bin-xcode-27
+          path: ${{ runner.temp }}/calx-bin
       - name: Restore the build cache
         uses: actions/cache/restore@v6
         with:
@@ -596,20 +715,14 @@ jobs:
       - name: Toolchain
         shell: bash
         run: |
+          mkdir -p "$(dirname "$CALX_BIN")"
+          cp "$RUNNER_TEMP/calx-bin/$(basename "$CALX_BIN")" "$CALX_BIN"
+          chmod +x "$CALX_BIN"
           clang --version
           echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
           echo "CALX_SWIFT_MODULE_CACHE=$RUNNER_TEMP/swift-module-cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/swift-module-cache"
           touch "$RUNNER_TEMP/cache-epoch"
-      - name: Build the compiler
-        shell: bash
-        run: |
-          dir=$(dirname "$CALX_BIN")
-          launcher=()
-          if command -v ccache > /dev/null; then launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
-          cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${launcher[@]}" > /dev/null
-          ninja -C "$dir"
-          if command -v ccache > /dev/null; then ccache -s; fi
       - name: Boot the iOS simulator
         shell: bash
         run: |
@@ -1259,6 +1372,8 @@ jobs:
   # job on Linux packages it.
   vscode:
     name: VS Code extension
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.vscode == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1280,7 +1395,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, test, ios, vscode, package]
+    needs: [changes, build-compiler, test, ios, vscode, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
