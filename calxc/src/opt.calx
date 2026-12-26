@@ -4181,7 +4181,7 @@ fn opt_unroll_2x_hot_for(f: mut IrFn) {
             let ins = f.insts[usize.wrap(id)].copy()
             if ins.dead { continue }
             match ins.op {
-                Call | CallIndirect | HeapAlloc | MemStore | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | ListSet | MapNew | MapSetCustom | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
+                Call | CallIndirect | HeapAlloc | Free | MemStore | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | ListSet | MapNew | MapSetCustom | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
                     u2_ok = false; break
                 },
                 Load => {
@@ -4308,7 +4308,7 @@ fn inline_candidate_cost(callee: IrFn) -> i32 {
         let u = usize.wrap(callee.blocks[0].insts[i])
         if callee.insts[u].dead { continue }
         let op = callee.insts[u].op
-        if match op { Call | CallIndirect | HeapAlloc | Alloca => true, _ => false } {
+        if match op { Call | CallIndirect | HeapAlloc | Free | Alloca => true, _ => false } {
             return -1
         }
         if not match op { Nop | Copy | Param | ConstInt | ConstF64 | Ret => true, _ => false } {
@@ -4549,7 +4549,7 @@ fn opt_copy_elision(f: mut IrFn, der_copy_fns: Set<i64>) {
                 let ku = usize.wrap(f.blocks[bi].insts[k])
                 if not f.insts[ku].dead {
                     if match f.insts[ku].op {
-                        ListSet | ListSetUnchecked | ListPush | ListPop | PtrStoreIdx8 | PtrStoreIdx8Checked | MemStore | Call | CallIndirect => true,
+                        ListSet | ListSetUnchecked | ListPush | ListPop | PtrStoreIdx8 | PtrStoreIdx8Checked | MemStore | Call | CallIndirect | Free => true,
                         _ => false,
                     } {
                         safe = false; break
@@ -4707,7 +4707,7 @@ fn is_sched_pure(op: IrOp) -> bool {
 
 fn is_sched_barrier(op: IrOp) -> bool {
     return match op {
-        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
+        Store | Call | CallIndirect | Free | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
         _ => false,
     }
 }

@@ -4942,14 +4942,14 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | Free | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Free | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
         _ => true,
     }
 }
@@ -8344,6 +8344,11 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     load_val(mut a, f, fa, RCX, ins.a)
                     call_rt(mut a, RT_ALLOC)
                     store_val(mut a, fa, ins.id, RAX)
+                },
+                Free => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    load_val(mut a, f, fa, RDX, ins.b)
+                    call_rt(mut a, RT_FREE)
                 },
                 MemLoad => {
                     load_val(mut a, f, fa, RAX, ins.a)

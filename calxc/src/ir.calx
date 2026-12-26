@@ -160,6 +160,7 @@ pub enum IrOp {
     FnAddr     // imm = fn_idx -> i64 address of function
     CallIndirect // a = fn_ptr, args = call_args
     HeapAlloc  // a = byte_size -> Ptr (zero-initialized arena/heap alloc)
+    Free       // a = ptr, b = bytes -> Void (segregated free-list / HeapFree / munmap)
     MemLoad    // a = ptr, b = byte_off, imm = width (1/2/4/8) -> I64
     MemStore   // a = ptr, b = byte_off, c = val, imm = width (1/2/4/8) -> Void
     PrintStr   // a = str
@@ -212,10 +213,29 @@ pub struct IrModule {
     pub strings: List<String>
     pub string_map: Map<String, i32>
     pub main_fn: i32
+    pub export_names: List<String>
+    pub export_fns: List<i32>
+    pub export_is_c: List<bool>
+    pub export_ret_types: List<String>
+    pub export_param_names: List<List<String>>
+    pub export_param_types: List<List<String>>
+    pub on_load_fn: i32
 }
 
 pub fn new_module() -> IrModule {
-    return IrModule { fns: [], strings: [], string_map: Map<String, i32>(), main_fn: -1 }
+    return IrModule {
+        fns: [],
+        strings: [],
+        string_map: Map<String, i32>(),
+        main_fn: -1,
+        export_names: [],
+        export_fns: [],
+        export_is_c: [],
+        export_ret_types: [],
+        export_param_names: [],
+        export_param_types: [],
+        on_load_fn: -1,
+    }
 }
 
 pub fn intern_str(m: mut IrModule, s: own String) -> i32 {
@@ -434,6 +454,7 @@ fn op_name(op: IrOp) -> String {
         FnAddr => String("fn.addr"),
         CallIndirect => String("call.indirect"),
         HeapAlloc => String("heap.alloc"),
+        Free => String("free"),
         MemLoad => String("mem.load"),
         MemStore => String("mem.store"),
         PrintStr => String("print.str"),
