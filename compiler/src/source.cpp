@@ -236,9 +236,34 @@ void Diagnostics::print(std::FILE* out, bool color) const {
     std::fputs(s.c_str(), out);
 }
 
-static std::string json_string(std::string_view s) {
+// How many bytes the UTF-8 character at `s[i]` has, or 0 if there's none there.
+static std::size_t utf8_at(std::string_view s, std::size_t i) {
+    auto at = [&](std::size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
+    unsigned c = at(i);
+    if (c < 0x80) return 1;
+    std::size_t n = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    for (std::size_t k = 1; k < n; k++) {
+        if ((at(i + k) & 0xC0) != 0x80) return 0;
+    }
+    unsigned d = at(i + 1);
+    // Longer than it has to be, half of a UTF-16 pair, or past the last character.
+    if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F)) return 0;
+    return n;
+}
+
+bool valid_utf8(std::string_view s) {
+    for (std::size_t i = 0; i < s.size();) {
+        std::size_t n = utf8_at(s, i);
+        if (!n) return false;
+        i += n;
+    }
+    return true;
+}
+
+std::string json_string(std::string_view s) {
     std::string out = "\"";
-    for (unsigned char c : s) {
+    for (std::size_t i = 0; i < s.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
         if (c == '"' || c == '\\') {
             out += '\\';
             out += static_cast<char>(c);
@@ -250,8 +275,11 @@ static std::string json_string(std::string_view s) {
             char buf[8];
             std::snprintf(buf, sizeof buf, "\\u%04x", c);
             out += buf;
+        } else if (std::size_t n = utf8_at(s, i)) {
+            out += s.substr(i, n);
+            i += n - 1;
         } else {
-            out += static_cast<char>(c);
+            out += "\xEF\xBF\xBD";  // JSON is UTF-8, so a byte that isn't is U+FFFD
         }
     }
     return out + "\"";

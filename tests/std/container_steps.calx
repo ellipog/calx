@@ -1,0 +1,214 @@
+// The maps, the deque and the priority queue beside a plain list, over runs of steps std.check
+// chooses: each says the same after every step, whatever the order of the steps.
+import std.check.{Source, Steps, any, check_steps, same}
+
+enum MapStep {
+    Insert(i32, i32),
+    Remove(i32),
+    Bump(i32),
+    Clear,
+    Copy,
+}
+
+impl Display for MapStep {
+    fn show(self) {
+        match self {
+            Insert(k, v) => print("insert {k} {v}"),
+            Remove(k) => print("remove {k}"),
+            Bump(k) => print("bump {k}"),
+            Clear => print("clear"),
+            Copy => print("copy"),
+        }
+    }
+}
+
+struct Maps {
+    // Insertion order, as `LinkedMap` keeps.
+    plain: List<(i32, i32)>,
+    hash: Map<i32, i32>,
+    linked: LinkedMap<i32, i32>,
+    sorted: SortedMap<i32, i32>,
+    java: JavaHashMap<i32, i32>,
+    keys: i32,
+}
+
+impl Steps for Maps {
+    type Step = MapStep
+
+    fn start(s: mut Source) -> Maps {
+        // Few keys hit the same one often, many grow the tables.
+        return Maps { plain: [], hash: Map(), linked: LinkedMap(), sorted: SortedMap(), java: JavaHashMap(),
+            keys: i32.wrap(s.int(1, 200)) }
+    }
+
+    fn choose(self, s: mut Source) -> MapStep {
+        let k = i32.wrap(s.int(0, i64(self.keys)))
+        return match s.pick(40) {
+            0..25 => MapStep.Insert(k, any<i32>(mut s)),
+            25..34 => MapStep.Remove(k),
+            34..38 => MapStep.Bump(k),
+            38 => MapStep.Copy,
+            _ => MapStep.Clear,
+        }
+    }
+
+    fn take(mut self, step: MapStep) {
+        match step {
+            Insert(k, v) => {
+                self.hash.insert(k, v)
+                self.linked.insert(k, v)
+                self.sorted.insert(k, v)
+                self.java.insert(k, v)
+                if let i = self.plain.position(|p| p.0 == k) {
+                    self.plain[i].1 = v
+                } else {
+                    self.plain.push((k, v))
+                }
+            },
+            Remove(k) => {
+                _ = self.hash.remove(k)
+                _ = self.linked.remove(k)
+                _ = self.sorted.remove(k)
+                _ = self.java.remove(k)
+                self.plain.retain(|p| p.0 != k)
+            },
+            Bump(k) => {
+                if let i = self.plain.position(|p| p.0 == k) {
+                    self.plain[i].1 += 1
+                    self.hash[k] += 1
+                    self.linked[k] += 1
+                    self.sorted[k] += 1
+                    self.java[k] += 1
+                }
+            },
+            Clear => {
+                self.hash.clear()
+                self.linked.clear()
+                self.sorted.clear()
+                self.java.clear()
+                self.plain.clear()
+            },
+            Copy => {
+                self.hash = self.hash.copy()
+                self.linked = self.linked.copy()
+                self.sorted = self.sorted.copy()
+                self.java = self.java.copy()
+            },
+        }
+    }
+
+    fn holds(self) {
+        let n = self.plain.len()
+        same(self.hash.len(), n)
+        same(self.linked.len(), n)
+        same(self.sorted.len(), n)
+        same(self.java.len(), n)
+        for (k, v) in self.plain {
+            same(self.hash.get(k), some(v))
+            same(self.linked.get(k), some(v))
+            same(self.sorted.get(k), some(v))
+            same(self.java.get(k), some(v))
+        }
+        var linked = List<(i32, i32)>()
+        for (k, v) in self.linked {
+            linked.push((k, v))
+        }
+        same(linked, self.plain)
+        var order = self.plain.copy()
+        order.sort()
+        var sorted = List<(i32, i32)>()
+        for (k, v) in self.sorted {
+            sorted.push((k, v))
+        }
+        same(sorted, order)
+        for map in [0, 1] {
+            var all = List<(i32, i32)>()
+            if map == 0 {
+                for (k, v) in self.hash {
+                    all.push((k, v))
+                }
+            } else {
+                for (k, v) in self.java {
+                    all.push((k, v))
+                }
+            }
+            all.sort()
+            same(all, order)
+        }
+    }
+}
+
+struct Ends {
+    plain: List<String>,
+    deque: Deque<String>,
+    heap: PriorityQueue<String>,
+}
+
+impl Steps for Ends {
+    // Which operation, and what it adds.
+    type Step = (usize, String)
+
+    fn start(s: mut Source) -> Ends {
+        return Ends { plain: [], deque: Deque(), heap: PriorityQueue() }
+    }
+
+    fn choose(self, s: mut Source) -> (usize, String) {
+        let i = s.pick(5)
+        return (i, if i < 3 { s.text(0, 20) } else { String() })
+    }
+
+    fn take(mut self, step: (usize, String)) {
+        let x = step.1.copy()
+        match step.0 {
+            0 | 1 => {
+                self.plain.push(x.copy())
+                self.heap.push(x.copy())
+                self.deque.push_last(x)
+            },
+            2 => {
+                self.plain.insert(0, x.copy())
+                self.heap.push(x.copy())
+                self.deque.push_first(x)
+            },
+            3 => {
+                let first: String? = if self.plain.is_empty() { none } else { some(self.plain.remove(0)) }
+                same(self.deque.pop_first(), first)
+                self.refill()
+            },
+            _ => {
+                let last = self.plain.pop()
+                same(self.deque.pop_last(), last)
+                self.refill()
+            },
+        }
+    }
+
+    fn holds(self) {
+        same(self.deque.len(), self.plain.len())
+        for i in 0..self.plain.len() {
+            same(self.deque[i], self.plain[i])
+        }
+        var order = self.plain.copy()
+        order.sort()
+        var heap = self.heap.copy()
+        for x in order {
+            same(heap.pop(), some(x.copy()))
+        }
+        same(heap.pop(), none)
+    }
+}
+
+impl Ends {
+    fn refill(mut self) {
+        self.heap.clear()
+        for x in self.plain {
+            self.heap.push(x.copy())
+        }
+    }
+}
+
+fn main() {
+    check_steps<Maps>(steps: 120, runs: 60)
+    check_steps<Ends>(steps: 80, runs: 60)
+    println("done")    // out: done
+}

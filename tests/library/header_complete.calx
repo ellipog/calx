@@ -36,8 +36,10 @@ fn main() ! Error {
         }
         for name in names {
             seen += 1
-            // Each program makes its own build ID and info; a library has none of its own to give.
-            if not declared.contains(name) and name != "cx_build_id" and name != "cx_build_info" {
+            // Each program makes its own build ID and info; a library has none of its own to give. And
+            // one that uses std.schedule is refused, so what that calls is in calx_sched.c alone.
+            let of_checks = name.starts_with("cx_sched_") or name == "cx_parallel_order"
+            if not declared.contains(name) and name != "cx_build_id" and name != "cx_build_info" and not of_checks {
                 missing.push("{name} in {path[root.len() + 1..]}")
             }
         }

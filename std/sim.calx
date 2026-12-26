@@ -1,0 +1,734 @@
+/// The world outside a program as interfaces: its clock, its chances, its files and its network,
+/// with the system's own and ones that a test decides.
+///
+/// Code that takes `C: Clock` or `F: Files` in place of asking the system runs on `SystemClock` and
+/// `SystemFiles` in a program, and in a test on `VirtualClock` and `MemoryFiles`, where an hour
+/// passes at once, a disk is full, or the power goes between two writes. The type is known where
+/// it's compiled, so calling through one costs what calling the system does.
+///
+/// What goes wrong is decided by a `Chances`: a `Random` with a seed for one run of many, or
+/// std.schedule's `Every`, for which a check tries each thing that can.
+module std.sim
+
+import std.fs.{FsError}
+import std.fs
+import std.random.{Random}
+import std.time.{Instant, Timestamp}
+
+// --- time ---------------------------------------------------------------------------------------
+
+/// What a program knows the time by.
+pub interface Clock {
+    /// Nanoseconds since some moment, which only go up.
+    fn nanos(mut self) -> u64
+
+    /// Milliseconds since 1970, as the clock on the wall has it.
+    fn unix_ms(mut self) -> i64
+
+    /// Waits for at least that long.
+    fn wait(mut self, nanos: u64)
+}
+
+/// The system's.
+pub struct SystemClock {
+    start: Instant,
+}
+
+impl SystemClock {
+    /// It's `unsafe` as reading the clock is: what a program does by it isn't the same twice.
+    pub unsafe fn new() -> SystemClock {
+        return SystemClock { start: unsafe { Instant.now() } }
+    }
+}
+
+impl Clock for SystemClock {
+    fn nanos(mut self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.start)
+    }
+
+    fn unix_ms(mut self) -> i64 {
+        return unsafe { Timestamp.now() }.unix_ms
+    }
+
+    fn wait(mut self, nanos: u64) {
+        unsafe {
+            cx_thread_sleep(nanos)
+        }
+    }
+}
+
+extern "C" fn cx_thread_sleep(ns: u64)
+
+/// One that stands still until it's told, or waited on.
+pub struct VirtualClock {
+    /// What `nanos` gives.
+    pub now: u64 = 0,
+    /// What `unix_ms` gave when `now` was 0.
+    pub started_ms: i64 = 0,
+}
+
+impl VirtualClock {
+    pub fn advance(mut self, nanos: u64) {
+        self.now = self.now.checked_add(nanos) ?? panic("a clock can't go past 584 years")
+    }
+}
+
+impl Clock for VirtualClock {
+    fn nanos(mut self) -> u64 {
+        return self.now
+    }
+
+    fn unix_ms(mut self) -> i64 {
+        return self.started_ms + i64.wrap(self.now / 1000000)
+    }
+
+    fn wait(mut self, nanos: u64) {
+        self.advance(nanos)
+    }
+}
+
+// --- chance -------------------------------------------------------------------------------------
+
+/// What decides between things that can happen.
+pub interface Chances {
+    /// One of the numbers from 0 to `n` - 1. `n` isn't 0. What's usual is 0: that nothing goes
+    /// wrong, or that a message comes as soon as it can.
+    fn of(mut self, n: u64) -> u64
+}
+
+impl Chances for Random {
+    fn of(mut self, n: u64) -> u64 {
+        return self.below(n)
+    }
+}
+
+/// Nothing goes wrong.
+pub struct Never {}
+
+impl Chances for Never {
+    fn of(mut self, n: u64) -> u64 {
+        assert(n > 0)
+        return 0
+    }
+}
+
+// Whether something with a chance of one in `n` happens, which it never does for 0.
+fn happens<C: Chances>(c: mut C, n: u64) -> bool {
+    return n != 0 and c.of(n) == n - 1
+}
+
+// --- files --------------------------------------------------------------------------------------
+
+/// Where a program keeps its files. The names and errors are std.fs's.
+pub interface Files {
+    fn read(mut self, path: String) -> List<u8> ! FsError
+
+    /// Writes all of a file, in place of what it held.
+    fn write(mut self, path: String, bytes: List<u8>) ! FsError
+
+    fn append(mut self, path: String, bytes: List<u8>) ! FsError
+
+    /// Makes sure that what the file holds, and its name, are still there after the power goes.
+    fn sync(mut self, path: String) ! FsError
+
+    /// In one step, in place of the file that was at `to`.
+    fn rename(mut self, from: String, to: String) ! FsError
+
+    fn remove(mut self, path: String) ! FsError
+
+    fn make_dir_all(mut self, path: String) ! FsError
+
+    /// The names in a directory, in order of their bytes.
+    fn list(mut self, path: String) -> List<String> ! FsError
+}
+
+/// The system's.
+pub struct SystemFiles {}
+
+impl Files for SystemFiles {
+    fn read(mut self, path: String) -> List<u8> ! FsError {
+        return try fs.read(path)
+    }
+
+    fn write(mut self, path: String, bytes: List<u8>) ! FsError {
+        try fs.write(path, bytes)
+    }
+
+    fn append(mut self, path: String, bytes: List<u8>) ! FsError {
+        try fs.append(path, bytes)
+    }
+
+    fn sync(mut self, path: String) ! FsError {
+        // That would make one that isn't there.
+        if try fs.kind(path) == none {
+            fail FsError.NotFound
+        }
+        try fs.write_parts(path, [], true)
+    }
+
+    fn rename(mut self, from: String, to: String) ! FsError {
+        try fs.rename_synced(from, to)
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        try fs.remove_file(path)
+    }
+
+    fn make_dir_all(mut self, path: String) ! FsError {
+        try fs.make_dir_all(path)
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        return try fs.list(path)
+    }
+}
+
+// What's in a file now, and what of it a disk was known to have.
+struct Held {
+    bytes: List<u8>,
+    safe: List<u8>,
+    // Whether it was emptied and written again since then.
+    anew: bool = false,
+}
+
+// A change to the names that the disk may not have yet. All of one is there, or none of it.
+struct Change {
+    // Each name, and the number of the file it's now of, or `none` once it's gone.
+    names: List<(String, usize?)>,
+    // Each directory, and whether it's there now.
+    dirs: List<(String, bool)>,
+}
+
+/// Files in memory. `crash` takes away what a power cut could: what wasn't synced.
+///
+/// Names are `/` between directories, and a file's directory has to be there. Only as much is lost
+/// as a journaling file system can lose: names and directories change in the order they were changed
+/// in, with some of the last changes missing, but a file whose name is there can hold less than was
+/// written. Syncing any file makes sure of every change to the names before it.
+pub struct MemoryFiles {
+    held: List<Held>,
+    // The numbers in `held` that no name has any more.
+    free: List<usize>,
+    names: Map<String, usize>,
+    safe_names: Map<String, usize>,
+    changes: List<Change>,
+    dirs: Set<String>,
+    safe_dirs: Set<String>,
+    /// How many bytes the files may hold together. A write that needs more writes what fits, and
+    /// then fails with Linux's error for a full disk, `Os(28)`.
+    pub room: usize? = none,
+}
+
+fn parent(path: String) -> String {
+    let at = path.find_last("/") else return String()
+    return path[..if at == 0 { 1 } else { at }].copy()
+}
+
+fn last_name(path: String) -> String {
+    let at = path.find_last("/") else return path.copy()
+    return path[at + 1..].copy()
+}
+
+// What comes after `dir` in the path of something in it, or `none` for any other path.
+fn below(path: String, dir: String) -> String? {
+    if dir.is_empty() or path.len() <= dir.len() or not path.starts_with(dir) or path.byte_at(dir.len()) != b'/' {
+        return none
+    }
+    return some(path[dir.len() + 1..].copy())
+}
+
+impl MemoryFiles {
+    pub fn new() -> MemoryFiles {
+        return MemoryFiles { held: [], free: [], names: Map<String, usize>(), safe_names: Map<String, usize>(), changes: [],
+            dirs: Set<String>(), safe_dirs: Set<String>() }
+    }
+
+    // The top is "" here, or "/".
+    fn is_dir(self, path: String) -> bool {
+        return path.is_empty() or path == "/" or self.dirs.contains(path)
+    }
+
+    // `path` as a system reads it: with one `/` between names, and without `.` and `..`.
+    fn clean(self, path: String) -> String ! FsError {
+        if path.is_empty() {
+            fail FsError.NotFound
+        }
+        if path.contains("\0") {
+            fail FsError.BadPath
+        }
+        var out = String(if path.starts_with("/") { "/" } else { "" })
+        for part in path.split("/") {
+            if part.is_empty() or part == "." {
+                continue
+            }
+            if part == ".." {
+                if out.is_empty() or not self.is_dir(out) {
+                    fail FsError.NotFound
+                }
+                out = parent(out)
+                continue
+            }
+            if not out.is_empty() and out != "/" {
+                out.push('/')
+            }
+            out.push_str(part)
+        }
+        if path.ends_with("/") and not self.is_dir(out) {
+            fail FsError.BadPath
+        }
+        return out
+    }
+
+    fn at(self, path: String) -> usize ! FsError {
+        if let i = self.names.get(path) {
+            return i
+        }
+        if self.is_dir(path) {
+            fail FsError.IsDirectory
+        }
+        fail FsError.NotFound
+    }
+
+    // The number of the file at `path`, a new one if there's none.
+    fn made(mut self, path: String) -> usize ! FsError {
+        match self.at(path) {
+            ok(i) => return i,
+            err(e) => {
+                if e != FsError.NotFound or not self.is_dir(parent(path)) {
+                    fail e
+                }
+            },
+        }
+        let new = Held { bytes: [], safe: [] }
+        let i = self.free.pop() ?? self.held.len()
+        if i < self.held.len() {
+            self.held[i] = new
+        } else {
+            self.held.push(new)
+        }
+        self.names.insert(path.copy(), i)
+        self.changes.push(Change { names: [(path.copy(), some(i))], dirs: [] })
+        return i
+    }
+
+    /// How many bytes the files hold.
+    pub fn used(self) -> usize {
+        var n: usize = 0
+        for (_, i) in self.names {
+            n += self.held[i].bytes.len()
+        }
+        return n
+    }
+
+    fn put(mut self, i: usize, bytes: List<u8>) ! FsError {
+        var n = bytes.len()
+        if let room = self.room {
+            n = n.min(room.saturating_sub(self.used()))
+        }
+        for k in 0..n {
+            self.held[i].bytes.push(bytes[k])
+        }
+        if n < bytes.len() {
+            fail FsError.Os(28)
+        }
+    }
+
+    // The names up to the first `n` changes are the disk's too.
+    fn settle(mut self, n: usize) {
+        for c in self.changes[..n] {
+            for (name, file) in c.names {
+                if let i = file {
+                    self.safe_names.insert(name.copy(), i)
+                } else {
+                    _ = self.safe_names.remove(name)
+                }
+            }
+            for (name, there) in c.dirs {
+                if there {
+                    self.safe_dirs.insert(name.copy())
+                } else {
+                    self.safe_dirs.remove(name)
+                }
+            }
+        }
+        self.changes = self.changes[n..].copy()
+    }
+
+    // Forgets the files that no name has, once they're most of them.
+    fn sweep(mut self) {
+        let named = self.names.len() + self.safe_names.len() + self.changes.len()
+        if self.held.len() - self.free.len() < 2 * named + 16 {
+            return
+        }
+        var used: List<bool> = [false; self.held.len()]
+        for (_, i) in self.names {
+            used[i] = true
+        }
+        for (_, i) in self.safe_names {
+            used[i] = true
+        }
+        for c in self.changes {
+            for (_, file) in c.names {
+                if let i = file {
+                    used[i] = true
+                }
+            }
+        }
+        self.free.clear()
+        for i in 0..used.len() {
+            if not used[i] {
+                self.held[i] = Held { bytes: [], safe: [] }
+                self.free.push(i)
+            }
+        }
+    }
+
+    /// Takes the power away and gives it back: of what wasn't synced, `luck` decides how much is
+    /// still there, from all of it for 0.
+    pub fn crash<C: Chances>(mut self, luck: mut C) {
+        let changes = self.changes.len()
+        self.settle(changes - usize.wrap(luck.of(u64(changes) + 1)))
+        self.changes.clear()
+        self.names = self.safe_names.copy()
+        self.dirs = self.safe_dirs.copy()
+        var order = List<(String, usize)>()
+        for (name, i) in self.names {
+            order.push((name.copy(), i))
+        }
+        order.sort_by(|a, b| a.0.cmp(b.0))
+        for (_, i) in order {
+            let h = self.held[i].copy()
+            if not h.anew and h.bytes == h.safe {
+                continue
+            }
+            // What was only added to keeps what was safe. One written anew can hold any part of the
+            // new, or still all of the old.
+            let can_go = if h.anew { h.bytes.len() } else { h.bytes.len() - h.safe.len() }
+            let gone = usize.wrap(luck.of(u64(can_go) + if h.anew { 2 } else { 1 }))
+            let left: List<u8> = if gone > can_go { h.safe.copy() } else { h.bytes[..h.bytes.len() - gone].copy() }
+            self.held[i] = Held { bytes: left.copy(), safe: left }
+        }
+        self.sweep()
+    }
+
+    fn rename_dir(mut self, from: String, to: String) ! FsError {
+        if below(to, from) != none or from.is_empty() or from == "/" {
+            fail FsError.BadPath
+        }
+        if self.is_dir(to) or self.names.contains(to) {
+            fail FsError.Exists
+        }
+        var c = Change { names: [], dirs: [(to.copy(), true), (from.copy(), false)] }
+        for (name, i) in self.names {
+            if let rest = below(name, from) {
+                c.names.push(("{to}/{rest}", some(i)))
+                c.names.push((name.copy(), none))
+            }
+        }
+        for name in self.dirs {
+            if let rest = below(name, from) {
+                c.dirs.push(("{to}/{rest}", true))
+                c.dirs.push((name.copy(), false))
+            }
+        }
+        for (name, file) in c.names {
+            if let i = file {
+                self.names.insert(name.copy(), i)
+            } else {
+                _ = self.names.remove(name)
+            }
+        }
+        for (name, there) in c.dirs {
+            if there {
+                self.dirs.insert(name.copy())
+            } else {
+                self.dirs.remove(name)
+            }
+        }
+        self.changes.push(c)
+    }
+}
+
+impl Files for MemoryFiles {
+    fn read(mut self, path: String) -> List<u8> ! FsError {
+        return self.held[try self.at(try self.clean(path))].bytes.copy()
+    }
+
+    fn write(mut self, path: String, bytes: List<u8>) ! FsError {
+        let name = try self.clean(path)
+        let i = try self.made(name)
+        self.held[i].bytes.clear()
+        self.held[i].anew = self.held[i].anew or self.held[i].safe.len() > 0
+        try self.put(i, bytes)
+    }
+
+    fn append(mut self, path: String, bytes: List<u8>) ! FsError {
+        let name = try self.clean(path)
+        let i = try self.made(name)
+        try self.put(i, bytes)
+    }
+
+    fn sync(mut self, path: String) ! FsError {
+        let i = try self.at(try self.clean(path))
+        self.held[i].safe = self.held[i].bytes.copy()
+        self.held[i].anew = false
+        let n = self.changes.len()
+        self.settle(n)
+        self.sweep()
+    }
+
+    fn rename(mut self, from: String, to: String) ! FsError {
+        let old = try self.clean(from)
+        let new = try self.clean(to)
+        if not (self.names.contains(old) or self.is_dir(old)) or not self.is_dir(parent(new)) {
+            fail FsError.NotFound
+        }
+        if old == new {
+            return
+        }
+        if self.is_dir(old) {
+            try self.rename_dir(old, new)
+            return
+        }
+        if self.is_dir(new) {
+            fail FsError.IsDirectory
+        }
+        let i = try self.at(old)
+        self.names.insert(new.copy(), i)
+        _ = self.names.remove(old)
+        self.changes.push(Change { names: [(new, some(i)), (old, none)], dirs: [] })
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        let name = try self.clean(path)
+        _ = try self.at(name)
+        _ = self.names.remove(name)
+        self.changes.push(Change { names: [(name, none)], dirs: [] })
+    }
+
+    fn make_dir_all(mut self, path: String) ! FsError {
+        var end = path.len()
+        while end > 1 and path.byte_at(end - 1) == b'/' {
+            end -= 1
+        }
+        let all = try self.clean(path[..end].copy())
+        for n in 1..=all.len() {
+            if n < all.len() and all.byte_at(n) != b'/' {
+                continue
+            }
+            let dir = all[..n].copy()
+            if self.names.contains(dir) {
+                fail FsError.Exists
+            }
+            if not self.is_dir(dir) {
+                self.dirs.insert(dir.copy())
+                self.changes.push(Change { names: [], dirs: [(dir, true)] })
+            }
+        }
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        let at = if path.is_empty() { String() } else { try self.clean(path) }
+        if not self.is_dir(at) {
+            fail FsError.NotFound
+        }
+        var out = List<String>()
+        for (name, _) in self.names {
+            if parent(name) == at {
+                out.push(last_name(name))
+            }
+        }
+        for name in self.dirs {
+            if parent(name) == at {
+                out.push(last_name(name))
+            }
+        }
+        out.sort()
+        return out
+    }
+}
+
+/// Other files, of which one call in `one_in` fails with `Os(5)`, Linux's error for a disk that
+/// can't be read. A write that fails has written part of it, or nothing.
+pub struct FailingFiles<F: Files, C: Chances> {
+    pub files: F,
+    pub luck: C,
+    pub one_in: u64,
+    /// How many have failed.
+    pub failed: u64 = 0,
+}
+
+impl<F: Files, C: Chances> FailingFiles<F, C> {
+    fn may(mut self) ! FsError {
+        if happens(mut self.luck, self.one_in) {
+            self.failed += 1
+            fail FsError.Os(5)
+        }
+    }
+
+    // How much of `bytes` a write that fails now gets to, or `none` if it doesn't.
+    fn short(mut self, bytes: List<u8>) -> usize? {
+        if not happens(mut self.luck, self.one_in) {
+            return none
+        }
+        self.failed += 1
+        return some(usize.wrap(self.luck.of(u64(bytes.len()) + 1)))
+    }
+}
+
+impl<F: Files, C: Chances> Files for FailingFiles<F, C> {
+    fn read(mut self, path: String) -> List<u8> ! FsError {
+        try self.may()
+        return try self.files.read(path)
+    }
+
+    fn write(mut self, path: String, bytes: List<u8>) ! FsError {
+        if let n = self.short(bytes) {
+            try self.files.write(path, bytes[..n].copy())
+            fail FsError.Os(5)
+        }
+        try self.files.write(path, bytes)
+    }
+
+    fn append(mut self, path: String, bytes: List<u8>) ! FsError {
+        if let n = self.short(bytes) {
+            try self.files.append(path, bytes[..n].copy())
+            fail FsError.Os(5)
+        }
+        try self.files.append(path, bytes)
+    }
+
+    fn sync(mut self, path: String) ! FsError {
+        try self.may()
+        try self.files.sync(path)
+    }
+
+    fn rename(mut self, from: String, to: String) ! FsError {
+        try self.may()
+        try self.files.rename(from, to)
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        try self.may()
+        try self.files.remove(path)
+    }
+
+    fn make_dir_all(mut self, path: String) ! FsError {
+        try self.may()
+        try self.files.make_dir_all(path)
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        try self.may()
+        return try self.files.list(path)
+    }
+}
+
+// --- a network ----------------------------------------------------------------------------------
+
+/// Bytes on their way from one place to another.
+pub struct Packet {
+    pub from: u32,
+    pub to: u32,
+    pub bytes: List<u8>,
+}
+
+/// What a program sends packets by. Like UDP's, one can be lost, come twice, or come after one that
+/// was sent later.
+pub interface Packets {
+    fn send(mut self, from: u32, to: u32, bytes: List<u8>)
+
+    /// The next that has come for `at`, or `none` when there's none yet.
+    fn receive(mut self, at: u32) -> Packet?
+}
+
+/// What a network does to packets.
+pub struct Weather {
+    /// How long one takes, at least and at most, in nanoseconds.
+    pub least: u64 = 0,
+    pub most: u64 = 0,
+    /// One in how many is lost, and one in how many comes twice, or 0 for none.
+    pub lost_one_in: u64 = 0,
+    pub twice_one_in: u64 = 0,
+}
+
+struct Moving {
+    due: u64,
+    // The order they were sent in, which is the order they come in when they're due at once.
+    number: u64,
+    packet: Packet,
+}
+
+/// A network in memory, on a clock of its own that `advance_to` moves.
+pub struct SimNet<C: Chances> {
+    pub luck: C,
+    pub weather: Weather,
+    /// The time now, in nanoseconds.
+    pub now: u64 = 0,
+    /// How many packets were sent, and how many of those were lost.
+    pub sent: u64 = 0,
+    pub lost: u64 = 0,
+    moving: List<Moving> = [],
+    cuts: Set<(u32, u32)> = Set<(u32, u32)>(),
+}
+
+impl<C: Chances> SimNet<C> {
+    /// Loses all that `a` and `b` send each other from now on. What's on its way still comes.
+    pub fn cut(mut self, a: u32, b: u32) {
+        self.cuts.insert((a.min(b), a.max(b)))
+    }
+
+    /// Ends that.
+    pub fn mend(mut self, a: u32, b: u32) {
+        self.cuts.remove((a.min(b), a.max(b)))
+    }
+
+    /// When the next packet comes, or `none` with none on its way: the time to go on to when
+    /// nothing else happens.
+    pub fn next_due(self) -> u64? {
+        var first: u64? = none
+        for m in self.moving {
+            first = some(m.due.min(first ?? m.due))
+        }
+        return first
+    }
+
+    pub fn advance_to(mut self, now: u64) {
+        assert(now >= self.now, "time can't go back from {self.now} to {now}")
+        self.now = now
+    }
+}
+
+impl<C: Chances> Packets for SimNet<C> {
+    fn send(mut self, from: u32, to: u32, bytes: List<u8>) {
+        self.sent += 1
+        if self.cuts.contains((from.min(to), from.max(to))) or happens(mut self.luck, self.weather.lost_one_in) {
+            self.lost += 1
+            return
+        }
+        let times = if happens(mut self.luck, self.weather.twice_one_in) { 2 } else { 1 }
+        for _ in 0..times {
+            let more = self.weather.most.saturating_sub(self.weather.least)
+            let late = self.weather.least.saturating_add(self.luck.of(more.saturating_add(1)))
+            let due = self.now.saturating_add(late)
+            self.moving.push(Moving { due: due, number: self.sent, packet: Packet { from: from, to: to, bytes: bytes.copy() } })
+        }
+    }
+
+    fn receive(mut self, at: u32) -> Packet? {
+        var best: usize? = none
+        for i in 0..self.moving.len() {
+            if self.moving[i].packet.to != at or self.moving[i].due > self.now {
+                continue
+            }
+            if let b = best {
+                if (self.moving[i].due, self.moving[i].number) >= (self.moving[b].due, self.moving[b].number) {
+                    continue
+                }
+            }
+            best = some(i)
+        }
+        let i = best else return none
+        return some(self.moving.remove(i).packet)
+    }
+}

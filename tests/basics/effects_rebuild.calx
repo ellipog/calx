@@ -1,0 +1,100 @@
+// A function that's given `@deterministic` after the program was built is held to it by the next build,
+// which only looks at what changed. A library's own `@effects` or `@deterministic` goes before the
+// compiler's in the modules that import it, in such a build too.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn run(dir: String) {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(["run", "main.calx"])
+    match cmd.output() {
+        ok(o) => {
+            for line in "{o.error_text()}{o.text()}".lines() {
+                if not line.starts_with("  ") {
+                    println("{line}")
+                }
+            }
+        },
+        err(e) => println("calx couldn't run: {e}"),
+    }
+}
+
+const CLOCK: str = #"
+module clock
+import std.time.{Timestamp}
+pub fn stamp() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+"#
+
+const MAIN: str = #"
+import clock.{stamp}
+import shapes.{Square}
+fn tick(a: i64) -> i64 { return a + stamp() }
+fn main() { println("{tick(1) > 5} {Square { a: 2 }.area()}") }
+"#
+
+const SHAPES: str = #"
+module shapes
+import clock.{stamp}
+pub struct Square { pub a: i64 }
+impl Square {
+    pub fn area(self) -> i64 { return self.a * self.a + stamp() * 0 }
+}
+"#
+
+const LIB: str = #"
+module lib
+import std.meta.{FnDecl, Generated}
+/// Adds a function that says what was given.
+@attribute
+pub fn effects(decl: FnDecl, n: i32) -> Generated ! String {
+    var g = Generated.new()
+    g.add("fn {decl.name}_given() -> i32 \{ return {n} \}")
+    return g
+}
+"#
+
+const USES: str = #"
+import lib.{effects}
+import std.time.{Timestamp}
+@effects(3)
+fn tick() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+fn main() { println("{tick() > 5} {tick_given()}") }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/clock.calx", CLOCK)!
+    write_text("{dir}/shapes.calx", SHAPES)!
+    write_text("{dir}/main.calx", MAIN)!
+    run(dir)    // out: true 4
+    write_text("{dir}/main.calx", MAIN.replace("fn tick", "@deterministic\nfn tick"))!
+    run(dir)
+    // out: main.calx:4:4: error: `tick` is `@deterministic`, but it can read the clock or wait
+    // out: main.calx:4:37: note: `tick` uses `stamp` here
+    // out: clock.calx:3:41: note: `stamp` uses `std.time.Timestamp.now` here
+    // out: 1 error
+    write_text("{dir}/main.calx", MAIN)!
+    run(dir)    // out: true 4
+    // On a method, in a module of its own.
+    write_text("{dir}/shapes.calx", SHAPES.replace("    pub fn area", "    @effects(\"files\")\n    pub fn area"))!
+    run(dir)
+    // out: shapes.calx:6:12: error: `Square.area` is `@effects("files")`, but it can read the clock or wait
+    // out: shapes.calx:6:57: note: `Square.area` uses `stamp` here
+    // out: clock.calx:3:41: note: `stamp` uses `std.time.Timestamp.now` here
+    // out: 1 error
+
+    write_text("{dir}/lib.calx", LIB)!
+    write_text("{dir}/main.calx", USES)!
+    run(dir)    // out: true 3
+    write_text("{dir}/main.calx", USES.replace("> 5", "> 6"))!
+    run(dir)    // out: true 3
+    write_text("{dir}/main.calx", USES.replace("(3)", "(4)"))!
+    run(dir)    // out: true 4
+    write_text("{dir}/main.calx", USES.replace("import lib.\{effects\}", ""))!
+    run(dir)
+    // out: main.calx:3:10: error: `@effects` takes the names of what the function may depend on: `"clock"`, `"random"`, `"files"`, `"network"`, `"environment"`, `"processes"`, `"globals"`, `"threads"`, `"terminal"`, `"native"`, `"addresses"`, or `"given"`
+    // out: main.calx:5:36: error: unknown function `tick_given`
+    // out: 2 errors
+    remove_dir_all(dir)!
+}
