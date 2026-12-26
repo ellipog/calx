@@ -98,24 +98,24 @@ pub fn splits(xs: mut List<i32>) {
 // Every way of trying again until another thread has let go.
 @no_blocking
 pub unsafe fn exchanges(p: *u32) {
-    while unsafe { p.atomic_exchange_acq_rel(1) } == 1 {    // error: this loop tries again until it works, with no bound on how often, and `exchanges` is `@no_blocking`
+    while not unsafe { p.atomic_cas_acq_rel(0, 1) } {    // error: this loop tries again until it works, with no bound on how often, and `exchanges` is `@no_blocking`
     }
 }
 
 @no_blocking
 pub unsafe fn sees(p: *u32) {
-    while unsafe { p.atomic_cas_seen_acq_rel(0, 1) } != 0 {    // error: this loop tries again until it works, with no bound on how often, and `sees` is `@no_blocking`
+    while unsafe { p.atomic_load_relaxed() } != 0 {    // error: this loop tries again until it works, with no bound on how often, and `sees` is `@no_blocking`
     }
 }
 
 @no_blocking
 pub unsafe fn looks_at(p: *u32) {
-    while unsafe { p.atomic_load_seq_cst() } == 1 {    // error: this loop tries again until it works, with no bound on how often, and `looks_at` is `@no_blocking`
+    while unsafe { p.atomic_load_acquire() } == 1 {    // error: this loop tries again until it works, with no bound on how often, and `looks_at` is `@no_blocking`
     }
 }
 
 unsafe fn takes_it(p: *u32) -> bool {
-    return unsafe { p.atomic_exchange_acq_rel(1) } == 0
+    return unsafe { p.atomic_cas_acq_rel(0, 1) }
 }
 
 unsafe fn asks(p: *u32) -> bool {
