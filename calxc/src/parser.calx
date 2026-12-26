@@ -239,7 +239,8 @@ fn hex_val(c: u8) -> i64 {
 
 fn parse_byte_or_char(raw: String) -> i64 {
     var i: usize = 0
-    if raw.len() >= 1 and raw.byte_at(0) == b'b' {
+    let is_byte = raw.len() >= 1 and raw.byte_at(0) == b'b'
+    if is_byte {
         i = 1
     }
     if i < raw.len() and raw.byte_at(i) == b'\'' {
@@ -253,9 +254,32 @@ fn parse_byte_or_char(raw: String) -> i64 {
         if esc == b'x' and i + 3 < raw.len() {
             return hex_val(raw.byte_at(i + 2)) * 16 + hex_val(raw.byte_at(i + 3))
         }
+        if esc == b'u' and i + 2 < raw.len() and raw.byte_at(i + 2) == b'{' {
+            var k = i + 3
+            var cp: i64 = 0
+            while k < raw.len() and raw.byte_at(k) != b'}' {
+                cp = (cp << 4) | hex_val(raw.byte_at(k))
+                k += 1
+            }
+            return cp
+        }
         return i64(decode_escape(esc))
     }
-    return i64(raw.byte_at(i))
+    let b0 = i64(raw.byte_at(i))
+    if is_byte or b0 < 0x80 {
+        return b0
+    }
+    // Decode UTF-8 scalar value for rune literal ('€', '😀', etc.)
+    if (b0 & 0xE0) == 0xC0 and i + 1 < raw.len() {
+        return ((b0 & 0x1F) << 6) | (i64(raw.byte_at(i + 1)) & 0x3F)
+    }
+    if (b0 & 0xF0) == 0xE0 and i + 2 < raw.len() {
+        return ((b0 & 0x0F) << 12) | ((i64(raw.byte_at(i + 1)) & 0x3F) << 6) | (i64(raw.byte_at(i + 2)) & 0x3F)
+    }
+    if (b0 & 0xF8) == 0xF0 and i + 3 < raw.len() {
+        return ((b0 & 0x07) << 18) | ((i64(raw.byte_at(i + 1)) & 0x3F) << 12) | ((i64(raw.byte_at(i + 2)) & 0x3F) << 6) | (i64(raw.byte_at(i + 3)) & 0x3F)
+    }
+    return b0
 }
 
 fn eat_type_gt(p: mut Parser) -> bool {
@@ -323,8 +347,16 @@ fn parse_type_name(p: mut Parser) -> String {
     } else if eat(mut p, TokKind.LBracket) {
         let inner = parse_type_name(mut p)
         if eat(mut p, TokKind.Semi) {
-            let sz_t = bump(mut p)
-            name = "[{inner}; {tok_text(p.src, sz_t)}]"
+            var sz_txt = String()
+            var bdepth: i32 = 0
+            while not at(p, TokKind.Eof) {
+                if bdepth == 0 and at(p, TokKind.RBracket) { break }
+                if at(p, TokKind.LBracket) or at(p, TokKind.LParen) or at(p, TokKind.LBrace) { bdepth += 1 }
+                else if at(p, TokKind.RBracket) or at(p, TokKind.RParen) or at(p, TokKind.RBrace) { if bdepth > 0 { bdepth -= 1 } }
+                let st = bump(mut p)
+                sz_txt.push_str(tok_text(p.src, st))
+            }
+            name = "[{inner}; {sz_txt}]"
         } else {
             name = "[{inner}]"
         }
@@ -607,11 +639,24 @@ fn parse_string_expr(p: mut Parser, t: Token) -> i32 {
             if i < end_i and raw.byte_at(i) == b'}' {
                 i += 1
             }
-            // Sub-parse interpolation expression
-            let sub_toks = lex(sub_src.copy())
-            var sp = Parser { src: sub_src, toks: sub_toks, pos: 0, gt_pending: 0, pool: p.pool.copy() }
-            let sub_id = parse_expr(mut sp, true)
-            p.pool = sp.pool
+            // Zero-copy sub-parse of interpolation expression directly against p.src + p.pool!
+            let base_off = t.start + i64.wrap(expr_start)
+            let sub_toks = lex(sub_src)
+            let saved_tok_len = p.toks.len()
+            let saved_pos = p.pos
+            let saved_gt = p.gt_pending
+            for sti in 0usize..sub_toks.len() {
+                var st = sub_toks[sti]
+                st.start += base_off
+                st.line = t.line
+                p.toks.push(st)
+            }
+            p.pos = saved_tok_len
+            p.gt_pending = 0
+            let sub_id = parse_expr(mut p, true)
+            while p.toks.len() > saved_tok_len { _ = p.toks.pop() }
+            p.pos = saved_pos
+            p.gt_pending = saved_gt
             parts.push(sub_id)
             continue
         }
@@ -682,10 +727,23 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
                 }
                 let sub_src = raw[expr_start..i].copy()
                 if i < end_i and raw.byte_at(i) == b'}' { i += 1 }
-                let sub_toks = lex(sub_src.copy())
-                var sp = Parser { src: sub_src, toks: sub_toks, pos: 0, gt_pending: 0, pool: p.pool.copy() }
-                let sub_id = parse_expr(mut sp, true)
-                p.pool = sp.pool
+                let base_off = t.start + i64.wrap(expr_start)
+                let sub_toks = lex(sub_src)
+                let saved_tok_len = p.toks.len()
+                let saved_pos = p.pos
+                let saved_gt = p.gt_pending
+                for sti in 0usize..sub_toks.len() {
+                    var st = sub_toks[sti]
+                    st.start += base_off
+                    st.line = t.line
+                    p.toks.push(st)
+                }
+                p.pos = saved_tok_len
+                p.gt_pending = 0
+                let sub_id = parse_expr(mut p, true)
+                while p.toks.len() > saved_tok_len { _ = p.toks.pop() }
+                p.pos = saved_pos
+                p.gt_pending = saved_gt
                 parts.push(sub_id)
                 continue
             }
@@ -1076,6 +1134,7 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
                 }
                 let ta_tn = parse_type_name(mut p)
                 if first_ta { first_ta_str = ta_tn }
+                else { first_ta_str.push_str(", "); first_ta_str.push_str(ta_tn) }
                 first_ta = false
                 if p.pool.diags.len() > saved_diags { targs_ok = false; break }
                 if p.pos == pb { targs_ok = false; break }
@@ -1334,7 +1393,8 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
             }
             continue
         }
-        if eat(mut p, TokKind.LBracket) {
+        if at(p, TokKind.LBracket) and p.pos > 0 and p.toks[p.pos - 1].line == t.line {
+            skip(mut p)
             if eat(mut p, TokKind.DotDot) {
                 var end_e: i32 = -1
                 if not at(p, TokKind.RBracket) {
@@ -1692,10 +1752,16 @@ fn parse_tuple_pat_paths(p: mut Parser, prefix: String, out: mut List<String>) {
         expect_tok(mut p, TokKind.RParen, String("`)`"))
         return
     }
-    let nt = expect(mut p, TokKind.Ident, String("tuple variable"))
-    let nm = tok_text(p.src, nt)
-    if nm != "_" {
-        out.push("{prefix}{nm}")
+    let mp = parse_match_pat(mut p)
+    if match mp.kind { IdentPat => mp.bind_names.len() == 0, _ => false } {
+        if mp.text != "_" and not mp.text.is_empty() {
+            out.push("{prefix}{mp.text}")
+        }
+        return
+    }
+    let sb = pat_simple_bind(mp)
+    if not sb.is_empty() and sb != "_" {
+        out.push("{prefix}{sb}")
     }
 }
 
@@ -1887,8 +1953,9 @@ fn parse_stmt(p: mut Parser) -> i32 {
                         let ft = expect(mut p, TokKind.Ident, String("field name"))
                         let fnm = tok_text(p.src, ft)
                         if eat(mut p, TokKind.Colon) {
-                            let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                            s.names.push("{fnm}:{tok_text(p.src, bt)}")
+                            let sub = parse_match_pat(mut p)
+                            let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                            if not bnm.is_empty() and bnm != "_" { s.names.push("{fnm}:{bnm}") }
                         } else {
                             s.names.push("{fnm}:{fnm}")
                         }
@@ -1944,22 +2011,58 @@ fn parse_stmt(p: mut Parser) -> i32 {
                 if eat(mut p, TokKind.LParen) {
                     if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
                         s.pat_kind = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
-                        let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                        s.name = tok_text(p.src, bt)
+                        if at(p, TokKind.LParen) {
+                            var paths: List<String> = []
+                            parse_tuple_pat_paths(mut p, String(), mut paths)
+                            s.names = paths
+                        } else {
+                            let sub = parse_match_pat(mut p)
+                            if ptxt == "ok" and match sub.kind { SomePat => true, _ => false } {
+                                s.pat_kind = 3
+                                s.name = sub.bind_name.copy()
+                            } else if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } {
+                                s.name = sub.text.copy()
+                            } else if sub.bind_names.len() > 0 {
+                                s.name = sub.bind_names[0].copy()
+                                for bi in 1usize..sub.bind_names.len() { s.names.push(sub.bind_names[bi].copy()) }
+                            } else {
+                                s.name = pat_simple_bind(sub)
+                            }
+                        }
                     } else {
                         s.pat_kind = 4
                         s.type_name = ptxt
                         var first_b = true
                         while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
                             let pb = p.pos
-                            let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                            if first_b { s.name = tok_text(p.src, bt); first_b = false }
-                            else { s.names.push(tok_text(p.src, bt)) }
+                            let sub = parse_match_pat(mut p)
+                            let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                            if first_b { s.name = bnm; first_b = false }
+                            else { s.names.push(bnm) }
                             if not eat(mut p, TokKind.Comma) { break }
                             if p.pos == pb { skip(mut p) }
                         }
                     }
                     expect_tok(mut p, TokKind.RParen, String("`)`"))
+                } else if eat(mut p, TokKind.LBrace) {
+                    s.pat_kind = 5
+                    s.type_name = ptxt
+                    while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                        let pb = p.pos
+                        if eat(mut p, TokKind.DotDot) { break }
+                        let ft = expect(mut p, TokKind.Ident, String("field name"))
+                        let fnm = tok_text(p.src, ft)
+                        if eat(mut p, TokKind.Colon) {
+                            let sub = parse_match_pat(mut p)
+                            let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                            if not bnm.is_empty() and bnm != "_" { s.names.push("{fnm}:{bnm}") }
+                        } else {
+                            s.names.push("{fnm}:{fnm}")
+                        }
+                        if not eat(mut p, TokKind.Comma) { break }
+                        if p.pos == pb { skip(mut p) }
+                    }
+                    expect_tok(mut p, TokKind.RBrace, String("`\}`"))
                 } else {
                     s.pat_kind = 0
                     s.name = ptxt

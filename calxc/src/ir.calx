@@ -196,20 +196,20 @@ pub struct IrFn {
 pub struct IrModule {
     pub fns: List<IrFn>
     pub strings: List<String>
+    pub string_map: Map<String, i32>
     pub main_fn: i32
 }
 
 pub fn new_module() -> IrModule {
-    return IrModule { fns: [], strings: [], main_fn: -1 }
+    return IrModule { fns: [], strings: [], string_map: Map<String, i32>(), main_fn: -1 }
 }
 
 pub fn intern_str(m: mut IrModule, s: own String) -> i32 {
-    for i in 0usize..m.strings.len() {
-        if m.strings[i] == s {
-            return i32.wrap(i)
-        }
+    if let existing = m.string_map.get(s) {
+        return existing
     }
     let id = i32.wrap(m.strings.len())
+    m.string_map.insert(s.copy(), id)
     m.strings.push(s)
     return id
 }
