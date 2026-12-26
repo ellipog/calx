@@ -1,0 +1,232 @@
+// Taking alike states for one, in systems that go round: the answer is the one without it, for what's
+// wrong and for what's owed, and fewer states are looked at. First clients that ask again when they
+// get nothing, and then pairs of pieces on graphs made at random.
+// mode: once
+import std.env.{variable}
+import std.model.{Limits, Machine, Outcome, Report, explore}
+
+// How a client is: it has nothing to ask, or its request is on the way, or was lost.
+enum Client {
+    Idle,
+    Asked,
+    Lost,
+}
+
+struct Clients {
+    all: List<Client>,
+    // Whether clients that only differ in number are taken for one.
+    alike: bool,
+    // Whether a request that's sent again and again is answered in the end.
+    just: bool,
+    // The most requests there may be on the way.
+    room: usize,
+}
+
+fn clients(n: usize, alike: bool, just: bool, room: usize = 9) -> Clients {
+    return Clients { all: [Client.Idle; n], alike: alike, just: just, room: room }
+}
+
+struct Move {
+    client: usize,
+    to: Client,
+}
+
+impl Machine for Clients {
+    type Step = Move
+
+    fn steps(self) -> List<Move> {
+        var out = List<Move>()
+        for (i, c) in self.all.enumerate() {
+            match c {
+                Idle => out.push(Move { client: i, to: Client.Asked }),
+                Asked => {
+                    out.push(Move { client: i, to: Client.Idle })
+                    out.push(Move { client: i, to: Client.Lost })
+                },
+                Lost => out.push(Move { client: i, to: Client.Asked }),
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: Move) {
+        self.all[step.client] = step.to
+    }
+
+    fn holds(self) {
+        let n = self.all.count(|c| c == Client.Asked)
+        assert(n <= self.room, "{n} on the way")
+    }
+
+    fn owes(self) -> bool {
+        return self.all.any(|c| c != Client.Idle)
+    }
+
+    fn fair(self, step: Move) -> bool {
+        return self.just and step.to == Client.Idle
+    }
+
+    fn canonical(self) -> Clients {
+        var c = self.copy()
+        if self.alike {
+            c.all.sort_by_key(|x| match x {
+                Idle => 0,
+                Asked => 1,
+                Lost => 2,
+            })
+        }
+        return c
+    }
+}
+
+fn mixed(a: u64, b: u64) -> u64 {
+    var x = a ^ b.wrapping_mul(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return x ^ (x >> 31)
+}
+
+// Two pieces that go about the same graph, each step of one to a place next to its own.
+struct Pieces {
+    seed: u64,
+    a: u64,
+    b: u64,
+    alike: bool,
+}
+
+// What there is to know of a place: where to go from it, which of those is fair, and what it says.
+struct Spot {
+    next: List<u64>,
+    fair: u64,
+    bad: bool,
+    owes: bool,
+}
+
+fn spot(seed: u64, at: u64) -> Spot {
+    let h = mixed(seed, 100 + at)
+    var s = Spot { next: [], fair: (h >> 40) % 6, bad: (h >> 8) % 40 == 0, owes: (h >> 16) % 3 != 0 }
+    for k in 0..h % 3 {
+        s.next.push(mixed(h, k) % 4)
+    }
+    return s
+}
+
+impl Machine for Pieces {
+    type Step = (bool, usize)
+
+    fn steps(self) -> List<(bool, usize)> {
+        var out = List<(bool, usize)>()
+        for k in 0..spot(self.seed, self.a).next.len() {
+            out.push((true, k))
+        }
+        for k in 0..spot(self.seed, self.b).next.len() {
+            out.push((false, k))
+        }
+        return out
+    }
+
+    fn take(mut self, step: (bool, usize)) {
+        if step.0 {
+            self.a = spot(self.seed, self.a).next[step.1]
+        } else {
+            self.b = spot(self.seed, self.b).next[step.1]
+        }
+    }
+
+    // One may be at a bad place, but not both.
+    fn holds(self) {
+        assert(not (spot(self.seed, self.a).bad and spot(self.seed, self.b).bad), "bad")
+    }
+
+    fn finished(self) -> bool {
+        return mixed(self.seed, 7 + (self.a ^ self.b)) % 2 == 0
+    }
+
+    fn owes(self) -> bool {
+        return spot(self.seed, self.a).owes and spot(self.seed, self.b).owes
+    }
+
+    fn fair(self, step: (bool, usize)) -> bool {
+        return spot(self.seed, if step.0 { self.a } else { self.b }).fair == u64(step.1)
+    }
+
+    fn canonical(self) -> Pieces {
+        return if self.alike and self.b < self.a { Pieces { seed: self.seed, a: self.b, b: self.a, alike: true } } else { self }
+    }
+}
+
+// What an answer comes to, without the places it names.
+fn kind(r: Report) -> str {
+    return match r.outcome {
+        Verified => "verified",
+        Bounded(_) => if r.unsettled { "bounded, unsettled" } else { "bounded" },
+        Failed { .. } => "failed",
+        Owed(why) => if why.contains("round") { "round" } else if why.contains("can take") { "late" } else if why.contains("stops") { "stops" } else { "never" },
+        _ => panic("{r}"),
+    }
+}
+
+fn wrong(r: Report) -> bool {
+    return match r.outcome {
+        Verified => false,
+        Bounded(_) => false,
+        _ => true,
+    }
+}
+
+fn main() {
+    for (just, limits) in [(false, Limits {}), (false, Limits { comes: true }), (true, Limits { comes: true }), (true, Limits { within: some(5) }), (true, Limits { depth: some(3) })] {
+        let all = explore(clients(3, false, just), limits)
+        let few = explore(clients(3, true, just), limits)
+        println("{kind(all)}, {all.states} states, {all.steps} steps; {kind(few)}, {few.states} states, {few.steps} steps")
+        assert(few.states < all.states and few.alike > 0)
+    }
+    for alike in [false, true] {
+        let r = explore(clients(4, alike, false, room: 2))
+        println("{kind(r)}, {r.states} states, {r.path.len()} steps")
+    }
+
+    let seeds = u64.parse(variable("CALX_MODEL_PIECES") ?? "600")!
+    var seen = Map<str, usize>()
+    var states: (usize, usize) = (0, 0)
+    var sooner: usize = 0
+    for seed in 0..seeds {
+        for limits in [Limits { comes: true }, Limits { within: some(3) }, Limits { depth: some(2), comes: true }, Limits {}] {
+            let all = explore(Pieces { seed: seed, a: 0, b: 1, alike: false }, limits)
+            let few = explore(Pieces { seed: seed, a: 0, b: 1, alike: true }, limits)
+            var same = kind(all) == kind(few)
+            if limits.depth != none and not same {
+                // Once alike ones are one, all there is can be within the bound, or a way round, so the
+                // answer can already be the one there is without a bound, or another thing that's wrong there.
+                let end = explore(Pieces { seed: seed, a: 0, b: 1, alike: false }, Limits { comes: true })
+                same = kind(few) == kind(end) or (wrong(few) and wrong(end)) or (all.unsettled and kind(few) == "bounded")
+                sooner += 1
+            }
+            assert(same, "seed {seed}, {limits}: {all}, and with those alike as one {few}")
+            if let Failed { .. } = all.outcome {
+                assert(all.path.len() == few.path.len(), "seed {seed}: {all} {few}")
+            }
+            if all.outcome == Outcome.Verified {
+                states.0 += all.states
+                states.1 += few.states
+            }
+            let what = if kind(all) == "verified" and not all.fair.is_empty() { "verified, if fair" } else { kind(all) }
+            seen.insert(what, (seen.get(what) ?? 0) + 1)
+        }
+    }
+    var kinds = List<String>()
+    for (k, n) in seen {
+        kinds.push("{k} {n}")
+    }
+    kinds.sort()
+    println("{kinds}, {sooner} of them known sooner with those alike as one")
+    assert(states.1 < states.0, "{states}")
+    // out: verified, 27 states, 108 steps; verified, 10 states, 40 steps
+    // out: round, 27 states, 108 steps; round, 10 states, 40 steps
+    // out: round, 27 states, 108 steps; round, 10 states, 40 steps
+    // out: round, 27 states, 108 steps; round, 10 states, 40 steps
+    // out: bounded, unsettled, 17 states, 39 steps; bounded, unsettled, 6 states, 15 steps
+    // out: failed, 19 states, 3 steps
+    // out: failed, 4 states, 3 steps
+    // out: [bounded 37, bounded, unsettled 56, failed 658, never 499, round 129, stops 376, verified 639, verified, if fair 6], 14 of them known sooner with those alike as one
+}

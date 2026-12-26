@@ -1,0 +1,94 @@
+// A failure's steps are the fewest there are, whatever order the states of a level are looked at in. Two
+// states are one step from the start. One has a step to a state that breaks a rule, two steps from it. The
+// other is wrong itself, in each way a state can be found to be only when it's its turn: nothing can happen
+// in it, it can't say what can, or it stops with something owed.
+import std.model.{Limits, Machine, Report, explore, explore_from}
+
+enum Wrong {
+    Stuck
+    Panics
+    Stops
+}
+
+struct Way {
+    wrong: Wrong
+    // Whether the state that's wrong itself is the first of the two to be looked at.
+    first: bool
+    at: i32
+}
+
+const START: i32 = 0
+const LEADS: i32 = 1
+const NEAR: i32 = 2
+const BROKEN: i32 = 3
+
+impl Machine for Way {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return match self.at {
+            START => if self.first { [NEAR, LEADS] } else { [LEADS, NEAR] },
+            LEADS => [BROKEN],
+            NEAR => {
+                assert(self.wrong != Wrong.Panics, "it can't say")
+                []
+            },
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: i32) {
+        self.at = step
+    }
+
+    fn holds(self) {
+        assert(self.at != BROKEN, "broken")
+    }
+
+    fn finished(self) -> bool {
+        return self.wrong == Wrong.Stops
+    }
+
+    fn owes(self) -> bool {
+        return self.wrong == Wrong.Stops and self.at == NEAR
+    }
+}
+
+// How many steps it took, and what was wrong.
+fn told(r: Report) -> (String, usize, bool) {
+    let what = match r.outcome {
+        Failed { why, .. } => why.copy(),
+        Owed(why) => why.copy(),
+        _ => "{r.outcome}",
+    }
+    return (what, r.path.len(), r.fewest)
+}
+
+fn main() {
+    let keeps: [usize?; 2] = [none, some(10)]
+    for wrong in [Wrong.Stuck, Wrong.Panics, Wrong.Stops] {
+        for first in [true, false] {
+            for keep in keeps {
+                println("{first} {keep}: {told(explore(Way { wrong: wrong, first: first, at: START }, Limits { keep: keep }))}")
+            }
+        }
+        // From both at once, it's no step away.
+        let both: List<Way> = [Way { wrong: wrong, first: false, at: LEADS }, Way { wrong: wrong, first: false, at: NEAR }]
+        println("both: {told(explore_from(both))}")
+    }
+    // out: true none: (nothing more can happen, and `finished` doesn't say it may stop, 1, true)
+    // out: true some(10): (nothing more can happen, and `finished` doesn't say it may stop, 1, true)
+    // out: false none: (nothing more can happen, and `finished` doesn't say it may stop, 1, true)
+    // out: false some(10): (nothing more can happen, and `finished` doesn't say it may stop, 1, true)
+    // out: both: (nothing more can happen, and `finished` doesn't say it may stop, 0, true)
+    // out: true none: (assertion failed: it can't say, 1, true)
+    // out: true some(10): (assertion failed: it can't say, 1, true)
+    // out: false none: (assertion failed: it can't say, 1, true)
+    // out: false some(10): (assertion failed: it can't say, 1, true)
+    // out: both: (assertion failed: it can't say, 0, true)
+    // out: true none: (it stops with something still owed, 1, true)
+    // out: true some(10): (it stops with something still owed, 1, true)
+    // out: false none: (it stops with something still owed, 1, true)
+    // out: false some(10): (it stops with something still owed, 1, true)
+    // out: both: (it stops with something still owed, 0, true)
+}

@@ -1,0 +1,447 @@
+// A recorder that keeps the last packets in memory, in every state it can reach when it's small: a
+// capture thread writes frames to two or three surfaces, an encoder reads each later and reports it
+// later still, saves copy packets while new ones come, and the device is lost and made again. No surface
+// is written while the encoder may read it, no packet a save still wants goes, memory stays within its
+// places, and every frame and every save that was accepted is told once how it ended. Each mistake this
+// is there to stop is also made on purpose, and has to be found.
+import std.model.{Limits, Machine, Report, explore}
+
+// A mistake to make.
+enum Fault {
+    Right,
+    // A surface is free again once it's handed over, not once it was read.
+    ReusesEarly,
+    // The same, where nothing watches who has a surface, so it shows only in what's encoded.
+    ReusesUnseen,
+    // A reset forgets what the encoder has reported and nobody has looked at yet.
+    LosesReports,
+    // A report from before a reset is taken for one of now.
+    TakesLate,
+    // Room for a packet is made by dropping the oldest, whoever still wants it.
+    DropsPinned,
+    // A save that's called off keeps what it wanted.
+    KeepsPins,
+    // A frame that there's no place for goes without a word.
+    SaysNothing,
+    // A save that's called off isn't told so.
+    ForgetsSave,
+}
+
+enum Told {
+    NotYet,
+    Kept,
+    // There was no place for its packet, since saves still wanted all of them.
+    NoPlace,
+    // The device was lost before it was encoded.
+    Lost,
+}
+
+enum Saving {
+    Running,
+    Saved,
+    CalledOff,
+}
+
+enum Owner {
+    Free,
+    Capture,
+    Encoder,
+}
+
+struct Surface {
+    owner: Owner,
+    // The frame that's in it, or 0 once it doesn't matter.
+    holds: u8,
+}
+
+// A frame given to the encoder, and then its report.
+struct Job {
+    frame: u8,
+    surface: usize,
+    // Which device it was given to.
+    device: u8,
+}
+
+struct Packet {
+    frame: u8,
+    // How many saves still want it.
+    pins: u8,
+}
+
+struct Save {
+    wants: List<u8>,
+    copied: usize,
+    state: Saving,
+}
+
+enum Step {
+    // The capture thread starts to write a frame, or has nowhere to write it, so it isn't accepted.
+    Write,
+    Skip,
+    Give,
+    // The encoder reads its oldest frame, and reports it.
+    Encode,
+    // The oldest report is looked at.
+    Collect,
+    Reset,
+    // The driver reports a frame it was given before a reset.
+    LateReport,
+    StartSave,
+    Copy(usize),
+    CallOff(usize),
+}
+
+struct Recorder {
+    surfaces: List<Surface>,
+    // The surface being written.
+    writing: usize?,
+    // What the encoder has, oldest first, what it has reported, and what it had when the device went.
+    jobs: List<Job>,
+    reports: List<Job>,
+    gone: List<Job>,
+    // The packets, oldest first, in at most `places`.
+    window: List<Packet>,
+    places: usize,
+    saves: List<Save>,
+    // How each frame ended, by its number less one. One that wasn't accepted has no entry.
+    told: List<Told>,
+    // How many frames are still to come, saves to be asked for, and devices to be lost.
+    frames: u8,
+    asks: u8,
+    resets: u8,
+    device: u8,
+    fault: Fault,
+}
+
+fn recorder(surfaces: usize, places: usize, frames: u8, saves: u8, resets: u8, fault: Fault) -> Recorder {
+    return Recorder {
+        surfaces: [Surface { owner: Owner.Free, holds: 0 }; surfaces], writing: none, jobs: [], reports: [], gone: [], window: [], places: places,
+        saves: [], told: [], frames: frames, asks: saves, resets: resets, device: 0, fault: fault,
+    }
+}
+
+impl Recorder {
+    fn tell(mut self, frame: u8, how: Told) {
+        let i = usize(frame) - 1
+        assert(self.told[i] == Told.NotYet, "frame {frame} is told {how} after {self.told[i]}")
+        self.told[i] = how
+    }
+
+    fn early(self) -> bool {
+        return self.fault == Fault.ReusesEarly or self.fault == Fault.ReusesUnseen
+    }
+
+    fn free(mut self, i: usize) {
+        self.surfaces[i] = Surface { owner: Owner.Free, holds: 0 }
+    }
+
+    // Keeps a packet, in the place of the oldest if they're all taken.
+    fn keep(mut self, frame: u8) {
+        if self.window.len() == self.places {
+            if self.window[0].pins > 0 and self.fault != Fault.DropsPinned {
+                if self.fault != Fault.SaysNothing {
+                    self.tell(frame, Told.NoPlace)
+                }
+                return
+            }
+            _ = self.window.remove(0)
+        }
+        self.window.push(Packet { frame: frame, pins: 0 })
+        self.tell(frame, Told.Kept)
+    }
+
+    fn collect(mut self, r: Job) {
+        // A frame of a device that's gone was told so then, and its surface went with the device.
+        if r.device != self.device and self.fault != Fault.TakesLate {
+            return
+        }
+        self.free(r.surface)
+        self.keep(r.frame)
+    }
+
+    fn unpin(mut self, frame: u8) {
+        for p in mut self.window {
+            if p.frame == frame {
+                p.pins -= 1
+            }
+        }
+    }
+
+    fn running(self) -> usize {
+        return self.saves.filter(|s| s.state == Saving.Running).len()
+    }
+}
+
+impl Machine for Recorder {
+    type Step = Step
+
+    fn steps(self) -> List<Step> {
+        var out = List<Step>()
+        if self.writing != none {
+            out.push(Step.Give)
+        } else if self.frames > 0 {
+            out.push(if self.surfaces.any(|s| s.owner == Owner.Free) { Step.Write } else { Step.Skip })
+        }
+        if not self.jobs.is_empty() {
+            out.push(Step.Encode)
+        }
+        if not self.reports.is_empty() {
+            out.push(Step.Collect)
+        }
+        if self.resets > 0 {
+            out.push(Step.Reset)
+        }
+        if not self.gone.is_empty() {
+            out.push(Step.LateReport)
+        }
+        if self.asks > 0 and not self.window.is_empty() {
+            out.push(Step.StartSave)
+        }
+        for (i, s) in self.saves.enumerate() {
+            if s.copied < s.wants.len() {
+                out.push(Step.Copy(i))
+                out.push(Step.CallOff(i))
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: Step) {
+        match step {
+            Write => {
+                let i = self.surfaces.position(|s| s.owner == Owner.Free)!
+                self.frames -= 1
+                self.surfaces[i].owner = Owner.Capture
+                // It's another frame's from the first pixel on.
+                self.surfaces[i].holds = 0
+                self.writing = some(i)
+            },
+            Skip => self.frames -= 1,
+            Give => {
+                let i = self.writing!
+                self.told.push(Told.NotYet)
+                let frame = u8.wrap(self.told.len())
+                self.writing = none
+                self.surfaces[i] = Surface { owner: if self.early() { Owner.Free } else { Owner.Encoder }, holds: frame }
+                self.jobs.push(Job { frame: frame, surface: i, device: self.device })
+            },
+            Encode => {
+                let job = self.jobs.remove(0)
+                assert(self.surfaces[job.surface].holds == job.frame, "the encoder reads another frame than {job.frame}")
+                self.reports.push(job)
+            },
+            Collect => {
+                let r = self.reports.remove(0)
+                self.collect(r)
+            },
+            Reset => {
+                self.resets -= 1
+                // What was encoded in time is kept.
+                if self.fault != Fault.LosesReports {
+                    while not self.reports.is_empty() {
+                        let r = self.reports.remove(0)
+                        self.collect(r)
+                    }
+                }
+                self.reports.clear()
+                while not self.jobs.is_empty() {
+                    let job = self.jobs.remove(0)
+                    self.tell(job.frame, Told.Lost)
+                    self.free(job.surface)
+                    self.gone.push(job)
+                }
+                if let i = self.writing {
+                    self.free(i)
+                    self.writing = none
+                }
+                self.device += 1
+            },
+            LateReport => {
+                let job = self.gone.remove(0)
+                self.reports.push(job)
+            },
+            StartSave => {
+                self.asks -= 1
+                var wants = List<u8>()
+                for p in mut self.window {
+                    p.pins += 1
+                    wants.push(p.frame)
+                }
+                self.saves.push(Save { wants: wants, copied: 0, state: Saving.Running })
+            },
+            Copy(i) => {
+                let frame = self.saves[i].wants[self.saves[i].copied]
+                assert(self.window.any(|p| p.frame == frame), "a save wants frame {frame}, which is gone")
+                self.unpin(frame)
+                self.saves[i].copied += 1
+                if self.saves[i].copied == self.saves[i].wants.len() {
+                    self.saves[i].state = Saving.Saved
+                }
+            },
+            CallOff(i) => {
+                if self.fault != Fault.KeepsPins {
+                    for frame in self.saves[i].wants[self.saves[i].copied..].copy() {
+                        self.unpin(frame)
+                    }
+                }
+                // What it would have copied doesn't matter any more.
+                self.saves[i].copied = self.saves[i].wants.len()
+                if self.fault != Fault.ForgetsSave {
+                    self.saves[i].state = Saving.CalledOff
+                }
+            },
+        }
+    }
+
+    fn holds(self) {
+        for (i, s) in self.surfaces.enumerate() {
+            if self.fault == Fault.ReusesUnseen {
+                break
+            }
+            let used = self.jobs.filter(|j| j.surface == i).len() + self.reports.filter(|j| j.surface == i and j.device == self.device).len()
+            let at_encoder = if s.owner == Owner.Encoder { 1usize } else { 0 }
+            assert(used == at_encoder, "surface {i} is the {s.owner}'s, and the encoder has {used} frames in it")
+            assert((self.writing == some(i)) == (s.owner == Owner.Capture), "surface {i} is the {s.owner}'s, and {self.writing} is being written")
+        }
+        assert(self.window.len() <= self.places, "{self.window.len()} packets are in {self.places} places")
+        for i in 1..self.window.len().max(1) {
+            assert(self.window[i - 1].frame < self.window[i].frame, "packets are out of order")
+        }
+        for p in self.window {
+            assert(self.told[usize(p.frame) - 1] == Told.Kept)
+            let wanted = self.saves.filter(|s| s.state == Saving.Running and s.wants[s.copied..].contains(p.frame)).len()
+            assert(usize(p.pins) == wanted, "{wanted} saves want frame {p.frame}, and it's pinned {p.pins} times")
+        }
+        for s in self.saves {
+            for frame in s.wants[s.copied..] {
+                assert(self.window.any(|p| p.frame == frame), "a save wants frame {frame}, which is gone")
+            }
+        }
+    }
+
+    // Everything that was accepted was told how it ended, and no surface is still away.
+    fn finished(self) -> bool {
+        return not self.told.contains(Told.NotYet) and self.running() == 0 and self.surfaces.all(|s| s.owner == Owner.Free)
+    }
+
+    fn owes(self) -> bool {
+        return self.told.contains(Told.NotYet) or self.running() > 0
+    }
+
+    // Surfaces differ only in number, so they're numbered in the order they're used in. Which one a
+    // frame was in when its device went is nothing to anyone, unless late reports are taken for others.
+    fn canonical(self) -> Recorder {
+        var c = self.copy()
+        if self.fault == Fault.TakesLate or self.early() {
+            return c
+        }
+        var order = List<usize>()
+        if let i = self.writing {
+            order.push(i)
+        }
+        for jobs in [self.jobs.copy(), self.reports.copy()] {
+            for j in jobs {
+                if j.device == self.device and not order.contains(j.surface) {
+                    order.push(j.surface)
+                }
+            }
+        }
+        for i in 0..self.surfaces.len() {
+            if not order.contains(i) {
+                order.push(i)
+            }
+        }
+        for (to, from) in order.enumerate() {
+            c.surfaces[to] = self.surfaces[from]
+        }
+        if let i = self.writing {
+            c.writing = order.position(|x| x == i)
+        }
+        for j in mut c.jobs {
+            j.surface = order.position(|x| x == j.surface)!
+        }
+        for j in mut c.reports {
+            j.surface = if j.device == self.device { order.position(|x| x == j.surface)! } else { 0 }
+        }
+        for j in mut c.gone {
+            j.surface = 0
+        }
+        return c
+    }
+}
+
+// The same, with each surface a case of its own.
+struct Plain {
+    r: Recorder,
+}
+
+impl Machine for Plain {
+    type Step = Step
+
+    fn steps(self) -> List<Step> {
+        return self.r.steps()
+    }
+
+    fn take(mut self, step: Step) {
+        self.r.take(step)
+    }
+
+    fn holds(self) {
+        self.r.holds()
+    }
+
+    fn finished(self) -> bool {
+        return self.r.finished()
+    }
+
+    fn owes(self) -> bool {
+        return self.r.owes()
+    }
+}
+
+fn found(r: Report) -> String {
+    return match r.outcome {
+        Failed { why, .. } => "{why}, after {r.path.len()} steps",
+        _ => "{r.outcome}",
+    }
+}
+
+fn main() {
+    let faults = [
+        Fault.Right, Fault.ReusesEarly, Fault.ReusesUnseen, Fault.LosesReports, Fault.TakesLate, Fault.DropsPinned, Fault.KeepsPins,
+        Fault.SaysNothing, Fault.ForgetsSave,
+    ]
+    for fault in faults {
+        var seen = Set<String>()
+        for surfaces in [2usize, 3] {
+            let start = recorder(surfaces, 2, 4, 2, 1, fault)
+            let r = explore(start)
+            seen.insert(found(r))
+            // Surfaces taken for one another change how much there is to look at, and never the answer.
+            let plain = explore(Plain { r: start })
+            assert(found(plain) == found(r) and plain.states >= r.states, "{found(plain)}")
+            if fault == Fault.Right {
+                println("{surfaces} surfaces: {r.states} states, and {plain.states} with each surface apart")
+            }
+        }
+        println("{fault}: {seen}")
+    }
+
+    // Frames and saves that are accepted hear how they ended in this many steps, whichever they are.
+    let small = recorder(2, 2, 3, 1, 1, Fault.Right)
+    println("{found(explore(small, Limits { within: some(14) }))}")
+    println("{found(explore(small, Limits { within: some(13) }))}")
+    // out: 2 surfaces: 9894 states, and 16739 with each surface apart
+    // out: 3 surfaces: 10113 states, and 22730 with each surface apart
+    // out: Right: {Verified}
+    // out: ReusesEarly: {assertion failed: surface 0 is the Free's, and the encoder has 1 frames in it, after 2 steps}
+    // out: ReusesUnseen: {assertion failed: the encoder reads another frame than 1, after 4 steps}
+    // out: LosesReports: {assertion failed: surface 0 is the Encoder's, and the encoder has 0 frames in it, after 4 steps}
+    // out: TakesLate: {assertion failed: frame 1 is told Kept after Lost, after 5 steps}
+    // out: DropsPinned: {assertion failed: a save wants frame 1, which is gone, after 12 steps}
+    // out: KeepsPins: {assertion failed: 0 saves want frame 1, and it's pinned 1 times, after 6 steps}
+    // out: SaysNothing: {nothing more can happen, and `finished` doesn't say it may stop, after 16 steps}
+    // out: ForgetsSave: {nothing more can happen, and `finished` doesn't say it may stop, after 15 steps, nothing more can happen, and `finished` doesn't say it may stop, after 13 steps}
+    // out: Verified
+    // out: Owed(what's owed can take 14 steps to come, more than 13)
+}

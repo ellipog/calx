@@ -1,0 +1,195 @@
+// The bounds of a ring of bytes, as contracts: every place it touches is below its capacity, a write
+// touches only free places, and a read only what was written, from the oldest on. They're checked in every
+// state of rings of up to five places, with every length that fits, for the ring as it should be and for
+// two that are off by a little, each of which gives the place it touched and the capacity. Bytes in a real
+// list are then taken through the same states, and the bounds of a list are checked as well.
+import std.model.{Machine, Outcome, explore}
+import std.panic.{isolate}
+
+enum Kind {
+    Right,
+    // Goes back to the first place one late, with `>` where `>=` is right.
+    OneLate,
+    // Takes the places in one run, past the last one.
+    OneRun,
+}
+
+struct Step {
+    writes: bool
+    n: usize
+}
+
+struct Ring {
+    kind: Kind
+    capacity: usize
+    from: usize
+    held: usize
+    full: List<bool>
+}
+
+fn ring(kind: Kind, capacity: usize) -> Ring {
+    return Ring { kind: kind, capacity: capacity, from: 0, held: 0, full: [false; capacity] }
+}
+
+// The one or two runs of `n` places from `at` on: where each starts and how long it is.
+fn runs(kind: Kind, capacity: usize, at: usize, n: usize) -> [(usize, usize); 2] {
+    let start = match kind {
+        OneLate => if at > capacity { at - capacity } else { at },
+        _ => if at >= capacity { at - capacity } else { at },
+    }
+    let first = match kind {
+        OneRun => n,
+        _ => if start < capacity { n.min(capacity - start) } else { n },
+    }
+    return [(start, first), (0, n - first)]
+}
+
+impl Machine for Ring {
+    type Step = Step
+
+    fn steps(self) -> List<Step> {
+        var out = List<Step>()
+        for n in 1..=self.capacity - self.held {
+            out.push(Step { writes: true, n: n })
+        }
+        for n in 1..=self.held {
+            out.push(Step { writes: false, n: n })
+        }
+        return out
+    }
+
+    fn take(mut self, step: Step) {
+        let at = if step.writes { self.from + self.held } else { self.from }
+        for (start, n) in runs(self.kind, self.capacity, at, step.n) {
+            for i in start..start + n {
+                assert(i < self.capacity, "place {i} of a ring of {self.capacity}")
+                assert(self.full[i] != step.writes, "place {i} of {self.capacity} is {if step.writes { "written over" } else { "read before it's written" }}")
+                self.full[i] = step.writes
+            }
+        }
+        if step.writes {
+            self.held += step.n
+        } else {
+            self.held -= step.n
+            self.from = (self.from + step.n) % self.capacity
+        }
+    }
+
+    fn holds(self) {
+        assert(self.from < self.capacity and self.held <= self.capacity)
+        for i in 0..self.capacity {
+            let inside = (i + self.capacity - self.from) % self.capacity < self.held
+            assert(self.full[i] == inside, "place {i} of {self.capacity} doesn't agree")
+        }
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+// The same with bytes in a list. Each byte is one more than the last that was written.
+struct Bytes {
+    places: List<u8>
+    from: usize
+    held: usize
+    written: u8
+}
+
+impl Bytes {
+    fn new(capacity: usize, from: usize, held: usize) -> Bytes {
+        var b = Bytes { places: [0; capacity], from: from, held: 0, written: 0 }
+        b.take(Step { writes: true, n: held })
+        return b
+    }
+
+    fn take(mut self, step: Step) {
+        let at = if step.writes { self.from + self.held } else { self.from }
+        var oldest = self.written.wrapping_sub(u8.wrap(self.held))
+        for (start, n) in runs(Kind.Right, self.places.len(), at, step.n) {
+            if step.writes {
+                for i in start..start + n {
+                    self.written += 1
+                    self.places[i] = self.written
+                }
+                continue
+            }
+            for b in self.places[start..start + n] {
+                oldest += 1
+                assert(b == oldest, "{b} came where {oldest} was next")
+            }
+        }
+        self.held = if step.writes { self.held + step.n } else { self.held - step.n }
+        self.from = if step.writes { self.from } else { (self.from + step.n) % self.places.len() }
+    }
+}
+
+fn main() {
+    // A ring of n places has n starts, and holds 0 to n from each: 2 + 6 + 12 + 20 + 30 states.
+    var states: usize = 0
+    var reads = 0
+    for capacity in 1usize..=5 {
+        let r = explore(ring(Kind.Right, capacity))
+        assert(r.outcome == Outcome.Verified, "{r.outcome}")
+        states += r.states
+        for from in 0..capacity {
+            for held in 0..=capacity {
+                for n in 1..=capacity {
+                    var b = Bytes.new(capacity, from, held)
+                    if held + n <= capacity {
+                        b.take(Step { writes: true, n: n })
+                    }
+                    let now = b.held
+                    b.take(Step { writes: false, n: n.min(now) })
+                    let left = b.held
+                    b.take(Step { writes: false, n: left })
+                    reads += 1
+                }
+            }
+        }
+    }
+    println("{states} states, {reads} ways through the real one")    // out: 70 states, 280 ways through the real one
+
+    for kind in [Kind.OneLate, Kind.OneRun] {
+        for capacity in 1usize..=5 {
+            match explore(ring(kind, capacity)).outcome {
+                Failed { why, .. } => println("{kind} {why}"),
+                // A ring of one place starts at 0 and has only one length.
+                other => println("{kind} {capacity} {other}"),
+            }
+        }
+    }
+    // out: OneLate 1 Verified
+    // out: OneLate assertion failed: place 2 of a ring of 2
+    // out: OneLate assertion failed: place 3 of a ring of 3
+    // out: OneLate assertion failed: place 4 of a ring of 4
+    // out: OneLate assertion failed: place 5 of a ring of 5
+    // out: OneRun 1 Verified
+    // out: OneRun assertion failed: place 2 of a ring of 2
+    // out: OneRun assertion failed: place 3 of a ring of 3
+    // out: OneRun assertion failed: place 4 of a ring of 4
+    // out: OneRun assertion failed: place 5 of a ring of 5
+
+    // A slice of a list is as good as the contract says: from no more than to, and to no more than its length.
+    var inside = 0
+    var refused = 0
+    for len in 0usize..=5 {
+        let xs: List<u8> = [7; len]
+        for from in 0usize..=7 {
+            for to in 0usize..=7 {
+                match isolate(|| assert(xs[from..to].len() == to - from)) {
+                    ok => {
+                        assert(from <= to and to <= len, "{from}..{to} of {len}")
+                        inside += 1
+                    },
+                    err(_) => {
+                        assert(from > to or to > len, "{from}..{to} of {len} was refused")
+                        refused += 1
+                    },
+                }
+            }
+        }
+    }
+    // One for each pair with from <= to <= len: 1 + 3 + 6 + 10 + 15 + 21.
+    println("{inside} inside, {refused} refused")    // out: 56 inside, 328 refused
+}
