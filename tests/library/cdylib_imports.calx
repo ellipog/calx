@@ -1,5 +1,5 @@
-// A shared library Calx builds needs nothing installed with it: on Windows, each DLL its import table names
-// is one that comes with Windows.
+// The shared libraries built for release need only DLLs that come with Windows. A debug build with
+// Visual Studio's toolchain can also import its C runtime (docs/reference/command.md).
 // mode: once
 // file: main.calx
 import std.bytes.{u16_le, u32_le}
@@ -40,33 +40,45 @@ fn imports(b: List<u8>) -> List<String> {
     return names
 }
 
-fn main() {
-    let dir = parent_dir(script()!)!
-    let calx = variable("CALX") ?? String("calx")
+fn allowed(name: String, release: bool) -> bool {
+    if name == "vcruntime140.dll" {
+        return not release
+    }
     let of_windows = [
         "kernel32.dll", "advapi32.dll", "ntdll.dll", "bcrypt.dll", "ws2_32.dll", "iphlpapi.dll", "winhttp.dll", "user32.dll",
         "userenv.dll", "ucrtbase.dll", "shell32.dll", "ole32.dll",
     ]
-    for (name, mode) in [("replay", "--cdylib"), ("jobs", "--cdylib"), ("jobs", "--release")] {
+    return of_windows.any(|w| w == name) or (name.starts_with("api-ms-win-") and name.ends_with(".dll"))
+}
+
+fn main() {
+    assert(not allowed("vcruntime140.dll", true))
+    assert(not allowed("helper.dll", false) and not allowed("helper.dll", true))
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    for (name, mode) in [("replay", "--cdylib"), ("jobs", "--cdylib"), ("replay", "--release"), ("jobs", "--release")] {
         if os() != "windows" {
             println("{name} {mode}: true")
             continue
         }
         let source = if name == "replay" { "examples/replay/exports.calx" } else { "examples/native/jobs.calx" }
-        let lib = join(dir.copy(), "{name}.dll")
+        let lib = join(dir.copy(), "{name}{mode}.dll")
         var words: List<String> = ["build", "--cdylib"]
-        if mode == "--release" {
+        let release = mode == "--release"
+        if release {
             words.push("--release")
         }
         words.extend([String(source), "-o", lib.copy()])
         let o = Command.new(calx.copy()).args(words).output()!
         print("{o.text()}{o.error_text()}")
+        assert(o.status.success())
         var others = imports(read(lib)!)
         assert(others.contains("kernel32.dll"))
-        others.retain(|n| not of_windows.any(|w| w == n) and not n.starts_with("api-ms-win-"))
+        others.retain(|n| not allowed(n, release))
         println("{name} {mode}: {others.is_empty()}{others.join(" ")}")
     }
     // out: replay --cdylib: true
     // out: jobs --cdylib: true
+    // out: replay --release: true
     // out: jobs --release: true
 }
