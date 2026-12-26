@@ -12,6 +12,8 @@ struct Format {
     infinity: u64
 }
 
+// A constant initializer must give the same result as the conversion at run time.
+const ABOVE_HALF: f32 = f32.nearest(28678335227756545u64)
 const SINGLE: Format = Format { bits: 24, least: -149, infinity: 0x7F800000 }
 const DOUBLE: Format = Format { bits: 53, least: -1074, infinity: 0x7FF0000000000000 }
 
@@ -196,9 +198,15 @@ fn to_whole(x: f64) {
 }
 
 fn main() {
+    assert(ABOVE_HALF.to_bits() == 1523303831)
     let count = u64.parse(variable("CALX_TEST_INPUTS") ?? String("20000"))!
     var r = Random.new(11)
     var xs: List<u64> = [0, 1, 16777215, 16777216, 16777217, 16777219, 33554431, 9007199254740991, 9007199254740993, 9007199254740995, u64.MAX, u64.MAX - 1023, u64.MAX - 1024, 1 << 63]
+    // One above and one below successive f32 midpoints. Going through f64 loses the last bit.
+    for x in [28678335227756545u64, 28678337375240191u64] {
+        xs.push(x)
+        xs.push(0u64.wrapping_sub(x))
+    }
     for _ in 0..count {
         xs.push(number(mut r))
     }
@@ -215,5 +223,5 @@ fn main() {
         to_whole(f64.from_bits(((1000 + r.below(75)) << 52) + (r.next_u64() >> 12)))
     }
     println("{xs.len()} numbers and {count} of each operator")
-    // out: 20014 numbers and 20000 of each operator
+    // out: 20018 numbers and 20000 of each operator
 }

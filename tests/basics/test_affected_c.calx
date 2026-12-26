@@ -69,8 +69,12 @@ impl Project {
         }
         var cmd = Command.new(variable("CALX") ?? String("calx")).dir("{self.dir}/{folder}").env("CALX_CACHE", "{self.dir}/cache").args(args)
         if folder == "linked" and more.is_empty() {
-            // Where the linker looks of its own accord.
-            cmd = cmd.env("LIB", "{self.dir}/out").env("LIBRARY_PATH", "{self.dir}/out")
+            // Search the fixture first, keeping the system libraries supplied by the toolchain.
+            let sep = if os() == "windows" { ";" } else { ":" }
+            for key in ["LIB", "LIBRARY_PATH"] {
+                let old = variable(String(key)) ?? String()
+                cmd = cmd.env(String(key), if old.is_empty() { "{self.dir}/out" } else { "{self.dir}/out{sep}{old}" })
+            }
         }
         let o = cmd.output()!
         println("-- {what}")
@@ -80,6 +84,9 @@ impl Project {
                 shown = line.copy()
             } else if line.contains(" passed, ") {
                 shown = line[0..line.find(" (") ?? line.len()]
+            } else if line.contains("_missing_one") and line.contains("referenced from") {
+                // Apple's linker puts the unresolved symbol on a line of its own.
+                shown = "error: ... missing_one ..."
             } else if line.contains("error: ") {
                 shown = reason(line)
             }
