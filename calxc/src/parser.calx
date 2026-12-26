@@ -860,16 +860,26 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             var pat_k: i32 = 0
             var bname = String()
             let pt = expect(mut p, TokKind.Ident, String("binding name"))
-            let ptxt = tok_text(p.src, pt)
-            if (ptxt == "some" or ptxt == "ok" or ptxt == "err") and eat(mut p, TokKind.LParen) {
-                pat_k = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
-                let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                bname = tok_text(p.src, bt)
+            var ptxt = tok_text(p.src, pt)
+            while eat(mut p, TokKind.Dot) {
+                let vt = expect(mut p, TokKind.Ident, String("variant name"))
+                ptxt = tok_text(p.src, vt)
+            }
+            if eat(mut p, TokKind.LParen) {
+                if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
+                    pat_k = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
+                } else {
+                    pat_k = 4
+                }
+                let sub = parse_match_pat(mut p)
+                bname = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                while eat(mut p, TokKind.Comma) { _ = parse_match_pat(mut p) }
                 expect_tok(mut p, TokKind.RParen, String("`)`"))
             } else {
                 bname = ptxt
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
+            eat_opt(mut p, TokKind.KwMut)
             let c = parse_expr(mut p, false)
             let then_s = parse_block_stmts(mut p)
             var then_b = make_expr(ExprKind.BlockExpr, t.line, t.col)
@@ -1734,8 +1744,8 @@ fn parse_stmt(p: mut Parser) -> i32 {
             var first_b = true
             while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
                 let pb = p.pos
-                let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                let bnm = tok_text(p.src, bt)
+                let sub = parse_match_pat(mut p)
+                let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else if sub.bind_names.len() > 0 { sub.bind_names[0].copy() } else { pat_simple_bind(sub) }
                 if first_b { vname = bnm; first_b = false }
                 else { pat_extra.push(bnm) }
                 if not eat(mut p, TokKind.Comma) { break }
