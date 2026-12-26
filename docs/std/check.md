@@ -132,4 +132,4 @@ fn main() {
 }
 ```
 
-A property that holds for its inputs is a test, not a proof: the one that fails may be another.
+A property that holds for its inputs is a test, not a proof: the one that fails may be another. [`std.model`](model.md) goes through every state of a small system, and [`std.schedule`](schedule.md) through every order of a program's threads.

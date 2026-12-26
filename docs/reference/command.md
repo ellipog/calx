@@ -181,9 +181,9 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 
 | Option of `calx test` | Does |
 | --- | --- |
-| `--seed N` | Makes the inputs of [`std.check`](../std/check.md) from another seed. `--seed random` takes one from the system, and a failure says which |
-| `--inputs N` | Tries each property with N inputs |
-| `--replay INPUT` | Runs one test with the input or the steps that a failure printed. The test is named after the file |
+| `--seed N` | Makes the inputs of [`std.check`](../std/check.md) and the random orders of [`std.schedule`](../std/schedule.md) from another seed. `--seed random` takes one from the system, and a failure says which |
+| `--inputs N` | Tries each property with N inputs, and N random orders |
+| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
 | `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
 | `--workers N` | Runs each test's `parallel for` loops on N workers |
 

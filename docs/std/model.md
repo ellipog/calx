@@ -115,4 +115,6 @@ A machine and the code it describes come apart as the code changes. `verify_agai
 | `take(mut self, step)` | Does what the step says |
 | `agrees(self, s)` | Panics if it isn't as the machine says |
 
-This looks at every state as it is, without `canonical`, and `Limits` holds for it by itself. The machine says which steps there are, so what the real code can do and the machine can't isn't found.
+This looks at every state as it is, without `canonical`, and `Limits` holds for it by itself. The machine says which steps there are, so what the real code can do and the machine can't isn't found. `tests/mail/region_ticks.calx` has a larger example: regions of a world that tick in a `parallel for` and hand entities to each other through [`std.mail`](mail.md), with each mistake it guards against made on purpose.
+
+For real threads, [`std.schedule`](schedule.md) runs the program itself in every order.

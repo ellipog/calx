@@ -156,6 +156,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 81. [std.net.tls](std/net-tls.md): a client's side of TLS for any protocol, as Python's `ssl` gives one: a connection to a host and port on the system's own TLS, with its certificate checks, whose bytes are the program's own
 82. [std.check](std/check.md): tests that hold for many made-up inputs, `@property` and `@arbitrary`, failing ones made small, and tests made of steps
 83. [std.model](std/model.md): every state a small system can get into, the fewest steps to one that shouldn't be, and the real code taken through the same steps
+84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
+85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
 
 ### Java compatibility
 

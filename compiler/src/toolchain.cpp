@@ -2852,7 +2852,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         rt_format, rt_text, rt_tls, rt_digest, rt_crypto, rt_argon2, rt_ed25519, rt_p256, rt_aead,
         rt_zlib, rt_http, rt_keyring, rt_lz4, rt_log, rt_xz, rt_xzenc, rt_zstd, rt_zstdenc, rt_bz2,
         rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus, rt_wants_info,
-        rt_stacks
+        rt_stacks, rt_sched
     };
     auto rt_bit = [](RtPartBit b) -> std::uint64_t { return std::uint64_t{1} << static_cast<int>(b); };
     auto scan_rt_mask = [&](std::string_view s) -> std::uint64_t {
@@ -2926,6 +2926,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     break;
                 case 'p':
                     if (starts(id, "cx_proc_")) mask |= rt_bit(rt_proc);
+                    else if (starts(id, "cx_parallel_order")) mask |= rt_bit(rt_sched) | rt_bit(rt_thread) | rt_bit(rt_crypto);
                     else if (starts(id, "cx_print_f")) mask |= rt_bit(rt_float) | rt_bit(rt_format);
                     else if (starts(id, "cx_parse_f")) mask |= rt_bit(rt_fparse);
                     else if (starts(id, "cx_p256_")) mask |= rt_bit(rt_p256) | rt_bit(rt_digest);
@@ -2939,6 +2940,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 case 's':
                     if (starts(id, "cx_signal_")) mask |= rt_bit(rt_signal);
                     else if (starts(id, "cx_stacks_")) mask |= rt_bit(rt_stacks);
+                    // std.schedule's threads and queues are calx_sched.c's, which holds calx_thread.c.
+                    else if (starts(id, "cx_sched_")) mask |= rt_bit(rt_sched) | rt_bit(rt_thread) | rt_bit(rt_crypto);
                     else if (starts(id, "cx_sqlite_")) mask |= rt_bit(rt_sqlite);
                     else if (starts(id, "cx_sort_i8(") || starts(id, "cx_sort_i16(") || starts(id, "cx_sort_i32(") ||
                              starts(id, "cx_sort_i64(") || starts(id, "cx_sort_u8(") || starts(id, "cx_sort_u16(") ||
@@ -3048,6 +3051,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         base_content_hashes.push_back(hash_hex({s}));
         combined_rt_mask |= scan_rt_mask(s);
     }
+    // The runtime asks std.schedule for the order of a loop's iterations only in a program that has it.
+    const bool sched = (combined_rt_mask & rt_bit(rt_sched)) != 0;
+    if (sched && library) {
+        std::fprintf(stderr, "calx: a library can't use `std.schedule`; put tests that do in a file of their own, which imports the library's modules\n");
+        return r;
+    }
+    if (sched) {
+        rt_key = hash_hex({"runtime", "CX_SCHED", rt_key});
+        rt_obj = (fs::path(obj_dir) / (rt_key + ".o")).string();
+        all_keys = rt_key;
+    }
     auto has_part = [&](RtPartBit b) { return opens || ((combined_rt_mask & rt_bit(b)) != 0); };
     struct RtPart {
         std::string file;
@@ -3057,11 +3071,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     };
     std::vector<RtPart> parts;               // each file and its object
     std::vector<std::string> part_hashes;    // and its digest, for the build ID
-    auto part = [&](const char* file, bool keep_lto = false, std::uint8_t opt_tier = 1) {
+    auto part = [&](const char* file, bool keep_lto = false, std::uint8_t opt_tier = 1, const char* holds = nullptr) {
         fs::path p = runtime / file;
         r.inputs.push_back(p.string());
+        std::vector<fs::path> sources = {p};
+        if (holds) {
+            sources.push_back(runtime / holds);
+            r.inputs.push_back(sources.back().string());
+        }
         std::string dig;
-        if (!cached_files_digest(tc.cache, "runtime-part-src", {p}, dig)) return false;
+        if (!cached_files_digest(tc.cache, "runtime-part-src", sources, dig)) return false;
+        if (sched && std::string_view(file) == "calx_rt_par.c") dig = hash_hex({"CX_SCHED", dig});
         std::uint8_t fm = 0;
         if (mode == BuildMode::release && !full_lto && !keep_lto) {
             if (opt_tier == 3) fm = 3;
@@ -3116,7 +3136,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
     if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
     if (parts_ok && !wasm && has_part(rt_stacks)) parts_ok = part("calx_stacks.c");
-    if (parts_ok && !wasm && has_part(rt_thread)) parts_ok = part("calx_thread.c", true);
+    if (parts_ok && !wasm && has_part(rt_thread)) {
+        parts_ok = sched ? part("calx_sched.c", true, 1, "calx_thread.c") : part("calx_thread.c", true);
+    }
     if (parts_ok && has_part(rt_sort)) parts_ok = part("calx_sort.c");
     // Libraries the runtime carries whole, SQLite and libopus, are big C that takes clang seconds to
     // optimize. So each is compiled once for each build mode, always with -O2, and never with
@@ -3653,7 +3675,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             constexpr std::size_t kVendoredWeight = ~std::size_t{0};
             constexpr std::size_t kRuntimeWeight = kVendoredWeight - 2;
             if (!cache_hit_touch(rt_obj)) {
-                compile((runtime / rt_file).string(), rt_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, rt_native ? &glue_flags : nullptr, kRuntimeWeight);
+                std::vector<std::string> extra = {"-D_CRT_SECURE_NO_WARNINGS"};
+                if (sched) extra.push_back("-DCX_SCHED");
+                compile((runtime / rt_file).string(), rt_obj, extra, rt_native ? &glue_flags : nullptr, kRuntimeWeight);
                 runtime_too = true;
             }
             if (!wasm && !cache_hit_touch(alloc_obj)) {
@@ -3670,7 +3694,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     // so that part is Objective-C, which links its frameworks itself (CLX-410).
                     compile((runtime / rp.file).string(), rp.obj, {"-D_CRT_SECURE_NO_WARNINGS", "-x", "objective-c"}, pflags, kRuntimeWeight);
                 } else {
-                    compile((runtime / rp.file).string(), rp.obj, {"-D_CRT_SECURE_NO_WARNINGS"}, pflags, kRuntimeWeight);
+                    std::vector<std::string> extra = {"-D_CRT_SECURE_NO_WARNINGS"};
+                    if (sched && rp.file == "calx_rt_par.c") extra.push_back("-DCX_SCHED");
+                    compile((runtime / rp.file).string(), rp.obj, extra, pflags, kRuntimeWeight);
                 }
             }
             for (std::size_t i = 0; i < vendored.size(); i++) {

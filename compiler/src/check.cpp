@@ -16306,7 +16306,7 @@ private:
         if (mod == "std.fs") return "WebAssembly modules have no filesystem access";
         if (mod == "std.net" || mod.rfind("std.net.", 0) == 0) return "WebAssembly modules have no direct network socket access";
         if (mod == "std.process") return "WebAssembly modules can't spawn OS processes";
-        if (mod == "std.thread") return "WebAssembly modules have no OS threads";
+        if (mod == "std.thread" || mod == "std.schedule") return "WebAssembly modules have no OS threads";
         if (mod == "std.http" || mod.rfind("std.http.", 0) == 0) return "WebAssembly modules have no direct network access";
         if (mod == "std.signal") return "WebAssembly modules have no OS signals";
         if (mod == "std.stacks") return "WebAssembly modules have no OS threads";
