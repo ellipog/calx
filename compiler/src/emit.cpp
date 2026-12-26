@@ -5441,6 +5441,15 @@ $dropall    m->len = 0;
         return s;
     }
 
+    // What a parameter is called in C. A function can have any number of `_`, where C takes one.
+    std::string param_name(const Item* f, std::size_t i) const {
+        const Local* l = f->params[i].local;
+        for (std::size_t j = 0; j < i; j++) {
+            if (l->name && f->params[j].local->name == l->name) return "cx_p" + std::to_string(i);
+        }
+        return local_name(l);
+    }
+
     std::string signature(const Item* f) {
         // `-> never` (CLX-153): clang then knows that code after a call isn't reached.
         std::string s = std::string(f->result_type->kind == TypeKind::never ? "__attribute__((noreturn)) " : "") +
@@ -5456,9 +5465,9 @@ $dropall    m->len = 0;
                 // D48: views never overlap, so they can be `restrict`. A copied view's pointer has
                 // a name of its own, and its name is the copy's.
                 s += (l->mode == ParamMode::mut ? "" : "const ") + pointee(l->type) + "* restrict " +
-                     (copied(f, l).empty() ? "" : "cx_in_") + local_name(l);
+                     (copied(f, l).empty() ? "" : "cx_in_") + param_name(f, i);
             } else {
-                s += ctype(l->type) + " " + local_name(l);
+                s += ctype(l->type) + " " + param_name(f, i);
             }
         }
         if (f->track_caller) {
@@ -5571,6 +5580,10 @@ $dropall    m->len = 0;
         hoisted_list_ptrs_.clear();
         cont_suffix_loop_ = 0;
         cont_suffix_.clear();
+        for (std::size_t i = 1; i < f->params.size(); i++) {
+            std::string n = param_name(f, i);
+            if (n != local_name(f->params[i].local)) aliases_.emplace(f->params[i].local, std::move(n));
+        }
         helpers_.clear();
         out_.clear();
         emitted_file_ = kNoFile;
@@ -6259,7 +6272,8 @@ $dropall    m->len = 0;
             decls += "#line " + std::to_string(saved_want_line) + "\n";
         }
         out_.insert(at, decls);
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+            if (!is_copy(it->second)) line(drop_fn(it->second) + "(&" + it->first + ");");
     }
 
     // A condition, with its own temporaries dropped once it's worked out.
@@ -6272,7 +6286,8 @@ $dropall    m->len = 0;
         std::string s = "({ ", r = tmp();
         for (const auto& [name, t] : f.temps) s += ctype(t) + " " + name + " = " + zero(t) + "; ";
         s += "cx_bool " + r + " = " + c + "; ";
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) s += drop_fn(it->second) + "(&" + it->first + "); ";
+        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+            if (!is_copy(it->second)) s += drop_fn(it->second) + "(&" + it->first + "); ";
         return s + r + "; })";
     }
 
@@ -6294,7 +6309,8 @@ $dropall    m->len = 0;
     void exit_drops(std::size_t from, const Slice<Local*>& ls) {
         for (std::size_t i = frames_.size(); i-- > from;) {
             const Frame& f = frames_[i];
-            for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+            for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+                if (!is_copy(it->second)) line(drop_fn(it->second) + "(&" + it->first + ");");
         }
         drops(ls);
     }
@@ -10644,8 +10660,12 @@ $dropall    m->len = 0;
         }
         std::string x = expr(a);
         switch (e->conv) {
-            case Conv::exact:
-            case Conv::nearest: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::exact: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::nearest:
+                // A constant initializer needs a C constant expression.
+                if (!e->is_const && to->bits == 32 && from->kind == TypeKind::int_ && from->bits == 64)
+                    return std::string(from->is_signed ? "cx_i64_to_f32(" : "cx_u64_to_f32(") + x + ")";
+                return "((" + ctype(to) + ")" + x + ")";
             case Conv::wrap:
                 // Through the unsigned type of the target's width, so the low bits are kept.
                 if (to->is_signed) return "((" + ctype(to) + ")(" + unsigned_of(to) + ")" + x + ")";

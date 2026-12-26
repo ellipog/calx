@@ -4132,6 +4132,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         // Link under a unique folder using the output DLL's own filename so both the PE export
         // directory and the `.lib` import library record that filename rather than a cache hash.
         std::string dll_name = soname.empty() ? (exe_key + ".dll") : soname;
+        // Clang adds `.exe` to a name without a suffix, and Windows looks for such a library as `.dll`.
+        if (!fs::path(dll_name).has_extension()) dll_name += ".dll";
         temp_cdylib_dir = fs::path(tc.cache) / "bin" / (exe_key + "." + stamp);
         make_dirs(long_path(temp_cdylib_dir.string()));
         temp_exe = (temp_cdylib_dir / dll_name).string();

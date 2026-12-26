@@ -1456,8 +1456,8 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             }
             mods[i] = m;
         }
-        // Ensure module name is set even for files without an explicit `module` line.
-        if (mods[i]->name.parts.empty() && !im.module_name.empty()) {
+        // The whole build's name: a file may have no `module` line, and a package's leaves its name out.
+        if (!im.module_name.empty()) {
             std::vector<Name> parts;
             std::size_t a = 0;
             while (a <= im.module_name.size()) {
