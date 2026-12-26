@@ -383,6 +383,7 @@ const Command kCommands[] = {
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
     {"effects", "say what each function depends on"},
+    {"analyze", "list allocations, copies and loops without vectors"},
     {"fmt", "format files in the one Calx format"},
     {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
@@ -411,8 +412,8 @@ const std::vector<Option>& options() {
     const std::string libraries = "check build emit-c", programs = "check build emit-c run test verify expand effects";
     static const std::vector<Option> all = {
         {"--release", programs + " eval replay", "optimize"},
-        {"--cpu", programs + " eval", "the processor a release build counts on", "level"},
-        {"--jobs", programs + " eval", "how many processors to use at most", "number"},
+        {"--cpu", programs + " eval analyze", "the processor a release build counts on", "level"},
+        {"--jobs", programs + " eval analyze", "how many processors to use at most", "number"},
         {"--target", libraries, "the system to build for", "target"},
         {"--lib", libraries + " expand effects", "build a library"},
         {"--staticlib", libraries, "build a static library"},
@@ -446,7 +447,8 @@ const std::vector<Option>& options() {
         {"--timeout", "test verify", "end a test after so many seconds", "seconds"},
         {"--contracts", "effects", "say whether each function allocates, waits, copies or panics"},
         {"--runtime", "effects", "say what each function of the runtime can do"},
-        {"--json", "replay", "print JSON, for tools"},
+        {"--all", "analyze", "the standard library too"},
+        {"--json", "analyze replay", "print JSON, for tools"},
         {"--check", "fmt", "change nothing, and say what would"},
         {"--stdin", "fmt", "format standard input to standard output"},
         {"--port", "serve", "the port to listen on", "port"},
@@ -480,7 +482,7 @@ std::string option_names(std::string_view command) {
 // What a command takes beside its options.
 enum class Files { none, calx, any, folder };
 Files files_of(std::string_view command) {
-    for (std::string_view c : {"check", "build", "run", "test", "verify", "emit-c", "expand", "effects", "fmt"}) {
+    for (std::string_view c : {"check", "build", "run", "test", "verify", "emit-c", "expand", "effects", "analyze", "fmt"}) {
         if (c == command) return Files::calx;
     }
     return command == "replay" ? Files::any : command == "serve" ? Files::folder : Files::none;

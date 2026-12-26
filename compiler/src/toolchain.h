@@ -254,6 +254,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                           const std::function<void(const BuildResult&)>& before_compile = {},
                           const BuiltFrom& from = {});
 
+// The command that compiles the C file `c` to the object `o` as a release build of a program does with
+// ThinLTO off, for the processor `cpu` names, clang's flag for it, or the default with "": for
+// `calx analyze`, which adds what makes clang say what its optimizer did.
+std::vector<std::string> object_command(const Toolchain& tc, const std::string& cpu, const std::string& c, const std::string& o);
+
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.
 std::string compiler_hash(const Toolchain& tc);

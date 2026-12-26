@@ -1417,6 +1417,12 @@ void cx_foreign_threads(void) { __atomic_store_n(&out_shared, 1, __ATOMIC_RELEAS
 
 int init_lock;
 
+#ifdef CX_DEBUG
+/* Set by calx_sync.c in a program that asks for its `Global`s to be taken in one order, and called by
+ * calx_thread.c: before one is taken, 0, once it has been, 1, and as it's put back, 2. */
+void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
+#endif
+
 #ifdef CX_STATICLIB
 /* Each time `calx_init` starts the library counts one more run, from 1, and the last run that
  * has stopped, by a panic or `calx_shutdown`, is `lib_stopped`. A thread works for the run it

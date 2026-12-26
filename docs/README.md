@@ -27,7 +27,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 
 What's built, one page per feature:
 
-1. [The calx command](reference/command.md): new, check, build, run, test, verify, replay, eval, fmt, emit-c, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
+1. [The calx command](reference/command.md): new, check, build, run, test, verify, replay, eval, fmt, emit-c, `calx analyze`, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
 2. [Editor support](reference/editors.md): VS Code, Zed, Neovim, Vim, Helix, Sublime Text, bat and JetBrains IDEs, and the grammars, error format and formatter other editors can use
 3. [Syntax](reference/syntax.md): files, comments, names, keywords, literals, raw strings and operators
 4. [Types](reference/types.md): the primitive types, arrays, type aliases, `Copy`, and where the other types are

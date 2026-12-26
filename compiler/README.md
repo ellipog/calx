@@ -19,6 +19,7 @@
 | Language server | `lsp.h`, `lsp.cpp`, `index.h`, `index.cpp`, `cursor.h`, `cursor.cpp`, `builtins.h`, `builtins.cpp`, `jsonrpc.h`, `jsonrpc.cpp` | `calx lsp`. Checks an open file as `calx check` does, keeps what each name in it is (`Index`) and frees the rest, and answers the editor from that. For completion it checks the text with a marker at the cursor, which the checker reports from (`Completion`) |
 | Shortcuts | `record.h`, `record.cpp`, `incr.h`, `incr.cpp` | Goes straight to the program an earlier build made when nothing it read has changed, or else checks and emits only the modules a change reaches |
 | Affected tests | `affected.h`, `affected.cpp` | What each test ran, so `calx test --affected` runs only those an edit reaches |
+| Analysis | `analyze.h`, `analyze.cpp` | `calx analyze`: where a program allocates, copies and waits, and what clang says of its loops |
 
 Everything the tree points at lives in one arena per compile (`common.h`), and names are interned, so comparing two names compares two integers.
 

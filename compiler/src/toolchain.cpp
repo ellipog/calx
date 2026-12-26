@@ -2759,6 +2759,38 @@ std::string checkout_of(const std::string& main_file) {
     return commit + "\t" + branch + "\t" + (changed ? "1" : "0");
 }
 
+// The flags are build_program's for a release build of a program on this system, whose reasons are
+// there.
+std::vector<std::string> object_command(const Toolchain& tc, const std::string& cpu, const std::string& c, const std::string& o) {
+    std::vector<std::string> cmd = {tc.clang, "-c", "-std=gnu17", "-fwrapv", "-ffp-contract=off", "-fno-math-errno",
+                                    "-fno-trapping-math", "-w", "-ffunction-sections", "-fdata-sections", "-fsigned-char",
+                                    "-gline-tables-only"};
+#ifdef _WIN32
+    if (tc.mingw) {
+        cmd.push_back(kMingwTarget);
+        cmd.push_back("-gcodeview");
+    }
+#else
+    cmd.push_back("-fstack-clash-protection");
+#ifdef __APPLE__
+    cmd.push_back("-fdebug-default-version=5");
+    cmd.push_back("-mmacosx-version-min=11.0");
+    if (!tc.sdk.empty()) {
+        cmd.push_back("-isysroot");
+        cmd.push_back(tc.sdk);
+    }
+#endif
+#endif
+    cmd.push_back("-O3");
+    std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
+    if (!march.empty()) cmd.push_back(march);
+    cmd.push_back("-I" + (fs::path(tc.home) / "runtime").string());
+    cmd.push_back(c);
+    cmd.push_back("-o");
+    cmd.push_back(o);
+    return cmd;
+}
+
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
                           const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname,
