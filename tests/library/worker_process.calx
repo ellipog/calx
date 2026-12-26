@@ -5,9 +5,24 @@
 // stderr: lost job 3
 import std.env.{args}
 import std.io.{Lines}
-import std.process.{Child, Command, Stdio, current_exe}
+import std.panic.{Panic, PanicHook, on_panic}
+import std.process.{Child, Command, Stdio, current_exe, exit}
+
+// Let the parent distinguish the deliberate fault from any other failure, without
+// making it wait for a core dump of the release allocator's address space.
+struct Fault {}
+
+impl PanicHook for Fault {
+    fn run(own self, p: Panic) {
+        if p.location == "<signal>" and p.message.contains("a bad memory access") {
+            exit(83)
+        }
+        exit(84)
+    }
+}
 
 fn work() {
+    unsafe { on_panic(Fault {}) }
     var input = Lines()
     while let line = input.next() {
         let job = i64.parse(line.trim()) else return
@@ -23,6 +38,15 @@ fn start() -> Child {
     return Command.new(current_exe()).arg("work").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Null).spawn()!
 }
 
+fn finish(worker: mut Child) -> i32 {
+    worker.close_input()
+    if worker.wait_timeout(10000) == none {
+        worker.kill()
+        panic("worker didn't exit")
+    }
+    return worker.wait().status.code!
+}
+
 fn main() {
     if args().len() > 0 {
         work()
@@ -36,7 +60,7 @@ fn main() {
             println("{job}: {answer.trim()}")
             continue
         }
-        assert(not worker.wait().status.success())
+        assert(job == 3 and finish(mut worker) == 83)
         eprintln("lost job {job}")
         worker = start()
         workers += 1
@@ -47,5 +71,5 @@ fn main() {
     // out: 4: 16
     // out: 5: 25
     // out: 2 workers
-    println("{worker.wait().status.success()}")    // out: true
+    println("{finish(mut worker) == 0}")    // out: true
 }
