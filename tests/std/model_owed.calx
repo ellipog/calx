@@ -1,0 +1,217 @@
+// What a machine owes: it must stay possible for it to come, and within a number of steps whatever
+// they are, when that's asked. A `canonical` that isn't a symmetry is found out, and the real code
+// is taken through the machine's steps.
+import std.model.{Beside, Limits, Machine, explore, verify, verify_against}
+import std.panic.{isolate}
+
+// A request that's lost now and then and sent again.
+struct Line {
+    asked: bool,
+    sent: bool,
+    // Whether a lost request is sent again.
+    retries: bool,
+}
+
+enum Move {
+    Ask,
+    Send,
+    Lose,
+    Answer,
+}
+
+impl Machine for Line {
+    type Step = Move
+
+    fn steps(self) -> List<Move> {
+        if not self.asked {
+            return [Move.Ask]
+        }
+        if self.sent {
+            return [Move.Lose, Move.Answer]
+        }
+        return if self.retries { [Move.Send] } else { [] }
+    }
+
+    fn take(mut self, step: Move) {
+        match step {
+            Ask => {
+                self.asked = true
+                self.sent = true
+            },
+            Send => self.sent = true,
+            Lose => self.sent = false,
+            Answer => {
+                self.asked = false
+                self.sent = false
+            },
+        }
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.asked
+    }
+}
+
+// Two doors, of which one leads nowhere.
+struct Doors {
+    at: i32,
+}
+
+impl Machine for Doors {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return match self.at {
+            0 => [1, 2],
+            1 => [1],
+            _ => [0],
+        }
+    }
+
+    fn take(mut self, step: i32) {
+        self.at = step
+    }
+
+    fn owes(self) -> bool {
+        return self.at > 0
+    }
+}
+
+// Two counters of which the first counts by one and the second by two, so they aren't alike.
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+impl Machine for Pair {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return if self.a + self.b < 9 { [1, 2] } else { [] }
+    }
+
+    fn take(mut self, step: i32) {
+        if step == 1 {
+            self.a += 1
+        } else {
+            self.b += 2
+        }
+        assert(self.a != 1 or self.b != 6, "one and six")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Pair {
+        return if self.a < self.b { Pair { a: self.b, b: self.a } } else { Pair { a: self.a, b: self.b } }
+    }
+}
+
+// A ring of three places, as numbers, and as a list with a place to read from and one to write to.
+struct Ring {
+    held: List<i32>,
+}
+
+impl Machine for Ring {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        var out = List<i32>()
+        if self.held.len() < 3 {
+            out.push(1)
+            out.push(2)
+        }
+        if self.held.len() > 0 {
+            out.push(0)
+        }
+        return out
+    }
+
+    fn take(mut self, step: i32) {
+        if step == 0 {
+            _ = self.held.remove(0)
+        } else {
+            self.held.push(step)
+        }
+    }
+}
+
+struct RealRing {
+    slots: [i32; 4],
+    read: usize,
+    write: usize,
+}
+
+impl Beside<Ring> for RealRing {
+    fn start(s: Ring) -> RealRing {
+        assert(s.held.is_empty())
+        return RealRing { slots: [0, 0, 0, 0], read: 0, write: 0 }
+    }
+
+    fn take(mut self, step: i32) {
+        if step == 0 {
+            self.read = (self.read + 1) % 4
+        } else {
+            self.slots[self.write] = step
+            self.write = (self.write + 1) % 4
+        }
+    }
+
+    fn agrees(self, s: Ring) {
+        let len = (self.write + 4 - self.read) % 4
+        assert(len == s.held.len(), "it holds {len}, not {s.held.len()}")
+        for i in 0..len {
+            assert(self.slots[(self.read + i) % 4] == s.held[i], "place {i}")
+        }
+    }
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn main() {
+    // It can always be answered, though it may be lost each time.
+    verify(Line { asked: false, sent: false, retries: true })    // out: note: verified: all 3 states, 4 steps between them, 2 deep
+    fails(|| verify(Line { asked: false, sent: false, retries: true }, Limits { within: some(10) }))
+    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out:     start: Line { asked: false, sent: false, retries: true }
+    // out:     and from here, again and again:
+    // out:     1. Ask: Line { asked: true, sent: true, retries: true }
+    // out:     2. Lose: Line { asked: true, sent: false, retries: true }
+    // out:     3. Send: Line { asked: true, sent: true, retries: true }
+    // out:   what's owed may never come: the last steps can go round for ever
+    // out: something owed may never come
+    fails(|| verify(Line { asked: false, sent: false, retries: false }))
+    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out:     start: Line { asked: false, sent: false, retries: false }
+    // out:     1. Ask: Line { asked: true, sent: true, retries: false }
+    // out:     2. Lose: Line { asked: true, sent: false, retries: false }
+    // out:   it stops with something still owed
+    // out: something owed may never come
+    fails(|| verify(Doors { at: 0 }))
+    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out:     start: Doors { at: 0 }
+    // out:     1. 1: Doors { at: 1 }
+    // out:   what's owed here can never come, whatever happens next
+    // out: something owed may never come
+    println("{explore(Pair { a: 0, b: 0 }).outcome}")
+    // out: Failed { why: `canonical` gives a state for this one in which other things can happen, at:  }
+    fails(|| verify(Pair { a: 0, b: 0 }))
+    // out: the machine breaks a rule after 1 step, the fewest that do:
+    // out:     start: Pair { a: 0, b: 0 }
+    // out:     1. 2: Pair { a: 0, b: 2 }
+    // out:   `canonical` gives a state for this one in which other things can happen
+    // out: the machine breaks a rule
+    verify_against<Ring, RealRing>(Ring { held: [] })
+    // out: note: verified: all 15 states, 28 steps between them, 3 deep
+    // out: note: the real code agrees after each of the 28 steps between 15 states
+}
