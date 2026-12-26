@@ -1,0 +1,427 @@
+// mode: once
+// Exercise paths that aren't visible as ordinary calls. These programs are analyzed only.
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.process.{Command}
+
+fn findings(dir: String, program: String) -> List<Json> {
+    write_text("{dir}/paths.calx", program)!
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy())
+    let out = cmd.args(["analyze", "--json", "paths.calx"]).output()!
+    assert(out.status.success(), "{out.error_text()}{out.text()}")
+    return match parse(out.text())!.pointer("/findings")! {
+        Json.Array(a) => a.copy(),
+        _ => panic("no findings array"),
+    }
+}
+
+fn cycles(dir: String, program: String, count: usize, limited: bool = false) {
+    var seen: usize = 0
+    var warning = false
+    for f in findings(dir, program) {
+        let kind = f.pointer("/kind")!.as_str()!
+        if kind == "lock-order" {
+            seen += 1
+        }
+        if kind == "lock-limit" {
+            warning = true
+        }
+    }
+    assert(seen == count and warning == limited, "{seen} cycles, limit {warning} in {program}")
+}
+
+const LOCKS: str = #"
+import std.sync.{Held, Lock}
+
+fn deeper(l: Lock) {
+    let h: Held = unsafe { l.take() }
+    h.give()
+}
+
+pub fn under(outer: Lock, inner: Lock) {
+    let h = unsafe { outer.take() }
+    deeper(inner)
+    h.give()
+}
+"#
+
+fn with_locks(dir: String, body: String, count: usize) {
+    cycles(dir, "{LOCKS}\n{body}", count)
+}
+
+fn ring(n: i32) -> String {
+    var s = String(LOCKS)
+    s.push_str("\nfn main() \{\n")
+    for i in 0..n {
+        s.push_str("    let l{i} = Lock.new(\"l{i}\")\n")
+    }
+    for i in 0..n {
+        s.push_str("    under(l{i}, l{(i + 1) % n})\n")
+    }
+    s.push_str("\}\n")
+    return s
+}
+
+// The first 46 acquisitions alone produce 1,035 pairs. A separate pair later
+// in the program still has both its orders analyzed.
+fn many_globals() -> String {
+    var s = String("import std.memory.\{Global\}\n")
+    for i in 0..48 {
+        s.push_str("struct T{i} \{ n: i32 \}\n")
+    }
+    s.push_str("fn all() \{\n    unsafe \{\n")
+    for i in 0..46 {
+        s.push_str("        let v{i} = Global<T{i}>.take()!\n")
+    }
+    for i in 0..46 {
+        s.push_str("        Global<T{i}>.put(v{i})\n")
+    }
+    s.push_str("    \}\n\}\n")
+    for i in 46..48 {
+        let j = 93 - i
+        s.push_str("fn first{i}() \{\n    unsafe \{\n")
+        s.push_str("        let x = Global<T{i}>.take()!\n        let y = Global<T{j}>.take()!\n")
+        s.push_str("        Global<T{j}>.put(y)\n        Global<T{i}>.put(x)\n    \}\n\}\n")
+    }
+    s.push_str("fn main() \{\n    all()\n    first46()\n    first47()\n\}\n")
+    return s
+}
+
+fn main() {
+    let dir = temp_dir()!
+    cycles(dir, many_globals(), 1)
+    cycles(dir, ring(9), 1)
+    cycles(dir, ring(17), 0, limited: true)
+    with_locks(dir, #"
+fn hold(l: Lock, n: i32) -> Held ! str {
+    if n < 0 {
+        fail "below 0"
+    }
+    return unsafe { l.take() }
+}
+
+fn wrapped(l: Lock) -> Held ! str {
+    return try hold(l, 1)
+}
+
+fn hold_or_error() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let h = wrapped(a)!
+    deeper(b)
+    h.give()
+    under(b, a)
+}
+
+fn main() {
+    hold_or_error()
+}
+"#, 1)
+    with_locks(dir, #"
+fn hold(l: Lock, n: i32) -> Held? {
+    if n < 0 {
+        return none
+    }
+    return some(unsafe { l.take() })
+}
+
+fn hold_or_error() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let h = hold(a, 1) else return
+    deeper(b)
+    h.give()
+    under(b, a)
+}
+
+fn main() {
+    hold_or_error()
+}
+"#, 1)
+    with_locks(dir, #"
+fn finish(h: own Held, l: Lock) {
+    deeper(l)
+    h.give()
+}
+
+fn passes_held() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let h = unsafe { a.take() }
+    finish(h, b)
+    let g = unsafe { b.take() }
+    finish(g, a)
+}
+
+fn main() {
+    passes_held()
+}
+"#, 1)
+    with_locks(dir, #"
+@handle
+struct Guard {
+    l: Lock
+    n: i32
+}
+
+impl Guard {
+    fn drop(mut self) {
+        let h = unsafe { self.l.take() }
+        h.give()
+        self.n = 0
+    }
+}
+
+fn first(a: Lock, b: Lock) {
+    let h = unsafe { a.take() }
+    {
+        let _g = Guard { l: b.share(), n: 1 }
+    }
+    h.give()
+}
+
+fn drop_takes() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    first(a, b)
+    under(b, a)
+}
+
+fn main() {
+    drop_takes()
+}
+"#, 1)
+    with_locks(dir, #"
+struct It {
+    l: Lock
+    n: i32
+}
+
+impl Iterator<i32> for It {
+    fn next(mut self) -> i32? {
+        let h = unsafe { self.l.take() }
+        h.give()
+        self.n -= 1
+        return if self.n > 0 { some(self.n) } else { none }
+    }
+}
+
+fn iterator() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    under(b, a)
+    let h = unsafe { a.take() }
+    var s = 0
+    for x in (It { l: b.share(), n: 3 }) {
+        s += x
+    }
+    assert(s == 3)
+    h.give()
+}
+
+fn main() {
+    iterator()
+}
+"#, 1)
+    with_locks(dir, #"
+struct Account {
+    id: i32
+    lock: Lock
+}
+
+// Takes the lock of the lower number first, whichever way round it's given the two.
+fn both(a: Account, b: Account, by: i32) -> i32 {
+    if a.id > b.id {
+        return both(b, a, -by)
+    }
+    let h = unsafe { a.lock.take() }
+    let g = unsafe { b.lock.take() }
+    g.give()
+    h.give()
+    return by
+}
+
+fn in_order() {
+    let x = Account { id: 1, lock: Lock.new("x") }
+    let y = Account { id: 2, lock: Lock.new("y") }
+    assert(both(x, y, 5) == 5)
+    assert(both(y, x, 5) == -5)
+}
+
+fn main() {
+    in_order()
+}
+"#, 0)
+    cycles(dir, #"
+import std.memory.{Global}
+import std.sync.{check_globals}
+
+struct A {
+    n: i32
+}
+
+struct B {
+    n: i32
+}
+
+fn fill() {
+    check_globals()
+    unsafe {
+        Global<A>.put(A { n: 1 })
+        Global<B>.put(B { n: 1 })
+    }
+}
+
+fn take_a() -> A ! str {
+    let a = unsafe { Global<A>.take() } else fail "no A"
+    return a
+}
+
+fn global_or_error() {
+    fill()
+    let a = take_a()!
+    let b = unsafe { Global<B>.take() }!
+    unsafe {
+        Global<B>.put(b)
+        Global<A>.put(a)
+    }
+    let b2 = unsafe { Global<B>.take() }!
+    let a2 = take_a()!
+    unsafe {
+        Global<A>.put(a2)
+        Global<B>.put(b2)
+    }
+}
+
+fn main() {
+    global_or_error()
+}
+"#, 1)
+    cycles(dir, #"
+import std.memory.{Global}
+import std.sync.{check_globals}
+
+struct World {
+    n: i32
+}
+
+struct Players {
+    n: i32
+}
+
+// The world while it lasts, and back in its place once it ends.
+@handle
+struct WorldRef {
+    w: World?
+}
+
+impl WorldRef {
+    fn open() -> WorldRef {
+        return WorldRef { w: unsafe { Global<World>.take() } }
+    }
+
+    fn drop(mut self) {
+        if let w = self.w {
+            unsafe { Global<World>.put(w) }
+        }
+        self.w = none
+    }
+}
+
+fn tick() -> i32 {
+    var n = 0
+    {
+        let r = WorldRef.open()
+        if let w = r.w {
+            n = w.n
+        }
+    }
+    let p = unsafe { Global<Players>.take() }!
+    n += p.n
+    unsafe { Global<Players>.put(p) }
+    return n
+}
+
+fn join() -> i32 {
+    let p = unsafe { Global<Players>.take() }!
+    let r = WorldRef.open()
+    let n = p.n + (if let w = r.w { w.n } else { 0 })
+    unsafe { Global<Players>.put(p) }
+    return n
+}
+
+fn guard() {
+    check_globals()
+    unsafe {
+        Global<World>.put(World { n: 1 })
+        Global<Players>.put(Players { n: 2 })
+    }
+    assert(tick() == 3)
+    assert(join() == 3)
+    assert(tick() == 3)
+}
+
+fn main() {
+    guard()
+}
+"#, 0)
+
+    let report = findings(dir, #"
+struct Words {
+    n: i32
+}
+
+impl Iterator<String> for Words {
+    fn next(mut self) -> String? {
+        if self.n == 0 {
+            return none
+        }
+        self.n -= 1
+        return some("word {self.n}")
+    }
+}
+
+fn copied(xs: List<i32>) -> List<i32> {
+    return xs.copy()
+}
+
+fn main() {
+    var total: usize = 0
+    for w in (Words { n: 3 }) {
+        total += w.len()
+    }
+    let base: List<i32> = [1, 2]
+    var i: usize = 0
+    while i < copied(base).len() and i < base.copy().len() {
+        i += 1
+    }
+    println("{total} {i}")
+}
+"#)
+    var direct = false
+    var condition = false
+    var iterator = false
+    for f in report {
+        if f.pointer("/kind")!.as_str()! != "allocation" {
+            continue
+        }
+        let name = f.pointer("/name")!.as_str()!
+        let message = f.pointer("/message")!.as_str()!
+        if name == "main" and f.pointer("/values/loops")!.as_i64()! == 1 {
+            direct = true
+        }
+        if message.contains("in a function a loop calls") {
+            if name == "copied" {
+                condition = true
+            }
+            if name == "Words.next" {
+                iterator = true
+            }
+        }
+    }
+    assert(direct and condition and iterator, "{report}")
+    remove_dir_all(dir)!
+    println("ok")
+    // out: ok
+}

@@ -102,6 +102,10 @@ typedef struct {
 #define CX_VIEW(p) ((void)__builtin_assume_aligned((p), _Alignof(__typeof__(*(p)))))
 #endif
 
+/* The pointer `p`, to a `T` that may also be read or written as another type, which `cast` in
+ * `unsafe` code gives a way to do. */
+#define CX_ANY(T, p) (__extension__({ typedef T __attribute__((__may_alias__)) cx_any; (cx_any*)(p); }))
+
 /* `String`: UTF-8 bytes. With `cap` 0 it doesn't own them: an empty string, or a string literal,
  * which costs nothing to make. Changing such a string copies it to the heap first. All zero bits
  * is the empty string, so a value that was moved away can be zeroed and dropped again safely. */
@@ -2201,6 +2205,40 @@ CX_FN(cx_usize, cx_stacks_names_len, (const cx_u8* names, cx_usize i));
 CX_FN(void, cx_stacks_names_free, (cx_u8* names));
 CX_FN(cx_usize, cx_stacks_place, (cx_u64 at, cx_u8* out, cx_usize cap));
 CX_FN(void, cx_stacks_exit_in, (cx_u32 ms, cx_i32 status));
+/* What threads sleep on and are woken by, and a debug build's check of the order locks are taken in,
+ * in calx_sync.c, behind std.sync and the modules that use it. An event and a lock are given as
+ * their addresses. A wait gives an event's index or 0, -1 once its time is up, and -2 once the
+ * static library its thread works for has stopped. */
+CX_FN(cx_i32, cx_sync_wait, (cx_u32* word, cx_u32 seen, cx_u64 ns));
+CX_FN(void, cx_sync_wake_one, (cx_u32* word));
+CX_FN(void, cx_sync_wake_all, (cx_u32* word));
+CX_FN(cx_bool, cx_sync_in_loop, (void));
+CX_FN(cx_usize, cx_sync_here, (void));
+/* A number no other call in this process gave, from 1. */
+CX_FN(cx_u64, cx_sync_serial, (void));
+CX_FN(cx_usize, cx_sync_event_new, (cx_bool manual));
+CX_FN(cx_usize, cx_sync_event_given, (cx_u64 object));
+CX_FN(cx_u64, cx_sync_event_object, (cx_usize at));
+CX_FN(void, cx_sync_event_share, (cx_usize at));
+CX_FN(void, cx_sync_event_drop, (cx_usize at));
+CX_FN(void, cx_sync_event_set, (cx_usize at));
+CX_FN(cx_bool, cx_sync_event_reset, (cx_usize at));
+CX_FN(cx_usize, cx_sync_events_most, (void));
+CX_FN(cx_i32, cx_sync_wait_any, (const cx_usize* events, cx_usize n, cx_u64 ns));
+CX_FN(cx_usize, cx_sync_lock_new, (const cx_u8* name, cx_usize len));
+CX_FN(void, cx_sync_lock_share, (cx_usize at));
+CX_FN(void, cx_sync_lock_drop, (cx_usize at));
+CX_FN(cx_u64, cx_sync_lock_node, (cx_usize at));
+CX_FN(cx_u32, cx_sync_lock_take, (cx_usize at, cx_bool wait));
+CX_FN(void, cx_sync_lock_give, (cx_usize at));
+CX_FN(cx_bool, cx_sync_order_checked, (void));
+CX_FN(cx_u64, cx_sync_order_node, (const cx_u8* name, cx_usize len, cx_bool task));
+CX_FN(void, cx_sync_order_forget, (cx_u64 node));
+CX_FN(cx_usize, cx_sync_order_before, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(const cx_u8*, cx_sync_order_why, (void));
+CX_FN(void, cx_sync_order_held, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(void, cx_sync_order_given, (cx_u64 node));
+CX_FN(void, cx_sync_order_globals, (void));
 /* A thread's name, which a panic's hook is told, behind std.thread's `set_name` and `name`. */
 CX_FN(void, cx_thread_set_name, (const cx_u8* name, cx_usize len));
 CX_FN(const cx_u8*, cx_thread_name, (void));

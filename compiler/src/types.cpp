@@ -635,7 +635,14 @@ bool send_walk(const Type* t, int depth, Seen& seen) {
             return true;
         case TypeKind::struct_: {
             // `unsafe impl Send for S {}` (CLX-333): the code vouches for what its pointers point at.
-            if (t->item->send_vouched) return true;
+            // `unsafe impl<T: Send> Send for S<T> {}` does it for the types that are `Send` themselves.
+            if (t->generic ? t->generic->send_vouched : t->item->send_vouched) {
+                for (std::size_t i = 0; i < t->args.size(); i++) {
+                    if (t->generic && t->generic->type_params[i]->length_param) continue;
+                    if (!send_walk(t->args[i], depth + 1, seen)) return false;
+                }
+                return true;
+            }
             const Item* s = t->item->resolved ? t->item : t->generic ? t->generic : t->item;
             for (const FieldDecl& f : s->fields) {
                 if (f.resolved && !send_walk(f.resolved, depth + 1, seen)) return false;

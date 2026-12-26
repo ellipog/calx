@@ -36,7 +36,22 @@ enum {
     ST_UPDATE,
     ST_CHOOSE,
     ST_POINT,
-    ST_TOOK /* a `next`, `wait` or `wait_for` that takes a message, as `effect` gives it */
+    ST_TOOK, /* a `next`, `wait` or `wait_for` that takes a message, as `effect` gives it */
+    /* std.sync's. A thread that sleeps on a word looks at it, and is asleep unless it has changed.
+     * Its next step is waking up, which it can take once another thread has woken it. So a store
+     * without a wake leaves it asleep, as it can outside a check. */
+    ST_ASLEEP, /* looks at a word, and goes to sleep on it */
+    ST_AWAKE,  /* wakes up */
+    ST_AWAKE_FOR, /* or its time runs out */
+    ST_WAKE,   /* wakes one that sleeps on a word: any, which is a choice */
+    ST_WAKE_ALL,
+    ST_LOCK,
+    ST_TRY,
+    ST_GIVE,
+    ST_EVENT, /* waits for the first of some events */
+    ST_EVENT_FOR,
+    ST_SET,
+    ST_RESET
 };
 
 static int sched_mine(void);
@@ -128,6 +143,8 @@ typedef struct {
     int ended;   /* and by itself, not since the run was over */
     int leaving; /* it's jumping out, since the run is over */
     int yields;  /* its last step found nothing, or was a wait */
+    const cx_u32* asleep; /* the word it sleeps on */
+    int woken;   /* and whether another has woken it */
     op_t op;     /* what it does next */
     cx_u32 born; /* the step it was started in, counted from 1 */
     cx_u64 priority;
@@ -267,6 +284,19 @@ static int depends(cx_u32 a, cx_u32 ao, cx_u32 b, cx_u32 bo) {
         b = k;
         bo = o;
     }
+    if (b >= ST_ASLEEP) {
+        /* A thread asleep for a time moves the clock if that runs out. */
+        if (a == ST_NOW) return b == ST_AWAKE_FOR || b == ST_EVENT_FOR;
+        if (b <= ST_WAKE_ALL) {
+            /* Going to sleep reads the word, and so does running out of time. Two that wake leave the
+             * same threads awake either way, once every choice of which has been tried. */
+            if (a == ST_STORE || a == ST_UPDATE) return (b == ST_ASLEEP || b == ST_AWAKE_FOR) && overlap(ao, bo);
+            return a >= ST_ASLEEP && a < ST_WAKE && b >= ST_WAKE && overlap(ao, bo);
+        }
+        if (b <= ST_GIVE) return a >= ST_LOCK && ao == bo;
+        /* 0 is several events. */
+        return a >= ST_EVENT && !(a == ST_SET && b == ST_SET) && (ao == bo || !ao || !bo);
+    }
     if (b == ST_TOOK) return (a == ST_TOOK || a == ST_CLOSE_R || (a >= ST_NEXT && a <= ST_WAIT_FOR)) && ao == bo;
     switch (a) {
     case ST_SEND: return (b == ST_SEND || b == ST_NEXT || b == ST_WAIT || b == ST_WAIT_FOR || b == ST_CLOSE_R) && ao == bo;
@@ -299,6 +329,13 @@ static int can_go(const thread_t* t) {
         const cx_global* g = (const cx_global*)o->on;
         return g->state != G_LENT || g->lent_to == t->mine;
     }
+    case ST_AWAKE: return t->woken;
+    case ST_LOCK: return !*(const cx_u32*)o->on;
+    case ST_EVENT:
+        for (cx_u64 i = 0; i < o->n; i++) {
+            if (*((const cx_u32* const*)o->on)[i]) return 1;
+        }
+        return 0;
     default: return 1;
     }
 }
@@ -336,6 +373,13 @@ static cx_u32 options(cx_u32* order, cx_u64* enabled) {
     for (cx_u32 k = 0, i = from; k < S.threads; k++, i = i + 1 == S.threads ? 0 : i + 1) {
         if (can >> i & 1) order[n++] = i;
     }
+    return n;
+}
+
+/* How many threads sleep on a word that nothing has woken yet. */
+static cx_u32 sleepers(const void* word) {
+    cx_u32 n = 0;
+    for (cx_u32 i = 0; i < S.threads; i++) n += !S.t[i].done && S.t[i].asleep == word && !S.t[i].woken;
     return n;
 }
 
@@ -411,11 +455,12 @@ static void pick(void) {
     s->sleep = asleep;
     s->at = o->at;
     s->printed = (cx_u32)S.out_n;
-    if (o->kind == ST_CHOOSE) {
-        s->values = (cx_u32)o->n;
-        cx_u32 v = o->n > 1 ? given(s->values) : 0;
-        if (v == s->values && o->n > 1) v = S.mode ? (cx_u32)(random_next() % s->values) : 0;
-        s->value = v;
+    if (o->kind == ST_CHOOSE || o->kind == ST_WAKE) {
+        s->values = o->kind == ST_CHOOSE ? (cx_u32)o->n : sleepers(o->on);
+        if (s->values > 1) {
+            s->value = given(s->values);
+            if (s->value == s->values) s->value = S.mode ? (cx_u32)(random_next() % s->values) : 0;
+        }
     }
     S.in_a_row = who == S.turn ? S.in_a_row + 1 : 1;
     S.turn = who;
@@ -597,7 +642,8 @@ static cx_u64 sched_spawn(void (*run)(void*), void* task) {
     thread_t* t = &S.t[id];
     t->run = run;
     t->task = task;
-    t->done = t->ended = t->leaving = t->yields = 0;
+    t->done = t->ended = t->leaving = t->yields = t->woken = 0;
+    t->asleep = 0;
     t->op = (op_t){ST_START, 0, 0, 0, ""};
     t->born = (cx_u32)S.steps_n;
     t->name[0] = 0;
@@ -814,12 +860,12 @@ void cx_sched_point(void) {
     if (me) (void)sched_step(ST_POINT, 0, 0, 0, "");
 }
 
-/* --- what the program's own C calls in such a program (see calx_sched.h) --------------------- */
+/* --- what the program's own C calls in such a program ---------------------------------------- */
 
-/* Before an atomic access of `size` bytes at `p`. Its number is that of the 8 bytes it's in, then a bit
- * for each of those it covers, so a half and the whole count as the same. */
-void cx_sched_atomic(const void* p, cx_u32 kind, cx_u32 size) {
-    if (!me) return;
+/* A number for `size` bytes of memory at `p`: that of the 8 bytes it's in, then a bit for each of those
+ * it covers, so a half and the whole count as the same. It's 0, which might be any, once there are too
+ * many to tell apart, and for one across two words. */
+static cx_u32 address_id(const void* p, cx_u32 size) {
     cx_u32 id = 0;
     cx_usize word = (cx_usize)(uintptr_t)p >> 3;
     cx_u32 from = (cx_u32)((uintptr_t)p & 7);
@@ -831,9 +877,75 @@ void cx_sched_atomic(const void* p, cx_u32 kind, cx_u32 size) {
         S.address[h] = word;
         S.address_id[h] = id = ++S.addresses;
     }
-    /* With too many to tell apart, the rest are 0, which might be any, as is one across two words. */
-    if (id) id = from + size <= 8 ? id << 8 | (((cx_u32)1 << size) - 1) << from : 0;
-    (void)sched_step(kind, id, 0, 0, "");
+    return id && from + size <= 8 ? id << 8 | (((cx_u32)1 << size) - 1) << from : 0;
+}
+
+/* Before an atomic access of `size` bytes at `p`. */
+void cx_sched_atomic(const void* p, cx_u32 kind, cx_u32 size) {
+    if (me) (void)sched_step(kind, address_id(p, size), 0, 0, "");
+}
+
+/* --- what std.sync's part of the runtime calls in such a program ------------------------------- */
+
+/* The run this thread is in, or 0, and a number for something it makes. */
+cx_u32 cx_sched_run_now(void) { return sched_run_now(); }
+cx_u32 cx_sched_object(void) { return sched_object(); }
+
+/* As `cx_sync_wait` in calx_sync.c, but for waking up for no reason, which no check tries. */
+cx_i32 cx_sched_word_wait(const cx_u32* word, cx_u32 seen, cx_u64 ns) {
+    cx_u32 id = address_id(word, 4);
+    (void)sched_step(ST_ASLEEP, id, word, 0, "");
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != seen) return 0;
+    sched_got(1);
+    me->woken = 0;
+    me->asleep = word;
+    (void)sched_step(ns == ~(cx_u64)0 ? ST_AWAKE : ST_AWAKE_FOR, id, word, ns, "");
+    me->asleep = 0;
+    if (me->woken) {
+        sched_got(1);
+        return 0;
+    }
+    sched_wait_ended(ns);
+    return __atomic_load_n(word, __ATOMIC_ACQUIRE) != seen ? 0 : -1;
+}
+
+void cx_sched_word_wake(const cx_u32* word, int all) {
+    (void)sched_step(all ? ST_WAKE_ALL : ST_WAKE, address_id(word, 4), word, 0, "");
+    cx_u32 skip = S.steps[S.steps_n - 1].value;
+    for (cx_u32 i = 0; i < S.threads; i++) {
+        thread_t* t = &S.t[i];
+        if (t->done || t->asleep != word || t->woken || (!all && skip--)) continue;
+        t->woken = 1;
+        sched_got(1);
+        if (!all) break;
+    }
+}
+
+/* A lock's word is 0 when it's free. Gives whether this thread may have it now. */
+int cx_sched_lock_take(const cx_u32* word, cx_u32 id, int wait) {
+    (void)sched_step(wait ? ST_LOCK : ST_TRY, id, word, 0, "");
+    if (*word) return 0;
+    sched_got(1);
+    return 1;
+}
+void cx_sched_lock_give(cx_u32 id) { (void)sched_step(ST_GIVE, id, 0, 0, ""); }
+
+/* Waits until one of `n` events is set, by the words that say so, or its time runs out. `id` is the
+ * event's, or 0 for several. */
+void cx_sched_event_wait(const cx_u32* const* set, cx_usize n, cx_u32 id, cx_u64 ns) {
+    (void)sched_step(ns == ~(cx_u64)0 ? ST_EVENT : ST_EVENT_FOR, id, set, n, "");
+    for (cx_usize i = 0; i < n; i++) {
+        if (*set[i]) {
+            sched_got(1);
+            return;
+        }
+    }
+    sched_wait_ended(ns);
+}
+void cx_sched_event_set(cx_u32 id) { (void)sched_step(ST_SET, id, 0, 0, ""); }
+void cx_sched_event_reset(cx_u32 id, const cx_u32* set) {
+    (void)sched_step(ST_RESET, id, 0, 0, "");
+    sched_got(*set);
 }
 
 void cx_sched_sleep(cx_u64 ns) {

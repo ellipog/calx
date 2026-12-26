@@ -1,0 +1,71 @@
+// The atomic operations beside loads, stores, compare-and-swap and adding: exchange, subtracting,
+// or, and, sequentially consistent loads and stores, and the compare-and-swap that gives what it
+// found; and std.hint's `spin`.
+
+import std.hint.{spin}
+import std.thread.{Task}
+
+// Takes a word 0 to 1 and back, `n` times, adding to `at + 8` in between without atomics, so a
+// lost turn shows in the sum.
+struct Turns {
+    at: usize
+    n: u64
+}
+
+impl Task for Turns {
+    fn run(own self) {
+        unsafe {
+            let lock = self.at.to_ptr<u64>()
+            let sum = lock.add(1)
+            for _ in 0..self.n {
+                while lock.atomic_exchange_acq_rel(1) != 0 {
+                    spin()
+                }
+                sum.write(sum.read() + 1)
+                lock.atomic_store_release(0)
+            }
+        }
+    }
+}
+
+fn main() {
+    var words: List<u64> = [5, 0b1100]
+    var small: List<u8> = [250]
+    var signed: List<i32> = [-3]
+    unsafe {
+        let p = words.as_mut_ptr()
+        println("{p.atomic_exchange_acq_rel(9)} {p.read()}")    // out: 5 9
+        println("{p.atomic_fetch_sub_relaxed(4)} {p.read()}")   // out: 9 5
+        println("{p.atomic_fetch_sub_acq_rel(6)} {p.read()}")   // out: 5 18446744073709551615
+        let q = p.add(1)
+        println("{q.atomic_fetch_or_acq_rel(0b0011)} {q.read()}")     // out: 12 15
+        println("{q.atomic_fetch_and_acq_rel(0b0110)} {q.read()}")    // out: 15 6
+        q.atomic_store_seq_cst(77)
+        println("{q.atomic_load_seq_cst()}")    // out: 77
+
+        // The value found is the one expected when it stored, and the one that was there when not.
+        println("{q.atomic_cas_seen_acq_rel(77, 78)} {q.read()}")    // out: 77 78
+        println("{q.atomic_cas_seen_acq_rel(77, 79)} {q.read()}")    // out: 78 78
+
+        // They wrap, on every width.
+        let b = small.as_mut_ptr()
+        println("{b.atomic_fetch_sub_acq_rel(251)} {b.read()}")    // out: 250 255
+        let i = signed.as_mut_ptr()
+        println("{i.atomic_fetch_and_acq_rel(0xFF)} {i.atomic_exchange_acq_rel(-7)} {i.read()}")    // out: -3 253 -7
+
+        // The operands are worked out before the operation, the pointer first.
+        let r = words.as_mut_ptr()
+        r.write(1)
+        println("{r.atomic_fetch_or_acq_rel(r.atomic_exchange_acq_rel(8))} {r.read()}")    // out: 8 9
+    }
+
+    var shared: List<u64> = [0, 0]
+    unsafe {
+        let at = shared.as_mut_ptr().addr()
+        let a = Thread.spawn(Turns { at: at, n: 20000 })
+        let b = Thread.spawn(Turns { at: at, n: 20000 })
+        a.join()
+        b.join()
+        println("{at.to_ptr<u64>().add(1).read()}")    // out: 40000
+    }
+}

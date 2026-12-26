@@ -2924,6 +2924,7 @@ private:
     // `unsafe impl Send for S {}` (CLX-333): `Send` is worked out from what a type holds, and a
     // pointer isn't, since nothing says what it points at can be used from another thread. Code that
     // knows, as a struct holding a C library's context that the library lets any thread use, says so.
+    // `unsafe impl<T: Send> Send for S<T> {}` says it of a generic struct, for every `T` that's `Send`.
     bool send_impl(Item* impl) {
         const TypeExpr* i = impl->interface;
         bool names_send = i && i->kind == TypeExprKind::named && i->path.parts.size() == 1 && i->args.empty() &&
@@ -2940,26 +2941,73 @@ private:
                            "when the code vouches for what they point at, with `unsafe impl Send for S {}`");
             return true;
         }
-        if (!impl->members.empty() || !impl->generics.empty()) {
-            error(impl->span, "`unsafe impl Send for S {}` is empty, and isn't generic");
+        if (!impl->members.empty()) {
+            error(impl->span, "`unsafe impl Send for S {}` is empty: `Send` has no functions");
             return true;
         }
         std::size_t mark = push_env(impl);
         Type* t = resolve_type(impl->self_type);
         pop_env(mark);
         if (is_bad(t)) return true;
-        if (t->kind != TypeKind::struct_ || t->generic || !t->item->type_params.empty() || t->item->module != scope_->module) {
-            error(impl->self_type->span, "`unsafe impl Send` is for a struct that isn't generic, in its own module");
+        Item* s = t->generic ? t->generic : t->item;
+        if (t->kind != TypeKind::struct_ || s->module != scope_->module) {
+            error(impl->self_type->span, "`unsafe impl Send` is for a struct, in its own module");
             return true;
         }
-        if (t->item->send_vouched) {
-            error(impl->span, name_of(t) + " is already vouched for as `Send`");
+        if (!send_impl_covers(impl, s, t)) return true;
+        if (s->send_vouched) {
+            error(impl->span, q(text(s->name)) + " is already vouched for as `Send`");
             return true;
         }
         note_unsafe_use(impl->span, "`unsafe impl`");
-        t->item->send_vouched = true;
-        use_item(t->item);
+        s->send_vouched = true;
+        use_item(s);
         return true;
+    }
+
+    // Whether `unsafe impl Send` for `t` is for every type the struct `s` takes that's `Send`, as
+    // that's what a `Send` struct is known by: whether its types are.
+    bool send_impl_covers(const Item* impl, const Item* s, const Type* t) {
+        for (Type* p : impl->type_params) {
+            if (std::find(t->args.begin(), t->args.end(), p) == t->args.end()) {
+                error(param_spans_[p], "generic parameter " + q(p->name) + " must appear in the impl's type, " + name_of(t));
+                return false;
+            }
+        }
+        std::unordered_set<const Type*> seen;
+        for (std::size_t i = 0; i < t->args.size(); i++) {
+            Type* p = t->args[i];
+            if (p->kind != TypeKind::param || p->assoc_base || !seen.insert(p).second) {
+                error(impl->self_type->span, "`unsafe impl Send` for a generic struct is for every type it takes: " +
+                                                 q(send_impl_text(s)));
+                return false;
+            }
+            if (p->length_param) continue;
+            if (!p->send_bound) {
+                error(param_spans_[p], "a thread that has " + a_type(t) + " can reach its " + q(p->name) + ", so " + q(p->name) +
+                                           " has to be `Send` too: " + q(send_impl_text(s)));
+                return false;
+            }
+            Type* own = s->type_params[i];
+            std::vector<Item*> had(own->bounds.begin(), own->bounds.end());
+            bool more = p->call || (p->copy_bound && !own->copy_bound) || (p->equal_bound && !own->equal_bound) ||
+                        (p->display_bound && !own->display_bound) || (p->hash_bound && !own->hash_bound) ||
+                        (p->order_bound && !own->order_bound) || (p->java_hash_bound && !own->java_hash_bound);
+            for (Item* b : p->bounds) more = more || std::find(had.begin(), had.end(), b) == had.end();
+            if (more) {
+                error(param_spans_[p], "`unsafe impl Send` asks only that " + q(p->name) + " is `Send`; a bound the struct needs goes on " +
+                                           q(text(s->name)) + " itself");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // How a struct that takes types is vouched for: `unsafe impl<T: Send, const N: usize> Send for S<T, N> {}`.
+    std::string send_impl_text(const Item* s) const {
+        std::string names;
+        for (const Type* p : s->type_params) names += (names.empty() ? "" : ", ") + std::string(p->name);
+        return "unsafe impl<" + params_text(s, true) + "> Send for " + std::string(text(s->name)) + "<" + names + "> {}";
     }
 
     // The parameters of the generic struct `s` as an `impl` of it writes them, with the bounds the
@@ -15614,6 +15662,14 @@ private:
         else if (m == "atomic_cas_acq_rel") b = BMethod::ptr_atomic_cas_acq_rel, param = recv->elem, param2 = recv->elem, result = T.bool_, need_mut = true, need_atomic_int = true;
         else if (m == "atomic_fetch_add_relaxed") b = BMethod::ptr_atomic_fetch_add_relaxed, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
         else if (m == "atomic_fetch_add_acq_rel") b = BMethod::ptr_atomic_fetch_add_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_load_seq_cst") b = BMethod::ptr_atomic_load_seq_cst, result = recv->elem, need_atomic_int = true;
+        else if (m == "atomic_store_seq_cst") b = BMethod::ptr_atomic_store_seq_cst, param = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_exchange_acq_rel") b = BMethod::ptr_atomic_exchange_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_cas_seen_acq_rel") b = BMethod::ptr_atomic_cas_seen_acq_rel, param = recv->elem, param2 = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_sub_relaxed") b = BMethod::ptr_atomic_fetch_sub_relaxed, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_sub_acq_rel") b = BMethod::ptr_atomic_fetch_sub_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_or_acq_rel") b = BMethod::ptr_atomic_fetch_or_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
+        else if (m == "atomic_fetch_and_acq_rel") b = BMethod::ptr_atomic_fetch_and_acq_rel, param = recv->elem, result = recv->elem, need_mut = true, need_atomic_int = true;
         else if (m == "is_null") b = BMethod::ptr_is_null, result = T.bool_;
         else if (m == "addr") b = BMethod::ptr_addr, result = T.usize;
         else if (m == "to_box") b = BMethod::ptr_to_box, result = T.box_of(recv->elem);
@@ -16883,6 +16939,9 @@ private:
         if (mod == "std.net" || mod.rfind("std.net.", 0) == 0) return "WebAssembly modules have no direct network socket access";
         if (mod == "std.process") return "WebAssembly modules can't spawn OS processes";
         if (mod == "std.thread" || mod == "std.schedule") return "WebAssembly modules have no OS threads";
+        if (mod == "std.sync" || mod == "std.ring" || mod == "std.stage" || mod == "std.workers" || mod == "std.buffers") {
+            return "WebAssembly modules have no OS threads";
+        }
         if (mod == "std.http" || mod.rfind("std.http.", 0) == 0) return "WebAssembly modules have no direct network access";
         if (mod == "std.signal") return "WebAssembly modules have no OS signals";
         if (mod == "std.stacks") return "WebAssembly modules have no OS threads";

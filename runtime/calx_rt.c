@@ -1437,6 +1437,8 @@ int lib_ever_panicked;
  * every thread waiting on a queue or for a `Global`'s value, so a thread of a run that has
  * stopped sees it has. */
 void (*cx_staticlib_wake)(void);
+/* The same for calx_sync.c, once a thread has slept on something of std.sync's. */
+void (*cx_staticlib_wake_sync)(void);
 /* The same for calx_signal.c, once the library handles a signal or waits for one. With 1, for `calx_shutdown`, it also
  * gives the host back what it had for each. */
 void (*cx_staticlib_signals)(int over);
@@ -1448,6 +1450,8 @@ void lib_tell_threads(void) {
 #endif
     /* After the store, so a thread about to wait either sees it or is woken (see calx_thread.c). */
     void (*wake)(void) = __atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST);
+    if (wake) wake();
+    wake = __atomic_load_n(&cx_staticlib_wake_sync, __ATOMIC_SEQ_CST);
     if (wake) wake();
     void (*signals)(int) = __atomic_load_n(&cx_staticlib_signals, __ATOMIC_SEQ_CST);
     if (signals) signals(0);

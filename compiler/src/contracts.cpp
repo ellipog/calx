@@ -447,8 +447,8 @@ constexpr const char* kTriesAgain = "this loop tries again until it works, with 
 
 // A store cannot tell a loop whether to try again.
 bool reads_atomic(BMethod m) {
-    return m >= BMethod::ptr_atomic_load_relaxed && m <= BMethod::ptr_atomic_fetch_add_acq_rel &&
-           m != BMethod::ptr_atomic_store_relaxed && m != BMethod::ptr_atomic_store_release;
+    return m >= BMethod::ptr_atomic_load_relaxed && m <= BMethod::ptr_atomic_fetch_and_acq_rel &&
+           m != BMethod::ptr_atomic_store_relaxed && m != BMethod::ptr_atomic_store_release && m != BMethod::ptr_atomic_store_seq_cst;
 }
 
 // A place a loop's condition reads or its body changes: a local, then its fields, up to an index.

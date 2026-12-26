@@ -216,6 +216,10 @@ enum class BMethod : std::uint16_t {
     ptr_atomic_load_relaxed, ptr_atomic_load_acquire,
     ptr_atomic_store_relaxed, ptr_atomic_store_release,
     ptr_atomic_cas_acq_rel, ptr_atomic_fetch_add_relaxed, ptr_atomic_fetch_add_acq_rel,
+    // The rest of C's atomic operations that a lock-free structure needs. `cas_seen` gives the
+    // value it found, which is the one expected when it stored.
+    ptr_atomic_load_seq_cst, ptr_atomic_store_seq_cst, ptr_atomic_exchange_acq_rel, ptr_atomic_cas_seen_acq_rel,
+    ptr_atomic_fetch_sub_relaxed, ptr_atomic_fetch_sub_acq_rel, ptr_atomic_fetch_or_acq_rel, ptr_atomic_fetch_and_acq_rel,
     addr_to_ptr, addr_to_fn,  // on a `usize`: the pointer, or the C function, at that address (CLX-389)
     box_into_ptr,  // `b.into_ptr()` on a `Box` (CLX-333)
     // On an `Arena`: a list from it, freeing everything at once, and the bytes taken since; and
