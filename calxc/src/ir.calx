@@ -26,6 +26,9 @@ pub enum IrOp {
     SRem
     UDiv
     URem
+    UMulHi     // high 64 bits of unsigned 64x64 -> 128-bit product (mul r64 -> rdx)
+    UDivWideQ  // quotient of (a:hi, b:lo) / c:d (div r64 -> rax)
+    UDivWideR  // remainder of (a:hi, b:lo) % c:d (div r64 -> rdx)
     And
     Or
     Xor
@@ -44,6 +47,7 @@ pub enum IrOp {
     FDiv
     FNeg
     FSqrt
+    FMulAdd    // a * b + c -> f64 (single-rounding FMA)
     I2F
     F2I
     // Comparisons (result is Bool 0/1)
@@ -140,6 +144,12 @@ pub enum IrOp {
     DlClose          // a = lib_ptr -> void
     ThreadSpawn      // a = fn_ptr, b = arg_ptr -> i64 handle
     ThreadJoin       // a = handle -> void
+    CaptureStart     // a = StrBuf*(ptr) -> prev_cap(ptr)
+    CaptureEnd       // a = prev_cap(ptr) -> void
+    WriteRaw         // a = buf_ptr(ptr), b = byte_len(i64) -> void
+    StdinRead        // a = buf_ptr(ptr), b = cap(i64) -> bytes_read(i64)
+    WallClockMs      // -> unix_ms(i64)
+    CryptoRandom     // a = buf_ptr(ptr), b = byte_len(i64) -> void
     ProcRun          // a = prog_str, b = args_list, imm = capture(0/1) -> Result<ProcOut, Str>
     // Calls & Builtins
     Call       // imm = fn_idx, args = call_args
@@ -296,6 +306,9 @@ fn op_name(op: IrOp) -> String {
         SRem => String("srem"),
         UDiv => String("udiv"),
         URem => String("urem"),
+        UMulHi => String("umulhi"),
+        UDivWideQ => String("udivwide.q"),
+        UDivWideR => String("udivwide.r"),
         And => String("and"),
         Or => String("or"),
         Xor => String("xor"),
@@ -313,6 +326,7 @@ fn op_name(op: IrOp) -> String {
         FDiv => String("fdiv"),
         FNeg => String("fneg"),
         FSqrt => String("fsqrt"),
+        FMulAdd => String("fmuladd"),
         I2F => String("i2f"),
         F2I => String("f2i"),
         CmpEq => String("cmp.eq"),
@@ -401,6 +415,12 @@ fn op_name(op: IrOp) -> String {
         DlClose => String("dl.close"),
         ThreadSpawn => String("thread.spawn"),
         ThreadJoin => String("thread.join"),
+        CaptureStart => String("capture.start"),
+        CaptureEnd => String("capture.end"),
+        WriteRaw => String("io.write_raw"),
+        StdinRead => String("io.stdin_read"),
+        WallClockMs => String("time.wall_ms"),
+        CryptoRandom => String("crypto.random"),
         ProcRun => String("proc.run"),
         Call => String("call"),
         FnAddr => String("fn.addr"),

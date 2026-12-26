@@ -11,7 +11,7 @@ import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_st
 
 fn is_pure(op: IrOp) -> bool {
     return match op {
-        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | MapLen => true,
+        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | MapLen => true,
         _ => false,
     }
 }
@@ -4620,14 +4620,14 @@ fn opt_dce(f: mut IrFn) {
 // in compute-dense kernels (3D Perlin noise, terrain math, crypto) to eliminate stack spills!
 fn is_sched_pure(op: IrOp) -> bool {
     return match op {
-        Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F2I | F64ToBits | F64FromBits | PtrLoadIdx8 | ListGetUnchecked => true,
+        Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | F64ToBits | F64FromBits | PtrLoadIdx8 | ListGetUnchecked => true,
         _ => false,
     }
 }
 
 fn is_sched_barrier(op: IrOp) -> bool {
     return match op {
-        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
+        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
         _ => false,
     }
 }

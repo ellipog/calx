@@ -97,6 +97,14 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
         String("GetProcAddress"),
         String("FreeLibrary"),
         String("CreateThread"),
+        String("GetSystemTimeAsFileTime"),
+        String("GetCurrentDirectoryA"),
+        String("SetCurrentDirectoryA"),
+        String("MoveFileExA"),
+        String("CopyFileA"),
+        String("SetFilePointerEx"),
+        String("FlushFileBuffers"),
+        String("GetLastError"),
     ]
     let n_imp = i64.wrap(imports.len())
     var rdata: List<u8> = []

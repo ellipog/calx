@@ -80,6 +80,7 @@ const IAT_LOAD_LIB_A: i64 = 26
 const IAT_GET_PROC_ADDR: i64 = 27
 const IAT_FREE_LIB: i64 = 28
 const IAT_CREATE_THREAD: i64 = 29
+const IAT_GET_SYS_TIME_FT: i64 = 30
 
 // .data offsets
 const DATA_STDOUT: i64 = 0
@@ -89,8 +90,11 @@ const DATA_WRITTEN: i64 = 24
 const DATA_QPF: i64 = 32
 const DATA_ARENA_CUR: i64 = 40
 const DATA_ARENA_END: i64 = 48
+const DATA_CAPTURE_STR: i64 = 56
 const DATA_FMT_BUF: i64 = 64
 const DATA_NONE_PAIR: i64 = 320
+const DATA_STDIN: i64 = 336
+const DATA_BCRYPT_FN: i64 = 344
 const DATA_TOTAL_SIZE: i64 = 512
 
 // Built-in native micro-runtime helper indices
@@ -161,7 +165,10 @@ const RT_DL_SYM: i64 = 63
 const RT_DL_CLOSE: i64 = 64
 const RT_THREAD_SPAWN: i64 = 65
 const RT_THREAD_JOIN: i64 = 66
-const RT_COUNT: usize = 67
+const RT_STDIN_READ: i64 = 67
+const RT_WALL_CLOCK_MS: i64 = 68
+const RT_CRYPTO_RANDOM: i64 = 69
+const RT_COUNT: usize = 70
 
 struct LocalFix {
     code_off: i64
@@ -181,6 +188,8 @@ struct Asm {
     str_oob: i32
     str_dot: i32
     str_minus: i32
+    str_bcrypt: i32
+    str_bcrypt_fn: i32
     str_win: i32
     str_linux: i32
     str_io_err: i32
@@ -677,6 +686,7 @@ fn neg_r(a: mut Asm, dst: i32)    { emit8(mut a, rex(1, 0, 0, dst)); emit8(mut a
 fn not_r(a: mut Asm, dst: i32)    { emit8(mut a, rex(1, 0, 0, dst)); emit8(mut a, 0xF7); emit8(mut a, modrm(3, 2, dst)) }
 fn cqo_op(a: mut Asm)             { emit8(mut a, 0x48); emit8(mut a, 0x99) }
 fn idiv_r(a: mut Asm, src: i32)   { emit8(mut a, rex(1, 0, 0, src)); emit8(mut a, 0xF7); emit8(mut a, modrm(3, 7, src)) }
+fn mul_r(a: mut Asm, src: i32)    { emit8(mut a, rex(1, 0, 0, src)); emit8(mut a, 0xF7); emit8(mut a, modrm(3, 4, src)) }
 fn div_r(a: mut Asm, src: i32)    { emit8(mut a, rex(1, 0, 0, src)); emit8(mut a, 0xF7); emit8(mut a, modrm(3, 6, src)) }
 
 fn shl_imm(a: mut Asm, dst: i32, sh: i64) { emit8(mut a, rex(1, 0, 0, dst)); emit8(mut a, 0xC1); emit8(mut a, modrm(3, 4, dst)); emit8(mut a, sh & 63) }
@@ -1032,6 +1042,13 @@ fn shrx_rrr(a: mut Asm, dst: i32, src: i32, cnt: i32) {
 fn sarx_rrr(a: mut Asm, dst: i32, src: i32, cnt: i32) {
     vex3(mut a, dst, 0, src, 2, 1, cnt, 0, 2); emit8(mut a, 0xF7); emit8(mut a, modrm(3, dst, src))
 }
+// FMA3 single-rounding fused multiply-add: xmm_dst = xmm_dst * xmm_s1 + xmm_s2
+fn vfmadd213sd_xxx(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 2, 1, s1, 0, 1); emit8(mut a, 0xA9); emit8(mut a, modrm(3, dst, s2))
+}
+fn vfmadd213sd_x_rsp(a: mut Asm, dst: i32, s1: i32) {
+    vex3(mut a, dst, 0, RSP, 2, 1, s1, 0, 1); emit8(mut a, 0xA9); emit8(mut a, modrm(0, dst, 4)); emit8(mut a, 0x24)
+}
 
 // --- Built-in Native Micro-Runtime Emission (Pure x86-64 Machine Code!) ---
 
@@ -1045,6 +1062,10 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     if is_win {
         // Windows invokes entry with RSP%16 == 8 -> sub rsp, 40 aligns RSP to 16 + 32B shadow space!
         sub_ri32(mut a, RSP, 40)
+        // g_stdin = GetStdHandle(-10)
+        mov_ri64(mut a, RCX, -10)
+        call_iat(mut a, IAT_GET_STD_HANDLE)
+        store_data64(mut a, DATA_STDIN, RAX)
         // g_stdout = GetStdHandle(-11)
         mov_ri64(mut a, RCX, -11)
         call_iat(mut a, IAT_GET_STD_HANDLE)
@@ -1073,6 +1094,39 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
 
     // 0: RT_WRITE_RAW(rcx = is_err(0/1), rdx = buf_ptr, r8 = byte_len)
     rt_offs[usize.wrap(RT_WRITE_RAW)] = here(a)
+    let l_wr_nocap = new_label(mut a)
+    test_rr(mut a, RCX, RCX)
+    jcc_label(mut a, 0x85, l_wr_nocap) // stderr bypasses stdout capture
+    load_data64(mut a, RAX, DATA_CAPTURE_STR)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x84, l_wr_nocap) // no capture active
+    // Redirect stdout into StrBuf* at [DATA_CAPTURE_STR]
+    push_r(mut a, RBX)
+    push_r(mut a, R12)
+    push_r(mut a, R13)
+    mov_rr(mut a, RBX, RAX)
+    mov_rr(mut a, R12, RDX)
+    mov_rr(mut a, R13, R8)
+    mov_rr(mut a, RCX, RBX)
+    mov_rr(mut a, RDX, R13)
+    call_rt(mut a, RT_STR_ENSURE)
+    load64(mut a, RCX, RBX, 0)
+    load64(mut a, R9, RBX, 8)
+    add_rr(mut a, RCX, R9)
+    mov_rr(mut a, RDX, R12)
+    mov_rr(mut a, R8, R13)
+    call_rt(mut a, RT_MEMCPY)
+    load64(mut a, R9, RBX, 8)
+    add_rr(mut a, R9, R13)
+    store64(mut a, RBX, 8, R9)
+    load64(mut a, R10, RBX, 0)
+    mov_ri64(mut a, RAX, 0)
+    store_u8_idx(mut a, R10, R9, RAX)
+    pop_r(mut a, R13)
+    pop_r(mut a, R12)
+    pop_r(mut a, RBX)
+    ret_op(mut a)
+    bind_label(mut a, l_wr_nocap)
     if is_win {
         // Need 16-byte aligned stack + 32B shadow + 5th arg at [rsp+32] -> sub rsp, 56 (entry RSP%16==8 -> 8-56=-48%16==0!)
         sub_ri32(mut a, RSP, 56)
@@ -1102,6 +1156,7 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         mov_ri64(mut a, RAX, 1)
         syscall_op(mut a)
         ret_op(mut a)
+        resolve_local_labels(mut a)
     }
 
     // 1: RT_PRINT_STR(rcx = StrBuf* { data, len, cap })
@@ -3971,6 +4026,124 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     }
     load64(mut a, RBX, RBP, -8)
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 67: RT_STDIN_READ(rcx = buf_ptr, rdx = cap) -> rax = bytes_read
+    rt_offs[usize.wrap(RT_STDIN_READ)] = here(a)
+    if is_win {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+        mov_rr(mut a, R8, RDX)       // nNumberOfBytesToRead
+        mov_rr(mut a, RDX, RCX)      // lpBuffer
+        load_data64(mut a, RCX, DATA_STDIN)
+        lea_disp(mut a, R9, RBP, -8)    // lpNumberOfBytesRead (DWORD)
+        mov_ri64(mut a, RAX, 0)
+        store64(mut a, RBP, -8, RAX)
+        store64(mut a, RSP, 32, RAX) // lpOverlapped = NULL
+        call_iat(mut a, IAT_READ_FILE)
+        mov_ri64(mut a, RDX, 0)
+        test_rr(mut a, RAX, RAX)
+        let l_sr_done = new_label(mut a)
+        jcc_label(mut a, 0x84, l_sr_done)
+        load64(mut a, RDX, RBP, -8)
+        mov_ri64(mut a, RCX, 0xFFFFFFFF)
+        and_rr(mut a, RDX, RCX)
+        bind_label(mut a, l_sr_done)
+        mov_rr(mut a, RAX, RDX)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else {
+        mov_rr(mut a, RSI, RCX)
+        mov_rr(mut a, RDX, RDX)
+        mov_ri64(mut a, RDI, 0)
+        mov_ri64(mut a, RAX, 0)
+        syscall_op(mut a)
+        cmp_ri32(mut a, RAX, 0)
+        let l_sr_l = new_label(mut a)
+        jcc_label(mut a, 0x8D, l_sr_l)
+        mov_ri64(mut a, RAX, 0)
+        bind_label(mut a, l_sr_l)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    }
+
+    // 68: RT_WALL_CLOCK_MS() -> rax = unix_ms
+    rt_offs[usize.wrap(RT_WALL_CLOCK_MS)] = here(a)
+    if is_win {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        lea_disp(mut a, RCX, RBP, -8)
+        call_iat(mut a, IAT_GET_SYS_TIME_FT)
+        load64(mut a, RAX, RBP, -8)
+        mov_ri64(mut a, RCX, 116444736000000000)
+        sub_rr(mut a, RAX, RCX)
+        mov_ri64(mut a, RCX, 10000)
+        cqo_op(mut a)
+        idiv_r(mut a, RCX)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    } else {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 32)
+        mov_ri64(mut a, RDI, 0) // CLOCK_REALTIME
+        lea_disp(mut a, RSI, RBP, -16)
+        mov_ri64(mut a, RAX, 228) // clock_gettime
+        syscall_op(mut a)
+        load64(mut a, RAX, RBP, -16)
+        imul_rri32(mut a, RAX, RAX, 1000)
+        load64(mut a, R8, RBP, -8)
+        mov_ri64(mut a, RCX, 1000000)
+        mov_rr(mut a, R9, RAX)
+        mov_rr(mut a, RAX, R8)
+        cqo_op(mut a)
+        idiv_r(mut a, RCX)
+        add_rr(mut a, RAX, R9)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
+
+    // 69: RT_CRYPTO_RANDOM(rcx = buf_ptr, rdx = len)
+    rt_offs[usize.wrap(RT_CRYPTO_RANDOM)] = here(a)
+    if is_win {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+        store64(mut a, RBP, -8, RBX)
+        store64(mut a, RBP, -16, R12)
+        mov_rr(mut a, RBX, RCX)
+        mov_rr(mut a, R12, RDX)
+        load_data64(mut a, RAX, DATA_BCRYPT_FN)
+        test_rr(mut a, RAX, RAX)
+        let l_cr_have = new_label(mut a)
+        let l_cr_done = new_label(mut a)
+        jcc_label(mut a, 0x85, l_cr_have)
+        let sbc = a.str_bcrypt
+        let sbf = a.str_bcrypt_fn
+        lea_str(mut a, RCX, sbc)
+        add_ri32(mut a, RCX, 8)
+        call_iat(mut a, IAT_LOAD_LIB_A)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_cr_done)
+        mov_rr(mut a, RCX, RAX)
+        lea_str(mut a, RDX, sbf)
+        add_ri32(mut a, RDX, 8)
+        call_iat(mut a, IAT_GET_PROC_ADDR)
+        store_data64(mut a, DATA_BCRYPT_FN, RAX)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_cr_done)
+        bind_label(mut a, l_cr_have)
+        // BCryptGenRandom(NULL, pbBuffer, cbBuffer, BCRYPT_USE_SYSTEM_PREFERRED_RNG=2)
+        mov_rr(mut a, R10, RAX)
+        mov_ri64(mut a, RCX, 0)
+        mov_rr(mut a, RDX, RBX)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, R9, 2)
+        call_r10(mut a)
+        bind_label(mut a, l_cr_done)
+        load64(mut a, R12, RBP, -16)
+        load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else {
+        mov_rr(mut a, RDI, RCX)
+        mov_rr(mut a, RSI, RDX)
+        mov_ri64(mut a, RDX, 0)
+        mov_ri64(mut a, RAX, 318) // getrandom
+        syscall_op(mut a)
+        ret_op(mut a)
+    }
 }
 
 // --- User Function Lowering: Register-Allocated, Instruction-Fused, TCO x86-64 Codegen ---
@@ -4215,14 +4388,14 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
         _ => true,
     }
 }
@@ -5545,7 +5718,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
 
                     if not crosses_call {
                         let is_f64_res = match iop {
-                            FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F64FromBits => true,
+                            FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F64FromBits => true,
                             ListGet | ListGetUnchecked | PtrLoadIdx8 | PtrLoadIdx8Checked => match f.insts[u].ty { F64 => true, _ => false },
                             _ => false,
                         }
@@ -6641,6 +6814,26 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     div_r(mut a, divr)
                     store_val(mut a, fa, ins.id, RDX)
                 },
+                UMulHi => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    let mr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    mul_r(mut a, mr)
+                    store_val(mut a, fa, ins.id, RDX)
+                },
+                UDivWideQ => {
+                    load_val(mut a, f, fa, R10, ins.c)
+                    load_val(mut a, f, fa, RAX, ins.b)
+                    load_val(mut a, f, fa, RDX, ins.a)
+                    div_r(mut a, R10)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                UDivWideR => {
+                    load_val(mut a, f, fa, R10, ins.c)
+                    load_val(mut a, f, fa, RAX, ins.b)
+                    load_val(mut a, f, fa, RDX, ins.a)
+                    div_r(mut a, R10)
+                    store_val(mut a, fa, ins.id, RDX)
+                },
                 SDiv => {
                     load_val(mut a, f, fa, RAX, ins.a)
                     var divr = get_gpr(mut a, f, fa, ins.b, RCX)
@@ -6742,6 +6935,25 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         sqrtsd_xx(mut a, dx, sx)
                     } else {
                         sqrtsd_xx(mut a, 0, sx)
+                        store_f64_val(mut a, fa, ins.id, 0)
+                    }
+                },
+                FMulAdd => {
+                    let ax = get_xmm(mut a, f, fa, ins.a, 0)
+                    if ax != 0 { movsd_xx(mut a, 0, ax) }
+                    let bx = get_xmm(mut a, f, fa, ins.b, 1)
+                    let cx = direct_xmm(f, fa, ins.c)
+                    if cx >= 0 {
+                        vfmadd213sd_xxx(mut a, 0, bx, cx)
+                    } else {
+                        load_val(mut a, f, fa, RAX, ins.c)
+                        push_r(mut a, RAX)
+                        vfmadd213sd_x_rsp(mut a, 0, bx)
+                        pop_r(mut a, RAX)
+                    }
+                    if let dx = fa.temp_xmm.get(ins.id) {
+                        movsd_xx(mut a, dx, 0)
+                    } else {
                         store_f64_val(mut a, fa, ins.id, 0)
                     }
                 },
@@ -7243,23 +7455,27 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
                     load_val(mut a, f, fa, R8, ins.c)
+                    if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
                     call_rt(mut a, RT_MAP_INSERT)
                 },
                 MapGet => {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
+                    if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
                     call_rt(mut a, RT_MAP_GET)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 MapContains => {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
+                    if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
                     call_rt(mut a, RT_MAP_CONTAINS)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 MapRemove => {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
+                    if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
                     call_rt(mut a, RT_MAP_REMOVE)
                     store_val(mut a, fa, ins.id, RAX)
                 },
@@ -7330,6 +7546,37 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 DlClose => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_DL_CLOSE) },
                 ThreadSpawn => { load_val(mut a, f, fa, RCX, ins.a); load_val(mut a, f, fa, RDX, ins.b); call_rt(mut a, RT_THREAD_SPAWN); store_val(mut a, fa, ins.id, RAX) },
                 ThreadJoin => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_THREAD_JOIN) },
+                CaptureStart => {
+                    load_data64(mut a, RAX, DATA_CAPTURE_STR)
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    store_data64(mut a, DATA_CAPTURE_STR, RCX)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                CaptureEnd => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    store_data64(mut a, DATA_CAPTURE_STR, RCX)
+                },
+                WriteRaw => {
+                    load_val(mut a, f, fa, RDX, ins.a)
+                    load_val(mut a, f, fa, R8, ins.b)
+                    mov_ri64(mut a, RCX, 0)
+                    call_rt(mut a, RT_WRITE_RAW)
+                },
+                StdinRead => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    load_val(mut a, f, fa, RDX, ins.b)
+                    call_rt(mut a, RT_STDIN_READ)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                WallClockMs => {
+                    call_rt(mut a, RT_WALL_CLOCK_MS)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                CryptoRandom => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    load_val(mut a, f, fa, RDX, ins.b)
+                    call_rt(mut a, RT_CRYPTO_RANDOM)
+                },
                 ProcRun => {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
@@ -7569,6 +7816,8 @@ pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
     let str_oob = intern_str(mut m, String("panic: index out of bounds"))
     let str_dot = intern_str(mut m, String("."))
     let str_minus = intern_str(mut m, String("-"))
+    let str_bcrypt = intern_str(mut m, String("bcrypt.dll"))
+    let str_bcrypt_fn = intern_str(mut m, String("BCryptGenRandom"))
     let str_win = intern_str(mut m, String("windows"))
     let str_linux = intern_str(mut m, String("linux"))
     let str_io_err = intern_str(mut m, String("io error"))
@@ -7585,6 +7834,8 @@ pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
         str_oob: str_oob,
         str_dot: str_dot,
         str_minus: str_minus,
+        str_bcrypt: str_bcrypt,
+        str_bcrypt_fn: str_bcrypt_fn,
         str_win: str_win,
         str_linux: str_linux,
         str_io_err: str_io_err,

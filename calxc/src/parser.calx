@@ -202,21 +202,250 @@ fn parse_int_literal(raw: String) -> i64 {
     return acc
 }
 
+// Exact IEEE-754 decimal-to-f64 converter (0-ULP correctly rounded to nearest, ties to even!)
+// Uses base-2^30 big-integer shift-and-divide so 1.0e-300, subnormals, and extreme exponents are bit-exact.
+const BI_BASE: u64 = 1073741824 // 2^30
+const BI_MASK: u64 = 1073741823
+
+fn bi_trim(a: mut List<u64>) {
+    while a.len() > 1 and a[a.len() - 1] == 0 {
+        _ = a.pop()
+    }
+}
+
+fn bi_mul_small(a: mut List<u64>, m: u64) {
+    var carry: u64 = 0
+    for i in 0usize..a.len() {
+        let p = a[i] * m + carry
+        a[i] = p & BI_MASK
+        carry = p >> 30
+    }
+    while carry > 0 {
+        a.push(carry & BI_MASK)
+        carry = carry >> 30
+    }
+}
+
+fn bi_add_small(a: mut List<u64>, add: u64) {
+    var carry = add
+    var i: usize = 0
+    while carry > 0 and i < a.len() {
+        let s = a[i] + carry
+        a[i] = s & BI_MASK
+        carry = s >> 30
+        i += 1
+    }
+    while carry > 0 {
+        a.push(carry & BI_MASK)
+        carry = carry >> 30
+    }
+}
+
+fn bi_shl(a: mut List<u64>, bits: i64) {
+    if bits <= 0 { return }
+    let words = usize.wrap(bits / 30)
+    let rem = u64.wrap(bits % 30)
+    if rem > 0 {
+        var carry: u64 = 0
+        for i in 0usize..a.len() {
+            let v = (a[i] << rem) | carry
+            a[i] = v & BI_MASK
+            carry = v >> 30
+        }
+        if carry > 0 { a.push(carry) }
+    }
+    if words > 0 {
+        let old_len = a.len()
+        for _ in 0usize..words { a.push(0) }
+        var i = old_len
+        while i > 0 {
+            i -= 1
+            a[i + words] = a[i]
+        }
+        for j in 0usize..words { a[j] = 0 }
+    }
+}
+
+fn bi_bit_len(a: List<u64>) -> i64 {
+    var top = a.len()
+    while top > 0 and a[top - 1] == 0 { top -= 1 }
+    if top == 0 { return 0 }
+    var w = a[top - 1]
+    var b: i64 = 0
+    while w > 0 { w = w >> 1; b += 1 }
+    return i64.wrap(top - 1) * 30 + b
+}
+
+fn bi_cmp(a: List<u64>, b: List<u64>) -> i64 {
+    var la = a.len()
+    while la > 0 and a[la - 1] == 0 { la -= 1 }
+    var lb = b.len()
+    while lb > 0 and b[lb - 1] == 0 { lb -= 1 }
+    if la != lb { return if la > lb { 1 } else { -1 } }
+    var i = la
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] > b[i] { 1 } else { -1 } }
+    }
+    return 0
+}
+
+fn bi_sub_inplace(a: mut List<u64>, b: List<u64>) {
+    var borrow: i64 = 0
+    for i in 0usize..a.len() {
+        let bv: i64 = if i < b.len() { i64.wrap(b[i]) } else { 0 }
+        var d = i64.wrap(a[i]) - bv - borrow
+        if d < 0 {
+            d += i64.wrap(BI_BASE)
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        a[i] = u64.wrap(d)
+    }
+    bi_trim(mut a)
+}
+
+fn bi_mul_pow5(a: mut List<u64>, p: i64) {
+    var rem = p
+    while rem >= 12 {
+        bi_mul_small(mut a, 244140625) // 5^12
+        rem -= 12
+    }
+    while rem > 0 {
+        bi_mul_small(mut a, 5)
+        rem -= 1
+    }
+}
+
 fn parse_float_literal(raw: String) -> f64 {
-    // Strip underscores and trailing f32/f64 suffix
-    var bytes: List<u8> = []
-    for i in 0usize..raw.len() {
+    var digits: List<u8> = []
+    var saw_dot = false
+    var frac_cnt: i64 = 0
+    var exp_val: i64 = 0
+    var exp_neg = false
+    var in_exp = false
+    var i: usize = 0
+    let n = raw.len()
+    while i < n {
         let c = raw.byte_at(i)
-        if c == b'_' {
+        if c == b'_' { i += 1; continue }
+        if not in_exp and (c == b'f' or c == b'F') { break }
+        if not in_exp and (c == b'e' or c == b'E') {
+            in_exp = true
+            i += 1
+            if i < n and raw.byte_at(i) == b'-' { exp_neg = true; i += 1 }
+            else if i < n and raw.byte_at(i) == b'+' { i += 1 }
             continue
         }
-        if c == b'f' or c == b'F' {
-            break
+        if not in_exp {
+            if c == b'.' {
+                saw_dot = true
+            } else if c >= b'0' and c <= b'9' {
+                if digits.len() > 0 or c != b'0' {
+                    if digits.len() < 780 {
+                        digits.push(c - b'0')
+                    } else if not saw_dot {
+                        frac_cnt -= 1
+                    }
+                }
+                if saw_dot and (digits.len() < 780 or c == b'0') {
+                    if digits.len() < 780 { frac_cnt += 1 }
+                }
+            }
+        } else if c >= b'0' and c <= b'9' {
+            if exp_val < 100000 {
+                exp_val = exp_val * 10 + i64(c - b'0')
+            }
         }
-        bytes.push(c)
+        i += 1
     }
-    let clean = String.from_utf8(bytes) ?? String()
-    return f64.parse(clean) ?? 0.0
+    if digits.len() == 0 { return 0.0 }
+    // Trim trailing zeros from digits while adjusting frac_cnt
+    while digits.len() > 0 and digits[digits.len() - 1] == 0 {
+        _ = digits.pop()
+        frac_cnt -= 1
+    }
+    if digits.len() == 0 { return 0.0 }
+    if exp_neg { exp_val = -exp_val }
+    let exp10 = exp_val - frac_cnt
+    if exp10 > 315 { return f64.from_bits(0x7FF0000000000000) }
+    if exp10 < -345 { return 0.0 }
+
+    // Fast path for exact short literals (<= 15 digits, |exp10| <= 22)
+    if digits.len() <= 15 and exp10 >= -22 and exp10 <= 22 {
+        var m: i64 = 0
+        for di in 0usize..digits.len() { m = m * 10 + i64(digits[di]) }
+        var p10: f64 = 1.0
+        let ae = if exp10 < 0 { -exp10 } else { exp10 }
+        for _ in 0i64..ae { p10 = p10 * 10.0 }
+        return if exp10 >= 0 { f64.nearest(m) * p10 } else { f64.nearest(m) / p10 }
+    }
+
+    // Exact big-integer path: value = (num / den) * 2^exp2
+    var num: List<u64> = [0]
+    for di in 0usize..digits.len() {
+        bi_mul_small(mut num, 10)
+        bi_add_small(mut num, u64(digits[di]))
+    }
+    var den: List<u64> = [1]
+    var exp2 = exp10
+    if exp10 > 0 { bi_mul_pow5(mut num, exp10) }
+    else if exp10 < 0 { bi_mul_pow5(mut den, -exp10) }
+
+    // Normalize so 1 <= num/den < 2
+    let nb = bi_bit_len(num.copy())
+    let db = bi_bit_len(den.copy())
+    let sh = nb - db
+    exp2 += sh
+    if sh < 0 { bi_shl(mut num, -sh) }
+    else if sh > 0 { bi_shl(mut den, sh) }
+    if bi_cmp(num.copy(), den.copy()) < 0 {
+        bi_shl(mut num, 1)
+        exp2 -= 1
+    }
+
+    if exp2 > 1023 { return f64.from_bits(0x7FF0000000000000) }
+    if exp2 < -1075 { return 0.0 }
+
+    var prec: i64 = 53
+    var biased_exp: i64 = exp2 + 1023
+    if exp2 < -1022 {
+        prec = exp2 + 1075
+        biased_exp = 0
+    }
+    // Compute exact quotient q = floor((num * 2^(prec-1)) / den) via restoring binary division
+    var q: u64 = 0
+    var rem = num
+    if prec == 0 {
+        bi_shl(mut den, 1)
+    } else {
+        for bit in 0i64..prec {
+            q = q << 1
+            if bi_cmp(rem.copy(), den.copy()) >= 0 {
+                bi_sub_inplace(mut rem, den.copy())
+                q = q | 1
+            }
+            if bit + 1 < prec {
+                bi_shl(mut rem, 1)
+            }
+        }
+    }
+    // Round to nearest, ties to even: compare 2*rem with den
+    bi_shl(mut rem, 1)
+    let cmp_half = bi_cmp(rem, den)
+    if cmp_half > 0 or (cmp_half == 0 and (q & 1) == 1) {
+        q += 1
+        if prec == 53 and q == 9007199254740992u64 {
+            q = q >> 1
+            biased_exp += 1
+        } else if prec < 53 and q == 4503599627370496u64 {
+            biased_exp = 1
+        }
+    }
+    if biased_exp >= 2047 { return f64.from_bits(0x7FF0000000000000) }
+    let bits = (u64.wrap(biased_exp) << 52) | (q & 0x000FFFFFFFFFFFFFu64)
+    return f64.from_bits(bits)
 }
 
 fn decode_escape(c: u8) -> u8 {
@@ -437,14 +666,13 @@ fn bin_prec(k: TokKind) -> i32 {
         QuestionQuestion => 1,
         KwOr => 2,
         KwAnd => 3,
-        Pipe => 4,
-        Caret => 5,
-        Amp => 6,
-        EqEq | NotEq => 7,
-        Lt | LtEq | Gt | GtEq => 8,
-        Shl | Shr | UShr => 9,
-        Plus | Minus => 10,
-        Star | Slash | Percent => 11,
+        EqEq | NotEq | Lt | LtEq | Gt | GtEq => 4,
+        Pipe => 5,
+        Caret => 6,
+        Amp => 7,
+        Shl | Shr | UShr => 8,
+        Plus | Minus => 9,
+        Star | Slash | Percent => 10,
         _ => 0,
     }
 }
