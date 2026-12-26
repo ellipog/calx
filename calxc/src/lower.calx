@@ -164,8 +164,7 @@ fn find_local(lo: Lowerer, name: String) -> i32 {
 
 fn pop_scope(lo: mut Lowerer) {
     while lo.locals.len() > 0 {
-        let last = lo.locals[lo.locals.len() - 1].copy()
-        if last.depth < lo.scope_depth {
+        if lo.locals[lo.locals.len() - 1].depth < lo.scope_depth {
             break
         }
         _ = lo.locals.pop()
@@ -175,10 +174,11 @@ fn pop_scope(lo: mut Lowerer) {
 
 fn find_struct_field(lo: Lowerer, sname: String, fname: String) -> (i32, IrType, String) {
     if let si = lo.struct_map.get(sname) {
-        let sd = lo.pool.structs[usize.wrap(si)].copy()
-        for i in 0usize..sd.fields.len() {
-            if sd.fields[i].name == fname {
-                let ft = sd.fields[i].type_name.copy()
+        let su = usize.wrap(si)
+        let nf = lo.pool.structs[su].fields.len()
+        for i in 0usize..nf {
+            if lo.pool.structs[su].fields[i].name == fname {
+                let ft = lo.pool.structs[su].fields[i].type_name.copy()
                 return (i32.wrap(i), parse_ir_type(ft.copy(), lo.struct_map), ft)
             }
         }
@@ -1128,8 +1128,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 let cnt_v = lower_expr(mut lo, e.rhs)
                 list_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListRepeat, IrType.List, cnt_v, init_v, -1, 0, 0, 0.0, [])
             } else {
-                var cap: i64 = 8
-                if e.args.len() > 8 { cap = i64.wrap(e.args.len()) }
+                let cap: i64 = i64.wrap(e.args.len())
                 list_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, cap, 0, 0.0, [])
                 for i in 0usize..e.args.len() {
                     let av = lower_expr(mut lo, e.args[i])

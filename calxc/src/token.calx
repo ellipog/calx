@@ -117,37 +117,58 @@ fn is_alnum(b: u8) -> bool {
 }
 
 fn keyword_kind(s: String) -> TokKind {
-    if s == "fn" { return TokKind.KwFn }
-    if s == "pub" { return TokKind.KwPub }
-    if s == "let" { return TokKind.KwLet }
-    if s == "var" { return TokKind.KwVar }
-    if s == "const" { return TokKind.KwConst }
-    if s == "struct" { return TokKind.KwStruct }
-    if s == "enum" { return TokKind.KwEnum }
-    if s == "impl" { return TokKind.KwImpl }
-    if s == "module" { return TokKind.KwModule }
-    if s == "import" { return TokKind.KwImport }
-    if s == "if" { return TokKind.KwIf }
-    if s == "else" { return TokKind.KwElse }
-    if s == "while" { return TokKind.KwWhile }
-    if s == "for" { return TokKind.KwFor }
-    if s == "in" { return TokKind.KwIn }
-    if s == "loop" { return TokKind.KwLoop }
-    if s == "break" { return TokKind.KwBreak }
-    if s == "continue" { return TokKind.KwContinue }
-    if s == "return" { return TokKind.KwReturn }
-    if s == "match" { return TokKind.KwMatch }
-    if s == "true" { return TokKind.KwTrue }
-    if s == "false" { return TokKind.KwFalse }
-    if s == "none" { return TokKind.KwNone }
-    if s == "and" { return TokKind.KwAnd }
-    if s == "or" { return TokKind.KwOr }
-    if s == "not" { return TokKind.KwNot }
-    if s == "mut" { return TokKind.KwMut }
-    if s == "own" { return TokKind.KwOwn }
-    if s == "unsafe" { return TokKind.KwUnsafe }
-    if s == "as" { return TokKind.KwAs }
-    if s == "try" { return TokKind.KwTry }
+    let n = s.len()
+    if n < 2 or n > 8 { return TokKind.Ident }
+    let c0 = s.byte_at(0)
+    if c0 == b'a' {
+        if s == "and" { return TokKind.KwAnd }
+        if s == "as" { return TokKind.KwAs }
+    } else if c0 == b'b' {
+        if s == "break" { return TokKind.KwBreak }
+    } else if c0 == b'c' {
+        if s == "const" { return TokKind.KwConst }
+        if s == "continue" { return TokKind.KwContinue }
+    } else if c0 == b'e' {
+        if s == "else" { return TokKind.KwElse }
+        if s == "enum" { return TokKind.KwEnum }
+    } else if c0 == b'f' {
+        if s == "fn" { return TokKind.KwFn }
+        if s == "for" { return TokKind.KwFor }
+        if s == "false" { return TokKind.KwFalse }
+    } else if c0 == b'i' {
+        if s == "if" { return TokKind.KwIf }
+        if s == "in" { return TokKind.KwIn }
+        if s == "impl" { return TokKind.KwImpl }
+        if s == "import" { return TokKind.KwImport }
+    } else if c0 == b'l' {
+        if s == "let" { return TokKind.KwLet }
+        if s == "loop" { return TokKind.KwLoop }
+    } else if c0 == b'm' {
+        if s == "mut" { return TokKind.KwMut }
+        if s == "match" { return TokKind.KwMatch }
+        if s == "module" { return TokKind.KwModule }
+    } else if c0 == b'n' {
+        if s == "not" { return TokKind.KwNot }
+        if s == "none" { return TokKind.KwNone }
+    } else if c0 == b'o' {
+        if s == "or" { return TokKind.KwOr }
+        if s == "own" { return TokKind.KwOwn }
+    } else if c0 == b'p' {
+        if s == "pub" { return TokKind.KwPub }
+    } else if c0 == b'r' {
+        if s == "return" { return TokKind.KwReturn }
+    } else if c0 == b's' {
+        if s == "struct" { return TokKind.KwStruct }
+    } else if c0 == b't' {
+        if s == "true" { return TokKind.KwTrue }
+        if s == "try" { return TokKind.KwTry }
+    } else if c0 == b'u' {
+        if s == "unsafe" { return TokKind.KwUnsafe }
+    } else if c0 == b'v' {
+        if s == "var" { return TokKind.KwVar }
+    } else if c0 == b'w' {
+        if s == "while" { return TokKind.KwWhile }
+    }
     return TokKind.Ident
 }
 
