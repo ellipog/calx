@@ -84,6 +84,16 @@ fn main() {
     // out: #compdef calx
     // out: # calx completions for fish: `calx completions fish > ~/.config/fish/completions/calx.fish`
     // out: # calx completions for PowerShell: add `calx completions powershell | Out-String | Invoke-Expression` to $PROFILE
+    // Each knows the options `calx test` takes, and so does `calx help`.
+    let known: List<String> = ["seed", "inputs", "replay", "save", "affected", "all", "explain", "no-cache", "workers", "compare"]
+    let help = calx(exe, ["help"], List(), dir)
+    for o in known {
+        assert(help.contains("  --{o} "), "help has no --{o}")
+        for shell in shells {
+            let all = calx(exe, ["completions", shell.copy()], List(), dir)
+            assert(all.contains("--{o}") or all.contains("from test' -l {o}"), "{shell} has no --{o}")
+        }
+    }
     println(calx(exe, ["completions", "tcsh"], List(), dir))    // out: calx completions: name the shell: bash, zsh, fish or powershell [exited with status 2]
 
     // A copy on its own, not in a bin/ beside runtime/ and std/, has nothing to uninstall. The

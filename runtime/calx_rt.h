@@ -122,6 +122,11 @@ CX_FN(cx_i64, cx_test_start, (int argc, char** argv));
 CX_FN(cx_i64, cx_test_worker_next, (void));
 CX_FN(int, cx_test_worker_done, (int status));
 CX_FN(void, cx_test_dirty, (void));
+CX_FN(void, cx_test_named, (cx_str name));
+/* The test that's running and which of its checks this is, for std.check. */
+CX_FN(const cx_u8*, cx_test_name, (void));
+CX_FN(cx_usize, cx_test_name_len, (void));
+CX_FN(cx_u64, cx_test_part, (void));
 /* What every `@export_c` function starts with: a check that the runtime is running, which ends
  * the process, saying so, when it isn't (CLX-333). And what a program whose functions C can call
  * does as it starts, since C can call them on threads of its own. */

@@ -1,0 +1,156 @@
+// `@deterministic` follows a function given to a built-in method, one that a closure keeps, a C
+// function used as a value, and the parts of std that say something of the program or the machine.
+import std.build_info.{build_info}
+import std.log
+import std.log.{Level}
+import std.model.{Machine, Outcome, explore}
+import std.panic.{context}
+import std.time.{Timestamp}
+
+fn stamp() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+fn add_stamp(x: i64) -> i64 {
+    return x + stamp()
+}
+
+fn is_new(x: i64) -> bool {
+    return x < stamp()
+}
+
+fn by_stamp(a: i64, b: i64) -> Ordering {
+    return (a * (stamp() % 3)).cmp(b)
+}
+
+@deterministic
+fn mapped(xs: List<i64>, f: fn(i64) -> i64) -> List<i64> {    // error: `mapped` is `@deterministic`, but it can read the clock or wait
+    return xs.map(f)
+}
+
+@deterministic
+fn filtered(xs: List<i64>, f: fn(i64) -> bool) -> List<i64> {    // error: `filtered` is `@deterministic`, but it can read the clock or wait
+    return xs.filter(f)
+}
+
+@deterministic
+fn asked(xs: List<i64>, f: fn(i64) -> bool) -> bool {    // error: `asked` is `@deterministic`, but it can read the clock or wait
+    return xs.any(f)
+}
+
+@deterministic
+fn sorted(xs: mut List<i64>, f: fn(i64, i64) -> Ordering) {    // error: `sorted` is `@deterministic`, but it can read the clock or wait
+    xs.sort_by(f)
+}
+
+@deterministic
+fn perhaps(x: i64?, f: fn(i64) -> i64) -> i64? {    // error: `perhaps` is `@deterministic`, but it can read the clock or wait
+    return x.map(f)
+}
+
+// What the closure it's given calls is known only from what the closure keeps.
+@deterministic
+fn apply(f: Fn(i64) -> i64) -> i64 {    // error: `apply` is `@deterministic`, but it can read the clock or wait
+    return f(1)
+}
+
+fn through(g: fn(i64) -> i64) -> i64 {
+    return apply(|x| g(x))
+}
+
+interface Shape {
+    @deterministic
+    fn sides(self) -> i64
+    fn area(self) -> i64
+}
+
+struct Square {
+    a: i64
+}
+
+// Saying more of its own doesn't widen what the interface allows, which is all `sides_of` knows.
+impl Shape for Square {
+    @effects("clock")
+    fn sides(self) -> i64 {    // error: `Square.sides` is `@deterministic` in its interface, but it can read the clock or wait
+        return self.a + stamp()
+    }
+    fn area(self) -> i64 {
+        return self.a + stamp()
+    }
+}
+
+@deterministic
+fn measure(f: Fn() -> i64) -> i64 {    // error: `measure` is `@deterministic`, but it can read the clock or wait
+    return f()
+}
+
+fn area_of(s: dyn Shape) -> i64 {
+    return measure(|| s.area())
+}
+
+// What a C function's declaration says holds for a value of it too.
+@effects("clock")
+extern "C" fn difftime(a: i64, b: i64) -> f64
+
+@deterministic
+fn call_c(f: unsafe fn(i64, i64) -> f64) -> f64 {    // error: `call_c` is `@deterministic`, but it can read the clock or wait
+    return unsafe { f(1, 2) }
+}
+
+@deterministic
+fn built() -> i64 {    // error: `built` is `@deterministic`, but it can read the environment
+    return build_info().built_ms
+}
+
+@deterministic
+fn level() -> bool {    // error: `level` is `@deterministic`, but it can use what the whole program shares
+    return log.enabled(Level.Debug)
+}
+
+@effects("globals")
+fn opened(path: String) -> bool {    // error: `opened` is `@effects("globals")`, but it can use files
+    return match log.config(file: path.copy()) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+@deterministic
+fn pushed() -> usize {    // error: `pushed` is `@deterministic`, but it can use what the whole program shares
+    return context().len()
+}
+
+// A toy that only counts to 3.
+struct Counter {
+    n: i32
+}
+
+impl Machine for Counter {
+    type Step = i32
+    fn steps(self) -> List<i32> {
+        return if self.n < 3 { [1] } else { [] }
+    }
+    fn take(mut self, step: i32) {
+        self.n += step
+    }
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+// A check stops when its time or memory runs out, and says so.
+@effects("environment")
+fn checked() -> bool {    // error: `checked` is `@effects("environment")`, but it can read the clock or wait
+    return match explore(Counter { n: 0 }).outcome {
+        Outcome.Verified => true,
+        _ => false,
+    }
+}
+
+fn main() {
+    var xs: List<i64> = [1, 2]
+    sorted(mut xs, by_stamp)
+    println("{mapped(xs, add_stamp)} {filtered(xs, is_new)} {asked(xs, is_new)} {perhaps(some(1), add_stamp)}")
+    println("{through(add_stamp)} {area_of(Square { a: 1 })} {Square { a: 1 }.sides()} {call_c(difftime)}")
+    println("{built()} {level()} {opened("x")} {pushed()} {checked()}")
+}

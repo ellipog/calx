@@ -66,6 +66,11 @@ private:
     const std::unordered_map<std::string, std::string>* open_ = nullptr;
 };
 
+// `s` as a JSON string, its quotes included.
+std::string json_string(std::string_view s);
+
+bool valid_utf8(std::string_view s);
+
 enum class Severity { error, warning, note };
 
 struct Diagnostic {

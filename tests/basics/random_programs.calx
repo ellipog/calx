@@ -1,0 +1,652 @@
+// Programs written at random do what the reference says, in debug and in release: whole numbers of 32
+// and 64 bits with Java's rules, floats, conditions, loops, lists, calls and `parallel for`. The
+// reference, `Env`, runs the same program without the operations it checks: it adds in halves, doubles
+// to shift and multiplies by adding. std.check makes a program that fails smaller. CALX_TEST_INPUTS
+// makes it more programs, and CALX_TEST_SEED others. A list is only looked at where it has something.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+enum Ty {
+    Int
+    Long
+    Double
+    Bool
+}
+
+enum Op {
+    Lit
+    Var
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    Mod
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Ushr
+    Neg
+    Not
+    Min
+    Max
+    // From the other whole type, or from an `i32` for a float.
+    From
+    If
+    // Function `n` of `(a, b, c)`, which gives an `i64`.
+    Call
+    // The element of `xs` at the index's low three bits.
+    At
+    Less
+    Same
+}
+
+struct Expr {
+    ty: Ty
+    op: Op
+    n: i64
+    of: List<Expr>
+}
+
+enum Do {
+    Set
+    SetAt
+    When
+    Loop
+    Break
+    Each
+}
+
+struct Stmt {
+    what: Do
+    n: usize
+    e: List<Expr>
+    body: List<Stmt>
+    other: List<Stmt>
+}
+
+struct Func {
+    body: List<Stmt>
+    result: Expr
+}
+
+struct Program {
+    fns: List<Func>
+    calls: List<(i64, i64, i64)>
+}
+
+// Each function's variables: its parameters, then `v0` to `v5`, then what a loop counts with.
+const NAMES: [str; 12] = ["a", "b", "c", "v0", "v1", "v2", "v3", "v4", "v5", "i0", "i1", "x"]
+const KINDS: str = "ildiilldbiil"
+const SOME: [i64; 12] = [0, 1, -1, 2, 7, 31, 32, 63, 255, 65535, 1000003, -12345]
+const INT_MIN: i64 = -2147483648
+const INT_MAX: i64 = 2147483647
+const LOW: i64 = 4294967295
+
+fn type_of(v: usize) -> Ty {
+    return match KINDS.byte_at(v) {
+        b'i' => Ty.Int,
+        b'l' => Ty.Long,
+        b'd' => Ty.Double,
+        _ => Ty.Bool,
+    }
+}
+
+// Making one.
+
+struct Maker {
+    s: Source
+    loops: usize
+    each: bool
+    calls: usize
+    // How many functions there are before this one, for it to call.
+    before: usize
+}
+
+fn lit(ty: Ty, n: i64) -> Expr {
+    return Expr { ty: ty, op: Op.Lit, n: n, of: [] }
+}
+
+impl Maker {
+    fn any_int(mut self, ty: Ty) -> i64 {
+        let at = self.s.variant(5, 1)
+        if at == 0 {
+            return SOME[self.s.pick(12)]
+        }
+        if ty == Ty.Int {
+            return if at < 3 { self.s.int(INT_MIN, INT_MAX) } else if at == 3 { INT_MIN } else { INT_MAX }
+        }
+        return if at < 3 { self.s.int(i64.MIN, i64.MAX) } else if at == 3 { i64.MIN } else { INT_MIN - 1 }
+    }
+
+    fn any_var(mut self, ty: Ty) -> Expr {
+        var fits = List<usize>()
+        for i in 0..12usize {
+            let there = if self.each { i < 3 or i == 11 } else { i < 9 + self.loops }
+            if there and type_of(i) == ty {
+                fits.push(i)
+            }
+        }
+        if fits.is_empty() {
+            // Only for a condition inside a `parallel for`.
+            return Expr { ty: ty, op: Op.Less, n: 0, of: [self.any_var(Ty.Int), self.any_var(Ty.Int)] }
+        }
+        return Expr { ty: ty, op: Op.Var, n: i64.wrap(fits[self.s.pick(fits.len())]), of: [] }
+    }
+
+    // The right side of an operation, which can be a literal since the left isn't one.
+    fn right(mut self, ty: Ty, depth: usize) -> Expr {
+        if ty != Ty.Bool and self.s.bool() {
+            return lit(ty, if ty == Ty.Double { SOME[self.s.pick(12)] } else { self.any_int(ty) })
+        }
+        return self.expr(ty, depth)
+    }
+
+    fn expr(mut self, ty: Ty, depth: usize) -> Expr {
+        if depth == 0 or self.s.pick(5) == 0 {
+            return self.any_var(ty)
+        }
+        let d = depth - 1
+        if self.s.pick(8) == 7 {
+            return Expr { ty: ty, op: Op.If, n: 0, of: [self.expr(Ty.Bool, d), self.expr(ty, d), self.expr(ty, d)] }
+        }
+        if ty == Ty.Bool {
+            let op = [Op.Less, Op.Same, Op.And, Op.Or, Op.Not][self.s.pick(5)]
+            if op == Op.Not {
+                return Expr { ty: ty, op: op, n: 0, of: [self.expr(ty, d)] }
+            }
+            let of = if op == Op.And or op == Op.Or { Ty.Bool } else { [Ty.Int, Ty.Long, Ty.Double][self.s.pick(3)] }
+            return Expr { ty: ty, op: op, n: 0, of: [self.expr(of, d), self.right(of, d)] }
+        }
+        if ty == Ty.Double {
+            let op = [Op.Add, Op.Sub, Op.Mul, Op.Div, Op.Neg, Op.From][self.s.pick(6)]
+            if op == Op.From or op == Op.Neg {
+                return Expr { ty: ty, op: op, n: 0, of: [self.expr(if op == Op.From { Ty.Int } else { ty }, d)] }
+            }
+            return Expr { ty: ty, op: op, n: 0, of: [self.expr(ty, d), self.right(ty, d)] }
+        }
+        let ops = [
+            Op.Add, Op.Sub, Op.Mul, Op.And, Op.Or, Op.Xor, Op.Div, Op.Rem, Op.Mod, Op.Shl, Op.Shr, Op.Ushr, Op.Min, Op.Max,
+            Op.Neg, Op.Not, Op.From, Op.At, Op.Call,
+        ]
+        let op = ops[self.s.pick(19)]
+        if op == Op.At or op == Op.Call {
+            if ty == Ty.Long and op == Op.At and not self.each {
+                return Expr { ty: ty, op: op, n: 0, of: [self.expr(Ty.Int, d)] }
+            }
+            // A call in a loop would make some programs take hours.
+            if ty == Ty.Long and self.before > 0 and self.loops == 0 and not self.each and self.calls < 2 {
+                self.calls += 1
+                let of = [self.expr(Ty.Int, d), self.expr(Ty.Long, d), self.expr(Ty.Double, d)]
+                return Expr { ty: ty, op: Op.Call, n: i64.wrap(self.s.pick(self.before)), of: [of[0].copy(), of[1].copy(), of[2].copy()] }
+            }
+            return self.any_var(ty)
+        }
+        if op == Op.Neg or op == Op.Not {
+            return Expr { ty: ty, op: op, n: 0, of: [self.expr(ty, d)] }
+        }
+        if op == Op.From {
+            return Expr { ty: ty, op: op, n: 0, of: [self.expr(if ty == Ty.Int { Ty.Long } else { Ty.Int }, d)] }
+        }
+        if op == Op.Shl or op == Op.Shr or op == Op.Ushr {
+            let by = if self.s.bool() { lit(Ty.Int, self.s.int(0, if ty == Ty.Int { 31 } else { 63 })) } else { self.expr(Ty.Int, d) }
+            return Expr { ty: ty, op: op, n: 0, of: [self.expr(ty, d), by] }
+        }
+        return Expr { ty: ty, op: op, n: 0, of: [self.expr(ty, d), self.right(ty, d)] }
+    }
+
+    fn block(mut self, depth: usize) -> List<Stmt> {
+        var out = List<Stmt>()
+        for _ in 0..self.s.pick(4) {
+            out.push(self.stmt(depth))
+        }
+        return out
+    }
+
+    fn stmt(mut self, depth: usize) -> Stmt {
+        let what = [Do.Set, Do.SetAt, Do.When, Do.Loop, Do.Each, Do.Break][self.s.pick(6)]
+        if what == Do.SetAt {
+            return Stmt { what: what, n: 0, e: [self.expr(Ty.Int, 1), self.expr(Ty.Long, 3)], body: [], other: [] }
+        }
+        if what == Do.When and depth > 0 {
+            return Stmt { what: what, n: 0, e: [self.expr(Ty.Bool, 2)], body: self.block(depth - 1), other: self.block(depth - 1) }
+        }
+        if what == Do.Loop and depth > 0 and self.loops < 2 {
+            let n = self.loops
+            self.loops += 1
+            let body = self.block(depth - 1)
+            self.loops -= 1
+            return Stmt { what: what, n: n, e: [lit(Ty.Int, self.s.int(0, 9))], body: body, other: [] }
+        }
+        if what == Do.Break and self.loops > 0 {
+            return Stmt { what: what, n: 0, e: [self.expr(Ty.Bool, 2)], body: [], other: [] }
+        }
+        if what == Do.Each {
+            self.each = true
+            let e = self.expr(Ty.Long, 3)
+            self.each = false
+            return Stmt { what: what, n: 0, e: [e], body: [], other: [] }
+        }
+        let to = 3 + self.s.pick(6)
+        return Stmt { what: Do.Set, n: to, e: [self.expr(type_of(to), 3)], body: [], other: [] }
+    }
+}
+
+fn program(s: mut Source) -> Program {
+    var m = Maker { s: s.copy(), loops: 0, each: false, calls: 0, before: 0 }
+    var fns = List<Func>()
+    for i in 0..1 + m.s.pick(8) {
+        m.before = i
+        m.calls = 0
+        fns.push(Func { body: m.block(3), result: m.expr(Ty.Long, 3) })
+    }
+    var calls = List<(i64, i64, i64)>()
+    for _ in 0..1 + m.s.pick(4) {
+        calls.push((m.any_int(Ty.Int), m.any_int(Ty.Long), SOME[m.s.pick(12)]))
+    }
+    s = m.s
+    return Program { fns: fns, calls: calls }
+}
+
+// Writing it.
+
+fn number(ty: Ty, n: i64) -> String {
+    if ty == Ty.Double {
+        return "({n}.0)"
+    }
+    return if n < 0 { "({n})" } else { "{n}" }
+}
+
+impl Expr {
+    fn text(self) -> String {
+        var a = List<String>()
+        for e in self.of {
+            a.push(e.text())
+        }
+        let long = self.ty == Ty.Long
+        // Never by zero: a literal has its low bit set here, and anything else has it set there.
+        let by = if a.len() < 2 {
+            String()
+        } else if self.ty == Ty.Double {
+            a[1].copy()
+        } else if self.of[1].op == Op.Lit {
+            number(self.ty, self.of[1].n | 1)
+        } else {
+            "({a[1]} | 1)"
+        }
+        let count = if a.len() < 2 { String() } else { a[1].copy() }
+        return match self.op {
+            Lit => number(self.ty, self.n),
+            Var => String(NAMES[usize.wrap(self.n)]),
+            Add => "({a[0]} + {a[1]})",
+            Sub => "({a[0]} - {a[1]})",
+            Mul => "({a[0]} * {a[1]})",
+            Div => "({a[0]} / {by})",
+            Rem => "({a[0]} % {by})",
+            Mod => "{a[0]}.floor_mod({by})",
+            And => if self.ty == Ty.Bool { "({a[0]} and {a[1]})" } else { "({a[0]} & {a[1]})" },
+            Or => if self.ty == Ty.Bool { "({a[0]} or {a[1]})" } else { "({a[0]} | {a[1]})" },
+            Xor => "({a[0]} ^ {a[1]})",
+            Shl => "({a[0]} << {count})",
+            Shr => "({a[0]} >> {count})",
+            Ushr => "({a[0]} >>> {count})",
+            Neg => "(-{a[0]})",
+            Not => if self.ty == Ty.Bool { "(not {a[0]})" } else { "(~{a[0]})" },
+            Min => "{a[0]}.min({a[1]})",
+            Max => "{a[0]}.max({a[1]})",
+            From => if self.ty == Ty.Double { "f64({a[0]})" } else if long { "i64({a[0]})" } else { "i32.wrap({a[0]})" },
+            If => "(if {a[0]} \{ {a[1]} \} else \{ {a[2]} \})",
+            Call => "f{self.n}({a[0]}, {a[1]}, {a[2]})",
+            At => "xs[usize.wrap({a[0]} & 7)]",
+            Less => "({a[0]} < {a[1]})",
+            Same => "({a[0]} == {a[1]})",
+        }
+    }
+}
+
+fn write_block(body: List<Stmt>, indent: String, out: mut String) {
+    let more = "{indent}    "
+    for s in body {
+        match s.what {
+            Set => out.push_str("{indent}{NAMES[s.n]} = {s.e[0].text()}\n"),
+            SetAt => out.push_str("{indent}xs[usize.wrap({s.e[0].text()} & 7)] = {s.e[1].text()}\n"),
+            Break => out.push_str("{indent}if {s.e[0].text()} \{ break \}\n"),
+            Each => out.push_str("{indent}parallel for x in mut xs \{ x = {s.e[0].text()} \}\n"),
+            Loop => {
+                out.push_str("{indent}for i{s.n} in 0..{s.e[0].n} \{\n{more}v0 += i{s.n}\n")
+                write_block(s.body, more, mut out)
+                out.push_str("{indent}\}\n")
+            },
+            When => {
+                out.push_str("{indent}if {s.e[0].text()} \{\n")
+                write_block(s.body, more, mut out)
+                out.push_str("{indent}\} else \{\n")
+                write_block(s.other, more, mut out)
+                out.push_str("{indent}\}\n")
+            },
+        }
+    }
+}
+
+impl Display for Program {
+    fn show(self) {
+        for i in 0..self.fns.len() {
+            var t = "fn f{i}(a: i32, b: i64, c: f64) -> i64 \{\n"
+            t.push_str("    var v0 = a\n    var v1 = i32.wrap(b)\n    var v2 = b\n    var v3 = i64(a)\n    var v4 = c\n    var v5 = a < 0\n")
+            t.push_str("    var xs: List<i64> = [b, 1, 2, 3, 4, 5, 6, 7]\n")
+            write_block(self.fns[i].body, String("    "), mut t)
+            // Each is changed and used, so none is a mistake.
+            t.push_str("    v0 ^= v1\n    v1 += 1\n    v2 += v3\n    v3 ^= v2\n    v4 += 1.0\n    v5 = v5 != (v1 < v0)\n    xs[0] += v3\n")
+            t.push_str("    var sum = {self.fns[i].result.text()} + i64(v0) * 3 + i64(v1) * 5 + v2 * 7 + v3 * 11\n")
+            t.push_str("    sum += if v5 \{ 1 \} else \{ 0 \}\n    sum ^= if v4.is_nan() \{ 0 \} else \{ i64.wrap(v4.to_bits()) \}\n")
+            t.push_str("    for x in xs \{ sum = sum * 31 + x \}\n    return sum\n\}\n")
+            print("{t}")
+        }
+        println("fn main() \{")
+        for i in 0..self.fns.len() {
+            for (a, b, c) in self.calls {
+                println("    println(\"\{f{i}({number(Ty.Int, a)}, {number(Ty.Long, b)}, {number(Ty.Double, c)})\}\")")
+            }
+        }
+        println("\}")
+    }
+}
+
+// Running it here.
+
+fn half(x: i64) -> i64 {
+    return (x - (x & 1)) / 2
+}
+
+// The number with these 32 high bits and these 32 low ones.
+fn join(top: i64, low: i64) -> i64 {
+    let h = top & LOW
+    return (if h > INT_MAX { h - LOW - 1 } else { h }) * (LOW + 1) + (low & LOW)
+}
+
+fn high(x: i64) -> i64 {
+    return (x - (x & LOW)) / (LOW + 1)
+}
+
+fn add(a: i64, b: i64) -> i64 {
+    let low = (a & LOW) + (b & LOW)
+    return join(high(a) + high(b) + high(low), low)
+}
+
+fn negate(a: i64) -> i64 {
+    return add(a ^ -1, 1)
+}
+
+fn multiply(a: i64, b: i64) -> i64 {
+    var sum = 0i64
+    var x = a
+    var y = b
+    for _ in 0..64 {
+        if (y & 1) == 1 {
+            sum = add(sum, x)
+        }
+        x = add(x, x)
+        y = half(y)
+    }
+    return sum
+}
+
+fn size(x: i64) -> u64 {
+    return if x < 0 { u64.wrap(-(x + 1)) + 1 } else { u64.wrap(x) }
+}
+
+fn divide(a: i64, b: i64) -> i64 {
+    let q = size(a) / size(b)
+    // Its bits are its negative's too when it's 2^63.
+    let n = if q > 9223372036854775807 { i64.MIN } else { i64.wrap(q) }
+    return if (a < 0) != (b < 0) { negate(n) } else { n }
+}
+
+fn remainder(a: i64, b: i64) -> i64 {
+    return add(a, negate(multiply(divide(a, b), b)))
+}
+
+fn shift(op: Op, long: bool, x: i64, count: i64) -> i64 {
+    var y = x
+    var n = count & (if long { 63 } else { 31 })
+    if op == Op.Ushr and n > 0 {
+        y = if long { half(y) & i64.MAX } else { half(y & LOW) }
+        n -= 1
+    }
+    for _ in 0..n {
+        y = if op != Op.Shl { half(y) } else if long { add(y, y) } else { join(0, y + y) }
+    }
+    return if long { y } else { fit(y) }
+}
+
+// The `i32` with the low 32 bits of `x`.
+fn fit(x: i64) -> i64 {
+    let low = x & LOW
+    return if low > INT_MAX { low - LOW - 1 } else { low }
+}
+
+struct Env {
+    vars: List<i64>
+    xs: List<i64>
+}
+
+fn float(b: i64) -> f64 {
+    return f64.from_bits(u64.wrap(b))
+}
+
+fn bits(x: f64) -> i64 {
+    return i64.wrap(x.to_bits())
+}
+
+fn truth(b: bool) -> i64 {
+    return if b { 1 } else { 0 }
+}
+
+fn value(p: Program, e: Expr, env: Env) -> i64 {
+    match e.op {
+        Lit => return if e.ty == Ty.Double { bits(f64(i32.wrap(e.n))) } else { e.n },
+        Var => return env.vars[usize.wrap(e.n)],
+        At => return env.xs[usize.wrap(value(p, e.of[0], env) & 7)],
+        If => return value(p, e.of[if value(p, e.of[0], env) == 1 { 1 } else { 2 }], env),
+        Call => return run(p, usize.wrap(e.n), value(p, e.of[0], env), value(p, e.of[1], env), value(p, e.of[2], env)),
+        _ => {},
+    }
+    let a = value(p, e.of[0], env)
+    var b = if e.of.len() > 1 { value(p, e.of[1], env) } else { 0 }
+    if e.op == Op.Less or e.op == Op.Same {
+        if e.of[0].ty == Ty.Double {
+            return truth(if e.op == Op.Less { float(a) < float(b) } else { float(a) == float(b) })
+        }
+        return truth(if e.op == Op.Less { a < b } else { a == b })
+    }
+    if e.ty == Ty.Double {
+        return match e.op {
+            Add => bits(float(a) + float(b)),
+            Sub => bits(float(a) - float(b)),
+            Mul => bits(float(a) * float(b)),
+            Div => bits(float(a) / float(b)),
+            Neg => bits(-float(a)),
+            _ => bits(f64(i32.wrap(a))),
+        }
+    }
+    if e.ty == Ty.Bool {
+        return if e.op == Op.And { a * b } else if e.op == Op.Or { a.max(b) } else { 1 - a }
+    }
+    let long = e.ty == Ty.Long
+    if e.op == Op.Div or e.op == Op.Rem or e.op == Op.Mod {
+        b |= 1
+    }
+    let x = match e.op {
+        Add => add(a, b),
+        Sub => add(a, negate(b)),
+        Mul => multiply(a, b),
+        Div => divide(a, b),
+        Rem => remainder(a, b),
+        Mod => {
+            let r = remainder(a, b)
+            if r != 0 and (r < 0) != (b < 0) { r + b } else { r }
+        },
+        And => a & b,
+        Or => a | b,
+        Xor => a ^ b,
+        Shl => shift(e.op, long, a, b),
+        Shr => shift(e.op, long, a, b),
+        Ushr => shift(e.op, long, a, b),
+        Neg => negate(a),
+        Not => a ^ -1,
+        Min => if a < b { a } else { b },
+        Max => if a < b { b } else { a },
+        _ => a,
+    }
+    return if long { x } else { fit(x) }
+}
+
+// Whether it came to a `break`.
+fn go(p: Program, body: List<Stmt>, env: mut Env) -> bool {
+    for s in body {
+        match s.what {
+            Set => {
+                let v = value(p, s.e[0], env)
+                env.vars[s.n] = v
+            },
+            SetAt => {
+                let at = usize.wrap(value(p, s.e[0], env) & 7)
+                let v = value(p, s.e[1], env)
+                env.xs[at] = v
+            },
+            When => {
+                let yes = value(p, s.e[0], env) == 1
+                let left = if yes { go(p, s.body, mut env) } else { go(p, s.other, mut env) }
+                if left {
+                    return true
+                }
+            },
+            Loop => {
+                for i in 0..s.e[0].n {
+                    env.vars[9 + s.n] = i
+                    env.vars[3] = fit(env.vars[3] + i)
+                    if go(p, s.body, mut env) {
+                        break
+                    }
+                }
+            },
+            Break => {
+                if value(p, s.e[0], env) == 1 {
+                    return true
+                }
+            },
+            Each => {
+                for i in 0..8usize {
+                    env.vars[11] = env.xs[i]
+                    let v = value(p, s.e[0], env)
+                    env.xs[i] = v
+                }
+            },
+        }
+    }
+    return false
+}
+
+fn run(p: Program, f: usize, a: i64, b: i64, c: i64) -> i64 {
+    var env = Env { vars: [a, b, c, a, fit(b), b, a, c, truth(a < 0), 0, 0, 0], xs: [b, 1, 2, 3, 4, 5, 6, 7] }
+    _ = go(p, p.fns[f].body, mut env)
+    let v0 = env.vars[3] ^ env.vars[4]
+    let v1 = fit(env.vars[4] + 1)
+    let v2 = add(env.vars[5], env.vars[6])
+    let v3 = env.vars[6] ^ v2
+    let v4 = float(env.vars[7]) + 1.0
+    let v5 = (env.vars[8] == 1) != (v1 < v0)
+    env.xs[0] = add(env.xs[0], v3)
+    env.vars = [a, b, c, v0, v1, v2, v3, bits(v4), truth(v5), 0, 0, 0]
+    var sum = add(value(p, p.fns[f].result, env), v0 * 3 + v1 * 5)
+    sum = add(add(sum, multiply(v2, 7)), multiply(v3, 11))
+    sum = add(sum, truth(v5))
+    sum ^= if v4.is_nan() { 0 } else { bits(v4) }
+    for x in env.xs {
+        sum = add(multiply(sum, 31), x)
+    }
+    return sum
+}
+
+// What the program does other than `expected` says, or nothing.
+fn faults(p: Program, expected: String) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", "{p}")!
+    var wrong = String()
+    for mode in ["--debug", "--release"] {
+        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run")
+        if mode == "--release" {
+            cmd = cmd.arg(mode)
+        }
+        let out = cmd.arg("{dir}/p.calx").output()!
+        let got = "{out.text()}{out.error_text()}".replace("\r", "")
+        if got != expected {
+            wrong.push_str("{mode}: expected\n{expected}and got\n{got}")
+        }
+    }
+    remove_dir_all(dir)!
+    return wrong
+}
+
+fn said(p: Program) -> String {
+    var out = String()
+    for i in 0..p.fns.len() {
+        for (a, b, c) in p.calls {
+            out.push_str("{run(p, i, a, b, bits(f64(i32.wrap(c))))}\n")
+        }
+    }
+    return out
+}
+
+fn holds(p: Program) {
+    let wrong = faults(p, said(p))
+    if not wrong.is_empty() {
+        panic(wrong)
+    }
+}
+
+// The program with another operator in place of each `was`, for a reference that has it wrong.
+fn slip(p: Program, was: Op, now: Op) -> Program {
+    return Program { fns: p.fns.map(|f| Func { body: slip_block(f.body, was, now), result: slip_expr(f.result, was, now) }), calls: p.calls.copy() }
+}
+
+fn slip_block(body: List<Stmt>, was: Op, now: Op) -> List<Stmt> {
+    var out = List<Stmt>()
+    for s in body {
+        out.push(Stmt { what: s.what, n: s.n, e: s.e.map(|e| slip_expr(e, was, now)), body: slip_block(s.body, was, now), other: slip_block(s.other, was, now) })
+    }
+    return out
+}
+
+fn slip_expr(e: Expr, was: Op, now: Op) -> Expr {
+    var of = List<Expr>()
+    for x in e.of {
+        of.push(slip_expr(x, was, now))
+    }
+    return Expr { ty: e.ty, op: if e.op == was { now } else { e.op }, n: e.n, of: of }
+}
+
+// Whether a reference with that slip is found out by the first program whose answers it changes.
+fn noticed(was: Op, now: Op) -> bool {
+    var s = Source.new(1)
+    for _ in 0..1000 {
+        let p = program(mut s)
+        let expected = said(slip(p, was, now))
+        if expected != said(p) {
+            return not faults(p, expected).is_empty()
+        }
+    }
+    return false
+}
+
+fn main() {
+    check(program, holds, inputs: 4)
+    println("held")    // out: held
+    // If the reference were wrong, or the compiler were, it would be noticed.
+    println("{noticed(Op.Ushr, Op.Shr)} {noticed(Op.Mod, Op.Rem)} {noticed(Op.Min, Op.Max)}")    // out: true true true
+}

@@ -1,0 +1,98 @@
+// std.check: the values a `Source` gives stay in the ranges asked for, follow from the seed, and
+// come back the same from the choices written down, whatever they are.
+import std.check.{Source, any, check, check_any, same}
+
+fn values(s: mut Source) -> List<i64> {
+    var out: List<i64> = [s.int(-5, 9), s.int(100, 200), s.int(-200, -100), s.int(i64.MIN, i64.MAX), s.int(7, 7)]
+    out.push(i64.wrap(s.uint(3, 11)))
+    out.push(i64.wrap(s.uint(0, u64.MAX)))
+    out.push(i64.wrap(s.pick(4)))
+    out.push(if s.bool() { 1 } else { 0 })
+    out.push(i64.wrap(s.text(2, 6).len()))
+    out.push(i64.wrap(s.list(1, 5, any<u8>).len()))
+    out.push(i64.wrap(s.float_in(-2.5, 1e9).to_bits()))
+    out.push(i64.wrap(s.float().to_bits()))
+    return out
+}
+
+fn choices(s: mut Source) -> List<u64> {
+    return s.list(0, 60, any<u64>)
+}
+
+fn in_range(s: mut Source) {
+    let v = s.int(-5, 9)
+    assert(v >= -5 and v <= 9)
+    let w = s.int(-200, -100)
+    assert(w >= -200 and w <= -100)
+    let u = s.uint(3, 11)
+    assert(u >= 3 and u <= 11)
+    assert(s.pick(4) < 4)
+    let t = s.text(2, 6)
+    var n = 0
+    for _ in t.runes() {
+        n += 1
+    }
+    assert(n >= 2 and n <= 6)
+    let l = s.list(1, 5, any<bool>)
+    assert(l.len() >= 1 and l.len() <= 5)
+    let f = s.float_in(-2.5, 1e9)
+    assert(f >= -2.5 and f <= 1e9)
+    let words: List<str> = ["one", "two"]
+    let b = s.one_of(words)
+    assert(b == "one" or b == "two")
+}
+
+fn main() {
+    // The plainest values, which is what no choices at all make.
+    var plain = Source.from_choices([])
+    println("{plain.int(-5, 9)} {plain.int(100, 200)} {plain.int(-200, -100)} {plain.uint(3, 11)}")    // out: 0 100 -100 3
+    println("{plain.text(2, 6)} {plain.list(1, 5, any<u8>)} {plain.maybe(any<i32>)} {plain.float()}")    // out: aa [0] none 0.0
+
+    // A number's choices go outwards from the plainest: 0, 1, -1, 2, -2, until one side ends.
+    var out = List<i64>()
+    for n in 0..8u64 {
+        var s = Source.from_choices([n])
+        out.push(s.int(-2, 5))
+    }
+    println("{out}")    // out: [0, 1, -1, 2, -2, 3, 4, 5]
+
+    // Every range has a choice for each of its values, and no two the same.
+    for (lo, hi) in [(-3i64, 3i64), (-6, 1), (4, 9), (-9, -4), (0, 0)] {
+        var seen = Set<i64>()
+        for n in 0..=u64.wrap(hi - lo) {
+            var s = Source.from_choices([n])
+            seen.insert(s.int(lo, hi))
+        }
+        same(i64.wrap(seen.len()), hi - lo + 1)
+    }
+
+    // The same seed makes the same values, and so do the choices it made.
+    for seed in 0..300u64 {
+        var a = Source.new(seed)
+        var b = Source.new(seed)
+        let made = values(mut a)
+        same(values(mut b), made)
+        var again = Source.from_choices(a.choices())
+        same(values(mut again), made)
+        same(again.choices(), a.choices())
+        in_range(mut a)
+    }
+
+    // Any choices at all make values in range, which is what making an input smaller relies on.
+    check(choices, |c| {
+        var s = Source.from_choices(c.copy())
+        in_range(mut s)
+        var t = Source.from_choices(s.choices())
+        in_range(mut t)
+        same(t.choices(), s.choices())
+    }, inputs: 400)
+
+    // Every kind of value has a way to write it down.
+    println(String("say \"hi\"\n\{\u{301}\}").written())    // out: "say \"hi\"\n\{\u{301}\}"
+    let small: List<i8> = [1, -2]
+    println("{'\''.written()} {'é'.written()} {1.5f32.written()} {f64.NAN.written()} {small.written()}")    // out: '\'' 'é' 1.5f32 f64.from_bits(9221120237041090560) [1, -2]
+    check_any(|r: rune| {
+        assert(u32(r) < 0xD800 or u32(r) > 0xDFFF)
+    })
+    println("done")    // out: done
+}

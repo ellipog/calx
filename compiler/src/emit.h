@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -71,6 +72,36 @@ struct CFile {
 // The C files for a checked program, one per module that has functions, the main module last.
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                           IncrementalEmit* incr = nullptr);
+
+// What a function, a constant or a type uses, straight from what its C names, so nothing it calls is
+// left out: not a `drop`, nor the `cmp` of a type it sorts, nor what a table of a `dyn` holds. Each is
+// worked out when it's first asked for.
+struct Reached {
+    std::string hash;                  // of its own C, or how it's laid out, and the names below
+    std::vector<const Item*> fns;      // it calls these, or makes values of them
+    std::vector<const Item*> consts;
+    std::vector<const Type*> types;
+};
+class Reach {
+public:
+    Reach(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options);
+    ~Reach();
+    const Reached& fn(const Item* f);
+    const Reached& constant(const Item* c);
+    const Reached& type(const Type* t);
+
+    // The function at each place of the table of each type that's made a `dyn` anywhere in the program.
+    struct Table {
+        const Type* dyn;
+        std::vector<Item*> fns;
+    };
+    std::vector<Table> tables();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::unordered_map<const void*, std::unique_ptr<Reached>> known_;
+};
 
 // CLX-334, CLX-390, CLX-620: the C header of a static library, C-ABI shared library, or plugin
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)

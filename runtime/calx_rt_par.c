@@ -58,6 +58,20 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg);
 int cx_os_thread_hidden(pthread_t* thread, void* (*run)(void*), void* arg);
 #endif
 
+/* Only a program that uses std.schedule is built with CX_SCHED: no other pays for asking, and there
+ * these are never set. */
+#ifdef CX_SCHED
+/* Where what a thread of a check's prints goes, in place of the program's output, or null. */
+static _Thread_local void (*par_sink)(int stream, const void* p, size_t n);
+/* What this thread's loops choose the order of their iterations by, or 0 for the order they're in.
+ * The loops run on this thread alone then, an iteration at a time. */
+static _Thread_local cx_u64 par_order;
+#else
+#define par_sink 0
+#define par_order 0
+#define par_nth(i, n) (i)
+#endif
+
 /* Shared internal symbol mapping between calx_rt.c and calx_rt_par.c */
 #define to_stderr cx_rt_to_stderr
 #define fmt_to cx_rt_fmt_to
@@ -432,6 +446,12 @@ static CX_COLD void par_fail(const char* what) {
 }
 
 void par_write(int stream, const void* p, size_t n) {
+#ifdef CX_SCHED
+    if (!par_cur) {
+        par_sink(stream, p, n);
+        return;
+    }
+#endif
     par_out** slot = &par_cur->outs[par_chunk];
     par_out* o = *slot;
     if (!o) {
@@ -476,7 +496,7 @@ static void par_replay(par_job* j, cx_u64 upto) {
             size_t len;
             memcpy(&len, o->p + at + 1, sizeof len);
             at += 1 + sizeof len;
-            if (par_cur) {
+            if (par_cur || par_sink) {
                 par_write(stream, o->p + at, len);
             } else if (stream) {
                 flush_out();
@@ -542,6 +562,23 @@ static int par_steal(par_job* j, par_range* mine) {
     return 0;
 }
 
+#ifdef CX_SCHED
+/* The chunk that goes `i`th of `n`: each goes once, since the step has no factor `n` has. */
+static cx_u64 par_nth(cx_u64 i, cx_u64 n) {
+    cx_u64 step = par_order % n;
+    for (;; step++) {
+        cx_u64 a = n, b = step % n;
+        while (b) {
+            cx_u64 r = a % b;
+            a = b;
+            b = r;
+        }
+        if (a == 1) break;
+    }
+    return (cx_u64)(((unsigned __int128)i * (step % n) + (par_order >> 32)) % n);
+}
+#endif
+
 /* What a loop's owner measures: the ticks it took over the chunks of its own range, and their
  * iterations, until it ran out of them. */
 typedef struct {
@@ -584,7 +621,7 @@ static __attribute__((noinline)) cx_u64 par_claim(par_job* j, int owner, par_met
             break;
         }
         if (!__atomic_compare_exchange_n(&mine->word, &w, PAR_JOINED | (w + ((cx_u64)1 << 32)), 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-        cx_u64 c = lo;
+        cx_u64 c = par_order ? par_nth(lo, j->chunks) : lo;
         if (c >= __atomic_load_n(&j->panic, __ATOMIC_RELAXED)) continue;
         par_chunk = c;
         my_ctx.depth = ctx_base;
@@ -598,7 +635,7 @@ static __attribute__((noinline)) cx_u64 par_claim(par_job* j, int owner, par_met
     par_cur = was;
     par_chunk = was_chunk;
     par_owner = was_owner;
-    par_buffered = was != 0;
+    par_buffered = was != 0 || par_sink;
     my_ctx.outer = was_outer;
     my_ctx.outer_depth = was_outer_depth;
     my_ctx.depth = was_depth;
@@ -1832,6 +1869,46 @@ static int lib_run(int kind, const char* name, void (*run)(void*), void* args) {
     return 1;
 }
 
+#ifdef CX_SCHED
+/* For calx_sched.c: runs `run(arg)`, a thread of a check's, with what it prints given to `sink` and
+ * its loops' iterations in the order `order` gives: 1 if it returned, 0 if it panicked or left. */
+typedef struct {
+    void (*run)(void*);
+    void* arg;
+} sched_call;
+static _Thread_local lib_catch* sched_catch;
+static void sched_enter(void* p) {
+    sched_call* c = (sched_call*)p;
+    sched_catch = lib_top;
+    c->run(c->arg);
+}
+int cx_sched_run(void (*run)(void*), void* arg, void (*sink)(int, const void*, size_t), cx_u64 order) {
+    sched_call c = {run, arg};
+    par_sink = sink;
+    par_buffered = 1;
+    par_order = order;
+    return lib_run(CATCH_ISOLATE, NULL, sched_enter, &c);
+}
+/* This thread's name, which a loop's iterations can't ask for. */
+const char* cx_sched_name(void) { return thread_name; }
+/* Out of that run, from wherever this thread is in it, past any `isolate`. What it holds stays
+ * allocated, as after a panic that's caught. */
+CX_COLD void cx_sched_leave(void) {
+    __atomic_store_n(&catch_ever, 1, __ATOMIC_RELEASE);
+    lib_top = sched_catch;
+    lib_jump();
+}
+
+/* Declared by std/schedule.calx: the order this thread's loops run their iterations in from now on,
+ * by a number, or as they're written for 0. Gives what it was. */
+CX_FN(cx_u64, cx_parallel_order, (cx_u64 order));
+cx_u64 cx_parallel_order(cx_u64 order) {
+    cx_u64 was = par_order;
+    par_order = order;
+    return was;
+}
+#endif
+
 cx_bool cx_isolate(void (*run)(void*), void* arg) { return (cx_bool)lib_run(CATCH_ISOLATE, NULL, run, arg); }
 
 /* The host owns the table. Borrow it only around run, never during copy-out or a nested call. */
@@ -2922,7 +2999,7 @@ static void par_setup(par_pool* p, par_job* j, cx_u64 base, cx_u64 n, par_body b
         cx_u64 least = ((cx_u64)par_tick_hz / 1000000u * PAR_CHUNK_US << 20) / cost;
         if (chunk < least) chunk = least;
     }
-    if (chunk == 0) chunk = 1;
+    if (chunk == 0 || par_order) chunk = 1;
     cx_u64 chunks = n / chunk + (n % chunk != 0);
     if (spread && chunks < threads) threads = (cx_usize)chunks;
     par_size(j, chunks);
@@ -3096,7 +3173,7 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
     par_depth = depth;
     if (__atomic_load_n(&j->panic, __ATOMIC_ACQUIRE) != PAR_NONE) par_end_panic(p);
     par_replay(j, j->chunks);
-    par_learn(site, body, m.ticks, m.iters);
+    if (!par_order || site) par_learn(site, body, m.ticks, m.iters);
 }
 
 /* `n` iterations of `body` on `p`, on `threads` threads: a loop of its own, or one inside a chunk
@@ -3108,12 +3185,15 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
     /* A loop inside one this thread runs alone, outside a chunk, runs on the same pool. */
     par_pool* home = par_home;
     if (!par_cur) par_home = p;
-    if (threads > 1 && n > 1) {
+    if (threads > 1 && n > 1 && !par_order) {
         site = par_site_of(body);
         if (par_cheap(par_cost(site, body))) base = par_alone(site, n, body, ctx);
     }
     par_meter m = {0, 0};
     if (base == n) {
+    } else if (par_order && n > 1 && n <= UINT32_MAX) {
+        if (!par_cur) par_top(p, 1, 0, n, body, ctx, 0);
+        else if (!par_inner(p, 0, n, body, ctx, 1, 0, &m)) cx_panic_text("<parallel>", "too many loops inside each other to choose an order for");
     } else if (threads <= 1 || n == 1 || (par_cur && !par_inner(p, base, n - base, body, ctx, threads, site ? par_cost(site, body) : 0, &m))) {
         par_depth++;
         body(ctx, base, n);
@@ -3125,6 +3205,28 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
     }
     par_home = home;
 }
+
+#ifdef CX_SCHED
+/* A thread of a check's runs its loops on a pool of its own, with no workers: it can be stopped
+ * between two of a loop's steps while another runs one of its own. Nothing uses the pool as a loop
+ * that's inside no other starts, so what a run that was cut short left in it goes. */
+static par_pool* par_pool_alloc(void);
+static par_pool* par_checked(void) {
+    static _Thread_local par_pool* own;
+    if (!own) {
+        own = par_pool_alloc();
+        own->target = 1;
+        own->top.panic = PAR_NONE;
+    }
+    own->taken = own->open = 0;
+    own->top.word &= ~1u;
+    for (int k = 0; k < PAR_NESTED; k++) {
+        own->nest[k].word &= ~1u;
+        own->nest[k].active = 0;
+    }
+    return own;
+}
+#endif
 
 /* Never inlined, and it calls on rather than jumping, so its frame stays on the stack and a stack
  * trace finds where a loop starts. A loop inside a chunk runs on the chunk's pool, and one inside
@@ -3145,6 +3247,9 @@ __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*
         return;
     }
     par_pool* p = par_cur ? par_cur->pool : par_home ? par_home : &par_main;
+#ifdef CX_SCHED
+    if (par_sink && p == &par_main) p = par_checked();
+#endif
     /* The main pool is the main thread's, so a thread `Thread.spawn` started runs its loops alone,
      * unless it runs one on a pool of the program's. */
     cx_usize threads = p != &par_main ? p->target : par_service ? 1 : par_threads();
@@ -3178,7 +3283,7 @@ static void par_give(par_pool* p) {
  * finds where the loop starts. */
 __attribute__((noinline, disable_tail_calls)) void cx_parallel_on(cx_u64 pool, cx_u64 n, void (*body)(void* ctx, cx_u64 begin, cx_u64 end), void* ctx) {
     if (n == 0) return;
-    if (par_cur || par_home || cx_in_plugin()) {
+    if (par_cur || par_home || cx_in_plugin() || par_sink) {
         cx_parallel(n, body, ctx);
         return;
     }

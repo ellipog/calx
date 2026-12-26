@@ -1,0 +1,98 @@
+// `calx effects` says what each function depends on and how it comes to it, and knows what every C
+// function the standard library calls does: one that's added has to be put in compiler/src/effects.cpp.
+// mode: once
+import std.env.{script, variable}
+import std.fs.{is_dir, list, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn effects(args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "calx couldn't run: {e}",
+    }
+}
+
+// The modules of std in `dir` that have C functions of their own.
+fn with_c(dir: String, found: mut List<String>) {
+    for name in list(dir)! {
+        let path = "{dir}/{name}"
+        if is_dir(path) {
+            with_c(path, mut found)
+        } else if path.ends_with(".calx") and (read_text(path)! ?? String()).contains("extern \"C\"") {
+            found.push(path)
+        }
+    }
+}
+
+const PROGRAM: str = #"
+import std.fs.{read_text}
+import std.time.{Timestamp}
+
+fn plain(a: i32) -> i32 { return a }
+fn stamp() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+fn both() -> i64 {
+    return stamp() + match read_text("x") {
+        ok(_) => 1i64,
+        err(_) => 2i64,
+    }
+}
+fn many(xs: List<i64>) -> i64 { return xs.map(|x| x + stamp()).sum() }
+fn generic<T: Display>(x: T) -> String { return "{x}" }
+pub fn not_used<T>(x: own T) -> T { return x }
+struct Timed { a: i64 }
+impl Display for Timed {
+    fn show(self) { print("{self.a + stamp()}") }
+}
+fn main() {
+    println("{plain(1)} {both()} {many([1])} {generic(2)} {generic(Timed { a: 1 })}")
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let path = "{dir}/a.calx"
+    write_text(path, PROGRAM)!
+    print("{effects(["effects", path.copy()])}")
+    // out: plain       none
+    // out: stamp       clock: std.time.Timestamp.now
+    // out: both        clock: stamp > std.time.Timestamp.now
+    // out:             files: std.fs.read_text
+    // out: many        clock: a closure > stamp > std.time.Timestamp.now
+    // out: generic     clock: Timed.show > stamp > std.time.Timestamp.now
+    // out: not_used    not known: it's generic, and nothing here uses it
+    // out: Timed.show  clock: stamp > std.time.Timestamp.now
+    // out: main        clock: both > stamp > std.time.Timestamp.now
+    // out:             files: both > std.fs.read_text
+    print("{effects(["effects", "--json", path])}")
+    // out: {"function":"plain","line":4,"known":true,"effects":[]}
+    // out: {"function":"stamp","line":5,"known":true,"effects":[{"effect":"clock","through":"std.time.Timestamp.now"}]}
+    // out: {"function":"both","line":6,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"},{"effect":"files","through":"std.fs.read_text"}]}
+    // out: {"function":"many","line":12,"known":true,"effects":[{"effect":"clock","through":"a closure > stamp > std.time.Timestamp.now"}]}
+    // out: {"function":"generic","line":13,"known":true,"effects":[{"effect":"clock","through":"Timed.show > stamp > std.time.Timestamp.now"}]}
+    // out: {"function":"not_used","line":14,"known":false,"effects":[]}
+    // out: {"function":"Timed.show","line":17,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"}]}
+    // out: {"function":"main","line":19,"known":true,"effects":[{"effect":"clock","through":"both > stamp > std.time.Timestamp.now"},{"effect":"files","through":"both > std.fs.read_text"}]}
+    remove_dir_all(dir)!
+
+    var modules = List<String>()
+    with_c("{parent_dir(parent_dir(parent_dir(script()!)!)!)!}/std", mut modules)
+    var unknown = List<String>()
+    parallel for m in mut modules {
+        let found = effects(["effects", m.copy()])
+        var bad = String()
+        for line in found.lines() {
+            if line.contains("  native: ") or line.contains(" error: ") {
+                bad = "{m}: {line}"
+            }
+        }
+        m = bad
+    }
+    for m in modules {
+        if not m.is_empty() and not m.contains("std/plugin") and not m.contains("std/c.calx") {
+            unknown.push(m.copy())
+        }
+    }
+    println("{modules.len() > 40} {unknown}")    // out: true []
+}

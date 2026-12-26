@@ -1,0 +1,43 @@
+// A program whose folder, files and cache have letters outside ASCII in their names builds and runs, and
+// its panics say where they are.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<str>) {
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/tëmp 本")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    match cmd.output() {
+        ok(o) => print("{o.error_text()}{o.text()}"),
+        err(e) => println("calx couldn't run: {e}"),
+    }
+}
+
+const MAIN: str = #"
+import sizes.{size}
+fn main() {
+    println("é {size("日本")}")
+    let xs = [1, 2]
+    println("{xs[size("abc")]}")
+}
+@test
+fn holds() { assert(size("") == 0) }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let deep = "{dir}/Ünïcode 日本 😀"
+    make_dir_all(deep.copy())!
+    write_text("{deep}/sizes.calx", "module sizes\npub fn size(s: str) -> usize \{\n    return s.len()\n\}\n")!
+    write_text("{deep}/é.calx", MAIN)!
+    calx(deep, ["run", "é.calx"])
+    // out: panic at é.calx:5:18: index 3 is out of bounds for length 2
+    // out: é 6
+    calx(deep, ["run", "--release", "é.calx"])
+    // out: panic at é.calx:5:18: index 3 is out of bounds for length 2
+    // out: é 6
+    remove_dir_all(dir)!
+}
