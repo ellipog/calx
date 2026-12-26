@@ -148,6 +148,8 @@ pub enum IrOp {
     DlClose          // a = lib_ptr -> void
     ThreadSpawn      // a = fn_ptr, b = arg_ptr -> i64 handle
     ThreadJoin       // a = handle -> void
+    AtomicAddIdx     // a = list_hdr_ptr, b = idx, c = delta -> I64 old value (lock xadd)
+    BytesAppend      // a = dst List<u8>, b = src List<u8> -> Void (fast bulk append)
     CaptureStart     // a = StrBuf*(ptr) -> prev_cap(ptr)
     CaptureEnd       // a = prev_cap(ptr) -> void
     WriteRaw         // a = buf_ptr(ptr), b = byte_len(i64) -> void
@@ -550,6 +552,8 @@ fn op_name(op: IrOp) -> String {
         DlClose => String("dl.close"),
         ThreadSpawn => String("thread.spawn"),
         ThreadJoin => String("thread.join"),
+        AtomicAddIdx => String("atomic.add_idx"),
+        BytesAppend => String("bytes.append"),
         CaptureStart => String("capture.start"),
         CaptureEnd => String("capture.end"),
         WriteRaw => String("io.write_raw"),

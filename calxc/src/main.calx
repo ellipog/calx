@@ -340,6 +340,20 @@ fn parse_target_triple(tv: String, target: mut TargetOs, opts: mut CheckOpts) ->
     return false
 }
 
+struct CDllJob {
+    pub c_sources: List<String>
+    pub dll_path: String
+    pub target: TargetOs
+    pub ok: bool
+}
+
+fn cdll_worker(job: mut CDllJob) {
+    job.ok = compile_c_sources_dll(job.c_sources.copy(), job.dll_path.copy(), job.target)
+}
+
+fn __calxc_spawn_cdll(f: fn(mut CDllJob), job: mut CDllJob) -> i64 { f(mut job); return 0 }
+fn __calxc_join(_h: i64) {}
+
 fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool) -> CompileStats {
     return compile_file_opts(input, output, target, opt_level, show_ir, do_write, false, default_check_opts())
 }
@@ -358,10 +372,35 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
         },
     }
 
+    // Launch external `[c]` sources companion DLL build asynchronously right at t0 so its latency is 100% hidden!
+    var c_dll_name = String()
+    var c_dll_path = String()
+    var cdll_job = CDllJob { c_sources: [], dll_path: String(), target: target, ok: true }
+    var cdll_handle: i64 = 0
+    if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) {
+        let c_sources = find_c_sources(input.copy())
+        if c_sources.len() > 0 {
+            ensure_parent_dir(output.copy())
+            let stem = path_basename(strip_file_ext(output.copy()))
+            c_dll_name = match target {
+                Windows => "{stem}_c.dll",
+                Linux => "lib{stem}_c.so",
+            }
+            c_dll_path = if let out_dir = path.parent_dir(output.copy()) {
+                path.join(out_dir, c_dll_name.copy())
+            } else {
+                c_dll_name.copy()
+            }
+            cdll_job = CDllJob { c_sources: c_sources, dll_path: c_dll_path.copy(), target: target, ok: false }
+            cdll_handle = __calxc_spawn_cdll(cdll_worker, mut cdll_job)
+        }
+    }
+
     let (mod_in, diags) = lower_program_opts(input.copy(), src, test_mode, opts)
     var mod = mod_in
     let t1 = unsafe { Instant.now() }
     if diags.len() > 0 {
+        if cdll_handle != 0 { __calxc_join(cdll_handle) }
         print_diags(diags)
         return CompileStats { ok: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
     }
@@ -512,30 +551,26 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
         }
     }
 
-    let c_sources = find_c_sources(input.copy())
-    var c_dll_name = String()
-    var c_dll_path = String()
-    if c_sources.len() > 0 {
-        let stem = path_basename(strip_file_ext(output.copy()))
-        c_dll_name = match target {
-            Windows => "{stem}_c.dll",
-            Linux => "lib{stem}_c.so",
-        }
-        c_dll_path = if let out_dir = path.parent_dir(output.copy()) {
-            path.join(out_dir, c_dll_name.copy())
-        } else {
-            c_dll_name.copy()
-        }
-        if not compile_c_sources_dll(c_sources, c_dll_path.copy(), target) {
+    let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
+    let t_cdll0 = if prof { unsafe { Instant.now() } } else { t2 }
+    if cdll_handle != 0 {
+        __calxc_join(cdll_handle)
+        if not cdll_job.ok {
             return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
         }
+    } else if not c_dll_name.is_empty() and not cdll_job.ok {
+        return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
     }
+    let t_cdll1 = if prof { unsafe { Instant.now() } } else { t2 }
     let img = if not c_dll_name.is_empty() {
         compile_x64_with_cdll(mut mod, target, c_dll_name, c_dll_path)
     } else {
         compile_x64(mut mod, target)
     }
     let t3 = unsafe { Instant.now() }
+    if prof {
+        eprintln("  [prof:back] c_dll={t_cdll1.secs_since(t_cdll0) * 1000.0:.1}ms x64={t3.secs_since(t_cdll1) * 1000.0:.1}ms")
+    }
     let bytes = match target {
         Windows => emit_pe64(img),
         Linux => emit_elf64(img),

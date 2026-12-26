@@ -5,6 +5,7 @@
 import std.env.{started_as, variable}
 import std.fs.{is_file, read_text}
 import std.path
+import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_bin_op, expr_bool, expr_f64, expr_incl, expr_pat_kind, expr_un_op, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
 import parser.{parse_source, parse_source_append, parse_source_append_scratch_src}
 import attr.{expand_attributes}
@@ -16067,6 +16068,40 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         lo.val_type_name.insert(lv, String("List<i32>"))
         return lv
     }
+    if cname == "__calxc_is_native" and e.args.len() == 0 {
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Bool, -1, -1, -1, 1, 0, 0.0, [])
+    }
+    if cname == "__calxc_join" and e.args.len() == 1 {
+        let hv = lower_expr(mut lo, e.args[0])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ThreadJoin, hv, -1, -1, 0, 0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if cname == "__calxc_atomic_add" and e.args.len() == 3 {
+        let av = lower_expr(mut lo, e.args[0])
+        let iv = lower_expr(mut lo, e.args[1])
+        let dv = lower_expr(mut lo, e.args[2])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.AtomicAddIdx, IrType.I64, av, iv, dv, 0, 0, 0.0, [])
+    }
+    if cname == "__calxc_bytes_append" and e.args.len() == 2 {
+        let dv = lower_expr(mut lo, e.args[0])
+        let sv = lower_expr(mut lo, e.args[1])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.BytesAppend, dv, sv, -1, 0, 0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if cname.starts_with("__calxc_spawn_") and e.args.len() == 2 {
+        let fn_e = __calxc_borrow_expr(lo.pool.exprs, usize.wrap(e.args[0]))
+        let fn_raw = fn_e.text.copy()
+        var target_fi: i32 = -1
+        if not lo.cur_mod.is_empty() {
+            if let fi = lo.fn_map.get("{lo.cur_mod}::{fn_raw}") { target_fi = fi }
+        }
+        if target_fi < 0 {
+            if let fi = lo.fn_map.get(fn_raw.copy()) { target_fi = fi }
+        }
+        let fa_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FnAddr, IrType.I64, -1, -1, -1, i64(target_fi), 0, 0.0, [])
+        let arg_v = lower_expr(mut lo, e.args[1])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ThreadSpawn, IrType.I64, fa_v, arg_v, -1, 0, 0, 0.0, [])
+    }
     if cname == "__calxc_steal_fn" and e.args.len() == 2 {
         let dst_v = lower_expr(mut lo, e.args[0])
         let src_v = lower_expr(mut lo, e.args[1])
@@ -22174,6 +22209,8 @@ fn scan_interface_default_consts(src: String, iface_ints: mut Map<String, i64>, 
 }
 
 pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, opts: CheckOpts) -> (IrModule, List<Diag>) {
+    let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
+    let pt0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     let root_src_copy = src.copy()
     let root_offs_copy = build_line_offs(root_src_copy.copy())
     var iface_def_ints = Map<String, i64>()
@@ -22399,6 +22436,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     }
 
     // Expand compile-time `@attribute` macros (`@json`, `@toml`, `@cli`, `@choices`, `@yaml`, user `@attribute`!)
+    let pt_parse = if prof { unsafe { Instant.now() } } else { pt0 }
     // Run `expand_attributes` in SCRATCH_ARENA so its intermediate strings/lists never bloat AST_ARENA!
     if not (file_path.ends_with("__calxc_attr_run.calx") or is_self_host) {
         __calxc_scratch_begin()
@@ -22442,6 +22480,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     }
 
     // Run static semantic checker (symbol tables in AST_ARENA, per-fn bodies in SCRATCH_ARENA -> 0 net spike!)
+    let pt_attr = if prof { unsafe { Instant.now() } } else { pt0 }
     __calxc_scratch_free()
     if pool.diags.len() > 0 {
         __calxc_ast_pause()
@@ -22454,6 +22493,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         return (new_module(), chk_diags)
     }
     __calxc_ast_rewind()
+    let pt_check = if prof { unsafe { Instant.now() } } else { pt0 }
 
     // Filter `@target("native" | "wasm32")` functions only when at least one mismatches!
     var any_target_mismatch = false
@@ -23039,6 +23079,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     }
 
     // 3. Lower reachable function bodies to flat SSA IR (demand-driven worklist for multi-file programs!)
+    let pt_reg = if prof { unsafe { Instant.now() } } else { pt0 }
     let n_orig_fns = lo.pool.fns.len()
     var lowered_fn: List<bool> = [false; n_orig_fns]
     var work_fns: List<i32> = []
@@ -23306,6 +23347,18 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         lo.mod.fns[usize.wrap(mfidx)] = lo.cur_fn.copy()
     }
 
+    if prof {
+        let pt_low = unsafe { Instant.now() }
+        var total_insts: usize = 0
+        var non_empty_fns: usize = 0
+        for fi in 0usize..lo.mod.fns.len() {
+            if lo.mod.fns[fi].blocks.len() > 0 {
+                non_empty_fns += 1
+                total_insts += lo.mod.fns[fi].insts.len()
+            }
+        }
+        eprintln("  [prof:front] load+parse={pt_parse.secs_since(pt0) * 1000.0:.1}ms attr={pt_attr.secs_since(pt_parse) * 1000.0:.1}ms check={pt_check.secs_since(pt_attr) * 1000.0:.1}ms reg={pt_reg.secs_since(pt_check) * 1000.0:.1}ms lower={pt_low.secs_since(pt_reg) * 1000.0:.1}ms | mods={lo.mod_files.len()} pool_fns={n_orig_fns} lowered={non_empty_fns}/{lo.mod.fns.len()} insts={total_insts}")
+    }
     if lo.diags.len() == 0 {
         __calxc_ast_free()
     }

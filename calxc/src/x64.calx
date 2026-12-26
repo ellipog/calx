@@ -132,7 +132,8 @@ const DATA_AST_MARK_HEAD: i64 = 720
 const DATA_AST_MARK_BIG: i64 = 728
 const DATA_AST_MARK_CUR: i64 = 736
 const DATA_AST_MARK_END: i64 = 744
-const DATA_TOTAL_SIZE: i64 = 752
+const DATA_TLS_SLOT: i64 = 752
+const DATA_TOTAL_SIZE: i64 = 760
 
 // Built-in native micro-runtime helper indices
 const RT_WRITE_RAW: i64 = 0
@@ -216,7 +217,8 @@ const RT_LIST_COPY_W: i64 = 77
 const RT_LIST_REPEAT_W: i64 = 78
 const RT_SCRATCH_CTRL: i64 = 79
 const RT_STRUCT_NEW: i64 = 80
-const RT_COUNT: usize = 81
+const RT_BYTES_APPEND: i64 = 81
+const RT_COUNT: usize = 82
 
 struct Asm {
     os: TargetOs
@@ -1644,6 +1646,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     test_rr(mut a, R11, R11)
     jcc_label(mut a, 0x85, l_a_mt)  // multi-threaded path
 
+    let l_a_st = new_label(mut a)
+    bind_label(mut a, l_a_st)
     // Single-threaded zero-lock fast path: check scratch/ast mode (only if used), else segregated free-list first!
     if has_scratch {
         load_data64(mut a, R11, DATA_SCRATCH_ACTIVE)
@@ -1749,8 +1753,82 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     pop_r(mut a, R12)
     ret_op(mut a)
 
-    // Multi-threaded path: acquire DATA_ALLOC_LOCK via lock cmpxchg + pause
+    // Multi-threaded path: Win64 lock-free per-thread 512 KiB TLS bump arena (zero spinlock contention!),
+    // Main thread (TLS == 1) routes back to l_a_st so AST/SCRATCH arenas keep working with 0 contention!
     bind_label(mut a, l_a_mt)
+    if is_win {
+        let l_mt_spin_fb = new_label(mut a)
+        let l_tls_init = new_label(mut a)
+        let l_tls_refill = new_label(mut a)
+        let l_tls_main = new_label(mut a)
+        load_data64(mut a, R10, DATA_TLS_SLOT)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x84, l_mt_spin_fb)
+        push_r(mut a, RBX)
+        push_r(mut a, R12)
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, RBX, RCX)                // save unrounded size for l_tls_main
+        lea_disp(mut a, RCX, R10, -1)
+        call_iat(mut a, IAT_TLS_GET)
+        cmp_ri32(mut a, RAX, 1)
+        jcc_label(mut a, 0x84, l_tls_main)     // main thread -> exclusive single-threaded arenas!
+        add_ri32(mut a, RBX, 7)
+        and_ri32(mut a, RBX, -8)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_tls_init)
+        load64(mut a, R8, RAX, 0)              // arena.cur
+        lea_sib_scale(mut a, R9, R8, RBX, 0)   // next = cur + size
+        load64(mut a, R10, RAX, 8)             // arena.end
+        cmp_rr(mut a, R9, R10)
+        jcc_label(mut a, 0x87, l_tls_refill)   // ja -> refill 512 KiB slab
+        store64(mut a, RAX, 0, R9)             // arena.cur = next
+        mov_rr(mut a, RAX, R8)
+        add_ri32(mut a, RSP, 40)
+        pop_r(mut a, R12)
+        pop_r(mut a, RBX)
+        ret_op(mut a)
+        bind_label(mut a, l_tls_main)
+        mov_rr(mut a, RCX, RBX)
+        add_ri32(mut a, RSP, 40)
+        pop_r(mut a, R12)
+        pop_r(mut a, RBX)
+        jmp_label(mut a, l_a_st)
+        bind_label(mut a, l_tls_refill)
+        mov_rr(mut a, R12, RAX)                // save arena*
+        mov_ri64(mut a, R8, 524288)            // 512 KiB slab
+        mov_ri64(mut a, RDX, 8)                // HEAP_ZERO_MEMORY
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_ALLOC)
+        lea_sib_scale(mut a, R8, RAX, RBX, 0)  // new cur = slab + size
+        lea_disp(mut a, R9, RAX, 524288)       // new end = slab + 512 KiB
+        store64(mut a, R12, 0, R8)
+        store64(mut a, R12, 8, R9)
+        add_ri32(mut a, RSP, 40)
+        pop_r(mut a, R12)
+        pop_r(mut a, RBX)
+        ret_op(mut a)
+        bind_label(mut a, l_tls_init)
+        mov_ri64(mut a, R8, 524320)            // 32B ThreadArena + 512 KiB slab
+        mov_ri64(mut a, RDX, 8)                // HEAP_ZERO_MEMORY
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_ALLOC)
+        mov_rr(mut a, R12, RAX)                // arena* = base
+        lea_disp(mut a, R8, R12, 32)           // first alloc = base + 32
+        lea_sib_scale(mut a, R9, R8, RBX, 0)   // cur = base + 32 + size
+        lea_disp(mut a, R10, R12, 524320)      // end = base + 32 + 512 KiB
+        store64(mut a, R12, 0, R9)
+        store64(mut a, R12, 8, R10)
+        load_data64(mut a, RCX, DATA_TLS_SLOT)
+        add_ri32(mut a, RCX, -1)
+        mov_rr(mut a, RDX, R12)
+        call_iat(mut a, IAT_TLS_SET)
+        lea_disp(mut a, RAX, R12, 32)
+        add_ri32(mut a, RSP, 40)
+        pop_r(mut a, R12)
+        pop_r(mut a, RBX)
+        ret_op(mut a)
+        bind_label(mut a, l_mt_spin_fb)
+    }
     lea_data(mut a, R11, DATA_ALLOC_LOCK)
     mov_ri64(mut a, R10, 1)
     bind_label(mut a, l_mt_spin)
@@ -1825,6 +1903,9 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     and_ri32(mut a, RCX, -8)
     if has_scratch {
         let l_ab_main = new_label(mut a)
+        load_data64(mut a, R10, DATA_MT_ACTIVE)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x85, l_ab_main)
         load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
         load_data64(mut a, R11, DATA_AST_ACTIVE)
         or_rr(mut a, R10, R11)
@@ -1904,8 +1985,6 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     let l_f_ret = new_label(mut a)
     let l_f_big = new_label(mut a)
     let l_f_mt = new_label(mut a)
-    let l_fm_spin = new_label(mut a)
-    let l_fm_acq = new_label(mut a)
     test_rr(mut a, RCX, RCX)
     jcc_label(mut a, 0x84, l_f_ret)
     cmp_ri32(mut a, RDX, 0)
@@ -1930,20 +2009,7 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     store64_idx8(mut a, R11, R10, RCX)      // 3: freelists[idx] = ptr
     ret_op(mut a)
     bind_label(mut a, l_f_mt)
-    lea_data(mut a, R9, DATA_ALLOC_LOCK)
-    mov_ri64(mut a, R8, 1)
-    bind_label(mut a, l_fm_spin)
-    mov_ri64(mut a, RAX, 0)
-    lock_cmpxchg64(mut a, R9, 0, R8)
-    jcc_label(mut a, 0x84, l_fm_acq)
-    pause_op(mut a)
-    jmp_label(mut a, l_fm_spin)
-    bind_label(mut a, l_fm_acq)
-    load64_idx8(mut a, R8, R11, R10)
-    store64(mut a, RCX, 0, R8)
-    store64_idx8(mut a, R11, R10, RCX)
-    mov_ri64(mut a, R8, 0)
-    store64(mut a, R9, 0, R8)
+    // Skip global freelist spinlock during active parallel sections (per-thread bump slabs handle small allocs lock-free!)
     ret_op(mut a)
     bind_label(mut a, l_f_big)
     if is_win {
@@ -2361,6 +2427,78 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
 
     emit_extended_runtime(mut a, mut rt_offs)
     emit_os_ext_runtime(mut a, mut rt_offs)
+
+    // 81: RT_BYTES_APPEND(rcx = dst List<u8>*, rdx = src List<u8>*) — fast ERMS `rep movsb` bulk append
+    rt_offs[usize.wrap(RT_BYTES_APPEND)] = here(a)
+    push_r(mut a, RBX)
+    push_r(mut a, R12)
+    push_r(mut a, R13)
+    push_r(mut a, R14)
+    push_r(mut a, RDI)
+    push_r(mut a, RSI)
+    sub_ri32(mut a, RSP, 40)
+    mov_rr(mut a, RBX, RCX) // dst*
+    mov_rr(mut a, R12, RDX) // src*
+    load64(mut a, R13, R12, 8) // src.len
+    let l_ba_done = new_label(mut a)
+    let l_ba_copy = new_label(mut a)
+    let l_ba_cap_ok = new_label(mut a)
+    test_rr(mut a, R13, R13)
+    jcc_label(mut a, 0x8E, l_ba_done)
+    load64(mut a, R14, RBX, 8) // dst.len
+    lea_sib_scale(mut a, R8, R14, R13, 0) // new_len = dst.len + src.len
+    load64(mut a, R9, RBX, 16) // dst.cap
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x86, l_ba_copy) // jbe: fits in existing cap
+    // new_cap = max(new_len, max(64, dst.cap * 2))
+    mov_rr(mut a, RCX, R9)
+    shl_imm(mut a, RCX, 1)
+    cmp_ri32(mut a, RCX, 64)
+    let l_ba_c1 = new_label(mut a)
+    jcc_label(mut a, 0x8D, l_ba_c1)
+    mov_ri64(mut a, RCX, 64)
+    bind_label(mut a, l_ba_c1)
+    cmp_rr(mut a, RCX, R8)
+    jcc_label(mut a, 0x83, l_ba_cap_ok) // jae
+    mov_rr(mut a, RCX, R8)
+    bind_label(mut a, l_ba_cap_ok)
+    mov_rr(mut a, RDI, RCX) // save new_cap in RDI across RT_ALLOC
+    call_rt(mut a, RT_ALLOC)
+    mov_rr(mut a, R8, RAX)  // new_data
+    mov_rr(mut a, R9, RDI)  // new_cap
+    load64(mut a, RSI, RBX, 0) // old_data
+    test_rr(mut a, R14, R14)
+    let l_ba_nocp = new_label(mut a)
+    jcc_label(mut a, 0x8E, l_ba_nocp)
+    mov_rr(mut a, RDI, R8)
+    mov_rr(mut a, RCX, R14)
+    emit8(mut a, 0xF3); emit8(mut a, 0xA4) // rep movsb
+    bind_label(mut a, l_ba_nocp)
+    load64(mut a, RDX, RBX, 16) // old_cap
+    load64(mut a, RCX, RBX, 0)  // old_data
+    store64(mut a, RBX, 0, R8)
+    store64(mut a, RBX, 16, R9)
+    test_rr(mut a, RDX, RDX)
+    jcc_label(mut a, 0x8E, l_ba_copy)
+    call_rt(mut a, RT_FREE)
+    bind_label(mut a, l_ba_copy)
+    load64(mut a, RDI, RBX, 0)
+    add_rr(mut a, RDI, R14)    // dst.data + dst.len
+    load64(mut a, RSI, R12, 0) // src.data
+    mov_rr(mut a, RCX, R13)    // src.len
+    emit8(mut a, 0xF3); emit8(mut a, 0xA4) // rep movsb
+    add_rr(mut a, R14, R13)
+    store64(mut a, RBX, 8, R14)
+    bind_label(mut a, l_ba_done)
+    add_ri32(mut a, RSP, 40)
+    pop_r(mut a, RSI)
+    pop_r(mut a, RDI)
+    pop_r(mut a, R14)
+    pop_r(mut a, R13)
+    pop_r(mut a, R12)
+    pop_r(mut a, RBX)
+    ret_op(mut a)
+    resolve_local_labels(mut a)
     return (entry_off, rt_offs)
 }
 
@@ -4836,22 +4974,64 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
 
     // 65: RT_THREAD_SPAWN(rcx = fn_ptr, rdx = arg) -> rax = HANDLE (Win64) / ThreadMeta* (Linux)
     rt_offs[usize.wrap(RT_THREAD_SPAWN)] = here(a)
-    // Atomically mark multi-threading active before spawning child thread!
-    lea_data(mut a, R10, DATA_MT_ACTIVE)
-    mov_ri64(mut a, RAX, 1)
-    lock_xadd64(mut a, R10, 0, RAX)
-    mfence_op(mut a)
     if is_win {
         push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
-        mov_rr(mut a, R8, RCX)
-        mov_rr(mut a, R9, RDX)
+        store64(mut a, RBP, -8, R12)
+        store64(mut a, RBP, -16, R13)
+        mov_rr(mut a, R12, RCX) // fn_ptr
+        mov_rr(mut a, R13, RDX) // arg
+        // Lazily initialize Win32 TLS slot once and tag main thread with TLS sentinel = 1
+        let l_tls_ready = new_label(mut a)
+        let l_tls_spin = new_label(mut a)
+        let l_tls_acq = new_label(mut a)
+        let l_tls_unlock = new_label(mut a)
+        load_data64(mut a, RAX, DATA_TLS_SLOT)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_tls_ready)
+        lea_data(mut a, R11, DATA_ALLOC_LOCK)
+        mov_ri64(mut a, R10, 1)
+        bind_label(mut a, l_tls_spin)
+        mov_ri64(mut a, RAX, 0)
+        lock_cmpxchg64(mut a, R11, 0, R10)
+        jcc_label(mut a, 0x84, l_tls_acq)
+        pause_op(mut a)
+        jmp_label(mut a, l_tls_spin)
+        bind_label(mut a, l_tls_acq)
+        load_data64(mut a, RAX, DATA_TLS_SLOT)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_tls_unlock)
+        call_iat(mut a, IAT_TLS_ALLOC)
+        mov_rr(mut a, RCX, RAX)
+        add_ri32(mut a, RAX, 1)
+        store_data64(mut a, DATA_TLS_SLOT, RAX)
+        mov_ri64(mut a, RDX, 1) // sentinel 1 = main thread
+        call_iat(mut a, IAT_TLS_SET)
+        bind_label(mut a, l_tls_unlock)
+        mov_ri64(mut a, RAX, 0)
+        store_data64(mut a, DATA_ALLOC_LOCK, RAX)
+        bind_label(mut a, l_tls_ready)
+        // Atomically mark multi-threading active before spawning child thread!
+        lea_data(mut a, R10, DATA_MT_ACTIVE)
+        mov_ri64(mut a, RAX, 1)
+        lock_xadd64(mut a, R10, 0, RAX)
+        mfence_op(mut a)
+        mov_rr(mut a, R8, R12)
+        mov_rr(mut a, R9, R13)
         mov_ri64(mut a, RCX, 0)
-        mov_ri64(mut a, RDX, 0)
+        mov_ri64(mut a, RDX, 8388608) // 8 MiB worker thread stack reserve
         mov_ri64(mut a, RAX, 0); store64(mut a, RSP, 32, RAX)
         store64(mut a, RSP, 40, RAX)
         call_iat(mut a, IAT_CREATE_THREAD)
+        load64(mut a, R13, RBP, -16)
+        load64(mut a, R12, RBP, -8)
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        resolve_local_labels(mut a)
     } else {
+        // Atomically mark multi-threading active before spawning child thread!
+        lea_data(mut a, R10, DATA_MT_ACTIVE)
+        mov_ri64(mut a, RAX, 1)
+        lock_xadd64(mut a, R10, 0, RAX)
+        mfence_op(mut a)
         // Linux raw clone(2): mmap 2 MiB stack, store ThreadMeta at top [stack+2MiB-32]:
         //   +0: tid_word (u32=1, cleared & futex-woken by kernel on thread exit via CLONE_CHILD_CLEARTID)
         //   +8: stack_base, +16: fn_ptr, +24: arg
@@ -4939,6 +5119,9 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         call_iat(mut a, IAT_WAIT_SINGLE)
         mov_rr(mut a, RCX, RBX)
         call_iat(mut a, IAT_CLOSE_HANDLE)
+        lea_data(mut a, R10, DATA_MT_ACTIVE)
+        mov_ri64(mut a, RAX, -1)
+        lock_xadd64(mut a, R10, 0, RAX)
         load64(mut a, RBX, RBP, -8)
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
     } else {
@@ -4971,6 +5154,9 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         mov_ri64(mut a, RAX, 11)               // SYS_munmap
         syscall_op(mut a)
         bind_label(mut a, l_tj_done)
+        lea_data(mut a, R10, DATA_MT_ACTIVE)
+        mov_ri64(mut a, RAX, -1)
+        lock_xadd64(mut a, R10, 0, RAX)
         load64(mut a, RSI, RBP, -24)
         load64(mut a, RDI, RBP, -16)
         load64(mut a, RBX, RBP, -8)
@@ -6167,14 +6353,14 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | Free | ScratchCtrl | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | Free | ScratchCtrl | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | BytesAppend | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Free | ScratchCtrl | Br | CondBr | JumpTable | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Free | ScratchCtrl | Br | CondBr | JumpTable | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin | BytesAppend => false,
         _ => true,
     }
 }
@@ -9795,6 +9981,20 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 DlClose => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_DL_CLOSE) },
                 ThreadSpawn => { load_val(mut a, f, fa, RCX, ins.a); load_val(mut a, f, fa, RDX, ins.b); call_rt(mut a, RT_THREAD_SPAWN); store_val(mut a, fa, ins.id, RAX) },
                 ThreadJoin => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_THREAD_JOIN) },
+                AtomicAddIdx => {
+                    load_val(mut a, f, fa, R10, ins.a)
+                    load_val(mut a, f, fa, R11, ins.b)
+                    load_val(mut a, f, fa, RAX, i32.wrap(ins.c_ty >> 32))
+                    load64(mut a, R10, R10, 0)
+                    lea_sib_scale(mut a, R10, R10, R11, 3)
+                    lock_xadd64(mut a, R10, 0, RAX)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                BytesAppend => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    load_val(mut a, f, fa, RDX, ins.b)
+                    call_rt(mut a, RT_BYTES_APPEND)
+                },
                 CaptureStart => {
                     load_data64(mut a, RAX, DATA_CAPTURE_STR)
                     load_val(mut a, f, fa, RCX, ins.a)

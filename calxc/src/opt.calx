@@ -1304,7 +1304,7 @@ fn opt_local_cse(f: mut IrFn, sc: mut OptScratch) {
             let id = usize.wrap(f.blocks[bi].insts[ii])
             if ((f.insts[id].c_ty & 1) != 0) { continue }
             let op = f.insts[id].op
-            if match op { ListPush | ListPop | Call | StrPushByte | StrPushStr | MapSetCustom | MapInsert | MapRemove => true, _ => false } {
+            if match op { ListPush | ListPop | BytesAppend | AtomicAddIdx | Call | StrPushByte | StrPushStr | MapSetCustom | MapInsert | MapRemove => true, _ => false } {
                 if sc.cse_cnt > 0 { g = next_cse_gen(mut sc) }
                 continue
             }
@@ -1359,7 +1359,7 @@ fn opt_loop_bce(f: mut IrFn) {
     var mutated_lists = Set<i32>()
     for i in 0usize..f.insts.len() {
         if ((f.insts[i].c_ty & 1) != 0) { continue }
-        if match f.insts[i].op { ListPush | ListPop => true, _ => false } {
+        if match f.insts[i].op { ListPush | ListPop | BytesAppend => true, _ => false } {
             let lv = resolve(f, f.insts[i].a)
             mutated_lists.insert(lv)
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
@@ -1931,7 +1931,7 @@ fn opt_loop_field_promote(f: mut IrFn) {
             let ins = f.insts[usize.wrap(id)].copy()
             if ((ins.c_ty & 1) != 0) { continue }
             match ins.op {
-                Call | CallIndirect | ListPush | ListPop | ListSet | ListNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | CondBr | Ret => {
+                Call | CallIndirect | ListPush | ListPop | BytesAppend | AtomicAddIdx | ListSet | ListNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | CondBr | Ret => {
                     safe = false; break
                 },
                 ListGetUnchecked | ListSetUnchecked => {
@@ -4978,7 +4978,7 @@ fn is_sched_pure(op: IrOp) -> bool {
 
 fn is_sched_barrier(op: IrOp) -> bool {
     return match op {
-        Store | Call | CallIndirect | Free | ScratchCtrl | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | JumpTable | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
+        Store | Call | CallIndirect | Free | ScratchCtrl | ThreadSpawn | ThreadJoin | AtomicAddIdx | BytesAppend | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | JumpTable | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
         _ => false,
     }
 }

@@ -2995,6 +2995,13 @@ fn emit_inst_wasm(
             }
         },
         ThreadJoin => {},
+        AtomicAddIdx => {
+            if dst >= 0 {
+                emit_i64_const(mut c, 0)
+                emit_local_set(mut c, dst)
+            }
+        },
+        BytesAppend => {},
         // OS / Traps / Assert
         OsName => {
             if dst >= 0 {
