@@ -225,8 +225,15 @@ std::vector<const Diagnostic*> Diagnostics::sorted() const {
     return out;
 }
 
+std::string Diagnostics::format_all(bool color) const {
+    std::string out;
+    for (const Diagnostic* d : sorted()) out += format(*d, color);
+    return out;
+}
+
 void Diagnostics::print(std::FILE* out, bool color) const {
-    for (const Diagnostic* d : sorted()) std::fputs(format(*d, color).c_str(), out);
+    std::string s = format_all(color);
+    std::fputs(s.c_str(), out);
 }
 
 static std::string json_string(std::string_view s) {
@@ -291,19 +298,25 @@ Span Diagnostics::written_at(const Diagnostic& d, std::string& message) const {
     return at;
 }
 
-void Diagnostics::print_json(std::FILE* out) const {
+std::string Diagnostics::format_json() const {
+    std::string out;
     for (const Diagnostic* d : sorted()) {
         std::string message;
         Span at = written_at(*d, message);
-        std::string s = "{\"severity\":\"" + std::string(label(d->severity)) + "\"," + json_location(at) +
-                        ",\"message\":" + json_string(message) + ",\"notes\":[";
+        out += "{\"severity\":\"" + std::string(label(d->severity)) + "\"," + json_location(at) +
+               ",\"message\":" + json_string(message) + ",\"notes\":[";
         for (std::size_t i = 0; i < d->notes.size(); i++) {
-            if (i) s += ',';
-            s += "{" + json_location(d->notes[i].first) + ",\"message\":" + json_string(d->notes[i].second) + "}";
+            if (i) out += ',';
+            out += "{" + json_location(d->notes[i].first) + ",\"message\":" + json_string(d->notes[i].second) + "}";
         }
-        s += "]}\n";
-        std::fputs(s.c_str(), out);
+        out += "]}\n";
     }
+    return out;
+}
+
+void Diagnostics::print_json(std::FILE* out) const {
+    std::string s = format_json();
+    std::fputs(s.c_str(), out);
 }
 
 }  // namespace calx

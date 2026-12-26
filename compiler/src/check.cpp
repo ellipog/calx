@@ -7,10 +7,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -22,6 +24,82 @@
 namespace calx {
 
 namespace {
+
+// Reusable worker pool scoped to a single `Checker::check()` run so Windows doesn't spawn and
+// tear down dozens of OS threads on every qualify / check / instantiation / move wave.
+class CheckPool {
+public:
+    ~CheckPool() {
+        if (threads_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            gen_++;
+        }
+        cv_work_.notify_all();
+        for (auto& th : threads_) th.join();
+    }
+
+    // Runs `fn(worker_id)` on `nt` workers (`0..nt-1`); the caller runs worker `0`.
+    void run(unsigned nt, const std::function<void(unsigned)>& fn) {
+        if (nt <= 1) {
+            fn(0);
+            return;
+        }
+        ensure(nt - 1);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            active_ = nt;
+            done_ = 0;
+            gen_++;
+        }
+        cv_work_.notify_all();
+        fn(0);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return done_ == nt - 1; });
+        fn_ = nullptr;
+    }
+
+private:
+    void ensure(unsigned bg_needed) {
+        while (threads_.size() < bg_needed) {
+            unsigned wid = static_cast<unsigned>(threads_.size()) + 1;
+            threads_.emplace_back([this, wid] {
+                std::uint64_t seen = 0;
+                for (;;) {
+                    const std::function<void(unsigned)>* fn = nullptr;
+                    bool participate = false;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_work_.wait(lk, [&] { return gen_ != seen; });
+                        seen = gen_;
+                        if (stop_) return;
+                        if (wid < active_) {
+                            fn = fn_;
+                            participate = true;
+                        }
+                    }
+                    if (participate) {
+                        (*fn)(wid);
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (++done_ == active_ - 1) cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    const std::function<void(unsigned)>* fn_ = nullptr;
+    unsigned active_ = 0;
+    unsigned done_ = 0;
+    std::uint64_t gen_ = 0;
+    bool stop_ = false;
+};
 
 std::string q(std::string_view s) { return "`" + std::string(s) + "`"; }
 
@@ -492,24 +570,19 @@ public:
             std::vector<QualWorker> workers(nt);
             std::atomic<std::size_t> next{0};
             ctx_.names.set_parallel(true);
-            std::vector<std::thread> threads;
-            threads.reserve(nt);
-            for (unsigned w = 0; w < nt; w++) {
-                threads.emplace_back([&, w] {
-                    QualWorker& wk = workers[w];
-                    for (;;) {
-                        std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= to_qualify.size()) break;
-                        Diagnostics d(ctx_.sources);
-                        CheckContext wctx{ctx_.sources, ctx_.names, wk.arena, d, T};
-                        Checker wc(S_, wctx, false);
-                        wc.local_qualified_ = &wk.qualified;
-                        wc.qualify_module(to_qualify[idx]);
-                        if (!d.all().empty()) wk.diags.emplace_back(idx, std::make_unique<Diagnostics>(std::move(d)));
-                    }
-                });
-            }
-            for (auto& th : threads) th.join();
+            worker_pool_.run(nt, [&](unsigned w) {
+                QualWorker& wk = workers[w];
+                for (;;) {
+                    std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= to_qualify.size()) break;
+                    Diagnostics d(ctx_.sources);
+                    CheckContext wctx{ctx_.sources, ctx_.names, wk.arena, d, T};
+                    Checker wc(S_, wctx, false);
+                    wc.local_qualified_ = &wk.qualified;
+                    wc.qualify_module(to_qualify[idx]);
+                    if (!d.all().empty()) wk.diags.emplace_back(idx, std::make_unique<Diagnostics>(std::move(d)));
+                }
+            });
             ctx_.names.set_parallel(false);
             std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> all_d;
             for (QualWorker& wk : workers) {
@@ -745,7 +818,7 @@ public:
             defaults_ready_ = false;
             ctx_.names.set_parallel(true);
             T.set_parallel(true);
-            auto work = [&](unsigned w) {
+            worker_pool_.run(nt, [&](unsigned w) {
                 WorkerOut& wk = workers[w];
                 Diagnostics d(ctx_.sources);
                 CheckContext wctx{ctx_.sources, ctx_.names, wk.arena, d, T};
@@ -781,16 +854,7 @@ public:
                         }
                     }
                 }
-            };
-            // One worker is this thread, and works as they do, so the C is the same on any number.
-            if (nt == 1) {
-                work(0);
-            } else {
-                std::vector<std::thread> threads;
-                threads.reserve(nt);
-                for (unsigned w = 0; w < nt; w++) threads.emplace_back(work, w);
-                for (auto& th : threads) th.join();
-            }
+            });
             T.set_parallel(false);
             ctx_.names.set_parallel(false);
             S_.parallel = false;
@@ -15785,18 +15849,13 @@ private:
             for (std::size_t i = 0; i < target_mods.size(); i++) run_mod(i);
         } else {
             std::atomic<std::size_t> next{0};
-            std::vector<std::thread> workers;
-            workers.reserve(nt);
-            for (unsigned w = 0; w < nt; w++) {
-                workers.emplace_back([&] {
-                    for (;;) {
-                        std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= target_mods.size()) break;
-                        run_mod(i);
-                    }
-                });
-            }
-            for (auto& w : workers) w.join();
+            worker_pool_.run(nt, [&](unsigned) {
+                for (;;) {
+                    std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= target_mods.size()) break;
+                    run_mod(i);
+                }
+            });
         }
         for (auto& vec : per_mod) {
             for (auto& [k, v] : vec) S_.incr->fn_used_refs.emplace(std::move(k), std::move(v));
@@ -16501,6 +16560,7 @@ private:
     Expr* optional_call_ = nullptr;         // the `a?.m()` whose call is being checked, innermost
     bool pattern_var_ = false;  // the names a pattern binds are `var`s
     std::vector<std::unique_ptr<DPat>> pool_;
+    CheckPool worker_pool_;
     // Type aliases, `type Pt = (f64, f64)` (CLX-436).
     std::vector<Item*>& aliases_;
     // The expression `check` is given next, and the type as its declaration wrote it, which a

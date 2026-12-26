@@ -18,18 +18,21 @@
 #include "format.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lexer.h"
 #include "parser.h"
 #include "source.h"
 #include "term.h"
+#include "toolchain.h"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -476,13 +479,6 @@ bool format_source(const std::string& path, const std::string& text, std::string
 
 namespace {
 
-bool read_file(const fs::path& p, std::string& text) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return false;
-    text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    return true;
-}
-
 // The `.calx` files under `dir`, in a fixed order, past folders whose names start with `.`.
 void calx_files(const fs::path& dir, std::vector<fs::path>& out) {
     std::vector<fs::path> found;
@@ -552,23 +548,68 @@ int run_fmt(const std::vector<std::string>& args) {
         }
     }
     // In a terminal, `! path` for each file that isn't formatted, or `✓ path` for each it formats,
-    // and a line that sums them up.
+    // and a line that sums them up. Format files in parallel across cores, then report in order.
     const term::Caps& c = term::out();
+    struct FmtRes {
+        bool read_err = false;
+        bool fmt_err = false;
+        bool write_err = false;
+        bool changed = false;
+        std::string error;
+    };
+    std::vector<FmtRes> results(files.size());
+    auto process_one = [&](std::size_t idx) {
+        const fs::path& p = files[idx];
+        std::string text, out, error;
+        if (!calx::read_file(p.string(), text)) {
+            results[idx].read_err = true;
+            return;
+        }
+        if (!format_source(p.string(), text, out, error)) {
+            results[idx].fmt_err = true;
+            results[idx].error = std::move(error);
+            return;
+        }
+        if (out == text) return;
+        results[idx].changed = true;
+        if (!check) {
+            if (!calx::write_file_atomic(p.string(), out)) results[idx].write_err = true;
+        }
+    };
+    unsigned fthreads = files.size() >= 4 ? std::min<unsigned>(static_cast<unsigned>(files.size()), std::max(1u, std::thread::hardware_concurrency())) : 1;
+    if (fthreads <= 1) {
+        for (std::size_t i = 0; i < files.size(); i++) process_one(i);
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(fthreads);
+        for (unsigned t = 0; t < fthreads; t++) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= files.size()) break;
+                    process_one(i);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
     int status = 0;
     std::size_t changed = 0;
-    for (const fs::path& p : files) {
-        std::string text, out, error;
-        if (!read_file(p, text)) {
+    for (std::size_t i = 0; i < files.size(); i++) {
+        const fs::path& p = files[i];
+        const FmtRes& r = results[i];
+        if (r.read_err) {
             std::fprintf(stderr, "calx fmt: couldn't read %s\n", p.string().c_str());
             status = 1;
             continue;
         }
-        if (!format_source(p.string(), text, out, error)) {
-            std::fputs(error.c_str(), stderr);
+        if (r.fmt_err) {
+            std::fputs(r.error.c_str(), stderr);
             status = 1;
             continue;
         }
-        if (out == text) continue;
+        if (!r.changed) continue;
         changed++;
         if (check) {
             if (c.color) std::printf("  %s %s %s\n", term::bang(c).c_str(), term::accent(c, p.string()).c_str(), term::dim(c, "isn't formatted").c_str());
@@ -576,10 +617,7 @@ int run_fmt(const std::vector<std::string>& args) {
             status = 1;
             continue;
         }
-        std::ofstream o(p, std::ios::binary);
-        o << out;
-        o.close();
-        if (!o) {
+        if (r.write_err) {
             std::fprintf(stderr, "calx fmt: couldn't write %s\n", p.string().c_str());
             status = 1;
             continue;

@@ -66,27 +66,35 @@ const PIO4: f64 = 7.85398163397448278999e-01          // 3fe921fb 54442d18
 const PIO4_LO: f64 = 3.06161699786838301793e-17       // 3c81a626 33145c07
 const PI_LO: f64 = 1.2246467991473531772e-16          // 3ca1a626 33145c07
 
+const SIGN64: u64 = 0x8000000000000000
+const MAGIC_INT: f64 = 6755399441055744.0    // 1.5 * 2^52: low 32 bits of (k + MAGIC_INT) == k for |k| < 2^31
+
 /// The high 32 bits of a double, as fdlibm's `__HI`.
+@inline
 fn high(x: f64) -> i32 {
     return i32.wrap(x.to_bits() >> 32)
 }
 
 /// The low 32 bits, as fdlibm's `__LO`.
+@inline
 fn low(x: f64) -> i32 {
     return i32.wrap(x.to_bits())
 }
 
 /// `x` with its high 32 bits replaced.
+@inline
 fn with_high(x: f64, hi: i32) -> f64 {
     return f64.from_bits((u64(u32.wrap(hi)) << 32) | (x.to_bits() & 0xffffffff))
 }
 
 /// `x` with its low 32 bits cleared, as fdlibm's `__LO(x) = 0`.
+@inline
 fn zero_low(x: f64) -> f64 {
     return f64.from_bits(x.to_bits() & 0xffffffff00000000)
 }
 
 /// The double with these high and low 32 bits.
+@inline
 fn from_words(hi: i32, lo: i32) -> f64 {
     return f64.from_bits((u64(u32.wrap(hi)) << 32) | u64(u32.wrap(lo)))
 }
@@ -94,21 +102,25 @@ fn from_words(hi: i32, lo: i32) -> f64 {
 /// `x` with `k` added to its exponent, as fdlibm's `__HI(x) += k << 20`. Adding `k << 52` to all
 /// 64 bits is the same: the low word gets 0, so nothing carries into the high one, and the high
 /// word wraps alike. It's a few instructions fewer than taking the high word out and back.
+@inline
 fn add_exp(x: f64, k: i32) -> f64 {
     return f64.from_bits(x.to_bits() + (u64.wrap(i64(k)) << 52))
 }
 
 /// An index into one of fdlibm's tables, which it indexes with `int`s.
+@inline
 fn idx(i: i32) -> usize {
     return usize.wrap(i)
 }
 
 /// `x` with the sign of `y`, as fdlibm's s_copysign.c.
+@inline
 fn copysign(x: f64, y: f64) -> f64 {
-    return with_high(x, (high(x) & 0x7fffffff) | (high(y) & SIGN))
+    return f64.from_bits((x.to_bits() & 0x7fffffffffffffff) | (y.to_bits() & SIGN64))
 }
 
 /// `x * 2^n`, computed by changing the exponent, as fdlibm's s_scalbn.c.
+@cold
 fn scalbn(x: f64, n: i32) -> f64 {
     var v = x
     var hx = high(v)
@@ -159,17 +171,13 @@ const IVLN10: f64 = 4.34294481903251816668e-01        // 3fdbcb7b 1526e50e
 const LOG10_2HI: f64 = 3.01029995663611771306e-01     // 3fd34413 509f6000
 const LOG10_2LO: f64 = 3.69423907715893078616e-13     // 3d59fef3 11f12b36
 
-/// The natural logarithm, as Java's `StrictMath.log` and, in the rig's reference configuration,
-/// `Math.log`. `log(0.0)` is `-Infinity`, and a negative number or NaN gives NaN.
-pub fn log(x: f64) -> f64 {
-    // Reduce x to 2^k (1 + f), with sqrt(2)/2 < 1 + f < sqrt(2), then approximate
-    // log(1 + f) = 2s + s * R(s * s), where s = f / (2 + f).
+@cold
+fn log_rare(x: f64) -> f64 {
     var v = x
     var hx = high(v)
     let lx = low(v)
     var k = 0
     if hx < 0x00100000 {
-        // Zero, negative or subnormal.
         if ((hx & 0x7fffffff) | lx) == 0 {
             return -TWO54 / 0.0
         }
@@ -190,7 +198,6 @@ pub fn log(x: f64) -> f64 {
     k += i >> 20
     let f = v - 1.0
     if (0x000fffff & (2 + hx)) < 3 {
-        // |f| < 2^-20
         if f == 0.0 {
             if k == 0 {
                 return 0.0
@@ -214,6 +221,45 @@ pub fn log(x: f64) -> f64 {
     let t1 = w * (LG2 + w * (LG4 + w * LG6))
     let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
     m |= j
+    let r = t2 + t1
+    if m > 0 {
+        let hfsq = 0.5 * f * f
+        if k == 0 {
+            return f - (hfsq - s * (hfsq + r))
+        }
+        return dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f)
+    }
+    if k == 0 {
+        return f - s * (f - r)
+    }
+    return dk * LN2_HI - ((s * (f - r) - dk * LN2_LO) - f)
+}
+
+/// The natural logarithm, as Java's `StrictMath.log` and, in the rig's reference configuration,
+/// `Math.log`. `log(0.0)` is `-Infinity`, and a negative number or NaN gives NaN.
+@inline
+pub fn log(x: f64) -> f64 {
+    let bits = x.to_bits()
+    if bits - 0x0010000000000000 >= 0x7fe0000000000000 {
+        return log_rare(x)
+    }
+    let hx0 = i32.wrap(bits >> 32)
+    var k = (hx0 >> 20) - 1023
+    let hx = hx0 & 0x000fffff
+    if (0x000fffff & (2 + hx)) < 3 {
+        return log_rare(x)
+    }
+    let i = (hx + 0x95f64) & 0x100000
+    let v = f64.from_bits((u64(u32.wrap(hx | (i ^ 0x3ff00000))) << 32) | (bits & 0xffffffff))
+    k += i >> 20
+    let f = v - 1.0
+    let s = f / (2.0 + f)
+    let dk = f64(k)
+    let z = s * s
+    let m = (hx - 0x6147a) | (0x6b851 - hx)
+    let w = z * z
+    let t1 = w * (LG2 + w * (LG4 + w * LG6))
+    let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
     let r = t2 + t1
     if m > 0 {
         let hfsq = 0.5 * f * f
@@ -345,7 +391,6 @@ pub fn log1p(x: f64) -> f64 {
 
 // Exponentials: e_exp.c, s_expm1.c and e_pow.c.
 
-const HALF: [f64; 2] = [0.5, -0.5]
 const O_THRESHOLD: f64 = 7.09782712893383973096e+02   // 40862e42 fefa39ef
 const U_THRESHOLD: f64 = -7.45133219101941108420e+02  // c0874910 d52d3051
 const P1: f64 = 1.66666666666666019037e-01            // 3fc55555 5555553e
@@ -359,54 +404,67 @@ const Q3: f64 = -7.93650757867487942473e-05           // bf14ce19 9eaadbb7
 const Q4: f64 = 4.00821782732936239552e-06            // 3ed0cfca 86e65239
 const Q5: f64 = -2.01099218183624371326e-07           // be8afdb7 6e09c32d
 
-/// e to the power `x`, as `StrictMath.exp`. It overflows to `Infinity` above about 709.78 and
-/// underflows to `0.0` below about -745.13.
-pub fn exp(x: f64) -> f64 {
-    var hx = high(x)
-    let xsb = hx >>> 31    // the sign bit of x
-    hx &= 0x7fffffff    // the high word of |x|
+@cold
+fn exp_rare(x: f64, hx: i32, xsb: i32) -> f64 {
     if hx >= 0x40862e42 {
-        // |x| >= 709.78...
         if hx >= 0x7ff00000 {
             if ((hx & 0xfffff) | low(x)) != 0 {
-                return x + x    // NaN
+                return x + x
             }
-            return if xsb == 0 { x } else { 0.0 }    // exp(+-infinity) = infinity, 0
+            return if xsb == 0 { x } else { 0.0 }
         }
         if x > O_THRESHOLD {
-            return HUGE * HUGE    // overflow
+            return HUGE * HUGE
         }
         if x < U_THRESHOLD {
-            return TWOM1000 * TWOM1000    // underflow
+            return TWOM1000 * TWOM1000
         }
     }
-    // Reduce x to r = x - k ln2, with |r| <= 0.5 ln2, as hi - lo.
-    var v = x
-    var hi = 0.0
-    var lo = 0.0
-    var k = 0
-    if hx > 0x3fd62e42 {
-        // |x| > 0.5 ln2. fdlibm has a special case for |x| < 1.5 ln2, with k = +-1 and hi and lo
-        // from tables. This computes the same k, hi and lo there, so the branch can go.
-        k = i32.saturate(INVLN2 * x + HALF[idx(xsb)])
-        let t = f64(k)
-        hi = x - t * LN2_HI    // t * ln2_hi is exact here
-        lo = t * LN2_LO
-        v = hi - lo
-    } else if hx < 0x3e300000 {
-        return 1.0 + x    // |x| < 2^-28
+    if hx < 0x3e300000 {
+        return 1.0 + x
     }
-    // v is now in the primary range.
-    let t = v * v
-    let c = v - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))))
-    if k == 0 {
-        return 1.0 - ((v * c) / (c - 2.0) - v)
-    }
+    let t = if xsb == 0 { (INVLN2 * x + 0.5).floor() } else { (INVLN2 * x - 0.5).ceil() }
+    let k = low(t + MAGIC_INT)
+    let hi = x - t * LN2_HI
+    let lo = t * LN2_LO
+    let v = hi - lo
+    let vv = v * v
+    let c = v - vv * (P1 + vv * (P2 + vv * (P3 + vv * (P4 + vv * P5))))
     let y = 1.0 - ((lo - (v * c) / (2.0 - c)) - hi)
     if k >= -1021 {
         return add_exp(y, k)
     }
     return add_exp(y, k + 1000) * TWOM1000
+}
+
+/// e to the power `x`, as `StrictMath.exp`. It overflows to `Infinity` above about 709.78 and
+/// underflows to `0.0` below about -745.13.
+@inline
+pub fn exp(x: f64) -> f64 {
+    let bits = x.to_bits()
+    let hx0 = i32.wrap(bits >> 32)
+    let xsb = hx0 >>> 31
+    let hx = hx0 & 0x7fffffff
+    if hx >= 0x40861000 {
+        return exp_rare(x, hx, xsb)
+    }
+    if hx <= 0x3fd62e42 {
+        if hx < 0x3e300000 {
+            return 1.0 + x
+        }
+        let t = x * x
+        let c = x - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))))
+        return 1.0 - ((x * c) / (c - 2.0) - x)
+    }
+    let t = if xsb == 0 { (INVLN2 * x + 0.5).floor() } else { (INVLN2 * x - 0.5).ceil() }
+    let k = low(t + MAGIC_INT)
+    let hi = x - t * LN2_HI
+    let lo = t * LN2_LO
+    let v = hi - lo
+    let vv = v * v
+    let c = v - vv * (P1 + vv * (P2 + vv * (P3 + vv * (P4 + vv * P5))))
+    let y = 1.0 - ((lo - (v * c) / (2.0 - c)) - hi)
+    return add_exp(y, k)
 }
 
 /// `exp(x) - 1`, accurate even when `x` is near zero, as `StrictMath.expm1`. It's `-1.0` for
@@ -488,9 +546,8 @@ pub fn expm1(x: f64) -> f64 {
     return add_exp(y, k)
 }
 
-const BP: [f64; 2] = [1.0, 1.5]
-const DP_H: [f64; 2] = [0.0, 5.84962487220764160156e-01]     // 3fe2b803 40000000
-const DP_L: [f64; 2] = [0.0, 1.35003920212974897128e-08]     // 3e4cfdeb 43cfd006
+const DP_H_1: f64 = 5.84962487220764160156e-01        // 3fe2b803 40000000
+const DP_L_1: f64 = 1.35003920212974897128e-08        // 3e4cfdeb 43cfd006
 const L1: f64 = 5.99999999999994648725e-01            // 3fe33333 33333303
 const L2: f64 = 4.28571428578550184252e-01            // 3fdb6db6 db6fabff
 const L3: f64 = 3.33333329818377432918e-01            // 3fd55555 518f264d
@@ -507,9 +564,8 @@ const CP_L: f64 = -7.02846165095275826516e-09         // be3e2fe0 145b01f5, cp -
 const IVLN2_H: f64 = 1.44269502162933349609e+00       // 3ff71547 60000000, 1 / ln2 in 24 bits
 const IVLN2_L: f64 = 1.92596299112661746887e-08       // 3e54ae0b f85ddf44, the rest of it
 
-/// `x` to the power `y`, as `StrictMath.pow`. `pow(x, 0.0)` is 1 even for NaN, a negative `x`
-/// to a power that isn't an integer is NaN, and `pow(±1.0, ±Infinity)` is NaN, as in Java.
-pub fn pow(x: f64, y: f64) -> f64 {
+@cold
+fn pow_rare(x: f64, y: f64) -> f64 {
     let hx = high(x)
     let lx = low(x)
     let hy = high(y)
@@ -517,18 +573,17 @@ pub fn pow(x: f64, y: f64) -> f64 {
     var ix = hx & 0x7fffffff
     let iy = hy & 0x7fffffff
     if (iy | ly) == 0 {
-        return 1.0    // x^0 = 1
+        return 1.0
     }
     if ix > 0x7ff00000 or (ix == 0x7ff00000 and lx != 0) or iy > 0x7ff00000 or (iy == 0x7ff00000 and ly != 0) {
-        return x + y    // NaN
+        return x + y
     }
-    // When x < 0, yisint is 0 if y isn't an integer, 1 if it's odd and 2 if it's even.
     var yisint = 0
     if hx < 0 {
         if iy >= 0x43400000 {
-            yisint = 2    // an even integer
+            yisint = 2
         } else if iy >= 0x3ff00000 {
-            let k = (iy >> 20) - 0x3ff    // the exponent
+            let k = (iy >> 20) - 0x3ff
             if k > 20 {
                 let j = ly >>> (52 - k)
                 if (j << (52 - k)) == ly {
@@ -542,60 +597,53 @@ pub fn pow(x: f64, y: f64) -> f64 {
             }
         }
     }
-    // Special values of y.
     if ly == 0 {
         if iy == 0x7ff00000 {
-            // y is +-infinity
             if ((ix - 0x3ff00000) | lx) == 0 {
-                return y - y    // (+-1)^+-infinity is NaN
+                return y - y
             }
             if ix >= 0x3ff00000 {
-                return if hy >= 0 { y } else { 0.0 }    // (|x| > 1)^+-infinity = infinity, 0
+                return if hy >= 0 { y } else { 0.0 }
             }
-            return if hy < 0 { -y } else { 0.0 }    // (|x| < 1)^-,+infinity = infinity, 0
+            return if hy < 0 { -y } else { 0.0 }
         }
         if iy == 0x3ff00000 {
-            return if hy < 0 { 1.0 / x } else { x }    // y is +-1
+            return if hy < 0 { 1.0 / x } else { x }
         }
         if hy == 0x40000000 {
-            return x * x    // y is 2
+            return x * x
         }
         if hy == 0x3fe00000 and hx >= 0 {
-            return x.sqrt()    // y is 0.5 and x >= +0
+            return x.sqrt()
         }
     }
     var ax = x.abs()
-    // Special values of x.
     if lx == 0 and (ix == 0x7ff00000 or ix == 0 or ix == 0x3ff00000) {
-        // x is +-0, +-infinity or +-1
         var z = ax
         if hy < 0 {
-            z = 1.0 / z    // 1 / |x|
+            z = 1.0 / z
         }
         if hx < 0 {
             if ((ix - 0x3ff00000) | yisint) == 0 {
-                z = (z - z) / (z - z)    // (-1)^non-integer is NaN
+                z = (z - z) / (z - z)
             } else if yisint == 1 {
-                z = -z    // (x < 0)^odd = -(|x|^odd)
+                z = -z
             }
         }
         return z
     }
     var n = (hx >> 31) + 1
     if (n | yisint) == 0 {
-        return (x - x) / (x - x)    // (x < 0)^non-integer is NaN
+        return (x - x) / (x - x)
     }
-    var s = 1.0    // the sign of the result
+    var s = 1.0
     if (n | (yisint - 1)) == 0 {
-        s = -1.0    // (x < 0)^odd
+        s = -1.0
     }
-    // log2(|x|) as t1 + t2.
     var t1 = 0.0
     var t2 = 0.0
     if iy > 0x41e00000 {
-        // |y| > 2^31
         if iy > 0x43f00000 {
-            // |y| > 2^64: this must overflow or underflow.
             if ix <= 0x3fefffff {
                 return if hy < 0 { HUGE * HUGE } else { TINY * TINY }
             }
@@ -603,73 +651,64 @@ pub fn pow(x: f64, y: f64) -> f64 {
                 return if hy > 0 { HUGE * HUGE } else { TINY * TINY }
             }
         }
-        // Overflow or underflow if x isn't close to one.
         if ix < 0x3fefffff {
             return if hy < 0 { s * HUGE * HUGE } else { s * TINY * TINY }
         }
         if ix > 0x3ff00000 {
             return if hy > 0 { s * HUGE * HUGE } else { s * TINY * TINY }
         }
-        // Now |1 - x| <= 2^-20, so x - x^2/2 + x^3/3 - x^4/4 is close enough to log(x).
-        let t = ax - 1.0    // t has 20 trailing zeros
+        let t = ax - 1.0
         let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
-        let u = IVLN2_H * t    // ivln2_h has 21 significant bits
+        let u = IVLN2_H * t
         let v = t * IVLN2_L - w * INVLN2
         t1 = zero_low(u + v)
         t2 = v - (t1 - u)
     } else {
         n = 0
         if ix < 0x00100000 {
-            // A subnormal.
             ax *= TWO53
             n -= 53
             ix = high(ax)
         }
         n += (ix >> 20) - 0x3ff
         let j = ix & 0x000fffff
-        // Find the interval, and normalize ix.
         ix = j | 0x3ff00000
-        var k = 0    // |x| < sqrt(3/2)
+        var k = 0
         if j > 0x3988e {
             if j < 0xbb67a {
-                k = 1    // |x| < sqrt(3)
+                k = 1
             } else {
                 n += 1
                 ix -= 0x00100000
             }
         }
         ax = with_high(ax, ix)
-        // ss = s_h + s_l = (x - 1) / (x + 1) or (x - 1.5) / (x + 1.5)
-        let b = BP[idx(k)]
+        let b = if k == 0 { 1.0 } else { 1.5 }
+        let dp_h = if k == 0 { 0.0 } else { DP_H_1 }
+        let dp_l = if k == 0 { 0.0 } else { DP_L_1 }
         var u = ax - b
         var v = 1.0 / (ax + b)
         let ss = u * v
         let s_h = zero_low(ss)
-        // t_h is the high part of ax + b.
         var t_h = from_words(((ix >> 1) | 0x20000000) + 0x00080000 + (k << 18), 0)
         var t_l = ax - (t_h - b)
         let s_l = v * ((u - s_h * t_h) - s_h * t_l)
-        // log(ax)
         var s2 = ss * ss
         var r = s2 * s2 * (L1 + s2 * (L2 + s2 * (L3 + s2 * (L4 + s2 * (L5 + s2 * L6)))))
         r += s_l * (s_h + ss)
         s2 = s_h * s_h
         t_h = zero_low(3.0 + s2 + r)
         t_l = r - ((t_h - 3.0) - s2)
-        // u + v = ss * (1 + ...)
         u = s_h * t_h
         v = s_l * t_h + t_l * ss
-        // 2 / (3 ln2) * (ss + ...)
         let p_h = zero_low(u + v)
         let p_l = v - (p_h - u)
-        let z_h = CP_H * p_h    // cp_h + cp_l = 2 / (3 ln2)
-        let z_l = CP_L * p_h + p_l * CP + DP_L[idx(k)]
-        // log2(ax) = (ss + ...) * 2 / (3 ln2) = n + dp_h + z_h + z_l
+        let z_h = CP_H * p_h
+        let z_l = CP_L * p_h + p_l * CP + dp_l
         let t = f64(n)
-        t1 = zero_low(((z_h + z_l) + DP_H[idx(k)]) + t)
-        t2 = z_l - (((t1 - t) - DP_H[idx(k)]) - z_h)
+        t1 = zero_low(((z_h + z_l) + dp_h) + t)
+        t2 = z_l - (((t1 - t) - dp_h) - z_h)
     }
-    // Split y into y1 + y2, and compute (y1 + y2) * (t1 + t2).
     let y1 = zero_low(y)
     let p_l = (y - y1) * t1 + y * t2
     var p_h = y1 * t1
@@ -677,30 +716,26 @@ pub fn pow(x: f64, y: f64) -> f64 {
     var j = high(z)
     var i = low(z)
     if j >= 0x40900000 {
-        // z >= 1024
         if ((j - 0x40900000) | i) != 0 {
-            return s * HUGE * HUGE    // z > 1024: overflow
+            return s * HUGE * HUGE
         }
         if p_l + OVT > z - p_h {
-            return s * HUGE * HUGE    // overflow
+            return s * HUGE * HUGE
         }
     } else if (j & 0x7fffffff) >= 0x4090cc00 {
-        // z <= -1075
         if ((j - i32.wrap(0xc090cc00u32)) | i) != 0 {
-            return s * TINY * TINY    // z < -1075: underflow
+            return s * TINY * TINY
         }
         if p_l <= z - p_h {
-            return s * TINY * TINY    // underflow
+            return s * TINY * TINY
         }
     }
-    // 2^(p_h + p_l)
     i = j & 0x7fffffff
     var k = (i >> 20) - 0x3ff
     n = 0
     if i > 0x3fe00000 {
-        // |z| > 0.5: n = [z + 0.5]
         n = j + (0x00100000 >> (k + 1))
-        k = ((n & 0x7fffffff) >> 20) - 0x3ff    // the new k for n
+        k = ((n & 0x7fffffff) >> 20) - 0x3ff
         let t = from_words(n & ~(0x000fffff >> k), 0)
         n = ((n & 0x000fffff) | 0x00100000) >> (20 - k)
         if j < 0 {
@@ -719,11 +754,239 @@ pub fn pow(x: f64, y: f64) -> f64 {
     z = 1.0 - (r - z)
     j = high(z) + (n << 20)
     if (j >> 20) <= 0 {
-        z = scalbn(z, n)    // a subnormal result
+        z = scalbn(z, n)
     } else {
         z = add_exp(z, n)
     }
     return s * z
+}
+
+const ZP_LOG_OFF: u64 = 0x3fe6000000000000    // 0x1.6p-1
+const ZP_LOG_LN2_HI: f64 = 0.6931471805598903    // ln2, as a multiple of 2^-42 + lo
+const ZP_LOG_LN2_LO: f64 = 5.497923018708371e-14
+// (log1p(r) - r + r^2 / 2) / r^3, within 2^-51.4 for log's r, and to one more
+// degree, within 2^-55.4, for pow
+
+const ZP_POW_Q0: f64 = 0.3333333333333333
+const ZP_POW_Q1: f64 = -0.2500000000000004
+const ZP_POW_Q2: f64 = 0.19999999999951887
+const ZP_POW_Q3: f64 = -0.16666666658179513
+const ZP_POW_Q4: f64 = 0.14285718142224324
+const ZP_POW_Q5: f64 = -0.12500526929600017
+const ZP_POW_Q6: f64 = 0.1103428751814673
+// 1 / c, then log(c) as hi + lo
+const ZP_LOG_T: [f64; 384] = [
+    1.453125, -0.37371640979358745, 3.364344013825529e-15,
+    1.4453125, -0.36832556115859916, -1.0849569622967912e-13,
+    1.4375, -0.3629054936893681, -3.6708569716349383e-16,
+    1.4296875, -0.35745588892177693, -2.6842260285856373e-14,
+    1.421875, -0.35197642315711164, -6.654491643324795e-14,
+    1.4140625, -0.3464667673461008, -1.077574303757264e-13,
+    1.40625, -0.34092658697068146, 8.82452633212564e-14,
+    1.3984375, -0.3353555419212171, 7.925157831386559e-14,
+    1.390625, -0.32975328637257917, 1.1118671389559323e-13,
+    1.3828125, -0.32411946865431673, 1.0475750058776541e-13,
+    1.375, -0.31845373111855224, 1.7625431312172662e-14,
+    1.3671875, -0.31275571000378477, -1.1211800740360982e-13,
+    1.359375, -0.30702503529482783, -8.403156304792425e-14,
+    1.3515625, -0.3012613305781997, 3.7923164802093147e-14,
+    1.34375, -0.2954642128938758, 3.993416384387844e-14,
+    1.3359375, -0.28963329258294834, -9.43339818951269e-14,
+    1.328125, -0.28376817313073843, 9.3834172236637e-14,
+    1.3203125, -0.27786845100354185, 8.554360006566322e-14,
+    1.3125, -0.2719337154835557, -8.604306772808733e-14,
+    1.3125, -0.2719337154835557, -8.604306772808733e-14,
+    1.3046875, -0.2659635484972114, 7.343591369867797e-14,
+    1.296875, -0.25995752443691345, -1.2621729398885316e-14,
+    1.2890625, -0.25391520998095984, -3.600176732637335e-15,
+    1.28125, -0.2478361639045943, 1.3029797173308663e-14,
+    1.2734375, -0.2417199368871934, 4.8230289429940886e-14,
+    1.2734375, -0.2417199368871934, 4.8230289429940886e-14,
+    1.265625, -0.23556607131286, 9.30945949519689e-14,
+    1.2578125, -0.22937410106487732, 3.149265065191484e-14,
+    1.25, -0.22314355131425145, 4.169796584527195e-14,
+    1.2421875, -0.21687393830052315, -9.120937249914984e-14,
+    1.2421875, -0.21687393830052315, -9.120937249914984e-14,
+    1.234375, -0.21056476910735, 3.6507188831790577e-16,
+    1.2265625, -0.2042155414287663, 7.540916511956189e-14,
+    1.21875, -0.19782574332998593, 6.604544877082384e-14,
+    1.21875, -0.19782574332998593, 6.604544877082384e-14,
+    1.2109375, -0.19139485299956505, -6.440856150696892e-14,
+    1.203125, -0.18492233849406148, 4.9485167661250996e-14,
+    1.1953125, -0.17840765747291698, 9.86835038673495e-14,
+    1.1953125, -0.17840765747291698, 9.86835038673495e-14,
+    1.1875, -0.17185025692674571, 8.649239607212071e-14,
+    1.1796875, -0.16524957289539088, 8.372091099235912e-14,
+    1.1796875, -0.16524957289539088, 8.372091099235912e-14,
+    1.171875, -0.15860503017665906, 2.0472357800461955e-14,
+    1.1640625, -0.15191604202573217, -1.0980754099855238e-13,
+    1.1640625, -0.15191604202573217, -1.0980754099855238e-13,
+    1.15625, -0.14518200984457508, 7.718001336828099e-14,
+    1.1484375, -0.13840232285906495, -5.4183331379008994e-14,
+    1.1484375, -0.13840232285906495, -5.4183331379008994e-14,
+    1.140625, -0.13157635778861732, -1.0195735223708473e-13,
+    1.1328125, -0.1247034785010328, 7.556920687451337e-14,
+    1.1328125, -0.1247034785010328, 7.556920687451337e-14,
+    1.125, -0.11778303565643, 4.654729747598445e-14,
+    1.1171875, -0.11081436634026431, -2.5799991283069902e-14,
+    1.1171875, -0.11081436634026431, -2.5799991283069902e-14,
+    1.109375, -0.10379679368156758, -7.598636597194141e-14,
+    1.109375, -0.10379679368156758, -7.598636597194141e-14,
+    1.1015625, -0.09672962645845473, -9.638067658552277e-14,
+    1.09375, -0.08961215868976069, 7.355770219435029e-14,
+    1.09375, -0.08961215868976069, 7.355770219435029e-14,
+    1.0859375, -0.08244366921098845, -8.614512936087814e-14,
+    1.0859375, -0.08244366921098845, -8.614512936087814e-14,
+    1.078125, -0.07522342123752424, -6.329065958724544e-14,
+    1.0703125, -0.06795066190852594, 1.8195060030168815e-14,
+    1.0703125, -0.06795066190852594, 1.8195060030168815e-14,
+    1.0625, -0.06062462181648698, 5.213620639136504e-14,
+    1.0625, -0.06062462181648698, 5.213620639136504e-14,
+    1.0546875, -0.053244514518837605, 2.532168943117445e-14,
+    1.0546875, -0.053244514518837605, 2.532168943117445e-14,
+    1.046875, -0.0458095360313564, 6.219834199475792e-14,
+    1.0390625, -0.03831886430202758, -1.0902154302203302e-13,
+    1.0390625, -0.03831886430202758, -1.0902154302203302e-13,
+    1.03125, -0.03077165866670839, -4.529814257790929e-14,
+    1.03125, -0.03077165866670839, -4.529814257790929e-14,
+    1.0234375, -0.023167059281604452, 7.007359704310036e-14,
+    1.0234375, -0.023167059281604452, 7.007359704310036e-14,
+    1.015625, -0.015504186535963527, -1.7274567499706107e-15,
+    1.015625, -0.015504186535963527, -1.7274567499706107e-15,
+    1.0078125, -0.0077821404420319595, -2.298941004620351e-14,
+    1.0078125, -0.0077821404420319595, -2.298941004620351e-14,
+    1.0, 0.0, 0.0,
+    1.0, 0.0, 0.0,
+    0.98828125, 0.011787955751970003, 7.223757580209288e-14,
+    0.98046875, 0.019724505347767263, 1.1326399700142234e-14,
+    0.97265625, 0.027724548014930406, -7.554530328896727e-14,
+    0.96484375, 0.03578910785154221, 4.3066973476878145e-14,
+    0.95703125, 0.04391923393473007, 1.0541743854342862e-13,
+    0.953125, 0.04800921918626955, 9.106054379130929e-14,
+    0.9453125, 0.05623971832278585, 9.023009281142904e-14,
+    0.9375, 0.0645385211375924, -2.1225608044809997e-14,
+    0.9296875, 0.07290677080800378, 8.399594274044337e-14,
+    0.92578125, 0.07711730334449385, -6.255850200176405e-14,
+    0.91796875, 0.0855919303353403, 6.322009333691484e-14,
+    0.91015625, 0.0941389909139616, -9.969653023079706e-14,
+    0.90625, 0.09844007281321865, 3.3871241029241416e-14,
+    0.8984375, 0.10709813555627079, 9.631011033519217e-14,
+    0.890625, 0.11583181552509814, 2.3568822182038756e-14,
+    0.88671875, 0.12022742699809896, 6.083738419972574e-14,
+    0.87890625, 0.1290770422751848, -4.2451216089619995e-14,
+    0.875, 0.13353139262449076, 3.1859736349078334e-14,
+    0.8671875, 0.14250006260726877, 1.4256439478199035e-14,
+    0.86328125, 0.14701474296180095, 8.710783796122478e-15,
+    0.85546875, 0.15610571466299916, 6.249274931606537e-14,
+    0.8515625, 0.16068238169054894, -7.547106028244807e-14,
+    0.84375, 0.16989903679541385, -1.6376276414097503e-14,
+    0.83984375, 0.17453941635199044, -9.076231556699796e-14,
+    0.83203125, 0.1838852787700489, 8.84637355812087e-14,
+    0.828125, 0.18859116980752333, 2.6693431578015818e-14,
+    0.82421875, 0.1933193110035063, -1.0320443688698849e-14,
+    0.81640625, 0.20284319251481975, -6.827661787185498e-14,
+    0.8125, 0.20763936477828793, -4.3425422595242564e-14,
+    0.80859375, 0.21245865121409224, 1.0115944196590467e-13,
+    0.80078125, 0.2221674653410446, 1.0970699320566433e-13,
+    0.796875, 0.22705745063535687, -1.078736749871691e-14,
+    0.79296875, 0.2319714654377094, 6.573097737831975e-14,
+    0.7890625, 0.2369097470784709, -1.1318526912023687e-13,
+    0.78125, 0.2468600779316148, -8.899851356560444e-14,
+    0.77734375, 0.25187261975497677, 9.331234677945918e-14,
+    0.7734375, 0.25691041378513546, -1.0822171646799124e-13,
+    0.76953125, 0.26197371574153294, 4.102651071698446e-14,
+    0.765625, 0.2670627852489815, 6.371947269815667e-14,
+    0.7578125, 0.27731928541629713, -6.279055732660844e-14,
+    0.75390625, 0.28248725557477883, -1.0190482133505088e-13,
+    0.75, 0.28768207245184385, -6.292357389008195e-14,
+    0.74609375, 0.29290401643288533, 4.727452940514406e-14,
+    0.7421875, 0.29815337231912054, -4.4204083338755686e-14,
+    0.73828125, 0.3034304294199046, 1.548345993498083e-14,
+    0.734375, 0.30873548164959175, 2.1522127491642888e-14,
+    0.73046875, 0.3140688276250785, -1.0263280755261064e-13,
+]
+
+const ZP_MARGIN: f64 = 6.0e-19
+
+/// `x` to the power `y`, as `StrictMath.pow`. `pow(x, 0.0)` is 1 even for NaN, a negative `x`
+/// to a power that isn't an integer is NaN, and `pow(±1.0, ±Infinity)` is NaN, as in Java.
+@inline
+pub fn pow(x: f64, y: f64) -> f64 {
+    let bx = x.to_bits()
+    let by = y.to_bits()
+    let topy = (by >> 52) & 0x7ff
+    if (bx >> 52) - 1 >= 0x7fe or topy - 0x3be >= 0x80 {
+        return pow_rare(x, y)
+    }
+    if (by & 0xffffffff) == 0 {
+        if by == 0x4000000000000000 {
+            return x * x
+        }
+        if by == 0x3fe0000000000000 {
+            return x.sqrt()
+        }
+        if (by & 0x7fffffffffffffff) == 0x3ff0000000000000 {
+            return if y < 0.0 { 1.0 / x } else { x }
+        }
+    }
+    // 68-bit log(x) via Tang FMA table (zero divisions, zero branches) feeding fdlibm's exact exp
+    // stage with monotonic interval propagation to certify bit-for-bit equality with StrictMath.pow.
+    let tmp = bx - ZP_LOG_OFF
+    let i = usize.wrap((tmp >> 45) & 127) * 3
+    let k = i64.wrap(tmp) >> 52
+    let z0 = f64.from_bits(bx - (tmp & 0xfff0000000000000))
+    let r = z0.mul_add(ZP_LOG_T[i], -1.0)
+    let kd = f64.nearest(k)
+    let w0 = kd.mul_add(ZP_LOG_LN2_HI, ZP_LOG_T[i + 1])
+    let hi = w0 + r
+    let lo1 = (w0 - hi) + r
+    let ar = -0.5 * r
+    let ar2 = r * ar
+    let ar2lo = r.mul_add(ar, -ar2)
+    let hi2 = hi + ar2
+    let lo2 = (hi - hi2) + ar2
+    let r2 = r * r
+    let r4 = r2 * r2
+    let q = r4.mul_add(
+        r2.mul_add(ZP_POW_Q6, r.mul_add(ZP_POW_Q5, ZP_POW_Q4)),
+        r2.mul_add(r.mul_add(ZP_POW_Q3, ZP_POW_Q2), r.mul_add(ZP_POW_Q1, ZP_POW_Q0)),
+    )
+    let p = (r2 * r) * q
+    let lhi = hi2 + p
+    let llo = ((hi2 - lhi) + p) + ((lo1 + lo2) + (ar2lo + kd.mul_add(ZP_LOG_LN2_LO, ZP_LOG_T[i + 2])))
+    let ehi = y * lhi
+    let elo = y.mul_add(lhi, -ehi) + y * llo
+    let abstop = (ehi.to_bits() >> 52) & 0x7ff
+    if abstop >= 0x408 {
+        return pow_rare(x, y)
+    }
+    let nd = ehi.mul_add(INVLN2, MAGIC_INT)
+    let n = i32.wrap(nd.to_bits())
+    let fn_d = nd - MAGIC_INT
+    let u1 = fn_d.mul_add(-ZP_LOG_LN2_HI, ehi)
+    let u2 = fn_d.mul_add(-ZP_LOG_LN2_LO, elo)
+    let z = u1 + u2
+    let w = (u1 - z) + u2
+    if z.abs() > 0.3465 {
+        return pow_rare(x, y)
+    }
+    let e = ehi.abs().mul_add(ZP_MARGIN, ZP_MARGIN)
+    let t = z * z
+    let et1 = z - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))))
+    let q_fd = (z * et1) / (et1 - 2.0)
+    let ww = w + z * w
+    let er_lo = q_fd - (ww + e)
+    let er_hi = q_fd - (ww - e)
+    let d_lo = er_lo - z
+    let d_hi = er_hi - z
+    let b = d_hi - er_hi
+    let d_err = (er_hi - (d_hi - b)) - (z + b)
+    let r_hi = 1.0 - (d_hi + (d_err + e))
+    let r_lo = 1.0 - (d_lo + (d_err - e))
+    if r_hi == r_lo {
+        return add_exp(r_hi, n)
+    }
+    return pow_rare(x, y)
 }
 
 // Trigonometry: e_rem_pio2.c, k_rem_pio2.c, k_sin.c, k_cos.c, k_tan.c, s_sin.c, s_cos.c,
@@ -785,28 +1048,24 @@ const PIO2_3T: f64 = 8.47842766036889956997e-32       // 397b839a 252049c1, pi/2
 ///
 /// This is the common case, small enough for clang to inline. `rem_pio2` does the rest: it's called
 /// from two places, so clang keeps it out of line.
+@inline
 fn reduce(t: f64, ix: i32) -> (i32, f64, f64) {
     if ix > 0x413921fb or ix == 0x3ff921fb {
-        return rem_pio2(t, ix)    // large, or near pi/2
+        return rem_pio2(t, ix)
     }
-    // fdlibm converts t * 2/pi + 0.5 to an int and back. It's positive, so that's its floor, which
-    // doesn't wait on a round trip through an integer register. It's a whole number from 1 to
-    // 2^20, so 2^52 + fnum is exact and its low word is n.
     let fnum = (t * INVPIO2 + 0.5).floor()
     let n = low(fnum + TWO52)
     let r = t - fnum * PIO2_1
-    let w = fnum * PIO2_1T    // the first round, good to 85 bits
+    let w = fnum * PIO2_1T
     let y0 = r - w
-    if n >= 32 or ix == NPIO2_HW[idx((n - 1) & 31)] {
-        // Bits may have cancelled. If more than 16 did, rem_pio2 goes another round.
-        if (ix >> 20) - ((high(y0) >> 20) & 0x7ff) > 16 {
-            return rem_pio2(t, ix)
-        }
+    if (ix >> 20) - ((high(y0) >> 20) & 0x7ff) > 16 {
+        return rem_pio2(t, ix)
     }
     return (n, y0, (r - y0) - w)
 }
 
 /// All of `reduce`, for the cases it hands over.
+@cold
 fn rem_pio2(t: f64, ix: i32) -> (i32, f64, f64) {
     if ix > 0x413921fb {
         return rem_pio2_large(t)
@@ -848,6 +1107,7 @@ fn rem_pio2(t: f64, ix: i32) -> (i32, f64, f64) {
 }
 
 /// The rest of `rem_pio2`, for finite |x| > 2^19 pi/2, given `t` = |x|.
+@cold
 fn rem_pio2_large(t: f64) -> (i32, f64, f64) {
     let ix = high(t)
     // z = scalbn(|x|, ilogb(x) - 23), cut into 24-bit chunks.
@@ -1045,6 +1305,7 @@ const C6: f64 = -1.13596475577881948265e-11           // bda8fae9 be8838d4
 
 /// sin(x + y) for |x| ~<= pi/4, where y is the tail of x, as fdlibm's `__kernel_sin`. `has_y`
 /// is fdlibm's `iy`: false when y is known to be 0.
+@inline
 fn kernel_sin(x: f64, y: f64, has_y: bool) -> f64 {
     let ix = high(x) & 0x7fffffff
     if ix < 0x3e400000 {
@@ -1059,7 +1320,28 @@ fn kernel_sin(x: f64, y: f64, has_y: bool) -> f64 {
     return x - ((z * (0.5 * y - v * r) - y) - v * S1)
 }
 
+@inline
+fn kernel_sincos(x: f64, y: f64) -> (f64, f64) {
+    let ix = high(x) & 0x7fffffff
+    if ix < 0x3e400000 {
+        return (x, 1.0)
+    }
+    let z = x * x
+    let v = z * x
+    let rs = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)))
+    let s = x - ((z * (0.5 * y - v * rs) - y) - v * S1)
+    let rc = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))))
+    let small = 1.0 - (0.5 * z - (z * rc - x * y))
+    let qx = from_words(if ix > 0x3fe90000 { 0x3fd20000 } else { ix - 0x00200000 }, 0)
+    let hz = 0.5 * z - qx
+    let a = 1.0 - qx
+    let large = a - (hz - (z * rc - x * y))
+    let c = if x.abs() < from_words(0x3fd33333, 0) { small } else { large }
+    return (s, c)
+}
+
 /// cos(x + y) for |x| ~<= pi/4, where y is the tail of x, as fdlibm's `__kernel_cos`.
+@inline
 fn kernel_cos(x: f64, y: f64) -> f64 {
     let ix = high(x) & 0x7fffffff
     if ix < 0x3e400000 {
@@ -1096,6 +1378,7 @@ const TAN_T: [f64; 13] = [
 
 /// tan(x + y) for |x| ~<= pi/4, where y is the tail of x, when `iy` is 1, or -1 / tan(x + y)
 /// when it's -1, as fdlibm's `__kernel_tan`.
+@inline
 fn kernel_tan(x0: f64, y0: f64, iy: i32) -> f64 {
     let hx = high(x0)
     let ix = hx & 0x7fffffff
@@ -1158,9 +1441,10 @@ fn kernel_tan(x0: f64, y0: f64, iy: i32) -> f64 {
 }
 
 /// The sine of `x` in radians, as `StrictMath.sin`. Infinity and NaN give NaN.
+@inline
 pub fn sin(x: f64) -> f64 {
-    let hx = high(x)
-    let ix = hx & 0x7fffffff
+    let bx = x.to_bits()
+    let ix = i32.wrap((bx >> 32) & 0x7fffffff)
     if ix <= 0x3fe921fb {
         return kernel_sin(x, 0.0, false)    // |x| ~<= pi/4
     }
@@ -1169,18 +1453,14 @@ pub fn sin(x: f64) -> f64 {
     }
     let t = x.abs()
     let (n, y0, y1) = reduce(t, ix)
-    // fdlibm switches on n & 3 to pick the kernel and the sign, and negates for x < 0: branches
-    // that random angles mispredict. This computes both kernels and weighs them by 0 or +-1
-    // instead, which gives the same bits. Both are finite and nonzero here, so adding the other one
-    // times 0 changes nothing, and every step of sin is odd.
-    let s = kernel_sin(y0, y1, true)
-    let c = kernel_cos(y0, y1)
-    let sign = (1 | (hx >> 31)) * (1 - (n & 2))
-    let odd = n & 1
-    return s * f64(sign * (1 - odd)) + c * f64(sign * odd)
+    let (s, c) = kernel_sincos(y0, y1)
+    let v = if (n & 1) == 0 { s } else { c }
+    let flip = (bx & SIGN64) ^ (u64(u32.wrap(n & 2)) << 62)
+    return f64.from_bits(v.to_bits() ^ flip)
 }
 
 /// The cosine of `x` in radians, as `StrictMath.cos`. Infinity and NaN give NaN.
+@inline
 pub fn cos(x: f64) -> f64 {
     let ix = high(x) & 0x7fffffff
     if ix <= 0x3fe921fb {
@@ -1191,19 +1471,17 @@ pub fn cos(x: f64) -> f64 {
     }
     let t = x.abs()
     let (n, y0, y1) = reduce(t, ix)
-    // As in `sin`: both kernels, weighed by 0 or +-1 instead of fdlibm's switch. Every step of cos
-    // is even, so |x| gives the same bits as x.
-    let s = kernel_sin(y0, y1, true)
-    let c = kernel_cos(y0, y1)
-    let sign = 1 - ((n + 1) & 2)
-    let odd = n & 1
-    return c * f64(sign * (1 - odd)) + s * f64(sign * odd)
+    let (s, c) = kernel_sincos(y0, y1)
+    let v = if (n & 1) == 0 { c } else { s }
+    let flip = u64(u32.wrap((n + 1) & 2)) << 62
+    return f64.from_bits(v.to_bits() ^ flip)
 }
 
 /// The tangent of `x` in radians, as `StrictMath.tan`. Infinity and NaN give NaN.
+@inline
 pub fn tan(x: f64) -> f64 {
-    let hx = high(x)
-    let ix = hx & 0x7fffffff
+    let bx = x.to_bits()
+    let ix = i32.wrap((bx >> 32) & 0x7fffffff)
     if ix <= 0x3fe921fb {
         return kernel_tan(x, 0.0, 1)    // |x| ~<= pi/4
     }
@@ -1212,9 +1490,8 @@ pub fn tan(x: f64) -> f64 {
     }
     let t = x.abs()
     let (n, y0, y1) = reduce(t, ix)
-    // iy is 1 when n is even and -1 when it's odd. Every step of tan is odd, so the sign of x can
-    // come last, as a multiplication by +-1.
-    return f64(1 | (hx >> 31)) * kernel_tan(y0, y1, 1 - ((n & 1) << 1))
+    let res = kernel_tan(y0, y1, 1 - ((n & 1) << 1))
+    return f64.from_bits(res.to_bits() ^ (bx & SIGN64))
 }
 
 const PS0: f64 = 1.66666666666666657415e-01           // 3fc55555 55555555
@@ -1229,6 +1506,7 @@ const QS3: f64 = -6.88283971605453293030e-01          // bfe6066c 1b8d0159
 const QS4: f64 = 7.70381505559019352791e-02           // 3fb3b8c5 b12e9282
 
 /// The rational function R(t) that asin and acos share: fdlibm's p / q.
+@inline
 fn asin_r(t: f64) -> f64 {
     let p = t * (PS0 + t * (PS1 + t * (PS2 + t * (PS3 + t * (PS4 + t * PS5)))))
     let q = 1.0 + t * (QS1 + t * (QS2 + t * (QS3 + t * QS4)))
@@ -1236,6 +1514,7 @@ fn asin_r(t: f64) -> f64 {
 }
 
 /// The arc sine of `x`, from -pi/2 to pi/2, as `StrictMath.asin`. Outside [-1, 1] it's NaN.
+@inline
 pub fn asin(x: f64) -> f64 {
     let hx = high(x)
     let ix = hx & 0x7fffffff
@@ -1271,6 +1550,7 @@ pub fn asin(x: f64) -> f64 {
 }
 
 /// The arc cosine of `x`, from 0 to pi, as `StrictMath.acos`. Outside [-1, 1] it's NaN.
+@inline
 pub fn acos(x: f64) -> f64 {
     let hx = high(x)
     let ix = hx & 0x7fffffff
@@ -1343,49 +1623,46 @@ const AT: [f64; 11] = [
     1.62858201153657823623e-02,     // 3f90ad3a e322da11
 ]
 
-/// The arc tangent of `x`, from -pi/2 to pi/2, as `StrictMath.atan`.
-pub fn atan(x: f64) -> f64 {
-    let hx = high(x)
-    let ix = hx & 0x7fffffff
+@inline
+fn atan_pos(u: f64, ix: i32) -> f64 {
     if ix >= 0x44100000 {
-        // |x| >= 2^66
-        if ix > 0x7ff00000 or (ix == 0x7ff00000 and low(x) != 0) {
-            return x + x    // NaN
-        }
-        if hx > 0 {
-            return ATANHI[4] + ATANLO[4]
-        }
-        return -ATANHI[4] - ATANLO[4]
+        return ATANHI[4] + ATANLO[4]
     }
     if ix < 0x3e200000 {
-        return x    // |x| < 2^-29
+        return u
     }
-    // fdlibm picks one of five reductions by the interval |x| is in, a branch random arguments
-    // mispredict. Here one formula covers all five, from tables, with the same bits:
-    // - (a u - b) / (a + b u) is fdlibm's reduction for each interval: (2u - 1) / (2 + u),
-    //   (u - 1) / (1 + u), (u - 1.5) / (1 + 1.5u), and -1 / u when a is 0. For |x| < 0.4375 it's
-    //   u / 1 = u.
-    // - For |x| < 0.4375, fdlibm returns u - u s rather than hi - ((u s - lo) - u). With hi and lo
-    //   0 that's the same number: 0 - (q - u) and u - q round alike, and are both +0 when q = u.
-    // - Every step is odd in x, so the sign can come last, as a multiplication by +-1.
-    let i = (if ix >= 0x3fdc0000 { 1 } else { 0 }) + (if ix >= 0x3fe60000 { 1 } else { 0 }) +
-        (if ix >= 0x3ff30000 { 1 } else { 0 }) + (if ix >= 0x40038000 { 1 } else { 0 })
-    let u = x.abs()
-    let a = ATAN_A[idx(i)]
-    let b = ATAN_B[idx(i)]
+    let i = (if ix >= 0x3fdc0000 { 1usize } else { 0usize }) + (if ix >= 0x3fe60000 { 1usize } else { 0usize }) +
+        (if ix >= 0x3ff30000 { 1usize } else { 0usize }) + (if ix >= 0x40038000 { 1usize } else { 0usize })
+    let a = ATAN_A[i]
+    let b = ATAN_B[i]
     let v = (a * u - b) / (a + b * u)
     let z = v * v
     let w = z * z
-    // Break the sum of AT[i] z^(i + 1) into odd and even polynomials.
     let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))))
     let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))))
-    let r = ATANHI[idx(i)] - ((v * (s1 + s2) - ATANLO[idx(i)]) - v)
-    return f64(1 | (hx >> 31)) * r
+    return ATANHI[i] - ((v * (s1 + s2) - ATANLO[i]) - v)
 }
 
-/// The angle of the point (`x`, `y`) from the positive x axis, from -pi to pi, as
-/// `StrictMath.atan2`. Note the order: `y` comes first, as in Java.
-pub fn atan2(y: f64, x: f64) -> f64 {
+/// The arc tangent of `x`, from -pi/2 to pi/2, as `StrictMath.atan`.
+@inline
+pub fn atan(x: f64) -> f64 {
+    let bx = x.to_bits()
+    let ix = i32.wrap((bx >> 32) & 0x7fffffff)
+    if ix >= 0x44100000 {
+        if ix > 0x7ff00000 or (ix == 0x7ff00000 and low(x) != 0) {
+            return x + x
+        }
+        return if (bx & SIGN64) == 0 { ATANHI[4] + ATANLO[4] } else { -ATANHI[4] - ATANLO[4] }
+    }
+    if ix < 0x3e200000 {
+        return x
+    }
+    let r = atan_pos(x.abs(), ix)
+    return f64.from_bits(r.to_bits() ^ (bx & SIGN64))
+}
+
+@cold
+fn atan2_rare(y: f64, x: f64) -> f64 {
     let hx = high(x)
     let ix = hx & 0x7fffffff
     let lx = low(x)
@@ -1393,65 +1670,81 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     let iy = hy & 0x7fffffff
     let ly = low(y)
     if (ix | ((lx | -lx) >>> 31)) > 0x7ff00000 or (iy | ((ly | -ly) >>> 31)) > 0x7ff00000 {
-        return x + y    // x or y is NaN
+        return x + y
     }
     if hx == 0x3ff00000 and lx == 0 {
-        return atan(y)    // x is 1.0
+        return atan(y)
     }
-    let m = ((hy >> 31) & 1) | ((hx >> 30) & 2)    // 2 sign(x) + sign(y)
+    let m = ((hy >> 31) & 1) | ((hx >> 30) & 2)
     if (iy | ly) == 0 {
-        // y is 0
         return match m {
-            0 => y,    // atan(+-0, +anything) = +-0
+            0 => y,
             1 => y,
-            2 => PI + TINY,    // atan(+0, -anything) = pi
-            _ => -PI - TINY,    // atan(-0, -anything) = -pi
+            2 => PI + TINY,
+            _ => -PI - TINY,
         }
     }
     if (ix | lx) == 0 {
-        return if hy < 0 { -PIO2_HI - TINY } else { PIO2_HI + TINY }    // x is 0
+        return if hy < 0 { -PIO2_HI - TINY } else { PIO2_HI + TINY }
     }
     if ix == 0x7ff00000 {
-        // x is infinite
         if iy == 0x7ff00000 {
             return match m {
-                0 => PIO4 + TINY,    // atan(+infinity, +infinity)
-                1 => -PIO4 - TINY,    // atan(-infinity, +infinity)
-                2 => 3.0 * PIO4 + TINY,    // atan(+infinity, -infinity)
-                _ => -3.0 * PIO4 - TINY,    // atan(-infinity, -infinity)
+                0 => PIO4 + TINY,
+                1 => -PIO4 - TINY,
+                2 => 3.0 * PIO4 + TINY,
+                _ => -3.0 * PIO4 - TINY,
             }
         }
         return match m {
-            0 => 0.0,    // atan(+..., +infinity)
-            1 => -0.0,    // atan(-..., +infinity)
-            2 => PI + TINY,    // atan(+..., -infinity)
-            _ => -PI - TINY,    // atan(-..., -infinity)
+            0 => 0.0,
+            1 => -0.0,
+            2 => PI + TINY,
+            _ => -PI - TINY,
         }
     }
     if iy == 0x7ff00000 {
-        return if hy < 0 { -PIO2_HI - TINY } else { PIO2_HI + TINY }    // y is infinite
+        return if hy < 0 { -PIO2_HI - TINY } else { PIO2_HI + TINY }
     }
-    // y / x
     let k = (iy - ix) >> 20
     let z = if k > 60 {
-        PIO2_HI + 0.5 * PI_LO    // |y / x| > 2^60
+        PIO2_HI + 0.5 * PI_LO
     } else if hx < 0 and k < -60 {
-        0.0    // |y| / x < -2^60
+        0.0
     } else {
-        atan((y / x).abs())    // y / x is safe
+        atan((y / x).abs())
     }
-    // fdlibm switches on the quadrant, which random points mispredict. Its four results are z,
-    // -z, pi - (z - pi_lo) and (z - pi_lo) - pi, the negation of the third, so a blend on the sign
-    // of x and a multiplication by the sign of y give the same bits. x isn't 0 or NaN here.
     let a = if x < 0.0 { PI - (z - PI_LO) } else { z }
-    return f64(1 | (hy >> 31)) * a
+    return f64.from_bits(a.to_bits() ^ (y.to_bits() & SIGN64))
+}
+
+/// The angle of the point (`x`, `y`) from the positive x axis, from -pi to pi, as
+/// `StrictMath.atan2`. Note the order: `y` comes first, as in Java.
+@inline
+pub fn atan2(y: f64, x: f64) -> f64 {
+    let bx = x.to_bits()
+    let by = y.to_bits()
+    let ex = (bx >> 52) & 0x7ff
+    let ey = (by >> 52) & 0x7ff
+    if ex - 1 >= 0x7fe or ey - 1 >= 0x7fe or bx == 0x3ff0000000000000 {
+        return atan2_rare(y, x)
+    }
+    let ix = i32.wrap((bx >> 32) & 0x7fffffff)
+    let iy = i32.wrap((by >> 32) & 0x7fffffff)
+    let k = (iy - ix) >> 20
+    if k > 60 or k < -60 {
+        return atan2_rare(y, x)
+    }
+    let q = (y / x).abs()
+    let z = atan_pos(q, high(q))
+    let a = if x < 0.0 { PI - (z - PI_LO) } else { z }
+    return f64.from_bits(a.to_bits() ^ (by & SIGN64))
 }
 
 // The rest: e_hypot.c, s_cbrt.c, e_sinh.c, e_cosh.c and s_tanh.c.
 
-/// sqrt(x^2 + y^2) without overflow or underflow on the way, as `StrictMath.hypot`. It's
-/// `Infinity` if either is infinite, even when the other is NaN.
-pub fn hypot(x: f64, y: f64) -> f64 {
+@cold
+fn hypot_rare(x: f64, y: f64) -> f64 {
     var ha = high(x) & 0x7fffffff
     var hb = high(y) & 0x7fffffff
     var a = x
@@ -1463,17 +1756,15 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         ha = hb
         hb = j
     }
-    a = with_high(a, ha)    // |a|
-    b = with_high(b, hb)    // |b|
+    a = with_high(a, ha)
+    b = with_high(b, hb)
     if ha - hb > 0x3c00000 {
-        return a + b    // x / y > 2^60
+        return a + b
     }
     var k = 0
     if ha > 0x5f300000 {
-        // a > 2^500
         if ha >= 0x7ff00000 {
-            // Infinity or NaN.
-            var w = a + b    // for a signaling NaN
+            var w = a + b
             if ((ha & 0xfffff) | low(a)) == 0 {
                 w = a
             }
@@ -1482,7 +1773,6 @@ pub fn hypot(x: f64, y: f64) -> f64 {
             }
             return w
         }
-        // Scale a and b by 2^-600.
         ha -= 0x25800000
         hb -= 0x25800000
         k += 600
@@ -1490,18 +1780,15 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         b = with_high(b, hb)
     }
     if hb < 0x20b00000 {
-        // b < 2^-500
         if hb <= 0x000fffff {
-            // b is subnormal or 0.
             if (hb | low(b)) == 0 {
                 return a
             }
-            let t1 = from_words(0x7fd00000, 0)    // 2^1022
+            let t1 = from_words(0x7fd00000, 0)
             b *= t1
             a *= t1
             k -= 1022
         } else {
-            // Scale a and b by 2^600.
             ha += 0x25800000
             hb += 0x25800000
             k -= 600
@@ -1509,7 +1796,6 @@ pub fn hypot(x: f64, y: f64) -> f64 {
             b = with_high(b, hb)
         }
     }
-    // Medium size a and b.
     var w = a - b
     if w > b {
         let t1 = from_words(ha, 0)
@@ -1524,9 +1810,38 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         w = (t1 * y1 - (w * (-w) - (t1 * y2 + t2 * b))).sqrt()
     }
     if k != 0 {
-        return from_words(0x3ff00000 + (k << 20), 0) * w    // 2^k w
+        return from_words(0x3ff00000 + (k << 20), 0) * w
     }
     return w
+}
+
+/// sqrt(x^2 + y^2) without overflow or underflow on the way, as `StrictMath.hypot`. It's
+/// `Infinity` if either is infinite, even when the other is NaN.
+@inline
+pub fn hypot(x: f64, y: f64) -> f64 {
+    let bx = x.to_bits() & 0x7fffffffffffffff
+    let by = y.to_bits() & 0x7fffffffffffffff
+    let ha0 = i32.wrap(bx >> 32)
+    let hb0 = i32.wrap(by >> 32)
+    let swap = hb0 > ha0
+    let ha = if swap { hb0 } else { ha0 }
+    let hb = if swap { ha0 } else { hb0 }
+    if ha > 0x5f300000 or hb < 0x20b00000 or ha - hb > 0x3c00000 {
+        return hypot_rare(x, y)
+    }
+    let a = f64.from_bits(if swap { by } else { bx })
+    let b = f64.from_bits(if swap { bx } else { by })
+    let w = a - b
+    let t1a = from_words(ha, 0)
+    let t2a = a - t1a
+    let rad_a = t1a * t1a - (b * (-b) - t2a * (a + t1a))
+    let a2 = a + a
+    let y1 = from_words(hb, 0)
+    let y2 = b - y1
+    let t1b = from_words(ha + 0x00100000, 0)
+    let t2b = a2 - t1b
+    let rad_b = t1b * y1 - (w * (-w) - (t1b * y2 + t2b * b))
+    return (if w > b { rad_a } else { rad_b }).sqrt()
 }
 
 const CBRT_B1: i32 = 715094163                        // (682 - 0.03306235651) 2^20
@@ -1537,42 +1852,50 @@ const CBRT_E: f64 = 1.41428571428571436819e+00        // 3ff6a0ea 0ea0ea0f, 99/7
 const CBRT_F: f64 = 1.60714285714285720630e+00        // 3ff9b6db 6db6db6e, 45/28
 const CBRT_G: f64 = 3.57142857142857150787e-01        // 3fd6db6d b6db6db7, 5/14
 
-/// The cube root of `x`, as `StrictMath.cbrt`. Unlike `pow(x, 1.0 / 3.0)`, it works for negative
-/// numbers: `cbrt(-8.0)` is `-2.0`.
-pub fn cbrt(x: f64) -> f64 {
-    var hx = high(x)
-    let sign = hx & SIGN
-    hx ^= sign
+@cold
+fn cbrt_rare(x: f64, sign: i32, hx: i32) -> f64 {
     if hx >= 0x7ff00000 {
-        return x + x    // cbrt(NaN or infinity) is itself
+        return x + x
     }
     if (hx | low(x)) == 0 {
-        return x    // cbrt(+-0) is itself
+        return x
     }
-    let v = with_high(x, hx)    // |x|
-    // A rough cbrt, to 5 bits.
-    var t = 0.0
-    if hx < 0x00100000 {
-        // A subnormal.
-        t = from_words(0x43500000, 0)    // 2^54
-        t *= v
-        t = with_high(t, high(t) / 3 + CBRT_B2)
-    } else {
-        t = from_words(hx / 3 + CBRT_B1, 0)
-    }
-    // A new cbrt, to 23 bits.
+    let v = with_high(x, hx)
+    var t = from_words(0x43500000, 0) * v
+    t = with_high(t, high(t) / 3 + CBRT_B2)
     var r = t * t / v
     var s = CBRT_C + r * t
     t *= CBRT_G + CBRT_F / (s + CBRT_E + CBRT_D / s)
-    // Chop it to 20 bits, and make it larger than cbrt(x).
     t = from_words(high(t) + 1, 0)
-    // One step of Newton's method, to 53 bits with an error under 0.667 ulps.
-    s = t * t    // exact
+    s = t * t
     r = v / s
     let w = t + t
-    r = (r - t) / (w + r)    // r - s is exact
+    r = (r - t) / (w + r)
     t = t + t * r
-    return with_high(t, high(t) | sign)    // restore the sign
+    return with_high(t, high(t) | sign)
+}
+
+/// The cube root of `x`, as `StrictMath.cbrt`. Unlike `pow(x, 1.0 / 3.0)`, it works for negative
+/// numbers: `cbrt(-8.0)` is `-2.0`.
+@inline
+pub fn cbrt(x: f64) -> f64 {
+    let bx = x.to_bits()
+    let hx = i32.wrap((bx >> 32) & 0x7fffffff)
+    if hx >= 0x7ff00000 or hx < 0x00100000 {
+        return cbrt_rare(x, i32.wrap(bx >> 32) & SIGN, hx)
+    }
+    let v = f64.from_bits(bx & 0x7fffffffffffffff)
+    var t = from_words(hx / 3 + CBRT_B1, 0)
+    var r = t * t / v
+    var s = CBRT_C + r * t
+    t *= CBRT_G + CBRT_F / (s + CBRT_E + CBRT_D / s)
+    t = from_words(high(t) + 1, 0)
+    s = t * t
+    r = v / s
+    let w = t + t
+    r = (r - t) / (w + r)
+    t = t + t * r
+    return f64.from_bits(t.to_bits() | (bx & SIGN64))
 }
 
 const SHUGE: f64 = 1.0e307

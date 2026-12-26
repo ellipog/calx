@@ -1,0 +1,154 @@
+/* Internal declarations shared between calx_rt.c and calx_rt_par.c.
+ * Splitting parallel-for / panic-catch / plugin-binding into calx_rt_par.c lets the core
+ * runtime compile in parallel and keeps cold/callback runtime code out of ThinLTO bitcode. */
+#ifndef CALX_RT_INTERNAL_H
+#define CALX_RT_INTERNAL_H
+
+#include "calx_rt.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#define CTX_FRAMES 16
+#define CTX_TEXT 64
+#define CTX_VALUES 4
+#define CTX_LIST 32
+#define NAME_CAP CX_NAME_CAP
+#define CAP_AT 256
+#define CAP_MESSAGE 4096
+#define CAP_TRACE 16384
+#define TRACE_SEG_MAX 128
+#define TRACE_SEG_LIMIT 64
+
+typedef struct {
+    char* buf;
+    size_t cap;
+    size_t* len;
+} cx_rt_sym_out_t;
+extern _Thread_local cx_rt_sym_out_t cx_rt_sym_out;
+
+typedef cx_ctx_frame ctx_frame;
+typedef cx_ctx_list ctx_list;
+
+typedef struct ctx_stack {
+    cx_u32 depth;
+    cx_u32 outer_depth;
+    const struct ctx_stack* outer;
+    ctx_frame f[CTX_FRAMES];
+} ctx_stack;
+
+typedef struct {
+    void** frames;
+    cx_u32 count;
+    int mode;
+    int ending;
+} trace_seg;
+
+typedef struct panic_capture {
+    int part;
+    int quiet;
+    size_t message_len, trace_len;
+    char at[CAP_AT];
+    char message[CAP_MESSAGE];
+    char trace[CAP_TRACE];
+    char thread[NAME_CAP];
+    ctx_list context;
+    trace_seg* segs;
+    cx_u32 seg_count, seg_cap;
+} panic_capture;
+
+/* Defined in calx_rt.c */
+extern _Thread_local int cx_rt_to_stderr;
+extern _Thread_local cx_String* cx_rt_fmt_to;
+extern _Thread_local int cx_rt_par_buffered;
+extern _Thread_local int cx_rt_par_depth;
+extern _Thread_local const cx_u32* cx_plugin_interrupt;
+extern _Thread_local cx_u64 cx_plugin_poll_count;
+extern _Thread_local cx_u64 cx_plugin_poll_target;
+extern _Thread_local cx_u64* cx_rt_plugin_poll_result;
+extern _Thread_local cx_u64* cx_rt_host_poll_position;
+extern _Thread_local cx_u64* cx_rt_host_interrupt_timing;
+extern _Thread_local cx_u64* cx_rt_plugin_interrupt_timing;
+extern _Thread_local cx_i64 cx_rt_fuel_given;
+extern _Thread_local cx_i64 cx_rt_fuel_reserved;
+extern _Thread_local int cx_rt_fuel_ran_out;
+extern _Thread_local int cx_rt_fuel_disarmed;
+extern _Thread_local cx_i64 cx_rt_fuel_saved;
+extern _Thread_local int cx_rt_out_held;
+extern _Thread_local panic_capture* cx_rt_panic_cap;
+extern _Thread_local char cx_rt_thread_name[NAME_CAP];
+extern _Thread_local int cx_rt_par_service;
+extern _Thread_local ctx_stack cx_rt_my_ctx;
+extern int cx_rt_rt_state;
+extern int cx_rt_catch_ever;
+#ifdef _WIN32
+extern cx_u64 cx_rt_counter_hz;
+#endif
+#ifndef CX_STATICLIB
+extern int cx_rt_hook_armed;
+extern panic_capture cx_rt_hook_rec;
+extern _Thread_local int cx_rt_panic_how;
+int cx_rt_hook_claim(void);
+CX_COLD void cx_rt_hook_panic_end(void);
+#else
+extern int cx_rt_init_lock;
+extern cx_u32 cx_rt_lib_runs;
+extern cx_u32 cx_rt_lib_stopped;
+extern _Thread_local cx_u32 cx_rt_lib_my_run;
+extern int cx_rt_lib_ever_panicked;
+void cx_rt_lib_tell_threads(void);
+#endif
+
+int cx_rt_flush_out(void);
+void cx_rt_poll_later(void);
+void cx_rt_out_bytes(const void* p, size_t n);
+void cx_rt_err_bytes(const void* p, size_t n);
+void cx_rt_take_exit(void);
+CX_COLD void cx_rt_overflow_panic(void);
+void cx_rt_panic_text(const char* s);
+CX_COLD void cx_rt_refuse_call(const char* name, int state);
+void cx_rt_ctx_collect(ctx_list* out);
+void cx_rt_ctx_lines(void (*text)(const char*), const ctx_list* l);
+void cx_rt_name_default(const char* prefix, cx_u64 n);
+void cx_rt_cap_text(char* to, size_t cap, size_t* len, const void* p, size_t n);
+void cx_rt_cap_clear_segs(panic_capture* c);
+void cx_rt_cap_free(panic_capture* c);
+void cx_rt_cap_add_frames(panic_capture* c, void* const* frames, cx_u32 count, int mode, int ending);
+void cx_rt_cap_capture_trace(panic_capture* c, int mode, int ending);
+void cx_rt_sym_emit(const char* s);
+void cx_rt_cap_symbolize(panic_capture* c);
+void cx_rt_cap_start(panic_capture* c, const char* at);
+panic_capture* cx_rt_cap_new(const char* at);
+cx_usize cx_rt_stack_end(void);
+__attribute__((noreturn)) void cx_rt_end_now(int status);
+#define CX_PLUGIN_STACK_ROOM ((cx_usize)512 << 10)
+extern _Thread_local void* cx_ph_cur;
+#ifdef CX_PLUGIN
+extern _Thread_local cx_u64 cx_ph_owner;
+void cx_ph_abandon(void* before);
+void cx_ph_reclaim(cx_u64 owner);
+#endif
+int cx_ph_mine(const void* p);
+int cx_ph_enter(cx_u64 heap);
+void cx_ph_leave(cx_u64 heap, int reset);
+void cx_ph_range(cx_usize* lo, cx_usize* span, cx_usize* limit);
+void* cx_ph_lend(cx_usize n);
+void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep);
+
+/* Defined in calx_rt_par.c */
+void cx_rt_par_write(int stream, const void* p, size_t n);
+CX_COLD void cx_rt_par_panicked(void);
+#ifdef CX_STATICLIB
+CX_COLD void cx_rt_lib_give_up(const char* at, const char* why);
+void cx_rt_lib_forget_panic(void);
+#endif
+void cx_rt_lib_panic_begin(const char* at);
+CX_COLD void cx_rt_lib_finish(void);
+void cx_rt_lib_trace_begin(void);
+int cx_rt_catch_takes(void);
+int cx_rt_catch_here(void);
+CX_COLD void cx_rt_catch_fatal_end(void);
+void cx_rt_catch_overflow(uintptr_t pc, void* context);
+int cx_rt_catch_return(void* context);
+const ctx_list* cx_rt_catch_context(void);
+
+#endif /* CALX_RT_INTERNAL_H */

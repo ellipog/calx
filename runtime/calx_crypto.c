@@ -13,8 +13,13 @@
 #include <string.h>
 
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002u
+__declspec(dllimport) long __stdcall BCryptGenRandom(void* hAlgorithm, unsigned char* pbBuffer, unsigned long cbBuffer, unsigned long dwFlags);
+#else
 #include <windows.h>
 #include <bcrypt.h>
+#endif
 #pragma comment(lib, "bcrypt.lib")
 #elif defined(CX_IOS)
 #include <stdlib.h>
@@ -37,7 +42,7 @@
 void cx_crypto_random(cx_u8* p, cx_usize n) {
 #ifdef _WIN32
     while (n) {
-        ULONG take = n > 0x40000000 ? 0x40000000 : (ULONG)n;
+        unsigned long take = n > 0x40000000 ? 0x40000000 : (unsigned long)n;
         if (BCryptGenRandom(NULL, p, take, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) cx_panic_capacity();
         p += take;
         n -= take;

@@ -93,9 +93,11 @@ public:
 
     // Prints everything collected so far, in source order.
     void print(std::FILE* out, bool color) const;
+    std::string format_all(bool color) const;
     std::string format(const Diagnostic& d, bool color) const;
     // The same, for editors: one JSON object per line (docs/reference/command.md).
     void print_json(std::FILE* out) const;
+    std::string format_json() const;
     // The place and the message an editor is given for a diagnostic, and a span it can underline.
     Span written_at(const Diagnostic& d, std::string& message) const;
     Span visible(Span span) const;

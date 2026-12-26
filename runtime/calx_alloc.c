@@ -98,8 +98,12 @@ static inline cx_usize large_size(unsigned c) {
 
 #include <stdint.h>
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 #else
 #include <sys/mman.h>
 #endif
@@ -653,8 +657,12 @@ static int track_on(void) {
 }
 
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 static SRWLOCK track_lock = SRWLOCK_INIT;
 static void track_take(void) {
     AcquireSRWLockExclusive(&track_lock);
@@ -867,8 +875,12 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
 #else
 
 #ifdef _WIN32
+#if defined(__x86_64__) || defined(_M_X64)
+#include "calx_win32_min.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -899,6 +911,9 @@ static int alloc_hugepages = 0;
 static cx_usize alloc_cache_max = CACHE_MAX;
 static cx_u64 alloc_purge_ms = PURGE_MS;
 
+static const cx_u32 kept[CLASSES];
+static cx_u32 kept_lim[CLASSES];
+
 static void alloc_cfg_init(void) {
     int state = __atomic_load_n(&alloc_cfg_ready, __ATOMIC_ACQUIRE);
     if (state == 2) return;
@@ -915,6 +930,9 @@ static void alloc_cfg_init(void) {
     __atomic_store_n(&alloc_hugepages, huge, __ATOMIC_RELAXED);
     alloc_cache_max = low ? ((cx_usize)16 << 20) : CACHE_MAX;
     alloc_purge_ms = low ? 10 : PURGE_MS;
+    if (low) {
+        for (unsigned i = 0; i < CLASSES; i++) kept_lim[i] = kept[i] > 16 ? kept[i] >> 2 : 4;
+    }
     __atomic_store_n(&alloc_cfg_ready, 2, __ATOMIC_RELEASE);
 }
 /* The system's pages, which memory goes back to it in: 4 KiB on x86 and on every Windows, 16 KiB
@@ -1210,6 +1228,11 @@ static const cx_u32 kept[CLASSES] = {
     146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
     16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
 };
+static cx_u32 kept_lim[CLASSES] = {
+    4096, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
+    146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
+    16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
+};
 
 static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
     shared_list* s = &shared[c];
@@ -1237,8 +1260,9 @@ static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
 
 /* Puts a block of exactly class `c`'s size on this thread's list. */
 static inline void put_free(heap* h, unsigned c, void* p) {
-    *(void**)p = h->free[c];
-    if (!h->free[c]) h->last[c] = p;
+    void* old = h->free[c];
+    *(void**)p = old;
+    if (__builtin_expect(!old, 0)) h->last[c] = p;
     h->free[c] = p;
     h->count[c]++;
 }
@@ -2475,7 +2499,7 @@ static cx_usize trim_large(void) {
 
 /* A block of the program's, whether or not a plugin's call is running. */
 static inline void* own_alloc(cx_usize n) {
-    if (n <= SMALL_MAX) {
+    if (__builtin_expect(n <= SMALL_MAX, 1)) {
         unsigned c = small_class(n);
         heap* h = &tls;
         void* p = h->free[c];
@@ -2483,6 +2507,11 @@ static inline void* own_alloc(cx_usize n) {
             h->free[c] = *(void**)p;
             h->count[c]--;
             return p;
+        }
+        cx_u8* b = h->bump[c];
+        if (__builtin_expect(b < h->end[c], 1)) {
+            h->bump[c] = b + class_size(c);
+            return b;
         }
         return refill(h, c);
     }
@@ -2502,12 +2531,11 @@ void* cx_alloc(cx_usize n) {
 void cx_free(void* p, cx_usize n) {
     if (!p) return;
     if (ph_free_any(p, n)) return;
-    if (n <= SMALL_MAX) {
+    if (__builtin_expect(n <= SMALL_MAX, 1)) {
         unsigned c = small_class(n);
         heap* h = &tls;
         put_free(h, c, p);
-        cx_u32 lim = __builtin_expect(__atomic_load_n(&alloc_low_mem, __ATOMIC_RELAXED), 0) ? (kept[c] > 16 ? kept[c] >> 2 : 4) : kept[c];
-        if (__builtin_expect(h->count[c] > lim, 0)) share(h, c);
+        if (__builtin_expect(h->count[c] > kept_lim[c], 0)) share(h, c);
         return;
     }
     large_release(p, n);

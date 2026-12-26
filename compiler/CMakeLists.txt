@@ -26,6 +26,7 @@ add_executable(calx
     src/types.cpp
     src/check.cpp
     src/emit.cpp
+    src/eval_fast.cpp
     src/toolchain.cpp
     src/clib.cpp
     src/record.cpp
