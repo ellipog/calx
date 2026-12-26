@@ -1,0 +1,157 @@
+// What the encoders say where there's no hardware to use: on Windows' software adapter, and with the
+// maker's library missing or another one in its place. tests/packages/winmedia_encoding.calx runs
+// these. What they do with a GPU is in tests/encoders.
+module tests.encoding
+
+import d3d11.{Device, Format, Texture}
+import encoding.{HardwareEncoder, Maker}
+import media.encoder
+import media.encoder.{Codec, EncodeError, Frame, Settings}
+import winmedia.{Open, open_now}
+
+fn all() -> List<Maker> {
+    return [Maker.Nvenc, Maker.Amf, Maker.MediaFoundation, Maker.Vpl]
+}
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn small() -> Settings {
+    return Settings {
+        codec: Codec.H264, width: 640, height: 360, format: encoder.Format.Nv12, rate_num: 60, bitrate: 4000000, keyframe_every: 60,
+    }
+}
+
+// What a call failed with, or `none` if it didn't.
+fn asking(e: HardwareEncoder) -> EncodeError? {
+    return match e.capabilities() {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
+fn opening(e: mut HardwareEncoder) -> EncodeError? {
+    return match e.open(small()) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
+// Each call but `open` says it isn't open.
+fn assert_not_open(e: mut HardwareEncoder, texture: Texture) {
+    let given: EncodeError? = match e.submit(texture, Frame { id: 1, pts: 0, duration: 1 }) {
+        ok => none,
+        err(why) => some(why),
+    }
+    let taken: EncodeError? = match e.take(0) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+    let ended: EncodeError? = match e.flush() {
+        ok => none,
+        err(why) => some(why),
+    }
+    let again: EncodeError? = match e.reset() {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+    for answer in [given, taken, ended, again] {
+        assert(answer == some(EncodeError.NotOpen), "{answer}")
+    }
+    assert(e.waiting() == 0 and e.header().is_empty() and e.counts().submitted == 0 and e.copies().gpu_to_gpu.times == 0)
+}
+
+// 05-ENC-MISSING: a computer without the driver has no such file in Windows' folder, and that's an
+// answer like any other, from the question and from `open`.
+@test
+fn a_library_that_is_not_there_is_a_missing_runtime() {
+    {
+        let device = Device.software()!
+        let texture = device.texture(640, 360, Format.Nv12)!
+        for maker in all() {
+            var e = HardwareEncoder.new(maker, device)
+            e.with_library("no-such-encoder.dll")
+            for answer in [asking(e), opening(mut e)] {
+                match answer {
+                    some(MissingRuntime(said)) => assert(said.contains(maker.name()) and said.contains(".dll, "), said),
+                    other => panic("{maker}: {other}"),
+                }
+            }
+            assert_not_open(mut e, texture)
+        }
+    }
+    assert_nothing_open()
+}
+
+// A DLL that's there and isn't an encoder's is no different.
+@test
+fn another_library_is_a_missing_runtime() {
+    {
+        let device = Device.software()!
+        for maker in all() {
+            var e = HardwareEncoder.new(maker, device)
+            e.with_library("version.dll")
+            match asking(e) {
+                some(MissingRuntime(_)) => {},
+                other => panic("{maker}: {other}"),
+            }
+        }
+    }
+    assert_nothing_open()
+}
+
+// Only Windows' own folder is looked in, whatever a name says.
+@test
+fn a_library_with_a_folder_is_refused() {
+    {
+        let device = Device.software()!
+        for name in ["..\\other\\encoder.dll", "C:/other/encoder.dll", "C:encoder.dll"] {
+            var e = HardwareEncoder.new(Maker.Nvenc, device)
+            e.with_library(name)
+            match asking(e) {
+                some(Failed(code, _)) => assert(code == 0x80070057, "{code:#x}"),
+                other => panic("{name}: {other}"),
+            }
+        }
+    }
+    assert_nothing_open()
+}
+
+// A device that isn't on a GPU of the maker's has no encoder. Whether its library is on this computer
+// or not, the answer is one of two, and never a software encoder.
+@test
+fn a_device_without_an_encoder_is_refused() {
+    {
+        let device = Device.software()!
+        for maker in all() {
+            var e = HardwareEncoder.new(maker, device)
+            for answer in [asking(e), opening(mut e)] {
+                match answer {
+                    some(Unsupported(said)) => assert(said.contains(maker.name()), said),
+                    some(MissingRuntime(said)) => assert(said.contains(maker.name()), said),
+                    other => panic("{maker}: {other}"),
+                }
+            }
+        }
+    }
+    assert_nothing_open()
+}
+
+// Calls before `open` and after `close` change nothing.
+@test
+fn it_says_when_it_is_not_open() {
+    {
+        let device = Device.software()!
+        let texture = device.texture(640, 360, Format.Nv12)!
+        for maker in all() {
+            var e = HardwareEncoder.new(maker, device)
+            assert_not_open(mut e, texture)
+            e.close()
+            e.close()
+            assert_not_open(mut e, texture)
+        }
+    }
+    assert_nothing_open()
+}

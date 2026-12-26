@@ -1,0 +1,107 @@
+// A static library that uses all of the package winmedia, linked by Visual Studio's linker with the
+// system's libraries the package names and no other. It's compiled with the Windows SDK's headers, which
+// only declare some of the IDs that the toolchain's define, so c/guids.c has those. What's called makes
+// Windows' software devices and asks what encoders they have; nothing is captured, heard or shown.
+// mode: once
+// file: main.calx
+import std.env.{arch, os, script, variable}
+import std.fs.{absolute, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    if os() != "windows" {
+        println("0 can encode\n0 can encode")
+        return
+    }
+    let dir = parent_dir(script()!)!
+    let packages = "{absolute("packages")!.replace("\\", "/")}"
+    let about = "[package]\nname = \"core\"\nversion = \"0.1.0\"\n"
+    let needs = "[dependencies]\nwinmedia = \{ path = \"{packages}/winmedia\" \}\nmedia = \{ path = \"{packages}/media\" \}\n"
+    write_text(join(dir.copy(), "calx.toml"), "{about}{needs}")!
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--staticlib", "core.calx", "-o", "out/{mode}/core.lib"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        print(run(variable("CALX") ?? String("calx"), words, dir.copy()))
+        var cc: List<String> = ["host.c", "-I", "out/{mode}", "out/{mode}/core.lib", "-o", "out/{mode}/host.exe"]
+        cc.push("--target={arch()}-pc-windows-msvc")
+        for w in ["-fms-runtime-lib=dll", "-fuse-ld=link", "-Wl,-nodefaultlib:libcmt"] {
+            cc.push(String(w))
+        }
+        for lib in ["d3d11", "d3d12", "dxgi", "ole32", "avrt", "mmdevapi", "runtimeobject", "user32", "gdi32", "shell32", "dwmapi"] {
+            cc.push("-l{lib}")
+        }
+        print(run(variable("CALX_CC") ?? String("clang"), cc, dir.copy()))
+        println(run(join(dir.copy(), "out/{mode}/host.exe"), [], dir.copy()))
+    }
+    // out: 0 can encode
+    // out: 0 can encode
+}
+
+// file: core.calx
+import winmedia.amf
+import winmedia.d3d11
+import winmedia.d3d12
+import winmedia.mf
+import winmedia.nvenc
+import winmedia.screen
+import winmedia.ui
+import winmedia.wasapi
+import winmedia.winmedia.{WinError}
+
+// How many of the makers' encoders take a software device's textures.
+fn encoders(link_only: bool) -> i32 ! WinError {
+    let eleven = try d3d11.Device.software()
+    let twelve = try d3d12.Device.software()
+    _ = twelve
+    var can: i32 = 0
+    for e in [mf.encoder(eleven), nvenc.encoder(eleven), amf.encoder(eleven)] {
+        match e.capabilities() {
+            ok(_) => can += 1,
+            err(_) => continue,
+        }
+    }
+    if link_only {
+        // Never called, so that all the C is linked and none of it runs.
+        _ = try screen.support()
+        _ = try screen.screens()
+        _ = try wasapi.Wasapi.new(wasapi.SoundFrom.System, 480)
+        _ = try ui.DesktopLog.new()
+        _ = try ui.Desktop.new("core")
+    }
+    return can
+}
+
+@export_c
+pub fn core_encoders(link_only: bool) -> i32 {
+    match encoders(link_only) {
+        ok(n) => return n,
+        err(e) => {
+            println("{e}")
+            return -1
+        }
+    }
+}
+
+// file: host.c
+#include <stdio.h>
+
+#include "core.h"
+
+int main(void) {
+    calx_init();
+    printf("%d can encode\n", core_encoders(false));
+    return calx_shutdown();
+}

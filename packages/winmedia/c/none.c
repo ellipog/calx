@@ -139,6 +139,17 @@ ZERO(wmc_dup_pointer)
 ZERO(wmc_dup_shape)
 ZERO(wmc_dup_shape_bytes)
 
+/* encode.c, which nvenc.c, amf.c and mf.c are behind */
+NONE(wm_enc_new)
+NONE(wm_enc_open)
+NONE(wm_enc_submit)
+NONE(wm_enc_next)
+NONE(wm_enc_read)
+NONE(wm_enc_end)
+NONE(wm_enc_drop)
+ZERO(wm_enc_lose)
+ZERO(wm_enc_copied)
+
 /* wasapi.c */
 ZERO(wm_sound_close)
 ZERO(wm_sound_drop)

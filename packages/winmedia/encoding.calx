@@ -1,0 +1,547 @@
+/// Encoders in the graphics card, as `media.encoder` has them: NVIDIA's, AMD's, Intel's and the one a
+/// driver gives Windows' Media Foundation. `nvenc`, `amf`, `vpl` and `mf` say what's particular to each.
+///
+/// ```text
+/// let device = Device.first()!
+/// var encoder = nvenc.encoder(device)
+/// let caps = encoder.capabilities()!          // what this GPU and this driver do
+/// encoder.open(settings)!
+/// encoder.submit(texture, Frame { id: 1, pts: 0, duration: 11760000 })!
+/// let packet = encoder.take(20000000)!
+/// ```
+///
+/// What they share:
+/// - Images are textures of the encoder's own device, and no pixel goes through the CPU. `submit`
+///   copies the texture into one of the encoder's own, on the GPU, so the caller may draw over it at
+///   once. `copies` counts that copy; what the driver does after it isn't known.
+/// - At most `slots` frames are inside. `submit` then fails with `Busy`, and nothing waits unless
+///   `take` is told to.
+/// - Every keyframe has its SPS and PPS, so a decoder can start at any, and `header` is empty.
+///   Keyframes are where `keyframe_every` and `Frame.key` put them, and nowhere else.
+/// - Without B-frames each frame's packet comes without the next frame.
+/// - After `Lost`, the GPU went away or was reset. `reset` starts again on the same device if that's
+///   still there, and after `move_to` on another.
+/// - The library is opened when it's first needed, from Windows' own folder only. Without it
+///   `capabilities` and `open` say `MissingRuntime`.
+import d3d11
+import d3d11.{Device, Texture}
+import media.copies.{Copies}
+import media.encoder.{Capabilities, Codec, CodecCaps, EncodeCounts, EncodeError, Encoder, Format, Frame, Opened, Preset, RateMode, Settings}
+import media.packet.{Packet}
+import media.timeline.{DecodeTimes}
+import winmedia
+import winmedia.{NOT_IMPLEMENTED}
+
+// As c/encode.h has them.
+@repr(c)
+struct Ask {
+    width: u32
+    height: u32
+    format: u32
+    mode: u32
+    preset: u32
+    rate_num: u32
+    rate_den: u32
+    quality: u32
+    keyframe_every: u32
+    b_frames: u32
+    slots: u32
+    reserved: u32
+    bitrate: u64
+    peak: u64
+}
+
+@repr(c)
+struct Can {
+    formats: u32
+    modes: u32
+    presets: u32
+    min_width: u32
+    min_height: u32
+    max_width: u32
+    max_height: u32
+    b_frames: u32
+    pixel_rate: u64
+    bitrate: u64
+    version: u64
+}
+
+extern "C" {
+    fn wm_enc_new(maker: u32, device: usize, library: *const u8, n: usize, can: *Can, out: **u8) -> i32
+    fn wm_enc_open(e: *u8, ask: *const Ask) -> i32
+    fn wm_enc_submit(e: usize, texture: usize, number: u64, key: u32) -> i32
+    fn wm_enc_next(e: usize, ms: u32, size: *usize, number: *u64, key: *u32) -> i32
+    fn wm_enc_read(e: usize, into: *u8, n: usize) -> i32
+    fn wm_enc_end(e: usize) -> i32
+    fn wm_enc_drop(e: *u8) -> i32
+    fn wm_enc_lose(e: *u8)
+    fn wm_enc_copied(e: usize) -> u64
+}
+
+/// Whose encoder it is.
+pub enum Maker: u32 {
+    Nvenc = 0
+    Amf = 1
+    MediaFoundation = 2
+    Vpl = 3
+}
+
+impl Maker {
+    /// What `Capabilities.name` and `Opened.name` say.
+    pub fn name(self) -> str {
+        return match self {
+            Nvenc => "NVENC",
+            Amf => "AMF",
+            MediaFoundation => "Media Foundation",
+            Vpl => "oneVPL",
+        }
+    }
+
+    // Who brings the library, for whoever hasn't got it.
+    fn source(self) -> str {
+        return match self {
+            Nvenc => "nvEncodeAPI64.dll, which NVIDIA's driver brings, from version 570",
+            Amf => "amfrt64.dll, which AMD's driver brings, from AMF 1.4",
+            Vpl => "vpl.dll, the Intel oneVPL dispatcher, a hardware runtime and a build with the oneVPL headers",
+            MediaFoundation => "mfplat.dll, a part of Windows that its N editions have only with the Media Feature Pack",
+        }
+    }
+}
+
+// The most `slots` can be, as c/encode.h has it.
+const MOST: u32 = 32
+
+// An encoder in C, with its library and its hold on the device.
+@handle
+struct Session {
+    e: *u8
+}
+
+// A driver's encoder is used by one thread at a time, whichever that is, and its device's context
+// takes one call at a time.
+unsafe impl Send for Session {}
+
+impl Session {
+    fn drop(mut self) {
+        unsafe {
+            if not self.e.is_null() {
+                _ = wm_enc_drop(self.e)
+            }
+        }
+    }
+}
+
+struct Inside {
+    /// The encoder's own number for it, which goes on after a reset.
+    number: u64
+    frame: Frame
+}
+
+/// An encoder on a graphics card.
+pub struct HardwareEncoder {
+    maker: Maker
+    device: Device
+    slots: u32
+    /// Another library to look in than the maker's.
+    library: String = ""
+    /// What it can do on this device, once `open` has asked. Asking can take most of a second.
+    known: Can? = none
+    session: Session? = none
+    settings: Settings? = none
+    /// What's submitted and not taken, in the order it was submitted.
+    inside: List<Inside> = []
+    times: DecodeTimes
+    /// The next packet, which waits for its decode time.
+    ready: Packet? = none
+    next: u64 = 0
+    /// Frames since the last keyframe, itself counted. 0 makes the next one a keyframe.
+    since_key: u32 = 0
+    flushing: bool = false
+    last_pts: i64? = none
+    last_dts: i64? = none
+    /// Copies of this session that `copied` has.
+    seen: u64 = 0
+    copied: Copies = Copies {}
+    done: EncodeCounts = EncodeCounts {}
+}
+
+impl HardwareEncoder {
+    /// One that takes textures of `device` and has at most `slots` frames inside, from 2 to 32. It
+    /// touches neither the library nor the GPU yet.
+    pub fn new(maker: Maker, device: Device, slots: u32 = 8) -> HardwareEncoder {
+        assert(slots >= 2 and slots <= MOST, "an encoder has from 2 to {MOST} slots, not {slots}")
+        return HardwareEncoder { maker: maker, device: device.share(), slots: slots, times: DecodeTimes.new(0) }
+    }
+
+    /// Looks for `library` in Windows' folder instead of the maker's own, for testing what a program
+    /// does on a computer without it. A name with a folder in it is refused.
+    pub fn with_library(mut self, library: str) {
+        self.library = String(library)
+        self.known = none
+    }
+
+    /// Uses another device from the next `open` or `reset` on, once the GPU of this one is gone.
+    pub fn move_to(mut self, device: Device) {
+        self.device = device.share()
+        self.known = none
+    }
+
+    /// Makes the encoder say `Lost` until `reset`, for testing what a program does then. The device
+    /// itself is as it was.
+    pub fn lose(self) {
+        if let s = self.session {
+            unsafe { wm_enc_lose(s.e) }
+        }
+    }
+
+    // A session that isn't open yet, and what it can do, which is asked unless it's known.
+    fn begin(self) -> (Session, Can) ! EncodeError {
+        var can = self.known ?? Can {
+            formats: 0, modes: 0, presets: 0, min_width: 0, min_height: 0, max_width: 0, max_height: 0, b_frames: 0, pixel_rate: 0, bitrate: 0,
+            version: 0,
+        }
+        var session = unsafe { Session { e: null_ptr() } }
+        let hr = unsafe {
+            let name = self.library.to_bytes()
+            let answer = if self.known == none { addr_of(mut can) } else { null_ptr() }
+            wm_enc_new(u32(self.maker), self.device.record(), name.as_ptr(), name.len(), answer, addr_of(mut session.e))
+        }
+        try self.check(hr, "asking what it can do", version_text(can.version))
+        return (session, can)
+    }
+
+    fn describe(self, can: Can) -> Capabilities {
+        let luid = self.device.adapter()
+        var device = String("")
+        if let ok(all) = d3d11.adapters() {
+            for a in all {
+                if a.luid == luid {
+                    device = a.name.copy()
+                }
+            }
+        }
+        var formats = List<Format>()
+        if can.formats & 1 != 0 {
+            formats.push(Format.Bgra8)
+        }
+        if can.formats & 2 != 0 {
+            formats.push(Format.Nv12)
+        }
+        var modes = List<RateMode>()
+        if can.modes & 1 != 0 {
+            modes.push(RateMode.Constant)
+        }
+        if can.modes & 2 != 0 {
+            modes.push(RateMode.Variable)
+        }
+        if can.modes & 4 != 0 {
+            modes.push(RateMode.Quality)
+        }
+        var presets = List<Preset>()
+        if can.presets & 1 != 0 {
+            presets.push(Preset.Fast)
+        }
+        if can.presets & 2 != 0 {
+            presets.push(Preset.Balanced)
+        }
+        if can.presets & 4 != 0 {
+            presets.push(Preset.Best)
+        }
+        return Capabilities {
+            name: String(self.maker.name()), hardware: true, adapter: some(u64.wrap(luid)), device: device, version: version_text(can.version),
+            max_waiting: self.slots, codecs: [CodecCaps {
+                codec: Codec.H264, formats: formats, modes: modes, presets: presets, min_width: can.min_width, min_height: can.min_height,
+                max_width: can.max_width, max_height: can.max_height, max_pixel_rate: can.pixel_rate, max_bitrate: can.bitrate,
+                // Frames wait inside for the one after the B-frames, and some for their decode times.
+                max_b_frames: can.b_frames.min(self.slots.saturating_sub(4)),
+            }],
+        }
+    }
+
+    // Opens a session with settings that were checked.
+    fn start(mut self, session: own Session, s: Settings) ! EncodeError {
+        let ask = Ask {
+            width: s.width, height: s.height, format: if s.format == Format.Nv12 { 2 } else { 1 }, mode: match s.mode {
+                Constant => 1u32,
+                Variable => 2,
+                Quality => 4,
+            }, preset: match s.preset {
+                Fast => 1u32,
+                Balanced => 2,
+                Best => 4,
+            }, rate_num: s.rate_num, rate_den: s.rate_den, quality: s.quality, keyframe_every: s.keyframe_every, b_frames: s.b_frames,
+            slots: self.slots, reserved: 0, bitrate: s.bitrate, peak: s.peak,
+        }
+        try self.check(unsafe { wm_enc_open(session.e, addr_of(ask)) }, "opening it", String(""))
+        self.session = some(session)
+        self.seen = 0
+        self.since_key = 0
+        self.flushing = false
+        self.fresh_times(s)
+    }
+
+    fn fresh_times(mut self, s: Settings) {
+        // Media Foundation's drivers choose for themselves whether a B-frame is used by others.
+        let depth: usize = if s.b_frames == 0 { 0 } else if s.b_frames > 1 and self.maker == Maker.MediaFoundation { 2 } else { 1 }
+        self.times = DecodeTimes.new(depth)
+    }
+
+    // Lets go of the session and what's inside, and says how many frames that was.
+    fn stop(mut self) -> u32 {
+        let had = self.waiting()
+        self.done.lost += u64(had)
+        self.session = none
+        self.inside.clear()
+        self.ready = none
+        return had
+    }
+
+    // The session's address, for a call that needs it open.
+    fn opened(self) -> usize ! EncodeError {
+        let s = self.session else {
+            fail if self.settings == none { EncodeError.NotOpen } else { EncodeError.Lost("it was reset, and that failed") }
+        }
+        return unsafe { s.e.addr() }
+    }
+
+    // The error an HRESULT is, if it's one.
+    fn check(self, hr: i32, doing: str, version: String) ! EncodeError {
+        if hr >= 0 {
+            return
+        }
+        let code = u32.wrap(hr)
+        let name = self.maker.name()
+        if winmedia.is_lost(code) {
+            fail EncodeError.Lost("{doing}: {winmedia.code_name(code)}")
+        }
+        let theirs = code & 0xffff
+        fail match code {
+            NOT_IMPLEMENTED => EncodeError.MissingRuntime("{name} is only on Windows"),
+            0xa0e00001 => EncodeError.Busy,
+            0xa0e00002 => EncodeError.Unsupported("{name} is only on {self.whose()} GPUs, and the device is on another"),
+            0xa0e00003 => EncodeError.MissingRuntime("{name} needs {self.maker.source()}"),
+            0xa0e00004 => EncodeError.MissingRuntime("{name} needs {self.maker.source()}, and here it's an older one, {version}"),
+            0xa0e00005 => EncodeError.Unsupported("this GPU has no H.264 encoder for {name}"),
+            0xa0e00006 => EncodeError.BadFrame("the texture is another device's"),
+            _ => if code & 0xffff0000 == 0xa0e10000 {
+                EncodeError.Failed(i64(theirs), "{doing}: {nvenc_name(theirs)}")
+            } else if code & 0xffff0000 == 0xa0e20000 {
+                EncodeError.Failed(i64(theirs), "{doing}: AMF_RESULT {theirs}")
+            } else if code & 0xffff0000 == 0xa0e30000 {
+                let status = i64(i16.wrap(theirs))
+                EncodeError.Failed(status, "{doing}: oneVPL status {status}")
+            } else {
+                EncodeError.Failed(i64(code), "{doing}: {winmedia.code_name(code)} ({code:#010x})")
+            },
+        }
+    }
+
+    fn whose(self) -> str {
+        return match self.maker {
+            Nvenc => "NVIDIA's",
+            Amf => "AMD's",
+            Vpl => "Intel's",
+            MediaFoundation => "supported",
+        }
+    }
+}
+
+// `4.7.0.0` as `4.7`.
+fn version_text(v: u64) -> String {
+    if v == 0 {
+        return ""
+    }
+    var out = "{v >> 48}.{(v >> 32) & 0xffff}"
+    let (third, last) = ((v >> 16) & 0xffff, v & 0xffff)
+    if third != 0 or last != 0 {
+        out.push_str(".{third}")
+    }
+    if last != 0 {
+        out.push_str(".{last}")
+    }
+    return out
+}
+
+// As NVIDIA's header names them.
+fn nvenc_name(status: u32) -> String {
+    let name = match status {
+        2 => "UNSUPPORTED_DEVICE",
+        3 => "INVALID_ENCODERDEVICE",
+        4 => "INVALID_DEVICE",
+        6 => "INVALID_PTR",
+        7 => "INVALID_EVENT",
+        8 => "INVALID_PARAM",
+        9 => "INVALID_CALL",
+        // Also what it says when as many sessions are open as a GeForce may have.
+        10 => "OUT_OF_MEMORY, or too many encoders are open",
+        11 => "ENCODER_NOT_INITIALIZED",
+        12 => "UNSUPPORTED_PARAM",
+        13 => "LOCK_BUSY",
+        14 => "NOT_ENOUGH_BUFFER",
+        16 => "MAP_FAILED",
+        18 => "ENCODER_BUSY",
+        20 => "GENERIC",
+        21 => "INCOMPATIBLE_CLIENT_KEY",
+        23 => "RESOURCE_REGISTER_FAILED",
+        24 => "RESOURCE_NOT_REGISTERED",
+        25 => "RESOURCE_NOT_MAPPED",
+        _ => return "NVENCSTATUS {status}",
+    }
+    return "NV_ENC_ERR_{name}"
+}
+
+impl Encoder for HardwareEncoder {
+    type Image = Texture
+
+    fn capabilities(self) -> Capabilities ! EncodeError {
+        let (_, can) = try self.begin()
+        return self.describe(can)
+    }
+
+    fn open(mut self, settings: Settings) -> Opened ! EncodeError {
+        self.close()
+        let (session, can) = try self.begin()
+        let caps = self.describe(can)
+        try caps.check(settings)
+        try self.start(session, settings)
+        self.known = some(can)
+        self.settings = some(settings)
+        return Opened { name: caps.name.copy(), hardware: true, adapter: caps.adapter, settings: settings }
+    }
+
+    fn submit(mut self, image: Texture, frame: Frame) ! EncodeError {
+        let e = try self.opened()
+        let s = self.settings!
+        if self.flushing {
+            if self.waiting() > 0 {
+                fail EncodeError.NotOpen
+            }
+            self.flushing = false
+            self.since_key = 0
+            self.fresh_times(s)
+        }
+        let format = match image.format() {
+            some(d3d11.Format.Bgra8) => some(Format.Bgra8),
+            some(d3d11.Format.Nv12) => some(Format.Nv12),
+            _ => none,
+        }
+        if image.width() != s.width or image.height() != s.height or format != some(s.format) {
+            let kind = if let f = image.format() { "{f}" } else { "an unknown format" }
+            let got = "{kind} of {image.width()}x{image.height()}"
+            fail EncodeError.BadFrame("the image is {got}, and it was opened for {s.format} of {s.width}x{s.height}")
+        }
+        if frame.duration <= 0 or frame.pts <= (self.last_pts ?? i64.MIN) {
+            fail EncodeError.BadFrame("its time isn't after the one before, or it lasts no time")
+        }
+        if self.waiting() >= self.slots {
+            self.done.refused += 1
+            fail EncodeError.Busy
+        }
+        let key = frame.key or self.since_key == 0 or self.since_key == s.keyframe_every
+        let hr = unsafe { wm_enc_submit(e, image.record(), self.next, if key { 1 } else { 0 }) }
+        let copied = unsafe { wm_enc_copied(e) }
+        while self.seen < copied {
+            self.seen += 1
+            let pixels = u64(s.width) * u64(s.height)
+            self.copied.gpu_to_gpu.add(if s.format == Format.Nv12 { pixels * 3 / 2 } else { pixels * 4 })
+        }
+        try self.check(hr, "giving it a frame", String(""))
+        self.inside.push(Inside { number: self.next, frame: frame })
+        self.next += 1
+        self.since_key = if key { 1 } else { self.since_key + 1 }
+        self.last_pts = some(frame.pts)
+        self.times.add(frame.pts)
+        self.done.submitted += 1
+    }
+
+    fn take(mut self, wait: u64) -> Packet? ! EncodeError {
+        let e = try self.opened()
+        if self.ready == none and not self.inside.is_empty() {
+            var size: usize = 0
+            var number: u64 = 0
+            var key: u32 = 0
+            // Rounded up, or a wait of less than a millisecond would be none.
+            let ms = u32.wrap((wait / 1000000 + if wait % 1000000 == 0 { 0 } else { 1 }).min(u64(u32.MAX - 1)))
+            let hr = unsafe { wm_enc_next(e, ms, addr_of(mut size), addr_of(mut number), addr_of(mut key)) }
+            try self.check(hr, "waiting for a packet", String(""))
+            if hr != 0 {
+                return none
+            }
+            var data = List<u8>()
+            data.reserve(size)
+            let read = unsafe {
+                let code = wm_enc_read(e, data.as_mut_ptr(), size)
+                data.set_len(if code == 0 { size } else { 0 })
+                code
+            }
+            try self.check(read, "reading a packet", String(""))
+            var at: usize? = none
+            for i in 0..self.inside.len() {
+                if self.inside[i].number == number {
+                    at = some(i)
+                }
+            }
+            let i = at else fail EncodeError.Failed(i64.wrap(number), "a packet is of a frame that isn't inside")
+            let f = self.inside.remove(i).frame
+            self.ready = some(Packet { id: f.id, track: 0, key: key != 0, pts: f.pts, dts: 0, duration: f.duration, data: data })
+        }
+        if self.ready == none {
+            return none
+        }
+        let dts = self.times.next() else return none
+        var p = self.ready.take()!
+        // The first decode times after a flush may be before the last one's.
+        p.dts = dts.max((self.last_dts ?? i64.MIN).saturating_add(1))
+        self.last_dts = some(p.dts)
+        self.done.packets += 1
+        return some(p)
+    }
+
+    fn flush(mut self) ! EncodeError {
+        let e = try self.opened()
+        if not self.flushing {
+            // An encoder that has nothing inside has nothing to end.
+            if not self.inside.is_empty() {
+                try self.check(unsafe { wm_enc_end(e) }, "ending the stream", String(""))
+            }
+            self.times.end()
+            self.flushing = true
+        }
+    }
+
+    fn reset(mut self) -> u32 ! EncodeError {
+        let s = self.settings else fail EncodeError.NotOpen
+        let had = self.stop()
+        let (session, can) = try self.begin()
+        // Another device's GPU may not do what the last one's did.
+        var asked = s
+        asked.adapter = none
+        try self.describe(can).check(asked)
+        try self.start(session, s)
+        self.known = some(can)
+        return had
+    }
+
+    fn close(mut self) {
+        _ = self.stop()
+        self.settings = none
+        self.last_pts = none
+        self.last_dts = none
+    }
+
+    fn waiting(self) -> u32 {
+        return u32.wrap(self.inside.len()) + if self.ready == none { 0 } else { 1 }
+    }
+
+    fn header(self) -> List<u8> {
+        return []
+    }
+
+    fn counts(self) -> EncodeCounts {
+        return self.done
+    }
+
+    fn copies(self) -> Copies {
+        return self.copied
+    }
+}

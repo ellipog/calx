@@ -1,0 +1,83 @@
+// 05-GPU-OPTIONAL: nobody needs a graphics vendor's kit to build Calx, its packages or their tests. A
+// C file may include a header of one only if vendored or guarded by its presence. Nothing links a
+// library of one, and this package and the example it builds on have no C at all.
+module tests.no_kit
+
+import std.fs.{exists, read, read_text, walk}
+import std.path.{parent_dir}
+
+/// Names that are in the headers and libraries of the kits there are: NVIDIA's, AMD's, Intel's,
+/// Khronos's and Microsoft's own beyond the Windows SDK.
+const KITS: [str; 17] = [
+    "nvenc", "nvcuvid", "cuviddec", "cuda", "nvapi", "nvtx", "amf/", "videoencoder", "amd_ags", "ags_lib", "vpl/", "mfxvideo", "mfxdefs",
+    "vulkan", "opencl", "cl/cl", "d3dx12",
+]
+
+fn is_kit(name: String) -> bool {
+    let n = name.to_lower_root().replace("\\", "/")
+    for k in KITS {
+        if n.contains(k) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The text of a file, with `?` for what isn't ASCII.
+fn ascii(bytes: List<u8>) -> String {
+    return String.from_utf8(bytes.map(|b| if b < 128 { b } else { 63 }))!
+}
+
+fn main() {
+    // The runner starts tests in the repository.
+    assert(exists("compiler/CMakeLists.txt") and exists("packages/media/calx.toml"))
+    var files = 0
+    var kits = 0
+    var wrong = List<String>()
+    for top in ["compiler/src", "runtime", "std", "packages", "examples"] {
+        for e in walk(top)! {
+            let is_c = e.path.ends_with(".c") or e.path.ends_with(".h") or e.path.ends_with(".cpp")
+            if not is_c and not e.path.ends_with(".toml") {
+                continue
+            }
+            files += 1
+            // Some C files aren't UTF-8. What's looked for is ASCII.
+            var text = ascii(read(e.path)!)
+            // The Intel adapter builds a stub when either SDK header is absent.
+            // Ignore only these two includes immediately following their exact guard.
+            if e.path.replace("\\", "/").ends_with("/winmedia/c/vpl.c") {
+                let guard = "#if __has_include(<vpl/mfxvideo.h>) && __has_include(<vpl/mfxdispatcher.h>)"
+                text = text.replace("\r\n", "\n").replace("{guard}\n#include <vpl/mfxdispatcher.h>\n#include <vpl/mfxvideo.h>\n", "")
+            }
+            for line in text.lines() {
+                let l = line.trim()
+                if is_c and l.starts_with("#") and l[1..].trim().starts_with("include") and is_kit(l) {
+                    kits += 1
+                    let name = l.split("\"")
+                    if name.len() < 3 or not exists("{parent_dir(e.path)!}/{name[1]}") {
+                        wrong.push("{e.path}: {l}")
+                    }
+                }
+                let links = l.starts_with("link") or l.starts_with("libs") or l.contains("#pragma comment(lib")
+                if links and is_kit(l) {
+                    wrong.push("{e.path}: {l}")
+                }
+            }
+        }
+    }
+    let cmake = read_text("compiler/CMakeLists.txt")!!
+    for line in cmake.lines() {
+        if is_kit(line) {
+            wrong.push("compiler/CMakeLists.txt: {line}")
+        }
+    }
+    println("{files > 100} {kits > 0} {wrong}")    // out: true true []
+    for p in ["packages/media/calx.toml", "examples/replay/calx.toml"] {
+        println("{read_text(p)!!.contains("[c]")}")
+    }
+    // out: false
+    // out: false
+
+    // The check finds what it looks for.
+    println("{is_kit("#include <nvEncodeAPI.h>")} {is_kit("#include <vulkan/vulkan.h>")} {is_kit("#include <d3d11.h>")}")    // out: true true false
+}
