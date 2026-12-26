@@ -3850,6 +3850,9 @@ struct FnAlloc {
     store_fused_and32: Map<i32, i32> // Store(slot_gpr, and32_fused_load) -> `mov slot32, dword [pr + ir*8]`
     store_fused_mul_xor: Map<i32, i32> // Store(slot_gpr, Xor(Mul(Load(slot), k), rhs)) -> in-place!
     fop_fused_load: Map<i32, i32>   // FAdd/FMul id -> fused F64 PtrLoadIdx8 id (`vmulsd/vaddsd dst, s1, [pr + ir*8]`)
+    const_gpr: Map<i64, i32>        // hoisted hot loop 64-bit ConstInt imm -> dedicated GPR
+    const_gpr_vals: List<i64>
+    const_gpr_regs: List<i32>
     tco_calls: Set<i32>             // self-tail-call Call ids lowered as `jmp fn_tco_lbl`
     frame_sz: i64
     omit_frame: bool
@@ -3893,6 +3896,9 @@ fn direct_gpr(f: IrFn, fa: FnAlloc, v: i32) -> i32 {
     if let r = fa.temp_gpr.get(cur) { return r }
     if let slot = fa.no_spill_load.get(cur) {
         if let r = fa.alloca_gpr.get(slot) { return r }
+    }
+    if match f.insts[usize.wrap(cur)].op { ConstInt => true, _ => false } {
+        if let cr = fa.const_gpr.get(f.insts[usize.wrap(cur)].imm) { return cr }
     }
     return -1
 }
@@ -4379,8 +4385,60 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
 
+    // 5a. Pre-scan hot loop 64-bit non-i32 integer constants (used >= 3 times in a loop, e.g. XXH64 primes!)
+    // so they reserve R8/R9 in leaf functions before low-score tail-loop scalars steal them!
+    var const_gpr = Map<i64, i32>()
+    var const_gpr_vals: List<i64> = []
+    var const_gpr_regs: List<i32> = []
+    var hot_c64_vals: List<i64> = []
+    var c64_counts = Map<i64, i32>()
+    var c64_keys: List<i64> = []
+    for bi in 0usize..n_blks {
+        if loop_depth[bi] == 0 { continue }
+        let blen = f.blocks[bi].insts.len()
+        for ii in 0usize..blen {
+            let u = usize.wrap(f.blocks[bi].insts[ii])
+            if f.insts[u].dead { continue }
+            let ia = resolve_id(f, f.insts[u].a)
+            let ib = resolve_id(f, f.insts[u].b)
+            if ia >= 0 and match f.insts[usize.wrap(ia)].op { ConstInt => true, _ => false } {
+                let iv = f.insts[usize.wrap(ia)].imm
+                if not fits_i32(iv) {
+                    let prev = c64_counts.get(iv) ?? 0
+                    if prev == 0 { c64_keys.push(iv) }
+                    c64_counts.insert(iv, prev + 1)
+                }
+            }
+            if ib >= 0 and match f.insts[usize.wrap(ib)].op { ConstInt => true, _ => false } {
+                let iv = f.insts[usize.wrap(ib)].imm
+                if not fits_i32(iv) {
+                    let prev = c64_counts.get(iv) ?? 0
+                    if prev == 0 { c64_keys.push(iv) }
+                    c64_counts.insert(iv, prev + 1)
+                }
+            }
+        }
+    }
+    while hot_c64_vals.len() < 2 {
+        var best_iv: i64 = 0
+        var best_cnt: i32 = 2
+        for ki in 0usize..c64_keys.len() {
+            let kv = c64_keys[ki]
+            var already = false
+            for hi in 0usize..hot_c64_vals.len() { if hot_c64_vals[hi] == kv { already = true; break } }
+            if already { continue }
+            let cnt = c64_counts.get(kv) ?? 0
+            if cnt > best_cnt { best_cnt = cnt; best_iv = kv }
+        }
+        if best_cnt < 3 { break }
+        hot_c64_vals.push(best_iv)
+    }
+    let leaf_extra_limit: usize = if is_leaf and hot_c64_vals.len() > 0 {
+        if hot_c64_vals.len() >= 2 { 0 } else { 1 }
+    } else { 2 }
+
     loop {
-        let has_fresh = next_g < gpr_pool.len() or (is_leaf and leaf_extra_idx < 2)
+        let has_fresh = next_g < gpr_pool.len() or (is_leaf and leaf_extra_idx < leaf_extra_limit)
         if not has_fresh and sharable_regs.len() == 0 { break }
         var best_id: i32 = -1
         var best_sc: i64 = 0
@@ -4429,7 +4487,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             } else {
                 excl_regs.insert(reg)
             }
-        } else if is_leaf and leaf_extra_idx < 2 and (not is_param) and best_sc >= 100 {
+        } else if is_leaf and leaf_extra_idx < leaf_extra_limit and (not is_param) and best_sc >= 100 {
             let reg = leaf_extra[leaf_extra_idx]
             leaf_extra_idx += 1
             if is_alloca { alloca_gpr.insert(best_id, reg) } else { ssa_gpr.insert(best_id, reg) }
@@ -4443,6 +4501,27 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             }
         } else {
             skipped_cands.insert(best_id)
+        }
+    }
+
+    // 5b. Assign hoisted hot loop 64-bit integer constants into free callee-saved or reserved R8/R9 GPRs!
+    for hi in 0usize..hot_c64_vals.len() {
+        let iv = hot_c64_vals[hi]
+        var reg: i32 = -1
+        if next_g < gpr_pool.len() {
+            reg = gpr_pool[next_g]
+            next_g += 1
+            saved_gprs.push(reg)
+        } else if is_leaf and leaf_extra_idx < 2 {
+            reg = leaf_extra[leaf_extra_idx]
+            leaf_extra_idx += 1
+            if reg == R8 { r8_used_global = true }
+            if reg == R9 { r9_used_global = true }
+        }
+        if reg >= 0 {
+            const_gpr.insert(iv, reg)
+            const_gpr_vals.push(iv)
+            const_gpr_regs.push(reg)
         }
     }
 
@@ -4915,23 +4994,128 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
 
-    // 7b. Intra-Block + Unique-Predecessor Superblock-Edge Temp Allocator (R11 + unused callee-saved + free R8/R9/RDX)!
+    // 7b. Intra-Block + Unique-Predecessor Superblock-Edge Temp Allocator (R11 + unused callee-saved + dead global GPRs + free R8/R9/RDX)!
+    // Compute exact 9-bit backward CFG liveness for the global GPRs [R12, R13, R14, R15, RBX, RSI, RDI, R8, R9]
+    // so any global GPR that is strictly dead in block `bi` (e.g. slow-path vars inside an unswitched fast loop!)
+    // is reclaimed as a zero-spill intra-block temp register in `bi`!
+    var glob_reg_bit = Map<i32, i64>()
+    glob_reg_bit.insert(R12, 1i64 << 0)
+    glob_reg_bit.insert(R13, 1i64 << 1)
+    glob_reg_bit.insert(R14, 1i64 << 2)
+    glob_reg_bit.insert(R15, 1i64 << 3)
+    glob_reg_bit.insert(RBX, 1i64 << 4)
+    glob_reg_bit.insert(RSI, 1i64 << 5)
+    glob_reg_bit.insert(RDI, 1i64 << 6)
+    glob_reg_bit.insert(R8, 1i64 << 7)
+    glob_reg_bit.insert(R9, 1i64 << 8)
+    var val_reg_bit: List<i64> = [0; n_insts]
+    var val_is_alloca: List<bool> = [false; n_insts]
+    for i in 0usize..n_insts {
+        if f.insts[i].dead { continue }
+        let id = f.insts[i].id
+        if let gr = alloca_gpr.get(id) {
+            val_reg_bit[i] = glob_reg_bit.get(gr) ?? 0
+            val_is_alloca[i] = true
+        } else if let sr = ssa_gpr.get(id) {
+            val_reg_bit[i] = glob_reg_bit.get(sr) ?? 0
+        }
+    }
+    var reg_use: List<i64> = [0; n_blks]
+    var reg_def: List<i64> = [0; n_blks]
+    for bi in 0usize..n_blks {
+        let blen = f.blocks[bi].insts.len()
+        var ru_b: i64 = 0
+        var rd_b: i64 = 0
+        for ii in 0usize..blen {
+            let id = f.blocks[bi].insts[ii]
+            let u = usize.wrap(id)
+            if f.insts[u].dead { continue }
+            let dbit = val_reg_bit[u]
+            if dbit != 0 {
+                if val_is_alloca[u] { ru_b = ru_b | dbit; rd_b = rd_b | dbit }
+                else { rd_b = rd_b | dbit }
+            }
+            let ra = resolve_id(f, f.insts[u].a)
+            let rb = resolve_id(f, f.insts[u].b)
+            let rc = resolve_id(f, f.insts[u].c)
+            if ra >= 0 and usize.wrap(ra) < n_insts { ru_b = ru_b | val_reg_bit[usize.wrap(ra)] }
+            if rb >= 0 and usize.wrap(rb) < n_insts { ru_b = ru_b | val_reg_bit[usize.wrap(rb)] }
+            if rc >= 0 and usize.wrap(rc) < n_insts { ru_b = ru_b | val_reg_bit[usize.wrap(rc)] }
+            for ai in 0usize..f.insts[u].args.len() {
+                let rav = resolve_id(f, f.insts[u].args[ai])
+                if rav >= 0 and usize.wrap(rav) < n_insts { ru_b = ru_b | val_reg_bit[usize.wrap(rav)] }
+            }
+        }
+        reg_use[bi] = ru_b
+        reg_def[bi] = rd_b
+    }
+    var reg_live_in: List<i64> = [0; n_blks]
+    var reg_live_out: List<i64> = [0; n_blks]
+    var live_changed = true
+    var live_iters: i32 = 0
+    while live_changed and live_iters < 64 {
+        live_changed = false
+        live_iters += 1
+        var bi_rev = n_blks
+        while bi_rev > 0 {
+            bi_rev -= 1
+            let blen = f.blocks[bi_rev].insts.len()
+            var out_m: i64 = 0
+            if blen > 0 {
+                let lu = usize.wrap(f.blocks[bi_rev].insts[blen - 1])
+                if not f.insts[lu].dead {
+                    if match f.insts[lu].op { Br => true, _ => false } {
+                        let t = usize.wrap(f.insts[lu].imm)
+                        if t < n_blks { out_m = out_m | reg_live_in[t] }
+                    } else if match f.insts[lu].op { CondBr => true, _ => false } {
+                        let t1 = usize.wrap(f.insts[lu].imm)
+                        let t2 = usize.wrap(f.insts[lu].imm2)
+                        if t1 < n_blks { out_m = out_m | reg_live_in[t1] }
+                        if t2 < n_blks { out_m = out_m | reg_live_in[t2] }
+                    }
+                }
+            }
+            let in_m = reg_use[bi_rev] | (out_m & (~reg_def[bi_rev]))
+            if out_m != reg_live_out[bi_rev] or in_m != reg_live_in[bi_rev] {
+                reg_live_out[bi_rev] = out_m
+                reg_live_in[bi_rev] = in_m
+                live_changed = true
+            }
+        }
+    }
+
     var temp_gpr = Map<i32, i32>()
     var temp_xmm = Map<i32, i32>()
     var tmp_gpr_pool: List<i32> = [R11]
+    var tmp_cond_bit: List<i64> = [0]
     var unused_cs_set = Set<i32>()
     var ug = next_g
     while ug < gpr_pool.len() {
         tmp_gpr_pool.push(gpr_pool[ug])
+        tmp_cond_bit.push(0)
         unused_cs_set.insert(gpr_pool[ug])
         ug += 1
     }
     let safe_3arg_slots = tmp_gpr_pool.len()
-    if not r8_used_global { tmp_gpr_pool.push(R8) }
-    if not r9_used_global { tmp_gpr_pool.push(R9) }
+    if not r8_used_global { tmp_gpr_pool.push(R8); tmp_cond_bit.push(0) }
+    if not r9_used_global { tmp_gpr_pool.push(R9); tmp_cond_bit.push(0) }
     let non_rdx_slots = tmp_gpr_pool.len()
     let rdx_slot = tmp_gpr_pool.len()
     tmp_gpr_pool.push(RDX)
+    tmp_cond_bit.push(0)
+    let base_n_tmp_g = tmp_gpr_pool.len()
+    // Overflow spill-avoidance slots: dead global GPRs (only used when primary pool is full & not is_edge!)
+    for sgi in 0usize..saved_gprs.len() {
+        let sr = saved_gprs[sgi]
+        let sb = glob_reg_bit.get(sr) ?? 0
+        if sb != 0 {
+            tmp_gpr_pool.push(sr)
+            tmp_cond_bit.push(sb)
+        }
+    }
+    let overflow_3arg_end = tmp_gpr_pool.len()
+    if r8_used_global { tmp_gpr_pool.push(R8); tmp_cond_bit.push(1i64 << 7) }
+    if r9_used_global { tmp_gpr_pool.push(R9); tmp_cond_bit.push(1i64 << 8) }
     let n_tmp_g = tmp_gpr_pool.len()
 
     // Compute unique predecessor for each block (enables zero-spill superblock-edge GPRs across CondBr!)
@@ -5056,11 +5240,90 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // Track registers live-out of block `bi` into its unique-pred children: blk_liveout_id[bi * n_tmp_g + slot]
     var blk_out_owner: List<i32> = [-1; n_blks * n_tmp_g]
 
+    var const_busy_mask: i64 = 0
+    for ci in 0usize..const_gpr_regs.len() {
+        const_busy_mask = const_busy_mask | (glob_reg_bit.get(const_gpr_regs[ci]) ?? 0)
+    }
+
+    // 7b-0. In-Place Multi-Op `alloca_gpr` Chain Coalescing!
+    // For any `Store(slot, op_k(... op_1(Load(slot), r1) ..., rk))` where `slot` lives in `alloca_gpr` (`slot_r`)
+    // and `slot` is never read/written by anything else between `Load(slot)` and `Store(slot, ...)`,
+    // coalesce every step in the chain directly into `slot_r` (eliminates 2 movs/lane in XXH64, hashes, PRNGs)!
+    for bi in 0usize..n_blks {
+        let blen = f.blocks[bi].insts.len()
+        if blen < 4 { continue }
+        let bi32 = i32.wrap(bi)
+        for st_p in 0usize..blen {
+            let st_id = f.blocks[bi].insts[st_p]
+            let st_u = usize.wrap(st_id)
+            if f.insts[st_u].dead or skip_inst.contains(st_id) { continue }
+            if not match f.insts[st_u].op { Store => f.insts[st_u].imm == 0, _ => false } { continue }
+            if store_fused_op.contains(st_id) or store_fused_and32.contains(st_id) or store_fused_mul_xor.contains(st_id) { continue }
+            let slot = f.insts[st_u].a
+            if not alloca_gpr.contains(slot) { continue }
+            let slot_r = alloca_gpr.get(slot) ?? -1
+            if slot_r < 0 { continue }
+            var chain_ids: List<i32> = []
+            var cur = resolve_id(f, f.insts[st_u].b)
+            var ld_id: i32 = -1
+            while cur >= 0 and chain_ids.len() < 6 {
+                let cu = usize.wrap(cur)
+                if f.insts[cu].dead or skip_inst.contains(cur) or ssa_gpr.contains(cur) or temp_gpr.contains(cur) { break }
+                if use_count[cu] != 1 or def_blk[cu] != bi32 { break }
+                if add_fused_load.contains(cur) or sub_fused_load.contains(cur) or and32_fused_load.contains(cur) { break }
+                if not match f.insts[cu].op { Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr => true, _ => false } { break }
+                chain_ids.push(cur)
+                let nxt = resolve_id(f, f.insts[cu].a)
+                if nxt >= 0 and (no_spill_load.get(nxt) ?? -1) == slot {
+                    ld_id = nxt
+                    break
+                }
+                cur = nxt
+            }
+            if ld_id < 0 or chain_ids.len() < 2 { continue }
+            // Find position of earliest chain op and verify no other use/store of `slot` or call in [first_p .. st_p)
+            let first_op = chain_ids[chain_ids.len() - 1]
+            var first_p: usize = blen
+            for pk in 0usize..st_p {
+                if f.blocks[bi].insts[pk] == first_op { first_p = pk; break }
+            }
+            if first_p >= st_p { continue }
+            var safe_ch = true
+            for pk in first_p..st_p {
+                let pid = f.blocks[bi].insts[pk]
+                let pu = usize.wrap(pid)
+                if f.insts[pu].dead { continue }
+                if is_call_clobber(f.insts[pu].op) { safe_ch = false; break }
+                if match f.insts[pu].op { Store => f.insts[pu].a == slot, Load => f.insts[pu].a == slot and pid != ld_id, _ => false } {
+                    safe_ch = false; break
+                }
+                let pa = resolve_id(f, f.insts[pu].a)
+                let pb = resolve_id(f, f.insts[pu].b)
+                let pc = resolve_id(f, f.insts[pu].c)
+                if pa >= 0 and (no_spill_load.get(pa) ?? -1) == slot and pid != first_op { safe_ch = false; break }
+                if pb >= 0 and (no_spill_load.get(pb) ?? -1) == slot { safe_ch = false; break }
+                if pc >= 0 and (no_spill_load.get(pc) ?? -1) == slot { safe_ch = false; break }
+            }
+            if safe_ch {
+                for ci in 0usize..chain_ids.len() {
+                    temp_gpr.insert(chain_ids[ci], slot_r)
+                }
+            }
+        }
+    }
+
     for bi in 0usize..n_blks {
         let blen = f.blocks[bi].insts.len()
         var g_owner: List<i32> = [-1; n_tmp_g]
         var g_end: List<i32> = [-1; n_tmp_g]
         var x_owner: List<i32> = [-1; free_xmms.len()]
+        // Block any conditionally-free global GPR that is live/used/defined anywhere in block `bi`!
+        let busy_mask_bi = reg_use[bi] | reg_def[bi] | reg_live_in[bi] | reg_live_out[bi] | const_busy_mask
+        for gi in 0usize..n_tmp_g {
+            if tmp_cond_bit[gi] != 0 and (busy_mask_bi & tmp_cond_bit[gi]) != 0 {
+                g_owner[gi] = -2
+            }
+        }
         // Inherit live-in superblock-edge registers from unique predecessor!
         if is_leaf and uniq_pred[bi] >= 0 {
             let pb = usize.wrap(uniq_pred[bi])
@@ -5083,17 +5346,17 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
 
             // Calls clobber pre-call volatile GPRs -> clear GPR temp owners, then allow Call's OWN result to get a temp_gpr!
             if is_call_clobber(iop) {
-                for k in 0usize..n_tmp_g { g_owner[k] = -1; g_end[k] = -1 }
+                for k in 0usize..n_tmp_g { if g_owner[k] >= 0 { g_owner[k] = -1; g_end[k] = -1 } }
                 if not match iop { Call => not tco_calls.contains(id), _ => false } {
                     continue
                 }
             }
             if match iop { SDiv | SRem => true, _ => false } {
-                g_owner[rdx_slot] = -1; g_end[rdx_slot] = -1
+                if g_owner[rdx_slot] >= 0 { g_owner[rdx_slot] = -1; g_end[rdx_slot] = -1 }
             }
 
             // Can this instruction's result live in a volatile intra-block or superblock-edge register?
-            if needs_def_storage(iop) and not no_spill_load.contains(id) and not ssa_gpr.contains(id) and not match iop { Alloca | Param => true, _ => false } {
+            if needs_def_storage(iop) and not no_spill_load.contains(id) and not ssa_gpr.contains(id) and not temp_gpr.contains(id) and not match iop { Alloca | Param => true, _ => false } {
                 let is_intra = use_count[u] > 0 and use_blk[u] == i32.wrap(bi) and last_use_pos[u] > i32.wrap(ii)
                 let is_edge = is_leaf and edge_only_ok[u] and use_count[u] > 0
                 if is_intra or is_edge {
@@ -5134,49 +5397,78 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                             _ => false,
                         }
                         if is_f64_res and is_intra and free_xmms.len() > 0 {
-                            let rb = resolve_id(f, f.insts[u].b)
-                            let forbidden_x = if rb >= 0 and rb != resolve_id(f, f.insts[u].a) { temp_xmm.get(rb) ?? -1 } else { -1 }
-                            var chosen_x: i32 = -1
-                            let ra = resolve_id(f, f.insts[u].a)
-                            if ra >= 0 and last_use_pos[usize.wrap(ra)] == i32.wrap(ii) {
-                                if let xa = temp_xmm.get(ra) {
-                                    if xa != forbidden_x {
-                                        for xi in 0usize..free_xmms.len() {
-                                            if free_xmms[xi] == xa { x_owner[xi] = id; chosen_x = xa; break }
+                            var free_x_cnt: usize = 0
+                            for xi in 0usize..free_xmms.len() {
+                                if x_owner[xi] < 0 { free_x_cnt += 1 }
+                            }
+                            let dist_x = last_use_pos[u] - i32.wrap(ii)
+                            let skip_far_x = (use_count[u] == 1 and dist_x > 20 and free_x_cnt <= 3) or
+                                             (use_count[u] <= 2 and dist_x > 40 and free_x_cnt <= 2)
+                            if not skip_far_x {
+                                let rb = resolve_id(f, f.insts[u].b)
+                                let forbidden_x = if rb >= 0 and rb != resolve_id(f, f.insts[u].a) { temp_xmm.get(rb) ?? -1 } else { -1 }
+                                var chosen_x: i32 = -1
+                                let ra = resolve_id(f, f.insts[u].a)
+                                if ra >= 0 and last_use_pos[usize.wrap(ra)] == i32.wrap(ii) {
+                                    if let xa = temp_xmm.get(ra) {
+                                        if xa != forbidden_x {
+                                            for xi in 0usize..free_xmms.len() {
+                                                if free_xmms[xi] == xa { x_owner[xi] = id; chosen_x = xa; break }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if chosen_x < 0 {
-                                for xi in 0usize..free_xmms.len() {
-                                    if x_owner[xi] < 0 and free_xmms[xi] != forbidden_x {
-                                        x_owner[xi] = id
-                                        chosen_x = free_xmms[xi]
-                                        break
+                                if chosen_x < 0 {
+                                    for xi in 0usize..free_xmms.len() {
+                                        if x_owner[xi] < 0 and free_xmms[xi] != forbidden_x {
+                                            x_owner[xi] = id
+                                            chosen_x = free_xmms[xi]
+                                            break
+                                        }
                                     }
                                 }
-                            }
-                            if chosen_x >= 0 {
-                                temp_xmm.insert(id, chosen_x)
+                                if chosen_x >= 0 {
+                                    temp_xmm.insert(id, chosen_x)
+                                }
                             }
                         } else if not is_f64_res {
                             let rb = resolve_id(f, f.insts[u].b)
                             let forbidden_g = if rb >= 0 and rb != resolve_id(f, f.insts[u].a) { temp_gpr.get(rb) ?? -1 } else { -1 }
-                            let max_slot: usize = if used_in_3arg_call { safe_3arg_slots } else if forbid_rdx { non_rdx_slots } else { n_tmp_g }
+                            let max_slot: usize = if used_in_3arg_call { safe_3arg_slots } else if forbid_rdx { non_rdx_slots } else { base_n_tmp_g }
+                            let ov_end: usize = if used_in_3arg_call { overflow_3arg_end } else { n_tmp_g }
                             var chosen_g: i32 = -1
                             let ra = resolve_id(f, f.insts[u].a)
                             if ra >= 0 and use_blk[usize.wrap(ra)] == i32.wrap(bi) and last_use_pos[usize.wrap(ra)] == i32.wrap(ii) {
                                 if let ga = temp_gpr.get(ra) {
                                     if ga != forbidden_g {
                                         for gi in 0usize..max_slot {
-                                            if tmp_gpr_pool[gi] == ga { g_owner[gi] = id; g_end[gi] = end_p; chosen_g = ga; break }
+                                            if tmp_gpr_pool[gi] == ga {
+                                                g_owner[gi] = id; g_end[gi] = end_p; chosen_g = ga; break
+                                            }
+                                        }
+                                        if chosen_g < 0 and not is_edge {
+                                            for gi in base_n_tmp_g..ov_end {
+                                                if tmp_gpr_pool[gi] == ga and g_owner[gi] != -2 {
+                                                    g_owner[gi] = id; g_end[gi] = end_p; chosen_g = ga; break
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                             if chosen_g < 0 {
                                 for gi in 0usize..max_slot {
-                                    if g_owner[gi] < 0 and tmp_gpr_pool[gi] != forbidden_g {
+                                    if g_owner[gi] == -1 and tmp_gpr_pool[gi] != forbidden_g {
+                                        g_owner[gi] = id
+                                        g_end[gi] = end_p
+                                        chosen_g = tmp_gpr_pool[gi]
+                                        break
+                                    }
+                                }
+                            }
+                            if chosen_g < 0 and not is_edge {
+                                for gi in base_n_tmp_g..ov_end {
+                                    if g_owner[gi] == -1 and tmp_gpr_pool[gi] != forbidden_g {
                                         g_owner[gi] = id
                                         g_end[gi] = end_p
                                         chosen_g = tmp_gpr_pool[gi]
@@ -5337,6 +5629,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         store_fused_and32: store_fused_and32,
         store_fused_mul_xor: store_fused_mul_xor,
         fop_fused_load: fop_fused_load,
+        const_gpr: const_gpr,
+        const_gpr_vals: const_gpr_vals,
+        const_gpr_regs: const_gpr_regs,
         tco_calls: tco_calls,
         frame_sz: frame_sz,
         omit_frame: omit_frame,
@@ -5881,6 +6176,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
             }
         }
     }
+    // Load hoisted hot loop 64-bit constants once into their dedicated GPRs!
+    for ci in 0usize..fa.const_gpr_vals.len() {
+        mov_ri64(mut a, fa.const_gpr_regs[ci], fa.const_gpr_vals[ci])
+    }
 
     // Compute DFS trace order of basic blocks so `for.body -> if.then -> if.end -> for.step`
     // falls straight through without zigzag jumps!
@@ -5911,9 +6210,29 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 } else if match f.insts[lu].op { CondBr => true, _ => false } {
                     let tb = usize.wrap(f.insts[lu].imm)
                     let eb = usize.wrap(f.insts[lu].imm2)
-                    // Push eb FIRST, then tb LAST -> LIFO pops tb immediately for fallthrough!
-                    if eb < n_blks_f and not visited[eb] { work.push(eb) }
-                    if tb < n_blks_f and not visited[tb] { work.push(tb) }
+                    // Cold-diamond heuristic: if `tb` is a single-exit `if.then -> eb` gated by `CmpEq` (e.g. `(i & 255) == 255`),
+                    // prefer falling through to `eb` (`if.end`) so the hot path executes zero taken branches!
+                    var prefer_eb_fall = false
+                    if tb < n_blks_f and eb < n_blks_f and f.blocks[tb].name == "if.then" and f.blocks[eb].name == "if.end" {
+                        let tblen = f.blocks[tb].insts.len()
+                        if tblen > 0 {
+                            let tlu = usize.wrap(f.blocks[tb].insts[tblen - 1])
+                            if not f.insts[tlu].dead and match f.insts[tlu].op { Br => usize.wrap(f.insts[tlu].imm) == eb, _ => false } {
+                                let ca = resolve_id(f, f.insts[lu].a)
+                                if ca >= 0 and match f.insts[usize.wrap(ca)].op { CmpEq => true, _ => false } {
+                                    prefer_eb_fall = true
+                                }
+                            }
+                        }
+                    }
+                    if prefer_eb_fall {
+                        if tb < n_blks_f and not visited[tb] { work.push(tb) }
+                        if eb < n_blks_f and not visited[eb] { work.push(eb) }
+                    } else {
+                        // Push eb FIRST, then tb LAST -> LIFO pops tb immediately for fallthrough!
+                        if eb < n_blks_f and not visited[eb] { work.push(eb) }
+                        if tb < n_blks_f and not visited[tb] { work.push(tb) }
+                    }
                 }
             }
         }
