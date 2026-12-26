@@ -523,6 +523,14 @@ struct Folder {
     temp: bool    // whether it holds a `tmp` folder for its program's temporary files
 }
 
+// A multi-file test finds its other files beside the first one through std.env.script().
+fn add_files(folder: mut Folder, t: Test) -> String {
+    for f in t.files {
+        folder.files.push(("{folder.dir}/{f.0}", f.1.copy()))
+    }
+    return "{folder.dir}/{t.files[0].0}"
+}
+
 // A test file or a docs page, and its text.
 struct Found {
     path: String
@@ -568,6 +576,7 @@ struct Job {
     stdin_text: String   // stdin for --repeat > 1 runs
     main_cmd: usize
     run_cmds: List<usize> // extra runs when --repeat > 1
+    repeat_sources: List<String> = [] // the extra runs' private copies of a multi-file test
     json_cmd: usize
     batch_check_id: usize? // set when checked via in-process `calx check --batch`
     fused_batch: usize?    // set when run inside a fused multi-module test binary
@@ -734,10 +743,7 @@ fn main() {
             var folder = Folder { dir: dir.copy(), files: [], temp: t.errors.is_empty() and not fuseable }
             var source = String()
             if not t.files.is_empty() {
-                for f in t.files {
-                    folder.files.push(("{dir}/{f.0}", f.1.copy()))
-                }
-                source = "{dir}/{t.files[0].0}"
+                source = add_files(mut folder, t)
             } else if let fp = t.file_path {
                 source = fp.copy()
             } else {
@@ -816,6 +822,15 @@ fn main() {
                 }
                 if repeat > 1 and t.simulator == none {
                     // Build once in round one, then run the built program `repeat` times in round two.
+                    // Tests can write beside their source. Reusing those files would race a
+                    // concurrent run and leave changes for a later one even with a single worker.
+                    if not t.files.is_empty() {
+                        for r in 1..repeat {
+                            var extra = Folder { dir: "{tmp}/repeat-{jobs.len()}-{r}", files: [], temp: false }
+                            job.repeat_sources.push(add_files(mut extra, t))
+                            folders.push(extra)
+                        }
+                    }
                     let prog = "{dir}/prog{if windows { ".exe" } else { "" }}"
                     var bwords: List<String> = ["build"]
                     if job.release {
@@ -1073,7 +1088,10 @@ fn main() {
                 let ms = limit(tests[job.test]) * 1000
                 for r in 0..repeat {
                     let rtmp = if r == 0 { "{job.dir}/tmp" } else { "{job.dir}/tmp-{r}" }
-                    let run = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy()).input_text(job.stdin_text.copy()).timeout(ms)
+                    // The executable is launched directly, so supply the path calx run normally sets.
+                    let script = if r == 0 or job.repeat_sources.is_empty() { job.source.copy() } else { job.repeat_sources[r - 1].copy() }
+                    let cmd = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy())
+                    let run = cmd.env("CALX_SCRIPT", if windows { script.replace("/", "\\") } else { script }).input_text(job.stdin_text.copy()).timeout(ms)
                     let ix = cmds.len()
                     if windows {
                         let temp = rtmp.replace("/", "\\")
