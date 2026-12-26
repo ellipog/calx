@@ -1197,93 +1197,14 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     jmp_rt(mut a, RT_WRITE_LIT)
     resolve_local_labels(mut a)
 
-    // 8: RT_PRINT_F64(rcx = f64_bits)
-    // Formats finite f64 with up to 6 fractional digits (trims trailing zeros, keeps at least `.0`)
+    // 8: RT_PRINT_F64(rcx = f64_bits) — delegates to RT_F64_TO_STR (handles NaN, Infinity, -Infinity!) + RT_PRINT_STR
     rt_offs[usize.wrap(RT_PRINT_F64)] = here(a)
-    push_r(mut a, RBX)
-    push_r(mut a, R12)
-    push_r(mut a, R13)
-    // Check sign bit (bit 63)
-    mov_rr(mut a, R12, RCX)
-    let l_fpos = new_label(mut a)
-    test_rr(mut a, R12, R12)
-    jcc_label(mut a, 0x8D, l_fpos) // jge (sign bit 0)
-    // Clear sign bit & print '-'
-    mov_ri64(mut a, RAX, 0x7FFFFFFFFFFFFFFF)
-    and_rr(mut a, R12, RAX)
-    let s_minus = a.str_minus
-    mov_ri64(mut a, RCX, 0)
-    lea_str(mut a, RDX, s_minus)
-    call_rt(mut a, RT_WRITE_LIT)
-    bind_label(mut a, l_fpos)
-    // int_part = (i64)x
-    movq_x_r(mut a, 0, R12)
-    cvttsd2si_rax_0(mut a)
-    mov_rr(mut a, RBX, RAX) // RBX = int_part
-    // frac = (x - (f64)int_part) * 1000000.0 + 0.5
-    cvtsi2sd_0_rax(mut a)
-    movq_r_x(mut a, RAX, 0)       // RAX = bits((f64)int_part)
-    movq_x_r(mut a, 0, R12)       // xmm0 = |x|
-    movq_x_r(mut a, 1, RAX)       // xmm1 = (f64)int_part
-    sse2_sd_01(mut a, 0x5C)       // subsd xmm0, xmm1
-    mov_ri64(mut a, RAX, 0x412E848000000000) // 1000000.0 in IEEE-754
-    movq_x_r(mut a, 1, RAX)
-    sse2_sd_01(mut a, 0x59)       // mulsd xmm0, 1e6
-    mov_ri64(mut a, RAX, 0x3FE0000000000000) // 0.5
-    movq_x_r(mut a, 1, RAX)
-    sse2_sd_01(mut a, 0x58)       // addsd xmm0, 0.5
-    cvttsd2si_rax_0(mut a)
-    mov_rr(mut a, R13, RAX)       // R13 = frac_scaled (0..1000000)
-    let l_nocarry = new_label(mut a)
-    cmp_ri32(mut a, R13, 1000000)
-    jcc_label(mut a, 0x8C, l_nocarry) // jl
-    sub_ri32(mut a, R13, 1000000)
-    add_ri32(mut a, RBX, 1)
-    bind_label(mut a, l_nocarry)
-    // Print int_part + "."
-    mov_rr(mut a, RCX, RBX)
-    call_rt(mut a, RT_PRINT_I64)
-    let s_dot = a.str_dot
-    mov_ri64(mut a, RCX, 0)
-    lea_str(mut a, RDX, s_dot)
-    call_rt(mut a, RT_WRITE_LIT)
-    // Format 6 digits of R13 into DATA_FMT_BUF+80..85, then strip trailing zeros (keep >= 1)
-    lea_data(mut a, R12, DATA_FMT_BUF + 80)
-    mov_rr(mut a, RAX, R13)
-    mov_ri64(mut a, R9, 10)
-    mov_ri64(mut a, RBX, 5)
-    let l_floop = new_label(mut a)
-    bind_label(mut a, l_floop)
-    mov_ri64(mut a, RDX, 0)
-    div_r(mut a, R9)
-    add_ri32(mut a, RDX, 48)
-    store_u8_idx(mut a, R12, RBX, RDX)
-    sub_ri32(mut a, RBX, 1)
-    cmp_ri32(mut a, RBX, 0)
-    jcc_label(mut a, 0x8D, l_floop) // jge
-    // Trim trailing '0' while len > 1
-    mov_ri64(mut a, R8, 6)
-    let l_trim = new_label(mut a)
-    let l_tdone = new_label(mut a)
-    bind_label(mut a, l_trim)
-    cmp_ri32(mut a, R8, 1)
-    jcc_label(mut a, 0x8E, l_tdone) // jle
-    mov_rr(mut a, R10, R8)
-    sub_ri32(mut a, R10, 1)
-    load_u8_idx(mut a, RAX, R12, R10)
-    cmp_ri32(mut a, RAX, 48) // '0'
-    jcc_label(mut a, 0x85, l_tdone) // jne
-    sub_ri32(mut a, R8, 1)
-    jmp_label(mut a, l_trim)
-    bind_label(mut a, l_tdone)
-    mov_ri64(mut a, RCX, 0)
-    mov_rr(mut a, RDX, R12)
-    call_rt(mut a, RT_WRITE_RAW)
-    pop_r(mut a, R13)
-    pop_r(mut a, R12)
-    pop_r(mut a, RBX)
+    sub_ri32(mut a, RSP, 40)
+    call_rt(mut a, RT_F64_TO_STR)
+    mov_rr(mut a, RCX, RAX)
+    call_rt(mut a, RT_PRINT_STR)
+    add_ri32(mut a, RSP, 40)
     ret_op(mut a)
-    resolve_local_labels(mut a)
 
     // 9: RT_ALLOC(rcx = bytes) -> rax = ptr (zero-initialized, 4 MiB lock-free bump arena fast path!)
     rt_offs[usize.wrap(RT_ALLOC)] = here(a)
@@ -6706,28 +6627,32 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 },
                 UDiv => {
                     load_val(mut a, f, fa, RAX, ins.a)
-                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    var divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    if divr == RDX { mov_rr(mut a, RCX, RDX); divr = RCX }
                     xor_rr(mut a, RDX, RDX)
                     div_r(mut a, divr)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 URem => {
                     load_val(mut a, f, fa, RAX, ins.a)
-                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    var divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    if divr == RDX { mov_rr(mut a, RCX, RDX); divr = RCX }
                     xor_rr(mut a, RDX, RDX)
                     div_r(mut a, divr)
                     store_val(mut a, fa, ins.id, RDX)
                 },
                 SDiv => {
                     load_val(mut a, f, fa, RAX, ins.a)
-                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    var divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    if divr == RDX { mov_rr(mut a, RCX, RDX); divr = RCX }
                     cqo_op(mut a)
                     idiv_r(mut a, divr)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 SRem => {
                     load_val(mut a, f, fa, RAX, ins.a)
-                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    var divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    if divr == RDX { mov_rr(mut a, RCX, RDX); divr = RCX }
                     cqo_op(mut a)
                     idiv_r(mut a, divr)
                     store_val(mut a, fa, ins.id, RDX)
