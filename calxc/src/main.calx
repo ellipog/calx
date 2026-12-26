@@ -8,7 +8,7 @@ import std.process.{Command, exit}
 import std.time.{Instant}
 import ast.{Diag}
 import ir.{dump_ir}
-import lower.{lower_program}
+import lower.{lower_program_ex}
 import opt.{optimize_module}
 import x64.{TargetOs, compile_x64}
 import pe.{emit_pe64}
@@ -20,6 +20,7 @@ fn print_usage() {
     println("Usage:")
     println("  calxc build <file.calx> [-o out.exe] [--target windows-x64|linux-x64] [-O0|-O2] [--emit-ir] [--timings]")
     println("  calxc run <file.calx> [-O0|-O2] [--timings]")
+    println("  calxc test <file.calx> [-O0|-O2] [--timings]")
     println("  calxc check <file.calx> [--legacy]")
     println("  calxc verify <file.calx> [more.calx...]   (differential check vs legacy compiler)")
 }
@@ -51,6 +52,10 @@ struct CompileStats {
 }
 
 fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool) -> CompileStats {
+    return compile_file_ex(input, output, target, opt_level, show_ir, do_write, false)
+}
+
+fn compile_file_ex(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool, test_mode: bool) -> CompileStats {
     let t0 = unsafe { Instant.now() }
     let src = match read_text(input.copy()) {
         ok(some(t)) => t,
@@ -64,7 +69,7 @@ fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32,
         },
     }
 
-    let (mod_in, diags) = lower_program(input.copy(), src)
+    let (mod_in, diags) = lower_program_ex(input.copy(), src, test_mode)
     var mod = mod_in
     let t1 = unsafe { Instant.now() }
     if diags.len() > 0 {
@@ -290,7 +295,8 @@ fn main() {
         return
     }
 
-    if cmd == "run" {
+    if cmd == "run" or cmd == "test" {
+        let is_test = cmd == "test"
         let tmp = match temp_dir() {
             ok(d) => d,
             err(e) => { eprintln("calxc: temp_dir: {e}"); exit(1) },
@@ -300,7 +306,7 @@ fn main() {
             h = ((h * 33) + u64(input.byte_at(hi))) & 0xFFFFFFFF
         }
         let exe_path = path.join(tmp, if os() == "windows" { "calxc_run_{h}.exe" } else { "calxc_run_{h}" })
-        let st = compile_file(input, exe_path.copy(), target, opt_level, show_ir, true)
+        let st = compile_file_ex(input, exe_path.copy(), target, opt_level, show_ir, true, is_test)
         if not st.ok { exit(1) }
         if timings {
             eprintln("build: {st.total_ms:.2} ms (fe={st.front_ms:.2}ms opt={st.opt_ms:.2}ms x64={st.codegen_ms:.2}ms pe={st.emit_ms:.2}ms, {st.out_bytes} bytes)")

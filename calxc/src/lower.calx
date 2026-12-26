@@ -79,6 +79,8 @@ struct Lowerer {
     tparam_subst: Map<String, String>
     cur_ret_tn: String
     rt_float_loaded: bool
+    immutable_slots: Set<i32>
+    active_iter_vars: List<String>
 }
 
 fn split_result_type(tn: String) -> (bool, String, String) {
@@ -869,6 +871,8 @@ fn ensure_rt_float_loaded(lo: mut Lowerer) {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -896,6 +900,7 @@ fn ensure_rt_float_loaded(lo: mut Lowerer) {
         lo.cur_ret_tn = fd.ret_type.copy()
         lo.tparam_subst = Map<String, String>()
         lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
         lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
         lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
         lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -926,6 +931,7 @@ fn ensure_rt_float_loaded(lo: mut Lowerer) {
 
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -1026,6 +1032,8 @@ fn get_or_emit_derived_disp(lo: mut Lowerer, full_tn: String) -> i32 {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -1051,6 +1059,7 @@ fn get_or_emit_derived_disp(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
     lo.cur_ret_tn = String("String")
     lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
     lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
     lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
     lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -1170,6 +1179,7 @@ fn get_or_emit_derived_disp(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -1198,6 +1208,8 @@ fn get_or_emit_derived_eq(lo: mut Lowerer, full_tn: String) -> i32 {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -1224,6 +1236,7 @@ fn get_or_emit_derived_eq(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
     lo.cur_ret_tn = String("bool")
     lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
     lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
     lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
     lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -1311,6 +1324,7 @@ fn get_or_emit_derived_eq(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -1334,6 +1348,8 @@ fn get_or_emit_derived_copy(lo: mut Lowerer, full_tn: String) -> i32 {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -1354,6 +1370,7 @@ fn get_or_emit_derived_copy(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.cur_fn = lo.mod.fns[usize.wrap(fidx)].copy()
     lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
     lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
     lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
     lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
     lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -1424,6 +1441,7 @@ fn get_or_emit_derived_copy(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -1662,6 +1680,8 @@ fn get_or_emit_derived_hash(lo: mut Lowerer, full_tn: String) -> i32 {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -1688,6 +1708,7 @@ fn get_or_emit_derived_hash(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
     lo.cur_ret_tn = String("i64")
     lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
     lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
     lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
     lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -1773,6 +1794,7 @@ fn get_or_emit_derived_hash(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -2795,6 +2817,8 @@ fn lower_closure_expr(lo: mut Lowerer, eid: i32, hint_param_tys: List<String>) -
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -2892,6 +2916,8 @@ fn lower_closure_expr(lo: mut Lowerer, eid: i32, hint_param_tys: List<String>) -
     lo.cur_fn = saved_fn
     lo.cur_blk = saved_blk
     lo.locals = saved_locals
+    lo.immutable_slots = saved_imm
+    lo.active_iter_vars = saved_iter
     lo.scope_depth = saved_depth
     lo.loops = saved_loops
     lo.val_struct = saved_vs
@@ -2946,6 +2972,8 @@ fn get_or_instantiate_generic_fn(lo: mut Lowerer, base_fidx: i32, subst: Map<Str
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -3041,6 +3069,8 @@ fn get_or_instantiate_generic_fn(lo: mut Lowerer, base_fidx: i32, subst: Map<Str
     lo.cur_fn = saved_fn
     lo.cur_blk = saved_blk
     lo.locals = saved_locals
+    lo.immutable_slots = saved_imm
+    lo.active_iter_vars = saved_iter
     lo.scope_depth = saved_depth
     lo.loops = saved_loops
     lo.val_struct = saved_vs
@@ -3249,6 +3279,8 @@ fn get_or_emit_derived_cmp(lo: mut Lowerer, full_tn: String) -> i32 {
     let saved_fn = lo.cur_fn.copy()
     let saved_blk = lo.cur_blk
     let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
     let saved_depth = lo.scope_depth
     let saved_loops = lo.loops.copy()
     let saved_vs = lo.val_struct.copy()
@@ -3274,6 +3306,7 @@ fn get_or_emit_derived_cmp(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
     lo.cur_ret_tn = String("Ordering")
     lo.locals = []; lo.scope_depth = 0; lo.loops = []
+    lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
     lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
     lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
     lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
@@ -3386,6 +3419,7 @@ fn get_or_emit_derived_cmp(lo: mut Lowerer, full_tn: String) -> i32 {
     lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
     lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
     lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
     lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
     lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
     lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
@@ -7339,6 +7373,18 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, rt, slot, -1, -1, 0, 0, 0.0, [])
             }
 
+            // Check mutating a collection while a `for` loop iterates over it
+            if e.text == "push" or e.text == "push_last" or e.text == "pop" or e.text == "pop_last" or e.text == "pop_first" or e.text == "clear" or e.text == "insert" or e.text == "remove" or e.text == "sort" or e.text == "reverse" or e.text == "extend" or e.text == "truncate" or e.text == "swap" {
+                let re_m = lo.pool.exprs[usize.wrap(e.lhs)].copy()
+                if match re_m.kind { Ident => true, _ => false } {
+                    for ai in 0usize..lo.active_iter_vars.len() {
+                        if lo.active_iter_vars[ai] == re_m.text {
+                            err_at(mut lo, e.line, e.col, "`{re_m.text}` can't be changed while a `for` loop goes over it")
+                            break
+                        }
+                    }
+                }
+            }
             // List methods
             if e.text == "len" {
                 return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
@@ -9414,8 +9460,24 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
     let s = lo.pool.stmts[usize.wrap(sid)].copy()
     match s.kind {
         Let | Var => {
+            if s.name == "ok" or s.name == "err" or s.name == "some" or s.name == "none" {
+                err_at(mut lo, s.line, s.col, "`{s.name}` is a built-in name")
+            }
             let v = lower_expr(mut lo, s.value)
+            if not s.type_name.is_empty() {
+                let dtn = resolve_alias(lo, s.type_name.copy())
+                let dst_t = parse_ir_type(dtn.copy(), lo.struct_map)
+                let src_t = val_type(lo, v)
+                let bad_str = (is_str_ty(dst_t) and not is_str_ty(src_t) and match src_t { I64 | F64 | Bool => true, _ => false }) or (is_str_ty(src_t) and match dst_t { I64 | F64 | Bool => true, _ => false })
+                let bad_bool = (is_bool_ty(dst_t) and match src_t { I64 | F64 | Str => true, _ => false }) or (is_bool_ty(src_t) and match dst_t { I64 | F64 | Str => true, _ => false })
+                if bad_str or bad_bool {
+                    err_at(mut lo, s.line, s.col, "expected `{s.type_name}`, found incompatible value")
+                }
+            }
             bind_local_from_type_name(mut lo, s.name.copy(), v, s.type_name.copy())
+            if match s.kind { Let => true, _ => false } and s.name != "_" and lo.locals.len() > 0 {
+                lo.immutable_slots.insert(lo.locals[lo.locals.len() - 1].slot)
+            }
         },
         LetElse => {
             let opt_v = lower_expr(mut lo, s.value)
@@ -9506,6 +9568,15 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                         return
                     }
                     let lv = lo.locals[usize.wrap(li)].copy()
+                    if lo.immutable_slots.contains(lv.slot) {
+                        err_at(mut lo, s.line, s.col, "`{tgt.text}` can't be changed; declare it with `var` to change it")
+                    }
+                    for ai in 0usize..lo.active_iter_vars.len() {
+                        if lo.active_iter_vars[ai] == tgt.text {
+                            err_at(mut lo, s.line, s.col, "`{tgt.text}` can't be changed while a `for` loop goes over it")
+                            break
+                        }
+                    }
                     let rv = lower_expr(mut lo, s.value)
                     var nv = rv
                     if s.assign_op != 0 {
@@ -10016,6 +10087,10 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                 }
             }
             let len_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, list_v, -1, -1, 0, 0, 0.0, [])
+            var iter_vname = String()
+            let sv_e = lo.pool.exprs[usize.wrap(s.value)].copy()
+            if match sv_e.kind { Ident => true, _ => false } { iter_vname = sv_e.text.copy() }
+            if not iter_vname.is_empty() { lo.active_iter_vars.push(iter_vname.copy()) }
             let idx_slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
             let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
             emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, z, -1, 0, 0, [])
@@ -10045,6 +10120,7 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                 lower_stmt(mut lo, s.body[i])
             }
             _ = lo.loops.pop()
+            if not iter_vname.is_empty() and lo.active_iter_vars.len() > 0 { _ = lo.active_iter_vars.pop() }
             pop_scope(mut lo)
             if not block_terminated(lo.cur_fn, lo.cur_blk) {
                 emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(step_b), 0, [])
@@ -10124,6 +10200,10 @@ fn file_stem(p: String) -> String {
 }
 
 pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag>) {
+    return lower_program_ex(file_path, src, false)
+}
+
+pub fn lower_program_ex(file_path: String, src: own String, test_mode: bool) -> (IrModule, List<Diag>) {
     var pool = parse_source(file_path.copy(), src)
     let root_mod = file_stem(file_path.copy())
     for i in 0usize..pool.fns.len() {
@@ -10269,7 +10349,7 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
 
     // Expand compile-time `@attribute` macros (`@json`, `@toml`, `@cli`, `@choices`, `@yaml`, user `@attribute`!)
     if not (file_path.ends_with("__calxc_attr_run.calx") or file_path.ends_with("calxc/src/main.calx") or file_path.ends_with("calxc\\src\\main.calx")) {
-        let (gen_mods, gen_codes, attr_diags) = expand_attributes(pool.copy(), file_path.copy(), base_dir.copy())
+        let (gen_mods, gen_codes, attr_diags) = expand_attributes(pool, file_path.copy(), base_dir.copy())
         for di in 0usize..attr_diags.len() { pool.diags.push(attr_diags[di].copy()) }
         for gi in 0usize..gen_codes.len() {
             let sub = parse_source(file_path.copy(), gen_codes[gi].copy())
@@ -10364,6 +10444,8 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
         tparam_subst: Map<String, String>(),
         cur_ret_tn: String(),
         rt_float_loaded: false,
+        immutable_slots: Set<i32>(),
+        active_iter_vars: [],
     }
     for i in 0usize..lo.pool.interfaces.len() {
         lo.interface_map.insert(lo.pool.interfaces[i].name.copy(), i32.wrap(i))
@@ -10416,7 +10498,12 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
         if sd.is_pub or not lo.struct_map.contains(sd.name) {
             lo.struct_map.insert(sd.name.copy(), i32.wrap(i))
         }
+        var seen_f = Set<String>()
         for fi in 0usize..sd.fields.len() {
+            if seen_f.contains(sd.fields[fi].name) {
+                err_at(mut lo, sd.line, 1, "duplicate field `{sd.fields[fi].name}` in struct `{sd.name}`")
+            }
+            seen_f.insert(sd.fields[fi].name.copy())
             let fkey = "{sd.name}.{sd.fields[fi].name}"
             if not lo.struct_field_fallback.contains(fkey) {
                 lo.struct_field_fallback.insert(fkey, i32.wrap(i))
@@ -10448,6 +10535,9 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
     }
     for i in 0usize..lo.pool.consts.len() {
         let cd = lo.pool.consts[i].copy()
+        if cd.type_name.is_empty() {
+            err_at(mut lo, cd.line, 1, "give the constant a type: `const {cd.name}: ...`")
+        }
         let ce = lo.pool.exprs[usize.wrap(cd.value)].copy()
         if match ce.kind { FloatLit => true, _ => false } {
             lo.const_f64s.insert(cd.name.copy(), ce.float_val)
@@ -10545,6 +10635,25 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
         lo.val_is_char = Set<i32>()
         lo.val_tuple_tn = Map<i32, String>()
         lo.val_type_name = Map<i32, String>()
+        lo.immutable_slots = Set<i32>()
+        lo.active_iter_vars = []
+        if fd.owner_type.is_empty() and fd.name == "main" and fd.mod_name == root_mod {
+            if fd.params.len() > 0 {
+                err_at(mut lo, fd.line, 1, "`main` takes no arguments")
+            }
+            let rt_chk = resolve_alias(lo, fd.ret_type.copy())
+            let (is_res_m, ok_m, _) = split_result_type(rt_chk.copy())
+            if rt_chk != "void" and not rt_chk.is_empty() and not (is_res_m and (ok_m.is_empty() or ok_m == "void")) {
+                err_at(mut lo, fd.line, 1, "`main` can't return `{fd.ret_type}`")
+            }
+        }
+        var is_test_fn = false
+        for ai in 0usize..fd.attrs.len() {
+            if fd.attrs[ai].name == "test" { is_test_fn = true }
+        }
+        if is_test_fn and fd.params.len() > 0 {
+            err_at(mut lo, fd.line, 1, "`@test` function `{fd.name}` takes no arguments")
+        }
         lo.fn_has_closure = stmts_have_closure(lo.pool, fd.body)
         lo.cur_ret_tn = resolve_alias(lo, fd.ret_type.copy())
         // Skip eagerly lowering un-instantiated generic functions (they're monomorphized on demand via get_or_instantiate_generic_fn!)
@@ -10584,6 +10693,9 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
                 })
             } else {
                 bind_local_from_type_name(mut lo, pd.name.copy(), pv, pd.type_name.copy())
+                if not pd.is_mut and not pd.is_own and lo.locals.len() > 0 {
+                    lo.immutable_slots.insert(lo.locals[lo.locals.len() - 1].slot)
+                }
             }
         }
         lower_block(mut lo, fd.body.copy())
@@ -10603,6 +10715,43 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
             }
         }
         lo.mod.fns[i] = lo.cur_fn.copy()
+    }
+
+    // In `calxc test` mode, synthesize a `main` runner calling every `@test` function in the root module!
+    if test_mode {
+        var test_fidxs: List<i32> = []
+        var test_names: List<String> = []
+        for i in 0usize..n_orig_fns {
+            let fd = lo.pool.fns[i].copy()
+            if fd.mod_name != root_mod or not fd.owner_type.is_empty() { continue }
+            var has_t = false
+            for ai in 0usize..fd.attrs.len() {
+                if fd.attrs[ai].name == "test" { has_t = true; break }
+            }
+            if has_t {
+                test_fidxs.push(i32.wrap(i))
+                test_names.push(fd.name.copy())
+            }
+        }
+        let mkey = "{root_mod}::main"
+        let mfidx = i32.wrap(lo.mod.fns.len())
+        lo.mod.fns.push(new_fn(mkey.copy(), [], IrType.Void))
+        lo.mod.main_fn = mfidx
+        lo.cur_fn = lo.mod.fns[usize.wrap(mfidx)].copy()
+        lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
+        for ti in 0usize..test_fidxs.len() {
+            let tf = test_fidxs[ti]
+            let rty_t = lo.mod.fns[usize.wrap(tf)].ret_ty
+            _ = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, rty_t, -1, -1, -1, i64(tf), 0, 0.0, [])
+            let msg = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, "  PASS {test_names[ti]}")), 0, 0.0, [])
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.PrintStr, msg, -1, -1, 0, 0, [])
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.PrintNl, -1, -1, -1, 0, 0, [])
+        }
+        let sum_msg = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, "calxc test: {test_fidxs.len()} passed")), 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.PrintStr, sum_msg, -1, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.PrintNl, -1, -1, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Ret, -1, -1, -1, 0, 0, [])
+        lo.mod.fns[usize.wrap(mfidx)] = lo.cur_fn.copy()
     }
 
     return (lo.mod, lo.diags)

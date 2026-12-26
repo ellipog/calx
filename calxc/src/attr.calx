@@ -390,12 +390,29 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     }
 
     // 3. Generate a batched native runner `.calx` file in `base_dir`
+    // Only import modules that define the actually-used `@attribute` functions (avoids re-parsing huge projects like Calcite!).
+    var needed_mods = Set<String>()
+    var needed_fns = Set<String>()
+    for ui in 0usize..uses.len() {
+        let afd = pool.fns[uses[ui].fn_idx].copy()
+        if not afd.mod_name.is_empty() { needed_mods.insert(afd.mod_name.copy()) }
+        needed_fns.insert(afd.name.copy())
+    }
     var src = String()
     src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
     var seen_imp = Set<String>()
     for ii in 0usize..pool.imports.len() {
         let imp = pool.imports[ii].copy()
+        if imp.path.len() == 0 { continue }
         if imp.path.len() >= 2 and imp.path[0] == "std" and imp.path[1] == "meta" { continue }
+        let mstem = imp.path[imp.path.len() - 1].copy()
+        var keep = needed_mods.contains(mstem)
+        if not keep {
+            for k in 0usize..imp.items.len() {
+                if needed_fns.contains(imp.items[k]) { keep = true; break }
+            }
+        }
+        if not keep { continue }
         let line = format_import(imp)
         if not line.is_empty() and not seen_imp.contains(line) {
             seen_imp.insert(line.copy())

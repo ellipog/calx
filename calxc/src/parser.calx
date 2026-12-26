@@ -941,7 +941,12 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
             return add_expr(mut p.pool, e)
         }
         for k in (last_nl + 1)..end_i {
-            indent.push(raw.byte_at(k))
+            let cb = raw.byte_at(k)
+            if cb != b' ' and cb != b'\t' {
+                add_diag(mut p.pool, t.line, t.col, "a block's closing `\"#` goes on a line of its own")
+                break
+            }
+            indent.push(cb)
         }
         end_i = last_nl
         if end_i > i and raw.byte_at(end_i - 1) == b'\r' { end_i -= 1 }
@@ -965,12 +970,17 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
                 at_line_start = true
                 continue
             }
-            if indent.len() > 0 and i + indent.len() <= end_i {
-                var matched = true
-                for k in 0usize..indent.len() {
-                    if raw.byte_at(i + k) != indent[k] { matched = false; break }
+            if indent.len() > 0 {
+                if i + indent.len() <= end_i {
+                    var matched = true
+                    for k in 0usize..indent.len() {
+                        if raw.byte_at(i + k) != indent[k] { matched = false; break }
+                    }
+                    if matched { i += indent.len() }
+                    else { add_diag(mut p.pool, t.line, t.col, "this line is indented less than the raw string's closing") }
+                } else {
+                    add_diag(mut p.pool, t.line, t.col, "this line is indented less than the raw string's closing")
                 }
-                if matched { i += indent.len() }
             }
             if i >= end_i { break }
         }
@@ -1009,6 +1019,9 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
                     if depth > 0 { i += 1 }
                 }
                 let sub_src = raw[expr_start..i].copy()
+                if trim_ws(sub_src.copy()).is_empty() {
+                    add_diag(mut p.pool, t.line, t.col, "empty `#\{\}` in a raw string")
+                }
                 if i < end_i and raw.byte_at(i) == b'}' { i += 1 }
                 let base_off = t.start + i64.wrap(expr_start)
                 let sub_toks = lex(sub_src)
