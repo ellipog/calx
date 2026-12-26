@@ -1,0 +1,350 @@
+// std.sim: the files in memory do what the system's do, a save that forgets to sync is caught by a
+// power cut at the wrong moment, and a protocol that sends again holds whatever the network does.
+import std.fs.{FsError, remove_dir_all, temp_dir}
+import std.random.{Random}
+import std.schedule.{Every, Report, checking, choose, explore}
+import std.sim.{Chances, FailingFiles, Files, MemoryFiles, Never, SimNet, SystemClock, SystemFiles, VirtualClock, Weather}
+
+// What a set of files says to one request, in words.
+fn one<F: Files>(f: mut F, root: String, what: str, name: str, other: str) -> String {
+    let path = "{root}{name}"
+    match what {
+        "read" => match f.read(path) {
+            ok(b) => return "{b}",
+            err(e) => return "{e}",
+        },
+        "list" => match f.list(path) {
+            ok(names) => return "{names}",
+            err(e) => return "{e}",
+        },
+        _ => {},
+    }
+    match did(mut f, what, path, "{root}{other}", other) {
+        ok => return String("done"),
+        err(e) => return "{e}",
+    }
+}
+
+fn did<F: Files>(f: mut F, what: str, path: String, to: String, holds: str) ! FsError {
+    match what {
+        "write" => try f.write(path, String(holds).to_bytes()),
+        "append" => try f.append(path, String(holds).to_bytes()),
+        "sync" => try f.sync(path),
+        "rename" => try f.rename(path, to),
+        "remove" => try f.remove(path),
+        _ => try f.make_dir_all(path),
+    }
+}
+
+// Requests that any set of files has to answer the same.
+const ASKS: [(str, str, str); 24] = [
+    ("read", "a", ""),
+    ("write", "a", "123"),
+    ("read", "a", ""),
+    ("append", "a", "4"),
+    ("append", "new", "5"),
+    ("write", "no/a", "1"),
+    ("make", "d/e", ""),
+    ("make", "d/e", ""),
+    ("write", "d", "1"),
+    ("read", "d", ""),
+    ("write", "d/e/f", ""),
+    ("sync", "d/e/f", ""),
+    ("sync", "d/e/g", ""),
+    ("read", "d/e/g", ""),
+    ("rename", "a", "d/b"),
+    ("rename", "a", "d/b"),
+    ("rename", "new", "d/b"),
+    ("rename", "d/b", "d/b"),
+    ("read", "d/b", ""),
+    ("list", "d", ""),
+    ("list", "gone", ""),
+    ("remove", "d/b", ""),
+    ("remove", "d/b", ""),
+    ("write", "bad\0", ""),
+]
+
+// The same file by other names, and folders that move with what's in them.
+const PATHS: [(str, str, str); 21] = [
+    ("make", "d/", ""),
+    ("list", "d", ""),
+    ("write", "d/x", "1"),
+    ("list", "d/", ""),
+    ("read", "d//x", ""),
+    ("read", "./d/x", ""),
+    ("read", "d/../d/./x", ""),
+    ("write", "./top", "2"),
+    ("read", "top", ""),
+    ("make", "bad\0", ""),
+    ("rename", "top", "bad\0"),
+    ("make", "top", ""),
+    ("rename", "d", "e"),
+    ("list", "e", ""),
+    ("read", "d/x", ""),
+    ("rename", "e", "d"),
+    ("read", "d/x", ""),
+    ("rename", "d/x", "top"),
+    ("read", "top", ""),
+    ("list", "d", ""),
+    ("rename", "gone", "no/x"),
+]
+
+// Writes a file so that a power cut leaves the old one or the new one.
+fn save<F: Files>(f: mut F, path: String, bytes: List<u8>, syncs: bool) ! FsError {
+    let next = "{path}.new"
+    try f.write(next, bytes)
+    if syncs {
+        try f.sync(next)
+    }
+    try f.rename(next, path)
+}
+
+fn cut_during_save(syncs: bool) {
+    var luck = Every {}
+    var f = MemoryFiles.new()
+    f.write("s", [1, 1])!
+    f.sync("s")!
+    save(mut f, "s", [2, 2, 2], syncs)!
+    f.crash(mut luck)
+    let left = f.read("s")!
+    assert(left == [1, 1] or left == [2, 2, 2], "it holds {left}")
+}
+
+// The same with a disk that also fails: an error leaves the old file.
+fn fails_during_save() {
+    var f = MemoryFiles.new()
+    f.write("s", [1])!
+    f.sync("s")!
+    var bad = FailingFiles<MemoryFiles, Every> { files: f, luck: Every {}, one_in: 2 }
+    let saved = match save(mut bad, "s", [2, 2], true) {
+        ok => true,
+        err(_) => false,
+    }
+    assert(saved == (bad.failed == 0))
+    let left = bad.files.read("s")!
+    assert(left == if saved { [2, 2] } else { [1] }, "it holds {left}")
+}
+
+// A power cut after one save, and another while the next one's file is written, which is under the same
+// name as the first one's was. What the first save left isn't touched by that.
+fn cut_twice() {
+    var luck = Every {}
+    var f = MemoryFiles.new()
+    save(mut f, "s", [1], true)!
+    f.sync("s")!
+    save(mut f, "s", [2], true)!
+    f.crash(mut luck)
+    let first = f.read("s")!
+    assert(first == [1] or first == [2], "it holds {first}")
+    f.write("s.new", [3, 3])!
+    f.crash(mut luck)
+    let second = f.read("s")!
+    assert(second == first, "it held {first}, and holds {second}")
+}
+
+// A file that's written anew where it is may be left with none of it, or still with what was synced.
+fn left_of(want: List<u8>) {
+    var luck = Every {}
+    var f = MemoryFiles.new()
+    f.write("log", [1, 1])!
+    f.sync("log")!
+    f.write("log", [2, 1, 2])!
+    f.crash(mut luck)
+    let left = f.read("log")!
+    let whole: List<u8> = [2, 1, 2]
+    assert(left == [1, 1] or left == whole[..left.len()], "it holds {left}")
+    assert(left != want, "it can hold {left}")
+}
+
+// A folder is kept once a file in it is synced, and not before.
+fn folder(syncs: bool) {
+    var luck = Every {}
+    var f = MemoryFiles.new()
+    f.make_dir_all("a/b")!
+    f.write("a/b/c", [1])!
+    if syncs {
+        f.sync("a/b/c")!
+    }
+    f.crash(mut luck)
+    match f.list("a/b") {
+        ok(names) => assert(not syncs or names == ["c"]),
+        err(e) => panic("the folder is gone: {e}"),
+    }
+}
+
+fn show(r: Report) {
+    match r.outcome {
+        Failed { why, .. } => println("{why}, in run {r.runs}"),
+        _ => println("{r.outcome}, {r.runs} runs"),
+    }
+}
+
+// Sends numbers from place 0 to place 1, each again until it's answered, and gives what came.
+fn deliver<C: Chances>(net: mut SimNet<C>, clock: mut VirtualClock, count: u8, tries: usize, once: bool) -> List<u8> {
+    var got = List<u8>()
+    for n in 0u8..count {
+        var answered = false
+        for _ in 0..tries {
+            net.send(0, 1, [n])
+            let until = clock.nanos() + 10
+            while clock.nanos() < until and not answered {
+                while let p = net.receive(1) {
+                    if not once or got.is_empty() or got[got.len() - 1] < p.bytes[0] {
+                        got.push(p.bytes[0])
+                    }
+                    net.send(1, 0, p.bytes)
+                }
+                while let p = net.receive(0) {
+                    answered = answered or p.bytes[0] == n
+                }
+                // On to when something happens next, or it has waited long enough.
+                let next = (net.next_due() ?? until).min(until)
+                let now = clock.nanos()
+                clock.wait(next.saturating_sub(now))
+                net.advance_to(clock.nanos())
+            }
+            if answered {
+                break
+            }
+        }
+        if not answered {
+            break
+        }
+    }
+    return got
+}
+
+fn all_come_once(once: bool) {
+    let w = Weather { least: 1, most: 2, lost_one_in: 2, twice_one_in: 2 }
+    var net = SimNet<Every> { luck: Every {}, weather: w }
+    var clock = VirtualClock {}
+    let got = deliver(mut net, mut clock, 1, 2, once)
+    assert(got == [0] or (got.is_empty() and net.lost > 0), "it got {got}")
+}
+
+fn by_chance(seed: u64) -> (List<u8>, u64, u64, u64) {
+    let w = Weather { least: 1, most: 6, lost_one_in: 4, twice_one_in: 5 }
+    var net = SimNet<Random> { luck: Random.new(seed), weather: w }
+    var clock = VirtualClock {}
+    let got = deliver(mut net, mut clock, 20, 50, true)
+    return (got, net.sent, net.lost, clock.nanos())
+}
+
+fn main() {
+    let dir = temp_dir()!
+    var real = SystemFiles {}
+    var memory = MemoryFiles.new()
+    for (what, name, other) in ASKS {
+        let system = one(mut real, "{dir}/", what, name, other)
+        let have = one(mut memory, String(), what, name, other)
+        println("{what}: {have}")
+        if system != have {
+            println("  but the system says {system}")
+        }
+    }
+    // out: read: not found
+    // out: write: done
+    // out: read: [49, 50, 51]
+    // out: append: done
+    // out: append: done
+    // out: write: not found
+    // out: make: done
+    // out: make: done
+    // out: write: is a directory
+    // out: read: is a directory
+    // out: write: done
+    // out: sync: done
+    // out: sync: not found
+    // out: read: not found
+    // out: rename: done
+    // out: rename: not found
+    // out: rename: done
+    // out: rename: done
+    // out: read: [53]
+    // out: list: [b, e]
+    // out: list: not found
+    // out: remove: done
+    // out: remove: not found
+    // out: write: not a valid path
+    remove_dir_all(dir)!
+    let other_dir = temp_dir()!
+    var others = MemoryFiles.new()
+    var differ = 0
+    for (what, name, other) in PATHS {
+        let system = one(mut real, "{other_dir}/", what, name, other)
+        let have = one(mut others, String(), what, name, other)
+        if system != have {
+            println("{what} {name} {other}: {have}, but the system says {system}")
+            differ += 1
+        }
+    }
+    println("{differ}")    // out: 0
+    println("{others.list("")!} {others.used()}")    // out: [d, top] 1
+    remove_dir_all(other_dir)!
+
+    show(explore(cut_twice))    // out: Verified, 8 runs
+    let all: List<List<u8>> = [[1, 1], [], [2], [2, 1], [2, 1, 2], [1]]
+    for want in all {
+        show(explore(|| left_of(want.copy())))
+    }
+    // out: assertion failed: it can hold [1, 1], in run 5
+    // out: assertion failed: it can hold [], in run 4
+    // out: assertion failed: it can hold [2], in run 3
+    // out: assertion failed: it can hold [2, 1], in run 2
+    // out: assertion failed: it can hold [2, 1, 2], in run 1
+    // out: Verified, 5 runs
+    show(explore(|| folder(true)))    // out: Verified, 1 runs
+    show(explore(|| folder(false)))    // out: the folder is gone: not found, in run 4
+
+    show(explore(|| cut_during_save(true)))    // out: Verified, 2 runs
+    show(explore(|| cut_during_save(false)))    // out: assertion failed: it holds [2, 2], in run 2
+    show(explore(fails_during_save))    // out: Verified, 6 runs
+
+    // A power cut in the middle of adding to a file leaves what was synced.
+    var f = MemoryFiles.new()
+    f.write("log", [1, 2])!
+    f.sync("log")!
+    f.append("log", [3, 4, 5])!
+    var r = Random.new(3)
+    f.crash(mut r)
+    println("{f.read("log")!}")    // out: [1, 2, 3]
+    f.room = some(4)
+    println("{one(mut f, String(), "append", "log", "6789")} {f.used()}")    // out: system error 28 4
+
+    show(explore(|| all_come_once(true)))    // out: Verified, 1681 runs
+    show(explore(|| all_come_once(false)))    // out: assertion failed: it got [0, 0], in run 7
+    println("{by_chance(1)}")    // out: ([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], 67, 12, 308)
+    println("{by_chance(1) == by_chance(1)} {by_chance(1).1 == by_chance(2).1}")    // out: true false
+
+    // One that's cut off gets nothing until that ends.
+    var net = SimNet<Never> { luck: Never {}, weather: Weather { least: 3, most: 9 } }
+    net.send(1, 2, [1])
+    net.cut(2, 1)
+    net.send(1, 2, [2])
+    net.send(3, 2, [3])
+    net.mend(1, 2)
+    net.send(2, 1, [4])
+    println("{net.receive(2) == none} {net.next_due()} {net.lost}")    // out: true some(3) 1
+    net.advance_to(3)
+    while let p = net.receive(2) {
+        println("{p}")
+    }
+    // out: Packet { from: 1, to: 2, bytes: [1] }
+    // out: Packet { from: 3, to: 2, bytes: [3] }
+
+    // The longest a wait can be doesn't wrap round to one that's over.
+    let ever = 0xFFFFFFFFFFFFFFFFu64
+    var slow = SimNet<Never> { luck: Never {}, weather: Weather { least: ever, most: ever } }
+    slow.advance_to(5)
+    slow.send(1, 2, [7])
+    println("{slow.receive(2) == none} {slow.next_due() == some(ever)}")    // out: true true
+
+    var clock = VirtualClock { started_ms: 1700000000000 }
+    clock.wait(3600000000000)
+    println("{clock.nanos()} {clock.unix_ms()} {checking()}")    // out: 3600000000000 1700003600000 false
+    var system = unsafe { SystemClock.new() }
+    let before = system.nanos()
+    system.wait(2000000)
+    println("{system.nanos() - before >= 2000000} {system.unix_ms() > 1700000000000}")    // out: true true
+    show(explore(|| assert(choose(1) == 0)))    // out: Verified, 1 runs
+}

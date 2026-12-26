@@ -1,0 +1,268 @@
+// What `@deterministic` and `@effects(...)` refuse, however a function comes to it.
+import std.fs.{read_text}
+import std.memory.{Global}
+import std.panic.{isolate}
+import std.pool.{workers}
+import std.random.{Random}
+import std.sim.{Clock, Files, SystemClock, SystemFiles}
+import std.time.{Timestamp}
+
+fn stamp() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+@deterministic
+fn direct() -> i64 {    // error: `direct` is `@deterministic`, but it can read the clock or wait
+    return stamp()
+}
+
+@effects("clock")
+fn more() -> i64 {    // error: `more` is `@effects("clock")`, but it can use files
+    let n = match read_text("x") {
+        ok(_) => 1i64,
+        err(_) => 0,
+    }
+    return stamp() + n
+}
+
+interface Shape {
+    @deterministic
+    fn area(self) -> i64
+    fn name(self) -> String
+}
+
+struct Square {}
+
+impl Shape for Square {
+    fn area(self) -> i64 {    // error: `Square.area` is `@deterministic` in its interface, but it can read the clock or wait
+        return stamp()
+    }
+    fn name(self) -> String {
+        return "{stamp()}"
+    }
+}
+
+// Any of the program's shapes could be in it.
+@deterministic
+fn names(shapes: List<Box<dyn Shape>>) -> usize {    // error: `names` is `@deterministic`, but it can read the clock or wait
+    var n: usize = 0
+    for s in shapes {
+        n += s.value.name().len()
+    }
+    return n
+}
+
+@deterministic
+fn call(f: fn(i64) -> i64) -> i64 {    // error: `call` is `@deterministic`, but it can read the clock or wait
+    return f(1)
+}
+
+fn add_stamp(x: i64) -> i64 {
+    return x + stamp()
+}
+
+struct Holder {
+    f: fn(i64) -> i64
+}
+
+@deterministic
+fn call_held(h: Holder) -> i64 {    // error: `call_held` is `@deterministic`, but it can read the clock or wait
+    let f = h.f
+    return f(1)
+}
+
+struct Timed {
+    a: i64
+}
+
+impl Order for Timed {
+    fn cmp(self, other: Timed) -> Ordering {
+        return add_stamp(self.a).cmp(other.a)
+    }
+}
+
+@deterministic
+fn sorts(xs: mut List<Timed>) {    // error: `sorts` is `@deterministic`, but it can read the clock or wait
+    xs.sort()
+}
+
+struct Shown {
+    a: i64
+}
+
+impl Display for Shown {
+    fn show(self) {
+        print("{add_stamp(self.a)}")
+    }
+}
+
+@deterministic
+fn shows(x: List<Shown>) -> String {    // error: `shows` is `@deterministic`, but it can read the clock or wait
+    return "{x}"
+}
+
+@handle
+struct Dropped {
+    a: i64
+}
+
+impl Dropped {
+    fn drop(mut self) {
+        self.a = stamp()
+    }
+}
+
+@deterministic
+fn drops() {    // error: `drops` is `@deterministic`, but it can read the clock or wait
+    let d = Dropped { a: 1 }
+    assert(d.a == 1)
+}
+
+struct Ticks {
+    left: i32
+}
+
+impl Iterator<i64> for Ticks {
+    fn next(mut self) -> i64? {
+        self.left -= 1
+        return if self.left < 0 { none } else { some(stamp()) }
+    }
+}
+
+@deterministic
+fn loops() -> i64 {    // error: `loops` is `@deterministic`, but it can read the clock or wait
+    var sum: i64 = 0
+    for t in (Ticks { left: 2 }) {
+        sum += t
+    }
+    return sum
+}
+
+@deterministic
+fn in_parallel(xs: mut List<i64>) {    // error: `in_parallel` is `@deterministic`, but it can read the clock or wait
+    parallel for x in mut xs {
+        x = add_stamp(x)
+    }
+}
+
+@deterministic
+fn in_closures(xs: List<i64>) -> i64 {    // error: `in_closures` is `@deterministic`, but it can read the clock or wait
+    return match isolate(|| xs.map(|x| add_stamp(x)).sum()) {
+        ok(n) => n,
+        err(_) => 0,
+    }
+}
+
+@deterministic
+fn even(n: i32) -> bool {    // error: `even` is `@deterministic`, but it can read the clock or wait
+    return if n == 0 { true } else { odd(n - 1) }
+}
+
+fn odd(n: i32) -> bool {
+    return if n == 0 { stamp() == 0 } else { even(n - 1) }
+}
+
+@deterministic
+fn ask<C: Clock>(c: mut C) -> u64 {    // error: `ask` is `@deterministic`, but it can read the clock or wait
+    return c.nanos()
+}
+
+// What it does itself still counts.
+@effects("given")
+fn given<C: Clock>(c: mut C) -> u64 {    // error: `given` is `@effects("given")`, but it can read the clock or wait
+    return c.nanos() + u64.wrap(stamp())
+}
+
+// So does what a value of its own does, even of the type it's given.
+@effects("given")
+fn own_too<F: Files>(f: mut F) -> bool {    // error: `own_too` is `@effects("given")`, but it can use files
+    var mine = SystemFiles {}
+    let theirs = match f.read("a") {
+        ok(_) => true,
+        err(_) => false,
+    }
+    let owned = match mine.read("b") {
+        ok(_) => true,
+        err(_) => false,
+    }
+    return theirs or owned
+}
+
+@deterministic
+fn chance() -> u64 {    // error: `chance` is `@deterministic`, but it can use the system's random numbers
+    var r = Random.system()
+    return r.next_u64()
+}
+
+@deterministic
+fn how_many() -> usize {    // error: `how_many` is `@deterministic`, but it can read the environment
+    return unsafe { workers() }
+}
+
+struct Count {
+    n: i32
+}
+
+@deterministic
+fn shared() -> i32 {    // error: `shared` is `@deterministic`, but it can use what the whole program shares
+    let c = unsafe { Global<Count>.take() } else return 0
+    return c.n
+}
+
+@deterministic
+fn threads() -> i32 {    // error: `threads` is `@deterministic`, but it can use threads or queues
+    var results = Receiver<i32>()
+    var out = results.sender()
+    out.send(1)
+    return results.next() ?? 0
+}
+
+extern "C" fn abs(a: i32) -> i32
+
+@deterministic
+fn foreign(a: i32) -> i32 {    // error: `foreign` is `@deterministic`, but it can run code Calx can't look into
+    return unsafe { abs(a) }
+}
+
+fn place(xs: List<u8>) -> usize {
+    return unsafe { xs.as_ptr().addr() }
+}
+
+@deterministic
+fn even_place(xs: List<u8>) -> bool {    // error: `even_place` is `@deterministic`, but it can tell where things are in memory
+    return place(xs) % 2 == 0
+}
+
+// A C function's address is another each run as well.
+@effects("native")
+fn of_code() -> usize {    // error: `of_code` is `@effects("native")`, but it can tell where things are in memory
+    let f: extern "C" fn(i32) -> i32 = abs
+    return unsafe { f.addr() }
+}
+
+// Allowed, so it's no error, and neither is comparing two of them.
+@effects("addresses")
+fn aligned(xs: List<u8>) -> bool {
+    return place(xs) % 16 == 0
+}
+
+@deterministic
+fn same_place(xs: List<u8>, ys: List<u8>) -> bool {
+    return unsafe { xs.as_ptr() == ys.as_ptr() }
+}
+
+fn main() {
+    let shapes: List<Box<dyn Shape>> = [Box(Square {})]
+    var timed: List<Timed> = []
+    sorts(mut timed)
+    drops()
+    var xs: List<i64> = [1]
+    in_parallel(mut xs)
+    var c = unsafe { SystemClock.new() }
+    println("{direct()} {more()} {names(shapes)} {call(add_stamp)} {call_held(Holder { f: |x| x })} {shows([])} {loops()}")
+    var files = SystemFiles {}
+    println("{own_too(mut files)}")
+    println("{in_closures(xs)} {even(1)} {ask(mut c)} {given(mut c)} {chance()} {how_many()} {shared()} {threads()} {foreign(1)}")
+    let bytes: List<u8> = [1]
+    println("{even_place(bytes)} {of_code()} {aligned(bytes)} {same_place(bytes, bytes)}")
+}

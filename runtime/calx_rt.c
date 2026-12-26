@@ -1081,6 +1081,18 @@ static int test_dirty_flag = 0;
 
 void cx_test_dirty(void) { __atomic_store_n(&test_dirty_flag, 1, __ATOMIC_RELAXED); }
 
+/* The name of the test that's running, for std.check, with no bytes in any other program. */
+static cx_str test_running;
+static cx_u64 test_parts;
+void cx_test_named(cx_str name) {
+    test_running = name;
+    __atomic_store_n(&test_parts, 0, __ATOMIC_RELAXED);
+}
+const cx_u8* cx_test_name(void) { return test_running.ptr; }
+cx_usize cx_test_name_len(void) { return test_running.len; }
+/* Which of the test's calls of std.check this is, from 1. */
+cx_u64 cx_test_part(void) { return test_running.len == 0 ? 1 : __atomic_add_fetch(&test_parts, 1, __ATOMIC_RELAXED); }
+
 static cx_u64 test_monotonic_ns(void) {
 #if defined(_WIN32)
     LARGE_INTEGER now;
@@ -1103,6 +1115,13 @@ static cx_u64 test_monotonic_ns(void) {
 
 cx_i64 cx_test_start(int argc, char** argv) {
     cx_start(argc, argv);
+    /* `calx test --workers N`, and `--compare`, which runs each test on one and on many. */
+    const char* workers = getenv("CALX_TEST_WORKERS");
+    if (workers) {
+        cx_usize n = 0;
+        while (*workers >= '0' && *workers <= '9' && n <= 1024) n = n * 10 + (cx_usize)(*workers++ - '0');
+        if (n && n <= 1024) cx_set_workers(n);
+    }
     static const char wflag[] = "--calx-test-worker=";
     const cx_usize wn = sizeof wflag - 1;
     if (arg_count >= 2 && args[1].len > wn && memcmp(args[1].ptr, wflag, wn) == 0) {

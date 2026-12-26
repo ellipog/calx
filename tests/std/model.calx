@@ -1,0 +1,282 @@
+// std.model: every state of a small system, breadth first, with the fewest steps to one that breaks
+// a rule, and no answer taken for a good one.
+import std.model.{Limits, Machine, Report, explore, reaches, verify}
+import std.panic.{isolate}
+
+// Peterson's lock for two threads, a step for each thing one of them reads or writes.
+struct Peterson {
+    wants: [bool; 2],
+    turn: usize,
+    // 0 idle, 1 wants it, 2 gave the turn away, 3 is inside.
+    at: [u8; 2],
+    // Without giving the turn away the lock is broken.
+    polite: bool,
+}
+
+fn peterson(polite: bool) -> Peterson {
+    return Peterson { wants: [false, false], turn: 0, at: [0, 0], polite: polite }
+}
+
+impl Machine for Peterson {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        var out = List<usize>()
+        for i in 0usize..2 {
+            let other = 1 - i
+            if self.at[i] != 2 or not self.wants[other] or self.turn == i {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: usize) {
+        let i = step
+        match self.at[i] {
+            0 => {
+                self.wants[i] = true
+                self.at[i] = 1
+            },
+            1 => {
+                if self.polite {
+                    self.turn = 1 - i
+                } else {
+                    self.turn = i
+                }
+                self.at[i] = 2
+            },
+            2 => {
+                self.at[i] = 3
+            },
+            _ => {
+                self.wants[i] = false
+                self.at[i] = 0
+            },
+        }
+    }
+
+    fn holds(self) {
+        assert(self.at[0] != 3 or self.at[1] != 3, "both are inside")
+    }
+
+    fn owes(self) -> bool {
+        return self.at[0] == 1 or self.at[0] == 2
+    }
+}
+
+// Two transfers that each take two locks, in the same order or not.
+struct Locks {
+    held: [u8; 2],
+    at: [u8; 2],
+    same_order: bool,
+}
+
+impl Machine for Locks {
+    type Step = (usize, String)
+
+    fn steps(self) -> List<(usize, String)> {
+        var out = List<(usize, String)>()
+        for i in 0usize..2 {
+            let (first, second) = if i == 0 or self.same_order { (0usize, 1usize) } else { (1usize, 0usize) }
+            let want = if self.at[i] == 0 { first } else { second }
+            if self.at[i] < 2 and self.held[want] == 0 {
+                out.push((i, String(if want == 0 { "takes a" } else { "takes b" })))
+            } else if self.at[i] == 2 {
+                out.push((i, String("lets go")))
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: (usize, String)) {
+        let i = step.0
+        if step.1 == "lets go" {
+            self.held = [0, 0]
+            self.at[i] = 3
+            return
+        }
+        self.held[if step.1 == "takes a" { 0 } else { 1 }] = u8.wrap(i) + 1
+        self.at[i] += 1
+    }
+
+    fn finished(self) -> bool {
+        return self.at == [3, 3]
+    }
+}
+
+// Workers that take jobs, which differ only in number. `sorted` is what makes them one case.
+struct Workers {
+    jobs: u32,
+    done: u32,
+    busy: List<u32>,
+    alike: bool,
+}
+
+impl Machine for Workers {
+    type Step = (usize, bool)
+
+    fn steps(self) -> List<(usize, bool)> {
+        var out = List<(usize, bool)>()
+        for i in 0..self.busy.len() {
+            if self.busy[i] > 0 {
+                out.push((i, false))
+            }
+            if self.jobs > 0 {
+                out.push((i, true))
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: (usize, bool)) {
+        if step.1 {
+            self.jobs -= 1
+            self.busy[step.0] += 1
+        } else {
+            self.busy[step.0] -= 1
+            self.done += 1
+        }
+    }
+
+    fn holds(self) {
+        assert(self.jobs + self.done + self.busy.sum() == 6, "a job is lost")
+    }
+
+    fn finished(self) -> bool {
+        return self.done == 6
+    }
+
+    fn owes(self) -> bool {
+        return self.done < 6
+    }
+
+    fn canonical(self) -> Workers {
+        var c = self.copy()
+        if self.alike {
+            c.busy.sort()
+        }
+        return c
+    }
+}
+
+fn workers(alike: bool) -> Workers {
+    return Workers { jobs: 6, done: 0, busy: [0, 0, 0], alike: alike }
+}
+
+// Counts up for ever, or to a number that's wrong.
+struct Count {
+    n: u64,
+    wrong: u64,
+}
+
+impl Machine for Count {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return [1, 2, 3]
+    }
+
+    fn take(mut self, step: u64) {
+        assert(self.n + step != self.wrong, "it's {self.wrong}")
+        self.n += step
+    }
+}
+
+fn show(r: Report) {
+    // Without the place, which has the whole path.
+    match r.outcome {
+        Failed { why, .. } => println("Failed: {why}"),
+        _ => println("{r.outcome}"),
+    }
+    println("states {r.states}, steps {r.steps}, depth {r.depth}, path {r.path}, again from {r.again_from}")
+}
+
+fn main() {
+    show(explore(peterson(true)))
+    // out: Verified
+    // out: states 20, steps 34, depth 6, path [], again from none
+    show(explore(peterson(false)))
+    // out: Failed: assertion failed: both are inside
+    // out: states 21, steps 30, depth 5, path [0, 0, 0, 1, 1, 1], again from none
+    show(explore(peterson(true), Limits { within: some(6) }))
+    // out: Owed(what's owed can take 8 steps to come, more than 6)
+    // out: states 20, steps 34, depth 6, path [0, 1, 1, 0, 0, 0, 1, 0, 0], again from none
+    show(explore(Locks { held: [0, 0], at: [0, 0], same_order: true }))
+    // out: Verified
+    // out: states 12, steps 12, depth 6, path [], again from none
+    show(explore(Locks { held: [0, 0], at: [0, 0], same_order: false }))
+    // out: Failed: nothing more can happen, and `finished` doesn't say it may stop
+    // out: states 7, steps 7, depth 3, path [0, 1], again from none
+    show(explore(workers(false)))
+    // out: Verified
+    // out: states 210, steps 756, depth 12, path [], again from none
+    show(explore(workers(true)))
+    // out: Verified
+    // out: states 64, steps 230, depth 12, path [], again from none
+    show(explore(workers(true), Limits { within: some(12) }))
+    // out: Verified
+    // out: states 64, steps 230, depth 12, path [], again from none
+    show(explore(workers(true), Limits { within: some(11) }))
+    // out: Owed(what's owed can take 12 steps to come, more than 11)
+    // out: states 64, steps 230, depth 12, path [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], again from none
+    show(explore(Count { n: 0, wrong: 0 }, Limits { depth: some(4) }))
+    // out: Bounded(4)
+    // out: states 13, steps 33, depth 4, path [], again from none
+    show(explore(Count { n: 0, wrong: 0 }, Limits { states: 1000 }))
+    // out: Inconclusive(states: 1000)
+    // out: states 1000, steps 2994, depth 333, path [], again from none
+    show(explore(Count { n: 0, wrong: 0 }, Limits { steps: 1000 }))
+    // out: Inconclusive(steps: 1000)
+    // out: states 336, steps 1000, depth 112, path [], again from none
+    show(explore(Count { n: 0, wrong: 0 }, Limits { milliseconds: 0 }))
+    // out: Inconclusive(milliseconds: 0)
+    // out: states 1, steps 0, depth 0, path [], again from none
+    show(explore(Count { n: 0, wrong: 0 }, Limits { memory: 1 }))
+    // out: Inconclusive(memory: 1)
+    // out: states 1, steps 0, depth 0, path [], again from none
+    show(explore(Count { n: 0, wrong: 10 }))
+    // out: Failed: assertion failed: it's 10
+    // out: states 10, steps 24, depth 3, path [0, 2, 2, 2], again from none
+    show(explore(Locks { held: [0, 0], at: [3, 2], same_order: true }))
+    // out: Verified
+    // out: states 2, steps 1, depth 1, path [], again from none
+    println("{reaches(peterson(true), |s| s.at[0] == 3)} {reaches(peterson(true), |s| s.at == [3, 3])}")    // out: true false
+    if let err(e) = isolate(|| reaches(Count { n: 0, wrong: 0 }, |s| s.n == 100, Limits { depth: some(5) })) {
+        println("{e.message}")
+    }
+    // out: no such state is within 5 steps, and there are more beyond
+    verify(peterson(true))    // out: note: verified: all 20 states, 34 steps between them, 6 deep
+    if let err(e) = isolate(|| verify(Locks { held: [0, 0], at: [0, 0], same_order: false })) {
+        println("{e.message}")
+    }
+    // out: the machine breaks a rule after 2 steps, the fewest that do:
+    // out:     start: Locks { held: [0, 0], at: [0, 0], same_order: false }
+    // out:     1. (0, takes a): Locks { held: [1, 0], at: [1, 0], same_order: false }
+    // out:     2. (1, takes b): Locks { held: [1, 2], at: [1, 1], same_order: false }
+    // out:   nothing more can happen, and `finished` doesn't say it may stop
+    // out: the machine breaks a rule
+    if let err(e) = isolate(|| verify(peterson(true), Limits { within: some(6) })) {
+        println("{e.message}")
+    }
+    // out: the machine breaks no rule in the 20 states looked at, but these steps leave something owed:
+    // out:     start: Peterson { wants: [false, false], turn: 0, at: [0, 0], polite: true }
+    // out:     1. 0: Peterson { wants: [true, false], turn: 0, at: [1, 0], polite: true }
+    // out:     2. 1: Peterson { wants: [true, true], turn: 0, at: [1, 1], polite: true }
+    // out:     3. 1: Peterson { wants: [true, true], turn: 0, at: [1, 2], polite: true }
+    // out:     4. 0: Peterson { wants: [true, true], turn: 1, at: [2, 2], polite: true }
+    // out:     5. 1: Peterson { wants: [true, true], turn: 1, at: [2, 3], polite: true }
+    // out:     6. 1: Peterson { wants: [true, false], turn: 1, at: [2, 0], polite: true }
+    // out:     7. 1: Peterson { wants: [true, true], turn: 1, at: [2, 1], polite: true }
+    // out:     8. 1: Peterson { wants: [true, true], turn: 0, at: [2, 2], polite: true }
+    // out:     9. 0: Peterson { wants: [true, true], turn: 0, at: [3, 2], polite: true }
+    // out:   what's owed can take 8 steps to come, more than 6
+    // out: something owed may never come
+    if let err(e) = isolate(|| verify(Count { n: 0, wrong: 0 }, Limits { states: 1000 })) {
+        println("{e.message}")
+    }
+    // out: the machine has no answer: it ran out of states: 1000, after 1000 states up to 333 deep, none of them wrong
+    // out: the check ran out of what it was allowed
+    verify(Count { n: 0, wrong: 0 }, Limits { depth: some(3) })
+    // out: note: holds up to 3 steps (10 states); there are more beyond, which weren't looked at
+}

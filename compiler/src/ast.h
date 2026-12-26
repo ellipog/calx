@@ -552,6 +552,7 @@ struct Attribute {
     Path name;
     Slice<Arg> args;
     Span span;
+    bool from_library = false;  // `@effects` or `@deterministic`, where the module has a library's own of that name
 };
 
 struct GenericParam {
@@ -626,6 +627,11 @@ struct Item {
     bool named_outside = false;  // filled in by the checker
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
+    // `@deterministic` and `@effects(...)`: which effects it may have, in the bits of effects.h, and
+    // where that's said. On a C function, which nothing can look into, the ones it has.
+    std::uint16_t effects = 0;
+    bool effects_said = false;
+    Span effects_at;
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
     bool on_load = false;        // `@on_load`: a C-ABI library runs it as the system loads the library (CLX-736)
     // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`

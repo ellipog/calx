@@ -1,0 +1,158 @@
+// `@deterministic` and `@effects(...)` on functions that keep to them, however they come to what they
+// use: what's allowed is allowed, and code that could do more in some other use of it isn't blamed.
+import std.log.{info}
+import std.panic.{isolate}
+import std.random.{Random}
+import std.sim.{Clock, SystemClock, VirtualClock}
+import std.time.{Timestamp}
+
+fn stamp() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+interface Shape {
+    @deterministic
+    fn area(self) -> i64
+    fn name(self) -> String
+}
+
+struct Square {
+    a: i64
+}
+
+impl Shape for Square {
+    fn area(self) -> i64 {
+        return self.a * self.a
+    }
+    fn name(self) -> String {
+        return "square"
+    }
+}
+
+struct Named {}
+
+impl Shape for Named {
+    fn area(self) -> i64 {
+        return 0
+    }
+    fn name(self) -> String {
+        return "at {stamp() > 0}"
+    }
+}
+
+// Every `area` keeps to what the interface says, though one's `name` reads the clock.
+@deterministic
+fn total(shapes: List<Box<dyn Shape>>) -> i64 {
+    var sum: i64 = 0
+    for s in shapes {
+        sum += s.value.area()
+    }
+    return sum
+}
+
+// What it calls through its own `dyn` is only what it put there.
+@deterministic
+fn own_name() -> String {
+    let s: Box<dyn Shape> = Box(Square { a: 2 })
+    return s.value.name()
+}
+
+// A sort that counts, a loop on several threads, a caught panic and a generator with a seed of its own
+// all give the same each time.
+@deterministic
+fn work(xs: mut List<i64>) -> i64 {
+    xs.sort_by(|a, b| b.cmp(a))
+    parallel for x in mut xs {
+        x = x * 2
+    }
+    let caught = match isolate(|| xs[0]) {
+        ok(x) => x,
+        err(_) => 0,
+    }
+    var r = Random.new(5)
+    println("{r.below(10) < 10}")
+    info("logging isn't seen by the program")
+    return caught
+}
+
+@deterministic
+fn even(n: i32) -> bool {
+    return if n == 0 { true } else { odd(n - 1) }
+}
+
+fn odd(n: i32) -> bool {
+    return if n == 0 { false } else { even(n - 1) }
+}
+
+// Keeping a function isn't calling it.
+@deterministic
+fn keep(fs: mut List<fn(i64) -> i64>, f: fn(i64) -> i64) -> usize {
+    fs.push(f)
+    return fs.len()
+}
+
+// Nor is a closure that keeps none that could.
+@deterministic
+fn apply(f: Fn(i64) -> i64) -> i64 {
+    return f(1)
+}
+
+// What it's given is up to who gives it.
+@effects("given")
+fn ask<C: Clock>(c: mut C, f: fn(i64) -> i64, g: Fn(i64) -> i64) -> i64 {
+    return f(1) + g(2) + i64.wrap(c.nanos() % 2)
+}
+
+@deterministic
+fn simulated() -> i64 {
+    var c = VirtualClock {}
+    return ask(mut c, |x| x, |x| x)
+}
+
+@effects("clock")
+fn real(shift: i64) -> i64 {
+    var c = unsafe { SystemClock.new() }
+    return ask(mut c, |x| x + stamp() * 0, |x| x + shift)
+}
+
+@effects("files", "clock")
+fn less_than_it_may() -> i64 {
+    return stamp()
+}
+
+// A C function's effects are what its declaration says, for one or for a block of them.
+@deterministic
+extern "C" fn labs(a: i32) -> i32
+
+@effects("terminal")
+extern "C" {
+    fn puts(s: *const u8) -> i32
+}
+
+@deterministic
+fn positive(a: i32) -> i32 {
+    return unsafe { labs(a) }
+}
+
+@effects("terminal")
+fn shout() {
+    if labs_of(1) == 2 {
+        _ = unsafe { puts("x".as_ptr()) }
+    }
+}
+
+fn labs_of(a: i32) -> i32 {
+    return positive(a)
+}
+
+fn main() {
+    let shapes: List<Box<dyn Shape>> = [Box(Square { a: 3 }), Box(Named {})]
+    println("{total(shapes)} {own_name()} {shapes[1].value.name()}")    // out: 9 square at true
+    var xs: List<i64> = [1, 3, 2]
+    println("{work(mut xs)} {even(4)} {simulated()} {real(1) >= 4} {less_than_it_may() > 0} {positive(-3)}")
+    // out: true
+    // out: 6 true 3 true true 3
+    var fs = List<fn(i64) -> i64>()
+    println("{keep(mut fs, |x| x + stamp())} {apply(|x| x + xs[0])}")    // out: 1 7
+    shout()
+}

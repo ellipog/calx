@@ -28,6 +28,7 @@ calx serve                     # serve this folder's files at http://127.0.0.1:8
 calx lsp                       # answer an editor: errors, completion and the rest
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
+calx effects hello.calx        # say what each function depends on, such as the clock or files
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -66,7 +67,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
-| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors) |
+| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx effects` gives its results that way too |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program
@@ -178,6 +179,29 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 - The tests are the file's own. A test in a module the file imports runs when that module's file is tested.
 - `--release` builds the tests optimized, for tests that do a lot of work.
 - Each test is the built program run with a first argument naming it, which the runtime takes out, so `args()` in a test is empty. Run alone, the built program lists its tests.
+
+| Option of `calx test` | Does |
+| --- | --- |
+| `--seed N` | Makes the inputs of [`std.check`](../std/check.md) and the random orders of [`std.schedule`](../std/schedule.md) from another seed. `--seed random` takes one from the system, and a failure says which |
+| `--inputs N` | Tries each property with N inputs, and N random orders |
+| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
+| `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--workers N` | Runs each test's `parallel for` loops on N workers |
+
+## What a function depends on
+
+`calx effects` lists what each function of a file can depend on besides its arguments, and the calls that lead there:
+
+```text
+$ calx effects tool.calx
+tick  files: size > std.fs.read_text
+size  files: std.fs.read_text
+main  files: tick > size > std.fs.read_text
+```
+
+[`@deterministic`](attributes.md#effects) makes such a line an error for a function that should have none.
+
+With `--json` it's an object for each function: its name in `function`, its `line`, and in `effects` the `effect`s with the way `through` which it has each. `known` is false for a generic function that nothing here uses, since what it can depend on is up to the types it's for.
 
 ## Running code from the command line
 
