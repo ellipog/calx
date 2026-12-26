@@ -2828,7 +2828,7 @@ fn bind_pat_vars_ex(pool: AstPool, c: mut Checker, pat: MatchPat, scrut_ty: Stri
 
 fn check_stmt(pool: AstPool, c: mut Checker, sid: i32) -> bool {
     if sid < 0 { return false }
-    return check_stmt_node(pool, mut c, sid, pool.stmts[usize.wrap(sid)])
+    return check_stmt_node(pool, mut c, sid, __calxc_borrow_stmt(pool.stmts, usize.wrap(sid)))
 }
 
 fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
@@ -3897,7 +3897,7 @@ fn expr_diverges(pool: AstPool, eid: i32) -> bool {
 
 fn check_expr(pool: AstPool, c: mut Checker, eid: i32, handles_result: bool) -> String {
     if eid < 0 { return String("__any") }
-    return check_expr_node(pool, mut c, pool.exprs[usize.wrap(eid)], handles_result)
+    return check_expr_node(pool, mut c, __calxc_borrow_expr(pool.exprs, usize.wrap(eid)), handles_result)
 }
 
 fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool) -> String {
@@ -5230,25 +5230,25 @@ fn check_modules_and_imports(pool: AstPool, c: mut Checker) {
     var mod_decls = Set<String>()
     if not c.root_mod.is_empty() { loaded_mods.insert(c.root_mod.copy()) }
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
-        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        let sd = __calxc_borrow_struct(pool.structs, i)
+        let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         if not mk.is_empty() {
             loaded_mods.insert(mk.copy())
             mod_decls.insert("{mk}::{sd.name}")
         }
     }
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
-        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let ed = __calxc_borrow_enum(pool.enums, i)
+        let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         if not mk.is_empty() {
             loaded_mods.insert(mk.copy())
             mod_decls.insert("{mk}::{ed.name}")
         }
     }
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
-        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        let mk = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
         if not mk.is_empty() {
             loaded_mods.insert(mk.copy())
             if fd.owner_type.is_empty() {
@@ -5417,10 +5417,11 @@ fn check_attr_module_rules(pool: AstPool, c: mut Checker) {
     var attr_fn_mods = Map<String, String>()
     var has_any = false
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
+        if fd.attrs.len() == 0 { continue }
         if has_attr(fd.attrs, String("attribute")) {
-            let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+            let mk = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
             if not mk.is_empty() and not mk.starts_with("std.") {
                 has_any = true
                 attr_def_mods.insert(mk.copy())
@@ -5449,23 +5450,25 @@ fn check_attr_module_rules(pool: AstPool, c: mut Checker) {
     }
 
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
-        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        let sd = __calxc_borrow_struct(pool.structs, i)
+        if sd.attrs.len() == 0 { continue }
+        let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         if not mk.is_empty() and not mk.starts_with("std.") {
             check_attr_use_mod_rules(mut c, mk, sd.attrs, sd.line, attr_fn_mods, attr_needed_mods)
         }
     }
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
-        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let ed = __calxc_borrow_enum(pool.enums, i)
+        if ed.attrs.len() == 0 { continue }
+        let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         if not mk.is_empty() and not mk.starts_with("std.") {
             check_attr_use_mod_rules(mut c, mk, ed.attrs, ed.line, attr_fn_mods, attr_needed_mods)
         }
     }
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
-        if fd.name == "__pad" { continue }
-        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        let fd = __calxc_borrow_fn(pool.fns, i)
+        if fd.name == "__pad" or fd.attrs.len() == 0 { continue }
+        let mk = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
         if not mk.is_empty() and not mk.starts_with("std.") {
             check_attr_use_mod_rules(mut c, mk, fd.attrs, fd.line, attr_fn_mods, attr_needed_mods)
         }
@@ -5585,14 +5588,13 @@ fn find_private_type_in_sig(pool: AstPool, c: Checker, mod_key: String, raw: Str
 fn check_private_in_public(pool: AstPool, c: mut Checker) {
     // 1. `pub` fields of `pub` structs
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         if not sd.is_pub { continue }
-        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         if mk.is_empty() or mk.starts_with("std.") { continue }
         for fi in 0usize..sd.fields.len() {
-            let fld = sd.fields[fi].copy()
-            if not fld.is_pub { continue }
-            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), fld.type_name, 0)
+            if not sd.fields[fi].is_pub { continue }
+            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), sd.fields[fi].type_name.copy(), 0)
             if not priv_t.is_empty() {
                 emit(mut c, sd.line, 1, "`{priv_t}` isn't `pub`, so a `pub` field of a `pub` struct can't hold it")
             }
@@ -5601,9 +5603,9 @@ fn check_private_in_public(pool: AstPool, c: mut Checker) {
 
     // 2. `pub` functions (and `pub` methods of `pub` types)
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" or fd.is_extern or not fd.is_pub { continue }
-        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        let mk = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
         if mk.is_empty() or mk.starts_with("std.") { continue }
         if not fd.owner_type.is_empty() {
             let ob = strip_generic_base(fd.owner_type.copy())
@@ -5615,9 +5617,8 @@ fn check_private_in_public(pool: AstPool, c: mut Checker) {
             }
         }
         for pi in 0usize..fd.params.len() {
-            let p = fd.params[pi].copy()
-            if p.is_self { continue }
-            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), p.type_name, 0)
+            if fd.params[pi].is_self { continue }
+            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), fd.params[pi].type_name.copy(), 0)
             if not priv_t.is_empty() {
                 emit(mut c, fd.line, 1, "`{priv_t}` isn't `pub`, so a `pub` function can't take it")
             }
@@ -5637,14 +5638,13 @@ fn check_private_in_public(pool: AstPool, c: mut Checker) {
 
     // 3. `pub` enums' variant payloads
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         if not ed.is_pub { continue }
-        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         if mk.is_empty() or mk.starts_with("std.") { continue }
         for vi in 0usize..ed.variant_types.len() {
-            let vt = ed.variant_types[vi].copy()
-            if vt.is_empty() { continue }
-            let parts = split_top(vt, b',')
+            if ed.variant_types[vi].is_empty() { continue }
+            let parts = split_top(ed.variant_types[vi].copy(), b',')
             for pi in 0usize..parts.len() {
                 let priv_t = find_private_type_in_sig(pool, c, mk.copy(), parts[pi].copy(), 0)
                 if not priv_t.is_empty() {
@@ -5719,7 +5719,9 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
 
     compute_root_bounds(pool, mut c)
     build_symbol_tables(pool, mut c)
+    __calxc_scratch_begin()
     check_modules_and_imports(pool, mut c)
+    __calxc_scratch_end()
     __calxc_scratch_begin()
     check_duplicate_and_builtin_decls(pool, mut c)
     check_type_alias_cycles(pool, mut c)

@@ -4505,7 +4505,7 @@ fn inline_candidate_cost(callee: IrFn) -> i32 {
     return -1
 }
 
-fn opt_inline_small(m: mut IrModule, sc: mut OptScratch) -> List<bool> {
+fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool) -> List<bool> {
     let nf = m.fns.len()
     var touched: List<bool> = [false; nf]
     var inl_cost: List<i32> = []
@@ -4516,11 +4516,21 @@ fn opt_inline_small(m: mut IrModule, sc: mut OptScratch) -> List<bool> {
         if c >= 0 { any_inl = true }
     }
     if not any_inl { return touched }
+    let large_mod = nf > 2000
     for fi in 0usize..nf {
         if m.fns[fi].blocks.len() == 0 { continue }
-        // Mega-function code-size guard: keep full 26-inst inlining on normal/kernel functions,
-        // and restrict giant dispatcher functions (>1500 insts) to tiny <= 4-inst helpers.
-        let max_cost: i32 = if m.fns[fi].insts.len() > 1500 { 4 } else { 26 }
+        var has_loop = not large_mod
+        if large_mod {
+            for bi in 0usize..m.fns[fi].blocks.len() {
+                let bt = m.fns[fi].blocks[bi].tag
+                if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { has_loop = true; break }
+            }
+            if only_loops and not has_loop { continue }
+        }
+        // Mega-function & large-module code-size guard: keep full 26-inst inlining on all
+        // benchmarks/self-host and on hot loop functions in huge modules; avoid bloating
+        // 30k+ loop-free cold functions in giant multi-file codebases!
+        let max_cost: i32 = if m.fns[fi].insts.len() > 1500 { 4 } else if large_mod and not has_loop { 5 } else { 26 }
         for bi in 0usize..m.fns[fi].blocks.len() {
             let blen = m.fns[fi].blocks[bi].insts.len()
             var did_blk_inl = false
@@ -5666,7 +5676,8 @@ pub fn optimize_module(m: mut IrModule) {
         opt_dce_sc(mut m.fns[i], mut sc, n_sc)
     }
     // 2. Multi-round cross-function inlining straight in memory (e.g. rotl64 -> round64 -> xxh64!)
-    let touched1 = opt_inline_small(mut m, mut sc)
+    let large_mod = m.fns.len() > 2000
+    let touched1 = opt_inline_small(mut m, mut sc, large_mod)
     for i in 0usize..m.fns.len() {
         if not touched1[i] or m.fns[i].insts.len() <= 1 { continue }
         let n_sc = find_scalar_allocas_into(m.fns[i], mut sc.scalars)
@@ -5676,7 +5687,10 @@ pub fn optimize_module(m: mut IrModule) {
         opt_local_cse(mut m.fns[i], mut sc)
         opt_dce_sc(mut m.fns[i], mut sc, n_sc)
     }
-    let touched2 = opt_inline_small(mut m, mut sc)
+    var touched2: List<bool> = []
+    if not large_mod {
+        touched2 = opt_inline_small(mut m, mut sc, false)
+    }
     opt_prune_dead_fns(mut m)
     let oob_sid = i64(intern_str(mut m, String("panic: index out of bounds")))
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
@@ -5740,12 +5754,14 @@ pub fn optimize_module(m: mut IrModule) {
         }
         if has_for and not has_jtbl {
             opt_vectorize_loops(mut m.fns[i])
-            opt_unroll_small_for(mut m.fns[i])
-            opt_prune_unreachable(mut m.fns[i], m.jump_tables)
-            opt_unswitch_for_unroll(mut m.fns[i])
+            if not large_mod {
+                opt_unroll_small_for(mut m.fns[i])
+                opt_prune_unreachable(mut m.fns[i], m.jump_tables)
+                opt_unswitch_for_unroll(mut m.fns[i])
+            }
         }
         if has_for and has_checked_list_op and not has_jtbl { opt_mask_loop_bce(mut m.fns[i], oob_sid) }
-        if has_for and not has_jtbl {
+        if has_for and not has_jtbl and not large_mod {
             opt_vectorize_loops(mut m.fns[i])
             opt_unroll_2x_hot_for(mut m.fns[i])
         }
@@ -5765,7 +5781,7 @@ pub fn optimize_module(m: mut IrModule) {
             opt_hoist_list_data(mut m.fns[i])
             __calxc_scratch_end()
         }
-        if has_while and not has_jtbl {
+        if has_while and not has_jtbl and not large_mod {
             opt_unroll_shift_while(mut m.fns[i])
             opt_peel_break_while(mut m.fns[i])
         }
@@ -5803,7 +5819,7 @@ pub fn optimize_module(m: mut IrModule) {
         if multi_blk {
             threaded = opt_thread_jumps_sc(mut m.fns[i], mut m.jump_tables, mut sc)
         }
-        if (has_for or has_while or has_self_call) and not has_jtbl { opt_rotate_loops(mut m.fns[i]) }
+        if not large_mod and (has_for or has_while or has_self_call) and not has_jtbl { opt_rotate_loops(mut m.fns[i]) }
         let need_post_cfg = has_for or has_while or has_self_call or threaded
         if need_post_cfg and m.fns[i].blocks.len() > 1 {
             _ = opt_merge_blocks_sc(mut m.fns[i], m.jump_tables, mut sc)
@@ -5817,7 +5833,9 @@ pub fn optimize_module(m: mut IrModule) {
             opt_sink_pure_across_blocks(mut m.fns[i], m.jump_tables)
             __calxc_scratch_end()
         }
-        opt_schedule_pressure(mut m.fns[i], mut sc)
+        if not large_mod or has_for or has_while or m.fns[i].insts.len() > 100 {
+            opt_schedule_pressure(mut m.fns[i], mut sc)
+        }
     }
     __calxc_scratch_free()
 }

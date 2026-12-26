@@ -215,7 +215,8 @@ const RT_LIST_POP_W: i64 = 76
 const RT_LIST_COPY_W: i64 = 77
 const RT_LIST_REPEAT_W: i64 = 78
 const RT_SCRATCH_CTRL: i64 = 79
-const RT_COUNT: usize = 80
+const RT_STRUCT_NEW: i64 = 80
+const RT_COUNT: usize = 81
 
 struct Asm {
     os: TargetOs
@@ -1979,12 +1980,30 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     load_data64(mut a, R10, DATA_MT_ACTIVE)
     test_rr(mut a, R10, R10)
     jcc_label(mut a, 0x85, l_ln_slow)
+    let l_ln0_bump = new_label(mut a)
+    let l_ln0_init = new_label(mut a)
+    if has_scratch {
+        load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+        load_data64(mut a, R11, DATA_AST_ACTIVE)
+        or_rr(mut a, R10, R11)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x85, l_ln0_bump)
+    }
+    lea_data(mut a, R11, DATA_FREELISTS)
+    load64(mut a, RAX, R11, 16) // class 2 (32B, from freed 4-elem lists!)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x84, l_ln0_bump)
+    load64(mut a, RDX, RAX, 0)
+    store64(mut a, R11, 16, RDX)
+    jmp_label(mut a, l_ln0_init)
+    bind_label(mut a, l_ln0_bump)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R9, RAX, 24)
     load_data64(mut a, R10, DATA_ARENA_END)
     cmp_rr(mut a, R9, R10)
     jcc_label(mut a, 0x87, l_ln_slow)
     store_data64(mut a, DATA_ARENA_CUR, R9)
+    bind_label(mut a, l_ln0_init)
     mov_ri64(mut a, R11, 0)
     store64(mut a, RAX, 0, R11)
     store64(mut a, RAX, 8, R11)
@@ -2038,6 +2057,78 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     pop_r(mut a, R13)
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
+    ret_op(mut a)
+    resolve_local_labels(mut a)
+
+    // 80: RT_STRUCT_NEW(rcx = nfields >= 1) -> rax = ListHeader* with data=rax+24, len=nfields, cap=nfields
+    rt_offs[usize.wrap(RT_STRUCT_NEW)] = here(a)
+    let l_sn_bump = new_label(mut a)
+    let l_sn_slow = new_label(mut a)
+    let l_sn_init = new_label(mut a)
+    let l_sn_fl = new_label(mut a)
+    let l_sn_c4 = new_label(mut a)
+    let l_sn_c6 = new_label(mut a)
+    cmp_ri32(mut a, RCX, 4096)
+    jcc_label(mut a, 0x8F, l_sn_slow)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sn_slow)
+    mov_rr(mut a, R8, RCX)
+    shl_imm(mut a, R8, 3)
+    add_ri32(mut a, R8, 24)
+    if has_scratch {
+        load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+        load_data64(mut a, R11, DATA_AST_ACTIVE)
+        or_rr(mut a, R10, R11)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x85, l_sn_bump)
+    }
+    // Fast 2-compare drain of hot pow2 DATA_FREELISTS (class 2=32B, 4=64B, 6=128B) with zero waste on miss!
+    cmp_ri32(mut a, RCX, 13)
+    jcc_label(mut a, 0x8F, l_sn_bump)
+    cmp_ri32(mut a, RCX, 5)
+    jcc_label(mut a, 0x8F, l_sn_c6)
+    cmp_ri32(mut a, RCX, 1)
+    jcc_label(mut a, 0x8F, l_sn_c4)
+    mov_ri64(mut a, R10, 2)
+    jmp_label(mut a, l_sn_fl)
+    bind_label(mut a, l_sn_c4)
+    mov_ri64(mut a, R10, 4)
+    jmp_label(mut a, l_sn_fl)
+    bind_label(mut a, l_sn_c6)
+    mov_ri64(mut a, R10, 6)
+    bind_label(mut a, l_sn_fl)
+    lea_data(mut a, R11, DATA_FREELISTS)
+    load64_idx8(mut a, RAX, R11, R10)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x84, l_sn_bump)
+    load64(mut a, RDX, RAX, 0)
+    store64_idx8(mut a, R11, R10, RDX)
+    jmp_label(mut a, l_sn_init)
+    bind_label(mut a, l_sn_bump)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_sib_scale(mut a, R9, RAX, R8, 0)
+    load_data64(mut a, R10, DATA_ARENA_END)
+    cmp_rr(mut a, R9, R10)
+    jcc_label(mut a, 0x87, l_sn_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R9)
+    bind_label(mut a, l_sn_init)
+    lea_disp(mut a, R10, RAX, 24)
+    store64(mut a, RAX, 0, R10)
+    store64(mut a, RAX, 8, RCX)
+    store64(mut a, RAX, 16, RCX)
+    ret_op(mut a)
+    bind_label(mut a, l_sn_slow)
+    push_r(mut a, R12)
+    mov_rr(mut a, R12, RCX)
+    shl_imm(mut a, RCX, 3)
+    add_ri32(mut a, RCX, 24)
+    call_rt(mut a, RT_ALLOC)
+    lea_disp(mut a, R10, RAX, 24)
+    store64(mut a, RAX, 0, R10)
+    store64(mut a, RAX, 8, R12)
+    store64(mut a, RAX, 16, R12)
+    pop_r(mut a, R12)
     ret_op(mut a)
     resolve_local_labels(mut a)
 
@@ -2252,7 +2343,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List
     mov_rr(mut a, RDX, RCX)
     mov_ri64(mut a, RCX, 1)
     if is_win {
-        sub_ri32(mut a, RSP, 40)
+        emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0) // and rsp, -16
+        sub_ri32(mut a, RSP, 32)
         call_rt(mut a, RT_WRITE_LIT)
         call_rt(mut a, RT_EPRINT_NL)
         mov_ri64(mut a, RCX, 101)
@@ -8218,7 +8310,7 @@ fn __calxc_scratch_end() {}
 fn __calxc_scratch_free() {}
 fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
 
-fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
+fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: bool) {
     __calxc_scratch_begin()
     let fa = plan_fn_alloc(f, cur_fn_idx, jts)
     __calxc_scratch_pause()
@@ -8231,6 +8323,9 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
     }
     let oob_lbl = new_label(mut a)
     var used_oob = false
+    let epilogue_lbl = new_label(mut a)
+    var used_epilogue = false
+    let share_epilogue = not fa.omit_frame and (fa.saved_gprs.len() + fa.saved_xmms.len() > 0)
     var fp = F64Pool { bits: [], lbls: [] }
 
     // Prologue Shrink-Wrapping: if blk 0 is a pure early-exit base-case guard on incoming args,
@@ -8476,7 +8571,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
     for oi in 0usize..emit_order.len() {
         let bi = emit_order[oi]
         let next_emit_blk: usize = if oi + 1 < emit_order.len() { emit_order[oi + 1] } else { n_blks_f }
-        if is_loop_hdr[bi] {
+        if is_loop_hdr[bi] and not compact_align {
             while (here(a) & 15) != 0 { emit8(mut a, 0x90) }
         }
         bind_label(mut a, blk_lbls[bi])
@@ -8972,6 +9067,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                     mov_ri64(mut a, RCX, ins.imm)
                     if ins.imm2 == 0 {
                         call_rt(mut a, RT_LIST_NEW)
+                    } else if ins.imm2 == -1 {
+                        call_rt(mut a, RT_STRUCT_NEW)
                     } else {
                         mov_ri64(mut a, RDX, elem_code_shift(ins.imm2))
                         call_rt(mut a, RT_LIST_NEW_W)
@@ -9045,6 +9142,20 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                                 load64_idx8_disp(mut a, dst, pr, ir, disp)
                                 if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
                             }
+                        } else if let ci = const_i64_of(f, ins.b) {
+                            let disp = ci * 8
+                            if fits_i32(disp) {
+                                if fa.temp_xmm.len() > 0 and fa.temp_xmm[cur_u] >= 0 {
+                                    movsd_xm(mut a, fa.temp_xmm[cur_u], pr, disp)
+                                } else {
+                                    let dst = target_gpr(fa, ins.id)
+                                    load64(mut a, dst, pr, disp)
+                                    if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
+                                }
+                            } else {
+                                let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                                emit_elem_load(mut a, fa, ins.id, pr, ir, 0)
+                            }
                         } else {
                             let ir = get_gpr(mut a, f, fa, ins.b, RCX)
                             emit_elem_load(mut a, fa, ins.id, pr, ir, 0)
@@ -9095,6 +9206,20 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                                 load64_idx8_disp(mut a, dst, R10, ir, disp)
                                 if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
                             }
+                        } else if let ci = const_i64_of(f, ins.b) {
+                            let disp = ci * 8
+                            if fits_i32(disp) {
+                                if fa.temp_xmm.len() > 0 and fa.temp_xmm[cur_u] >= 0 {
+                                    movsd_xm(mut a, fa.temp_xmm[cur_u], R10, disp)
+                                } else {
+                                    let dst = target_gpr(fa, ins.id)
+                                    load64(mut a, dst, R10, disp)
+                                    if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
+                                }
+                            } else {
+                                let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                                emit_elem_load(mut a, fa, ins.id, R10, ir, 0)
+                            }
                         } else {
                             let ir = get_gpr(mut a, f, fa, ins.b, RCX)
                             emit_elem_load(mut a, fa, ins.id, R10, ir, 0)
@@ -9117,15 +9242,41 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                 ListSetUnchecked => {
                     let lr = get_gpr(mut a, f, fa, ins.a, R10)
                     load64(mut a, R10, lr, 0)
-                    let ir = get_gpr(mut a, f, fa, ins.b, RCX)
-                    let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
-                    emit_elem_store(mut a, R10, ir, vr, ins.imm)
+                    if ins.imm == 0 and const_i64_of(f, ins.b) != none {
+                        let ci = const_i64_of(f, ins.b) ?? 0
+                        let disp = ci * 8
+                        if fits_i32(disp) {
+                            let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                            store64(mut a, R10, disp, vr)
+                        } else {
+                            let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                            let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                            emit_elem_store(mut a, R10, ir, vr, 0)
+                        }
+                    } else {
+                        let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                        let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                        emit_elem_store(mut a, R10, ir, vr, ins.imm)
+                    }
                 },
                 PtrStoreIdx8 => {
                     let pr = get_gpr(mut a, f, fa, ins.a, R10)
-                    let ir = get_gpr(mut a, f, fa, ins.b, RCX)
-                    let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
-                    emit_elem_store(mut a, pr, ir, vr, ins.imm)
+                    if ins.imm == 0 and const_i64_of(f, ins.b) != none {
+                        let ci = const_i64_of(f, ins.b) ?? 0
+                        let disp = ci * 8
+                        if fits_i32(disp) {
+                            let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                            store64(mut a, pr, disp, vr)
+                        } else {
+                            let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                            let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                            emit_elem_store(mut a, pr, ir, vr, 0)
+                        }
+                    } else {
+                        let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                        let vr = get_gpr(mut a, f, fa, i32.wrap(ins.c_ty >> 32), RAX)
+                        emit_elem_store(mut a, pr, ir, vr, ins.imm)
+                    }
                 },
                 PtrStoreIdx8Checked => {
                     let ir = get_gpr(mut a, f, fa, ins.b, RCX)
@@ -9826,12 +9977,15 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                     call_rt(mut a, RT_SCRATCH_CTRL)
                 },
                 StaticEmpty => {
+                    let dst = target_gpr(fa, ins.id)
                     if ins.imm == 1 {
-                        lea_data(mut a, RAX, DATA_EMPTY_STR)
+                        lea_data(mut a, dst, DATA_EMPTY_STR)
+                    } else if ins.imm == 2 {
+                        lea_data(mut a, dst, DATA_NONE_PAIR)
                     } else {
-                        lea_data(mut a, RAX, DATA_EMPTY_LIST)
+                        lea_data(mut a, dst, DATA_EMPTY_LIST)
                     }
-                    store_val(mut a, fa, ins.id, RAX)
+                    if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
                 },
                 MemLoad => {
                     load_val(mut a, f, fa, RAX, ins.a)
@@ -9895,8 +10049,6 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                         let l_ok = new_label(mut a)
                         test_rr(mut a, RAX, RAX)
                         jcc_label(mut a, 0x84, l_ok) // jz l_ok (par_depth == 0 -> ok)
-                        emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0) // and rsp, -16
-                        sub_ri32(mut a, RSP, 32)
                         lea_str(mut a, RCX, i32.wrap(ins.imm))
                         call_rt(mut a, RT_PANIC)
                         bind_label(mut a, l_ok)
@@ -9905,8 +10057,6 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                         let l_ok = new_label(mut a)
                         test_rr(mut a, cr, cr)
                         jcc_label(mut a, 0x85, l_ok)
-                        emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0) // and rsp, -16
-                        sub_ri32(mut a, RSP, 32)
                         lea_str(mut a, RCX, i32.wrap(ins.imm))
                         call_rt(mut a, RT_PANIC)
                         bind_label(mut a, l_ok)
@@ -10014,16 +10164,24 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>) {
                     } else {
                         mov_ri64(mut a, RAX, 0)
                     }
-                    emit_epilogue(mut a, fa)
+                    if share_epilogue {
+                        used_epilogue = true
+                        if oi + 1 != emit_order.len() or ii + 1 != n_inst {
+                            jmp_label(mut a, epilogue_lbl)
+                        }
+                    } else {
+                        emit_epilogue(mut a, fa)
+                    }
                 },
             }
         }
     }
+    if used_epilogue {
+        bind_label(mut a, epilogue_lbl)
+        emit_epilogue(mut a, fa)
+    }
     if used_oob {
         bind_label(mut a, oob_lbl)
-        // Ensure 16-byte stack alignment + 32-byte Win64 shadow space before cold trap
-        emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0) // and rsp, -16
-        sub_ri32(mut a, RSP, 32)
         let s_oob = a.str_oob
         lea_str(mut a, RCX, s_oob)
         call_rt(mut a, RT_PANIC)
@@ -10129,6 +10287,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     }
 
     let has_scratch = module_has_scratch(m)
+    let compact_align = m.fns.len() > 2000
     let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
     var fn_offs: List<i64> = []
     for fi in 0usize..m.fns.len() {
@@ -10136,11 +10295,13 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
             fn_offs.push(here(a))
             continue
         }
-        while (a.buf.len() & 15) != 0 {
-            a.buf.push(0xCCu8)
+        if not compact_align {
+            while (a.buf.len() & 15) != 0 {
+                a.buf.push(0xCCu8)
+            }
         }
         fn_offs.push(here(a))
-        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables)
+        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables, compact_align)
     }
     __calxc_scratch_free()
 
@@ -10227,6 +10388,7 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
 
     let is_win = match os { Windows => true, Linux => false }
     let has_scratch = module_has_scratch(m)
+    let compact_align = m.fns.len() > 2000
     let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
     var fn_offs: List<i64> = []
     for fi in 0usize..m.fns.len() {
@@ -10234,11 +10396,13 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
             fn_offs.push(here(a))
             continue
         }
-        while (a.buf.len() & 15) != 0 {
-            a.buf.push(0xCCu8)
+        if not compact_align {
+            while (a.buf.len() & 15) != 0 {
+                a.buf.push(0xCCu8)
+            }
         }
         fn_offs.push(here(a))
-        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables)
+        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables, compact_align)
     }
     __calxc_scratch_free()
 
