@@ -2,6 +2,8 @@
 // Zero-false-positive design: unknown/generic/imported types use `"__any"` poison type
 // so checks never cascade speculative diagnostics on valid Calx programs.
 
+import std.fs.{is_file, read_text}
+import std.path.{join, parent_dir}
 import ast.{AstPool, AttrUse, Diag, Expr, FnDecl, MatchPat, Stmt}
 
 pub struct CheckOpts {
@@ -101,6 +103,7 @@ struct Checker {
     no_unsafe_closure_depth: i32
     no_outer_mut_scope: i32
     in_for_iter_expr: bool
+    in_const_embed: bool
 }
 
 fn __calxc_scratch_begin() {}
@@ -794,7 +797,7 @@ fn collect_stmt_expr_bounds_node(pool: AstPool, st: Stmt, min_e: mut i32, max_e:
 }
 
 fn compute_root_bounds(pool: AstPool, c: mut Checker) {
-    c.root_mod = file_stem_path(pool.file_path.copy())
+    c.root_mod = if not pool.module_name.is_empty() { pool.module_name.copy() } else { file_stem_path(pool.file_path.copy()) }
     // Root structs prefix
     var prev_line: i64 = -1
     var s_end: usize = 0
@@ -1137,6 +1140,27 @@ fn check_type_expr_ex(pool: AstPool, c: mut Checker, raw: String, line: i64, col
             if not has_impl_assoc {
                 emit(mut c, line, col, "`{lhs_t}` has no type `{assoc_nm}`")
             }
+        } else {
+            var tmod = String()
+            if let tm = c.mod_imports.find("{c.cur_mod}::{lhs_t}") {
+                tmod = tm.copy()
+            }
+            if not tmod.is_empty() and tmod != c.cur_mod and not tmod.starts_with("std.") {
+                let qkey = "{tmod}::{assoc_nm}"
+                if let aidx = c.alias_map.get(qkey.copy()) {
+                    if not pool.type_alias_decls[aidx].is_pub {
+                        emit(mut c, line, col, "`{assoc_nm}` isn't `pub` in `{tmod}`")
+                    }
+                } else if let sidx = c.struct_map.get(qkey.copy()) {
+                    if not pool.structs[sidx].is_pub {
+                        emit(mut c, line, col, "`{assoc_nm}` isn't `pub` in `{tmod}`")
+                    }
+                } else if let eidx = c.enum_map.get(qkey) {
+                    if not pool.enums[eidx].is_pub {
+                        emit(mut c, line, col, "`{assoc_nm}` isn't `pub` in `{tmod}`")
+                    }
+                }
+            }
         }
     }
     let targs = generic_type_args(s.copy())
@@ -1341,9 +1365,86 @@ fn is_const_field_default(pool: AstPool, c: Checker, eid: i32, depth: i32) -> bo
     }
 }
 
+fn parse_embed_int_elem_width(et: String) -> i64 {
+    if et == "u8" or et == "i8" { return 1 }
+    if et == "u16" or et == "i16" { return 2 }
+    if et == "u32" or et == "i32" { return 4 }
+    if et == "u64" or et == "i64" or et == "usize" or et == "isize" { return 8 }
+    return 0
+}
+
+fn parse_pos_i64_str(s: String) -> i64 {
+    if s.is_empty() { return -1 }
+    var v: i64 = 0
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        if b == b'_' { continue }
+        if b < b'0' or b > b'9' { return -1 }
+        v = v * 10 + i64(b - b'0')
+    }
+    return v
+}
+
+fn parse_embed_array_type(pool: AstPool, c: Checker, raw: String) -> (bool, String, i64, i64) {
+    let s = resolve_alias(pool, c, raw, 0)
+    if not (s.starts_with("[") and s.ends_with("]") and s.len() >= 4) {
+        return (false, String(), 0, -1)
+    }
+    let parts = split_top(s[1..s.len() - 1].copy(), b';')
+    if parts.len() != 2 {
+        return (false, String(), 0, -1)
+    }
+    let et = resolve_alias(pool, c, parts[0].copy(), 0)
+    let ew = parse_embed_int_elem_width(et.copy())
+    if ew <= 0 {
+        return (false, et, 0, -1)
+    }
+    let len_s = trim_s(parts[1].copy())
+    var dlen = parse_pos_i64_str(len_s.copy())
+    if dlen < 0 {
+        if let cv = c.const_u64_vals.get(len_s) {
+            dlen = cv
+        }
+    }
+    return (true, et, ew, dlen)
+}
+
+fn resolve_embed_check_path(pool: AstPool, cd_mod: String, root_mod: String, rel: String) -> (bool, String) {
+    if cd_mod.starts_with("std.") {
+        return (false, String())
+    }
+    let base_dir = parent_dir(pool.file_path.copy()) ?? String(".")
+    if cd_mod.is_empty() or cd_mod == root_mod {
+        return (true, join(base_dir, rel))
+    }
+    // User sub-module e.g. `data.table`: file could be `data/table.calx` (folder `data`) or `data/table/mod.calx` (folder `data/table`)
+    var last_dot: i64 = -1
+    var slash_mod = String()
+    for i in 0usize..cd_mod.len() {
+        let b = cd_mod.byte_at(i)
+        if b == b'.' {
+            last_dot = i64.wrap(i)
+            slash_mod.push('/')
+        } else {
+            slash_mod.push(rune(b))
+        }
+    }
+    if last_dot > 0 {
+        let par_dir = slash_mod[0..usize.wrap(last_dot)].copy()
+        let c1 = join(join(base_dir.copy(), par_dir), rel.copy())
+        if is_file(c1.copy()) { return (true, c1) }
+    }
+    let c2 = join(join(base_dir.copy(), slash_mod), rel.copy())
+    if is_file(c2.copy()) { return (true, c2) }
+    let c3 = join(base_dir, rel)
+    return (true, c3)
+}
+
 fn check_consts(pool: AstPool, c: mut Checker) {
+    var embed_consts = Set<String>()
     for i in 0usize..pool.consts.len() {
         let cd = pool.consts[i].copy()
+        c.cur_mod = if not cd.mod_path.is_empty() { cd.mod_path.copy() } else { c.root_mod.copy() }
         if cd.type_name.is_empty() {
             emit(mut c, cd.line, 1, "give the constant `{cd.name}` a type")
         } else {
@@ -1353,7 +1454,50 @@ fn check_consts(pool: AstPool, c: mut Checker) {
             }
         }
         if cd.value >= 0 {
-            _ = check_expr(pool, mut c, cd.value, false)
+            let cve = pool.exprs[usize.wrap(cd.value)].copy()
+            let is_embed_call = match cve.kind { Call => cve.text == "embed", _ => false }
+            if match cve.kind { Ident => true, _ => false } {
+                if embed_consts.contains("{c.cur_mod}::{cve.text}") {
+                    emit(mut c, cd.line, 1, "a constant can't be made from `{cve.text}`")
+                }
+            }
+            if is_embed_call {
+                embed_consts.insert("{c.cur_mod}::{cd.name}")
+                let (ok_arr, elem_ty, elem_w, decl_len) = parse_embed_array_type(pool, c, cd.type_name.copy())
+                if not ok_arr {
+                    emit(mut c, cd.line, 1, "`embed` is a constant's whole value of an integer array type")
+                } else if cve.args.len() != 1 {
+                    emit(mut c, cd.line, 1, "`embed` takes the file's path")
+                } else {
+                    let ae = pool.exprs[usize.wrap(cve.args[0])].copy()
+                    if not match ae.kind { StrLit => true, _ => false } {
+                        emit(mut c, cd.line, 1, "`embed` takes the file's path")
+                    } else {
+                        let rel = ae.text.copy()
+                        let (do_chk, fpath) = resolve_embed_check_path(pool, c.cur_mod.copy(), c.root_mod.copy(), rel.copy())
+                        if do_chk {
+                            if not is_file(fpath.copy()) {
+                                emit(mut c, cd.line, 1, "there's no file `{rel}` to embed")
+                            } else if let ok(some(txt)) = read_text(fpath) {
+                                let sz = i64.wrap(txt.len())
+                                if sz == 0 {
+                                    emit(mut c, cd.line, 1, "`{rel}` is empty")
+                                } else if (sz % elem_w) != 0 {
+                                    emit(mut c, cd.line, 1, "`{rel}` is {sz} bytes, which isn't a whole number of `{elem_ty}`s")
+                                } else if decl_len > 0 and (sz / elem_w) != decl_len {
+                                    let exp_n = sz / elem_w
+                                    emit(mut c, cd.line, 1, "`{rel}` is {sz} bytes, so the array is `[{elem_ty}; {exp_n}]`, not `{cd.type_name}`")
+                                }
+                            }
+                        }
+                    }
+                }
+                c.in_const_embed = true
+                _ = check_expr(pool, mut c, cd.value, false)
+                c.in_const_embed = false
+            } else {
+                _ = check_expr(pool, mut c, cd.value, false)
+            }
             let (cv, cok) = eval_const_i64(pool, c, cd.value, 0)
             if cok {
                 c.const_u64_vals.insert(cd.name.copy(), cv)
@@ -1364,7 +1508,6 @@ fn check_consts(pool: AstPool, c: mut Checker) {
                 }
             }
             if i < c.root_const_end {
-                let cve = pool.exprs[usize.wrap(cd.value)].copy()
                 if match cve.kind { MethodCall => cve.text == "round" or cve.text == "saturate", _ => false } {
                     emit(mut c, cd.line, 1, "a constant's value must be known at compile time")
                 }
@@ -1654,10 +1797,28 @@ fn is_valid_c_ffi_type(pool: AstPool, c: Checker, raw: String) -> bool {
 
 fn check_extern_fns(pool: AstPool, c: mut Checker) {
     let safe_only = is_safe_only_mode(c.opts)
+    var seen_c_sigs = Map<String, String>()
     for i in 0usize..pool.extern_fns.len() {
         let fd = pool.extern_fns[i].copy()
         if safe_only {
             emit(mut c, fd.line, 1, "`extern` isn't allowed in `--safe-only` builds")
+        }
+        if fn_matches_cur_target(fd.copy(), c.opts.target_wasm) and not has_attr(fd.attrs, String("link_name")) {
+            var sig = String("(")
+            for pi in 0usize..fd.params.len() {
+                if pi > 0 { sig.push_str(",") }
+                sig.push_str(resolve_alias(pool, c, trim_s(fd.params[pi].type_name.copy()), 0))
+            }
+            sig.push_str(")->")
+            let rt_norm = resolve_alias(pool, c, trim_s(fd.ret_type.copy()), 0)
+            if rt_norm.is_empty() or rt_norm == "()" { sig.push_str("void") } else { sig.push_str(rt_norm) }
+            if let prev_sig = seen_c_sigs.find(fd.name.copy()) {
+                if prev_sig != sig {
+                    emit(mut c, fd.line, 1, "C function `{fd.name}` is declared differently in another module; to call it with these types as well, mark this declaration `@link_name(\"{fd.name}\")`")
+                }
+            } else {
+                seen_c_sigs.insert(fd.name.copy(), sig)
+            }
         }
         let (_, _, is_fall) = split_fallible(fd.ret_type.copy())
         if is_fall {
@@ -1820,6 +1981,45 @@ fn check_fn_decls_and_build_kind(pool: AstPool, c: mut Checker) {
 
         check_type_bounds_list(mut c, fd.line, fd.type_params, fd.type_bounds)
         check_target_attr_on_item(mut c, fd.attrs, fd.line, is_top)
+
+        // Inherent `impl` coherence and orphan rule for cross-module types/interfaces
+        if not fd.owner_type.is_empty() and not fd.is_extern {
+            let impl_mod = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
+            let ob = strip_generic_base(fd.owner_type.copy())
+            if not impl_mod.is_empty() and not impl_mod.starts_with("std.") {
+                let owner_is_local = c.struct_map.contains("{impl_mod}::{ob}") or c.enum_map.contains("{impl_mod}::{ob}") or c.alias_map.contains("{impl_mod}::{ob}")
+                if fd.trait_name.is_empty() {
+                    if not owner_is_local {
+                        var imp_t = String()
+                        if let it = c.item_imports.find("{impl_mod}::{ob}") { imp_t = it.copy() }
+                        if not imp_t.is_empty() {
+                            let sep = find_top_char(imp_t.copy(), b':')
+                            if sep < imp_t.len() {
+                                let omod = imp_t[0..sep].copy()
+                                if omod != impl_mod and not omod.is_empty() {
+                                    emit(mut c, fd.line, 1, "methods for `{ob}` go in its module, `{omod}`")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let tb = strip_generic_base(fd.trait_name.copy())
+                    if not owner_is_local {
+                        var imp_tr = String()
+                        if let it = c.item_imports.find("{impl_mod}::{tb}") { imp_tr = it.copy() }
+                        if not imp_tr.is_empty() {
+                            let sep = find_top_char(imp_tr.copy(), b':')
+                            if sep < imp_tr.len() {
+                                let tmod = imp_tr[0..sep].copy()
+                                if tmod != impl_mod and not tmod.is_empty() {
+                                    emit(mut c, fd.line, 1, "an impl of `{tb}` for `{ob}` goes in `{tb}`'s module, `{tmod}`")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if is_root {
             var sig_ts: List<String> = [fd.ret_type.copy()]
@@ -2796,8 +2996,21 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
                 emit(mut c, s.line, s.col, "function `{fn_nm}` returns `never`, so it can't `return`")
             }
             if s.value >= 0 {
-                _ = check_expr(pool, mut c, s.value, false)
+                let rty = check_expr(pool, mut c, s.value, false)
                 maybe_move_expr(pool, mut c, s.value, s.line, s.col)
+                if c.in_closure_depth == 0 and not c.cur_fn_ok_type.is_empty() and c.cur_fn_ok_type != "__any" {
+                    let exp_t = resolve_alias(pool, c, c.cur_fn_ok_type.copy(), 0)
+                    let got_t = resolve_alias(pool, c, rty.copy(), 0)
+                    if got_t != "__any" and exp_t != "__any" and got_t != "never" and not c.cur_type_params.contains(exp_t.copy()) and not c.cur_type_params.contains(got_t.copy()) {
+                        let exp_num = is_int_type(exp_t.copy()) or is_float_type(exp_t.copy())
+                        let got_num = is_int_type(got_t.copy()) or is_float_type(got_t.copy()) or got_t == "__int" or got_t == "__uint"
+                        let exp_str = exp_t == "str" or exp_t == "String"
+                        let got_str = got_t == "str" or got_t == "String"
+                        if (exp_num and (got_str or got_t == "bool")) or (exp_t == "bool" and (got_str or got_num)) or (exp_str and (got_num or got_t == "bool")) {
+                            emit(mut c, s.line, s.col, "expected `{exp_t}`, found `{got_t}`")
+                        }
+                    }
+                }
             }
             return true
         },
@@ -3844,8 +4057,12 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
                 let sidx = lookup_struct_idx(c, lt)
                 if sidx >= 0 {
                     let sd = pool.structs[usize.wrap(sidx)].copy()
+                    let sd_mod = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
                     for fi in 0usize..sd.fields.len() {
                         if sd.fields[fi].name == e.text {
+                            if not sd.fields[fi].is_pub and not sd_mod.is_empty() and not c.cur_mod.is_empty() and sd_mod != c.cur_mod and not (sd_mod.starts_with("std.") and c.cur_mod.starts_with("std.")) {
+                                emit(mut c, e.line, e.col, "field `{e.text}` of `{sd.name}` is private to `{sd_mod}`")
+                            }
                             if sd.type_params.len() == 0 {
                                 return sd.fields[fi].type_name.copy()
                             }
@@ -3963,6 +4180,50 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
                 maybe_move_expr(pool, mut c, e.args[ai], e.line, e.col)
             }
             if not e.text.is_empty() {
+                let base_nm = strip_generic_base(e.text.copy())
+                if not c.struct_map.contains("{c.cur_mod}::{base_nm}") {
+                    var foreign_key = String()
+                    let dpos = find_top_char(base_nm.copy(), b'.')
+                    if dpos < base_nm.len() and dpos > 0 and dpos + 1 < base_nm.len() {
+                        let mp = base_nm[0..dpos].copy()
+                        let sn = base_nm[dpos + 1..base_nm.len()].copy()
+                        if let tmod = c.mod_imports.find("{c.cur_mod}::{mp}") {
+                            foreign_key = "{tmod}::{sn}"
+                        }
+                    } else if let imp_t = c.item_imports.find("{c.cur_mod}::{base_nm}") {
+                        foreign_key = imp_t.copy()
+                    }
+                    if not foreign_key.is_empty() {
+                        if let sidx = c.struct_map.get(foreign_key) {
+                            let sd = pool.structs[sidx].copy()
+                            let sd_mod = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
+                            if not sd_mod.is_empty() and not c.cur_mod.is_empty() and sd_mod != c.cur_mod and not (sd_mod.starts_with("std.") and c.cur_mod.starts_with("std.")) {
+                                var reported_priv = false
+                                for ai in 0usize..e.field_names.len() {
+                                    let fnm = e.field_names[ai].copy()
+                                    if fnm.is_empty() { continue }
+                                    for fi in 0usize..sd.fields.len() {
+                                        if sd.fields[fi].name == fnm and not sd.fields[fi].is_pub {
+                                            emit(mut c, e.line, e.col, "field `{fnm}` of `{sd.name}` is private to `{sd_mod}`")
+                                            reported_priv = true
+                                            break
+                                        }
+                                    }
+                                    if reported_priv { break }
+                                }
+                                if not reported_priv {
+                                    for fi in 0usize..sd.fields.len() {
+                                        let fld = sd.fields[fi].copy()
+                                        if not fld.is_pub and fld.default_expr < 0 and fld.default_text.is_empty() {
+                                            emit(mut c, e.line, e.col, "`{sd.name}` can only be built in `{sd_mod}`, since its field `{fld.name}` is private there")
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if not e.type_arg.is_empty() { return "{e.text}<{e.type_arg}>" }
                 return e.text.copy()
             }
@@ -4313,6 +4574,9 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
     }
 
     let fidx = if not cname.is_empty() and not is_extern_call and not is_local_callee { lookup_fn_idx(c, cname.copy()) } else { -1 }
+    if cname == "embed" and not is_local_callee and not is_extern_call and fidx < 0 and not c.in_const_embed {
+        emit(mut c, e.line, e.col, "`embed` is a constant's whole value")
+    }
     var has_named = false
     for ai in 0usize..e.field_names.len() {
         if not e.field_names[ai].is_empty() { has_named = true; break }
@@ -4680,6 +4944,26 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
 
     if midx >= 0 {
         let mfd = pool.fns[usize.wrap(midx)].copy()
+        if mfd.trait_name.is_empty() and not mfd.is_pub {
+            let mfd_mod = decl_mod_key(mfd.mod_name.copy(), mfd.mod_path.copy())
+            if not mfd_mod.is_empty() and not c.cur_mod.is_empty() and mfd_mod != c.cur_mod and not (mfd_mod.starts_with("std.") and c.cur_mod.starts_with("std.")) {
+                var owner_matches_mod = false
+                let osidx = lookup_struct_idx(c, owner.copy())
+                if osidx >= 0 {
+                    let osd = pool.structs[usize.wrap(osidx)].copy()
+                    if decl_mod_key(osd.mod_name, osd.mod_path) == mfd_mod { owner_matches_mod = true }
+                } else {
+                    let oeidx = lookup_enum_idx(c, owner.copy())
+                    if oeidx >= 0 {
+                        let oed = pool.enums[usize.wrap(oeidx)].copy()
+                        if decl_mod_key(oed.mod_name, oed.mod_path) == mfd_mod { owner_matches_mod = true }
+                    }
+                }
+                if owner_matches_mod {
+                    emit(mut c, e.line, e.col, "`{mname}` is private to `{mfd_mod}`")
+                }
+            }
+        }
         if mfd.is_unsafe and c.unsafe_depth == 0 {
             emit(mut c, e.line, e.col, "`{owner}.{mname}` is an `unsafe` function, so calling it requires `unsafe`")
         }
@@ -4905,6 +5189,462 @@ fn build_symbol_tables(pool: AstPool, c: mut Checker) {
     }
 }
 
+// =========================================================================
+// Multi-File Module, Import, Attribute-Dependency & Private-in-Public Checks
+// =========================================================================
+
+fn dfs_mod_cycle(adj: Map<String, List<String>>, color: mut Map<String, i32>, u: String, c: mut Checker) {
+    color.insert(u.copy(), 1)
+    if let nbrs = adj.find(u.copy()) {
+        for ni in 0usize..nbrs.len() {
+            let v = nbrs[ni].copy()
+            let vc = color.get(v.copy()) ?? 0
+            if vc == 1 {
+                emit(mut c, 1, 1, "imports can't form a cycle: `{u}` imports `{v}`, which leads back to `{u}`")
+            } else if vc == 0 {
+                dfs_mod_cycle(adj, mut color, v, mut c)
+            }
+        }
+    }
+    color.insert(u.copy(), 2)
+}
+
+fn check_modules_and_imports(pool: AstPool, c: mut Checker) {
+    // 1. User module cannot declare `module std` or `module std.*`
+    if pool.module_name == "std" or pool.module_name.starts_with("std.") {
+        emit(mut c, 1, 1, "`std` is the standard library's name")
+    }
+
+    // 2. Collect all loaded modules and per-module local declarations
+    var loaded_mods = Set<String>()
+    var mod_decls = Set<String>()
+    if not c.root_mod.is_empty() { loaded_mods.insert(c.root_mod.copy()) }
+    for i in 0usize..pool.structs.len() {
+        let sd = pool.structs[i].copy()
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        if not mk.is_empty() {
+            loaded_mods.insert(mk.copy())
+            mod_decls.insert("{mk}::{sd.name}")
+        }
+    }
+    for i in 0usize..pool.enums.len() {
+        let ed = pool.enums[i].copy()
+        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        if not mk.is_empty() {
+            loaded_mods.insert(mk.copy())
+            mod_decls.insert("{mk}::{ed.name}")
+        }
+    }
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if fd.name == "__pad" { continue }
+        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        if not mk.is_empty() {
+            loaded_mods.insert(mk.copy())
+            if fd.owner_type.is_empty() {
+                mod_decls.insert("{mk}::{fd.name}")
+            }
+        }
+    }
+    for i in 0usize..pool.type_alias_decls.len() {
+        let ta = pool.type_alias_decls[i].copy()
+        if not ta.mod_name.is_empty() {
+            loaded_mods.insert(ta.mod_name.copy())
+            mod_decls.insert("{ta.mod_name}::{ta.name}")
+        }
+    }
+    for i in 0usize..pool.consts.len() {
+        let cd = pool.consts[i].copy()
+        if not cd.mod_path.is_empty() {
+            loaded_mods.insert(cd.mod_path.copy())
+            mod_decls.insert("{cd.mod_path}::{cd.name}")
+        }
+    }
+    for i in 0usize..pool.imports.len() {
+        let imp = pool.imports[i].copy()
+        if not imp.mod_path.is_empty() { loaded_mods.insert(imp.mod_path.copy()) }
+    }
+
+    // 3. Module import cycle detection (non-std modules)
+    var adj = Map<String, List<String>>()
+    var all_nodes: List<String> = []
+    var seen_nodes = Set<String>()
+    var seen_edges = Set<String>()
+    for i in 0usize..pool.imports.len() {
+        let imp = pool.imports[i].copy()
+        if imp.path.len() == 0 { continue }
+        if imp.path[0] == "std" { continue }
+        let src_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
+        if src_m.starts_with("std.") { continue }
+        let dst_m = join_mod_path_chk(imp.path.copy())
+        if src_m.is_empty() or dst_m.is_empty() { continue }
+        let ek = "{src_m}->{dst_m}"
+        if seen_edges.contains(ek.copy()) { continue }
+        seen_edges.insert(ek)
+        if not seen_nodes.contains(src_m.copy()) {
+            seen_nodes.insert(src_m.copy())
+            all_nodes.push(src_m.copy())
+        }
+        var lst = if let prev = adj.find(src_m.copy()) { prev.copy() } else { List<String>() }
+        lst.push(dst_m)
+        adj.insert(src_m, lst)
+    }
+    var color = Map<String, i32>()
+    for ni in 0usize..all_nodes.len() {
+        let nd = all_nodes[ni].copy()
+        if (color.get(nd.copy()) ?? 0) == 0 {
+            dfs_mod_cycle(adj, mut color, nd, mut c)
+        }
+    }
+
+    // 4. Per-import item checks: duplicates, local shadowing, missing items, non-`pub` items
+    let is_attr_runner = pool.file_path.ends_with("__calxc_attr_run.calx")
+    var last_imp_line = Map<String, i64>()
+    var seen_src_items = Set<String>()
+    var seen_local_items = Set<String>()
+    for i in 0usize..pool.imports.len() {
+        let imp = pool.imports[i].copy()
+        if imp.path.len() == 0 { continue }
+        let is_std_dst = imp.path[0] == "std"
+        let cur_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
+        let dst_m = join_mod_path_chk(imp.path.copy())
+        let dst_loaded = loaded_mods.contains(dst_m.copy())
+        if is_std_dst { continue }
+        let prev_l = last_imp_line.get(cur_m.copy()) ?? -1
+        let is_gen_imp = is_attr_runner or (prev_l >= 0 and imp.line <= prev_l)
+        if not is_gen_imp {
+            last_imp_line.insert(cur_m.copy(), imp.line)
+        }
+        for ii in 0usize..imp.items.len() {
+            let iname = imp.items[ii].copy()
+            let local_nm = if ii < imp.item_aliases.len() and not imp.item_aliases[ii].is_empty() { imp.item_aliases[ii].copy() } else { iname.copy() }
+            let src_k = "{cur_m}::{dst_m}::{iname}"
+            let loc_k = "{cur_m}::{local_nm}"
+            if not is_gen_imp {
+                if seen_src_items.contains(src_k.copy()) {
+                    emit(mut c, imp.line, 1, "`{iname}` is already imported")
+                } else {
+                    seen_src_items.insert(src_k)
+                }
+                if seen_local_items.contains(loc_k.copy()) {
+                    emit(mut c, imp.line, 1, "`{local_nm}` is already imported")
+                } else {
+                    seen_local_items.insert(loc_k)
+                }
+            }
+            if dst_m != cur_m and mod_decls.contains("{cur_m}::{local_nm}") {
+                emit(mut c, imp.line, 1, "`{local_nm}` is already declared in `{cur_m}`")
+            }
+            if dst_loaded and dst_m != cur_m {
+                let qk = "{dst_m}::{iname}"
+                if let sidx = c.struct_map.get(qk.copy()) {
+                    if not pool.structs[sidx].is_pub {
+                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                    }
+                } else if let eidx = c.enum_map.get(qk.copy()) {
+                    if not pool.enums[eidx].is_pub {
+                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                    }
+                } else if let fidx = c.fn_map.get(qk.copy()) {
+                    if not pool.fns[fidx].is_pub {
+                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                    }
+                } else if let aidx = c.alias_map.get(qk.copy()) {
+                    if not pool.type_alias_decls[aidx].is_pub {
+                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                    }
+                } else if c.const_set.contains(qk) {
+                    // ConstDecl doesn't carry is_pub in AstPool
+                } else if let iidx = c.iface_map.get(iname.copy()) {
+                    if not pool.interfaces[iidx].is_pub {
+                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                    }
+                } else if c.extern_map.contains(iname.copy()) {
+                    // extern fn
+                } else {
+                    emit(mut c, imp.line, 1, "`{dst_m}` has no `{iname}`")
+                }
+            }
+        }
+    }
+}
+
+fn check_attr_use_mod_rules(c: mut Checker, use_mod: String, attrs: List<AttrUse>, line: i64, attr_fn_mods: Map<String, String>, attr_needed_mods: Set<String>) {
+    for ai in 0usize..attrs.len() {
+        let an = attrs[ai].name.copy()
+        if is_builtin_attr_name(an.copy()) { continue }
+        var def_mod = String()
+        let dot_p = find_top_char(an.copy(), b'.')
+        if dot_p < an.len() and dot_p > 0 and dot_p + 1 < an.len() {
+            let mp = an[0..dot_p].copy()
+            let fn_nm = an[dot_p + 1..an.len()].copy()
+            if let tmod = c.mod_imports.find("{use_mod}::{mp}") {
+                if let dm = attr_fn_mods.find("{tmod}::{fn_nm}") { def_mod = dm.copy() }
+            }
+        } else {
+            if let imp_t = c.item_imports.find("{use_mod}::{an}") {
+                if let dm = attr_fn_mods.find(imp_t.copy()) { def_mod = dm.copy() }
+            }
+            if def_mod.is_empty() {
+                if let dm = attr_fn_mods.find("{use_mod}::{an}") { def_mod = dm.copy() }
+            }
+            if def_mod.is_empty() {
+                if let dm = attr_fn_mods.find(an.copy()) { def_mod = dm.copy() }
+            }
+        }
+        if not def_mod.is_empty() {
+            if use_mod == def_mod {
+                emit(mut c, line, 1, "`@{an}` is defined in this module, so it can't be used here")
+            } else if attr_needed_mods.contains(use_mod.copy()) {
+                emit(mut c, line, 1, "`@{an}` can't be used in `{use_mod}`, since the attributes need that module themselves")
+            }
+        }
+    }
+}
+
+fn check_attr_module_rules(pool: AstPool, c: mut Checker) {
+    var attr_def_mods = Set<String>()
+    var attr_fn_mods = Map<String, String>()
+    var has_any = false
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if fd.name == "__pad" { continue }
+        if has_attr(fd.attrs, String("attribute")) {
+            let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+            if not mk.is_empty() and not mk.starts_with("std.") {
+                has_any = true
+                attr_def_mods.insert(mk.copy())
+                attr_fn_mods.insert("{mk}::{fd.name}", mk.copy())
+                attr_fn_mods.insert(fd.name.copy(), mk)
+            }
+        }
+    }
+    if not has_any { return }
+
+    // Transitive closure of non-std modules imported by attribute-defining modules
+    var attr_needed_mods = Set<String>()
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0usize..pool.imports.len() {
+            let imp = pool.imports[i].copy()
+            if imp.path.len() == 0 or imp.path[0] == "std" { continue }
+            let src_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
+            let dst_m = join_mod_path_chk(imp.path.copy())
+            if (attr_def_mods.contains(src_m.copy()) or attr_needed_mods.contains(src_m)) and not attr_needed_mods.contains(dst_m.copy()) {
+                attr_needed_mods.insert(dst_m)
+                changed = true
+            }
+        }
+    }
+
+    for i in 0usize..pool.structs.len() {
+        let sd = pool.structs[i].copy()
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        if not mk.is_empty() and not mk.starts_with("std.") {
+            check_attr_use_mod_rules(mut c, mk, sd.attrs, sd.line, attr_fn_mods, attr_needed_mods)
+        }
+    }
+    for i in 0usize..pool.enums.len() {
+        let ed = pool.enums[i].copy()
+        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        if not mk.is_empty() and not mk.starts_with("std.") {
+            check_attr_use_mod_rules(mut c, mk, ed.attrs, ed.line, attr_fn_mods, attr_needed_mods)
+        }
+    }
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if fd.name == "__pad" { continue }
+        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        if not mk.is_empty() and not mk.starts_with("std.") {
+            check_attr_use_mod_rules(mut c, mk, fd.attrs, fd.line, attr_fn_mods, attr_needed_mods)
+        }
+    }
+}
+
+fn find_private_type_in_sig(pool: AstPool, c: Checker, mod_key: String, raw: String, depth: i32) -> String {
+    if depth > 16 { return String() }
+    let s = trim_s(raw)
+    if s.is_empty() or s == "__any" or s == "Self" or is_prim_copy_type(s.copy()) { return String() }
+
+    // Handle function types: `fn(A, B) -> R ! E`, `fn(A) ! E`, `unsafe fn(...)`, `extern "C" fn(...)`, `Fn(...)`
+    var fn_start: usize = s.len()
+    if s.starts_with("fn(") { fn_start = 2 }
+    else if s.starts_with("unsafe fn(") { fn_start = 9 }
+    else if s.starts_with("Fn(") { fn_start = 2 }
+    else if s.starts_with("FnMut(") { fn_start = 5 }
+    else if s.starts_with("FnOnce(") { fn_start = 6 }
+    else if s.starts_with("extern ") {
+        let ppos = find_top_char(s.copy(), b'(')
+        if ppos < s.len() { fn_start = ppos }
+    }
+    if fn_start < s.len() and s.byte_at(fn_start) == b'(' {
+        var dep: i32 = 0
+        var close_p = s.len()
+        for ci in fn_start..s.len() {
+            let b = s.byte_at(ci)
+            if b == b'(' { dep += 1 }
+            else if b == b')' {
+                dep -= 1
+                if dep == 0 { close_p = ci; break }
+            }
+        }
+        if close_p < s.len() {
+            let pinner = trim_s(s[fn_start + 1..close_p].copy())
+            if not pinner.is_empty() {
+                let pparts = split_top(pinner, b',')
+                for pi in 0usize..pparts.len() {
+                    var pt = trim_s(pparts[pi].copy())
+                    if pt.starts_with("mut ") { pt = trim_s(pt[4..pt.len()].copy()) }
+                    else if pt.starts_with("own ") { pt = trim_s(pt[4..pt.len()].copy()) }
+                    let r = find_private_type_in_sig(pool, c, mod_key.copy(), pt, depth + 1)
+                    if not r.is_empty() { return r }
+                }
+            }
+            var rest = trim_s(s[close_p + 1..s.len()].copy())
+            if rest.starts_with("->") {
+                rest = trim_s(rest[2..rest.len()].copy())
+            }
+            if not rest.is_empty() {
+                let (ok_p, err_p, is_f) = split_fallible(rest.copy())
+                if is_f {
+                    let r1 = find_private_type_in_sig(pool, c, mod_key.copy(), ok_p, depth + 1)
+                    if not r1.is_empty() { return r1 }
+                    return find_private_type_in_sig(pool, c, mod_key, err_p, depth + 1)
+                }
+                return find_private_type_in_sig(pool, c, mod_key, rest, depth + 1)
+            }
+            return String()
+        }
+    }
+
+    let (ok_t, err_t, is_fall) = split_fallible(s.copy())
+    if is_fall {
+        let r1 = find_private_type_in_sig(pool, c, mod_key.copy(), ok_t, depth + 1)
+        if not r1.is_empty() { return r1 }
+        return find_private_type_in_sig(pool, c, mod_key, err_t, depth + 1)
+    }
+    if s.ends_with("?") and s.len() > 1 {
+        return find_private_type_in_sig(pool, c, mod_key, s[0..s.len() - 1].copy(), depth + 1)
+    }
+    if s.starts_with("*const ") {
+        return find_private_type_in_sig(pool, c, mod_key, s[7..s.len()].copy(), depth + 1)
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        return find_private_type_in_sig(pool, c, mod_key, s[1..s.len()].copy(), depth + 1)
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let parts = split_top(s[1..s.len() - 1].copy(), b';')
+        if parts.len() >= 1 {
+            return find_private_type_in_sig(pool, c, mod_key, parts[0].copy(), depth + 1)
+        }
+        return String()
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let parts = split_top(s[1..s.len() - 1].copy(), b',')
+        for i in 0usize..parts.len() {
+            let r = find_private_type_in_sig(pool, c, mod_key.copy(), parts[i].copy(), depth + 1)
+            if not r.is_empty() { return r }
+        }
+        return String()
+    }
+
+    let base = strip_generic_base(s.copy())
+    if not is_builtin_type_or_trait_name(base.copy()) {
+        let qk = "{mod_key}::{base}"
+        if let sidx = c.struct_map.get(qk.copy()) {
+            if not pool.structs[sidx].is_pub { return base }
+        } else if let eidx = c.enum_map.get(qk.copy()) {
+            if not pool.enums[eidx].is_pub { return base }
+        } else if let aidx = c.alias_map.get(qk) {
+            let ta = pool.type_alias_decls[aidx].copy()
+            if not ta.is_pub and ta.type_params.len() == 0 {
+                let r = find_private_type_in_sig(pool, c, mod_key.copy(), ta.rhs, depth + 1)
+                if not r.is_empty() { return r }
+            }
+        }
+    }
+    let targs = generic_type_args(s)
+    for i in 0usize..targs.len() {
+        let r = find_private_type_in_sig(pool, c, mod_key.copy(), targs[i].copy(), depth + 1)
+        if not r.is_empty() { return r }
+    }
+    return String()
+}
+
+fn check_private_in_public(pool: AstPool, c: mut Checker) {
+    // 1. `pub` fields of `pub` structs
+    for i in 0usize..pool.structs.len() {
+        let sd = pool.structs[i].copy()
+        if not sd.is_pub { continue }
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        if mk.is_empty() or mk.starts_with("std.") { continue }
+        for fi in 0usize..sd.fields.len() {
+            let fld = sd.fields[fi].copy()
+            if not fld.is_pub { continue }
+            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), fld.type_name, 0)
+            if not priv_t.is_empty() {
+                emit(mut c, sd.line, 1, "`{priv_t}` isn't `pub`, so a `pub` field of a `pub` struct can't hold it")
+            }
+        }
+    }
+
+    // 2. `pub` functions (and `pub` methods of `pub` types)
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if fd.name == "__pad" or fd.is_extern or not fd.is_pub { continue }
+        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        if mk.is_empty() or mk.starts_with("std.") { continue }
+        if not fd.owner_type.is_empty() {
+            let ob = strip_generic_base(fd.owner_type.copy())
+            let oqk = "{mk}::{ob}"
+            if let osidx = c.struct_map.get(oqk.copy()) {
+                if not pool.structs[osidx].is_pub { continue }
+            } else if let oeidx = c.enum_map.get(oqk) {
+                if not pool.enums[oeidx].is_pub { continue }
+            }
+        }
+        for pi in 0usize..fd.params.len() {
+            let p = fd.params[pi].copy()
+            if p.is_self { continue }
+            let priv_t = find_private_type_in_sig(pool, c, mk.copy(), p.type_name, 0)
+            if not priv_t.is_empty() {
+                emit(mut c, fd.line, 1, "`{priv_t}` isn't `pub`, so a `pub` function can't take it")
+            }
+        }
+        let (ok_t, err_t, is_fall) = split_fallible(fd.ret_type.copy())
+        let priv_ok = find_private_type_in_sig(pool, c, mk.copy(), ok_t, 0)
+        if not priv_ok.is_empty() {
+            emit(mut c, fd.line, 1, "`{priv_ok}` isn't `pub`, so a `pub` function can't return it")
+        }
+        if is_fall {
+            let priv_err = find_private_type_in_sig(pool, c, mk.copy(), err_t, 0)
+            if not priv_err.is_empty() {
+                emit(mut c, fd.line, 1, "`{priv_err}` isn't `pub`, so a `pub` function can't fail with it")
+            }
+        }
+    }
+
+    // 3. `pub` enums' variant payloads
+    for i in 0usize..pool.enums.len() {
+        let ed = pool.enums[i].copy()
+        if not ed.is_pub { continue }
+        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        if mk.is_empty() or mk.starts_with("std.") { continue }
+        for vi in 0usize..ed.variant_types.len() {
+            let vt = ed.variant_types[vi].copy()
+            if vt.is_empty() { continue }
+            let parts = split_top(vt, b',')
+            for pi in 0usize..parts.len() {
+                let priv_t = find_private_type_in_sig(pool, c, mk.copy(), parts[pi].copy(), 0)
+                if not priv_t.is_empty() {
+                    emit(mut c, ed.line, 1, "`{priv_t}` isn't `pub`, so a `pub` enum can't hold it")
+                }
+            }
+        }
+    }
+}
+
 pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
     var c = Checker {
         file: pool.file_path.copy(),
@@ -4964,16 +5704,20 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
         no_unsafe_closure_depth: 0,
         no_outer_mut_scope: 0,
         in_for_iter_expr: false,
+        in_const_embed: false,
     }
 
     compute_root_bounds(pool, mut c)
     build_symbol_tables(pool, mut c)
+    check_modules_and_imports(pool, mut c)
     check_duplicate_and_builtin_decls(pool, mut c)
     check_type_alias_cycles(pool, mut c)
     check_recursive_structs(pool, mut c)
     check_enums(pool, mut c)
     check_consts(pool, mut c)
     check_imports_wasm(pool, mut c)
+    check_attr_module_rules(pool, mut c)
+    check_private_in_public(pool, mut c)
     check_non_fn_attrs(pool, mut c)
     check_extern_fns(pool, mut c)
     check_fn_decls_and_build_kind(pool, mut c)

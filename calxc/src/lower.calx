@@ -16156,6 +16156,124 @@ fn has_on_load_attr(attrs: List<AttrUse>) -> bool {
     return false
 }
 
+fn imp_path_has_upper(parts: List<String>) -> bool {
+    for pi in 0usize..parts.len() {
+        let s = parts[pi].copy()
+        for ci in 0usize..s.len() {
+            let b = s.byte_at(ci)
+            if b >= b'A' and b <= b'Z' { return true }
+        }
+    }
+    return false
+}
+
+fn scan_empty_import_lists(src: String, file_path: String, out: mut List<Diag>) {
+    var ls: usize = 0
+    var lno: i64 = 1
+    var in_hash_str = false
+    while ls < src.len() {
+        var le = ls
+        while le < src.len() and src.byte_at(le) != b'\n' { le += 1 }
+        var line = src[ls..le].copy()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].copy() }
+        if in_hash_str {
+            if line.contains("\"#") { in_hash_str = false }
+        } else {
+            if line.contains("#\"") and not line.contains("\"#") {
+                in_hash_str = true
+            } else {
+                var tl = line.copy()
+                while tl.starts_with(" ") or tl.starts_with("\t") { tl = tl[1..tl.len()].copy() }
+                if tl.starts_with("import ") and not tl.contains("\"") {
+                    // Strip trailing `//` comment
+                    var code_end = tl.len()
+                    for ci in 0usize..tl.len() {
+                        if ci + 1 < tl.len() and tl.byte_at(ci) == b'/' and tl.byte_at(ci + 1) == b'/' {
+                            code_end = ci
+                            break
+                        }
+                    }
+                    let code = tl[0..code_end].copy()
+                    // Detect `.{` followed only by whitespace before `}`
+                    for ci in 0usize..code.len() {
+                        if ci + 1 < code.len() and code.byte_at(ci) == b'.' and code.byte_at(ci + 1) == b'{' {
+                            var cj = ci + 2
+                            while cj < code.len() and (code.byte_at(cj) == b' ' or code.byte_at(cj) == b'\t') { cj += 1 }
+                            if cj < code.len() and code.byte_at(cj) == b'}' {
+                                __calxc_main_enter()
+                                out.push(Diag {
+                                    file: fresh_main_str(file_path.copy()),
+                                    line: lno,
+                                    col: 1,
+                                    msg: fresh_main_str(String("an import list names what it imports, as in `.\{Name\}`; to import the module itself, leave the list out")),
+                                })
+                                __calxc_main_exit()
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ls = le + 1
+        lno += 1
+    }
+}
+
+fn scan_sub_module_header(sub_src: String, sub_mod: String, is_nested: bool) -> (bool, i64, String) {
+    var ls: usize = 0
+    var lno: i64 = 1
+    var in_block_cmt = false
+    while ls < sub_src.len() {
+        var le = ls
+        while le < sub_src.len() and sub_src.byte_at(le) != b'\n' { le += 1 }
+        var line = sub_src[ls..le].copy()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].copy() }
+        var tl = line.copy()
+        while tl.starts_with(" ") or tl.starts_with("\t") { tl = tl[1..tl.len()].copy() }
+        if in_block_cmt {
+            if tl.contains("*/") { in_block_cmt = false }
+            ls = le + 1
+            lno += 1
+            continue
+        }
+        if tl.is_empty() or tl.starts_with("//") {
+            ls = le + 1
+            lno += 1
+            continue
+        }
+        if tl.starts_with("/*") {
+            if not tl.contains("*/") { in_block_cmt = true }
+            ls = le + 1
+            lno += 1
+            continue
+        }
+        if tl.starts_with("module ") or tl.starts_with("module\t") {
+            var rest = tl[6..tl.len()].copy()
+            while rest.starts_with(" ") or rest.starts_with("\t") { rest = rest[1..rest.len()].copy() }
+            var end_m: usize = 0
+            while end_m < rest.len() {
+                let b = rest.byte_at(end_m)
+                if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.' {
+                    end_m += 1
+                } else {
+                    break
+                }
+            }
+            let decl_mod = rest[0..end_m].copy()
+            if decl_mod != sub_mod {
+                return (true, lno, "this file is module `{sub_mod}` by its place, so its `module` line must say `module {sub_mod}`")
+            }
+            return (false, 0, String())
+        }
+        if is_nested {
+            return (true, lno, "a module in a folder starts with its `module` line: `module {sub_mod}`")
+        }
+        return (false, 0, String())
+    }
+    return (false, 0, String())
+}
+
 pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag>) {
     return lower_program_ex(file_path, src, false)
 }
@@ -16166,7 +16284,12 @@ pub fn lower_program_ex(file_path: String, src: own String, test_mode: bool) -> 
 
 pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, opts: CheckOpts) -> (IrModule, List<Diag>) {
     __calxc_ast_begin()
+    var pre_diags: List<Diag> = []
+    scan_empty_import_lists(src, file_path.copy(), mut pre_diags)
     var pool = parse_source(file_path.copy(), src)
+    for pdi in 0usize..pre_diags.len() {
+        pool.diags.push(pre_diags[pdi].copy())
+    }
     let root_mod = if not pool.module_name.is_empty() { pool.module_name.copy() } else { file_stem(file_path.copy()) }
     for i in 0usize..pool.fns.len() {
         pool.fns[i].mod_name = root_mod.copy()
@@ -16249,6 +16372,21 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             pprobe = par
         } else { break }
     }
+    // If root file declared a dotted module name (e.g. `module app.main` in `app/main.calx`),
+    // walk up one directory per `.` in `pool.module_name` so sibling imports like `import app.geo` resolve!
+    var mod_root = String()
+    if pool.module_name.contains(".") {
+        var mroot = base_dir.copy()
+        for ci in 0usize..pool.module_name.len() {
+            if pool.module_name.byte_at(ci) == b'.' {
+                if let par = path.parent_dir(mroot.copy()) {
+                    mroot = par
+                }
+            }
+        }
+        mod_root = mroot
+        if src_root.is_empty() { src_root = mod_root.copy() }
+    }
     // Auto-discover repo `std/` directory for pure-Calx stdlib imports!
     var std_dir = String()
     if is_file(String("std/math.calx")) { std_dir = String("std") }
@@ -16294,15 +16432,49 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     while imp_idx < pool.imports.len() {
         let imp = pool.imports[imp_idx].copy()
         imp_idx += 1
-        let full = resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host)
-        if full.is_empty() { continue }
+        let is_std_imp = imp.path.len() >= 1 and imp.path[0] == "std"
+        let sub_mod = join_mod_path(imp.path.copy())
+        if not is_std_imp and imp_path_has_upper(imp.path.copy()) {
+            __calxc_main_enter()
+            pool.diags.push(Diag { file: fresh_main_str(file_path.copy()), line: imp.line, col: 1, msg: fresh_main_str("there's no module `{sub_mod}`") })
+            __calxc_main_exit()
+            continue
+        }
+        var full = resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host)
+        if full.is_empty() and not is_std_imp and not mod_root.is_empty() {
+            full = resolve_import_file(imp.path.copy(), mod_root.copy(), String(), String(), dep_dirs.copy(), std_dir.copy(), is_self_host)
+        }
+        if full.is_empty() and not is_std_imp and not imp.mod_path.is_empty() {
+            if let imp_dir = find_str_str(mod_dirs, imp.mod_path.copy()) {
+                full = resolve_import_file(imp.path.copy(), imp_dir, String(), String(), dep_dirs.copy(), std_dir.copy(), is_self_host)
+            }
+        }
+        if full.is_empty() {
+            if not is_std_imp and imp.path.len() >= 1 {
+                __calxc_main_enter()
+                pool.diags.push(Diag { file: fresh_main_str(file_path.copy()), line: imp.line, col: 1, msg: fresh_main_str("there's no module `{sub_mod}`") })
+                __calxc_main_exit()
+            }
+            continue
+        }
         let norm_full = full.replace("\\", "/")
         if visited.contains(norm_full) { continue }
         visited.insert(norm_full)
-        let sub_mod = join_mod_path(imp.path.copy())
         let sub_dir = path.parent_dir(full.copy()) ?? String(".")
+        let is_dep_imp = imp.path.len() >= 1 and dep_dirs.contains(imp.path[0].copy())
         __calxc_scratch_begin()
         if let ok(some(sub_src)) = read_text(full.copy()) {
+            if not is_std_imp {
+                scan_empty_import_lists(sub_src, full.copy(), mut pool.diags)
+                if not is_dep_imp {
+                    let (bad_hdr, hdr_line, hdr_msg) = scan_sub_module_header(sub_src, sub_mod.copy(), imp.path.len() >= 2)
+                    if bad_hdr {
+                        __calxc_main_enter()
+                        pool.diags.push(Diag { file: fresh_main_str(full.copy()), line: hdr_line, col: 1, msg: fresh_main_str(hdr_msg) })
+                        __calxc_main_exit()
+                    }
+                }
+            }
             pool = parse_source_append_scratch_src(pool, full, sub_src, sub_mod.copy(), false)
             mod_dirs.insert(sub_mod.copy(), sub_dir)
             while const_mod_list.len() < pool.consts.len() { const_mod_list.push(sub_mod.copy()) }
