@@ -1,0 +1,96 @@
+/// A picture for tests, which says which frame it is: eight colour bars, a white square that moves
+/// four pixels a frame, and the frame's number in sixteen black or white cells along the bottom,
+/// large enough to be read back from a picture an encoder has been at.
+///
+/// It's made of rectangles, so a GPU fills them with no shader (`Texture.draw_pattern` in
+/// `winmedia.d3d11`), and what each pixel has to be is worked out here, by nothing that drew it.
+module pattern
+
+/// A rectangle of pixels: from `left` and `top` up to, and without, `right` and `bottom`.
+pub struct Rect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+impl Rect {
+    pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        return Rect { left: left, top: top, right: right, bottom: bottom }
+    }
+
+    pub fn width(self) -> i32 {
+        return self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        return self.bottom - self.top
+    }
+
+    pub fn holds(self, x: i32, y: i32) -> bool {
+        return x >= self.left and x < self.right and y >= self.top and y < self.bottom
+    }
+}
+
+/// Part of the picture: blue, green and red from 0 to 1, and where it goes. A later part covers an
+/// earlier one.
+pub struct Part {
+    pub blue: f32
+    pub green: f32
+    pub red: f32
+    pub at: Rect
+}
+
+const CELLS: i32 = 16
+
+// White, yellow, cyan, green, magenta, red, blue and black, as blue, green and red.
+const BARS: [(f32, f32, f32); 8] = [(1.0, 1.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 1.0),
+    (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+
+/// The parts of frame `number` of a picture this large, which is at least 32 pixels each way.
+pub fn parts(width: i32, height: i32, number: u32) -> List<Part> {
+    if width < 32 or height < 32 {
+        panic("the pattern needs at least 32 pixels each way, and this is {width} x {height}")
+    }
+    var out: List<Part> = []
+    let floor = height - height / 8
+    for i in 0..8 {
+        let c = BARS[usize.wrap(i)]
+        out.push(Part { blue: c.0, green: c.1, red: c.2, at: Rect.new(width * i / 8, 0, width * (i + 1) / 8, floor) })
+    }
+    // The square goes along the middle, over a grey strip that it shows against everywhere.
+    let side = height / 8
+    let top = floor / 2 - side / 2
+    out.push(Part { blue: 0.2, green: 0.2, red: 0.2, at: Rect.new(0, top, width, top + side) })
+    let room = width - side
+    let left = i32.wrap(u32.wrap(room) - 1 - number * 4 % u32.wrap(room))
+    out.push(Part { blue: 1.0, green: 1.0, red: 1.0, at: Rect.new(left, top, left + side, top + side) })
+    for i in 0..CELLS {
+        let one = number >> u32.wrap(CELLS - 1 - i) & 1 == 1
+        let level: f32 = if one { 1.0 } else { 0.0 }
+        let at = Rect.new(width * i / CELLS, floor, width * (i + 1) / CELLS, height)
+        out.push(Part { blue: level, green: level, red: level, at: at })
+    }
+    return out
+}
+
+// A level from 0 to 1 as a byte.
+fn byte(level: f32) -> u8 {
+    return u8.wrap(i32.round(level * 255.0))
+}
+
+/// What the pixel at `x` and `y` has to be, as the bytes of a BGRA texture.
+pub fn pixel(of: List<Part>, x: i32, y: i32) -> [u8; 4] {
+    var out: [u8; 4] = [0, 0, 0, 255]
+    for p in of {
+        if p.at.holds(x, y) {
+            out = [byte(p.blue), byte(p.green), byte(p.red), 255]
+        }
+    }
+    return out
+}
+
+/// The middle of the cell that holds bit `i` of the number, counted from the highest of 16.
+pub fn cell(width: i32, height: i32, i: i32) -> (i32, i32) {
+    return ((width * i / CELLS + width * (i + 1) / CELLS) / 2, height - height / 16 - 1)
+}

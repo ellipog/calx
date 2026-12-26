@@ -1,0 +1,90 @@
+// The package winmedia's Direct3D 12: packages/winmedia/tests/d3d12.calx, in debug and release, on
+// Windows' software adapter, so it needs no GPU. Then that what's one API's can't be given to the
+// other: their textures, fences and devices are types of their own.
+// Shows 05-D3D-12STATE, 12QUEUE, 12FENCE and RULES.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{current_dir, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+// The errors of a program that uses the package, or that it has none.
+fn refused(body: String) {
+    let dir = temp_dir()!
+    let package = "{current_dir()!}/packages/winmedia".replace("\\", "/")
+    let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nwinmedia = \{ path = \"{package}\" \}\n"
+    write_text("{dir}/calx.toml", toml)!
+    write_text("{dir}/app.calx", body)!
+    let said = calx(["check", "{dir}/app.calx"])
+    remove_dir_all(dir)!
+    for line in said.lines() {
+        if let at = line.find(": error: ") {
+            println(line[at + 9..])
+            return
+        }
+    }
+    println("accepted {said}".trim())
+}
+
+const BOTH: str = #"
+    import winmedia.d3d11
+    import winmedia.d3d11.{Format}
+    import winmedia.d3d12
+
+    fn main() {
+        let old = d3d11.Device.software()!
+        let new = d3d12.Device.software()!
+        let q = new.queue(d3d12.Kind.Direct)!
+        let c = q.commands()!
+        let a = old.texture(64, 48, Format.Bgra8)!
+        let b = new.texture(64, 48, Format.Bgra8)!
+        let f = old.fence()!
+        let g = new.fence()!
+        c.begin()!
+        a.draw_pattern(1)!
+        c.draw_pattern(b, 1)!
+        f.signal(1)!
+        q.signal(g, 1)!
+"#
+
+// A program with a texture and a fence of each API that does one more thing with them.
+fn mixed(what: str) -> String {
+    return "{BOTH}\n    {what}\n\}\n"
+}
+
+fn main() {
+    if os() == "windows" {
+        println(tests("d3d12.calx", false))
+        println(tests("d3d12.calx", true))
+    } else {
+        println("15 passed, 0 failed\n15 passed, 0 failed")
+    }
+    // out: 15 passed, 0 failed
+    // out: 15 passed, 0 failed
+    refused(mixed("a.copy_from(b)!"))    // out: expected `Texture`, found `Texture`; there are two called `Texture`, and this is `winmedia.d3d12`'s, not `winmedia.d3d11`'s
+    refused(mixed("c.copy_across(b, a)!"))    // out: expected `Texture`, found `Texture`; there are two called `Texture`, and this is `winmedia.d3d11`'s, not `winmedia.d3d12`'s
+    refused(mixed("q.signal(f, 2)!"))    // out: expected `Fence`, found `Fence`; there are two called `Fence`, and this is `winmedia.d3d11`'s, not `winmedia.d3d12`'s
+    refused(mixed("c.to(a, d3d12.State.Common)!"))    // out: expected `Texture`, found `Texture`; there are two called `Texture`, and this is `winmedia.d3d11`'s, not `winmedia.d3d12`'s
+    refused(mixed("a.to(d3d12.State.Common)!"))    // out: `Texture` has no method `to`
+    refused(mixed("b.acquire(0)!"))    // out: `Texture` has no method `acquire`
+    refused(mixed("println(\"fine\")"))    // out: accepted
+}

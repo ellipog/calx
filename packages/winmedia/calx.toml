@@ -1,0 +1,54 @@
+[package]
+name = "winmedia"
+version = "0.1.0"
+description = "Windows' Direct3D, screen capture and sound"
+
+[dependencies]
+media = { path = "../media" }
+
+[c]
+include = ["c"]
+
+# Every system but Windows gets none.c, whose functions all say E_NOTIMPL. A DLL is imported only by
+# a program that reaches a function using it.
+[c.windows]
+sources = [
+    "c/guids.c",
+    "c/win.c",
+    "c/d3d11.c",
+    "c/d3d12.c",
+    "c/capture.c",
+    "c/wasapi.c",
+    "c/ui.c",
+]
+define = [
+    "WIN32_LEAN_AND_MEAN",
+    "NOMINMAX",
+    "COBJMACROS",
+    "_WIN32_WINNT=0x0A00",
+    "WINVER=0x0A00",
+    "NTDDI_VERSION=0x0A000010",
+    "WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION=0x130000",
+]
+libraries = [
+    "d3d11",
+    "d3d12",
+    "dxgi",
+    "ole32",
+    "avrt",
+    "mmdevapi",
+    "runtimeobject",
+    "user32",
+    "gdi32",
+    "shell32",
+    "dwmapi",
+]
+
+[c.linux]
+sources = ["c/none.c"]
+
+[c.macos]
+sources = ["c/none.c"]
+
+[c.ios]
+sources = ["c/none.c"]

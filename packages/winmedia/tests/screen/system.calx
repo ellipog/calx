@@ -1,0 +1,408 @@
+// winmedia.screen on a made-up system (system.c and fake.c), whose displays, windows and captures are
+// only there for the test. What's asked of it, and what becomes of its answers, is as it is on
+// Windows' own. tests/packages/winmedia_screen.calx runs these.
+module system
+
+import winmedia
+import winmedia.{Open, open_now}
+import winmedia.capture.{Capture, Picture, Settings, Source}
+import winmedia.d3d11.{Device, Format, Rotation, Texture}
+import winmedia.pattern.{Rect}
+import winmedia.screen
+import winmedia.screen.{Duplication, Graphics, Screen}
+
+extern "C" {
+    fn fake_system()
+    fn fake_display(on: u32, luid: i64, monitor: u64, box: *const i32, rotation: u32, space: u32, white: u32, knows: u32, shows: usize)
+    fn fake_change()
+    fn fake_unplug()
+    fn fake_window(which: u32, window: u64, monitor: u64, width: i32, height: i32, affinity: u32)
+    fn fake_refuses(code: i32, times: u32)
+    fn fake_can(capture: u32, without_cursor: u32)
+    fn fake_asked(out: *u32)
+    fn fake_system_over() -> i32
+    fn fake_last() -> usize
+    fn fake_dup_say(f: usize, answer: i32, present: i64, mouse: i64, x: i32, y: i32, visible: u32, frames: u32, protected: u32)
+    fn fake_wgc_show(f: usize, width: i32, height: i32, time: i64, later: u32) -> usize
+    fn fake_wgc_asked(f: usize, out: *i64)
+}
+
+const NO_INTERFACE: u32 = 0x80004002
+const DENIED: u32 = 0x80070005
+
+// DXGI's numbers for sRGB and for HDR10, one of which is a display's colours.
+const SDR: u32 = 0
+const HDR: u32 = 12
+
+// A display of the made-up system, on the software adapter if nothing else is said.
+struct Monitor {
+    monitor: u64 = 0x10001
+    left: i32 = 0
+    top: i32 = 0
+    width: i32 = 64
+    height: i32 = 48
+    // As DXGI_MODE_ROTATION, where 1 is upright and each of the next is a quarter turn more.
+    rotation: u32 = 1
+    space: u32 = SDR
+    // In thousandths of 80 nits.
+    white: u32 = 1000
+    // The newest IDXGIOutput it has.
+    knows: u32 = 6
+}
+
+fn plug(on: u32, luid: i64, d: Monitor, shows: Texture) {
+    let box: [i32; 4] = [d.left, d.top, d.left + d.width, d.top + d.height]
+    unsafe { fake_display(on, luid, d.monitor, addr_of(box[0]), d.rotation, d.space, d.white, d.knows, shows.record()) }
+}
+
+// All of the system's was given back and closed, and nothing was asked the wrong way.
+fn over() {
+    let wrong = unsafe { fake_system_over() }
+    assert(wrong == 0, "{wrong} of the system's still held, or used wrongly")
+}
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn picture<S: Source>(c: mut Capture<S>) -> Picture {
+    match c.next(1000) {
+        Picture(p) => return p,
+        Quiet => panic("quiet, and not a picture"),
+        Full => panic("full, and not a picture"),
+        Changed(change) => panic("{change}, and not a picture"),
+        Ended(end) => panic("{end}, and not a picture"),
+    }
+}
+
+fn news<S: Source>(c: mut Capture<S>) -> String {
+    return match c.next(1000) {
+        Picture(p) => "Picture({p.number})",
+        Quiet => String("Quiet"),
+        Full => String("Full"),
+        Changed(change) => "{change}",
+        Ended(end) => "Ended({end})",
+    }
+}
+
+fn expect<S: Source>(c: mut Capture<S>, want: String) {
+    let got = news(mut c)
+    assert(got == want, "{got}, and not {want}")
+}
+
+// The next frame of the duplication that was made last.
+fn duplicate_shows(time: i64) {
+    unsafe { fake_dup_say(fake_last(), 0, time, 0, 0, 0, 0, 1, 0) }
+}
+
+// A surface that's black but for red at its top left.
+fn marked(d: Device, width: u32, height: u32) -> Texture ! winmedia.WinError {
+    let t = try d.texture(width, height, Format.Bgra8)
+    try t.fill([0.0, 0.0, 0.0, 1.0], none)
+    try t.fill([1.0, 0.0, 0.0, 1.0], some(Rect.new(0, 0, 8, 8)))
+    return t
+}
+
+// Which corner of a picture of 64 by 48 is red.
+fn red_corner(d: Device, p: Picture) -> String {
+    let pixels = d.read_back(p.texture)!
+    var out = String()
+    for (x, y, name) in [(0usize, 0usize, "top left"), (63, 0, "top right"), (63, 47, "bottom right"), (0, 47, "bottom left")] {
+        if pixels.bgra(x, y) == [0, 0, 255, 255] {
+            out.push_str(name)
+        }
+    }
+    return out
+}
+
+@test
+fn displays_are_told_as_they_are() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        let shows = try d.texture(64, 48, Format.Bgra8)
+        assert((try screen.screens()).is_empty())
+        let none_there = try screen.support()
+        assert(none_there.graphics and not none_there.duplication and not none_there.duplication_hdr)
+        plug(0, 7, Monitor { monitor: 11, left: -1920, top: -200, width: 1920, height: 1080 }, shows)
+        plug(0, 7, Monitor { monitor: 12, width: 1080, height: 1920, rotation: 2, space: HDR, white: 2500 }, shows)
+        plug(1, -9000000000, Monitor { monitor: 13, left: 1080, width: 2560, height: 1440, rotation: 3, white: 3000 }, shows)
+        plug(1, -9000000000, Monitor { monitor: 14, left: 3640, width: 1440, height: 2560, rotation: 4, space: HDR, white: 0 }, shows)
+        let want: List<Screen> = [
+            Screen {
+                output: 11, adapter: 7, left: -1920, top: -200, width: 1920, height: 1080, rotation: Rotation.None, hdr: false, white: 80.0,
+            },
+            Screen {
+                output: 12, adapter: 7, left: 0, top: 0, width: 1080, height: 1920, rotation: Rotation.Quarter, hdr: true, white: 200.0,
+            },
+            // A white of its own is only an HDR display's.
+            Screen {
+                output: 13, adapter: -9000000000, left: 1080, top: 0, width: 2560, height: 1440, rotation: Rotation.Half, hdr: false, white: 80.0,
+            },
+            Screen {
+                output: 14, adapter: -9000000000, left: 3640, top: 0, width: 1440, height: 2560, rotation: Rotation.ThreeQuarters, hdr: true, white: 80.0,
+            },
+        ]
+        let got = try screen.screens()
+        assert(got == want, "{got}")
+        unsafe { fake_window(0, 0x123, 13, 300, 200, 0) }
+        assert((try screen.screen_of(0x123)) == want[2])
+        // One of before Windows 10 1703 can't say that it's in HDR.
+        plug(0, 7, Monitor { monitor: 12, width: 1080, height: 1920, rotation: 2, space: HDR, white: 2500, knows: 5 }, shows)
+        assert(not (try screen.screens())[1].hdr)
+        // What can be captured with.
+        for (knows, dup, hdr) in [(6u32, true, true), (1, true, false), (0, false, false)] {
+            plug(0, 7, Monitor { monitor: 11, knows: knows }, shows)
+            let can = try screen.support()
+            assert(can.duplication == dup and can.duplication_hdr == hdr, "{knows}: {can}")
+            assert(can.graphics and can.graphics_without_cursor)
+        }
+        unsafe { fake_can(1, 0) }
+        var can = try screen.support()
+        assert(can.graphics and not can.graphics_without_cursor)
+        unsafe { fake_can(0, 1) }
+        can = try screen.support()
+        assert(not can.graphics and not can.graphics_without_cursor)
+        over()
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_turned_display_comes_out_upright() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        let turns: List<(u32, Rotation, str)> = [
+            (1, Rotation.None, "top left"),
+            (2, Rotation.Quarter, "top right"),
+            (3, Rotation.Half, "bottom right"),
+            (4, Rotation.ThreeQuarters, "bottom left"),
+        ]
+        for (rotation, turned, corner) in turns {
+            // The surface of one on its side isn't turned.
+            let shows = if rotation % 2 == 0 { try marked(d, 48, 64) } else { try marked(d, 64, 48) }
+            plug(0, d.adapter(), Monitor { rotation: rotation }, shows)
+            var c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), Settings())
+            assert(c.target().rotation == turned and c.size() == (64, 48), "{rotation}: {c.size()}")
+            duplicate_shows(1)
+            assert(red_corner(d, picture(mut c)) == corner, "{turned}")
+            _ = c.stop()
+            // Windows Graphics Capture turns it before anyone sees it.
+            plug(0, d.adapter(), Monitor { rotation: rotation }, try marked(d, 64, 48))
+            var g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings())
+            assert(g.target().rotation == Rotation.None and g.size() == (64, 48))
+            _ = unsafe { fake_wgc_show(fake_last(), 64, 48, 1, 0) }
+            assert(red_corner(d, picture(mut g)) == "top left", "{turned}")
+            _ = g.stop()
+        }
+        // It's turned while it's captured, which ends the duplication.
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        var c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), Settings())
+        plug(0, d.adapter(), Monitor { rotation: 3 }, try marked(d, 64, 48))
+        unsafe { fake_dup_say(fake_last(), i32.wrap(winmedia.ACCESS_LOST), 0, 0, 0, 0, 0, 0, 0) }
+        expect(mut c, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut c, "Regained(1)")
+        expect(mut c, "Turned(Half)")
+        duplicate_shows(2)
+        assert(red_corner(d, picture(mut c)) == "bottom right")
+        // And then it's gone.
+        unsafe { fake_unplug() }
+        unsafe { fake_dup_say(fake_last(), i32.wrap(winmedia.ACCESS_LOST), 0, 0, 0, 0, 0, 0, 0) }
+        expect(mut c, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut c, "Ended(OutputGone)")
+        _ = c.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
+// How a duplication was asked for last: by which IDXGIOutput, and the formats it may have.
+fn formats_asked() -> (u32, List<u32>) {
+    var asked: [u32; 8] = [0; 8]
+    unsafe { fake_asked(addr_of(mut asked[0])) }
+    var formats: List<u32> = []
+    for i in 0usize..usize(asked[2]) {
+        formats.push(asked[3 + i])
+    }
+    return (asked[1], formats)
+}
+
+fn times_asked() -> u32 {
+    var asked: [u32; 8] = [0; 8]
+    unsafe { fake_asked(addr_of(mut asked[0])) }
+    return asked[0]
+}
+
+// The one colour of a picture.
+fn colour(d: Device, p: Picture) -> [u8; 4] {
+    return (d.read_back(p.texture)!).bgra(30, 20)
+}
+
+@test
+fn an_hdr_display_is_captured_in_hdr() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        let grey = try d.texture(64, 48, Format.Bgra8)
+        try grey.fill([0.5, 0.5, 0.5, 1.0], none)
+        // As bright as white is on this display, at 200 nits.
+        let bright = try d.texture(64, 48, Format.Rgba16f)
+        try bright.fill([2.5, 2.5, 2.5, 1.0], none)
+        let exactly = Settings { knee: 1.0 }
+        // DXGI_FORMAT_B8G8R8A8_UNORM is 87, and DXGI_FORMAT_R16G16B16A16_FLOAT 10.
+        plug(0, d.adapter(), Monitor(), grey)
+        var c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), exactly)
+        assert(not c.target().hdr and formats_asked() == (5, [87]), "{formats_asked()}")
+        duplicate_shows(1)
+        assert(colour(d, picture(mut c)) == [128, 128, 128, 255])
+        // It goes into HDR.
+        plug(0, d.adapter(), Monitor { space: HDR, white: 2500 }, bright)
+        unsafe { fake_dup_say(fake_last(), i32.wrap(winmedia.ACCESS_LOST), 0, 0, 0, 0, 0, 0, 0) }
+        expect(mut c, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut c, "Regained(1)")
+        expect(mut c, "Light(true)")
+        assert(c.target().hdr and c.target().white == 200.0 and formats_asked() == (5, [10, 87]), "{formats_asked()}")
+        duplicate_shows(2)
+        assert(colour(d, picture(mut c)) == [255, 255, 255, 255])
+        _ = c.stop()
+        // The other way asks for the same formats.
+        var g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), exactly)
+        assert(g.target().hdr and g.target().white == 200.0 and asked_of(fake_last_one()).format == 10)
+        _ = unsafe { fake_wgc_show(fake_last_one(), 64, 48, 1, 0) }
+        assert(colour(d, picture(mut g)) == [255, 255, 255, 255])
+        // It goes out of HDR, which the frames don't tell: they'd go on as they were.
+        plug(0, d.adapter(), Monitor(), grey)
+        expect(mut g, "Quiet")
+        unsafe { fake_change() }
+        expect(mut g, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut g, "Regained(1)")
+        expect(mut g, "Light(false)")
+        assert(not g.target().hdr and asked_of(fake_last_one()).format == 87)
+        _ = unsafe { fake_wgc_show(fake_last_one(), 64, 48, 2, 0) }
+        assert(colour(d, picture(mut g)) == [128, 128, 128, 255])
+        _ = g.stop()
+        // Windows of before 1703 has another way to ask, and none for HDR.
+        plug(0, d.adapter(), Monitor { knows: 1 }, grey)
+        c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), exactly)
+        assert(formats_asked() == (1, []), "{formats_asked()}")
+        duplicate_shows(3)
+        assert(colour(d, picture(mut c)) == [128, 128, 128, 255])
+        _ = c.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
+// What Windows Graphics Capture was asked for.
+struct Asked {
+    window: i64
+    display: i64
+    size: (i64, i64)
+    format: i64
+    frames: i64
+    // 1 or 0, or -1 if nothing was said of it.
+    cursor: i64
+    starts: i64
+}
+
+fn fake_last_one() -> usize {
+    return unsafe { fake_last() }
+}
+
+fn asked_of(f: usize) -> Asked {
+    var out: [i64; 8] = [0; 8]
+    unsafe { fake_wgc_asked(f, addr_of(mut out[0])) }
+    return Asked { window: out[0], display: out[1], size: (out[2], out[3]), format: out[4], frames: out[5], cursor: out[6], starts: out[7] }
+}
+
+@test
+fn the_cursor_is_in_the_frames_or_left_out() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        unsafe { fake_window(0, 0x123, 0x10001, 40, 30, 0) }
+        for cursor in [true, false] {
+            let drawn: i64 = if cursor { 1 } else { 0 }
+            var g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings { cursor: cursor })
+            let display = Asked { window: 0, display: 0x10001, size: (64, 48), format: 87, frames: 2, cursor: drawn, starts: 1 }
+            assert(asked_of(fake_last_one()) == display, "{asked_of(fake_last_one())}")
+            _ = g.stop()
+            g = try Capture<Graphics>.start(try Graphics.window(0x123), d.share(), Settings { cursor: cursor })
+            let window = Asked { window: 0x123, display: 0, size: (40, 30), format: 87, frames: 2, cursor: drawn, starts: 1 }
+            assert(asked_of(fake_last_one()) == window, "{asked_of(fake_last_one())}")
+            assert(g.size() == (40, 30))
+            _ = g.stop()
+        }
+        // Before Windows 10 2004 it's always there, so a capture without it can't be had.
+        unsafe { fake_can(1, 0) }
+        var g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings())
+        assert(asked_of(fake_last_one()).cursor == -1 and asked_of(fake_last_one()).starts == 1)
+        _ = g.stop()
+        g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings { cursor: false })
+        assert(asked_of(fake_last_one()).starts == 0)
+        expect(mut g, "Ended(Failed({NO_INTERFACE}))")
+        _ = g.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_window_is_followed_until_it_closes() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        plug(0, d.adapter(), Monitor { monitor: 0x10002, left: 64, space: HDR, white: 2500 }, try marked(d, 64, 48))
+        unsafe { fake_window(1, 0x123, 0x10001, 64, 48, 0) }
+        var g = try Capture<Graphics>.start(try Graphics.window(0x123), d.share(), Settings())
+        assert(g.target().output == 0x10001 and not g.target().hdr)
+        // It's dragged to the other display, which is in HDR, and asks not to be captured.
+        unsafe { fake_window(1, 0x123, 0x10002, 64, 48, 0x11) }
+        _ = unsafe { fake_wgc_show(fake_last_one(), 64, 48, 1, 0) }
+        let all = [news(mut g), news(mut g), news(mut g), news(mut g)]
+        assert(all == ["Picture(0)", "Protected(true)", "Moved(65537, 65538)", "Light(true)"], "{all}")
+        assert(asked_of(fake_last_one()).format == 10 and asked_of(fake_last_one()).window == 0x123)
+        unsafe { fake_window(1, 0, 0, 0, 0, 0) }
+        expect(mut g, "Ended(Closed)")
+        _ = g.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_refusal_is_told_apart_from_a_moments() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        // Refused from the start.
+        unsafe { fake_refuses(i32.wrap(DENIED), 1) }
+        var c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), Settings())
+        expect(mut c, "Ended(Refused({DENIED}))")
+        _ = c.stop()
+        unsafe { fake_refuses(i32.wrap(DENIED), 1) }
+        var g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings())
+        expect(mut g, "Ended(Refused({DENIED}))")
+        _ = g.stop()
+        // A secure desktop comes over one that ran, and goes again.
+        c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), Settings())
+        let before = times_asked()
+        unsafe { fake_refuses(i32.wrap(DENIED), 2) }
+        unsafe { fake_dup_say(fake_last(), i32.wrap(winmedia.ACCESS_LOST), 0, 0, 0, 0, 0, 0, 0) }
+        expect(mut c, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut c, "Quiet")
+        expect(mut c, "Quiet")
+        expect(mut c, "Regained(3)")
+        assert(times_asked() == before + 3)
+        duplicate_shows(1)
+        expect(mut c, "Picture(0)")
+        _ = c.stop()
+        over()
+    }
+    assert_nothing_open()
+}

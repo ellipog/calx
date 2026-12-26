@@ -1,0 +1,452 @@
+/// A capture source for tests: it plays a list of what happens to a target, as Windows Graphics
+/// Capture or Desktop Duplication would tell it, with surfaces drawn on a real device, so that all
+/// that's between a source and an encoder runs with no screen, no window and no GPU.
+///
+/// It's as strict as they are: a call out of order fails with `INVALID_CALL` and is kept in
+/// `mistakes`, so a test sees one that the capture recovered from.
+module scripted
+
+import capture.{Answer, Frame, Pointer, Shape, Source, Target}
+import d3d11.{Device, Format, Rotation, Texture}
+import pattern.{Rect, parts}
+import std.math.{pow}
+import winmedia
+import winmedia.{WinError}
+
+/// What happens next.
+pub enum Act {
+    /// The target shows frame `n` of the test picture, or one that has a side under 32 is white.
+    Show(u32)
+    /// So many frames that nobody sees.
+    Miss(u32)
+    /// A wait that ends with nothing new.
+    Quiet
+    /// Only the pointer moves, to here, and whether it's shown.
+    Point(i32, i32, bool)
+    /// The cursor is another one from the next frame on: which of `Script.shapes`.
+    Cursor(usize)
+    /// The target is this large, upright, from now on.
+    Resize(u32, u32)
+    /// The display is turned.
+    Turn(Rotation)
+    /// The display goes into HDR, with SDR's white at so many nits, or out of it for 0.
+    Light(f32)
+    /// A program has the whole display and shows sRGB bytes, which are handed over as they are even in
+    /// HDR, or it goes away again.
+    Bytes(bool)
+    /// The target is on this display, on this adapter.
+    Move(u64, i64)
+    /// The next poll fails with this HRESULT.
+    Fail(u32)
+    /// The next frame's surface can't be had: asking for it fails with this HRESULT.
+    Spoil(u32)
+    /// So many tries at opening it fail with this HRESULT.
+    Bar(u32, u32)
+    /// The device is lost, for real, and so many tries at a new one fail.
+    LoseDevice(u32)
+    /// Something protected is blacked out, or not any more.
+    Protect(bool)
+    /// The window is closed, or the display unplugged.
+    Close
+}
+
+/// What the system's cursor looks like in a window's frames: a square of four by four pixels, in
+/// red, green, blue and alpha.
+pub const CURSOR: [f32; 4] = [1.0, 0.4, 0.0, 1.0]
+
+/// Which of the system's two ways of capturing the script is told in.
+pub enum Manner {
+    /// A window, as Windows Graphics Capture gives one: the frames say its size, whose surfaces
+    /// follow only after `resize`, the system draws the cursor, and moving to another display goes
+    /// on.
+    Window
+    /// A display, as Desktop Duplication gives one: its surface lies as the panel does, the cursor
+    /// comes beside it, and another mode ends the capture with `ACCESS_LOST`.
+    Display
+}
+
+/// A script, and how the target starts.
+pub struct Script {
+    pub manner: Manner
+    pub width: u32
+    pub height: u32
+    pub acts: List<Act>
+    pub shapes: List<Shape>
+    /// Whether the system can leave the cursor out of a window's frames, which older ones can't.
+    pub can_hide_cursor: bool
+}
+
+/// How often the source was asked for things.
+pub struct Asked {
+    pub targets: u32 = 0
+    pub opens: u32 = 0
+    pub closes: u32 = 0
+    pub polls: u32 = 0
+    pub taken: u32 = 0
+    pub given_back: u32 = 0
+    pub resizes: u32 = 0
+    pub devices: u32 = 0
+    /// The milliseconds of all the rests, which take no time here.
+    pub rested: u64 = 0
+}
+
+/// A source that plays a `Script`.
+pub struct Scripted {
+    pub script: Script
+    pub asked: Asked = Asked()
+    /// The calls that came out of order.
+    pub mistakes: List<String> = []
+    at: usize = 0
+    upright: (u32, u32)
+    rotation: Rotation = Rotation.None
+    white: f32 = 0.0
+    bytes: bool = false
+    output: u64 = 1
+    /// The adapter the target says it's on, which a test can make another than the device's.
+    pub adapter: i64
+    gone: bool = false
+    /// How many tries at opening it fail, and with which HRESULT.
+    pub barred: (u32, u32) = (0, 0)
+    unmade: u32 = 0
+    spoiled: u32? = none
+    pointer_at: (i32, i32, bool) = (0, 0, false)
+    shape_now: usize? = none
+    hides_cursor: bool = false
+    protected: bool = false
+    missed: u32 = 0
+    number: u32 = 0
+    time: i64 = 0
+    looks: i64 = 0
+    // What's open: the device, and the surfaces, which are drawn on in turn.
+    gpu: List<Device> = []
+    surfaces: List<Texture> = []
+    turn: usize = 0
+    held: bool = false
+}
+
+impl Scripted {
+    /// The source, with a device to give the capture, which `Act.LoseDevice` can lose.
+    pub fn new(script: own Script) -> (Scripted, Device) ! WinError {
+        let device = try Device.losable()
+        let s = Scripted {
+            upright: (script.width, script.height),
+            adapter: device.adapter(),
+            script: script,
+        }
+        return (s, device)
+    }
+
+    fn mistake(mut self, what: str) -> WinError {
+        self.mistakes.push(String(what))
+        return WinError.new(what, winmedia.INVALID_CALL)
+    }
+
+    // The surface's size as it lies.
+    fn lies(self) -> (u32, u32) {
+        let on_side = self.rotation == Rotation.Quarter or self.rotation == Rotation.ThreeQuarters
+        return if on_side { (self.upright.1, self.upright.0) } else { self.upright }
+    }
+
+    fn make_surfaces(mut self, size: (u32, u32)) ! WinError {
+        self.surfaces.clear()
+        let format = if self.is_light() { Format.Rgba16f } else { Format.Bgra8 }
+        // A target without a size has surfaces too, as the system's have at least a pixel.
+        for _ in 0..2 {
+            self.surfaces.push(try self.gpu[0].texture(size.0.max(1), size.1.max(1), format))
+        }
+    }
+
+    // Draws the picture on the next surface as the panel would have it: turned back, in light for
+    // HDR, and cut off where the surface ends.
+    fn show(mut self) ! WinError {
+        self.turn = (self.turn + 1) % self.surfaces.len()
+        let into = self.surfaces[self.turn].share()
+        // What's outside the picture is pink, so a test sees any of it that gets in.
+        try into.fill([1.0, 0.0, 0.5, 1.0], none)
+        let w = i32.wrap(self.upright.0)
+        let h = i32.wrap(self.upright.1)
+        if w < 32 or h < 32 {
+            // The test picture doesn't fit, and it's white instead.
+            let white = self.light(1.0)
+            if w > 0 and h > 0 {
+                try into.fill([white, white, white, 1.0], none)
+            }
+            return
+        }
+        for p in parts(w, h, self.number) {
+            let at = lying(p.at, self.rotation, w, h)
+            let c = [self.light(p.red), self.light(p.green), self.light(p.blue), 1.0]
+            let room = Rect.new(at.left, at.top, at.right.min(i32.wrap(into.width())), at.bottom.min(i32.wrap(into.height())))
+            if room.width() > 0 and room.height() > 0 {
+                try into.fill(c, some(room))
+            }
+        }
+        if self.draws_cursor() {
+            let x = self.pointer_at.0
+            let y = self.pointer_at.1
+            try into.fill(CURSOR, some(Rect.new(x, y, x + 4, y + 4)))
+        }
+    }
+
+    // Whether the system's own cursor is in a window's frames now.
+    fn draws_cursor(self) -> bool {
+        return self.script.manner == Manner.Window and not self.hides_cursor and self.pointer_at.2
+    }
+
+    // Whether its surfaces are scRGB.
+    fn is_light(self) -> bool {
+        return self.white > 0.0 and not self.bytes
+    }
+
+    // An sRGB level, or in HDR the light that's made of it.
+    fn light(self, level: f32) -> f32 {
+        if not self.is_light() {
+            return level
+        }
+        let x = f64(level)
+        let linear = if x <= 0.04045 { x / 12.92 } else { pow((x + 0.055) / 1.055, 2.4) }
+        return f32.nearest(linear * f64(self.white) / 80.0)
+    }
+
+    fn frame(mut self, changed: bool) -> Answer {
+        if changed {
+            if let err(e) = self.show() {
+                return Answer.Failed(e.code)
+            }
+        }
+        self.asked.taken += 1
+        self.held = true
+        let size = self.lies()
+        let missed = self.missed
+        self.missed = 0
+        return Answer.Came(Frame {
+            width: size.0,
+            height: size.1,
+            time: self.time,
+            missed: missed,
+            changed: changed,
+            protected: self.protected,
+            output: self.output,
+        })
+    }
+
+    // Another mode, which ends the capture of a display and only changes a window's frames.
+    fn other_mode(self) -> Answer? {
+        return if self.script.manner == Manner.Display { some(Answer.Failed(winmedia.ACCESS_LOST)) } else { none }
+    }
+}
+
+// Where a rectangle of the upright picture lies in the surface of a turned display.
+fn lying(r: Rect, rotation: Rotation, w: i32, h: i32) -> Rect {
+    return match rotation {
+        None => r,
+        Quarter => Rect.new(r.top, w - r.right, r.bottom, w - r.left),
+        Half => Rect.new(w - r.right, h - r.bottom, w - r.left, h - r.top),
+        ThreeQuarters => Rect.new(h - r.bottom, r.left, h - r.top, r.right),
+    }
+}
+
+impl Source for Scripted {
+    fn target(mut self) -> Target ! WinError {
+        self.asked.targets += 1
+        if self.gone {
+            fail WinError.new("finding the target", 0x887a0002)
+        }
+        let size = self.lies()
+        return Target {
+            width: size.0,
+            height: size.1,
+            rotation: self.rotation,
+            hdr: self.white > 0.0,
+            white: if self.white > 0.0 { self.white } else { 80.0 },
+            adapter: self.adapter,
+            output: self.output,
+            draws_cursor: self.script.manner == Manner.Window,
+        }
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        self.asked.opens += 1
+        if not self.gpu.is_empty() {
+            fail self.mistake("opened twice")
+        }
+        if self.barred.0 > 0 {
+            self.barred.0 -= 1
+            fail WinError.new("opening the target", self.barred.1)
+        }
+        if self.script.manner == Manner.Window and not cursor and not self.script.can_hide_cursor {
+            fail WinError.new("leaving the cursor out", winmedia.NO_INTERFACE)
+        }
+        self.hides_cursor = not cursor
+        self.gpu.push(device.share())
+        try self.make_surfaces((to.width, to.height))
+        try self.show()
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        self.asked.polls += 1
+        if self.gpu.is_empty() or self.held {
+            return Answer.Failed(self.mistake("polled while it isn't open, or with a frame held").code)
+        }
+        loop {
+            // The end of the script is a target nothing happens to.
+            if self.at == self.script.acts.len() {
+                self.time += i64(ms) * 10000
+                return Answer.Quiet
+            }
+            let act = self.script.acts[self.at]
+            self.at += 1
+            match act {
+                Show(n) => {
+                    self.number = n
+                    self.time += 166667
+                    return self.frame(true)
+                },
+                Miss(n) => {
+                    self.missed += n
+                    self.time += 166667 * i64(n)
+                },
+                Quiet => {
+                    self.time += i64(ms) * 10000
+                    return Answer.Quiet
+                },
+                Point(x, y, visible) => {
+                    self.pointer_at = (x, y, visible)
+                    self.time += 10000
+                    if self.script.manner == Manner.Display {
+                        return self.frame(false)
+                    }
+                    // A window without its cursor doesn't change as the pointer moves.
+                    if not self.hides_cursor {
+                        return self.frame(true)
+                    }
+                },
+                Cursor(i) => self.shape_now = some(i),
+                Resize(w, h) => {
+                    self.upright = (w, h)
+                    if let end = self.other_mode() {
+                        return end
+                    }
+                },
+                Turn(r) => {
+                    self.rotation = r
+                    if let end = self.other_mode() {
+                        return end
+                    }
+                },
+                Light(white) => {
+                    self.white = white
+                    if let end = self.other_mode() {
+                        return end
+                    }
+                },
+                Bytes(on) => {
+                    self.bytes = on
+                    if let end = self.other_mode() {
+                        return end
+                    }
+                },
+                Move(output, adapter) => {
+                    self.output = output
+                    if adapter != 0 {
+                        self.adapter = adapter
+                    }
+                    if let end = self.other_mode() {
+                        return end
+                    }
+                },
+                Fail(code) => return Answer.Failed(code),
+                Spoil(code) => self.spoiled = some(code),
+                Bar(tries, code) => self.barred = (tries, code),
+                LoseDevice(tries) => {
+                    self.unmade = tries
+                    if let err(e) = self.gpu[0].lose() {
+                        return Answer.Failed(e.code)
+                    }
+                    if let err(e) = self.gpu[0].alive() {
+                        return Answer.Failed(e.code)
+                    }
+                },
+                Protect(on) => self.protected = on,
+                Close => {
+                    self.gone = true
+                    if self.script.manner == Manner.Window {
+                        return Answer.Closed
+                    }
+                    return Answer.Failed(winmedia.ACCESS_LOST)
+                },
+            }
+        }
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        if not self.held {
+            fail self.mistake("asked for a surface with no frame held")
+        }
+        if let code = self.spoiled {
+            self.spoiled = none
+            fail WinError.new("taking a frame's surface", code)
+        }
+        return self.surfaces[self.turn].share()
+    }
+
+    fn pointer(mut self) -> Pointer {
+        return Pointer { x: self.pointer_at.0, y: self.pointer_at.1, visible: self.pointer_at.2 }
+    }
+
+    fn shape(mut self) -> Shape? {
+        let i = self.shape_now else {
+            return none
+        }
+        self.shape_now = none
+        return some(self.script.shapes[i].copy())
+    }
+
+    fn give_back(mut self) ! WinError {
+        if not self.held {
+            fail self.mistake("gave back a frame it hadn't")
+        }
+        self.held = false
+        self.asked.given_back += 1
+    }
+
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        self.asked.resizes += 1
+        if self.held {
+            fail self.mistake("resized with a frame held")
+        }
+        try self.make_surfaces((width, height))
+        try self.show()
+    }
+
+    fn close(mut self) {
+        if self.gpu.is_empty() {
+            return
+        }
+        self.asked.closes += 1
+        self.held = false
+        self.surfaces.clear()
+        self.gpu.clear()
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        self.asked.devices += 1
+        if self.unmade > 0 {
+            self.unmade -= 1
+            fail WinError.new("making a device", winmedia.DEVICE_REMOVED)
+        }
+        return try Device.losable()
+    }
+
+    fn rest(mut self, ms: u32) {
+        self.asked.rested += u64(ms)
+        self.time += i64(ms) * 10000
+    }
+
+    /// The script's own time, which the rests and what happens take. Each look at it takes a tenth of
+    /// a millisecond more, so time also goes by for a program that never waits.
+    fn now(mut self) -> i64 {
+        self.looks += 1
+        return self.time + self.looks * 1000
+    }
+}

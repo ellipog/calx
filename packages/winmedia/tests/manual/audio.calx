@@ -1,0 +1,156 @@
+// An operator changes the default playback endpoint on a synthetic audio fixture.
+// Nothing is saved or played here. See README.md for the required equipment.
+module audio
+
+import media.audio_input.{Heard, Listener, SoundInput, SoundOpened}
+import media.audio_track.{TrackOptions}
+import media.time.{TICKS}
+import std.env.{args, variable}
+import std.process.{exit}
+import winmedia.{Open, open_now}
+import winmedia.wasapi.{SoundFrom, Wasapi}
+
+// A loss also makes the listener reopen. Only a default-device change counts here.
+struct Watched {
+    inner: Wasapi
+    changed: bool = false
+}
+
+impl SoundInput for Watched {
+    fn open(mut self) -> SoundOpened ! String {
+        return try self.inner.open()
+    }
+
+    fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String {
+        let result = try self.inner.next(mut samples, wait)
+        match result {
+            Changed => self.changed = true,
+            _ => {},
+        }
+        return result
+    }
+
+    fn now(self) -> i64 {
+        return self.inner.now()
+    }
+
+    fn close(mut self) {
+        self.inner.close()
+    }
+}
+
+enum Phase {
+    First
+    Switching
+    Opening
+    Second
+    Paused
+    Resume
+}
+
+fn follow(sound: mut Listener<Watched>) -> u8 ! String {
+    let until = sound.input.now() + 60 * TICKS
+    var phase = Phase.First
+    var out: List<f32> = [0.0; 960]
+    var quiet: usize = 0
+    var next: i64? = none
+    println("Start the test signal on the first output.")
+    while sound.input.now() < until {
+        let step = try sound.step(TICKS / 100)
+        match step {
+            Closed => {
+                if phase != Phase.Switching or not sound.input.changed {
+                    return 1
+                }
+                phase = Phase.Opening
+            },
+            Opened(_) => {
+                if phase == Phase.Opening {
+                    phase = Phase.Second
+                    println("Start the signal on the new default output.")
+                }
+            },
+            Missing(_) => return 3,
+            _ => {},
+        }
+        loop {
+            let b = sound.pull(mut out, 0, 480)
+            if b.frames == 0 {
+                break
+            }
+            if let expected = next {
+                if b.at != expected {
+                    return 1
+                }
+            }
+            next = some(b.at + i64.wrap(u64(b.frames)))
+            var signal = false
+            var silent = true
+            for i in 0usize..b.frames * 2 {
+                if out[i] != 0.0 {
+                    silent = false
+                }
+                if out[i].abs() > 0.01 {
+                    signal = true
+                }
+            }
+            if phase == Phase.Paused {
+                quiet = if silent { quiet + b.frames } else { 0 }
+                if quiet >= 48000 {
+                    phase = Phase.Resume
+                    println("Resume the test signal.")
+                }
+            } else if signal {
+                if let Sound(_) = step {
+                    match phase {
+                        First => {
+                            phase = Phase.Switching
+                            println("Switch the default output now, keeping the first device connected.")
+                        },
+                        Second => {
+                            phase = Phase.Paused
+                            println("Pause the signal until prompted.")
+                        },
+                        Resume => return 0,
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    println("timed out in {phase}")
+    return 3
+}
+
+fn check() -> u8 ! String {
+    let input = match Wasapi.new(SoundFrom.System, 480) {
+        ok(w) => w,
+        err(e) => fail "{e}",
+    }
+    let start = input.now()
+    var sound = try Listener<Watched>.new(Watched { inner: input }, TrackOptions { most: 480, start: start })
+    let status = try follow(mut sound)
+    sound.close()
+    return status
+}
+
+fn main() {
+    if args() != ["--switch"] or variable("CALX_MANUAL_CAPTURE") != some(String("--switch")) {
+        exit(3)
+    }
+    let status = match check() {
+        ok(code) => code,
+        err(e) => {
+            println("{e}")
+            1u8
+        },
+    }
+    let open = unsafe { open_now() }
+    let empty = Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }
+    if open != empty {
+        println("still open: {open}")
+        exit(1)
+    }
+    println("switch status {status}")
+    exit(status)
+}

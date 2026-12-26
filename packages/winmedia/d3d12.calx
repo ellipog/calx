@@ -1,0 +1,575 @@
+/// Direct3D 12: a device, its queues, lists of commands, textures whose states are kept track of,
+/// and fences.
+///
+/// Its rules, which aren't Direct3D 11's (`winmedia.d3d11`):
+/// - Nothing runs until it's in a list, the list is finished, and a queue is given it. Lists on one
+///   queue run in the order they're given; two queues run at the same time.
+/// - A texture is in one `State`, which is what it can be used for. Each command here brings its
+///   textures into the state it needs, with a barrier only where that's another one, also from one
+///   list to the next. `Commands.to` brings one into the state other code wants it in.
+/// - The CPU and the GPU share memory with nothing in between. Beginning a list again, filling an
+///   `Upload` or reading a `Readback` before the GPU is done with it is refused, and so is a list that
+///   uses one while another thread fills or reads it.
+/// - Two queues don't use a texture at the same time: the second is told `after` the first, or its
+///   list is refused. A queue that only copies takes one in `State.Common` alone, which the list
+///   before it brings it into, and leaves it so.
+/// - Direct3D 11 takes a texture from Direct3D 12, and gives it one, in `State.Common`, in an order
+///   a fence that both have gives. It has no keyed mutexes: share one with `Sharing.Fenced`.
+///
+/// What breaks a rule fails with `INVALID_CALL`, changes nothing, and can be tried again. The
+/// textures, devices and fences of the two APIs are different types, so one can't be given to the
+/// other but through a handle.
+module d3d12
+
+import d3d11.{Format, Pixels}
+import pattern.{Rect, parts}
+import winmedia.{Event, WinError, WinHandle, check}
+
+extern "C" {
+    fn wm12_device_new(software: u32, luid: i64, out: **u8) -> i32
+    fn wm12_device_again(d: *u8) -> i32
+    fn wm12_device_drop(d: *u8) -> i32
+    fn wm12_device_status(d: *u8) -> i32
+    fn wm12_device_lose(d: *u8) -> i32
+    fn wm12_device_luid(d: *u8) -> i64
+    fn wm12_device_raw(d: *u8) -> usize
+    fn wm12_did(d: *u8, kind: u32) -> i64
+    fn wm12_fence_new(d: *u8, from: u64, out: **u8) -> i32
+    fn wm12_fence_open(d: *u8, handle: usize, out: **u8) -> i32
+    fn wm12_fence_drop(f: *u8) -> i32
+    fn wm12_fence_handle(f: *u8, out: *usize) -> i32
+    fn wm12_fence_done(f: *u8) -> u64
+    fn wm12_fence_set(f: *u8, value: u64) -> i32
+    fn wm12_fence_event(f: *u8, value: u64, event: usize) -> i32
+    fn wm12_queue_new(d: *u8, kind: u32, out: **u8) -> i32
+    fn wm12_queue_drop(q: *u8) -> i32
+    fn wm12_queue_idle(q: *u8) -> i32
+    fn wm12_queue_signal(q: *u8, f: *u8, value: u64) -> i32
+    fn wm12_queue_wait(q: *u8, f: *u8, value: u64) -> i32
+    fn wm12_queue_after(q: *u8, first: *u8) -> i32
+    fn wm12_queue_raw(q: *u8) -> usize
+    fn wm12_queue_submit(q: *u8, c: *u8) -> i32
+    fn wm12_res_drop(r: *u8) -> i32
+    fn wm12_res_again(r: *u8) -> i32
+    fn wm12_texture_new(d: *u8, width: u32, height: u32, format: u32, shared: u32, out: **u8) -> i32
+    fn wm12_texture_open(d: *u8, handle: usize, out: **u8) -> i32
+    fn wm12_buffer_new(d: *u8, width: u32, height: u32, format: u32, readback: u32, out: **u8) -> i32
+    fn wm12_res_facts(r: *u8, out: *u32)
+    fn wm12_res_raw(r: *u8) -> usize
+    fn wm12_res_handle(r: *u8, out: *usize) -> i32
+    fn wm12_buffer_write(r: *u8, bytes: *const u8, n: usize) -> i32
+    fn wm12_buffer_read(r: *u8, out: *u8, n: usize) -> i32
+    fn wm12_list_new(q: *u8, out: **u8) -> i32
+    fn wm12_list_drop(c: *u8) -> i32
+    fn wm12_list_begin(c: *u8) -> i32
+    fn wm12_list_wait(c: *u8) -> i32
+    fn wm12_list_to(c: *u8, r: *u8, state: u32) -> i32
+    fn wm12_list_copy(c: *u8, into: *u8, from: *u8) -> i32
+    fn wm12_list_clear(c: *u8, r: *u8, colour: *const f32, rect: *const i32) -> i32
+    fn wm12_list_finish(c: *u8) -> i32
+}
+
+/// What a texture can be used for now.
+pub enum State: u32 {
+    /// What a new texture is in, and what another queue or another API takes it in.
+    Common = 0
+    /// To copy out of it.
+    CopySource = 1
+    /// To copy into it.
+    CopyTarget = 2
+    /// To draw into it. Only the direct queue does.
+    Target = 3
+    /// For shaders to read. The copy queue has none.
+    Shader = 4
+}
+
+/// What a queue can do.
+pub enum Kind: u32 {
+    /// Drawing, and all the others do.
+    Direct = 0
+    /// Compute shaders, and copies.
+    Compute = 1
+    /// Copies.
+    Copy = 2
+}
+
+/// What the GPU was given to do so far.
+pub struct Done {
+    /// Copies from the CPU's memory to a texture.
+    pub up: i64
+    /// Copies from a texture to the CPU's memory.
+    pub down: i64
+    /// Copies from one texture to another.
+    pub across: i64
+    pub cleared: i64
+    /// How many times a texture was brought from one state into another.
+    pub barriers: i64
+}
+
+/// A Direct3D 12 device. An adapter has only one in a process: devices made twice on it are the
+/// same underneath, and lost together.
+@handle
+pub struct Device {
+    d: *u8
+}
+
+// Direct3D 12's devices, queues, fences and resources can be used from any thread, and what's kept
+// here about them is behind a lock. A list is one thread's at a time, which owning it makes sure of.
+unsafe impl Send for Device {}
+
+impl Device {
+    /// The device whose GPU is the CPU, which every Windows has, for tests.
+    pub fn software() -> Device ! WinError {
+        var d = unsafe { Device { d: null_ptr() } }
+        try check(unsafe { wm12_device_new(1, 0, addr_of(mut d.d)) }, "making a Direct3D 12 device")
+        return d
+    }
+
+    /// The device of the adapter `luid`, from `d3d11.adapters`.
+    pub fn on(luid: i64) -> Device ! WinError {
+        var d = unsafe { Device { d: null_ptr() } }
+        try check(unsafe { wm12_device_new(0, luid, addr_of(mut d.d)) }, "making a Direct3D 12 device")
+        return d
+    }
+
+    /// The same device, for another thread to use.
+    pub fn share(self) -> Device {
+        unsafe {
+            _ = wm12_device_again(self.d)
+            return Device { d: self.d }
+        }
+    }
+
+    /// The adapter it's on, as its `luid`.
+    pub fn adapter(self) -> i64 {
+        return unsafe { wm12_device_luid(self.d) }
+    }
+
+    /// Fails if the GPU went away. Another device can be made on the adapter once everything of
+    /// this one is dropped.
+    pub fn alive(self) ! WinError {
+        try check(unsafe { wm12_device_status(self.d) }, "using the GPU")
+    }
+
+    /// Removes the device, as unplugging the GPU does, for testing what a program does then.
+    pub fn lose(self) ! WinError {
+        try check(unsafe { wm12_device_lose(self.d) }, "removing the device")
+    }
+
+    /// What the lists submitted so far had the GPU do.
+    pub fn done(self) -> Done {
+        return unsafe {
+            Done {
+                up: wm12_did(self.d, 0),
+                down: wm12_did(self.d, 1),
+                across: wm12_did(self.d, 2),
+                cleared: wm12_did(self.d, 3),
+                barriers: wm12_did(self.d, 4),
+            }
+        }
+    }
+
+    /// The `ID3D12Device`, for a C function that takes one. It's good while this value lives.
+    pub unsafe fn raw(self) -> usize {
+        return unsafe { wm12_device_raw(self.d) }
+    }
+
+    pub fn queue(self, kind: Kind) -> Queue ! WinError {
+        unsafe {
+            var q = Queue { q: null_ptr() }
+            try check(wm12_queue_new(self.d, u32(kind), addr_of(mut q.q)), "making a queue")
+            return q
+        }
+    }
+
+    /// A texture in the GPU's own memory, in `State.Common`, whose pixels are anything until
+    /// something is copied or drawn into it. `shared` is for one another device opens.
+    pub fn texture(self, width: u32, height: u32, format: Format, shared: bool = false) -> Texture ! WinError {
+        unsafe {
+            var t = Texture { r: null_ptr() }
+            let others: u32 = if shared { 1 } else { 0 }
+            try check(wm12_texture_new(self.d, width, height, u32(format), others, addr_of(mut t.r)), "making a texture")
+            return t
+        }
+    }
+
+    /// The texture another device on the adapter, Direct3D 11's included, shared as `handle`.
+    pub fn open_texture(self, handle: WinHandle) -> Texture ! WinError {
+        unsafe {
+            var t = Texture { r: null_ptr() }
+            try check(wm12_texture_open(self.d, handle.raw(), addr_of(mut t.r)), "opening a shared texture")
+            return t
+        }
+    }
+
+    /// Memory the CPU fills, as large as a texture of this shape, to copy into one from.
+    pub fn upload(self, width: u32, height: u32, format: Format) -> Upload ! WinError {
+        unsafe {
+            var b = Upload { r: null_ptr() }
+            try check(wm12_buffer_new(self.d, width, height, u32(format), 0, addr_of(mut b.r)), "making a buffer to fill")
+            return b
+        }
+    }
+
+    /// Memory the CPU reads, as large as a texture of this shape, to copy one into.
+    pub fn readback(self, width: u32, height: u32, format: Format) -> Readback ! WinError {
+        unsafe {
+            var b = Readback { r: null_ptr() }
+            try check(wm12_buffer_new(self.d, width, height, u32(format), 1, addr_of(mut b.r)), "making a buffer to read")
+            return b
+        }
+    }
+
+    /// A fence at `from`.
+    pub fn fence(self, from: u64 = 0) -> Fence ! WinError {
+        unsafe {
+            var f = Fence { f: null_ptr() }
+            try check(wm12_fence_new(self.d, from, addr_of(mut f.f)), "making a fence")
+            return f
+        }
+    }
+
+    /// The fence another device, Direct3D 11's included, shared as `handle`.
+    pub fn open_fence(self, handle: WinHandle) -> Fence ! WinError {
+        unsafe {
+            var f = Fence { f: null_ptr() }
+            try check(wm12_fence_open(self.d, handle.raw(), addr_of(mut f.f)), "opening a shared fence")
+            return f
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.d.is_null() {
+                _ = wm12_device_drop(self.d)
+            }
+        }
+    }
+}
+
+/// Runs lists of commands, one after another, beside the other queues.
+@handle
+pub struct Queue {
+    q: *u8
+}
+
+unsafe impl Send for Queue {}
+
+impl Queue {
+    /// An empty list of commands for this kind of queue.
+    pub fn commands(self) -> Commands ! WinError {
+        unsafe {
+            var c = Commands { c: null_ptr() }
+            try check(wm12_list_new(self.q, addr_of(mut c.c)), "making a list of commands")
+            return c
+        }
+    }
+
+    /// Gives the GPU a list that's finished, once. First come the barriers that bring its textures
+    /// from what the lists before left them in to what it needs. Refused if another queue may still
+    /// be using one, or left one in a state this kind of queue can't bring it out of: for
+    /// `Kind.Copy`, any but `State.Common`.
+    pub fn submit(self, list: Commands) ! WinError {
+        try check(unsafe { wm12_queue_submit(self.q, list.c) }, "submitting a list of commands")
+    }
+
+    /// Has what's submitted here from now on wait, on the GPU, for all that `first` has so far.
+    pub fn after(self, first: Queue) ! WinError {
+        try check(unsafe { wm12_queue_after(self.q, first.q) }, "ordering two queues")
+    }
+
+    /// Has the GPU set `fence` to `value` once everything submitted here so far is done.
+    pub fn signal(self, fence: Fence, value: u64) ! WinError {
+        try check(unsafe { wm12_queue_signal(self.q, fence.f, value) }, "signaling a fence")
+    }
+
+    /// Has the GPU wait for `fence` to be at `value` before it does what's submitted here from now
+    /// on. The CPU goes on. If nothing ever sets it, whatever waits for this queue waits for good.
+    pub fn gpu_wait(self, fence: Fence, value: u64) ! WinError {
+        try check(unsafe { wm12_queue_wait(self.q, fence.f, value) }, "having the GPU wait for a fence")
+    }
+
+    /// Waits until everything submitted here so far is done.
+    pub fn wait(self) ! WinError {
+        try check(unsafe { wm12_queue_idle(self.q) }, "waiting for a queue")
+    }
+
+    /// The `ID3D12CommandQueue`, for a C function that takes one.
+    pub unsafe fn raw(self) -> usize {
+        return unsafe { wm12_queue_raw(self.q) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.q.is_null() {
+                _ = wm12_queue_drop(self.q)
+            }
+        }
+    }
+}
+
+/// A list of commands: begun, filled, finished, submitted once, and begun again when the GPU is
+/// done with it. It keeps what it uses. Dropping one the GPU still has waits for the GPU.
+@handle
+pub struct Commands {
+    c: *u8
+}
+
+unsafe impl Send for Commands {}
+
+impl Commands {
+    /// Starts it, empty.
+    pub fn begin(self) ! WinError {
+        try check(unsafe { wm12_list_begin(self.c) }, "starting a list of commands")
+    }
+
+    /// Brings `texture` into `state`, for code of the program's own that uses it next.
+    pub fn to(self, texture: Texture, state: State) ! WinError {
+        try check(unsafe { wm12_list_to(self.c, texture.r, u32(state)) }, "changing a texture's state")
+    }
+
+    /// Copies all of `from`, of the same size and format.
+    pub fn copy_across(self, into: Texture, from: Texture) ! WinError {
+        try check(unsafe { wm12_list_copy(self.c, into.r, from.r) }, "copying a texture")
+    }
+
+    /// Fills `into` with what the CPU wrote into `from`.
+    pub fn copy_up(self, into: Texture, from: Upload) ! WinError {
+        try check(unsafe { wm12_list_copy(self.c, into.r, from.r) }, "filling a texture")
+    }
+
+    /// Copies `from` to where the CPU can read it once the GPU is done.
+    pub fn copy_down(self, into: Readback, from: Texture) ! WinError {
+        try check(unsafe { wm12_list_copy(self.c, into.r, from.r) }, "copying a texture to read")
+    }
+
+    /// Fills `at`, or everything for `none`, with one colour, given as red, green, blue and alpha.
+    /// Only on the direct queue, and not for NV12.
+    pub fn fill(self, into: Texture, colour: [f32; 4], at: Rect?) ! WinError {
+        unsafe {
+            if let r = at {
+                let rect = [r.left, r.top, r.right, r.bottom]
+                try check(wm12_list_clear(self.c, into.r, addr_of(colour[0]), addr_of(rect[0])), "filling a texture")
+            } else {
+                try check(wm12_list_clear(self.c, into.r, addr_of(colour[0]), null_ptr()), "filling a texture")
+            }
+        }
+    }
+
+    /// Draws frame `number` of the test picture (`winmedia.pattern`).
+    pub fn draw_pattern(self, into: Texture, number: u32) ! WinError {
+        for p in parts(i32.wrap(into.width()), i32.wrap(into.height()), number) {
+            try self.fill(into, [p.red, p.green, p.blue, 1.0], some(p.at))
+        }
+    }
+
+    /// Ends the recording, so it can be submitted. Textures that are shared, and all on the copy
+    /// queue, are brought back into `State.Common`.
+    pub fn finish(self) ! WinError {
+        try check(unsafe { wm12_list_finish(self.c) }, "finishing a list of commands")
+    }
+
+    /// Waits until the GPU is done with it.
+    pub fn wait(self) ! WinError {
+        try check(unsafe { wm12_list_wait(self.c) }, "waiting for a list of commands")
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.c.is_null() {
+                _ = wm12_list_drop(self.c)
+            }
+        }
+    }
+}
+
+/// A texture in the GPU's memory.
+@handle
+pub struct Texture {
+    r: *u8
+}
+
+unsafe impl Send for Texture {}
+
+// A resource's width, height, format or state.
+unsafe fn fact(r: *u8, at: usize) -> u32 {
+    var facts: [u32; 4] = [0; 4]
+    unsafe { wm12_res_facts(r, addr_of(mut facts[0])) }
+    return facts[at]
+}
+
+impl Texture {
+    pub fn width(self) -> u32 {
+        return unsafe { fact(self.r, 0) }
+    }
+
+    pub fn height(self) -> u32 {
+        return unsafe { fact(self.r, 1) }
+    }
+
+    /// Its format, or `none` for a shared one that isn't among `Format`'s.
+    pub fn format(self) -> Format? {
+        return Format.try_from(unsafe { fact(self.r, 2) })
+    }
+
+    /// The state the last list that was submitted leaves it in.
+    pub fn state(self) -> State {
+        return match unsafe { fact(self.r, 3) } {
+            0 => State.Common,
+            0x800 => State.CopySource,
+            0x400 => State.CopyTarget,
+            4 => State.Target,
+            _ => State.Shader,
+        }
+    }
+
+    /// Another value of the same texture, for another thread.
+    pub fn share(self) -> Texture {
+        unsafe {
+            _ = wm12_res_again(self.r)
+            return Texture { r: self.r }
+        }
+    }
+
+    /// A handle another device opens it with. Fails for one that wasn't made to be shared.
+    pub fn handle(self) -> WinHandle ! WinError {
+        unsafe {
+            var h: usize = 0
+            try check(wm12_res_handle(self.r, addr_of(mut h)), "sharing a texture")
+            return WinHandle.adopted(h)
+        }
+    }
+
+    /// The `ID3D12Resource`, for a C function that takes one. It's good while this value lives.
+    pub unsafe fn raw(self) -> usize {
+        return unsafe { wm12_res_raw(self.r) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.r.is_null() {
+                _ = wm12_res_drop(self.r)
+            }
+        }
+    }
+}
+
+// How many bytes a picture has with nothing between its rows, and how many each row has.
+fn packed(width: u32, height: u32, format: Format) -> (usize, usize) {
+    let w = usize(width)
+    let h = usize(height)
+    return match format {
+        Rgba16f => (w * 8 * h, w * 8),
+        Bgra8 => (w * 4 * h, w * 4),
+        Nv12 => (w * h * 3 / 2, w),
+    }
+}
+
+/// Memory the CPU fills and the GPU copies from.
+@handle
+pub struct Upload {
+    r: *u8
+}
+
+unsafe impl Send for Upload {}
+
+impl Upload {
+    /// Fills it with a picture's rows, with nothing between them, NV12's chroma after its luma.
+    /// Refused while a list that uses it isn't done.
+    pub fn write(self, bytes: List<u8>) ! WinError {
+        try check(unsafe { wm12_buffer_write(self.r, bytes.as_ptr(), bytes.len()) }, "filling a buffer")
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.r.is_null() {
+                _ = wm12_res_drop(self.r)
+            }
+        }
+    }
+}
+
+/// Memory the GPU copies to and the CPU reads.
+@handle
+pub struct Readback {
+    r: *u8
+}
+
+unsafe impl Send for Readback {}
+
+impl Readback {
+    /// The picture that was copied here. Refused before one was, and while a list that uses it
+    /// isn't done.
+    pub fn pixels(self) -> Pixels ! WinError {
+        let width = unsafe { fact(self.r, 0) }
+        let height = unsafe { fact(self.r, 1) }
+        let format = Format.try_from(unsafe { fact(self.r, 2) }) ?? Format.Bgra8
+        let (n, row) = packed(width, height, format)
+        var bytes = List<u8>()
+        bytes.reserve(n)
+        unsafe {
+            try check(wm12_buffer_read(self.r, bytes.as_mut_ptr(), n), "reading a buffer")
+            bytes.set_len(n)
+        }
+        return Pixels { width: usize(width), height: usize(height), format: format, row: row, bytes: bytes }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.r.is_null() {
+                _ = wm12_res_drop(self.r)
+            }
+        }
+    }
+}
+
+/// A number that only goes up, set by a queue as it gets there or by the CPU, and waited for by
+/// either.
+@handle
+pub struct Fence {
+    f: *u8
+}
+
+unsafe impl Send for Fence {}
+
+impl Fence {
+    /// Sets it from the CPU. Fails if it's at `value` already, or past it, or a queue was asked to
+    /// set it that far.
+    pub fn set(self, value: u64) ! WinError {
+        try check(unsafe { wm12_fence_set(self.f, value) }, "setting a fence")
+    }
+
+    /// Where it is now. A lost device's is at `u64.MAX`.
+    pub fn reached(self) -> u64 {
+        return unsafe { wm12_fence_done(self.f) }
+    }
+
+    /// Sets `event` once it's at `value`, or at once if it is already.
+    pub fn tell(self, value: u64, event: Event) ! WinError {
+        try check(unsafe { wm12_fence_event(self.f, value, event.raw()) }, "waiting for a fence")
+    }
+
+    /// Waits until it's at `value`.
+    pub fn wait(self, value: u64) ! WinError {
+        let event = try Event.new()
+        try self.tell(value, event)
+        try event.wait()
+    }
+
+    /// A handle another device, or Direct3D 11, opens it with.
+    pub fn handle(self) -> WinHandle ! WinError {
+        unsafe {
+            var h: usize = 0
+            try check(wm12_fence_handle(self.f, addr_of(mut h)), "sharing a fence")
+            return WinHandle.adopted(h)
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.f.is_null() {
+                _ = wm12_fence_drop(self.f)
+            }
+        }
+    }
+}

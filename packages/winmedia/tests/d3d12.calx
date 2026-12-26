@@ -1,0 +1,810 @@
+// Direct3D 12 on the software adapter: states, queues and fences, what's refused, and textures and
+// fences shared with Direct3D 11. tests/packages/winmedia_d3d12.calx runs these.
+module tests.d3d12
+
+import d3d11
+import d3d11.{Format, Pixels, Sharing}
+import d3d12.{Commands, Device, Fence, Kind, Queue, State, Texture}
+import pattern.{Rect, parts, pixel}
+import std.thread.{Task}
+import winmedia
+import winmedia.{Event, Open, WinError, open_now}
+
+const W: u32 = 64
+const H: u32 = 48
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn assert_refused(e: WinError, want: u32) {
+    assert(e.code == want, "refused with {e}")
+}
+
+fn assert_shows(p: Pixels, n: u32) {
+    let want = parts(i32.wrap(p.width), i32.wrap(p.height), n)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let right = pixel(want, i32.wrap(x), i32.wrap(y))
+            assert(p.bgra(x, y) == right, "frame {n} has {p.bgra(x, y)} at {x}, {y}, and not {right}")
+        }
+    }
+}
+
+// Reads a texture back on a queue of any kind.
+fn read(d: Device, q: Queue, t: Texture) -> Pixels ! WinError {
+    let into = try d.readback(t.width(), t.height(), t.format()!)
+    let c = try q.commands()
+    try c.begin()
+    try c.copy_down(into, t)
+    try c.finish()
+    try q.submit(c)
+    try c.wait()
+    return try into.pixels()
+}
+
+// A picture's bytes that no two rows of are alike.
+fn picture(n: usize) -> List<u8> {
+    var bytes: List<u8> = []
+    for i in 0..n {
+        bytes.push(u8.wrap(i * 7 + i / 251))
+    }
+    return bytes
+}
+
+@test
+fn a_picture_is_drawn_and_read_back() ! WinError {
+    {
+        let d = try Device.software()
+        let q = try d.queue(Kind.Direct)
+        let t = try d.texture(W, H, Format.Bgra8)
+        assert(t.width() == W and t.height() == H and t.format() == some(Format.Bgra8) and t.state() == State.Common)
+        let c = try q.commands()
+        try c.begin()
+        try c.draw_pattern(t, 6)
+        try c.finish()
+        try q.submit(c)
+        assert(t.state() == State.Target)
+        assert_shows(try read(d, q, t), 6)
+        assert(t.state() == State.CopySource)
+        let done = d.done()
+        assert(done.down == 1 and done.up == 0 and done.across == 0 and done.cleared == i64.wrap(parts(64, 48, 6).len()), "{done}")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn every_kind_of_queue_runs_work() ! WinError {
+    {
+        let d = try Device.software()
+        for kind in [Kind.Direct, Kind.Compute, Kind.Copy] {
+            let q = try d.queue(kind)
+            for (format, n) in [(Format.Bgra8, 64usize * 48 * 4), (Format.Rgba16f, 64usize * 48 * 8), (Format.Nv12, 64usize * 72)] {
+                let bytes = picture(n)
+                let up = try d.upload(W, H, format)
+                try up.write(bytes)
+                let a = try d.texture(W, H, format)
+                let b = try d.texture(W, H, format)
+                let c = try q.commands()
+                try c.begin()
+                try c.copy_up(a, up)
+                try c.copy_across(b, a)
+                try c.finish()
+                try q.submit(c)
+                assert((try read(d, q, b)).bytes == bytes, "{kind} changed a picture in {format}")
+            }
+        }
+        assert(d.done().up == 9 and d.done().across == 9 and d.done().down == 9)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn states_follow_a_texture_from_list_to_list() ! WinError {
+    let d = try Device.software()
+    let q = try d.queue(Kind.Direct)
+    let a = try d.texture(W, H, Format.Bgra8)
+    let b = try d.texture(W, H, Format.Bgra8)
+    // Three lists that are recorded in one order and run in another. What each finds its textures
+    // in is known only when it's submitted.
+    let draw = try q.commands()
+    let copy = try q.commands()
+    let again = try q.commands()
+    try copy.begin()
+    try copy.copy_across(b, a)
+    try copy.copy_across(b, a)
+    try copy.finish()
+    try again.begin()
+    try again.draw_pattern(b, 2)
+    try again.copy_across(a, b)
+    try again.finish()
+    try draw.begin()
+    try draw.draw_pattern(a, 1)
+    try draw.finish()
+    assert(d.done().barriers == 0 and a.state() == State.Common, "recording changes nothing yet")
+    try q.submit(draw)
+    // Common to target.
+    assert(d.done().barriers == 1 and a.state() == State.Target)
+    try q.submit(copy)
+    // Target to source, and common to target of a copy. The second copy needs none.
+    assert(d.done().barriers == 3 and a.state() == State.CopySource and b.state() == State.CopyTarget)
+    assert_shows(try read(d, q, b), 1)
+    // One, as it was a copy's target.
+    assert(d.done().barriers == 4 and b.state() == State.CopySource)
+    try q.submit(again)
+    // Source to target for both, and within the list target to source.
+    assert(d.done().barriers == 7 and a.state() == State.CopyTarget and b.state() == State.CopySource, "{d.done()}")
+    assert_shows(try read(d, q, a), 2)
+    // `to` is for the program's own code. Where it's in the state already, nothing is done.
+    let mine = try q.commands()
+    try mine.begin()
+    try mine.to(a, State.CopySource)
+    try mine.to(a, State.Shader)
+    try mine.to(a, State.Shader)
+    try mine.finish()
+    let before = d.done().barriers
+    try q.submit(mine)
+    assert(a.state() == State.Shader and d.done().barriers == before + 1)
+    assert_shows(try read(d, q, a), 2)
+}
+
+@test
+fn a_state_the_queue_does_not_have_is_refused() ! WinError {
+    let d = try Device.software()
+    let direct = try d.queue(Kind.Direct)
+    let compute = try d.queue(Kind.Compute)
+    let copy = try d.queue(Kind.Copy)
+    let t = try d.texture(W, H, Format.Bgra8)
+    let c = try copy.commands()
+    try c.begin()
+    match c.to(t, State.Target) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match c.to(t, State.Shader) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match c.fill(t, [0.0, 0.0, 0.0, 1.0], none) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    let k = try compute.commands()
+    try k.begin()
+    match k.fill(t, [0.0, 0.0, 0.0, 1.0], none) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try k.to(t, State.Shader)
+    // Left as a target, a texture can only be brought out of that by the queue that draws.
+    let draw = try direct.commands()
+    try draw.begin()
+    try draw.draw_pattern(t, 3)
+    try draw.finish()
+    try direct.submit(draw)
+    try draw.wait()
+    let into = try d.readback(W, H, Format.Bgra8)
+    try c.copy_down(into, t)
+    try c.finish()
+    match copy.submit(c) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    assert(t.state() == State.Target and d.done().down == 0, "a refused list changes nothing")
+    let back = try direct.commands()
+    try back.begin()
+    try back.to(t, State.Common)
+    try back.finish()
+    try direct.submit(back)
+    try back.wait()
+    // The same list goes through now.
+    try copy.submit(c)
+    try c.wait()
+    assert_shows(try into.pixels(), 3)
+    assert(t.state() == State.Common, "the copy queue leaves it for the others")
+    // NV12 can't be cleared, and a rectangle has to be inside.
+    let nv12 = try d.texture(W, H, Format.Nv12)
+    try back.begin()
+    match back.fill(nv12, [0.0; 4], none) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match back.fill(t, [0.0; 4], some(Rect.new(0, 0, 65, 1))) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match back.copy_across(t, t) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match back.copy_across(nv12, t) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+}
+
+@test
+fn a_copy_queue_takes_textures_in_common() ! WinError {
+    let d = try Device.software()
+    let direct = try d.queue(Kind.Direct)
+    let copy = try d.queue(Kind.Copy)
+    let up = try d.upload(W, H, Format.Bgra8)
+    try up.write([7; 64 * 48 * 4])
+    let into = try d.readback(W, H, Format.Bgra8)
+    // What another queue left for copying isn't in a state of the queue that only copies, whether or
+    // not it's the one its list begins with.
+    for state in [State.CopyTarget, State.CopySource] {
+        let t = try d.texture(W, H, Format.Bgra8)
+        let first = try direct.commands()
+        try first.begin()
+        try first.copy_up(t, up)
+        try first.to(t, state)
+        try first.finish()
+        try direct.submit(first)
+        try first.wait()
+        assert(t.state() == state)
+        for down in [true, false] {
+            let c = try copy.commands()
+            try c.begin()
+            if down {
+                try c.copy_down(into, t)
+            } else {
+                try c.copy_up(t, up)
+            }
+            try c.finish()
+            let before = d.done()
+            match copy.submit(c) {
+                ok => panic("a texture in {state} was let through"),
+                err(e) => assert_refused(e, winmedia.INVALID_CALL),
+            }
+            assert(t.state() == state and d.done() == before, "a refused list changes nothing")
+            if not down {
+                // Brought into Common where it was left, the same list is taken.
+                try first.begin()
+                try first.to(t, State.Common)
+                try first.finish()
+                try direct.submit(first)
+                try first.wait()
+                try copy.submit(c)
+                try copy.wait()
+                assert(t.state() == State.Common)
+            }
+        }
+    }
+}
+
+@test
+fn a_list_is_used_in_order() ! WinError {
+    let d = try Device.software()
+    let q = try d.queue(Kind.Direct)
+    let t = try d.texture(W, H, Format.Bgra8)
+    let c = try q.commands()
+    match c.draw_pattern(t, 1) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match c.finish() {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match q.submit(c) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match c.wait() {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try c.begin()
+    match c.begin() {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    match q.submit(c) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try c.draw_pattern(t, 1)
+    try c.finish()
+    match c.draw_pattern(t, 2) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    // A list for another kind of queue.
+    let copy = try d.queue(Kind.Copy)
+    match copy.submit(c) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try q.submit(c)
+    match q.submit(c) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try c.wait()
+    assert_shows(try read(d, q, t), 1)
+}
+
+@test
+fn nothing_the_gpu_still_has_is_touched() ! WinError {
+    {
+        let d = try Device.software()
+        let q = try d.queue(Kind.Direct)
+        let gate = try d.fence()
+        let t = try d.texture(W, H, Format.Bgra8)
+        let up = try d.upload(W, H, Format.Bgra8)
+        let down = try d.readback(W, H, Format.Bgra8)
+        let bytes = picture(64 * 48 * 4)
+        match up.write(picture(64 * 48 * 4 - 1)) {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+        }
+        try up.write(bytes)
+        if let ok(_) = down.pixels() {
+            panic("read what was never copied")
+        }
+        let c = try q.commands()
+        try c.begin()
+        try c.copy_up(t, up)
+        try c.copy_down(down, t)
+        try c.finish()
+        // The GPU stands at the gate until the CPU opens it, so none of this is a race.
+        try q.gpu_wait(gate, 1)
+        try q.submit(c)
+        match c.begin() {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.INVALID_CALL),
+        }
+        match up.write(bytes) {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.INVALID_CALL),
+        }
+        match down.pixels() {
+            ok(_) => panic("read what isn't there yet"),
+            err(e) => assert(e.code == winmedia.INVALID_CALL),
+        }
+        try gate.set(1)
+        try c.wait()
+        assert((try down.pixels()).bytes == bytes)
+        try up.write(bytes)
+        try c.begin()
+        // What a list uses stays until it's done, whoever else let go of it.
+        {
+            let short = try d.texture(W, H, Format.Bgra8)
+            try c.draw_pattern(short, 4)
+            try c.copy_down(down, short)
+        }
+        try c.finish()
+        try q.submit(c)
+        try c.wait()
+        assert_shows(try down.pixels(), 4)
+    }
+    assert_nothing_open()
+}
+
+// Gives its list to a queue until that takes it, and says how often it was refused.
+struct Giver {
+    q: Queue
+    c: Commands
+    refused: Sender<u32>
+}
+
+impl Task for Giver {
+    fn run(own self) {
+        var n: u32 = 0
+        while let err(e) = self.q.submit(self.c) {
+            assert_refused(e, winmedia.INVALID_CALL)
+            n += 1
+        }
+        self.refused.send(n)
+        self.c.wait()!
+    }
+}
+
+@test
+fn a_list_does_not_get_what_the_cpu_is_reading() ! WinError {
+    {
+        let side: u32 = 2048
+        let d = try Device.software()
+        let q = try d.queue(Kind.Direct)
+        let t = try d.texture(side, side, Format.Bgra8)
+        let down = try d.readback(side, side, Format.Bgra8)
+        var refused: u32 = 0
+        var rounds = 0
+        while rounds < 20 or (refused == 0 and rounds < 300) {
+            let grey: f32 = if rounds % 2 == 0 { 0.0 } else { 1.0 }
+            let c = try q.commands()
+            try c.begin()
+            try c.fill(t, [grey, grey, grey, 1.0], none)
+            try c.copy_down(down, t)
+            try c.finish()
+            if rounds == 0 {
+                try q.submit(c)
+                try c.wait()
+            } else {
+                var given = Receiver<u32>()
+                let giver = unsafe { Thread.spawn(Giver { q: try d.queue(Kind.Direct), c: c, refused: given.sender() }) }
+                loop {
+                    if let ok(p) = down.pixels() {
+                        for y in 0..p.height {
+                            assert(p.bytes[y * p.row] == p.bytes[0], "row {y} is of another picture than the first")
+                        }
+                    }
+                    if let n = given.next() {
+                        refused += n
+                        break
+                    }
+                }
+                giver.join()
+            }
+            rounds += 1
+        }
+        assert(refused > 0, "{rounds} lists were taken at once while the picture was read")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn two_queues_take_turns() ! WinError {
+    let d = try Device.software()
+    let draw = try d.queue(Kind.Direct)
+    let copy = try d.queue(Kind.Copy)
+    let gate = try d.fence()
+    let t = try d.texture(W, H, Format.Bgra8)
+    let down = try d.readback(W, H, Format.Bgra8)
+    let first = try draw.commands()
+    try first.begin()
+    try first.draw_pattern(t, 8)
+    try first.to(t, State.Common)
+    try first.finish()
+    let second = try copy.commands()
+    try second.begin()
+    try second.copy_down(down, t)
+    try second.finish()
+    try draw.gpu_wait(gate, 1)
+    try draw.submit(first)
+    // Nothing says yet that the copy comes after the drawing.
+    match copy.submit(second) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try copy.after(draw)
+    try copy.submit(second)
+    if let ok(_) = down.pixels() {
+        panic("the copy didn't wait")
+    }
+    // Drawing again has to wait for the copy too.
+    let third = try draw.commands()
+    try third.begin()
+    try third.draw_pattern(t, 9)
+    try third.finish()
+    match draw.submit(third) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_CALL),
+    }
+    try draw.after(copy)
+    try draw.submit(third)
+    try gate.set(1)
+    try draw.wait()
+    assert_shows(try down.pixels(), 8)
+    assert_shows(try read(d, draw, t), 9)
+    match draw.after(draw) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+}
+
+struct Opener {
+    d: Device
+    q: Queue
+    done: Sender<Pixels>
+}
+
+impl Task for Opener {
+    fn run(own self) {
+        let t = self.d.texture(W, H, Format.Bgra8)!
+        let c = self.q.commands()!
+        for n in 0u32..20 {
+            c.begin()!
+            c.draw_pattern(t, n)!
+            c.finish()!
+            self.q.submit(c)!
+            c.wait()!
+        }
+        self.done.send(read(self.d, self.q, t)!)
+    }
+}
+
+@test
+fn threads_have_queues_of_their_own() ! WinError {
+    {
+        let d = try Device.software()
+        var done = Receiver<Pixels>()
+        var threads: List<Thread> = []
+        for _ in 0..3 {
+            let task = Opener { d: d.share(), q: try d.queue(Kind.Direct), done: done.sender() }
+            threads.push(unsafe { Thread.spawn(task) })
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        for _ in 0..3 {
+            assert_shows(done.next()!, 19)
+        }
+        // Sixty of the pattern, a barrier each time the state changes, and none lost.
+        assert(d.done().cleared == 3 * 20 * i64.wrap(parts(64, 48, 0).len()), "{d.done()}")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn fences_say_when_the_gpu_is_done() ! WinError {
+    let d = try Device.software()
+    let q = try d.queue(Kind.Direct)
+    let gate = try d.fence()
+    let done = try d.fence(10)
+    let event = try Event.new()
+    assert(done.reached() == 10)
+    try q.gpu_wait(gate, 1)
+    try q.signal(done, 11)
+    try done.tell(11, event)
+    assert(done.reached() == 10 and not try unsafe { event.wait_for(0) }, "it was set before the queue got there")
+    try gate.set(1)
+    try event.wait()
+    assert(done.reached() == 11)
+    try done.wait(11)
+    try q.signal(done, 12)
+    try done.wait(12)
+    // It only goes up, whoever sets it.
+    match q.signal(done, 12) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match q.signal(done, 5) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match done.set(12) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    match done.set(u64.MAX) {
+        ok => panic("this was let through"),
+        err(e) => assert_refused(e, winmedia.INVALID_ARGUMENT),
+    }
+    try done.set(13)
+    assert(done.reached() == 13)
+}
+
+@test
+fn direct3d_11_gives_and_takes() ! WinError {
+    {
+        let d = try Device.software()
+        let q = try d.queue(Kind.Direct)
+        let old = try d3d11.Device.software()
+        assert(old.adapter() == d.adapter())
+        // Direct3D 11 draws, and Direct3D 12 reads once the fence says so.
+        let theirs = try old.texture(W, H, Format.Bgra8, Sharing.Fenced)
+        let turn = try old.fence()
+        let mine = try d.open_texture(try theirs.handle())
+        let gate = try d.open_fence(try turn.handle())
+        assert(mine.width() == W and mine.format() == some(Format.Bgra8) and mine.state() == State.Common)
+        let down = try d.readback(W, H, Format.Bgra8)
+        let c = try q.commands()
+        try c.begin()
+        try c.copy_down(down, mine)
+        try c.finish()
+        try q.gpu_wait(gate, 1)
+        try q.submit(c)
+        if let ok(_) = down.pixels() {
+            panic("it didn't wait for Direct3D 11")
+        }
+        try theirs.draw_pattern(7)
+        try turn.signal(1)
+        try old.flush()
+        try c.wait()
+        assert_shows(try down.pixels(), 7)
+        assert(mine.state() == State.Common)
+        // Direct3D 12 draws into the same one, and leaves it where Direct3D 11 takes it.
+        try c.begin()
+        try c.draw_pattern(mine, 8)
+        try c.finish()
+        try q.submit(c)
+        try q.signal(gate, 2)
+        assert(mine.state() == State.Common)
+        try turn.gpu_wait(2)
+        assert_shows(try old.read_back(theirs), 8)
+        // And one that was made by Direct3D 12.
+        let made = try d.texture(W, H, Format.Bgra8, shared: true)
+        let seen = try old.open_texture(try made.handle())
+        try c.begin()
+        try c.draw_pattern(made, 9)
+        try c.finish()
+        try q.submit(c)
+        try q.signal(gate, 3)
+        try turn.gpu_wait(3)
+        assert_shows(try old.read_back(seen), 9)
+        if let ok(_) = (try d.texture(W, H, Format.Bgra8)).handle() {
+            panic("shared a texture that wasn't made for it")
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_lost_device_says_so_and_is_made_again() ! WinError {
+    {
+        let d = try Device.software()
+        let q = try d.queue(Kind.Direct)
+        let gate = try d.fence()
+        let t = try d.texture(W, H, Format.Bgra8)
+        let c = try q.commands()
+        try c.begin()
+        try c.draw_pattern(t, 1)
+        try c.finish()
+        // Lost with work that would never have ended.
+        try q.gpu_wait(gate, 1)
+        try q.submit(c)
+        try d.lose()
+        match d.alive() {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
+        match c.wait() {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
+        match q.wait() {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
+        match c.begin() {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
+        match gate.set(2) {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
+        assert(gate.reached() == u64.MAX)
+        match d.queue(Kind.Copy) {
+            ok(_) => panic("a lost device made a queue"),
+            err(e) => assert(e.is_device_lost(), "{e}"),
+        }
+    }
+    assert_nothing_open()
+    let d = try Device.software()
+    let q = try d.queue(Kind.Direct)
+    let t = try d.texture(W, H, Format.Bgra8)
+    let c = try q.commands()
+    try c.begin()
+    try c.draw_pattern(t, 2)
+    try c.finish()
+    try q.submit(c)
+    assert_shows(try read(d, q, t), 2)
+}
+
+const ROUNDS: u64 = 200
+
+// Gives its queue one list a round that draws on the texture, at the same moment as another one does.
+// Nothing orders the two queues, and neither list can end before the round is over.
+struct Rival {
+    q: Queue
+    t: Texture
+    start: Fence
+    gate: Fence
+    taken: Sender<bool>
+}
+
+impl Task for Rival {
+    fn run(own self) {
+        let c = self.q.commands()!
+        for i in 1..=ROUNDS {
+            self.q.gpu_wait(self.gate, i)!
+            c.begin()!
+            c.fill(self.t, [0.0, 0.0, 0.0, 1.0], none)!
+            c.finish()!
+            self.taken.send(true)
+            while self.start.reached() < i {}
+            if let ok = self.q.submit(c) {
+                self.taken.send(true)
+                c.wait()!
+            } else {
+                self.taken.send(false)
+                self.q.wait()!
+            }
+        }
+    }
+}
+
+fn rival(d: Device, t: Texture, start: Fence, gate: Fence, taken: own Sender<bool>) -> Thread ! WinError {
+    let one = Rival {
+        q: try d.queue(Kind.Direct), t: t.share(), start: try d.open_fence(try start.handle()), gate: try d.open_fence(try gate.handle()),
+        taken: taken,
+    }
+    return unsafe { Thread.spawn(one) }
+}
+
+// Rounds in which both queues' lists were taken, each queue made by a value of its own.
+fn both_taken(a: Device, b: Device) -> i32 ! WinError {
+    let t = try a.texture(W, H, Format.Bgra8)
+    let start = try a.fence()
+    let gate = try a.fence()
+    var taken = Receiver<bool>()
+    let x = try rival(a, t, start, gate, taken.sender())
+    let y = try rival(b, t, start, gate, taken.sender())
+    var n = 0
+    for i in 1..=ROUNDS {
+        _ = taken.wait()!
+        _ = taken.wait()!
+        try start.set(i)
+        let first = taken.wait()!
+        let second = taken.wait()!
+        if first and second {
+            n += 1
+        }
+        assert(first or second, "round {i}: both were refused")
+        try gate.set(i)
+    }
+    x.join()
+    y.join()
+    return n
+}
+
+@test
+fn two_threads_do_not_both_get_a_texture() ! WinError {
+    {
+        let a = try Device.software()
+        // The adapter's one device, whichever way it's come by.
+        for b in [a.share(), try Device.software()] {
+            let n = try both_taken(a, b)
+            assert(n == 0, "in {n} of {ROUNDS} rounds two queues used the texture at once")
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn an_adapter_has_one_device() ! WinError {
+    {
+        let a = try Device.software()
+        let b = try Device.software()
+        assert(unsafe { a.raw() == b.raw() })
+        assert(unsafe { open_now() }.devices == 1)
+        // So what's made by one is good on the other.
+        let q = try a.queue(Kind.Direct)
+        let t = try b.texture(W, H, Format.Bgra8)
+        assert(try draws(q, t))
+        drop_device(a)
+        assert(unsafe { open_now() }.devices == 1)
+        try b.alive()
+    }
+    assert_nothing_open()
+    for bad in [(0u32, 4u32), (4, 0), (16385, 4), (4, 16385)] {
+        if let ok(_) = (try Device.software()).texture(bad.0, bad.1, Format.Bgra8) {
+            panic("made a texture of {bad}")
+        }
+    }
+    if let ok(_) = (try Device.software()).texture(63, 48, Format.Nv12) {
+        panic("made an odd one in NV12")
+    }
+    match Device.on(0x7000000012345678) {
+        ok(_) => panic("made a device on an adapter there isn't"),
+        err(e) => assert(e.code == 0x887a0002, "{e}"),
+    }
+}
+
+fn drop_device(d: own Device) {
+    _ = d.adapter()
+}
+
+fn draws(q: Queue, t: Texture) -> bool ! WinError {
+    let c = try q.commands()
+    try c.begin()
+    try c.draw_pattern(t, 1)
+    try c.finish()
+    try q.submit(c)
+    try c.wait()
+    return true
+}

@@ -1,0 +1,548 @@
+// The hidden window, its loop, the icon, notices and hotkeys, with simulated messages: nothing is
+// shown or registered. The window procedure, what it's sent and what it would tell Windows are the
+// real ones. tests/packages/winmedia_ui.calx runs these, on Windows, each in a process of its own.
+module tests.ui
+
+import std.thread.{Task}
+import tests.real.showing.{shows}
+import ui.{Desktop, DesktopLog, Held, KEY_TAKEN, NO_ICON, NoticeKind, Picture, Pretend}
+import winmedia.{ACCESS_DENIED, Event, INVALID_ARGUMENT, Open, WinError, WRONG_THREAD, open_now}
+
+@link("user32", os: "windows")
+extern "C" {
+    fn FindWindowExA(parent: i64, after: usize, class: *const u8, title: *const u8) -> usize
+    fn IsWindowVisible(window: usize) -> i32
+    fn SendMessageW(window: usize, message: u32, w: usize, l: i64) -> i64
+}
+
+const F9: u32 = 0x78
+const F10: u32 = 0x79
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn assert_log(log: DesktopLog, want: List<String>) {
+    let got = log.take()
+    assert(got == want, "the shell was asked:\n{got.join("\n")}\nand not:\n{want.join("\n")}")
+}
+
+// Everything that has happened by now.
+fn all(d: Desktop) -> List<String> {
+    var out = List<String>()
+    while let h = unsafe { d.wait_for(0) }! {
+        out.push("{h}")
+    }
+    return out
+}
+
+fn assert_happened(d: Desktop, want: List<String>) {
+    let got = all(d)
+    assert(got == want, "{got}, not {want}")
+}
+
+// 06-UI-WINDOW.
+@test
+fn a_window_lives_and_goes() ! WinError {
+    let log = try DesktopLog.new()
+    {
+        let d = try Desktop.simulated("one", log)
+        assert(unsafe { open_now() }.handles == 1)
+        assert_happened(d, [])
+        // Asked to close, it stays until the program ends it.
+        try d.pretend(Pretend.Close)
+        assert_happened(d, ["Close"])
+        try d.pretend(Pretend.Close)
+        assert_happened(d, ["Close"])
+        assert_log(log, [])
+        try d.close()
+        assert_log(log, ["window gone"])
+    }
+    assert_nothing_open()
+    // The system's kind is hidden too, and can't be told made-up things.
+    {
+        let d = try Desktop.new("winmedia test window")
+        let bytes = "winmedia test window\0".to_bytes()
+        let window = unsafe { FindWindowExA(0, 0, null_ptr(), bytes.as_ptr()) }
+        assert(window != 0, "it's a top-level window, which hears the taskbar and the end of the session")
+        assert(unsafe { IsWindowVisible(window) } == 0)
+        if let err(e) = d.pretend(Pretend.Close) {
+            assert(e.code == ACCESS_DENIED, "{e}")
+        } else {
+            panic("it worked")
+        }
+    }
+    assert_nothing_open()
+}
+
+// 06-UI-LOOP, with the three after it.
+@test
+fn messages_come_out_in_order() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("order", log)
+    _ = try d.show_icon(Picture.Program, "tip")
+    try d.set_key(3, Held {}, F9)
+    try d.pretend(Pretend.Asleep)
+    try d.pretend(Pretend.Awake)
+    try d.pretend(Pretend.Key(3))
+    try d.pretend(Pretend.IconChosen)
+    try d.pretend(Pretend.IconMenu(-5, 1070))
+    try d.pretend(Pretend.Screens)
+    try d.pretend(Pretend.NoticeChosen)
+    try d.pretend(Pretend.NoticeGone)
+    try d.pretend(Pretend.Ending(false))
+    try d.pretend(Pretend.Key(3))
+    try d.pretend(Pretend.Ending(true))
+    assert_happened(d, ["Asleep", "Awake", "Key(3)", "IconChosen", "IconMenu(-5, 1070)", "Screens", "NoticeChosen",
+        "NoticeGone", "Key(3)", "Ending"])
+    // Of no concern: the mouse over the icon, another icon's click, a battery's level, no message.
+    try d.pretend(Pretend.Message(0x8001, 0, 0x200 | 1i64 << 16))
+    try d.pretend(Pretend.Message(0x8001, 0, 0x400 | 2i64 << 16))
+    try d.pretend(Pretend.Message(0x218, 10, 0))
+    try d.pretend(Pretend.Message(0, 0, 0))
+    try d.pretend(Pretend.Message(0x312, 999, 0))
+    assert_happened(d, [])
+    assert(d.lost() == 0)
+}
+
+@test
+fn messages_and_events_take_turns() ! WinError {
+    let log = try DesktopLog.new()
+    var d = try Desktop.simulated("turns", log)
+    let stop = try Event.new(manual: true)
+    let work = try Event.new()
+    assert((try d.add(try stop.share())) == 0 and (try d.add(try work.share())) == 1)
+    assert_happened(d, [])
+    // One set once is given once, whether it was set before the wait or not.
+    try work.set()
+    assert_happened(d, ["Event(1)"])
+    // Both kinds ready all the time: neither waits for more than one of the other.
+    for _ in 0..4 {
+        try d.pretend(Pretend.Screens)
+    }
+    try stop.set()
+    try work.set()
+    var got = List<String>()
+    for _ in 0..8 {
+        got.push("{try d.wait()}")
+    }
+    assert(got == ["Screens", "Event(0)", "Screens", "Event(0)", "Screens", "Event(0)", "Screens", "Event(0)"], "{got}")
+    // The first one added won each time, and the other is still set.
+    try stop.reset()
+    assert_happened(d, ["Event(1)"])
+    // A thousand messages that say nothing don't keep an event waiting.
+    for _ in 0..1000 {
+        try d.pretend(Pretend.Message(0, 0, 0))
+    }
+    try d.pretend(Pretend.Close)
+    try work.set()
+    got = ["{try d.wait()}", "{try d.wait()}"]
+    assert(got == ["Event(1)", "Close"], "{got}")
+    assert_happened(d, [])
+}
+
+@test
+fn there_is_room_for_63_events() ! WinError {
+    let log = try DesktopLog.new()
+    var d = try Desktop.simulated("many", log)
+    let last = try Event.new()
+    for i in 0usize..62 {
+        assert((try d.add(try Event.new())) == i)
+    }
+    assert((try d.add(try last.share())) == 62)
+    match d.add(try last.share()) {
+        ok(_) => panic("Windows waits for 63 and messages at most"),
+        err(e) => assert(e.code == INVALID_ARGUMENT, "{e}"),
+    }
+    try last.set()
+    try d.pretend(Pretend.Awake)
+    assert_happened(d, ["Awake", "Event(62)"])
+}
+
+struct SetsLater {
+    event: Event
+}
+
+impl Task for SetsLater {
+    fn run(own self) {
+        self.event.set()!
+    }
+}
+
+@test
+fn another_thread_wakes_it() ! WinError {
+    let log = try DesktopLog.new()
+    var d = try Desktop.simulated("woken", log)
+    let event = try Event.new()
+    _ = try d.add(try event.share())
+    let t = unsafe { Thread.spawn(SetsLater { event: event }) }
+    assert("{try d.wait()}" == "Event(0)")
+    t.join()
+    assert_happened(d, [])
+}
+
+// 06-UI-TRAY, with the one after it.
+@test
+fn the_icon_comes_and_goes() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("icon", log)
+    try d.hide_icon()
+    assert_log(log, [])
+    // Added, told which version it speaks, then only changed. Message, image, tip and its display.
+    assert(try d.show_icon(Picture.Program, "first"))
+    assert(unsafe { open_now() }.handles == 2)
+    assert_log(log, ["icon 1 added \"first\" 0x87 message 0x8001", "icon 1 speaks version 4"])
+    assert(try d.show_icon(Picture.Pixels(16, [200; 1024]), "second"))
+    assert(unsafe { open_now() }.handles == 2, "the picture before was given back")
+    assert_log(log, ["icon 1 changed \"second\" 0x86 message 0x8001"])
+    // The taskbar crashed and came back: the icon is put back as it was last.
+    try d.pretend(Pretend.TaskbarBack)
+    assert_happened(d, [])
+    assert_log(log, ["icon 1 added \"second\" 0x87 message 0x8001", "icon 1 speaks version 4"])
+    try d.hide_icon()
+    assert_log(log, ["icon 1 deleted"])
+    assert(unsafe { open_now() }.handles == 1)
+    // Taken away, it stays away.
+    try d.pretend(Pretend.TaskbarBack)
+    assert_happened(d, [])
+    try d.close()
+    assert_log(log, ["window gone"])
+    assert_nothing_open()
+}
+
+@test
+fn a_taskbar_that_refuses_the_icon() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("refused", log)
+    // There's none yet, so the icon comes when it does.
+    log.refuse(0, 2, 5)
+    assert(not (try d.show_icon(Picture.Program, "a")))
+    assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001, refused", "icon 1 changed \"a\" 0x87 message 0x8001, refused"])
+    if let err(e) = d.notify("t", "x") {
+        assert(e.code == NO_ICON, "{e}")
+    } else {
+        panic("it worked")
+    }
+    try d.pretend(Pretend.TaskbarBack)
+    assert_happened(d, [])
+    assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001", "icon 1 speaks version 4"])
+    // It took the icon and said so too late.
+    log.refuse(0, 1, 1460)
+    try d.pretend(Pretend.TaskbarBack)
+    assert_happened(d, [])
+    assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001, refused", "icon 1 changed \"a\" 0x87 message 0x8001",
+        "icon 1 speaks version 4"])
+    // It doesn't speak version 4: without that, clicks would be told in another way.
+    log.refuse(1, 1, 50)
+    try d.pretend(Pretend.TaskbarBack)
+    assert_happened(d, ["IconLost(2147942450)"])
+    assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001", "icon 1 speaks version 4, refused", "icon 1 deleted"])
+    // It isn't there now, so nothing is taken away at the end.
+    try d.close()
+    assert_log(log, ["window gone"])
+    // A change that's refused is an error, and the icon goes on as it was.
+    let e = try Desktop.simulated("refused", log)
+    assert(try e.show_icon(Picture.Program, "a"))
+    _ = log.take()
+    log.refuse(0, 1, 5)
+    match e.show_icon(Picture.Program, "b") {
+        ok(_) => panic("a refused change passed"),
+        err(why) => assert(why.code == ACCESS_DENIED, "{why}"),
+    }
+    match e.show_icon(Picture.Pixels(16, [0; 1000]), "c") {
+        ok(_) => panic("an icon with rows missing passed"),
+        err(why) => assert(why.code == INVALID_ARGUMENT, "{why}"),
+    }
+    assert(unsafe { open_now() }.handles == 2)
+    try e.hide_icon()
+    assert_log(log, ["icon 1 changed \"b\" 0x86 message 0x8001, refused", "icon 1 deleted"])
+}
+
+// 06-UI-NOTIFY.
+@test
+fn notices() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("notices", log)
+    if let err(e) = d.notify("t", "x") {
+        assert(e.code == NO_ICON, "{e}")
+    } else {
+        panic("it worked")
+    }
+    if let err(e) = d.end_notice() {
+        assert(e.code == NO_ICON, "{e}")
+    } else {
+        panic("it worked")
+    }
+    assert_log(log, [])
+    _ = try d.show_icon(Picture.Program, "tip")
+    _ = log.take()
+    // No sound and quiet hours kept, unless there's to be a sound.
+    try d.notify("Saved", "clip 1 €", kind: NoticeKind.Info)
+    try d.notify("Full", "", kind: NoticeKind.Error, sound: true)
+    try d.end_notice()
+    assert_log(log, ["icon 1 notice \"Saved\" \"clip 1 €\" 0x91", "icon 1 notice \"Full\" \" \" 0x83", "icon 1 notice \"\" \"\" 0x0"])
+    // Cut to 63 and 255 units, and not through a character of two.
+    try d.notify("{"t".repeat(62)}😀", "{"x".repeat(254)}😀")
+    try d.notify("{"t".repeat(61)}😀!", "{"x".repeat(253)}😀!")
+    assert_log(log, ["icon 1 notice \"{"t".repeat(62)}\" \"{"x".repeat(254)}\" 0x90",
+        "icon 1 notice \"{"t".repeat(61)}😀\" \"{"x".repeat(253)}😀\" 0x90"])
+    log.refuse(0, 1, 5)
+    if let err(e) = d.notify("t", "x") {
+        assert(e.code == ACCESS_DENIED, "{e}")
+    } else {
+        panic("it worked")
+    }
+}
+
+// 06-UI-HOTKEY.
+@test
+fn hotkeys() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("keys", log)
+    try d.set_key(0, Held { alt: true }, F9)
+    try d.set_key(31, Held { ctrl: true, shift: true }, F10)
+    // The same keys again change nothing.
+    try d.set_key(0, Held { alt: true }, F9)
+    assert_log(log, ["key 1 set 0x4001 0x78", "key 63 set 0x4006 0x79"])
+    if let err(e) = d.set_key(32, Held {}, F9) {
+        assert(e.code == INVALID_ARGUMENT, "{e}")
+    } else {
+        panic("it worked")
+    }
+    if let err(e) = d.clear_key(32) {
+        assert(e.code == INVALID_ARGUMENT, "{e}")
+    } else {
+        panic("it worked")
+    }
+    try d.pretend(Pretend.Key(0))
+    try d.pretend(Pretend.Key(31))
+    assert_happened(d, ["Key(0)", "Key(31)"])
+    // Another program has the new keys: the old ones go on working.
+    log.refuse(0, 1, 1409)
+    if let err(e) = d.set_key(0, Held {}, F10) {
+        assert(e.code == KEY_TAKEN, "{e}")
+    } else {
+        panic("it worked")
+    }
+    try d.pretend(Pretend.Key(0))
+    assert_happened(d, ["Key(0)"])
+    assert_log(log, ["key 2 set 0x4000 0x79, refused"])
+    // Changed: the new ones are set before the old ones go. A press of those that was on its way
+    // isn't one of the new.
+    try d.pretend(Pretend.Key(0))
+    try d.set_key(0, Held {}, F10)
+    assert_log(log, ["key 2 set 0x4000 0x79", "key 1 cleared"])
+    assert_happened(d, [])
+    try d.pretend(Pretend.Key(0))
+    assert_happened(d, ["Key(0)"])
+    // Cleared, and nothing on its way comes out. Set again, that still doesn't.
+    try d.pretend(Pretend.Key(0))
+    try d.clear_key(0)
+    try d.clear_key(0)
+    try d.set_key(0, Held {}, F10)
+    assert_happened(d, [])
+    assert_log(log, ["key 2 cleared", "key 65 set 0x4000 0x79"])
+}
+
+@test
+fn an_old_hotkeys_press_is_never_a_new_ones() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("old keys", log)
+    // Its press is on its way while the keys change, once and up to a hundred times over.
+    for number in [0u32, 7, 31] {
+        for changes in [1u32, 2, 3, 4, 5, 100] {
+            try d.set_key(number, Held {}, F9)
+            try d.pretend(Pretend.Key(number))
+            for i in 0..changes {
+                try d.set_key(number, Held {}, F10 + i % 2)
+            }
+            assert_happened(d, [])
+            try d.pretend(Pretend.Key(number))
+            assert_happened(d, ["Key({number})"])
+            // The same when they're given back in between.
+            try d.pretend(Pretend.Key(number))
+            for _ in 0..changes {
+                try d.clear_key(number)
+                try d.set_key(number, Held { alt: true }, F9)
+            }
+            assert_happened(d, [])
+            try d.pretend(Pretend.Key(number))
+            try d.clear_key(number)
+            assert_happened(d, [])
+        }
+    }
+    // Windows has numbers for a program's hotkeys up to 0xbfff, however often they change.
+    _ = log.take()
+    for i in 0u32..4000 {
+        try d.set_key(31, Held {}, F9 + i % 2)
+    }
+    for line in log.take() {
+        let number = u32.parse(line["key ".len()..].split(" ")[0])!
+        assert(number >= 1 and number <= 0xbfff, line)
+    }
+    try d.pretend(Pretend.Key(31))
+    assert_happened(d, ["Key(31)"])
+}
+
+// Sets everything up, and fails before the end or after it.
+fn sets_up(log: DesktopLog, fails: bool) ! WinError {
+    var d = try Desktop.simulated("cleanup", log)
+    _ = try d.add(try Event.new())
+    _ = try d.show_icon(Picture.Program, "tip")
+    try d.set_key(1, Held {}, F9)
+    try d.set_key(4, Held {}, F10)
+    _ = log.take()
+    if fails {
+        try d.set_key(99, Held {}, F9)
+    }
+}
+
+// 06-UI-SIMULATED: all of it at once, given back in order however the function ends.
+@test
+fn everything_is_taken_away_in_order() ! WinError {
+    let log = try DesktopLog.new()
+    let order: List<String> = ["key 9 cleared", "key 3 cleared", "icon 1 deleted", "window gone"]
+    try sets_up(log, false)
+    assert_log(log, order)
+    assert_nothing_open()
+    if let err(e) = sets_up(log, true) {
+        assert(e.code == INVALID_ARGUMENT, "{e}")
+    } else {
+        panic("it worked")
+    }
+    assert_log(log, order)
+    assert_nothing_open()
+    // What the system refuses to take back doesn't keep the rest.
+    {
+        let d = try Desktop.simulated("cleanup", log)
+        _ = try d.show_icon(Picture.Program, "tip")
+        try d.set_key(1, Held {}, F9)
+        _ = log.take()
+        log.refuse(0, 2, 5)
+    }
+    assert_log(log, ["key 3 cleared, refused", "icon 1 deleted, refused", "window gone"])
+    assert_nothing_open()
+}
+
+@test
+fn a_full_ring_says_so_and_keeps_the_end() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("full window", log)
+    let bytes = "full window\0".to_bytes()
+    let window = unsafe { FindWindowExA(-3, 0, null_ptr(), bytes.as_ptr()) }
+    assert(window != 0)
+    // Sent, not posted: they reach the window with nobody taking anything out.
+    for _ in 0..70 {
+        _ = unsafe { SendMessageW(window, 0x7e, 0, 0) }
+    }
+    assert(d.lost() == 6)
+    _ = unsafe { SendMessageW(window, 0x10, 0, 0) }
+    assert(d.lost() == 7)
+    let got = all(d)
+    assert(got.len() == 64 and got[62] == "Screens" and got[63] == "Close", "{got.len()} {got[63]}")
+}
+
+// Takes a desktop to another thread, which only code that vouches for it can.
+struct Smuggled {
+    desktop: Desktop
+    said: Sender<String>
+}
+
+unsafe impl Send for Smuggled {}
+
+impl Task for Smuggled {
+    fn run(own self) {
+        let d = self.desktop
+        if let err(e) = d.set_key(0, Held {}, F9) {
+            assert(e.code == WRONG_THREAD, "{e}")
+        } else {
+            panic("it worked")
+        }
+        if let err(e) = d.clear_key(0) {
+            assert(e.code == WRONG_THREAD, "{e}")
+        } else {
+            panic("it worked")
+        }
+        if let err(e) = d.hide_icon() {
+            assert(e.code == WRONG_THREAD, "{e}")
+        } else {
+            panic("it worked")
+        }
+        if let err(e) = d.end_notice() {
+            assert(e.code == WRONG_THREAD, "{e}")
+        } else {
+            panic("it worked")
+        }
+        if let err(e) = unsafe { d.wait_for(0) } {
+            self.said.send("{e.code == WRONG_THREAD}")
+        }
+        if let err(e) = d.close() {
+            self.said.send("{e.code == WRONG_THREAD}")
+        }
+    }
+}
+
+@test
+fn another_thread_is_refused() ! WinError {
+    let log = try DesktopLog.new()
+    let d = try Desktop.simulated("smuggled", log)
+    var said = Receiver<String>()
+    unsafe { Thread.spawn(Smuggled { desktop: d, said: said.sender() }).join() }
+    var got = List<String>()
+    while let line = said.wait() {
+        got.push(line)
+    }
+    assert(got == ["true", "true"], "{got}")
+    assert(unsafe { open_now() }.stranded == 1)
+    assert_log(log, [])
+}
+
+@test
+fn two_desktops_on_a_thread() ! WinError {
+    let log = try DesktopLog.new()
+    let a = try Desktop.simulated("a", log)
+    let b = try Desktop.simulated("b", log)
+    try b.pretend(Pretend.Awake)
+    try a.pretend(Pretend.Asleep)
+    assert_happened(a, ["Asleep"])
+    assert_happened(b, ["Awake"])
+    try a.close()
+    try b.pretend(Pretend.Close)
+    assert_happened(b, ["Close"])
+}
+
+// What real/ui.calx ends with, on desktops that answer as they're told.
+@test
+fn showing_says_how_it_went() ! WinError {
+    // The first one is asked for the icon, its version, the hotkey, the notice, the notice's end, the
+    // icon's and the hotkey's. Before which it's refused, how often, the error, and the status then.
+    let cases: List<(u32, u32, u32, u8)> = [
+        (0, 0, 0, 0),
+        (0, 2, 5, 3),
+        (1, 1, 5, 3),
+        (2, 1, 1409, 3),
+        (2, 1, 5, 1),
+        (3, 1, 5, 1),
+        (4, 1, 5, 1),
+        (5, 1, 5, 1),
+        (6, 1, 5, 1),
+    ]
+    for (pass, n, error, want) in cases {
+        let log = try DesktopLog.new()
+        let other = try DesktopLog.new()
+        log.refuse(pass, n, error)
+        // The system lets no one else have the hotkey while it's taken.
+        other.refuse(0, 1, 1409)
+        let got = shows(try Desktop.simulated("shown", log), try Desktop.simulated("other", other), 1)
+        assert(got == want, "refused after {pass}: {got}\n{log.take().join("\n")}")
+    }
+    // How often another one is refused the same hotkey: never, or even after it was given back.
+    for n in [0u32, 2] {
+        let log = try DesktopLog.new()
+        let other = try DesktopLog.new()
+        other.refuse(0, n, 1409)
+        assert(shows(try Desktop.simulated("shown", log), try Desktop.simulated("other", other), 1) == 1)
+    }
+    assert_nothing_open()
+}
