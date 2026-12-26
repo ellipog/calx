@@ -2,7 +2,7 @@
 // in its source, each `static` or a `guess`; which loops clang couldn't make vectors of; and large
 // stack frames. What the compiler leaves out isn't listed, nor what only looks like it.
 // mode: once
-import std.env.{variable}
+import std.env.{arch, variable}
 import std.fs.{list, make_dir, remove_dir_all, temp_dir, write_text}
 import std.json
 import std.json.{Json}
@@ -293,16 +293,22 @@ fn main() {
     // out: asked: true, in 0 loops
     // out: 54:8 deep true
 
-    // Adding floats in order is the one loop here that clang must not make vectors of, and adding
-    // two lists of numbers one it always does.
+    // On Arm, clang can vectorize the sum while keeping the additions in order.
+    // When it can't, it should explain why. Adding the two integer lists always vectorizes.
     let loops = found.filter(|f| f.kind == "loop")
+    let sums = loops.count(|f| f.name == "floats")
+    assert(sums == 1 or (arch() == "aarch64" and sums == 0))
+    assert(not loops.is_empty())
     for f in loops {
+        let reason = text(f.values, "/reason")
+        assert(f.basis == "static" and not reason.is_empty() and not text(f.values, "/clang").is_empty())
+        assert(f.message.starts_with("no vectors: "), f.message.copy())
         if f.name == "floats" {
-            println("{f.place} [{f.basis}] {text(f.values, "/reason")} {f.message}")
+            assert(f.place == "20:9" and reason == "CantReorderFPOps", "{f.place} {reason}")
+            assert(f.message == "no vectors: it adds floats in order, which vectors wouldn't; keep the sums in the lanes of an `f32x8` and add those up after it", f.message.copy())
         }
         assert(f.name != "mix", f.message.copy())
     }
-    // out: 20:9 [static] CantReorderFPOps no vectors: it adds floats in order, which vectors wouldn't; keep the sums in the lanes of an `f32x8` and add those up after it
     let inner = num(report, "/loops/inner")
     let vectorized = num(report, "/loops/vectorized")
     assert(vectorized >= 1)
@@ -316,10 +322,14 @@ fn main() {
     let lines = plain.text().trim_end().lines()
     println("{found.len() + 4 == lines.len()}")
     // out: true
-    println(lines[0].replace(folder, "DIR").replace("\\", "/"))
-    // out: DIR/naïve plan.calx:20:9: loop: no vectors: it adds floats in order, which vectors wouldn't; keep the sums in the lanes of an `f32x8` and add those up after it [static]
-    println(lines[lines.len() - 3])
-    // out: 9 allocations, 2 implicit copies, 2 loops without vectors, 3 waits that could go, 1 large stack frame
+    for i in 0usize..found.len() {
+        let f = found[i].copy()
+        let line = lines[i].replace(folder, "DIR").replace("\\", "/")
+        assert(line == "DIR/naïve plan.calx:{f.place}: {f.kind}: {f.message} [{f.basis}]", line.copy())
+    }
+    let missed = if loops.len() == 1 { String("1 loop") } else { "{loops.len()} loops" }
+    let summary = lines[lines.len() - 3].copy()
+    assert(summary == "9 allocations, 2 implicit copies, {missed} without vectors, 3 waits that could go, 1 large stack frame", summary.copy())
     assert(calx(["analyze", file.copy()], folder, cache).text() == plain.text())
 
     // With `--all`, the standard library's too, at its own places.

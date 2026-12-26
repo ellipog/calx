@@ -70,11 +70,15 @@ fn main() {
     let foreign = join(dir.copy(), library("foreign"))
     var words: List<String> = ["-shared", "-nostdlib", "-x", "c", join(dir.copy(), "foreign.txt"), "-o", foreign.copy()]
     match os() {
-        "windows" => words.extend(["--target={other}-w64-windows-gnu", "-Wl,-e,foreign"]),
+        // The other processor has no MinGW configuration beside clang to select lld.
+        "windows" => words.extend(["--target={other}-w64-windows-gnu", "-fuse-ld=lld", "-Wl,-e,foreign"]),
         "macos" => words.push("--target={if other == "aarch64" { "arm64" } else { other }}-apple-macos11"),
         _ => words.extend(["--target={other}-linux-gnu", "-fuse-ld=lld"]),
     }
     let built = run(clang, words)
+    if not built.is_empty() {
+        eprintln("building the {other} library: {built}")
+    }
     match unsafe { CLibrary.open(foreign) } {
         ok(_) => println("opened it {built}"),
         err(e) => {
