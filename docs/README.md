@@ -183,6 +183,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 
 1. [Roadmap](roadmap.md): what's built, what's being built now, and what comes after
 2. [Calx spec](CALX_SPEC.md): the design of every feature that isn't built yet
+3. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
 
 ### Performance
 
@@ -200,6 +201,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 | Reference | `reference/` | One page per shipped feature: syntax, meaning, examples, errors | Yes |
 | Standard library | `std/` | One page per `std` module | Yes |
 | Spec | `CALX_SPEC.md` | Features that are designed but not built yet | Yes, until the feature ships |
+| Design notes | `design-notes/` | What was measured and decided, and why | No |
 
 A feature lives in exactly one normative place. When it ships, its spec section moves to a reference page, and a link is left behind in the spec.
 

@@ -234,6 +234,7 @@ Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound 
 Ownership costs nothing at run time:
 
 - A move copies the value's bytes, and nothing frees the old place, since the compiler knows it's empty. There are no flags to say whether a value is still there.
+- A release build writes a value of over 64 bytes that `let x = if ..` or `let x = match ..` chooses straight into `x`, in each branch, and makes the branch's own variable there too when that's what the branch gives.
 - Each owning type gets a `static inline` C function that frees it, `cx_drop_T`, and one that copies it, `cx_copy_T`. The compiler calls them where values are freed and copied.
 - A variable that might have moved by the end of its scope is zeroed where it moves, and freeing a zeroed value does nothing. So is a field that's moved out.
 - A new value that's only looked at is a temporary declared before its statement, given its value inside it, and freed after it.
