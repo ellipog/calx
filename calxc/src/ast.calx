@@ -36,6 +36,7 @@ pub enum ExprKind {
 pub enum MatchPatKind {
     Wild
     IntPat
+    RangePat
     BoolPat
     StrPat
     IdentPat
@@ -52,14 +53,17 @@ pub enum MatchPatKind {
 pub struct MatchPat {
     pub kind: MatchPatKind
     pub int_val: i64
+    pub int_val2: i64
     pub bool_val: bool
     pub text: String
     pub text2: String
     pub bind_name: String
+    pub bind_names: List<String>
 }
 
 pub struct MatchArm {
     pub pats: List<MatchPat>
+    pub guard_expr: i32
     pub body_expr: i32
     pub body_stmts: List<i32>
 }
@@ -125,6 +129,7 @@ pub enum StmtKind {
     IfStmt
     IfLet
     WhileStmt
+    WhileLet
     ForRange
     ForEach
     LoopStmt
@@ -186,6 +191,8 @@ pub struct EnumDecl {
     pub name: String
     pub is_pub: bool
     pub variants: List<String>
+    pub variant_types: List<String>
+    pub has_payload: bool
     pub line: i64
 }
 

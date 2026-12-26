@@ -7,7 +7,7 @@
 //   5. Loop Bounds-Check Elimination (for i in 0..list.len() -> ListGetUnchecked / ListSetUnchecked)
 //   6. Dead Code Elimination (DCE) & Unreachable Block Pruning
 
-import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, new_block}
+import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_str, new_block}
 
 fn is_pure(op: IrOp) -> bool {
     return match op {
@@ -909,17 +909,17 @@ fn opt_const_fold(f: mut IrFn) {
     }
 }
 
-// Pass 3: Local Common Subexpression Elimination (CSE) within each basic block.
+// Pass 3: Local Common Subexpression Elimination (CSE) within each basic block (zero-alloc packed i64 keys!).
 fn opt_local_cse(f: mut IrFn) {
     for bi in 0usize..f.blocks.len() {
-        var seen = Map<String, i32>()
+        var seen = Map<i64, i32>()
         let insts = f.blocks[bi].insts.copy()
         for ii in 0usize..insts.len() {
             let id = usize.wrap(insts[ii])
             if f.insts[id].dead { continue }
             let ins = f.insts[id].copy()
             if match ins.op { ListPush | ListPop | Call | StrPushByte | StrPushStr | MapInsert | MapRemove => true, _ => false } {
-                seen = Map<String, i32>()
+                seen = Map<i64, i32>()
                 continue
             }
             let tag = op_tag(ins.op)
@@ -929,7 +929,8 @@ fn opt_local_cse(f: mut IrFn) {
             if (tag == 1 or tag == 3 or tag == 4 or tag == 5 or tag == 6 or tag == 14 or tag == 15) and ka > kb {
                 let tmp = ka; ka = kb; kb = tmp
             }
-            let key = "{tag}:{ka}:{kb}"
+            if ka < -1 or ka >= 0x1FFFFF or kb < -1 or kb >= 0x1FFFFF { continue }
+            let key: i64 = (i64(tag) << 44) | ((i64(ka + 1) & 0x3FFFFF) << 22) | (i64(kb + 1) & 0x3FFFFF)
             if let prev = seen.get(key) {
                 f.insts[id].op = IrOp.Copy
                 f.insts[id].a = prev
@@ -1714,6 +1715,127 @@ fn opt_unroll_small_for(f: mut IrFn) {
     }
 }
 
+// Pass 4e-0: Mask-Guarded Loop BCE (`list[x & M]` where M >= 0 is constant in a `for.body`!).
+// For any unmutated entry-block list accessed via `ListGet(list, And(x, ConstInt(M)))` unconditionally
+// in `for.body`: checks `M < list.len()` ONCE in a loop-entry guard (`if lo < hi`), then upgrades EVERY
+// matching `ListGet` in `for.body` to `ListGetUnchecked` (which `opt_hoist_list_data` hoists to `PtrLoadIdx8`!).
+fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
+    let n_blks = f.blocks.len()
+    if n_blks < 4 { return }
+    var mutated = Set<i32>()
+    for i in 0usize..f.insts.len() {
+        if f.insts[i].dead { continue }
+        let ins = f.insts[i].copy()
+        if match ins.op { ListPush | ListPop => true, _ => false } {
+            mutated.insert(resolve(f, ins.a))
+        } else if match ins.op { Call => true, _ => false } {
+            for ai in 0usize..ins.args.len() { mutated.insert(resolve(f, ins.args[ai])) }
+        }
+    }
+    var in_entry = Set<i32>()
+    let b0 = f.blocks[0].insts.copy()
+    for ii in 0usize..b0.len() {
+        if not f.insts[usize.wrap(b0[ii])].dead { in_entry.insert(b0[ii]) }
+    }
+    for bi in 0usize..n_blks {
+        if f.blocks[bi].name != "for.cond" { continue }
+        let cinsts = f.blocks[bi].insts.copy()
+        if cinsts.len() < 3 { continue }
+        let term = f.insts[usize.wrap(cinsts[cinsts.len() - 1])].copy()
+        if term.dead or not match term.op { CondBr => true, _ => false } { continue }
+        let cmp_id = resolve(f, term.a)
+        if cmp_id < 0 { continue }
+        let cmp = f.insts[usize.wrap(cmp_id)].copy()
+        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        let iv_id = resolve(f, cmp.a)
+        let hi_id = resolve(f, cmp.b)
+        if iv_id < 0 or hi_id < 0 or not match f.insts[usize.wrap(iv_id)].op { Load => true, _ => false } { continue }
+        let body_bi = usize.wrap(term.imm)
+        if body_bi >= n_blks or f.blocks[body_bi].name != "for.body" { continue }
+
+        // Find unique preheader jumping into `for.cond`
+        let step_bi = body_bi + 1
+        var pre_bi: i32 = -1
+        var pre_cnt: i32 = 0
+        for pbi in 0usize..n_blks {
+            if pbi == step_bi { continue }
+            let pinsts = f.blocks[pbi].insts.copy()
+            if pinsts.len() == 0 { continue }
+            let pt = f.insts[usize.wrap(pinsts[pinsts.len() - 1])].copy()
+            if pt.dead { continue }
+            let hits = match pt.op {
+                Br => usize.wrap(pt.imm) == bi,
+                CondBr => usize.wrap(pt.imm) == bi or usize.wrap(pt.imm2) == bi,
+                _ => false,
+            }
+            if hits {
+                if match pt.op { Br => true, _ => false } { pre_bi = i32.wrap(pbi) }
+                pre_cnt += 1
+            }
+        }
+        if pre_cnt != 1 or pre_bi < 0 { continue }
+
+        // Collect all `(list_v -> max_mask)` for `ListGet(list_v, And(x, ConstInt(M)))` in `for.body`
+        var list_max_m = Map<i32, i64>()
+        var lists_seen: List<i32> = []
+        var target_gets: List<i32> = []
+        let binsts = f.blocks[body_bi].insts.copy()
+        for ii in 0usize..binsts.len() {
+            let gid = binsts[ii]
+            let gu = usize.wrap(gid)
+            if f.insts[gu].dead or not match f.insts[gu].op { ListGet => true, _ => false } { continue }
+            let lv = resolve(f, f.insts[gu].a)
+            let iv = resolve(f, f.insts[gu].b)
+            if lv < 0 or iv < 0 or not in_entry.contains(lv) or mutated.contains(lv) { continue }
+            let iins = f.insts[usize.wrap(iv)].copy()
+            if match iins.op { And => true, _ => false } {
+                let mb = resolve(f, iins.b)
+                if mb >= 0 and match f.insts[usize.wrap(mb)].op { ConstInt => f.insts[usize.wrap(mb)].imm >= 0, _ => false } {
+                    let mval = f.insts[usize.wrap(mb)].imm
+                    if let prev = list_max_m.get(lv) {
+                        if mval > prev { list_max_m.insert(lv, mval) }
+                    } else {
+                        list_max_m.insert(lv, mval)
+                        lists_seen.push(lv)
+                    }
+                    target_gets.push(gid)
+                }
+            }
+        }
+        if target_gets.len() == 0 { continue }
+
+        // Check `hi_id` is defined before `for.cond` (so preheader can guard `0 < hi_id`)
+        var hi_in_cond = false
+        for ii in 0usize..cinsts.len() { if cinsts[ii] == hi_id { hi_in_cond = true } }
+        if hi_in_cond { continue }
+
+        // Insert guard block between preheader and `for.cond`: if `i_init < hi` then assert `max_m < list.len()` for each list!
+        let chk_b = new_block(mut f, String("mbce.chk"))
+        let pre_u = usize.wrap(pre_bi)
+        let old_br = f.blocks[pre_u].insts.pop() ?? -1
+        if old_br >= 0 { f.insts[usize.wrap(old_br)].dead = true }
+        let iv_slot = f.insts[usize.wrap(iv_id)].a
+        let i_init = emit_inst(mut f, pre_bi, IrOp.Load, IrType.I64, iv_slot, -1, -1, 0, 0, 0.0, [])
+        let will_run = emit_inst(mut f, pre_bi, IrOp.CmpLt, IrType.Bool, i_init, hi_id, -1, 0, 0, 0.0, [])
+        emit_void(mut f, pre_bi, IrOp.CondBr, will_run, -1, -1, i64(chk_b), i64.wrap(bi), [])
+
+        for li in 0usize..lists_seen.len() {
+            let lv = lists_seen[li]
+            let mval = list_max_m.get(lv) ?? 0
+            let ll = emit_inst(mut f, chk_b, IrOp.ListLen, IrType.I64, lv, -1, -1, 0, 0, 0.0, [])
+            let mv = emit_inst(mut f, chk_b, IrOp.ConstInt, IrType.I64, -1, -1, -1, mval, 0, 0.0, [])
+            let ok_b = emit_inst(mut f, chk_b, IrOp.CmpLt, IrType.Bool, mv, ll, -1, 0, 0, 0.0, [])
+            emit_void(mut f, chk_b, IrOp.Assert, ok_b, -1, -1, oob_sid, 0, [])
+        }
+        emit_void(mut f, chk_b, IrOp.Br, -1, -1, -1, i64.wrap(bi), 0, [])
+
+        // Upgrade all matched ListGets in `for.body` to `ListGetUnchecked`!
+        for gi in 0usize..target_gets.len() {
+            f.insts[usize.wrap(target_gets[gi])].op = IrOp.ListGetUnchecked
+        }
+    }
+}
+
 // Pass 4e: Loop-Invariant List-Data Pointer Hoisting (`ListGetUnchecked(list, i)` -> `PtrLoadIdx8(ListData(list), i)`).
 // For any list defined in block 0 that is never mutated (`ListPush`/`ListPop`) or passed to a `Call`,
 // hoists `dp = ListData(list)` ONCE into block 0, eliminating `[list + 0]` reloads on every loop access!
@@ -2188,6 +2310,7 @@ pub fn optimize_module(m: mut IrModule) {
         m.fns[i] = f
     }
     opt_inline_small(mut m)
+    let oob_sid = i64(intern_str(mut m, String("panic: index out of bounds")))
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
     for i in 0usize..m.fns.len() {
         var f = m.fns[i].copy()
@@ -2204,6 +2327,7 @@ pub fn optimize_module(m: mut IrModule) {
         opt_vectorize_loops(mut f)
         opt_unroll_small_for(mut f)
         opt_unroll_2x_hot_for(mut f)
+        opt_mask_loop_bce(mut f, oob_sid)
         opt_hoist_list_data(mut f)
         opt_store_load_fwd(mut f)
         opt_dse(mut f)

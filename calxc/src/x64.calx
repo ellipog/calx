@@ -665,14 +665,64 @@ fn movsd_x_lbl(a: mut Asm, dst: i32, lbl: i32) {
     emit32(mut a, 0)
     a.lfixes.push(LocalFix { code_off: off, label_id: lbl })
 }
-// addsd=0x58, subsd=0x5C, mulsd=0x59, divsd=0x5E: op xmm(dst), qword [rip + local_lbl]
-fn sse2_sd_lbl(a: mut Asm, opc: i64, dst: i32, lbl: i32) {
+// movsd xmm(x), qword [base + disp] (direct XMM load, zero GPR crossing!)
+fn movsd_xm(a: mut Asm, x: i32, base: i32, disp: i64) {
     emit8(mut a, 0xF2)
-    if dst >= 8 { emit8(mut a, rex(0, dst, 0, 0)) }
-    emit8(mut a, 0x0F); emit8(mut a, opc); emit8(mut a, modrm(0, dst, 5))
-    let off = here(a)
-    emit32(mut a, 0)
-    a.lfixes.push(LocalFix { code_off: off, label_id: lbl })
+    if x >= 8 or base >= 8 { emit8(mut a, rex(0, x, 0, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0x10)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+// movsd qword [base + disp], xmm(x) (direct XMM store, zero GPR crossing!)
+fn movsd_mx(a: mut Asm, base: i32, disp: i64, x: i32) {
+    emit8(mut a, 0xF2)
+    if x >= 8 or base >= 8 { emit8(mut a, rex(0, x, 0, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0x11)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, x, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+// movsd xmm(x), qword [base + idx*8] (direct XMM indexed load, zero GPR crossing!)
+fn movsd_x_idx8(a: mut Asm, x: i32, base: i32, idx: i32) {
+    emit8(mut a, 0xF2)
+    if x >= 8 or idx >= 8 or base >= 8 { emit8(mut a, rex(0, x, idx, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0x10)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, x, 4))
+        emit8(mut a, i64(0xC0 | ((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, x, 4))
+        emit8(mut a, i64(0xC0 | ((idx & 7) << 3) | (base & 7)))
+    }
+}
+// movsd xmm(x), qword [base + idx*8 + disp8]
+fn movsd_x_idx8_disp(a: mut Asm, x: i32, base: i32, idx: i32, disp: i64) {
+    emit8(mut a, 0xF2)
+    if x >= 8 or idx >= 8 or base >= 8 { emit8(mut a, rex(0, x, idx, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0x10)
+    emit8(mut a, modrm(1, x, 4))
+    emit8(mut a, i64(0xC0 | ((idx & 7) << 3) | (base & 7)))
+    emit8(mut a, disp)
 }
 // movups [base + disp], xmm(x) — full 128-bit save (supports xmm0..xmm15)
 fn movups_mr(a: mut Asm, base: i32, disp: i64, x: i32) {
@@ -721,6 +771,51 @@ fn vex3(a: mut Asm, reg: i32, idx: i32, rm: i32, mmmmm: i32, w: i32, vvvv: i32, 
 }
 
 fn vzeroupper_op(a: mut Asm) { emit8(mut a, 0xC5); emit8(mut a, 0xF8); emit8(mut a, 0x77) }
+
+// 3-Operand Non-Destructive AVX Scalar f64 (128-bit VEX, L=0, pp=3/F2, mmmmm=1/0F):
+// 100% IEEE-754 bit-exact with SSE2, ZERO `movsd` register copies!
+// opc: 0x58=vaddsd, 0x5C=vsubsd, 0x59=vmulsd, 0x5E=vdivsd
+fn vsd_rrr(a: mut Asm, opc: i64, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 0, 3)
+    emit8(mut a, opc)
+    emit8(mut a, modrm(3, dst, s2))
+}
+fn vsd_rr_lbl(a: mut Asm, opc: i64, dst: i32, s1: i32, lbl: i32) {
+    vex3(mut a, dst, 0, 0, 1, 0, s1, 0, 3)
+    emit8(mut a, opc)
+    emit8(mut a, modrm(0, dst, 5))
+    let off = here(a)
+    emit32(mut a, 0)
+    a.lfixes.push(LocalFix { code_off: off, label_id: lbl })
+}
+fn vsd_rr_mem(a: mut Asm, opc: i64, dst: i32, s1: i32, base: i32, disp: i64) {
+    vex3(mut a, dst, 0, base, 1, 0, s1, 0, 3)
+    emit8(mut a, opc)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+fn vsd_rr_idx8(a: mut Asm, opc: i64, dst: i32, s1: i32, base: i32, idx: i32) {
+    vex3(mut a, dst, idx, base, 1, 0, s1, 0, 3)
+    emit8(mut a, opc)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, dst, 4))
+        emit8(mut a, i64(0xC0 | ((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, dst, 4))
+        emit8(mut a, i64(0xC0 | ((idx & 7) << 3) | (base & 7)))
+    }
+}
 
 fn vpxor_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
     vex3(mut a, dst, 0, s2, 1, 0, s1, 1, 1); emit8(mut a, 0xEF); emit8(mut a, modrm(3, dst, s2))
@@ -3077,6 +3172,7 @@ struct FnAlloc {
     idx_disp_base: Map<i32, i32>    // ListGetUnchecked id -> base idx SSA id
     idx_disp_off: Map<i32, i64>     // ListGetUnchecked id -> byte disp8 (c * 8)
     add_fused_load: Map<i32, i32>   // Add id -> fused PtrLoadIdx8 id (`add dst, [pr + ir*8]`)
+    fop_fused_load: Map<i32, i32>   // FAdd/FMul id -> fused F64 PtrLoadIdx8 id (`vmulsd/vaddsd dst, s1, [pr + ir*8]`)
     tco_calls: Set<i32>             // self-tail-call Call ids lowered as `jmp fn_tco_lbl`
     frame_sz: i64
     omit_frame: bool
@@ -3198,6 +3294,20 @@ fn intern_f64_const(a: mut Asm, fp: mut F64Pool, bits: i64) -> i32 {
     return l
 }
 
+fn store_f64_val(a: mut Asm, fa: FnAlloc, v: i32, src_x: i32) {
+    if let r = fa.ssa_gpr.get(v) {
+        movq_r_x(mut a, r, src_x)
+        return
+    }
+    if let r = fa.temp_gpr.get(v) {
+        movq_r_x(mut a, r, src_x)
+        return
+    }
+    if let soff = fa.slot_offs.get(v) {
+        movsd_mx(mut a, RBP, soff, src_x)
+    }
+}
+
 fn load_f64_xmm_p(a: mut Asm, f: IrFn, fa: FnAlloc, fp: mut F64Pool, dst_x: i32, v: i32) {
     let dx = direct_xmm(f, fa, v)
     if dx >= 0 {
@@ -3209,6 +3319,16 @@ fn load_f64_xmm_p(a: mut Asm, f: IrFn, fa: FnAlloc, fp: mut F64Pool, dst_x: i32,
         movsd_x_lbl(mut a, dst_x, lbl)
         return
     }
+    let cur = resolve_id(f, v)
+    let dr = direct_gpr(f, fa, cur)
+    if dr >= 0 {
+        movq_x_r(mut a, dst_x, dr)
+        return
+    }
+    if let soff = fa.slot_offs.get(cur) {
+        movsd_xm(mut a, dst_x, RBP, soff)
+        return
+    }
     let r = get_gpr(mut a, f, fa, v, RAX)
     movq_x_r(mut a, dst_x, r)
 }
@@ -3217,6 +3337,16 @@ fn load_f64_xmm(a: mut Asm, f: IrFn, fa: FnAlloc, dst_x: i32, v: i32) {
     let dx = direct_xmm(f, fa, v)
     if dx >= 0 {
         movsd_xx(mut a, dst_x, dx)
+        return
+    }
+    let cur = resolve_id(f, v)
+    let dr = direct_gpr(f, fa, cur)
+    if dr >= 0 {
+        movq_x_r(mut a, dst_x, dr)
+        return
+    }
+    if let soff = fa.slot_offs.get(cur) {
+        movsd_xm(mut a, dst_x, RBP, soff)
         return
     }
     let r = get_gpr(mut a, f, fa, v, RAX)
@@ -3252,7 +3382,7 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListNew | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
@@ -3432,11 +3562,11 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
 
-    // 4. Allocate leaf XMM2..XMM11 for hot F64 scalar allocas + temp_xmms!
+    // 4. Allocate leaf XMM2..XMM15 (all 14 XMM regs!) for hot F64 scalar allocas + temp_xmms!
     var alloca_xmm = Map<i32, i32>()
     var free_xmms: List<i32> = []
     if is_leaf {
-        let xmm_pool: List<i32> = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        let xmm_pool: List<i32> = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         var next_x: usize = 0
         while next_x < xmm_pool.len() {
             var best_id: i32 = -1
@@ -3550,6 +3680,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     var idx_disp_base = Map<i32, i32>()
     var idx_disp_off = Map<i32, i64>()
     var add_fused_load = Map<i32, i32>()
+    var fop_fused_load = Map<i32, i32>()
     var tco_calls = Set<i32>()
 
     for bi in 0usize..n_blks {
@@ -3605,6 +3736,45 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     skip_inst.insert(lid)
                     add_fused_load.insert(aid, lid)
                     // Extend operand lifetimes of fused PtrLoadIdx8 to `aid` so temp_gpr never clobbers them!
+                    let la_r = resolve_id(f, f.insts[usize.wrap(lid)].a)
+                    let lb_r = resolve_id(f, f.insts[usize.wrap(lid)].b)
+                    if la_r >= 0 and usize.wrap(la_r) < n_insts and i32.wrap(ii) > last_use_pos[usize.wrap(la_r)] {
+                        last_use_pos[usize.wrap(la_r)] = i32.wrap(ii)
+                    }
+                    if lb_r >= 0 and usize.wrap(lb_r) < n_insts and i32.wrap(ii) > last_use_pos[usize.wrap(lb_r)] {
+                        last_use_pos[usize.wrap(lb_r)] = i32.wrap(ii)
+                    }
+                }
+            }
+        }
+        // F) Fused FAdd/FMul + F64 PtrLoadIdx8: `t = PtrLoadIdx8:f64(p, i); r = FMul/FAdd(t, x)` -> `vmulsd/vaddsd dst, x, [p + i*8]`!
+        for ii in 0usize..bl.len() {
+            let fid = bl[ii]
+            let fu = usize.wrap(fid)
+            if f.insts[fu].dead or skip_inst.contains(fid) or not match f.insts[fu].op { FAdd | FMul => true, _ => false } { continue }
+            let fa_v = resolve_id(f, f.insts[fu].a)
+            let fb_v = resolve_id(f, f.insts[fu].b)
+            var lid: i32 = -1
+            if fb_v >= 0 and use_count[usize.wrap(fb_v)] == 1 and def_blk[usize.wrap(fb_v)] == i32.wrap(bi) and match f.insts[usize.wrap(fb_v)].op { PtrLoadIdx8 => match f.insts[usize.wrap(fb_v)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(fb_v) {
+                lid = fb_v
+            } else if fa_v >= 0 and use_count[usize.wrap(fa_v)] == 1 and def_blk[usize.wrap(fa_v)] == i32.wrap(bi) and match f.insts[usize.wrap(fa_v)].op { PtrLoadIdx8 => match f.insts[usize.wrap(fa_v)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(fa_v) {
+                lid = fa_v
+            }
+            if lid >= 0 {
+                var lpos: i32 = -1
+                var safe_fl = true
+                for k in 0usize..ii {
+                    if bl[k] == lid { lpos = i32.wrap(k) }
+                    else if lpos >= 0 {
+                        let ku = usize.wrap(bl[k])
+                        if not f.insts[ku].dead and match f.insts[ku].op { ListSet | ListSetUnchecked | ListPush | ListPop | Call => true, _ => false } {
+                            safe_fl = false; break
+                        }
+                    }
+                }
+                if lpos >= 0 and safe_fl {
+                    skip_inst.insert(lid)
+                    fop_fused_load.insert(fid, lid)
                     let la_r = resolve_id(f, f.insts[usize.wrap(lid)].a)
                     let lb_r = resolve_id(f, f.insts[usize.wrap(lid)].b)
                     if la_r >= 0 and usize.wrap(la_r) < n_insts and i32.wrap(ii) > last_use_pos[usize.wrap(la_r)] {
@@ -3918,6 +4088,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         idx_disp_base: idx_disp_base,
         idx_disp_off: idx_disp_off,
         add_fused_load: add_fused_load,
+        fop_fused_load: fop_fused_load,
         tco_calls: tco_calls,
         frame_sz: frame_sz,
         omit_frame: omit_frame,
@@ -4293,10 +4464,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                             let opc: i64 = match fop_ins.op { FAdd => 0x58, FSub => 0x5C, FMul => 0x59, _ => 0x5E }
                             if let cbits = const_f64_bits_of(f, fop_ins.b) {
                                 let lbl = intern_f64_const(mut a, mut fp, cbits)
-                                sse2_sd_lbl(mut a, opc, dst_x, lbl)
+                                vsd_rr_lbl(mut a, opc, dst_x, dst_x, lbl)
                             } else {
                                 let rx = get_xmm(mut a, f, fa, fop_ins.b, 1)
-                                sse2_sd(mut a, opc, dst_x, rx)
+                                vsd_rrr(mut a, opc, dst_x, dst_x, rx)
                             }
                         }
                     } else if let dst_r = fa.alloca_gpr.get(ins.a) {
@@ -4411,30 +4582,54 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     let is_comm = match ins.op { FAdd | FMul => true, _ => false }
                     let dx_opt = fa.temp_xmm.get(ins.id)
                     let dx: i32 = dx_opt ?? 0
-                    if let cb = const_f64_bits_of(f, ins.b) {
-                        load_f64_xmm_p(mut a, f, fa, mut fp, dx, ins.a)
+                    if let flid = fa.fop_fused_load.get(ins.id) {
+                        // 1-instruction fused 3-operand AVX memory multiply/add: `vmulsd/vaddsd dx, sx, [pr + ir*8]`!
+                        let lins = f.insts[usize.wrap(flid)].copy()
+                        let other_v = if resolve_id(f, ins.a) == flid { ins.b } else { ins.a }
+                        let sx_d = direct_xmm(f, fa, other_v)
+                        let sx: i32 = if sx_d >= 0 { sx_d } else { load_f64_xmm_p(mut a, f, fa, mut fp, 0, other_v); 0 }
+                        let pr = get_gpr(mut a, f, fa, lins.a, R10)
+                        let ir = get_gpr(mut a, f, fa, lins.b, RCX)
+                        vsd_rr_idx8(mut a, opc, dx, sx, pr, ir)
+                    } else if let cb = const_f64_bits_of(f, ins.b) {
+                        let ax_d = direct_xmm(f, fa, ins.a)
+                        let ax: i32 = if ax_d >= 0 { ax_d } else { load_f64_xmm_p(mut a, f, fa, mut fp, 0, ins.a); 0 }
                         let lbl = intern_f64_const(mut a, mut fp, cb)
-                        sse2_sd_lbl(mut a, opc, dx, lbl)
+                        vsd_rr_lbl(mut a, opc, dx, ax, lbl)
                     } else if is_comm and const_f64_bits_of(f, ins.a) != none {
                         let ca = const_f64_bits_of(f, ins.a) ?? 0
-                        load_f64_xmm_p(mut a, f, fa, mut fp, dx, ins.b)
+                        let bx_d = direct_xmm(f, fa, ins.b)
+                        let bx: i32 = if bx_d >= 0 { bx_d } else { load_f64_xmm_p(mut a, f, fa, mut fp, 0, ins.b); 0 }
                         let lbl = intern_f64_const(mut a, mut fp, ca)
-                        sse2_sd_lbl(mut a, opc, dx, lbl)
+                        vsd_rr_lbl(mut a, opc, dx, bx, lbl)
                     } else {
-                        load_f64_xmm_p(mut a, f, fa, mut fp, dx, ins.a)
-                        let rx = get_xmm(mut a, f, fa, ins.b, 1)
-                        sse2_sd(mut a, opc, dx, rx)
+                        let ax_d = direct_xmm(f, fa, ins.a)
+                        let bx_d = direct_xmm(f, fa, ins.b)
+                        let rb_cur = resolve_id(f, ins.b)
+                        if ax_d >= 0 and bx_d >= 0 {
+                            // Pure 3-operand non-destructive AVX: ZERO `movsd` copy!
+                            vsd_rrr(mut a, opc, dx, ax_d, bx_d)
+                        } else if ax_d >= 0 and bx_d < 0 and direct_gpr(f, fa, rb_cur) < 0 and fa.slot_offs.contains(rb_cur) {
+                            let soff = fa.slot_offs.get(rb_cur) ?? 0
+                            vsd_rr_mem(mut a, opc, dx, ax_d, RBP, soff)
+                        } else if is_comm and bx_d >= 0 and ax_d < 0 and direct_gpr(f, fa, resolve_id(f, ins.a)) < 0 and fa.slot_offs.contains(resolve_id(f, ins.a)) {
+                            let soff = fa.slot_offs.get(resolve_id(f, ins.a)) ?? 0
+                            vsd_rr_mem(mut a, opc, dx, bx_d, RBP, soff)
+                        } else {
+                            let ax: i32 = if ax_d >= 0 { ax_d } else { load_f64_xmm_p(mut a, f, fa, mut fp, 0, ins.a); 0 }
+                            let bx: i32 = if bx_d >= 0 { bx_d } else { load_f64_xmm_p(mut a, f, fa, mut fp, 1, ins.b); 1 }
+                            vsd_rrr(mut a, opc, dx, ax, bx)
+                        }
                     }
                     if dx_opt == none {
-                        movq_r_x(mut a, RAX, 0)
-                        store_val(mut a, fa, ins.id, RAX)
+                        store_f64_val(mut a, fa, ins.id, 0)
                     }
                 },
                 FNeg => {
                     if let dx = fa.temp_xmm.get(ins.id) {
-                        load_f64_xmm(mut a, f, fa, dx, ins.a)
-                        mov_ri64(mut a, RAX, -9223372036854775807 - 1)
-                        movq_x_r(mut a, 0, RAX)
+                        load_f64_xmm_p(mut a, f, fa, mut fp, dx, ins.a)
+                        let lbl = intern_f64_const(mut a, mut fp, -9223372036854775807 - 1)
+                        movsd_x_lbl(mut a, 0, lbl)
                         xorpd_xx(mut a, dx, 0)
                     } else {
                         load_val(mut a, f, fa, RAX, ins.a)
@@ -4449,8 +4644,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         sqrtsd_xx(mut a, dx, sx)
                     } else {
                         sqrtsd_xx(mut a, 0, sx)
-                        movq_r_x(mut a, RAX, 0)
-                        store_val(mut a, fa, ins.id, RAX)
+                        store_f64_val(mut a, fa, ins.id, 0)
                     }
                 },
                 I2F => {
@@ -4459,8 +4653,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         cvtsi2sd_xr(mut a, dx, sr)
                     } else {
                         cvtsi2sd_xr(mut a, 0, sr)
-                        movq_r_x(mut a, RAX, 0)
-                        store_val(mut a, fa, ins.id, RAX)
+                        store_f64_val(mut a, fa, ins.id, 0)
                     }
                 },
                 F2I => {
@@ -4556,8 +4749,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         let disp = fa.idx_disp_off.get(ins.id) ?? 0
                         let ir = get_gpr(mut a, f, fa, b_idx, RCX)
                         if let dx = fa.temp_xmm.get(ins.id) {
-                            load64_idx8_disp(mut a, RAX, pr, ir, disp)
-                            movq_x_r(mut a, dx, RAX)
+                            movsd_x_idx8_disp(mut a, dx, pr, ir, disp)
                         } else {
                             let dst = target_gpr(fa, ins.id)
                             load64_idx8_disp(mut a, dst, pr, ir, disp)
@@ -4566,8 +4758,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     } else {
                         let ir = get_gpr(mut a, f, fa, ins.b, RCX)
                         if let dx = fa.temp_xmm.get(ins.id) {
-                            load64_idx8(mut a, RAX, pr, ir)
-                            movq_x_r(mut a, dx, RAX)
+                            movsd_x_idx8(mut a, dx, pr, ir)
                         } else {
                             let dst = target_gpr(fa, ins.id)
                             load64_idx8(mut a, dst, pr, ir)
@@ -4583,8 +4774,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     used_oob = true
                     load64(mut a, R10, lr, 0)
                     if let dx = fa.temp_xmm.get(ins.id) {
-                        load64_idx8(mut a, RAX, R10, ir)
-                        movq_x_r(mut a, dx, RAX)
+                        movsd_x_idx8(mut a, dx, R10, ir)
                     } else {
                         let dst = target_gpr(fa, ins.id)
                         load64_idx8(mut a, dst, R10, ir)
@@ -4598,8 +4788,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         let disp = fa.idx_disp_off.get(ins.id) ?? 0
                         let ir = get_gpr(mut a, f, fa, b_idx, RCX)
                         if let dx = fa.temp_xmm.get(ins.id) {
-                            load64_idx8_disp(mut a, RAX, R10, ir, disp)
-                            movq_x_r(mut a, dx, RAX)
+                            movsd_x_idx8_disp(mut a, dx, R10, ir, disp)
                         } else {
                             let dst = target_gpr(fa, ins.id)
                             load64_idx8_disp(mut a, dst, R10, ir, disp)
@@ -4608,8 +4797,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     } else {
                         let ir = get_gpr(mut a, f, fa, ins.b, RCX)
                         if let dx = fa.temp_xmm.get(ins.id) {
-                            load64_idx8(mut a, RAX, R10, ir)
-                            movq_x_r(mut a, dx, RAX)
+                            movsd_x_idx8(mut a, dx, R10, ir)
                         } else {
                             let dst = target_gpr(fa, ins.id)
                             load64_idx8(mut a, dst, R10, ir)
@@ -5049,6 +5237,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     let l_ok = new_label(mut a)
                     test_rr(mut a, cr, cr)
                     jcc_label(mut a, 0x85, l_ok)
+                    emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0) // and rsp, -16
+                    sub_ri32(mut a, RSP, 32)
                     lea_str(mut a, RCX, i32.wrap(ins.imm))
                     call_rt(mut a, RT_PANIC)
                     bind_label(mut a, l_ok)

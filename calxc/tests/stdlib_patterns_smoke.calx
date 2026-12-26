@@ -1,0 +1,52 @@
+// Comprehensive differential parity test for Wave 2A features:
+// while let, match guards, range patterns, i64.parse, String trim/find/contains/split/lines,
+// List first/last/contains/remove/reverse/clear, and unsafe raw pointers (as_ptr/add/read/write).
+
+fn classify(n: i64) -> str {
+    return match n {
+        0 => "zero",
+        1..=9 if n % 2 == 0 => "small-even",
+        1..=9 => "small-odd",
+        10..100 => "tens",
+        _ => "big",
+    }
+}
+
+fn main() {
+    // Match guards & range patterns
+    println("{classify(0)} {classify(4)} {classify(7)} {classify(42)} {classify(999)}")
+
+    // while let
+    var stack: List<i64> = [10, 20, 30]
+    var sum: i64 = 0
+    while let x = stack.pop() {
+        sum += x
+    }
+    println("pop_sum={sum} empty={stack.is_empty()}")
+
+    // List methods
+    var xs: List<i64> = [1, 2, 3, 4, 5]
+    let rem = xs.remove(2)
+    xs.reverse()
+    println("rem={rem} first={xs[0]} last={xs[xs.len() - 1]} has4={xs.contains(4)} has3={xs.contains(3)} len={xs.len()}")
+    xs.clear()
+    println("after_clear={xs.len()} empty={xs.is_empty()}")
+
+    // String methods & i64.parse
+    let s = "  hello,world,calx  ".trim()
+    let parts = s.split(",")
+    println("trim={s} has_world={s.contains("world")} find={s.find("calx") ?? 999} parts={parts.len()}:{parts[0]}-{parts[2]}")
+    println("parse={i64.parse("-12345") ?? 0} bad={i64.parse("abc") ?? -1}")
+
+    // Raw pointers (used in Calcite hot loops)
+    var buf: List<i64> = [100, 200, 300, 400]
+    var psum: i64 = 0
+    unsafe {
+        let p = buf.as_mut_ptr()
+        p.add(1).write(250)
+        for i in 0usize..4 {
+            psum += p.add(i).read()
+        }
+    }
+    println("ptr_sum={psum}")
+}

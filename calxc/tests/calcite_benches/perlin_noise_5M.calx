@@ -1,0 +1,95 @@
+// Calcite Real-World Benchmark 5: 3D Perlin Worldgen Noise (5,000,000 3D lattice samples).
+// Exact algorithm from calcite/src/worldgen/noise.calx (Lattice.sample + smoothstep + lerp3 + 16-dir GRAD table).
+
+fn smoothstep(t: f64) -> f64 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn lerp(t: f64, a: f64, b: f64) -> f64 {
+    return a + t * (b - a)
+}
+
+fn build_perms(seed: i64) -> List<i64> {
+    var perms: List<i64> = []
+    for i in 0i64..256 {
+        perms.push(i)
+    }
+    var st = seed ^ 7640891576956012809
+    for i in 0usize..256 {
+        st = (st ^ (st >>> 30)) * -4658895280553007687
+        let rem = 256 - i
+        let j = i + usize.wrap((st & 0x7FFFFFFF) % i64.wrap(rem))
+        let tmp = perms[i]
+        perms[i] = perms[j]
+        perms[j] = tmp
+    }
+    return perms
+}
+
+fn sample_perlin_grid(perms: List<i64>, gx: List<f64>, gy: List<f64>, gz: List<f64>, n: i64) -> f64 {
+    var acc = 0.0
+    var px = 12.345
+    var py = 64.125
+    var pz = -7.875
+    for i in 0..n {
+        let fx = i64.saturate(px)
+        let fy = i64.saturate(py)
+        let fz = i64.saturate(pz)
+        let rx = px - f64.nearest(fx)
+        let ry = py - f64.nearest(fy)
+        let rz = pz - f64.nearest(fz)
+        let rx1 = rx - 1.0
+        let ry1 = ry - 1.0
+        let rz1 = rz - 1.0
+        let x0 = perms[usize.wrap(fx & 255)]
+        let x1 = perms[usize.wrap((fx + 1) & 255)]
+        let xy00 = perms[usize.wrap((x0 + fy) & 255)]
+        let xy01 = perms[usize.wrap((x0 + fy + 1) & 255)]
+        let xy10 = perms[usize.wrap((x1 + fy) & 255)]
+        let xy11 = perms[usize.wrap((x1 + fy + 1) & 255)]
+        let g000 = usize.wrap(perms[usize.wrap((xy00 + fz) & 255)] & 15)
+        let g100 = usize.wrap(perms[usize.wrap((xy10 + fz) & 255)] & 15)
+        let g010 = usize.wrap(perms[usize.wrap((xy01 + fz) & 255)] & 15)
+        let g110 = usize.wrap(perms[usize.wrap((xy11 + fz) & 255)] & 15)
+        let g001 = usize.wrap(perms[usize.wrap((xy00 + fz + 1) & 255)] & 15)
+        let g101 = usize.wrap(perms[usize.wrap((xy10 + fz + 1) & 255)] & 15)
+        let g011 = usize.wrap(perms[usize.wrap((xy01 + fz + 1) & 255)] & 15)
+        let g111 = usize.wrap(perms[usize.wrap((xy11 + fz + 1) & 255)] & 15)
+        let d000 = (gx[g000] * rx + gy[g000] * ry) + gz[g000] * rz
+        let d100 = (gx[g100] * rx1 + gy[g100] * ry) + gz[g100] * rz
+        let d010 = (gx[g010] * rx + gy[g010] * ry1) + gz[g010] * rz
+        let d110 = (gx[g110] * rx1 + gy[g110] * ry1) + gz[g110] * rz
+        let d001 = (gx[g001] * rx + gy[g001] * ry) + gz[g001] * rz1
+        let d101 = (gx[g101] * rx1 + gy[g101] * ry) + gz[g101] * rz1
+        let d011 = (gx[g011] * rx + gy[g011] * ry1) + gz[g011] * rz1
+        let d111 = (gx[g111] * rx1 + gy[g111] * ry1) + gz[g111] * rz1
+        let ax = smoothstep(rx)
+        let ay = smoothstep(ry)
+        let az = smoothstep(rz)
+        let x00 = lerp(ax, d000, d100)
+        let x10 = lerp(ax, d010, d110)
+        let x01 = lerp(ax, d001, d101)
+        let x11 = lerp(ax, d011, d111)
+        let y0 = lerp(ay, x00, x10)
+        let y1 = lerp(ay, x01, x11)
+        acc += lerp(az, y0, y1)
+        px += 0.03125
+        py += 0.015625
+        pz += 0.0625
+        if (i & 255) == 255 {
+            px -= 8.0
+            py -= 4.0
+            pz -= 16.0
+        }
+    }
+    return acc
+}
+
+fn main() {
+    let perms = build_perms(987654321012345)
+    let gx: List<f64> = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+    let gy: List<f64> = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+    let gz: List<f64> = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+    let total = sample_perlin_grid(perms, gx, gy, gz, 5000000)
+    println("{i64.saturate(total * 1000000.0)}")
+}

@@ -632,6 +632,10 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
                 if not eat(mut p, TokKind.Pipe) { break }
                 if p.pos == pb { skip(mut p); break }
             }
+            var guard_e: i32 = -1
+            if eat(mut p, TokKind.KwIf) {
+                guard_e = parse_expr(mut p, false)
+            }
             expect_tok(mut p, TokKind.FatArrow, String("`=>`"))
             var body_expr: i32 = -1
             var body_stmts: List<i32> = []
@@ -642,7 +646,7 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             } else {
                 body_expr = parse_expr(mut p, true)
             }
-            me.arms.push(MatchArm { pats: pats, body_expr: body_expr, body_stmts: body_stmts })
+            me.arms.push(MatchArm { pats: pats, guard_expr: guard_e, body_expr: body_expr, body_stmts: body_stmts })
             eat_opt(mut p, TokKind.Comma)
             if p.pos == before { skip(mut p) }
         }
@@ -881,57 +885,72 @@ fn parse_prec(p: mut Parser, min_prec: i32, allow_struct: bool) -> i32 {
     return lhs
 }
 
-fn parse_match_pat(p: mut Parser) -> MatchPat {
-    let t = cur(p)
-    if eat(mut p, TokKind.KwNone) {
-        return MatchPat { kind: MatchPatKind.NonePat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: String() }
-    }
-    if eat(mut p, TokKind.KwTrue) {
-        return MatchPat { kind: MatchPatKind.BoolPat, int_val: 1, bool_val: true, text: String(), text2: String(), bind_name: String() }
-    }
-    if eat(mut p, TokKind.KwFalse) {
-        return MatchPat { kind: MatchPatKind.BoolPat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: String() }
-    }
+fn parse_match_pat_int(p: mut Parser) -> i64 {
     if eat(mut p, TokKind.Minus) {
         let nt = expect(mut p, TokKind.IntLit, String("integer pattern"))
-        return MatchPat { kind: MatchPatKind.IntPat, int_val: -parse_int_literal(tok_text(p.src, nt)), bool_val: false, text: String(), text2: String(), bind_name: String() }
+        return -parse_int_literal(tok_text(p.src, nt))
     }
+    let t = cur(p)
     if at(p, TokKind.IntLit) {
         skip(mut p)
-        return MatchPat { kind: MatchPatKind.IntPat, int_val: parse_int_literal(tok_text(p.src, t)), bool_val: false, text: String(), text2: String(), bind_name: String() }
+        return parse_int_literal(tok_text(p.src, t))
     }
     if at(p, TokKind.ByteLit) or at(p, TokKind.CharLit) {
         skip(mut p)
-        return MatchPat { kind: MatchPatKind.IntPat, int_val: parse_byte_or_char(tok_text(p.src, t)), bool_val: false, text: String(), text2: String(), bind_name: String() }
+        return parse_byte_or_char(tok_text(p.src, t))
+    }
+    return 0
+}
+
+fn parse_match_pat(p: mut Parser) -> MatchPat {
+    let t = cur(p)
+    if eat(mut p, TokKind.KwNone) {
+        return MatchPat { kind: MatchPatKind.NonePat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
+    }
+    if eat(mut p, TokKind.KwTrue) {
+        return MatchPat { kind: MatchPatKind.BoolPat, int_val: 1, int_val2: 0, bool_val: true, text: String(), text2: String(), bind_name: String(), bind_names: [] }
+    }
+    if eat(mut p, TokKind.KwFalse) {
+        return MatchPat { kind: MatchPatKind.BoolPat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
+    }
+    if at(p, TokKind.Minus) or at(p, TokKind.IntLit) or at(p, TokKind.ByteLit) or at(p, TokKind.CharLit) {
+        let v1 = parse_match_pat_int(mut p)
+        if at(p, TokKind.DotDot) or at(p, TokKind.DotDotEq) {
+            let incl = at(p, TokKind.DotDotEq)
+            skip(mut p)
+            let v2 = parse_match_pat_int(mut p)
+            return MatchPat { kind: MatchPatKind.RangePat, int_val: v1, int_val2: v2, bool_val: incl, text: String(), text2: String(), bind_name: String(), bind_names: [] }
+        }
+        return MatchPat { kind: MatchPatKind.IntPat, int_val: v1, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
     }
     if at(p, TokKind.StrLit) {
         skip(mut p)
         let raw = tok_text(p.src, t)
         let inner = if raw.len() >= 2 { raw[1..raw.len() - 1].copy() } else { String() }
-        return MatchPat { kind: MatchPatKind.StrPat, int_val: 0, bool_val: false, text: inner, text2: String(), bind_name: String() }
+        return MatchPat { kind: MatchPatKind.StrPat, int_val: 0, int_val2: 0, bool_val: false, text: inner, text2: String(), bind_name: String(), bind_names: [] }
     }
     if eat(mut p, TokKind.LParen) {
         let a = expect(mut p, TokKind.Ident, String("tuple pattern element"))
         expect_tok(mut p, TokKind.Comma, String("`,`"))
         let b = expect(mut p, TokKind.Ident, String("tuple pattern element"))
         expect_tok(mut p, TokKind.RParen, String("`)`"))
-        return MatchPat { kind: MatchPatKind.Tuple2Pat, int_val: 0, bool_val: false, text: tok_text(p.src, a), text2: tok_text(p.src, b), bind_name: String() }
+        return MatchPat { kind: MatchPatKind.Tuple2Pat, int_val: 0, int_val2: 0, bool_val: false, text: tok_text(p.src, a), text2: tok_text(p.src, b), bind_name: String(), bind_names: [] }
     }
     let it = expect(mut p, TokKind.Ident, String("match pattern"))
     var name = tok_text(p.src, it)
     if name == "_" {
-        return MatchPat { kind: MatchPatKind.Wild, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: String() }
+        return MatchPat { kind: MatchPatKind.Wild, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
     }
     if name == "some" and eat(mut p, TokKind.LParen) {
         let bt = expect(mut p, TokKind.Ident, String("binding"))
         expect_tok(mut p, TokKind.RParen, String("`)`"))
-        return MatchPat { kind: MatchPatKind.SomePat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, bt) }
+        return MatchPat { kind: MatchPatKind.SomePat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, bt), bind_names: [] }
     }
     if name == "ok" {
         if eat(mut p, TokKind.LParen) {
             if eat(mut p, TokKind.KwNone) {
                 expect_tok(mut p, TokKind.RParen, String("`)`"))
-                return MatchPat { kind: MatchPatKind.OkNonePat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: String() }
+                return MatchPat { kind: MatchPatKind.OkNonePat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
             }
             let bt = expect(mut p, TokKind.Ident, String("binding"))
             let btxt = tok_text(p.src, bt)
@@ -939,24 +958,35 @@ fn parse_match_pat(p: mut Parser) -> MatchPat {
                 let b2 = expect(mut p, TokKind.Ident, String("binding"))
                 expect_tok(mut p, TokKind.RParen, String("`)`"))
                 expect_tok(mut p, TokKind.RParen, String("`)`"))
-                return MatchPat { kind: MatchPatKind.OkSomePat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, b2) }
+                return MatchPat { kind: MatchPatKind.OkSomePat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, b2), bind_names: [] }
             }
             expect_tok(mut p, TokKind.RParen, String("`)`"))
-            return MatchPat { kind: MatchPatKind.OkPat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: btxt }
+            return MatchPat { kind: MatchPatKind.OkPat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: btxt, bind_names: [] }
         }
-        return MatchPat { kind: MatchPatKind.OkUnit, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: String() }
+        return MatchPat { kind: MatchPatKind.OkUnit, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: String(), bind_names: [] }
     }
     if name == "err" and eat(mut p, TokKind.LParen) {
         let bt = expect(mut p, TokKind.Ident, String("binding"))
         expect_tok(mut p, TokKind.RParen, String("`)`"))
-        return MatchPat { kind: MatchPatKind.ErrPat, int_val: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, bt) }
+        return MatchPat { kind: MatchPatKind.ErrPat, int_val: 0, int_val2: 0, bool_val: false, text: String(), text2: String(), bind_name: tok_text(p.src, bt), bind_names: [] }
     }
-    // Enum.Variant qualified pattern
+    // Enum.Variant qualified pattern + optional payload bindings `Variant(a, b)`
     if eat(mut p, TokKind.Dot) {
         let vt = expect(mut p, TokKind.Ident, String("variant name"))
         name = tok_text(p.src, vt)
     }
-    return MatchPat { kind: MatchPatKind.IdentPat, int_val: 0, bool_val: false, text: name, text2: String(), bind_name: String() }
+    var bnames: List<String> = []
+    if eat(mut p, TokKind.LParen) {
+        while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+            let before = p.pos
+            let bt = expect(mut p, TokKind.Ident, String("payload binding"))
+            bnames.push(tok_text(p.src, bt))
+            if not eat(mut p, TokKind.Comma) { break }
+            if p.pos == before { skip(mut p) }
+        }
+        expect_tok(mut p, TokKind.RParen, String("`)`"))
+    }
+    return MatchPat { kind: MatchPatKind.IdentPat, int_val: 0, int_val2: 0, bool_val: false, text: name, text2: String(), bind_name: String(), bind_names: bnames }
 }
 
 fn parse_expr(p: mut Parser, allow_struct: bool) -> i32 {
@@ -1097,6 +1127,24 @@ fn parse_stmt(p: mut Parser) -> i32 {
         return add_stmt(mut p.pool, s)
     }
     if eat(mut p, TokKind.KwWhile) {
+        if eat(mut p, TokKind.KwLet) {
+            var s = make_stmt(StmtKind.WhileLet, t.line, t.col)
+            let pt = expect(mut p, TokKind.Ident, String("binding name"))
+            let ptxt = tok_text(p.src, pt)
+            if (ptxt == "some" or ptxt == "ok" or ptxt == "err") and eat(mut p, TokKind.LParen) {
+                s.pat_kind = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
+                let bt = expect(mut p, TokKind.Ident, String("binding name"))
+                s.name = tok_text(p.src, bt)
+                expect_tok(mut p, TokKind.RParen, String("`)`"))
+            } else {
+                s.pat_kind = 0
+                s.name = ptxt
+            }
+            expect_tok(mut p, TokKind.Eq, String("`=`"))
+            s.cond = parse_expr(mut p, false)
+            s.body = parse_block_stmts(mut p)
+            return add_stmt(mut p.pool, s)
+        }
         var s = make_stmt(StmtKind.WhileStmt, t.line, t.col)
         s.cond = parse_expr(mut p, false)
         s.body = parse_block_stmts(mut p)
@@ -1329,23 +1377,32 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
             }
             expect_tok(mut p, TokKind.LBrace, String("`\{`"))
             var vars: List<String> = []
+            var vtypes: List<String> = []
+            var has_pay = false
             while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
                 let before = p.pos
                 let vt = expect(mut p, TokKind.Ident, String("variant name"))
                 vars.push(tok_text(p.src, vt))
+                var pt_csv = String()
                 if eat(mut p, TokKind.LParen) {
-                    var pd: i32 = 1
-                    while not at(p, TokKind.Eof) and pd > 0 {
-                        if eat(mut p, TokKind.LParen) { pd += 1 }
-                        else if eat(mut p, TokKind.RParen) { pd -= 1 }
-                        else { skip(mut p) }
+                    has_pay = true
+                    var first = true
+                    while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+                        let pb = p.pos
+                        if not first { pt_csv.push_str(",") }
+                        first = false
+                        pt_csv.push_str(parse_type_name(mut p))
+                        if not eat(mut p, TokKind.Comma) { break }
+                        if p.pos == pb { skip(mut p) }
                     }
+                    expect_tok(mut p, TokKind.RParen, String("`)`"))
                 }
+                vtypes.push(pt_csv)
                 eat_opt(mut p, TokKind.Comma)
                 if p.pos == before { skip(mut p) }
             }
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
-            p.pool.enums.push(EnumDecl { name: tok_text(p.src, nt), is_pub: is_pub, variants: vars, line: nt.line })
+            p.pool.enums.push(EnumDecl { name: tok_text(p.src, nt), is_pub: is_pub, variants: vars, variant_types: vtypes, has_payload: has_pay, line: nt.line })
             continue
         }
         if eat(mut p, TokKind.KwImpl) {
