@@ -89,6 +89,14 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
         String("SetHandleInformation"),
         String("WaitForSingleObject"),
         String("GetExitCodeProcess"),
+        String("Sleep"),
+        String("GetModuleFileNameA"),
+        String("CreateDirectoryA"),
+        String("RemoveDirectoryA"),
+        String("LoadLibraryA"),
+        String("GetProcAddress"),
+        String("FreeLibrary"),
+        String("CreateThread"),
     ]
     let n_imp = i64.wrap(imports.len())
     var rdata: List<u8> = []

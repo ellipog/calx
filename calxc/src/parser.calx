@@ -1675,6 +1675,9 @@ fn parse_stmt(p: mut Parser) -> i32 {
             var paths: List<String> = []
             parse_tuple_pat_paths(mut p, String(), mut paths)
             s.names = paths
+            if eat(mut p, TokKind.Colon) {
+                s.type_name = parse_type_name(mut p)
+            }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
             s.value = parse_expr(mut p, true)
             if not is_var and eat(mut p, TokKind.KwElse) {
@@ -2232,7 +2235,7 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
         }
         if eat(mut p, TokKind.KwStruct) {
             let nt = expect(mut p, TokKind.Ident, String("struct name"))
-            _ = parse_generic_params(mut p)
+            let stparams = parse_generic_params(mut p)
             expect_tok(mut p, TokKind.LBrace, String("`\{`"))
             var fields: List<StructField> = []
             while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
@@ -2252,7 +2255,7 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
                 if p.pos == before { skip(mut p) }
             }
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
-            p.pool.structs.push(StructDecl { name: tok_text(p.src, nt), is_pub: is_pub, fields: fields, line: nt.line })
+            p.pool.structs.push(StructDecl { name: tok_text(p.src, nt), is_pub: is_pub, type_params: stparams, fields: fields, line: nt.line })
             continue
         }
         if eat(mut p, TokKind.KwType) {

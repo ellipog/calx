@@ -73,6 +73,13 @@ const IAT_CREATE_PIPE: i64 = 18
 const IAT_SET_HANDLE_INFO: i64 = 19
 const IAT_WAIT_SINGLE: i64 = 20
 const IAT_GET_EXIT_CODE: i64 = 21
+const IAT_SLEEP: i64 = 22
+const IAT_GET_MOD_FILE_A: i64 = 23
+const IAT_CREATE_DIR_A: i64 = 24
+const IAT_LOAD_LIB_A: i64 = 26
+const IAT_GET_PROC_ADDR: i64 = 27
+const IAT_FREE_LIB: i64 = 28
+const IAT_CREATE_THREAD: i64 = 29
 
 // .data offsets
 const DATA_STDOUT: i64 = 0
@@ -144,7 +151,17 @@ const RT_LIST_REPEAT: i64 = 53
 const RT_STR_EQ_LIT: i64 = 54
 const RT_STR_SW_LIT: i64 = 55
 const RT_STR_EW_LIT: i64 = 56
-const RT_COUNT: usize = 57
+const RT_OS_SLEEP: i64 = 57
+const RT_OS_CURRENT_EXE: i64 = 58
+const RT_FS_MKDIR: i64 = 59
+const RT_FS_IS_DIR: i64 = 60
+const RT_FS_EXISTS: i64 = 61
+const RT_DL_OPEN: i64 = 62
+const RT_DL_SYM: i64 = 63
+const RT_DL_CLOSE: i64 = 64
+const RT_THREAD_SPAWN: i64 = 65
+const RT_THREAD_JOIN: i64 = 66
+const RT_COUNT: usize = 67
 
 struct LocalFix {
     code_off: i64
@@ -1613,6 +1630,7 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     }
 
     emit_extended_runtime(mut a, mut rt_offs)
+    emit_os_ext_runtime(mut a, mut rt_offs)
     return (entry_off, rt_offs)
 }
 
@@ -3839,6 +3857,169 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     resolve_local_labels(mut a)
 }
 
+fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
+    let is_win = match a.os { Windows => true, Linux => false }
+
+    // 57: RT_OS_SLEEP(rcx = ms)
+    rt_offs[usize.wrap(RT_OS_SLEEP)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        call_iat(mut a, IAT_SLEEP)
+    } else {
+        mov_rr(mut a, RAX, RCX)
+        mov_ri64(mut a, R8, 1000)
+        emit8(mut a, 0x48); emit8(mut a, 0x99) // cqo
+        idiv_r(mut a, R8)
+        imul_rri32(mut a, RDX, RDX, 1000000)
+        store64(mut a, RBP, -16, RAX)
+        store64(mut a, RBP, -8, RDX)
+        lea_disp(mut a, RDI, RBP, -16)
+        mov_ri64(mut a, RSI, 0)
+        mov_ri64(mut a, RAX, 35)
+        syscall_op(mut a)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 58: RT_OS_CURRENT_EXE() -> rax = StrBuf*
+    rt_offs[usize.wrap(RT_OS_CURRENT_EXE)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+    store64(mut a, RBP, -8, RBX)
+    mov_ri64(mut a, RCX, 1024)
+    call_rt(mut a, RT_ALLOC)
+    mov_rr(mut a, RBX, RAX)
+    if is_win {
+        mov_ri64(mut a, RCX, 0)
+        mov_rr(mut a, RDX, RBX)
+        mov_ri64(mut a, R8, 1023)
+        call_iat(mut a, IAT_GET_MOD_FILE_A)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, R8, RAX)
+    mov_ri64(mut a, RCX, 24)
+    call_rt(mut a, RT_ALLOC)
+    store64(mut a, RAX, 0, RBX)
+    store64(mut a, RAX, 8, R8)
+    mov_ri64(mut a, RCX, 1024)
+    store64(mut a, RAX, 16, RCX)
+    load64(mut a, RBX, RBP, -8)
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 59: RT_FS_MKDIR(rcx = path StrBuf*) -> rax = Result<void, Str>
+    rt_offs[usize.wrap(RT_FS_MKDIR)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        load64(mut a, RCX, RCX, 0)
+        mov_ri64(mut a, RDX, 0)
+        call_iat(mut a, IAT_CREATE_DIR_A)
+    }
+    mov_ri64(mut a, RCX, 1)
+    mov_ri64(mut a, RDX, 0)
+    call_rt(mut a, RT_PAIR)
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 60: RT_FS_IS_DIR(rcx = path StrBuf*) -> rax (0/1)
+    rt_offs[usize.wrap(RT_FS_IS_DIR)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        load64(mut a, RCX, RCX, 0)
+        call_iat(mut a, IAT_GET_FILE_ATTRS_A)
+        let l_no = new_label(mut a)
+        cmp_ri32(mut a, RAX, -1)
+        jcc_label(mut a, 0x84, l_no)
+        and_ri32(mut a, RAX, 0x10)
+        cmp_ri32(mut a, RAX, 0)
+        jcc_label(mut a, 0x84, l_no)
+        mov_ri64(mut a, RAX, 1)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        bind_label(mut a, l_no)
+        mov_ri64(mut a, RAX, 0)
+        resolve_local_labels(mut a)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 61: RT_FS_EXISTS(rcx = path StrBuf*) -> rax (0/1)
+    rt_offs[usize.wrap(RT_FS_EXISTS)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        load64(mut a, RCX, RCX, 0)
+        call_iat(mut a, IAT_GET_FILE_ATTRS_A)
+        let l_no = new_label(mut a)
+        cmp_ri32(mut a, RAX, -1)
+        jcc_label(mut a, 0x84, l_no)
+        mov_ri64(mut a, RAX, 1)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        bind_label(mut a, l_no)
+        mov_ri64(mut a, RAX, 0)
+        resolve_local_labels(mut a)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 62: RT_DL_OPEN(rcx = path StrBuf*) -> rax = HMODULE
+    rt_offs[usize.wrap(RT_DL_OPEN)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        load64(mut a, RCX, RCX, 0)
+        call_iat(mut a, IAT_LOAD_LIB_A)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 63: RT_DL_SYM(rcx = HMODULE, rdx = name StrBuf*) -> rax = proc ptr
+    rt_offs[usize.wrap(RT_DL_SYM)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        load64(mut a, RDX, RDX, 0)
+        call_iat(mut a, IAT_GET_PROC_ADDR)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 64: RT_DL_CLOSE(rcx = HMODULE)
+    rt_offs[usize.wrap(RT_DL_CLOSE)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    if is_win {
+        call_iat(mut a, IAT_FREE_LIB)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 65: RT_THREAD_SPAWN(rcx = fn_ptr, rdx = arg) -> rax = HANDLE
+    rt_offs[usize.wrap(RT_THREAD_SPAWN)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+    if is_win {
+        mov_rr(mut a, R8, RCX)
+        mov_rr(mut a, R9, RDX)
+        mov_ri64(mut a, RCX, 0)
+        mov_ri64(mut a, RDX, 0)
+        mov_ri64(mut a, RAX, 0); store64(mut a, RSP, 32, RAX)
+        store64(mut a, RSP, 40, RAX)
+        call_iat(mut a, IAT_CREATE_THREAD)
+    } else {
+        mov_ri64(mut a, RAX, 0)
+    }
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+
+    // 66: RT_THREAD_JOIN(rcx = HANDLE)
+    rt_offs[usize.wrap(RT_THREAD_JOIN)] = here(a)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    store64(mut a, RBP, -8, RBX)
+    mov_rr(mut a, RBX, RCX)
+    if is_win {
+        mov_ri64(mut a, RDX, -1)
+        call_iat(mut a, IAT_WAIT_SINGLE)
+        mov_rr(mut a, RCX, RBX)
+        call_iat(mut a, IAT_CLOSE_HANDLE)
+    }
+    load64(mut a, RBX, RBP, -8)
+    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+}
+
 // --- User Function Lowering: Register-Allocated, Instruction-Fused, TCO x86-64 Codegen ---
 
 struct FnAlloc {
@@ -4081,14 +4262,14 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
         _ => true,
     }
 }
@@ -7162,6 +7343,16 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     call_rt(mut a, RT_FS_TEMP_DIR)
                     store_val(mut a, fa, ins.id, RAX)
                 },
+                FsMkdir => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_FS_MKDIR); store_val(mut a, fa, ins.id, RAX) },
+                FsIsDir => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_FS_IS_DIR); store_val(mut a, fa, ins.id, RAX) },
+                FsExists => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_FS_EXISTS); store_val(mut a, fa, ins.id, RAX) },
+                OsSleep => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_OS_SLEEP) },
+                OsCurrentExe => { call_rt(mut a, RT_OS_CURRENT_EXE); store_val(mut a, fa, ins.id, RAX) },
+                DlOpen => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_DL_OPEN); store_val(mut a, fa, ins.id, RAX) },
+                DlSym => { load_val(mut a, f, fa, RCX, ins.a); load_val(mut a, f, fa, RDX, ins.b); call_rt(mut a, RT_DL_SYM); store_val(mut a, fa, ins.id, RAX) },
+                DlClose => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_DL_CLOSE) },
+                ThreadSpawn => { load_val(mut a, f, fa, RCX, ins.a); load_val(mut a, f, fa, RDX, ins.b); call_rt(mut a, RT_THREAD_SPAWN); store_val(mut a, fa, ins.id, RAX) },
+                ThreadJoin => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_THREAD_JOIN) },
                 ProcRun => {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)

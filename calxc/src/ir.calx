@@ -124,6 +124,16 @@ pub enum IrOp {
     FsWriteBytes     // a = path_str, b = list_u8 -> Result<void, Str>
     FsRemove         // a = path_str -> Result<void, Str>
     FsTempDir        // -> Result<Str, Str>
+    FsMkdir          // a = path_str -> Result<void, Str>
+    FsIsDir          // a = path_str -> bool
+    FsExists         // a = path_str -> bool
+    OsSleep          // a = ms(i64) -> void
+    OsCurrentExe     // -> Str
+    DlOpen           // a = path_str -> Ptr
+    DlSym            // a = lib_ptr, b = name_str -> Ptr
+    DlClose          // a = lib_ptr -> void
+    ThreadSpawn      // a = fn_ptr, b = arg_ptr -> i64 handle
+    ThreadJoin       // a = handle -> void
     ProcRun          // a = prog_str, b = args_list, imm = capture(0/1) -> Result<ProcOut, Str>
     // Calls & Builtins
     Call       // imm = fn_idx, args = call_args
@@ -369,6 +379,16 @@ fn op_name(op: IrOp) -> String {
         FsWriteBytes => String("fs.write_bytes"),
         FsRemove => String("fs.remove"),
         FsTempDir => String("fs.temp_dir"),
+        FsMkdir => String("fs.mkdir"),
+        FsIsDir => String("fs.is_dir"),
+        FsExists => String("fs.exists"),
+        OsSleep => String("os.sleep"),
+        OsCurrentExe => String("os.current_exe"),
+        DlOpen => String("dl.open"),
+        DlSym => String("dl.sym"),
+        DlClose => String("dl.close"),
+        ThreadSpawn => String("thread.spawn"),
+        ThreadJoin => String("thread.join"),
         ProcRun => String("proc.run"),
         Call => String("call"),
         FnAddr => String("fn.addr"),
