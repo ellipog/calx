@@ -1,0 +1,61 @@
+// A C-ABI library's main file imports a module for the functions C calls in it, and names nothing of it.
+// It's built from nothing, and again after a change to each file. An import of a module with nothing for C
+// is still a mistake.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read_text, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn build(dir: String) -> String {
+    let words: List<String> = ["build", "--staticlib", "core.calx", "-o", "out/core.lib"]
+    let cmd = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy()).env("CALX_CACHE", join(dir.copy(), "cache"))
+    let o = cmd.output()!
+    if not o.status.success() {
+        let said = o.error_text()
+        return said[said.find("error:") ?? 0..].lines()[0].copy()
+    }
+    let header = read_text(join(dir, "out/core.h"))! ?? String()
+    return "one {header.contains("int32_t one(void);")}, two {header.contains("int32_t two(void);")}, three {header.contains("three")}"
+}
+
+fn change(path: String, from: String, to: String) {
+    let was = read_text(path)! ?? String()
+    assert(was.contains(from))
+    write_text(path, was.replace(from, to))!
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    println(build(dir.copy()))    // out: one true, two true, three false
+    change(join(dir.copy(), "core.calx"), "return 1", "return 10")
+    println(build(dir.copy()))    // out: one true, two true, three false
+    change(join(dir.copy(), "sound.calx"), "return 2", "return 20")
+    println(build(dir.copy()))    // out: one true, two true, three false
+    change(join(dir.copy(), "core.calx"), "import sound", "import sound\nimport plain")
+    println(build(dir.copy()))    // out: error: `plain` is imported but never used
+    change(join(dir.copy(), "plain.calx"), "pub fn", "@export_c\npub fn")
+    println(build(dir.copy()))    // out: one true, two true, three true
+    change(join(dir.copy(), "sound.calx"), "@export_c\n", "")
+    println(build(dir))    // out: error: `sound` is imported but never used
+}
+
+// file: core.calx
+import sound
+
+@export_c
+pub fn one() -> i32 {
+    return 1
+}
+
+// file: sound.calx
+@export_c
+pub fn two() -> i32 {
+    return 2
+}
+
+// file: plain.calx
+pub fn three() -> i32 {
+    return 3
+}

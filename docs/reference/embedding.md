@@ -16,7 +16,7 @@ calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and m
 calx build --plugin --allow-unsafe myplugin.calx # permits unsafe/extern and stamps trusted_required = true
 ```
 
-A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`, or has one that runs [as it's loaded](#starting-as-the-library-loads). Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
+A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`, or has one that runs [as it's loaded](#starting-as-the-library-loads). The functions can be in any of its modules, and importing one for those alone is enough: `import audio`, and nothing of `audio` named. Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
 
 ## The C it exports
 
@@ -114,6 +114,7 @@ typedef struct calx_panic {
     const char* location; /* "core.calx:42:13", or the part of the runtime, such as "std.thread" */
     const char* trace;
     const char* function;
+    const char* context;  /* std.panic's push_context, "while: entity 7 12\n" */
 } calx_panic;
 
 /* Has `hook` called with `ctx` for each panic in the library from now on, ... */
@@ -137,6 +138,94 @@ void core_stop(uint8_t* core);
 ```
 
 Each function's `///` comment is copied into it. Calx's types are C's: `i32` is `int32_t`, `usize` is `size_t`, `bool` is `bool`, `*T` is `T*`, `*const T` is `const T*`, and an `extern "C" fn` is a function pointer.
+
+Text crosses as a pointer and a length. `String.from_utf8` gives `none` for bytes that aren't UTF-8, so the function can say so to C, as `text_at` above does.
+
+### Structs
+
+A pointer to an [`@repr(c)` struct](unsafe.md#structs-c-reads) in an exported function puts the struct in the header, with those it holds or points at:
+
+```calx
+// kind: staticlib
+/// How the core is set up.
+@repr(c, "core_config")
+struct Config {
+    /// The size of this struct where the host was compiled.
+    size: u32
+    /// Threads to start, or 0 for as many as there are processors.
+    threads: u32
+}
+
+/// Starts the core. Gives 0, or -1 if `config` isn't one this library knows.
+@export_c
+fn core_configure(config: *const Config) -> i32 {
+    let c = unsafe { config.read() }
+    return if c.size == 8 and c.threads <= 64 { 0 } else { -1 }
+}
+```
+
+```c
+typedef struct core_config core_config;
+
+/// How the core is set up.
+struct core_config {
+    /// The size of this struct where the host was compiled.
+    uint32_t size;
+    /// Threads to start, or 0 for as many as there are processors.
+    uint32_t threads;
+};
+CALX_CORE_H_LAYOUT(sizeof(core_config) == 8, "core_config has another size here");
+CALX_CORE_H_ALIGN(core_config, 4, "core_config has another alignment here");
+CALX_CORE_H_LAYOUT(offsetof(core_config, size) == 0, "core_config.size is elsewhere here");
+CALX_CORE_H_LAYOUT(offsetof(core_config, threads) == 4, "core_config.threads is elsewhere here");
+```
+
+The last lines check the size, alignment and field offsets at compile time. A `#pragma pack` around the header can change the alignment even when the size and offsets stay the same. A field or a parameter named with a word of C's or C++'s, such as `class`, or with the name of a type or a constant in the header, has a `_` after it. A function named with a word of C++'s is there for C only. A program that opens the library while it runs may have been compiled with an older or a newer header, which no compiler can see: a first field with the struct's size, as here, is how the library can tell.
+
+### Enums
+
+`@repr(c)` on an enum with a [representation](enums.md#representations) puts its numbers in the header: a type as wide as the enum is, which C's own `enum` doesn't promise, and a constant for each variant, named for the enum and the variant:
+
+```calx
+// kind: staticlib
+/// What the core does between two requests.
+@repr(c, "core_mode")
+enum Mode: u32 {
+    Off
+    LowPower
+    /// Only for tests.
+    Manual = 100
+}
+
+/// Sets what the core does. Gives 0, or -1 for a number that isn't a `core_mode`.
+@export_c
+fn core_set_mode(mode: u32) -> i32 {
+    let m = Mode.try_from(mode) else {
+        return -1
+    }
+    return if m == Mode.Manual { 1 } else { 0 }
+}
+```
+
+```c
+/// What the core does between two requests.
+typedef uint32_t core_mode;
+#define CORE_MODE_OFF 0u
+#define CORE_MODE_LOW_POWER 1u
+/// Only for tests.
+#define CORE_MODE_MANUAL 100u
+```
+
+- **The function takes the number**, not the enum, since C can pass one that no variant has. `try_from` gives `none` for that, so the library can refuse it.
+- **The names** are in capitals, with a `_` where a word starts: `USB3Host` is `USB3_HOST`. The name in `@repr(c, "core_mode")` starts each of them, so two libraries whose enums have the same name in Calx needn't have it in C. Without one, the enum's own name does, and another library's enum of that name clashes with it. Two constants, types or functions of one name in a header are an error.
+- **Any module's** `@repr(c)` enums are in the header, whether a function mentions them or not. An enum without it isn't, and neither is one of a library without an `@export_c` function.
+- **A new variant** at the end changes none of the others' numbers. An older host that's given it back has no name for it, so it needs a `default`.
+
+### Several libraries in one file
+
+A C file can include the headers of several Calx libraries, in any order, if one version of Calx made them. `calx_panic`, and the types a plugin's host uses, come from the first. If the versions' types differ, the second header is an error that says so, since each library fills in its own.
+
+Each library also has a `calx_init`, `calx_shutdown`, `calx_on_panic` and `calx_panicked` of its own, for a runtime of its own, and a program can't be linked with two functions of one name. So a program that uses two libraries builds them with `--cdylib` and opens at least one of them as it runs, with `dlopen` or `LoadLibrary`, and finds its functions with `dlsym` or `GetProcAddress`. The test suite's [`tests/library/headers_together.calx`](../../tests/library/headers_together.calx) does so with two.
 
 ## Starting and stopping
 
@@ -412,7 +501,7 @@ What's different on iOS:
 
 `calx build --target aarch64-ios-sim` builds a program too, which `xcrun simctl spawn booted ./program` runs on a simulator that's started, for trying code there without an app. A program for an iPhone needs an app around it, and its signing, to run, so for an iPhone a static library is what's built.
 
-## Shared libraries (`--cdylib`)
+## Shared libraries (`cdylib`)
 
 `calx build --cdylib` builds a C-ABI shared library (`.so` on Linux, `.dll` and `.lib` import library on Windows, `.dylib` on macOS) with its own embedded runtime and a generated C header beside it (CLX-390). A host opens it at run time with `dlopen`, `LoadLibrary` or [`std.c.CLibrary`](../std/c.md), or links against it (`-lcore` on Linux and macOS, `core.lib` on Windows).
 
@@ -437,7 +526,7 @@ fn math_pick(index: usize) -> i64 {
 - An [`@on_load`](#starting-as-the-library-loads) function runs inside `dlopen` or `LoadLibrary`, or before the host's `main` for a host linked against the library, and what the library printed and didn't flush is written as it's unloaded.
 - Unlike `--lib`, a `--cdylib` carries its own runtime and links its own `@link` and `[c]` dependencies, so a host does not need to match the compiler build version that built it.
 
-## Standalone plugins (`--plugin`)
+## Standalone plugins (`plugin`)
 
 `calx build --plugin` builds on `--cdylib` to emit a standalone C-ABI plugin shared library independent of the host's Calx compiler build version (CLX-620).
 
@@ -555,6 +644,7 @@ typedef struct calx_host {
                               uint32_t segment_count);
     const uint32_t* (*interrupt)(void);
     uint64_t* (*interrupt_position)(void);
+    uint64_t* (*interrupt_timing)(void);
 } calx_host;
 ```
 
