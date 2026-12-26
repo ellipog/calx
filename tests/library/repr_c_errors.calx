@@ -1,0 +1,165 @@
+// What `@repr(c)` goes on, takes and holds, and the names a header can't have twice.
+// kind: staticlib
+enum Mode: u8 {
+    Off
+    On
+}
+
+struct Loose {
+    n: i32
+}
+
+@repr(c)
+struct Good {
+    n: i32
+    xs: [u16; 4]
+}
+
+@repr(c)
+struct Bad {
+    name: String    // error: C has no `String`, so a field of an `@repr(c)` struct can't be one
+    mode: Mode      // error: C could put a number in it that no variant has, so hold the number, and use `Mode.try_from` to read it
+    loose: Loose    // error: mark `Loose` `@repr(c)` too
+    letter: rune    // error: C has no `rune`
+    maybe: i32?     // error: C has no `i32?`
+    good: Good
+}
+
+@repr(c)
+pub struct Empty {}    // error: an `@repr(c)` struct needs a field, since C has no empty structs
+
+@repr(c)    // error: an `@repr(c)` struct can't be generic, since C has one layout for it
+pub struct Pair<T> {
+    a: T
+}
+
+@repr(rust)    // error: `@repr` takes `c`, and then the struct's name in C if it isn't its own
+pub struct Other {
+    n: i32
+}
+
+@repr(c, "int")    // error: `int` is a word of C's, so C can't call a struct by it
+pub struct Word {
+    n: i32
+}
+
+@repr(c, "virtual")    // error: `virtual` is a word of C++'s, so C++ can't call a struct by it
+pub struct Cpp {
+    n: i32
+}
+
+@repr(c, "uint32_t")    // error: `uint32_t` is in C's own headers, so C can't call a struct by it
+pub struct Fixed {
+    n: i32
+}
+
+@repr(c)
+pub struct Planes {
+    all: [*const u8; 3]    // error: a pointer can only be the type of a variable in `unsafe` code, a struct's field
+}
+
+@repr(c, "calx_thing")    // error: names that start with `cx_` or `calx_` are the runtime's
+pub struct Ours {
+    n: i32
+}
+
+@repr(c, "2nd")    // error: `2nd` isn't a name C can call a struct
+pub struct Second {
+    n: i32
+}
+
+@repr(c)
+@repr(c)    // error: `@repr` is already on `Twice`
+pub struct Twice {
+    n: i32
+}
+
+@repr(c)    // error: an `@repr(c)` enum needs a representation, so that C and Calx agree on its width, such as `enum Kind: u32`
+pub enum Kind {
+    One
+}
+
+@repr(c)
+pub enum Held: u8 {    // error: only an enum without data can have a representation
+    One(i32)
+}
+
+@repr(c)    // error: an `@repr(c)` enum can't be generic, since C has one set of numbers for it
+pub enum Of<T> {
+    One(T)
+}
+
+@repr(c, "union")    // error: `union` is a word of C's, so C can't call an enum by it
+pub enum Named: u8 {
+    One
+}
+
+@repr(c, "CalxCore")    // error: names that start with `cx_` or `calx_` are the runtime's, so an enum can't be `CalxCore` in C
+pub enum Core: u8 {
+    One
+}
+
+@repr(c, "UINT64_MAX")    // error: `UINT64_MAX` is in C's own headers, so C can't call a struct by it
+pub struct Limit {
+    n: u64
+}
+
+@repr(c, "size")
+pub enum Room: u8 {
+    Max    // error: `SIZE_MAX` is a constant of C's own; give the enum another name in C, as in `@repr(c, "name")`
+}
+
+@repr(c, "app_mode")
+pub enum Power: u8 {
+    Low
+    LowPower
+    Low_Power    // error: the header would have two things named `APP_MODE_LOW_POWER`; give one another name
+}
+
+@repr(c, "app")
+pub enum App: u8 {
+    ModeLow    // error: the header would have two things named `APP_MODE_LOW`; give one another name
+}
+
+@repr(c, "APP_MODE_LOW_POWER")
+pub enum Constant: u8 {    // error: the header would have two things named `APP_MODE_LOW_POWER`; give one another name
+    One
+}
+
+@repr(c, "Good")
+pub enum Better: u8 {    // error: the header would have two types named `Good`; give one another name
+    One
+}
+
+@repr(c, "users")
+pub enum Users: u8 {    // error: the header would have an enum and a function named `users`; give one another name
+    One
+}
+
+@repr(c)    // error: `@repr(c)` is for a struct, one that C is given a pointer to, or an enum, whose numbers C is given
+pub fn odd() {}
+
+@export_c
+fn good(g: *const Good) -> bool {
+    return unsafe { g.is_null() }
+}
+
+@export_c
+fn by_value(g: Good) {    // error: `Good` isn't a C type; an `@export_c` function takes integers, floats, `bool`, pointers and `extern "C" fn` types; pass a pointer to it
+    _ = g.n
+    _ = g.xs
+}
+
+@export_c
+fn by_pointer(l: *const Loose) {    // error: a pointer to a struct marked `@repr(c)` is one
+    _ = unsafe { l.is_null() }
+}
+
+@export_c
+fn users(m: u8) -> usize {
+    let mode = Mode.try_from(m) ?? Mode.Off
+    let b = Bad {
+        name: String(), mode: mode, loose: Loose { n: 1 }, letter: 'x', maybe: none, good: Good { n: 1, xs: [0; 4] },
+    }
+    return b.name.len()
+}

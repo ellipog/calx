@@ -63,6 +63,7 @@ fn main() {
 - `T(e)` converts an enum to a number as its representation would convert: exactly, so `u8(Flag.Sprinting)` and `i32(Flag.Sprinting)` both work, and `i8(Flag.Sprinting)` doesn't ([conversions](conversions.md)).
 - `Flag.try_from(n)` goes the other way. `n` has the representation's type, and the result is a `Flag?`, which is `none` if no variant has that value ([optionals](optionals.md)).
 - Only an enum with a representation converts. Without one, the values are the compiler's choice.
+- `@repr(c)` on one puts its numbers in a C library's header by name, as constants ([embedding](embedding.md#enums)).
 
 ```calx
 pub enum Valued { A = 1 }       // error: give the enum a representation, such as `enum Valued: u8`

@@ -299,13 +299,57 @@ fn main() {
 
 - The function's name is its C name, unless [`@link_name`](#another-name-or-other-types) gives another.
 - It has no body, and can't be generic.
-- Its parameters and result are C types: integers, floats, `bool`, pointers, and [C function types](#c-function-values). It can return nothing.
+- Its parameters and result are C types: integers, floats, `bool`, [C function types](#c-function-values), and pointers to those or to an [`@repr(c)` struct](#structs-c-reads). It can return nothing.
 - Its parameters are plain values, so they can't be `mut` or `own`. Pass a pointer instead.
 - Calling it needs `unsafe`.
 - Like any function, it's private to its module unless `pub`, and one that's never used is an error.
 - A C function has one signature. Two modules can both declare it, but the same way, or it's an error, unless one is marked [`@link_name`](#another-name-or-other-types).
 
-The only foreign ABI is `"C"`. `@repr(c)` structs are designed but not built ([spec](../CALX_SPEC.md#ffi)), so a struct goes to C as a pointer to memory C lays out.
+The only foreign ABI is `"C"`.
+
+### Structs C reads
+
+`@repr(c)` lays a struct out as C lays out one with the same fields: in the order they're written, each at the next multiple of its alignment. Other structs' fields are put in the order that wastes the least room, which C can't know. C gets a pointer to one:
+
+```calx
+import std.memory.{uninit}
+
+/// C's `struct tm`, as far as every system has it.
+@repr(c, "tm")
+struct Calendar {
+    sec: i32
+    min: i32
+    hour: i32
+    mday: i32
+    mon: i32
+    year: i32
+    wday: i32
+    yday: i32
+    isdst: i32
+    room: [i64; 4]    // what some systems keep after it
+}
+
+extern "C" fn mktime(t: *Calendar) -> i64
+
+fn main() {
+    var t = unsafe { uninit<Calendar>() }
+    t.sec = 0
+    t.min = 0
+    t.hour = 12
+    t.mday = 32    // the 32nd of January
+    t.mon = 0
+    t.year = 126
+    t.isdst = -1
+    _ = unsafe { mktime(addr_of(mut t)) }
+    println("{t.mon + 1}/{t.mday}")    // out: 2/1
+}
+```
+
+- Its fields are what C has: integers, floats, `bool`, pointers, `extern "C" fn`s, other `@repr(c)` structs, and arrays `[T; N]` of any of those but pointers, which [no other type holds](#pointers): write a field for each. An enum isn't, since C can put a number in it that no variant has: hold the number, and read it with [`try_from`](enums.md#representations). `@repr(c)` on the enum gives C [names for its numbers](embedding.md#enums).
+- A C function or an `@export_c` one takes a pointer to it, not the struct itself.
+- It's an ordinary struct otherwise. It isn't generic, and it has at least one field.
+- C's compiler leaves gaps so that each field is aligned, and what's in a gap is never set. Order the fields from the largest to the smallest, or name the gap as a field, such as `reserved: u32`, if the bytes are compared or sent somewhere.
+- A library's [header](embedding.md#structs) declares it, by its own name or the one given: `@repr(c, "app_config")`.
 
 ### Another name or other types
 
@@ -432,7 +476,7 @@ fn main() {
 - Its parameters and result are C types, plain values, as a C function's are. Text and lists go as a pointer and a length.
 - It can't fail, be generic, be `unsafe`, be `@track_caller` or `@export`, or never return.
 - A panic in it ends the process in a program, as any panic does. In a [static library](embedding.md#panics) it doesn't: the call returns to C, and the host hears why (CLX-407). It returns its result type's zero then, `0`, `false` or a null pointer, or what `on_panic:` gives, a constant of its result type, an integer or a `bool`: `@export_c(on_panic: -1)`, or `@export_c("lib_send", on_panic: -1)` with a name.
-- Its C name is a C identifier, not a word of C's such as `int`, not one starting with `cx_` or `calx_`, which are the runtime's, and no other function's.
+- Its C name is a C identifier, not a word of C's such as `int` or a type of its headers' such as `size_t`, not one starting with `cx_` or `calx_`, which are the runtime's, and no other function's.
 - The function itself is still a Calx function, which Calx code calls as any other.
 
 ```calx

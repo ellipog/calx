@@ -1,0 +1,215 @@
+// `@repr(c)` on an enum puts its numbers in a library's header, as constants of a type as wide as
+// the enum is. The host, compiled as C99, C11 and C++, gives one for each variant and gets it back,
+// and a number no variant has is refused by the library.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            if not o.status.success() {
+                return "{text} [{o.status}]"
+            }
+            return if text == "" { String("ok") } else { text }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let lib = match os() {
+        "windows" => "power.dll",
+        "macos" => "libpower.dylib",
+        _ => "libpower.so",
+    }
+    println("built: {run(calx, ["build", "--cdylib", "power.calx", "-o", String(lib)], dir.copy())}")    // out: built: ok
+
+    let header = read_text(join(dir.copy(), "power.h"))! ?? String()
+    var before = String()
+    for line in header.lines() {
+        let constant = line.starts_with("#define ") and not line.contains("CALX_")
+        if constant or line.starts_with("typedef uint") or line.starts_with("typedef int") {
+            if before.starts_with("///") {
+                println(before)
+            }
+            println(line)
+        }
+        before = line.copy()
+    }
+    // out: /// An enum without a name of its own in C, from another module than the functions'.
+    // out: typedef int8_t Tilt;
+    // out: #define TILT_LEFT (-128)
+    // out: #define TILT_LEVEL 0
+    // out: #define TILT_RIGHT 127
+    // out: /// What the device does between two requests.
+    // out: typedef uint32_t app_mode;
+    // out: /// Nothing runs.
+    // out: #define APP_MODE_OFF 0u
+    // out: #define APP_MODE_LOW_POWER 1u
+    // out: #define APP_MODE_USB3_HOST 7u
+    // out: #define APP_MODE_LAST 4294967295u
+    // out: typedef uint64_t app_id;
+    // out: #define APP_ID_NONE 0ull
+    // out: #define APP_ID_ALL 18446744073709551615ull
+    // out: typedef int32_t app_step;
+    // out: #define APP_STEP_LOWEST (-2147483647 - 1)
+    // out: #define APP_STEP_BACK (-1)
+    // out: typedef int64_t app_far;
+    // out: #define APP_FAR_LOWEST (-9223372036854775807ll - 1)
+    // out: #define APP_FAR_NEAR 5ll
+
+    for (name, options) in [("c99", "-std=c99"), ("c11", "-std=c11"), ("cxx", "-xc++")] {
+        let exe = "{name}{if windows { ".exe" } else { "" }}"
+        var words: List<String> = [String(options), "-pedantic", "-Wall", "-Wextra", "-Werror", "host.c"]
+        if windows {
+            words.extend(["-xnone", "power.lib"])
+        } else {
+            words.extend(["-L", ".", "-lpower"])
+            words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+        }
+        words.extend(["-o", exe.copy()])
+        println("{name}: {run(clang.copy(), words, dir.copy())}")
+        println(run(join(dir.copy(), exe), [], dir.copy()))
+    }
+    // out: c99: ok
+    // out: sizes 1 4 8 4 8, same 1 1 1 1 1, unknown -1 -1 -1, still low power 1
+    // out: c11: ok
+    // out: sizes 1 4 8 4 8, same 1 1 1 1 1, unknown -1 -1 -1, still low power 1
+    // out: cxx: ok
+    // out: sizes 1 4 8 4 8, same 1 1 1 1 1, unknown -1 -1 -1, still low power 1
+}
+
+// file: tilt.calx
+/// An enum without a name of its own in C, from another module than the functions'.
+@repr(c)
+pub enum Tilt: i8 { Left = -128, Level = 0, Right = 127 }
+
+/// Not in the header: nothing says C uses it.
+pub enum Inside: u8 {
+    One
+}
+
+// file: power.calx
+import std.memory.{Global}
+import tilt.{Inside, Tilt}
+
+/// What the device does between two requests.
+@repr(c, "app_mode")
+enum Mode: u32 {
+    /// Nothing runs.
+    Off
+    LowPower
+    USB3Host = 7
+    Last = 4294967295
+}
+
+@repr(c, "app_id")
+enum Id: u64 { None = 0, All = 18446744073709551615 }
+
+@repr(c, "app_step")
+enum Step: i32 { Lowest = -2147483648, Back = -1 }
+
+@repr(c, "app_far")
+enum Far: i64 { Lowest = -9223372036854775808, Near = 5 }
+
+struct State {
+    mode: Mode
+}
+
+/// Sets what the device does. Gives 0, or -1 for a number that isn't an `app_mode`, which changes nothing.
+@export_c
+fn power_set(mode: u32) -> i32 {
+    let m = Mode.try_from(mode) else {
+        return -1
+    }
+    unsafe { Global.put(State { mode: m }) }
+    return i32(u8(Inside.One))
+}
+
+/// The `app_mode` that was set.
+@export_c
+fn power_mode() -> u32 {
+    let s = unsafe { Global<State>.take() } else {
+        return u32(Mode.Off)
+    }
+    let mode = u32(s.mode)
+    unsafe { Global.put(s) }
+    return mode
+}
+
+/// Gives `t` back, or 1 if it isn't one.
+@export_c
+fn power_tilt(t: i8) -> i8 {
+    let x = Tilt.try_from(t) else {
+        return 1
+    }
+    return i8(x)
+}
+
+@export_c
+fn power_id(n: u64) -> u64 {
+    let x = Id.try_from(n) else {
+        return 1
+    }
+    return u64(x)
+}
+
+@export_c
+fn power_step(n: i32) -> i32 {
+    let x = Step.try_from(n) else {
+        return 1
+    }
+    return i32(x)
+}
+
+@export_c
+fn power_far(n: i64) -> i64 {
+    let x = Far.try_from(n) else {
+        return 1
+    }
+    return i64(x)
+}
+
+// file: host.c
+#include <stdio.h>
+#include "power.h"
+
+/* The preprocessor can use them. */
+#if APP_MODE_LOW_POWER != 1 || APP_STEP_LOWEST >= APP_STEP_BACK || APP_ID_ALL != 0xffffffffffffffff || APP_FAR_LOWEST >= 0
+#error "a constant has another value"
+#endif
+
+static int is_low(app_mode m) {
+    switch (m) {
+        case APP_MODE_OFF: return 0;
+        case APP_MODE_LOW_POWER: return 1;
+        case APP_MODE_USB3_HOST:
+        case APP_MODE_LAST: return 2;
+        default: return 3;
+    }
+}
+
+int main(void) {
+    app_mode modes[] = {APP_MODE_OFF, APP_MODE_USB3_HOST, APP_MODE_LAST, APP_MODE_LOW_POWER};
+    int same = 1, i;
+    calx_init();
+    for (i = 0; i < 4; i++) same = same && power_set(modes[i]) == 0 && power_mode() == modes[i];
+    printf("sizes %d %d %d %d %d, ", (int)sizeof(Tilt), (int)sizeof(app_mode), (int)sizeof(app_id), (int)sizeof(app_step),
+           (int)sizeof(app_far));
+    printf("same %d %d %d %d %d, ", same,
+           power_tilt(TILT_LEFT) == TILT_LEFT && power_tilt(TILT_LEVEL) == TILT_LEVEL && power_tilt(TILT_RIGHT) == TILT_RIGHT,
+           power_id(APP_ID_NONE) == APP_ID_NONE && power_id(APP_ID_ALL) == APP_ID_ALL,
+           power_step(APP_STEP_LOWEST) == APP_STEP_LOWEST && power_step(APP_STEP_BACK) == APP_STEP_BACK,
+           power_far(APP_FAR_LOWEST) == APP_FAR_LOWEST && power_far(APP_FAR_NEAR) == APP_FAR_NEAR);
+    printf("unknown %d %d %d, still low power %d\n", power_set(2), power_set(6), power_set(4294967294u), is_low(power_mode()));
+    return calx_shutdown();
+}

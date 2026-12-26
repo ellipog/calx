@@ -108,6 +108,15 @@ private:
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)
 // `calx_plugin_info`, and each function the program exports with `@export_c`, in C's own types.
 enum class CHeaderKind { staticlib, cdylib, plugin };
+// How C lays out a type an `@repr(c)` struct can hold, or such a struct, with the offset of each of
+// its fields: each after the one before, at the next multiple of its own alignment.
+struct CLayout {
+    std::uint64_t size = 0;
+    std::uint64_t align = 1;
+    std::vector<std::uint64_t> offsets;
+};
+CLayout c_layout(const Type* t, std::uint64_t pointer_bytes);
+
 std::string c_header(const Program& program, const Names& names, const std::string& name,
                      CHeaderKind kind = CHeaderKind::staticlib);
 

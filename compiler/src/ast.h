@@ -552,7 +552,7 @@ struct Attribute {
     Path name;
     Slice<Arg> args;
     Span span;
-    bool from_library = false;  // `@effects` or `@deterministic`, where the module has a library's own of that name
+    bool from_library = false;  // an imported attribute overrides the compiler's meaning
 };
 
 struct GenericParam {
@@ -627,6 +627,11 @@ struct Item {
     bool named_outside = false;  // filled in by the checker
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
+    // `@repr(c)` or `@repr(c, "name")`: a struct laid out as C lays out one with its fields, in
+    // their order, so C can be given a pointer to it, by this name in a library's header. An enum's
+    // numbers are in the header, as constants named for this and the variant.
+    bool repr_c = false;
+    std::string_view repr_name;
     // `@deterministic` and `@effects(...)`: which effects it may have, in the bits of effects.h, and
     // where that's said. On a C function, which nothing can look into, the ones it has.
     std::uint16_t effects = 0;

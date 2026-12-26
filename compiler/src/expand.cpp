@@ -20,7 +20,8 @@ namespace {
 
 std::string q(std::string_view s) { return "`" + std::string(s) + "`"; }
 
-// The attributes the compiler knows itself.
+// The attributes the compiler knows itself, but for those whose name a library may have taken for one of
+// its own before: where a module imports that one, it's the library's.
 bool builtin_attribute(std::string_view n) {
     return n == "track_caller" || n == "export" || n == "attribute" || n == "handle" ||
            n == "inline" || n == "noinline" || n == "cold" || n == "deterministic" || n == "effects";
