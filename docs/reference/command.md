@@ -67,7 +67,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
-| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx effects` gives its results that way too |
+| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx test` gives its [results](#results-as-json) that way too, and `calx effects` what it finds |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program
@@ -186,7 +186,59 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 | `--inputs N` | Tries each property with N inputs, and N random orders |
 | `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
 | `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--affected` | Runs only the tests that a change since they last passed [can matter to](#only-what-a-change-can-matter-to) |
+| `--all` | Runs every test, and says if `--affected` would have left out one that failed |
+| `--explain` | With either, says why each test runs or doesn't |
+| `--no-cache` | With either, neither uses nor keeps what earlier runs found |
 | `--workers N` | Runs each test's `parallel for` loops on N workers |
+| `--compare` | Runs each test [four ways](#the-same-every-way), and says where they differ |
+
+### Only what a change can matter to
+
+```text
+$ calx test tool.calx --affected --explain
+skip  doubles: it passed with all it uses as it is now
+run   halves: `half` changed
+run   reads_settings: it always runs, as it can use files (`std.fs.read_text`)
+ok    halves
+ok    reads_settings
+2 passed, 0 failed, 1 unchanged (0.02 s)
+```
+
+For each test, `calx` makes a fingerprint of all the code it can reach: the functions, through calls, closures, interfaces and function values, the types and constants they use, the compiler, the runtime, the options, and the variables whose names start with `CALX_`. A test that passed with the same fingerprint isn't run again.
+
+- A test that can use anything from outside always runs: the clock, files, the network, the environment, other processes, threads or `Global`s. [`calx effects`](#what-a-function-depends-on) says why. So does one that uses C code of the program's own or of a library, whatever its declaration says it depends on, since that code can change without `calx` seeing it.
+- What `calx` can't follow counts as changed, and so does everything when the record of earlier runs is missing or damaged. A test that failed runs again.
+- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. They're kept for the last 1,024 files of tests, and `calx clean` removes them.
+- A test that fails now and then without using anything from outside can't be told from one that passes. `--all` runs everything, so it's the one for CI.
+
+### The same every way
+
+`--compare` runs each test in debug and in release, each with one worker and with as many as there are processors, but at least four, and compares whether it passed and what it printed. The first line that differs is shown:
+
+```text
+$ calx test tool.calx --compare
+ok    doubles
+DIFF  times_itself: line 1
+    debug with 1 worker: 113111829814700
+    debug with 16 workers: 113111945327100
+1 passed, 0 failed, 1 differ
+```
+
+A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx.
+
+What's compared is every line but where a panic came from, since a release build has inlined some of it, and but for the `--release` in the command that runs a failure again. Of a [property](../std/check.md), it runs the same inputs each way, and doesn't make one that differs smaller.
+
+### Results as JSON
+
+With `--json`, `calx test` prints an object for each test, and then one with the totals:
+
+```json
+{"test":"doubles","result":"passed","status":0,"ms":19.1,"output":""}
+{"passed":1,"failed":0,"unchanged":0,"ms":67.5}
+```
+
+`result` is `passed`, `failed`, `unchanged` for a test `--affected` left out, or `differs` with `--compare`. `--affected` and `--all` add `affected`, `why` and `fingerprint`, and a test that was left out has only `why` and `fingerprint` besides its `result`. With `--compare` a test has only its `result`, with `output` if it failed the same every way, and one that differs has `line`, and in `first` and `second` the `way` it ran and the line it `gives` there; the totals are `passed`, `failed` and `differs`. Output that isn't UTF-8 has U+FFFD in `output` where it isn't, and `output_bytes` has all of it in hexadecimal. If the program has errors, they're printed [as for an editor](#errors-for-editors) instead.
 
 ## What a function depends on
 

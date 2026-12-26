@@ -85,7 +85,7 @@ fn main() {
     // out: # calx completions for fish: `calx completions fish > ~/.config/fish/completions/calx.fish`
     // out: # calx completions for PowerShell: add `calx completions powershell | Out-String | Invoke-Expression` to $PROFILE
     // Each knows the options `calx test` takes, and so does `calx help`.
-    let known: List<String> = ["seed", "inputs", "replay", "save", "workers"]
+    let known: List<String> = ["seed", "inputs", "replay", "save", "affected", "all", "explain", "no-cache", "workers", "compare"]
     let help = calx(exe, ["help"], List(), dir)
     for o in known {
         assert(help.contains("  --{o} "), "help has no --{o}")

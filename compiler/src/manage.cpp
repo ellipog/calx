@@ -394,7 +394,7 @@ const Command kCommands[] = {
 };
 
 const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
-const char* const kTestOptions = "--seed --inputs --replay --save --workers";
+const char* const kTestOptions = "--seed --inputs --replay --save --affected --all --explain --no-cache --workers --compare";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
 const char* const kShells = "bash zsh fish powershell";
@@ -464,7 +464,9 @@ std::string zsh() {
     std::string tests;
     for (const char* o : {"--seed[make inputs from another seed]:seed or random:", "--inputs[try each property with this many]:inputs:",
                           "--replay[run one test with an input a failure printed]:input:", "--save[keep the inputs that fail]",
-                          "--workers[how many workers parallel for has]:workers:"}) {
+                          "--affected[run only the tests a change can matter to]", "--all[run every test, and check what --affected leaves out]",
+                          "--explain[say why each test runs or does not]", "--no-cache[neither use nor keep earlier results]",
+                          "--workers[how many workers parallel for has]:workers:", "--compare[run each test four ways, and compare]"}) {
         tests += std::string(" '") + o + "'";
     }
     return "#compdef calx\n"
@@ -513,7 +515,7 @@ std::string fish() {
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l target -r -a '" + targets() + "'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l jobs -x -d 'how many processors to use at most'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from eval' -l release\n";
-    for (const char* o : {"save"}) {
+    for (const char* o : {"save", "affected", "all", "explain", "no-cache", "compare"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + "\n";
     }
     for (const char* o : {"seed", "inputs", "replay", "workers"}) {

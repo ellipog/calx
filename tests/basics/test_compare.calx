@@ -1,0 +1,161 @@
+// `calx test --compare` runs each test in debug and release, on one worker and on many, and says
+// where they part.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<str>) {
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).arg("test").arg("t.calx")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    println("$ calx test t.calx {args}")
+    match cmd.output() {
+        ok(o) => {
+            for line in "{o.error_text()}{o.text()}".lines() {
+                // How many workers there are, and how long it took.
+                var shown = "{line}"
+                for n in 2..=1024 {
+                    shown = shown.replace(" {n} workers", " N workers")
+                }
+                println("{shown[0..shown.find(" (0.") ?? shown.len()]}")
+            }
+        },
+        err(e) => println("calx couldn't run: {e}"),
+    }
+}
+
+const TESTS: str = #"
+import std.check.{Source, check}
+import std.pool.{workers}
+
+@test
+fn same() {
+    var xs = List<i64>()
+    for i in 0i64..1000 { xs.push(i) }
+    parallel for x in mut xs { x = x * x % 97 }
+    println("{xs.sum()} \"quoted\" \\ \{ é")
+}
+@test
+fn by_workers() {
+    println("first")
+    println("{unsafe { workers() } > 1}")
+}
+@test
+fn more_output() {
+    println("first")
+    if unsafe { workers() } == 1 { println("second") }
+}
+@test
+fn fails_by_workers() { assert(unsafe { workers() } == 1) }
+@test
+fn fails() { assert(1 == 2) }
+fn number(s: mut Source) -> i64 { return s.int(0, 1000000) }
+@test
+fn inputs() { check(number, |x| assert(x != 5)) }
+"#
+
+const RAW: str = #"
+import std.io.{write}
+import std.pool.{workers}
+@test
+fn same() { write([65, 200, 66, 0xF0, 0x9F, 0x98, 0x80, 10]) }
+@test
+fn by_workers() { write([65, if unsafe { workers() } == 1 { 200 } else { 201 }, 66, 10]) }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/t.calx", TESTS)!
+    calx(dir, ["--compare"])
+    // out: $ calx test t.calx [--compare]
+    // out: ok    same
+    // out: DIFF  by_workers: line 2
+    // out:     debug with 1 worker: false
+    // out:     debug with N workers: true
+    // out: DIFF  more_output: line 2
+    // out:     debug with 1 worker: second
+    // out:     debug with N workers: nothing more, and it passed
+    // out: DIFF  fails_by_workers: line 1
+    // out:     debug with 1 worker: nothing more, and it passed
+    // out:     debug with N workers: panic at t.calx:22:25: assertion failed
+    // out: FAIL  fails, the same every way
+    // out:     panic at t.calx:24:14: assertion failed
+    // out: FAIL  inputs, the same every way
+    // out:     inputs fails after 3 inputs that held:
+    // out:         5
+    // out:       assertion failed, at t.calx:27:33
+    // out:       made smaller 0 times in 69 tries, seed 13885047690793922564
+    // out:       to run it again: calx test t.calx inputs --replay 1-qur0vjk7k8l4-5
+    // out:     panic at t.calx:27:15: the property doesn't hold
+    // out: 1 passed, 2 failed, 3 differ
+    calx(dir, ["--compare", "--json", "same", "by_workers", "fails"])
+    // out: $ calx test t.calx [--compare, --json, same, by_workers, fails]
+    // out: {"test":"same","result":"passed"}
+    // out: {"test":"by_workers","result":"differs","line":2,"first":{"way":"debug with 1 worker","gives":"false"},"second":{"way":"debug with N workers","gives":"true"}}
+    // out: {"test":"fails_by_workers","result":"differs","line":1,"first":{"way":"debug with 1 worker","gives":"nothing more, and it passed"},"second":{"way":"debug with N workers","gives":"panic at t.calx:22:25: assertion failed"}}
+    // out: {"test":"fails","result":"failed","output":"panic at t.calx:24:14: assertion failed\n"}
+    // out: {"passed":1,"failed":1,"differs":2}
+    calx(dir, ["--compare", "inputs", "--seed", "random", "--inputs", "20"])
+    // out: $ calx test t.calx [--compare, inputs, --seed, random, --inputs, 20]
+    // out: ok    inputs
+    // out: 1 passed, 0 failed, 0 differ
+    calx(dir, ["--workers", "1", "by_workers", "fails_by"])
+    // out: $ calx test t.calx [--workers, 1, by_workers, fails_by]
+    // out: ok    by_workers
+    // out: ok    fails_by_workers
+    // out: 2 passed, 0 failed
+    calx(dir, ["--compare", "none"])
+    // out: $ calx test t.calx [--compare, none]
+    // out: calx: no test's name holds `none`
+    calx(dir, ["--compare", "--release"])
+    // out: $ calx test t.calx [--compare, --release]
+    // out: calx: --compare runs the tests in debug and in release, so it doesn't take --release
+    calx(dir, ["--compare", "--workers", "2"])
+    // out: $ calx test t.calx [--compare, --workers, 2]
+    // out: calx: --compare picks how many workers there are, so it doesn't take --workers
+    calx(dir, ["--compare", "--affected"])
+    // out: $ calx test t.calx [--compare, --affected]
+    // out: calx: --compare runs every test, so it doesn't go with --affected or --all
+    calx(dir, ["--compare", "--save"])
+    // out: $ calx test t.calx [--compare, --save]
+    // out: calx: --compare keeps no inputs, so it doesn't take --save
+    calx(dir, ["--workers", "0"])
+    // out: $ calx test t.calx [--workers, 0]
+    // out: calx: --workers takes how many workers `parallel for` has, 1 to 1024
+    calx(dir, ["--workers", "1025"])
+    // out: $ calx test t.calx [--workers, 1025]
+    // out: calx: --workers takes how many workers `parallel for` has, 1 to 1024
+    calx(dir, ["--compare", "--stdin"])
+    // out: $ calx test t.calx [--compare, --stdin]
+    // out: calx: --compare runs the file four times, so it doesn't take --stdin
+    // Output that isn't UTF-8 is in the JSON in hexadecimal too, so the ways can still be told apart.
+    write_text("{dir}/t.calx", RAW)!
+    calx(dir, ["--compare"])
+    // out: $ calx test t.calx [--compare]
+    // out: ok    same
+    // out: DIFF  by_workers: line 1
+    // out:     debug with 1 worker: A�B
+    // out:     debug with N workers: A�B
+    // out: 1 passed, 0 failed, 1 differ
+    let json = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).args(["test", "t.calx", "--json", "--workers", "1"]).output()!
+    for line in json.text().lines() {
+        if let at = line.find("\"output\"") {
+            println("{line[at..line.len()]}")
+        }
+    }
+    // out: "output":"A�B😀\n","output_bytes":"41c842f09f98800a"}
+    // out: "output":"A�B\n","output_bytes":"41c8420a"}
+    write_text("{dir}/t.calx", "@test\nfn t() \{ assert(1) \}\n")!
+    calx(dir, ["--compare"])
+    // out: $ calx test t.calx [--compare]
+    // out: t.calx:2:17: error: expected `bool`, found `i32`
+    // out:   fn t() { assert(1) }
+    // out:                   ^
+    // out: 1 error
+    calx(dir, ["--compare", "--json"])
+    // out: $ calx test t.calx [--compare, --json]
+    // out: {"severity":"error","file":"t.calx","range":{"start":{"line":1,"character":16},"end":{"line":1,"character":17}},"message":"expected `bool`, found `i32`","notes":[]}
+    remove_dir_all(dir)!
+}
