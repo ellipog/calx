@@ -55,7 +55,8 @@ impl<T: Send> Global<T> {
 
     /// Moves the cell's value out, for the caller to put back. While another thread has it, waits
     /// for it to be put back. Gives none when the cell holds none, when this thread has it, as a
-    /// callback the caller set off does, or once the static library it's in has stopped.
+    /// callback the caller set off does, or once the static library it's in has stopped. Before the
+    /// first `put` it doesn't wait: every thread that asks gets none at once.
     @track_caller
     pub unsafe fn take() -> T? {
         // The compiler moves the cell's value out in each instance, in place of this body.
