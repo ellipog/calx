@@ -11160,8 +11160,12 @@ $dropall    m->len = 0;
         }
         std::string x = expr(a);
         switch (e->conv) {
-            case Conv::exact:
-            case Conv::nearest: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::exact: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::nearest:
+                // A constant initializer needs a C constant expression.
+                if (!e->is_const && to->bits == 32 && from->kind == TypeKind::int_ && from->bits == 64)
+                    return std::string(from->is_signed ? "cx_i64_to_f32(" : "cx_u64_to_f32(") + x + ")";
+                return "((" + ctype(to) + ")" + x + ")";
             case Conv::wrap:
                 // Through the unsigned type of the target's width, so the low bits are kept.
                 if (to->is_signed) return "((" + ctype(to) + ")(" + unsigned_of(to) + ")" + x + ")";

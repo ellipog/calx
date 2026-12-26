@@ -12,7 +12,8 @@
 //
 // - `test PATH`: a test, or a page of the docs with its examples, which tests/run.calx runs. A name
 //   from which it would run nothing is a mistake in the list.
-// - `run ARGUMENTS`: `calx ARGUMENTS` ends with 0. With 3, it couldn't show what it's for.
+// - Run a command with run ARGUMENTS. Quote paths with spaces as in std.shell, using forward slashes
+//   on Windows. Calx runs the arguments directly. Exit 0 means success and 3 means incomplete.
 // - `read PATH`: a file a person has to judge. Its requirement is `to read` once all else it has passed.
 // - `blocked WHY`: nothing can show it yet, so it never holds.
 //
@@ -31,6 +32,7 @@ import std.env.{os, variable}
 import std.fs.{exists, glob, is_dir, is_file, read_text, write_text}
 import std.json.{json, pretty}
 import std.process.{Command, exit}
+import std.shell
 
 /// Shows which requirements hold.
 @cli
@@ -75,6 +77,7 @@ const SYSTEMS: [str; 3] = ["windows", "linux", "macos"]
 struct Check {
     kind: String
     what: String
+    args: List<String>
     // Filled in as they run: "passed", "failed", "incomplete" or "not run", and what there is to say.
     status: String
     said: String
@@ -191,7 +194,14 @@ fn read_checks(path: String, all: mut List<Requirement>) -> List<Check> {
         }
         let known = out.position(|c| c.kind == kind and c.what == what) ?? out.len()
         if known == out.len() {
-            out.push(Check { kind: kind, what: what, status: "not run", said: "" })
+            var args = List<String>()
+            if kind == "run" {
+                args = match shell.split(what.copy()) {
+                    ok(words) => words,
+                    err(e) => stop("{path}:{n}: {e.message}"),
+                }
+            }
+            out.push(Check { kind: kind, what: what, args: args, status: "not run", said: "" })
         }
         if all[at].checks.contains(known) {
             stop("{path}:{n}: {parts[0]} has this check twice")
@@ -376,11 +386,7 @@ fn main() {
         if checks[i].kind != "run" {
             continue
         }
-        var words = List<String>()
-        for w in checks[i].what.split_whitespace() {
-            words.push(w.copy())
-        }
-        match Command.new(calx.copy()).args(words).env("CALX_HARDWARE", hardware.copy()).output() {
+        match Command.new(calx.copy()).args(checks[i].args.copy()).env("CALX_HARDWARE", hardware.copy()).output() {
             ok(o) => {
                 let text = "{o.text()}{o.error_text()}"
                 checks[i].status = if o.status.success() { "passed" } else if o.status.code == some(3) { "incomplete" } else { "failed" }

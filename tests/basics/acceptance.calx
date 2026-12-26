@@ -116,7 +116,7 @@ fn main() {
     // folder with the name of a program stops the runner.
     let at = dir.replace("\\", "/")
     make_dir_all("{at}/stops/folder.calx")!
-    for (name, text) in [("skipped", SKIPPED), ("release", RELEASE_FAILS), ("device", DEVICE), ("command", COMMAND)] {
+    for (name, text) in [("skipped", SKIPPED), ("release", RELEASE_FAILS), ("device", DEVICE), ("a command", COMMAND)] {
         write_text("{at}/{name}.calx", "{text.replace("@@", "//")}\n")!
     }
     let parts = lists(
@@ -128,7 +128,7 @@ NAMED | test | FOLDER/./skipped.calx
 STOPS | test | FOLDER/stops
 RELEASE | test | FOLDER/release.calx
 DEVICE | test | FOLDER/device.calx
-COMMAND | run | run FOLDER/command.calx
+COMMAND | run | run "FOLDER/a command.calx"
 READ | read | README.md
 BOTH | run | --version
 BOTH | read | README.md
@@ -174,9 +174,9 @@ BOTH | read | README.md
     // out: 1 passed (1 requirements, plain)
     // out: exit 0
     println(shown(parts, at, ["COMMAND"]).lines()[0])
-    // out: failed COMMAND: run command.calx: exited with status 1: hardware: []
+    // out: failed COMMAND: run "a command.calx": exited with status 1: hardware: []
     println(shown(parts, at, ["COMMAND", "--hardware", "wgc,nvidia"]).lines()[0])
-    // out: failed COMMAND: run command.calx: exited with status 1: hardware: [wgc,nvidia]
+    // out: failed COMMAND: run "a command.calx": exited with status 1: hardware: [wgc,nvidia]
 
     // The report has what each requirement takes, what there is, what was asked for, and why not.
     println(shown(parts, at, ["SKIPPED", "READ", "--hardware", "wgc", "--json", out.copy()]).lines()[2])    // out: exit 3
@@ -212,6 +212,10 @@ BOTH | read | README.md
     // out: exit 2
     println(acceptance(join(dir.copy(), "nowhere"), []))
     // out: acceptance: can't read requirements.txt: not found
+    // out: exit 2
+    let quote = lists(join(dir.copy(), "quote"), "A | any | x\n", "A | run | run \"bad path\n")
+    println(acceptance(quote, []))
+    // out: acceptance: checks.txt:1: a `"` that isn't closed
     // out: exit 2
     let twice = lists(join(dir.copy(), "twice"), "A | any | x\nA | any | y\n", "")
     println(acceptance(twice, []))

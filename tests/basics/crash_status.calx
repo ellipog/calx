@@ -9,7 +9,7 @@ import std.process.{Command}
 fn main() {
     let dir = parent_dir(script()!)!
     // Nobody can read the address 8.
-    let crashed = if os() == "windows" { "0xC0000005" } else if os() == "macos" { "138" } else { "139" }
+    var crashed = if os() == "windows" { String("0xC0000005") } else { String("139") }
     for args in ["run crash.calx", "test crash.calx", "verify crash.calx"] {
         var words = List<String>()
         for w in args.split(" ") {
@@ -19,6 +19,12 @@ fn main() {
         let said = "{o.text()}{o.error_text()}"
         println("{args}: {not said.contains("can't run")} {not said.contains("couldn't start")}")
         if words[0] == "run" {
+            // On macOS a bad address can raise SIGBUS or SIGSEGV. Both test commands
+            // must report the same signal that run returned.
+            if os() == "macos" {
+                assert(o.status.code == some(138) or o.status.code == some(139))
+                crashed = "{o.status.code!}"
+            }
             // Elsewhere the shell says it, and the status is the signal's.
             println("  {o.status.success()} {o.status.code == some(1)} {said.contains(crashed) or os() != "windows"}")
         } else {
