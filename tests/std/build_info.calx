@@ -6,11 +6,13 @@
 import std.build_info.{BuildInfo, build_info}
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write, write_text}
+import std.path.{parent_dir}
 import std.process.{Command}
 import std.time.{Timestamp}
 
 fn run(program: String, args: List<String>, dir: String) -> (String, String) {
-    let o = Command.new(program.copy()).args(args).dir(dir).output()!
+    // The runner's work folder can itself be inside a checkout.
+    let o = Command.new(program.copy()).args(args).dir(dir.copy()).env("GIT_CEILING_DIRECTORIES", parent_dir(dir)!).output()!
     assert(o.status.success(), "{program}: {o.error_text()}")
     return (o.text().trim(), o.error_text())
 }
