@@ -62,14 +62,45 @@ fn code(dir: String, text: String, runtime: String) -> String {
     return read_text("{dir}/p.s")!!
 }
 
-// Clang may swap the saved registers holding a list's pointer and length.
-// Keep the instructions, addressing modes, constants and call targets in the comparison.
+// Number saved registers in order of first use. Two different registers
+// must stay different, including when both occur in one instruction.
+fn numbered(line: String, saved: mut Regex, names: mut List<String>) -> String {
+    return saved.replace_all_with(line, |m| {
+        let reg = m.get(0)!
+        if let n = names.position(|r| r == reg) {
+            "saved{n}"
+        } else {
+            let n = names.len()
+            names.push(reg)
+            "saved{n}"
+        }
+    })
+}
+
+// Clang can swap the registers holding the pointer and length without changing
+// the prologue or the block that clears both. Require a consistent renaming
+// across the instructions that differ, and keep control transfers exact.
 fn same_instructions(a: String, b: String) -> bool {
     if a == b {
         return true
     }
+    let (left, right) = (a.lines(), b.lines())
+    if left.len() != right.len() {
+        return false
+    }
     var saved = Regex.new(#"(%r(bx|1[2-5])|\bx(19|2[0-8]))\b"#)!
-    return saved.replace_all(a, "saved") == saved.replace_all(b, "saved")
+    var branch = Regex.new(#"^\s*(call\w*|j\w*|ret\w*|b([lr]\w*)?|[ct]bn?z)\b"#)!
+    var before = List<String>()
+    var after = List<String>()
+    for i in 0..left.len() {
+        if left[i] == right[i] {
+            continue
+        }
+        if branch.is_match(left[i]) or numbered(left[i], mut saved, mut before) != numbered(right[i], mut saved, mut after) {
+            return false
+        }
+    }
+    return true
 }
 
 // Which of the names of events, and what a replay says, are in a release build of it.
@@ -119,6 +150,10 @@ fn main() {
     assert(same_instructions("movq %rbx, %rax", "movq %r14, %rax"))
     assert(not same_instructions("mov x20, x0", "mov x21, x0\nbl record"))
     assert(not same_instructions("bl cx_alloc", "bl record"))
+    assert(not same_instructions("blr x20", "blr x21"))
+    assert(not same_instructions("callq *%rbx", "callq *%r14"))
+    assert(not same_instructions("eor x8, x20, x21", "eor x8, x20, x20"))
+    assert(not same_instructions("mov x20, x2\nmov x0, x20", "mov x21, x2\nmov x0, x22"))
     println("same instructions: {same_instructions(off, bare)}, with {bare.contains("p__tick")}")
     println("left in with NoTape: {left_in(dir, "NoTape", local)}")
     println("left in with Tape: {left_in(dir, "Tape", String())}")
