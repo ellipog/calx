@@ -179,7 +179,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let text_raw_ptr: i64 = headers_raw
 
     // Section 2: .rdata (IAT + Import Directory + ILT + Hint/Names + KERNEL32.dll + strings)
-    let rdata_rva: i64 = align_up(text_rva + text_vsize, sec_align)
+    let rdata_rva: i64 = align_up(text_rva + (if text_vsize > 0 { text_vsize } else { 1 }), sec_align)
     let imports = kernel32_imports()
     let n_imp = i64.wrap(imports.len())
     var rdata: List<u8> = []
@@ -244,12 +244,12 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
 
     // Section 3: .data (RW globals)
-    let data_rva: i64 = align_up(rdata_rva + rdata_vsize, sec_align)
+    let data_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
     let data_vsize: i64 = img.data_size
     let data_raw_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
     let data_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
 
-    let size_of_image: i64 = align_up(data_rva + data_vsize, sec_align)
+    let size_of_image: i64 = align_up(data_rva + (if data_vsize > 0 { data_vsize } else { 1 }), sec_align)
 
     // Patch all RIP-relative fixups in a mutable copy of .text
     var text = img.code.copy()
@@ -367,8 +367,12 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
 
 fn sort_pe_exports(exports: List<PeExport>) -> List<PeExport> {
     var out: List<PeExport> = []
+    var seen = Set<String>()
     for i in 0usize..exports.len() {
-        out.push(PeExport { name: exports[i].name.copy(), code_off: exports[i].code_off })
+        let nm = exports[i].name.copy()
+        if nm.len() == 0 or seen.contains(nm.copy()) { continue }
+        seen.insert(nm.copy())
+        out.push(PeExport { name: nm, code_off: exports[i].code_off })
     }
     var i: usize = 1
     while i < out.len() {
@@ -849,9 +853,12 @@ pub fn emit_coff_import_lib(dll_name: String, export_names: List<String>) -> Lis
     var member_names: List<String> = []
     var member_bodies: List<List<u8>> = []
     var syms: List<ArSym> = []
+    var seen = Set<String>()
 
     for i in 0usize..export_names.len() {
         let sym = export_names[i].copy()
+        if sym.len() == 0 or seen.contains(sym.copy()) { continue }
+        seen.insert(sym.copy())
         var body: List<u8> = []
         let data_sz = i64.wrap(sym.len()) + 1 + i64.wrap(dll_name.len()) + 1
 
@@ -964,17 +971,21 @@ pub fn emit_coff_staticlib(
         })
     }
 
-    // Exported global functions
+    // Exported global functions (deduplicated)
     var ar_syms: List<ArSym> = []
+    var seen_exps = Set<String>()
     for i in 0usize..exports.len() {
+        let ename = exports[i].name.copy()
+        if ename.len() == 0 or seen_exps.contains(ename.copy()) { continue }
+        seen_exps.insert(ename.copy())
         coff_syms.push(CoffSym {
-            name: exports[i].name.copy(),
+            name: ename.copy(),
             value: exports[i].code_off,
             sec_num: 1,
             sym_type: 0x20,  // IMAGE_SYM_DTYPE_FUNCTION
             storage_class: 2, // IMAGE_SYM_CLASS_EXTERNAL
         })
-        ar_syms.push(ArSym { name: exports[i].name.copy(), member_idx: 0 })
+        ar_syms.push(ArSym { name: ename, member_idx: 0 })
     }
 
     // Map referenced IAT slots -> undefined external "__imp_<Name>" symbols
