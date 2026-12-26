@@ -1,0 +1,155 @@
+// Properties of the language and the library themselves, checked with std.check against plain
+// references: whole numbers and Java's operations on them, sorting, floats as text, JSON, bytes as
+// text, compression, and a parallel loop beside an ordinary one.
+import std.bytes.{base32, base64, base64_url, from_base32, from_base64, from_base64_url, from_hex, hex}
+import std.check.{Arbitrary, Source, any, check, check_any, same}
+import std.json.{Json, parse, pretty}
+import std.lz4
+import std.zlib
+import std.zstd
+
+fn two<T: Arbitrary>(s: mut Source) -> (T, T) {
+    return (any<T>(mut s), any<T>(mut s))
+}
+
+// Bytes with runs and repeats, which compress.
+fn packable(s: mut Source) -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..s.index(0, 12) {
+        if out.is_empty() or s.bool() {
+            let b = any<u8>(mut s)
+            for _ in 0..s.index(1, 300) {
+                out.push(b)
+            }
+        } else {
+            let from = s.index(0, out.len() - 1)
+            let to = s.index(from, out.len())
+            let part = out[from..to].copy()
+            out.extend(part)
+        }
+        out.extend(s.bytes(0, 40))
+    }
+    return out
+}
+
+fn tree(s: mut Source) -> Json {
+    return match s.variant(7, 5) {
+        0 => Json.Null,
+        1 => Json.Bool(s.bool()),
+        2 => Json.Int(any<i64>(mut s)),
+        3 => Json.Str(s.text(0, 12)),
+        4 => Json.Float(s.float_in(-1e300, 1e300)),
+        5 => Json.Array(s.list(0, 6, tree)),
+        _ => {
+            var out = LinkedMap<String, Json>()
+            for (k, v) in s.list(0, 6, member) {
+                out.insert(k.copy(), v.copy())
+            }
+            Json.Object(out)
+        },
+    }
+}
+
+fn member(s: mut Source) -> (String, Json) {
+    return (s.text(0, 8), tree(mut s))
+}
+
+fn main() {
+    // `i32` arithmetic is `i64`'s with the high half dropped, as Java's is.
+    check(two<i32>, |p| {
+        let (a, b) = p
+        let (x, y) = (i64(a), i64(b))
+        same(a + b, i32.wrap(x + y))
+        same(a - b, i32.wrap(x - y))
+        same(a * b, i32.wrap(x * y))
+        same(a.checked_add(b) == none, x + y != i64(a + b))
+        same(a.checked_mul(b) == none, x * y != i64(a * b))
+        same(i64(a.saturating_add(b)), (x + y).max(i64(i32.MIN)).min(i64(i32.MAX)))
+        same(i64(a.saturating_sub(b)), (x - y).max(i64(i32.MIN)).min(i64(i32.MAX)))
+        same(i64(a.saturating_mul(b)), (x * y).max(i64(i32.MIN)).min(i64(i32.MAX)))
+        if b != 0 {
+            same(i64(a / b), i64(i32.wrap(x / y)))
+            same(i64(a % b), x % y)
+            same((a / b) * b + a % b, a)
+            same(a.floor_div(b) * b + a.floor_mod(b), a)
+            assert(a.floor_mod(b) == 0 or (a.floor_mod(b) > 0) == (b > 0))
+        }
+    }, inputs: 2000)
+    check(two<u64>, |p| {
+        let (a, b) = p
+        let (low, high) = a.widening_mul(b)
+        same(low, a * b)
+        same(high != 0, a.checked_mul(b) == none)
+        if b != 0 {
+            same((a / b) * b + a % b, a)
+            assert(a % b < b)
+        }
+        same(a.rotate_left(i32.wrap(b)).rotate_right(i32.wrap(b)), a)
+        same((a ^ b).count_ones() + 2 * (a & b).count_ones(), a.count_ones() + b.count_ones())
+    }, inputs: 2000)
+
+    // A sort's result is in order, and has the same elements.
+    check_any(|xs: List<i32>| {
+        var sorted = xs.copy()
+        sorted.sort()
+        var slow = List<i32>()
+        for x in xs {
+            var at: usize = 0
+            while at < slow.len() and slow[at] <= x {
+                at += 1
+            }
+            slow.insert(at, x)
+        }
+        same(sorted, slow)
+    }, inputs: 500)
+    check_any(|xs: List<String>| {
+        var sorted = xs.copy()
+        sorted.sort()
+        for i in 1..xs.len().max(1) {
+            assert(sorted[i - 1] <= sorted[i])
+        }
+        for x in xs {
+            same(sorted.count(|y| y == x), xs.count(|y| y == x))
+        }
+    })
+
+    // A float's shortest text gives the float back.
+    check_any(|x: f64| {
+        let back = f64.parse("{x}")!
+        assert(back.to_bits() == x.to_bits() or (x.is_nan() and back.is_nan()), "{x} came back as {back}")
+    }, inputs: 3000)
+    check_any(|x: f32| {
+        let back = f32.parse("{x}")!
+        assert(back.to_bits() == x.to_bits() or (x.is_nan() and back.is_nan()), "{x} came back as {back}")
+    }, inputs: 3000)
+    check_any(|x: i64| same(i64.parse("{x}")!, x), inputs: 1000)
+
+    // JSON and bytes written as text come back the same.
+    check(tree, |j| {
+        same(parse("{j}")!, j)
+        same(parse(pretty(j, 2))!, j)
+    }, inputs: 300)
+    check_any(|b: List<u8>| {
+        same(from_hex(hex(b))!, b)
+        same(from_base64(base64(b))!, b)
+        same(from_base64_url(base64_url(b))!, b)
+        same(from_base32(base32(b))!, b)
+    }, inputs: 500)
+    check_any(|s: String| same(String.from_utf8(s.to_bytes())!, s), inputs: 500)
+
+    check(packable, |b| {
+        same(zlib.decompress(zlib.compress(b, zlib.Format.Zlib, 6), zlib.Format.Zlib, b.len())!, b)
+        same(lz4.decompress(lz4.compress(b), b.len())!, b)
+        same(zstd.decompress(zstd.compress(b))!, b)
+    }, inputs: 60)
+
+    // The same work in a parallel loop.
+    check_any(|xs: List<i64>| {
+        var out: List<i64> = [0; xs.len()]
+        parallel for i in 0usize..xs.len() {
+            out[i] = xs[i] * 31 + 7
+        }
+        same(out, xs.map(|x| x * 31 + 7))
+    })
+    println("done")    // out: done
+}
