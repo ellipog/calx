@@ -1,0 +1,186 @@
+// The compiler says what's wrong with a damaged program, and never crashes on one: lines and words of
+// this repository's own tests are taken out, repeated, swapped and cut, and `calx check` has to end
+// with 0 or 1 and, with 1, an error. A program it crashes on is made as small as it goes, by lines and
+// then by words. CALX_DAMAGED and CALX_DAMAGE_SEED make it more, or others, and CALX_DAMAGE_KEEP is a
+// folder to write the small programs in, each a test once someone writes in the error it should get. Only
+// `check` runs here, so a program it takes whose C clang refuses isn't found.
+// mode: once
+import std.env.{script, variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, walk, write_text}
+import std.path.{file_name, parent_dir}
+import std.process.{Command}
+import std.random.{Random}
+
+fn number(name: str, other: u64) -> u64 {
+    let v = variable(name) else return other
+    return u64.parse(v) ?? other
+}
+
+// The words, marks and spaces of a text, which make it again when joined.
+fn pieces(text: String) -> List<String> {
+    var out = List<String>()
+    var start = 0usize
+    for i in 1..text.len() {
+        if kind(text.byte_at(i)) != kind(text.byte_at(i - 1)) or kind(text.byte_at(i)) == 3 {
+            out.push(text[start..i].copy())
+            start = i
+        }
+    }
+    out.push(text[start..text.len()].copy())
+    return out
+}
+
+fn kind(b: u8) -> i32 {
+    let word = b == b'_' or (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b >= 128
+    return if word { 1 } else if b == b' ' { 2 } else { 3 }
+}
+
+fn damage(text: String, rng: mut Random) -> String {
+    let by_line = rng.index(3) == 0
+    var all = if by_line { text.lines().map(|l| "{l}\n") } else { pieces(text) }
+    for _ in 0..1 + rng.index(3) {
+        if all.len() < 4 {
+            break
+        }
+        let at = rng.index(all.len() - 1)
+        let other = rng.index(all.len())
+        match rng.index(6) {
+            0 => _ = all.remove(at),
+            1 => all.insert(at, all[other].copy()),
+            2 => all.swap(at, other),
+            3 => all[at] = all[other].copy(),
+            4 => all.truncate(at + 1),
+            _ => {
+                // What a word becomes at a slip.
+                let slips = ["0", "\"", "\{", "\}", "(", "mut ", "fn ", "-", "\\", "é", "..", "<", "9999999999999999999999"]
+                all[at] = String(slips[rng.index(slips.len())])
+            },
+        }
+    }
+    return all.join("")
+}
+
+const BAD: str = #"
+import std.env.{args}
+import std.fs.{read_text}
+import std.process
+
+fn main() {
+    let text = read_text(args()[args().len() - 1].copy())! ?? ""
+    process.exit(if text.contains("match") { 3 } else if text.contains("while") { 1 } else { 0 })
+}
+"#
+
+struct Try {
+    n: usize
+    text: String
+    from: String
+    said: String
+}
+
+// How the compiler ended on `text`, if it didn't end as it should.
+fn crash(exe: String, path: String, text: String) -> String? {
+    write_text(path.copy(), text)!
+    let out = Command.new(exe.copy()).args(["check", path.copy()]).output()!
+    let said = "{out.text()}{out.error_text()}"
+    let code = out.status.code ?? -1
+    return if code != 0 and (code != 1 or not said.contains("error")) { some("{out.status}: {said}") } else { none }
+}
+
+// `text` without whatever can go while `still` holds: first halves of its lines, then quarters, down
+// to one, and then its words. None of what's left can go by itself.
+fn smaller<F: Fn(String) -> bool>(text: String, still: F) -> String {
+    var now = text.copy()
+    for by_line in [true, false] {
+        var all = if by_line { now.lines().map(|l| "{l}\n") } else { pieces(now) }
+        var size = all.len() / 2
+        while size > 0 {
+            var at = 0usize
+            var went = false
+            while at < all.len() {
+                var less = all[..at].copy()
+                less.extend(all[(at + size).min(all.len())..])
+                let fewer = less.join("")
+                if not fewer.is_empty() and still(fewer) {
+                    all = less
+                    went = true
+                } else {
+                    at += size
+                }
+            }
+            if not went or size > 1 {
+                size /= 2
+            }
+        }
+        now = all.join("")
+    }
+    return now
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let here = parent_dir(parent_dir(script()!)!)!
+    var rng = Random.new(number("CALX_DAMAGE_SEED", 1))
+    var files = List<String>()
+    for e in walk(here)! {
+        if e.path.ends_with(".calx") {
+            files.push(e.path.copy())
+        }
+    }
+    files.sort()
+    var tries = List<Try>()
+    while u64(tries.len()) < number("CALX_DAMAGED", 200) {
+        let from = files[rng.index(files.len())].copy()
+        let text = read_text(from)! ?? String()
+        if text.len() > 0 and text.len() < 40000 {
+            tries.push(Try { n: tries.len(), text: damage(text, mut rng), from: from, said: String() })
+        }
+    }
+    let dir = temp_dir()!
+    parallel for t in mut tries {
+        t.said = crash(exe, "{dir}/{t.n}.calx", t.text) ?? String()
+    }
+    var crashed = 0
+    for t in tries {
+        if t.said.is_empty() {
+            continue
+        }
+        crashed += 1
+        let why = t.said.split(": ")[0].copy()
+        // It has to end the same way, or it would be another crash.
+        let small = smaller(t.text, |text| {
+            (crash(exe, "{dir}/small.calx", text) ?? "").starts_with(why)
+        })
+        println("from {t.from}: {t.said}\n{small}")
+        if let folder = variable("CALX_DAMAGE_KEEP") {
+            write_text("{folder}/crash_{t.n}.calx", "// `calx check` {why} on this, made from {file_name(t.from) ?? t.from.copy()}.\n{small}")!
+        }
+    }
+    remove_dir_all(dir)!
+    println("{crashed} crashed")    // out: 0 crashed
+
+    // A stand-in for a compiler that ends with 3 for `match`, and that says nothing with 1 for `while`.
+    let other = temp_dir()!
+    write_text("{other}/bad.calx", BAD)!
+    let made = Command.new(exe.copy()).args(["build", "{other}/bad.calx", "-o", "{other}/bad.exe"]).output()!
+    assert(made.status.success(), made.error_text())
+    let long_one = "fn a() \{\}\nfn b(x: i32?) \{\n    match x \{\n        none => a(),\n    \}\n\}\n"
+    for text in [String("fn a() \{\}\n"), String(long_one), long_one.replace("match", "while")] {
+        let bad = "{other}/bad.exe"
+        let at = "{other}/p.calx"
+        println(match crash(bad, at, text) {
+            some(why) => "{why.trim()} {smaller(text, |t| crash(bad, at, t) != none)}",
+            none => String("fine"),
+        })
+    }
+    // out: fine
+    // out: exited with status 3: match
+    // out: exited with status 1: while
+    remove_dir_all(other)!
+
+    // What makes it smaller leaves what's needed, wherever that is, and nothing else.
+    let long = "fn a() \{\}\nlet x = 1 + 2\nstruct B \{ c: i32 \}\nfn d(b: B) \{ d(b) \}\n"
+    println(smaller(long, |s| s.contains("x") and s.contains("B")))    // out: xB
+    println(smaller(long, |s| s.split("(").len() > 2))    // out: ((
+    println("{smaller(long, |s| s == long) == long}")    // out: true
+}

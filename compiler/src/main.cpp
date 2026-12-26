@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -14,8 +15,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef __GLIBC__
@@ -23,6 +26,8 @@
 #endif
 
 #include "check.h"
+#include "affected.h"
+#include "effects.h"
 #include "emit.h"
 #include "eval_fast.h"
 #include "expand.h"
@@ -112,7 +117,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
-          {"expand", "FILE", "print the code a program's attributes generate"}}},
+          {"expand", "FILE", "print the code a program's attributes generate"},
+          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on"}}},
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
@@ -144,6 +150,17 @@ const std::vector<HelpGroup>& help_groups() {
           {"--no-line", "", "leave #line directives out of the C"},
           {"--json", "", "errors as JSON lines on standard output, for editors"},
           {"--stdin", "", "read the file from standard input; its path names it in errors"}}},
+        {"test options",
+         {{"--seed", "N", "make std.check's inputs from another seed, or from a `random` one"},
+          {"--inputs", "N", "try each property with N inputs"},
+          {"--replay", "INPUT", "run one test with an input a failure printed"},
+          {"--save", "", "keep the inputs that fail in FILE.cases, which are tried first from then on"},
+          {"--affected", "", "run only the tests that a change since they last passed can matter to"},
+          {"--all", "", "run every test, and check what `--affected` would have left out"},
+          {"--explain", "", "with either, say why each test runs or doesn't"},
+          {"--no-cache", "", "with either, neither use nor keep what earlier runs found"},
+          {"--workers", "N", "run each test's `parallel for` loops on N workers"},
+          {"--compare", "", "run each test in debug and release, on one worker and on many, and say where they differ"}}},
     };
     return groups;
 }
@@ -207,6 +224,7 @@ int usage(bool asked = false) {
         "            calx eval \"1 << 20\", or calx eval \"let x = 3; x * x\"\n"
         "  emit-c    print the C a program compiles to (-o names a file)\n"
         "  expand    print the code a program's attributes generate\n"
+        "  effects   say what each of a file's functions depends on: the clock, chance, files and so on\n"
         "  fmt       format .calx files in place, or those under a folder (--check changes nothing,\n"
         "            --stdin formats standard input to standard output)\n"
         "  serve     serve a folder's files over HTTP on this machine, as python -m http.server\n"
@@ -253,7 +271,21 @@ int usage(bool asked = false) {
         "  --verbose   print the clang commands\n"
         "  --no-line   leave #line directives out of the C\n"
         "  --json      print errors as JSON lines on standard output, for editors\n"
-        "  --stdin     read the file's text from standard input; the path names it in errors\n");
+        "  --stdin     read the file's text from standard input; the path names it in errors\n"
+        "\n"
+        "test options:\n"
+        "  --seed N    make std.check's inputs from another seed, or from a `random` one\n"
+        "  --inputs N  try each property with N inputs\n"
+        "  --replay INPUT\n"
+        "              run one test with an input a failure printed\n"
+        "  --save      keep the inputs that fail in FILE.cases, which are tried first from then on\n"
+        "  --affected  run only the tests that a change since they last passed can matter to\n"
+        "  --all       run every test, and check what --affected would have left out\n"
+        "  --explain   with either, say why each test runs or doesn't\n"
+        "  --no-cache  with either, neither use nor keep what earlier runs found\n"
+        "  --workers N run each test's `parallel for` loops on N workers\n"
+        "  --compare   run each test in debug and release, on one worker and on many, and say\n"
+        "              where they differ\n");
     return asked ? 0 : 2;
 }
 
@@ -287,6 +319,21 @@ struct Options {
     // CLX-331: `-l NAME`, C libraries to link, and `-L FOLDER`, where to look for them, absolute.
     std::vector<std::string> libraries;
     std::vector<std::string> library_folders;
+    // `calx test`: how std.check makes its inputs, "" where the command line doesn't say.
+    std::string test_seed;
+    std::string test_inputs;
+    std::string test_replay;
+    std::string test_workers;
+    bool test_save = false;
+    bool test_compare = false;
+    // Which of them run: with `--affected`, those that can give something else than they last did, and
+    // with `--all`, every one, which checks that choice. `--explain` says why each does or doesn't.
+    bool test_affected = false;
+    bool test_all = false;
+    bool test_explain = false;
+    bool test_no_cache = false;
+
+    bool plans_tests() const { return test_affected || test_all; }
 
     bool is_clib() const { return staticlib || cdylib || plugin; }
     bool effective_safe_only() const { return safe_only || (plugin && !allow_unsafe); }
@@ -306,9 +353,122 @@ int allow_unsafe_module_option(int argc, char** argv, int& i, Options& opt) {
     return 1;
 }
 
+// Reads one of `calx test`'s own options at `argv[i]`: 0 if it isn't one, 1 if it's read, 2 after an
+// error.
+int test_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    for (auto [name, into] : {std::pair{"--save", &opt.test_save}, std::pair{"--affected", &opt.test_affected},
+                              std::pair{"--all", &opt.test_all}, std::pair{"--explain", &opt.test_explain},
+                              std::pair{"--no-cache", &opt.test_no_cache}, std::pair{"--compare", &opt.test_compare}}) {
+        if (a != name) continue;
+        *into = true;
+        return 1;
+    }
+    for (auto [name, into, what] : {std::tuple{"--seed", &opt.test_seed, "a whole number of up to 64 bits, or `random`"},
+                                    std::tuple{"--inputs", &opt.test_inputs, "how many inputs each property is tried with"},
+                                    std::tuple{"--workers", &opt.test_workers, "how many workers `parallel for` has, 1 to 1024"},
+                                    std::tuple{"--replay", &opt.test_replay, "an input a failing test printed"}}) {
+        std::string eq = std::string(name) + "=";
+        if (a.rfind(eq, 0) == 0) *into = a.substr(eq.size());
+        else if (a != name) continue;
+        else *into = i + 1 < argc ? argv[++i] : "";
+        bool number = !into->empty() && into->size() <= 20 && into->find_first_not_of("0123456789") == std::string::npos;
+        std::uint64_t n = 0;
+        number = number && std::from_chars(into->data(), into->data() + into->size(), n).ec == std::errc();
+        bool good = into == &opt.test_replay ? !into->empty() && (*into)[0] != '-'
+                    : into == &opt.test_seed ? number || *into == "random"
+                                             : number && into->find_first_not_of('0') != std::string::npos;
+        if (into == &opt.test_workers) good = good && into->size() <= 4 && std::stoi(*into) <= 1024;
+        if (!good) {
+            std::fprintf(stderr, "calx: %s takes %s\n", name, what);
+            return 2;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// The file beside a test's that keeps the inputs that failed.
+std::string cases_file(const std::string& input) {
+    std::filesystem::path cases = input;
+    cases.replace_extension(".cases");
+    return cases.string();
+}
+
+// `word` as one word of a command that can be pasted. In double quotes PowerShell, sh and cmd all read
+// the same, unless it holds what one of them looks into there, and then in single ones. PowerShell
+// takes the curly quotes for the straight ones.
+std::string shell_word(const std::string& word) {
+    if (word.empty()) return "\"\"";
+    if (word.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./:+=") == std::string::npos) return word;
+    auto holds = [&](std::initializer_list<const char*> any) {
+        return std::any_of(any.begin(), any.end(), [&](const char* x) { return word.find(x) != std::string::npos; });
+    };
+    if (!holds({"\"", "$", "`", "!", "\\\\", "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\x9E"}) && word.back() != '\\') return "\"" + word + "\"";
+    if (!holds({"'", "\xE2\x80\x98", "\xE2\x80\x99", "\xE2\x80\x9A", "\xE2\x80\x9B"})) return "'" + word + "'";
+    // With both it's in pieces, each in the kind that takes it. PowerShell joins them only after a letter
+    // or the like that's in neither, so a path that has none at its start is from this folder.
+    bool bare = std::isalnum(static_cast<unsigned char>(word[0])) || word[0] == '_' || word[0] == '.' || word[0] == '/';
+    std::string out = bare ? word.substr(0, 1) : "./";
+    bool twice = false, open = false;  // in double quotes, and in any
+    for (std::size_t i = bare ? 1 : 0; i < word.size();) {
+        std::size_t n = 1;
+        while (i + n < word.size() && (static_cast<unsigned char>(word[i + n]) & 0xC0) == 0x80) n++;
+        std::string letter = word.substr(i, n);
+        bool single = letter == "'" || letter == "\xE2\x80\x98" || letter == "\xE2\x80\x99" || letter == "\xE2\x80\x9A" || letter == "\xE2\x80\x9B";
+        if (!open || single != twice) {
+            if (open) out += twice ? '"' : '\'';
+            out += single ? '"' : '\'';
+            twice = single;
+            open = true;
+        }
+        out += letter;
+        i += n;
+    }
+    return open ? out + (twice ? '"' : '\'') : out;
+}
+
+// The command that runs this file's tests in the same way, up to the name of one.
+std::string test_command(const Options& opt) {
+    std::string c = "calx test";
+    auto add = [&](const std::string& word) { c += " " + shell_word(word); };
+    if (opt.mode == BuildMode::release) add("--release");
+    if (opt.fuel) add("--fuel");
+    if (opt.plugin_stack) add("--plugin-stack");
+    if (opt.cpu_given) add("--cpu"), add(opt.cpu);
+    for (const std::string& l : opt.libraries) add("-l"), add(l);
+    for (std::string f : opt.library_folders) {
+        // Windows PowerShell hands a program `"C:\my libs\"`, whose last quote is then one of the name's.
+        while (f.size() > 3 && (f.back() == '\\' || f.back() == '/')) f.pop_back();
+        add("-L"), add(f);
+    }
+    if (!opt.test_workers.empty()) add("--workers"), add(opt.test_workers);
+    add(opt.input);
+    return c;
+}
+
+// Tells the tests how they were asked to run, which std.check reads.
+void set_test_environment(const Options& opt) {
+    std::string seed = opt.test_seed;
+    if (seed == "random") {
+        std::random_device rd;
+        seed = std::to_string((static_cast<std::uint64_t>(rd()) << 32) ^ rd());
+    }
+    auto put = [](const char* name, const std::string& value) {
+        if (!value.empty()) set_environment(name, value);
+    };
+    put("CALX_TEST_SEED", seed);
+    put("CALX_TEST_INPUTS", opt.test_inputs);
+    put("CALX_TEST_WORKERS", opt.test_workers);
+    put("CALX_TEST_REPLAY", opt.test_replay);
+    if (opt.test_save) put("CALX_TEST_SAVE", "1");
+    put("CALX_TEST_COMMAND", test_command(opt));
+    put("CALX_TEST_CASES", cases_file(opt.input));
+}
+
 CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     CheckOptions co;
-    co.need_main = opt.command != "check" && opt.command != "test";
+    co.need_main = opt.command != "check" && opt.command != "test" && opt.command != "effects";
     co.library = opt.library;
     co.c_library = opt.is_clib();
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
@@ -411,7 +571,7 @@ int target_option(int argc, char** argv, int& i, Options& opt) {
 }
 
 bool is_command(const std::string& c) {
-    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand";
+    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" || c == "effects";
 }
 
 // `calx [options] file.calx args...` is `calx run [options] file.calx -- args...`, as `python
@@ -461,12 +621,42 @@ int direct_run(int argc, char** argv, Options& opt) {
     return 0;
 }
 
-// CLX-87: runs each test the program was built with in a process of its own, so a panic or a
-// crash fails only that test, as many at once as there are processors, and reports them in the
-// order they're written, each as soon as those before it have. What a test wrote is shown only
-// if it failed. 0 if every test passed.
-int run_tests(const std::string& exe, const std::vector<std::string>& names, const std::vector<std::string>& filters) {
-    auto t0 = std::chrono::steady_clock::now();
+// Adds the inputs that failed, a line each, to the file `calx test` tries them from.
+bool save_cases(const std::string& path, const std::vector<std::string>& lines) {
+    std::string had, more;
+    std::error_code ec;
+    if (!read_file(path, had) && std::filesystem::exists(long_path(path), ec)) return false;
+    if (had.empty()) more = "# Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.\n";
+    else if (had.back() != '\n') more = "\n";
+    std::size_t none = more.size();
+    for (const std::string& line : lines) {
+        if (("\n" + had + more).find("\n" + line + "\n") == std::string::npos) more += line + "\n";
+    }
+    if (more.size() == none) return true;
+    // Only added to, so another run that ends at once keeps what it adds.
+    std::ofstream out(long_path(path), std::ios::binary | std::ios::app);
+    out << more << std::flush;
+    return out.good();
+}
+
+// `,"output_bytes":"..."`, in hexadecimal, for output that isn't UTF-8 and so isn't all in `"output"`.
+std::string raw_bytes(const std::string& output) {
+    if (valid_utf8(output)) return {};
+    std::string s = ",\"output_bytes\":\"";
+    for (unsigned char c : output) {
+        s += "0123456789abcdef"[c >> 4];
+        s += "0123456789abcdef"[c & 15];
+    }
+    return s + "\"";
+}
+
+// The tests the command line picks, by their places in `names`, or none and `status`, once it has said
+// what's wrong.
+std::vector<std::size_t> pick_tests(const std::vector<std::string>& names, const Options& opt, int& status) {
+    const std::vector<std::string>& filters = opt.filters;
+    // An input is one test's, so that's the one whose name is the filter, or the only one that holds it.
+    bool one = !opt.test_replay.empty();
+    status = 1;
     std::vector<std::size_t> chosen;
     for (std::size_t i = 0; i < names.size(); i++) {
         bool picked = filters.empty();
@@ -477,7 +667,55 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
         std::string list;
         for (const std::string& f : filters) list += (list.empty() ? "`" : ", `") + f + "`";
         std::fprintf(stderr, "calx: no test's name holds %s\n", list.c_str());
-        return 1;
+        return {};
+    }
+    if (one && chosen.size() > 1) {
+        std::vector<std::size_t> exact;
+        for (std::size_t k : chosen) {
+            if (filters.size() == 1 && names[k] == filters[0]) exact.push_back(k);
+        }
+        if (exact.size() != 1) {
+            std::fprintf(stderr, "calx: --replay is for one test; name it after the file\n");
+            status = 2;
+            return {};
+        }
+        chosen = exact;
+    }
+    return chosen;
+}
+
+// What `--affected` and `--all` go by: a plan for each test, and what earlier runs left.
+struct Selection {
+    std::vector<TestPlan> plans;
+    std::unique_ptr<TestRecord> record;
+};
+
+// CLX-87: report tests in source order. Each panic or crash fails only its own test.
+int run_tests(const std::string& exe, const std::vector<std::string>& names, const Options& opt, Selection* sel) {
+    std::vector<std::string> to_save;
+    auto t0 = std::chrono::steady_clock::now();
+    int status = 0;
+    std::vector<std::size_t> chosen = pick_tests(names, opt, status);
+    if (chosen.empty()) return status;
+    std::size_t unchanged = 0;
+    if (sel) {
+        if (opt.test_explain && !opt.json) {
+            for (std::size_t k : chosen) {
+                const TestPlan& plan = sel->plans[k];
+                std::printf("%s  %s: %s\n", plan.run ? "run " : opt.test_all ? "all " : "skip", names[k].c_str(), plan.why.c_str());
+            }
+            std::fflush(stdout);
+        }
+        if (!opt.test_all) {
+            for (std::size_t k : chosen) {
+                if (!sel->plans[k].run && opt.json) {
+                    std::printf("{\"test\":%s,\"result\":\"unchanged\",\"why\":%s,\"fingerprint\":%s}\n",
+                                json_string(names[k]).c_str(), json_string(sel->plans[k].why).c_str(),
+                                json_string(sel->plans[k].fingerprint).c_str());
+                }
+            }
+            unchanged = std::erase_if(chosen, [&](std::size_t k) { return !sel->plans[k].run; });
+        }
     }
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::path(cache_dir()) / "tests" / unique_stamp();
@@ -659,7 +897,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                     if (read_ok) {
                         res.status = rep.status;
                         res.ms = rep.ms;
-                        if (rep.status != 0) res.output = read_all_h(out_h);
+                        res.output = read_all_h(out_h);
                         if (rep.recycle != 0) (void)stop_worker();
                     } else {
                         int st = stop_worker();
@@ -837,7 +1075,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                     if (read_ok) {
                         res.status = rep.status;
                         res.ms = rep.ms;
-                        if (rep.status != 0) res.output = read_all_fd(out_fd);
+                        res.output = read_all_fd(out_fd);
                         if (rep.recycle != 0) (void)stop_worker();
                     } else {
                         int st = stop_worker();
@@ -888,6 +1126,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     int name_width = 0;
     for (std::size_t k : chosen) name_width = std::max(name_width, std::min(48, term::width(names[k])));
     std::size_t passed = 0, failed = 0;
+    std::vector<std::string> missed;  // failures `--affected` would have left out
     for (std::size_t k = 0; k < chosen.size(); k++) {
         const std::string& name = names[chosen[k]];
         Result r;
@@ -904,6 +1143,42 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             }
             r = std::move(results[k]);
         }
+        // An input for another test, or for a check this one no longer makes, tries nothing.
+        if (r.status == 0 && !opt.test_replay.empty() && r.output.find("replay: held") == std::string::npos) {
+            r.status = 1;
+            r.output += "nothing in it took the input of --replay, so it tested nothing\n";
+        }
+        if (sel) {
+            const TestPlan& plan = sel->plans[chosen[k]];
+            if (sel->record) sel->record->note(name, plan.fingerprint, r.status == 0);
+            if (!plan.run && r.status != 0) missed.push_back(name);
+        }
+        if (opt.json) {
+            (r.status == 0 ? passed : failed)++;
+            std::string output;
+            for (std::size_t at = 0; at < r.output.size();) {
+                std::size_t end = std::min(r.output.find('\n', at), r.output.size());
+                std::string line = r.output.substr(at, end - at);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (opt.test_save && r.status != 0 && line.rfind("save: ", 0) == 0) to_save.push_back(line.substr(6));
+                output += line + "\n";
+                at = end + 1;
+            }
+            std::string planned;
+            if (sel) {
+                const TestPlan& plan = sel->plans[chosen[k]];
+                planned = std::string(",\"affected\":") + (plan.run ? "true" : "false") + ",\"why\":" + json_string(plan.why) +
+                          ",\"fingerprint\":" + (plan.fingerprint.empty() ? "null" : json_string(plan.fingerprint));
+            }
+            char took[32];
+            std::snprintf(took, sizeof took, "%.1f", r.ms);
+            std::printf("{\"test\":%s,\"result\":\"%s\",\"status\":%d,\"ms\":%s%s,\"output\":%s%s}\n", json_string(name).c_str(),
+                        r.status == 0 ? "passed" : "failed", r.status, took,
+                        planned.c_str(),
+                        json_string(output).c_str(), raw_bytes(output).c_str());
+            std::fflush(stdout);
+            continue;
+        }
         std::string took;
         if (c.color) {
             std::string t = term::duration(r.ms / 1000.0);
@@ -913,6 +1188,14 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             passed++;
             if (c.color) std::printf("  %s %s%s\n", term::tick(c).c_str(), term::pad(name, name_width).c_str(), took.c_str());
             else std::printf("ok    %s\n", name.c_str());
+            // A passing test can report how much it tried on lines beginning with "note: ".
+            for (std::size_t at = 0; (at = r.output.find("note: ", at)) != std::string::npos;) {
+                std::size_t end = std::min(r.output.find('\n', at), r.output.size());
+                std::string line = r.output.substr(at, end - at);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (at == 0 || r.output[at - 1] == '\n') std::printf("      %s\n", line.c_str() + 6);
+                at = end;
+            }
         } else {
             failed++;
             std::string why = r.status < 0 ? "it couldn't start" : "exit status " + std::to_string(r.status);
@@ -931,6 +1214,10 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                 if (end == std::string::npos) end = r.output.size();
                 std::string line = r.output.substr(at, end - at);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (opt.test_save && line.rfind("save: ", 0) == 0) {
+                    to_save.push_back(line.substr(6));
+                    line = "  saved in " + cases_file(opt.input);
+                }
                 std::printf("%s%s\n", margin.c_str(), line.c_str());
                 at = end + 1;
             }
@@ -940,14 +1227,30 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     std::fflush(stdout);
     for (std::thread& t : pool) t.join();
     std::filesystem::remove_all(dir, ec);
+    if (!to_save.empty() && !save_cases(cases_file(opt.input), to_save)) {
+        std::fprintf(stderr, "calx: can't write %s, so nothing was saved\n", cases_file(opt.input).c_str());
+    }
+    if (sel && sel->record && !sel->record->save()) {
+        std::fprintf(stderr, "calx: can't keep these results in %s, so `--affected` won't know of them\n", cache_dir().c_str());
+    }
+    for (const std::string& name : missed) {
+        std::fprintf(stderr, "calx: `--affected` would have left out %s, which failed: either it doesn't always give the same, or that's "
+                             "a mistake in calx, which is worth reporting\n", name.c_str());
+    }
+    if (opt.json) {
+        std::printf("{\"passed\":%zu,\"failed\":%zu,\"unchanged\":%zu,\"ms\":%.1f}\n", passed, failed, unchanged, ms(t0));
+        return failed ? 1 : 0;
+    }
     if (c.color) {
         // The passes and failures as a bar, green into red, then in words.
         std::string tally = term::ratio(c, {{passed, term::Tone::good}, {failed, term::Tone::bad}}, 24) + "  " +
                             term::good(c, term::bold(c, std::to_string(passed) + " passed")) + "  " +
                             (failed ? term::bad(c, term::bold(c, std::to_string(failed) + " failed")) : term::dim(c, "0 failed"));
+        if (unchanged) tally += "  " + term::dim(c, std::to_string(unchanged) + " unchanged");
         std::printf("\n  %s  %s\n", tally.c_str(), term::dim(c, "in " + term::duration(ms(t0) / 1000.0)).c_str());
     } else {
-        std::printf("%zu passed, %zu failed (%.2f s)\n", passed, failed, ms(t0) / 1000.0);
+        std::printf("%zu passed, %zu failed%s (%.2f s)\n", passed, failed,
+                    unchanged ? (", " + std::to_string(unchanged) + " unchanged").c_str() : "", ms(t0) / 1000.0);
     }
     return failed ? 1 : 0;
 }
@@ -1031,6 +1334,7 @@ struct Front {
             CheckOptions co = check_options_for(opt, &loader->packages());
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
                           capture_incr ? &incr_check : nullptr);
+            if (!diags.has_errors()) check_effects(program, sources, names, emit_options_for(opt), diags);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -1409,6 +1713,55 @@ std::vector<std::string> record_key_strings(const Options& opt) {
     return key;
 }
 
+// The file that keeps what `--affected` goes by, for this file's tests in this mode, and a hash of
+// everything a test's result can come from that isn't in its program: the compiler, the runtime, the
+// environment, and what the tests are asked to do.
+std::string test_record_path(const Options& opt) {
+    std::string file = absolute_path(opt.input);
+    return (std::filesystem::path(cache_dir()) / "affected" /
+            (hash_hex({file, opt.mode == BuildMode::release ? "release" : "debug", opt.fuel ? "fuel" : ""}) + ".txt")).string();
+}
+
+// Each `CALX_...=value` of the environment, but for where the cache is.
+std::vector<std::string> calx_variables() {
+#ifdef _WIN32
+    char** all = _environ;
+#else
+    char** all = environ;
+#endif
+    std::vector<std::string> found;
+    for (; all && *all; all++) {
+        std::string_view v = *all;
+        if (v.rfind("CALX_", 0) == 0 && v.rfind("CALX_CACHE", 0) != 0) found.emplace_back(v);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+std::string test_setup(const Options& opt, const Toolchain& tc) {
+    std::vector<std::string> key = record_key_strings(opt);
+    key.push_back(CALX_COMMIT);
+    key.push_back(tc.identity);
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(std::filesystem::path(tc.home) / "runtime", ec)) {
+        if (e.is_regular_file(ec)) files.push_back(e.path().string());
+    }
+    files.push_back(cases_file(opt.input));
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) {
+        std::string text;
+        bool there = read_file(f, text);
+        key.push_back(f + (there ? " " + hash_hex({std::string_view(text)}) : " isn't there"));
+    }
+    for (const std::string& s : {opt.test_seed, opt.test_inputs, opt.test_workers}) key.push_back("test " + s);
+    // What the runtime takes from the environment, whatever it adds later.
+    std::vector<std::string> variables = calx_variables();
+    key.insert(key.end(), variables.begin(), variables.end());
+    std::vector<std::string_view> parts(key.begin(), key.end());
+    return hash_hex(parts);
+}
+
 std::string record_for(const Options& opt) {
     std::vector<std::string> key = record_key_strings(opt);
     if (key.empty()) return {};
@@ -1457,8 +1810,160 @@ RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
 
 // What `run`, `build` and `test` do with the program they built, or found unchanged in the cache,
 // `reused` saying which, the build having started at `t0`.
+// The value of `"key":"..."` in a line `calx test --json` wrote, or "".
+std::string json_field(const std::string& line, std::string_view key) {
+    std::size_t at = line.find("\"" + std::string(key) + "\":\"");
+    std::string out;
+    if (at == std::string::npos) return out;
+    for (at += key.size() + 4; at < line.size() && line[at] != '"'; at++) {
+        if (line[at] != '\\') {
+            out += line[at];
+            continue;
+        }
+        char c = line[++at];
+        if (c == 'u') {
+            // Only control characters are written so.
+            out += static_cast<char>(std::strtoul(line.substr(at + 1, 4).c_str(), nullptr, 16));
+            at += 4;
+        } else {
+            out += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
+        }
+    }
+    return out;
+}
+
+// `calx test --compare`: this compiler runs the tests four ways, and each has to give the same in all
+// of them. Where a panic came from is left out, since a release build has inlined some of it.
+int compare_tests(const Options& opt, int argc, char** argv) {
+    namespace fs = std::filesystem;
+    struct Way {
+        std::string name;
+        std::string workers;
+        bool release;
+    };
+    std::string many = std::to_string(std::max(4u, std::min(1024u, job_count())));
+    const Way ways[] = {{"debug with 1 worker", "1", false}, {"debug with " + many + " workers", many, false},
+                        {"release with 1 worker", "1", true}, {"release with " + many + " workers", many, true}};
+    std::string seed = opt.test_seed;
+    if (seed == "random") {
+        std::random_device rd;
+        seed = std::to_string((static_cast<std::uint64_t>(rd()) << 32) ^ rd());
+    }
+    std::vector<std::string> names;
+    struct Got {
+        std::string result;
+        std::vector<std::string> lines;
+    };
+    std::unordered_map<std::string, std::vector<Got>> got;
+    std::error_code ec;
+    fs::path dir = fs::path(cache_dir()) / "tests";
+    fs::create_directories(dir, ec);
+    for (std::size_t w = 0; w < 4; w++) {
+        std::u8string self = self_exe().u8string();
+        std::vector<std::string> args = {std::string(self.begin(), self.end()), "test", "--workers", ways[w].workers};
+        if (ways[w].release) args.push_back("--release");
+        for (int i = 2; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--compare" || a == "--json") continue;
+            if (a.rfind("--seed=", 0) == 0) a = "--seed=" + seed;
+            args.push_back(a);
+            if (a == "--seed" && i + 1 < argc) args.push_back((i++, seed));
+        }
+        std::vector<std::string> quiet = args;
+        quiet.insert(quiet.begin() + 2, "--json");
+        std::string out = (dir / (unique_stamp() + ".json")).string();
+        int status = run_to_file(quiet, out);
+        std::string text;
+        read_file(out, text);
+        fs::remove(out, ec);
+        bool ended = false;
+        for (std::size_t at = 0; at < text.size();) {
+            std::size_t end = std::min(text.find('\n', at), text.size());
+            std::string line = text.substr(at, end - at);
+            at = end + 1;
+            if (line.rfind("{\"passed\":", 0) == 0) ended = true;
+            if (line.rfind("{\"test\":", 0) != 0) continue;
+            std::string name = json_field(line, "test");
+            Got g{json_field(line, "result"), {}};
+            std::string output = json_field(line, "output");
+            if (std::string raw = json_field(line, "output_bytes"); !raw.empty()) {
+                output.clear();
+                for (std::size_t i = 0; i + 1 < raw.size(); i += 2) {
+                    output += static_cast<char>(std::strtoul(raw.substr(i, 2).c_str(), nullptr, 16));
+                }
+            }
+            for (std::size_t o = 0; o < output.size();) {
+                std::size_t e = std::min(output.find('\n', o), output.size());
+                std::string l = output.substr(o, e - o);
+                // The command std.check gives for a failure names the mode and the workers.
+                std::size_t command = l.find("to run it again: calx test ");
+                if (command != std::string::npos) {
+                    for (const std::string& way : {std::string("--release "), "--workers " + ways[w].workers + " "}) {
+                        std::size_t there = l.find(way, command);
+                        if (there != std::string::npos) l.erase(there, way.size());
+                    }
+                }
+                if (l.rfind("\tat ", 0) != 0) g.lines.push_back(std::move(l));
+                o = e + 1;
+            }
+            if (w == 0) names.push_back(name);
+            std::vector<Got>& all = got[name];
+            all.resize(w);
+            all.push_back(std::move(g));
+        }
+        if (!ended) {
+            // It didn't get to the tests: once more, so it says why as it always does.
+            if (opt.json) args.insert(args.begin() + 2, "--json");
+            int again = run_process(args);
+            if (again != 0) return again;
+            std::fprintf(stderr, "calx: %s gave no results (exit status %d)\n", ways[w].name.c_str(), status);
+            return 1;
+        }
+    }
+    std::size_t same = 0, failed = 0, differ = 0;
+    for (const std::string& name : names) {
+        const std::vector<Got>& all = got[name];
+        std::size_t other = 0, line = 0;
+        for (std::size_t w = 1; w < all.size() && !other; w++) {
+            if (all[w].result == all[0].result && all[w].lines == all[0].lines) continue;
+            other = w;
+            while (line < all[0].lines.size() && line < all[w].lines.size() && all[0].lines[line] == all[w].lines[line]) line++;
+        }
+        auto shown = [&](std::size_t w) {
+            return line < all[w].lines.size() ? all[w].lines[line] : "nothing more, and it " + all[w].result;
+        };
+        const char* result = other ? "differs" : all[0].result.c_str();
+        (other ? differ : all[0].result == "passed" ? same : failed)++;
+        if (opt.json) {
+            std::printf("{\"test\":%s,\"result\":\"%s\"", json_string(name).c_str(), result);
+            if (other) {
+                std::printf(",\"line\":%zu,\"first\":{\"way\":%s,\"gives\":%s},\"second\":{\"way\":%s,\"gives\":%s}", line + 1,
+                            json_string(ways[0].name).c_str(), json_string(shown(0)).c_str(), json_string(ways[other].name).c_str(),
+                            json_string(shown(other)).c_str());
+            }
+            if (!other && all[0].result != "passed") {
+                std::string output;
+                for (const std::string& l : all[0].lines) output += l + "\n";
+                std::printf(",\"output\":%s", json_string(output).c_str());
+            }
+            std::printf("}\n");
+        } else if (other) {
+            std::printf("DIFF  %s: line %zu\n    %s: %s\n    %s: %s\n", name.c_str(), line + 1, ways[0].name.c_str(), shown(0).c_str(),
+                        ways[other].name.c_str(), shown(other).c_str());
+        } else if (all[0].result != "passed") {
+            std::printf("FAIL  %s, the same every way\n", name.c_str());
+            for (const std::string& l : all[0].lines) std::printf("    %s\n", l.c_str());
+        } else {
+            std::printf("ok    %s\n", name.c_str());
+        }
+    }
+    if (opt.json) std::printf("{\"passed\":%zu,\"failed\":%zu,\"differs\":%zu}\n", same, failed, differ);
+    else std::printf("%zu passed, %zu failed, %zu differ\n", same, failed, differ);
+    return failed || differ ? 1 : 0;
+}
+
 int finish(const Options& opt, bool serve, const std::string& exe, const std::vector<std::string>& tests,
-           std::chrono::steady_clock::time_point t0, bool reused) {
+           std::chrono::steady_clock::time_point t0, bool reused, Selection* sel = nullptr) {
     if (opt.command == "build") {
         std::string out = build_output_path(opt);
         std::string why;
@@ -1536,7 +2041,8 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     if (opt.verbose) std::fprintf(stderr, "running %s\n", at.path().c_str());
     if (opt.command == "test") {
         set_run_environment(opt.input);
-        return run_tests(at.path(), tests, opt.filters);
+        set_test_environment(opt);
+        return run_tests(at.path(), tests, opt, sel);
     }
     std::vector<std::string> run = {at.path()};
     run.insert(run.end(), opt.program_args.begin(), opt.program_args.end());
@@ -1789,6 +2295,8 @@ int main(int argc, char** argv) {
             opt.json = true;
         } else if (a == "--stdin") {
             opt.stdin_text = true;
+        } else if (int got = opt.command == "test" ? test_option(argc, argv, i, opt) : 0) {
+            if (got == 2) return 2;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
         } else if (int got = target_option(argc, argv, i, opt)) {
@@ -1816,6 +2324,26 @@ int main(int argc, char** argv) {
         }
     }
     if (opt.input.empty()) return usage();
+    if (opt.command == "test") {
+        const char* why = opt.test_affected && opt.test_all ? "--all runs every test, and --affected only some; pick one"
+                          : (opt.test_explain || opt.test_no_cache) && !opt.plans_tests()
+                              ? "--explain and --no-cache go with --affected or --all"
+                          : opt.plans_tests() && !opt.test_replay.empty() ? "--replay runs one test, so it doesn't go with --affected or --all"
+                                                                          : nullptr;
+        if (opt.test_compare) {
+            why = opt.mode == BuildMode::release ? "--compare runs the tests in debug and in release, so it doesn't take --release"
+                  : !opt.test_workers.empty()    ? "--compare picks how many workers there are, so it doesn't take --workers"
+                  : opt.plans_tests()            ? "--compare runs every test, so it doesn't go with --affected or --all"
+                  : opt.stdin_text               ? "--compare runs the file four times, so it doesn't take --stdin"
+                  : opt.test_save                ? "--compare keeps no inputs, so it doesn't take --save"
+                                                 : nullptr;
+        }
+        if (why) {
+            std::fprintf(stderr, "calx: %s\n", why);
+            return 2;
+        }
+        if (opt.test_compare) return compare_tests(opt, argc, argv);
+    }
     // The processor level a release build counts on (CLX-381): `--cpu`, or CALX_CPU, or the
     // default. A debug build counts on nothing past the architecture whatever it says, but a level
     // the target hasn't is an error in either, so a typo isn't found only in the release build.
@@ -1937,7 +2465,7 @@ int main(int argc, char** argv) {
     // Nothing's checked out around code given on the command line or by an editor (CLX-847).
     std::string main_file = opt.command == "eval" || serve || opt.stdin_text ? std::string() : opt.input;
     if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
-        !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
+        !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check" || opt.command == "test") && !opt.plans_tests()) {
         record = record_for(opt);
         BuildRecord found;
         if (!record.empty() && load_record(record, found) &&
@@ -1967,6 +2495,8 @@ int main(int argc, char** argv) {
     auto front = std::make_unique<Front>();
     bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
+    // Which tests a change matters to takes the whole program.
+    if (opt.plans_tests()) incr_eligible = false;
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
     IncrPlan incr_plan;
@@ -2010,19 +2540,21 @@ int main(int argc, char** argv) {
                                       inc_modules, front->program, co, &front->incr_check);
                     }
                     double chk_ms = ms(ti2);
-                    bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
+                    bool needs_full = opt.command != "check" && !front->diags.has_errors() &&
                                        ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
                                         exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
+                    // What a function may depend on is found in the whole program.
+                    if (!front->diags.has_errors() && says_effects(inc_modules)) needs_full = true;
                     // The C is made here, as only that finds a call to a function a cached object has
                     // `static`, which takes a full build to link.
-                    bool emits = opt.command != "check" && !front->diags.has_errors() && !sig_flipped;
+                    bool emits = opt.command != "check" && !front->diags.has_errors() && !needs_full;
                     if (emits) {
                         auto ti3 = std::chrono::steady_clock::now();
                         files = emit_c(front->program, front->sources, front->names, emit_options_for(opt), &incr_emit);
                         emit_ms = ms(ti3);
                     }
-                    if (sig_flipped || !incr_emit.out_needs_full.empty()) {
-                        if (detail && !sig_flipped) {
+                    if (needs_full || !incr_emit.out_needs_full.empty()) {
+                        if (detail && !needs_full) {
                             std::fprintf(stderr, "  [incr] fallback: a cached object has its own %s\n", incr_emit.out_needs_full.c_str());
                         }
                         front = std::make_unique<Front>();
@@ -2106,6 +2638,11 @@ int main(int argc, char** argv) {
             std::printf("%s// %s, in %s\n%s", i ? "\n" : "", shown[i].what.c_str(), shown[i].path.c_str(),
                         shown[i].code.c_str());
         }
+        return 0;
+    }
+    if (opt.command == "effects") {
+        std::string list = list_effects(program, sources, names, emit_options_for(opt), opt.json);
+        std::fwrite(list.data(), 1, list.size(), stdout);
         return 0;
     }
     double front_ms = ms(t0) - emit_ms;
@@ -2274,6 +2811,31 @@ int main(int argc, char** argv) {
     if (!find_toolchain(tc, error)) {
         std::fprintf(stderr, "calx: %s\n", error.c_str());
         return 1;
+    }
+    Selection selection;
+    if (opt.command == "test" && opt.plans_tests()) {
+        int status = 0;
+        std::vector<std::size_t> chosen = pick_tests(tests, opt, status);
+        if (chosen.empty()) return status;
+        std::string trouble;
+        auto kept = std::make_unique<TestRecord>(test_record_path(opt), trouble);
+        if (opt.test_no_cache) {
+            kept->tests.clear();
+            trouble.clear();
+        }
+        if (!trouble.empty()) std::fprintf(stderr, "calx: %s\n", trouble.c_str());
+        // A `random` seed is another one each time, so nothing that passed says it would again.
+        selection.plans = plan_tests(program, sources, names, emit_options_for(opt), test_setup(opt, tc), !opt.test_no_cache, *kept);
+        if (opt.test_seed == "random") {
+            for (TestPlan& p : selection.plans) p = TestPlan{true, "the seed is another each time", ""};
+        }
+        if (!opt.test_no_cache) selection.record = std::move(kept);
+        bool any = opt.test_all;
+        for (std::size_t k : chosen) any = any || selection.plans[k].run;
+        if (!any) {
+            building.reset();
+            return run_tests("", tests, opt, &selection);
+        }
     }
     std::vector<std::string> c_sources;
     for (CFile& f : files) c_sources.push_back(std::move(f.text));
@@ -2526,5 +3088,5 @@ int main(int argc, char** argv) {
     // is left for the system to free as the process ends: freeing its many small pieces one at a
     // time took a cached build of a program that uses std.regex half a millisecond (CLX-240).
     (void)front.release();
-    return finish(opt, serve, b.exe, tests, t0, b.reused);
+    return finish(opt, serve, b.exe, tests, t0, b.reused, opt.plans_tests() ? &selection : nullptr);
 }

@@ -1,0 +1,342 @@
+// std.schedule skips an order that leads to the same as another. Whether it's right about that is
+// tried on small programs made at random: what their threads see, in all the orders it runs, has to
+// be what they see in every order there is.
+import std.check.{Source, arbitrary, check}
+import std.check.cases.{text_hash}
+import std.memory.{Global}
+import std.schedule.{Limits, Report, choose, explore, point}
+import std.thread.{Task, name, sleep}
+import std.time.{Instant}
+
+@arbitrary
+enum Op {
+    Send(bool),
+    Next(bool),
+    // Waits at most a while, or, for the second, as long as it takes.
+    Wait(bool),
+    WaitLong(bool),
+    Close,
+    // Makes a sender from its receiver.
+    Open,
+    Take,
+    Put,
+    Load(bool),
+    Store(bool),
+    Add(bool),
+    // Loads the upper half of one of the two numbers.
+    Half(bool),
+    // Lets go of what the threads share, whose last owner's name is noted.
+    LetGo,
+    Choose,
+    Sleep,
+    Now,
+    Point,
+}
+
+struct Program {
+    threads: List<List<Op>>,
+}
+
+// The steps of a program are mostly of one sort, so that its threads get in each other's way.
+fn program(s: mut Source) -> Program {
+    let sorts: List<List<Op>> = [
+        [Op.Send(false), Op.Wait(false), Op.Next(false), Op.WaitLong(false), Op.Close],
+        [Op.Send(false), Op.WaitLong(false), Op.Send(true), Op.WaitLong(true), Op.Choose],
+        [Op.Sleep, Op.Now, Op.Wait(false), Op.Send(false)],
+        [Op.Take, Op.Put],
+        [Op.Load(false), Op.Store(false), Op.Add(false), Op.Load(true), Op.Store(true)],
+        [Op.Load(false), Op.Half(false), Op.Add(false), Op.Half(true), Op.Add(true)],
+        [Op.Open, Op.Send(false), Op.WaitLong(false), Op.Next(false), Op.Close],
+        [Op.LetGo, Op.Send(false), Op.WaitLong(false)],
+        [Op.Point, Op.Choose],
+    ]
+    let sort = s.index(0, sorts.len() - 1)
+    let n = s.index(2, 3)
+    let most: usize = if n == 2 { 3 } else { 2 }
+    var threads = List<List<Op>>()
+    for _ in 0..n {
+        var ops = List<Op>()
+        for _ in 0..s.index(1, most) {
+            ops.push(if s.index(0, 7) == 7 {
+                Op.arbitrary(mut s)
+            } else {
+                sorts[sort][s.index(0, sorts[sort].len() - 1)]
+            })
+        }
+        threads.push(ops)
+    }
+    return Program { threads: threads }
+}
+
+struct Held {
+    n: i64,
+}
+
+// What the threads of a run share is memory of the test's: two numbers for atomics, one that isn't,
+// what each thread saw, as a number, and which of them was last to let go.
+const A: usize = 0
+const PLAIN: usize = 2
+const SAW: usize = 3
+const LAST: usize = 6
+
+@handle
+struct Kept {
+    last: *i64,
+}
+
+unsafe impl Send for Kept {}
+
+impl Kept {
+    fn drop(mut self) {
+        unsafe {
+            self.last.write(i64.wrap(text_hash(name())))
+        }
+    }
+}
+
+struct Runs {
+    id: usize,
+    ops: List<Op>,
+    // An end of each queue it uses, and no other, which it would only have to close.
+    from: [Receiver<i64>?; 2],
+    to: [Sender<i64>?; 2],
+    kept: Shared<Kept>?,
+    shared: *i64,
+    start: Instant,
+}
+
+unsafe impl Send for Runs {}
+
+// What makes a number stand in both its halves.
+const BOTH: i64 = 4294967297
+
+fn at(q: bool) -> usize {
+    return if q { 1 } else { 0 }
+}
+
+impl Task for Runs {
+    fn run(own self) {
+        var me = self
+        var saw = String()
+        for i in 0..me.ops.len() {
+            let next = i64.wrap(me.id * 100 + i + 1)
+            unsafe {
+                match me.ops[i] {
+                    Send(q) => {
+                        if let to = mut me.to[at(q)] {
+                            to.send(next)
+                        }
+                    },
+                    Next(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("n{from.next()} ")
+                        }
+                    },
+                    Wait(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("f{from.wait_for(5)} ")
+                        }
+                    },
+                    WaitLong(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("w{from.wait()} ")
+                        }
+                    },
+                    Close => me.to = [none, none],
+                    Open => {
+                        var made: Sender<i64>? = none
+                        if let from = me.from[0] {
+                            made = some(from.sender())
+                        }
+                        me.to[0] = made
+                    },
+                    Take => {
+                        let h = Global<Held>.take()
+                        saw.push_str(if let v = h { "t{v.n} " } else { String("t ") })
+                    },
+                    Put => Global<Held>.put(Held { n: next }),
+                    Load(b) => saw.push_str("l{me.shared.add(A + at(b)).atomic_load_relaxed()} "),
+                    Store(b) => me.shared.add(A + at(b)).atomic_store_relaxed(next * BOTH),
+                    Add(b) => saw.push_str("a{me.shared.add(A + at(b)).atomic_fetch_add_relaxed(next * BOTH)} "),
+                    Half(b) => saw.push_str("h{me.shared.add(A + at(b)).cast<i32>().add(1).atomic_load_relaxed()} "),
+                    LetGo => me.kept = none,
+                    Choose => saw.push_str("c{choose(2)} "),
+                    Sleep => sleep(7),
+                    Now => saw.push_str("k{Instant.now().nanos_since(me.start)} "),
+                    Point => {
+                        point()
+                        saw.push_str("p{me.shared.read_at(PLAIN)} ")
+                        me.shared.write_at(PLAIN, next)
+                    },
+                }
+            }
+        }
+        unsafe {
+            me.shared.write_at(SAW + me.id, i64.wrap(text_hash(saw)))
+        }
+    }
+}
+
+// One that makes its own has none to start with.
+fn sends(ops: List<Op>, q: bool) -> bool {
+    return ops.contains(Op.Send(q)) and (q or not ops.contains(Op.Open))
+}
+
+fn takes(ops: List<Op>, q: bool) -> bool {
+    return ops.contains(Op.Next(q)) or ops.contains(Op.Wait(q)) or ops.contains(Op.WaitLong(q)) or (not q and ops.contains(Op.Open))
+}
+
+// One run of the program, which adds what its threads saw to `out`, whose first number is how many
+// there are.
+unsafe fn once(p: Program, out: *i64, room: usize) {
+    var tasks = List<Runs>()
+    var threads = List<Thread>()
+    unsafe {
+        let shared = Box([0i64; 7]).into_ptr()
+        let start = Instant.now()
+        {
+            let a = Receiver<i64>()
+            let b = Receiver<i64>()
+            let kept = Shared(Kept { last: shared.cast<i64>().add(LAST) })
+            for id in 0..p.threads.len() {
+                let ops = p.threads[id].copy()
+                tasks.push(Runs { id: id, ops: ops.copy(), start: start, shared: shared.cast<i64>(),
+                    kept: if ops.contains(Op.LetGo) { some(kept.copy()) } else { none },
+                    from: [if takes(ops, false) { some(a.share()) } else { none }, if takes(ops, true) { some(b.share()) } else { none }],
+                    to: [if sends(ops, false) { some(a.sender()) } else { none }, if sends(ops, true) { some(b.sender()) } else { none }] })
+            }
+        }
+        while let t = tasks.pop() {
+            threads.push(Thread.spawn(t))
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        let all = shared.to_box()
+        var saw = String()
+        for x in all.value {
+            saw.push_str("{x} ")
+        }
+        let n = out.read()
+        assert(usize.wrap(n) + 1 < room)
+        out.write_at(usize.wrap(n) + 1, i64.wrap(text_hash(saw)))
+        out.write(n + 1)
+    }
+}
+
+fn outcomes(p: Program, skip_alike: bool, room: usize) -> (Report, Set<i64>) {
+    var out: List<i64> = []
+    for _ in 0..room {
+        out.push(0)
+    }
+    var seen = Set<i64>()
+    unsafe {
+        let to = out.as_mut_ptr()
+        let r = explore(|| once(p, to, room), Limits { skip_alike: skip_alike, runs: room - 2 })
+        for i in 0..usize.wrap(out[0]) {
+            seen.insert(out[i + 1])
+        }
+        return (r, seen)
+    }
+}
+
+// How many of the programs had every order run, how many fail in some, and how many had too many.
+struct Tally {
+    whole: usize,
+    failing: usize,
+    too_many: usize,
+}
+
+fn count(whole: usize, failing: usize, too_many: usize) {
+    unsafe {
+        let t = Global<Tally>.take() ?? Tally { whole: 0, failing: 0, too_many: 0 }
+        Global<Tally>.put(Tally { whole: t.whole + whole, failing: t.failing + failing, too_many: t.too_many + too_many })
+    }
+}
+
+fn same(p: Program, room: usize) {
+    let (every, all) = outcomes(p, false, room)
+    let (few, found) = outcomes(p, true, room)
+    match every.outcome {
+        Verified => {
+            assert(found == all, "{found.len()} outcomes, not {all.len()}, in {few.runs} runs, not {every.runs}")
+            assert(few.outcome == every.outcome, "{few.outcome}, not {every.outcome}")
+            count(1, 0, 0)
+        },
+        // With too many orders for the plain search, there's nothing to hold the other to.
+        Inconclusive(_) => count(0, 0, 1),
+        _ => {
+            assert(few.outcome == every.outcome, "{few.outcome}, not {every.outcome}")
+            count(0, 1, 0)
+        },
+    }
+}
+
+fn tally() {
+    println("{unsafe { Global<Tally>.take() }}")
+}
+
+fn main() {
+    // Each of these needs one of the rules for which steps matter to each other.
+    let q = false
+    let programs: List<List<List<Op>>> = [
+        [[Op.Send(q)], [Op.Send(q)], [Op.Wait(q)]],
+        [[Op.Send(q)], [Op.Send(q)], [Op.WaitLong(q), Op.WaitLong(q)]],
+        [[Op.WaitLong(q)], [Op.WaitLong(q)], [Op.Send(q), Op.Send(q)]],
+        [[Op.Send(q), Op.Send(q)], [Op.Next(q)], [Op.Next(q)]],
+        [[Op.Next(q)], [Op.Send(q)]],
+        [[Op.Send(q)], [Op.Next(q)]],
+        [[Op.Send(q), Op.Close], [Op.Wait(q), Op.Wait(q), Op.Now]],
+        [[Op.Wait(q), Op.Wait(q), Op.Now], [Op.Send(q), Op.Close]],
+        [[Op.Sleep, Op.Send(q)], [Op.WaitLong(q), Op.Now], [Op.Sleep]],
+        [[Op.Wait(q), Op.Now], [Op.Sleep], [Op.Send(q)]],
+        [[Op.Wait(q)], [Op.Now, Op.Now, Op.Send(q)]],
+        [[Op.Send(true), Op.WaitLong(q)], [Op.Send(q), Op.WaitLong(true)]],
+        [[Op.WaitLong(q), Op.Send(true)], [Op.WaitLong(true), Op.Send(q)]],
+        [[Op.WaitLong(q), Op.Send(true)], [Op.WaitLong(true)], [Op.Send(q)]],
+        [[Op.Put, Op.Take, Op.Put], [Op.Take]],
+        [[Op.Put, Op.Take], [Op.Take, Op.Put], [Op.Take]],
+        [[Op.Load(q), Op.Store(q)], [Op.Add(q)], [Op.Store(q)]],
+        [[Op.Add(q)], [Op.Load(q), Op.Load(true)], [Op.Add(true)]],
+        [[Op.Point], [Op.Point], [Op.Choose, Op.Point]],
+        [[Op.Send(q)], [Op.WaitLong(q)], [Op.WaitLong(q), Op.Send(q)]],
+        [[Op.Choose], [Op.WaitLong(q)], [Op.Send(q), Op.WaitLong(q), Op.Send(true)]],
+        [[Op.WaitLong(true)], [Op.WaitLong(q), Op.Send(true)], [Op.Send(q), Op.WaitLong(q)]],
+        [[Op.Send(q)], [Op.Choose], [Op.Send(q), Op.WaitLong(q)]],
+        // A `wait_for` that takes a message runs out of time where it goes first, and then it matters
+        // whether that's before a clock is read, even by a thread that reads it later in the run at hand.
+        [[Op.Now], [Op.Send(q)], [Op.Wait(q)]],
+        [[Op.Send(q), Op.Sleep], [Op.Sleep, Op.Now], [Op.Wait(q), Op.Sleep]],
+        // A queue nobody can send to yet is closed.
+        [[Op.Open, Op.Send(q)], [Op.WaitLong(q)]],
+        [[Op.WaitLong(q)], [Op.Open, Op.Send(q)]],
+        [[Op.Open, Op.Send(q)], [Op.Close, Op.Send(q)], [Op.WaitLong(q)]],
+        [[Op.Open, Op.Send(q)], [Op.Close, Op.Send(q)], [Op.Next(q), Op.WaitLong(q)]],
+        [[Op.Open], [Op.WaitLong(q), Op.Send(true)], [Op.Next(true)]],
+        // Two threads take from a queue, and what one takes leaves the other waiting.
+        [[Op.Send(q), Op.Send(q), Op.Next(q), Op.Next(q)], [Op.WaitLong(q)]],
+        [[Op.Send(q), Op.Wait(q), Op.Send(true)], [Op.WaitLong(q)]],
+        // Two atomics that share half their bytes, and two that share none.
+        [[Op.Store(q)], [Op.Half(q)]],
+        [[Op.Half(q), Op.Half(true)], [Op.Add(q), Op.Add(true)]],
+        // Whoever lets go last drops what they shared.
+        [[Op.LetGo], [Op.LetGo]],
+        [[Op.LetGo, Op.Send(q)], [Op.Next(q), Op.LetGo], [Op.LetGo]],
+    ]
+    for p in programs {
+        same(Program { threads: p.copy() }, 60000)
+    }
+    // Three threads and one number, in each way there is to share these out: a step whose place is
+    // taken by another thread's needn't be what goes first there.
+    let one: List<List<Op>> = [[Op.Load(q)], [Op.Add(q)], [Op.Load(q), Op.Add(q)]]
+    for i in 0..one.len() {
+        for j in i..one.len() {
+            for k in j..one.len() {
+                same(Program { threads: [one[i].copy(), one[j].copy(), one[k].copy()] }, 5000)
+            }
+        }
+    }
+    tally()    // out: some(Tally { whole: 39, failing: 6, too_many: 1 })
+    check(program, |p| same(p, 2500), 30)
+    tally()    // out: some(Tally { whole: 21, failing: 2, too_many: 7 })
+}

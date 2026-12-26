@@ -1,0 +1,224 @@
+// `calx test` with std.model: the steps to a state that breaks a rule are printed with what takes
+// them again, kept with `--save`, and tried first from then on. A test that isn't sure fails.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without times, stack traces and places, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                if line.trim_start().starts_with("at ") or line.trim_start().starts_with("made smaller") or
+                    line.trim_start().starts_with("it was first") {
+                    continue
+                }
+                // Where the test's own panic is would be in the cache.
+                if line.trim_start().starts_with("panic at") {
+                    let from = line.find(": ") ?? 0
+                    lines.push("    panic{line[from..]}")
+                    continue
+                }
+                let cut = line.find(" (") ?? line.len()
+                let place = line.find(", at ") ?? line.len()
+                lines.push(if line.ends_with(" s)") { line[..cut] } else { line[..place] })
+            }
+            for line in o.error_text().lines() {
+                lines.push(line.copy())
+            }
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let program = #"
+        import std.model.{Beside, Limits, Machine, verify, verify_against}
+
+        // A ring of three places, as numbers, and as a list with a place to read from and one to write to.
+        struct Ring {
+            held: List<i32>,
+        }
+
+        impl Machine for Ring {
+            type Step = i32
+
+            fn steps(self) -> List<i32> {
+                var out = List<i32>()
+                if self.held.len() < 3 {
+                    out.push(1)
+                    out.push(2)
+                }
+                if self.held.len() > 0 {
+                    out.push(0)
+                }
+                return out
+            }
+
+            fn take(mut self, step: i32) {
+                if step == 0 {
+                    _ = self.held.remove(0)
+                } else {
+                    self.held.push(step)
+                }
+            }
+        }
+
+        struct RealRing {
+            slots: [i32; 3],
+            read: usize,
+            write: usize,
+        }
+
+        impl Beside<Ring> for RealRing {
+            fn start(s: Ring) -> RealRing {
+                assert(s.held.is_empty())
+                return RealRing { slots: [0, 0, 0], read: 0, write: 0 }
+            }
+
+            fn take(mut self, step: i32) {
+                if step == 0 {
+                    self.read = (self.read + 1) % 3
+                } else {
+                    self.slots[self.write] = step
+                    self.write = (self.write + 1) % 3
+                }
+            }
+
+            fn agrees(self, s: Ring) {
+                let len = (self.write + 3 - self.read) % 3
+                assert(len == s.held.len(), "it holds {len}, not {s.held.len()}")
+                for i in 0..len {
+                    assert(self.slots[(self.read + i) % 3] == s.held[i], "place {i}")
+                }
+            }
+        }
+
+        // Water in two jugs of three and five, which can come to four in one of them.
+        struct Jugs {
+            three: i32,
+            five: i32,
+        }
+
+        impl Machine for Jugs {
+            type Step = str
+
+            fn steps(self) -> List<str> {
+                return ["fill three", "fill five", "empty three", "empty five", "three into five", "five into three"]
+            }
+
+            fn take(mut self, step: str) {
+                match step {
+                    "fill three" => self.three = 3,
+                    "fill five" => self.five = 5,
+                    "empty three" => self.three = 0,
+                    "empty five" => self.five = 0,
+                    "three into five" => {
+                        let n = self.three.min(5 - self.five)
+                        self.three -= n
+                        self.five += n
+                    },
+                    _ => {
+                        let n = self.five.min(3 - self.three)
+                        self.five -= n
+                        self.three += n
+                    },
+                }
+                assert(self.five != 4, "four")
+            }
+        }
+
+        @test
+        fn never_four() {
+            verify(Jugs { three: 0, five: 0 })
+        }
+
+        @test
+        fn ring() {
+            verify_against<Ring, RealRing>(Ring { held: [] })
+        }
+
+        @test
+        fn shallow() {
+            verify(Ring { held: [] }, Limits { depth: some(2) })
+        }
+
+        @test
+        fn unsure() {
+            verify(Ring { held: [] }, Limits { states: 4 })
+        }
+        "#
+    write_text("{dir}/m.calx", program)!
+    println(calx(dir, ["test", "m.calx", "--save"]))
+    // out: FAIL  never_four: exit status 101
+    // out:     never_four breaks a rule after 6 steps, the fewest that do:
+    // out:         start: Jugs { three: 0, five: 0 }
+    // out:         1. fill five: Jugs { three: 0, five: 5 }
+    // out:         2. five into three: Jugs { three: 3, five: 2 }
+    // out:         3. empty three: Jugs { three: 0, five: 2 }
+    // out:         4. five into three: Jugs { three: 2, five: 0 }
+    // out:         5. fill five: Jugs { three: 2, five: 5 }
+    // out:         6. five into three
+    // out:       assertion failed: four
+    // out:       to run it again: calx test m.calx never_four --replay 1-1hjywzdbk0ery-1.5.2.5.1.5
+    // out:       saved in m.cases
+    // out:     panic: the machine breaks a rule
+    // out: FAIL  ring: exit status 101
+    // out:     note: verified: all 15 states, 28 steps between them, 3 deep
+    // out:     the real code and ring come apart after these steps:
+    // out:         start: Ring { held: [] }
+    // out:         1. 1: Ring { held: [1] }
+    // out:         2. 1: Ring { held: [1, 1] }
+    // out:         3. 1: Ring { held: [1, 1, 1] }
+    // out:       assertion failed: it holds 0, not 3
+    // out:     panic: the real code isn't what the machine says
+    // out: ok    shallow
+    // out:       holds up to 2 steps (7 states); there are more beyond, which weren't looked at
+    // out: FAIL  unsure: exit status 101
+    // out:     unsure has no answer: it ran out of states: 4, after 4 states up to 2 deep, none of them wrong
+    // out:     panic: the check ran out of what it was allowed
+    // out: 1 passed, 3 failed
+    // out: [exited with status 1]
+    print("{read_text("{dir}/m.cases")!!}")
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: never_four 1-1hjywzdbk0ery-1.5.2.5.1.5  # assertion failed: four
+    println(calx(dir, ["test", "m.calx", "four"]))
+    // out: FAIL  never_four: exit status 101
+    // out:     never_four fails again with the steps saved in m.cases:
+    // out:         start: Jugs { three: 0, five: 0 }
+    // out:         1. fill five: Jugs { three: 0, five: 5 }
+    // out:         2. five into three: Jugs { three: 3, five: 2 }
+    // out:         3. empty three: Jugs { three: 0, five: 2 }
+    // out:         4. five into three: Jugs { three: 2, five: 0 }
+    // out:         5. fill five: Jugs { three: 2, five: 5 }
+    // out:         6. five into three
+    // out:       assertion failed: four
+    // out:     panic: the machine breaks a rule
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "m.calx", "four", "--replay", "1-0-1.5"]))
+    // out: ok    never_four
+    // out:       the steps it was given are others now that never_four has changed
+    // out:       never_four holds with the steps it was given
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "m.calx", "four", "--replay", "1-0-9"]))
+    // out: FAIL  never_four: exit status 101
+    // out:     note: the steps it was given aren't ones never_four can take now, so they test nothing
+    // out:     panic: those steps can't be taken now
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text("{dir}/m.calx", program.replace("five != 4", "five != 7"))!
+    println(calx(dir, ["test", "m.calx", "four"]))
+    // out: ok    never_four
+    // out:       verified: all 16 states, 96 steps between them, 7 deep
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    remove_dir_all(dir)!
+}

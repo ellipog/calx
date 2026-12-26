@@ -1,0 +1,226 @@
+// `calx test --affected` never leaves out a test that a change matters to: a program of a few modules
+// is edited at random, and after each edit every test runs. One with a fingerprint it has had before
+// has to print just what it did then, whether it's said to need running or not. CALX_EDITS and CALX_EDIT_SEED make it more edits, or others.
+// The tests run once more as `calx test` does without it, which builds only what the edit changed, and
+// have to give the same as this build of everything. Now and then the edit is a mistake, and what's
+// said of it has to be the same too.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.json.{parse}
+import std.process.{Command}
+import std.random.{Random}
+
+const TESTS: usize = 12
+const PARTS: usize = 40
+
+// What the program is written from: each number picks something in it.
+struct Shape {
+    n: List<u32>
+}
+
+impl Shape {
+    fn at(self, i: usize) -> u32 {
+        return self.n[i % PARTS]
+    }
+
+    fn op(self, i: usize) -> str {
+        return ["+", "-", "*", "^", "|", "&"][usize(self.at(i) % 6)]
+    }
+
+    // A comment here moves every line after it.
+    fn gap(self, i: usize) -> str {
+        return if self.at(i) % 5 == 0 { "// moved\n" } else { "" }
+    }
+}
+
+fn base(s: Shape) -> String {
+    var t = String("module base\n")
+    t.push_str("pub const LIMIT: i64 = {s.at(0) % 9}\npub const SCALE: i64 = LIMIT + {s.at(1) % 9}\n")
+    t.push_str("const TABLE: [i64; 4] = [{s.at(2) % 9}, {s.at(3) % 9}, 3, LIMIT]\n{s.gap(4)}")
+    let first = if s.at(5) % 2 == 0 { "pub a: i64, pub b: i64" } else { "pub b: i64, pub a: i64" }
+    t.push_str("pub struct Pair \{ {first}, pub c: i64 = {s.at(6) % 9} \}\n")
+    t.push_str("pub fn table(i: i64) -> i64 \{ return TABLE[usize.wrap(i & 3)] {s.op(7)} {s.at(8) % 9} \}\n{s.gap(9)}")
+    t.push_str("pub fn twice<T: Copy>(x: T, f: fn(T) -> T) -> T \{ return f(f(x)) \}\n")
+    let kinds = if s.at(10) % 2 == 0 { "Red, Green, Blue(i64)" } else { "Green, Blue(i64), Red" }
+    t.push_str("pub enum Kind \{ {kinds} \}\n")
+    t.push_str("pub fn weigh(k: Kind) -> i64 \{\n    match k \{\n        Red => return {s.at(11) % 9},\n")
+    t.push_str("        Green => return SCALE,\n        Blue(n) => return n {s.op(12)} 3,\n    \}\n\}\n")
+    return t
+}
+
+fn shapes(s: Shape) -> String {
+    var t = String("module shapes\nimport base.\{Pair, SCALE, table\}\npub const DOUBLE: i64 = SCALE * 2\n")
+    t.push_str("pub interface Area \{\n    fn area(self) -> i64\n    fn name(self) -> String\n\}\n")
+    t.push_str("pub struct Flat \{ pub p: Pair \}\npub struct Tall \{ pub h: i64 \}\n{s.gap(13)}")
+    t.push_str("impl Area for Flat \{\n    fn area(self) -> i64 \{ return self.p.a {s.op(14)} self.p.c \}\n")
+    t.push_str("    fn name(self) -> String \{ return String(\"flat{s.at(15) % 9}\") \}\n\}\n")
+    let tall = if s.at(16) % 2 == 0 { "table(self.h)" } else { "table(2) * SCALE" }
+    t.push_str("impl Area for Tall \{\n    fn area(self) -> i64 \{ return {tall} {s.op(17)} {s.at(18) % 9} \}\n")
+    t.push_str("    fn name(self) -> String \{ return String(\"tall\") \}\n\}\n")
+    t.push_str("impl Display for Tall \{\n    fn show(self) \{ print(\"tall {s.at(19) % 9} \{self.h\}\") \}\n\}\n")
+    t.push_str("pub fn all(n: i64) -> List<Box<dyn Area>> \{\n    var out = List<Box<dyn Area>>()\n")
+    t.push_str("    out.push(Box(Tall \{ h: n \}))\n")
+    if s.at(20) % 2 == 0 {
+        t.push_str("    out.push(Box(Flat \{ p: Pair \{ a: n, b: 1 \} \}))\n")
+    }
+    t.push_str("    return out\n\}\n")
+    return t
+}
+
+// The body of a function that takes `x: i64` and gives one, in one of a few ways.
+fn body(s: Shape, i: usize) -> String {
+    let k = s.at(i + 1) % 9
+    match s.at(i) % 12 {
+        0 => return "x {s.op(i + 2)} {k}",
+        1 => return "table(x) {s.op(i + 2)} LIMIT",
+        2 => return "twice(x, |v: i64| v {s.op(i + 2)} {k})",
+        3 => return "weigh(Kind.Blue(x)) + weigh(Kind.Green)",
+        4 => return "all(x).map(|a| a.value.area()).sum()",
+        5 => return "Pair \{ a: x, b: {k} \}.c * SCALE",
+        6 => return "i64.wrap(\"\{Tall \{ h: x \}\}\".len()) + {k}",
+        7 => return "i64.wrap(all(x)[0].value.name().len()) {s.op(i + 2)} weigh(Kind.Red)",
+        8 => return "most([x, {k}, 2]) * {k}",
+        _ => return "all(x).map(|a| a.value.area() {s.op(i + 2)} {k}).sum()",
+    }
+}
+
+fn main_file(s: Shape) -> String {
+    var t = String("import base.\{Kind, LIMIT, Pair, SCALE, table, twice, weigh\}\nimport shapes.\{Tall, all\}\n")
+    for i in 0..TESTS {
+        // Each calls one that's before it, or none.
+        let next = if i > 0 and s.at(i + 5) % 3 > 0 { "f{usize(s.at(i + 21)) % i}(x) + " } else { "" }
+        t.push_str("{s.gap(i + 22)}fn f{i}(x: i64) -> i64 \{ return {next}({body(s, i * 3 + 1)}) \}\n")
+    }
+    for i in 0..TESTS {
+        t.push_str("@test\nfn t{i}() \{ println(\"\{f{i}({s.at(i + 24) % 4})\} \{f{usize(s.at(i + 3)) % TESTS}(2)\}\") \}\n")
+    }
+    t.push_str("fn most(xs: List<i64>) -> i64 \{\n    var m = {s.at(39) % 4}i64\n    for x in xs \{ m = m.max(x) \}\n    return m\n\}\n")
+    // Something of everything, so nothing's unused.
+    t.push_str("pub fn used() -> i64 \{ return twice(LIMIT, table) + weigh(Kind.Red) + SCALE + Pair \{ a: 1, b: 2 \}.a ")
+    t.push_str("+ i64.wrap(all(1).len()) + Tall \{ h: 1 \}.h + most([1]) + weigh(Kind.Green) + weigh(Kind.Blue(1)) \}\n")
+    return t
+}
+
+fn number(name: str, other: u64) -> u64 {
+    let v = variable(name) else return other
+    return u64.parse(v) ?? other
+}
+
+// The program `s` says, with `more` at the end of one of its modules.
+fn write(dir: String, s: Shape, more: str) {
+    write_text("{dir}/base.calx", "{base(s)}{if s.at(0) % 2 == 0 { more } else { "" }}")!
+    write_text("{dir}/shapes.calx", "{shapes(s)}{if s.at(0) % 2 == 1 { more } else { "" }}")!
+    write_text("{dir}/main.calx", main_file(s))!
+}
+
+// What each test gave, or what's wrong with the program.
+fn results(exe: String, dir: String, args: List<str>) -> String {
+    var cmd = Command.new(exe.copy()).args(["test", "{dir}/main.calx", "--json"]).env("CALX_CACHE", "{dir}/cache")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    var out = String()
+    for line in cmd.output()!.text().lines() {
+        if line.contains("\"severity\"") {
+            out.push_str("{line}\n")
+            continue
+        }
+        let j = parse(line)!
+        if let name = j.get("test") {
+            out.push_str("{name} {j.get("result")!} {j.get("output")!}\n")
+        }
+    }
+    return out
+}
+
+// Whether a build of what changed gives what one of everything does.
+fn same(exe: String, dir: String) -> bool {
+    let changed = results(exe, dir, [])
+    let whole = results(exe, dir, ["--all"])
+    if changed != whole {
+        println("built from what changed:\n{changed}and all of it:\n{whole}")
+    }
+    return changed == whole
+}
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    var rng = Random.new(number("CALX_EDIT_SEED", 1))
+    var s = Shape { n: List<u32>() }
+    for _ in 0..PARTS {
+        s.n.push(rng.next_u32() % 1000)
+    }
+    // What each test printed with each fingerprint.
+    var printed = Map<String, String>()
+    var left_out = 0usize
+    var ran = 0usize
+    var wrong = 0usize
+    var errors = 0
+    let edits = number("CALX_EDITS", 40)
+    make_dir_all("{dir}/cache")!
+    for edit in 0..=edits {
+        write(dir, s, "")
+        let out = Command.new(exe).args(["test", "{dir}/main.calx", "--all", "--json"]).env("CALX_CACHE", "{dir}/cache").output()!
+        var seen = 0usize
+        for line in out.text().lines() {
+            let j = match parse(line) {
+                ok(j) => j,
+                err(e) => {
+                    println("edit {edit}: {line}: {e}")
+                    continue
+                },
+            }
+            let name = j.get("test")?.as_str() else continue
+            seen += 1
+            let output = j.get("output")?.as_str() ?? String()
+            let left = not (j.get("affected")?.as_bool() ?? true)
+            if left {
+                left_out += 1
+            } else {
+                ran += 1
+            }
+            let key = "{name} {j.get("fingerprint")?.as_str() ?? String()}"
+            if let before = printed.find(key) {
+                if output != before {
+                    wrong += 1
+                    println("edit {edit}: {name} printed {output}, and {before} with the same fingerprint")
+                }
+            } else if left {
+                wrong += 1
+                println("edit {edit}: {name} wouldn't have run, and its fingerprint is new")
+            }
+            printed.insert(key, output)
+        }
+        if seen != TESTS {
+            println("edit {edit}: {seen} tests: {out.text()}{out.error_text()}")
+            return
+        }
+        if not same(exe, dir) {
+            wrong += 1
+            println("edit {edit}")
+        }
+        if edit % 5 == 4 {
+            let mistakes: List<str> = [
+                "pub fn bad() -> i64 \{ return \"\" \}\n", "fn unused() \{\}\n", "pub fn table() \{\}\n",
+                "pub fn cut(", "import nowhere.\{x\}\n", "pub const LIMIT: i64 = 1\npub const LIMIT: i64 = 2\n",
+            ]
+            write(dir, s, mistakes[rng.index(mistakes.len())])
+            errors += 1
+            if not same(exe, dir) or not results(exe, dir, []).contains("error") {
+                wrong += 1
+                println("edit {edit}, with a mistake")
+            }
+        }
+        // One part, or a few, or back to an earlier value.
+        for _ in 0..1 + rng.index(2) {
+            s.n[rng.index(PARTS)] = rng.next_u32() % 1000
+        }
+    }
+    remove_dir_all(dir)!
+    if edits > 40 {
+        println("{ran} ran, {left_out} left out")
+    }
+    println("{left_out > ran / 4} {errors} {wrong}")    // out: true 8 0
+}

@@ -5,7 +5,7 @@ description: Attributes a library defines as Calx functions the compiler runs - 
 
 # Attributes
 
-An attribute is `@name` or `@name(...)` before a declaration. The compiler knows fourteen itself: [`@track_caller`](printing.md#panics-that-name-the-caller), [`@export`](libraries.md#building-a-library), [`@export_c`](unsafe.md#calling-calx-from-c), [`@on_load`](embedding.md#starting-as-the-library-loads), [`@link`](unsafe.md#linking-a-c-library), [`@link_name`](unsafe.md#another-name-or-other-types), [`@target`](command.md#target-specific-functions), [`@import_module`](command.md#webassembly-wasm32), [`@handle`](ownership.md#handles), [`@test`](command.md#testing), `@attribute`, `@inline`, `@noinline`, and `@cold`. Any other comes from a library, and is a Calx function that the compiler runs while it compiles (D124). The function reads the declaration it's on and gives back code to add beside it. For example, a network library's `@packet` can write a packet's reader and writer from its fields, and the standard library's [`@json`](../std/json.md#json) writes a struct's JSON reader and writer.
+An attribute is `@name` or `@name(...)` before a declaration. The compiler knows sixteen itself: [`@track_caller`](printing.md#panics-that-name-the-caller), [`@export`](libraries.md#building-a-library), [`@export_c`](unsafe.md#calling-calx-from-c), [`@on_load`](embedding.md#starting-as-the-library-loads), [`@link`](unsafe.md#linking-a-c-library), [`@link_name`](unsafe.md#another-name-or-other-types), [`@target`](command.md#target-specific-functions), [`@import_module`](command.md#webassembly-wasm32), [`@handle`](ownership.md#handles), [`@test`](command.md#testing), `@attribute`, `@inline`, `@noinline`, `@cold`, [`@deterministic` and `@effects`](#effects). Any other comes from a library, and is a Calx function that the compiler runs while it compiles (D124). The function reads the declaration it's on and gives back code to add beside it. For example, a network library's `@packet` can write a packet's reader and writer from its fields, and the standard library's [`@json`](../std/json.md#json) writes a struct's JSON reader and writer.
 
 ```calx
 // file: main.calx
@@ -281,6 +281,78 @@ fn main() {
     println("{add_one(4)} {double(3)} {fallback(1)}")    // out: 5 6 101
 }
 ```
+
+## Effects
+
+`@deterministic` makes it an error for a function, or anything it calls, to depend on more than its arguments:
+
+```calx
+import std.time.{Timestamp}
+
+@deterministic
+fn tick(state: i64) -> i64 {    // error: `tick` is `@deterministic`, but it can read the clock or wait
+    return next(state)
+}
+
+fn next(state: i64) -> i64 {
+    return state + unsafe { Timestamp.now() }.unix_ms
+}
+
+fn main() {
+    println("{tick(1)}")
+}
+```
+
+The error's notes name each call on the way, here `next` and then `Timestamp.now`. Nothing else has to be marked: the compiler works out what each function can depend on, through calls, closures, function values, interfaces, `dyn` values, `parallel for` and a type's own `drop`, in every module. [`calx effects`](command.md#what-a-function-depends-on) lists it.
+
+`@effects("clock", "files")` allows those and nothing else:
+
+| Effect | A function that has it can |
+| --- | --- |
+| `"clock"` | read the clock, or wait |
+| `"random"` | use the system's random numbers. A `Random` with a seed isn't one |
+| `"files"` | use files |
+| `"network"` | use the network |
+| `"environment"` | read the arguments, the environment, how many processors there are, how much memory is used, or when and from what the program was built |
+| `"processes"` | use other processes or signals |
+| `"globals"` | use what the whole program shares, such as a `Global` |
+| `"threads"` | use threads or queues |
+| `"terminal"` | read standard input, or use the terminal |
+| `"native"` | run C code, which Calx can't look into |
+| `"addresses"` | tell where things are in memory: a pointer's `addr()`, which is another number each run |
+| `"given"` | do whatever the types and functions it's given do. A type it also makes values of counts as its own |
+
+```calx
+import std.sim.{Clock, VirtualClock}
+
+// It asks the clock it's given, and nothing else.
+@effects("given")
+fn deadline<C: Clock>(clock: mut C, wait: u64) -> u64 {
+    return clock.nanos() + wait
+}
+
+@deterministic
+fn simulated() -> u64 {
+    var clock = VirtualClock { now: 100 }
+    return deadline(mut clock, 5)
+}
+
+fn main() {
+    println("{simulated()}")    // out: 105
+}
+```
+
+- **On an interface's method**, it holds for each `impl` of it, and a call through the interface counts as no more than it allows. An `impl` that says something of its own has to keep to both.
+- **On a C function**, or on an `extern "C"` block, it's what the function does. The compiler takes its word for it, since it can't look. A C function without one is `"native"`.
+- **What it can do counts, not what it does.** A function that reads a file in one branch can use files. One that calls a function value it can't follow has the effects of each function in the program that the value could be.
+- **Printing and logging with [`std.log`](../std/log.md) don't count**, since the program can't see what became of it. Asking for the log's level, or setting where it goes, does.
+- **A check that stops when its time runs out reads the clock**, such as [`std.model`](../std/model.md)'s, since a slower machine can get another answer.
+- **A generic function is checked for each type it's used with**, and so not at all where it isn't used.
+- **It costs nothing when the program runs.** The C is the same with it and without.
+
+A module that imports an attribute of that name from a library gets the library's.
+
+It's about what a function asks for, not about how `unsafe` code uses memory: code that reads memory it shouldn't can still give something else each time.
 
 ## calx expand
 
