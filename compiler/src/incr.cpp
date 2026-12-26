@@ -162,7 +162,7 @@ std::string dotted(const Slice<Name>& parts, const Names& names) {
 bool is_builtin_attr(std::string_view n) {
     return n == "test" || n == "export" || n == "export_c" || n == "on_load" || n == "track_caller" ||
            n == "handle" || n == "link" || n == "link_name" || n == "attribute" || n == "packed" || n == "align" ||
-           n == "inline" || n == "noinline" || n == "cold";
+           n == "inline" || n == "noinline" || n == "cold" || n == "deterministic" || n == "effects";
 }
 
 // Appends `seg` to `out`, stripping `//` non-doc comments (keeping `///` doc comments) and
@@ -480,12 +480,23 @@ std::string extract_stub_text(std::string_view src, const std::vector<SkippedBod
 bool module_has_library_attrs(const Module* m, const Names& names) {
     // Like expanded attributes, target selection changes the source-to-body index mapping.
     if (m->has_target) return true;
+    // A library's own attribute named as one of the compiler's, which the module's import picks.
+    auto imports = [&](Name name) {
+        for (const Item* it : m->items) {
+            if (it->kind != ItemKind::import) continue;
+            for (const ImportName& n : it->import_names) {
+                if ((n.alias ? n.alias : n.name) == name) return true;
+            }
+        }
+        return false;
+    };
     auto check_attrs = [&](const Slice<Attribute>& attrs) {
         for (const Attribute& a : attrs) {
             if (a.name.parts.size() != 1) return true;
             std::string_view nm = names.text(a.name.parts[0]);
             if (nm == "attribute") return true;
             if (!is_builtin_attr(nm)) return true;
+            if ((nm == "deterministic" || nm == "effects") && imports(a.name.parts[0])) return true;
         }
         return false;
     };
@@ -822,7 +833,10 @@ IncrManifest build_incr_manifest(
     m.expand_answer = expand_answer;
     for (const Module* mod : prog.modules) {
         for (const Item* it : mod->items) {
-            if (!it->require_message.empty()) m.has_requirements = true;
+            // What a function may depend on is found in the whole program's C.
+            bool limits = it->effects_said;
+            for (const Item* member : it->members) limits = limits || member->effects_said;
+            if (!it->require_message.empty() || limits) m.has_requirements = true;
         }
         // Every module's C is another with std.schedule than without.
         if (dotted(mod->name.parts, names) == "std.schedule") m.has_requirements = true;

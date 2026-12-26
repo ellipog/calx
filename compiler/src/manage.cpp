@@ -380,6 +380,7 @@ const Command kCommands[] = {
     {"eval", "run code given as one argument"},
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
+    {"effects", "say what each function depends on"},
     {"fmt", "format files in the one Calx format"},
     {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
@@ -496,7 +497,7 @@ std::string fish() {
     for (const Command& c : kCommands) {
         out += std::string("complete -c calx -n __fish_use_subcommand -a ") + c.name + " -d '" + c.about + "'\n";
     }
-    const char* builds = "check build run test emit-c expand";
+    const char* builds = "check build run test emit-c expand effects";
     out += std::string("complete -c calx -n '__fish_use_subcommand' -a '(__fish_complete_suffix .calx)'\n");
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -a '(__fish_complete_suffix .calx)'\n";
     for (const char* o : {"release", "lib", "staticlib", "cdylib", "plugin", "safe-only", "allow-unsafe", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {

@@ -1,5 +1,6 @@
 #include "check.h"
 #include "jobs.h"
+#include "effects.h"
 #include "moves.h"
 
 #include <algorithm>
@@ -2046,6 +2047,53 @@ private:
     // `@attribute`, which the compiler ran before checking, adding the code it generated (D57,
     // D124). Those are found once imports are, as are the attributes on fields, which a
     // declaration's own attributes read.
+    void check_effects_attribute(Item* it, const Attribute& a, bool named) {
+        std::string at = named ? "`@effects`" : "`@deterministic`";
+        bool block = it->kind == ItemKind::extern_block;
+        if (it->kind != ItemKind::fn && !block) {
+            error(a.span, at + " is for a function, or for a block of C functions");
+            return;
+        }
+        if (it->effects_said) {
+            error(a.span, "what " + (block ? std::string("this block") : q(text(it->name))) + " may depend on is already said");
+            return;
+        }
+        std::uint16_t bits = 0;
+        for (const Arg& arg : a.args) {
+            const Expr* e = arg.value;
+            bool plain = named && !arg.name && e->kind == ExprKind::string_lit && e->parts->interpolations.empty() &&
+                         e->literal->parts.size() == 1;
+            std::uint16_t bit = plain ? effect_named(e->literal->parts[0].text) : 0;
+            if (bit == fx_given && (it->is_extern || block)) {
+                error(arg.span, "a C function's effects are its own, so `\"given\"` isn't for one");
+                return;
+            }
+            if (!bit) {
+                std::string all;
+                for (int i = 0; i < kEffects; i++) all += "`\"" + std::string(effect_name(i)) + "\"`, ";
+                error(arg.span, !named ? "`@deterministic` takes no arguments"
+                                       : "`@effects` takes the names of what the function may depend on: " + all + "or `\"given\"`");
+                return;
+            }
+            bits |= bit;
+        }
+        if (named && a.args.empty()) {
+            error(a.span, "`@effects` takes what the function may depend on, such as `@effects(\"clock\")`; for nothing at all, "
+                          "it's `@deterministic`");
+            return;
+        }
+        it->effects = bits;
+        it->effects_said = true;
+        it->effects_at = a.span;
+        if (!block) return;
+        for (Item* m : it->members) {
+            if (m->effects_said) continue;
+            m->effects = bits;
+            m->effects_said = true;
+            m->effects_at = a.span;
+        }
+    }
+
     void check_attributes(Item* it, const Item* owner) {
         for (const FieldDecl& f : it->fields) {
             for (const Attribute& a : f.attributes) field_attributes_.push_back(FieldAttribute{it, &a});
@@ -2159,6 +2207,10 @@ private:
                 } else {
                     it->is_test = true;
                 }
+                continue;
+            }
+            if ((name == "deterministic" || name == "effects") && !a.from_library) {
+                check_effects_attribute(it, a, name == "effects");
                 continue;
             }
             if (name == "on_load") {

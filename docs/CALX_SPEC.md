@@ -381,6 +381,10 @@ Still to build:
 - **Hidden parameters.** An attribute on a function may add parameters the caller supplies and bind names in the body. That's how a plugin handler sees `region`, `config` and `server` without declaring them: the host passes them in.
 - **String prefixes** like `t"..."` work the same way: a function marked `@prefix("t")` gets the literal and its interpolations at compile time and returns an expression. The Calcite text library checks the tags this way.
 
+### Effects
+
+Built: [`@deterministic` and `@effects(...)`](reference/attributes.md#effects) hold a function, and all it calls, to what it says it depends on. The compiler works the rest out, so nothing else needs marking, and `calx effects` lists it. That's a check, not a part of a function's type: two functions that differ only in it have the same type.
+
 ### Tests
 
 Built: `@test` functions ([testing](reference/command.md#testing)), and on top of them libraries, not language: properties with made-up inputs ([std.check](std/check.md)), every state of a small machine ([std.model](std/model.md)), every order of a program's threads ([std.schedule](std/schedule.md)), a clock, files and a network that a test decides ([std.sim](std/sim.md)), and logs that play a run back ([std.replay](std/replay.md)). Each says what it showed: all of what it was given, all within a bound, only what it tried, or nothing, when it ran out of time or memory. The scheduler that `std.schedule` needs is in the runtime only of programs that use it.

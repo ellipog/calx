@@ -26,6 +26,7 @@
 #endif
 
 #include "check.h"
+#include "effects.h"
 #include "emit.h"
 #include "eval_fast.h"
 #include "expand.h"
@@ -115,7 +116,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
-          {"expand", "FILE", "print the code a program's attributes generate"}}},
+          {"expand", "FILE", "print the code a program's attributes generate"},
+          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on"}}},
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
@@ -216,6 +218,7 @@ int usage(bool asked = false) {
         "            calx eval \"1 << 20\", or calx eval \"let x = 3; x * x\"\n"
         "  emit-c    print the C a program compiles to (-o names a file)\n"
         "  expand    print the code a program's attributes generate\n"
+        "  effects   say what each of a file's functions depends on: the clock, chance, files and so on\n"
         "  fmt       format .calx files in place, or those under a folder (--check changes nothing,\n"
         "            --stdin formats standard input to standard output)\n"
         "  serve     serve a folder's files over HTTP on this machine, as python -m http.server\n"
@@ -441,7 +444,7 @@ void set_test_environment(const Options& opt) {
 
 CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     CheckOptions co;
-    co.need_main = opt.command != "check" && opt.command != "test";
+    co.need_main = opt.command != "check" && opt.command != "test" && opt.command != "effects";
     co.library = opt.library;
     co.c_library = opt.is_clib();
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
@@ -544,7 +547,7 @@ int target_option(int argc, char** argv, int& i, Options& opt) {
 }
 
 bool is_command(const std::string& c) {
-    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand";
+    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" || c == "effects";
 }
 
 // `calx [options] file.calx args...` is `calx run [options] file.calx -- args...`, as `python
@@ -1225,6 +1228,7 @@ struct Front {
             CheckOptions co = check_options_for(opt, &loader->packages());
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
                           capture_incr ? &incr_check : nullptr);
+            if (!diags.has_errors()) check_effects(program, sources, names, emit_options_for(opt), diags);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -2207,19 +2211,21 @@ int main(int argc, char** argv) {
                                       inc_modules, front->program, co, &front->incr_check);
                     }
                     double chk_ms = ms(ti2);
-                    bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
+                    bool needs_full = opt.command != "check" && !front->diags.has_errors() &&
                                        ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
                                         exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
+                    // What a function may depend on is found in the whole program.
+                    if (!front->diags.has_errors() && says_effects(inc_modules)) needs_full = true;
                     // The C is made here, as only that finds a call to a function a cached object has
                     // `static`, which takes a full build to link.
-                    bool emits = opt.command != "check" && !front->diags.has_errors() && !sig_flipped;
+                    bool emits = opt.command != "check" && !front->diags.has_errors() && !needs_full;
                     if (emits) {
                         auto ti3 = std::chrono::steady_clock::now();
                         files = emit_c(front->program, front->sources, front->names, emit_options_for(opt), &incr_emit);
                         emit_ms = ms(ti3);
                     }
-                    if (sig_flipped || !incr_emit.out_needs_full.empty()) {
-                        if (detail && !sig_flipped) {
+                    if (needs_full || !incr_emit.out_needs_full.empty()) {
+                        if (detail && !needs_full) {
                             std::fprintf(stderr, "  [incr] fallback: a cached object has its own %s\n", incr_emit.out_needs_full.c_str());
                         }
                         front = std::make_unique<Front>();
@@ -2303,6 +2309,11 @@ int main(int argc, char** argv) {
             std::printf("%s// %s, in %s\n%s", i ? "\n" : "", shown[i].what.c_str(), shown[i].path.c_str(),
                         shown[i].code.c_str());
         }
+        return 0;
+    }
+    if (opt.command == "effects") {
+        std::string list = list_effects(program, sources, names, emit_options_for(opt), opt.json);
+        std::fwrite(list.data(), 1, list.size(), stdout);
         return 0;
     }
     double front_ms = ms(t0) - emit_ms;

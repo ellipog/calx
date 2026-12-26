@@ -92,3 +92,5 @@ Nothing is written down but what's given to the tape. A log starts with its vers
 A tape that's full drops its oldest parts. A replay then starts from the first `checkpoint` that's left, and with none left, `Tape.play` says so. So `most` has to hold a checkpoint and what comes until the next. A server that makes one now and then keeps its last minutes in a set amount of memory, and `save_on_panic` writes them down only when something goes wrong.
 
 A log doesn't record the order threads went in. A [`parallel for`](../reference/parallel.md) gives the same in any order, so it needs none; for a program's own threads, record what each receives from its queue, or find the order with [`std.schedule`](schedule.md).
+
+[`@deterministic`](../reference/attributes.md#effects) on a function says at compile time that it asks for nothing from outside, so that all it needs is what it's given.

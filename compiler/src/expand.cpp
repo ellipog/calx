@@ -23,8 +23,11 @@ std::string q(std::string_view s) { return "`" + std::string(s) + "`"; }
 // The attributes the compiler knows itself.
 bool builtin_attribute(std::string_view n) {
     return n == "track_caller" || n == "export" || n == "attribute" || n == "handle" ||
-           n == "inline" || n == "noinline" || n == "cold";
+           n == "inline" || n == "noinline" || n == "cold" || n == "deterministic" || n == "effects";
 }
+
+// The newest of those, whose names a library may have taken for an attribute of its own before.
+bool gives_way(std::string_view n) { return n == "deterministic" || n == "effects"; }
 
 // How many programs' expansions the cache keeps (D64). Each is a few small text files.
 constexpr std::size_t kKeepExpansions = 256;
@@ -238,12 +241,15 @@ private:
                 bool can_have = it->kind == ItemKind::struct_ || it->kind == ItemKind::enum_ ||
                                 (it->kind == ItemKind::fn && !it->is_extern);
                 if (!can_have) continue;
-                for (const Attribute& a : it->attributes) {
-                    if (a.name.parts.size() != 1 || builtin_attribute(text(a.name.parts[0]))) continue;
+                for (Attribute& a : it->attributes) {
+                    if (a.name.parts.size() != 1) continue;
+                    std::string_view n = text(a.name.parts[0]);
+                    if (builtin_attribute(n) && !gives_way(n)) continue;
                     Module* from = nullptr;
                     Item* f = lookup(m, a.name.parts[0], from);
                     // Anything else is the checker's to explain.
                     if (!f || f->kind != ItemKind::fn || !has_attribute(f, ctx_.names, "attribute")) continue;
+                    a.from_library = true;
                     if (from == m) {
                         ctx_.diags.error(a.span, q("@" + std::string(text(f->name))) +
                                                      " is defined in this module, so it can't be used here: the compiler "
