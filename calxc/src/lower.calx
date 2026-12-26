@@ -6224,6 +6224,10 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     }
                     if e.text == "wrap" or e.text == "saturate" or e.text == "exact" or e.text == "round" or e.text == "floor" or e.text == "ceil" or e.text == "trunc" {
                         let av = lower_expr(mut lo, e.args[0])
+                        if is_f64_ty(val_type(lo, av)) and e.text == "saturate" and (rname == "i64" or rname == "i32") {
+                            let smode: i64 = if rname == "i32" { 2 } else { 1 }
+                            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F2I, IrType.I64, av, -1, -1, smode, 0, 0.0, [])
+                        }
                         if is_f64_ty(val_type(lo, av)) and (e.text == "saturate" or e.text == "round") {
                             ensure_rt_float_loaded(mut lo)
                             let hname = if e.text == "round" {

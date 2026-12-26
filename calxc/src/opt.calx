@@ -134,7 +134,7 @@ fn opt_tail_accum(f: mut IrFn, fn_idx: i64) {
     let cmp0_id = resolve(f, term0.a)
     if cmp0_id < 0 { return }
     let cmp0 = f.insts[usize.wrap(cmp0_id)].copy()
-    if not match cmp0.op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => true, _ => false } { return }
+    if not match cmp0.op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => true, _ => false } { return }
     var param_ids: List<i32> = [-1; usize.wrap(f.param_count)]
     for ii in 0usize..b0.len() {
         let id = b0[ii]
@@ -924,7 +924,7 @@ fn opt_const_fold(f: mut IrFn) {
 
             // Same-operand identities (x - x = 0, x ^ x = 0, x == x = 1, x != x = 0, x & x = x, x | x = x)
             if ins_a == ins_b {
-                if match op { Sub | Xor | CmpNe | CmpLt | CmpGt => true, _ => false } {
+                if match op { Sub | Xor | CmpNe | CmpLt | CmpGt | UCmpLt | UCmpGt => true, _ => false } {
                     f.insts[id].op = IrOp.ConstInt
                     f.insts[id].imm = 0
                     f.insts[id].a = -1
@@ -932,7 +932,7 @@ fn opt_const_fold(f: mut IrFn) {
                     if inserted { new_insts.push(raw_id) }
                     continue
                 }
-                if match op { CmpEq | CmpLe | CmpGe => true, _ => false } {
+                if match op { CmpEq | CmpLe | CmpGe | UCmpLe | UCmpGe => true, _ => false } {
                     f.insts[id].op = IrOp.ConstInt
                     f.insts[id].imm = 1
                     f.insts[id].a = -1
@@ -1021,6 +1021,10 @@ fn opt_const_fold(f: mut IrFn) {
                     CmpLe => { res = if x <= y { 1 } else { 0 } },
                     CmpGt => { res = if x > y { 1 } else { 0 } },
                     CmpGe => { res = if x >= y { 1 } else { 0 } },
+                    UCmpLt => { res = if u64.wrap(x) < u64.wrap(y) { 1 } else { 0 } },
+                    UCmpLe => { res = if u64.wrap(x) <= u64.wrap(y) { 1 } else { 0 } },
+                    UCmpGt => { res = if u64.wrap(x) > u64.wrap(y) { 1 } else { 0 } },
+                    UCmpGe => { res = if u64.wrap(x) >= u64.wrap(y) { 1 } else { 0 } },
                     _ => { folded = false },
                 }
                 if folded {
@@ -1228,7 +1232,7 @@ fn opt_loop_bce(f: mut IrFn) {
         let cmp_id = resolve(f, last.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let hi_id = resolve(f, cmp.b)
         if iv_id < 0 or hi_id < 0 { continue }
@@ -1285,8 +1289,8 @@ fn opt_loop_bce(f: mut IrFn) {
         let tb = usize.wrap(last.imm)
         if tb >= f.blocks.len() { continue }
 
-        // A) Direct Branch BCE: `if idx < list.len()` where idx is proven >= 0 (masked And/UShr/Const >= 0)
-        if match cmp.op { CmpLt => true, _ => false } {
+        // A) Direct Branch BCE: `if idx < list.len()` where idx is proven >= 0 (masked And/UShr/Const >= 0 or unsigned UCmpLt)
+        if match cmp.op { CmpLt | UCmpLt => true, _ => false } {
             let idx_v = resolve(f, cmp.a)
             let hi_v = resolve(f, cmp.b)
             if idx_v >= 0 and hi_v >= 0 and match f.insts[usize.wrap(hi_v)].op { ListLen => true, _ => false } {
@@ -1297,7 +1301,7 @@ fn opt_loop_bce(f: mut IrFn) {
                 }
                 if not mutated_lists.contains(list_v) and (list_slot < 0 or not mutated_lists.contains(list_slot)) {
                     let iins = f.insts[usize.wrap(idx_v)].copy()
-                    var idx_nonneg = false
+                    var idx_nonneg = match cmp.op { UCmpLt => true, _ => false }
                     if match iins.op { And => true, _ => false } {
                         let rb = resolve(f, iins.b)
                         if rb >= 0 and match f.insts[usize.wrap(rb)].op { ConstInt => f.insts[usize.wrap(rb)].imm >= 0, _ => false } {
@@ -1334,7 +1338,7 @@ fn opt_loop_bce(f: mut IrFn) {
         }
 
         // B) Stride-K While Loop BCE: `while i <= list.len() - K` -> `list[i + c]` unchecked for 0 <= c <= K!
-        if match cmp.op { CmpLe => true, _ => false } {
+        if match cmp.op { CmpLe | UCmpLe => true, _ => false } {
             let iv_id = resolve(f, cmp.a)
             let hi_id = resolve(f, cmp.b)
             if iv_id >= 0 and hi_id >= 0 and match f.insts[usize.wrap(iv_id)].op { Load => zero_init_slots.contains(f.insts[usize.wrap(iv_id)].a), _ => false } {
@@ -1402,7 +1406,7 @@ fn opt_vectorize_loops(f: mut IrFn) {
         let cmp_id = resolve(f, term.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let hi_id = resolve(f, cmp.b)
         if iv_id < 0 or hi_id < 0 { continue }
@@ -1872,7 +1876,7 @@ fn opt_unroll_small_for(f: mut IrFn) {
         let cmp_id = resolve(f, term.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let hi_id = resolve(f, cmp.b)
         if iv_id < 0 or hi_id < 0 { continue }
@@ -1954,7 +1958,7 @@ fn opt_unroll_small_for(f: mut IrFn) {
             let merge_bi = usize.wrap(bterm.imm2)
             if gcmp_id >= 0 and then_bi < n_blks and merge_bi < n_blks {
                 let gcmp = f.insts[usize.wrap(gcmp_id)].copy()
-                if match gcmp.op { CmpLt => true, _ => false } {
+                if match gcmp.op { CmpLt | UCmpLt => true, _ => false } {
                     let ga = resolve(f, gcmp.a)
                     let gb = resolve(f, gcmp.b)
                     if ga >= 0 and gb >= 0 and match f.insts[usize.wrap(ga)].op { And => true, _ => false } {
@@ -2128,7 +2132,7 @@ fn opt_unswitch_for_unroll(f: mut IrFn) {
         let fast_bi = usize.wrap(bterm.imm)
         if cmp_id < 0 or fast_bi >= n_blks or f.blocks[fast_bi].name != "for.unroll" { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => true, _ => false } { continue }
+        if not match cmp.op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => true, _ => false } { continue }
         let ca = resolve(f, cmp.a)
         let cb = resolve(f, cmp.b)
         if ca < 0 or cb < 0 { continue }
@@ -2478,7 +2482,7 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
         let cmp_id = resolve(f, term.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let hi_id = resolve(f, cmp.b)
         if iv_id < 0 or hi_id < 0 or not match f.insts[usize.wrap(iv_id)].op { Load => true, _ => false } { continue }
@@ -2654,7 +2658,7 @@ fn opt_while_unswitch_bce(f: mut IrFn) {
         let cmp_id = resolve(f, term.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let lim_id = resolve(f, cmp.b)
         if iv_id < 0 or lim_id < 0 { continue }
@@ -2729,7 +2733,7 @@ fn opt_while_unswitch_bce(f: mut IrFn) {
             let lt = f.insts[usize.wrap(bl[bl.len() - 1])].copy()
             if lt.dead or not match lt.op { CondBr => true, _ => false } { continue }
             let gc = resolve(f, lt.a)
-            if gc >= 0 and match f.insts[usize.wrap(gc)].op { CmpLt => true, _ => false } {
+            if gc >= 0 and match f.insts[usize.wrap(gc)].op { CmpLt | UCmpLt => true, _ => false } {
                 let ga = resolve(f, f.insts[usize.wrap(gc)].a)
                 let gb = resolve(f, f.insts[usize.wrap(gc)].b)
                 if gb == lim_id and ga >= 0 and match f.insts[usize.wrap(ga)].op { Load => f.insts[usize.wrap(ga)].a == pos_slot, _ => false } {
@@ -2870,7 +2874,7 @@ fn opt_for_monotone_bce(f: mut IrFn) {
         let hterm = f.insts[usize.wrap(hinsts[hinsts.len() - 1])].copy()
         if hterm.dead or not match hterm.op { CondBr => true, _ => false } { continue }
         let cmp_id = resolve(f, hterm.a)
-        if cmp_id < 0 or not match f.insts[usize.wrap(cmp_id)].op { CmpLt => true, _ => false } { continue }
+        if cmp_id < 0 or not match f.insts[usize.wrap(cmp_id)].op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, f.insts[usize.wrap(cmp_id)].a)
         let n_id = resolve(f, f.insts[usize.wrap(cmp_id)].b)
         if iv_id < 0 or n_id < 0 or not in_entry.contains(n_id) { continue }
@@ -3025,7 +3029,7 @@ fn opt_for_monotone_bce(f: mut IrFn) {
             let ih_t = f.insts[usize.wrap(ih_bl[ih_bl.len() - 1])].copy()
             if ih_t.dead or not match ih_t.op { CondBr => usize.wrap(ih_t.imm) == b, _ => false } { inner_ok = false; break }
             let ic = resolve(f, ih_t.a)
-            if ic < 0 or not match f.insts[usize.wrap(ic)].op { CmpGe | CmpGt => true, _ => false } { inner_ok = false; break }
+            if ic < 0 or not match f.insts[usize.wrap(ic)].op { CmpGe | CmpGt | UCmpGe | UCmpGt => true, _ => false } { inner_ok = false; break }
             let ica = resolve(f, f.insts[usize.wrap(ic)].a)
             let icb = resolve(f, f.insts[usize.wrap(ic)].b)
             if ica < 0 or icb < 0 or not match f.insts[usize.wrap(ica)].op { Load => true, _ => false } { inner_ok = false; break }
@@ -3185,7 +3189,7 @@ fn opt_unroll_shift_while(f: mut IrFn) {
         if bterm.dead or not match bterm.op { Br => usize.wrap(bterm.imm) == hi, _ => false } { continue }
         // Confirm header condition `Load(v_slot) >= ConstInt(C)` (C >= 2)
         let ic = resolve(f, hterm.a)
-        if ic < 0 or not match f.insts[usize.wrap(ic)].op { CmpGe => true, _ => false } { continue }
+        if ic < 0 or not match f.insts[usize.wrap(ic)].op { CmpGe | UCmpGe => true, _ => false } { continue }
         let ica = resolve(f, f.insts[usize.wrap(ic)].a)
         let icb = resolve(f, f.insts[usize.wrap(ic)].b)
         if ica < 0 or icb < 0 or not match f.insts[usize.wrap(ica)].op { Load => true, _ => false } { continue }
@@ -3666,10 +3670,10 @@ fn opt_bitfield_grid_bce(f: mut IrFn) {
             let per = bf_period.get(ca) ?? 0
             let tb = usize.wrap(lt.imm)
             if sub_set.contains(tb) and (pred_cnt.get(tb) ?? 0) == 1 {
-                if match cins.op { CmpGt => cv == 0, _ => false } {
+                if match cins.op { CmpGt | UCmpGt => cv == 0, _ => false } {
                     blk_delta.insert(tb, -stride)
                     blk_period.insert(tb, per)
-                } else if match cins.op { CmpLt => cv == mask, _ => false } {
+                } else if match cins.op { CmpLt | UCmpLt => cv == mask, _ => false } {
                     blk_delta.insert(tb, stride)
                     blk_period.insert(tb, per)
                 }
@@ -3875,7 +3879,7 @@ fn opt_fifo_queue_bce(f: mut IrFn) {
         let hterm = f.insts[usize.wrap(hinsts[hinsts.len() - 1])].copy()
         if hterm.dead or not match hterm.op { CondBr => true, _ => false } { continue }
         let cmp_id = resolve(f, hterm.a)
-        if cmp_id < 0 or not match f.insts[usize.wrap(cmp_id)].op { CmpLt => true, _ => false } { continue }
+        if cmp_id < 0 or not match f.insts[usize.wrap(cmp_id)].op { CmpLt | UCmpLt => true, _ => false } { continue }
         let ca = resolve(f, f.insts[usize.wrap(cmp_id)].a)
         let cb = resolve(f, f.insts[usize.wrap(cmp_id)].b)
         if ca < 0 or cb < 0 { continue }
@@ -4150,7 +4154,7 @@ fn opt_unroll_2x_hot_for(f: mut IrFn) {
         let cmp_id = resolve(f, term.a)
         if cmp_id < 0 { continue }
         let cmp = f.insts[usize.wrap(cmp_id)].copy()
-        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        if not match cmp.op { CmpLt | UCmpLt => true, _ => false } { continue }
         let iv_id = resolve(f, cmp.a)
         let hi_id = resolve(f, cmp.b)
         if iv_id < 0 or hi_id < 0 { continue }
@@ -4898,7 +4902,7 @@ fn opt_rotate_loops(f: mut IrFn) {
             if f.insts[iu].dead { continue }
             if use_outside.contains(id) { ok_h = false; break }
             let pure_hdr = match f.insts[iu].op {
-                Nop | Copy | ConstInt | Load | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | CondBr => true,
+                Nop | Copy | ConstInt | Load | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | CondBr => true,
                 _ => false,
             }
             if not pure_hdr { ok_h = false; break }
