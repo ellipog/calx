@@ -158,6 +158,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 83. [std.model](std/model.md): every state a small system can get into, the fewest steps to one that shouldn't be, and the real code taken through the same steps
 84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
 85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
+86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
 
 ### Java compatibility
 
