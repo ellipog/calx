@@ -179,6 +179,14 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 - `--release` builds the tests optimized, for tests that do a lot of work.
 - Each test is the built program run with a first argument naming it, which the runtime takes out, so `args()` in a test is empty. Run alone, the built program lists its tests.
 
+| Option of `calx test` | Does |
+| --- | --- |
+| `--seed N` | Makes the inputs of [`std.check`](../std/check.md) and the random orders of [`std.schedule`](../std/schedule.md) from another seed. `--seed random` takes one from the system, and a failure says which |
+| `--inputs N` | Tries each property with N inputs, and N random orders |
+| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
+| `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--workers N` | Runs each test's `parallel for` loops on N workers |
+
 ## Running code from the command line
 
 `calx eval` runs code given as one argument, as `python -c` does, and prints the value of its last statement, if it has one:

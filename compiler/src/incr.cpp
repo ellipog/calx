@@ -824,6 +824,8 @@ IncrManifest build_incr_manifest(
         for (const Item* it : mod->items) {
             if (!it->require_message.empty()) m.has_requirements = true;
         }
+        // Every module's C is another with std.schedule than without.
+        if (dotted(mod->name.parts, names) == "std.schedule") m.has_requirements = true;
     }
     for (const Item* t : prog.tests) m.tests.emplace_back(names.text(t->name));
     m.missing_files = missing_files;

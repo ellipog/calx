@@ -1,0 +1,214 @@
+/// How a test that std.check, std.model or std.schedule runs was asked to run, and the inputs kept
+/// from failures, which the three write the same way. A program has no need of it.
+module std.check.cases
+
+import std.env
+import std.fs
+
+extern "C" {
+    fn cx_test_name() -> *const u8
+    fn cx_test_name_len() -> usize
+    fn cx_test_part() -> u64
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+const FIRST: u64 = 0xcbf29ce484222325
+
+/// A hash of `h` and `x`, the same on every system.
+pub fn mix(h: u64, x: u64) -> u64 {
+    let a = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15)
+    return a ^ (a >> 32)
+}
+
+/// Which of the test's calls of std.check, std.model and std.schedule this is, from 1.
+pub fn next_part() -> u64 {
+    return unsafe { cx_test_part() }
+}
+
+/// Prints an input that failed for `calx test --save` to keep.
+pub fn save(ask: Asked, name: String, token: Token, shown: String) {
+    if ask.saves {
+        // `calx test` writes these to the file, so tests that fail at once don't both.
+        let was = shown.replace("\n", " ").replace("\r", " ")
+        println("save: {name} {token.text()}  # {short(was, 200)}")
+    }
+}
+
+/// Prints that the input of `--replay` was one of this test's, and held. `calx test` fails a test
+/// that passes without a line for it, since it tried nothing.
+pub fn replayed(what: String) {
+    println("note: {what}")
+    if test_name() != none {
+        println("replay: held")
+    }
+}
+
+/// How a test was asked to run, which `calx test` says in the environment.
+pub struct Asked {
+    pub seed: u64?,
+    pub cases: usize,
+    pub replay: String?,
+    pub file: String?,
+    pub saves: bool,
+    pub command: String,
+}
+
+pub fn asked(cases: usize) -> Asked {
+    var a = Asked { seed: none, cases: cases, replay: env.variable("CALX_TEST_REPLAY"),
+        file: env.variable("CALX_TEST_CASES"), saves: env.variable("CALX_TEST_SAVE") != none,
+        command: env.variable("CALX_TEST_COMMAND") ?? String("calx test FILE") }
+    if let text = env.variable("CALX_TEST_SEED") {
+        a.seed = u64.parse(text)
+        if a.seed == none {
+            panic("CALX_TEST_SEED is a whole number, and `{text}` isn't")
+        }
+    }
+    if let text = env.variable("CALX_TEST_INPUTS") {
+        let n = usize.parse(text) else panic("CALX_TEST_INPUTS is a whole number, and `{text}` isn't")
+        a.cases = n
+    }
+    return a
+}
+
+/// The test that's running, or `none` in a program that isn't `calx test`'s.
+pub fn test_name() -> String? {
+    var bytes = List<u8>()
+    unsafe {
+        let n = cx_test_name_len()
+        if n == 0 {
+            return none
+        }
+        bytes.reserve(n)
+        _ = memcpy(bytes.as_mut_ptr(), cx_test_name(), n)
+        bytes.set_len(n)
+    }
+    return String.from_utf8(bytes)
+}
+
+pub fn text_hash(s: String) -> u64 {
+    var h = FIRST
+    for i in 0..s.len() {
+        h = (h ^ u64(s.byte_at(i))).wrapping_mul(0x100000001B3)
+    }
+    return mix(h, u64(s.len()))
+}
+
+const DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+fn write_number(out: mut String, n: u64) {
+    var digits = List<u8>()
+    var left = n
+    loop {
+        digits.push(DIGITS.byte_at(usize.wrap(left % 36)))
+        left = left / 36
+        if left == 0 {
+            break
+        }
+    }
+    for i in 0..digits.len() {
+        out.push(rune(digits[digits.len() - 1 - i]))
+    }
+}
+
+fn read_number(s: String) -> u64? {
+    if s.is_empty() {
+        return none
+    }
+    var n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        let d = if b >= b'0' and b <= b'9' {
+            b - b'0'
+        } else if b >= b'a' and b <= b'z' {
+            b - b'a' + 10
+        } else {
+            return none
+        }
+        let more = n.checked_mul(36) else return none
+        let whole = more.checked_add(u64(d)) else return none
+        n = whole
+    }
+    return some(n)
+}
+
+// An input as text, which `--replay` takes: `1`, for this way of writing one, what could be chosen
+// at each step, as a hash, and the choices, `-` between the three. One of a test's second call of
+// `check` ends in `-2`, and so on.
+pub struct Token {
+    pub part: u64,
+    pub shape: u64,
+    pub choices: List<u64>,
+}
+
+impl Token {
+    pub fn text(self) -> String {
+        var out = String("1-")
+        write_number(mut out, self.shape)
+        out.push('-')
+        for i in 0..self.choices.len() {
+            if i > 0 {
+                out.push('.')
+            }
+            write_number(mut out, self.choices[i])
+        }
+        if self.part != 1 {
+            out.push('-')
+            write_number(mut out, self.part)
+        }
+        return out
+    }
+
+    pub fn read(s: String) -> Token? {
+        let parts = s.split("-")
+        if parts.len() < 3 or parts.len() > 4 or parts[0] != "1" {
+            return none
+        }
+        let part = if parts.len() == 4 { read_number(parts[3]) } else { some(1u64) } else return none
+        let shape = read_number(parts[1]) else return none
+        var choices = List<u64>()
+        if not parts[2].is_empty() {
+            for p in parts[2].split(".") {
+                let n = read_number(p) else return none
+                choices.push(n)
+            }
+        }
+        return some(Token { part: part, shape: shape, choices: choices })
+    }
+}
+
+// The cases kept for `name` in the file beside the test, a line each: the test's name, the input as
+// `Token.text` writes it, and, after a `#`, what it was.
+pub fn kept(file: String, name: String, part: u64) -> List<Token> {
+    var out = List<Token>()
+    if not fs.exists(file) {
+        return out
+    }
+    let text = match fs.read_text(file) {
+        ok(t) => t ?? panic("`{file}` isn't UTF-8"),
+        err(e) => panic("can't read `{file}`: {e}"),
+    }
+    for line in text.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 2 or words[0].starts_with("#") {
+            continue
+        }
+        if words[0] == name {
+            let t = Token.read(words[1]) else panic("`{file}` holds a case that isn't one: {line}")
+            if t.part == part {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+pub fn short(s: String, n: usize) -> String {
+    if s.len() <= n {
+        return s.copy()
+    }
+    var end = n
+    while end > 0 and (s.byte_at(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return "{s[..end]}... ({s.len()} bytes)"
+}
