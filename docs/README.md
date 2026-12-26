@@ -161,7 +161,10 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
 86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
 87. [std.sync](std/sync.md): events and sets of them, stop tokens, waits on a word in memory, and locks whose order a debug build checks
-88. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+88. [std.ring](std/ring.md): a ring one thread puts items in and another takes them from, with no lock, allocation or wait on either side, for threads that can't be late
+89. [std.bounded](std/bounded.md): a list and a deque with room for a fixed number of items, which give back the one past it instead of growing
+90. [std.buffers](std/buffers.md): a pool of aligned buffers that go to other threads and to devices, and come back when the last of them is done
+91. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
 
 ### Java compatibility
 

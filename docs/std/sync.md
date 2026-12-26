@@ -7,7 +7,7 @@ description: Events and sets of them, stop tokens, waits on a word in memory, an
 
 What a thread sleeps on until another wakes it, a token that tells threads to stop, and a lock.
 
-Threads share no memory in Calx, and most programs need only the queues of [`std.thread`](thread.md). This is for what's under them: a queue that a callback of the system's fills, a thread that waits for several things at once, and a device that one thread at a time may use.
+Threads share no memory in Calx, and most programs need only the queues of [`std.thread`](thread.md). This is for what's under them: a [ring](ring.md) that a callback of the system's fills, a thread that waits for several things at once, and a device that one thread at a time may use.
 
 ```calx
 import std.sync.{Event, Stop, WaitSet}

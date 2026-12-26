@@ -409,7 +409,7 @@ What Calx leaves out, on purpose:
 - **No null and no exceptions.** Optionals and error values instead, and panics for bugs.
 - **No classes or inheritance.** Structs, enums and interfaces.
 - **No implicit conversions**, numeric or otherwise, and no implicit copies of anything that owns memory.
-- **No threads, locks or atomics in safe code.** Only `parallel for`, and actors that it runs. Starting a thread takes `unsafe` ([std.thread](std/thread.md)), and threads share no memory, only queues.
+- **No threads, locks or atomics in safe code.** Only `parallel for`, and actors that it runs. Starting a thread takes `unsafe` ([std.thread](std/thread.md)), and threads share no memory, only queues and [rings](std/ring.md). Waiting for an event and taking a lock take `unsafe` too ([std.sync](std/sync.md)), and atomics are on pointers ([Unsafe code](reference/unsafe.md#pointers)).
 - **No global mutable state** outside `unsafe`. Constants are fine, and [`Global<T>`](std/memory.md#global) keeps one value of a type for the process, which `unsafe` calls lend to one thread at a time (CLX-738).
 - **No macros** beyond attributes and string prefixes, which are typed and run as Calx.
 - **No reflection at run time.** What plugins need from it, such as encoding saved data, is generated at compile time.

@@ -1,0 +1,22 @@
+// An end of a ring that went to another thread is that thread's, and can't be used here too.
+
+import std.ring.{Producer, ring}
+import std.thread.{Task}
+
+struct Maker {
+    to: Producer<i32>
+}
+
+impl Task for Maker {
+    fn run(own self) {
+        var to = self.to
+        _ = to.try_push(1)
+    }
+}
+
+fn main() {
+    let (p, _c) = ring<i32>(4)
+    let t = unsafe { Thread.spawn(Maker { to: p }) }
+    println("{p.is_abandoned()}")    // error: `p` was moved, so it can't be used here
+    t.join()
+}

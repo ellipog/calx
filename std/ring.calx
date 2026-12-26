@@ -1,0 +1,500 @@
+/// A ring that one thread puts items in and another takes them out of, without a lock, an
+/// allocation or a wait on either side.
+///
+/// It's for a thread that can't be late, such as one that a sound card calls every few
+/// milliseconds: it puts what it has in the ring and returns, whatever the thread at the other end
+/// is doing. std.thread's queues are for everything else, since they grow, and lock.
+///
+/// `ring<T>(capacity)` makes the memory once and gives its two ends. A `Producer` puts items in, and
+/// a `Consumer` takes them out in the same order. Each end is one value with one owner, so it's one
+/// thread that puts in and one that takes out. When the ring is full the caller chooses, by what it
+/// calls: `try_push` gives the item back, `push_or_drop` drops it, and the `Consumer`'s `skip` and
+/// `keep_newest` drop the oldest. Each has a counter.
+///
+/// The ends are ended where they're dropped, and the last to go frees the memory, which a thread
+/// that can't be late shouldn't do: stop it first, then drop its end on the thread that started it.
+module std.ring
+
+import std.memory.{fence_seq_cst}
+import std.sync.{Event, FOREVER, wait_word, wake_one}
+
+extern "C" {
+    fn cx_alloc(size: usize) -> *u8
+    fn cx_free(p: *u8, size: usize)
+    fn cx_clock_ns() -> u64
+    fn cx_sync_in_loop() -> bool
+}
+
+// The ring's memory, which both ends reach by its address. What one end writes on every item is on
+// a line of its own, so the two threads don't take a line from each other over nothing. The lines
+// are 128 bytes, which is what Apple's processors have, and what Intel's fetch at a time.
+//
+//     0  the consumer's: its position, and how many it has skipped
+//   128  the producer's: its position, and how many it has put in, been refused and dropped
+//   256  both's, seldom written: how many ends there are, which have ended, and whether the
+//        consumer sleeps
+//   384  the items
+//
+// A position counts items from 0 to twice the capacity and starts again, so an empty ring, whose
+// positions are the same, isn't taken for a full one, whose positions are the capacity apart, at any
+// capacity from 1. The item is at the position, less the capacity when it's that or more.
+const LINE: usize = 128
+const HEAD: usize = 0
+const SKIPPED: usize = 8
+const TAIL: usize = 128
+const PUSHED: usize = 136
+const REFUSED: usize = 144
+const DROPPED: usize = 152
+const ENDS: usize = 256
+const ENDED: usize = 260
+const ASLEEP: usize = 264
+const ITEMS: usize = 384
+
+const PRODUCER: u32 = 1
+const CONSUMER: u32 = 2
+
+/// What went through a ring, and what didn't.
+pub struct Counts {
+    /// Items put in.
+    pub pushed: u64,
+    /// Items given back because the ring was full.
+    pub refused: u64,
+    /// Items `push_or_drop` dropped because the ring was full.
+    pub dropped: u64,
+    /// Items the consumer skipped to get to newer ones.
+    pub skipped: u64,
+}
+
+/// Makes a ring with room for `capacity` items, and gives its two ends. Nothing allocates after
+/// this. Panics if `capacity` is 0, or more than there's memory for.
+@track_caller
+pub fn ring<T: Copy + Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
+    if capacity == 0 {
+        panic("a ring needs room for at least one item")
+    }
+    unsafe {
+        // A quarter of all there is, since what's worked out from two positions goes up to four times
+        // the capacity.
+        let each = item_bytes<T>()
+        let limit = ~0usize / 4
+        if capacity > (limit - ITEMS - LINE) / each.max(1) {
+            panic("a ring of {capacity} items is more than there's memory for")
+        }
+        let bytes = ITEMS + each * capacity + LINE
+        let block = cx_alloc(bytes)
+        let at = (block.addr() + LINE - 1) / LINE * LINE
+        at.to_ptr<u8>().zero(ITEMS)
+        (at + ENDS).to_ptr<u32>().write(2)
+        let p = End { at: at, block: block.addr(), bytes: bytes, side: PRODUCER, bell: none }
+        let c = End { at: at, block: block.addr(), bytes: bytes, side: CONSUMER, bell: none }
+        return (
+            Producer<T> { end: p, holds: capacity, tail: 0, head_seen: 0, pushed: 0, refused: 0, dropped: 0, of: [] },
+            Consumer<T> { end: c, holds: capacity, head: 0, tail_seen: 0, skipped: 0, of: [] },
+        )
+    }
+}
+
+// How far apart two items are.
+unsafe fn item_bytes<T>() -> usize {
+    unsafe {
+        let p = null_ptr<T>()
+        return p.add(1).addr() - p.addr()
+    }
+}
+
+// One of the two owners of a ring's memory.
+@handle
+struct End {
+    at: usize,
+    // The block as it was allocated, whose start may not be on a line.
+    block: usize,
+    bytes: usize,
+    side: u32,
+    // What a producer's wake sets too.
+    bell: Event?,
+}
+
+impl End {
+    fn counts(self) -> Counts {
+        unsafe {
+            return Counts {
+                pushed: (self.at + PUSHED).to_ptr<u64>().atomic_load_relaxed(),
+                refused: (self.at + REFUSED).to_ptr<u64>().atomic_load_relaxed(),
+                dropped: (self.at + DROPPED).to_ptr<u64>().atomic_load_relaxed(),
+                skipped: (self.at + SKIPPED).to_ptr<u64>().atomic_load_relaxed(),
+            }
+        }
+    }
+
+    fn has_ended(self, side: u32) -> bool {
+        return unsafe { (self.at + ENDED).to_ptr<u32>().atomic_load_acquire() } & side != 0
+    }
+
+    // Wakes the consumer if it sleeps, or is about to. The consumer says it's going to sleep and then
+    // looks at the ring, and the producer changes the ring and then looks at whether the consumer
+    // sleeps. With a fence between the two steps on each side, at least one sees what the other did.
+    fn wake(self) {
+        unsafe {
+            fence_seq_cst()
+            let asleep = (self.at + ASLEEP).to_ptr<u32>()
+            if asleep.atomic_load_relaxed() != 0 and asleep.atomic_exchange_acq_rel(0) != 0 {
+                wake_one(asleep)
+            }
+        }
+        if let b = self.bell {
+            b.set()
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            _ = (self.at + ENDED).to_ptr<u32>().atomic_fetch_or_acq_rel(self.side)
+            if self.side == PRODUCER {
+                self.wake()
+            }
+            if (self.at + ENDS).to_ptr<u32>().atomic_fetch_sub_acq_rel(1) == 1 {
+                cx_free(self.block.to_ptr<u8>(), self.bytes)
+            }
+        }
+    }
+}
+
+// How many items are between two positions.
+@inline
+fn between(head: usize, tail: usize, capacity: usize) -> usize {
+    return if tail >= head { tail - head } else { tail + 2 * capacity - head }
+}
+
+// The position `n` items on, with `n` at most the capacity.
+@inline
+fn ahead(position: usize, n: usize, capacity: usize) -> usize {
+    let on = position + n
+    return if on >= 2 * capacity { on - 2 * capacity } else { on }
+}
+
+// Where in the ring a position's item is.
+@inline
+fn place(position: usize, capacity: usize) -> usize {
+    return if position >= capacity { position - capacity } else { position }
+}
+
+@track_caller
+fn check_loop() {
+    if unsafe { cx_sync_in_loop() } {
+        panic("a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing")
+    }
+}
+
+/// The end that puts items in. It's `Send`, so it goes to the thread that uses it, and only one
+/// thread can. Dropping it ends the ring for the consumer, once it has taken what's left.
+@handle
+pub struct Producer<T: Copy + Send> {
+    end: End,
+    holds: usize,
+    // Its own position, and the consumer's as it was last read, which only grows staler: there's at
+    // least as much room as it says.
+    tail: usize,
+    head_seen: usize,
+    pushed: u64,
+    refused: u64,
+    dropped: u64,
+    // Always empty: a field that names `T`.
+    of: List<T>,
+}
+
+impl<T: Copy + Send> Producer<T> {
+    /// Puts `value` in, or gives it back when the ring is full, which counts as refused. It never
+    /// waits, allocates or calls the system, and the consumer isn't woken: call `wake` after the last
+    /// item there is for now, if the consumer sleeps in `wait`.
+    @track_caller
+    pub fn try_push(mut self, value: own T) -> T? {
+        check_loop()
+        if self.has_room(1) == 0 {
+            self.refused += 1
+            self.count(REFUSED, self.refused)
+            return some(value)
+        }
+        self.put(value)
+        return none
+    }
+
+    /// Puts `value` in, or drops it when the ring is full, which counts as dropped. Gives whether it
+    /// went in. The items in the ring stay, and the newest is lost.
+    @track_caller
+    pub fn push_or_drop(mut self, value: own T) -> bool {
+        check_loop()
+        if self.has_room(1) == 0 {
+            self.dropped += 1
+            self.count(DROPPED, self.dropped)
+            return false
+        }
+        self.put(value)
+        return true
+    }
+
+    /// Puts in as many of the `count` items of `values` from `from` on as there's room for, in
+    /// order, and gives how many. The consumer sees all of them at once, or none. Those left count
+    /// as refused. Panics if `values` doesn't have that many.
+    @track_caller
+    pub fn try_push_all(mut self, values: List<T>, from: usize, count: usize) -> usize {
+        check_loop()
+        if from > values.len() or count > values.len() - from {
+            panic("{count} items from {from} on are more than the list's {values.len()}")
+        }
+        let n = self.has_room(count).min(count)
+        if n < count {
+            self.refused += u64(count - n)
+            self.count(REFUSED, self.refused)
+        }
+        if n > 0 {
+            let start = place(self.tail, self.holds)
+            let first = n.min(self.holds - start)
+            unsafe {
+                let to = (self.end.at + ITEMS).to_ptr<T>()
+                let source = values.as_ptr().add(from)
+                to.add(start).copy_from(source, first)
+                to.copy_from(source.add(first), n - first)
+            }
+            self.publish(n)
+        }
+        return n
+    }
+
+    /// Wakes the consumer if it sleeps in `wait`, and sets the `bell`. With nobody asleep and no bell
+    /// it's a fence and a load; otherwise it's a call to the system, which doesn't wait either.
+    pub fn wake(self) {
+        self.end.wake()
+    }
+
+    /// Has `wake`, and the end of this end, set `event` too, for a consumer that waits for several
+    /// things at once in a `WaitSet`. Make it an `Event.auto()`, and take all there is after each wait.
+    pub fn bell(mut self, event: own Event) {
+        self.end.bell = some(event)
+    }
+
+    /// How many more items there's room for. There may be more by the time it's used, and never
+    /// fewer.
+    pub fn room(mut self) -> usize {
+        let all = self.holds
+        return self.has_room(all)
+    }
+
+    /// How many items the ring holds at most.
+    pub fn capacity(self) -> usize {
+        return self.holds
+    }
+
+    /// Whether the consumer has ended, so that nothing takes what's put in from now on. Pushes go on
+    /// as they would with a consumer that never comes back: the ring fills, and refuses.
+    pub fn is_abandoned(self) -> bool {
+        return self.end.has_ended(CONSUMER)
+    }
+
+    /// What went through the ring so far.
+    pub fn counts(self) -> Counts {
+        return self.end.counts()
+    }
+
+    /// Ends this end now, as dropping it does.
+    pub fn close(own self) {
+        _ = self
+    }
+
+    // How much room there is, reading the consumer's position again only when there's less than
+    // `want` by the one read last.
+    @inline
+    fn has_room(mut self, want: usize) -> usize {
+        let room = self.holds - between(self.head_seen, self.tail, self.holds)
+        if room >= want {
+            return room
+        }
+        // Acquire: what the consumer read from the slots it has left is read by now, so they can be
+        // written again.
+        self.head_seen = unsafe { (self.end.at + HEAD).to_ptr<usize>().atomic_load_acquire() }
+        return self.holds - between(self.head_seen, self.tail, self.holds)
+    }
+
+    @inline
+    fn put(mut self, value: T) {
+        unsafe {
+            (self.end.at + ITEMS).to_ptr<T>().add(place(self.tail, self.holds)).write(value)
+        }
+        self.publish(1)
+    }
+
+    // The items are in their slots: gives them to the consumer.
+    @inline
+    fn publish(mut self, n: usize) {
+        self.tail = ahead(self.tail, n, self.holds)
+        // Release: the consumer that reads this position sees the items before it.
+        unsafe {
+            (self.end.at + TAIL).to_ptr<usize>().atomic_store_release(self.tail)
+        }
+        self.pushed += u64(n)
+        self.count(PUSHED, self.pushed)
+    }
+
+    @inline
+    fn count(self, offset: usize, n: u64) {
+        unsafe {
+            (self.end.at + offset).to_ptr<u64>().atomic_store_relaxed(n)
+        }
+    }
+}
+
+/// The end that takes items out. It's `Send`, so it goes to the thread that uses it, and only one
+/// thread can.
+@handle
+pub struct Consumer<T: Copy + Send> {
+    end: End,
+    holds: usize,
+    head: usize,
+    tail_seen: usize,
+    skipped: u64,
+    // Always empty: a field that names `T`.
+    of: List<T>,
+}
+
+impl<T: Copy + Send> Consumer<T> {
+    /// Takes the oldest item, or gives `none` when there isn't one. It never waits, allocates or
+    /// calls the system.
+    @track_caller
+    pub fn try_pop(mut self) -> T? {
+        check_loop()
+        if self.has(1) == 0 {
+            return none
+        }
+        let value = unsafe { (self.end.at + ITEMS).to_ptr<T>().add(place(self.head, self.holds)).read() }
+        self.leave(1)
+        return some(value)
+    }
+
+    /// Takes up to `most` items, the oldest first, and puts them at the end of `out`, which isn't
+    /// grown: it takes no more than `out` has room for. Gives how many.
+    @track_caller
+    pub fn try_pop_all(mut self, out: mut List<T>, most: usize) -> usize {
+        check_loop()
+        let want = most.min(out.capacity() - out.len())
+        let n = self.has(want).min(want)
+        if n > 0 {
+            let start = place(self.head, self.holds)
+            let first = n.min(self.holds - start)
+            let len = out.len()
+            unsafe {
+                let source = (self.end.at + ITEMS).to_ptr<T>()
+                let to = out.as_mut_ptr().add(len)
+                to.copy_from(source.add(start), first)
+                to.add(first).copy_from(source, n - first)
+                out.set_len(len + n)
+            }
+            self.leave(n)
+        }
+        return n
+    }
+
+    /// Drops up to `n` of the oldest items, which count as skipped, and gives how many.
+    @track_caller
+    pub fn skip(mut self, n: usize) -> usize {
+        check_loop()
+        let gone = self.has(n).min(n)
+        if gone > 0 {
+            self.leave(gone)
+            self.skipped += u64(gone)
+            unsafe {
+                (self.end.at + SKIPPED).to_ptr<u64>().atomic_store_relaxed(self.skipped)
+            }
+        }
+        return gone
+    }
+
+    /// Drops all but the newest `n` items, which count as skipped, and gives how many: what a
+    /// consumer that has fallen behind does to catch up.
+    @track_caller
+    pub fn keep_newest(mut self, n: usize) -> usize {
+        let all = self.holds
+        let have = self.has(all)
+        return if have > n { self.skip(have - n) } else { 0 }
+    }
+
+    /// Waits until there's an item to take, for `ns` nanoseconds at most, and gives whether there is
+    /// one. It gives false at once when the ring is empty and the producer has ended. The producer
+    /// has to call `wake`, or this finds an item it put in only once the time is up.
+    pub unsafe fn wait(mut self, ns: u64 = FOREVER) -> bool {
+        unsafe {
+            let from = cx_clock_ns()
+            let asleep = (self.end.at + ASLEEP).to_ptr<u32>()
+            loop {
+                if self.has(1) > 0 {
+                    return true
+                }
+                let gone = cx_clock_ns() - from
+                if ns != FOREVER and gone >= ns {
+                    return false
+                }
+                // Says that it's going to sleep, and then looks once more: see `End.wake`.
+                asleep.atomic_store_relaxed(1)
+                fence_seq_cst()
+                let ended = self.end.has_ended(PRODUCER)
+                if self.has(1) > 0 or ended {
+                    asleep.atomic_store_relaxed(0)
+                    return self.has(1) > 0
+                }
+                let woken = wait_word(asleep, 1, if ns == FOREVER { FOREVER } else { ns - gone })
+                asleep.atomic_store_relaxed(0)
+                if not woken {
+                    return self.has(1) > 0
+                }
+            }
+        }
+    }
+
+    /// How many items there are to take. There may be more by the time it's used, and never fewer.
+    pub fn len(mut self) -> usize {
+        let all = self.holds
+        return self.has(all)
+    }
+
+    /// Whether the ring is empty and the producer has ended, so nothing will ever come.
+    pub fn is_finished(mut self) -> bool {
+        // In this order: once the producer has ended, its last item is there to be seen.
+        return self.end.has_ended(PRODUCER) and self.has(1) == 0
+    }
+
+    /// How many items the ring holds at most.
+    pub fn capacity(self) -> usize {
+        return self.holds
+    }
+
+    /// What went through the ring so far.
+    pub fn counts(self) -> Counts {
+        return self.end.counts()
+    }
+
+    /// Ends this end now, as dropping it does. What it hasn't taken is dropped.
+    pub fn close(own self) {
+        _ = self
+    }
+
+    // How many items there are, reading the producer's position again only when there are fewer than
+    // `want` by the one read last.
+    @inline
+    fn has(mut self, want: usize) -> usize {
+        let have = between(self.head, self.tail_seen, self.holds)
+        if have >= want {
+            return have
+        }
+        // Acquire: the items before this position are there to be read.
+        self.tail_seen = unsafe { (self.end.at + TAIL).to_ptr<usize>().atomic_load_acquire() }
+        return between(self.head, self.tail_seen, self.holds)
+    }
+
+    // The next `n` items are read: gives their slots back to the producer.
+    @inline
+    fn leave(mut self, n: usize) {
+        self.head = ahead(self.head, n, self.holds)
+        // Release: the producer that reads this position writes the slots only after they were read.
+        unsafe {
+            (self.end.at + HEAD).to_ptr<usize>().atomic_store_release(self.head)
+        }
+    }
+}
