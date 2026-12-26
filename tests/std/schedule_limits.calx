@@ -1,0 +1,109 @@
+// What a check of orders says when it doesn't get to all of them, and what it doesn't look at: out of
+// time, memory or runs, and iterations of a loop that share something.
+import std.panic.{isolate}
+import std.schedule.{Limits, Report, every_schedule, explore, random_schedules, sample}
+import std.thread.{Task}
+
+fn show(what: str, r: Report) {
+    let found = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+    println("{what}: {found}, {r.runs} run{if r.runs == 1 { "" } else { "s" }}")
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+struct Tell {
+    n: i32,
+    to: Sender<i32>,
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(self.n)
+    }
+}
+
+fn two_tell() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    var sum = 0
+    while let n = from.wait() {
+        sum += n
+    }
+    assert(sum == 3)
+}
+
+// Each iteration adds one, as a load and a store, as one step, or to a place of its own.
+enum How {
+    Apart,
+    AtOnce,
+    Alone,
+}
+
+fn adds(how: How) {
+    unsafe {
+        let n = Box([0i64; 5]).into_ptr()
+        let first = n.cast<i64>()
+        parallel for i in 0usize..4 {
+            match how {
+                Apart => first.atomic_store_relaxed(first.atomic_load_relaxed() + 1),
+                AtOnce => _ = first.atomic_fetch_add_relaxed(1),
+                Alone => first.add(1 + i).write(1),
+            }
+        }
+        let all = n.to_box().value
+        assert(all[0] + all[1] + all[2] + all[3] + all[4] == 4)
+    }
+}
+
+fn main() {
+    // Out of time after its first run, whether it tries them all or some at random.
+    show("no time", explore(two_tell, Limits { milliseconds: 0 }))
+    show("no time at random", sample(two_tell, 5, Limits { runs: 1000, milliseconds: 0 }))
+    fails(|| every_schedule(two_tell, Limits { milliseconds: 0 }))
+    fails(|| random_schedules(two_tell, 1000, Limits { milliseconds: 0 }))
+    // With one order it's done by then.
+    show("one order", explore(|| {}, Limits { milliseconds: 0 }))
+    random_schedules(|| {}, 1, Limits { milliseconds: 0 })
+    show("no memory", explore(two_tell, Limits { memory: 1 }))
+    show("no memory at random", sample(two_tell, 5, Limits { runs: 1000, memory: 1 }))
+    fails(|| every_schedule(two_tell, Limits { memory: 1 }))
+    show("few runs", explore(two_tell, Limits { runs: 1 }))
+
+    // What two iterations do at once isn't tried, so what they share isn't shown to be right.
+    show("a load and a store", explore(|| adds(How.Apart)))
+    show("at once", explore(|| adds(How.AtOnce)))
+    show("a place of its own", explore(|| adds(How.Alone)))
+    let r = sample(|| adds(How.Apart), 5, Limits { runs: 20 })
+    println("{r.outcome} {r.in_loops}, {sample(|| adds(How.Alone), 5, Limits { runs: 20 }).in_loops}")
+    fails(|| every_schedule(|| adds(How.Apart)))
+    // out: no time: Inconclusive(milliseconds: 0), 1 run
+    // out: no time at random: Inconclusive(milliseconds: 0), 1 run
+    // out: the body has no answer: it ran out of milliseconds: 0, after 1 order, none of which failed
+    // out: the check ran out of what it was allowed
+    // out: the body has no answer: it ran out of milliseconds: 0, after 1 order, none of which failed
+    // out: the check ran out of what it was allowed
+    // out: one order: Verified, 1 run
+    // out: note: holds in 1 order at random, of up to 1 step, seed 11049943689946781760; there may be others
+    // out: no memory: Inconclusive(memory: 1), 1 run
+    // out: no memory at random: Inconclusive(memory: 1), 1 run
+    // out: the body has no answer: it ran out of memory: 1, after 1 order, none of which failed
+    // out: the check ran out of what it was allowed
+    // out: few runs: Inconclusive(runs: 1), 1 run
+    // out: a load and a store: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders), 1 run
+    // out: at once: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders), 1 run
+    // out: a place of its own: Verified, 1 run
+    // out: Sampled(20) true, false
+    // out: the body can't be checked: the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders
+    // out: the body's order can't be chosen
+}

@@ -1,0 +1,134 @@
+// Which steps on a queue matter to each other, by how many orders a check takes, and what a thread
+// that takes sees in them: one that looks can come before what's sent or after, and one that waits
+// for it can't.
+import std.schedule.{explore}
+import std.thread.{Task}
+
+struct Sends {
+    all: List<i32>,
+    to: Sender<i32>,
+}
+
+impl Task for Sends {
+    fn run(own self) {
+        for n in self.all {
+            self.to.send(n)
+        }
+    }
+}
+
+enum How {
+    Next,
+    Wait,
+    WaitFor,
+}
+
+// Takes as often as there are ways to, and notes what it got: a digit for each, 0 for nothing. The
+// note is no step, and threads go one at a time here, so it needs no atomic.
+struct Takes {
+    from: Receiver<i32>,
+    how: List<How>,
+    // Where the receiver goes once it's done with it, if that's not to be a step of its own.
+    back: Sender<Receiver<i32>>?,
+    seen: *List<String>,
+}
+
+unsafe impl Send for Takes {}
+
+impl Task for Takes {
+    fn run(own self) {
+        var me = self
+        var got = String()
+        for how in me.how {
+            let n = match how {
+                Next => me.from.next(),
+                Wait => me.from.wait(),
+                WaitFor => unsafe { me.from.wait_for(5) },
+            }
+            got.push_str("{n ?? 0}")
+        }
+        unsafe {
+            var all = me.seen.to_box()
+            if not all.value.contains(got) {
+                all.value.push(got)
+            }
+            _ = all.into_ptr()
+        }
+        var back = me.back.take() else return
+        back.send(me.from)
+    }
+}
+
+// A thread for each list of messages and one that takes them, which starts last or first. Unless
+// `closes`, the receiver is only gone once they've all ended.
+fn show(sends: List<List<i32>>, how: List<How>, last: bool, closes: bool = false) {
+    unsafe {
+        let seen = Box(List<String>()).into_ptr()
+        let r = explore(|| {
+            let from = Receiver<i32>()
+            var to = List<Sender<i32>>()
+            for _ in 0..sends.len() {
+                to.push(from.sender())
+            }
+            let home = Receiver<Receiver<i32>>()
+            let takes = Takes { from: from, how: how.copy(), back: if closes { none } else { some(home.sender()) }, seen: seen }
+            var running = List<Thread>()
+            if last {
+                start(mut running, sends, to)
+                running.push(Thread.spawn(takes))
+            } else {
+                running.push(Thread.spawn(takes))
+                start(mut running, sends, to)
+            }
+            while let t = running.pop() {
+                t.join()
+            }
+        })
+        var all = seen.to_box()
+        all.value.sort()
+        println("{sends} {how}{if closes { " and closes" } else { "" }}: {r.outcome}, orders: {r.runs - r.alike}, saw {all.value}")
+    }
+}
+
+unsafe fn start(running: mut List<Thread>, sends: List<List<i32>>, to: own List<Sender<i32>>) {
+    var left = to
+    for all in sends {
+        let t = left.pop() else return
+        running.push(unsafe { Thread.spawn(Sends { all: all.copy(), to: t }) })
+    }
+}
+
+fn main() {
+    for last in [true, false] {
+        println(if last { "the one that takes starts last" } else { "and first" })
+        // What it finds depends on whether that has been sent.
+        show([[1]], [How.Next], last)
+        show([[1]], [How.WaitFor], last)
+        show([[1]], [How.Next, How.Next], last)
+        show([[1, 2]], [How.Wait, How.Next], last)
+        // One that waits comes after, and what's sent after the message it takes doesn't matter to it.
+        show([[1]], [How.Wait], last)
+        show([[1, 2, 3]], [How.Wait], last)
+        // But all of them do to the receiver going, and so do two that send to each other.
+        show([[1, 2, 3]], [How.Wait], last, closes: true)
+        show([[1], [2]], [How.Wait, How.Wait], last)
+    }
+    // out: the one that takes starts last
+    // out: [[1]] [Next]: Verified, orders: 2, saw [0, 1]
+    // out: [[1]] [WaitFor]: Verified, orders: 2, saw [0, 1]
+    // out: [[1]] [Next, Next]: Verified, orders: 3, saw [00, 01, 10]
+    // out: [[1, 2]] [Wait, Next]: Verified, orders: 2, saw [10, 12]
+    // out: [[1]] [Wait]: Verified, orders: 1, saw [1]
+    // out: [[1, 2, 3]] [Wait]: Verified, orders: 1, saw [1]
+    // out: [[1, 2, 3]] [Wait] and closes: Verified, orders: 3, saw [1]
+    // out: [[1], [2]] [Wait, Wait]: Verified, orders: 2, saw [12, 21]
+    // out: and first
+    // out: [[1]] [Next]: Verified, orders: 2, saw [0, 1]
+    // out: [[1]] [WaitFor]: Verified, orders: 2, saw [0, 1]
+    // out: [[1]] [Next, Next]: Verified, orders: 3, saw [00, 01, 10]
+    // out: [[1, 2]] [Wait, Next]: Verified, orders: 2, saw [10, 12]
+    // out: [[1]] [Wait]: Verified, orders: 1, saw [1]
+    // out: [[1, 2, 3]] [Wait]: Verified, orders: 1, saw [1]
+    // out: [[1, 2, 3]] [Wait] and closes: Verified, orders: 3, saw [1]
+    // out: [[1], [2]] [Wait, Wait]: Verified, orders: 2, saw [12, 21]
+}

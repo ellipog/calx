@@ -49,6 +49,15 @@ extern void (*cx_staticlib_wake)(void);
 
 /* How many messages a queue has room for at first. */
 #define RING_FIRST 16
+/* In a program that uses std.schedule, calx_sched.c holds this file, and what a thread of a check's
+ * does here is a step that's chosen first. It gives `SCHED` its meaning then. */
+#ifdef CX_SCHED
+#define SCHED(x) x
+#define SCHED_MINE() sched_mine()
+#else
+#define SCHED(x)
+#define SCHED_MINE() 0
+#endif
 
 struct cx_queue {
 #ifdef _WIN32
@@ -63,6 +72,7 @@ struct cx_queue {
     cx_usize size;           /* each message's bytes */
     void (*drop)(void*);     /* frees what a message owns, or null when it owns nothing */
     cx_usize senders, receivers, waiting;
+    SCHED(cx_u32 run; cx_u32 id; cx_u32 sent; cx_u32 took;)
 };
 
 /* How long a thread waits on an empty queue before it counts as idle and gives back the memory it
@@ -234,12 +244,14 @@ cx_Receiver cx_queue_new(cx_usize size, void (*drop)(void*)) {
     q->size = size ? size : 1;
     q->drop = drop;
     q->receivers = 1;
+    SCHED(q->run = sched_run_now(); if (q->run) q->id = sched_object();)
     return (cx_Receiver){q};
 }
 
 cx_Sender cx_queue_sender(const cx_Receiver* r) {
     cx_queue* q = r->q;
     q_mine(q, "std.thread");
+    SCHED(sched_queue(q, ST_OPEN, 0, "");)
     q_lock(q);
     q->senders++;
     q_unlock(q);
@@ -267,6 +279,7 @@ cx_Receiver cx_queue_share_receiver(const cx_Receiver* r) {
 void cx_queue_send(const cx_Sender* s, void* message, const char* at) {
     q_check(s->q, at);
     cx_queue* q = s->q;
+    SCHED(sched_queue(q, ST_SEND, 0, at); sched_sent(q);)
     q_lock(q);
     if (!q->receivers) {
         /* Nothing can ever take it. */
@@ -314,12 +327,14 @@ static void free_ring(unsigned char* ring, cx_usize bytes) {
 cx_bool cx_queue_next(const cx_Receiver* r, void* out, const char* at) {
     q_check(r->q, at);
     cx_queue* q = r->q;
+    SCHED(sched_queue(q, ST_NEXT, 0, at);)
     q_lock(q);
     cx_bool got = q->len != 0;
     cx_usize bytes = 0;
     unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
     free_ring(ring, bytes);
+    SCHED(if (!got) sched_yields(); else sched_took(q); sched_got(got);)
     return got;
 }
 
@@ -384,6 +399,7 @@ static void q_waited(q_waiter* w) {
 cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
     q_check(r->q, at);
     cx_queue* q = r->q;
+    SCHED(sched_queue(q, ST_WAIT, 0, at);)
 #ifdef CX_STATICLIB
     q_waiter me;
     q_waiting(&me, q);
@@ -395,6 +411,7 @@ cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
     unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
     free_ring(ring, bytes);
+    SCHED(if (got) sched_took(q); sched_got(got);)
 #ifdef CX_STATICLIB
     q_waited(&me);
 #endif
@@ -405,12 +422,16 @@ cx_bool cx_queue_wait(const cx_Receiver* r, void* out, const char* at) {
 cx_bool cx_queue_wait_for(const cx_Receiver* r, void* out, cx_u64 ns, const char* at) {
     q_check(r->q, at);
     cx_queue* q = r->q;
+    SCHED(sched_queue(q, ST_WAIT_FOR, ns, at);)
 #ifdef CX_STATICLIB
     q_waiter me;
     q_waiting(&me, q);
 #endif
     q_lock(q);
-    if (!q->len && q->senders && ns) {
+    if (!q->len && q->senders && SCHED_MINE()) {
+        /* Nothing has come, and its turn has: the time is up. */
+        SCHED(sched_wait_ended(ns);)
+    } else if (!q->len && q->senders && ns) {
         cx_u64 now = now_ns();
         /* So far off it can't come, it's the same as no limit. */
         cx_u64 limit = now + ns;
@@ -421,6 +442,7 @@ cx_bool cx_queue_wait_for(const cx_Receiver* r, void* out, cx_u64 ns, const char
     unsigned char* ring = got ? take(q, out, &bytes) : 0;
     q_unlock(q);
     free_ring(ring, bytes);
+    SCHED(if (got) sched_took(q); sched_got(got);)
 #ifdef CX_STATICLIB
     q_waited(&me);
 #endif
@@ -431,6 +453,7 @@ cx_bool cx_queue_wait_for(const cx_Receiver* r, void* out, cx_u64 ns, const char
 void cx_drop_Sender(cx_Sender* s) {
     cx_queue* q = s->q;
     if (!q) return;
+    SCHED(sched_queue(q, ST_CLOSE_S, 0, "");)
     q_lock(q);
     q->senders--;
     int last = !q->senders && !q->receivers;
@@ -443,6 +466,7 @@ void cx_drop_Sender(cx_Sender* s) {
 void cx_drop_Receiver(cx_Receiver* r) {
     cx_queue* q = r->q;
     if (!q) return;
+    SCHED(sched_queue(q, ST_CLOSE_R, 0, "");)
     q_lock(q);
     q->receivers--;
     if (q->receivers) {
@@ -497,6 +521,7 @@ struct cx_global {
     const void* lent_to;  /* the thread holding the value when it's lent */
     cx_usize waiting;
     int state;
+    SCHED(cx_u32 id;)
 };
 
 /* Its address names this thread. */
@@ -720,6 +745,7 @@ cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, vo
 
 cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
     g_check(at);
+    SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_TAKE, g->id, g, 0, at);)
     g_lock(g);
     for (;;) {
         /* A static library that has stopped gives none, and puts back nothing. */
@@ -729,6 +755,7 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
             g->state = G_LENT;
             g->lent_to = &g_me;
             g_unlock(g);
+            SCHED(sched_got(1);)
             return 1;
         }
         if (g->state == G_EMPTY || g->lent_to == &g_me) break;
@@ -742,6 +769,7 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
 
 cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
     g_check(at);
+    SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_PUT, g->id, g, 0, at);)
     g_lock(g);
     /* Under the cell's lock, so the value either goes in before the library's end empties the
      * cell, or is the caller's to drop. */
@@ -801,9 +829,10 @@ static void* thread_main(void* p) {
 #endif
 
 cx_Thread cx_thread_spawn(void (*run)(void*), void* task) {
-    cx_test_dirty();
+    if (!SCHED_MINE()) cx_test_dirty();
     /* Its task, and what the thread makes from it, would outlive the heap (CLX-74). */
     if (cx_in_plugin()) cx_panic_text("std.thread", "a plugin's call can't start a thread, which would outlive its heap");
+    SCHED(if (sched_spawns()) return (cx_Thread){sched_spawn(run, task)};)
     thread_start* s = (thread_start*)cx_alloc(sizeof *s);
     s->run = run;
     s->task = task;
@@ -830,6 +859,11 @@ void cx_thread_join(cx_Thread* t, const char* at) {
     if (cx_in_parallel()) {
         cx_panic_text(at, "a thread can't be joined inside a `parallel for`, which would wait on timing");
     }
+    SCHED(if (t->h & SCHED_THREAD) {
+        cx_u32 id = (cx_u32)t->h;
+        (void)sched_step(ST_JOIN, id, 0, id, at);
+        return;
+    })
 #ifdef _WIN32
     HANDLE h = (HANDLE)(uintptr_t)t->h;
     WaitForSingleObject(h, INFINITE);
@@ -842,6 +876,7 @@ void cx_thread_join(cx_Thread* t, const char* at) {
 /* A thread that's dropped without `join` carries on by itself until it ends, or the program does. */
 void cx_drop_Thread(cx_Thread* t) {
     if (!t->h) return;
+    SCHED(if (t->h & SCHED_THREAD) return;)
 #ifdef _WIN32
     CloseHandle((HANDLE)(uintptr_t)t->h);
 #else

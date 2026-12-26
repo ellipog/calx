@@ -1,0 +1,37 @@
+// A library for Calx programs can't use std.schedule: its runtime is the one of the program that loads
+// it, which was built without the checker's part. It's refused as it's built, with what to do instead.
+// A library for C has its own runtime, so it can.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!.copy()
+    for (how, file) in [("--cdylib", "for_c.calx"), ("--staticlib", "for_c.calx"), ("--lib", "part.calx")] {
+        let o = Command.new(variable("CALX") ?? String("calx")).args(["build", String(how), String(file), "-o", "part"]).dir(dir.copy()).output()!
+        println("{how}: {o.error_text().trim_end()} {o.status.code ?? -1}")
+    }
+    // out: --cdylib:  0
+    // out: --staticlib:  0
+    // out: --lib: calx: a library can't use `std.schedule`; put tests that do in a file of their own, which imports the library's modules 1
+}
+
+// file: part.calx
+import std.schedule.{every_schedule}
+
+@export
+pub fn check() -> i32 {
+    every_schedule(|| {})
+    return 1
+}
+
+// file: for_c.calx
+import std.schedule.{every_schedule}
+
+@export_c("part_check")
+pub fn check() -> i32 {
+    every_schedule(|| {})
+    return 1
+}

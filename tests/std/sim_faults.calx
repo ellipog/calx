@@ -1,0 +1,124 @@
+// All that a power cut can leave of std.sim's files, one line for each: names change in the order they were
+// changed in, with some of the last changes missing, and a file has as much of what wasn't synced as chance
+// leaves it. Then packets that nobody takes until all are there: they come in the order they were due in,
+// not the one they were sent in.
+import std.sim.{Chances, MemoryFiles, SimNet, Weather}
+
+// Gives these answers, then 0, and keeps how many there were to choose from each time.
+struct Script {
+    answers: List<u64>
+    choices: List<u64> = []
+}
+
+impl Chances for Script {
+    fn of(mut self, n: u64) -> u64 {
+        let at = self.choices.len()
+        self.choices.push(n)
+        return if at < self.answers.len() { self.answers[at] } else { 0 }
+    }
+}
+
+// The next answers after `s`'s, in an order that goes through all there are. `none` after the last.
+fn following(s: Script) -> List<u64>? {
+    var answers = s.answers.copy()
+    while answers.len() < s.choices.len() {
+        answers.push(0)
+    }
+    while let last = answers.pop() {
+        if last + 1 < s.choices[answers.len()] {
+            answers.push(last + 1)
+            return some(answers)
+        }
+    }
+    return none
+}
+
+enum Work {
+    Write(str, List<u8>)
+    Append(str, List<u8>)
+    Sync(str)
+    Rename(str, str)
+    Remove(str)
+}
+
+fn does(f: mut MemoryFiles, work: List<Work>) {
+    for w in work {
+        match w {
+            Write(name, bytes) => f.write(String(name), bytes)!,
+            Append(name, bytes) => f.append(String(name), bytes)!,
+            Sync(name) => f.sync(String(name))!,
+            Rename(from, to) => f.rename(String(from), String(to))!,
+            Remove(name) => f.remove(String(name))!,
+        }
+    }
+}
+
+// The files after `work`, with what each holds, for each way the power can go.
+fn show(what: str, work: List<Work>) {
+    var found = List<String>()
+    var next: List<u64>? = some([])
+    while let answers = next {
+        var f = MemoryFiles.new()
+        does(mut f, work)
+        var luck = Script { answers: answers }
+        f.crash(mut luck)
+        next = following(luck)
+        var left = List<String>()
+        for name in f.list(".")! {
+            left.push("{name} {f.read(name)!}")
+        }
+        let line = if left.is_empty() { String("nothing") } else { left.join(", ") }
+        if not found.contains(line) {
+            found.push(line)
+        }
+    }
+    found.sort()
+    println("{what}:")
+    for line in found {
+        println("  {line}")
+    }
+}
+
+fn main() {
+    show("two files made", [Work.Write("a", [1]), Work.Write("b", [])])
+    // out: two files made:
+    // out:   a [1]
+    // out:   a [1], b []
+    // out:   a []
+    // out:   a [], b []
+    // out:   nothing
+    // Never under both names, or neither.
+    show("a synced file, renamed, and another in its place", [Work.Write("a", [1]), Work.Sync("a"), Work.Rename("a", "old"), Work.Write("a", [2])])
+    // out: a synced file, renamed, and another in its place:
+    // out:   a [1]
+    // out:   a [2], old [1]
+    // out:   a [], old [1]
+    // out:   old [1]
+    show("a synced file, removed", [Work.Write("a", [1]), Work.Sync("a"), Work.Remove("a")])
+    // out: a synced file, removed:
+    // out:   a [1]
+    // out:   nothing
+    show("a synced file, added to", [Work.Write("a", [1, 2]), Work.Sync("a"), Work.Append("a", [3])])
+    // out: a synced file, added to:
+    // out:   a [1, 2, 3]
+    // out:   a [1, 2]
+    // `write` empties the file first, which the disk may not have heard of.
+    show("a synced file, written again", [Work.Write("a", [1]), Work.Sync("a"), Work.Write("a", [5, 6])])
+    // out: a synced file, written again:
+    // out:   a [1]
+    // out:   a [5, 6]
+    // out:   a [5]
+    // out:   a []
+
+    // Sent at once, they take 3, 1, 1 and 2, and nobody looks until they're all there.
+    var net = SimNet<Script> { luck: Script { answers: [2, 0, 0, 1] }, weather: Weather { least: 1, most: 3 } }
+    for n in 1..=4 {
+        net.send(0, 9, [u8.wrap(n)])
+    }
+    net.advance_to(8)
+    var came = List<u8>()
+    while let p = net.receive(9) {
+        came.push(p.bytes[0])
+    }
+    println("{came}")    // out: [2, 3, 4, 1]
+}

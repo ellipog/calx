@@ -1,0 +1,91 @@
+// A release build of a program that takes the system's clock and files holds nothing of the ones a test
+// decides, though its code is written for either: no call to them, and no word of theirs in the program.
+// Given one of those, it has them.
+// mode: once
+import std.bytes.{find}
+import std.env.{variable}
+import std.fs.{list, read, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// A program that waits for a file, with this clock and these files, run by this.
+fn program(imports: str, clock: str, files: str, run: str) -> String {
+    return #"
+import std.sim.{Chances, Clock, Files, IMPORTS}
+import std.random.{Random}
+
+fn wait_for<C: Clock, F: Files, L: Chances>(clock: mut C, files: mut F, luck: mut L, path: String) -> usize {
+    let from = clock.nanos()
+    for _ in 0..3 {
+        match files.read(path) {
+            ok(b) => return b.len(),
+            err(_) => clock.wait(1000 + luck.of(1000)),
+        }
+    }
+    return if clock.nanos() - from >= 3000 { 0 } else { 1 }
+}
+
+fn once() {
+    var clock = CLOCK
+    var files = FILES
+    var luck = Random.new(1)
+    println("{wait_for(mut clock, mut files, mut luck, "nowhere/x")}")
+}
+
+fn main() {
+    RUN
+}
+"#.replace("IMPORTS", imports).replace("CLOCK", clock).replace("FILES", files).replace("RUN", run)
+}
+
+const FAKES: [str; 5] = ["VirtualClock", "MemoryFiles", "FailingFiles", "SimNet", "Never"]
+
+fn ran(cmd: own Command) -> String {
+    let o = cmd.output()!
+    assert(o.status.success(), "{o.text()}{o.error_text()}")
+    return o.text()
+}
+
+// What of the fakes and of std.schedule is in the C of each module but std.sim's own, and in the program.
+fn left(text: String) {
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? String("calx")
+    write_text("{dir}/p.calx", text)!
+    _ = ran(Command.new(calx.copy()).args(["emit-c", "--release", "{dir}/p.calx", "-o", "{dir}/c"]))
+    var named = List<String>()
+    var controlled = false
+    for f in list("{dir}/c")! {
+        let c = read_text("{dir}/c/{f}")!!
+        for fake in FAKES {
+            if f != "std_sim.c" and c.contains(fake) {
+                named.push("{f} {fake}")
+            }
+        }
+        controlled = controlled or c.contains("cx_sched_")
+    }
+    named.sort()
+    println("in the C: {named}, {controlled}")
+    // The release linker removes unused definitions across modules.
+    _ = ran(Command.new(calx).env_remove("CALX_LTO").args(["build", "--release", "{dir}/p.calx", "-o", "{dir}/p.exe"]))
+    println("it says {ran(Command.new("{dir}/p.exe")).trim()}")
+    let exe = read("{dir}/p.exe")!
+    // The name of a test's clock, which Linux keeps with each function's, or what it panics with, which
+    // clang can prove away.
+    let words = ["VirtualClock", "a clock can't go past"]
+    println("in the program: {words.any(|w| find(exe, w.to_bytes()) != none)}")
+    remove_dir_all(dir)!
+}
+
+fn main() {
+    left(program("SystemClock, SystemFiles", "unsafe \{ SystemClock.new() \}", "SystemFiles \{\}", "once()"))
+    left(program("SystemFiles, VirtualClock", "VirtualClock \{\}", "SystemFiles \{\}", "once()"))
+    left(program("MemoryFiles, VirtualClock", "VirtualClock \{\}", "MemoryFiles.new()", "println(\"\{explore(once).runs\}\")").replace("import std.random", "import std.schedule.\{explore\}\nimport std.random"))
+    // out: in the C: [], false
+    // out: it says 0
+    // out: in the program: false
+    // out: in the C: [p.c VirtualClock], false
+    // out: it says 0
+    // out: in the program: true
+    // out: in the C: [p.c MemoryFiles, p.c VirtualClock], true
+    // out: it says 1
+    // out: in the program: true
+}
