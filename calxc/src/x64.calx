@@ -2,6 +2,7 @@
 // Emits raw x86-64 machine code directly into a byte buffer with exact relocation fixups.
 // Zero LLVM, zero Clang, zero external assembler, zero C runtime.
 
+import std.env.{variable}
 import ir.{BLK_IF_END, BLK_IF_THEN, IrFn, IrInst, IrModule, IrOp, intern_str}
 
 pub enum TargetOs {
@@ -8495,11 +8496,26 @@ fn __calxc_scratch_pause() {}
 fn __calxc_scratch_end() {}
 fn __calxc_scratch_free() {}
 fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
+fn __calxc_is_native() -> bool { return false }
+fn __calxc_spawn_x64(f: fn(mut X64ParCtx), ctx: mut X64ParCtx) -> i64 { f(mut ctx); return 0 }
+fn __calxc_join(_h: i64) {}
+fn __calxc_atomic_add(arr: mut List<i64>, idx: usize, delta: i64) -> i64 {
+    let v = arr[idx]
+    arr[idx] = v + delta
+    return v
+}
+fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
+    for i in 0usize..src.len() { dst.push(src[i]) }
+}
 
-fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: bool) {
-    __calxc_scratch_begin()
+fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: bool, par_mode: bool) {
+    if not par_mode {
+        __calxc_scratch_begin()
+    }
     let fa = plan_fn_alloc(f, cur_fn_idx, jts)
-    __calxc_scratch_pause()
+    if not par_mode {
+        __calxc_scratch_pause()
+    }
     let arg_regs: List<i32> = [RCX, RDX, R8, R9]
 
     // Create labels for all basic blocks upfront (needed by shrink-wrapping fast path too!)
@@ -10433,7 +10449,300 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
         }
     }
     resolve_local_labels(mut a)
-    __calxc_scratch_end()
+    if not par_mode {
+        __calxc_scratch_end()
+    }
+}
+
+struct X64Chunk {
+    buf: List<u8>
+    fn_offs: List<i64>
+    fixups: List<Fixup>
+    fn_fix_offs: List<i64>
+    fn_fix_tgts: List<i32>
+    rt_fix_offs: List<i64>
+    rt_fix_tgts: List<i32>
+}
+
+struct X64ParCtx {
+    fns: List<IrFn>
+    jts: List<List<i32>>
+    starts: List<usize>
+    ends: List<usize>
+    order: List<usize>
+    chunks: List<X64Chunk>
+    next: List<i64>
+    os: TargetOs
+    compact_align: bool
+    str_true: i32
+    str_false: i32
+    str_nl: i32
+    str_oob: i32
+    str_dot: i32
+    str_minus: i32
+    str_bcrypt: i32
+    str_bcrypt_fn: i32
+    str_win: i32
+    str_linux: i32
+    str_io_err: i32
+    str_rt_dll: i32
+    str_c_dll_name: i32
+    str_c_dll_path: i32
+}
+
+fn parse_x64_jobs() -> usize {
+    let raw = variable("CALXC_JOBS") ?? String()
+    if raw.is_empty() { return 12 }
+    var val: usize = 0
+    var any = false
+    for i in 0usize..raw.len() {
+        let b = raw.byte_at(i)
+        if b >= b'0' and b <= b'9' {
+            val = val * 10 + usize(b - b'0')
+            any = true
+        } else {
+            break
+        }
+    }
+    if not any or val == 0 { return 12 }
+    if val > 64 { return 64 }
+    return val
+}
+
+fn x64_par_worker(ctx: mut X64ParCtx) {
+    let k = i64.wrap(ctx.order.len())
+    loop {
+        let slot = __calxc_atomic_add(mut ctx.next, 0, 1)
+        if slot >= k { break }
+        let cid = ctx.order[usize.wrap(slot)]
+        let lo = ctx.starts[cid]
+        let hi = ctx.ends[cid]
+        var ca = Asm {
+            os: ctx.os,
+            buf: [],
+            fixups: [],
+            fn_fix_offs: [],
+            fn_fix_tgts: [],
+            rt_fix_offs: [],
+            rt_fix_tgts: [],
+            lfix_offs: [],
+            lfix_lbls: [],
+            labels: [],
+            jt_fix_offs: [],
+            jt_fix_bases: [],
+            jt_fix_tgts: [],
+            str_true: ctx.str_true,
+            str_false: ctx.str_false,
+            str_nl: ctx.str_nl,
+            str_oob: ctx.str_oob,
+            str_dot: ctx.str_dot,
+            str_minus: ctx.str_minus,
+            str_bcrypt: ctx.str_bcrypt,
+            str_bcrypt_fn: ctx.str_bcrypt_fn,
+            str_win: ctx.str_win,
+            str_linux: ctx.str_linux,
+            str_io_err: ctx.str_io_err,
+            str_rt_dll: ctx.str_rt_dll,
+            str_c_dll_name: ctx.str_c_dll_name,
+            str_c_dll_path: ctx.str_c_dll_path,
+        }
+        var c_fn_offs: List<i64> = []
+        for fi in lo..hi {
+            if ctx.fns[fi].blocks.len() == 0 {
+                c_fn_offs.push(here(ca))
+                continue
+            }
+            if not ctx.compact_align {
+                while (ca.buf.len() & 15) != 0 {
+                    ca.buf.push(0xCCu8)
+                }
+            }
+            c_fn_offs.push(here(ca))
+            emit_function(mut ca, ctx.fns[fi], i64.wrap(fi), ctx.jts, ctx.compact_align, true)
+        }
+        ctx.chunks[cid] = X64Chunk {
+            buf: ca.buf,
+            fn_offs: c_fn_offs,
+            fixups: ca.fixups,
+            fn_fix_offs: ca.fn_fix_offs,
+            fn_fix_tgts: ca.fn_fix_tgts,
+            rt_fix_offs: ca.rt_fix_offs,
+            rt_fix_tgts: ca.rt_fix_tgts,
+        }
+    }
+}
+
+fn emit_all_fns(a: mut Asm, fns: List<IrFn>, jts: List<List<i32>>, rt_offs: List<i64>, compact_align: bool) -> List<i64> {
+    let n_fns = fns.len()
+    let n_jobs: usize = if __calxc_is_native() and n_fns >= 128 { parse_x64_jobs() } else { 1 }
+    if n_jobs <= 1 {
+        var fn_offs: List<i64> = []
+        for fi in 0usize..n_fns {
+            if fns[fi].blocks.len() == 0 {
+                fn_offs.push(here(a))
+                continue
+            }
+            if not compact_align {
+                while (a.buf.len() & 15) != 0 {
+                    a.buf.push(0xCCu8)
+                }
+            }
+            fn_offs.push(here(a))
+            emit_function(mut a, fns[fi], i64.wrap(fi), jts, compact_align, false)
+        }
+        __calxc_scratch_free()
+        return fn_offs
+    }
+
+    // Weighted deterministic chunk partitioning + LPT work-stealing order for giant-function balance
+    var total_w: i64 = 0
+    for fi in 0usize..n_fns {
+        total_w += 1 + i64.wrap(fns[fi].insts.len())
+    }
+    let target_k: usize = if n_fns >= 4096 { 256 } else { 128 }
+    var budget: i64 = total_w / i64.wrap(target_k)
+    if budget < 1 { budget = 1 }
+
+    var starts: List<usize> = []
+    var ends: List<usize> = []
+    var weights: List<i64> = []
+    var cur_lo: usize = 0
+    while cur_lo < n_fns {
+        var cur_w: i64 = 0
+        var cur_hi: usize = cur_lo
+        while cur_hi < n_fns {
+            let w = 1 + i64.wrap(fns[cur_hi].insts.len())
+            if cur_hi > cur_lo and cur_w + w > budget {
+                break
+            }
+            cur_w += w
+            cur_hi += 1
+        }
+        starts.push(cur_lo)
+        ends.push(cur_hi)
+        weights.push(cur_w)
+        cur_lo = cur_hi
+    }
+    let k = starts.len()
+
+    var order: List<usize> = []
+    var chunks: List<X64Chunk> = []
+    for cid in 0usize..k {
+        order.push(cid)
+        chunks.push(X64Chunk {
+            buf: [],
+            fn_offs: [],
+            fixups: [],
+            fn_fix_offs: [],
+            fn_fix_tgts: [],
+            rt_fix_offs: [],
+            rt_fix_tgts: [],
+        })
+    }
+    // Stable descending insertion sort by chunk instruction weight so giant functions start at t=0
+    for i in 1usize..k {
+        let key = order[i]
+        let kw = weights[key]
+        var j = i
+        while j > 0 and weights[order[j - 1]] < kw {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    var ctx = X64ParCtx {
+        fns: fns.copy(),
+        jts: jts.copy(),
+        starts: starts,
+        ends: ends,
+        order: order,
+        chunks: chunks,
+        next: [0],
+        os: a.os,
+        compact_align: compact_align,
+        str_true: a.str_true,
+        str_false: a.str_false,
+        str_nl: a.str_nl,
+        str_oob: a.str_oob,
+        str_dot: a.str_dot,
+        str_minus: a.str_minus,
+        str_bcrypt: a.str_bcrypt,
+        str_bcrypt_fn: a.str_bcrypt_fn,
+        str_win: a.str_win,
+        str_linux: a.str_linux,
+        str_io_err: a.str_io_err,
+        str_rt_dll: a.str_rt_dll,
+        str_c_dll_name: a.str_c_dll_name,
+        str_c_dll_path: a.str_c_dll_path,
+    }
+
+    var n_workers = n_jobs
+    if n_workers > k { n_workers = k }
+    var handles: List<i64> = []
+    for _ in 1usize..n_workers {
+        handles.push(__calxc_spawn_x64(x64_par_worker, mut ctx))
+    }
+    x64_par_worker(mut ctx)
+    for hi in 0usize..handles.len() {
+        if handles[hi] != 0 {
+            __calxc_join(handles[hi])
+        }
+    }
+
+    // Stitch chunks 0..K-1 in exact deterministic order (byte-for-byte fixed-point!)
+    var fn_offs: List<i64> = []
+    var chunk_bases: List<i64> = []
+    for cid in 0usize..k {
+        let base_off = stitch_x64_chunk(mut a, mut fn_offs, ctx.chunks[cid], compact_align)
+        chunk_bases.push(base_off)
+    }
+
+    // Patch chunk-local fn_fix and rt_fix relocations directly into master a.buf
+    for cid in 0usize..k {
+        patch_x64_chunk(mut a, ctx.chunks[cid], chunk_bases[cid], fn_offs, rt_offs)
+    }
+
+    return fn_offs
+}
+
+fn stitch_x64_chunk(a: mut Asm, fn_offs: mut List<i64>, ch: X64Chunk, compact_align: bool) -> i64 {
+    if ch.buf.len() > 0 {
+        if not compact_align {
+            while (a.buf.len() & 15) != 0 {
+                a.buf.push(0xCCu8)
+            }
+        } else {
+            while (a.buf.len() & 7) != 0 {
+                a.buf.push(0xCCu8)
+            }
+        }
+    }
+    let base_off = here(a)
+    if ch.buf.len() > 0 {
+        __calxc_bytes_append(mut a.buf, ch.buf)
+    }
+    for j in 0usize..ch.fn_offs.len() {
+        fn_offs.push(ch.fn_offs[j] + base_off)
+    }
+    for j in 0usize..ch.fixups.len() {
+        let fx = ch.fixups[j]
+        a.fixups.push(Fixup { kind: fx.kind, code_off: fx.code_off + base_off, target: fx.target })
+    }
+    return base_off
+}
+
+fn patch_x64_chunk(a: mut Asm, ch: X64Chunk, base_off: i64, fn_offs: List<i64>, rt_offs: List<i64>) {
+    for j in 0usize..ch.fn_fix_offs.len() {
+        let code_off = ch.fn_fix_offs[j] + base_off
+        let target_off = fn_offs[usize.wrap(ch.fn_fix_tgts[j])]
+        patch32(mut a, code_off, target_off - (code_off + 4))
+    }
+    for j in 0usize..ch.rt_fix_offs.len() {
+        let code_off = ch.rt_fix_offs[j] + base_off
+        let target_off = rt_offs[usize.wrap(ch.rt_fix_tgts[j])]
+        patch32(mut a, code_off, target_off - (code_off + 4))
+    }
 }
 
 pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
@@ -10489,21 +10798,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     let has_scratch = module_has_scratch(m)
     let compact_align = m.fns.len() > 2000
     let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
-    var fn_offs: List<i64> = []
-    for fi in 0usize..m.fns.len() {
-        if m.fns[fi].blocks.len() == 0 {
-            fn_offs.push(here(a))
-            continue
-        }
-        if not compact_align {
-            while (a.buf.len() & 15) != 0 {
-                a.buf.push(0xCCu8)
-            }
-        }
-        fn_offs.push(here(a))
-        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables, compact_align)
-    }
-    __calxc_scratch_free()
+    let fn_offs = emit_all_fns(mut a, m.fns, m.jump_tables, rt_offs, compact_align)
 
     for i in 0usize..a.fn_fix_offs.len() {
         let code_off = a.fn_fix_offs[i]
@@ -10590,21 +10885,7 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
     let has_scratch = module_has_scratch(m)
     let compact_align = m.fns.len() > 2000
     let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
-    var fn_offs: List<i64> = []
-    for fi in 0usize..m.fns.len() {
-        if m.fns[fi].blocks.len() == 0 {
-            fn_offs.push(here(a))
-            continue
-        }
-        if not compact_align {
-            while (a.buf.len() & 15) != 0 {
-                a.buf.push(0xCCu8)
-            }
-        }
-        fn_offs.push(here(a))
-        emit_function(mut a, m.fns[fi], i64.wrap(fi), m.jump_tables, compact_align)
-    }
-    __calxc_scratch_free()
+    let fn_offs = emit_all_fns(mut a, m.fns, m.jump_tables, rt_offs, compact_align)
 
     // 1. Emit C-ABI lifecycle export `calx_init()`
     while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
