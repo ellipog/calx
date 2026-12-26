@@ -43,6 +43,7 @@ fn main() {
     tests("{ab}/measure.calx")     // out: 10 passed, 0 failed
     tests("{ab}/outcome.calx")     // out: 3 passed, 0 failed
     tests("{ab}/fixtures.calx")    // out: 2 passed, 0 failed
+    tests("{ab}/run.calx")         // out: 1 passed, 0 failed
 
     // The made-up programs print what's worked out for them, before and after each change. The medium
     // one has 60 modules, and the large one, which is only checked, 400.
@@ -118,24 +119,33 @@ fn main() {
     // out: kernels/mix: WRONG, it says `ran mix loop 128`, not `ran mix kernel 128`
     // out: 1 scenarios, 1 wrong, 0 skipped
 
-    // How busy the machine is counts what other programs do: one that's never idle is in every sample. When
-    // it's busier for one side, no time says anything, whatever the times are, and what's weighed still does.
+    // The samples must pick up another program's work, even if the system schedules it unevenly.
+    // A load imbalance invalidates times, but sizes and counts still apply.
     write_text("{dir}/spin.calx", String(SPIN))!
     print(calx(["build", "{dir}/spin.calx", "-o", "{dir}/spin.exe"]).error_text())
     var spin = Command.new("{dir}/spin.exe").arg("{dir}/smoke.json").spawn()!
     write_text("{copy}/report.calx", report)!
     let run = read_text("{ab}/run.calx")!!
-    let busier = "let busy = load()\n                    let (text"
+    let busier = "let busy = try load()\n                    let (text"
     assert(run.contains(busier))
     for (what, to) in [("as it is", busier), ("busier", "let busy = if second \{ 0.9 \} else \{ 0.1 \}\n                    let (text")] {
         write_text("{copy}/run.calx", run.replace(busier, to))!
-        _ = calx(["run", "{copy}/run.calx", "--", "smoke", "kernels/mix", "lto/dense", "--out", "{dir}/{what}.json"])
+        let result = calx(["run", "{copy}/run.calx", "--", "smoke", "kernels/mix", "lto/dense", "--out", "{dir}/{what}.json"])
+        assert(result.status.success(), "{result.text()}{result.error_text()}")
+        assert(spin.try_wait() == none, "the load generator stopped during the test")
         let r = json.parse(read_text("{dir}/{what}.json")!!)!
-        var least = 1.0
+        var active = false
         for i in 0..6 {
-            least = least.min(r.pointer("/scenarios/0/samples/{i}/busy")!.as_f64()!)
+            let sample = r.pointer("/scenarios/0/samples/{i}")!
+            let busy = sample.get("busy")!.as_f64()!
+            assert(busy >= 0.0 and busy <= 1.0)
+            if to != busier {
+                let second = sample.get("side")!.as_str()! == "candidate"
+                assert(busy == if second { 0.9 } else { 0.1 })
+            }
+            active = active or busy > 0.0
         }
-        println("{what}: {least > 0.0}")
+        println("{what}: {active}")
         if to == busier {
             continue    // what other programs do can be uneven too
         }

@@ -10,8 +10,10 @@ import capture.{Answer, Frame, Pointer, Shape, Source, Target}
 import d3d11.{Device, Format, Rotation, Texture}
 import pattern.{Rect, parts}
 import std.math.{pow}
+import std.thread.{sleep}
+import std.time.{Instant}
 import winmedia
-import winmedia.{WinError}
+import winmedia.{Event, WinError}
 
 /// What happens next.
 pub enum Act {
@@ -153,6 +155,38 @@ impl Scripted {
         // A target without a size has surfaces too, as the system's have at least a pixel.
         for _ in 0..2 {
             self.surfaces.push(try self.gpu[0].texture(size.0.max(1), size.1.max(1), format))
+        }
+    }
+
+    // The script forces removal on a software device. Finish the queued draws first,
+    // so Direct3D 11 on 12 isn't still submitting them when the device goes away.
+    fn finish_drawing(self) ! WinError {
+        match self.gpu[0].fence() {
+            ok(fence) => {
+                let done = try Event.new()
+                try fence.signal(1)
+                try fence.tell(1, done)
+                if not unsafe { try done.wait_for(10000) } {
+                    fail WinError.new("finishing the scripted frame", winmedia.WAIT_TIMEOUT)
+                }
+            },
+            err(e) => {
+                if e.code != winmedia.UNSUPPORTED {
+                    fail e
+                }
+                // On an older device, wait for a staging copy without reading the pixels.
+                let reader = try self.gpu[0].reader(self.surfaces[self.turn])
+                try reader.copy_from(self.surfaces[self.turn])
+                try self.gpu[0].flush()
+                let start = unsafe { Instant.now() }
+                while not unsafe { try reader.map_now() } {
+                    if unsafe { Instant.now() }.secs_since(start) >= 10.0 {
+                        fail WinError.new("finishing the scripted frame", winmedia.WAIT_TIMEOUT)
+                    }
+                    unsafe { sleep(1000000) }
+                }
+                try reader.unmap()
+            },
         }
     }
 
@@ -360,6 +394,9 @@ impl Source for Scripted {
                 Bar(tries, code) => self.barred = (tries, code),
                 LoseDevice(tries) => {
                     self.unmade = tries
+                    if let err(e) = self.finish_drawing() {
+                        return Answer.Failed(e.code)
+                    }
                     if let err(e) = self.gpu[0].lose() {
                         return Answer.Failed(e.code)
                     }

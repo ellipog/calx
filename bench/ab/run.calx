@@ -37,7 +37,7 @@ import std.hash.{sha256}
 import std.json.{Json, pretty}
 import std.path
 import std.process
-import std.process.{Command, machine_cpu}
+import std.process.{Command, MachineCpu, machine_cpu}
 import std.thread.{sleep}
 
 /// Shows that scenarios run, twice each at their smallest. The times mean nothing.
@@ -91,7 +91,7 @@ struct Sample {
     round: usize
     place: usize
     side: Side
-    // How busy the machine's processors were in the tenth of a second before it, from 0 to 1.
+    // Load before the run, from 0 to 1, over 100 ms or up to a second for slow counters.
     busy: f64
     ran: Ran
 }
@@ -117,13 +117,35 @@ fn exe() -> String {
     return if env.os() == "windows" { ".exe" } else { "" }
 }
 
-// How busy the machine is now, with nothing of this running.
-fn load() -> f64 {
+// A repeated snapshot says nothing about load. A tick counted only as idle does.
+fn sampled(before: MachineCpu, after: MachineCpu) -> f64? {
+    if after.busy_ns <= before.busy_ns and after.idle_ns <= before.idle_ns {
+        return none
+    }
+    return some(after.busy_since(before))
+}
+
+@test
+fn stale_and_idle_are_different() {
+    let before = MachineCpu { busy_ns: 10, idle_ns: 20 }
+    assert(sampled(before, before) == none)
+    assert(sampled(before, MachineCpu { busy_ns: 10, idle_ns: 24 }) == some(0.0))
+    assert(sampled(before, MachineCpu { busy_ns: 11, idle_ns: 23 }) == some(0.25))
+}
+
+// How busy the machine is now, with nothing of this running. The system's
+// counters don't always refresh within the first tenth of a second.
+fn load() -> f64 ! String {
     unsafe {
         let before = machine_cpu()
-        sleep(100000000)
-        return machine_cpu().busy_since(before)
+        for _ in 0..10 {
+            sleep(100000000)
+            if let busy = sampled(before, machine_cpu()) {
+                return busy
+            }
+        }
     }
+    fail String("the machine's CPU counters didn't advance for a second")
 }
 
 // What the machine is set to save power by, or `none` where this can't tell: Windows' power scheme, and on
@@ -309,7 +331,7 @@ fn samples(s: Setup, c: Scenario) -> List<Sample> ! String {
                     let second = side == Side.Candidate
                     let how = if second or s.two { to.copy() } else { from.copy() }
                     let command = Command.new(programs[if second { 1usize } else { 0 }].copy()).args([what.copy(), how.copy(), "{size}"])
-                    let busy = load()
+                    let busy = try load()
                     let (text, used) = try run(command)
                     var metrics = used
                     if c.lto {
@@ -329,7 +351,7 @@ fn samples(s: Setup, c: Scenario) -> List<Sample> ! String {
             for (round, places) in order.enumerate() {
                 for (place, side) in places.enumerate() {
                     let second = side == Side.Candidate
-                    let busy = load()
+                    let busy = try load()
                     let ran = try build(s, if second { s.candidate.copy() } else { s.baseline.copy() }, p, edit, release, warm and (second or s.two))
                     all.push(Sample { round: round, place: place, side: side, busy: busy, ran: ran })
                 }

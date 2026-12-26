@@ -30,7 +30,7 @@ calx run --release bench/ab/run.calx -- measure --out ab.json --baseline old/bin
 
 - **Baseline, candidate and control.** The control is the baseline once more. Each round runs all three, each in a process of its own, in an order that puts each side in every place equally often over 6 rounds. The control has no reason to differ, so however much it does is noise.
 - **The same work or no numbers.** Every run prints what it did and a hash of what it worked out. When a side did something else, the comparison ends there.
-- **The same load.** The machine's load is looked at in the tenth of a second before each run. When that differs by more than a tenth between the sides, times are inconclusive; sizes and counts aren't.
+- **The same load.** The runner samples the machine's load for a tenth of a second before each run. If neither CPU counter advances, it waits up to a second in total for a fresh reading, then reports a failed scenario if none arrives. A difference of more than ten percentage points between the sides makes times inconclusive. Sizes and counts still apply.
 - **The same power policy.** It's looked at before and after a scenario, and one that changed ends the comparison. The file has it as `power`, or null where it can't be told, as on macOS.
 - **Savings and speedup.** For what's better lower, such as time, `saved` is `100 * (B - C) / B` with `B` the baseline's median and `C` the candidate's, and `speedup` is `B / C`. For what's better higher, the gain is `100 * (C - B) / B`. With a `B` of 0 there's no percentage, and it says so.
 - **Inconclusive** is an answer. A gain that isn't more than the noise, or whose 95% interval has 0 in it, or that comes from fewer than 6 rounds, is called that.

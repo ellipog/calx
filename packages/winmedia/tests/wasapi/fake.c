@@ -5,6 +5,14 @@
 #include <ksmedia.h>
 #include <stdarg.h>
 
+/* The Windows SDK declares the audio IIDs but uuid.lib doesn't supply them. Check what the
+ * client passes against the interface IDs in audioclient.h, mmdeviceapi.h and objidlbase.h. */
+static const GUID client_iid = {0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+static const GUID capture_iid = {0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}};
+static const GUID watcher_iid = {0x7991eec9, 0x7e89, 0x4d85, {0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0}};
+static const GUID completion_iid = {0x41d949ab, 0x9862, 0x444a, {0x80, 0xf6, 0xc2, 0x61, 0x33, 0x4d, 0xa5, 0xeb}};
+static const GUID agile_iid = {0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
+
 enum { CALL_DEVICES, CALL_REGISTER, CALL_DEFAULT, CALL_ID, CALL_ACTIVATE, CALL_MIX, CALL_INITIALIZE, CALL_EVENT,
        CALL_SIZE, CALL_SERVICE, CALL_START, CALL_NEXT, CALL_GET, CALL_RELEASE, CALL_ASYNC, CALL_RESULT, CALLS };
 
@@ -204,7 +212,7 @@ static HRESULT STDMETHODCALLTYPE client_event(IAudioClient* p, HANDLE h) {
 }
 
 static HRESULT STDMETHODCALLTYPE client_service(IAudioClient* p, REFIID iid, void** out) {
-    if (!IsEqualGUID(iid, &IID_IAudioCaptureClient)) return E_NOINTERFACE;
+    if (!IsEqualGUID(iid, &capture_iid)) return E_NOINTERFACE;
     HRESULT hr = fate(CALL_SERVICE);
     if (FAILED(hr)) return hr;
     *out = made(&capture_calls, ((Object*)p)->device);
@@ -247,7 +255,7 @@ static IAudioClientVtbl client_calls = {
 UNKNOWN(IMMDevice, device)
 
 static HRESULT STDMETHODCALLTYPE device_activate(IMMDevice* p, REFIID iid, DWORD context, PROPVARIANT* params, void** out) {
-    if (!IsEqualGUID(iid, &IID_IAudioClient)) return E_NOINTERFACE;
+    if (!IsEqualGUID(iid, &client_iid)) return E_NOINTERFACE;
     HRESULT hr = fate(CALL_ACTIVATE);
     if (FAILED(hr)) return hr;
     *out = made(&client_calls, ((Object*)p)->device);
@@ -284,7 +292,7 @@ static HRESULT STDMETHODCALLTYPE all_default(IMMDeviceEnumerator* p, EDataFlow f
 static HRESULT STDMETHODCALLTYPE all_register(IMMDeviceEnumerator* p, IMMNotificationClient* c) {
     HRESULT hr = fate(CALL_REGISTER);
     if (FAILED(hr)) return hr;
-    asks_for(c, &IID_IMMNotificationClient, "the watcher isn't one");
+    asks_for(c, &watcher_iid, "the watcher isn't one");
     watcher = c;
     IMMNotificationClient_AddRef(c);
     return S_OK;
@@ -330,8 +338,8 @@ static DWORD WINAPI complete(void* p) {
     Object* o = p;
     if (delay > 0) Sleep((DWORD)delay);
     /* The handler may be held by nobody but the operation now. */
-    asks_for(o->done, &IID_IAgileObject, "the handler isn't agile");
-    asks_for(o->done, &IID_IActivateAudioInterfaceCompletionHandler, "the handler isn't one");
+    asks_for(o->done, &agile_iid, "the handler isn't agile");
+    asks_for(o->done, &completion_iid, "the handler isn't one");
     IActivateAudioInterfaceCompletionHandler_ActivateCompleted(o->done, (IActivateAudioInterfaceAsyncOperation*)o);
     release(o);
     return 0;
@@ -340,7 +348,7 @@ static DWORD WINAPI complete(void* p) {
 static HRESULT STDMETHODCALLTYPE get_program(LPCWSTR path, REFIID iid, PROPVARIANT* params,
                                              IActivateAudioInterfaceCompletionHandler* done,
                                              IActivateAudioInterfaceAsyncOperation** out) {
-    if (!IsEqualGUID(iid, &IID_IAudioClient)) return E_NOINTERFACE;
+    if (!IsEqualGUID(iid, &client_iid)) return E_NOINTERFACE;
     HRESULT hr = fate(CALL_ASYNC);
     if (FAILED(hr)) return hr;
     if (params->vt != VT_BLOB || params->blob.cbSize != sizeof asked) say("the wrong parameters");

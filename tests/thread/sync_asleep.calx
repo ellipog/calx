@@ -39,7 +39,13 @@ impl Waits for Stop {
 // A word at this address.
 impl Waits for usize {
     fn wait_for_it(mut self) {
-        _ = unsafe { sync.wait_word(self.to_ptr<u32>(), 0) }
+        // A stack sample can interrupt the wait without changing the word.
+        unsafe {
+            let word = self.to_ptr<u32>()
+            while word.atomic_load_acquire() == 0 {
+                _ = sync.wait_word(word, 0)
+            }
+        }
     }
 }
 

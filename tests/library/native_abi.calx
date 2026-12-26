@@ -65,26 +65,36 @@ fn main() {
     // out: nulls 3 3 3
     // out: text 0 5 1 1 1 1
 
+    // The same loader must accept the native library before rejecting the foreign one.
+    unsafe {
+        let native = CLibrary.open(join(dir.copy(), library("wide")))!
+        native.close()
+    }
+
     // A library for the processor this isn't.
     let other = if arch() == "x86_64" { "aarch64" } else { "x86_64" }
     let foreign = join(dir.copy(), library("foreign"))
-    var words: List<String> = ["-shared", "-nostdlib", "-x", "c", join(dir.copy(), "foreign.txt"), "-o", foreign.copy()]
+    var words: List<String> = ["-x", "c", join(dir.copy(), "foreign.txt"), "-o", foreign.copy()]
     match os() {
         // The other processor has no MinGW configuration beside clang to select lld.
-        "windows" => words.extend(["--target={other}-w64-windows-gnu", "-fuse-ld=lld", "-Wl,-e,foreign"]),
-        "macos" => words.push("--target={if other == "aarch64" { "arm64" } else { other }}-apple-macos11"),
-        _ => words.extend(["--target={other}-linux-gnu", "-fuse-ld=lld"]),
+        "windows" => words.extend(["-shared", "-nostdlib", "--target={other}-w64-windows-gnu", "-fuse-ld=lld", "-Wl,-e,foreign"]),
+        // A Darwin dynamic library must link libSystem, even when it uses no symbols.
+        "macos" => words.extend(["-dynamiclib", "--target={if other == "aarch64" { "arm64" } else { other }}-apple-macos11"]),
+        _ => words.extend(["-shared", "-nostdlib", "--target={other}-linux-gnu", "-fuse-ld=lld"]),
     }
-    let built = run(clang, words)
-    if not built.is_empty() {
-        eprintln("building the {other} library: {built}")
+    let built = Command.new(clang).args(words).output()!
+    assert(built.status.success(), "building the {other} library: {built.text()}{built.error_text()}")
+    if os() == "macos" {
+        let slice = run("xcrun", ["lipo", "-archs", foreign.copy()])
+        let want = if other == "aarch64" { "arm64" } else { "x86_64" }
+        assert(slice == want, "expected a {want} library, got {slice}")
     }
     match unsafe { CLibrary.open(foreign) } {
-        ok(_) => println("opened it {built}"),
+        ok(_) => panic("opened a library built for {other}"),
         err(e) => {
             // Windows' own words name no processor, so Calx's do. The others' loaders have some, each its own.
             let clear = not windows or "{e}".ends_with("it's built for {if other == "aarch64" { "Arm64" } else { "x64" }}, and this program for {if other == "aarch64" { "x64" } else { "Arm64" }}")
-            println("refused {clear} {built.is_empty()}")    // out: refused true true
+            println("refused {clear} {built.status.success()}")    // out: refused true true
         },
     }
     if windows {

@@ -79,10 +79,9 @@ int32_t wm11_device_drop(Dev11* d) {
     WM_RELEASE(d->look);
     WM_RELEASE(d->matrix);
     WM_RELEASE(d->mixing);
-    if (d->ctx) {
-        /* What the context still holds, and what waits for the GPU to be done with it, goes now. A
-         * lost device has nothing to wait for, and one that stands on Direct3D 12 crashes if it's
-         * asked to flush. */
+    if (d->ctx && SUCCEEDED(wm11_device_status(d))) {
+        /* Release what an active context still holds. On a removed 11-on-12 device
+         * even flushing can crash. Release its interfaces without queuing more work. */
         ID3D11DeviceContext1_ClearState(d->ctx);
         if (SUCCEEDED(wm11_device_status(d))) ID3D11DeviceContext1_Flush(d->ctx);
     }
@@ -181,7 +180,12 @@ int32_t wm11_device_share(Dev11* d) {
     return S_OK;
 }
 
-int32_t wm11_device_status(Dev11* d) { return ID3D11Device_GetDeviceRemovedReason(d->dev); }
+int32_t wm11_device_status(Dev11* d) {
+    HRESULT hr = ID3D11Device_GetDeviceRemovedReason(d->dev);
+    /* On a losable device, Direct3D 12 can know about removal before the 11 context does. */
+    if (SUCCEEDED(hr) && d->under) hr = ID3D12Device_GetDeviceRemovedReason((ID3D12Device*)d->under);
+    return hr;
+}
 
 /* Loses the device, as unplugging the GPU would. Only one made by way of Direct3D 12 can be. */
 int32_t wm11_device_lose(Dev11* d) {
