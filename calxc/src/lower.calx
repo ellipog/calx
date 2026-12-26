@@ -3093,6 +3093,31 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
             let tdesc = find_i32_str(lo.val_tuple_tn, tup) ?? String()
             bind_tuple_paths(mut lo, tup, tdesc, s.names.copy())
         },
+        LetStruct => {
+            let sv = lower_expr(mut lo, s.value)
+            let sname = if not s.type_name.is_empty() { s.type_name.copy() } else { find_i32_str(lo.val_struct, sv) ?? String() }
+            for bi in 0usize..s.names.len() {
+                let spec = s.names[bi].copy()
+                var sep: usize = spec.len()
+                for ci in 0usize..spec.len() {
+                    if spec.byte_at(ci) == b':' { sep = ci; break }
+                }
+                let fname = if sep < spec.len() { spec[0..sep].copy() } else { spec.copy() }
+                let bname = if sep + 1 < spec.len() { spec[sep + 1..spec.len()].copy() } else { fname.copy() }
+                let (fidx, fty, ftn) = find_struct_field(lo, sname.copy(), fname)
+                if fidx >= 0 {
+                    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, i64(fidx), 0, 0.0, [])
+                    let fv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, fty, sv, iv, -1, 0, 0, 0.0, [])
+                    bind_local_from_type_name(mut lo, bname, fv, ftn)
+                }
+            }
+        },
+        Fail => {
+            let ev = if s.value >= 0 { lower_expr(mut lo, s.value) } else { emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, []) }
+            let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+            let pr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, z, ev, -1, 0, 0, 0.0, [])
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Ret, pr, -1, -1, 0, 0, [])
+        },
         Assign => {
             let tgt = lo.pool.exprs[usize.wrap(s.target)].copy()
             match tgt.kind {
@@ -3519,6 +3544,12 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
             let sub = parse_source(full, sub_src)
             let e_off = i32.wrap(pool.exprs.len())
             let s_off = i32.wrap(pool.stmts.len())
+            let p_off = i32.wrap(pool.match_pats.len())
+            for i in 0usize..sub.match_pats.len() {
+                var mp = sub.match_pats[i].copy()
+                for j in 0usize..mp.sub_pats.len() { mp.sub_pats[j] += p_off }
+                pool.match_pats.push(mp)
+            }
             for i in 0usize..sub.exprs.len() {
                 var e = sub.exprs[i].copy()
                 if e.lhs >= 0 { e.lhs += e_off }
@@ -3527,7 +3558,13 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
                 for j in 0usize..e.args.len() { e.args[j] += e_off }
                 for j in 0usize..e.stmts.len() { e.stmts[j] += s_off }
                 for ai in 0usize..e.arms.len() {
+                    if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += e_off }
                     if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += e_off }
+                    for pi in 0usize..e.arms[ai].pats.len() {
+                        for sp in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
+                            e.arms[ai].pats[pi].sub_pats[sp] += p_off
+                        }
+                    }
                     for sj in 0usize..e.arms[ai].body_stmts.len() {
                         e.arms[ai].body_stmts[sj] += s_off
                     }
@@ -3569,6 +3606,9 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
                 pool.fns.push(f)
             }
             for i in 0usize..sub.imports.len() { pool.imports.push(sub.imports[i].copy()) }
+            for i in 0usize..sub.extern_fns.len() { pool.extern_fns.push(sub.extern_fns[i].copy()) }
+            for i in 0usize..sub.interfaces.len() { pool.interfaces.push(sub.interfaces[i].copy()) }
+            for (ak, av) in sub.type_aliases { pool.type_aliases.insert(ak.copy(), av.copy()) }
             for i in 0usize..sub.diags.len() { pool.diags.push(sub.diags[i].copy()) }
         }
     }

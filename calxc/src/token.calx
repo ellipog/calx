@@ -7,6 +7,7 @@ pub enum TokKind {
     IntLit
     FloatLit
     StrLit
+    RawStrLit
     CharLit
     ByteLit
     // Keywords
@@ -18,6 +19,9 @@ pub enum TokKind {
     KwStruct
     KwEnum
     KwImpl
+    KwInterface
+    KwExtern
+    KwFail
     KwModule
     KwImport
     KwIf
@@ -122,7 +126,7 @@ fn is_alnum(b: u8) -> bool {
 
 fn keyword_kind(s: String) -> TokKind {
     let n = s.len()
-    if n < 2 or n > 8 { return TokKind.Ident }
+    if n < 2 or n > 9 { return TokKind.Ident }
     let c0 = s.byte_at(0)
     if c0 == b'a' {
         if s == "and" { return TokKind.KwAnd }
@@ -135,15 +139,18 @@ fn keyword_kind(s: String) -> TokKind {
     } else if c0 == b'e' {
         if s == "else" { return TokKind.KwElse }
         if s == "enum" { return TokKind.KwEnum }
+        if s == "extern" { return TokKind.KwExtern }
     } else if c0 == b'f' {
         if s == "fn" { return TokKind.KwFn }
         if s == "for" { return TokKind.KwFor }
+        if s == "fail" { return TokKind.KwFail }
         if s == "false" { return TokKind.KwFalse }
     } else if c0 == b'i' {
         if s == "if" { return TokKind.KwIf }
         if s == "in" { return TokKind.KwIn }
         if s == "impl" { return TokKind.KwImpl }
         if s == "import" { return TokKind.KwImport }
+        if s == "interface" { return TokKind.KwInterface }
     } else if c0 == b'l' {
         if s == "let" { return TokKind.KwLet }
         if s == "loop" { return TokKind.KwLoop }
@@ -259,20 +266,23 @@ pub fn lex(src: String) -> List<Token> {
         let sline = line
         let scol = col
 
-        // Byte literal b'x'
+        // Byte literal b'x' (supports escapes like b'\n', b'\'', b'\x03')
         if b == b'b' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'\'' {
             i += 2
             col += 2
-            if i < n and src.byte_at(usize.wrap(i)) == b'\\' {
-                i += 2
-                col += 2
-            } else if i < n {
-                i += 1
-                col += 1
-            }
-            if i < n and src.byte_at(usize.wrap(i)) == b'\'' {
-                i += 1
-                col += 1
+            while i < n {
+                let c = src.byte_at(usize.wrap(i))
+                if c == b'\\' and i + 1 < n {
+                    i += 2
+                    col += 2
+                } else if c == b'\'' {
+                    i += 1
+                    col += 1
+                    break
+                } else {
+                    i += 1
+                    col += 1
+                }
             }
             out.push(Token { kind: TokKind.ByteLit, start: start, len: i - start, line: sline, col: scol })
             continue
@@ -300,20 +310,94 @@ pub fn lex(src: String) -> List<Token> {
             continue
         }
 
-        // String literal "..." (supports escaped quotes and nested {...} interpolation braces)
+        // Raw string literal #"..."#, ##"..."##
+        if b == b'#' {
+            var hcnt: i64 = 0
+            while i + hcnt < n and src.byte_at(usize.wrap(i + hcnt)) == b'#' {
+                hcnt += 1
+            }
+            if i + hcnt < n and src.byte_at(usize.wrap(i + hcnt)) == b'"' {
+                i += hcnt + 1
+                col += hcnt + 1
+                while i < n {
+                    let c = src.byte_at(usize.wrap(i))
+                    if c == b'"' {
+                        var mcnt: i64 = 0
+                        while mcnt < hcnt and i + 1 + mcnt < n and src.byte_at(usize.wrap(i + 1 + mcnt)) == b'#' {
+                            mcnt += 1
+                        }
+                        if mcnt == hcnt {
+                            let next_is_brace = i + 1 + hcnt < n and src.byte_at(usize.wrap(i + 1 + hcnt)) == b'{'
+                            if not next_is_brace {
+                                i += 1 + hcnt
+                                col += 1 + hcnt
+                                break
+                            }
+                        }
+                    }
+                    if c == b'\n' {
+                        i += 1; line += 1; col = 1
+                    } else {
+                        i += 1; col += 1
+                    }
+                }
+                out.push(Token { kind: TokKind.RawStrLit, start: start, len: i - start, line: sline, col: scol })
+                continue
+            }
+        }
+
+        // String literal "..." (supports escaped quotes and nested {...} interpolation braces with inner strings/chars/raw strings!)
         if b == b'"' {
             i += 1
             col += 1
             var brace_depth: i64 = 0
+            var in_inner_str = false
+            var in_inner_char = false
             while i < n {
                 let c = src.byte_at(usize.wrap(i))
                 if c == b'\\' and i + 1 < n {
                     i += 2
                     col += 2
-                } else if c == b'"' and brace_depth == 0 {
+                } else if in_inner_char {
+                    if c == b'\'' { in_inner_char = false }
+                    if c == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                } else if in_inner_str {
+                    if c == b'"' { in_inner_str = false }
+                    if c == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                } else if brace_depth > 0 and c == b'\'' {
+                    in_inner_char = true
                     i += 1
                     col += 1
-                    break
+                } else if brace_depth > 0 and c == b'#' {
+                    var rh: i64 = 0
+                    while i + rh < n and src.byte_at(usize.wrap(i + rh)) == b'#' { rh += 1 }
+                    if i + rh < n and src.byte_at(usize.wrap(i + rh)) == b'"' {
+                        i += rh + 1; col += rh + 1
+                        while i < n {
+                            let rc = src.byte_at(usize.wrap(i))
+                            if rc == b'"' {
+                                var rm: i64 = 0
+                                while rm < rh and i + 1 + rm < n and src.byte_at(usize.wrap(i + 1 + rm)) == b'#' { rm += 1 }
+                                if rm == rh {
+                                    i += 1 + rh; col += 1 + rh
+                                    break
+                                }
+                            }
+                            if rc == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                        }
+                    } else {
+                        i += 1; col += 1
+                    }
+                } else if c == b'"' {
+                    if brace_depth == 0 {
+                        i += 1
+                        col += 1
+                        break
+                    } else {
+                        in_inner_str = true
+                        i += 1
+                        col += 1
+                    }
                 } else if c == b'{' {
                     if i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'{' and brace_depth == 0 {
                         i += 2
