@@ -772,6 +772,19 @@ fn vex3(a: mut Asm, reg: i32, idx: i32, rm: i32, mmmmm: i32, w: i32, vvvv: i32, 
 
 fn vzeroupper_op(a: mut Asm) { emit8(mut a, 0xC5); emit8(mut a, 0xF8); emit8(mut a, 0x77) }
 
+// Zero-latency XMM dependency breaker: vxorps xmm(x), xmm(x), xmm(x)
+fn vxorps_zero(a: mut Asm, x: i32) {
+    vex3(mut a, x, 0, x, 1, 0, x, 0, 0)
+    emit8(mut a, 0x57)
+    emit8(mut a, modrm(3, x, x))
+}
+// vcvtsi2sd xmm(dst), xmm(dst), r64(src) (VEX-encoded, zero SSE/AVX transition!)
+fn vcvtsi2sd_xr(a: mut Asm, dst: i32, src: i32) {
+    vex3(mut a, dst, 0, src, 1, 1, dst, 0, 3)
+    emit8(mut a, 0x2A)
+    emit8(mut a, modrm(3, dst, src))
+}
+
 // 3-Operand Non-Destructive AVX Scalar f64 (128-bit VEX, L=0, pp=3/F2, mmmmm=1/0F):
 // 100% IEEE-754 bit-exact with SSE2, ZERO `movsd` register copies!
 // opc: 0x58=vaddsd, 0x5C=vsubsd, 0x59=vmulsd, 0x5E=vdivsd
@@ -1187,17 +1200,36 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     }
     resolve_local_labels(mut a)
 
-    // 10: RT_LIST_NEW(rcx = initial_cap) -> rax = ListHeader* { data: *i64, len: i64, cap: i64 }
+    // 10: RT_LIST_NEW(rcx = initial_cap) -> rax = ListHeader* (zero-push single-bump fast path!)
     rt_offs[usize.wrap(RT_LIST_NEW)] = here(a)
+    let l_ln_cmin = new_label(mut a)
+    let l_ln_slow = new_label(mut a)
+    cmp_ri32(mut a, RCX, 8)
+    jcc_label(mut a, 0x8D, l_ln_cmin)
+    mov_ri64(mut a, RCX, 8)
+    bind_label(mut a, l_ln_cmin)
+    cmp_ri32(mut a, RCX, 4096)
+    jcc_label(mut a, 0x8F, l_ln_slow)
+    mov_rr(mut a, R8, RCX)
+    shl_imm(mut a, R8, 3)
+    add_ri32(mut a, R8, 24)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_sib_scale(mut a, R9, RAX, R8, 0)
+    load_data64(mut a, R10, DATA_ARENA_END)
+    cmp_rr(mut a, R9, R10)
+    jcc_label(mut a, 0x87, l_ln_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R9)
+    lea_disp(mut a, R10, RAX, 24)
+    store64(mut a, RAX, 0, R10)
+    mov_ri64(mut a, R11, 0)
+    store64(mut a, RAX, 8, R11)
+    store64(mut a, RAX, 16, RCX)
+    ret_op(mut a)
+    bind_label(mut a, l_ln_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
     mov_rr(mut a, R12, RCX) // cap
-    let l_cap_ok = new_label(mut a)
-    cmp_ri32(mut a, R12, 8)
-    jcc_label(mut a, 0x8D, l_cap_ok)
-    mov_ri64(mut a, R12, 8)
-    bind_label(mut a, l_cap_ok)
     mov_ri64(mut a, RCX, 24)
     call_rt(mut a, RT_ALLOC)
     mov_rr(mut a, RBX, RAX) // header ptr
@@ -1215,18 +1247,24 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     ret_op(mut a)
     resolve_local_labels(mut a)
 
-    // 11: RT_LIST_PUSH(rcx = list_hdr, rdx = val)
+    // 11: RT_LIST_PUSH(rcx = list_hdr, rdx = val) — ZERO-PUSH 7-instruction fast path!
     rt_offs[usize.wrap(RT_LIST_PUSH)] = here(a)
+    load64(mut a, R8, RCX, 8)   // len
+    cmp_rm64(mut a, R8, RCX, 16) // len >= cap?
+    let l_push_grow = new_label(mut a)
+    jcc_label(mut a, 0x8D, l_push_grow) // jge -> cold grow!
+    load64(mut a, R10, RCX, 0)  // data
+    store64_idx8(mut a, R10, R8, RDX)
+    add_ri32(mut a, R8, 1)
+    store64(mut a, RCX, 8, R8)
+    ret_op(mut a)
+    bind_label(mut a, l_push_grow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
     mov_rr(mut a, RBX, RCX) // hdr
     mov_rr(mut a, R12, RDX) // val
-    load64(mut a, R8, RBX, 8)  // len
     load64(mut a, R9, RBX, 16) // cap
-    let l_room = new_label(mut a)
-    cmp_rr(mut a, R8, R9)
-    jcc_label(mut a, 0x8C, l_room) // jl: len < cap
     // Grow: new_cap = cap * 2
     shl_imm(mut a, R9, 1)
     mov_rr(mut a, R13, R9)     // R13 = new_cap
@@ -1249,10 +1287,7 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     bind_label(mut a, l_cp_end)
     store64(mut a, RBX, 0, RAX)
     store64(mut a, RBX, 16, R13)
-    bind_label(mut a, l_room)
-    load64(mut a, R10, RBX, 0) // data
-    load64(mut a, R8, RBX, 8)  // len
-    store64_idx8(mut a, R10, R8, R12)
+    store64_idx8(mut a, RAX, R8, R12)
     add_ri32(mut a, R8, 1)
     store64(mut a, RBX, 8, R8)
     pop_r(mut a, R13)
@@ -1431,8 +1466,19 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     ret_op(mut a)
     resolve_local_labels(mut a)
 
-    // 20: RT_PAIR(rcx = tag, rdx = val) -> rax = ptr [tag:i64, val:i64]
+    // 20: RT_PAIR(rcx = tag, rdx = val) -> rax = ptr [tag:i64, val:i64] (zero-push bump fast path!)
     rt_offs[usize.wrap(RT_PAIR)] = here(a)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_disp(mut a, R8, RAX, 16)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    let l_pair_slow = new_label(mut a)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x87, l_pair_slow) // ja -> slow refill
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store64(mut a, RAX, 0, RCX)
+    store64(mut a, RAX, 8, RDX)
+    ret_op(mut a)
+    bind_label(mut a, l_pair_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
@@ -1446,9 +1492,25 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
     ret_op(mut a)
+    resolve_local_labels(mut a)
 
-    // 21: RT_STR_FROM_LIT(rcx = rdata_lit [len:i64][bytes...][0]) -> rax = StrBuf* { data, len, cap=0 }
+    // 21: RT_STR_FROM_LIT(rcx = rdata_lit [len:i64][bytes...][0]) -> rax = StrBuf* (zero-push bump fast path!)
     rt_offs[usize.wrap(RT_STR_FROM_LIT)] = here(a)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_disp(mut a, R8, RAX, 24)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    let l_sfl_slow = new_label(mut a)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x87, l_sfl_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    lea_disp(mut a, RDX, RCX, 8)
+    load64(mut a, R10, RCX, 0)
+    store64(mut a, RAX, 0, RDX)
+    store64(mut a, RAX, 8, R10)
+    mov_ri64(mut a, R11, 0)
+    store64(mut a, RAX, 16, R11)
+    ret_op(mut a)
+    bind_label(mut a, l_sfl_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
@@ -1465,6 +1527,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
     ret_op(mut a)
+    resolve_local_labels(mut a)
 
     // 22: RT_STR_ENSURE(rcx = StrBuf*, rdx = extra_bytes)
     // Guarantees cap > 0 and len + extra_bytes + 1 <= cap (heap-backed mutable buffer)
@@ -2177,8 +2240,45 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     ret_op(mut a)
     resolve_local_labels(mut a)
 
-    // 35: RT_LIST_COPY(rcx = list_hdr) -> rax = new shallow-cloned ListHeader*
+    // 35: RT_LIST_COPY(rcx = list_hdr) -> rax = new shallow-cloned ListHeader* (zero-push single-bump fast path!)
     rt_offs[usize.wrap(RT_LIST_COPY)] = here(a)
+    load64(mut a, RDX, RCX, 8)  // len
+    mov_rr(mut a, R8, RDX)      // cap = max(8, len)
+    let l_lc_cok = new_label(mut a)
+    let l_lc_slow = new_label(mut a)
+    cmp_ri32(mut a, R8, 8)
+    jcc_label(mut a, 0x8D, l_lc_cok)
+    mov_ri64(mut a, R8, 8)
+    bind_label(mut a, l_lc_cok)
+    cmp_ri32(mut a, R8, 4096)
+    jcc_label(mut a, 0x8F, l_lc_slow)
+    mov_rr(mut a, R9, R8)
+    shl_imm(mut a, R9, 3)
+    add_ri32(mut a, R9, 24)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_sib_scale(mut a, R10, RAX, R9, 0)
+    load_data64(mut a, R11, DATA_ARENA_END)
+    cmp_rr(mut a, R10, R11)
+    jcc_label(mut a, 0x87, l_lc_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R10)
+    lea_disp(mut a, R10, RAX, 24) // new_data
+    store64(mut a, RAX, 0, R10)
+    store64(mut a, RAX, 8, RDX)
+    store64(mut a, RAX, 16, R8)
+    load64(mut a, R8, RCX, 0)     // src_data
+    mov_ri64(mut a, R9, 0)
+    let l_lc_cp = new_label(mut a)
+    let l_lc_done = new_label(mut a)
+    bind_label(mut a, l_lc_cp)
+    cmp_rr(mut a, R9, RDX)
+    jcc_label(mut a, 0x8D, l_lc_done)
+    load64_idx8(mut a, R11, R8, R9)
+    store64_idx8(mut a, R10, R9, R11)
+    add_ri32(mut a, R9, 1)
+    jmp_label(mut a, l_lc_cp)
+    bind_label(mut a, l_lc_done)
+    ret_op(mut a)
+    bind_label(mut a, l_lc_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
@@ -2198,13 +2298,30 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
     ret_op(mut a)
+    resolve_local_labels(mut a)
 
     // --- Native Open-Addressing Hash Table (Map<K, V> & Set<K>) ---
     // Header (32B): [0]=buckets*, [8]=len, [16]=cap, [24]=key_is_str
     // Entry (24B):  [0]=state(0=empty,1=used,2=tomb), [8]=key, [16]=val
 
-    // 36: RT_MAP_NEW(rcx = key_is_str) -> rax = MapHeader*
+    // 36: RT_MAP_NEW(rcx = key_is_str) -> rax = MapHeader* (zero-push single-bump fast path!)
     rt_offs[usize.wrap(RT_MAP_NEW)] = here(a)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_disp(mut a, R8, RAX, 416) // 32B header + 384B (16 * 24B zeroed buckets)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    let l_mn_slow = new_label(mut a)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x87, l_mn_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    lea_disp(mut a, R10, RAX, 32)
+    store64(mut a, RAX, 0, R10)
+    mov_ri64(mut a, R11, 0)
+    store64(mut a, RAX, 8, R11)
+    mov_ri64(mut a, R11, 16)
+    store64(mut a, RAX, 16, R11)
+    store64(mut a, RAX, 24, RCX)
+    ret_op(mut a)
+    bind_label(mut a, l_mn_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
@@ -2225,9 +2342,58 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
     ret_op(mut a)
+    resolve_local_labels(mut a)
 
-    // 37: RT_MAP_INSERT(rcx = map, rdx = key, r8 = val)
+    // 37: RT_MAP_INSERT(rcx = map, rdx = key, r8 = val) — zero-push leaf fast path for int keys!
     rt_offs[usize.wrap(RT_MAP_INSERT)] = here(a)
+    let l_mi_slow = new_label(mut a)
+    load64(mut a, R9, RCX, 24)
+    test_rr(mut a, R9, R9)
+    jcc_label(mut a, 0x85, l_mi_slow)
+    load64(mut a, R9, RCX, 8)
+    add_ri32(mut a, R9, 1)
+    shl_imm(mut a, R9, 2)
+    load64(mut a, R10, RCX, 16)
+    lea_sib_scale(mut a, R11, R10, R10, 1)
+    cmp_rr(mut a, R9, R11)
+    jcc_label(mut a, 0x8D, l_mi_slow) // needs grow -> slow path
+    // Fast leaf int-key hash & probe (RCX=map, RDX=key, R8=val, R10=cap)
+    mov_rr(mut a, RAX, RDX)
+    mov_rr(mut a, R9, RAX); shr_imm(mut a, R9, 33); xor_rr(mut a, RAX, R9)
+    imul_rri32(mut a, RAX, RAX, 0x45d9f3b)
+    mov_rr(mut a, R9, RAX); shr_imm(mut a, R9, 16); xor_rr(mut a, RAX, R9)
+    sub_ri32(mut a, R10, 1) // mask
+    and_rr(mut a, RAX, R10) // idx
+    let l_mip = new_label(mut a)
+    let l_mip_st = new_label(mut a)
+    let l_mip_up = new_label(mut a)
+    bind_label(mut a, l_mip)
+    lea_sib_scale(mut a, R11, RAX, RAX, 1)
+    shl_imm(mut a, R11, 3)
+    load64(mut a, R9, RCX, 0)
+    add_rr(mut a, R9, R11)
+    load64(mut a, R11, R9, 0)
+    cmp_ri32(mut a, R11, 1)
+    jcc_label(mut a, 0x85, l_mip_st)
+    load64(mut a, R11, R9, 8)
+    cmp_rr(mut a, R11, RDX)
+    jcc_label(mut a, 0x84, l_mip_up)
+    add_ri32(mut a, RAX, 1)
+    and_rr(mut a, RAX, R10)
+    jmp_label(mut a, l_mip)
+    bind_label(mut a, l_mip_st)
+    mov_ri64(mut a, R11, 1)
+    store64(mut a, R9, 0, R11)
+    store64(mut a, R9, 8, RDX)
+    store64(mut a, R9, 16, R8)
+    load64(mut a, R11, RCX, 8)
+    add_ri32(mut a, R11, 1)
+    store64(mut a, RCX, 8, R11)
+    ret_op(mut a)
+    bind_label(mut a, l_mip_up)
+    store64(mut a, R9, 16, R8)
+    ret_op(mut a)
+    bind_label(mut a, l_mi_slow)
     push_r(mut a, RBP)
     mov_rr(mut a, RBP, RSP)
     sub_ri32(mut a, RSP, 80)
@@ -2306,8 +2472,18 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     load64(mut a, R10, R12, 0)
     load64(mut a, R11, R12, 8)
     mov_ri64(mut a, R8, 0)
+    let l_hs_q = new_label(mut a)
     let l_hs_l = new_label(mut a)
     let l_hs_e = new_label(mut a)
+    bind_label(mut a, l_hs_q)
+    lea_disp(mut a, RDX, R8, 8)
+    cmp_rr(mut a, RDX, R11)
+    jcc_label(mut a, 0x8F, l_hs_l)
+    emit8(mut a, rex(1, RDX, R8, R10)); emit8(mut a, 0x8B); emit8(mut a, modrm(0, RDX, 4)); emit8(mut a, i64(((R8 & 7) << 3) | (R10 & 7)))
+    xor_rr(mut a, RAX, RDX)
+    imul_rri32(mut a, RAX, RAX, 0x45d9f3b)
+    add_ri32(mut a, R8, 8)
+    jmp_label(mut a, l_hs_q)
     bind_label(mut a, l_hs_l)
     cmp_rr(mut a, R8, R11)
     jcc_label(mut a, 0x8D, l_hs_e)
@@ -2317,6 +2493,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     add_ri32(mut a, R8, 1)
     jmp_label(mut a, l_hs_l)
     bind_label(mut a, l_hs_e)
+    mov_rr(mut a, R8, RAX)
+    shr_imm(mut a, R8, 32)
+    xor_rr(mut a, RAX, R8)
     bind_label(mut a, l_h_done)
     load64(mut a, R15, RBX, 16) // cap
     sub_ri32(mut a, R15, 1)     // mask = cap - 1
@@ -2391,6 +2570,67 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     for mode in 0i64..3 {
         let rt_id = if mode == 0 { RT_MAP_GET } else if mode == 1 { RT_MAP_CONTAINS } else { RT_MAP_REMOVE }
         rt_offs[usize.wrap(rt_id)] = here(a)
+        // Zero-push leaf fast path for integer keys (buckets* hoisted out of probe loop!)
+        let l_g_slow = new_label(mut a)
+        load64(mut a, R9, RCX, 24)
+        test_rr(mut a, R9, R9)
+        jcc_label(mut a, 0x85, l_g_slow)
+        mov_rr(mut a, RAX, RDX)
+        mov_rr(mut a, R8, RAX); shr_imm(mut a, R8, 33); xor_rr(mut a, RAX, R8)
+        imul_rri32(mut a, RAX, RAX, 0x45d9f3b)
+        mov_rr(mut a, R8, RAX); shr_imm(mut a, R8, 16); xor_rr(mut a, RAX, R8)
+        load64(mut a, R9, RCX, 16)
+        sub_ri32(mut a, R9, 1)  // mask
+        and_rr(mut a, RAX, R9)  // idx
+        load64(mut a, R8, RCX, 0) // buckets*
+        let l_igp = new_label(mut a)
+        let l_imiss = new_label(mut a)
+        let l_inext = new_label(mut a)
+        let l_ihit = new_label(mut a)
+        bind_label(mut a, l_igp)
+        lea_sib_scale(mut a, R11, RAX, RAX, 1)
+        shl_imm(mut a, R11, 3)
+        lea_sib_scale(mut a, R10, R8, R11, 0)
+        load64(mut a, R11, R10, 0)
+        cmp_ri32(mut a, R11, 0)
+        jcc_label(mut a, 0x84, l_imiss)
+        cmp_ri32(mut a, R11, 2)
+        jcc_label(mut a, 0x84, l_inext)
+        load64(mut a, R11, R10, 8)
+        cmp_rr(mut a, R11, RDX)
+        jcc_label(mut a, 0x84, l_ihit)
+        bind_label(mut a, l_inext)
+        add_ri32(mut a, RAX, 1)
+        and_rr(mut a, RAX, R9)
+        jmp_label(mut a, l_igp)
+        bind_label(mut a, l_ihit)
+        if mode == 0 {
+            mov_ri64(mut a, RCX, 1)
+            load64(mut a, RDX, R10, 16)
+            jmp_rt(mut a, RT_PAIR)
+        } else if mode == 1 {
+            mov_ri64(mut a, RAX, 1)
+            ret_op(mut a)
+        } else {
+            mov_ri64(mut a, R11, 2)
+            store64(mut a, R10, 0, R11)
+            load64(mut a, R11, RCX, 8)
+            sub_ri32(mut a, R11, 1)
+            store64(mut a, RCX, 8, R11)
+            ret_op(mut a)
+        }
+        bind_label(mut a, l_imiss)
+        if mode == 0 {
+            mov_ri64(mut a, RCX, 0)
+            mov_ri64(mut a, RDX, 0)
+            jmp_rt(mut a, RT_PAIR)
+        } else if mode == 1 {
+            mov_ri64(mut a, RAX, 0)
+            ret_op(mut a)
+        } else {
+            ret_op(mut a)
+        }
+        bind_label(mut a, l_g_slow)
         push_r(mut a, RBP)
         mov_rr(mut a, RBP, RSP)
         sub_ri32(mut a, RSP, 64)
@@ -2416,8 +2656,18 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         load64(mut a, R10, R12, 0)
         load64(mut a, R11, R12, 8)
         mov_ri64(mut a, R8, 0)
+        let l_gsq = new_label(mut a)
         let l_gsl = new_label(mut a)
         let l_gse = new_label(mut a)
+        bind_label(mut a, l_gsq)
+        lea_disp(mut a, RDX, R8, 8)
+        cmp_rr(mut a, RDX, R11)
+        jcc_label(mut a, 0x8F, l_gsl)
+        emit8(mut a, rex(1, RDX, R8, R10)); emit8(mut a, 0x8B); emit8(mut a, modrm(0, RDX, 4)); emit8(mut a, i64(((R8 & 7) << 3) | (R10 & 7)))
+        xor_rr(mut a, RAX, RDX)
+        imul_rri32(mut a, RAX, RAX, 0x45d9f3b)
+        add_ri32(mut a, R8, 8)
+        jmp_label(mut a, l_gsq)
         bind_label(mut a, l_gsl)
         cmp_rr(mut a, R8, R11)
         jcc_label(mut a, 0x8D, l_gse)
@@ -2427,6 +2677,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         add_ri32(mut a, R8, 1)
         jmp_label(mut a, l_gsl)
         bind_label(mut a, l_gse)
+        mov_rr(mut a, R8, RAX)
+        shr_imm(mut a, R8, 32)
+        xor_rr(mut a, RAX, R8)
         bind_label(mut a, l_gd)
         load64(mut a, R15, RBX, 16)
         sub_ri32(mut a, R15, 1)
@@ -3747,17 +4000,18 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
-        // F) Fused FAdd/FMul + F64 PtrLoadIdx8: `t = PtrLoadIdx8:f64(p, i); r = FMul/FAdd(t, x)` -> `vmulsd/vaddsd dst, x, [p + i*8]`!
+        // F) Fused FAdd/FMul/FSub/FDiv + F64 PtrLoadIdx8 -> `vmulsd/vaddsd/vsubsd/vdivsd dst, x, [p + i*8]`!
         for ii in 0usize..bl.len() {
             let fid = bl[ii]
             let fu = usize.wrap(fid)
-            if f.insts[fu].dead or skip_inst.contains(fid) or not match f.insts[fu].op { FAdd | FMul => true, _ => false } { continue }
+            if f.insts[fu].dead or skip_inst.contains(fid) or not match f.insts[fu].op { FAdd | FMul | FSub | FDiv => true, _ => false } { continue }
+            let is_comm_f = match f.insts[fu].op { FAdd | FMul => true, _ => false }
             let fa_v = resolve_id(f, f.insts[fu].a)
             let fb_v = resolve_id(f, f.insts[fu].b)
             var lid: i32 = -1
             if fb_v >= 0 and use_count[usize.wrap(fb_v)] == 1 and def_blk[usize.wrap(fb_v)] == i32.wrap(bi) and match f.insts[usize.wrap(fb_v)].op { PtrLoadIdx8 => match f.insts[usize.wrap(fb_v)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(fb_v) {
                 lid = fb_v
-            } else if fa_v >= 0 and use_count[usize.wrap(fa_v)] == 1 and def_blk[usize.wrap(fa_v)] == i32.wrap(bi) and match f.insts[usize.wrap(fa_v)].op { PtrLoadIdx8 => match f.insts[usize.wrap(fa_v)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(fa_v) {
+            } else if is_comm_f and fa_v >= 0 and use_count[usize.wrap(fa_v)] == 1 and def_blk[usize.wrap(fa_v)] == i32.wrap(bi) and match f.insts[usize.wrap(fa_v)].op { PtrLoadIdx8 => match f.insts[usize.wrap(fa_v)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(fa_v) {
                 lid = fa_v
             }
             if lid >= 0 {
@@ -3854,15 +4108,15 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
 
-    // 7b. Intra-Block Zero-Spill Volatile Temp Allocator (GPR: R11, R8, R9; XMM: free XMM2..5)!
+    // 7b. Intra-Block Zero-Spill Volatile Temp Allocator (GPR: R11, R8, R9, RDX; XMM: free XMM2..15)!
     // Eliminates ALL stack spills for short-lived SSA temporaries inside basic blocks!
     var temp_gpr = Map<i32, i32>()
     var temp_xmm = Map<i32, i32>()
-    let tmp_gpr_pool: List<i32> = [R11, R8, R9]
+    let tmp_gpr_pool: List<i32> = [R11, R8, R9, RDX]
 
     for bi in 0usize..n_blks {
         let bl = f.blocks[bi].insts.copy()
-        var g_owner: List<i32> = [-1, -1, -1]
+        var g_owner: List<i32> = [-1, -1, -1, -1]
         var x_owner: List<i32> = [-1; free_xmms.len()]
 
         for ii in 0usize..bl.len() {
@@ -3873,29 +4127,39 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
 
             // Calls clobber pre-call volatile GPRs -> clear GPR temp owners, then allow Call's OWN result to get a temp_gpr!
             if is_call_clobber(ins.op) {
-                for k in 0usize..3 { g_owner[k] = -1 }
+                for k in 0usize..4 { g_owner[k] = -1 }
                 if not match ins.op { Call => not tco_calls.contains(id), _ => false } {
                     continue
                 }
+            }
+            if match ins.op { SDiv | SRem => true, _ => false } {
+                g_owner[3] = -1
             }
 
             // Can this instruction's result live in a volatile intra-block register?
             if needs_def_storage(ins.op) and not no_spill_load.contains(id) and not ssa_gpr.contains(id) and not match ins.op { Alloca | Param => true, _ => false } {
                 if use_count[u] > 0 and use_blk[u] == i32.wrap(bi) and last_use_pos[u] > i32.wrap(ii) {
                     let end_p = last_use_pos[u]
-                    // Check if any call happens strictly before last_use_pos, or if last_use is a 3+ arg call / ListSet
+                    // Check if any call happens strictly before last_use_pos, or if last_use is a call / div
                     var crosses_call = false
                     var used_in_3arg_call = false
+                    var forbid_rdx = false
                     var k = ii + 1
                     while i32.wrap(k) <= end_p and k < bl.len() {
                         let ku = usize.wrap(bl[k])
                         if not f.insts[ku].dead and not skip_inst.contains(bl[k]) {
                             let kop = f.insts[ku].op
+                            if match kop { SDiv | SRem => true, _ => false } {
+                                forbid_rdx = true
+                            }
                             if i32.wrap(k) < end_p and is_call_clobber(kop) {
                                 crosses_call = true
                                 break
                             }
                             if i32.wrap(k) == end_p {
+                                if is_call_clobber(kop) {
+                                    forbid_rdx = true
+                                }
                                 if match kop { Call => f.insts[ku].args.len() >= 3, _ => false } {
                                     used_in_3arg_call = true
                                 }
@@ -3941,7 +4205,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                         } else if not is_f64_res {
                             let rb = resolve_id(f, ins.b)
                             let forbidden_g = if rb >= 0 and rb != resolve_id(f, ins.a) { temp_gpr.get(rb) ?? -1 } else { -1 }
-                            let max_slot: usize = if used_in_3arg_call { 1 } else { 3 } // slot 0 = R11 (never an arg reg!)
+                            let max_slot: usize = if used_in_3arg_call { 1 } else if forbid_rdx { 3 } else { 4 }
                             var chosen_g: i32 = -1
                             let ra = resolve_id(f, ins.a)
                             if ra >= 0 and last_use_pos[usize.wrap(ra)] == i32.wrap(ii) {
@@ -3971,7 +4235,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             }
 
             // Free any temp registers whose owner's last use was at or before `ii`!
-            for gi in 0usize..3 {
+            for gi in 0usize..4 {
                 let ow = g_owner[gi]
                 if ow >= 0 and ow != id and last_use_pos[usize.wrap(ow)] <= i32.wrap(ii) {
                     g_owner[gi] = -1
@@ -4165,13 +4429,14 @@ fn emit_int_alu_inplace(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, dst: i32, rh
     }
 }
 
-fn find_loop_headers(f: IrFn, emit_order: List<usize>) -> List<bool> {
+fn find_loop_headers(f: IrFn, emit_order: List<usize>, align_entry: bool) -> List<bool> {
     let n_blks_f = f.blocks.len()
     var pos_in_order: List<usize> = [n_blks_f; n_blks_f]
     for oi in 0usize..emit_order.len() {
         pos_in_order[emit_order[oi]] = oi
     }
     var is_loop_hdr: List<bool> = [false; n_blks_f]
+    if align_entry and n_blks_f > 0 { is_loop_hdr[0] = true }
     for oi in 0usize..emit_order.len() {
         let b = emit_order[oi]
         let bl = f.blocks[b].insts.copy()
@@ -4394,7 +4659,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
         }
     }
 
-    let is_loop_hdr = find_loop_headers(f, emit_order.copy())
+    let is_loop_hdr = find_loop_headers(f, emit_order.copy(), fa.tco_calls.len() > 0)
 
     // Emit each basic block in DFS trace order (16-byte aligning hot loop headers!)
     for oi in 0usize..emit_order.len() {
@@ -4477,7 +4742,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         // 4) Direct store into XMM-promoted leaf f64 local variable!
                         load_f64_xmm_p(mut a, f, fa, mut fp, dst_x, ins.b)
                     } else {
-                        let val_r = get_gpr(mut a, f, fa, ins.b, RDX)
+                        let val_r = get_gpr(mut a, f, fa, ins.b, RCX)
                         if let aoff = fa.alloca_offs.get(ins.a) {
                             store64(mut a, RBP, aoff + ins.imm, val_r)
                         } else {
@@ -4650,9 +4915,11 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 I2F => {
                     let sr = get_gpr(mut a, f, fa, ins.a, RAX)
                     if let dx = fa.temp_xmm.get(ins.id) {
-                        cvtsi2sd_xr(mut a, dx, sr)
+                        vxorps_zero(mut a, dx)
+                        vcvtsi2sd_xr(mut a, dx, sr)
                     } else {
-                        cvtsi2sd_xr(mut a, 0, sr)
+                        vxorps_zero(mut a, 0)
+                        vcvtsi2sd_xr(mut a, 0, sr)
                         store_f64_val(mut a, fa, ins.id, 0)
                     }
                 },

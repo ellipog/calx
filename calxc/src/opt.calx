@@ -2230,6 +2230,132 @@ fn opt_dce(f: mut IrFn) {
     }
 }
 
+// Pass 6a: Register-Pressure-Reducing Local Instruction Scheduler (`opt_schedule_pressure`).
+// Walks backward through large basic blocks and sinks pure / read-only instructions right before
+// their first consumer (stopping at any memory/call/control barrier), collapsing live ranges
+// in compute-dense kernels (3D Perlin noise, terrain math, crypto) to eliminate stack spills!
+fn is_sched_pure(op: IrOp) -> bool {
+    return match op {
+        Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F2I | F64ToBits | F64FromBits | PtrLoadIdx8 | ListGetUnchecked => true,
+        _ => false,
+    }
+}
+
+fn is_sched_barrier(op: IrOp) -> bool {
+    return match op {
+        Store | Call | ListSet | ListSetUnchecked | ListPush | ListPop | ListNew | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 => true,
+        _ => false,
+    }
+}
+
+fn opt_schedule_pressure(f: mut IrFn) {
+    let n_insts = f.insts.len()
+    let n_blks = f.blocks.len()
+    var use_blk: List<i32> = [-1; n_insts]
+    for bi in 0usize..n_blks {
+        let bl = f.blocks[bi].insts.copy()
+        for ii in 0usize..bl.len() {
+            let u = usize.wrap(bl[ii])
+            if f.insts[u].dead { continue }
+            let ins = f.insts[u].copy()
+            if ins.a >= 0 {
+                let ra = resolve(f, ins.a)
+                if ra >= 0 and usize.wrap(ra) < n_insts {
+                    let ru = usize.wrap(ra)
+                    if use_blk[ru] == -1 { use_blk[ru] = i32.wrap(bi) }
+                    else if use_blk[ru] != i32.wrap(bi) { use_blk[ru] = -2 }
+                }
+            }
+            if ins.b >= 0 {
+                let rb = resolve(f, ins.b)
+                if rb >= 0 and usize.wrap(rb) < n_insts {
+                    let ru = usize.wrap(rb)
+                    if use_blk[ru] == -1 { use_blk[ru] = i32.wrap(bi) }
+                    else if use_blk[ru] != i32.wrap(bi) { use_blk[ru] = -2 }
+                }
+            }
+            if ins.c >= 0 {
+                let rc = resolve(f, ins.c)
+                if rc >= 0 and usize.wrap(rc) < n_insts {
+                    let ru = usize.wrap(rc)
+                    if use_blk[ru] == -1 { use_blk[ru] = i32.wrap(bi) }
+                    else if use_blk[ru] != i32.wrap(bi) { use_blk[ru] = -2 }
+                }
+            }
+            for ai in 0usize..ins.args.len() {
+                let rav = resolve(f, ins.args[ai])
+                if rav >= 0 and usize.wrap(rav) < n_insts {
+                    let ru = usize.wrap(rav)
+                    if use_blk[ru] == -1 { use_blk[ru] = i32.wrap(bi) }
+                    else if use_blk[ru] != i32.wrap(bi) { use_blk[ru] = -2 }
+                }
+            }
+        }
+    }
+
+    for bi in 0usize..n_blks {
+        var cur = f.blocks[bi].insts.copy()
+        let blen = cur.len()
+        if blen < 12 or blen > 500 { continue }
+        var pos = blen - 1
+        while pos > 0 {
+            pos -= 1
+            let id = cur[pos]
+            let u = usize.wrap(id)
+            if f.insts[u].dead or not is_sched_pure(f.insts[u].op) { continue }
+            if use_blk[u] != i32.wrap(bi) { continue }
+            // Preserve `add dst, [p + i*8]` fusion chains (never sink an Add whose operand is PtrLoadIdx8!)
+            if match f.insts[u].op { Add => true, _ => false } {
+                let ra = resolve(f, f.insts[u].a)
+                let rb = resolve(f, f.insts[u].b)
+                if (ra >= 0 and match f.insts[usize.wrap(ra)].op { PtrLoadIdx8 => true, _ => false }) or
+                   (rb >= 0 and match f.insts[usize.wrap(rb)].op { PtrLoadIdx8 => true, _ => false }) {
+                    continue
+                }
+            }
+            // Find first consumer or barrier after `pos`
+            var limit = pos
+            var found_consumer = false
+            var k = pos + 1
+            while k < blen {
+                let kid = cur[k]
+                let ku = usize.wrap(kid)
+                if not f.insts[ku].dead {
+                    let kins = f.insts[ku].copy()
+                    var uses_id = false
+                    if kins.a >= 0 and (kins.a == id or resolve(f, kins.a) == id) { uses_id = true }
+                    if not uses_id and kins.b >= 0 and (kins.b == id or resolve(f, kins.b) == id) { uses_id = true }
+                    if not uses_id and kins.c >= 0 and (kins.c == id or resolve(f, kins.c) == id) { uses_id = true }
+                    if not uses_id {
+                        for ai in 0usize..kins.args.len() {
+                            if kins.args[ai] == id or resolve(f, kins.args[ai]) == id { uses_id = true; break }
+                        }
+                    }
+                    if uses_id {
+                        limit = k - 1
+                        found_consumer = true
+                        break
+                    }
+                    if is_sched_barrier(kins.op) {
+                        limit = k - 1
+                        break
+                    }
+                }
+                k += 1
+            }
+            if found_consumer and limit > pos {
+                var j = pos
+                while j < limit {
+                    cur[j] = cur[j + 1]
+                    j += 1
+                }
+                cur[limit] = id
+            }
+        }
+        f.blocks[bi].insts = cur
+    }
+}
+
 // Pass 6b: Empty-Block Jump Threading (`opt_thread_jumps`).
 // If block B contains ONLY an unconditional `Br(T)` (zero live non-Nop/Copy/Const insts before it),
 // redirect every `Br(B)` and `CondBr(..., B)` straight to `T`, eliminating trampoline jumps!
@@ -2333,6 +2459,7 @@ pub fn optimize_module(m: mut IrModule) {
         opt_dse(mut f)
         opt_const_fold(mut f)
         opt_dce(mut f)
+        opt_schedule_pressure(mut f)
         opt_thread_jumps(mut f)
         m.fns[i] = f
     }
