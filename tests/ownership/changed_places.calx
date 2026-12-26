@@ -1,0 +1,70 @@
+// A place that a later part of the same expression changes is reached once every part is worked out:
+// an element is somewhere else after its list grows, and a text's bytes after the text does.
+
+struct Node {
+    value: i32
+    next: usize
+    name: String
+}
+
+struct Graph {
+    nodes: List<Node>
+}
+
+impl Graph {
+    fn add(mut self, value: i32) -> usize {
+        self.nodes.push(Node { value: value, next: 0, name: "node {value} with a name of its own" })
+        return self.nodes.len() - 1
+    }
+
+    fn renamed(mut self, at: usize) -> String {
+        _ = self.add(100)
+        return "{self.nodes[at].name}, renamed"
+    }
+}
+
+fn numbers(xs: mut List<i32>) -> i32 {
+    for i in 0..200 {
+        xs.push(i)
+    }
+    return 2
+}
+
+fn next(at: mut usize) -> usize {
+    let i = at
+    at += 1
+    return i
+}
+
+fn main() {
+    // An assignment through an element.
+    var g = Graph { nodes: [] }
+    var at = g.add(0)
+    for i in 1..200 {
+        g.nodes[at].next = g.add(i)
+        at += 1
+    }
+    var total = 0
+    at = 0
+    for _ in 1..200 {
+        at = g.nodes[at].next
+        total += g.nodes[at].value
+    }
+    println("{total}")    // out: 19900
+    g.nodes[1].name = g.renamed(1)
+    println("{g.nodes[1].name}")    // out: node 1 with a name of its own, renamed
+    g.nodes[2].value += i32.wrap(g.add(7))
+    println("{g.nodes[2].value}")    // out: 203
+    var xs: List<i32> = [1, 2, 3]
+    xs[0] = numbers(mut xs)
+    xs[1] += numbers(mut xs)
+    println("{xs[0]} {xs[1]} {xs.len()}")    // out: 2 4 403
+
+    // The index runs once, before the value. The old number is read before the list changes.
+    var index: usize = 1
+    xs[next(mut index)] += {
+        xs[1] = 100
+        numbers(mut xs)
+    }
+    println("{index} {xs[1]}")    // out: 2 6
+}
