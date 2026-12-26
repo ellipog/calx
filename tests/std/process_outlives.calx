@@ -77,7 +77,10 @@ fn main() {
     println("{server.id() == server_id} {server.running()}")    // out: true true
     let started = server.started()
     let now = unsafe { Timestamp.now() }
-    println("{started.unix_ms >= before.unix_ms - 1000 and started.unix_ms <= now.unix_ms}")    // out: true
+    // Linux adds a boot time truncated to seconds to a start time truncated to
+    // clock ticks. On x86-64 and Arm64 one such tick is ten milliseconds.
+    let earliest = before.unix_ms - if os() == "linux" { 1010 } else { 1000 }
+    println("{started.unix_ms >= earliest and started.unix_ms <= now.unix_ms}")    // out: true
     println("{(attach(server_id) ?? panic("gone")).started() == started}")    // out: true
 
     // It says "up" to the file once it runs; then it holds 8 MB.

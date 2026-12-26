@@ -1540,6 +1540,16 @@ fn place_of(address: u64, name: String) -> String {
     return String()
 }
 
+// An optimized build can merge two identical functions and lose the property's
+// own name. Prefer the failing assertion to a location in the generated wrapper.
+fn failure_place(address: u64, name: String, t: Trial) -> String {
+    let home = place_of(address, name)
+    if address != 0 and home.is_empty() and not t.location.contains(".property.calx:") {
+        return t.location.copy()
+    }
+    return home
+}
+
 // What a failure says and where. In what `@property` wrote that's no place in the program, so then it's
 // where the property is.
 fn place(t: Trial, home: String) -> String {
@@ -1931,7 +1941,7 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
             println("note: {name}'s inputs have changed since, and this one is made in another way now: --replay {token_of(part, tell(Source.from_choices(choices))).text()}")
         }
         if r.failed {
-            let home = place_of(address, of)
+            let home = failure_place(address, of, r)
             println("{name} fails with the input it was given:")
             println("    {show_of(tell, r.choices)}")
             println("  {place(r, home)}")
@@ -1960,7 +1970,7 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
             }
             let moved = not is_kept(r.choices, r.shape, r.end_shape, k.token) and not (r.failed and starts(r.choices, k.token))
             if r.failed {
-                let home = place_of(address, of)
+                let home = failure_place(address, of, r)
                 println("{name} fails again with an input saved in {file}:")
                 println("    {show_of(tell, r.choices)}")
                 println("  {place(r, home)}")
@@ -1995,7 +2005,7 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
                 place_of(address, of))
         },
         Sometimes(first) => {
-            let home = place_of(address, of)
+            let home = failure_place(address, of, first)
             println("{name} failed once with this input, and then didn't, so it depends on something else too:")
             println("    {short(show_of(tell, first.choices), 2000)}")
             println("  {place(first, home)}, seed {seed}")
@@ -2005,7 +2015,7 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
             no_input(name, "can't go on after {held} input{if held == 1 { "" } else { "s" }}", t, place_of(address, of), some(seed))
         },
         Fails(first, s, held) => {
-            let home = place_of(address, of)
+            let home = failure_place(address, of, s.best)
             let shown = show_of(tell, first.choices)
             let small = tell(Source.from_choices(s.best.choices.copy()))
             let token = token_of(part, small)

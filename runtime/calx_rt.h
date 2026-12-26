@@ -2847,6 +2847,23 @@ CX_FLOOR(i16)
 CX_FLOOR(i32)
 CX_FLOOR(i64)
 
+/* A vectorized Arm64 conversion can round a 64-bit integer to double, then to float.
+ * Above 2^53, keep the high 52 bits and fold the low 12 into a sticky bit. The result
+ * fits exactly in a double, and stays on the same side of every float midpoint. */
+CX_INLINE cx_f32 cx_u64_to_f32(cx_u64 x) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (x >= (1ULL << 53) && (x & 4095ULL)) x = (x & ~4095ULL) | 2048ULL;
+#endif
+    return (cx_f32)x;
+}
+CX_INLINE cx_f32 cx_i64_to_f32(cx_i64 x) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return x < 0 ? -cx_u64_to_f32(0ULL - (cx_u64)x) : cx_u64_to_f32((cx_u64)x);
+#else
+    return (cx_f32)x;
+#endif
+}
+
 /* Java's float-to-integer casts: clamp to the range, and NaN gives 0. Kept cold and out of line
  * so hot x86 loops stay cvttsd2si + cmp + je without inlining NaN/Inf range checks everywhere. */
 static __attribute__((cold, noinline, nodebug, const)) cx_i32 cx_f64_to_i32_clamp(cx_f64 d) {

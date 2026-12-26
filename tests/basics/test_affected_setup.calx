@@ -103,8 +103,8 @@ fn main() {
     s.test("the runtime changed", "one", [])
     s.test("and is the same again", "one", [])
 
-    // Any level but the one it's for otherwise. macOS has only that one, so `--fuel` stands in there.
-    let other: List<String> = if os() == "macos" { ["--fuel"] } else if arch() == "x86_64" { ["--cpu", "x86-64-v2"] } else { ["--cpu", "armv8-a"] }
+    // Any level but the one it's for otherwise. macOS has only that one, so change the worker count there.
+    let other: List<String> = if os() == "macos" { ["--workers", "2"] } else if arch() == "x86_64" { ["--cpu", "x86-64-v2"] } else { ["--cpu", "armv8-a"] }
     var release: List<String> = ["--release"]
     release.extend(other)
     s.test("in release", "one", ["--release"])

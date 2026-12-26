@@ -32,6 +32,8 @@ fn main() {
     println(eval(["1 << 20"]))    // out: 1048576
     println(eval(["let x = 3; x * x"]))    // out: 9
     println(eval(["-5 + 2"]))    // out: -3
+    println(eval(["f32.nearest(28678335227756545u64).to_bits()"]))    // out: 1523303831
+    println(eval(["f32.nearest(-28678337375240191i64).to_bits()"]))    // out: 3670787479
     println(eval([#""a,b;c".split(";")"#]))    // out: [a,b, c]
     println(eval(["2.0.sqrt()"]))    // out: 1.4142135623730951
     // Nothing to print: a statement, or a call that returns nothing.
