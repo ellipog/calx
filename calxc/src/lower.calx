@@ -1118,9 +1118,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             }
         },
         ListLit => {
-            var cap: i64 = 8
-            if e.args.len() > 8 { cap = i64.wrap(e.args.len()) }
-            let list_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, cap, 0, 0.0, [])
+            var list_v: i32 = -1
             var elem_ty = IrType.I64
             var elem_sn = String()
             if e.lhs >= 0 and e.rhs >= 0 {
@@ -1128,25 +1126,11 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 elem_ty = val_type(lo, init_v)
                 if let sn = find_i32_str(lo.val_struct, init_v) { elem_sn = sn }
                 let cnt_v = lower_expr(mut lo, e.rhs)
-                let idx_slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-                let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, z, -1, 0, 0, [])
-                let cond_b = new_block(mut lo.cur_fn, String("rep.cond"))
-                let body_b = new_block(mut lo.cur_fn, String("rep.body"))
-                let end_b = new_block(mut lo.cur_fn, String("rep.end"))
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
-                lo.cur_blk = cond_b
-                let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, idx_slot, -1, -1, 0, 0, 0.0, [])
-                let cmp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, cnt_v, -1, 0, 0, 0.0, [])
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cmp, -1, -1, i64(body_b), i64(end_b), [])
-                lo.cur_blk = body_b
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, list_v, init_v, -1, 0, 0, [])
-                let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-                let nxt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, nxt, -1, 0, 0, [])
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
-                lo.cur_blk = end_b
+                list_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListRepeat, IrType.List, cnt_v, init_v, -1, 0, 0, 0.0, [])
             } else {
+                var cap: i64 = 8
+                if e.args.len() > 8 { cap = i64.wrap(e.args.len()) }
+                list_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, cap, 0, 0.0, [])
                 for i in 0usize..e.args.len() {
                     let av = lower_expr(mut lo, e.args[i])
                     if i == 0 {

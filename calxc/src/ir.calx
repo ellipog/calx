@@ -63,6 +63,7 @@ pub enum IrOp {
     Store      // a = addr_val, b = val, imm = byte offset
     // Lists (heap-backed growable 8-byte-element arrays)
     ListNew    // imm = initial cap
+    ListRepeat // a = count, b = init_val -> pre-sized & AVX2-filled List (O(1) for val == 0!)
     ListPush   // a = list, b = val
     ListPop    // a = list
     ListLen    // a = list
@@ -74,10 +75,13 @@ pub enum IrOp {
     ListSet    // a = list, b = index, c = val (bounds-checked)
     ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
     PtrStoreIdx8 // a = data_ptr, b = index, c = val -> [data_ptr + index*8] = val (LICM-hoisted!)
+    PtrStoreIdx8Checked // a = data_ptr, b = index, c = val, args[0] = len -> bounds-checked store (LICM-hoisted!)
     ListCopy         // a = list -> deep-copied 1-level List<T>
-    // Auto-vectorized AVX2 256-bit reductions (with automatic scalar tail!)
+    // Auto-vectorized AVX2 256-bit reductions & fills (with automatic scalar tail!)
     VecListSumI64    // a = list -> i64 sum of all elements via 16-wide AVX2 vpaddq
     VecAltRecipF64   // a = steps(i64), b = init_sign(f64), imm = stride, imm2 = offset -> f64 via 8-wide AVX2 vdivpd/vaddpd
+    VecListFillI64   // a = list, b = count(i64), c = val(i64) -> fill list[0..count] = val via 16-wide AVX2 vmovdqu
+    VecListMaskDotI64 // a = list, b = count(i64), imm = mask(>=0), imm2 = offset(>=0) -> sum(list[i]*((i&mask)+offset)) via AVX2
     // Option / Result tagged pair [tag: i64, val: i64]
     PairNew          // a = tag, b = val -> ptr
     PairTag          // a = pair -> i64
@@ -304,6 +308,7 @@ fn op_name(op: IrOp) -> String {
         Load => String("load"),
         Store => String("store"),
         ListNew => String("list.new"),
+        ListRepeat => String("list.repeat"),
         ListPush => String("list.push"),
         ListPop => String("list.pop"),
         ListLen => String("list.len"),
@@ -315,9 +320,12 @@ fn op_name(op: IrOp) -> String {
         ListSet => String("list.set"),
         ListSetUnchecked => String("list.set.unchecked"),
         PtrStoreIdx8 => String("ptr.store.idx8"),
+        PtrStoreIdx8Checked => String("ptr.store.idx8.chk"),
         ListCopy => String("list.copy"),
         VecListSumI64 => String("vec.list.sum.i64"),
         VecAltRecipF64 => String("vec.alt.recip.f64"),
+        VecListFillI64 => String("vec.list.fill.i64"),
+        VecListMaskDotI64 => String("vec.list.maskdot.i64"),
         PairNew => String("pair.new"),
         PairTag => String("pair.tag"),
         PairVal => String("pair.val"),
