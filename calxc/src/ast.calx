@@ -164,11 +164,19 @@ pub struct Stmt {
     pub else_body: List<i32>
 }
 
+pub struct AttrUse {
+    pub name: String
+    pub args: List<String>
+}
+
 pub struct ParamDecl {
     pub name: String
     pub type_name: String
     pub is_mut: bool
+    pub is_own: bool
+    pub is_self: bool
     pub default_expr: i32
+    pub default_text: String
 }
 
 pub struct FnDecl {
@@ -177,11 +185,15 @@ pub struct FnDecl {
     pub trait_name: String  // non-empty for `impl Trait for Type`
     pub mod_name: String    // module/file stem for private fn namespacing
     pub is_pub: bool
+    pub is_unsafe: bool
     pub is_extern: bool
     pub type_params: List<String>
+    pub lengths: List<String>
     pub params: List<ParamDecl>
     pub ret_type: String
     pub body: List<i32>
+    pub attrs: List<AttrUse>
+    pub doc: String
     pub line: i64
 }
 
@@ -195,7 +207,11 @@ pub struct InterfaceDecl {
 pub struct StructField {
     pub name: String
     pub type_name: String
+    pub is_pub: bool
     pub default_expr: i32
+    pub default_text: String
+    pub attrs: List<AttrUse>
+    pub doc: String
 }
 
 pub struct StructDecl {
@@ -203,7 +219,10 @@ pub struct StructDecl {
     pub mod_name: String
     pub is_pub: bool
     pub type_params: List<String>
+    pub lengths: List<String>
     pub fields: List<StructField>
+    pub attrs: List<AttrUse>
+    pub doc: String
     pub line: i64
 }
 
@@ -211,12 +230,19 @@ pub struct EnumDecl {
     pub name: String
     pub mod_name: String
     pub is_pub: bool
+    pub type_params: List<String>
+    pub lengths: List<String>
+    pub repr_type: String
     pub variants: List<String>
     pub variant_types: List<String>
     pub variant_fields: List<String>
     pub variant_vals: List<i64>
+    pub variant_val_texts: List<String>
+    pub variant_docs: List<String>
     pub has_explicit_vals: bool
     pub has_payload: bool
+    pub attrs: List<AttrUse>
+    pub doc: String
     pub line: i64
 }
 

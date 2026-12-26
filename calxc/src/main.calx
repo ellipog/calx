@@ -295,7 +295,11 @@ fn main() {
             ok(d) => d,
             err(e) => { eprintln("calxc: temp_dir: {e}"); exit(1) },
         }
-        let exe_path = path.join(tmp, if os() == "windows" { "calxc_run.exe" } else { "calxc_run" })
+        var h: u64 = 5381
+        for hi in 0usize..input.len() {
+            h = ((h * 33) + u64(input.byte_at(hi))) & 0xFFFFFFFF
+        }
+        let exe_path = path.join(tmp, if os() == "windows" { "calxc_run_{h}.exe" } else { "calxc_run_{h}" })
         let st = compile_file(input, exe_path.copy(), target, opt_level, show_ir, true)
         if not st.ok { exit(1) }
         if timings {

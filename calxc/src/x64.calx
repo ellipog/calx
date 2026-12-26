@@ -3941,6 +3941,7 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     rt_offs[usize.wrap(RT_OS_CURRENT_EXE)] = here(a)
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
     store64(mut a, RBP, -8, RBX)
+    store64(mut a, RBP, -16, R12)
     mov_ri64(mut a, RCX, 1024)
     call_rt(mut a, RT_ALLOC)
     mov_rr(mut a, RBX, RAX)
@@ -3952,13 +3953,14 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     } else {
         mov_ri64(mut a, RAX, 0)
     }
-    mov_rr(mut a, R8, RAX)
+    mov_rr(mut a, R12, RAX)
     mov_ri64(mut a, RCX, 24)
     call_rt(mut a, RT_ALLOC)
     store64(mut a, RAX, 0, RBX)
-    store64(mut a, RAX, 8, R8)
+    store64(mut a, RAX, 8, R12)
     mov_ri64(mut a, RCX, 1024)
     store64(mut a, RAX, 16, RCX)
+    load64(mut a, R12, RBP, -16)
     load64(mut a, RBX, RBP, -8)
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
 
