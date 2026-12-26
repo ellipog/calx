@@ -1540,12 +1540,16 @@ fn place_of(address: u64, name: String) -> String {
     return String()
 }
 
-// An optimized build can merge two identical functions and lose the property's
-// own name. Prefer the failing assertion to a location in the generated wrapper.
+// An optimized build can lose the property's symbol or point it at the generated
+// wrapper. Use the assertion in that case. The caller still identifies the wrapper
+// even without an address. Plain check calls keep their own call site.
+@track_caller
 fn failure_place(address: u64, name: String, t: Trial) -> String {
     let home = place_of(address, name)
-    if address != 0 and home.is_empty() and not t.location.contains(".property.calx:") {
-        return t.location.copy()
+    if (home.is_empty() or home.contains(".property.calx:")) and not t.location.contains(".property.calx:") {
+        if address != 0 or caller().file.ends_with(".property.calx") {
+            return t.location.copy()
+        }
     }
     return home
 }
