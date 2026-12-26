@@ -1,0 +1,52 @@
+// A closure that changes what it captures is a change where the closure is given: what a name is a
+// view into, or a loop looks at, stays as it is.
+
+struct Item {
+    name: String?
+    count: i32
+}
+
+fn run(f: FnMut()) {
+    f()
+}
+
+fn views(items: mut List<Item>) {
+    var o = some("a name {1}")
+    if let name = o {
+        run(|| { o = none })    // error: `o` can't be changed while `name` is a view into it
+        println(name)
+    }
+    match o {
+        some(name) => {
+            run(|| { run(|| { o = none }) })    // error: `o` can't be changed while `name` is a view into it
+            println(name)
+        }
+        none => {}
+    }
+    if let name = items[0].name {
+        run(|| { items.clear() })    // error: `items` can't be changed while `name` is a view into it
+        println(name)
+    }
+    let kept = o else return
+    run(|| { o = none })    // error: `o` can't be changed while `kept` is a view into it
+    println(kept)
+}
+
+// One that changes another field is free to.
+fn beside() {
+    var it = Item { name: some("a name {2}"), count: 0 }
+    if let name = it.name {
+        run(|| { it.count += i32.wrap(name.len()) })
+        run(|| { if it.name != none { it.count += 1 } })
+        run(|| { it.count += 1; run(|| { it.name = none }) })    // error: `it` can't be changed while `name` is a view into it
+        run(|| { it.name = none })    // error: `it` can't be changed while `name` is a view into it
+        println("{name} {it.count}")
+    }
+    run(|| { it.name = none })
+}
+
+fn main() {
+    var items = [Item { name: none, count: 0 }].to_list()
+    views(mut items)
+    beside()
+}

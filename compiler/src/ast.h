@@ -678,6 +678,7 @@ struct Item {
     bool plugin_checked = false;
     Slice<Local*> captures;
     Slice<Local*> changes;
+    Slice<Expr*> capture_writes;  // places in those locals that the closure changes, including in nested closures
     Item* closure_in = nullptr;  // the function or closure it's written in, null outside one
     std::string_view abi;
     // struct, enum

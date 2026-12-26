@@ -4747,7 +4747,7 @@ static cx_u64 frame_write(const cx_u8* in, cx_u64 n, cx_u8* out, cx_i32 level, c
     if (!__atomic_load_n(&tables_ready, __ATOMIC_ACQUIRE)) tables_init();
     frame_t F;
     memset(&F, 0, sizeof F);
-    F.in = in;
+    F.in = in ? in : (const cx_u8*)"";  /* positions count from before it, which null has nothing of */
     F.n = n;
     /* With a dictionary the window and tables are for it and the input together, so the window
      * takes in what it can of both. The level's settings come from the table for the two as well,
@@ -4891,7 +4891,7 @@ cx_u64 cx_zse_stream_job(cx_i32 level, const cx_u8* text, cx_u64 pre, cx_u64 n, 
     J->p = p;
     J->start = START_OF(p);
     J->wsize = (cx_u32)1 << p.wlog;
-    J->base = text - J->start;
+    J->base = (text ? text : (const cx_u8*)"") - J->start;
     J->from = J->start + (cx_u32)pre;
     J->to = J->from + (cx_u32)n;
     J->last = (int)last;

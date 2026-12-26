@@ -2406,7 +2406,8 @@ static void pump(proc** ps, size_t n, cx_u64 until) {
             q->exit_seen = 1;
             saw_exit(q);
         } else {
-            stream* s = CONTAINING_RECORD(e[k].lpOverlapped, stream, ov);
+            /* As CONTAINING_RECORD, which takes the field's address in a struct at null. */
+            stream* s = (stream*)((char*)e[k].lpOverlapped - offsetof(stream, ov));
             io_done(s, e[k].dwNumberOfBytesTransferred);
             if (s->index == 1) {
                 pump_heard(s->owner);

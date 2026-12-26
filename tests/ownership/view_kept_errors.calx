@@ -1,0 +1,42 @@
+// A view of bytes can't be kept, given back or sent to another thread, so it never outlives the
+// bytes it looks at; and bytes that went to another thread can't be used here.
+
+import std.thread.{Task}
+
+struct Keeper {
+    bytes: List<u8>
+}
+
+fn keep(view: List<u8>, into: mut Keeper) {
+    into.bytes = view    // error: `view` is a view of the caller's value, so it can't be moved
+}
+
+fn give_back(view: List<u8>) -> List<u8> {
+    return view    // error: `view` is a view of the caller's value, so it can't be moved
+}
+
+struct Reader {
+    bytes: List<u8>
+}
+
+impl Task for Reader {
+    fn run(own self) {
+        println("{self.bytes.len()}")
+    }
+}
+
+fn send(view: List<u8>) {
+    let t = unsafe { Thread.spawn(Reader { bytes: view }) }    // error: `view` is a view of the caller's value, so it can't be moved
+    t.join()
+}
+
+fn main() {
+    var k = Keeper { bytes: [] }
+    let bytes: List<u8> = [1, 2, 3]
+    keep(bytes, mut k)
+    send(bytes)
+    println("{give_back(bytes)}")
+    let t = unsafe { Thread.spawn(Reader { bytes: bytes }) }
+    println("{bytes.len()}")    // error: `bytes` was moved, so it can't be used here
+    t.join()
+}

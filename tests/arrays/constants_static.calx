@@ -1,0 +1,39 @@
+// The constants of constants.calx are worked out by the compiler, not by the program as it starts: each
+// is a `static const` in the C, in a debug and a release build, with its elements written out, also
+// those made from other constants, and nothing else in the C writes to one.
+// mode: once
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let program = "{parent_dir(script() ?? "") ?? ""}/constants.calx"
+    for mode in ["--debug", "--release"] {
+        var args: List<String> = ["emit-c", program.copy()]
+        if mode == "--release" {
+            args.push(String(mode))
+        }
+        let made = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+        assert(made.status.success(), made.error_text())
+        let c = made.text().replace("\r", "")
+        for name in ["T", "D", "Z", "M", "W", "B"] {
+            let found = c.lines().filter(|l| l.contains(" constants__{name} = "))
+            assert(found.len() == 1, "{name} is made in {found.len()} places")
+            // `static const TYPE NAME = VALUE;` at the start of a line, so outside every function.
+            let (declared, value) = found[0].split_once(" = ")!
+            println("{name} {declared.starts_with("static const ")} {value}")
+        }
+    }
+    // out: T true {{ 1, 2, 3 }};
+    // out: D true {{ (0x1.8p+0), (-0x1.4p+1) }};
+    // out: Z true {{ ((cx_i64)7LL), ((cx_i64)7LL), ((cx_i64)7LL), ((cx_i64)7LL) }};
+    // out: M true {{ { "\001\002" }, { "\003\004" } }};
+    // out: W true {{ 2, 6 }};
+    // out: B true {{ 1, 0 }};
+    // out: T true {{ 1, 2, 3 }};
+    // out: D true {{ (0x1.8p+0), (-0x1.4p+1) }};
+    // out: Z true {{ ((cx_i64)7LL), ((cx_i64)7LL), ((cx_i64)7LL), ((cx_i64)7LL) }};
+    // out: M true {{ { "\001\002" }, { "\003\004" } }};
+    // out: W true {{ 2, 6 }};
+    // out: B true {{ 1, 0 }};
+}

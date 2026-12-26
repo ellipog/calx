@@ -146,7 +146,7 @@ fn main() {
 A `match` arm, `if let` or `let` with a pattern either looks at its value or takes it apart:
 
 - It **takes the value apart** when one of the names it binds that owns memory is moved somewhere, has a field moved out of it, or is bound with `var`. Its names then own their parts, and the rest of the value is freed. The value counts as moved.
-- Otherwise it **looks**: its names are views into the value. While they're in use, the value can't be changed or moved.
+- Otherwise it **looks**: its names are views into the value. While they're in use, the value can't be changed or moved. In a guard, `pattern if cond`, the names are always views, and none of them can be moved, since the arm isn't chosen yet.
 - `match mut` and `if let ... = mut` **change** it: its names are `mut` views of its parts, through which the arm changes them where they are ([changing the parts in place](patterns.md#changing-the-parts-in-place)).
 
 ```calx
@@ -224,7 +224,8 @@ Ownership is checked after everything else, so these errors appear once a progra
 - Moving an element out of a list or array, or a field out of a view.
 - Using a variable whole while one of its fields is moved out.
 - Binding a `var` with a pattern from a part of a value, which a pattern can't take apart.
-- Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)).
+- Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)), or looks at it on each pass, as at the text a `split` looks for. A closure that changes it counts as a change where the closure is given to a function.
+- Changing or moving what a `match` looks at in a guard, since the arms after it look at it too. What a guard moves away otherwise might be gone for the arms after it.
 - Moving a value after an earlier argument of the same call that's a view of it, or of a part of it ([evaluation order](functions.md#evaluation-order)).
 
 Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound `Copy`.

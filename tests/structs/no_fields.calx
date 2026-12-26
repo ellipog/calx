@@ -1,0 +1,82 @@
+// A struct with no fields takes no room, and goes everywhere another one does: in optionals, tuples,
+// arrays, lists, maps, other structs' first fields, results and closures. C has nothing to put the 0 of
+// `{0}` in there, so their zeros are written another way.
+import std.memory.{Global}
+import std.panic.{isolate}
+
+struct Nothing {
+}
+
+struct Marked {
+    mark: Nothing
+    n: i32
+}
+
+struct Holds {
+    x: Nothing? = none
+    y: (Nothing, i32)? = none
+    z: [Marked; 2]? = none
+}
+
+fn find(n: i32) -> Nothing? {
+    if n == 1 {
+        return some(Nothing {})
+    }
+    return none
+}
+
+fn marked(n: i32) -> Marked ! Nothing {
+    if n < 0 {
+        fail Nothing {}
+    }
+    return Marked { mark: Nothing {}, n: n }
+}
+
+fn number(n: i32) -> i32 {
+    match marked(n) {
+        ok(m) => return m.n,
+        err(_) => return -1,
+    }
+}
+
+fn first<T: Copy>(xs: List<T>) -> T? {
+    return if xs.is_empty() { none } else { some(xs[0]) }
+}
+
+fn main() {
+    let h = Holds {}
+    println("{h.x == none} {h.y == none} {h.z == none}")    // out: true true true
+    var o = find(1)
+    println("{o != none} {o.take() != none} {o != none} {find(2) == none}")    // out: true true false true
+    o = some(Nothing {})
+    println("{o.replace(Nothing { }) != none}")    // out: true
+    println("{number(3)} {number(-3)}")    // out: 3 -1
+
+    var xs: List<Nothing> = [Nothing {}, Nothing {}]
+    println("{xs.len()} {xs.pop() != none} {xs.len()} {first(xs) != none}")    // out: 2 true 1 true
+    xs.clear()
+    println("{xs.pop() == none} {first(xs) == none}")    // out: true true
+    var ms: List<Marked> = [Marked { mark: Nothing {}, n: 5 }]
+    println("{ms.find(|m| m.n == 5)!.n} {ms.find(|m| m.n == 6) == none}")    // out: 5 true
+    println("{ms.pop()!.n} {ms.pop() == none}")    // out: 5 true
+
+    var m = Map<i32, Marked>()
+    println("{m.get(1) == none}")    // out: true
+    m.insert(1, Marked { mark: Nothing {}, n: 7 })
+    println("{m.remove(1)!.n} {m.remove(1) == none}")    // out: 7 true
+    var d = Deque<Marked>()
+    d.push_last(Marked { mark: Nothing {}, n: 8 })
+    println("{d.pop_first()!.n} {d.pop_first() == none} {d.last() == none}")    // out: 8 true true
+    let pair: (Nothing, i32)? = some((Nothing {}, 9))
+    println("{pair!.1} {pair.map(|p| p.1)!}")    // out: 9 9
+    match isolate(|| Marked { mark: Nothing {}, n: number(1) }) {
+        ok(x) => println("{x.n}"),    // out: 1
+        err(e) => println(e.message),
+    }
+    // SAFETY: nothing else in the program uses the cell of `Nothing`.
+    let (there, gone) = unsafe {
+        Global<Nothing>.put(Nothing {})
+        (Global<Nothing>.take() != none, Global<Nothing>.take() == none)
+    }
+    println("{there} {gone}")    // out: true true
+}

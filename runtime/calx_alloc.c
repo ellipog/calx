@@ -1237,7 +1237,11 @@ static cx_u32 kept_lim[CLASSES] = {
 static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
     shared_list* s = &shared[c];
     lock(&s->lock);
-    if (!s->b) s->b = (batch*)os_alloc(BATCHES * sizeof(batch));
+    if (!s->b && !(s->b = (batch*)os_try_alloc(BATCHES * sizeof(batch)))) {
+        /* Giving memory back can't fail, so with none for the batches the thread keeps its blocks. */
+        unlock(&s->lock);
+        return;
+    }
     if (s->n < BATCHES) {
         s->b[s->n].head = h->free[c];
         s->b[s->n].last = h->last[c];

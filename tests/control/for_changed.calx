@@ -1,0 +1,141 @@
+// What a `for` loop goes over is where it is once everything the loop starts with is worked out:
+// the text a `split` looks for, the other list of a `zip`, the ends of a range and the step.
+// Then the loop's body can change anything but those.
+
+struct Parser {
+    text: String
+    sep: String
+    found: usize
+}
+
+fn run(f: FnMut()) {
+    f()
+}
+
+// Forty new lists in place of what was there.
+@noinline
+fn rows(ys: mut List<List<i64>>) -> usize {
+    ys = []
+    for i in 0..40i64 { ys.push([i, i + 1, i + 2]) }
+    return 1
+}
+
+@noinline
+fn maps(ms: mut List<SortedMap<i32, i32>>) -> i32 {
+    ms = []
+    for i in 0..40 {
+        var m = SortedMap<i32, i32>()
+        for k in 0..5 { m.insert(k, i) }
+        ms.push(m)
+    }
+    return 4
+}
+
+@noinline
+fn space(s: mut String) -> String {
+    s = "another text, which takes the place of the first one {2}"
+    return " "
+}
+
+@noinline
+fn three(n: mut i32) -> i32 {
+    n = 20
+    return 3
+}
+
+fn starts() {
+    var s = "some words that are on the heap {1}"
+    for p in s.split(space(mut s)) { print("{p}|") }
+    println()    // out: another|text,|which|takes|the|place|of|the|first|one|2|
+    var ys: List<List<i64>> = [[7, 7, 7], [8, 8, 8]]
+    for (a, b) in ys[0].zip(ys[rows(mut ys)]) { print("{a} {b}|") }
+    println()    // out: 0 1|1 2|2 3|
+    // Save the index before the other list changes both it and the rows.
+    var index = 0usize
+    for (a, b) in ys[index].zip(ys[rows(mut ys) + bump(mut index)]) { print("{a} {b}|") }
+    println("{index}")    // out: 0 2|1 3|2 4|1
+    for (i, a) in ys[rows(mut ys) + 4].enumerate() { print("{i} {a}|") }
+    println()    // out: 0 5|1 6|2 7|
+    var ms: List<SortedMap<i32, i32>> = []
+    _ = maps(mut ms)
+    ms[0].insert(3, 77)
+    for (k, v) in ms[0].range(2..maps(mut ms)) { print("{k} {v}|") }
+    println()    // out: 2 0|3 0|
+    var n = 10
+    for i in (0..n).step_by(three(mut n)) { print("{i} ") }
+    println("{n}")    // out: 0 3 6 9 20
+}
+
+fn bodies() {
+    var p = Parser { text: "a, b, c, {4}", sep: ", ", found: 0 }
+    for part in p.text.split(p.sep) {
+        p.found += part.len()
+        run(|| { p.found += 1 })
+    }
+    println("{p.found}")    // out: 8
+    // What another loop looks at is free here, and a counted range works its end out once.
+    for part in "x,y,z".split(",") {
+        p.sep.push_str(part)
+        p.text = "{part}{p.text}"
+    }
+    println("{p.sep} {p.text}")    // out: , xyz zyxa, b, c, 4
+    var n = 3
+    for i in 0..n {
+        n += i
+    }
+    println("{n}")    // out: 6
+    // Changed after the loop, or in one that's over.
+    for part in p.text.split(p.sep[..2]) {
+        if part == "b" { break }
+        p.found += 1
+    }
+    p.sep = "{p.found}"
+    println(p.sep)    // out: 9
+}
+
+struct Holder {
+    names: Names?
+    line: String?
+    seen: usize
+}
+
+struct Names {
+    all: List<String>
+}
+
+// Through a `!`, the other fields are free, and so is the optional once the loop is over.
+fn unwrapped() {
+    var h = Holder { names: some(Names { all: ["a {1}", "b {2}"] }), line: some("one {1}"), seen: 0 }
+    for name in h.names!.all {
+        h.line = some("{h.line!}, {name}")
+        h.seen += 1
+    }
+    println("{h.line!} {bump(mut h.seen)}")    // out: one 1, a 1, b 2 3
+    for part in h.line!.split(", ") {
+        h.names = some(Names { all: [part.copy()] })
+    }
+    h.line = none
+    println("{h.names!.all} {h.seen}")    // out: [b 2] 3
+}
+
+fn bump(n: mut usize) -> usize {
+    n += 1
+    return n
+}
+
+// Reading a separator in a closure doesn't change it when only the counter is written.
+fn count_parts() {
+    var p = Parser { text: "x,y,z", sep: ",", found: 0 }
+    for part in p.text.split(p.sep) {
+        run(|| { p.found += p.sep.len() })
+        print(part)
+    }
+    println(" {p.found}")    // out: xyz 3
+}
+
+fn main() {
+    starts()
+    bodies()
+    unwrapped()
+    count_parts()
+}

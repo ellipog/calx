@@ -1,0 +1,96 @@
+// What a `for` loop looks at on each pass can't be changed or moved while it runs: the text a
+// `split` looks for, the ends of a map's range, and what's in an optional the loop unwraps.
+
+struct Parser {
+    text: String
+    sep: String
+    found: i32
+}
+
+fn run(f: FnMut()) {
+    f()
+}
+
+fn eat(s: own String) -> usize {
+    return s.len()
+}
+
+fn separators(text: String) {
+    var sep = String(", ")
+    for p in text.split(sep) {
+        println(p)
+        sep = "{p}, "    // error: `sep` can't be changed while a `for` loop looks at it
+    }
+    for p in text.split(sep.trim()) {
+        sep.push_str(p)    // error: `sep` can't be changed while a `for` loop looks at it
+    }
+    for p in text.split(sep) {
+        run(|| { sep = "{p}, " })    // error: `sep` can't be changed while a `for` loop looks at it
+    }
+    let once = "{sep}, "
+    for p in text.split(once) {
+        println("{p} {eat(once)}")    // error: can't move `once` while a `for` loop looks at it
+    }
+}
+
+fn fields(text: String) {
+    var p = Parser { text: "a b", sep: ", ", found: 0 }
+    for part in text.split(p.sep) {
+        p.sep.push_str(part)    // error: `p.sep` can't be changed while a `for` loop looks at it
+    }
+    for part in text.split(p.sep) {
+        p = Parser { text: part.copy(), sep: ".", found: 1 }    // error: `p` can't be changed while a `for` loop looks at `p.sep`
+    }
+}
+
+fn ends(m: SortedMap<String, i32>) {
+    var low = String("b")
+    var high: List<String> = ["k", "z"]
+    for (k, v) in m.range(low..high[1]) {
+        println("{k} {v}")
+        low = k.copy()    // error: `low` can't be changed while a `for` loop looks at it
+        high.clear()      // error: `high` can't be changed while a `for` loop looks at `high[...]`
+    }
+}
+
+struct Names {
+    all: List<String>
+    seen: i32
+}
+
+struct Holder {
+    names: Names?
+    line: String?
+    zipped: List<String>?
+}
+
+// A list or text in an optional, reached with `!`.
+fn unwrapped(h: mut Holder) {
+    for name in h.names!.all {
+        println(name)
+        h.names = none    // error: `h.names` can't be changed while a `for` loop goes over `h.names!.all`
+    }
+    for word in h.line!.split(" ") {
+        h.line = some(word.copy())    // error: `h.line` can't be changed while a `for` loop goes over `h.line!`
+    }
+    for name in h.zipped! {
+        run(|| { h.zipped = none })    // error: `h` can't be changed while a `for` loop goes over `h.zipped!`
+        println(name)
+    }
+    for name in h.names!.all {
+        println("{h.line!} {name} {clear(mut h.line)}")    // error: `h.line` can't be changed after `{h.line!}` in the same string
+    }
+}
+
+fn clear(line: mut String?) -> usize {
+    line = none
+    return 0
+}
+
+fn main() {
+    separators("a, b")
+    fields("a, b")
+    ends(SortedMap<String, i32>())
+    var h = Holder { names: none, line: none, zipped: none }
+    unwrapped(mut h)
+}

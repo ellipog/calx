@@ -1,0 +1,387 @@
+// Calls written at random give a function two or three parts of one value, some to change and some to read:
+// fields, fields in fields, elements at constant places and at places only the run knows, whole lists and
+// structs, and the value itself, as arguments and as what a method is called on. Where one that's changed can
+// be the same memory as another, the call is refused; every other call runs, in debug and release, with a body
+// that writes and reads each part in turn, in loops too, some left early, and with lists that grow, and leaves
+// the value as this program works out. The C marks such parts `restrict`, so an overlap let through could give any answer.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const TYPES: [str; 5] = ["i64", "List<i64>", "In", "World", "[i64; 4]"]
+
+/// A place in the `w` of a program, and in this program's own: the list of numbers `key` names, and the element
+/// `at` in it where it's a number.
+struct Place {
+    text: String
+    ty: usize
+    key: String
+    at: usize
+    /// Its steps from `w`, an index being the same whatever is in it.
+    steps: List<String>
+}
+
+impl Place {
+    /// Whether they can be the same memory, or one a part of the other.
+    fn meets(self, other: Place) -> bool {
+        for i in 0..self.steps.len().min(other.steps.len()) {
+            if self.steps[i] != other.steps[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn then(self, step: String, ty: usize) -> Place {
+        var steps = self.steps.copy()
+        steps.push(step.copy())
+        let key = if self.key.is_empty() { step.copy() } else { "{self.key}.{step}" }
+        return Place { text: "{self.text}.{step}", ty: ty, key: key, at: 0, steps: steps }
+    }
+
+    /// The element of it an index at random gives, which for a list of structs is part of the key.
+    fn index(self, s: mut Source, ty: usize) -> Place {
+        let how = s.pick(4)
+        let at = [0usize, 2, 1, 2][how]
+        var steps = self.steps.copy()
+        steps.push("[]")
+        let text = "{self.text}[{["0", "2", "i", "j"][how]}]"
+        let key = if ty == 0 { self.key.copy() } else { "{self.key}{at}" }
+        return Place { text: text, ty: ty, key: key, at: at, steps: steps }
+    }
+}
+
+fn holder(s: mut Source) -> Place {
+    let w = Place { text: "w", ty: 3, key: "", at: 0, steps: [] }
+    return match s.pick(4) {
+        0 => w.then("a", 2),
+        1 => w.then("b", 2),
+        _ => w.then("p", 5).index(mut s, 2),
+    }
+}
+
+fn place(s: mut Source) -> Place {
+    let w = Place { text: "w", ty: 3, key: "", at: 0, steps: [] }
+    let one = String(["n", "m"][s.pick(2)])
+    let many = String(["v", "u"][s.pick(2)])
+    let part = String(["x", "y"][s.pick(2)])
+    let inner = holder(mut s)
+    return match s.pick(12) {
+        0 | 1 => w.then(one, 0),
+        2 => w.then(many, 1),
+        3 => w.then(many, 1).index(mut s, 0),
+        4 | 5 => inner,
+        6 | 7 => inner.then(part, 0),
+        8 => inner.then("s", 1),
+        9 => inner.then("s", 1).index(mut s, 0),
+        10 => if s.pick(2) == 0 { w.then("r", 4) } else { w.then("r", 4).index(mut s, 0) },
+        _ => if s.pick(3) == 0 { w.copy() } else { w.then("r", 4).index(mut s, 0) },
+    }
+}
+
+/// What a function can name in one of its parameters: a number, or a list of them.
+struct Name {
+    text: String
+    owner: String
+    key: String
+    at: usize
+}
+
+fn numbers(p: Place, name: String, key: String) -> List<Name> {
+    let ends: List<(str, str, usize)> = match p.ty {
+        0 => [("", "", p.at)],
+        1 => [("[0]", "", 0), ("[2]", "", 2)],
+        2 => [(".x", ".x", 0), (".y", ".y", 0), (".s[1]", ".s", 1)],
+        3 => [(".n", "n", 0), (".v[1]", "v", 1), (".a.x", "a.x", 0), (".p[2].s[0]", "p2.s", 0), (".b.y", "b.y", 0), (".r[3]", "r", 3)],
+        _ => [("[0]", "", 0), ("[3]", "", 3)],
+    }
+    var out: List<Name> = []
+    for (text, end, at) in ends {
+        out.push(Name { text: "{name}{text}", owner: name.copy(), key: "{key}{end}", at: at })
+    }
+    return out
+}
+
+fn lists(p: Place, name: String, key: String) -> List<Name> {
+    let ends: List<(str, str)> = match p.ty {
+        0 => [],
+        2 => [(".s", ".s")],
+        3 => [(".v", "v"), (".a.s", "a.s"), (".p[1].s", "p1.s")],
+        _ => [("", "")],
+    }
+    var out: List<Name> = []
+    for (text, end) in ends {
+        out.push(Name { text: "{name}{text}", owner: name.copy(), key: "{key}{end}", at: p.ty })
+    }
+    return out
+}
+
+struct Case {
+    function: String
+    /// The function's own type, for a method.
+    method: bool
+    call: String
+    wrong: bool
+    out: String
+}
+
+/// The numbers of the `w` each call starts from.
+fn world() -> SortedMap<String, List<i64>> {
+    var m = SortedMap<String, List<i64>>()
+    m.insert("n", [5])
+    m.insert("m", [-7])
+    m.insert("v", [1, 2, 3])
+    m.insert("u", [10, 20, 30, 40])
+    m.insert("r", [9, 8, 7, 6])
+    for (i, at) in ["a", "b", "p0", "p1", "p2"].enumerate() {
+        let k = i64.wrap(i + 1) * 100
+        m.insert("{at}.x", [k])
+        m.insert("{at}.y", [-k])
+        m.insert("{at}.s", [k + 1, k + 2, k + 3])
+    }
+    return m
+}
+
+fn text_of(m: SortedMap<String, List<i64>>) -> String {
+    let parts = ["a", "b", "p0", "p1", "p2"].map(|k| "In \{ x: {m["{k}.x"][0]}, y: {m["{k}.y"][0]}, s: {m["{k}.s"]} \}")
+    let ps = "[{parts[2]}, {parts[3]}, {parts[4]}]"
+    return "{m["n"][0]} {m["m"][0]} {m["v"]} {m["u"]} {parts[0]} {parts[1]} {ps} {m["r"]}"
+}
+
+fn case(s: mut Source, id: usize) -> Case {
+    var m = world()
+    let places = s.list(2, 4, place)
+    var changes: List<bool> = []
+    for _ in places {
+        changes.push(s.pick(2) == 0)
+    }
+    if not changes.contains(true) {
+        changes[0] = true
+    }
+    var wrong = false
+    for a in 0..places.len() {
+        for b in 0..a {
+            wrong = wrong or ((changes[a] or changes[b]) and places[a].meets(places[b]))
+        }
+    }
+    let method = places[0].ty == 2 and s.pick(2) == 0
+    var params: List<String> = []
+    var args: List<String> = []
+    var read: List<Name> = []
+    var written: List<List<Name>> = []
+    var long: List<Name> = []
+    var grown: List<Name> = []
+    for (k, p) in places.enumerate() {
+        let name = if k == 0 and method { String("self") } else { String(["a", "b", "c", "d"][k]) }
+        let mode = if changes[k] { "mut " } else { "" }
+        if k == 0 and method {
+            params.push("{mode}self")
+        } else {
+            params.push("{name}: {mode}{TYPES[p.ty]}")
+            args.push("{mode}{p.text}")
+        }
+        var key = p.key.copy()
+        if p.ty == 0 and not changes[k] {
+            // A number that's only read is a copy, made before the function starts.
+            key = "${name}"
+            let v = m[p.key][p.at]
+            m.insert(key.copy(), [0, 0, 0, 0])
+            m[key][p.at] = v
+        }
+        read.extend(numbers(p, name, key))
+        long.extend(lists(p, name, key))
+        if changes[k] {
+            written.push(numbers(p, name, key))
+            grown.extend(lists(p, name, key))
+        }
+    }
+    var body = String()
+    var t: i64 = 0
+    // Whether it has returned before the rest of its body.
+    var over = false
+    for step in 0..written.len() + read.len() + s.pick(6) {
+        // Each that's changed is, and each is read, then any of them.
+        let some_written = written[if step < written.len() { step } else { s.pick(written.len()) }].copy()
+        let to = some_written[s.pick(some_written.len())].copy()
+        let reading = step >= written.len() and step - written.len() < read.len()
+        let from = read[if reading { step - written.len() } else { s.pick(read.len()) }].copy()
+        let what = if step < written.len() { 0usize } else if reading { s.pick(2) } else { s.pick(5) }
+        if what == 0 {
+            body.push_str("        {to.text} = {to.text}.wrapping_mul(3).wrapping_add({from.text})\n")
+            if not over {
+                let v = m[from.key][from.at]
+                m[to.key][to.at] = m[to.key][to.at].wrapping_mul(3).wrapping_add(v)
+            }
+        } else if what == 1 or long.is_empty() {
+            body.push_str("        t = t.wrapping_mul(31).wrapping_add({from.text})\n")
+            if not over {
+                t = t.wrapping_mul(31).wrapping_add(m[from.key][from.at])
+            }
+        } else if what == 2 {
+            let l = long[s.pick(long.len())].copy()
+            // Another's, since a loop's own list can't change in it.
+            if l.owner == to.owner {
+                continue
+            }
+            body.push_str("        for x in {l.text} \{\n            {to.text} = {to.text}.wrapping_mul(7).wrapping_add(x)\n        \}\n")
+            if not over {
+                for x in m[l.key].copy() {
+                    m[to.key][to.at] = m[to.key][to.at].wrapping_mul(7).wrapping_add(x)
+                }
+            }
+        } else if not grown.is_empty() {
+            let l = grown[s.pick(grown.len())].copy()
+            let n = s.pick(20)
+            let stop = s.pick(12)
+            let push = what == 4 and l.at != 4
+            let range = if push { "0..{n}" } else { "0..{l.text}.len()" }
+            let change = if push { "{l.text}.push({from.text})" } else { "{l.text}[i] = {l.text}[i].wrapping_mul(5).wrapping_add({from.text})" }
+            body.push_str("        for i in {range} \{\n            {change}\n            if i == {stop} \{\n                return {step}\n            \}\n        \}\n")
+            for i in 0..if push { n } else { m[l.key].len() } {
+                if over {
+                    break
+                }
+                let x = m[from.key][from.at]
+                if push {
+                    m[l.key].push(x)
+                } else {
+                    m[l.key][i] = m[l.key][i].wrapping_mul(5).wrapping_add(x)
+                }
+                if i == stop {
+                    over = true
+                    t = i64.wrap(step)
+                }
+            }
+        }
+    }
+    let end = if body.contains("        t = ") { ("        var t: i64 = 0\n", "        return t\n") } else { ("", "        return 0\n") }
+    let what = if method { "{places[0].text}.mix{id}" } else { "mix{id}" }
+    return Case {
+        function: "    fn mix{id}({params.join(", ")}) -> i64 \{\n{end.0}{body}{end.1}    \}\n",
+        method: method,
+        call: "{what}({args.join(", ")})",
+        wrong: wrong,
+        out: "{t} {text_of(m)}\n",
+    }
+}
+
+struct Program {
+    cases: List<Case>
+}
+
+const HEAD: str = #"
+pub struct In {
+    x: i64
+    y: i64
+    s: List<i64>
+}
+
+pub struct World {
+    n: i64
+    m: i64
+    v: List<i64>
+    u: List<i64>
+    a: In
+    b: In
+    p: List<In>
+    r: [i64; 4]
+}
+
+pub fn part(k: i64) -> In {
+    return In { x: k, y: -k, s: [k + 1, k + 2, k + 3] }
+}
+
+pub fn world() -> World {
+    let ps: List<In> = [part(300), part(400), part(500)]
+    return World { n: 5, m: -7, v: [1, 2, 3], u: [10, 20, 30, 40], a: part(100), b: part(200), p: ps, r: [9, 8, 7, 6] }
+}
+
+pub fn show(t: i64, w: World) {
+    println("{t} {w.n} {w.m} {w.v} {w.u} {w.a} {w.b} {w.p} {w.r}")
+}
+
+/// An index the compiler can't know.
+pub fn at(n: usize) -> usize {
+    return if world().n == 5 { n } else { 0 }
+}
+"#
+
+impl Display for Program {
+    fn show(self) {
+        println(HEAD)
+        for c in self.cases {
+            println(if c.method { "impl In \{\n{c.function}\}\n" } else { c.function.replace("\n    ", "\n").trim() })
+        }
+        for (i, c) in self.cases.enumerate() {
+            let named = "{if c.call.contains("[i]") { "    let i = at(1)\n" } else { "" }}{if c.call.contains("[j]") { "    let j = at(2)\n" } else { "" }}"
+            println("fn use{i}() \{\n    var w = world()\n{named}    let t = {c.call}{if c.wrong { "    // WRONG" } else { "" }}\n    show(t, w)\n\}\n")
+        }
+        println("fn main() \{")
+        for i in 0..self.cases.len() {
+            println("    use{i}()")
+        }
+        println("\}")
+    }
+}
+
+fn program(s: mut Source, wrong: bool) -> Program {
+    var cases: List<Case> = []
+    let n = 1 + s.pick(40)
+    for _ in 0..n {
+        let c = case(mut s, cases.len())
+        if wrong or not c.wrong {
+            cases.push(c)
+        }
+    }
+    return Program { cases: cases }
+}
+
+fn right_one(s: mut Source) -> Program {
+    return program(mut s, false)
+}
+
+fn wrong_one(s: mut Source) -> Program {
+    return program(mut s, true)
+}
+
+/// What calx says of `text`, given `words`.
+fn said(text: String, words: List<String>) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", text)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(words).arg("{dir}/p.calx").output()!
+    remove_dir_all(dir)!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn runs(p: Program) {
+    let right = p.cases.map(|c| c.out.copy()).join("")
+    for mode in ["--debug", "--release"] {
+        let words: List<String> = if mode == "--debug" { ["run"] } else { ["run", String(mode)] }
+        let got = said("{p}", words)
+        assert(got == right, "{mode}: expected\n{right}and got\n{got}")
+    }
+}
+
+fn refused(p: Program) {
+    let text = "{p}"
+    let got = said(text, ["check"])
+    for (i, line) in text.lines().enumerate() {
+        let here = got.lines().filter(|l| l.contains(".calx:{i + 1}:") and l.contains(" error: "))
+        let right = if line.ends_with("// WRONG") {
+            not here.is_empty() and here.all(|l| l.contains("is passed as `mut`, so it can't be used again in the same call"))
+        } else {
+            here.is_empty()
+        }
+        assert(right, "line {i + 1}: {line.trim()}: {here}\n{got}")
+    }
+}
+
+fn main() {
+    check(right_one, runs, inputs: 5)
+    println("run")    // out: run
+    check(wrong_one, refused, inputs: 15)
+    println("refused")    // out: refused
+}
