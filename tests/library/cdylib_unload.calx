@@ -12,11 +12,15 @@ import std.env.{os, script, variable}
 import std.path.{join, parent_dir}
 import std.process.{Command}
 
-fn run(exe: String, args: List<String>, dir: String) -> String {
+fn run(exe: String, args: List<String>, dir: String, building: bool = false) -> String {
     match Command.new(exe).args(args).dir(dir).output() {
         ok(o) => {
             // A debug build stopped with a call still going says on standard error what the call holds.
             if o.status.success() {
+                // Visual Studio's linker reports the import library it wrote on stdout.
+                if building {
+                    return String("ok")
+                }
                 let text = o.text().trim_end()
                 return if text == "" { String("ok") } else { text }
             }
@@ -39,7 +43,7 @@ fn main() {
     if os() == "linux" {
         cc.push("-ldl")
     }
-    println("host: {run(clang.copy(), cc, dir.copy())}")    // out: host: ok
+    println("host: {run(clang.copy(), cc, dir.copy(), building: true)}")    // out: host: ok
     let late = join(dir.copy(), if windows { "late.dll" } else { "late.so" })
     let heavy = join(dir.copy(), if windows { "heavy.dll" } else { "heavy.so" })
     for (name, out) in [("late", late.copy()), ("heavy", heavy.copy())] {
@@ -47,7 +51,7 @@ fn main() {
         if not windows {
             shared.push("-fPIC")
         }
-        println("{name}: {run(clang.copy(), shared, dir.copy())}")
+        println("{name}: {run(clang.copy(), shared, dir.copy(), building: true)}")
     }
     // out: late: ok
     // out: heavy: ok
