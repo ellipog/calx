@@ -11,6 +11,7 @@ import link.{Host}
 extern "C" {
     fn GetNamedSecurityInfoW(name: *const u16, kind: i32, what: u32, owner: *u64, group: *u64, dacl: *u64, sacl: *u64, all: *u64) -> u32
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd: u64, revision: u32, what: u32, text: *u64, len: *u32) -> i32
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, sd: *u64, len: *u32) -> i32
     fn ConvertSidToStringSidW(sid: u64, text: *u64) -> i32
     fn OpenProcessToken(process: i64, access: u32, token: *i64) -> i32
     fn GetTokenInformation(token: i64, which: i32, to: *u64, size: u32, got: *u32) -> i32
@@ -48,20 +49,46 @@ fn me() -> String {
     }
 }
 
-fn main() {
-    let name = "calx-link-{Uuid.random().simple()}"
-    var h = Host.open(name, 1, Limits {})!
-    var path = List<u16>()
-    for b in "\\\\.\\pipe\\{name}\0".to_bytes() {
-        path.push(u16(b))
+fn wide(s: String) -> List<u16> {
+    var result = List<u16>()
+    for b in s.to_bytes() {
+        result.push(u16(b))
     }
-    var all: u64 = 0
+    result.push(0)
+    return result
+}
+
+// A descriptor may spell a SID with a short name, such as LA for the
+// local administrator. Let Windows spell both access lists the same way.
+unsafe fn describe(all: u64) -> String {
     var text: u64 = 0
     unsafe {
-        assert(GetNamedSecurityInfoW(path.as_ptr(), 1, 4, null_ptr(), null_ptr(), null_ptr(), null_ptr(), addr_of(mut all)) == 0)
         assert(ConvertSecurityDescriptorToStringSecurityDescriptorW(all, 1, 4, addr_of(mut text), null_ptr()) != 0)
-        println(taken(text).replace(me(), "ME"))    // out: D:P(A;;FA;;;SY)(A;;FA;;;ME)
         _ = LocalFree(all)
+        return taken(text)
+    }
+}
+
+fn expected(user: String) -> String {
+    let text = wide("D:P(A;;FA;;;SY)(A;;FA;;;{user})")
+    var sd: u64 = 0
+    unsafe {
+        assert(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, addr_of(mut sd), null_ptr()) != 0)
+        return describe(sd)
+    }
+}
+
+fn main() {
+    assert(expected("S-1-5-18") == expected("SY"))
+    assert(expected("SY") != expected("WD"))
+    let name = "calx-link-{Uuid.random().simple()}"
+    var h = Host.open(name, 1, Limits {})!
+    let path = wide("\\\\.\\pipe\\{name}")
+    var all: u64 = 0
+    unsafe {
+        assert(GetNamedSecurityInfoW(path.as_ptr(), 1, 4, null_ptr(), null_ptr(), null_ptr(), null_ptr(), addr_of(mut all)) == 0)
+        assert(describe(all) == expected(me()))
     }
     h.close()
+    println("only the system and this user")    // out: only the system and this user
 }
