@@ -81,6 +81,13 @@ const IAT_GET_PROC_ADDR: i64 = 27
 const IAT_FREE_LIB: i64 = 28
 const IAT_CREATE_THREAD: i64 = 29
 const IAT_GET_SYS_TIME_FT: i64 = 30
+pub const IAT_HEAP_FREE: i64 = 38
+pub const IAT_TLS_ALLOC: i64 = 39
+pub const IAT_TLS_GET: i64 = 40
+pub const IAT_TLS_SET: i64 = 41
+pub const IAT_CREATE_EVENT_A: i64 = 42
+pub const IAT_SET_EVENT: i64 = 43
+pub const IAT_RESET_EVENT: i64 = 44
 
 // .data offsets
 const DATA_STDOUT: i64 = 0
@@ -95,6 +102,11 @@ const DATA_FMT_BUF: i64 = 64
 const DATA_NONE_PAIR: i64 = 320
 const DATA_STDIN: i64 = 336
 const DATA_BCRYPT_FN: i64 = 344
+const DATA_MT_ACTIVE: i64 = 352
+const DATA_ALLOC_LOCK: i64 = 360
+const DATA_PANICKED: i64 = 368
+const DATA_LIB_INIT: i64 = 376
+const DATA_FREELISTS: i64 = 384 // 12 * 8 = 96 bytes (offsets 384..479)
 const DATA_TOTAL_SIZE: i64 = 512
 
 // Built-in native micro-runtime helper indices
@@ -169,7 +181,8 @@ const RT_STDIN_READ: i64 = 67
 const RT_WALL_CLOCK_MS: i64 = 68
 const RT_CRYPTO_RANDOM: i64 = 69
 const RT_MAP_FIND_PTR: i64 = 70
-const RT_COUNT: usize = 71
+const RT_FREE: i64 = 71
+const RT_COUNT: usize = 72
 
 struct LocalFix {
     code_off: i64
@@ -267,6 +280,61 @@ fn pop_r(a: mut Asm, r: i32) {
 
 fn ret_op(a: mut Asm) { emit8(mut a, 0xC3) }
 fn syscall_op(a: mut Asm) { emit8(mut a, 0x0F); emit8(mut a, 0x05) }
+
+// --- Atomic & Synchronization x86-64 Encoders ---
+
+// lock xadd qword [base + disp], reg (F0 REX.W 0F C1 /r)
+fn lock_xadd64(a: mut Asm, base: i32, disp: i64, reg: i32) {
+    emit8(mut a, 0xF0)
+    emit8(mut a, rex(1, reg, 0, base))
+    emit8(mut a, 0x0F)
+    emit8(mut a, 0xC1)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+
+// lock cmpxchg qword [base + disp], reg (F0 REX.W 0F B1 /r)
+fn lock_cmpxchg64(a: mut Asm, base: i32, disp: i64, reg: i32) {
+    emit8(mut a, 0xF0)
+    emit8(mut a, rex(1, reg, 0, base))
+    emit8(mut a, 0x0F)
+    emit8(mut a, 0xB1)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+
+// mfence (0F AE F0)
+fn mfence_op(a: mut Asm) {
+    emit8(mut a, 0x0F)
+    emit8(mut a, 0xAE)
+    emit8(mut a, 0xF0)
+}
+
+// pause (F3 90)
+fn pause_op(a: mut Asm) {
+    emit8(mut a, 0xF3)
+    emit8(mut a, 0x90)
+}
 
 fn mov_rr(a: mut Asm, dst: i32, src: i32) {
     if dst == src { return }
@@ -594,6 +662,13 @@ fn jmp_rt(a: mut Asm, rt_idx: i64) {
 
 fn call_fn(a: mut Asm, fn_idx: i64) {
     emit8(mut a, 0xE8)
+    let off = here(a)
+    emit32(mut a, 0)
+    a.fixups.push(Fixup { kind: FixKind.FnCall, code_off: off, target: fn_idx })
+}
+
+fn jmp_fn(a: mut Asm, fn_idx: i64) {
+    emit8(mut a, 0xE9)
     let off = here(a)
     emit32(mut a, 0)
     a.fixups.push(Fixup { kind: FixKind.FnCall, code_off: off, target: fn_idx })
@@ -1060,6 +1135,79 @@ fn vfmadd213sd_x_rsp(a: mut Asm, dst: i32, s1: i32) {
 
 // --- Built-in Native Micro-Runtime Emission (Pure x86-64 Machine Code!) ---
 
+// Maps positive byte size in `sz_reg` (<= 4096) to size-class index (0..11) in `idx_reg`
+// and rounded class byte size in `rounded_reg`. Jumps to `l_gt_4096` if `sz_reg > 4096`.
+// Size classes: 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096.
+fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt_4096: i32) {
+    let l_hi = new_label(mut a)
+    let l_49_128 = new_label(mut a)
+    let l_25_48 = new_label(mut a)
+    let l_17_24 = new_label(mut a)
+    let l_33_48 = new_label(mut a)
+    let l_65_128 = new_label(mut a)
+    let l_97_128 = new_label(mut a)
+    let l_513_4096 = new_label(mut a)
+    let l_257_512 = new_label(mut a)
+    let l_1025_4096 = new_label(mut a)
+    let l_2049_4096 = new_label(mut a)
+    let l_done = new_label(mut a)
+
+    cmp_ri32(mut a, sz_reg, 4096)
+    jcc_label(mut a, 0x8F, l_gt_4096)
+    cmp_ri32(mut a, sz_reg, 128)
+    jcc_label(mut a, 0x8F, l_hi)
+
+    cmp_ri32(mut a, sz_reg, 48)
+    jcc_label(mut a, 0x8F, l_49_128)
+    cmp_ri32(mut a, sz_reg, 24)
+    jcc_label(mut a, 0x8F, l_25_48)
+    cmp_ri32(mut a, sz_reg, 16)
+    jcc_label(mut a, 0x8F, l_17_24)
+    mov_ri64(mut a, idx_reg, 0); mov_ri64(mut a, rounded_reg, 16); jmp_label(mut a, l_done)
+    bind_label(mut a, l_17_24)
+    mov_ri64(mut a, idx_reg, 1); mov_ri64(mut a, rounded_reg, 24); jmp_label(mut a, l_done)
+
+    bind_label(mut a, l_25_48)
+    cmp_ri32(mut a, sz_reg, 32)
+    jcc_label(mut a, 0x8F, l_33_48)
+    mov_ri64(mut a, idx_reg, 2); mov_ri64(mut a, rounded_reg, 32); jmp_label(mut a, l_done)
+    bind_label(mut a, l_33_48)
+    mov_ri64(mut a, idx_reg, 3); mov_ri64(mut a, rounded_reg, 48); jmp_label(mut a, l_done)
+
+    bind_label(mut a, l_49_128)
+    cmp_ri32(mut a, sz_reg, 64)
+    jcc_label(mut a, 0x8F, l_65_128)
+    mov_ri64(mut a, idx_reg, 4); mov_ri64(mut a, rounded_reg, 64); jmp_label(mut a, l_done)
+    bind_label(mut a, l_65_128)
+    cmp_ri32(mut a, sz_reg, 96)
+    jcc_label(mut a, 0x8F, l_97_128)
+    mov_ri64(mut a, idx_reg, 5); mov_ri64(mut a, rounded_reg, 96); jmp_label(mut a, l_done)
+    bind_label(mut a, l_97_128)
+    mov_ri64(mut a, idx_reg, 6); mov_ri64(mut a, rounded_reg, 128); jmp_label(mut a, l_done)
+
+    bind_label(mut a, l_hi)
+    cmp_ri32(mut a, sz_reg, 512)
+    jcc_label(mut a, 0x8F, l_513_4096)
+    cmp_ri32(mut a, sz_reg, 256)
+    jcc_label(mut a, 0x8F, l_257_512)
+    mov_ri64(mut a, idx_reg, 7); mov_ri64(mut a, rounded_reg, 256); jmp_label(mut a, l_done)
+    bind_label(mut a, l_257_512)
+    mov_ri64(mut a, idx_reg, 8); mov_ri64(mut a, rounded_reg, 512); jmp_label(mut a, l_done)
+
+    bind_label(mut a, l_513_4096)
+    cmp_ri32(mut a, sz_reg, 1024)
+    jcc_label(mut a, 0x8F, l_1025_4096)
+    mov_ri64(mut a, idx_reg, 9); mov_ri64(mut a, rounded_reg, 1024); jmp_label(mut a, l_done)
+    bind_label(mut a, l_1025_4096)
+    cmp_ri32(mut a, sz_reg, 2048)
+    jcc_label(mut a, 0x8F, l_2049_4096)
+    mov_ri64(mut a, idx_reg, 10); mov_ri64(mut a, rounded_reg, 2048); jmp_label(mut a, l_done)
+    bind_label(mut a, l_2049_4096)
+    mov_ri64(mut a, idx_reg, 11); mov_ri64(mut a, rounded_reg, 4096)
+
+    bind_label(mut a, l_done)
+}
+
 fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     var rt_offs: List<i64> = []
     for _ in 0usize..RT_COUNT { rt_offs.push(0) }
@@ -1269,15 +1417,53 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     add_ri32(mut a, RSP, 40)
     ret_op(mut a)
 
-    // 9: RT_ALLOC(rcx = bytes) -> rax = ptr (zero-initialized, 4 MiB lock-free bump arena fast path!)
+    // 9: RT_ALLOC(rcx = bytes) -> rax = ptr (zero-initialized, segregated free-list + 4 MiB bump arena!)
     rt_offs[usize.wrap(RT_ALLOC)] = here(a)
-    // Align rcx up to 8 bytes (min 8)
-    add_ri32(mut a, RCX, 7)
-    and_ri32(mut a, RCX, -8)
     let l_a_big = new_label(mut a)
+    let l_a_mt = new_label(mut a)
+    let l_a_med = new_label(mut a)
+    let l_a_bump = new_label(mut a)
+    let l_a_zero = new_label(mut a)
+    let l_a_zloop = new_label(mut a)
     let l_a_refill = new_label(mut a)
+    let l_mt_spin = new_label(mut a)
+    let l_mt_acq = new_label(mut a)
+    let l_mt_med = new_label(mut a)
+    let l_mt_bump = new_label(mut a)
+    let l_mt_refill = new_label(mut a)
+
     cmp_ri32(mut a, RCX, 65536)
     jcc_label(mut a, 0x8F, l_a_big) // jg > 64KB -> direct OS alloc
+    load_data64(mut a, R11, DATA_MT_ACTIVE)
+    test_rr(mut a, R11, R11)
+    jcc_label(mut a, 0x85, l_a_mt)  // multi-threaded path
+
+    // Single-threaded zero-lock fast path: check segregated free-list first!
+    emit_size_class(mut a, RCX, R10, RCX, l_a_med)
+    lea_data(mut a, R11, DATA_FREELISTS)
+    load64_idx8(mut a, RAX, R11, R10)       // 1: rax = freelists[idx]
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x84, l_a_bump)        // empty -> bump arena
+    load64(mut a, RDX, RAX, 0)              // 2: rdx = *rax (next)
+    store64_idx8(mut a, R11, R10, RDX)      // 3: freelists[idx] = next
+
+    // Zero-fill popped free-list block (RAX = ptr, RCX = rounded size >= 16, multiple of 8)
+    bind_label(mut a, l_a_zero)
+    mov_ri64(mut a, RDX, 0)
+    mov_rr(mut a, R8, RAX)
+    lea_sib_scale(mut a, R9, RAX, RCX, 0)
+    bind_label(mut a, l_a_zloop)
+    store64(mut a, R8, 0, RDX)
+    add_ri32(mut a, R8, 8)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x82, l_a_zloop)       // jb
+    ret_op(mut a)
+
+    bind_label(mut a, l_a_med)
+    add_ri32(mut a, RCX, 7)
+    and_ri32(mut a, RCX, -8)
+
+    bind_label(mut a, l_a_bump)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_sib_scale(mut a, R8, RAX, RCX, 0)
     load_data64(mut a, R9, DATA_ARENA_END)
@@ -1285,6 +1471,7 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     jcc_label(mut a, 0x87, l_a_refill) // ja (unsigned > end)
     store_data64(mut a, DATA_ARENA_CUR, R8)
     ret_op(mut a)
+
     bind_label(mut a, l_a_refill)
     // Refill 4 MiB zero-initialized arena chunk from OS
     push_r(mut a, R12)
@@ -1297,6 +1484,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         call_iat(mut a, IAT_HEAP_ALLOC)
         add_ri32(mut a, RSP, 32)
     } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         mov_ri64(mut a, RSI, 4194304)
         mov_ri64(mut a, RDI, 0)
         mov_ri64(mut a, RDX, 3)
@@ -1305,6 +1494,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         mov_ri64(mut a, R9, 0)
         mov_ri64(mut a, RAX, 9)
         syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
     }
     lea_disp(mut a, R8, RAX, 4194304)
     store_data64(mut a, DATA_ARENA_END, R8)
@@ -1312,7 +1503,81 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     store_data64(mut a, DATA_ARENA_CUR, R9)
     pop_r(mut a, R12)
     ret_op(mut a)
+
+    // Multi-threaded path: acquire DATA_ALLOC_LOCK via lock cmpxchg + pause
+    bind_label(mut a, l_a_mt)
+    lea_data(mut a, R11, DATA_ALLOC_LOCK)
+    mov_ri64(mut a, R10, 1)
+    bind_label(mut a, l_mt_spin)
+    mov_ri64(mut a, RAX, 0)
+    lock_cmpxchg64(mut a, R11, 0, R10)
+    jcc_label(mut a, 0x84, l_mt_acq)
+    pause_op(mut a)
+    jmp_label(mut a, l_mt_spin)
+    bind_label(mut a, l_mt_acq)
+
+    emit_size_class(mut a, RCX, R10, RCX, l_mt_med)
+    lea_data(mut a, R11, DATA_FREELISTS)
+    load64_idx8(mut a, RAX, R11, R10)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x84, l_mt_bump)
+    load64(mut a, RDX, RAX, 0)
+    store64_idx8(mut a, R11, R10, RDX)
+    mov_ri64(mut a, RDX, 0)
+    store_data64(mut a, DATA_ALLOC_LOCK, RDX) // unlock before zeroing!
+    jmp_label(mut a, l_a_zero)
+
+    bind_label(mut a, l_mt_med)
+    add_ri32(mut a, RCX, 7)
+    and_ri32(mut a, RCX, -8)
+
+    bind_label(mut a, l_mt_bump)
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_sib_scale(mut a, R8, RAX, RCX, 0)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x87, l_mt_refill)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_ALLOC_LOCK, R10)
+    ret_op(mut a)
+
+    bind_label(mut a, l_mt_refill)
+    push_r(mut a, R12)
+    mov_rr(mut a, R12, RCX)
+    if is_win {
+        sub_ri32(mut a, RSP, 32)
+        mov_ri64(mut a, R8, 4194304)
+        mov_ri64(mut a, RDX, 8)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_ALLOC)
+        add_ri32(mut a, RSP, 32)
+    } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
+        mov_ri64(mut a, RSI, 4194304)
+        mov_ri64(mut a, RDI, 0)
+        mov_ri64(mut a, RDX, 3)
+        mov_ri64(mut a, R10, 0x22)
+        mov_ri64(mut a, R8, -1)
+        mov_ri64(mut a, R9, 0)
+        mov_ri64(mut a, RAX, 9)
+        syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
+    }
+    lea_disp(mut a, R8, RAX, 4194304)
+    store_data64(mut a, DATA_ARENA_END, R8)
+    lea_sib_scale(mut a, R9, RAX, R12, 0)
+    store_data64(mut a, DATA_ARENA_CUR, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_ALLOC_LOCK, R10)
+    pop_r(mut a, R12)
+    ret_op(mut a)
+
     bind_label(mut a, l_a_big)
+    add_ri32(mut a, RCX, 7)
+    and_ri32(mut a, RCX, -8)
     if is_win {
         sub_ri32(mut a, RSP, 40)
         mov_rr(mut a, R8, RCX)
@@ -1322,6 +1587,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         add_ri32(mut a, RSP, 40)
         ret_op(mut a)
     } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         mov_rr(mut a, RSI, RCX)
         mov_ri64(mut a, RDI, 0)
         mov_ri64(mut a, RDX, 3)
@@ -1330,8 +1597,73 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         mov_ri64(mut a, R9, 0)
         mov_ri64(mut a, RAX, 9)
         syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
         ret_op(mut a)
     }
+    resolve_local_labels(mut a)
+
+    // 71: RT_FREE(rcx = ptr, rdx = bytes) — segregated free-list push (<= 4096) or HeapFree/munmap (> 65536)
+    rt_offs[usize.wrap(RT_FREE)] = here(a)
+    let l_f_ret = new_label(mut a)
+    let l_f_big = new_label(mut a)
+    let l_f_mt = new_label(mut a)
+    let l_fm_spin = new_label(mut a)
+    let l_fm_acq = new_label(mut a)
+    test_rr(mut a, RCX, RCX)
+    jcc_label(mut a, 0x84, l_f_ret)
+    cmp_ri32(mut a, RDX, 0)
+    jcc_label(mut a, 0x8E, l_f_ret)
+    cmp_ri32(mut a, RDX, 65536)
+    jcc_label(mut a, 0x8F, l_f_big)
+    emit_size_class(mut a, RDX, R10, R9, l_f_ret)
+    lea_data(mut a, R11, DATA_FREELISTS)
+    load_data64(mut a, R8, DATA_MT_ACTIVE)
+    test_rr(mut a, R8, R8)
+    jcc_label(mut a, 0x85, l_f_mt)
+    // Single-threaded 3-instruction zero-lock push
+    load64_idx8(mut a, R8, R11, R10)        // 1: r8 = freelists[idx]
+    store64(mut a, RCX, 0, R8)              // 2: *ptr = old_head
+    store64_idx8(mut a, R11, R10, RCX)      // 3: freelists[idx] = ptr
+    ret_op(mut a)
+    bind_label(mut a, l_f_mt)
+    lea_data(mut a, R9, DATA_ALLOC_LOCK)
+    mov_ri64(mut a, R8, 1)
+    bind_label(mut a, l_fm_spin)
+    mov_ri64(mut a, RAX, 0)
+    lock_cmpxchg64(mut a, R9, 0, R8)
+    jcc_label(mut a, 0x84, l_fm_acq)
+    pause_op(mut a)
+    jmp_label(mut a, l_fm_spin)
+    bind_label(mut a, l_fm_acq)
+    load64_idx8(mut a, R8, R11, R10)
+    store64(mut a, RCX, 0, R8)
+    store64_idx8(mut a, R11, R10, RCX)
+    mov_ri64(mut a, R8, 0)
+    store64(mut a, R9, 0, R8)
+    ret_op(mut a)
+    bind_label(mut a, l_f_big)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, RCX)              // lpMem = ptr
+        mov_ri64(mut a, RDX, 0)             // dwFlags = 0
+        load_data64(mut a, RCX, DATA_HEAP)  // hHeap
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+        ret_op(mut a)
+    } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
+        mov_rr(mut a, RDI, RCX)             // addr
+        mov_rr(mut a, RSI, RDX)             // length
+        mov_ri64(mut a, RAX, 11)            // SYS_munmap
+        syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
+        ret_op(mut a)
+    }
+    bind_label(mut a, l_f_ret)
+    ret_op(mut a)
     resolve_local_labels(mut a)
 
     // 10: RT_LIST_NEW(rcx = initial_cap) -> rax = ListHeader* (lazy 24B empty header for cap==0, zero-push bump fast path!)
@@ -1342,6 +1674,9 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     cmp_ri32(mut a, RCX, 0)
     jcc_label(mut a, 0x8F, l_ln_nz) // jg -> non-zero cap
     // cap <= 0: lazy empty list header only (24 bytes, data=0, len=0, cap=0 -> 3.7x RAM savings!)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_ln_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R9, RAX, 24)
     load_data64(mut a, R10, DATA_ARENA_END)
@@ -1360,6 +1695,9 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     bind_label(mut a, l_ln_cmin)
     cmp_ri32(mut a, RCX, 4096)
     jcc_label(mut a, 0x8F, l_ln_slow)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_ln_slow)
     mov_rr(mut a, R8, RCX)
     shl_imm(mut a, R8, 3)
     add_ri32(mut a, R8, 24)
@@ -1452,6 +1790,18 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     store64_idx8(mut a, RAX, R8, R12)
     add_ri32(mut a, R8, 1)
     store64(mut a, RBX, 8, R8)
+    // Free old backing buffer if non-null and not inline (hdr + 24) from RT_LIST_NEW/COPY bump fast path!
+    let l_pg_nofree = new_label(mut a)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_pg_nofree)
+    lea_disp(mut a, RDX, RBX, 24)
+    cmp_rr(mut a, R10, RDX)
+    jcc_label(mut a, 0x84, l_pg_nofree)
+    mov_rr(mut a, RCX, R10)
+    mov_rr(mut a, RDX, R13)
+    shl_imm(mut a, RDX, 2) // old_cap * 8 = (new_cap / 2) * 8 = new_cap * 4
+    call_rt(mut a, RT_FREE)
+    bind_label(mut a, l_pg_nofree)
     pop_r(mut a, R13)
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
@@ -1595,6 +1945,8 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
 
     // 17: RT_PANIC(rcx = rdata_lit_ptr [len:i64][bytes...])
     rt_offs[usize.wrap(RT_PANIC)] = here(a)
+    mov_ri64(mut a, RAX, 1)
+    store_data64(mut a, DATA_PANICKED, RAX)
     mov_rr(mut a, RDX, RCX)
     mov_ri64(mut a, RCX, 1)
     if is_win {
@@ -1656,10 +2008,13 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
 
     // 20: RT_PAIR(rcx = tag, rdx = val) -> rax = ptr [tag:i64, val:i64] (zero-push bump fast path!)
     rt_offs[usize.wrap(RT_PAIR)] = here(a)
+    let l_pair_slow = new_label(mut a)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_pair_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R8, RAX, 16)
     load_data64(mut a, R9, DATA_ARENA_END)
-    let l_pair_slow = new_label(mut a)
     cmp_rr(mut a, R8, R9)
     jcc_label(mut a, 0x87, l_pair_slow) // ja -> slow refill
     store_data64(mut a, DATA_ARENA_CUR, R8)
@@ -1684,10 +2039,13 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
 
     // 21: RT_STR_FROM_LIT(rcx = rdata_lit [len:i64][bytes...][0]) -> rax = StrBuf* (zero-push bump fast path!)
     rt_offs[usize.wrap(RT_STR_FROM_LIT)] = here(a)
+    let l_sfl_slow = new_label(mut a)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sfl_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R8, RAX, 24)
     load_data64(mut a, R9, DATA_ARENA_END)
-    let l_sfl_slow = new_label(mut a)
     cmp_rr(mut a, R8, R9)
     jcc_label(mut a, 0x87, l_sfl_slow)
     store_data64(mut a, DATA_ARENA_CUR, R8)
@@ -1750,8 +2108,14 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     load64(mut a, RDX, RBX, 0)     // old_data
     load64(mut a, R8, RBX, 8)      // len
     call_rt(mut a, RT_MEMCPY)
+    // Free old heap buffer (only when old_cap > 0; cap == 0 means immutable .rdata literal!)
+    load64(mut a, RCX, RBX, 0)     // old_data
+    load64(mut a, RDX, RBX, 16)    // old_cap
     store64(mut a, RBX, 0, R12)
     store64(mut a, RBX, 16, R13)
+    test_rr(mut a, RDX, RDX)
+    jcc_label(mut a, 0x84, l_se_ok)
+    call_rt(mut a, RT_FREE)
     bind_label(mut a, l_se_ok)
     pop_r(mut a, R13)
     pop_r(mut a, R12)
@@ -1816,6 +2180,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     test_rr(mut a, R8, R8)
     jcc_label(mut a, 0x85, l_sc_mut)
     // cap == 0 (immutable .rdata literal): allocate 24B header sharing data with cap=0 (COW on mutate!)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sc_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R9, RAX, 24)
     load_data64(mut a, R10, DATA_ARENA_END)
@@ -2513,6 +2880,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     let l_lc_nz = new_label(mut a)
     cmp_ri32(mut a, R8, 0)
     jcc_label(mut a, 0x8F, l_lc_nz)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_lc_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R10, RAX, 24)
     load_data64(mut a, R11, DATA_ARENA_END)
@@ -2527,6 +2897,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     bind_label(mut a, l_lc_nz)
     cmp_ri32(mut a, R8, 4096)
     jcc_label(mut a, 0x8F, l_lc_slow)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_lc_slow)
     mov_rr(mut a, R9, R8)
     shl_imm(mut a, R9, 3)
     add_ri32(mut a, R9, 24)
@@ -2581,10 +2954,13 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
 
     // 36: RT_MAP_NEW(rcx = key_is_str) -> rax = MapHeader* (LAZY 48B empty header: [0]=buckets,[8]=len,[16]=cap,[24]=key_kind,[32]=hash_fn,[40]=eq_fn)
     rt_offs[usize.wrap(RT_MAP_NEW)] = here(a)
+    let l_mn_slow = new_label(mut a)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_mn_slow)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
     lea_disp(mut a, R8, RAX, 48)
     load_data64(mut a, R9, DATA_ARENA_END)
-    let l_mn_slow = new_label(mut a)
     cmp_rr(mut a, R8, R9)
     jcc_label(mut a, 0x87, l_mn_slow)
     store_data64(mut a, DATA_ARENA_CUR, R8)
@@ -2727,6 +3103,12 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     add_ri32(mut a, R14, 1)
     jmp_label(mut a, l_re)
     bind_label(mut a, l_ree)
+    // Free old buckets array (old_cap * 24 bytes) after rehash!
+    load64(mut a, RCX, RBP, -48)
+    load64(mut a, RDX, RBP, -56)
+    lea_sib_scale(mut a, RDX, RDX, RDX, 1) // old_cap * 3
+    shl_imm(mut a, RDX, 3)                 // old_cap * 24
+    call_rt(mut a, RT_FREE)
     bind_label(mut a, l_mi_nogrow)
     // Hash key (R12) -> R14 = start slot index
     load64(mut a, R9, RBX, 24)  // key_kind: 0=int, 1=str, 2=custom
@@ -4055,10 +4437,15 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
 
-    // 65: RT_THREAD_SPAWN(rcx = fn_ptr, rdx = arg) -> rax = HANDLE
+    // 65: RT_THREAD_SPAWN(rcx = fn_ptr, rdx = arg) -> rax = HANDLE (Win64) / ThreadMeta* (Linux)
     rt_offs[usize.wrap(RT_THREAD_SPAWN)] = here(a)
-    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+    // Atomically mark multi-threading active before spawning child thread!
+    lea_data(mut a, R10, DATA_MT_ACTIVE)
+    mov_ri64(mut a, RAX, 1)
+    lock_xadd64(mut a, R10, 0, RAX)
+    mfence_op(mut a)
     if is_win {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
         mov_rr(mut a, R8, RCX)
         mov_rr(mut a, R9, RDX)
         mov_ri64(mut a, RCX, 0)
@@ -4066,24 +4453,133 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         mov_ri64(mut a, RAX, 0); store64(mut a, RSP, 32, RAX)
         store64(mut a, RSP, 40, RAX)
         call_iat(mut a, IAT_CREATE_THREAD)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
     } else {
+        // Linux raw clone(2): mmap 2 MiB stack, store ThreadMeta at top [stack+2MiB-32]:
+        //   +0: tid_word (u32=1, cleared & futex-woken by kernel on thread exit via CLONE_CHILD_CLEARTID)
+        //   +8: stack_base, +16: fn_ptr, +24: arg
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 64)
+        store64(mut a, RBP, -8, RBX)
+        store64(mut a, RBP, -16, R12)
+        store64(mut a, RBP, -24, R13)
+        store64(mut a, RBP, -32, RDI)
+        store64(mut a, RBP, -40, RSI)
+        mov_rr(mut a, R12, RCX) // fn_ptr
+        mov_rr(mut a, R13, RDX) // arg
+        // mmap(NULL, 2 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        mov_ri64(mut a, RDI, 0)
+        mov_ri64(mut a, RSI, 2097152)
+        mov_ri64(mut a, RDX, 3)
+        mov_ri64(mut a, R10, 0x22)
+        mov_ri64(mut a, R8, -1)
+        mov_ri64(mut a, R9, 0)
+        mov_ri64(mut a, RAX, 9)
+        syscall_op(mut a)
+        let l_ts_fail = new_label(mut a)
+        let l_ts_clone_err = new_label(mut a)
+        let l_ts_child = new_label(mut a)
+        cmp_ri32(mut a, RAX, 0)
+        jcc_label(mut a, 0x8E, l_ts_fail)
+        mov_rr(mut a, RBX, RAX)                // stack_base
+        lea_disp(mut a, R9, RBX, 2097120)      // meta = stack_base + 2 MiB - 32 (16B aligned)
+        mov_ri64(mut a, RAX, 1)
+        store64(mut a, R9, 0, RAX)             // tid_word = 1
+        store64(mut a, R9, 8, RBX)             // stack_base
+        store64(mut a, R9, 16, R12)            // fn_ptr
+        store64(mut a, R9, 24, R13)            // arg
+        // clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_CHILD_CLEARTID,
+        //       child_stack=meta, ptid=0, ctid=meta, tls=0)
+        mov_ri64(mut a, RDI, 0x00250F00)
+        mov_rr(mut a, RSI, R9)
+        mov_ri64(mut a, RDX, 0)
+        mov_rr(mut a, R10, R9)
+        mov_ri64(mut a, R8, 0)
+        mov_ri64(mut a, RAX, 56)               // SYS_clone
+        syscall_op(mut a)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_ts_child)     // RAX == 0 -> child thread!
+        jcc_label(mut a, 0x8C, l_ts_clone_err) // RAX < 0 -> error
+        // Parent success: return meta handle
+        lea_disp(mut a, RAX, RBX, 2097120)
+        load64(mut a, RSI, RBP, -40)
+        load64(mut a, RDI, RBP, -32)
+        load64(mut a, R13, RBP, -24)
+        load64(mut a, R12, RBP, -16)
+        load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        bind_label(mut a, l_ts_clone_err)
+        mov_rr(mut a, RDI, RBX)
+        mov_ri64(mut a, RSI, 2097152)
+        mov_ri64(mut a, RAX, 11)               // SYS_munmap
+        syscall_op(mut a)
+        bind_label(mut a, l_ts_fail)
         mov_ri64(mut a, RAX, 0)
+        load64(mut a, RSI, RBP, -40)
+        load64(mut a, RDI, RBP, -32)
+        load64(mut a, R13, RBP, -24)
+        load64(mut a, R12, RBP, -16)
+        load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        // Child thread entry (RSP == meta, 16-byte aligned)
+        bind_label(mut a, l_ts_child)
+        load64(mut a, R10, RSP, 16)            // fn_ptr
+        load64(mut a, RCX, RSP, 24)            // arg
+        sub_ri32(mut a, RSP, 32)               // shadow space, stays 16B aligned
+        call_r10(mut a)
+        mov_ri64(mut a, RDI, 0)
+        mov_ri64(mut a, RAX, 60)               // SYS_exit (exits thread only, clears ctid & wakes futex)
+        syscall_op(mut a)
+        resolve_local_labels(mut a)
     }
-    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
 
-    // 66: RT_THREAD_JOIN(rcx = HANDLE)
+    // 66: RT_THREAD_JOIN(rcx = HANDLE / ThreadMeta*)
     rt_offs[usize.wrap(RT_THREAD_JOIN)] = here(a)
-    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
-    store64(mut a, RBP, -8, RBX)
-    mov_rr(mut a, RBX, RCX)
     if is_win {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX)
+        mov_rr(mut a, RBX, RCX)
         mov_ri64(mut a, RDX, -1)
         call_iat(mut a, IAT_WAIT_SINGLE)
         mov_rr(mut a, RCX, RBX)
         call_iat(mut a, IAT_CLOSE_HANDLE)
+        load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    } else {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX)
+        store64(mut a, RBP, -16, RDI)
+        store64(mut a, RBP, -24, RSI)
+        mov_rr(mut a, RBX, RCX)
+        let l_tj_wait = new_label(mut a)
+        let l_tj_joined = new_label(mut a)
+        let l_tj_done = new_label(mut a)
+        test_rr(mut a, RBX, RBX)
+        jcc_label(mut a, 0x84, l_tj_done)
+        bind_label(mut a, l_tj_wait)
+        load32_z(mut a, RAX, RBX, 0)           // tid_word
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_tj_joined)
+        // futex(&meta->tid_word, FUTEX_WAIT=0, val=tid_word, timeout=NULL)
+        mov_rr(mut a, RDI, RBX)
+        mov_ri64(mut a, RSI, 0)
+        mov_rr(mut a, RDX, RAX)
+        mov_ri64(mut a, R10, 0)
+        mov_ri64(mut a, RAX, 202)              // SYS_futex
+        syscall_op(mut a)
+        jmp_label(mut a, l_tj_wait)
+        bind_label(mut a, l_tj_joined)
+        // munmap(stack_base, 2 MiB)
+        load64(mut a, RDI, RBX, 8)
+        mov_ri64(mut a, RSI, 2097152)
+        mov_ri64(mut a, RAX, 11)               // SYS_munmap
+        syscall_op(mut a)
+        bind_label(mut a, l_tj_done)
+        load64(mut a, RSI, RBP, -24)
+        load64(mut a, RDI, RBP, -16)
+        load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        resolve_local_labels(mut a)
     }
-    load64(mut a, RBX, RBP, -8)
-    mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
 
     // 67: RT_STDIN_READ(rcx = buf_ptr, rdx = cap) -> rax = bytes_read
     rt_offs[usize.wrap(RT_STDIN_READ)] = here(a)
@@ -7766,17 +8262,83 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     if dr == RAX { store_val(mut a, fa, ins.id, RAX) }
                 },
                 CallIndirect => {
-                    for ai in 4usize..ins.args.len() {
-                        load_val(mut a, f, fa, RAX, ins.args[ai])
-                        store64(mut a, RSP, 32 + i64.wrap(ai - 4) * 8, RAX)
+                    let is_win_ci = match a.os { Windows => true, Linux => false }
+                    if is_win_ci or ins.imm == 0 {
+                        // Win64 C-ABI & internal Calx ABI:
+                        // Stack args 5..N at [rsp+32], [rsp+40], ...; first 4 in [RCX, RDX, R8, R9],
+                        // plus mirror f64 args 0..3 into XMM0..XMM3 for Win64 C-ABI!
+                        for ai in 4usize..ins.args.len() {
+                            load_val(mut a, f, fa, RAX, ins.args[ai])
+                            store64(mut a, RSP, 32 + i64.wrap(ai - 4) * 8, RAX)
+                        }
+                        load_val(mut a, f, fa, R10, ins.a)
+                        let nreg = if ins.args.len() < 4 { ins.args.len() } else { 4 }
+                        for ai in 0usize..nreg {
+                            let av = ins.args[ai]
+                            load_val(mut a, f, fa, arg_regs[ai], av)
+                            if is_win_ci {
+                                let rav = resolve_id(f, av)
+                                let is_f64_arg = (av >= 0 and match f.insts[usize.wrap(av)].ty { F64 => true, _ => false }) or (rav >= 0 and match f.insts[usize.wrap(rav)].ty { F64 => true, _ => false })
+                                if is_f64_arg {
+                                    movq_x_r(mut a, i32.wrap(ai), arg_regs[ai])
+                                }
+                            }
+                        }
+                        call_r10(mut a)
+                        if is_win_ci and ins.imm != 0 and match ins.ty { F64 => true, _ => false } {
+                            movq_r_x(mut a, RAX, 0)
+                        }
+                        store_val(mut a, fa, ins.id, RAX)
+                    } else {
+                        // Linux SysV AMD64 C-ABI:
+                        // Integer args in [RDI, RSI, RDX, RCX, R8, R9], float args in XMM0..XMM7,
+                        // overflow args on stack at [RSP+0], [RSP+8], ...; save/restore callee-saved RDI & RSI.
+                        var int_vals: List<i32> = []
+                        var fp_vals: List<i32> = []
+                        var stk_vals: List<i32> = []
+                        for ai in 0usize..ins.args.len() {
+                            let av = ins.args[ai]
+                            let rav = resolve_id(f, av)
+                            let is_f64_arg = (av >= 0 and match f.insts[usize.wrap(av)].ty { F64 => true, _ => false }) or (rav >= 0 and match f.insts[usize.wrap(rav)].ty { F64 => true, _ => false })
+                            if is_f64_arg {
+                                if fp_vals.len() < 8 { fp_vals.push(av) } else { stk_vals.push(av) }
+                            } else {
+                                if int_vals.len() < 6 { int_vals.push(av) } else { stk_vals.push(av) }
+                            }
+                        }
+                        let stk_bytes: i64 = (i64.wrap(stk_vals.len()) * 8 + 15) & (~15)
+                        let total_tmp: i64 = 16 + stk_bytes
+                        sub_ri32(mut a, RSP, total_tmp)
+                        store64(mut a, RSP, total_tmp - 8, RDI)
+                        store64(mut a, RSP, total_tmp - 16, RSI)
+                        for si in 0usize..stk_vals.len() {
+                            load_val(mut a, f, fa, RAX, stk_vals[si])
+                            store64(mut a, RSP, i64.wrap(si) * 8, RAX)
+                        }
+                        for fi in 0usize..fp_vals.len() {
+                            load_val(mut a, f, fa, RAX, fp_vals[fi])
+                            movq_x_r(mut a, i32.wrap(fi), RAX)
+                        }
+                        load_val(mut a, f, fa, R10, ins.a)
+                        // Load [RDX, RCX, R8, R9] first while RDI/RSI/R11 are untouched, then RDI/RSI via RAX/R11
+                        if int_vals.len() > 2 { load_val(mut a, f, fa, RDX, int_vals[2]) }
+                        if int_vals.len() > 3 { load_val(mut a, f, fa, RCX, int_vals[3]) }
+                        if int_vals.len() > 4 { load_val(mut a, f, fa, R8, int_vals[4]) }
+                        if int_vals.len() > 5 { load_val(mut a, f, fa, R9, int_vals[5]) }
+                        if int_vals.len() > 0 { load_val(mut a, f, fa, RAX, int_vals[0]) }
+                        if int_vals.len() > 1 { load_val(mut a, f, fa, R11, int_vals[1]) }
+                        if int_vals.len() > 0 { mov_rr(mut a, RDI, RAX) }
+                        if int_vals.len() > 1 { mov_rr(mut a, RSI, R11) }
+                        mov_ri64(mut a, RAX, i64.wrap(fp_vals.len()))
+                        call_r10(mut a)
+                        if match ins.ty { F64 => true, _ => false } {
+                            movq_r_x(mut a, RAX, 0)
+                        }
+                        load64(mut a, RSI, RSP, total_tmp - 16)
+                        load64(mut a, RDI, RSP, total_tmp - 8)
+                        add_ri32(mut a, RSP, total_tmp)
+                        store_val(mut a, fa, ins.id, RAX)
                     }
-                    load_val(mut a, f, fa, R10, ins.a)
-                    let nreg = if ins.args.len() < 4 { ins.args.len() } else { 4 }
-                    for ai in 0usize..nreg {
-                        load_val(mut a, f, fa, arg_regs[ai], ins.args[ai])
-                    }
-                    call_r10(mut a)
-                    store_val(mut a, fa, ins.id, RAX)
                 },
                 HeapAlloc => {
                     load_val(mut a, f, fa, RCX, ins.a)
@@ -8037,5 +8599,308 @@ pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
         fixups: remaining,
         strings: m.strings.copy(),
         data_size: DATA_TOTAL_SIZE,
+    }
+}
+
+pub struct ExportEntry {
+    pub name: String
+    pub fn_idx: i32
+    pub is_c_abi: bool
+}
+
+pub struct LibCodeImage {
+    pub img: CodeImage
+    pub exports_names: List<String>
+    pub exports_offs: List<i64>
+    pub dllmain_off: i64
+    pub init_off: i64
+    pub fini_off: i64
+}
+
+pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>, on_load_fn: i32) -> LibCodeImage {
+    let str_true = intern_str(mut m, String("true"))
+    let str_false = intern_str(mut m, String("false"))
+    let str_nl = intern_str(mut m, String("\n"))
+    let str_oob = intern_str(mut m, String("panic: index out of bounds"))
+    let str_dot = intern_str(mut m, String("."))
+    let str_minus = intern_str(mut m, String("-"))
+    let str_bcrypt = intern_str(mut m, String("bcrypt.dll"))
+    let str_bcrypt_fn = intern_str(mut m, String("BCryptGenRandom"))
+    let str_win = intern_str(mut m, String("windows"))
+    let str_linux = intern_str(mut m, String("linux"))
+    let str_io_err = intern_str(mut m, String("io error"))
+
+    var a = Asm {
+        os: os,
+        buf: [],
+        fixups: [],
+        lfixes: [],
+        labels: [],
+        str_true: str_true,
+        str_false: str_false,
+        str_nl: str_nl,
+        str_oob: str_oob,
+        str_dot: str_dot,
+        str_minus: str_minus,
+        str_bcrypt: str_bcrypt,
+        str_bcrypt_fn: str_bcrypt_fn,
+        str_win: str_win,
+        str_linux: str_linux,
+        str_io_err: str_io_err,
+    }
+
+    let is_win = match os { Windows => true, Linux => false }
+    let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn)
+    var fn_offs: List<i64> = []
+    for fi in 0usize..m.fns.len() {
+        while (a.buf.len() & 15) != 0 {
+            a.buf.push(0xCCu8)
+        }
+        fn_offs.push(here(a))
+        emit_function(mut a, m.fns[fi], i64.wrap(fi))
+    }
+
+    // 1. Emit C-ABI lifecycle export `calx_init()`
+    while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
+    let init_off = here(a)
+    let l_init_done = new_label(mut a)
+    load_data64(mut a, RAX, DATA_LIB_INIT)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x85, l_init_done)
+    mov_ri64(mut a, RAX, 1)
+    store_data64(mut a, DATA_LIB_INIT, RAX)
+    mov_ri64(mut a, RAX, 0)
+    store_data64(mut a, DATA_PANICKED, RAX)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_ri64(mut a, RCX, -10)
+        call_iat(mut a, IAT_GET_STD_HANDLE)
+        store_data64(mut a, DATA_STDIN, RAX)
+        mov_ri64(mut a, RCX, -11)
+        call_iat(mut a, IAT_GET_STD_HANDLE)
+        store_data64(mut a, DATA_STDOUT, RAX)
+        mov_ri64(mut a, RCX, -12)
+        call_iat(mut a, IAT_GET_STD_HANDLE)
+        store_data64(mut a, DATA_STDERR, RAX)
+        call_iat(mut a, IAT_GET_PROCESS_HEAP)
+        store_data64(mut a, DATA_HEAP, RAX)
+        if on_load_fn >= 0 { call_fn(mut a, i64(on_load_fn)) }
+        add_ri32(mut a, RSP, 40)
+    } else {
+        if on_load_fn >= 0 {
+            sub_ri32(mut a, RSP, 8)
+            call_fn(mut a, i64(on_load_fn))
+            add_ri32(mut a, RSP, 8)
+        }
+    }
+    bind_label(mut a, l_init_done)
+    ret_op(mut a)
+    resolve_local_labels(mut a)
+
+    // 2. Emit C-ABI lifecycle export `calx_shutdown()`
+    while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
+    let fini_off = here(a)
+    mov_ri64(mut a, RAX, 0)
+    store_data64(mut a, DATA_LIB_INIT, RAX)
+    store_data64(mut a, DATA_PANICKED, RAX)
+    ret_op(mut a)
+
+    // 3. Emit C-ABI lifecycle export `calx_panicked() -> i64`
+    while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
+    let panicked_off = here(a)
+    load_data64(mut a, RAX, DATA_PANICKED)
+    ret_op(mut a)
+
+    // 4. Emit Win64 `DllMain(hinstDLL, fdwReason, lpvReserved) -> BOOL`
+    var dllmain_off: i64 = -1
+    if is_win {
+        while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
+        dllmain_off = here(a)
+        let l_dm_ret = new_label(mut a)
+        mov32_rr(mut a, RDX, RDX)
+        cmp_ri32(mut a, RDX, 1) // DLL_PROCESS_ATTACH
+        jcc_label(mut a, 0x85, l_dm_ret)
+        sub_ri32(mut a, RSP, 40)
+        emit8(mut a, 0xE8)
+        let dm_call_off = here(a)
+        emit32(mut a, init_off - (dm_call_off + 4))
+        add_ri32(mut a, RSP, 40)
+        bind_label(mut a, l_dm_ret)
+        mov_ri64(mut a, RAX, 1) // TRUE
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    }
+
+    // 5. Emit C-ABI wrapper thunks for each exported function
+    let int_arg_regs: List<i32> = [RCX, RDX, R8, R9]
+    let sysv_int_regs: List<i32> = [RDI, RSI, RDX, RCX, R8, R9]
+    var exports_names: List<String> = []
+    var exports_offs: List<i64> = []
+    var exported_set = Set<String>()
+
+    for ei in 0usize..exports.len() {
+        let ent = exports[ei].copy()
+        exports_names.push(ent.name.copy())
+        exported_set.insert(ent.name.copy())
+        if not ent.is_c_abi or ent.fn_idx < 0 or usize.wrap(ent.fn_idx) >= m.fns.len() {
+            let direct_off: i64 = if ent.fn_idx >= 0 and usize.wrap(ent.fn_idx) < fn_offs.len() {
+                fn_offs[usize.wrap(ent.fn_idx)]
+            } else {
+                0
+            }
+            exports_offs.push(direct_off)
+            continue
+        }
+
+        let target_fn = m.fns[usize.wrap(ent.fn_idx)].copy()
+        let nparams = target_fn.param_types.len()
+        let ret_is_f64 = match target_fn.ret_ty { F64 => true, _ => false }
+        while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
+        let thunk_off = here(a)
+        exports_offs.push(thunk_off)
+
+        if is_win {
+            // Win64 C-ABI -> Internal Calx:
+            // Float params 0..3 arrive in XMM0..XMM3; move into [RCX, RDX, R8, R9].
+            // Stack params 4..N already lie at [RSP+40..] on entry (== [RBP+48..] after target push rbp!).
+            let nreg = if nparams < 4 { nparams } else { 4 }
+            if not ret_is_f64 {
+                for pi in 0usize..nreg {
+                    if match target_fn.param_types[pi] { F64 => true, _ => false } {
+                        movq_r_x(mut a, int_arg_regs[pi], i32.wrap(pi))
+                    }
+                }
+                jmp_fn(mut a, i64(ent.fn_idx))
+            } else if nparams <= 4 {
+                sub_ri32(mut a, RSP, 40)
+                for pi in 0usize..nreg {
+                    if match target_fn.param_types[pi] { F64 => true, _ => false } {
+                        movq_r_x(mut a, int_arg_regs[pi], i32.wrap(pi))
+                    }
+                }
+                call_fn(mut a, i64(ent.fn_idx))
+                movq_x_r(mut a, 0, RAX)
+                add_ri32(mut a, RSP, 40)
+                ret_op(mut a)
+            } else {
+                push_r(mut a, RBP)
+                mov_rr(mut a, RBP, RSP)
+                let extra_stk: i64 = i64.wrap(nparams - 4) * 8
+                let fsz: i64 = (32 + extra_stk + 15) & (~15)
+                sub_ri32(mut a, RSP, fsz)
+                for pi in 4usize..nparams {
+                    load64(mut a, RAX, RBP, 48 + i64.wrap(pi - 4) * 8)
+                    store64(mut a, RSP, 32 + i64.wrap(pi - 4) * 8, RAX)
+                }
+                for pi in 0usize..4usize {
+                    if match target_fn.param_types[pi] { F64 => true, _ => false } {
+                        movq_r_x(mut a, int_arg_regs[pi], i32.wrap(pi))
+                    }
+                }
+                call_fn(mut a, i64(ent.fn_idx))
+                movq_x_r(mut a, 0, RAX)
+                mov_rr(mut a, RSP, RBP)
+                pop_r(mut a, RBP)
+                ret_op(mut a)
+            }
+        } else {
+            // Linux SysV AMD64 C-ABI -> Internal Calx:
+            // SysV passes int args in [RDI, RSI, RDX, RCX, R8, R9], f64 in XMM0..XMM7, overflow at [RBP+16..].
+            // Internal Calx expects args 0..3 in [RCX, RDX, R8, R9] and args 4..N at [RSP+32..].
+            push_r(mut a, RBP)
+            mov_rr(mut a, RBP, RSP)
+            let extra_out: i64 = if nparams > 4 { i64.wrap(nparams - 4) * 8 } else { 0 }
+            let fsz: i64 = (32 + 32 + extra_out + 15) & (~15) // 32B tmp [RBP-32..-8] + 32B shadow + extra_out
+            sub_ri32(mut a, RSP, fsz)
+            var int_i: usize = 0
+            var fp_i: usize = 0
+            var stk_i: i64 = 0
+            for pi in 0usize..nparams {
+                let p_f64 = match target_fn.param_types[pi] { F64 => true, _ => false }
+                if p_f64 {
+                    if fp_i < 8 {
+                        movq_r_x(mut a, RAX, i32.wrap(fp_i))
+                        fp_i += 1
+                    } else {
+                        load64(mut a, RAX, RBP, 16 + stk_i * 8)
+                        stk_i += 1
+                    }
+                } else {
+                    if int_i < 6 {
+                        mov_rr(mut a, RAX, sysv_int_regs[int_i])
+                        int_i += 1
+                    } else {
+                        load64(mut a, RAX, RBP, 16 + stk_i * 8)
+                        stk_i += 1
+                    }
+                }
+                if pi < 4 {
+                    store64(mut a, RBP, -8 - i64.wrap(pi) * 8, RAX)
+                } else {
+                    store64(mut a, RSP, 32 + i64.wrap(pi - 4) * 8, RAX)
+                }
+            }
+            let nreg = if nparams < 4 { nparams } else { 4 }
+            for pi in 0usize..nreg {
+                load64(mut a, int_arg_regs[pi], RBP, -8 - i64.wrap(pi) * 8)
+            }
+            call_fn(mut a, i64(ent.fn_idx))
+            if ret_is_f64 {
+                movq_x_r(mut a, 0, RAX)
+            }
+            mov_rr(mut a, RSP, RBP)
+            pop_r(mut a, RBP)
+            ret_op(mut a)
+        }
+    }
+
+    // 6. Export lifecycle entry points (calx_init, calx_shutdown, calx_panicked)
+    if not exported_set.contains(String("calx_init")) {
+        exports_names.push(String("calx_init"))
+        exports_offs.push(init_off)
+    }
+    if not exported_set.contains(String("calx_shutdown")) {
+        exports_names.push(String("calx_shutdown"))
+        exports_offs.push(fini_off)
+    }
+    if not exported_set.contains(String("calx_panicked")) {
+        exports_names.push(String("calx_panicked"))
+        exports_offs.push(panicked_off)
+    }
+
+    var remaining: List<Fixup> = []
+    for i in 0usize..a.fixups.len() {
+        let fx = a.fixups[i]
+        match fx.kind {
+            FnCall => {
+                let target_off = fn_offs[usize.wrap(fx.target)]
+                patch32(mut a, fx.code_off, target_off - (fx.code_off + 4))
+            },
+            RtCall => {
+                let target_off = rt_offs[usize.wrap(fx.target)]
+                patch32(mut a, fx.code_off, target_off - (fx.code_off + 4))
+            },
+            _ => {
+                remaining.push(fx)
+            },
+        }
+    }
+
+    let img = CodeImage {
+        code: a.buf,
+        entry_off: entry_off,
+        fn_offs: fn_offs,
+        rt_offs: rt_offs,
+        fixups: remaining,
+        strings: m.strings.copy(),
+        data_size: DATA_TOTAL_SIZE,
+    }
+    return LibCodeImage {
+        img: img,
+        exports_names: exports_names,
+        exports_offs: exports_offs,
+        dllmain_off: dllmain_off,
+        init_off: init_off,
+        fini_off: fini_off,
     }
 }
