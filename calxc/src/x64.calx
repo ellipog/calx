@@ -1266,6 +1266,14 @@ fn vfmadd213sd_xxx(a: mut Asm, dst: i32, s1: i32, s2: i32) {
 fn vfmadd213sd_x_rsp(a: mut Asm, dst: i32, s1: i32) {
     vex3(mut a, dst, 0, RSP, 2, 1, s1, 0, 1); emit8(mut a, 0xA9); emit8(mut a, modrm(0, dst, 4)); emit8(mut a, 0x24)
 }
+fn vfmadd213sd_xx_lbl(a: mut Asm, dst: i32, s1: i32, lbl: i32) {
+    vex3(mut a, dst, 0, 0, 2, 1, s1, 0, 1)
+    emit8(mut a, 0xA9)
+    emit8(mut a, modrm(0, dst, 5))
+    let off = here(a)
+    emit32(mut a, 0)
+    a.lfixes.push(LocalFix { code_off: off, label_id: lbl })
+}
 
 // --- Built-in Native Micro-Runtime Emission (Pure x86-64 Machine Code!) ---
 
@@ -5901,10 +5909,10 @@ fn load_f64_xmm(a: mut Asm, f: IrFn, fa: FnAlloc, dst_x: i32, v: i32) {
     movq_x_r(mut a, dst_x, r)
 }
 
-fn get_xmm(a: mut Asm, f: IrFn, fa: FnAlloc, v: i32, scratch_x: i32) -> i32 {
+fn get_xmm_p(a: mut Asm, f: IrFn, fa: FnAlloc, fp: mut F64Pool, v: i32, scratch_x: i32) -> i32 {
     let dx = direct_xmm(f, fa, v)
     if dx >= 0 { return dx }
-    load_f64_xmm(mut a, f, fa, scratch_x, v)
+    load_f64_xmm_p(mut a, f, fa, mut fp, scratch_x, v)
     return scratch_x
 }
 
@@ -8300,7 +8308,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                                 let lbl = intern_f64_const(mut a, mut fp, cbits)
                                 vsd_rr_lbl(mut a, opc, dst_x, dst_x, lbl)
                             } else {
-                                let rx = get_xmm(mut a, f, fa, fop_ins.b, 1)
+                                let rx = get_xmm_p(mut a, f, fa, mut fp, fop_ins.b, 1)
                                 vsd_rrr(mut a, opc, dst_x, dst_x, rx)
                             }
                         }
@@ -8564,7 +8572,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     }
                 },
                 FSqrt => {
-                    let sx = get_xmm(mut a, f, fa, ins.a, 0)
+                    let sx = get_xmm_p(mut a, f, fa, mut fp, ins.a, 0)
                     if let dx = fa.temp_xmm.get(ins.id) {
                         sqrtsd_xx(mut a, dx, sx)
                     } else {
@@ -8573,12 +8581,15 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     }
                 },
                 FMulAdd => {
-                    let ax = get_xmm(mut a, f, fa, ins.a, 0)
+                    let ax = get_xmm_p(mut a, f, fa, mut fp, ins.a, 0)
                     if ax != 0 { movsd_xx(mut a, 0, ax) }
-                    let bx = get_xmm(mut a, f, fa, ins.b, 1)
+                    let bx = get_xmm_p(mut a, f, fa, mut fp, ins.b, 1)
                     let cx = direct_xmm(f, fa, ins.c)
                     if cx >= 0 {
                         vfmadd213sd_xxx(mut a, 0, bx, cx)
+                    } else if let cbits = const_f64_bits_of(f, ins.c) {
+                        let lbl = intern_f64_const(mut a, mut fp, cbits)
+                        vfmadd213sd_xx_lbl(mut a, 0, bx, lbl)
                     } else {
                         load_val(mut a, f, fa, RAX, ins.c)
                         push_r(mut a, RAX)
@@ -8603,16 +8614,16 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     }
                 },
                 F2I => {
-                    let sx = get_xmm(mut a, f, fa, ins.a, 0)
+                    let sx = get_xmm_p(mut a, f, fa, mut fp, ins.a, 0)
                     let dst = target_gpr(fa, ins.id)
                     cvttsd2si_rx(mut a, dst, sx)
                     if ins.imm == 1 {
-                        // Hardware inline saturating f64 -> i64 (0-cycle cold branch on normal values!)
-                        mov_ri64(mut a, RCX, -9223372036854775807 - 1)
-                        cmp_rr(mut a, dst, RCX)
+                        // Hardware inline saturating f64 -> i64: 12B `mov rcx, dst; neg rcx; jo cold` (OF=1 iff i64.MIN)
+                        mov_rr(mut a, RCX, dst)
+                        neg_r(mut a, RCX)
                         let l_cold = new_label(mut a)
                         let l_ret = new_label(mut a)
-                        jcc_label(mut a, 0x84, l_cold)
+                        jcc_label(mut a, 0x80, l_cold)
                         bind_label(mut a, l_ret)
                         sat_lbls.push(l_cold); sat_rets.push(l_ret); sat_dsts.push(dst); sat_srcs.push(sx); sat_modes.push(1)
                     } else if ins.imm == 2 {
@@ -8648,8 +8659,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe => {
-                    let lx = get_xmm(mut a, f, fa, ins.a, 0)
-                    let rx = get_xmm(mut a, f, fa, ins.b, 1)
+                    let lx = get_xmm_p(mut a, f, fa, mut fp, ins.a, 0)
+                    let rx = get_xmm_p(mut a, f, fa, mut fp, ins.b, 1)
                     match ins.op {
                         FCmpEq => {
                             ucomisd_xx(mut a, lx, rx)
@@ -9645,8 +9656,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                                 }
                             },
                             _ => {
-                                let lx = get_xmm(mut a, f, fa, ci.a, 0)
-                                let rx = get_xmm(mut a, f, fa, ci.b, 1)
+                                let lx = get_xmm_p(mut a, f, fa, mut fp, ci.a, 0)
+                                let rx = get_xmm_p(mut a, f, fa, mut fp, ci.b, 1)
                                 match ci.op {
                                     FCmpEq => {
                                         ucomisd_xx(mut a, lx, rx)
