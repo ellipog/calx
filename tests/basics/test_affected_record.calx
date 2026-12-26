@@ -282,8 +282,10 @@ fn main() {
         old("{folder}/.trimmed", 1)
     }
     _ = test(dir.copy(), ["quick"]).env("CALX_CACHE_MB", "1").output()!
+    // The real record can start with the same letters as any of the four large ones.
+    assert(exists(file.copy()))
     for name in list(folder.copy())! {
-        if name.starts_with("aa") or name.starts_with("bb") or name.starts_with("cc") or name.starts_with("dd") {
+        if name.ends_with(".txt") and "{folder}/{name}" != file {
             println("kept {name[0..1]}")
         } else if name.contains(".tmp") {
             println("kept {name}")
