@@ -202,6 +202,7 @@ These aren't part of `std`, since most programs have no use for them. A program 
 | Package | |
 | --- | --- |
 | [`media`](../../packages/media) | What a program that records needs between its devices and its files: times, packets, the last stretch of a recording kept in memory or on a disk, and files that are whole or not there. It has made-up devices to test with, and uses no others |
+| [`ffmpeg`](../../packages/ffmpeg) | Video and sound in MP4 and Matroska files, by way of the `ffmpeg` and `ffprobe` that are installed |
 
 [`examples/pipeline`](../../examples/pipeline) is a whole recorder made of the first, from made-up frames to a clip that's decoded again and compared.
 

@@ -1,0 +1,132 @@
+/// Makes a file that was cut short or damaged playable again, or says that it can't.
+import decode.{check, Checked}
+import media.time.{Round}
+import part.{Part}
+import probe.{Base, Kind, packets}
+import tools.{file_url, MediaError, Tools}
+
+/// What became of a file.
+pub enum Mended {
+    /// There was nothing wrong with it, and nothing was written.
+    Whole
+    /// What could be saved is in the new file, and all of that decodes.
+    Saved(Saved)
+}
+
+pub struct Saved {
+    /// What the decoders and the container check found.
+    pub problems: List<String>
+    /// How many of the pictures there were are in the new file, and how many the old one had that could
+    /// still be told apart. How many it had before it was damaged can't be known.
+    pub pictures: u64
+    pub of: u64
+    /// Where the new file ends, in microseconds. It starts at 0.
+    pub micros: i64
+}
+
+/// Looks through all of `from`, and if something's wrong with it writes to `to` everything before the
+/// first damage, up to the keyframe before it, without encoding it again. Fails with `Damaged` when not
+/// even the first pictures can be saved. `from` is never changed.
+///
+/// What's damaged in a way that still decodes isn't noticed.
+pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
+    let found = try check(tools, from)
+    if found.is_whole() {
+        return Mended.Whole
+    }
+    let video = found.info.of(Kind.Video)
+    if video.is_empty() {
+        fail MediaError.Damaged("it has no pictures, {why(found)}")
+    }
+    // Keyframes are where the video can end, as nothing decoded before one needs anything after it.
+    let base = video[0].base
+    let start = found.info.start ?? 0
+    var ends = List<i64>()
+    var of: u64 = 0
+    var last: i64 = 0
+    var past_gap = false
+    for p in try packets(tools, from, false) {
+        if p.stream != video[0].index {
+            continue
+        }
+        of += 1
+        // A remux drops the gap itself. A later cluster can then appear to decode
+        // even though its pictures depend on packets that were dropped.
+        if let gap = found.gap {
+            if (p.pos ?? gap) >= gap {
+                past_gap = true
+            }
+        }
+        if past_gap {
+            continue
+        }
+        let at = p.dts ?? p.pts ?? last
+        if p.key and of > 1 {
+            if let e = end_at(base, at, start) {
+                ends.push(e)
+            }
+        }
+        last = at.max(last).saturating_add(p.duration.max(1))
+    }
+    if not past_gap {
+        if let e = end_at(base, last, start) {
+            ends.push(e)
+        }
+    }
+    // Once damage is inside it stays inside, so the longest that's whole is found by halves.
+    let kind = if found.info.format.contains("matroska") { "matroska" } else { "mp4" }
+    var part = try Part.new(to)
+    var good: usize = 0
+    var bad = ends.len() + 1
+    while bad - good > 1 {
+        let middle = (good + bad) / 2
+        let whole = match copied(tools, from, part.path(), kind, ends[middle - 1]) {
+            ok(c) => c.is_whole(),
+            err(Damaged(_) | Failed(_)) => false,
+            err(e) => fail e,
+        }
+        if whole {
+            good = middle
+        } else {
+            bad = middle
+        }
+    }
+    if good == 0 {
+        fail MediaError.Damaged("not even its first pictures can be saved, {why(found)}")
+    }
+    // The last one tried isn't always the one to keep.
+    let c = try copied(tools, from, part.path(), kind, ends[good - 1])
+    if not c.is_whole() {
+        fail MediaError.Damaged(why(c))
+    }
+    try part.settle()
+    var pictures: u64 = 0
+    for i in 0..c.streams.len() {
+        if c.info.streams[i].kind == Kind.Video {
+            pictures += c.streams[i].packets
+        }
+    }
+    return Mended.Saved(Saved { problems: found.problems.copy(), pictures: pictures, of: of, micros: c.info.micros ?? 0 })
+}
+
+fn why(c: Checked) -> String {
+    return if c.problems.is_empty() { "and nothing in it decodes" } else { "and the decoder says: {c.problems[0]}" }
+}
+
+// Where to end a copy so that it has every packet before the one at `at`, and not that one: in whole
+// microseconds from `start`, the file's own, as that's what ffmpeg counts from. `none` for a time so
+// far off that it can't be said in them, which only a damaged file has.
+fn end_at(base: Base, at: i64, start: i64) -> i64? {
+    let there = base.micros(at, Round.Down) else return none
+    return there.checked_sub(start)
+}
+
+// Copies the packets of `from` that are decoded before `end`, in microseconds from its start, and checks
+// what that gives.
+fn copied(tools: Tools, from: String, to: String, kind: str, end: i64) -> Checked ! MediaError {
+    _ = try tools.run([
+        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err", "-i", file_url(from), "-map", "0", "-c", "copy", "-to", "{end}us", "-f",
+        String(kind), "-y", file_url(to),
+    ])
+    return try check(tools, to)
+}

@@ -1,0 +1,220 @@
+/// Joins files that follow each other into one, with the packets as they are.
+import decode.{check}
+import media.time.{Round}
+import part.{Part}
+import probe.{Info, Kind, packets, Stream}
+import tools.{file_url, last_lines, MediaError, Tools}
+
+/// Everything in which `b` differs from `a` that would make them undecodable as one stream, or play at
+/// the wrong speed. Nothing when they fit together.
+pub fn differences(a: Info, b: Info) -> List<String> {
+    if a.streams.len() != b.streams.len() {
+        return ["{a.streams.len()} streams and {b.streams.len()}"]
+    }
+    var out = List<String>()
+    for i in 0..a.streams.len() {
+        let (x, y) = (a.streams[i].copy(), b.streams[i].copy())
+        if x.kind != y.kind or x.codec != y.codec {
+            out.push("stream {i} is {x.codec} and {y.codec}")
+            continue
+        }
+        if x.kind == Kind.Video {
+            if x.width != y.width or x.height != y.height {
+                out.push("stream {i} is {x.width}x{x.height} and {y.width}x{y.height}")
+            }
+            if x.pixels != y.pixels {
+                out.push("stream {i} is {x.pixels} and {y.pixels}")
+            }
+            if x.profile != y.profile or x.level != y.level {
+                out.push("stream {i} is {x.profile} level {x.level} and {y.profile} level {y.level}")
+            }
+        } else {
+            if x.rate != y.rate {
+                out.push("stream {i} has {x.rate} samples a second and {y.rate}")
+            }
+            if x.channels != y.channels {
+                out.push("stream {i} has {x.channels} channels and {y.channels}")
+            }
+            if x.format != y.format {
+                out.push("stream {i} is {x.format} and {y.format}")
+            }
+        }
+        if x.base.num != y.base.num or x.base.den != y.base.den {
+            out.push("stream {i} counts in {x.base.num}/{x.base.den} of a second and {y.base.num}/{y.base.den}")
+        }
+        // The description of the packets is once in a file, for all of them. Most of what's above is in it
+        // too, and says better what's wrong.
+        if out.is_empty() and x.setup != y.setup {
+            out.push("stream {i} was encoded with other settings")
+        }
+    }
+    return out
+}
+
+// Tags that say what a file is itself, or which program wrote it, and not what it's about.
+const ITS_OWN: [str; 5] = ["major_brand", "minor_version", "compatible_brands", "encoder", "duration"]
+
+// How long a file is, in microseconds, from its start to the last packet's end.
+fn length(info: Info, has: Held) -> i64 {
+    let start = info.start ?? 0
+    var most: i64 = 0
+    for i in 0..info.streams.len() {
+        let s = info.streams[i].copy()
+        var end = has.ends[i]
+        // A container duration can include AAC's lead-in even when the start already accounts for it.
+        // Only fall back to it when the last packet doesn't say how long it lasts.
+        if has.open[i] or end == i64.MIN {
+            if let d = s.duration {
+                end = end.max((s.start ?? 0).saturating_add(d))
+            } else {
+                most = most.max((info.micros ?? 0).saturating_sub(start))
+            }
+        }
+        if end != i64.MIN {
+            most = most.max((s.base.micros(end, Round.Up) ?? 0).saturating_sub(start))
+        }
+    }
+    return most
+}
+
+// What a file's packets are, all together.
+struct Held {
+    // Samples that aren't encoded are cut into packets anew each time they're read, so those aren't counted.
+    count: u64
+    // The bytes of each stream's, and where the last of them ends, in its units.
+    sizes: List<u64>
+    ends: List<i64>
+    open: List<bool>
+}
+
+fn held(tools: Tools, at: String, info: Info) -> Held ! MediaError {
+    let n = info.streams.len()
+    var h = Held { count: 0, sizes: [0; n], ends: [i64.MIN; n], open: [false; n] }
+    for p in try packets(tools, at, false) {
+        let i = usize(p.stream)
+        h.sizes[i] += p.size
+        // Packets can arrive out of presentation order.
+        let end = (p.pts ?? p.dts ?? 0).saturating_add(p.duration)
+        if end > h.ends[i] or (end == h.ends[i] and p.duration == 0) {
+            h.ends[i] = end
+            h.open[i] = p.duration == 0
+        }
+        if not info.streams[i].codec.starts_with("pcm_") {
+            h.count += 1
+        }
+    }
+    return h
+}
+
+/// What was joined.
+pub struct Joined {
+    pub info: Info
+    /// Where each part starts in the whole, in microseconds.
+    pub starts: List<i64>
+    /// Those of the encoded streams. Samples that aren't encoded have no packets of their own.
+    pub packets: u64
+}
+
+/// Joins the files, each starting where the one before it ends, into `at`, a file of the same kind as the
+/// first. Nothing is encoded again. Fails with `Incompatible`, and everything that differs, unless they
+/// were all made with the same settings, and writes nothing then. Each part keeps its AAC encoder
+/// delay and padding. Playing the samples consecutively can accumulate drift at each join.
+pub fn join(tools: Tools, parts: List<String>, at: String) -> Joined ! MediaError {
+    if parts.len() < 2 {
+        fail MediaError.BadInput("there's nothing to join")
+    }
+    var infos = List<Info>()
+    var wrong = List<String>()
+    var total: u64 = 0
+    var given = List<u64>()
+    var starts = List<i64>()
+    var from: i64 = 0
+    // The parts as ffmpeg's `concat` takes them: a name in quotes, and how long each is.
+    var list = String("ffconcat version 1.0\n")
+    for i in 0..parts.len() {
+        let c = try check(tools, parts[i])
+        if not c.is_whole() {
+            fail MediaError.Damaged("{parts[i]}: {if c.problems.is_empty() { String("nothing in it decodes") } else { c.problems[0].copy() }}")
+        }
+        if i > 0 {
+            for d in differences(infos[0], c.info) {
+                wrong.push("{parts[0]} and {parts[i]}: {d}")
+            }
+        }
+        let has = try held(tools, parts[i], c.info)
+        total += has.count
+        for k in 0..has.sizes.len() {
+            if k < given.len() {
+                given[k] += has.sizes[k]
+            } else {
+                given.push(has.sizes[k])
+            }
+        }
+        if parts[i].contains("\n") {
+            fail MediaError.BadInput("a file's name has a line break in it")
+        }
+        let micros = length(c.info, has)
+        list.push_str("file '{file_url(parts[i].replace("\\", "/")).replace("'", "'\\''")}'\n")
+        list.push_str("duration {micros / 1000000}.{(micros % 1000000):0>6}\n")
+        starts.push(from)
+        from += micros
+        infos.push(c.info.copy())
+    }
+    if not wrong.is_empty() {
+        fail MediaError.Incompatible(wrong)
+    }
+    let kind = if infos[0].format.contains("matroska") { "matroska" } else if infos[0].format.contains("mp4") { "mp4" } else {
+        fail MediaError.BadInput("{parts[0]} is {infos[0].format}, and only MP4 and Matroska are joined")
+    }
+    var part = try Part.new(at)
+    // Leave H.264 parameter sets in the stream header instead of inserting them into keyframes.
+    var args: List<String> = ["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", "pipe:0", "-map", "0", "-map_metadata", "-1", "-c", "copy", "-f", String(kind)]
+    if kind == "mp4" {
+        for s in infos[0].streams {
+            if s.kind == Kind.Video {
+                args.extend(["-video_track_timescale", "{s.base.den}"])
+            }
+        }
+        args.extend(["-movie_timescale", "1000000"])
+    }
+    for tag in infos[0].tags {
+        if not ITS_OWN.any(|name| String(name) == tag.name.to_lower_root()) {
+            args.extend(["-metadata", "{tag.name}={tag.value}"])
+        }
+    }
+    named(mut args, infos[0].streams)
+    args.extend(["-y", file_url(part.path())])
+    let o = match tools.ffmpeg_command(args).input_text(list).timeout(tools.limit_ms).output() {
+        ok(o) => o,
+        err(e) => fail MediaError.Missing("{e}"),
+    }
+    if o.status.timed_out {
+        fail MediaError.TooLong("joining")
+    }
+    if not o.status.success() or not o.error_text().trim().is_empty() {
+        fail MediaError.Failed(last_lines(o.error_text()))
+    }
+    // All of it has to be there, and decode across each place where two meet.
+    let c = try check(tools, part.path())
+    let has = try held(tools, part.path(), c.info)
+    if has.count != total or has.sizes != given {
+        fail MediaError.Failed("{has.count} packets of {total} came through, of {has.sizes} bytes and not {given}")
+    }
+    if not c.is_whole() {
+        fail MediaError.Failed("what was joined doesn't decode: {c.problems.join("; ")}")
+    }
+    try part.settle()
+    return Joined { info: c.info.copy(), starts: starts, packets: total }
+}
+
+// `concat` keeps no tags of the streams it joins.
+fn named(args: mut List<String>, streams: List<Stream>) {
+    for i in 0..streams.len() {
+        if let title = streams[i].title() {
+            args.extend(["-metadata:s:{i}", "title={title}", "-metadata:s:{i}", "handler_name={title}"])
+        }
+        if let language = streams[i].tag("language") {
+            args.extend(["-metadata:s:{i}", "language={language}"])
+        }
+    }
+}

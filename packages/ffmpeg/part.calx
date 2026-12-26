@@ -1,0 +1,71 @@
+/// A file that's written beside its place, as `NAME.part`, and takes its name only when it's whole. So
+/// whatever stops a program, there's never half a file under the name, and one that's there already is
+/// never written over.
+import std.fs
+import tools.{MediaError}
+
+@handle
+pub struct Part {
+    at: String
+    place: String
+    owned: bool
+}
+
+impl Part {
+    /// Makes the empty file. Fails with `Exists` if there's a file at `at`, or one that another run left.
+    pub fn new(at: String) -> Part ! MediaError {
+        if fs.exists(at) {
+            fail MediaError.Exists(at.copy())
+        }
+        let path = "{at}.part"
+        match fs.create_new(path, 0o644) {
+            ok(f) => if let err(e) = f.close() {
+                fail MediaError.File(path, e)
+            },
+            err(Exists) => fail MediaError.Exists(path),
+            err(e) => fail MediaError.File(path, e),
+        }
+        return Part { at: at.copy(), place: path, owned: true }
+    }
+
+    /// Where it's written.
+    pub fn path(self) -> String {
+        return self.place.copy()
+    }
+
+    /// Puts what was written on the disk and gives it its name. Fails with `Exists` if a file has that by
+    /// now.
+    pub fn settle(mut self) ! MediaError {
+        match fs.open(self.place) {
+            ok(f) => {
+                if let err(e) = f.sync() {
+                    fail MediaError.File(self.place.copy(), e)
+                }
+                if let err(e) = f.close() {
+                    fail MediaError.File(self.place.copy(), e)
+                }
+            }
+            err(e) => fail MediaError.File(self.place.copy(), e),
+        }
+        // One that came meanwhile stays, whenever it came.
+        match fs.rename_new(self.place, self.at) {
+            ok => {}
+            err(Exists) => fail MediaError.Exists(self.at.copy()),
+            err(e) => fail MediaError.File(self.at.copy(), e),
+        }
+        self.owned = false
+    }
+
+    /// Removes it, if it hasn't its name yet. Also what happens to one that's just dropped.
+    pub fn discard(mut self) {
+        if self.owned {
+            self.owned = false
+            // One that can't be removed stays as a `.part`, which nobody takes for a finished file.
+            if let err(_) = fs.remove_file(self.place) {}
+        }
+    }
+
+    fn drop(mut self) {
+        self.discard()
+    }
+}

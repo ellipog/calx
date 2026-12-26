@@ -1,0 +1,298 @@
+/// H.264 as encoders give it, with a start code before each unit (Annex B of the standard), and as MP4
+/// and Matroska keep it, with each unit's length before it and the parameter sets apart.
+import std.bytes.{put_u16_be, put_u32_be}
+
+// Kinds of units.
+const IDR: u8 = 5
+const SPS: u8 = 7
+const PPS: u8 = 8
+
+/// Where each unit is in `data`, as its first byte and the one after its last, without the start codes.
+/// Empty if `data` doesn't begin with a start code.
+pub fn units(data: List<u8>) -> List<(usize, usize)> {
+    var out = List<(usize, usize)>()
+    let n = data.len()
+    var from: usize? = none
+    var i: usize = 0
+    while i + 3 <= n {
+        // A start code is 0 0 1. Of three bytes in a row its last can only be 0 or 1.
+        if data[i + 2] > 1 {
+            i += 3
+            continue
+        }
+        if data[i] != 0 or data[i + 1] != 0 or data[i + 2] != 1 {
+            i += 1
+            continue
+        }
+        if let start = from {
+            out.push((start, trimmed(data, start, i)))
+        } else if trimmed(data, 0, i) != 0 {
+            return []
+        }
+        from = some(i + 3)
+        i += 3
+    }
+    if let start = from {
+        out.push((start, trimmed(data, start, n)))
+    }
+    out.retain(|u| u.1 > u.0)
+    return out
+}
+
+// The end of a unit without the zeros after it, of which a longer start code has one. A unit's own last
+// byte is never 0.
+fn trimmed(data: List<u8>, from: usize, end: usize) -> usize {
+    var to = end
+    while to > from and data[to - 1] == 0 {
+        to -= 1
+    }
+    return to
+}
+
+/// What a decoder needs before it can start: the sequence and picture parameter sets.
+pub struct Sets {
+    pub sps: List<u8> = []
+    pub pps: List<List<u8>> = []
+}
+
+impl Sets {
+    /// Both are there.
+    pub fn is_whole(self) -> bool {
+        return self.sps.len() >= 4 and not self.pps.is_empty()
+    }
+}
+
+/// What a packet has in it.
+pub struct Content {
+    pub sets: Sets
+    /// Whether it's a picture that starts the video afresh, an IDR, so that nothing before it is needed.
+    pub idr: bool
+    /// Whether it has any picture at all.
+    pub picture: bool
+}
+
+/// Looks through the units of a packet.
+pub fn content(data: List<u8>) -> Content {
+    var c = Content { sets: Sets {}, idr: false, picture: false }
+    for (from, to) in units(data) {
+        let kind = data[from] & 31
+        if kind == SPS {
+            c.sets.sps = data[from..to]
+        } else if kind == PPS {
+            c.sets.pps.push(data[from..to])
+        } else if kind >= 1 and kind <= IDR {
+            c.picture = true
+            if kind == IDR {
+                c.idr = true
+            }
+        }
+    }
+    return c
+}
+
+/// The packet with a 4-byte length before each unit in place of its start code.
+pub fn with_lengths(data: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(data.len() + 16)
+    for (from, to) in units(data) {
+        put_u32_be(mut out, u32.wrap(to - from))
+        out.extend(data[from..to])
+    }
+    return out
+}
+
+/// The parameter sets as MP4 and Matroska keep them, `avcC`, with 4-byte lengths in the packets.
+pub fn config(sets: Sets) -> List<u8> {
+    var out: List<u8> = [1, sets.sps[1], sets.sps[2], sets.sps[3], 0xFF, 0xE1]
+    put_u16_be(mut out, u16.wrap(sets.sps.len()))
+    out.extend(sets.sps)
+    out.push(u8.wrap(sets.pps.len()))
+    for p in sets.pps {
+        put_u16_be(mut out, u16.wrap(p.len()))
+        out.extend(p)
+    }
+    // High and the profiles above it say their colour format here too.
+    if let s = shape(sets.sps) {
+        if has_chroma(s.profile) {
+            out.extend([0xFC | u8.wrap(s.chroma), 0xF8 | u8.wrap(s.depth - 8), 0xF8 | u8.wrap(s.chroma_depth - 8), 0])
+        }
+    }
+    return out
+}
+
+/// What a sequence parameter set says of the pictures.
+pub struct Shape {
+    pub profile: u32
+    /// Ten times the level: 42 is level 4.2.
+    pub level: u32
+    /// 1 for colour at half the width and height, 2 at half the width, 3 for all of it, 0 for none.
+    pub chroma: u32
+    /// Bits for each value of brightness, and of colour.
+    pub depth: u32
+    pub chroma_depth: u32
+    /// The size that's shown, in pixels.
+    pub width: u32
+    pub height: u32
+    /// How many frames a decoder keeps, so the most that can be out of order.
+    pub references: u32
+}
+
+fn has_chroma(profile: u32) -> bool {
+    return match profile {
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135 => true,
+        _ => false,
+    }
+}
+
+// Reads a unit bit by bit, past the 3 that's put after two zeros so that no start code is inside. Past
+// the end every bit is 0 and `bad` stays set, so whoever reads looks once, when done.
+struct Bits {
+    data: List<u8>
+    at: usize = 0
+    bad: bool = false
+}
+
+impl Bits {
+    fn new(unit: List<u8>) -> Bits {
+        var data = List<u8>()
+        var zeros = 0
+        for b in unit {
+            if zeros >= 2 and b == 3 {
+                zeros = 0
+                continue
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 }
+            data.push(b)
+        }
+        return Bits { data: data }
+    }
+
+    fn bits(mut self, n: u32) -> u32 {
+        var out: u32 = 0
+        for _ in 0..n {
+            let i = self.at / 8
+            if i >= self.data.len() {
+                self.bad = true
+                return 0
+            }
+            out = (out << 1) | ((u32(self.data[i]) >> (7 - self.at % 8)) & 1)
+            self.at += 1
+        }
+        return out
+    }
+
+    fn flag(mut self) -> bool {
+        return self.bits(1) == 1
+    }
+
+    // An Exp-Golomb code: as many zeros as there are bits after the first 1.
+    fn code(mut self) -> u32 {
+        var zeros: u32 = 0
+        while not self.flag() {
+            zeros += 1
+            if self.bad or zeros > 31 {
+                self.bad = true
+                return 0
+            }
+        }
+        return (1u32 << zeros) - 1 + self.bits(zeros)
+    }
+
+    // Skips a list of scaling factors, each a step from the one before.
+    fn skip_scaling(mut self, n: i32) {
+        var last = 8
+        var following = 8
+        for _ in 0..n {
+            if following != 0 {
+                let c = self.code()
+                let step = if c % 2 == 1 { i32.wrap(c / 2) + 1 } else { 0 - i32.wrap(c / 2) }
+                following = (last + step) & 255
+            }
+            last = if following == 0 { last } else { following }
+        }
+    }
+}
+
+/// Reads a sequence parameter set, a unit without its start code. `none` if it's cut short or says what
+/// the standard doesn't let it.
+pub fn shape(sps: List<u8>) -> Shape? {
+    if sps.len() < 4 or sps[0] & 31 != SPS {
+        return none
+    }
+    var b = Bits.new(sps)
+    _ = b.bits(8)
+    let profile = b.bits(8)
+    _ = b.bits(8)
+    let level = b.bits(8)
+    _ = b.code()
+    var (chroma, depth, chroma_depth) = (1u32, 8u32, 8u32)
+    var planes = false
+    if has_chroma(profile) {
+        chroma = b.code()
+        planes = chroma == 3 and b.flag()
+        depth = b.code().saturating_add(8)
+        chroma_depth = b.code().saturating_add(8)
+        if chroma > 3 or depth > 14 or chroma_depth > 14 {
+            return none
+        }
+        _ = b.flag()
+        if b.flag() {
+            for i in 0..(if chroma == 3 { 12 } else { 8 }) {
+                if b.flag() {
+                    b.skip_scaling(if i < 6 { 16 } else { 64 })
+                }
+            }
+        }
+    }
+    _ = b.code()
+    let order = b.code()
+    if order == 0 {
+        _ = b.code()
+    } else if order == 1 {
+        _ = b.flag()
+        _ = b.code()
+        _ = b.code()
+        let n = b.code()
+        if n > 255 {
+            return none
+        }
+        for _ in 0..n {
+            _ = b.code()
+        }
+    }
+    let references = b.code()
+    _ = b.flag()
+    let across = b.code()
+    let down = b.code()
+    if across > 4095 or down > 4095 {
+        return none
+    }
+    // Rows are counted in fields unless every picture is a whole frame.
+    let whole = b.flag()
+    let fields: u32 = if whole { 1 } else { 2 }
+    if not whole {
+        _ = b.flag()
+    }
+    _ = b.flag()
+    var width = (across + 1) * 16
+    var height = (down + 1) * 16 * fields
+    if b.flag() {
+        // In steps of the coarsest colour.
+        let half_x = not planes and (chroma == 1 or chroma == 2)
+        let half_y = not planes and chroma == 1
+        let x = b.code().saturating_add(b.code()).saturating_mul(if half_x { 2 } else { 1 })
+        let y = b.code().saturating_add(b.code()).saturating_mul(if half_y { fields * 2 } else { fields })
+        if x >= width or y >= height {
+            return none
+        }
+        width -= x
+        height -= y
+    }
+    if b.bad {
+        return none
+    }
+    return some(Shape {
+        profile: profile, level: level, chroma: chroma, depth: depth, chroma_depth: chroma_depth,
+        width: width, height: height, references: references,
+    })
+}
