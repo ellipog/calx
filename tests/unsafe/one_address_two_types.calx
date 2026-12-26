@@ -1,0 +1,103 @@
+// A value written through a pointer of one type and read through another's at the same address: the
+// bytes are what was written last, in a release build too, where C's own rules would let clang take
+// the two for different places.
+
+struct Pair {
+    a: i32
+    b: i32
+}
+
+@noinline
+unsafe fn numbers(p: *i32, q: *f32) -> i32 {
+    unsafe {
+        p.write(1)
+        q.write(2.0)
+        return p.read()
+    }
+}
+
+@noinline
+unsafe fn a_list(xs: mut List<i32>, q: *f32) -> i32 {
+    xs[0] = 1
+    unsafe { q.write(2.0) }
+    return xs[0]
+}
+
+@noinline
+unsafe fn a_struct(pairs: mut List<Pair>, q: *f32) -> i32 {
+    pairs[0].a = 1
+    unsafe { q.write(2.0) }
+    return pairs[0].a
+}
+
+@noinline
+unsafe fn wider(p: *u64, q: *f32) -> u64 {
+    unsafe {
+        p.write(1)
+        q.write(2.0)
+        return p.read()
+    }
+}
+
+// The read could go in front of the loop, if the two weren't one place.
+@noinline
+unsafe fn in_a_loop(p: *i32, q: *f32, n: usize) -> i32 {
+    var sum = 0
+    for i in 0..n {
+        unsafe {
+            sum = sum ^ (p.read() >> i32.wrap(i))
+            q.write(f32.nearest(i))
+        }
+    }
+    return sum
+}
+
+// A small struct as a whole, which clang reads as its parts.
+@noinline
+unsafe fn whole(p: *Pair, q: *f32) -> Pair {
+    unsafe {
+        p.write(Pair { a: 1, b: 2 })
+        q.write(2.0)
+        return p.read()
+    }
+}
+
+@noinline
+unsafe fn atomics(xs: mut List<f64>, p: *u64) -> f64 {
+    xs[0] = 1.0
+    unsafe { p.atomic_store_release(4611686018427387904) }
+    return xs[0]
+}
+
+@noinline
+unsafe fn by_index(xs: mut List<i32>, q: *f32) -> i32 {
+    xs[1] = 1
+    unsafe { q.write_at(1, 2.0) }
+    let n = xs[1]
+    xs[1] = 3
+    return n ^ unsafe { q.cast<i32>().read_at(1) }
+}
+
+fn main() {
+    var ns: List<i32> = [7, 8]
+    var pairs: List<Pair> = [Pair { a: 7, b: 8 }]
+    var wide: List<u64> = [7]
+    // 1073741824 is 2.0's bits.
+    unsafe {
+        let p = ns.as_mut_ptr()
+        println("{numbers(p, p.cast<f32>())}")            // out: 1073741824
+        println("{a_list(mut ns, p.cast<f32>())} {ns}")    // out: 1073741824 [1073741824, 8]
+        let q = pairs.as_mut_ptr().cast<f32>()
+        println("{a_struct(mut pairs, q)} {pairs[0].b}")    // out: 1073741824 8
+        let one = whole(q.cast<Pair>(), q)
+        println("{one.a} {one.b}")    // out: 1073741824 2
+        var floats: List<f64> = [7.0]
+        let bits = floats.as_mut_ptr().cast<u64>()
+        println("{atomics(mut floats, bits)}")    // out: 2.0
+        println("{by_index(mut ns, p.cast<f32>())}")    // out: 1073741827
+        let w = wide.as_mut_ptr()
+        println("{wider(w, w.cast<f32>())}")    // out: 1073741824
+        ns[0] = 5
+        println("{in_a_loop(p, p.cast<f32>(), 4)}")    // out: 132120581
+    }
+}

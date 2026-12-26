@@ -23,6 +23,7 @@
 #include "incr.h"
 #include "jobs.h"
 #include "toolchain.h"
+#include "strided.h"
 
 namespace calx {
 
@@ -3638,7 +3639,7 @@ private:
     HeldKey held_key(Expr* a, Type* k, Expr* later, const std::string& key) {
         if (is_copy(k) || !later || !may_exit(later)) return {ctype(k) + " " + key + " = " + value(a, k) + "; ", std::string()};
         std::string t = tmp();
-        frames_.back().temps.emplace_back(t, k);
+        frames_.back().temps.push_back({t, k});
         return {t + " = " + value(a, k) + "; ", ctype(k) + " " + key + " = " + t + "; " + t + " = " + zero(k) + "; "};
     }
 
@@ -5711,6 +5712,7 @@ $dropall    m->len = 0;
         hoisted_list_ptrs_.clear();
         cont_suffix_loop_ = 0;
         cont_suffix_.clear();
+        placed_.clear();
         for (std::size_t i = 1; i < f->params.size(); i++) {
             std::string n = param_name(f, i);
             if (n != local_name(f->params[i].local)) aliases_.emplace(f->params[i].local, std::move(n));
@@ -6383,9 +6385,23 @@ $dropall    m->len = 0;
 
     // The new values a statement only looks at, which live until it ends. Each is declared zeroed
     // before the statement, so dropping one that never got its value is safe.
-    struct Frame {
-        std::vector<std::pair<std::string, const Type*>> temps;
+    struct Temp {
+        std::string name;
+        const Type* type;
+        const Expr* literal = nullptr;  // a list literal, whose elements may be on the stack
     };
+    struct Frame {
+        std::vector<Temp> temps;
+        std::vector<std::string> buffers;  // where those elements are, each declared as it is in C
+
+        bool empty() const { return temps.empty() && buffers.empty(); }
+    };
+
+    // Declares what a frame's statement needs, in front of it.
+    void declare_temps(const Frame& f) {
+        for (const std::string& b : f.buffers) line(b);
+        for (const Temp& t : f.temps) line(ctype(t.type) + " " + t.name + " = " + zero(t.type) + ";");
+    }
 
     // Emits a statement in its own frame: its temporaries are declared before it and dropped
     // after it. The statement goes straight into the function's text, and the declarations, when
@@ -6399,10 +6415,8 @@ $dropall    m->len = 0;
         body();
         Frame f = std::move(frames_.back());
         frames_.pop_back();
-        if (f.temps.empty()) return;
-        std::string decls = capture([&] {
-            for (const auto& [name, t] : f.temps) line(ctype(t) + " " + name + " = " + zero(t) + ";");
-        });
+        if (f.empty()) return;
+        std::string decls = capture([&] { declare_temps(f); });
         // Inserting temp declarations before `body()` shifts C's line counter down, so restore
         // `body()`'s source line if `body()` didn't already begin with its own `#line`.
         if (opt_.line_directives && saved_want_file != kNoFile &&
@@ -6410,7 +6424,78 @@ $dropall    m->len = 0;
             decls += "#line " + std::to_string(saved_want_line) + "\n";
         }
         out_.insert(at, decls);
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+        for (const std::string& d : temp_drops(f)) line(d);
+    }
+
+    // What drops a frame's temporaries, the last one first. One that only gives a `Copy` value an
+    // address has nothing to drop.
+    std::vector<std::string> temp_drops(const Frame& f) {
+        std::vector<std::string> out;
+        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) {
+            if (it->literal && on_stack(it->literal)) {
+                if (std::string d = drop_elements(it->type, it->name); !d.empty()) out.push_back(d);
+            } else if (!is_copy(it->type)) {
+                out.push_back(drop_fn(it->type) + "(&" + it->name + ");");
+            }
+        }
+        return out;
+    }
+
+    // --- list literals on the stack --------------------------------------------------------------
+    //
+    // `f([a, b])`, `for x in [a, b]` and `let xs: List<T> = [a, b]` with an `xs` that never moves
+    // make lists that nothing keeps (`Expr::stays`). Their elements are in a buffer declared with
+    // the name or the temporary that holds the list, or, when they're all constants, in a table
+    // that's part of the program. So nothing is allocated, and dropping one drops its elements.
+
+    // As large as such a buffer gets, so it doesn't matter to how deep a function can call itself.
+    static constexpr std::size_t kStackListBytes = 256;
+
+    // Whether each element of the list literal `e` is a constant that `const_list_elem` writes.
+    static bool plain_constants(const Expr* e) {
+        const Type* t = e->type->elem;
+        return std::all_of(e->parts->elems.begin(), e->parts->elems.end(), [&](const Expr* x) {
+            if (x->type != t) return false;
+            if (x->has_bits) return true;
+            return x->kind == ExprKind::string_lit && x->parts->interpolations.empty() &&
+                   (t->kind == TypeKind::string || t->kind == TypeKind::str);
+        });
+    }
+
+    static bool on_stack(const Expr* e) {
+        return e->stays && (e->parts->elems.size() * std::max<std::size_t>(approx_bytes(e->type->elem), 1) <= kStackListBytes || plain_constants(e));
+    }
+
+    // What drops the elements of the list `at`, and leaves its memory; or nothing when they're `Copy`.
+    std::string drop_elements(const Type* t, const std::string& at) {
+        if (is_copy(t->elem)) return {};
+        return "for (cx_usize cx_i = 0; cx_i < " + at + ".len; cx_i++) " + drop_fn(t->elem) + "(&" + at + ".ptr[cx_i]);";
+    }
+
+    // --- memory kept from one pass of a loop to the next (`Local::kept_in`) ------------------------
+
+    void start_keeps(const Slice<Local*>& ls) {
+        for (Local* l : ls) line(ctype(l->type) + " " + local_name(l) + " = " + zero(l->type) + ";");
+    }
+
+    // What holds the memory never has elements, only room for them.
+    void end_keeps(const Slice<Local*>& ls) {
+        for (Local* l : ls) {
+            std::string k = local_name(l);
+            line("cx_free(" + k + ".ptr, " + k + ".cap" + (l->type->kind == TypeKind::string ? "" : " * sizeof(*" + k + ".ptr)") + ");");
+        }
+    }
+
+    // The end of a pass: `l`'s memory goes back to what holds it, unless it's large.
+    void keep(Local* l) {
+        std::string n = local_name(l), k = local_name(l->kept_in);
+        if (l->type->kind == TypeKind::string) {
+            line("cx_keep_String(&" + k + ", &" + n + ");");
+            return;
+        }
+        if (std::string d = drop_elements(l->type, n); !d.empty()) line(d);
+        line(k + ".cap = " + n + ".cap;");
+        line(k + ".ptr = (" + ctype(l->type->elem) + "*)cx_keep(" + n + ".ptr, &" + k + ".cap, sizeof(*" + n + ".ptr));");
     }
 
     // A condition, with its own temporaries dropped once it's worked out.
@@ -6419,20 +6504,32 @@ $dropall    m->len = 0;
         std::string c = expr(e);
         Frame f = std::move(frames_.back());
         frames_.pop_back();
-        if (f.temps.empty()) return c;
+        if (f.empty()) return c;
         std::string s = "({ ", r = tmp();
-        for (const auto& [name, t] : f.temps) s += ctype(t) + " " + name + " = " + zero(t) + "; ";
+        for (const std::string& b : f.buffers) s += b + " ";
+        for (const Temp& t : f.temps) s += ctype(t.type) + " " + t.name + " = " + zero(t.type) + "; ";
         s += "cx_bool " + r + " = " + c + "; ";
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) s += drop_fn(it->second) + "(&" + it->first + "); ";
+        for (const std::string& d : temp_drops(f)) s += d + " ";
         return s + r + "; })";
     }
 
     // Drops the locals in `ls`, in that order. A list whose elements are on the stack drops only
     // them, and nothing when they're views (CLX-314).
-    void drops(const Slice<Local*>& ls) {
+    // At the end of a pass of a loop, `pass`, the memory of a list each pass starts empty waits for
+    // the next one.
+    void drops(const Slice<Local*>& ls, bool pass = true) {
         for (Local* l : ls) {
-            if (spots_ && !l->stack_parts) note(drop_fn(l->type) + "(", notes_, {nullptr, l});
-            if (l->stack_parts) {
+            if (l->stack_parts && l->stack_parts->kind == ExprKind::array_lit && on_stack(l->stack_parts)) {
+                if (std::string d = drop_elements(l->type, local_name(l)); !d.empty()) line(d);
+                continue;
+            }
+            bool split = l->stack_parts && l->stack_parts->kind != ExprKind::array_lit;
+            if (spots_ && !split) note(drop_fn(l->type) + "(", notes_, {nullptr, l});
+            if (pass && l->kept_in) {
+                keep(l);
+                continue;
+            }
+            if (split) {
                 std::string n = local_name(l);
                 if (!views_parts(l->stack_parts))
                     line("for (cx_usize cx_i = 0; cx_i < " + n + ".len; cx_i++) cx_drop_String(&" + n + ".ptr[cx_i]);");
@@ -6443,12 +6540,11 @@ $dropall    m->len = 0;
     }
 
     // Before leaving early: the temporaries of the statements being left, from frame `from` in.
-    void exit_drops(std::size_t from, const Slice<Local*>& ls) {
+    void exit_drops(std::size_t from, const Slice<Local*>& ls, bool pass = false) {
         for (std::size_t i = frames_.size(); i-- > from;) {
-            const Frame& f = frames_[i];
-            for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+            for (const std::string& d : temp_drops(frames_[i])) line(d);
         }
-        drops(ls);
+        drops(ls, pass);
     }
 
     bool exit_needs_drops(std::size_t from, const Slice<Local*>& ls) const {
@@ -6462,7 +6558,7 @@ $dropall    m->len = 0;
     // A new value kept for the statement: `(*(t = v, &t))`, a place that lasts until it ends.
     std::string temp_of(Expr* e) {
         std::string t = tmp();
-        frames_.back().temps.emplace_back(t, e->type);
+        frames_.back().temps.push_back({t, e->type, e->stays ? e : nullptr});
         return "(*(" + t + " = " + expr_value(e) + ", &" + t + "))";
     }
 
@@ -6635,13 +6731,32 @@ $dropall    m->len = 0;
                     break;
                 }
                 Local* source = s->value->kind == ExprKind::name ? s->value->local : nullptr;
-                bool can_alias = source && s->value->moves && l->owns && !l->stack_parts && !s->value->own_view &&
+                bool placed = placed_.count(l) != 0;
+                bool can_alias = source && s->value->moves && l->owns && !placed && !l->stack_parts && !s->value->own_view &&
                                  ctype(l->type) == ctype(source->type) && aliasable_source(source, local_name(source));
                 std::string alias_to = can_alias ? local_name(source) : std::string();
                 full([&] {
+                    if (branches_in_place(s->value, l->type) && !l->kept_in) {
+                        // Each branch gives the local its value, with no temporary between. It goes by a
+                        // pointer, since a branch can have a local of the same name, as in `err(p) => p`.
+                        std::string r = local_name(l);
+                        if (!placed) {
+                            std::string at = tmp(), t = ctype(l->type);
+                            line(t + " " + r + ";");
+                            line(t + "* const " + at + " = &" + r + ";");
+                            r = "(*" + at + ")";
+                        }
+                        if (s->value->kind == ExprKind::match) match_arms(s->value, &r, l->type);
+                        else branch_chain(s->value, l->type, r);
+                        return;
+                    }
                     std::string initial = value(s->value, l->type);
                     if (can_alias && initial == alias_to) aliases_[l] = alias_to;
-                    else line(ctype(l->type) + " " + local_name(l) + " = " + initial + ";");
+                    else if (l->kept_in) {
+                        std::string k = local_name(l->kept_in);
+                        line(ctype(l->type) + " " + local_name(l) + " = " + k + ";");
+                        line(k + " = " + initial + ";");
+                    } else line((placed ? "" : ctype(l->type) + " ") + local_name(l) + " = " + initial + ";");
                 });
                 if (!l->is_var && !l->reassigned && !l->mutated) {
                     std::uint64_t m = 0;
@@ -6669,7 +6784,7 @@ $dropall    m->len = 0;
             }
             case StmtKind::continue_: {
                 std::size_t from = loop_frames_.count(s->loop_id) ? loop_frames_[s->loop_id] : frames_.size();
-                exit_drops(from, s->drops);
+                exit_drops(from, s->drops, true);
                 std::string suf = (s->loop_id == cont_suffix_loop_) ? cont_suffix_ : std::string();
                 line("goto cx_cont" + std::to_string(s->loop_id) + suf + ";");
                 break;
@@ -6678,6 +6793,7 @@ $dropall    m->len = 0;
                 std::string id = std::to_string(s->loop_id);
                 line("{");
                 indent_++;
+                start_keeps(s->keeps);
                 std::string cond;
                 in_loop([&] { cond = condition_expr(s->cond); });
                 line("while (" + cond + ") {");
@@ -6689,6 +6805,7 @@ $dropall    m->len = 0;
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
+                end_keeps(s->keeps);
                 indent_--;
                 line("}");
                 break;
@@ -6824,7 +6941,7 @@ $dropall    m->len = 0;
             const Expr* outer = std::exchange(again_, e);
             std::string next = fn_call(e);
             again_ = outer;
-            bool plain = frames_.back().temps.empty();
+            bool plain = frames_.back().empty();
             frames_.pop_back();
             if (plain) {
                 line(next);
@@ -6884,11 +7001,11 @@ $dropall    m->len = 0;
         });
         Frame f = std::move(frames_.back());
         frames_.pop_back();
-        bool braces = !f.temps.empty();
+        bool braces = !f.empty();
         if (braces) {
             line("{");
             indent_++;
-            for (const auto& [name, t] : f.temps) line(ctype(t) + " " + name + " = " + zero(t) + ";");
+            declare_temps(f);
             std::string pad(4, ' ');
             std::string shifted;
             std::size_t start = 0;
@@ -7103,6 +7220,78 @@ $dropall    m->len = 0;
         }
     }
 
+    // --- loops with one test for all their indexes ---
+
+    // Before `for (; k < hi; k++)`: where the last turn's indexes are within their lists, the same loop
+    // with none of its checks, which leaves nothing for the one after it to do. Where they aren't, the
+    // loop after it stops at the turn it always did, with what the turns before it changed.
+    template <typename Bind>
+    void unchecked_loop(Stmt* s, const std::string& k, const std::string& hi, const Bind& bind) {
+        std::vector<StridedIndex> uses = strided_indexes(s);
+        if (uses.empty()) return;
+        // Indexes of one list that differ only in what's added to them take one test, for the greatest.
+        std::vector<std::pair<std::string, std::uint64_t>> tests;
+        std::vector<std::pair<std::string, std::string>> lists;
+        std::unordered_map<const Expr*, std::string> steady;
+        std::string left = tmp(), fits = tmp();
+        line("{");
+        indent_++;
+        for (const StridedIndex& u : uses) {
+            const Type* at = u.index->lhs->type;
+            std::string len = std::to_string(at->length) + "u";
+            if (at->kind == TypeKind::list) {
+                std::string b = place(u.index->lhs);
+                auto it = std::find_if(lists.begin(), lists.end(), [&](const auto& l) { return l.first == b; });
+                if (it == lists.end()) {
+                    it = lists.insert(lists.end(), {b, tmp()});
+                    line("__typeof__(" + b + ".ptr) " + it->second + " = " + b + ".ptr;");
+                }
+                unchecked_[u.index] = it->second;
+                len = b + ".len";
+            } else {
+                unchecked_[u.index] = "";
+            }
+            // What's left of the length once each part of the index is taken from it, which stops at
+            // the first there's no room for, so none of it goes round.
+            std::string rest;
+            for (const StridedIndex::Term& t : u.terms) {
+                std::string& v = steady[t.value];
+                if (v.empty()) {
+                    std::string text = expr(t.value);
+                    auto same = std::find_if(lists.begin(), lists.end(), [&](const auto& l) { return l.first == text; });
+                    if (same == lists.end()) {
+                        same = lists.insert(lists.end(), {text, tmp()});
+                        line("cx_usize " + same->second + " = " + text + ";");
+                    }
+                    v = same->second;
+                }
+                rest += " && " + v + " <= " + left + " / " + std::to_string(t.times) + "u && (" + left + " -= " + v + " * " +
+                        std::to_string(t.times) + "u, 1)";
+            }
+            if (u.per) rest += " && (" + hi + " - 1) <= " + left + " / " + std::to_string(u.per) + "u";
+            std::string key = "(" + left + " = " + len + ", " + left + " > @) && (" + left + " -= @ + 1u, 1)" + rest;
+            auto it = std::find_if(tests.begin(), tests.end(), [&](const auto& t) { return t.first == key; });
+            if (it == tests.end()) tests.push_back({key, u.plus});
+            else it->second = std::max(it->second, u.plus);
+        }
+        line("cx_usize " + left + ";");
+        std::string all = "cx_bool " + fits + " = " + k + " < " + hi;
+        for (auto& [text, plus] : tests) {
+            for (std::size_t at; (at = text.find('@')) != std::string::npos;) text.replace(at, 1, std::to_string(plus) + "u");
+            all += " && " + text;
+        }
+        line(all + ";");
+        line("if (" + fits + ") for (; " + k + " < " + hi + "; " + k + "++) {");
+        indent_++;
+        bind();
+        stmts(s->body, false);
+        indent_--;
+        line("}");
+        indent_--;
+        line("}");
+        for (const StridedIndex& u : uses) unchecked_.erase(u.index);
+    }
+
     void for_loop(Stmt* s) {
         std::string id = std::to_string(s->loop_id);
         Type* elem = s->elem_type;
@@ -7110,6 +7299,7 @@ $dropall    m->len = 0;
         Expr* it = s->value;
         line("{");
         indent_++;
+        start_keeps(s->keeps);
         loop_frames_[s->loop_id] = frames_.size();
         // With `enumerate`, each pass pairs a count with what the loop goes over (CLX-101): the
         // passes, counted after `continue`'s label, or with `enumerate().rev()` the element's own
@@ -7235,7 +7425,8 @@ $dropall    m->len = 0;
                 }
             }
             VersionPlan vp;
-            if (can_version) vp = plan_loop_versioning(s->body, s->local, static_owner, lo, hi, iv_signed);
+            if (can_version && !(opt_.strided && !opt_.wasm32 && !opt_.fuel && !strided_indexes(s).empty()))
+                vp = plan_loop_versioning(s->body, s->local, static_owner, lo, hi, iv_signed);
             if (!vp.unchecked.empty()) {
                 // Speculative loop versioning + affine BCE + restrict pointer hoisting:
                 // check all hoisted affine bounds once before the loop so the fast loop runs
@@ -7322,6 +7513,8 @@ $dropall    m->len = 0;
                         line("}");
                     } else if (turns) {
                         line(unroll);
+                    } else if (opt_.strided && !opt_.wasm32 && !opt_.fuel) {
+                        unchecked_loop(s, k, hi, [&] { bind_item(k, false); });
                     }
                     line("for (; " + k + " < " + hi + "; " + k + "++) {");
                 } else if (!s->rev) {
@@ -7477,7 +7670,7 @@ $dropall    m->len = 0;
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
-                if (s->hidden && s->drop_hidden) line(drop_fn(s->hidden->type) + "(&" + local_name(s->hidden) + ");");
+                end_loop(s);
                 indent_--;
                 line("}");
                 return;
@@ -7506,7 +7699,7 @@ $dropall    m->len = 0;
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
-                if (s->hidden && s->drop_hidden) line(drop_fn(s->hidden->type) + "(&" + local_name(s->hidden) + ");");
+                end_loop(s);
                 indent_--;
                 line("}");
                 return;
@@ -7687,9 +7880,18 @@ $dropall    m->len = 0;
             }
         }
         line("cx_brk" + id + ":;");
-        if (s->hidden && s->drop_hidden) line(drop_fn(s->hidden->type) + "(&" + local_name(s->hidden) + ");");
+        end_loop(s);
         indent_--;
         line("}");
+    }
+
+    // After a loop, any way it ended but by leaving more than the loop.
+    void end_loop(Stmt* s) {
+        if (s->hidden && s->drop_hidden) {
+            Local* one[] = {s->hidden};
+            drops(Slice<Local*>({one, 1}), false);
+        }
+        end_keeps(s->keeps);
     }
 
     // `parallel for k in a..b { body }`: the body becomes a function of its own, which the runtime
@@ -7926,6 +8128,12 @@ $dropall    m->len = 0;
                 return;
             case ExprKind::loop: {
                 std::string id = std::to_string(e->parts->loop_id);
+                bool keeps = !e->block->keeps.empty();
+                if (keeps) {
+                    line("{");
+                    indent_++;
+                    start_keeps(e->block->keeps);
+                }
                 line("for (;;) {");
                 indent_++;
                 loop_frames_[e->parts->loop_id] = frames_.size();
@@ -7935,6 +8143,11 @@ $dropall    m->len = 0;
                 indent_--;
                 line("}");
                 line("cx_brk" + id + ":;");
+                if (keeps) {
+                    end_keeps(e->block->keeps);
+                    indent_--;
+                    line("}");
+                }
                 return;
             }
             default: break;
@@ -8628,6 +8841,27 @@ $dropall    m->len = 0;
         }
     }
 
+    // Whether working out `e` changes nothing and takes nothing, though it can panic, as `xs[i]` can.
+    static bool only_reads(const Expr* e) {
+        if (!e || !effects(e)) return true;
+        switch (e->kind) {
+            case ExprKind::field: return only_reads(e->lhs);
+            case ExprKind::unary: return is_numeric(e->type) && only_reads(e->lhs);
+            case ExprKind::binary:
+                return (is_numeric(e->type) || e->type->kind == TypeKind::bool_) && is_numeric(e->lhs->type) && is_numeric(e->rhs->type) &&
+                       only_reads(e->lhs) && only_reads(e->rhs);
+            case ExprKind::index: return plain_elements(e->lhs->type) && !e->box_value && only_reads(e->lhs) && only_reads(e->rhs);
+            case ExprKind::call: return e->call == CallKind::convert && only_reads(e->args[0].value);
+            default: return false;
+        }
+    }
+
+    // A list or an array whose elements are its own.
+    static bool plain_elements(const Type* t) {
+        return t->kind == TypeKind::array ||
+               (t->kind == TypeKind::list && !t->heap && !t->shared && !t->boxed && !t->arena_list);
+    }
+
     bool drop_old_value_independent(const Expr* e, const std::string& target_root) const {
         if (!e) return false;
         auto values_independent = [&](const auto& values) {
@@ -8760,21 +8994,38 @@ $dropall    m->len = 0;
         return is_place(s) && !s->temp && !s->str_view && place_root_local(s) && !place_has_effects(s);
     }
 
-    // Whether operand `i` is `s.to_bytes()` for a list that's only looked at, as in
-    // `sha256(s.to_bytes())`, and the text stays as it is until the call is over: then the list is a
-    // view of the text's own bytes, not a copy. No other operand may change the text, take it, or
-    // run code that could.
-    bool views_bytes(const std::vector<Operand>& ops, std::size_t i) const {
+    // `xs[a..b]` of a constant array, or of a list or an array in a variable, or in a field or an
+    // element of one, whose elements are `Copy`, with ends that change nothing.
+    bool slice_of_place(const Expr* e) const {
+        if (e->kind != ExprKind::slice || e->type->kind != TypeKind::list || !is_copy(e->type->elem)) return false;
+        if (!only_reads(e->rhs->lhs) || !only_reads(e->rhs->rhs)) return false;
+        const Expr* xs = e->lhs;
+        if (const_array(xs)) return true;
+        if (xs->temp || xs->str_view || !plain_elements(xs->type)) return false;
+        const Expr* at = xs;
+        for (; at->kind == ExprKind::field || at->kind == ExprKind::index; at = at->lhs) {
+            if (at->kind == ExprKind::index && (at->box_value || !plain_elements(at->lhs->type) || !only_reads(at->rhs))) return false;
+        }
+        return is_place(at) && place_root_local(xs);
+    }
+
+    // Whether operand `i` is `s.to_bytes()` or `xs[a..b]` for a list that's only looked at, as in
+    // `sha256(s.to_bytes())` and `sum(xs[2..8])`, and the text or the list stays as it is until the
+    // call is over: then what's passed is a view of the bytes or the elements where they are, not a
+    // copy. No other operand may change the text or the list, take it, or run code that could.
+    bool views_part(const std::vector<Operand>& ops, std::size_t i) const {
         const Operand& o = ops[i];
-        if (o.pass != Pass::address || o.e->parts->to_dyn || o.want != o.e->type || !bytes_of_place(o.e)) return false;
-        const Local* text = place_root_local(o.e->callee->lhs);
+        if (o.pass != Pass::address || o.e->parts->to_dyn || o.want != o.e->type) return false;
+        bool slice = slice_of_place(o.e);
+        if (!slice && !bytes_of_place(o.e)) return false;
+        const Local* whole = place_root_local(slice ? o.e->lhs : o.e->callee->lhs);  // null for a constant
         for (std::size_t j = 0; j < ops.size(); j++) {
             const Operand& p = ops[j];
-            if (j == i || (p.pass == Pass::address && bytes_of_place(p.e))) continue;
-            if (effects(p.e) || p.e->parts->to_dyn || (p.want && (p.want->kind == TypeKind::closure || p.want->kind == TypeKind::fn_))) return false;
+            if (j == i || (p.pass == Pass::address && (bytes_of_place(p.e) || slice_of_place(p.e)))) continue;
+            if (!only_reads(p.e) || p.e->parts->to_dyn || (p.want && (p.want->kind == TypeKind::closure || p.want->kind == TypeKind::fn_))) return false;
             if (p.pass == Pass::address || p.pass == Pass::text || p.e->has_bits || (p.pass == Pass::value && is_copy(p.want))) continue;
             const Local* root = is_place(p.e) ? place_root_local(p.e) : nullptr;
-            if (!root || root == text) return false;
+            if (!root || root == whole) return false;
         }
         return true;
     }
@@ -8922,7 +9173,7 @@ $dropall    m->len = 0;
         bool text = o.pass == Pass::text;
         const Type* type = text ? text_of(o.e)->type : o.e->type;
         std::string t = tmp(), v = text ? "cx_string_from(" + text_view(o.e) + ")" : copy_fn(type) + "(&" + place(o.e) + ")";
-        frames_.back().temps.emplace_back(t, type);
+        frames_.back().temps.push_back({t, type});
         decls += t + " = " + v + "; ";
         return text ? "cx_sv(" + t + ")" : t;
     }
@@ -9048,7 +9299,15 @@ $dropall    m->len = 0;
                 out.push_back(dyn_view(o.e, in_order, o.copied, decls));
                 continue;
             }
-            if (views_bytes(ops, static_cast<std::size_t>(i))) {
+            if (views_part(ops, static_cast<std::size_t>(i))) {
+                if (o.e->kind == ExprKind::slice) {
+                    SliceRange r = slice_range(o.e);
+                    std::string t = tmp();
+                    decls += r.decls + "const " + ctype(o.want) + " " + t + " = { .ptr = (" + ctype(o.want->elem) + "*)(" + r.src +
+                             "), .len = " + r.end + " - " + r.lo + ", .cap = " + r.end + " - " + r.lo + " }; ";
+                    out.push_back("&" + t);
+                    continue;
+                }
                 std::string s = tmp(), t = tmp();
                 decls += "cx_str " + s + " = " + text_view(o.e->callee->lhs) + "; const " + ctype(o.want) + " " + t + " = { .ptr = (cx_u8*)" +
                          s + ".ptr, .len = " + s + ".len }; ";
@@ -9104,7 +9363,7 @@ $dropall    m->len = 0;
                     // A later operand can leave the statement, and this value must be dropped
                     // then: it waits in one of the statement's temporaries, zeroed as it moves on.
                     held = true;
-                    frames_.back().temps.emplace_back(t, o.want);
+                    frames_.back().temps.push_back({t, o.want});
                     decls += t + " = " + v + "; ";
                     v = "({ " + ctype(o.want) + " " + t + "_v = " + t + "; " + t + " = " + zero(o.want) + "; " + t + "_v; })";
                 } else {
@@ -9817,6 +10076,7 @@ $dropall    m->len = 0;
         }
         if (at->kind == TypeKind::list) {
             if (uses_) uses_->add_type(at);
+            if (auto it = unchecked_.find(e); it != unchecked_.end()) return it->second + "[" + expr(e->rhs) + "]";
             std::string loc = location(e->rhs->span);
             if (is_place(e->lhs) && !place_has_effects(e->lhs) && !effects(e->rhs)) {
                 std::string b = place(e->lhs);
@@ -9874,6 +10134,8 @@ $dropall    m->len = 0;
             index = std::to_string(e->rhs->const_bits);  // checked when compiling
         } else if (expr_max_u64(e->rhs, idx_max) && idx_max < at->length) {
             index = expr(e->rhs);  // statically proven in bounds
+        } else if (unchecked_.count(e)) {
+            index = expr(e->rhs);
         } else {
             // A constant past the end is only in a generic function's instance, in code that may
             // not run for its length, so it's checked when it runs (CLX-323).
@@ -10818,10 +11080,42 @@ $dropall    m->len = 0;
         line("}");
     }
 
+    // Whether each branch of `if c { a } else { b }`, or of a `match`, writes a `t` straight where it
+    // goes: a large one in a release build, as for `made_in_place`.
+    bool branches_in_place(const Expr* e, const Type* t) const {
+        return opt_.release && e->type == t && !e->parts->to_dyn && !e->own_view && approx_bytes(t) > 64 &&
+               (e->kind == ExprKind::match || (e->kind == ExprKind::if_ && e->parts->else_));
+    }
+
+    // A block whose value is a local of its own, as `{ var a = make(); a.n = 5; a }` in an `if`: that
+    // local, when it can be made where the block's value goes, rather than copied there at the end.
+    // Clang does it for what it keeps in registers, so this is for a value larger than that, in a
+    // release build, as a debugger shows locals by their names.
+    const Local* made_in_place(const Block* b, const Type* t) const {
+        const Expr* e = b->tail;
+        if (!opt_.release || !e || e->kind != ExprKind::name || !e->local || e->type != t || e->parts->to_dyn || e->own_view) return nullptr;
+        const Local* l = e->local;
+        if ((!e->moves && !is_copy(t)) || approx_bytes(t) <= 64 || l->type != t || !l->owns || l->clear_on_move || l->is_param ||
+            l->is_loop_var || l->is_view || l->is_part_view || l->stack_parts || l->kept_in || captured_local(l)) {
+            return nullptr;
+        }
+        for (const Stmt* s : b->stmts) {
+            if (s->kind != StmtKind::let || s->local != l) continue;
+            bool plain = !s->else_ && !s->else_block && s->pattern->kind == PatternKind::binding && !is_uninit_call(s->value);
+            return plain && s->value->type->kind != TypeKind::never ? l : nullptr;
+        }
+        return nullptr;
+    }
+
     void branch_body(Block* b, Type* t, const std::string& r) {
         indent_++;
+        const Local* placed = made_in_place(b, t);
+        if (placed) {
+            aliases_[placed] = r;
+            placed_.insert(placed);
+        }
         stmts(b, true);
-        if (b->tail) {
+        if (b->tail && !placed) {
             if (b->tail->type->kind == TypeKind::never) expr_stmt(b->tail);
             else line(r + " = " + value(b->tail, t) + ";");
         }
@@ -10835,6 +11129,7 @@ $dropall    m->len = 0;
         std::string body = capture([&] {
             indent_++;
             if (t->kind != TypeKind::never && t->kind != TypeKind::unit) line(ctype(t) + " cx_lv" + id + ";");
+            start_keeps(e->block->keeps);
             line("for (;;) {");
             indent_++;
             loop_frames_[e->parts->loop_id] = frames_.size();
@@ -10844,6 +11139,7 @@ $dropall    m->len = 0;
             indent_--;
             line("}");
             line("cx_brk" + id + ":;");
+            end_keeps(e->block->keeps);
             if (t->kind != TypeKind::never && t->kind != TypeKind::unit) line("cx_lv" + id + ";");
             indent_--;
         });
@@ -11367,6 +11663,19 @@ $dropall    m->len = 0;
             return "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(sizeof(" + el + ")); " + p + "[0] = " + v + "; (" + l +
                    "){ " + p + " }; })";
         }
+        // One nothing keeps, whose elements are on the stack or in a table (see `on_stack`).
+        bool stays = on_stack(e) && !frames_.empty();
+        if (stays && plain_constants(e)) {
+            std::string arr = tmp(), n = std::to_string(e->parts->elems.size()), items;
+            for (std::size_t k = 0; k < e->parts->elems.size(); k++) {
+                std::string cv;
+                const_list_elem(e->parts->elems[k], t->elem, cv);
+                items += (k == 0 ? "" : k % 8 == 0 ? ",\n" : ", ") + cv;
+            }
+            if (uses_) uses_->add_type(t->elem);
+            return "({ static const " + el + " " + arr + "[" + n + "] = { " + items + " }; (" + l + "){ (" + el + "*)" + arr + ", " + n +
+                   ", " + n + " }; })";
+        }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
         if (t->kind == TypeKind::list && e->parts->elems.size() >= 16) {
@@ -11403,7 +11712,9 @@ $dropall    m->len = 0;
             for (Expr* x : e->parts->elems) ops.push_back({x, t->elem});
             v = sequence(ops, first, true);
         }
-        std::string s = "({ " + first + el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
+        std::string s = "({ " + first;
+        if (stays) frames_.back().buffers.push_back(el + " " + p + "[" + n + "];");
+        else s += el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
         for (std::size_t k = 0; k < e->parts->elems.size(); k++) {
             s += p + "[" + std::to_string(k) + "] = " + (v.empty() ? value(e->parts->elems[k], t->elem) : v[k]) + "; ";
         }
@@ -13467,6 +13778,7 @@ $dropall    m->len = 0;
     std::unordered_map<const Local*, std::string> hoisted_list_ptrs_;
     std::uint32_t cont_suffix_loop_ = 0;
     std::string cont_suffix_;
+    std::unordered_set<const Local*> placed_;  // those of `made_in_place`, which are declared already
     const Expr* again_ = nullptr;  // the call of the function itself being written as a jump to its start
     bool starts_again_ = false;    // whether the function has one
     std::unordered_map<const Expr*, std::string> held_indexes_;  // indexes already in a variable (`hold_indexes`)
@@ -13486,6 +13798,7 @@ $dropall    m->len = 0;
     std::uint32_t want_line_ = 0;
     bool line_files_mixed_ = false;
     std::vector<Frame> frames_;                                 // the statements being emitted, innermost last
+    std::unordered_map<const Expr*, std::string> unchecked_;  // indexes a test before their loop stands for, and their list's elements
     std::unordered_map<std::uint32_t, std::size_t> loop_frames_;  // a loop's id: how many frames are outside it
     std::pair<const Expr*, std::string> stack_parts_;           // a `let`'s split and the buffer for its parts (CLX-314)
     std::unordered_set<std::string>& compound_used_;

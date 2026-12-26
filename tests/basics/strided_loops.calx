@@ -1,0 +1,356 @@
+// `CALX_STRIDED=1` puts one test before a loop for its checked indexes, such as `xs[i * 4 + 2]` and
+// `xs[y * w + x]`, and a copy of the loop without checks for when they all fit. A program gives the
+// same with it and without it, and in a debug build: every element, and where one doesn't fit, the
+// same panic at the same turn with what the turns before it wrote. Small lists, ranges and offsets are
+// all tried, with some that go round a `usize`, and loops made at random. Without it the C is as it was.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, set_modified, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, Output}
+import std.random.{Random}
+import std.time.{Timestamp}
+
+// What every program starts with: `tried` runs a loop on lists it makes, and gives a sum of what it
+// left in the first of them, whether it ended or panicked, and of the panic's text.
+const START: str = #"
+import std.panic.{isolate_unsafe}
+
+struct Args {
+    xs: List<i64>
+    lo: usize
+    hi: usize
+    p: usize
+    q: usize
+}
+
+fn start(n: usize) -> List<i64> {
+    var xs: List<i64> = []
+    for i in 0usize..n {
+        xs.push(i64.wrap(i) * 7 + 3)
+    }
+    return xs
+}
+
+fn mixed(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15u64
+    return y ^ (y >> 29)
+}
+
+// A panic leaves the list as it was, so its elements are read where they are.
+fn tried(n: usize, f: fn(mut List<i64>, Args) -> usize, a: Args) -> u64 {
+    var kept: usize = 0
+    return unsafe {
+        let at = addr_of(mut kept)
+        match isolate_unsafe(|| {
+            var out = start(n)
+            at.write(out.as_ptr().addr())
+            let r = f(mut out, a)
+            var h = u64(r) + 1
+            for x in out {
+                h = mixed(h, u64.wrap(x))
+            }
+            h
+        }) {
+            ok(h) => h,
+            err(p) => {
+                var h: u64 = 0
+                for b in p.message.to_bytes() {
+                    h = mixed(h, u64(b))
+                }
+                for i in 0usize..n {
+                    h = mixed(h, u64.wrap(at.read().to_ptr<i64>().add(i).read()))
+                }
+                h
+            },
+        }
+    }
+}
+"#
+
+// Every list of up to 8 elements, range of up to 6 turns, factor up to 4 and offset up to 3.
+const SHAPES: str = #"
+@noinline
+fn scatter_K_C(out: mut List<i64>, a: Args) -> usize {
+    for i in a.lo..a.hi {
+        out[i * K] = 77
+        out[i * K + C] = i64.wrap(i) * 5 - 1
+        out[i * K + C / 2] -= 1
+    }
+    return 0
+}
+
+@noinline
+fn gather_K_C(out: mut List<i64>, a: Args) -> usize {
+    for i in a.lo..a.hi {
+        let at = i * K
+        out[i] += a.xs[at + C] * 3
+    }
+    return 0
+}
+
+@noinline
+fn fixed_K_C(out: mut List<i64>, a: Args) -> usize {
+    var room = [0i64; 7]
+    for i in a.lo..a.hi {
+        room[K * i + C] = 9
+        out[C + i] = room[i] + i64.wrap(i)
+    }
+    return usize.wrap(room[6])
+}
+"#
+
+const SMALL: str = #"
+@noinline
+fn row(out: mut List<i64>, a: Args) -> usize {
+    for x in 0usize..a.hi {
+        out[x] = a.xs[(a.p * a.q + x) * 2 + 1] + a.xs[a.p * a.q + x + (x + a.q) * 0]
+    }
+    return 0
+}
+
+// What's added changes as the loop goes, so nothing can be said before it.
+@noinline
+fn moving(out: mut List<i64>, a: Args) -> usize {
+    var at = a.p
+    for i in a.lo..a.hi {
+        out[at + i] = 6
+        at += 1
+    }
+    return at
+}
+
+// A condition is part of the loop too. Its assignment makes at vary between turns.
+@noinline
+fn changing_condition(out: mut List<i64>, a: Args) -> usize {
+    var at = a.p
+    for i in a.lo..a.hi {
+        if { at += 1; at > 0 } {
+            out[at + i] = 6
+        }
+    }
+    return at
+}
+
+// A name that's a type's, in a loop that's looked at.
+enum Kind: u8 {
+    Air
+    Dirt
+}
+
+@noinline
+fn kinds(out: mut List<i64>, a: Args) -> usize {
+    var last = Kind.Air
+    for i in a.lo..a.hi {
+        out[i * 2 + 1] = if last == Kind.Dirt { 4 } else { 5 }
+        last = Kind.Dirt
+    }
+    return usize(u8(last))
+}
+
+fn all(name: str, reads: fn(mut List<i64>, Args) -> usize, writes: fn(mut List<i64>, Args) -> usize, both: fn(mut List<i64>, Args) -> usize) {
+    var runs = 0
+    var sum: u64 = 0
+    for n in 0usize..9 {
+        for lo in 0usize..4 {
+            for hi in 0usize..7 {
+                for m in [0usize, 1, 4, 9, 30] {
+                    sum = mixed(sum, tried(n, reads, Args { xs: start(m), lo, hi, p: 0, q: 0 }))
+                    runs += 1
+                }
+                let a = Args { xs: [], lo, hi, p: 0, q: 0 }
+                sum = mixed(sum, tried(n, writes, a))
+                sum = mixed(sum, tried(n, both, a))
+                sum = mixed(sum, tried(n, moving, a))
+                sum = mixed(sum, tried(n, kinds, a))
+                sum = mixed(sum, tried(n, changing_condition, a))
+                runs += 5
+            }
+        }
+    }
+    println("{name} {runs} {sum}")
+}
+
+fn main() {
+    all("1 0", gather_1_0, scatter_1_0, fixed_1_0)
+    all("1 3", gather_1_3, scatter_1_3, fixed_1_3)
+    all("2 0", gather_2_0, scatter_2_0, fixed_2_0)
+    all("2 1", gather_2_1, scatter_2_1, fixed_2_1)
+    all("3 1", gather_3_1, scatter_3_1, fixed_3_1)
+    all("3 2", gather_3_2, scatter_3_2, fixed_3_2)
+    all("4 3", gather_4_3, scatter_4_3, fixed_4_3)
+    all("0 2", gather_0_2, scatter_0_2, fixed_0_2)
+    // Rows whose start goes round a `usize`, some of them back to one that's there, and ranges that
+    // would go on for as good as ever.
+    let top = usize.wrap(u64.MAX)
+    let far = [0usize, 1, 2, 3, 5, top, top - 1, top / 2, top / 2 + 1, top / 4 + 1, 1 << 32, 1 << 33]
+    var runs = 0
+    var sum: u64 = 0
+    for m in [0usize, 1, 5, 12, 24] {
+        for p in far {
+            for q in far {
+                for hi in [0usize, 1, 3, 4, 5, top] {
+                    sum = mixed(sum, tried(4, row, Args { xs: start(m), lo: 0, hi, p, q }))
+                    runs += 1
+                }
+                sum = mixed(sum, tried(4, scatter_3_1, Args { xs: [], lo: p, hi: q, p, q }))
+                runs += 1
+            }
+        }
+    }
+    println("far {runs} {sum}")
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    var small = String(START)
+    for (k, c) in [(1, 0), (1, 3), (2, 0), (2, 1), (3, 1), (3, 2), (4, 3), (0, 2)] {
+        small.push_str(SHAPES.replace("K", "{k}").replace("C", "{c}"))
+    }
+    small.push_str(SMALL)
+    println(compared(dir, "small", small))
+    // out: true: 9 lines; 21 loops have a test before them
+
+    // Loops made at random, some of which nothing can be said of before they start.
+    var r = Random.new(20)
+    var text = String(START)
+    var calls = String()
+    for k in 0..LOOPS {
+        text.push_str(function(mut r, k))
+        calls.push_str("        sum = mixed(sum, tried(n, loop{k}, a))\n")
+    }
+    text.push_str(RANDOM.replace("CALLS\n", calls))
+    let random = compared(dir, "random", text)
+    println(random)    // out: true: 4 lines; 20 loops have a test before them
+
+    // A program that's found made, as none of its files changed, is one made the same way.
+    let hour_ago = Timestamp { unix_ms: (unsafe { Timestamp.now() }).unix_ms - 3600000 }
+    set_modified(join(dir.copy(), "random.calx"), hour_ago)!
+    set_modified(dir, hour_ago)!
+    let found = ["", "", "1", "1", ""].map(|on| calx(dir, ["run", "--release", "--timings", "random.calx"], on).error_text().starts_with("nothing changed"))
+    println("{found}")    // out: [false, true, false, true, true]
+    remove_dir_all(dir)!
+}
+
+const LOOPS: i32 = 60
+
+const RANDOM: str = #"
+fn main() {
+    let top = usize.wrap(u64.MAX)
+    let far = [0usize, 1, 2, 3, 7, top, top / 2 + 1]
+    var sum: u64 = 0
+    var seed: u64 = 1
+    for turn in 0..400 {
+        var pick: List<usize> = []
+        for _ in 0..6 {
+            seed = mixed(seed, 77)
+            pick.push(usize.wrap(seed >> 7))
+        }
+        let n = pick[0] % 40
+        let a = Args { xs: start(pick[1] % 40), lo: pick[2] % 4, hi: pick[3] % 14, p: far[pick[4] % 7], q: far[pick[5] % 7] }
+CALLS
+        if turn % 100 == 99 {
+            println("{sum}")
+        }
+    }
+}
+"#
+
+const LOOP: str = #"
+@noinline
+fn NAME(out: mut List<i64>, a: Args) -> usize {
+    var m: usize = 1
+    var room = [1i64; 24]
+    m += a.lo & 1
+    room[2] = 5
+    if out.len() > 8 {
+        out[8] = 2
+    }
+    for i in a.lo..a.hi {
+        room[4] = i64.wrap(i)
+BODY
+    }
+    return m + usize.wrap(room[3])
+}
+"#
+
+// A function with a loop of a few statements, whose indexes are of the loop's variable, of what
+// stays as it is, and now and then of what doesn't.
+fn function(r: mut Random, k: i32) -> String {
+    var body = String()
+    var lets = 0
+    for _ in 0..r.range(1, 4) {
+        match r.below(8) {
+            0 => {
+                body.push_str("        let t{lets} = {index(mut r, lets, 2)}\n        room[2] = i64.wrap(t{lets})\n")
+                lets += 1
+            },
+            1 => body.push_str("        if {value(mut r, lets)} > 40 \{\n            out[{index(mut r, lets, 2)}] = {value(mut r, lets)}\n        \}\n"),
+            2 => body.push_str("        m += ({index(mut r, lets, 1)}) & 1\n"),
+            3 => body.push_str("        out[{index(mut r, lets, 2)}] += {value(mut r, lets)}\n"),
+            4 => body.push_str("        room[{index(mut r, lets, 1)}] = {value(mut r, lets)}\n"),
+            _ => body.push_str("        out[{index(mut r, lets, 2)}] = {value(mut r, lets)}\n"),
+        }
+    }
+    return LOOP.replace("NAME", "loop{k}").replace("BODY\n", body)
+}
+
+fn index(r: mut Random, lets: i32, depth: i32) -> String {
+    if depth > 0 and r.below(5) < 3 {
+        let l = index(mut r, lets, depth - 1)
+        return match r.below(5) {
+            0 => "({l}) * {r.below(5)}",
+            1 => "{r.below(4)} * ({l})",
+            2 => "{l} + {r.below(6)}",
+            3 => "({l}) - {r.below(2)}",
+            _ => "{l} + {index(mut r, lets, depth - 1)}",
+        }
+    }
+    return match r.below(14) {
+        0 => String("a.p"),
+        1 => String("a.p * a.q"),
+        2 => String("m"),
+        3 => String("i * i"),
+        4 => String("a.xs.len()"),
+        5 | 6 => if lets > 0 { "t{r.below(u64.wrap(lets))}" } else { String("i") },
+        _ => String("i"),
+    }
+}
+
+fn value(r: mut Random, lets: i32) -> String {
+    return match r.below(4) {
+        0 => "i64.wrap(i)",
+        1 => "room[{index(mut r, lets, 1)}] + 1",
+        2 => "out[{index(mut r, lets, 2)}] * 3",
+        _ => "a.xs[{index(mut r, lets, 2)}]",
+    }
+}
+
+// Whether a program gives the same built each way, and how many of its loops have a test before them.
+fn compared(dir: String, name: str, text: String) -> String {
+    write_text(join(dir.copy(), "{name}.calx"), text)!
+    let runs = [
+        calx(dir, ["run", "{name}.calx"], ""),
+        calx(dir, ["run", "--release", "{name}.calx"], ""),
+        calx(dir, ["run", "--release", "{name}.calx"], "1"),
+    ]
+    for o in runs {
+        if not o.status.success() or o.text().is_empty() {
+            return "failed: {o.error_text()}{o.text()}"
+        }
+    }
+    // "" and "0" are the same as not setting it.
+    let c = ["", "1", "0"].map(|on| calx(dir, ["emit-c", "--release", "{name}.calx"], on).text())
+    if c[1].contains(" / 0u &&") { return "a loop guard divides by zero" }
+    let same = runs[0].text() == runs[1].text() and runs[1].text() == runs[2].text() and c[0] == c[2]
+    return "{same}: {runs[2].text().lines().len()} lines; {tests(c[1]) - tests(c[0])} loops have a test before them"
+}
+
+fn tests(c: String) -> i64 {
+    return i64.wrap(c.split(") for (; cx_t").len())
+}
+
+fn calx(dir: String, args: List<String>, strided: str) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).env("CALX_STRIDED", String(strided)).output()!
+}

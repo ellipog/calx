@@ -1,0 +1,138 @@
+// The C a program becomes, and the runtime's, do nothing C leaves undefined: programs written at random
+// by random_programs.calx, and tests of lists, maps, text, arenas, closures, vectors, packers and
+// processes, run with a trap at each such place, in debug and in release, and print what they do without
+// one. clang's undefined behaviour checks need no library when they trap, so this works with the
+// toolchain Calx ships, and it reads more options from CCC_OVERRIDE_OPTIONS. A read that isn't aligned
+// shows that the traps are there. What they leave out: a value's drop called through a pointer to a
+// function of a `void*`, which C doesn't allow and each target's calls take alike.
+//
+// Files given after `--` run instead: `calx run undefined_c.calx -- tests/std/json.calx`.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+// file: main.calx
+import std.env.{args, script, variable}
+import std.fs.{make_dir, read_text}
+import std.path.{parent_dir}
+import std.process.{Command, output_all}
+
+const CHECKS: str = "# +-fsanitize=undefined +-fno-sanitize=function +-fsanitize-trap=undefined"
+
+const TESTS: [str; 16] = [
+    "arenas/arena", "closures/fnmut", "derived/recursive", "enums/move_sized", "floats/to_int_edges", "integers/shifts",
+    "lists/deque", "lists/sort_msd", "maps/churn", "maps/open", "ownership/dead_moves", "simd/lane_places", "std/env_user",
+    "std/properties", "strings/bytes_views", "unsafe/atomics_and_bulk",
+]
+
+/// One program, how it's run, and what it has to print.
+struct Case {
+    path: String
+    release: bool
+    right: String
+}
+
+/// What the test at `path` says it prints.
+fn outs(path: String) -> String {
+    var text = String()
+    for line in read_text(path)!!.lines() {
+        if let (_, out) = line.split_once("{("//")} out:") {
+            text.push_str("{out.trim()}\n")
+        }
+    }
+    return text
+}
+
+/// Each case's program, run from an empty cache at `cache`, with the checks or without.
+fn run(cases: List<Case>, cache: String, checks: bool) -> List<String> {
+    var cmds: List<Command> = []
+    for c in cases {
+        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run").env("CALX_CACHE", cache.copy())
+        if checks {
+            cmd = cmd.env("CCC_OVERRIDE_OPTIONS", CHECKS)
+        }
+        if c.release {
+            cmd = cmd.arg("--release")
+        }
+        cmds.push(cmd.arg(c.path.copy()))
+    }
+    var said: List<String> = []
+    for o in output_all(cmds, 4)! {
+        var text = String()
+        for line in "{o.text()}{o.error_text()}".lines() {
+            text.push_str("{line.trim()}\n")
+        }
+        if not o.status.success() {
+            text.push_str("[{o.status}]\n")
+        }
+        said.push(text)
+    }
+    return said
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let cache = "{dir}/cache"
+    make_dir(cache.copy())!
+    var programs: List<(String, String)> = []
+    for path in args() {
+        programs.push((path.copy(), outs(path.copy())))
+    }
+    if programs.is_empty() {
+        let seed = variable("CALX_TEST_SEED") ?? String("700")
+        let count = variable("CALX_TEST_INPUTS") ?? String("3")
+        let calx = variable("CALX") ?? String("calx")
+        let made = Command.new(calx).args(["run", "tests/basics/random_programs.calx", "--", "write", seed, count.copy(), dir.copy()]).output()!
+        assert(made.status.success(), "{made.error_text()}")
+        for i in 0..u64.parse(count)! {
+            programs.push(("{dir}/p{i}.calx", read_text("{dir}/p{i}.out")!!))
+        }
+        for name in TESTS {
+            programs.push(("tests/{name}.calx", outs("tests/{name}.calx")))
+        }
+    }
+    var cases: List<Case> = []
+    for (path, right) in programs {
+        assert(not right.is_empty(), "{path} prints nothing")
+        cases.push(Case { path: path.copy(), release: false, right: right.copy() })
+        // Compiling for release takes most of the time, so of the tests named here every third one is.
+        if not args().is_empty() or cases.len() % 3 == 1 or path.starts_with(dir) {
+            cases.push(Case { path: path.copy(), release: true, right: right.copy() })
+        }
+    }
+    let said = run(cases, cache.copy(), true)
+    var wrong = String()
+    for (i, c) in cases.enumerate() {
+        if said[i] != c.right {
+            wrong.push_str("{c.path}{if c.release { " --release" } else { "" }}: expected\n{c.right}and got\n{said[i]}")
+        }
+    }
+
+    // The same command stops at a read of eight bytes at an odd address, which prints without the checks.
+    var odd: List<Case> = []
+    for release in [false, true] {
+        odd.push(Case { path: "{dir}/odd.calx", release: release, right: String("3978425819141910832\n") })
+    }
+    let stopped = run(odd, cache.copy(), true)
+    let plain = run(odd, "{dir}/plain", false)
+    print(wrong)
+    println("{wrong.is_empty()}")    // out: true
+    for i in 0..odd.len() {
+        println("{plain[i] == odd[i].right} {stopped[i].contains(odd[i].right.trim())} {stopped[i].ends_with("]\n")}")
+    }
+    // out: true false true
+    // out: true false true
+}
+
+// file: odd.calx
+fn main() {
+    let text = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var bytes = text.to_bytes()
+    unsafe {
+        let p = bytes.as_mut_ptr()
+        // One past a multiple of eight, wherever the list is, with the text's digits from there.
+        let at = p.add(9 - p.addr() % 8)
+        for i in 0usize..8 {
+            at.add(i).write(u8.wrap(48 + i))
+        }
+        println("{at.cast<i64>().read()}")
+    }
+}

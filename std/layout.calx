@@ -1,0 +1,369 @@
+/// How many values of one struct are laid out in memory: whole one after another, each field in a
+/// list of its own, or in blocks of a few, with the fields a loop seldom reads kept apart. And
+/// cells that keep what each thread writes off the others' cache lines.
+///
+/// Nothing here changes a struct: `@table` writes another type beside it, with the same methods
+/// whichever layout it has, so a program changes the layout in one place and measures.
+module std.layout
+
+import std.meta.{Field, Generated, StructDecl, TypeKind, TypeRef}
+
+/// How `@table` lays out its rows.
+pub enum Layout {
+    /// A list of whole structs, `rows`: for code that reads most fields of one row at a time.
+    Rows
+    /// A list for each field, named as the field is: for loops that read a few fields of every row,
+    /// which are the ones clang makes vector code of.
+    Columns
+    /// A list of blocks, `blocks`, each with an array of `lanes` values for each field: each field's
+    /// values are beside each other for vector code, and a row's are near each other in memory.
+    Blocks
+}
+
+/// Writes a table for a struct: a type named for it, `BodyTable` for `Body`, that holds many of
+/// them in the layout given. The struct's fields must be `Copy`. Those marked `@rare` are kept in a
+/// list of their own, `rare`, whatever the layout, so a loop that doesn't read them doesn't bring
+/// them into the cache. See docs/std/layout.md.
+@attribute("rare")
+pub fn table(decl: StructDecl, layout: Layout = Layout.Columns, lanes: usize = 8) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "`@table` can't write a table for a generic struct"
+    }
+    if lanes < 2 or lanes > 1024 {
+        fail "a block has from 2 to 1024 lanes, not {lanes}"
+    }
+    if lanes != 8 and layout != Layout.Blocks {
+        fail "`lanes` is for `Layout.Blocks`"
+    }
+    let own_names: List<String> = ["new", "len", "is_empty", "reserve", "clear", "push", "get", "set", "swap_remove", "from_rows", "to_rows", "rows",
+        "blocks", "rare", "count"]
+    var often = List<Field>()
+    var rare = List<Field>()
+    for f in decl.fields {
+        if own_names.contains(f.name) {
+            fail "the table has a `{f.name}` of its own, so a field can't be called that"
+        }
+        if let why = owned(f.ty) {
+            fail "`@table` is for fields that are `Copy`, and `{f.name}` {why}"
+        }
+        var is_rare = false
+        for a in f.attributes {
+            if not a.args.is_empty() {
+                fail "`@rare` takes no arguments"
+            }
+            is_rare = true
+        }
+        if is_rare {
+            rare.push(f.copy())
+        } else {
+            often.push(f.copy())
+        }
+    }
+    if often.is_empty() {
+        fail "`{decl.name}` needs a field that isn't `@rare`"
+    }
+
+    let w = Writer { row: decl.name.copy(), vis: String(if decl.is_pub { "pub " } else { "" }), layout: layout, lanes: lanes }
+    var g = Generated.new()
+    g.add("import std.layout.\{no_row\}")
+    var fields = String()
+    var made = String()
+    if not rare.is_empty() {
+        g.add(#"
+            /// The fields of a `#{decl.name}` marked `@rare`.
+            #{w.vis}struct #{decl.name}Rare {
+            #{w.declared(rare, "", "")}}
+            "#)
+        fields.push_str("    {w.vis}rare: List<{decl.name}Rare>\n")
+        made.push_str("rare: List<{decl.name}Rare>(), ")
+    }
+    match layout {
+        Rows => {
+            // With no field kept apart, a row is the struct itself.
+            var row = decl.name.copy()
+            if not rare.is_empty() {
+                row = "{decl.name}Often"
+                g.add(#"
+                    /// The fields of a `#{decl.name}` that aren't `@rare`.
+                    #{w.vis}struct #{row} {
+                    #{w.declared(often, "", "")}}
+                    "#)
+            }
+            fields.push_str("    {w.vis}rows: List<{row}>\n")
+            made.push_str("rows: List<{row}>()")
+        },
+        Columns => {
+            fields.push_str(w.declared(often, "List<", ">"))
+            var lists = List<String>()
+            for f in often {
+                lists.push("{f.name}: List<{f.ty.text}>()")
+            }
+            made.push_str(lists.join(", "))
+        },
+        Blocks => {
+            g.add(#"
+                /// #{lanes} rows of a `#{decl.name}Table`: row `i` is lane `i % #{lanes}` of block `i / #{lanes}`.
+                #{w.vis}struct #{decl.name}Block {
+                #{w.declared(often, "[", "; {lanes}]")}}
+                "#)
+            // How many rows there are, since the last block may not be full.
+            fields.push_str("    count: usize\n    {w.vis}blocks: List<{decl.name}Block>\n")
+            made.push_str("count: 0, blocks: List<{decl.name}Block>()")
+        },
+    }
+    g.add(#"
+        /// Many `#{decl.name}`s, laid out as `Layout.#{layout}`.
+        #{w.vis}struct #{decl.name}Table {
+        #{fields}}
+
+        impl #{decl.name}Table {
+            #{w.vis}fn new() -> #{decl.name}Table {
+                return #{decl.name}Table { #{made} }
+            }
+
+        #{w.methods(often, rare)}
+        }
+        "#)
+    return g
+}
+
+// Why a type isn't `Copy`, when its text says so. One the attribute can't tell of, such as another
+// struct, is an error in the code it writes, if it isn't.
+fn owned(t: TypeRef) -> String? {
+    if t.kind == TypeKind.Pointer {
+        return some("is a pointer")
+    }
+    if t.kind == TypeKind.Dyn {
+        return some("is a `{t.text}`")
+    }
+    if t.kind == TypeKind.Named {
+        let owners: List<String> = ["String", "List", "Map", "Set", "Deque", "Box", "Shared", "SlotMap", "LinkedMap", "LinkedSet", "SortedMap",
+            "SortedSet", "PriorityQueue"]
+        if owners.contains(t.name) {
+            return some("is a `{t.text}`, which owns memory")
+        }
+        return none
+    }
+    for a in t.args {
+        if let why = owned(a) {
+            return some(why)
+        }
+    }
+    return none
+}
+
+struct Writer {
+    row: String
+    vis: String
+    layout: Layout
+    lanes: usize
+}
+
+impl Writer {
+    // Fields' declarations, each type between `before` and `after`.
+    fn declared(self, fields: List<Field>, before: str, after: String) -> String {
+        var out = String()
+        for f in fields {
+            for l in f.doc.lines() {
+                out.push_str("    /// {l}\n")
+            }
+            let vis = if self.vis.is_empty() or not f.is_pub { "" } else { "pub " }
+            out.push_str("    {vis}{f.name}: {before}{f.ty.text}{after}\n")
+        }
+        return out
+    }
+
+    // Where field `name` of row `i` is.
+    fn place(self, name: String, rare: bool, i: str) -> String {
+        if rare {
+            return "self.rare[{i}].{name}"
+        }
+        return match self.layout {
+            Rows => "self.rows[{i}].{name}",
+            Columns => "self.{name}[{i}]",
+            Blocks => "self.blocks[{i} / {self.lanes}].{name}[{i} % {self.lanes}]",
+        }
+    }
+
+    fn methods(self, often: List<Field>, rare: List<Field>) -> String {
+        let row = self.row.copy()
+        let whole_rows = self.layout == Layout.Rows and rare.is_empty()
+        let len = match self.layout {
+            Rows => String("self.rows.len()"),
+            Columns => "self.{often[0].name}.len()",
+            Blocks => String("self.count"),
+        }
+        var reserve = String()
+        var clear = String()
+        var push = String()
+        var take = String()
+        var read = List<String>()
+        var write = String()
+        var each = String()
+        var moved = String()
+        if not rare.is_empty() {
+            reserve.push_str("        self.rare.reserve(n)\n")
+            clear.push_str("        self.rare.clear()\n")
+            push.push_str("        self.rare.push({row}Rare \{ {parts(rare, "v.", "")} \})\n")
+            take.push_str("        _ = self.rare.swap_remove(i)\n")
+        }
+        match self.layout {
+            Rows => {
+                reserve.push_str("        self.rows.reserve(n)\n")
+                clear.push_str("        self.rows.clear()\n")
+                if whole_rows {
+                    push.push_str("        self.rows.push(v)\n")
+                } else {
+                    push.push_str("        self.rows.push({row}Often \{ {parts(often, "v.", "")} \})\n")
+                }
+                take.push_str("        _ = self.rows.swap_remove(i)\n")
+            },
+            Columns => {
+                for f in often {
+                    reserve.push_str("        self.{f.name}.reserve(n)\n")
+                    clear.push_str("        self.{f.name}.clear()\n")
+                    push.push_str("        self.{f.name}.push(v.{f.name})\n")
+                    take.push_str("        _ = self.{f.name}.swap_remove(i)\n")
+                }
+            },
+            Blocks => {
+                let n = self.lanes
+                reserve.push_str("        let blocks = (self.count + n + {n - 1}) / {n}\n        self.blocks.reserve(blocks - self.blocks.len())\n")
+                clear.push_str("        self.blocks.clear()\n        self.count = 0\n")
+                // A new block has the row in each lane, so every lane always holds a value.
+                push.push_str("        if self.count % {n} == 0 \{\n            self.blocks.push({row}Block \{ {parts(often, "[v.", "; {n}]")} \})\n")
+                push.push_str("        \} else \{\n")
+                for f in often {
+                    push.push_str("            {self.place(f.name, false, "self.count")} = v.{f.name}\n")
+                }
+                push.push_str("        \}\n        self.count += 1\n")
+                for f in often {
+                    moved.push_str("        {self.place(f.name, false, "i")} = {self.place(f.name, false, "last")}\n")
+                }
+                take.push_str("        let last = self.count - 1\n{moved}        self.count = last\n")
+                take.push_str("        if last % {n} == 0 \{\n            _ = self.blocks.pop()\n        \}\n")
+            },
+        }
+        for k in 0usize..2 {
+            for f in if k == 0 { often.copy() } else { rare.copy() } {
+                let at = self.place(f.name, k == 1, "i")
+                read.push("{f.name}: {at}")
+                write.push_str("        {at} = v.{f.name}\n")
+                let vis = if self.vis.is_empty() or not f.is_pub { "" } else { "pub " }
+                each.push_str(#"
+
+
+                        /// Row `i`'s `#{f.name}`.
+                        @inline
+                        @track_caller
+                        #{vis}fn #{f.name}_at(self, i: usize) -> #{f.ty.text} {
+                            #{CHECK}
+                            return #{at}
+                        }
+
+                        /// Sets row `i`'s `#{f.name}`.
+                        @inline
+                        @track_caller
+                        #{vis}fn set_#{f.name}_at(mut self, i: usize, v: #{f.ty.text}) {
+                            #{CHECK}
+                            #{at} = v
+                        }
+                    "#)
+            }
+        }
+        let got = if whole_rows { String("self.rows[i]") } else { "{row} \{ {read.join(", ")} \}" }
+        let vis = self.vis.copy()
+        return #"
+                /// A table of `rows`, in their order.
+                #{vis}fn from_rows(rows: List<#{row}>) -> #{row}Table {
+                    var t = #{row}Table.new()
+                    t.reserve(rows.len())
+                    for v in rows {
+                        t.push(v)
+                    }
+                    return t
+                }
+
+                /// Every row, in order.
+                #{vis}fn to_rows(self) -> List<#{row}> {
+                    var rows = List<#{row}>()
+                    rows.reserve(self.len())
+                    for i in 0usize..self.len() {
+                        rows.push(self.get(i))
+                    }
+                    return rows
+                }
+
+                #{vis}fn len(self) -> usize {
+                    return #{len}
+                }
+
+                #{vis}fn is_empty(self) -> bool {
+                    return self.len() == 0
+                }
+
+                /// Makes room for `n` more rows, so adding them doesn't allocate.
+                #{vis}fn reserve(mut self, n: usize) {
+            #{reserve}    }
+
+                /// Removes every row, and keeps the memory.
+                #{vis}fn clear(mut self) {
+            #{clear}    }
+
+                #{vis}fn push(mut self, v: #{row}) {
+            #{push}    }
+
+                /// Row `i`. Panics unless there is one, as each method that takes a row's number does.
+                @track_caller
+                #{vis}fn get(self, i: usize) -> #{row} {
+                    #{CHECK}
+                    return #{got}
+                }
+
+                @track_caller
+                #{vis}fn set(mut self, i: usize, v: #{row}) {
+                    #{CHECK}
+            #{write}    }
+
+                /// Removes row `i` and gives it, putting the last row in its place.
+                @track_caller
+                #{vis}fn swap_remove(mut self, i: usize) -> #{row} {
+                    let was = self.get(i)
+            #{take}        return was
+                }#{each}
+            "#
+    }
+}
+
+const CHECK: str = "if i >= self.len() \{ no_row(i, self.len()) \}"
+
+/// What a table's methods do with a row's number that's past its end.
+@cold
+@track_caller
+pub fn no_row(i: usize, len: usize) {
+    panic("row {i} isn't in the table, which has {len}")
+}
+
+// `x: v.x, y: v.y`, each value between `before` and `after`.
+fn parts(fields: List<Field>, before: str, after: String) -> String {
+    var out = List<String>()
+    for f in fields {
+        out.push("{f.name}: {before}{f.name}{after}")
+    }
+    return out.join(", ")
+}
+
+/// A value with 128 empty bytes after it. In a list or an array of these no two values are on one
+/// cache line, wherever the list starts and whether a line has 64 bytes or 128, so threads that each
+/// write their own don't take the line from each other (false sharing). It costs 128 bytes a value,
+/// so it's for a few cells that are written often, one for each worker or block of work.
+pub struct Padded<T> {
+    pub value: T
+    room: [u8; 128]
+}
+
+impl<T> Padded<T> {
+    pub fn new(value: own T) -> Padded<T> {
+        return Padded { value: value, room: [0; 128] }
+    }
+}

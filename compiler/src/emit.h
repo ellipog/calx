@@ -20,6 +20,7 @@ struct EmitOptions {
     bool staticlib = false;       // a static or C-ABI shared library, whose `@export_c` functions catch its panics (CLX-407)
     bool plugin = false;          // a standalone C-ABI plugin exporting `calx_plugin_info` (CLX-620)
     bool release = false;         // release build: enable statement-expression codegen that relies on -O2 stack coloring (CLX-604)
+    bool strided = false;         // `CALX_STRIDED=1`: one test before a loop for its checked indexes (strided.h)
     bool fuel = false;            // `--fuel`: a tick at each loop turn and function entry, for std.plugin (CLX-6)
     bool plugin_stack = false;    // `--plugin-stack`: the entry stack check without ticks (CLX-624)
     bool plugin_interrupt = false;

@@ -1,0 +1,92 @@
+// What a program doesn't use costs it nothing: its C is the same whatever the tools beside it are
+// set to or have been asked, and has nothing of the modules it doesn't import, whose counters,
+// tables and kernels are only in the C of a program that does.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+const PLAIN: str = #"
+@cold
+fn over(n: usize) {
+    panic("{n} is over")
+}
+
+fn main() {
+    var xs: List<i32> = [0; 64]
+    parallel for i in 0usize..xs.len() {
+        xs[i] = i32.wrap(i) * 3
+    }
+    for i in 0usize..16 {
+        xs[i * 4 + 1] += xs[i]
+    }
+    if xs.len() > 64 {
+        over(xs.len())
+    }
+    println("{xs[61]}")
+}
+"#
+
+// A program that uses each of the modules.
+const USES: str = #"
+import std.blocks
+import std.check.{Source}
+import std.kernels
+import std.layout.{Padded}
+import std.observe.{Latency}
+import std.probe.{Counts}
+import std.replay.{Tape}
+import std.schedule.{explore}
+
+fn main() {
+    var l = Latency.new(10)
+    l.add(1, 12)
+    var tape = Tape.record()
+    let n = tape.number("clock", || 7)
+    var s = Source.new(n)
+    let quiet = unsafe { Counts.now() }.is_quiet()
+    let all = explore(|| assert(n == 7))
+    let apart = Padded.new(blocks.block_count(100, 8))
+    println("{l.outliers()} {s.bool()} {quiet} {apart.value} {all.outcome} {kernels.sum_f32([1.0])}")
+}
+"#
+
+// How the C names what comes from each module.
+const NAMES: [str; 8] = ["std_blocks__", "std_check__", "std_kernels__", "std_layout__", "std_observe__", "std_probe__", "std_replay__", "std_schedule__"]
+
+fn main() {
+    let dir = temp_dir()!
+    write_text(join(dir.copy(), "plain.calx"), PLAIN)!
+    write_text(join(dir.copy(), "uses.calx"), USES)!
+    for mode in ["debug", "release"] {
+        let first = c(dir, "plain.calx", mode, "", "")
+        _ = calx(dir, ["analyze", "plain.calx"]).output()!
+        var same = first.len() > 1000 and first == c(dir, "plain.calx", mode, "", "")
+        for (name, value) in [("CALX_STRIDED", "0"), ("CALX_STRIDED", ""), ("CALX_PGO", "generate"), ("CALX_PROFILE", "1"), ("CALX_LTO", "0")] {
+            same = same and first == c(dir, "plain.calx", mode, name, value)
+        }
+        // Set, it's for release builds alone.
+        let strided = first == c(dir, "plain.calx", mode, "CALX_STRIDED", "1")
+        println("{mode} {same} {strided} {NAMES.any(|n| first.contains(n))}")
+    }
+    // out: debug true true false
+    // out: release true false false
+    let uses = c(dir, "uses.calx", "release", "", "")
+    println("{NAMES.filter(|n| not uses.contains(n))}")    // out: []
+    remove_dir_all(dir)!
+}
+
+// The C of a program, with a variable set.
+fn c(dir: String, file: str, mode: str, name: str, value: str) -> String {
+    var args: List<String> = ["emit-c", String(file)]
+    if mode == "release" {
+        args.push("--release")
+    }
+    let command = calx(dir, args)
+    return if name == "" { command.output()!.text() } else { command.env(String(name), String(value)).output()!.text() }
+}
+
+fn calx(dir: String, args: List<String>) -> Command {
+    return Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).env("CALX_NO_UPDATE_CHECK", "1")
+}

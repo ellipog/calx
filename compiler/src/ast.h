@@ -147,10 +147,15 @@ struct Local {
     bool owns = false;           // it owns its value, so it's dropped when its scope ends
     bool clear_on_move = false;  // it might be moved where it's dropped, so a move zeroes it
     bool addressed = false;      // unsafe code has a pointer to it that it can be changed through
+    bool shows_room = false;     // something asks how much room it has, so it has no `kept_in`
     // A `let` of a `split` that stops after its first few parts (CLX-309), at most 16: that split,
     // which puts the list's elements in a buffer on the stack declared with it, so dropping it
-    // drops only the parts, and nothing where they're views (CLX-314).
+    // drops only the parts, and nothing where they're views (CLX-314). Or the list literal a `let`
+    // that's never moved holds, whose elements are on the stack too (see `Expr::stays`).
     const Expr* stack_parts = nullptr;
+    // A `var` that starts empty on each pass of a loop: the hidden list or `String` that holds its
+    // memory from one pass to the next.
+    Local* kept_in = nullptr;
 };
 
 // What the checker found a name or call to be.
@@ -359,6 +364,8 @@ struct Expr {
     bool moves = false;          // name: this use moves the local's value away
     bool temp = false;           // a new value that isn't `Copy`, only looked at: it's kept in a
                                  // temporary that's dropped at the end of the statement
+    bool stays = false;          // a list literal that's only looked at where it's made, so its
+                                 // elements can be on the stack
     bool part_move = false;      // field: moved out of a new value, whose other parts are dropped
     bool changes = false;        // a place: this use can change what's in it (CLX-572)
     // A part of text, or `split`, `lines`, `split_whitespace` or `split_once`, whose parts a `let`
@@ -529,6 +536,7 @@ struct Stmt {
     Slice<Local*> drops;           // return, break, continue: what's dropped before leaving
     Local* hidden = nullptr;       // let with a pattern, for: the new value matched or iterated
     Slice<Local*> pass_drops;      // for over an `Iterator`: what each pass drops at its end
+    Slice<Local*> keeps;           // while, for: what holds memory from one pass to the next (`Local::kept_in`)
 };
 
 struct Block {
@@ -537,6 +545,7 @@ struct Block {
     // The last expression, if the block ends with one: the block's value.
     Expr* tail = nullptr;
     Slice<Local*> drops;  // filled in by the ownership pass: what's dropped at its end
+    Slice<Local*> keeps;  // of a `loop`: as `Stmt::keeps`
 };
 
 // ---------------------------------------------------------------------------------------------

@@ -28,7 +28,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 
 What's built, one page per feature:
 
-1. [The calx command](reference/command.md): new, check, build, run, test, verify, replay, eval, fmt, emit-c, `calx analyze`, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
+1. [The calx command](reference/command.md): new, check, build, run, test, verify, replay, eval, fmt, emit-c, `calx analyze`, building with a profile, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
 2. [Editor support](reference/editors.md): VS Code, Zed, Neovim, Vim, Helix, Sublime Text, bat and JetBrains IDEs, and the grammars, error format and formatter other editors can use
 3. [Syntax](reference/syntax.md): files, comments, names, keywords, literals, raw strings and operators
 4. [Types](reference/types.md): the primitive types, arrays, type aliases, `Copy`, and where the other types are
@@ -168,6 +168,10 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 91. [std.stage](std/stage.md): a queue with room for a fixed number of items between two steps, with a policy for when the second falls behind
 92. [std.workers](std/workers.md): a group of threads that ends before whoever made it goes on, with stopping, draining in order, and panics reported
 93. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+94. [std.kernels](std/kernels.md): loops over whole lists that become vector code and give the same bits everywhere: mixing and converting audio, BGRA to NV12 and I420, moving points, finding overlapping boxes, and palettes
+95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
+96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
+97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
 
 ### Java compatibility
 
@@ -180,6 +184,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 
 1. [Roadmap](roadmap.md): what's built, what's being built now, and what comes after
 2. [Calx spec](CALX_SPEC.md): the design of every feature that isn't built yet
+3. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
 
 ### Performance
 
@@ -197,6 +202,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 | Reference | `reference/` | One page per shipped feature: syntax, meaning, examples, errors | Yes |
 | Standard library | `std/` | One page per `std` module | Yes |
 | Spec | `CALX_SPEC.md` | Features that are designed but not built yet | Yes, until the feature ships |
+| Design notes | `design-notes/` | What was measured and decided, and why | No |
 
 A feature lives in exactly one normative place. When it ships, its spec section moves to a reference page, and a link is left behind in the spec.
 

@@ -195,6 +195,7 @@ struct BuildResult {
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
     std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
     std::string checkout;  // `checkout_of` as the program has it, if it asks for `build_info`
+    bool stale_profile = false;  // it said the profile is out of date, which each build says again
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
@@ -246,13 +247,14 @@ void add_library_folders(const std::vector<std::string>& folders);
 // starts, on every system, as Windows finds a DLL (CLX-331); a static library's host links them.
 // When the program isn't in the cache, `before_compile` is called once before clang or the linker
 // runs, with the result's `inputs`, `units` and `exe` filled in, so the caller can free what the
-// rest of the build doesn't need.
+// rest of the build doesn't need. `c_names` are the names of the files in `c_sources`, which a build
+// with a profile finds a function's counts by.
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu = "", const ProgramInfo& info = {},
                           const Linking& linking = {}, const std::vector<PrebuiltUnit>& prebuilt = {},
                           const std::string& soname = "",
                           const std::function<void(const BuildResult&)>& before_compile = {},
-                          const BuiltFrom& from = {});
+                          const BuiltFrom& from = {}, const std::vector<std::string>& c_names = {});
 
 // The command that compiles the C file `c` to the object `o` as a release build of a program does with
 // ThinLTO off, for the processor `cpu` names, clang's flag for it, or the default with "": for

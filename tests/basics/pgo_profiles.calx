@@ -1,0 +1,157 @@
+// A release build with a profile says when the profile is out of date: how many functions changed
+// since it was made, and how many it has nothing of, whether the build compiles them or finds them
+// made. A profile that fits says nothing. A path that isn't there, a file that isn't a profile and a
+// clang without its profile runtime are errors of their own, not a bug in the compiler. Debug builds
+// take no notice of any of it.
+// mode: once
+import std.bytes
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, set_modified, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, Output}
+import std.time.{Timestamp}
+
+// What `llvm-profdata merge` makes of this, which has each function of PROGRAM by its C file's name
+// and its own, the hash clang gives its branches (`-S -emit-llvm` shows it after `__profd_`, in a
+// build with `-fprofile-generate`), how many counters it has, and those:
+//
+//     :ir
+//     trained.c;trained__twice
+//     742261418966908927
+//     1
+//     1000
+//
+//     trained.c;trained__main
+//     742261418966908927
+//     1
+//     1
+//
+//     trained.c;trained__count
+//     146835646621254984
+//     3
+//     5
+//     4
+//     3
+const PROFILE: str = #"
+    ff6c70726f6669810c000000000000010000000000000000000000000000000028030000000000000000000000000000780300000000000000000000
+    0000000080030000000000000600000000000000100000000000000003000000000000000500000000000000e803000000000000e803000000000000
+    0400000000000000f5030000000000001027000000000000e8030000000000000100000000000000a086010000000000e80300000000000001000000
+    00000000400d030000000000e8030000000000000100000000000000e093040000000000e8030000000000000100000000000000801a060000000000
+    e803000000000000010000000000000020a1070000000000e8030000000000000100000000000000c027090000000000e80300000000000001000000
+    0000000060ae0a0000000000e803000000000000010000000000000000350c0000000000e8030000000000000100000000000000a0bb0d0000000000
+    e8030000000000000100000000000000f07e0e0000000000e8030000000000000100000000000000301b0f0000000000050000000000000002000000
+    00000000583e0f000000000003000000000000000400000000000000dc410f00000000000300000000000000040000000000000036420f0000000000
+    030000000000000004000000000000003f420f0000000000030000000000000004000000000000000100c4b1a9a6e81a89b418000000000000003800
+    000000000000747261696e65642e633b747261696e65645f5f636f756e744885391d3eaa090203000000000000000500000000000000040000000000
+    000003000000000000000000000000000000080000000000000002005e66e5af80b9fbba17000000000000002800000000000000747261696e65642e
+    633b747261696e65645f5f6d61696effffffefd30a4d0a010000000000000001000000000000000000000000000000080000000000000056b73dae27
+    f16b8318000000000000002800000000000000747261696e65642e633b747261696e65645f5f7477696365ffffffefd30a4d0a0100000000000000e8
+    030000000000000000000000000000080000000000000000000000000800000000000000030000000000000000000000000000000000000000000000
+    000000000000000000000000000000000802000000000000000000000000000072020000000000000000000000000000000000000000000000000000
+    00000000
+"#
+
+const PROGRAM: str = #"
+@noinline
+fn twice(n: i32) -> i32 {
+    return n * 2
+}
+
+@noinline
+fn count(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        if x > 2 {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn main() {
+    println("{twice(4)} {count([1, 2, 3, 4])}")
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let profile = join(dir.copy(), "app.profdata")
+    write(profile, bytes.from_hex(PROFILE.replace("\n", "").replace(" ", ""))!)!
+    let program = join(dir.copy(), "trained.calx")
+
+    // Each function of the program as it was is in the profile, `static` as they are in C.
+    write_text(program, PROGRAM)!
+    let fits = build(dir, ["--release"], profile)
+    println("{fits.status.success()} [{said(fits, dir)}]")
+    // out: true []
+
+    // One more branch in one of them, and a function that wasn't there.
+    let edited = PROGRAM.replace("n += 1", "n += 1\n            if n > 1 \{\n                println(\"many\")\n            \}").replace("twice(4)", "twice(thrice(4))")
+    write_text(program, "{edited}@noinline\nfn thrice(n: i32) -> i32 \{\n    return n * 3\n\}\n")!
+    let old = build(dir, ["--release"], profile)
+    println("{old.status.success()} {said(old, dir)}")
+    // out: true calx: the profile DIR/app.profdata is out of date: of the program's 4 functions, 1 has changed since it was made and 1 isn't in it; clang optimizes those without it
+
+    // Found made, it says so again.
+    let again = build(dir, ["--release"], profile)
+    println("{again.status.success()} {again.error_text() == old.error_text()}")
+    // out: true true
+    // So does `calx run`, which starts a program whose files haven't changed without reading them,
+    // once they're two seconds old.
+    let now = unsafe { Timestamp.now() }
+    set_modified(program, Timestamp { unix_ms: now.unix_ms - 3600000 })!
+    set_modified(dir, Timestamp { unix_ms: now.unix_ms - 3600000 })!
+    for _ in 0..2 {
+        let ran = calx(dir, ["run", "--release", "trained.calx"], profile)
+        println("{ran.text().trim_end()} {ran.error_text() == old.error_text()}")
+        // out: many
+        // out: 24 2 true
+    }
+    // out: many
+    // out: 24 2 true
+
+    // What isn't there, and what isn't a profile.
+    let gone = build(dir, ["--release"], join(dir.copy(), "gone.profdata"))
+    println("{gone.status.code ?? -1} {said(gone, dir)}")
+    // out: 1 calx: can't read the profile DIR/gone.profdata, which CALX_PGO names
+    let wrong = join(dir.copy(), "wrong.profdata")
+    write_text(wrong, "not a profile")!
+    let bad = build(dir, ["--release"], wrong)
+    println("{bad.status.code ?? -1} {said(bad, dir)}")
+    // out: 1 calx: DIR/wrong.profdata, which CALX_PGO names, isn't a profile clang can use; `llvm-profdata merge -o app.profdata FILES` makes one of the .profraw files a program built with CALX_PGO=generate leaves
+
+    // A program that makes a profile takes a part of clang that not every toolchain has.
+    let make = build(dir, ["--release"], "generate")
+    let without = make.error_text().starts_with("calx: CALX_PGO=generate needs clang's profile runtime, which this toolchain is without: ")
+    println("{make.status.success() != without} {make.error_text().contains("bug in the Calx compiler")}")
+    // out: true false
+
+    // A debug build is the same command with and without one, and none of a release build's work.
+    let debug = build(dir, ["--verbose"], wrong)
+    let flags = debug.error_text()
+    println("{debug.status.success()} {flags.contains("-O0")} {["-O3", "-flto", "-fprofile", "-march"].any(|f| flags.contains(f))}")
+    // out: true true false
+
+    remove_dir_all(dir)!
+}
+
+fn build(dir: String, options: List<str>, profile: String) -> Output {
+    var args: List<String> = ["build"]
+    for o in options {
+        args.push(String(o))
+    }
+    let exe = if os() == "windows" { "trained.exe" } else { "trained" }
+    for a in ["trained.calx", "-o", exe] {
+        args.push(String(a))
+    }
+    return calx(dir, args, profile)
+}
+
+fn calx(dir: String, args: List<String>, profile: String) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).env("CALX_PGO", profile).output()!
+}
+
+// What a build said, without where the folder is.
+fn said(o: Output, dir: String) -> String {
+    return o.error_text().replace(dir, "DIR").replace("\\", "/").trim_end().copy()
+}

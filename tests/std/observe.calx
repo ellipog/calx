@@ -1,0 +1,150 @@
+// std.observe's counters: times in buckets within 3.2% of the time, checked at every bucket's edges
+// and against sorted lists, the slowest ones with their numbers, counters joined in any order, a
+// queue that fills and turns work away, a loop whose blocks one thread got more of, and bytes
+// copied. The report says of each that it was observed.
+import std.json
+import std.observe
+import std.observe.{Latency, Moved, Pressure, Report, Turn, Workers}
+import std.pool.{set_workers}
+import std.random.{Random}
+import std.stacks.{thread_id}
+
+fn within(got: u64, want: u64) -> bool {
+    return got >= want and got - want <= want / 31
+}
+
+fn main() {
+    // One time at a time: its quantile is itself, whichever bucket it's in. With a slower one beside it, it's
+    // the bucket's end.
+    var wrong = 0
+    for bit in 0..64 {
+        for near in [-1i64, 0, 1] {
+            let ns = (1u64 << bit) + u64.wrap(near)
+            var one = Latency.new(0)
+            one.add(1, ns)
+            if one.quantile(500) != some(ns) {
+                wrong += 1
+            }
+            one.add(2, u64.MAX)
+            if not within(one.quantile(500) ?? 0, ns) {
+                wrong += 1
+            }
+        }
+    }
+    println("{wrong} wrong")    // out: 0 wrong
+
+    // Random times, in one counter and in two that are joined, beside a sorted list.
+    var r = Random.new(7)
+    var whole = Latency.new(900000)
+    var left = Latency.new(900000)
+    var right = Latency.new(900000)
+    var times = List<u64>()
+    for i in 0u64..5000 {
+        let ns = r.next_u64() >> (44 + r.range(0, 12))
+        times.push(ns)
+        whole.add(i, ns)
+        if r.chance(0.5) {
+            left.add(i, ns)
+        } else {
+            right.add(i, ns)
+        }
+    }
+    right.join(left)
+    times.sort()
+    var fine = whole.worst() == right.worst() and whole.outliers() == u64(times.count(|t| t > 900000))
+    for p in [0u64, 1, 250, 500, 900, 990, 999, 1000] {
+        let rank = usize.wrap((5000 * p + 999) / 1000).max(1)
+        fine = fine and within(whole.quantile(p) ?? 0, times[rank - 1]) and whole.quantile(p) == right.quantile(p)
+    }
+    for k in 0usize..8 {
+        fine = fine and whole.worst()[k].1 == times[4999 - k]
+    }
+    println("{fine} {whole.len()} {right.len()}")    // out: true 5000 5000
+    println("{whole.outliers() > 0 and right.outliers() == whole.outliers()}")    // out: true
+
+    // Under 32 ns a time is exact. The rank is rounded up, so 501 thousandths of ten are the sixth, and
+    // a time that's the limit isn't over it.
+    var ten = Latency.new(9)
+    for ns in 1u64..11 {
+        ten.add(ns, ns)
+    }
+    println("{ten.quantile(500)} {ten.quantile(501)} {ten.quantile(1000)} {ten.outliers()}")    // out: some(5) some(6) some(10) 1
+    // Of times that are the same the lowest numbers are kept, whichever were added first.
+    var up = Latency.new(0)
+    var down = Latency.new(0)
+    for i in 0u64..20 {
+        up.add(i, 5)
+        down.add(19 - i, 5)
+    }
+    println("{up.worst() == down.worst()} {up.worst()[0].0} {up.worst()[7].0}")    // out: true 0 7
+    let nothing = Latency.new(1)
+    println("{nothing.quantile(500)} {nothing.mean()} {nothing.worst()}")    // out: none none []
+
+    // A frame that took 40 ms among ones of 5.
+    var frames = Latency.new(16666667)
+    for i in 0u64..100 {
+        frames.add(i, if i == 42 { 40000000 } else { 5000000 })
+    }
+
+    // A queue with room for 3: things come two at a time and leave one at a time.
+    var q = Pressure.new(3)
+    var held: u64 = 0
+    for _ in 0..4 {
+        for _ in 0..2 {
+            if held == q.room {
+                q.refuse()
+            } else {
+                held += 1
+            }
+            q.add(held)
+        }
+        held -= 1
+    }
+    println("{q.most} {q.full} of {q.looks}, {q.refused} refused")    // out: 3 5 of 8, 2 refused
+    var both = Pressure.new(3)
+    both.refuse()
+    both.add(1)
+    both.join(q)
+    println("{both.most} {both.full} of {both.looks}, {both.refused} refused")    // out: 3 5 of 9, 3 refused
+
+    // Work that isn't shared out evenly, and work that's done by the threads of a loop.
+    var cells = observe.turns(4)
+    cells[0].value = Turn { thread: 7, ns: 100, items: 1 }
+    cells[1].value = Turn { thread: 9, ns: 500, items: 5 }
+    cells[3].value = Turn { thread: 7, ns: 200, items: 2 }
+    let shares = Workers.of(cells)
+    println("{shares.busy[0]} {shares.imbalance()}")    // out: Turn { thread: 9, ns: 500, items: 5 } some(1.25)
+    println("{Workers.of(observe.turns(3)).imbalance()}")    // out: none
+    set_workers(3)
+    var done = observe.turns(64)
+    parallel for b in 0usize..64 {
+        done[b].value = observe.turn(u64(b), 1)
+    }
+    let real = Workers.of(done)
+    var items: u64 = 0
+    for t in real.busy {
+        items += t.items
+    }
+    println("{real.blocks} {items} {real.busy.len() <= 3} {real.busy.any(|t| t.thread == thread_id()) or real.busy.len() > 0}")    // out: 64 64 true true
+
+    var bytes = Moved.new()
+    bytes.add("decoder to texture", 4096)
+    bytes.add("texture to encoder", 1024)
+    bytes.add("decoder to texture", 4096)
+    println("{bytes.total()}")    // out: 9216
+
+    var report = Report.new()
+    report.latency("frame", frames)
+    report.queue("jobs", q)
+    report.workers("tiles", shares)
+    report.moved("video", bytes)
+    print(report.to_text())
+    // out: frame: 1 of 100 took over 16666667 ns; half took up to 5111807, 99% up to 5111807, and the slowest, number 42, 40000000 [observed]
+    // out: jobs: held 3 at most, with room for 3; full at 5 of 8 looks, and 2 turned away [observed]
+    // out: tiles: 3 blocks on 2 threads; the busiest had 1.25 times an even share [observed]
+    // out: video, decoder to texture: 8192 bytes in 2 copies [observed]
+    // out: video, texture to encoder: 1024 bytes in 1 copy [observed]
+    let back = json.parse("{report.to_json()}")!
+    println("{back.pointer("/schema")!} {back.pointer("/findings/0/kind")!} {back.pointer("/findings/0/values/worst/0")!}")    // out: 1 "latency" [42,40000000]
+    println("{back.pointer("/findings")!.len()} {back.pointer("/findings/4/basis")!}")    // out: 5 "observed"
+}

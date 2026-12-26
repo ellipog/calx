@@ -1,0 +1,43 @@
+// What `@table` refuses, each with the reason: a struct it can't write rows of, a field that owns
+// memory, one named as the table's own, a table of nothing but `@rare` fields, and lanes that mean
+// nothing.
+import std.layout.{Layout, table}
+
+@table    // error: `@table` can't write a table for a generic struct
+struct Pair<T> {
+    a: T
+}
+
+@table    // error: `@table` is for fields that are `Copy`, and `name` is a `String`, which owns memory
+struct Named {
+    name: String
+}
+
+@table    // error: `@table` is for fields that are `Copy`, and `path` is a `List<i32>`, which owns memory
+struct Path {
+    x: f32
+    path: List<i32>?
+}
+
+@table    // error: the table has a `len` of its own, so a field can't be called that
+struct Line {
+    len: f32
+}
+
+@table    // error: `Tag` needs a field that isn't `@rare`
+struct Tag {
+    @rare
+    id: u64
+}
+
+@table(lanes: 16)    // error: `lanes` is for `Layout.Blocks`
+struct Dot {
+    x: f32
+}
+
+@table(Layout.Blocks, lanes: 1)    // error: a block has from 2 to 1024 lanes, not 1
+struct Spot {
+    x: f32
+}
+
+fn main() {}

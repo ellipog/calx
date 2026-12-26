@@ -32,6 +32,7 @@ add_executable(calx
     src/contracts_runtime.cpp
     src/verify.cpp
     src/analyze.cpp
+    src/strided.cpp
     src/effects.cpp
     src/toolchain.cpp
     src/clib.cpp

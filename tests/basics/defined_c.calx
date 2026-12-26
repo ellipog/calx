@@ -1,0 +1,77 @@
+// The C of a release build does nothing C leaves undefined: a shift by too much, an index past an
+// array, a null pointer or one that isn't aligned, a float too large for its integer. Clang's checks
+// for those are put in each file but the runtime's own, by a program that stands in for clang, and
+// one that fails ends the program. With them the loops of strided_loops.calx, and std.kernels beside
+// its plain loops, give what they do without. Numbers that overflow wrap, as `-fwrapv` says.
+// mode: once
+import std.env.{os, script, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command, Output}
+
+// Runs the real clang, with the checks where it compiles C.
+const STAND_IN: str = #"
+import std.env.{args, variable}
+import std.process.{Command, exit}
+
+fn main() {
+    let given = args()
+    var all: List<String> = []
+    // The runtime's own files go as they are: they take in the system's headers, which do as they like.
+    let runtime = given.any(|a| a.replace("\\", "/").contains("/runtime/calx_") and a.ends_with(".c"))
+    if not runtime and given.any(|a| a == "-c" or a == "-emit-pch" or a.ends_with(".h")) {
+        all = ["-fsanitize=undefined", "-fsanitize-trap=undefined", "-fno-sanitize=function"]
+    }
+    for a in given {
+        all.push(a.copy())
+    }
+    let done = Command.new(variable("REAL_CLANG")!).args(all).output()!
+    print(done.text())
+    eprint(done.error_text())
+    exit(if done.status.success() { 0 } else { 1 })
+}
+"#
+
+const MISTAKE: str = #"
+import std.hint.{black_box}
+
+fn main() {
+    let room = [1i32, 2, 3, 4]
+    let at = black_box(3usize)
+    unsafe {
+        println("{room[0]} {addr_of(room[0]).cast<u8>().add(at).cast<i32>().read()}")
+    }
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let exe = join(dir.copy(), if os() == "windows" { "stand-in.exe" } else { "stand-in" })
+    write_text(join(dir.copy(), "stand.calx"), STAND_IN)!
+    let made = calx(dir, ["build", join(dir.copy(), "stand.calx"), "-o", exe.copy()], none)
+    println("{made.status.success()} [{made.error_text()}]")    // out: true []
+
+    // The checks are there: a read that isn't aligned ends the program, which it doesn't without them.
+    write_text(join(dir.copy(), "mistake.calx"), MISTAKE)!
+    let mistake: List<String> = ["run", "--release", join(dir.copy(), "mistake.calx")]
+    println("{calx(dir, mistake.copy(), none).status.success()} {calx(dir, mistake, some(exe.copy())).status.success()}")
+    // out: true false
+
+    let root = parent_dir(parent_dir(parent_dir(script() ?? String()) ?? String()) ?? String()) ?? String()
+    let loops = calx(dir, ["run", join(root.copy(), "tests/basics/strided_loops.calx")], some(exe.copy()))
+    println("{loops.text().lines().len()} {loops.text().contains("false:")} [{loops.error_text()}]")
+    // out: 3 false []
+    let kernels = calx(dir, ["run", "--release", join(root, "tools/kernels/check.calx"), "--", "--count", "20"], some(exe))
+    println("{kernels.text().lines()[0]} [{kernels.error_text()}]")
+    // out: 480 lists compared: 0 wrong []
+    remove_dir_all(dir)!
+}
+
+fn calx(dir: String, args: List<String>, stand_in: String?) -> Output {
+    let real = variable("CALX_CC") ?? String("clang")
+    let c = Command.new(variable("CALX") ?? String("calx")).args(args).env("REAL_CLANG", real).env("CALX_LTO", "0")
+    return match stand_in {
+        some(exe) => c.env("CALX_CC", exe).env("CALX_CACHE", join(dir, "cache")).output()!,
+        none => c.output()!,
+    }
+}

@@ -1,0 +1,197 @@
+/// Loops split into blocks that run at once and are put together in order: sums and other
+/// reductions, lists filled an element at a time, and lists collected from parts of any length.
+///
+/// The blocks are worked out from the number of elements and the grain alone, never from how many
+/// threads there are or how long anything takes, and what they give is joined from the first to
+/// the last. So a result is the same with one worker and with sixteen, floats included. What
+/// isn't more than one block runs where it's called, with no thread woken.
+///
+/// The closures only look at what they capture, so no two blocks can touch the same memory. A loop
+/// whose turns depend on each other doesn't compile as a `parallel for`, and the error says which
+/// variable they share.
+module std.blocks
+
+import std.layout.{Padded}
+
+/// What a loop of `n` elements is run as.
+pub enum Plan {
+    /// Where it's called, one block after another, since `n` is at most the grain.
+    InPlace
+    /// As this many blocks at once.
+    Blocks(usize)
+}
+
+/// What the functions here do with `n` elements in blocks of `grain`. Panics if `grain` is 0.
+@track_caller
+pub fn plan(n: usize, grain: usize) -> Plan {
+    let count = block_count(n, grain)
+    return if count <= 1 { Plan.InPlace } else { Plan.Blocks(count) }
+}
+
+/// How many blocks of `grain` elements `n` elements take, the last perhaps shorter. Panics if
+/// `grain` is 0.
+@track_caller
+pub fn block_count(n: usize, grain: usize) -> usize {
+    if grain == 0 {
+        panic("a block needs at least one element")
+    }
+    return if n % grain == 0 { n / grain } else { n / grain + 1 }
+}
+
+/// The elements of block `b`, from the first to the one after the last. Together the blocks have each
+/// element once.
+@inline
+fn block_of(n: usize, grain: usize, b: usize) -> (usize, usize) {
+    let from = b * grain
+    return (from, from + grain.min(n - from))
+}
+
+/// A grain for `n` elements, of which `least` are worth waking a thread for, as a block of about
+/// 50 microseconds' work is: enough for at most 256 blocks, so there's something left to share out
+/// when some take longer. It's worked out from the two numbers alone, so it's the same on every
+/// machine. Panics if `least` is 0.
+@track_caller
+pub fn grain_for(n: usize, least: usize) -> usize {
+    if least == 0 {
+        panic("a block needs at least one element")
+    }
+    return least.max(block_count(n, 256))
+}
+
+/// Joins what `block` gives for each block of `n` elements, from the first to the last, starting
+/// from `zero`: `join(join(zero, block(0, grain)), block(grain, 2 * grain))` and so on. `block` is
+/// given the first element's number and the one after the last's.
+///
+/// The result never depends on the number of threads. It's also the same for every grain when `join`
+/// is associative and exact, as adding integers or taking the larger of two is; adding floats
+/// isn't, so there the grain is part of what's computed. Give a grain that's fixed, or
+/// `grain_for`'s. Panics if `grain` is 0.
+@track_caller
+pub fn reduce<T: Copy, F: Fn(usize, usize) -> T, J: Fn(T, T) -> T>(n: usize, grain: usize, zero: T, block: F, join: J) -> T {
+    if block_count(n, grain) <= 1 {
+        return if n == 0 { zero } else { join(zero, block(0, n)) }
+    }
+    var parts = List<Padded<T>>()
+    return reduce_with(mut parts, n, grain, zero, block, join)
+}
+
+/// `reduce` with the memory it needs, one cell for each block, in a list the caller keeps, so a loop
+/// that's run again allocates nothing.
+@track_caller
+pub fn reduce_with<T: Copy, F: Fn(usize, usize) -> T, J: Fn(T, T) -> T>(
+    parts: mut List<Padded<T>>,
+    n: usize,
+    grain: usize,
+    zero: T,
+    block: F,
+    join: J,
+) -> T {
+    let count = block_count(n, grain)
+    if count <= 1 {
+        return if n == 0 { zero } else { join(zero, block(0, n)) }
+    }
+    parts.clear()
+    parts.reserve(count)
+    for _ in 0usize..count {
+        parts.push(Padded.new(zero))
+    }
+    parallel for b in 0usize..count {
+        let (from, to) = block_of(n, grain, b)
+        parts[b].value = block(from, to)
+    }
+    var all = zero
+    for p in parts {
+        all = join(all, p.value)
+    }
+    return all
+}
+
+/// Sets each element of `out` to `f` of its number: in place when there are at most `grain`, and
+/// otherwise on the threads, a run of elements at a time. How long the runs are is the runtime's
+/// choice, which can't show, since no element depends on another. Panics if `grain` is 0.
+@track_caller
+pub fn fill<T: Copy, F: Fn(usize) -> T>(out: mut List<T>, grain: usize, f: F) {
+    let n = out.len()
+    if block_count(n, grain) <= 1 {
+        for i in 0usize..n {
+            out[i] = f(i)
+        }
+        return
+    }
+    parallel for i in 0usize..n {
+        out[i] = f(i)
+    }
+}
+
+/// The lists `block` gives for each block of `n` elements, one after another in the blocks' order,
+/// whatever order they were done in: for keeping some of the elements, or for blocks that make
+/// more than one thing each. Panics if `grain` is 0.
+@track_caller
+pub fn collect<T, F: Fn(usize, usize) -> List<T>>(n: usize, grain: usize, block: F) -> List<T> {
+    let count = block_count(n, grain)
+    if count <= 1 {
+        return if n == 0 { List<T>() } else { block(0, n) }
+    }
+    var parts = List<List<T>>()
+    for _ in 0usize..count {
+        parts.push(List<T>())
+    }
+    parallel for b in 0usize..count {
+        let (from, to) = block_of(n, grain, b)
+        parts[b] = block(from, to)
+    }
+    var total: usize = 0
+    for p in parts {
+        total += p.len()
+    }
+    var all = List<T>()
+    all.reserve(total)
+    // Moved, since a `T` may own memory: the first block is popped first, and its first element.
+    parts.reverse()
+    while let last = parts.pop() {
+        var part = last
+        part.reverse()
+        while let x = part.pop() {
+            all.push(x)
+        }
+    }
+    return all
+}
+
+/// Where to cut a list whose elements cost different amounts, so that `parts` stretches of it cost
+/// about the same: the first number of each stretch, and then the list's length, so stretch `p` is
+/// from `cuts[p]` to `cuts[p + 1]`. No stretch costs more than an even share and one element more.
+/// It depends only on the costs, so the stretches are the same in every run. Panics if `parts` is 0
+/// or the costs add up to more than a `u64` holds.
+@track_caller
+pub fn balance(costs: List<u32>, parts: usize) -> List<usize> {
+    if parts == 0 {
+        panic("there has to be at least one part")
+    }
+    var total: u64 = 0
+    for c in costs {
+        total += u64(c)
+    }
+    var cuts = List<usize>()
+    cuts.reserve(parts + 1)
+    cuts.push(0)
+    var at: usize = 0
+    var spent: u64 = 0
+    for p in 1..parts {
+        // The first element at which the stretches so far have had their share, `p / parts` of it.
+        while at < costs.len() and less_product(spent, u64(parts), total, u64(p)) {
+            spent += u64(costs[at])
+            at += 1
+        }
+        cuts.push(at)
+    }
+    cuts.push(costs.len())
+    return cuts
+}
+
+// Whether `a * b < c * d`, whose products may not fit in a `u64`.
+fn less_product(a: u64, b: u64, c: u64, d: u64) -> bool {
+    let (left_low, left_high) = a.widening_mul(b)
+    let (right_low, right_high) = c.widening_mul(d)
+    return left_high < right_high or (left_high == right_high and left_low < right_low)
+}

@@ -1567,7 +1567,7 @@ private:
                 return !(up && up->kind == ExprKind::call && up->call == CallKind::builtin);  // printed, or a panic's
             }
             case ExprKind::array_lit:
-                return e->type && e->type->kind == TypeKind::list && !on_stack_.count(e) && (!e->parts->elems.empty() || e->parts->repeat);
+                return e->type && e->type->kind == TypeKind::list && !e->stays && !on_stack_.count(e) && (!e->parts->elems.empty() || e->parts->repeat);
             case ExprKind::call:
                 switch (e->bmethod) {
                     case BMethod::to_list: case BMethod::to_bytes: case BMethod::list_map: case BMethod::to_lower_root: case BMethod::to_upper_root:

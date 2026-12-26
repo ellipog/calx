@@ -1,0 +1,106 @@
+// Where a release build puts code: the call of a function marked `@cold` is after the
+// rest of the loop it's in, where without the mark it's first, as it's written, and on Linux the
+// function itself is in a section with the code that seldom runs. One marked `@inline` is in its
+// caller, and one marked `@noinline` is called.
+// mode: once
+import std.env.{os, script, variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+const PROGRAM: str = #"
+@cold
+fn seldom(x: i32) -> i32 {
+    return x * 31 + 7
+}
+
+@noinline
+fn apart(x: i32) -> i32 {
+    return x * 37 + 9
+}
+
+@inline
+fn within(x: i32) -> i32 {
+    var n = x
+    for i in 0..x & 7 {
+        n = n * 41 + i
+    }
+    return n
+}
+
+@noinline
+fn work(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += if x > 77 { seldom(x) } else { apart(x) + within(x) }
+    }
+    return n
+}
+
+fn main() {
+    println("{work([1, 2, 78, 79])}")
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let asm = assembly(dir, String(PROGRAM))
+    println("{os() != "linux" or section(asm, "place__seldom").contains("unlikely")}")    // out: true
+    println("{section(asm, "place__work").contains("unlikely")}")    // out: false
+    println("{order(asm)} {order(assembly(dir, PROGRAM.replace("@cold", "@noinline")))}")    // out: apart, seldom seldom, apart
+    println("{body(asm, "place__work").contains("place__within")} {asm.contains("place__within:")}")    // out: false false
+    remove_dir_all(dir)!
+}
+
+fn assembly(dir: String, program: String) -> String {
+    write_text(join(dir.copy(), "place.calx"), program)!
+    let calx = variable("CALX") ?? String("calx")
+    let made = Command.new(calx).args(["emit-c", "--release", "--no-line", "place.calx", "-o", "place.c"]).dir(dir).output()!
+    let root = parent_dir(parent_dir(parent_dir(script() ?? String()) ?? String()) ?? String()) ?? String()
+    let clang = variable("CALX_CC") ?? String("clang")
+    let done = Command.new(clang).args(["-S", "-O3", "-w", "-std=gnu17", "-fwrapv", "-ffunction-sections", "-I{root}/runtime", "place.c", "-o", "place.s"]).dir(dir).output()!
+    if not made.status.success() or not done.status.success() {
+        println("{made.error_text()}{done.error_text()}")
+    }
+    return read_text(join(dir.copy(), "place.s"))! ?? String()
+}
+
+// Which of the two functions the loop calls comes first in its code.
+fn order(asm: String) -> str {
+    let work = body(asm, "place__work")
+    let seldom = work.find("place__seldom") ?? 0
+    let apart = work.find("place__apart") ?? 0
+    return if seldom == 0 or apart == 0 { "one isn't called" } else if seldom < apart { "seldom, apart" } else { "apart, seldom" }
+}
+
+// The line that says which section a function is in: the last one before it.
+fn section(asm: String, name: str) -> String {
+    var last = String()
+    for l in asm.lines() {
+        if l.trim().starts_with(".section") or l.trim().starts_with(".text") {
+            last = l.trim().copy()
+        }
+        if l.starts_with("{name}:") or l.starts_with("_{name}:") {
+            return last
+        }
+    }
+    return "no {name}"
+}
+
+fn body(asm: String, name: str) -> String {
+    var found = false
+    var out = String()
+    for l in asm.lines() {
+        if found and l.contains("End function") {
+            break
+        }
+        if l.starts_with("{name}:") or l.starts_with("_{name}:") {
+            found = true
+        }
+        if found {
+            out.push_str(l)
+            out.push_str("\n")
+        }
+    }
+    return out
+}

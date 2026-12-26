@@ -488,7 +488,7 @@ The largest stack frame is 120 bytes. Loops and frames are clang's for x86-64-v3
 | `lock-limit` | The search reached a limit. There may be more lock orders or longer cycles |
 | `stack` | A function whose frame is 4 KB or more |
 
-- **Each finding says what it's based on.** `static` is a fact about the code: the C has the call, or clang said so. `guess` is a rule of thumb, as all of `synchronization` is, since the program knows more than the compiler.
+- **Each finding says what it's based on.** `static` is a fact about the code: the C has the call, or clang said so. `guess` is a rule of thumb, as all of `synchronization` is, since the program knows more than the compiler. What only a run can say, such as which turn was slow, is for [`std.observe`](../std/observe.md), whose findings have the same form and say `observed`.
 - **It isn't a list of mistakes.** Most allocations are what a program needs. Look at those on each pass of a loop that runs often. What isn't listed is memory the runtime keeps for itself: what `println` puts text together in, and what a `parallel for` starts its threads with.
 - **Loops and frames are those of a release build** for the processor `--cpu` says, compiled a file at a time. A release build's [ThinLTO](#build-modes) can still inline a call from another module and make vectors of a loop that has none here.
 - **The order of locks goes through calls**, to what each function takes while its caller holds something, and into a task that `Thread.spawn` is given. The finding names every place in the cycle:
@@ -591,6 +591,22 @@ calx build --release --cpu x86-64-v2 server.calx
 The program gives the same output at every level. Where the runtime has AVX2 code, either it asks the processor as the program runs, as the hashes, Adler-32 and the CRCs do, so a build for an older level still takes it on a processor that has it, or it has SSE2 code that a build without AVX2 takes, as `find`, zstd's encoder and JPEG's writer do, which are slower there. A level is part of every key in the [object cache](#fast-builds), so builds for two levels never share a compiled file. A level another target has, such as `x86-64-v2` on Arm64, is an error, as is one that isn't a level, and so is either in `CALX_CPU`. A debug build counts on nothing past the architecture, whatever the level, but still checks it. `--verbose` shows the `-march` the build passes, and `calx doctor` the level release builds count on.
 
 A program built for `x86-64-v4` runs only on processors with AVX-512. The runtime has no AVX-512 code of its own, so only the loops clang vectorizes can gain from it.
+
+## Building with a profile
+
+A release build can be told how often each branch of the program goes each way, which clang uses to lay out code and to decide what to inline. Build it to count, run it on work like the real thing, merge what the runs counted, and build it again (profile-guided optimization):
+
+```sh
+CALX_PGO=generate calx build --release app.calx -o app-counting
+LLVM_PROFILE_FILE=app-%p.profraw ./app-counting        # its usual work
+llvm-profdata merge -o app.profdata app-*.profraw
+CALX_PGO=app.profdata calx build --release app.calx -o app
+```
+
+- **A profile goes out of date.** clang matches a function to its counts by its file, its name and the shape of its branches, and builds one that doesn't match as if there were no profile, without a word. Calx counts those, and says how many functions of the program changed since the profile was made and how many it has nothing of. The build still succeeds.
+- **Counting takes a part of clang that not every toolchain has**, its profile runtime, and `llvm-profdata` comes with LLVM. The toolchain Calx carries on Windows has neither, so there `CALX_PGO=generate` is an error that says which file is missing. A clang that has it can be named in `CALX_CC`. Building with a profile takes nothing more, but it must be one the same major version of LLVM or an older one merged.
+- **It's for releases alone.** A debug build takes no notice of `CALX_PGO`.
+- **Without a profile, say it in the code**: [`@cold`, `@inline` and `@noinline`](attributes.md) mark what seldom runs and what belongs where it's called. Panics are cold already.
 
 ## Targets
 
@@ -762,7 +778,8 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_LTO` | Set to `0`, release builds leave out ThinLTO and optimize each file alone, as they do without lld. Each file's machine code is then kept in the object cache, so a build that finds all its files there only links, where ThinLTO makes the machine code again in every link. That suits a test run that builds many programs and keeps its cache. Their code can be slower, since a call to another module no longer inlines. Set to `all`, ThinLTO also takes the files of over 2 MB of C, which are otherwise compiled alone to keep links short ([Fast builds](#fast-builds)). It's for a build you ship: the largest modules of a program can be its hottest, but every link then optimizes them again. Set to `2` (or `full`), release builds use whole-program Full LTO (`-flto=full`) across all modules and runtime units instead of ThinLTO; `1` selects ThinLTO |
 | `CALX_JOBS` | How many processors calx uses at most, a number from 1 up, when [`--jobs`](#options) doesn't say: its own threads, the clangs a build runs at once, lld's threads, and ThinLTO jobs unless `CALX_LTO_JOBS` is set. Otherwise one for each logical processor this process may use. Fewer take less memory, for a machine doing other things, and longer. The program is the same either way |
 | `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise as many as `--jobs` or `CALX_JOBS` says, or else one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
-| `CALX_PGO` | Set to `generate` to instrument a release build with `-fprofile-generate`, or to a `.profdata` file path to optimize with `-fprofile-use=<path>`. clang finds a function's counts by its name and the C in it, so a profile still fits the functions that didn't change since it was made |
+| `CALX_PGO` | Set to `generate`, a release build counts how often each branch is taken as it runs (`-fprofile-generate`). Set to the path of a `.profdata` file, it's optimized with those counts (`-fprofile-use`), and says so if they're out of date ([building with a profile](#building-with-a-profile)) |
+| `CALX_STRIDED` | Set to `1`, a release build puts one test before a loop for its checked indexes, such as `xs[i * 4 + 2]` and `xs[y * w + x]`, and a second copy of the loop without the checks for when they all fit, which clang can make vector code of. A loop of plain arithmetic over a `usize` range gets one. The program does the same, a panic included, and its code is larger |
 | `CALX_ALLOC_LOW_MEM` | Set to `1`, the program's allocator trims large-block caches (16 MiB cap, 10 ms purge delay) and lowers per-thread small-block retention to trade throughput for lower resident memory. The program reads it, not `calx` |
 | `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages: on Linux for small blocks and for allocations of 2 MiB and up (`MADV_HUGEPAGE`), on Windows for allocations over 64 MiB (`MEM_LARGE_PAGES`), falling back silently when unavailable. A program that uses a lot of memory can be faster with it, and takes a little more. The program reads it, not `calx` |
 | `CALX_NO_UPDATE_CHECK` | Set to anything, turns off the [daily check](#updating) for a newer release |

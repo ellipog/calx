@@ -512,6 +512,8 @@ EmitOptions emit_options_for(const Options& opt) {
     eo.staticlib = opt.is_clib();
     eo.plugin = opt.plugin;
     eo.release = opt.mode == BuildMode::release;
+    const char* strided = std::getenv("CALX_STRIDED");
+    eo.strided = eo.release && strided && std::string_view(strided) == "1";
     eo.fuel = opt.fuel;
     eo.plugin_stack = opt.plugin_stack;
     eo.plugin_interrupt = opt.plugin_interrupt;
@@ -1868,6 +1870,7 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("CALX_LTO"),
                                     opt.mode == BuildMode::release ? pgo_cache_key(env("CALX_PGO")) : std::string(),
                                     env("CALX_CPU"),
+                                    env("CALX_STRIDED"),
                                     env("SOURCE_DATE_EPOCH"),
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());
@@ -3119,8 +3122,11 @@ int run_command(int argc, char** argv) {
         }
         return analyze(program, sources, names, files, tc, ao);
     }
-    std::vector<std::string> c_sources;
-    for (CFile& f : files) c_sources.push_back(std::move(f.text));
+    std::vector<std::string> c_sources, c_names;
+    for (CFile& f : files) {
+        c_sources.push_back(std::move(f.text));
+        c_names.push_back(f.name);
+    }
     // CLX-334, CLX-390, CLX-620: a C-ABI library's C header, kept beside it in the cache, which
     // `finish` puts beside the library, as a build found unchanged does too.
     CHeaderKind header_kind = opt.plugin ? CHeaderKind::plugin : opt.cdylib ? CHeaderKind::cdylib : CHeaderKind::staticlib;
@@ -3296,7 +3302,7 @@ int run_command(int argc, char** argv) {
     };
     BuildResult b = build_program(tc, c_sources, opt.mode, kind, opt.verbose, march, info, linking,
                                   used_incr ? incr_plan.prebuilt_units : std::vector<PrebuiltUnit>{}, soname, before_compile,
-                                  BuiltFrom{CALX_VERSION, CALX_COMMIT, main_file});
+                                  BuiltFrom{CALX_VERSION, CALX_COMMIT, main_file}, c_names);
     building.reset();
     if (!b.ok) return 1;
     if (front) keep_for_cache(b);
@@ -3310,7 +3316,7 @@ int run_command(int argc, char** argv) {
         std::fprintf(stderr, "front end: %.1f ms, emit: %.1f ms, clang: %.1f ms, link: %.1f ms%s\n", front_ms, emit_ms,
                      b.compile_ms, b.link_ms, b.reused ? " (reused the cached program)" : "");
     }
-    if (!record.empty()) {
+    if (!record.empty() && !b.stale_profile) {
         made.exe = b.exe;
         made.checkout = b.checkout;
         save_record(record, made, started);
