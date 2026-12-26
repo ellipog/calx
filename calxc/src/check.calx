@@ -2,7 +2,7 @@
 // Zero-false-positive design: unknown/generic/imported types use `"__any"` poison type
 // so checks never cascade speculative diagnostics on valid Calx programs.
 
-import ast.{AstPool, AttrUse, Diag, Expr, FnDecl, MatchPat, Stmt}
+import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_arg_mut, expr_bin_op, expr_bool, expr_pat_kind, expr_un_op, expr_unsafe, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
 
 pub struct CheckOpts {
     pub is_lib: bool
@@ -108,6 +108,11 @@ fn __calxc_scratch_end() {}
 fn __calxc_scratch_free() {}
 fn __calxc_main_enter() {}
 fn __calxc_main_exit() {}
+fn __calxc_borrow_expr(xs: List<Expr>, idx: usize) -> Expr { return xs[idx].copy() }
+fn __calxc_borrow_stmt(xs: List<Stmt>, idx: usize) -> Stmt { return xs[idx].copy() }
+fn __calxc_borrow_fn(xs: List<FnDecl>, idx: usize) -> FnDecl { return xs[idx].copy() }
+fn __calxc_borrow_struct(xs: List<StructDecl>, idx: usize) -> StructDecl { return xs[idx].copy() }
+fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[idx].copy() }
 
 fn chk_fresh_str(s: String) -> String {
     var out = String()
@@ -405,7 +410,7 @@ fn is_owning_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -> boo
         if not c.struct_map.contains(sc_k.copy()) and not c.item_imports.contains(sc_k) and c.enum_unqual_map.contains(base.copy()) {
             return false
         }
-        let sd = pool.structs[usize.wrap(sidx)].copy()
+        let sd = __calxc_borrow_struct(pool.structs, usize.wrap(sidx))
         let key = "{decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())}::{sd.name}"
         if let cached = c.owning_cache.get(key.copy()) {
             if cached >= 0 { return cached == 1 }
@@ -434,7 +439,7 @@ fn is_owning_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -> boo
     }
     let eidx = lookup_enum_idx(c, base)
     if eidx >= 0 {
-        let ed = pool.enums[usize.wrap(eidx)].copy()
+        let ed = __calxc_borrow_enum(pool.enums, usize.wrap(eidx))
         if not ed.has_payload { return false }
         let saved_m = c.cur_mod.copy()
         c.cur_mod = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
@@ -477,7 +482,7 @@ fn contains_handle_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) 
     if base == "Pool" { return true }
     let sidx = lookup_struct_idx(c, base.copy())
     if sidx >= 0 {
-        let sd = pool.structs[usize.wrap(sidx)].copy()
+        let sd = __calxc_borrow_struct(pool.structs, usize.wrap(sidx))
         let key = "{decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())}::{sd.name}"
         if let cached = c.handle_cache.get(key.copy()) {
             if cached >= 0 { return cached == 1 }
@@ -532,7 +537,7 @@ fn contains_float_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -
     let base = strip_generic_base(s.copy())
     let sidx = lookup_struct_idx(c, base.copy())
     if sidx >= 0 {
-        let sd = pool.structs[usize.wrap(sidx)].copy()
+        let sd = __calxc_borrow_struct(pool.structs, usize.wrap(sidx))
         let key = "{decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())}::{sd.name}"
         if let cached = c.float_cache.get(key.copy()) {
             if cached >= 0 { return cached == 1 }
@@ -679,7 +684,7 @@ fn collect_direct_embedded_types(pool: AstPool, c: Checker, raw: String, tparams
 fn struct_reaches(pool: AstPool, c: Checker, target_key: String, cur_key: String, visited: mut Set<String>, depth: i32) -> bool {
     if depth > 32 { return false }
     if let sidx = c.struct_map.get(cur_key.copy()) {
-        let sd = pool.structs[sidx].copy()
+        let sd = __calxc_borrow_struct(pool.structs, sidx)
         let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         var children: List<String> = []
         for fi in 0usize..sd.fields.len() {
@@ -704,7 +709,7 @@ fn struct_reaches(pool: AstPool, c: Checker, target_key: String, cur_key: String
         return false
     }
     if let eidx = c.enum_map.get(cur_key) {
-        let ed = pool.enums[eidx].copy()
+        let ed = __calxc_borrow_enum(pool.enums, eidx)
         if not ed.has_payload { return false }
         let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         var children: List<String> = []
@@ -736,7 +741,7 @@ fn struct_reaches(pool: AstPool, c: Checker, target_key: String, cur_key: String
 
 fn check_recursive_structs(pool: AstPool, c: mut Checker) {
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         let skey = "{mk}::{sd.name}"
         var visited = Set<String>()
@@ -799,7 +804,7 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
     var prev_line: i64 = -1
     var s_end: usize = 0
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         if mk != c.root_mod or (prev_line >= 0 and sd.line < prev_line) { break }
         prev_line = sd.line
@@ -811,7 +816,7 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
     prev_line = -1
     var e_end: usize = 0
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         if mk != c.root_mod or (prev_line >= 0 and ed.line < prev_line) { break }
         prev_line = ed.line
@@ -823,7 +828,7 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
     prev_line = -1
     var f_end: usize = 0
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { f_end = i + 1; continue }
         let mk = decl_mod_key(fd.mod_name.copy(), fd.mod_path.copy())
         if mk != c.root_mod or (prev_line >= 0 and fd.line < prev_line) { break }
@@ -840,7 +845,7 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
     var min_root_e: i32 = -1
     var max_root_e: i32 = -1
     for i in 0usize..c.root_fn_end {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
         collect_stmt_expr_bounds(pool, fd.body, mut min_root_e, mut max_root_e)
         for pi in 0usize..fd.params.len() {
@@ -852,7 +857,7 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
         }
     }
     for i in 0usize..c.root_struct_end {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         for fi in 0usize..sd.fields.len() {
             let de = sd.fields[fi].default_expr
             if de >= 0 {
@@ -863,18 +868,20 @@ fn compute_root_bounds(pool: AstPool, c: mut Checker) {
     }
     var min_imp_e: i32 = -1
     var max_imp_e: i32 = -1
-    for i in c.root_fn_end..pool.fns.len() {
-        let fd = pool.fns[i].copy()
-        if fd.name == "__pad" { continue }
-        collect_stmt_expr_bounds(pool, fd.body, mut min_imp_e, mut max_imp_e)
-    }
-    for i in c.root_struct_end..pool.structs.len() {
-        let sd = pool.structs[i].copy()
-        for fi in 0usize..sd.fields.len() {
-            let de = sd.fields[fi].default_expr
-            if de >= 0 {
-                if min_imp_e < 0 or de < min_imp_e { min_imp_e = de }
-                if de > max_imp_e { max_imp_e = de }
+    if max_root_e < 0 {
+        for i in c.root_fn_end..pool.fns.len() {
+            let fd = __calxc_borrow_fn(pool.fns, i)
+            if fd.name == "__pad" { continue }
+            collect_stmt_expr_bounds(pool, fd.body, mut min_imp_e, mut max_imp_e)
+        }
+        for i in c.root_struct_end..pool.structs.len() {
+            let sd = __calxc_borrow_struct(pool.structs, i)
+            for fi in 0usize..sd.fields.len() {
+                let de = sd.fields[fi].default_expr
+                if de >= 0 {
+                    if min_imp_e < 0 or de < min_imp_e { min_imp_e = de }
+                    if de > max_imp_e { max_imp_e = de }
+                }
             }
         }
     }
@@ -903,7 +910,7 @@ fn check_duplicate_and_builtin_decls(pool: AstPool, c: mut Checker) {
     var const_names = Set<String>()
 
     for i in 0usize..c.root_struct_end {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         if is_builtin_type_or_trait_name(sd.name.copy()) {
             emit(mut c, sd.line, 1, "`{sd.name}` is a built-in name and cannot be redefined as a struct")
         }
@@ -926,7 +933,7 @@ fn check_duplicate_and_builtin_decls(pool: AstPool, c: mut Checker) {
     }
 
     for i in 0usize..c.root_enum_end {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         if is_builtin_type_or_trait_name(ed.name.copy()) {
             emit(mut c, ed.line, 1, "`{ed.name}` is a built-in name and cannot be redefined as an enum")
         }
@@ -952,7 +959,7 @@ fn check_duplicate_and_builtin_decls(pool: AstPool, c: mut Checker) {
     }
 
     for i in 0usize..c.root_fn_end {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
         let tgt = get_target_attr_key(fd.attrs)
         let key = if fd.owner_type.is_empty() {
@@ -1161,7 +1168,7 @@ fn check_type_expr_ex(pool: AstPool, c: mut Checker, raw: String, line: i64, col
 
 fn check_enums(pool: AstPool, c: mut Checker) {
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         check_type_bounds_list(mut c, ed.line, ed.type_params, ed.type_bounds)
         if ed.variants.len() == 0 {
             emit(mut c, ed.line, 1, "an enum needs at least one variant")
@@ -1246,7 +1253,7 @@ fn check_enums(pool: AstPool, c: mut Checker) {
 
 fn eval_const_i64(pool: AstPool, c: Checker, eid: i32, depth: i32) -> (i64, bool) {
     if eid < 0 or depth > 32 { return (0, false) }
-    let e = pool.exprs[usize.wrap(eid)].copy()
+    let e = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
     match e.kind {
         IntLit => return (e.int_val, true),
         Ident => {
@@ -1256,7 +1263,7 @@ fn eval_const_i64(pool: AstPool, c: Checker, eid: i32, depth: i32) -> (i64, bool
         Unary => {
             let (v, vok) = eval_const_i64(pool, c, e.lhs, depth + 1)
             if not vok { return (0, false) }
-            match e.un_op {
+            match expr_un_op(e) {
                 Neg => return (-v, true),
                 BitNot => return (~v, true),
                 _ => return (0, false),
@@ -1266,7 +1273,7 @@ fn eval_const_i64(pool: AstPool, c: Checker, eid: i32, depth: i32) -> (i64, bool
             let (lv, lok) = eval_const_i64(pool, c, e.lhs, depth + 1)
             let (rv, rok) = eval_const_i64(pool, c, e.rhs, depth + 1)
             if not lok or not rok { return (0, false) }
-            match e.bin_op {
+            match expr_bin_op(e) {
                 Add => return (lv + rv, true),
                 Sub => return (lv - rv, true),
                 Mul => return (lv * rv, true),
@@ -1283,7 +1290,7 @@ fn eval_const_i64(pool: AstPool, c: Checker, eid: i32, depth: i32) -> (i64, bool
 
 fn is_const_field_default(pool: AstPool, c: Checker, eid: i32, depth: i32) -> bool {
     if eid < 0 or depth > 32 { return true }
-    let e = pool.exprs[usize.wrap(eid)].copy()
+    let e = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
     match e.kind {
         IntLit | CharLit | FloatLit | BoolLit | StrLit | NoneLit => return true,
         Ident => {
@@ -1364,7 +1371,7 @@ fn check_consts(pool: AstPool, c: mut Checker) {
                 }
             }
             if i < c.root_const_end {
-                let cve = pool.exprs[usize.wrap(cd.value)].copy()
+                let cve = __calxc_borrow_expr(pool.exprs, usize.wrap(cd.value))
                 if match cve.kind { MethodCall => cve.text == "round" or cve.text == "saturate", _ => false } {
                     emit(mut c, cd.line, 1, "a constant's value must be known at compile time")
                 }
@@ -1498,7 +1505,7 @@ fn check_length_params(c: mut Checker, line: i64, tparams: List<String>, lengths
 
 fn check_non_fn_attrs(pool: AstPool, c: mut Checker) {
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         let is_root = i < c.root_struct_end
         check_type_bounds_list(mut c, sd.line, sd.type_params, sd.type_bounds)
         if has_attr(sd.attrs, String("test")) {
@@ -1582,7 +1589,7 @@ fn check_non_fn_attrs(pool: AstPool, c: mut Checker) {
         }
     }
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         if has_attr(ed.attrs, String("test")) {
             emit(mut c, ed.line, 1, "`@test` is for a function written in Calx")
         }
@@ -1812,7 +1819,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, c: mut Checker) {
     var on_load_count: i32 = 0
 
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
         let is_root = i < c.root_fn_end
         let is_top = fd.owner_type.is_empty() and not fd.is_extern
@@ -2296,7 +2303,7 @@ fn infer_place_type_node(pool: AstPool, c: Checker, e: Expr, depth: i32) -> Stri
             }
             let sidx = lookup_struct_idx(c, lb)
             if sidx >= 0 {
-                let sd = pool.structs[usize.wrap(sidx)].copy()
+                let sd = __calxc_borrow_struct(pool.structs, usize.wrap(sidx))
                 if sd.type_params.len() == 0 {
                     for fi in 0usize..sd.fields.len() {
                         if sd.fields[fi].name == e.text { return sd.fields[fi].type_name.copy() }
@@ -2334,7 +2341,7 @@ fn place_goes_through_box_or_shared(pool: AstPool, c: Checker, eid: i32) -> Stri
     var guard: i32 = 0
     while cur >= 0 and guard < 16 {
         guard += 1
-        let e = pool.exprs[usize.wrap(cur)].copy()
+        let e = __calxc_borrow_expr(pool.exprs, usize.wrap(cur))
         if match e.kind { Field => true, _ => false } {
             let lt = resolve_alias(pool, c, infer_place_type(pool, c, e.lhs, 0), 0)
             let lb = strip_generic_base(lt)
@@ -2466,7 +2473,7 @@ fn is_unsafe_raw_ptr_op(mname: String) -> bool {
 
 fn check_lvalue_mutability(pool: AstPool, c: mut Checker, target_eid: i32, line: i64, col: i64, is_whole_reassign: bool) {
     if target_eid < 0 { return }
-    let te = pool.exprs[usize.wrap(target_eid)].copy()
+    let te = __calxc_borrow_expr(pool.exprs, usize.wrap(target_eid))
     if match te.kind { Ident => te.text == "_", _ => false } { return }
     let root = expr_root_ident(pool, target_eid)
     if root.is_empty() { return }
@@ -2520,7 +2527,7 @@ fn check_stmt_list(pool: AstPool, c: mut Checker, stmts: List<i32>) -> bool {
 
 fn map_find_receiver_path(pool: AstPool, c: mut Checker, eid: i32) -> (String, String) {
     if eid < 0 { return (String(), String()) }
-    let e = pool.exprs[usize.wrap(eid)].copy()
+    let e = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
     if match e.kind { MethodCall => e.text == "find", _ => false } {
         let lt = resolve_alias(pool, c, infer_place_type(pool, c, e.lhs, 0), 0)
         let lb = strip_generic_base(lt.copy())
@@ -2549,7 +2556,7 @@ fn bind_pat_vars_ex(pool: AstPool, c: mut Checker, pat: MatchPat, scrut_ty: Stri
                 var payload_tys: List<String> = []
                 let eidx = lookup_enum_idx(c, scrut_ty.copy())
                 if eidx >= 0 {
-                    let ed = pool.enums[usize.wrap(eidx)].copy()
+                    let ed = __calxc_borrow_enum(pool.enums, usize.wrap(eidx))
                     for vi in 0usize..ed.variants.len() {
                         if ed.variants[vi] == pat.text and vi < ed.variant_types.len() {
                             payload_tys = split_top(ed.variant_types[vi].copy(), b',')
@@ -2632,11 +2639,11 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             if not s.type_name.is_empty() {
                 check_type_expr(pool, mut c, s.type_name.copy(), s.line, s.col, false, false)
             }
-            let handles_res = s.pat_kind == 1 or s.pat_kind == 2 or s.pat_kind == 3 or (s.pat_kind == 0 and s.name == "ok")
+            let handles_res = stmt_pat_kind(s) == 1 or stmt_pat_kind(s) == 2 or stmt_pat_kind(s) == 3 or (stmt_pat_kind(s) == 0 and s.name == "ok")
             let vty = check_expr(pool, mut c, s.value, handles_res)
             maybe_move_expr(pool, mut c, s.value, s.line, s.col)
             if c.cur_fn_is_root and s.value >= 0 {
-                let ve0 = pool.exprs[usize.wrap(s.value)].copy()
+                let ve0 = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                 if match ve0.kind { IfExpr => ve0.third < 0, _ => false } {
                     emit(mut c, s.line, s.col, "an `if` used as a value needs an `else`")
                 }
@@ -2644,13 +2651,13 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             if not s.type_name.is_empty() {
                 let target_t = resolve_alias(pool, c, s.type_name.copy(), 0)
                 if target_t == "usize" and s.value >= 0 {
-                    let ve = pool.exprs[usize.wrap(s.value)].copy()
+                    let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                     if match ve.kind { IntLit => ve.int_val > 4294967295 or ve.int_val < 0, _ => false } {
                         emit(mut c, s.line, s.col, "value `{ve.int_val}` doesn't fit in `usize`, which is 32 bits on some targets")
                     }
                 }
                 if target_t == "String" and vty == "str" and s.value >= 0 {
-                    let ve = pool.exprs[usize.wrap(s.value)].copy()
+                    let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                     if match ve.kind { Ident => find_var_idx(c, ve.text.copy()) >= 0, _ => false } {
                         emit(mut c, s.line, s.col, "expected `String`, found `str`; make one with `String(...)`")
                     }
@@ -2668,10 +2675,10 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             return false
         },
         LetElse => {
-            if not s.type_name.is_empty() and s.pat_kind < 4 {
+            if not s.type_name.is_empty() and stmt_pat_kind(s) < 4 {
                 check_type_expr(pool, mut c, s.type_name.copy(), s.line, s.col, false, false)
             }
-            let handles_res = s.pat_kind == 1 or s.pat_kind == 2 or s.pat_kind == 3 or s.pat_kind == 5 or s.pat_kind == 6 or (s.pat_kind == 0 and s.name == "ok")
+            let handles_res = stmt_pat_kind(s) == 1 or stmt_pat_kind(s) == 2 or stmt_pat_kind(s) == 3 or stmt_pat_kind(s) == 5 or stmt_pat_kind(s) == 6 or (stmt_pat_kind(s) == 0 and s.name == "ok")
             let vty = check_expr(pool, mut c, s.value, handles_res)
             let (find_recv, find_vty) = map_find_receiver_path(pool, mut c, s.value)
             let snap = snapshot_moved(c)
@@ -2682,19 +2689,19 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             var bty = String("__any")
             if not find_vty.is_empty() and find_vty != "__any" {
                 bty = find_vty
-            } else if s.pat_kind == 0 and vty.ends_with("?") and vty.len() > 1 {
+            } else if stmt_pat_kind(s) == 0 and vty.ends_with("?") and vty.len() > 1 {
                 bty = vty[0..vty.len() - 1].copy()
-            } else if s.pat_kind == 1 {
+            } else if stmt_pat_kind(s) == 1 {
                 let (ok_t, _, is_f) = split_fallible(vty)
                 if is_f { bty = ok_t }
-            } else if s.pat_kind == 2 {
+            } else if stmt_pat_kind(s) == 2 {
                 let (_, err_t, is_f) = split_fallible(vty)
                 if is_f { bty = err_t }
             }
             // If unpacking an owning field of an immutable variable (`self.part` / `h.part`), the binding is a read-only view!
             var bind_mut = true
             if s.value >= 0 and is_owning_type(pool, mut c, bty.copy(), 0) {
-                let ve = pool.exprs[usize.wrap(s.value)].copy()
+                let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                 if match ve.kind { Field => true, _ => false } {
                     let rnm = expr_root_ident(pool, s.value)
                     let rvi = find_var_idx(c, rnm)
@@ -2711,7 +2718,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
         },
         LetTuple => {
             let vty = check_expr(pool, mut c, s.value, false)
-            if s.is_mut {
+            if stmt_is_mut(s) {
                 maybe_move_expr(pool, mut c, s.value, s.line, s.col)
             }
             var elems: List<String> = []
@@ -2758,7 +2765,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             let vty = check_expr(pool, mut c, s.value, false)
             var is_discard = false
             if s.target >= 0 {
-                let te = pool.exprs[usize.wrap(s.target)].copy()
+                let te = __calxc_borrow_expr(pool.exprs, usize.wrap(s.target))
                 is_discard = match te.kind { Ident => te.text == "_", _ => false }
                 if is_discard {
                     if c.cur_fn_is_root and (vty == "void" or vty == "()") {
@@ -2775,10 +2782,10 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
                     }
                     // Check index expressions in target (e.g. `arr[i] = val`)
                     check_lvalue_subexprs(pool, mut c, s.target)
-                    check_lvalue_mutability(pool, mut c, s.target, s.line, s.col, s.assign_op == 0)
+                    check_lvalue_mutability(pool, mut c, s.target, s.line, s.col, stmt_assign_op(s) == 0)
                 }
             }
-            if s.assign_op == 0 and not is_discard {
+            if stmt_assign_op(s) == 0 and not is_discard {
                 maybe_move_expr(pool, mut c, s.value, s.line, s.col)
             }
             return false
@@ -2832,7 +2839,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             var has_non_div = false
             var has_else = false
             while cur_sid >= 0 {
-                let cs = pool.stmts[usize.wrap(cur_sid)].copy()
+                let cs = __calxc_borrow_stmt(pool.stmts, usize.wrap(cur_sid))
                 restore_moved(mut c, snap.copy())
                 _ = check_expr(pool, mut c, cs.cond, false)
                 push_scope(mut c)
@@ -2905,32 +2912,32 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             return false
         },
         IfLet => {
-            let handles_res = s.pat_kind == 1 or s.pat_kind == 2 or s.pat_kind == 3 or (s.pat_kind == 0 and s.name == "ok")
+            let handles_res = stmt_pat_kind(s) == 1 or stmt_pat_kind(s) == 2 or stmt_pat_kind(s) == 3 or (stmt_pat_kind(s) == 0 and s.name == "ok")
             let cty = check_expr(pool, mut c, s.cond, handles_res)
             let (find_recv, find_vty) = map_find_receiver_path(pool, mut c, s.cond)
             let snap = snapshot_moved(c)
             push_scope(mut c)
             var bty = String("__any")
             var eff_find_recv = find_recv
-            if s.pat_kind == 4 {
+            if stmt_pat_kind(s) == 4 {
                 eff_find_recv = String()
             } else if not find_vty.is_empty() and find_vty != "__any" {
                 bty = find_vty
-            } else if s.pat_kind == 0 and cty.ends_with("?") and cty.len() > 1 {
+            } else if stmt_pat_kind(s) == 0 and cty.ends_with("?") and cty.len() > 1 {
                 bty = cty[0..cty.len() - 1].copy()
-            } else if s.pat_kind == 1 {
+            } else if stmt_pat_kind(s) == 1 {
                 let (ok_t, _, is_f) = split_fallible(cty.copy())
                 if is_f { bty = ok_t }
-            } else if s.pat_kind == 2 {
+            } else if stmt_pat_kind(s) == 2 {
                 let (_, err_t, is_f) = split_fallible(cty.copy())
                 if is_f { bty = err_t }
-            } else if s.pat_kind == 3 {
+            } else if stmt_pat_kind(s) == 3 {
                 let (ok_t, _, is_f) = split_fallible(cty)
                 if is_f and ok_t.ends_with("?") and ok_t.len() > 1 {
                     bty = ok_t[0..ok_t.len() - 1].copy()
                 }
             }
-            var bind_mut_if = s.is_mut
+            var bind_mut_if = stmt_is_mut(s)
             if not bind_mut_if and not eff_find_recv.is_empty() {
                 let fr_root = expr_root_ident(pool, s.cond)
                 let fr_vi = find_var_idx(c, fr_root)
@@ -2977,8 +2984,8 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
         WhileStmt => {
             _ = check_expr(pool, mut c, s.cond, false)
             if c.cur_fn_is_root and s.cond >= 0 {
-                let ce = pool.exprs[usize.wrap(s.cond)].copy()
-                if match ce.kind { BoolLit => ce.bool_val, _ => false } {
+                let ce = __calxc_borrow_expr(pool.exprs, usize.wrap(s.cond))
+                if match ce.kind { BoolLit => expr_bool(ce), _ => false } {
                     emit(mut c, s.line, s.col, "write `loop` for a loop that only ends with `break`")
                 }
             }
@@ -3002,25 +3009,25 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             return false
         },
         WhileLet => {
-            let handles_res = s.pat_kind == 1 or s.pat_kind == 2 or s.pat_kind == 3 or (s.pat_kind == 0 and s.name == "ok")
+            let handles_res = stmt_pat_kind(s) == 1 or stmt_pat_kind(s) == 2 or stmt_pat_kind(s) == 3 or (stmt_pat_kind(s) == 0 and s.name == "ok")
             let cty = check_expr(pool, mut c, s.cond, handles_res)
             if c.par_depth > 0 { c.loop_depth_in_par += 1 }
             let pre_len = c.vars.len()
             let snap = snapshot_moved(c)
             push_scope(mut c)
             var bty = String("__any")
-            if s.pat_kind == 0 and cty.ends_with("?") and cty.len() > 1 {
+            if stmt_pat_kind(s) == 0 and cty.ends_with("?") and cty.len() > 1 {
                 bty = cty[0..cty.len() - 1].copy()
-            } else if s.pat_kind == 1 {
+            } else if stmt_pat_kind(s) == 1 {
                 let (ok_t, _, is_f) = split_fallible(cty)
                 if is_f { bty = ok_t }
             }
-            bind_var(pool, mut c, s.name.copy(), bty, s.is_mut, false, false, false, false)
+            bind_var(pool, mut c, s.name.copy(), bty, stmt_is_mut(s), false, false, false, false)
             for ni in 0usize..s.names.len() {
                 let raw_n = s.names[ni].copy()
                 let cpos = find_top_char(raw_n.copy(), b':')
                 let vnm = if cpos < raw_n.len() { trim_s(raw_n[cpos + 1..raw_n.len()].copy()) } else { raw_n }
-                bind_var(pool, mut c, vnm, String("__any"), s.is_mut, false, false, false, false)
+                bind_var(pool, mut c, vnm, String("__any"), stmt_is_mut(s), false, false, false, false)
             }
             let body_div = check_stmt_list(pool, mut c, s.body)
             pop_scope(mut c)
@@ -3062,7 +3069,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             let hi_ty = check_expr(pool, mut c, s.range_hi, false)
             if s.pool_expr >= 0 {
                 let pty = resolve_alias(pool, c, check_expr(pool, mut c, s.pool_expr, false), 0)
-                let pe = pool.exprs[usize.wrap(s.pool_expr)].copy()
+                let pe = __calxc_borrow_expr(pool.exprs, usize.wrap(s.pool_expr))
                 if pty != "__any" and strip_generic_base(pty.copy()) != "Pool" {
                     emit(mut c, s.line, s.col, "`parallel(...)` takes the pool the loop runs on, a `Pool` from `std.pool`, not `{pty}`")
                 } else if not (match pe.kind { Ident | Field | TupleIndex => true, _ => false }) {
@@ -3074,7 +3081,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
                 else if lo_ty == "__int" and hi_ty == "__int" { String("__range_int") }
                 else { String("__any") }
             let prev_loop_in_par = c.loop_depth_in_par
-            if s.is_parallel {
+            if stmt_is_par(s) {
                 c.par_depth += 1
                 c.loop_depth_in_par = 0
             } else if c.par_depth > 0 {
@@ -3096,7 +3103,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             } else {
                 restore_moved(mut c, snap)
             }
-            if s.is_parallel {
+            if stmt_is_par(s) {
                 c.par_depth -= 1
                 c.loop_depth_in_par = prev_loop_in_par
             } else if c.par_depth > 0 {
@@ -3111,7 +3118,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             c.in_for_iter_expr = prev_in_for_iter
             if s.pool_expr >= 0 {
                 let pty = resolve_alias(pool, c, check_expr(pool, mut c, s.pool_expr, false), 0)
-                let pe = pool.exprs[usize.wrap(s.pool_expr)].copy()
+                let pe = __calxc_borrow_expr(pool.exprs, usize.wrap(s.pool_expr))
                 if pty != "__any" and strip_generic_base(pty.copy()) != "Pool" {
                     emit(mut c, s.line, s.col, "`parallel(...)` takes the pool the loop runs on, a `Pool` from `std.pool`, not `{pty}`")
                 } else if not (match pe.kind { Ident | Field | TupleIndex => true, _ => false }) {
@@ -3129,14 +3136,14 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
                     emit(mut c, s.line, s.col, "`{col_base}` implements `Iterator` multiple times, so a loop can't tell which it goes over")
                 }
                 if icnt >= 1 {
-                    if s.is_parallel {
+                    if stmt_is_par(s) {
                         emit(mut c, s.line, s.col, "a `parallel for` goes over a range or a list's elements, not an iterator")
                     }
-                    if s.inclusive {
+                    if stmt_incl(s) {
                         emit(mut c, s.line, s.col, "an iterator gives values, not places")
                     }
                     if s.value >= 0 {
-                        let ve = pool.exprs[usize.wrap(s.value)].copy()
+                        let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                         if match ve.kind { Ident => true, _ => false } {
                             check_lvalue_mutability(pool, mut c, s.value, s.line, s.col, false)
                         }
@@ -3147,7 +3154,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             var iter_path = expr_path_str(pool, s.value)
             var is_str_split_or_lines = false
             if s.value >= 0 {
-                let ve = pool.exprs[usize.wrap(s.value)].copy()
+                let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
                 if match ve.kind { MethodCall => true, _ => false } {
                     let mn = ve.text.copy()
                     if mn == "chars" or mn == "runes" or mn == "split" or mn == "lines" or mn == "rev" or mn == "iter" {
@@ -3185,7 +3192,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             }
 
             let prev_loop_in_par = c.loop_depth_in_par
-            if s.is_parallel {
+            if stmt_is_par(s) {
                 c.par_depth += 1
                 c.loop_depth_in_par = 0
             } else if c.par_depth > 0 {
@@ -3194,7 +3201,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             let pre_len = c.vars.len()
             let snap = snapshot_moved(c)
             push_scope(mut c)
-            let elem_is_var = s.inclusive // parser stores `for x in mut xs` in `s.inclusive`
+            let elem_is_var = stmt_incl(s) // parser stores `for x in mut xs` in `stmt_incl(s)`
             bind_var(pool, mut c, s.name.copy(), elem_ty, elem_is_var, false, false, false, true)
             for ni in 0usize..s.names.len() {
                 let raw_n = s.names[ni].copy()
@@ -3214,7 +3221,7 @@ fn check_stmt_node(pool: AstPool, c: mut Checker, sid: i32, s: Stmt) -> bool {
             } else {
                 restore_moved(mut c, snap)
             }
-            if s.is_parallel {
+            if stmt_is_par(s) {
                 c.par_depth -= 1
                 c.loop_depth_in_par = prev_loop_in_par
             } else if c.par_depth > 0 {
@@ -3492,7 +3499,7 @@ fn check_match_exhaustiveness(pool: AstPool, c: mut Checker, me: Expr, scrut_ty:
                             match sp.kind {
                                 Wild => { has_err_wild = true },
                                 IdentPat => {
-                                    let ed = pool.enums[usize.wrap(err_eidx)].copy()
+                                    let ed = __calxc_borrow_enum(pool.enums, usize.wrap(err_eidx))
                                     if list_has_str(ed.variants, sp.text.copy()) {
                                         covered_err_vars.insert(sp.text.copy())
                                     } else {
@@ -3517,7 +3524,7 @@ fn check_match_exhaustiveness(pool: AstPool, c: mut Checker, me: Expr, scrut_ty:
             if not has_err_any {
                 emit(mut c, me.line, me.col, "this `match` doesn't cover `err(_)`")
             } else if err_eidx >= 0 and not has_err_wild {
-                let ed = pool.enums[usize.wrap(err_eidx)].copy()
+                let ed = __calxc_borrow_enum(pool.enums, usize.wrap(err_eidx))
                 for vi in 0usize..ed.variants.len() {
                     if not covered_err_vars.contains(ed.variants[vi].copy()) {
                         emit(mut c, me.line, me.col, "this `match` doesn't cover `err({ed.name}.{ed.variants[vi]})`")
@@ -3532,7 +3539,7 @@ fn check_match_exhaustiveness(pool: AstPool, c: mut Checker, me: Expr, scrut_ty:
     // 4. Finite EnumDecl
     let eidx = lookup_enum_idx(c, resolved.copy())
     if eidx >= 0 {
-        let ed = pool.enums[usize.wrap(eidx)].copy()
+        let ed = __calxc_borrow_enum(pool.enums, usize.wrap(eidx))
         if ed.variants.len() == 0 { return }
         var has_wild = false
         var has_mismatch = false
@@ -3657,7 +3664,7 @@ fn expr_diverges(pool: AstPool, eid: i32) -> bool {
     let u = usize.wrap(eid)
     if match pool.exprs[u].kind { Call => pool.exprs[u].text == "panic", _ => false } { return true }
     if match pool.exprs[u].kind { BlockExpr => true, _ => false } {
-        return stmts_diverge(pool, pool.exprs[u].stmts)
+        return stmts_diverge(pool, pool.exprs[u].args)
     }
     if match pool.exprs[u].kind { IfExpr | IfLetExpr => true, _ => false } and pool.exprs[u].third >= 0 {
         return expr_diverges(pool, pool.exprs[u].rhs) and expr_diverges(pool, pool.exprs[u].third)
@@ -3680,7 +3687,7 @@ fn check_expr(pool: AstPool, c: mut Checker, eid: i32, handles_result: bool) -> 
 fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool) -> String {
     match e.kind {
         IntLit => {
-            if e.bool_val { return String("__uint") }
+            if expr_bool(e) { return String("__uint") }
             return String("__int")
         },
         CharLit => return String("char"),
@@ -3709,7 +3716,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         Unary => {
             let t = check_expr(pool, mut c, e.lhs, false)
             let rt = resolve_alias(pool, c, t, 0)
-            match e.un_op {
+            match expr_un_op(e) {
                 Neg => {
                     if rt == "__uint" or is_unsigned_type(rt.copy()) {
                         emit(mut c, e.line, e.col, "an unsigned `{rt}` can't be negated")
@@ -3727,7 +3734,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         },
         Binary => {
             let lt_raw = check_expr(pool, mut c, e.lhs, false)
-            let is_sc = match e.bin_op { Coalesce | And | Or => true, _ => false }
+            let is_sc = match expr_bin_op(e) { Coalesce | And | Or => true, _ => false }
             let sc_snap = if is_sc { snapshot_moved(c) } else { [] }
             let rt_raw = check_expr(pool, mut c, e.rhs, false)
             if is_sc and expr_diverges(pool, e.rhs) {
@@ -3735,7 +3742,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             }
             let lt = resolve_alias(pool, c, lt_raw, 0)
             let rt = resolve_alias(pool, c, rt_raw, 0)
-            match e.bin_op {
+            match expr_bin_op(e) {
                 Eq | Ne => {
                     if is_nan_expr(pool, e.lhs) or is_nan_expr(pool, e.rhs) {
                         emit(mut c, e.line, e.col, "comparing with NaN is always false; use `.is_nan()`")
@@ -3770,7 +3777,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
                 },
                 Shl | Shr => {
                     if c.opts.target_wasm and lt == "usize" and e.rhs >= 0 {
-                        let re = pool.exprs[usize.wrap(e.rhs)].copy()
+                        let re = __calxc_borrow_expr(pool.exprs, usize.wrap(e.rhs))
                         if match re.kind { IntLit => re.int_val < 0 or re.int_val >= 32, _ => false } {
                             emit(mut c, e.line, e.col, "a constant shift count must be from 0 to 31 for `usize`")
                         }
@@ -3809,7 +3816,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             // Note: parser.calx gives `try` looser precedence than binary ops (`try foo() ?? x`, `try foo() > 0`),
             // so if e.lhs is a Binary, pass `handles_result` into its left operand and avoid false non-fallible errors.
             if e.lhs >= 0 and match pool.exprs[usize.wrap(e.lhs)].kind { Binary => true, _ => false } {
-                let be = pool.exprs[usize.wrap(e.lhs)].copy()
+                let be = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
                 _ = check_expr(pool, mut c, be.lhs, true)
                 _ = check_expr(pool, mut c, be.rhs, false)
                 return String("__any")
@@ -3843,7 +3850,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             if lt != "__any" {
                 let sidx = lookup_struct_idx(c, lt)
                 if sidx >= 0 {
-                    let sd = pool.structs[usize.wrap(sidx)].copy()
+                    let sd = __calxc_borrow_struct(pool.structs, usize.wrap(sidx))
                     for fi in 0usize..sd.fields.len() {
                         if sd.fields[fi].name == e.text {
                             if sd.type_params.len() == 0 {
@@ -3856,7 +3863,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             }
             // Enum variant reference `Color.Red`
             if e.lhs >= 0 {
-                let le = pool.exprs[usize.wrap(e.lhs)].copy()
+                let le = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
                 if match le.kind { Ident => true, _ => false } and lookup_enum_idx(c, le.text.copy()) >= 0 {
                     return le.text
                 }
@@ -3921,7 +3928,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
                 // Repeat literal `[val; count]`
                 let elem_ty = check_expr(pool, mut c, e.lhs, false)
                 _ = check_expr(pool, mut c, e.rhs, false)
-                let ce = pool.exprs[usize.wrap(e.rhs)].copy()
+                let ce = __calxc_borrow_expr(pool.exprs, usize.wrap(e.rhs))
                 if match ce.kind { IntLit => ce.int_val == 0, _ => false } {
                     emit(mut c, e.line, e.col, "an array holds at least one element; zero-length array is not allowed")
                 }
@@ -4008,7 +4015,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             return String("__any")
         },
         BlockExpr => {
-            if e.is_unsafe {
+            if expr_unsafe(e) {
                 if c.no_unsafe_closure_depth > 0 {
                     emit(mut c, e.line, e.col, "this closure can't use `unsafe`")
                 } else if is_safe_only_mode(c.opts) {
@@ -4020,17 +4027,17 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             }
             push_scope(mut c)
             var last_ty = String("void")
-            for si in 0usize..e.stmts.len() {
-                let sid = e.stmts[si]
-                let st = pool.stmts[usize.wrap(sid)].copy()
-                if si + 1 == e.stmts.len() and match st.kind { ExprStmt => true, _ => false } {
+            for si in 0usize..e.args.len() {
+                let sid = e.args[si]
+                let st = __calxc_borrow_stmt(pool.stmts, usize.wrap(sid))
+                if si + 1 == e.args.len() and match st.kind { ExprStmt => true, _ => false } {
                     last_ty = check_expr(pool, mut c, st.value, handles_result)
                 } else {
                     _ = check_stmt(pool, mut c, sid)
                 }
             }
             pop_scope(mut c)
-            if e.is_unsafe {
+            if expr_unsafe(e) {
                 c.unsafe_depth -= 1
             }
             return last_ty
@@ -4067,18 +4074,18 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             return ety
         },
         IfLetExpr => {
-            let handles_res = e.pat_kind == 1 or e.pat_kind == 2 or e.pat_kind == 3 or (e.pat_kind == 0 and e.text == "ok")
+            let handles_res = expr_pat_kind(e) == 1 or expr_pat_kind(e) == 2 or expr_pat_kind(e) == 3 or (expr_pat_kind(e) == 0 and e.text == "ok")
             let cty = check_expr(pool, mut c, e.lhs, handles_res)
             let (find_recv_e, find_vty_e) = map_find_receiver_path(pool, mut c, e.lhs)
             let snap = snapshot_moved(c)
             push_scope(mut c)
-            var is_im = e.arg_is_mut.len() > 0 and e.arg_is_mut[0]
+            var is_im = expr_arg_mut(e, 0)
             if not is_im and not find_recv_e.is_empty() {
                 let fr_root = expr_root_ident(pool, e.lhs)
                 let fr_vi = find_var_idx(c, fr_root)
                 if fr_vi < 0 or c.vars[usize.wrap(fr_vi)].is_var { is_im = true }
             }
-            let bty_e = if not find_vty_e.is_empty() and find_vty_e != "__any" { find_vty_e } else if e.pat_kind == 0 and cty.ends_with("?") and cty.len() > 1 { cty[0..cty.len() - 1].copy() } else { String("__any") }
+            let bty_e = if not find_vty_e.is_empty() and find_vty_e != "__any" { find_vty_e } else if expr_pat_kind(e) == 0 and cty.ends_with("?") and cty.len() > 1 { cty[0..cty.len() - 1].copy() } else { String("__any") }
             bind_var_ex(pool, mut c, e.text.copy(), bty_e, is_im, false, false, false, false, false, find_recv_e, e.line)
             for ni in 0usize..e.field_names.len() {
                 bind_var(pool, mut c, e.field_names[ni].copy(), String("__any"), is_im, false, false, false, false)
@@ -4116,7 +4123,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         LoopExpr => {
             if c.par_depth > 0 { c.loop_depth_in_par += 1 }
             push_scope(mut c)
-            _ = check_stmt_list(pool, mut c, e.stmts)
+            _ = check_stmt_list(pool, mut c, e.args)
             pop_scope(mut c)
             if c.par_depth > 0 { c.loop_depth_in_par -= 1 }
             return String("__any")
@@ -4196,7 +4203,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             push_scope(mut c)
             for pi in 0usize..e.field_names.len() {
                 let entry = e.field_names[pi].copy()
-                let is_cm = pi < e.arg_is_mut.len() and e.arg_is_mut[pi]
+                let is_cm = expr_arg_mut(e, pi)
                 let cpos = find_top_char(entry.copy(), b':')
                 if cpos < entry.len() {
                     let pn = trim_s(entry[0..cpos].copy())
@@ -4210,7 +4217,7 @@ fn check_expr_node(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             if e.lhs >= 0 {
                 _ = check_expr(pool, mut c, e.lhs, false)
             } else {
-                _ = check_stmt_list(pool, mut c, e.stmts)
+                _ = check_stmt_list(pool, mut c, e.args)
             }
             pop_scope(mut c)
             c.in_closure_depth -= 1
@@ -4246,7 +4253,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
     if cname == "__fmt" and e.args.len() == 2 {
         let vty_raw = check_expr(pool, mut c, e.args[0], false)
         let vty = resolve_alias(pool, c, vty_raw, 0)
-        let se = pool.exprs[usize.wrap(e.args[1])].copy()
+        let se = __calxc_borrow_expr(pool.exprs, usize.wrap(e.args[1]))
         if match se.kind { StrLit => true, _ => false } {
             if not c.cur_type_params.contains(vty.copy()) {
                 check_format_spec_type(mut c, e.line, e.col, vty, se.text)
@@ -4268,7 +4275,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
     }
 
     if e.lhs >= 0 {
-        let le = pool.exprs[usize.wrap(e.lhs)].copy()
+        let le = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
         if match le.kind { OptField => true, _ => false } {
             let opt_recv = resolve_alias(pool, c, check_expr(pool, mut c, le.lhs, false), 0)
             if not opt_recv.is_empty() and opt_recv != "__any" {
@@ -4278,7 +4285,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
                     let inn = strip_generic_base(opt_recv[0..opt_recv.len() - 1].copy())
                     let omidx = lookup_method_idx(c, inn.copy(), le.text.copy())
                     if omidx >= 0 {
-                        let omfd = pool.fns[usize.wrap(omidx)].copy()
+                        let omfd = __calxc_borrow_fn(pool.fns, usize.wrap(omidx))
                         if omfd.params.len() > 0 and omfd.params[0].is_mut {
                             emit(mut c, e.line, e.col, "`?.{le.text}()` changes the value, and `?.` only looks at it or takes it")
                         }
@@ -4324,7 +4331,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
     let is_isolate = cname == "isolate" or cname == "isolate_owned"
     for ai in 0usize..e.args.len() {
         let arg_eid = e.args[ai]
-        let ae = pool.exprs[usize.wrap(arg_eid)].copy()
+        let ae = __calxc_borrow_expr(pool.exprs, usize.wrap(arg_eid))
         let is_clos_arg = match ae.kind { Closure => true, _ => false }
         var set_no_move = false
         var set_iso = false
@@ -4337,7 +4344,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             c.no_outer_mut_scope = c.scope_depth
         }
         if is_clos_arg and fidx >= 0 and not has_named {
-            let fd = pool.fns[usize.wrap(fidx)].copy()
+            let fd = __calxc_borrow_fn(pool.fns, usize.wrap(fidx))
             if ai < fd.params.len() {
                 let ptn = fd.params[ai].type_name.copy()
                 if ptn.starts_with("Fn(") or ptn.starts_with("FnMut(") {
@@ -4353,7 +4360,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
             c.no_outer_mut_scope = prev_no_mut
         }
         arg_tys.push(aty.copy())
-        let is_m = ai < e.arg_is_mut.len() and e.arg_is_mut[ai]
+        let is_m = expr_arg_mut(e, ai)
         let ap = expr_path_str(pool, arg_eid)
         if is_m {
             check_lvalue_mutability(pool, mut c, arg_eid, e.line, e.col, false)
@@ -4361,7 +4368,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         }
         var is_own_arg = false
         if fidx >= 0 and not has_named {
-            let fd = pool.fns[usize.wrap(fidx)].copy()
+            let fd = __calxc_borrow_fn(pool.fns, usize.wrap(fidx))
             if ai < fd.params.len() {
                 let prm = fd.params[ai].copy()
                 if prm.is_mut and not is_m {
@@ -4394,7 +4401,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         for ai in 0usize..e.args.len() {
             let ap = expr_path_str(pool, e.args[ai])
             if ap.is_empty() { continue }
-            let is_m = ai < e.arg_is_mut.len() and e.arg_is_mut[ai]
+            let is_m = expr_arg_mut(e, ai)
             var match_cnt: i32 = 0
             for mi in 0usize..mut_arg_paths.len() {
                 if paths_conflict(ap.copy(), mut_arg_paths[mi].copy()) {
@@ -4411,7 +4418,7 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
     }
 
     if fidx >= 0 {
-        let fd = pool.fns[usize.wrap(fidx)].copy()
+        let fd = __calxc_borrow_fn(pool.fns, usize.wrap(fidx))
         if fd.is_unsafe and c.unsafe_depth == 0 {
             emit(mut c, e.line, e.col, "`{cname}` is an `unsafe` function, so calling it requires `unsafe`")
         }
@@ -4483,7 +4490,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
     var static_type = String()
     var static_prim = String()
     if e.lhs >= 0 {
-        let le = pool.exprs[usize.wrap(e.lhs)].copy()
+        let le = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
         if match le.kind { Ident => true, _ => false } and find_var_idx(c, le.text.copy()) < 0 {
             if le.text.len() > 0 and le.text.byte_at(0) >= b'A' and le.text.byte_at(0) <= b'Z' {
                 static_type = le.text.copy()
@@ -4597,7 +4604,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
     var is_mut_method = false
     var has_self_recv = false
     if midx >= 0 {
-        let mfd = pool.fns[usize.wrap(midx)].copy()
+        let mfd = __calxc_borrow_fn(pool.fns, usize.wrap(midx))
         if mfd.params.len() > 0 {
             let p0 = mfd.params[0].copy()
             if p0.is_self or (static_type.is_empty() and strip_generic_base(p0.type_name.copy()) == owner) {
@@ -4624,7 +4631,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
     }
     for ai in 0usize..e.args.len() {
         let arg_eid = e.args[ai]
-        let ae = pool.exprs[usize.wrap(arg_eid)].copy()
+        let ae = __calxc_borrow_expr(pool.exprs, usize.wrap(arg_eid))
         let is_clos_arg = match ae.kind { Closure => true, _ => false }
         let prev_no_uns = c.no_unsafe_closure_depth
         if is_clos_arg and is_plugin_call {
@@ -4634,7 +4641,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
         if is_clos_arg and is_plugin_call {
             c.no_unsafe_closure_depth = prev_no_uns
         }
-        let is_m = ai < e.arg_is_mut.len() and e.arg_is_mut[ai]
+        let is_m = expr_arg_mut(e, ai)
         let ap = expr_path_str(pool, arg_eid)
         if is_m {
             check_lvalue_mutability(pool, mut c, arg_eid, e.line, e.col, false)
@@ -4661,7 +4668,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
         if is_box_or_shared_new or is_builtin_consume {
             maybe_move_expr(pool, mut c, arg_eid, e.line, e.col)
         } else if midx >= 0 and not has_named {
-            let mfd = pool.fns[usize.wrap(midx)].copy()
+            let mfd = __calxc_borrow_fn(pool.fns, usize.wrap(midx))
             let pidx = ai + self_offset
             if pidx < mfd.params.len() {
                 let prm = mfd.params[pidx].copy()
@@ -4679,7 +4686,7 @@ fn check_expr_method_call(pool: AstPool, c: mut Checker, e: Expr, handles_result
     }
 
     if midx >= 0 {
-        let mfd = pool.fns[usize.wrap(midx)].copy()
+        let mfd = __calxc_borrow_fn(pool.fns, usize.wrap(midx))
         if mfd.is_unsafe and c.unsafe_depth == 0 {
             emit(mut c, e.line, e.col, "`{owner}.{mname}` is an `unsafe` function, so calling it requires `unsafe`")
         }
@@ -4792,7 +4799,7 @@ fn build_symbol_tables(pool: AstPool, c: mut Checker) {
         }
     }
     for i in 0usize..pool.structs.len() {
-        let sd = pool.structs[i].copy()
+        let sd = __calxc_borrow_struct(pool.structs, i)
         let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         c.struct_map.insert("{mk}::{sd.name}", i)
         if let prev = c.struct_unqual_map.get(sd.name.copy()) {
@@ -4804,7 +4811,7 @@ fn build_symbol_tables(pool: AstPool, c: mut Checker) {
         }
     }
     for i in 0usize..pool.enums.len() {
-        let ed = pool.enums[i].copy()
+        let ed = __calxc_borrow_enum(pool.enums, i)
         let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
         c.enum_map.insert("{mk}::{ed.name}", i)
         if let prev = c.enum_unqual_map.get(ed.name.copy()) {
@@ -4854,9 +4861,9 @@ fn build_symbol_tables(pool: AstPool, c: mut Checker) {
         c.iface_map.insert(id.name.copy(), i)
     }
     for i in 0usize..pool.fns.len() {
-        let fd = pool.fns[i].copy()
+        let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
-        if not fn_matches_cur_target(fd.copy(), c.opts.target_wasm) { continue }
+        if not fn_matches_cur_target(fd, c.opts.target_wasm) { continue }
         for ai in 0usize..fd.attrs.len() {
             if fd.attrs[ai].name == "attribute" {
                 var csv = String()
@@ -4968,21 +4975,26 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
 
     compute_root_bounds(pool, mut c)
     build_symbol_tables(pool, mut c)
+    __calxc_scratch_begin()
     check_duplicate_and_builtin_decls(pool, mut c)
     check_type_alias_cycles(pool, mut c)
     check_recursive_structs(pool, mut c)
     check_enums(pool, mut c)
+    __calxc_scratch_end()
     check_consts(pool, mut c)
+    __calxc_scratch_begin()
     check_imports_wasm(pool, mut c)
     check_non_fn_attrs(pool, mut c)
     check_extern_fns(pool, mut c)
     check_fn_decls_and_build_kind(pool, mut c)
+    __calxc_scratch_end()
 
     for i in 0usize..pool.fns.len() {
-        if fn_matches_cur_target(pool.fns[i], c.opts.target_wasm) {
+        let fd = __calxc_borrow_fn(pool.fns, i)
+        if fn_matches_cur_target(fd, c.opts.target_wasm) {
             let is_r = i < c.root_fn_end
             __calxc_scratch_begin()
-            check_fn_body(pool, mut c, pool.fns[i], is_r)
+            check_fn_body(pool, mut c, fd, is_r)
             __calxc_scratch_end()
         }
     }

@@ -2,7 +2,7 @@
 // Translates calxc flat SSA IrModule directly into a valid standalone .wasm binary
 // with zero external tools (zero LLVM, zero wasm-ld, zero binaryen).
 
-import ir.{IrFn, IrInst, IrModule, IrType}
+import ir.{IrFn, IrInst, IrModule, IrType, ir_fval, ir_ty}
 
 // Wasm value type bytes
 const WASM_I32: u8 = 0x7Fu8
@@ -547,7 +547,7 @@ fn emit_inst_wasm(
         },
         ConstF64 => {
             if dst >= 0 {
-                emit_f64_const(mut c, ins.fval)
+                emit_f64_const(mut c, ir_fval(ins))
                 if not dst_f64 { c.push(0xBDu8) }
                 emit_local_set(mut c, dst)
             }
@@ -707,7 +707,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, true)
             c.push(0xA2u8) // f64.mul
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, true)
+            emit_load_typed(mut c, val_local, val_is_f64, i32.wrap(ins.c_ty >> 32), true)
             c.push(0xA0u8) // f64.add
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
@@ -886,7 +886,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             c.push(0x7Cu8); c.push(0xA7u8)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, i32.wrap(ins.c_ty >> 32), false)
             if ins.imm == 1 {
                 c.push(0x3Cu8); emit_memarg(mut c, 0, 0) // i64.store8
             } else if ins.imm == 2 {
@@ -965,8 +965,8 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             emit_i64_const(mut c, 3); c.push(0x86u8)
             c.push(0x7Cu8); c.push(0xA7u8)
-            let vf64 = val_is_f64[usize.wrap(ins.c)]
-            emit_local_get(mut c, val_local[usize.wrap(ins.c)])
+            let vf64 = val_is_f64[usize.wrap(i32.wrap(ins.c_ty >> 32))]
+            emit_local_get(mut c, val_local[usize.wrap(i32.wrap(ins.c_ty >> 32))])
             if vf64 { c.push(0x39u8); emit_memarg(mut c, 3, 0) }
             else { c.push(0x37u8); emit_memarg(mut c, 3, 0) }
         },
@@ -984,8 +984,8 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             emit_i64_const(mut c, 3); c.push(0x86u8)
             c.push(0x7Cu8); c.push(0xA7u8)
-            let vf64 = val_is_f64[usize.wrap(ins.c)]
-            emit_local_get(mut c, val_local[usize.wrap(ins.c)])
+            let vf64 = val_is_f64[usize.wrap(i32.wrap(ins.c_ty >> 32))]
+            emit_local_get(mut c, val_local[usize.wrap(i32.wrap(ins.c_ty >> 32))])
             if vf64 { c.push(0x39u8); emit_memarg(mut c, 3, 0) }
             else { c.push(0x37u8); emit_memarg(mut c, 3, 0) }
         },
@@ -1057,6 +1057,7 @@ fn emit_inst_wasm(
                 push_uleb_i64(mut c, dispatch_depth)
             }
         },
+        JumpTable => {},
         Ret => {
             if not is_void_ty(f.ret_ty) {
                 let want_f = is_f64_ty(f.ret_ty)
@@ -1109,9 +1110,9 @@ fn compile_wasm_fn(
     var val_is_f64: List<bool> = []
     for i in 0usize..n_vals {
         val_local.push(-1)
-        let is_f = is_f64_ty(f.insts[i].ty)
+        let is_f = is_f64_ty(ir_ty(f.insts[i]))
         val_is_f64.push(is_f)
-        if not is_void_ty(f.insts[i].ty) {
+        if not is_void_ty(ir_ty(f.insts[i])) {
             if is_f { f64_vids.push(i) } else { i64_vids.push(i) }
         }
     }
@@ -1150,7 +1151,7 @@ fn compile_wasm_fn(
         var has_ret = false
         for ii in 0usize..f.blocks[0].insts.len() {
             let iid = usize.wrap(f.blocks[0].insts[ii])
-            if f.insts[iid].dead { continue }
+            if ((f.insts[iid].c_ty & 1) != 0) { continue }
             if match f.insts[iid].op { Ret => true, _ => false } { has_ret = true }
             emit_inst_wasm(mut body, m, f, f.insts[iid], val_local, val_is_f64, str_addrs, fn_alloc, fn_list_new, fn_list_push, fn_str_eq, bb_local, tmp_i64, -1)
         }
@@ -1188,8 +1189,8 @@ fn compile_wasm_fn(
         var terminated = false
         for ii in 0usize..f.blocks[bi].insts.len() {
             let iid = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[iid].dead { continue }
-            if match f.insts[iid].op { Br | CondBr | Ret => true, _ => false } { terminated = true }
+            if ((f.insts[iid].c_ty & 1) != 0) { continue }
+            if match f.insts[iid].op { Br | CondBr | JumpTable | Ret => true, _ => false } { terminated = true }
             emit_inst_wasm(mut body, m, f, f.insts[iid], val_local, val_is_f64, str_addrs, fn_alloc, fn_list_new, fn_list_push, fn_str_eq, bb_local, tmp_i64, dispatch_depth)
         }
         if not terminated {
