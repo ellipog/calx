@@ -143,6 +143,8 @@ A library with a thread of its own tells the host about things by calling a func
 
 It keeps the callback in a `Global` of its own, which its thread has out for as long as the call takes. That's all three: another thread's `take` waits for the call to end, and the callback's own `take` finds nothing, which is how the library knows it's being called from inside. While the callback runs, its thread holds nothing else, so the callback can give it more work.
 
+If it's the program that calls, from a thread that can't be late, such as a sound device's, see [A callback that can't wait](callbacks.md).
+
 ## A host in C
 
 ```c

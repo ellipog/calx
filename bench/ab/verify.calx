@@ -1,0 +1,156 @@
+// What the checkers cost and what they save: the same small system looked at in full and with what's
+// alike left out, which must come to the same answer.
+//
+// - `lock`: a number of workers that take turns at a lock, every state of it (std.model). `reduced`
+//   counts states that differ only in which worker is which as one.
+// - `broken`: the same with a lock that two can hold, so the fewest steps to that are looked for.
+// - `threads`: threads that each send a number, in every order they can go (std.schedule). `reduced`
+//   leaves out the orders that swap steps with nothing in common.
+//
+// The size is the number of workers or threads.
+import report.{check, job, metric, mix, now, unknown}
+import std.model
+import std.model.{Machine}
+import std.schedule
+import std.thread.{Task}
+
+// Each worker is idle, waits, or is inside, and has gone round a number of times.
+struct Lock {
+    at: [u8; 8]
+    rounds: [u8; 8]
+    workers: usize
+    broken: bool
+    alike: bool
+}
+
+impl Machine for Lock {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        var out = List<usize>()
+        for i in 0..self.workers {
+            if self.at[i] == 1 and not self.broken and self.inside() > 0 {
+                continue
+            }
+            if self.at[i] != 0 or self.rounds[i] < 2 {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: usize) {
+        if self.at[step] == 2 {
+            self.at[step] = 0
+            self.rounds[step] += 1
+        } else {
+            self.at[step] += 1
+        }
+    }
+
+    fn holds(self) {
+        assert(self.inside() < 2, "two are inside")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Lock {
+        var c = self
+        if self.alike {
+            for i in 1..self.workers {
+                var k = i
+                while k > 0 and c.rounds[k - 1] * 4 + c.at[k - 1] > c.rounds[k] * 4 + c.at[k] {
+                    let (r, a) = (c.rounds[k], c.at[k])
+                    c.rounds[k] = c.rounds[k - 1]
+                    c.at[k] = c.at[k - 1]
+                    c.rounds[k - 1] = r
+                    c.at[k - 1] = a
+                    k -= 1
+                }
+            }
+        }
+        return c
+    }
+}
+
+impl Lock {
+    fn inside(self) -> i32 {
+        var n = 0
+        for i in 0..self.workers {
+            if self.at[i] == 2 {
+                n += 1
+            }
+        }
+        return n
+    }
+}
+
+struct Tell {
+    n: u64
+    to: Sender<u64>
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(self.n)
+        self.to.send(self.n * 10)
+    }
+}
+
+fn all_come(threads: usize) {
+    var from = Receiver<u64>()
+    unsafe {
+        for n in 1..=threads {
+            _ = Thread.spawn(Tell { n: u64(n), to: from.sender() })
+        }
+    }
+    var sum: u64 = 0
+    while let n = from.wait() {
+        sum += n
+    }
+    assert(sum == u64(threads * (threads + 1) / 2 * 11))
+}
+
+fn main() {
+    let j = job()
+    let reduced = j.how == "reduced"
+    if not reduced and j.how != "exhaustive" {
+        unknown(j)
+    }
+    let start = now()
+    if j.what == "threads" {
+        let threads = j.size
+        let r = schedule.explore(|| all_come(threads), schedule.Limits { skip_alike: reduced })
+        metric("time_to_answer", f64.nearest(now().nanos_since(start)), "ns")
+        metric("runs", f64.nearest(r.runs), "runs")
+        metric("steps", f64.nearest(r.steps), "steps")
+        // The answer, and not how it was come to.
+        let answer = match r.outcome {
+            Verified => 1u64,
+            Failed { .. } => 2,
+            _ => 3,
+        }
+        println("answer {r.outcome}")
+        check(mix(1, answer))
+        return
+    }
+    if j.what != "lock" and j.what != "broken" {
+        unknown(j)
+    }
+    let first = Lock { at: [0; 8], rounds: [0; 8], workers: j.size.min(8), broken: j.what == "broken", alike: reduced }
+    let r = model.explore(first)
+    metric("time_to_answer", f64.nearest(now().nanos_since(start)), "ns")
+    metric("states", f64.nearest(r.states), "states")
+    metric("steps", f64.nearest(r.steps), "steps")
+    // The steps of the counterexample, which is a shortest one either way.
+    metric("trace", f64.nearest(r.path.len()), "steps")
+    let answer = match r.outcome {
+        Verified => 1u64,
+        Failed { .. } => 2,
+        _ => 3,
+    }
+    println("answer {r.outcome}")
+    check(mix(mix(1, answer), u64(r.path.len())))
+}

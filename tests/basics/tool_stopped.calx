@@ -1,0 +1,288 @@
+// `calx test`, `verify` and `replay` stopped in the middle, as Ctrl+Break and a service's manager stop them:
+// each ends without success and without a word of what it would have found, and so does the program it was
+// running. A test that's ended after `--timeout` is gone too, and is no pass to the next `--affected`. A check
+// that runs out of what it's allowed has no answer, and inputs that can't be kept are said not to be.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{exists, list, make_dir, metadata, remove_dir_all, set_mode, temp_dir, write_text}
+import std.json.{parse}
+import std.process.{Command, Stdio}
+import std.thread.{sleep}
+
+const TESTS: str = #"
+import std.env.{variable}
+import std.fs.{append_text}
+import std.model.{Limits, Machine, verify}
+import std.thread.{sleep}
+
+// What runs says so in a file, until it's stopped.
+fn beat() {
+    if variable("HURRY") != none { return }
+    for _ in 0..3000 {
+        append_text("beats", "x")!
+        unsafe { sleep(20000000) }
+    }
+}
+
+struct Up { n: u64 }
+impl Machine for Up {
+    type Step = u64
+    fn steps(self) -> List<u64> { return [1] }
+    fn take(mut self, step: u64) { self.n += step }
+    fn finished(self) -> bool { return true }
+}
+
+@test
+fn quick() { verify(Up { n: 0 }, Limits { depth: some(3) }) }
+@test
+fn slowly() {
+    beat()
+    verify(Up { n: 0 }, Limits { depth: some(3) })
+}
+@test
+fn no_time() { verify(Up { n: 0 }, Limits { milliseconds: 0 }) }
+// Hours of work that uses nothing from outside, so it runs again only for not having passed.
+@test
+fn endless() {
+    var x = 1u64
+    for i in 0u64..100000000000000 { x = x.wrapping_mul(3) ^ i }
+    println("{x}")
+}
+"#
+
+const CHILD: str = #"
+import std.process.{Command}
+@test
+fn child() {
+    _ = Command.new("/bin/sh").args(["-c", "echo x > began; sleep 2; echo x > escaped"]).output()!
+}
+"#
+
+const ORDERS: str = #"
+import std.check.{property}
+import std.schedule.{Limits, every_schedule}
+import std.thread.{Task}
+
+struct Tell { n: i32, to: Sender<i32> }
+impl Task for Tell { fn run(own self) { self.to.send(self.n) } }
+fn two() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    _ = from.wait()
+    _ = from.wait()
+}
+@test
+fn no_time() { every_schedule(|| two(), Limits { milliseconds: 0 }) }
+@property
+fn small(n: i64) -> bool { return n < 77 }
+"#
+
+const PLAYED: str = #"
+import std.env.{variable}
+import std.fs.{append_text}
+import std.replay.{Tape, recorded_value}
+import std.thread.{sleep}
+
+fn play(t: mut Tape) -> u64 {
+    let n = t.number("luck", || 3)
+    if variable("HURRY") == none {
+        for _ in 0..3000 {
+            append_text("beats", "x")!
+            unsafe { sleep(20000000) }
+        }
+    }
+    t.check("sum", n * 2)
+    return n
+}
+
+fn main() { println("{recorded_value("played.log", [("game", "dice")], play, always: true)}") }
+"#
+
+fn calx(dir: String, line: str) -> Command {
+    var args = List<String>()
+    for w in line.split(" ") {
+        args.push(w.copy())
+    }
+    // A temporary folder of its own, to see what's left in it.
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(args)
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        cmd = cmd.env(String(name), "{dir}/temp")
+    }
+    return cmd
+    // out: 0 run played.calx
+    // out:   3
+    // out: test t.calx slowly: began true, ended true, success false, claims false, its program is gone true
+    // out: test --affected t.calx quick slowly: began true, ended true, success false, claims false, its program is gone true
+    // out: test --json t.calx slowly: began true, ended true, success false, claims false, its program is gone true
+    // out: verify t.calx slowly: began true, ended true, success false, claims false, its program is gone true
+    // out: test --timeout 30 t.calx slowly: began true, ended true, success false, claims false, its program is gone true
+    // out: replay played.log played.calx: began true, ended true, success false, claims false, its program is gone true
+    // out: left in the temporary folder: []
+    // out: 0 test --affected, quick
+    // out:   run   quick: it hasn't run before
+    // out:   ok    quick
+    // out:         holds up to 3 steps (4 states); there are more beyond, which weren't looked at
+    // out:   1 passed, 0 failed
+    // out: 1 test --affected --explain --timeout 1 t.calx slowly
+    // out:   run   slowly: it always runs, as it can use files (`beat` > `std.fs.append_text`)
+    // out:   FAIL  slowly: still running after 1 s
+    // out:   0 passed, 1 failed
+    // out: 1 endless
+    // out:   run   endless: it hasn't run before
+    // out:   FAIL  endless: still running after 1 s
+    // out:   0 passed, 1 failed
+    // out: 1 endless
+    // out:   run   endless: it failed the last time
+    // out:   FAIL  endless: still running after 1 s
+    // out:   0 passed, 1 failed
+    // out: gone true
+    // out: 3 verify t.calx no_time
+    // out:   no answer    no_time: ran out of milliseconds: 0, after 1 states up to 0 deep, none of them wrong
+    // out:       no_time has no answer: it ran out of milliseconds: 0, after 1 states up to 0 deep, none of them wrong
+    // out:   0 verified, 0 bounded, 1 without an answer, 0 unsupported, 0 failed
+    // out:   calx: nothing failed, but not everything was verified, so this ends with status 3
+    // out: 3 verify orders.calx no_time
+    // out:   no answer    no_time: ran out of milliseconds: 0, after 1 order, none of which failed
+    // out:       no_time has no answer: it ran out of milliseconds: 0, after 1 order, none of which failed
+    // out:   0 verified, 0 bounded, 1 without an answer, 0 unsupported, 0 failed
+    // out:   calx: nothing failed, but not everything was verified, so this ends with status 3
+    // out: 1 test t.calx no_time
+    // out:   FAIL  no_time: exit status 101
+    // out:       no_time has no answer: it ran out of milliseconds: 0, after 1 states up to 0 deep, none of them wrong
+    // out:   0 passed, 1 failed
+    // out: 3 verify --json t.calx no_time: "inconclusive"
+    // out: 3 verify --json orders.calx no_time: "inconclusive"
+    // out: 1 test --save locked/p.calx
+    // out:   FAIL  small_holds: exit status 101
+    // out:       small_holds fails after 9 inputs that held:
+    // out:           n = 77
+    // out:         `small` is false, at locked/p.calx:19
+    // out:         it was first n = 4246449983328456924
+    // out:         made smaller 59 times in 160 tries, seed 7
+    // out:         to run it again: calx test locked/p.calx small_holds --replay 1-1lie859hzamce-49
+    // out:         not saved, as nothing can be written to locked/p.cases
+    // out:   0 passed, 1 failed
+    // out:   calx: can't write locked/p.cases, so nothing was saved
+    // out: kept false
+}
+
+// Runs one to its end, and gives its status and what it said, but for how long it took.
+fn show(cmd: Command, line: str) {
+    let o = cmd.output()!
+    println("{o.status.code ?? -1} {line}")
+    for l in "{o.text()}{o.error_text()}".lines() {
+        // Not where the panic of std's own was, nor its trace.
+        if not l.contains("\tat ") and not l.contains("    panic at ") {
+            println("  {if l.contains(" passed, ") or l.contains(" verified, ") { l[0..l.find(" (") ?? l.len()].copy() } else { l.copy() }}")
+        }
+    }
+}
+
+fn size(file: String) -> u64 {
+    return match metadata(file) {
+        ok(m) => m.size,
+        err(_) => 0,
+    }
+}
+
+fn pause(ms: u64) {
+    unsafe { sleep(ms * 1000000) }
+}
+
+// Whether a file has stopped growing, as it does once what adds to it has gone, within 10 seconds.
+fn still(file: String) -> bool {
+    for _ in 0..20 {
+        let was = size(file)
+        pause(500)
+        if size(file) == was {
+            return true
+        }
+    }
+    return false
+}
+
+// Waits until the program it runs has begun, and stops the command.
+fn stopped(dir: String, line: str) {
+    let beats = "{dir}/beats"
+    write_text(beats.copy(), "")!
+    var c = calx(dir, line).stdout(Stdio.Pipe).stderr(Stdio.Pipe).own_group().spawn()!
+    for _ in 0..3000 {
+        if size(beats.copy()) > 0 {
+            break
+        }
+        pause(20)
+    }
+    let began = size(beats.copy()) > 0
+    c.stop()
+    let ended = c.wait_timeout(20000) != none
+    if not ended {
+        c.kill()
+    }
+    let o = c.wait()
+    let said = "{o.text()}{o.error_text()}"
+    let claims = said.contains(" passed, ") or said.contains(" verified, ") or said.contains("the same:") or said.contains("\"passed\"")
+    println("{line}: began {began}, ended {ended}, success {o.status.success()}, claims {claims}, its program is gone {still(beats)}")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir("{dir}/temp")!
+    write_text("{dir}/t.calx", TESTS)!
+    write_text("{dir}/orders.calx", ORDERS)!
+    write_text("{dir}/played.calx", PLAYED)!
+    show(calx(dir.copy(), "run played.calx").env("HURRY", "1"), "run played.calx")
+    for line in ["test t.calx slowly", "test --affected t.calx quick slowly", "test --json t.calx slowly", "verify t.calx slowly", "test --timeout 30 t.calx slowly", "replay played.log played.calx"] {
+        stopped(dir.copy(), line)
+    }
+    println("left in the temporary folder: {list("{dir}/temp")!}")
+
+    // Nothing of a run that was stopped is kept, so the one that had passed in it runs again too.
+    show(calx(dir.copy(), "test --affected --explain t.calx quick").env("HURRY", "1"), "test --affected, quick")
+
+    // Ended for taking too long: its program is gone, and it's no pass either.
+    let late = "test --affected --explain --timeout 1 t.calx slowly"
+    show(calx(dir.copy(), late), late)
+    for _ in 0..2 {
+        show(calx(dir.copy(), "test --affected --explain --timeout 1 t.calx endless"), "endless")
+    }
+    println("gone {still("{dir}/beats")}")
+    if os() != "windows" {
+        // A child still running when its test times out would finish writing later.
+        write_text("{dir}/child.calx", CHILD)!
+        let timed = calx(dir.copy(), "test --timeout 1 child.calx").output()!
+        assert(timed.status.code == some(1) and timed.text().contains("still running after 1 s"))
+        assert(exists("{dir}/began"))
+        pause(1500)
+        assert(not exists("{dir}/escaped"))
+    }
+
+    // Out of the time a check was given.
+    for line in ["verify t.calx no_time", "verify orders.calx no_time", "test t.calx no_time"] {
+        show(calx(dir.copy(), line), line)
+    }
+    for line in ["verify --json t.calx no_time", "verify --json orders.calx no_time"] {
+        let o = calx(dir.copy(), line).output()!
+        println("{o.status.code ?? -1} {line}: {parse(o.text().lines()[0])!.get("result")!}")
+    }
+
+    // Inputs that can't be kept where they'd be, since nobody may write there.
+    let locked = "{dir}/locked"
+    make_dir(locked.copy())!
+    write_text("{locked}/p.calx", ORDERS)!
+    if os() == "windows" {
+        assert(Command.new("icacls").args([locked.copy(), "/deny", "*S-1-1-0:(W)"]).output()!.status.success())
+    } else {
+        set_mode(locked.copy(), 0o555)!
+    }
+    show(calx(dir.copy(), "test --save --seed 7 locked/p.calx small"), "test --save locked/p.calx")
+    println("kept {exists("{locked}/p.cases")}")
+    if os() == "windows" {
+        assert(Command.new("icacls").args([locked.copy(), "/remove:d", "*S-1-1-0"]).output()!.status.success())
+    } else {
+        set_mode(locked.copy(), 0o755)!
+    }
+    remove_dir_all(dir)!
+}

@@ -1,0 +1,183 @@
+// bench/ab, which compares two versions of something: its arithmetic on made-up samples, what it
+// makes of runs that did something else, its made-up programs and worlds, and one scenario of each kind
+// run at its smallest, whose samples are all kept, with the order they ran in. Then a copy of it whose
+// programs don't do the same both ways, which gives no numbers. No time here is looked at.
+// mode: once
+import std.env.{script, variable}
+import std.fs.{list, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.json
+import std.path.{parent_dir}
+import std.process.{Command, Output}
+
+const SPIN: str = #"
+import std.env.{args}
+import std.fs.{exists}
+import std.time.{Instant}
+
+// It's ended by who started it, and stops by itself when the file it's given is gone or after 100 seconds.
+fn main() {
+    let file = args()[0].copy()
+    let started = unsafe { Instant.now() }
+    var n: u64 = 1
+    while n % 1048576 != 0 or (unsafe { Instant.now() }.secs_since(started) < 100.0 and exists(file.copy())) {
+        n += 1
+    }
+    println("{n}")
+}
+"#
+
+fn calx(args: List<String>) -> Output {
+    return Command.new(variable("CALX") ?? "calx").args(args).output()!
+}
+
+// Runs a file's own tests, and says how many passed.
+fn tests(file: String) {
+    let out = calx(["test", file.copy()])
+    let last = out.text().trim().lines()
+    let (counts, _) = last[last.len() - 1].split_once(" (") ?? (out.error_text(), String())
+    println(counts)
+}
+
+fn main() {
+    let ab = "{parent_dir(parent_dir(parent_dir(script() ?? "") ?? "") ?? "") ?? ""}/bench/ab"
+    tests("{ab}/measure.calx")     // out: 10 passed, 0 failed
+    tests("{ab}/outcome.calx")     // out: 3 passed, 0 failed
+    tests("{ab}/fixtures.calx")    // out: 2 passed, 0 failed
+
+    // The made-up programs print what's worked out for them, before and after each change. The medium
+    // one has 60 modules, and the large one, which is only checked, 400.
+    let dir = temp_dir()!
+    for (size, edit) in [("tiny", "none"), ("tiny", "leaf"), ("tiny", "central"), ("tiny", "signature"), ("tiny", "generic"), ("tiny", "effect"), ("medium", "none")] {
+        let made = calx(["run", "{ab}/write_program.calx", "--", "{dir}/{size}-{edit}", "--size", String(size), "--edit", String(edit), "--seed", "3"])
+        let ran = calx(["run", "{dir}/{size}-{edit}/main.calx"])
+        if made.text() == "" or ran.text() != made.text() {
+            println("{size} {edit}: {ran.text()} {ran.error_text()}, not {made.text()} {made.error_text()}")
+        }
+    }
+    _ = calx(["run", "{ab}/write_program.calx", "--", "{dir}/large", "--size", "large"])
+    println("{calx(["check", "{dir}/large/main.calx"]).status}")    // out: exited with status 0
+
+    // Nothing is measured unless it's asked for by name, with somewhere to keep the samples.
+    println("{calx(["run", "{ab}/run.calx", "--", "measure"]).status.code}")    // out: some(2)
+    println("{calx(["run", "{ab}/run.calx", "--", "measure", "--out", "x.json", "--rounds", "5"]).status.code}")    // out: some(1)
+
+    let out = calx(["run", "{ab}/run.calx", "--", "smoke", "compiler/central-debug", "kernels/mix", "runtime/overhead", "layout/columns-many", "lto/dense", "simulation/skewed", "--out", "{dir}/smoke.json"])
+    print("{out.text()}{out.error_text()}")
+    // out: A smoke run: it shows that each scenario works, and its times mean nothing.
+    // out: compiler/central-debug: cold and warm, 2 rounds, 6 runs that agree
+    // out: kernels/mix: loop and kernel, 2 rounds, 6 runs that agree
+    // out: runtime/overhead: plain and parallel, 2 rounds, 6 runs that agree
+    // out: layout/columns-many: rows and columns, 2 rounds, 6 runs that agree
+    // out: lto/dense: without ThinLTO and with it, 2 rounds, 6 runs that agree
+    // out: simulation/skewed: one and all, 2 rounds, 6 runs that agree
+    // out: 6 scenarios, 0 wrong, 0 skipped
+    let kept = json.parse(read_text("{dir}/smoke.json")! ?? "")!
+    println("{kept.pointer("/smoke")!} {kept.pointer("/scenarios/1/samples")!.len()}")    // out: true 6
+    println("{kept.pointer("/scenarios/1/comparisons/0/verdict")!}")                      // out: "inconclusive"
+    // The sides take turns: each runs once a round, and the rounds are in different orders.
+    for scenario in 0..6 {
+        var orders: List<String> = ["", ""]
+        let samples = kept.pointer("/scenarios/{scenario}/samples")!
+        for i in 0..samples.len() {
+            let s = samples.at(i)!
+            let round = i / 3
+            assert(s.get("round")! == json.Json.Int(i64.wrap(round)) and s.get("place")! == json.Json.Int(i64.wrap(i % 3)))
+            orders[round] = "{orders[round]}{s.get("side")!.as_str()!} "
+        }
+        println(orders.map(|o| o.trim()).join(", "))
+    }
+    // out: candidate baseline control, control baseline candidate
+    // out: candidate baseline control, control baseline candidate
+    // out: candidate baseline control, control baseline candidate
+    // out: candidate baseline control, control baseline candidate
+    // out: candidate baseline control, control baseline candidate
+    // out: candidate baseline control, control baseline candidate
+
+    // Programs that give another hash one way than the other, or do something else than was asked, are no
+    // comparison: nothing is said of how fast they were, and the run fails.
+    let copy = "{dir}/bench/ab"
+    make_dir_all(copy.copy())!
+    for file in list(ab.copy())!.filter(|f| f.ends_with(".calx")) {
+        write_text("{copy}/{file}", read_text("{ab}/{file}")!!)!
+    }
+    let report = read_text("{ab}/report.calx")!!
+    for (what, from, to) in [("another hash", "println(\"check \{hash:x\}\")", "println(\"check \{hash:x\}\{env.args()[1].len()\}\")"),
+        ("another way", "ran \{args[0]\} \{args[1]\}", "ran \{args[0]\} loop")] {
+        assert(report.contains(from), from)
+        write_text("{copy}/report.calx", report.replace(from, to))!
+        let o = calx(["run", "{copy}/run.calx", "--", "smoke", "kernels/mix", "--out", "{dir}/{what}.json"])
+        println("{what}: {o.status}")
+        for line in "{o.text()}{o.error_text()}".lines()[1..] {
+            println(line.split(" got ")[0])
+        }
+    }
+    // out: another hash: exited with status 1
+    // out: kernels/mix: WRONG, the runs don't agree: Candidate
+    // out: 1 scenarios, 1 wrong, 0 skipped
+    // out: another way: exited with status 1
+    // out: kernels/mix: WRONG, it says `ran mix loop 128`, not `ran mix kernel 128`
+    // out: 1 scenarios, 1 wrong, 0 skipped
+
+    // How busy the machine is counts what other programs do: one that's never idle is in every sample. When
+    // it's busier for one side, no time says anything, whatever the times are, and what's weighed still does.
+    write_text("{dir}/spin.calx", String(SPIN))!
+    print(calx(["build", "{dir}/spin.calx", "-o", "{dir}/spin.exe"]).error_text())
+    var spin = Command.new("{dir}/spin.exe").arg("{dir}/smoke.json").spawn()!
+    write_text("{copy}/report.calx", report)!
+    let run = read_text("{ab}/run.calx")!!
+    let busier = "let busy = load()\n                    let (text"
+    assert(run.contains(busier))
+    for (what, to) in [("as it is", busier), ("busier", "let busy = if second \{ 0.9 \} else \{ 0.1 \}\n                    let (text")] {
+        write_text("{copy}/run.calx", run.replace(busier, to))!
+        _ = calx(["run", "{copy}/run.calx", "--", "smoke", "kernels/mix", "lto/dense", "--out", "{dir}/{what}.json"])
+        let r = json.parse(read_text("{dir}/{what}.json")!!)!
+        var least = 1.0
+        for i in 0..6 {
+            least = least.min(r.pointer("/scenarios/0/samples/{i}/busy")!.as_f64()!)
+        }
+        println("{what}: {least > 0.0}")
+        if to == busier {
+            continue    // what other programs do can be uneven too
+        }
+        var held = List<String>()
+        var others = List<String>()
+        let found = r.pointer("/scenarios/1/comparisons")!
+        for i in 0..found.len() {
+            let c = found.at(i)!
+            let name = c.get("name")!.as_str()!
+            if c.get("why")!.as_str()! == "the machine was 90% busy before the candidate's runs and 10% before the baseline's" {
+                held.push(name)
+            } else {
+                others.push(name)
+            }
+        }
+        println("  {held} and not {others}")
+    }
+    // out: as it is: true
+    // out: busier: true
+    // out:   [time, cpu, ticks, p50, p95, p99, worst, missed] and not [memory, program]
+    spin.kill()
+    _ = spin.wait()
+
+    // The power policy is looked at before and after, and one that changed is no comparison.
+    let now = "let after = power()"
+    assert(run.contains(now))
+    write_text("{copy}/run.calx", run.replace(now, "let after = some(String(\"another\"))"))!
+    let o = calx(["run", "{copy}/run.calx", "--", "smoke", "kernels/mix"])
+    println("{o.status}: {o.text().lines()[1].split(" from ")[0]}")
+    // out: exited with status 1: kernels/mix: WRONG, the power policy went
+
+    // A change to the module that every other imports makes fewer objects again than a cold build.
+    var objects = List<f64>()
+    for side in ["baseline", "candidate"] {
+        let found = kept.pointer("/scenarios/0/comparisons")!
+        for i in 0..found.len() {
+            let c = found.at(i)!
+            if c.get("name")! == json.Json.Str("objects") {
+                objects.push(c.get(String(side))!.as_f64()!)
+            }
+        }
+    }
+    println("{objects[0] > objects[1]} {objects[1] > 0.0}")    // out: true true
+    remove_dir_all(dir)!
+}

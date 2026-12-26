@@ -17,6 +17,28 @@ calx run bench/build.calx -- --record       # how fast that calx builds, written
 
 `calx` there is the compiler to measure, such as `build/compiler/calx`. The runner builds the version first, into `build/bench/<os>/`. Every run of the full 200 + 1,000 ticks must print the checksum in [`expected.json`](expected.json), and every run of a configuration must agree, or the runner stops. Only full runs can be recorded.
 
+## Comparing two versions
+
+[`ab/run.calx`](ab/run.calx) says whether a change made something faster: two compilers, or two ways to do the same work, such as a loop from [`std.kernels`](../docs/std/kernels.md) beside the plain one, a table of [`std.layout`](../docs/std/layout.md) with converting to it and back beside the list of rows, or a program built with ThinLTO beside one without.
+
+```sh
+calx run --release bench/ab/run.calx -- list                       # the scenarios
+calx run --release bench/ab/run.calx -- smoke                      # each twice at its smallest: it works, and its times mean nothing
+calx run --release bench/ab/run.calx -- measure --out ab.json kernels/color     # minutes of load, on a machine that's free
+calx run --release bench/ab/run.calx -- measure --out ab.json --baseline old/bin/calx --candidate build/clang/calx
+```
+
+- **Baseline, candidate and control.** The control is the baseline once more. Each round runs all three, each in a process of its own, in an order that puts each side in every place equally often over 6 rounds. The control has no reason to differ, so however much it does is noise.
+- **The same work or no numbers.** Every run prints what it did and a hash of what it worked out. When a side did something else, the comparison ends there.
+- **The same load.** The machine's load is looked at in the tenth of a second before each run. When that differs by more than a tenth between the sides, times are inconclusive; sizes and counts aren't.
+- **The same power policy.** It's looked at before and after a scenario, and one that changed ends the comparison. The file has it as `power`, or null where it can't be told, as on macOS.
+- **Savings and speedup.** For what's better lower, such as time, `saved` is `100 * (B - C) / B` with `B` the baseline's median and `C` the candidate's, and `speedup` is `B / C`. For what's better higher, the gain is `100 * (C - B) / B`. With a `B` of 0 there's no percentage, and it says so.
+- **Inconclusive** is an answer. A gain that isn't more than the noise, or whose 95% interval has 0 in it, or that comes from fewer than 6 rounds, is called that.
+- **All the samples are kept** in the file, with the order they were run in, the machine and the versions, so another program can work it out again.
+- **Builds are of made-up programs** ([`ab/write_program.calx`](ab/write_program.calx)) of the size asked for, medium for release and large for debug. On Windows the processor time and memory of a build are `calx`'s own, without the clangs it starts.
+
+`calx test bench/ab/measure.calx` checks the arithmetic on numbers made up for it, and [`tests/basics/bench_ab.calx`](../tests/basics/bench_ab.calx) runs a few scenarios at their smallest, and [`tests/basics/bench_ab_sides.calx`](../tests/basics/bench_ab_sides.calx) looks at what each side is given.
+
 ## Pool wake counts
 
 [`pool_demand.calx`](pool_demand.calx) runs waves on a fixed-width pool. Use widths 4, 16 and 32 with 1, 2, 8 and 128 turns. Compare checksums between revisions. On Linux, trace futex calls and sum the successful `FUTEX_WAKE_PRIVATE` and `FUTEX_WAKE_BITSET_PRIVATE` return values to count threads made runnable. The trace includes pool shutdown.

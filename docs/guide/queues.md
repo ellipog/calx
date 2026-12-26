@@ -263,3 +263,5 @@ fn main() {
     println("{c.pushed + c.dropped >= 5000} {c.dropped > 0}")    // out: true true
 }
 ```
+
+What such a test can't show is what happens between two steps of the threads themselves. [Finding mistakes](finding-mistakes.md#in-every-order) tries a program's threads in every order, and [`std.model`](../std/model.md) goes through every state of a small copy of it, which is how the ring itself was checked.

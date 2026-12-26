@@ -1,0 +1,462 @@
+// Runs the checks that answer for the requirements, and says for each requirement whether it's shown
+// to hold:
+//
+//     calx run tools/acceptance/run.calx                       # what can be shown here, in debug mode
+//     calx run tools/acceptance/run.calx -- --full             # everything, in debug and release
+//     calx run tools/acceptance/run.calx -- 04 05-ABI          # those whose IDs start so
+//     calx run tools/acceptance/run.calx -- --hardware nvidia  # and what takes that hardware
+//     calx run tools/acceptance/run.calx -- --list             # what answers for each, running nothing
+//
+// requirements.txt lists the requirements and what a machine needs to show each, and checks.txt the
+// checks. A line there is `ID | KIND | WHAT`, and one ID can have several, which must all pass:
+//
+// - `test PATH`: a test, or a page of the docs with its examples, which tests/run.calx runs. A name
+//   from which it would run nothing is a mistake in the list.
+// - `run ARGUMENTS`: `calx ARGUMENTS` ends with 0. With 3, it couldn't show what it's for.
+// - `read PATH`: a file a person has to judge. Its requirement is `to read` once all else it has passed.
+// - `blocked WHY`: nothing can show it yet, so it never holds.
+//
+// Nothing starts that wasn't asked for. What takes real hardware runs only when `--hardware` names it,
+// and what's long or loud only with `--heavy` or `--full`. Checks find the hardware they may use in
+// CALX_HARDWARE.
+//
+// It ends with 0 when every requirement it was asked for is shown, 1 when a check failed, 2 when the
+// lists or the arguments are wrong, and 3 when nothing failed but something wasn't shown. A plain run of
+// them all isn't asked for what it leaves out, and says what that is. A full one is asked for everything,
+// and one that names requirements for all of those. What's left for a person to read counts as shown in a
+// plain run, which says how much there is, and as not shown in a full one.
+
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.fs.{exists, glob, is_dir, is_file, read_text, write_text}
+import std.json.{json, pretty}
+import std.process.{Command, exit}
+
+/// Shows which requirements hold.
+@cli
+struct Args {
+    /// The requirements to show, by how their IDs start; all of them if none.
+    @positional
+    ids: List<String>
+    /// Everything, in debug and release, and incomplete if anything can't be run.
+    full: bool
+    /// What's too long or too loud for a desktop too.
+    heavy: bool
+    /// The hardware to use, with commas between: wgc, dup, wasapi, nvidia, amd, mf, intel, desktop.
+    hardware: String = ""
+    /// What answers for each requirement, running nothing.
+    list: bool
+    /// Write the result to this file as JSON.
+    json: String = ""
+    /// The folder of requirements.txt and checks.txt.
+    lists: String = "tools/acceptance"
+    /// How many tests to run at once.
+    @short("j")
+    jobs: u32 = 2
+}
+
+// What a machine can have. `asked` has to be named by whoever runs this, as it uses a device, shows
+// something or takes long.
+struct Need {
+    name: str
+    asked: bool
+}
+const NEEDS: [Need; 17] = [
+    Need { name: "any", asked: false }, Need { name: "windows", asked: false }, Need { name: "linux", asked: false },
+    Need { name: "macos", asked: false }, Need { name: "c", asked: false },
+    Need { name: "dotnet", asked: false }, Need { name: "ffmpeg", asked: false }, Need { name: "d3d11", asked: false },
+    Need { name: "wgc", asked: true }, Need { name: "dup", asked: true }, Need { name: "wasapi", asked: true },
+    Need { name: "nvidia", asked: true }, Need { name: "amd", asked: true }, Need { name: "mf", asked: true }, Need { name: "intel", asked: true },
+    Need { name: "desktop", asked: true }, Need { name: "heavy", asked: true },
+]
+
+const SYSTEMS: [str; 3] = ["windows", "linux", "macos"]
+
+struct Check {
+    kind: String
+    what: String
+    // Filled in as they run: "passed", "failed", "incomplete" or "not run", and what there is to say.
+    status: String
+    said: String
+}
+
+struct Requirement {
+    id: String
+    needs: List<String>
+    observed: String
+    checks: List<usize>
+}
+
+@json
+struct Shown {
+    id: String
+    status: String
+    needs: List<String>
+    observed: String
+    checks: List<String>
+    why: String
+}
+
+@json
+struct Report {
+    schema: u32
+    mode: String
+    system: String
+    available: List<String>
+    asked: List<String>
+    counts: Map<String, usize>
+    requirements: List<Shown>
+}
+
+// The states in the order they're counted. The first holds, and in a plain run the second.
+const STATES: [str; 7] = ["passed", "to read", "failed", "incomplete", "blocked", "no check", "left out"]
+
+fn stop(why: String) -> never {
+    eprintln("acceptance: {why}")
+    exit(2)
+}
+
+// The lines of a list, each as its fields, with its number.
+fn rows(path: String, fields: usize) -> List<(usize, List<String>)> {
+    let text = match read_text(path.copy()) {
+        ok(t) => t ?? stop("{path} isn't text"),
+        err(e) => stop("can't read {path}: {e}"),
+    }
+    var out = List<(usize, List<String>)>()
+    var n: usize = 0
+    for line in text.lines() {
+        n += 1
+        if line.trim().is_empty() or line.starts_with("#") {
+            continue
+        }
+        var parts = List<String>()
+        for p in line.split("|") {
+            parts.push(p.trim())
+        }
+        if parts.len() < fields or parts.any(|p| p.is_empty()) {
+            stop("{path}:{n}: expected {fields} parts with `|` between them")
+        }
+        out.push((n, parts))
+    }
+    return out
+}
+
+fn read_requirements(path: String) -> List<Requirement> {
+    var out = List<Requirement>()
+    for (n, parts) in rows(path.copy(), 3) {
+        let id = parts[0].copy()
+        if out.any(|r| r.id == id) {
+            stop("{path}:{n}: {id} is there twice")
+        }
+        var needs = List<String>()
+        for w in parts[1].split_whitespace() {
+            if not NEEDS.any(|x| x.name == w) {
+                stop("{path}:{n}: there's no need called `{w}`")
+            }
+            needs.push(w.copy())
+        }
+        out.push(Requirement { id: id, needs: needs, observed: parts[2..].join("|"), checks: [] })
+    }
+    return out
+}
+
+// Whether tests/run.calx finds a test in a file or folder: a program, or one of its pages with an example.
+fn has_test(what: String) -> bool {
+    if is_dir(what.copy()) {
+        return not glob("{what}/**/*.calx")!.is_empty() or glob("{what}/**/*.md")!.any(|f| has_test(f.replace("\\", "/")))
+    }
+    if what.ends_with(".md") {
+        let page = ["reference", "std", "guide"].any(|d| what.starts_with("docs/{d}/"))
+        return page and (read_text(what)! ?? String()).lines().any(|l| l.trim() == "```calx")
+    }
+    return what.ends_with(".calx") and what != "tests/run.calx"
+}
+
+// Reads the checks, each once however many requirements it answers for.
+fn read_checks(path: String, all: mut List<Requirement>) -> List<Check> {
+    var out = List<Check>()
+    for (n, parts) in rows(path.copy(), 3) {
+        let at = all.position(|r| r.id == parts[0]) ?? stop("{path}:{n}: there's no requirement {parts[0]}")
+        let kind = parts[1].copy()
+        let what = parts[2..].join("|")
+        match kind {
+            "test" | "read" => if not exists(what.copy()) {
+                stop("{path}:{n}: there's no {what}")
+            },
+            "run" | "blocked" => {},
+            _ => stop("{path}:{n}: `{kind}` isn't a kind of check"),
+        }
+        if kind == "test" and not has_test(what.copy()) {
+            stop("{path}:{n}: {what} has no test in it")
+        }
+        let known = out.position(|c| c.kind == kind and c.what == what) ?? out.len()
+        if known == out.len() {
+            out.push(Check { kind: kind, what: what, status: "not run", said: "" })
+        }
+        if all[at].checks.contains(known) {
+            stop("{path}:{n}: {parts[0]} has this check twice")
+        }
+        all[at].checks.push(known)
+    }
+    return out
+}
+
+fn runs(program: String, arg: str) -> bool {
+    return match Command.new(program).arg(arg).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
+// What of NEEDS this machine has, of what can be told without touching any device.
+fn available(needed: List<String>) -> List<String> {
+    var out: List<String> = ["any"]
+    for n in needed {
+        let there = match n {
+            "windows" | "linux" | "macos" => os() == n,
+            "d3d11" => os() == "windows",
+            "c" => runs(variable("CALX_CC") ?? String("clang"), "--version"),
+            "dotnet" => runs("dotnet", "--version"),
+            "ffmpeg" => runs("ffmpeg", "-version") and runs("ffprobe", "-version"),
+            _ => false,
+        }
+        if there {
+            out.push(n.copy())
+        }
+    }
+    return out
+}
+
+fn last_line(text: String) -> String {
+    let lines = text.trim_end().lines()
+    return if lines.is_empty() { String() } else { lines[lines.len() - 1].copy() }
+}
+
+// Whether the test `name` is what a check names, or in it: a page of the docs has one for each example,
+// named `PAGE:LINE`, and a folder has all its files.
+fn part_of(name: String, what: String) -> bool {
+    return name == what or name.starts_with("{what}:") or name.starts_with("{what}/")
+}
+
+// Runs the tests of `checks` at `which` together, and gives each what became of it.
+fn run_tests(calx: String, which: List<usize>, checks: mut List<Check>, modes: str, jobs: u32, hardware: String) {
+    if which.is_empty() {
+        return
+    }
+    var words: List<String> = ["run", "tests/run.calx", "--", "-j", "{jobs}", "--modes", String(modes)]
+    for i in which {
+        words.push(checks[i].what.copy())
+    }
+    var text = String()
+    match Command.new(calx).args(words).env("CALX_HARDWARE", hardware).output() {
+        ok(o) => text = "{o.text()}{o.error_text()}",
+        err(e) => text = "can't run the tests: {e}",
+    }
+    // The last line says that it got to the end. Without it, nothing is known of any of them.
+    var ended = false
+    var failed = List<(String, String)>()
+    var skipped = List<(String, String)>()
+    for line in text.lines() {
+        if line.starts_with("FAIL ") {
+            failed.push((line[5..].split(" [")[0].copy(), String()))
+        } else if line.starts_with("skipped ") {
+            if let (name, why) = line[8..].split_once(": ") {
+                skipped.push((name.copy(), why.copy()))
+            }
+        } else if line.starts_with("    ") and not failed.is_empty() {
+            let last = failed.len() - 1
+            if failed[last].1.is_empty() {
+                failed[last].1.push_str(line.trim())
+            }
+        } else if line.contains(" passed, ") and line.contains(" tests, modes: ") {
+            ended = true
+        }
+    }
+    // One that's no check's by its name would leave a check it's for passed.
+    let stray = failed.find(|f| not which.any(|i| part_of(f.0, checks[i].what))) ?? skipped.find(|s| not which.any(|i| part_of(s.0, checks[i].what)))
+    for i in which {
+        let what = checks[i].what.copy()
+        if let k = failed.position(|f| part_of(f.0, what)) {
+            checks[i].status = "failed"
+            checks[i].said = failed[k].1.copy()
+        } else if let k = skipped.position(|s| part_of(s.0, what)) {
+            checks[i].status = "incomplete"
+            checks[i].said = skipped[k].1.copy()
+        } else if not ended {
+            checks[i].status = "incomplete"
+            checks[i].said = "the tests didn't get to their end: {last_line(text)}"
+        } else if let s = stray {
+            checks[i].status = "incomplete"
+            checks[i].said = "{s.0} didn't pass, and no check has that name"
+        } else {
+            checks[i].status = "passed"
+        }
+    }
+}
+
+fn main() {
+    let a = Args.parse()
+    let calx = variable("CALX") ?? String("calx")
+    if not is_file("tests/run.calx") {
+        stop("run this from the root of the repository")
+    }
+    var asked = List<String>()
+    for h in a.hardware.split(",") {
+        let name = h.trim()
+        if name.is_empty() {
+            continue
+        }
+        if name == "heavy" or not NEEDS.any(|x| x.asked and x.name == name) {
+            stop("there's no hardware called `{name}`")
+        }
+        asked.push(name)
+    }
+    if a.heavy or a.full {
+        asked.push("heavy")
+    }
+
+    var all = read_requirements("{a.lists}/requirements.txt")
+    var checks = read_checks("{a.lists}/checks.txt", mut all)
+    for start in a.ids {
+        if not all.any(|r| r.id.starts_with(start)) {
+            stop("no requirement starts with `{start}`")
+        }
+    }
+    if not a.ids.is_empty() {
+        all.retain(|r| a.ids.any(|start| r.id.starts_with(start)))
+    }
+
+    if a.list {
+        for r in all {
+            println("{r.id} ({r.needs.join(" ")}): {r.observed}")
+            for c in r.checks {
+                println("    {checks[c].kind} {checks[c].what}")
+            }
+            if r.checks.is_empty() {
+                println("    nothing yet")
+            }
+        }
+        return
+    }
+
+    var needed = List<String>()
+    for r in all {
+        for n in r.needs {
+            if not needed.contains(n) {
+                needed.push(n.copy())
+            }
+        }
+    }
+    var here = available(needed)
+    here.extend(asked)
+
+    // What to run: the checks of each requirement that has all it needs.
+    var wanted = List<usize>()
+    for r in all {
+        if r.needs.all(|n| here.contains(n)) and not r.checks.any(|c| checks[c].kind == "blocked") {
+            for c in r.checks {
+                if not wanted.contains(c) {
+                    wanted.push(c)
+                }
+            }
+        }
+    }
+    var tests = List<usize>()
+    for i in wanted {
+        match checks[i].kind {
+            "test" => tests.push(i),
+            "read" => checks[i].status = "passed",
+            _ => {},
+        }
+    }
+    let hardware = asked.join(",")
+    let modes = if a.full { "debug,release" } else { "debug" }
+    run_tests(calx.copy(), tests, mut checks, modes, a.jobs, hardware.copy())
+    for i in wanted {
+        if checks[i].kind != "run" {
+            continue
+        }
+        var words = List<String>()
+        for w in checks[i].what.split_whitespace() {
+            words.push(w.copy())
+        }
+        match Command.new(calx.copy()).args(words).env("CALX_HARDWARE", hardware.copy()).output() {
+            ok(o) => {
+                let text = "{o.text()}{o.error_text()}"
+                checks[i].status = if o.status.success() { "passed" } else if o.status.code == some(3) { "incomplete" } else { "failed" }
+                if not o.status.success() {
+                    checks[i].said = "{o.status}: {last_line(text)}"
+                }
+            },
+            err(e) => {
+                checks[i].status = "incomplete"
+                checks[i].said = "can't run it: {e}"
+            },
+        }
+    }
+
+    var shown = List<Shown>()
+    var counts = Map<String, usize>()
+    for s in STATES {
+        counts.insert(String(s), 0)
+    }
+    for r in all {
+        var status = "passed"
+        var why = String()
+        let missing = r.needs.filter(|n| not here.contains(n))
+        if r.checks.is_empty() {
+            status = "no check"
+        } else if let c = r.checks.find(|c| checks[c].kind == "blocked") {
+            status = "blocked"
+            why = checks[c].what.copy()
+        } else if not missing.is_empty() {
+            // Hardware nobody named isn't part of a plain run, nor is another system. Anything else that's
+            // missing is.
+            let optional = missing.all(|n| SYSTEMS.any(|x| x == n) or NEEDS.any(|x| x.asked and x.name == n))
+            status = if optional and not a.full and a.ids.is_empty() { "left out" } else { "incomplete" }
+            why = "needs {missing.join(" and ")}"
+        } else if let c = r.checks.find(|c| checks[c].status == "failed") {
+            status = "failed"
+            why = "{checks[c].what}: {checks[c].said}"
+        } else if let c = r.checks.find(|c| checks[c].status != "passed") {
+            status = "incomplete"
+            why = "{checks[c].what}: {checks[c].said}"
+        } else if let c = r.checks.find(|c| checks[c].kind == "read") {
+            status = "to read"
+            why = checks[c].what.copy()
+        }
+        counts[String(status)] += 1
+        if status != "passed" and status != "to read" {
+            println("{status} {r.id}: {if why.is_empty() { r.observed.copy() } else { why.copy() }}")
+        }
+        var names = List<String>()
+        for c in r.checks {
+            names.push("{checks[c].kind} {checks[c].what}")
+        }
+        shown.push(Shown {
+            id: r.id.copy(), status: String(status), needs: r.needs.copy(), observed: r.observed.copy(), checks: names, why: why,
+        })
+    }
+    var said = List<String>()
+    for s in STATES {
+        if counts[String(s)] > 0 or s == "passed" {
+            said.push("{counts[String(s)]} {s}")
+        }
+    }
+    println("{said.join(", ")} ({all.len()} requirements, {if a.full { "full" } else { "plain" }}, {os()})")
+
+    let failed = counts["failed"] > 0
+    let unread = if a.full { counts["to read"] } else { 0 }
+    let whole = counts["incomplete"] + counts["blocked"] + counts["no check"] + unread == 0
+    if not a.json.is_empty() {
+        let report = Report {
+            schema: 1, mode: if a.full { "full" } else { "plain" }, system: os(), available: here, asked: asked, counts: counts,
+            requirements: shown,
+        }
+        if let err(e) = write_text(a.json.copy(), "{pretty(report.to_json(), 2)}\n") {
+            eprintln("acceptance: can't write {a.json}: {e}")
+            exit(3)
+        }
+    }
+    exit(if failed { 1 } else if whole { 0 } else { 3 })
+}

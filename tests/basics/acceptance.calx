@@ -1,0 +1,268 @@
+// tools/acceptance/run.calx on small lists of its own: what it says of each requirement, and that it
+// never ends well when something it was asked for wasn't shown: a test that was skipped, one that
+// fails in release alone, a run that stopped half way, or a page nobody has read.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir_all, read_text, write_text}
+import std.json.{Json, parse}
+
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn acceptance(folder: String, args: List<String>) -> String {
+    var all: List<String> = ["run", "tools/acceptance/run.calx", "--", "--lists", folder.copy()]
+    all.extend(args)
+    let o = Command.new(variable("CALX") ?? String("calx")).args(all).output()!
+    return "{o.text()}{o.error_text()}exit {o.status.code ?? -1}".replace("{folder}/", "").replace(", {os()})", ")")
+}
+
+// The programs that lists of this test name, by their whole path, since they aren't in the repository.
+// `@@` stands for `//`, as the runner would take what follows it for this test's own.
+const SKIPPED: str = "@@ needs: calx-no-such-program\nfn main() \{\}"
+const RELEASE_FAILS: str = #"
+import std.build_info.{build_info}
+
+fn main() {
+    println("{build_info().release}")    @@ out: false
+}
+"#
+const DEVICE: str = #"
+@@ hardware: nvidia
+@@ mode: once
+import std.env.{variable}
+
+fn main() {
+    println(variable("CALX_HARDWARE") ?? "nothing")    @@ out: nvidia
+}
+"#
+const COMMAND: str = #"
+import std.env.{variable}
+import std.process.{exit}
+
+fn main() {
+    println("hardware: [{variable("CALX_HARDWARE") ?? "not set"}]")
+    exit(1)
+}
+"#
+
+// The same, without the folder that the programs are in.
+fn shown(folder: String, programs: String, args: List<String>) -> String {
+    return acceptance(folder.copy(), args).replace("{programs}/", "")
+}
+
+fn lists(folder: String, requirements: String, checks: String) -> String {
+    make_dir_all(folder.copy())!
+    write_text("{folder}/requirements.txt", requirements)!
+    write_text("{folder}/checks.txt", checks)!
+    return folder.copy()
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let small = dir.copy()
+    let out = join(dir.copy(), "out.json")
+
+    println(acceptance(small, ["A", "D"]))
+    // out: 2 passed, 1 to read (3 requirements, plain)
+    // out: exit 0
+    println(acceptance(small, ["B"]))
+    // out: failed B-BAD: examples/replay/packet.calx: exit status 1
+    // out: failed B-RUN: check tests/basics/shebang_errors.calx: exited with status 1: 1 error
+    // out: 0 passed, 2 failed (2 requirements, plain)
+    // out: exit 1
+    println(acceptance(small, ["C"]))
+    // out: blocked C-LATER: there's no such machine
+    // out: no check C-NONE: Nothing was written for it
+    // out: 0 passed, 1 blocked, 1 no check (2 requirements, plain)
+    // out: exit 3
+    println(acceptance(small, ["A-GOOD", "E", "F"]))
+    // out: incomplete E-CARD: needs nvidia
+    // out: incomplete F-LONG: needs heavy
+    // out: 1 passed, 2 incomplete (3 requirements, plain)
+    // out: exit 3
+    println(acceptance(small, ["E", "F", "--heavy", "--hardware", "nvidia"]))
+    // out: 2 passed (2 requirements, plain)
+    // out: exit 0
+    println(acceptance(small, ["A-GOOD", "E", "--full"]))
+    // out: incomplete E-CARD: needs nvidia
+    // out: 1 passed, 1 incomplete (2 requirements, full)
+    // out: exit 3
+    println(acceptance(small, ["F", "--full", "--json", out.copy()]))
+    // out: 1 passed (1 requirements, full)
+    // out: exit 0
+    let report = parse(read_text(out)! ?? String())!
+    println("{report.pointer("/schema")} {report.pointer("/mode")} {report.pointer("/counts/passed")} {report.pointer("/requirements/0/id")}")
+    // out: some(1) some("full") some(1) some("F-LONG")
+
+    // Without names, what takes hardware or long is left out, and said to be, and so is what takes
+    // another system.
+    let other = if os() == "windows" { "linux" } else { "windows" }
+    let plain = lists(
+        join(dir.copy(), "plain"), "A | any | x\nB | nvidia | y\nC | {other} | z\nD | {os()} | w\n",
+        "A | run | --version\nB | run | --version\nC | run | --version\nD | run | --version\n"
+    )
+    println(acceptance(plain.copy(), []).replace(other, "another system"))
+    // out: left out B: needs nvidia
+    // out: left out C: needs another system
+    // out: 2 passed, 2 left out (4 requirements, plain)
+    // out: exit 0
+    println(acceptance(plain, ["C"]).replace(other, "another system"))
+    // out: incomplete C: needs another system
+    // out: 0 passed, 1 incomplete (1 requirements, plain)
+    // out: exit 3
+
+    // A test that was skipped wasn't shown, nor was anything by a run that stopped before its end: a
+    // folder with the name of a program stops the runner.
+    let at = dir.replace("\\", "/")
+    make_dir_all("{at}/stops/folder.calx")!
+    for (name, text) in [("skipped", SKIPPED), ("release", RELEASE_FAILS), ("device", DEVICE), ("command", COMMAND)] {
+        write_text("{at}/{name}.calx", "{text.replace("@@", "//")}\n")!
+    }
+    let parts = lists(
+        "{at}/parts", "GOOD | any | u\nSKIPPED | any | v\nNAMED | any | n\nSTOPS | any | w\nRELEASE | any | x\nDEVICE | any | y\nCOMMAND | any | z\nREAD | any | r\nBOTH | any | b\n",
+        #"
+GOOD | test | tests/integers/bits.calx
+SKIPPED | test | FOLDER/skipped.calx
+NAMED | test | FOLDER/./skipped.calx
+STOPS | test | FOLDER/stops
+RELEASE | test | FOLDER/release.calx
+DEVICE | test | FOLDER/device.calx
+COMMAND | run | run FOLDER/command.calx
+READ | read | README.md
+BOTH | run | --version
+BOTH | read | README.md
+"#.replace("FOLDER", at)
+    )
+    println(shown(parts, at, ["GOOD", "SKIPPED"]))
+    // out: incomplete SKIPPED: skipped.calx: it runs `calx-no-such-program`, which isn't installed
+    // out: 1 passed, 1 incomplete (2 requirements, plain)
+    // out: exit 3
+    // The runner says a name in its shortest form, which isn't the check's here.
+    println(shown(parts, at, ["NAMED"]).lines()[0])
+    // out: incomplete NAMED: ./skipped.calx: skipped.calx didn't pass, and no check has that name
+    // What the runner says as it stops is its own.
+    for line in shown(parts, at, ["GOOD", "STOPS"]).lines() {
+        println(line.split(" to their end: ")[0])
+    }
+    // out: incomplete GOOD: tests/integers/bits.calx: the tests didn't get
+    // out: incomplete STOPS: stops: the tests didn't get
+    // out: 0 passed, 2 incomplete (2 requirements, plain)
+    // out: exit 3
+
+    // A full run is in release too, and is asked for what a person has to read, also beside a test.
+    println(shown(parts, at, ["GOOD", "RELEASE"]))
+    // out: 2 passed (2 requirements, plain)
+    // out: exit 0
+    println(shown(parts, at, ["GOOD", "RELEASE", "--full"]))
+    // out: failed RELEASE: release.calx: output differs:
+    // out: 1 passed, 1 failed (2 requirements, full)
+    // out: exit 1
+    println(shown(parts, at, ["GOOD", "READ", "BOTH"]))
+    // out: 1 passed, 2 to read (3 requirements, plain)
+    // out: exit 0
+    println(shown(parts, at, ["GOOD", "READ", "BOTH", "--full"]))
+    // out: 1 passed, 2 to read (3 requirements, full)
+    // out: exit 3
+
+    // Tests and commands are told of the hardware that was named, and of no other.
+    println(shown(parts, at, ["DEVICE"]))
+    // out: incomplete DEVICE: device.calx: it uses `nvidia` hardware, which CALX_HARDWARE doesn't name
+    // out: 0 passed, 1 incomplete (1 requirements, plain)
+    // out: exit 3
+    println(shown(parts, at, ["DEVICE", "--hardware", "nvidia"]))
+    // out: 1 passed (1 requirements, plain)
+    // out: exit 0
+    println(shown(parts, at, ["COMMAND"]).lines()[0])
+    // out: failed COMMAND: run command.calx: exited with status 1: hardware: []
+    println(shown(parts, at, ["COMMAND", "--hardware", "wgc,nvidia"]).lines()[0])
+    // out: failed COMMAND: run command.calx: exited with status 1: hardware: [wgc,nvidia]
+
+    // The report has what each requirement takes, what there is, what was asked for, and why not.
+    println(shown(parts, at, ["SKIPPED", "READ", "--hardware", "wgc", "--json", out.copy()]).lines()[2])    // out: exit 3
+    let parted = parse(read_text(out)! ?? String())!
+    for path in ["asked", "available", "requirements/0/id", "requirements/0/status", "requirements/0/why", "requirements/0/checks/0", "requirements/1/status", "requirements/1/why"] {
+        println("{path}: {"{parted.pointer("/{path}") ?? Json.Null}".replace("{at}/", "")}")
+    }
+    // out: asked: ["wgc"]
+    // out: available: ["any","wgc"]
+    // out: requirements/0/id: "SKIPPED"
+    // out: requirements/0/status: "incomplete"
+    // out: requirements/0/why: "skipped.calx: it runs `calx-no-such-program`, which isn't installed"
+    // out: requirements/0/checks/0: "test skipped.calx"
+    // out: requirements/1/status: "to read"
+    // out: requirements/1/why: "README.md"
+    println(acceptance(small, ["A-GOOD", "E", "--json", out.copy()]).lines()[2])    // out: exit 3
+    let cards = parse(read_text(out)! ?? String())!
+    println("{cards.pointer("/system") == some(Json.Str(os()))}")    // out: true
+    for path in ["asked", "available", "requirements/1/needs", "requirements/1/why"] {
+        println("{path}: {cards.pointer("/{path}") ?? Json.Null}")
+    }
+    // out: asked: []
+    // out: available: ["any"]
+    // out: requirements/1/needs: ["nvidia"]
+    // out: requirements/1/why: "needs nvidia"
+
+    // Arguments and lists that are wrong.
+    println(acceptance(small, ["Z"]))
+    // out: acceptance: no requirement starts with `Z`
+    // out: exit 2
+    println(acceptance(small, ["--hardware", "laser"]))
+    // out: acceptance: there's no hardware called `laser`
+    // out: exit 2
+    println(acceptance(join(dir.copy(), "nowhere"), []))
+    // out: acceptance: can't read requirements.txt: not found
+    // out: exit 2
+    let twice = lists(join(dir.copy(), "twice"), "A | any | x\nA | any | y\n", "")
+    println(acceptance(twice, []))
+    // out: acceptance: requirements.txt:2: A is there twice
+    // out: exit 2
+    let need = lists(join(dir.copy(), "need"), "A | moon | x\n", "")
+    println(acceptance(need, []))
+    // out: acceptance: requirements.txt:1: there's no need called `moon`
+    // out: exit 2
+    let unknown = lists(join(dir.copy(), "unknown"), "A | any | x\n", "B | run | --version\n")
+    println(acceptance(unknown, []))
+    // out: acceptance: checks.txt:1: there's no requirement B
+    // out: exit 2
+    let gone = lists(join(dir.copy(), "gone"), "A | any | x\n", "A | test | tests/none.calx\n")
+    println(acceptance(gone, []))
+    // out: acceptance: checks.txt:1: there's no tests/none.calx
+    // out: exit 2
+    // A name that gives the tests nothing to run isn't shown by running nothing: a page without an
+    // example, one with examples that the tests don't take, a file that's no program, and an empty folder.
+    make_dir_all("{at}/empty")!
+    for what in [String("docs/README.md"), "docs/CALX_SPEC.md", "LICENSE", "{at}/empty"] {
+        let nothing = lists(join(dir.copy(), "nothing"), "A | any | x\n", "A | test | {what}\n")
+        println(acceptance(nothing, []).lines()[0].replace("{at}/", ""))
+    }
+    // out: acceptance: checks.txt:1: docs/README.md has no test in it
+    // out: acceptance: checks.txt:1: docs/CALX_SPEC.md has no test in it
+    // out: acceptance: checks.txt:1: LICENSE has no test in it
+    // out: acceptance: checks.txt:1: empty has no test in it
+    let kind = lists(join(dir, "kind"), "A | any | x\n", "A | hope | it works\n")
+    println(acceptance(kind, []))
+    // out: acceptance: checks.txt:1: `hope` isn't a kind of check
+    // out: exit 2
+}
+// file: requirements.txt
+# A list for this test.
+A-GOOD | any | Holds
+A-BOTH | any | Two checks have to pass
+B-BAD | any | Its test fails
+B-RUN | any | Its command fails
+C-LATER | any | Nothing can show it yet
+C-NONE | any | Nothing was written for it
+D-READ | any | A person reads it
+E-CARD | nvidia | Takes hardware
+F-LONG | heavy | Takes long
+// file: checks.txt
+A-GOOD | test | tests/integers/bits.calx
+A-BOTH | test | tests/integers/bits.calx
+A-BOTH | run | --version
+B-BAD | test | examples/replay/packet.calx
+B-RUN | run | check tests/basics/shebang_errors.calx
+C-LATER | blocked | there's no such machine
+D-READ | read | README.md
+E-CARD | run | --version
+F-LONG | run | --version

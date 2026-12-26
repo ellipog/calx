@@ -1,0 +1,92 @@
+// What a run of a program says it did, and whether the runs of a comparison did the same work. The
+// tests at the end give it runs that didn't:
+//
+//     calx test bench/ab/outcome.calx
+import measure.{Better, Side}
+
+/// One number of a run.
+pub struct Metric {
+    pub name: String
+    pub value: f64
+    pub unit: String
+    pub better: Better
+}
+
+/// What one run did.
+pub struct Ran {
+    pub check: String
+    pub metrics: List<Metric>
+}
+
+/// Reads what a program of this folder says of itself: that it's the one that was meant, its hash,
+/// and its own numbers, which are added to `metrics`.
+pub fn read(text: String, expected: String, metrics: own List<Metric>) -> Ran ! String {
+    var all = metrics
+    var check = String()
+    var named = false
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words[0] == "ran" {
+            if line != expected {
+                fail "it says `{line}`, not `{expected}`"
+            }
+            named = true
+        } else if words[0] == "check" and words.len() == 2 {
+            check = words[1].copy()
+        } else if words[0] == "metric" and words.len() == 5 {
+            let value = f64.parse(words[2]) else fail "it gave `{line}`"
+            all.push(Metric { name: words[1].copy(), value: value, unit: words[3].copy(), better: if words[4] == "higher" { Better.Higher } else { Better.Lower } })
+        }
+    }
+    if not named or check == "" {
+        fail "it didn't say what it ran, or gave no hash"
+    }
+    return Ran { check: check, metrics: all }
+}
+
+/// The first run whose hash isn't the first one's, if there is one. Each run is its side, its round
+/// and its hash.
+pub fn disagreement(runs: List<(Side, usize, String)>) -> String? {
+    for (side, round, hash) in runs {
+        if hash != runs[0].2 {
+            return some("the runs don't agree: {runs[0].0} got {runs[0].2}, and {side} in round {round} got {hash}")
+        }
+    }
+    return none
+}
+
+fn why(text: String) -> String {
+    return match read(text, "ran mix loop 100", List<Metric>()) {
+        ok(r) => "{r.check} {r.metrics.len()}",
+        err(e) => e,
+    }
+}
+
+@test
+fn reads_what_ran() {
+    assert(why("ran mix loop 100\nmetric rate 5 per_second higher\nother words\ncheck ab12\n") == "ab12 1")
+    // Another program, or another size of it, isn't the one that was meant.
+    assert(why("ran mix kernel 100\ncheck ab12\n") == "it says `ran mix kernel 100`, not `ran mix loop 100`")
+    assert(why("ran mix loop 10\ncheck ab12\n") == "it says `ran mix loop 10`, not `ran mix loop 100`")
+    // One that stopped before its end, or that says nothing.
+    assert(why("ran mix loop 100\nmetric rate 5 per_second higher\n") == "it didn't say what it ran, or gave no hash")
+    assert(why("check ab12\n") == "it didn't say what it ran, or gave no hash")
+    assert(why("") == "it didn't say what it ran, or gave no hash")
+    assert(why("ran mix loop 100\nmetric rate fast per_second higher\ncheck 1\n") == "it gave `metric rate fast per_second higher`")
+}
+
+@test
+fn which_way_a_number_is_better() {
+    let r = read("ran mix\ncheck 1f\nmetric rate 5 per_s higher\nmetric wait 7 us lower", "ran mix", List<Metric>())!
+    assert(r.metrics[0].name == "rate" and r.metrics[0].value == 5.0 and r.metrics[0].better == Better.Higher)
+    assert(r.metrics[1].name == "wait" and r.metrics[1].unit == "us" and r.metrics[1].better == Better.Lower)
+}
+
+@test
+fn runs_that_differ() {
+    let same: List<(Side, usize, String)> = [(Side.Baseline, 0usize, String("a")), (Side.Candidate, 0, String("a")), (Side.Control, 0, String("a"))]
+    assert(disagreement(same) == none)
+    let other: List<(Side, usize, String)> = [(Side.Baseline, 0usize, String("a")), (Side.Candidate, 0, String("a")), (Side.Candidate, 1, String("b"))]
+    assert(disagreement(other) == some("the runs don't agree: Baseline got a, and Candidate in round 1 got b"))
+    assert(disagreement([]) == none)
+}

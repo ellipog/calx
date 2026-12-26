@@ -1,0 +1,226 @@
+// Everyday work of the runtime: lists, maps, text, JSON, a queue between threads, messages between
+// actors at a barrier, and a parallel loop. `one` is one worker and `all` is the default number, so
+// the two show how it scales; the same way with two compilers shows what a change to Calx did.
+import report
+import report.{check, job, metric, mix, now, unknown}
+import std.blocks
+import std.json
+import std.mail.{Inbox, Mail, Outbox}
+import std.observe
+import std.observe.{Latency, Workers}
+import std.pool.{set_workers}
+import std.random.{Random}
+import std.thread.{Task}
+
+fn lists(n: usize) -> u64 {
+    var h: u64 = 1
+    for round in 0u64..8 {
+        var xs = List<u64>()
+        for i in 0u64..u64(n) {
+            xs.push(i * 7919 ^ round)
+        }
+        xs.sort()
+        while let x = xs.pop() {
+            h = mix(h, x)
+        }
+    }
+    return h
+}
+
+fn maps(n: usize) -> u64 {
+    var r = Random.new(1)
+    var m = Map<u64, u64>()
+    var h: u64 = 1
+    for _ in 0usize..n {
+        let k = r.below(u64(n))
+        m.insert(k, (m.get(k) ?? 0) + 1)
+        if r.below(4) == 0 {
+            _ = m.remove(r.below(u64(n)))
+        }
+    }
+    // Added, since a map's order is its own.
+    for (k, v) in m {
+        h += mix(k, v)
+    }
+    return h
+}
+
+fn texts(n: usize) -> u64 {
+    var h: u64 = 1
+    for i in 0usize..n {
+        let s = "number {i}: {f64.nearest(i) * 0.25}"
+        for part in s.split(" ") {
+            h = mix(h, u64(part.len()))
+        }
+    }
+    return h
+}
+
+fn jsons(n: usize) -> u64 {
+    var text = String("[")
+    for i in 0usize..n {
+        if i > 0 {
+            text.push(',')
+        }
+        text.push_str(#"{"id":#{i},"name":"thing #{i}","at":[#{i % 7},0.5,true]}"#)
+    }
+    text.push(']')
+    let back = "{json.parse(text)!}"
+    var h = mix(1, u64(back.len()))
+    for b in back.to_bytes() {
+        h = mix(h, u64(b))
+    }
+    return h
+}
+
+struct Doubler {
+    jobs: Receiver<u64>
+    out: Sender<u64>
+}
+
+impl Task for Doubler {
+    fn run(own self) {
+        while let n = self.jobs.wait() {
+            self.out.send(n * 2)
+        }
+    }
+}
+
+// Numbers to another thread and back, one at a time, each timed.
+fn queue(n: usize, times: mut Latency) -> u64 {
+    let jobs = Receiver<u64>()
+    var results = Receiver<u64>()
+    var to_worker = jobs.sender()
+    let t = unsafe { Thread.spawn(Doubler { jobs: jobs, out: results.sender() }) }
+    var h: u64 = 1
+    for i in 0u64..u64(n) {
+        let start = now()
+        to_worker.send(i)
+        h = mix(h, results.wait() ?? 0)
+        times.add(i, now().nanos_since(start))
+    }
+    to_worker.close()
+    t.join()
+    return h
+}
+
+struct Actor {
+    id: u32
+    total: u64
+    inbox: Inbox<u64>
+    outbox: Outbox<u32, u64>
+}
+
+fn actors(n: usize) -> u64 {
+    var all: List<Actor> = []
+    for id in 0u32..64 {
+        all.push(Actor { id: id, total: u64(id), inbox: Inbox.new(), outbox: Outbox.new() })
+    }
+    var mail: Mail<u32, u64> = Mail.new()
+    for _ in 0usize..n {
+        parallel for k in 0usize..all.len() {
+            while let (from, x) = all[k].inbox.next() {
+                all[k].total = mix(all[k].total, x + u64(from))
+            }
+            all[k].outbox.send((all[k].id * 5 + 1) % 64, all[k].total)
+            all[k].outbox.send((all[k].id + 1) % 64, 1)
+        }
+        for k in 0usize..all.len() {
+            mail.collect(all[k].id, mut all[k].outbox)
+        }
+        while let l = mail.next() {
+            all[usize(l.to)].inbox.deliver(l.from, l.message)
+        }
+    }
+    var h: u64 = 1
+    for a in all {
+        h = mix(h, a.total)
+    }
+    return h
+}
+
+// Blocks of uneven work, joined in order, and who did them.
+fn uneven(n: usize) -> u64 {
+    let grain = blocks.grain_for(n, 64)
+    let count = blocks.block_count(n, grain)
+    var cells = observe.turns(count)
+    var parts: List<u64> = [0; count]
+    parallel for b in 0usize..count {
+        let start = now()
+        var h: u64 = 1
+        let to = ((b + 1) * grain).min(n)
+        for i in b * grain..to {
+            for k in 0u64..(u64(i) * 31 % 97) {
+                h = mix(h, k + u64(i))
+            }
+        }
+        parts[b] = h
+        cells[b].value = observe.turn(now().nanos_since(start), u64(to - b * grain))
+    }
+    let w = Workers.of(cells)
+    metric("imbalance", w.imbalance() ?? 1.0, "times")
+    var h: u64 = 1
+    for p in parts {
+        h = mix(h, p)
+    }
+    return h
+}
+
+// Loops of three sizes, each run `n` times as a plain `for` or a `parallel for`: what it costs to
+// share out work there may be too little of. Each has a number of its own.
+fn overhead(n: usize, plain: bool) -> u64 {
+    var h: u64 = 1
+    for (size, name) in [(64usize, "loop_of_64"), (1024, "loop_of_1024"), (16384, "loop_of_16384")] {
+        var xs: List<u64> = [1; size]
+        let start = now()
+        for round in 0u64..u64(n) {
+            if plain {
+                for i in 0usize..size {
+                    xs[i] = mix(xs[i], round + u64(i))
+                }
+            } else {
+                parallel for i in 0usize..size {
+                    xs[i] = mix(xs[i], round + u64(i))
+                }
+            }
+        }
+        metric(name, f64.nearest(now().nanos_since(start)) / f64.nearest(n), "ns")
+        for x in xs {
+            h = mix(h, x)
+        }
+    }
+    return h
+}
+
+fn main() {
+    let j = job()
+    if j.what == "overhead" and (j.how == "plain" or j.how == "parallel") {
+        check(overhead(j.size, j.how == "plain"))
+        return
+    }
+    if j.how == "one" {
+        set_workers(1)
+    } else if j.how != "all" {
+        unknown(j)
+    }
+    var times = Latency.new(100000)
+    let start = now()
+    let h = match j.what {
+        "lists" => lists(j.size),
+        "maps" => maps(j.size),
+        "texts" => texts(j.size),
+        "json" => jsons(j.size),
+        "queue" => queue(j.size, mut times),
+        "actors" => actors(j.size),
+        "uneven" => uneven(j.size),
+        _ => 0,
+    }
+    if h == 0 {
+        unknown(j)
+    }
+    metric("rate", f64.nearest(j.size) / now().secs_since(start).max(1e-9), "per_second", higher: true)
+    if times.len() > 0 {
+        report.turns(times)
+    }
+    check(h)
+}

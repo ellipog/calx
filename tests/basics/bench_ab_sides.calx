@@ -1,0 +1,131 @@
+// What bench/ab gives the two sides of a comparison: the same sources, options and variables but for what's
+// compared, and a cache that's as cold or as warm. Its compilers here are stand-ins that write down what
+// they were asked, with a hash of the program's files as they were just then, and leave the work to the real
+// one. Copies of bench/ab that favour a side show that this would be seen. No time is looked at.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{absolute, copy, list, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.process.{Command, Output}
+
+const WRITER: str = #"
+import std.bytes.{hex}
+import std.env.{args, variable}
+import std.fs.{append_text, is_dir, list, read, walk}
+import std.hash.{sha256}
+import std.path.{file_name, parent_dir}
+import std.process.{Command, current_exe, exit}
+
+fn main() {
+    var line = args().join(" ")
+    for name in ["CALX_HOME", "CALX_CPU", "CALX_LTO", "CALX_JOBS", "CALX_STRIDED", "CALX_PROFILE"] {
+        line.push_str(" {name}={variable(String(name)) ?? "-"}")
+    }
+    for a in args() {
+        if a.ends_with(".calx") {
+            var all = List<u8>()
+            for e in walk(parent_dir(a)!)! {
+                if e.path.ends_with(".calx") {
+                    all.extend(file_name(e.path)!.to_bytes())
+                    all.extend(read(e.path)!)
+                }
+            }
+            line.push_str(" {hex(sha256(all))}")
+        }
+    }
+    // What's timed says so, and has a cache of its own.
+    if args().contains("--timings") {
+        let cache = variable("CALX_CACHE")!
+        line.push_str(if is_dir(cache) and not list(cache)!.is_empty() { " warm" } else { " cold" })
+    }
+    append_text("{current_exe()}.log", "{line}\n")!
+    let o = Command.new(variable("REAL")!).args(args()).output()!
+    print(o.text())
+    eprint(o.error_text())
+    exit(u8.wrap(o.status.code ?? 1))
+}
+"#
+
+fn calx(args: List<String>) -> Output {
+    let real = variable("CALX") ?? String("calx")
+    return Command.new(real.copy()).args(args).env("REAL", real).output()!
+}
+
+// Each thing a stand-in was asked, once, without the number that its side's programs have in their name.
+fn asked(name: String) -> List<String> {
+    var out = List<String>()
+    for line in (read_text("{name}.log")!!).lines() {
+        let plain = line.replace("kernels0", "kernels").replace("kernels1", "kernels").replace("dense0", "dense").replace("dense1", "dense")
+        if not out.contains(plain) {
+            out.push(plain)
+        }
+    }
+    remove_file("{name}.log")!
+    return out
+}
+
+// The words of a request that another doesn't have.
+fn others(a: String, b: String) -> List<String> {
+    let there = b.split(" ")
+    return a.split(" ").filter(|w| not there.contains(w))
+}
+
+// How many different things each side was asked, and those the other wasn't.
+fn compare(what: str, scenarios: List<String>, ab: String, dir: String, exe: str) {
+    let sides: [String; 2] = ["{dir}/first{exe}", "{dir}/second{exe}"]
+    var words: List<String> = ["run", "{ab}/run.calx", "--", "smoke", "--baseline", sides[0].copy(), "--candidate", sides[1].copy()]
+    words.extend(scenarios)
+    let o = calx(words)
+    print(o.error_text())
+    let lines = o.text().lines()
+    println("{what}: {lines[lines.len() - 1]}")
+    let first = asked(sides[0].copy())
+    let second = asked(sides[1].copy())
+    for (side, mine, its) in [("first", first.copy(), second.copy()), ("second", second, first)] {
+        println("  the {side}: {mine.len()} requests, {mine.filter(|x| not its.contains(x)).len()} that the other hasn't")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!.replace("\\", "/")
+    let exe = if os() == "windows" { ".exe" } else { "" }
+    write_text("{dir}/writer.calx", String(WRITER))!
+    print(calx(["build", "{dir}/writer.calx", "-o", "{dir}/first{exe}"]).error_text())
+    copy("{dir}/first{exe}", "{dir}/second{exe}")!
+
+    // A made-up program built cold and then again after an edit, and a program of the repository.
+    let ab = absolute("bench/ab")!
+    compare("two compilers", ["compiler/leaf-debug", "kernels/mix"], ab.copy(), dir.copy(), exe)
+    // out: two compilers: 2 scenarios, 0 wrong, 0 skipped
+    // out:   the first: 3 requests, 0 that the other hasn't
+    // out:   the second: 3 requests, 0 that the other hasn't
+
+    // With one compiler, only what's compared differs.
+    let o = calx(["run", "{ab}/run.calx", "--", "smoke", "lto/dense", "--baseline", "{dir}/first{exe}"])
+    print(o.error_text())
+    let both = (read_text("{dir}/first{exe}.log")!!).replace("simulation1", "simulation0").lines()
+    remove_file("{dir}/first{exe}.log")!
+    println("{both.len()}: {others(both[0], both[1])}, {others(both[1], both[0])}")
+    // out: 2: [CALX_LTO=0], [CALX_LTO=1]
+
+    let other = "{dir}/bench/ab"
+    make_dir_all(other.copy())!
+    for file in list(ab.copy())!.filter(|f| f.ends_with(".calx")) {
+        write_text("{other}/{file}", read_text("{ab}/{file}")!!)!
+    }
+    let run = read_text("{ab}/run.calx")!!
+    for (what, scenario, from, to) in [
+        ("another option", "kernels/mix", ".env(\"CALX_NO_UPDATE_CHECK\", \"1\")\n                if", ".env(\"CALX_LTO\", if k == 0 \{ \"0\" \} else \{ \"1\" \})\n                if"),
+        ("a cache that's kept", "compiler/leaf-debug", "if fs.is_dir(d) \{", "if fs.is_dir(d) and d != cache \{"),
+    ] {
+        assert(run.contains(from), from)
+        write_text("{other}/run.calx", run.replace(from, to))!
+        compare(what, [String(scenario)], other.copy(), dir.copy(), exe)
+    }
+    // out: another option: 1 scenarios, 0 wrong, 0 skipped
+    // out:   the first: 1 requests, 1 that the other hasn't
+    // out:   the second: 1 requests, 1 that the other hasn't
+    // out: a cache that's kept: 1 scenarios, 0 wrong, 0 skipped
+    // out:   the first: 2 requests, 0 that the other hasn't
+    // out:   the second: 3 requests, 1 that the other hasn't
+    remove_dir_all(dir)!
+}

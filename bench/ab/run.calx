@@ -1,0 +1,573 @@
+// Compares two versions of something: two compilers, or two ways to do the same work.
+//
+//     calx run --release bench/ab/run.calx -- list
+//     calx run --release bench/ab/run.calx -- smoke [NAME...]
+//     calx run --release bench/ab/run.calx -- measure --out FILE [NAME...] [--rounds 12]
+//         [--baseline CALX] [--candidate CALX]
+//
+// `smoke` runs everything twice at its smallest, in a minute or two, to show that it works. Its
+// times mean nothing, and it says so. `measure` loads the machine for minutes at a time, so it's
+// only ever run by asking for it, on a machine that's free.
+//
+// Each round runs the baseline, the candidate, and the baseline once more as a control, each in a
+// process of its own, in an order that puts each side in every place equally often. Every run says
+// what it did and gives a hash of what it worked out, and one that did something else, or got
+// something else, ends the comparison with no numbers. What the control differs by is the noise,
+// and a gain that isn't more than that is called inconclusive (bench/ab/measure.calx). Every sample
+// is kept in the file, with the order they were run in.
+//
+// Both sides run on the same machine as it is: how busy it is with other things is looked at before every
+// run, and a time is inconclusive when that differs between the sides. A power policy that changes on the
+// way ends the comparison too.
+//
+// With one compiler, a scenario compares its two ways, and a build its warm build with a cold one.
+// With two, both sides do the same with their own compiler.
+import fixtures.{Edit, LARGE, MEDIUM, Program, TINY}
+import measure
+import measure.{Better, Comparison, Side}
+import outcome.{Metric, Ran, disagreement, read}
+import scenarios
+import scenarios.{Scenario}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.env
+import std.fs
+import std.fs.{FsError}
+import std.hash.{sha256}
+import std.json.{Json, pretty}
+import std.path
+import std.process
+import std.process.{Command, machine_cpu}
+import std.thread.{sleep}
+
+/// Shows that scenarios run, twice each at their smallest. The times mean nothing.
+@cli
+struct SmokeArgs {
+    /// Which ones: a name or the start of one, or all when none is given.
+    @positional
+    names: List<String>
+    /// The compiler to use, or the one that runs this.
+    baseline: String?
+    /// A second compiler, to compare with the first.
+    candidate: String?
+    /// Where to keep the samples, as JSON.
+    out: String?
+}
+
+/// Measures scenarios. It loads the machine for minutes.
+@cli
+struct MeasureArgs {
+    /// Which ones: a name or the start of one, or all when none is given.
+    @positional
+    names: List<String>
+    /// Where to keep every sample, as JSON.
+    out: String
+    /// How many times each side runs. A multiple of 6 puts each in every place equally often.
+    rounds: usize = 12
+    /// What the order is drawn from.
+    seed: u64 = 1
+    /// The compiler to use, or the one that runs this.
+    baseline: String?
+    /// A second compiler, to compare with the first.
+    candidate: String?
+}
+
+@cli
+enum What {
+    /// Lists the scenarios.
+    List
+    Smoke(SmokeArgs)
+    Measure(MeasureArgs)
+}
+
+/// Compares two versions of something, with a control.
+@cli(name: "bench/ab/run.calx")
+struct Args {
+    @command
+    what: What
+}
+
+struct Sample {
+    round: usize
+    place: usize
+    side: Side
+    // How busy the machine's processors were in the tenth of a second before it, from 0 to 1.
+    busy: f64
+    ran: Ran
+}
+
+// The two sides, and where they work.
+struct Setup {
+    root: String
+    dir: String
+    baseline: String
+    candidate: String
+    two: bool
+    smoke: bool
+    rounds: usize
+    seed: u64
+}
+
+fn stop(why: String) -> never {
+    eprintln("bench/ab: {why}")
+    process.exit(1)
+}
+
+fn exe() -> String {
+    return if env.os() == "windows" { ".exe" } else { "" }
+}
+
+// How busy the machine is now, with nothing of this running.
+fn load() -> f64 {
+    unsafe {
+        let before = machine_cpu()
+        sleep(100000000)
+        return machine_cpu().busy_since(before)
+    }
+}
+
+// What the machine is set to save power by, or `none` where this can't tell: Windows' power scheme, and on
+// Linux how its processors choose their speed.
+fn power() -> String? {
+    if env.os() == "windows" {
+        return match Command.new("powercfg").arg("/getactivescheme").output() {
+            ok(o) => o.text().split_once(": ").map(|x| x.1.trim()),
+            err(_) => none,
+        }
+    }
+    return match fs.read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") {
+        ok(kept) => kept.map(|x| x.trim()),
+        err(_) => none,
+    }
+}
+
+fn metric(name: str, value: u64, unit: str) -> Metric {
+    return Metric { name: String(name), value: f64.nearest(value), unit: String(unit), better: Better.Lower }
+}
+
+// Runs a program, and gives what it used and printed, or why it can't be counted.
+fn run(command: Command) -> (String, List<Metric>) ! String {
+    let out = match command.output() {
+        ok(o) => o,
+        err(e) => fail "{e}",
+    }
+    if not out.status.success() {
+        fail "it {out.status}: {out.error_text().trim()}"
+    }
+    let used = unsafe { out.status.usage() }
+    var m = List<Metric>()
+    m.push(metric("time", used.wall_ns, "ns"))
+    m.push(metric("cpu", used.cpu_ns, "ns"))
+    m.push(metric("memory", used.peak_memory, "bytes"))
+    return (out.text(), m)
+}
+
+// The bytes of every file in a folder, and how many of them are object files.
+fn weigh(dir: String) -> (u64, u64) ! FsError {
+    var bytes: u64 = 0
+    var objects: u64 = 0
+    for e in try fs.walk(dir) {
+        if fs.is_file(e.path) {
+            bytes += (try fs.metadata(e.path)).size
+            if e.path.ends_with(".o") or e.path.ends_with(".obj") {
+                objects += 1
+            }
+        }
+    }
+    return (bytes, objects)
+}
+
+fn weighed(dir: String) -> (u64, u64) ! String {
+    match weigh(dir) {
+        ok(w) => return w,
+        err(e) => fail "{e}",
+    }
+}
+
+fn size_of(file: String) -> u64 ! String {
+    match fs.metadata(file) {
+        ok(m) => return m.size,
+        err(e) => fail "{e}",
+    }
+}
+
+// An empty folder for the program and one for the cache, and the program in it.
+fn lay_out(dir: String, cache: String, p: Program, edit: Edit) ! FsError {
+    for d in [dir.copy(), cache.copy()] {
+        if fs.is_dir(d) {
+            try fs.remove_dir_all(d)
+        }
+        try fs.make_dir_all(d)
+    }
+    try p.write(dir, edit)
+}
+
+// The milliseconds after `what` in the line `--timings` prints, in nanoseconds.
+fn timing(text: String, what: String) -> f64? {
+    let (_, after) = text.split_once(what) else return none
+    let (ms, _) = after.split_once(" ms") else return none
+    let value = f64.parse(ms) else return none
+    return some(value * 1000000.0)
+}
+
+// A build of a made-up program by one side, in a folder and with a cache of its own. What was
+// built before it isn't timed. Then the program is run, and must print what it should.
+fn build(s: Setup, compiler: String, p: Program, edit: Edit, release: bool, warm: bool) -> Ran ! String {
+    let dir = "{s.dir}/program"
+    let cache = "{s.dir}/cache"
+    if let err(e) = lay_out(dir, cache, p, if warm { Edit.None } else { edit }) {
+        fail "{e}"
+    }
+    let out = "{s.dir}/built{exe()}"
+    var args: List<String> = ["build", "--timings", "{dir}/main.calx", "-o", out.copy()]
+    if release {
+        args.insert(1, "--release")
+    }
+    let command = Command.new(compiler.copy()).args(args).env("CALX_CACHE", cache.copy()).env("CALX_NO_UPDATE_CHECK", "1")
+    if warm {
+        _ = try run(command)
+        let (name, changed) = p.edited(edit)
+        if let err(e) = fs.write_text("{dir}/{name}", changed) {
+            fail "{e}"
+        }
+    }
+    let before = try weighed(cache)
+    let output = match command.output() {
+        ok(o) => o,
+        err(e) => fail "{e}",
+    }
+    if not output.status.success() {
+        fail "the compiler {output.status}: {output.error_text().trim()}"
+    }
+    let used = unsafe { output.status.usage() }
+    var m = List<Metric>()
+    m.push(metric("time", used.wall_ns, "ns"))
+    m.push(metric("cpu", used.cpu_ns, "ns"))
+    m.push(metric("memory", used.peak_memory, "bytes"))
+    let said = "{output.text()}{output.error_text()}"
+    for (what, name) in [("clang: ", "clang"), ("link: ", "link")] {
+        if let ns = timing(said, String(what)) {
+            m.push(Metric { name: String(name), value: ns, unit: "ns", better: Better.Lower })
+        }
+    }
+    let after = try weighed(cache)
+    // How much was made again: fewer than all of them after a change is what a cache is for.
+    m.push(metric("objects", after.1 - before.1.min(after.1), "files"))
+    m.push(metric("program", try size_of(out), "bytes"))
+    m.push(metric("cache", after.0, "bytes"))
+    let (printed, _) = try run(Command.new(out.copy()))
+    if printed != p.output(edit) {
+        fail "the program printed {printed.trim()}, not {p.output(edit).trim()}"
+    }
+    return Ran { check: printed.trim(), metrics: m }
+}
+
+// What a scenario's two sides are called.
+fn sides(s: Setup, c: Scenario) -> (String, String) {
+    if s.two {
+        return ("the first compiler", "the second")
+    }
+    if c.lto {
+        return ("without ThinLTO", "with it")
+    }
+    return match c.work {
+        Program { from, to, .. } => if from == to { ("the same", "the same") } else { (from.copy(), to.copy()) },
+        Build { warm, .. } => if warm { ("cold", "warm") } else { ("cold", "cold") },
+    }
+}
+
+// Runs one scenario, and gives its samples, or why there's nothing to compare.
+fn samples(s: Setup, c: Scenario) -> List<Sample> ! String {
+    var all = List<Sample>()
+    let order = measure.schedule(s.rounds, s.seed)
+    let policy = power()
+    match c.work {
+        Program { file, what, from, to } => {
+            // The programs are built before anything is timed, and hashed, so that what ran is known.
+            var programs = List<String>()
+            var hashes = List<String>()
+            for (k, compiler) in [s.baseline.copy(), s.candidate.copy()].enumerate() {
+                if k == 1 and not s.two and not c.lto {
+                    programs.push(programs[0].copy())
+                    continue
+                }
+                let out = "{s.dir}/{file}{k}{exe()}"
+                let args: List<String> = ["build", "--release", "{s.root}/bench/ab/{file}.calx", "-o", out.copy()]
+                var command = Command.new(compiler.copy()).args(args).env("CALX_NO_UPDATE_CHECK", "1")
+                if c.lto and not s.two {
+                    command = command.env("CALX_LTO", if k == 0 { "0" } else { "1" })
+                }
+                _ = try run(command)
+                programs.push(out)
+            }
+            for f in programs {
+                hashes.push(try hash_of(f))
+            }
+            let size = if s.smoke { c.smoke } else { c.full }
+            for (round, places) in order.enumerate() {
+                for (place, side) in places.enumerate() {
+                    let second = side == Side.Candidate
+                    let how = if second or s.two { to.copy() } else { from.copy() }
+                    let command = Command.new(programs[if second { 1usize } else { 0 }].copy()).args([what.copy(), how.copy(), "{size}"])
+                    let busy = load()
+                    let (text, used) = try run(command)
+                    var metrics = used
+                    if c.lto {
+                        metrics.push(metric("program", try size_of(programs[if second { 1usize } else { 0 }].copy()), "bytes"))
+                    }
+                    all.push(Sample { round: round, place: place, side: side, busy: busy, ran: try read(text, "ran {what} {how} {size}", metrics) })
+                }
+            }
+            for (k, f) in programs.enumerate() {
+                if (try hash_of(f)) != hashes[k] {
+                    fail "{f} was changed while it was measured"
+                }
+            }
+        },
+        Build { edit, release, warm } => {
+            let p = Program.new(if s.smoke { TINY } else if release { MEDIUM } else { LARGE }, s.seed)
+            for (round, places) in order.enumerate() {
+                for (place, side) in places.enumerate() {
+                    let second = side == Side.Candidate
+                    let busy = load()
+                    let ran = try build(s, if second { s.candidate.copy() } else { s.baseline.copy() }, p, edit, release, warm and (second or s.two))
+                    all.push(Sample { round: round, place: place, side: side, busy: busy, ran: ran })
+                }
+            }
+        },
+    }
+    var said = List<(Side, usize, String)>()
+    for x in all {
+        said.push((x.side, x.round, x.ran.check.copy()))
+    }
+    if let why = disagreement(said) {
+        fail why
+    }
+    let after = power()
+    if after != policy {
+        fail "the power policy went from {policy ?? "none"} to {after ?? "none"} as it was measured"
+    }
+    return all
+}
+
+fn hash_of(file: String) -> String ! String {
+    match fs.read(file) {
+        ok(b) => return hex(sha256(b)),
+        err(e) => fail "{e}",
+    }
+}
+
+// The samples of one number on one side, in the order of the rounds.
+fn values(all: List<Sample>, side: Side, k: usize) -> List<f64> {
+    var by_round = List<(usize, f64)>()
+    for s in all {
+        if s.side == side {
+            by_round.push((s.round, s.ran.metrics[k].value))
+        }
+    }
+    by_round.sort_by_key(|x| x.0)
+    return by_round.map(|x| x.1)
+}
+
+// How busy the machine was before each run of one side.
+fn loads(all: List<Sample>, side: Side) -> List<f64> {
+    return all.filter(|s| s.side == side).map(|s| s.busy)
+}
+
+fn shown(x: f64, unit: String) -> String {
+    if unit == "ns" {
+        return if x.abs() >= 1e9 { "{x / 1e9:.3} s" } else if x.abs() >= 1e6 { "{x / 1e6:.3} ms" } else { "{x / 1e3:.2} us" }
+    }
+    if unit == "bytes" {
+        return if x.abs() >= 1e6 { "{x / 1e6:.2} MB" } else { "{x / 1e3:.2} kB" }
+    }
+    if unit == "per_second" {
+        return if x.abs() >= 1e6 { "{x / 1e6:.2} M/s" } else { "{x:.1}/s" }
+    }
+    return "{x:.2} {unit}"
+}
+
+fn sentence(name: String, c: Comparison, unit: String, higher: bool) -> String {
+    let percent = if let p = c.percent { "{p:.1}%" } else { "no percentage, as the baseline is 0" }
+    let fast = if let x = c.speedup { if unit == "ns" { ", {x:.2} times as fast" } else { "" } } else { "" }
+    let verdict = match c.verdict {
+        Gain => String("better"),
+        Loss => "worse",
+        Same => "the same in every run",
+        Inconclusive(why) => "inconclusive: {why}",
+    }
+    let what = if higher { "adds" } else { "saves" }
+    return "  {name}: {shown(c.baseline, unit)} to {shown(c.candidate, unit)}, {what} {shown(c.gain, unit)} ({percent}){fast}; 95% from {shown(c.low, unit)} to {shown(c.high, unit)}, noise {shown(c.noise, unit)}: {verdict}"
+}
+
+fn number(x: f64?) -> Json {
+    return if let v = x { Json.Float(v) } else { Json.Null }
+}
+
+fn object(fields: own List<(String, Json)>) -> Json {
+    var o = LinkedMap<String, Json>()
+    for (k, v) in fields {
+        o.insert(k.copy(), v.copy())
+    }
+    return Json.Object(o)
+}
+
+fn count(n: usize) -> Json {
+    return Json.Int(i64.wrap(n))
+}
+
+fn quoted(s: String) -> Json {
+    return Json.Str(s.copy())
+}
+
+// Compares every number of the samples, prints what was found unless it's a smoke run, whose
+// times say nothing, and gives it all as JSON.
+fn judge(s: Setup, c: Scenario, all: List<Sample>) -> Json {
+    var found = List<Json>()
+    let uneven = measure.uneven(loads(all, Side.Baseline), loads(all, Side.Candidate), loads(all, Side.Control))
+    for (k, m) in all[0].ran.metrics.enumerate() {
+        var r = measure.compare(values(all, Side.Baseline, k), values(all, Side.Candidate, k), values(all, Side.Control, k), m.better)
+        // What it weighs is the same however busy the machine is. Times aren't, nor turns that took too long
+        // and how much more one worker did than another.
+        if let why = uneven {
+            if ["ns", "per_second", "turns", "times"].any(|u| m.unit == u) {
+                r.verdict = measure.Verdict.Inconclusive(why.copy())
+            }
+        }
+        if not s.smoke {
+            println(sentence(m.name, r, m.unit, m.better == Better.Higher))
+        }
+        let (verdict, why) = match r.verdict {
+            Gain => ("gain", String()),
+            Loss => ("loss", String()),
+            Same => ("same", String()),
+            Inconclusive(w) => ("inconclusive", w.copy()),
+        }
+        found.push(object([
+            ("name", quoted(m.name)), ("unit", quoted(m.unit)), ("better", Json.Str(if m.better == Better.Lower { "lower" } else { "higher" })),
+            ("baseline", Json.Float(r.baseline)), ("candidate", Json.Float(r.candidate)), ("control", Json.Float(r.control)),
+            ("gain", Json.Float(r.gain)), ("percent", number(r.percent)), ("speedup", if m.unit == "ns" { number(r.speedup) } else { Json.Null }),
+            ("low", Json.Float(r.low)), ("high", Json.Float(r.high)), ("noise", Json.Float(r.noise)),
+            ("verdict", Json.Str(String(verdict))), ("why", Json.Str(why)),
+        ]))
+    }
+    var kept = List<Json>()
+    for x in all {
+        var numbers = List<(String, Json)>()
+        for m in x.ran.metrics {
+            numbers.push((m.name.copy(), Json.Float(m.value)))
+        }
+        kept.push(object([
+            ("round", count(x.round)), ("place", count(x.place)), ("side", Json.Str("{x.side}".to_lower_root())), ("busy", Json.Float(x.busy)),
+            ("check", quoted(x.ran.check)), ("numbers", object(numbers)),
+        ]))
+    }
+    let (from, to) = sides(s, c)
+    return object([
+        ("name", quoted(c.name)), ("baseline", Json.Str(from)), ("candidate", Json.Str(to)), ("comparisons", Json.Array(found)), ("samples", Json.Array(kept)),
+    ])
+}
+
+// Whether a compiler has a module of the standard library.
+fn has(s: Setup, compiler: String, name: String) -> bool {
+    let f = "{s.dir}/has.calx"
+    if let err(_) = fs.write_text(f, "import {name}\n\nfn main() \{\}\n") {
+        return false
+    }
+    return match Command.new(compiler.copy()).args(["check", f]).env("CALX_NO_UPDATE_CHECK", "1").output() {
+        ok(out) => not out.error_text().contains("has no module"),
+        err(_) => false,
+    }
+}
+
+fn compare(names: List<String>, baseline: String?, second: String?, out: String?, smoke: bool, rounds: usize, seed: u64) {
+    let script = env.script() ?? String()
+    let root = "{path.parent_dir(script) ?? "."}/../.."
+    let first = baseline.copy() ?? env.variable("CALX") ?? stop("which compiler? give --baseline CALX, or run this with `calx run`")
+    var chosen = List<Scenario>()
+    for c in scenarios.scenarios() {
+        if names.is_empty() or names.any(|n| c.name.starts_with(n)) {
+            chosen.push(c.copy())
+        }
+    }
+    for n in names {
+        if not chosen.any(|c| c.name.starts_with(n)) {
+            stop("there's no scenario {n}; `list` names them")
+        }
+    }
+    let dir = match fs.temp_dir() {
+        ok(d) => d,
+        err(e) => stop("{e}"),
+    }
+    let s = Setup {
+        root: root, dir: dir.copy(), baseline: first.copy(), candidate: second.copy() ?? first.copy(), two: second != none, smoke: smoke, rounds: rounds, seed: seed,
+    }
+    if smoke {
+        println("A smoke run: it shows that each scenario works, and its times mean nothing.")
+    }
+    var results = List<Json>()
+    var wrong = 0
+    var skipped = 0
+    for c in chosen {
+        if let part = c.needs {
+            if not has(s, s.baseline, part) or not has(s, s.candidate, part) {
+                println("{c.name}: skipped, as this Calx has no {part}")
+                results.push(object([("name", quoted(c.name)), ("skipped", Json.Str("this Calx has no {part}"))]))
+                skipped += 1
+                continue
+            }
+        }
+        match samples(s, c) {
+            ok(all) => {
+                let (from, to) = sides(s, c)
+                println("{c.name}: {from} and {to}, {rounds} rounds, {all.len()} runs that agree")
+                results.push(judge(s, c, all))
+            },
+            err(why) => {
+                println("{c.name}: WRONG, {why}")
+                results.push(object([("name", quoted(c.name)), ("wrong", Json.Str(why))]))
+                wrong += 1
+            },
+        }
+    }
+    if let err(e) = fs.remove_dir_all(dir) {
+        eprintln("bench/ab: {e}")
+    }
+    if let file = out {
+        let whole = object([
+            ("schema", Json.Int(1)), ("tool", Json.Str("bench/ab")), ("smoke", Json.Bool(smoke)), ("rounds", count(rounds)), ("seed", Json.Int(i64.wrap(seed))),
+            ("os", Json.Str(env.os())), ("power", if let p = power() { Json.Str(p) } else { Json.Null }), ("compilers", Json.Array([version(s.baseline), version(s.candidate)])), ("scenarios", Json.Array(results)),
+        ])
+        if let err(e) = fs.write_text(file, "{pretty(whole, 1)}\n") {
+            stop("{e}")
+        }
+    }
+    println("{chosen.len()} scenarios, {wrong} wrong, {skipped} skipped")
+    if wrong > 0 {
+        process.exit(1)
+    }
+}
+
+fn version(compiler: String) -> Json {
+    return match Command.new(compiler.copy()).arg("--version").output() {
+        ok(out) => Json.Str(out.text().trim()),
+        err(_) => Json.Null,
+    }
+}
+
+fn main() {
+    match Args.parse().what {
+        List => {
+            for c in scenarios.scenarios() {
+                println("{c.name}: {c.about}")
+            }
+        },
+        Smoke(a) => compare(a.names, a.baseline, a.candidate, a.out, true, 2, 1),
+        Measure(a) => {
+            if a.rounds < measure.ENOUGH {
+                stop("{a.rounds} rounds can't show anything; give at least {measure.ENOUGH}")
+            }
+            compare(a.names, a.baseline, a.candidate, some(a.out.copy()), false, a.rounds, a.seed)
+        },
+    }
+}

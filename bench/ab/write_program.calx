@@ -1,0 +1,77 @@
+// Writes one of the made-up programs of bench/ab/fixtures.calx to a folder, to look at or to build
+// by hand:
+//
+//     calx run bench/ab/write_program.calx -- FOLDER [--size tiny|medium|large] [--seed 1] [--edit none]
+//
+// It prints what the program should print.
+import fixtures.{Edit, LARGE, MEDIUM, Program, TINY}
+import std.cli.{choices, cli}
+import std.fs
+import std.fs.{FsError}
+import std.process
+
+/// How many modules a program has.
+@choices
+enum Many {
+    /// 5.
+    Tiny
+    /// 60.
+    Medium
+    /// 400.
+    Large
+}
+
+/// What's changed since the program was first written.
+@choices
+enum Change {
+    None
+    Leaf
+    Central
+    Signature
+    Generic
+    Effect
+}
+
+/// Writes a made-up program of many modules to a folder.
+@cli(name: "bench/ab/write_program.calx")
+struct Args {
+    /// The folder, which is made if it isn't there.
+    @positional
+    folder: String
+    /// How many modules it has.
+    size: Many = Many.Medium
+    /// What it's drawn from.
+    seed: u64 = 1
+    /// What's changed in it.
+    edit: Change = Change.None
+}
+
+fn main() {
+    let args = Args.parse()
+    let size = match args.size {
+        Tiny => TINY,
+        Medium => MEDIUM,
+        Large => LARGE,
+    }
+    let edit = match args.edit {
+        None => Edit.None,
+        Leaf => Edit.Leaf,
+        Central => Edit.Central,
+        Signature => Edit.Signature,
+        Generic => Edit.Generic,
+        Effect => Edit.Effect,
+    }
+    let program = Program.new(size, args.seed)
+    match write(program, args.folder, edit) {
+        ok => print(program.output(edit)),
+        err(e) => {
+            eprintln("{e}")
+            process.exit(1)
+        },
+    }
+}
+
+fn write(program: Program, folder: String, edit: Edit) ! FsError {
+    try fs.make_dir_all(folder)
+    try program.write(folder, edit)
+}

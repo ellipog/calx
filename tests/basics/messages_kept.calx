@@ -1,0 +1,116 @@
+// tools/acceptance/messages.calx, on a checkout made here: it holds while each error in its list is still
+// expected by its test, as often as before, and the tests pass. A test that was changed to expect less or
+// something else is said, whether or not it passes, and so is one that fails or that the runner leaves out.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{absolute, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn put(path: String, text: String) {
+    write_text(path, text)!
+}
+
+// A line of a test that expects an error.
+fn wrong(code: str, error: str) -> String {
+    let slashes = "//"
+    return "{code}    {slashes} error: {error}\n"
+}
+
+fn show(what: str, tool: String, dir: String, words: List<String>) {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(["run", tool.copy(), "--", "--list", "{dir}/list.txt"]).args(words.copy()).dir(dir.copy()).output()!
+    println("{what}: {o.status.code ?? -1}")
+    for line in "{o.text()}{o.error_text()}".lines() {
+        println("  {line}")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!.replace("\\", "/")
+    let tool = absolute("tools/acceptance/messages.calx")!
+    make_dir_all("{dir}/tests/one")!
+    put("{dir}/tests/run.calx", read_text("{parent_dir(script()!)!}/runner.txt")!!)
+    let one = "{dir}/tests/one/a_errors.calx"
+    let two = "{dir}/tests/b.calx"
+    let first = "{wrong("let x = 1", "`x` is never used")}{wrong("let y = 1", "`y` is never used")}"
+    let again = "{wrong("f(1)", "no `f`")}{wrong("f(2)", "no `f`")}"
+    put(one.copy(), first)
+    put(two.copy(), again)
+    put("{dir}/tests/plain.calx", String("BAD, but it expects no error\n"))
+
+    show("written", tool.copy(), dir.copy(), ["--from", dir.copy()])
+    print(read_text("{dir}/list.txt")!!)
+    // out: written: 0
+    // out: # The errors the tests of an earlier version expected; see messages.calx.
+    // out: tests/b.calx
+    // out:     no `f`
+    // out:     no `f`
+    // out: tests/one/a_errors.calx
+    // out:     `x` is never used
+    // out:     `y` is never used
+    show("as it was", tool.copy(), dir.copy(), [])
+    // out: as it was: 0
+    // out:   4 errors of 2 tests, 0 lost
+    // out:   tests 1 to 2 of 2: 2 passed, 0 failed (2 tests, modes: debug, here)
+
+    put("{dir}/tests/new.calx", "{wrong("g()", "no `g`")}BAD, but it isn't in the list\n")
+    put(one.copy(), "{first}{wrong("h()", "no `h`")}")
+    show("with more", tool.copy(), dir.copy(), [])
+    // out: with more: 0
+    // out:   4 errors of 2 tests, 0 lost
+    // out:   tests 1 to 2 of 2: 2 passed, 0 failed (2 tests, modes: debug, here)
+
+    put(one.copy(), first.replace("`y` is never used", "unused `y`"))
+    put(two.copy(), "{wrong("f(1)", "no `f`")}f(2)\n")
+    show("another text, and one of two", tool.copy(), dir.copy(), [])
+    // out: another text, and one of two: 1
+    // out:   tests/b.calx doesn't expect: no `f`
+    // out:   tests/one/a_errors.calx doesn't expect: `y` is never used
+    // out:   4 errors of 2 tests, 2 lost
+    // out:   tests 1 to 2 of 2: 2 passed, 0 failed (2 tests, modes: debug, here)
+
+    put(one.copy(), "{first}BAD\n")
+    put(two.copy(), again)
+    show("one fails", tool.copy(), dir.copy(), [])
+    // out: one fails: 1
+    // out:   4 errors of 2 tests, 0 lost
+    // out:   tests 1 to 2 of 2: 1 passed, 1 failed (2 tests, modes: debug, here)
+    // out:   FAIL tests/one/a_errors.calx
+    // out:   1 passed, 1 failed (2 tests, modes: debug, here)
+    put(one.copy(), "{first}SKIP\n")
+    show("one is left out", tool.copy(), dir.copy(), [])
+    // out: one is left out: 1
+    // out:   4 errors of 2 tests, 0 lost
+    // out:   tests 1 to 2 of 2: 1 passed, 0 failed (1 tests, modes: debug, here)
+    // out:   1 passed, 0 failed (1 tests, modes: debug, here)
+    remove_dir_all("{dir}/tests/one")!
+    show("one is gone", tool.copy(), dir.copy(), [])
+    // out: one is gone: 1
+    // out:   messages: can't read tests/one/a_errors.calx: not found
+    remove_dir_all(dir)!
+}
+
+// file: runner.txt
+// Stands for the test runner: it passes each test that has no `BAD` in it, and leaves out one with `SKIP`.
+import std.env.{args}
+import std.fs.{read_text}
+import std.process.{exit}
+
+fn main() {
+    var passed = 0
+    var failed = 0
+    for a in args() {
+        if a.ends_with(".calx") {
+            let text = read_text(a.copy())!!
+            if text.contains("BAD") {
+                println("FAIL {a}")
+                failed += 1
+            } else if not text.contains("SKIP") {
+                passed += 1
+            }
+        }
+    }
+    println("{passed} passed, {failed} failed ({passed + failed} tests, modes: debug, here)")
+    exit(if failed > 0 { 1 } else { 0 })
+}

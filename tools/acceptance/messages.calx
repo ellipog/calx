@@ -1,0 +1,137 @@
+// Whether the compiler still gives the errors it's known for:
+//
+//     calx run tools/acceptance/messages.calx                          # each error that's kept
+//     calx run tools/acceptance/messages.calx -- --from OTHER          # writes the list from a checkout's tests
+//
+// messages.txt has every error the tests of an earlier version expected: the name of a test, and under it
+// the text of each `// error:` line there. Each has to be in that test still, as many times, and the tests
+// it names have to pass, which is when the compiler gives exactly those errors at those lines. So an
+// error that's lost, moved or worded in another way is found, and so is a test that was changed to expect
+// something else. Whoever changes a message on purpose changes it in the list too.
+//
+// It ends with 0 when all are kept, and 1 when one isn't.
+import std.cli.{cli}
+import std.env.{variable}
+import std.fs.{read_text, walk, write_text}
+import std.process.{Command, exit}
+
+/// Whether the compiler still gives the errors it's known for.
+@cli
+struct Args {
+    /// Write the list from the tests of the checkout in this folder, and run nothing.
+    from: String = ""
+    /// The list.
+    list: String = "tools/acceptance/messages.txt"
+    /// How many tests to run at once.
+    @short("j")
+    jobs: u32 = 2
+}
+
+fn stop(why: String) -> never {
+    eprintln("messages: {why}")
+    exit(1)
+}
+
+fn read(path: String) -> String {
+    return match read_text(path.copy()) {
+        ok(t) => t ?? stop("{path} isn't text"),
+        err(e) => stop("can't read {path}: {e}"),
+    }
+}
+
+// What the test says after each `// error: `.
+fn errors(text: String) -> List<String> {
+    var out = List<String>()
+    for line in text.lines() {
+        if let at = line.find("// error: ") {
+            out.push(line[at + 10..line.len()].trim_end())
+        }
+    }
+    return out
+}
+
+// The tests of a checkout that expect an error, in order.
+fn tests(root: String) -> List<String> {
+    let all = match walk("{root}/tests") {
+        ok(a) => a,
+        err(e) => stop("can't look through {root}/tests: {e}"),
+    }
+    var out = List<String>()
+    for e in all {
+        let path = e.path.replace("\\", "/")
+        // The runner's own is about how to write one.
+        if path.ends_with(".calx") and not path.ends_with("tests/run.calx") and not errors(read(path.copy())).is_empty() {
+            out.push(path[root.len() + 1..path.len()])
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn main() {
+    let args = Args.parse()
+    if args.from != "" {
+        var out = String("# The errors the tests of an earlier version expected; see messages.calx.\n")
+        for name in tests(args.from.replace("\\", "/")) {
+            out.push_str("{name}\n")
+            for e in errors(read("{args.from}/{name}")) {
+                out.push_str("    {e}\n")
+            }
+        }
+        write_text(args.list, out)!
+        return
+    }
+
+    // Each kept message is taken away from those its test has now.
+    var kept = 0
+    var lost = 0
+    var name = String()
+    var left = List<String>()
+    var all = List<String>()
+    for line in read(args.list.copy()).lines() {
+        if line.starts_with("#") or line.trim().is_empty() {
+            continue
+        }
+        if not line.starts_with("    ") {
+            name = line.trim()
+            left = errors(read(name.copy()))
+            all.push(name.copy())
+            continue
+        }
+        let text = line[4..line.len()]
+        kept += 1
+        if let at = left.position(|e| e == text) {
+            _ = left.remove(at)
+        } else {
+            println("{name} doesn't expect: {text}")
+            lost += 1
+        }
+    }
+    println("{kept} errors of {all.len()} tests, {lost} lost")
+
+    // The tests that expect them. Several at a time, as a command can only be so long.
+    var bad = 0
+    var ran: usize = 0
+    while ran < all.len() {
+        let end = (ran + 100).min(all.len())
+        var words: List<String> = ["run", "tests/run.calx", "--", "-j", "{args.jobs}", "--modes", "debug"]
+        for i in ran..end {
+            words.push(all[i].copy())
+        }
+        let o = match Command.new(variable("CALX") ?? String("calx")).args(words).output() {
+            ok(o) => o,
+            err(e) => stop("can't run the tests: {e}"),
+        }
+        let said = o.text()
+        let lines = said.lines()
+        let last = if lines.is_empty() { String() } else { lines[lines.len() - 1].copy() }
+        println("tests {ran + 1} to {end} of {all.len()}: {last}")
+        // Each of them once, and none left out.
+        if not o.status.success() or not last.starts_with("{end - ran} passed, 0 failed (") {
+            print("{said}{o.error_text()}")
+            bad += 1
+        }
+        ran = end
+    }
+    exit(if kept > 0 and lost == 0 and bad == 0 { 0 } else { 1 })
+}

@@ -1,0 +1,191 @@
+// A recorder's own work on made-up pictures and sound: `loop` does it with plain loops, and `kernel`
+// with std.kernels. The size is the width of the pictures, 2560 for 2560 x 1440.
+//
+//     calx run --release bench/ab/media.calx -- pipeline kernel 2560
+//
+// Each of 60 frames a second is converted from BGRA to NV12, and 800 stereo frames of sound at 48
+// kHz are mixed from two sources. Then a packet for each goes into a window that keeps the last
+// 120 seconds at 20 Mbit/s, and every 10 seconds the last 30 of it are read back and compared with
+// what went in. Frames come as fast as they're done, not 60 times a second, so nothing here says how
+// it runs beside a game.
+//
+// There's no encoder here: a packet's bytes are made up, of the sizes one would give. What an encoder,
+// a graphics card or a capture adds has to be measured with those, on a machine meant for it.
+import report
+import report.{check, job, metric, mix, now, unknown}
+import std.kernels
+import std.kernels.{Colors, Matrix, Range, Rows}
+import std.observe.{Latency, Moved, Pressure}
+import std.process
+
+// The time between frames, 1000/60 ms: how often they come, and not how soon one must be done.
+const INTERVAL: u64 = 16666667
+const FPS: u64 = 60
+// 20 Mbit/s: a keyframe every 2 seconds that's 8 times as large as the 119 after it.
+const KEY_EVERY: u64 = 120
+const SMALL: usize = 39370
+const SOUND: usize = 800
+
+struct Packet {
+    frame: u64
+    at: usize
+    size: usize
+    hash: u64
+}
+
+// Packets in the order they came, with their bytes one after another in a ring.
+struct Window {
+    packets: Deque<Packet>
+    bytes: List<u8>
+    next: usize
+    held: usize
+    seconds: u64
+}
+
+impl Window {
+    fn push(mut self, frame: u64, size: usize) {
+        while let first = self.packets.first() {
+            if first.frame + self.seconds * FPS > frame and self.held + size <= self.bytes.len() {
+                break
+            }
+            self.held -= first.size
+            _ = self.packets.pop_first()
+        }
+        var h: u64 = frame
+        var at = self.next
+        for i in 0usize..size {
+            let b = u8.wrap(frame * 31 + u64(i) * 7)
+            self.bytes[at] = b
+            at += 1
+            if at == self.bytes.len() {
+                at = 0
+            }
+            if i % 1024 == 0 {
+                h = mix(h, u64(b))
+            }
+        }
+        self.packets.push_last(Packet { frame: frame, at: self.next, size: size, hash: h })
+        self.next = at
+        self.held += size
+    }
+
+    // Reads the last `seconds`, from the first keyframe in them: how many frames there are, or none if
+    // one is missing, comes twice or isn't what went in.
+    fn save(self, seconds: u64, copied: mut Moved) -> u64? {
+        let n = self.packets.len()
+        let last = self.packets[n - 1].frame
+        var expected: u64? = none
+        var count: u64 = 0
+        for p in self.packets {
+            if p.frame + seconds * FPS <= last or (expected == none and p.frame % KEY_EVERY != 0) {
+                continue
+            }
+            if p.frame != (expected ?? p.frame) {
+                return none
+            }
+            var h: u64 = p.frame
+            for i in 0usize..(p.size + 1023) / 1024 {
+                h = mix(h, u64(self.bytes[(p.at + i * 1024) % self.bytes.len()]))
+            }
+            if h != p.hash {
+                return none
+            }
+            copied.add("window to save", u64(p.size))
+            expected = some(p.frame + 1)
+            count += 1
+        }
+        return some(count)
+    }
+}
+
+fn plain_nv12(y: mut List<u8>, uv: mut List<u8>, px: List<u8>, width: usize, height: usize, c: Colors) {
+    for row in 0usize..height {
+        for x in 0usize..width {
+            let at = (row * width + x) * 4
+            y[row * width + x] = c.y(px[at + 2], px[at + 1], px[at])
+        }
+    }
+    for row in 0usize..height / 2 {
+        for x in 0usize..width / 2 {
+            let a = (row * 2 * width + x * 2) * 4
+            let b = a + width * 4
+            let blue = i32(px[a]) + i32(px[a + 4]) + i32(px[b]) + i32(px[b + 4])
+            let green = i32(px[a + 1]) + i32(px[a + 5]) + i32(px[b + 1]) + i32(px[b + 5])
+            let red = i32(px[a + 2]) + i32(px[a + 6]) + i32(px[b + 2]) + i32(px[b + 6])
+            let (u, v) = c.uv(red, green, blue)
+            uv[row * width + x * 2] = u
+            uv[row * width + x * 2 + 1] = v
+        }
+    }
+}
+
+fn main() {
+    let j = job()
+    let plain = j.how == "loop"
+    if j.what != "pipeline" or (not plain and j.how != "kernel") or j.size < 32 {
+        unknown(j)
+    }
+    let width = j.size / 32 * 32
+    let height = width * 9 / 16 / 2 * 2
+    // Two minutes and a half, so that the window is full and lets go of what's old, or 2 seconds.
+    let frames: u64 = if width < 640 { 120 } else { 150 * FPS }
+    let c = Colors.new(Matrix.Bt709, Range.Limited)
+    var px: List<u8> = [0; width * height * 4]
+    for i in 0usize..px.len() {
+        px[i] = u8.wrap(i * 13 + i / 4096)
+    }
+    var y: List<u8> = [0; width * height]
+    var uv: List<u8> = [0; width * height / 2]
+    var voice: List<i16> = [0; SOUND * 2]
+    var game: List<i16> = [0; SOUND * 2]
+    var mixed: List<i16> = [0; SOUND * 2]
+    // Room for 125 seconds of them, or for the 2.
+    var window = Window { packets: Deque<Packet>(), bytes: [0; if width < 640 { 6000000 } else { 312500000 }], next: 0, held: 0, seconds: 120 }
+    var times = Latency.new(INTERVAL)
+    var moved = Moved.new()
+    var depth = Pressure.new(0)
+    var h: u64 = 1
+    let start = now()
+    for f in 0u64..frames {
+        // What changes from one picture to the next, so that no two are the same: a row's worth.
+        let row = usize.wrap(f) % height
+        for x in 0usize..width {
+            px[(row * width + x) * 4] = u8.wrap(f + u64(x))
+        }
+        for i in 0usize..SOUND * 2 {
+            voice[i] = i16.wrap(f * 977 + u64(i) * 331)
+            game[i] = i16.wrap(f * 13 + u64(i) * 7919)
+        }
+        let from = now()
+        if plain {
+            plain_nv12(mut y, mut uv, px, width, height, c)
+            for i in 0usize..SOUND * 2 {
+                mixed[i] = i16.wrap((i32(voice[i]) + i32(game[i])).max(-32768).min(32767))
+            }
+        } else {
+            kernels.bgra_to_nv12(mut y, Rows { at: 0, stride: width }, mut uv, Rows { at: 0, stride: width }, px, Rows { at: 0, stride: width * 4 }, width, height, c)
+            for i in 0usize..SOUND * 2 {
+                mixed[i] = voice[i]
+            }
+            kernels.mix_i16(mut mixed, game)
+        }
+        window.push(f, if f % KEY_EVERY == 0 { SMALL * 8 } else { SMALL })
+        times.add(f, now().nanos_since(from))
+        moved.add("pixels to planes", u64(px.len()))
+        depth.add(u64(window.packets.len()))
+        h = mix(mix(h, u64(y[row * width])), u64(uv[row / 2 * width]) + u64.wrap(mixed[row % SOUND]))
+        let end = f + 1 == frames
+        if end or (f + 1) % (10 * FPS) == 0 {
+            let got = window.save(30, mut moved) else {
+                eprintln("a frame is missing or isn't what went in, in the save at frame {f}")
+                process.exit(1)
+            }
+            h = mix(h, got)
+        }
+    }
+    metric("frames", f64.nearest(frames) / now().secs_since(start).max(1e-9), "per_second", higher: true)
+    report.turns(times)
+    metric("window", f64.nearest(depth.most), "packets")
+    metric("copied", f64.nearest(moved.total()), "bytes")
+    check(h)
+}

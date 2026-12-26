@@ -495,7 +495,7 @@ jobs:
       - name: Formatting
         if: matrix.shard == 1
         shell: bash
-        run: '"$CALX_BIN" fmt --check std tools bench assets tests/run.calx'
+        run: '"$CALX_BIN" fmt --check std tools bench assets packages examples tests/run.calx'
       # The tree-sitter grammar that Zed, Neovim and Helix load (CLX-803): its parser is the one
       # grammar.js generates, its own tests pass, it parses every test and docs example without an
       # error the compiler doesn't also report, and the Zed and Helix highlights are up to date.

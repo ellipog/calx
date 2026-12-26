@@ -1,0 +1,104 @@
+// The replay library and its .NET host on a machine that has neither .NET nor Calx nor a C compiler:
+//
+//     CALX_CLEAN="chroot /srv/clean" CALX_CLEAN_DIR=/srv/clean/opt CALX_CLEAN_AS=/opt \
+//         calx run tools/acceptance/clean.calx
+//
+// It builds the library, publishes the host with the runtime it needs, puts both in a new folder of
+// CALX_CLEAN_DIR, which the clean machine sees as CALX_CLEAN_AS, and runs the host there with CALX_CLEAN
+// before it. A container, a chroot of a new system or another machine with a shared folder will do. A
+// chroot needs its own `/proc`, where .NET reads how much memory there is. The
+// host has to give the answers the reference does, and the library has to need nothing the machine lacks.
+//
+// It ends with 0 when it does, 1 when it doesn't, and 3 when no clean machine was named.
+import std.env.{os, variable}
+import std.fs.{copy, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, exit}
+
+fn stop(status: u8, why: String) -> never {
+    eprintln("clean: {why}")
+    exit(status)
+}
+
+fn run(exe: String, args: List<String>) -> String {
+    match Command.new(exe.copy()).args(args).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").output() {
+        ok(o) => {
+            if not o.status.success() {
+                stop(1, "{exe} {args.join(" ")}: {o.status}\n{o.text()}{o.error_text()}")
+            }
+            return o.text()
+        },
+        err(e) => stop(1, "can't run {exe}: {e}"),
+    }
+}
+
+fn main() {
+    let prefix = variable("CALX_CLEAN") ?? stop(3, "CALX_CLEAN doesn't name a clean machine")
+    let there = variable("CALX_CLEAN_DIR") ?? stop(3, "CALX_CLEAN_DIR isn't set")
+    let seen_as = variable("CALX_CLEAN_AS") ?? stop(3, "CALX_CLEAN_AS isn't set")
+    var words = List<String>()
+    for w in prefix.split_whitespace() {
+        words.push(w.copy())
+    }
+
+    // It has none of what built this. A shell that says where a program is ends with a status that isn't 0
+    // when there's none.
+    for tool in ["dotnet", "calx", "clang", "gcc", "cc"] {
+        var ask = words.copy()
+        ask.extend(["sh", "-c", "command -v {tool}"])
+        let first = ask.remove(0)
+        match Command.new(first).args(ask).output() {
+            ok(o) => if o.status.success() {
+                stop(3, "that machine isn't clean: it has {o.text().trim()}")
+            },
+            err(e) => stop(3, "can't run anything there: {e}"),
+        }
+    }
+
+    let work = temp_dir()!
+    let name = if os() == "macos" { "libreplay.dylib" } else { "libreplay.so" }
+    let lib = join(work.copy(), name)
+    _ = run(variable("CALX") ?? String("calx"), ["build", "--cdylib", "--release", "examples/replay/exports.calx", "-o", lib.copy()])
+    let host = join(work.copy(), "host")
+    make_dir_all(host.copy())!
+    for f in ["Host.cs", "Host.csproj"] {
+        copy("examples/replay/hosts/dotnet/{f}", join(host.copy(), f))!
+    }
+    let made = join(work.copy(), "made")
+    _ = run("dotnet", ["publish", "-c", "Release", "-v", "quiet", "--self-contained", "true", "--use-current-runtime", "-o", made.copy(), "--disable-build-servers", join(host, "Host.csproj")])
+
+    let folder = join(there, "calx-clean")
+    if exists(folder.copy()) {
+        stop(1, "{folder} is there already")
+    }
+    make_dir_all(folder.copy())!
+    for f in list(made.copy())! {
+        copy(join(made.copy(), f), join(folder.copy(), f))!
+    }
+    copy(lib, join(folder.copy(), name))!
+    copy("examples/replay/traces/story.trace", join(folder.copy(), "story.trace"))!
+    remove_dir_all(work)!
+
+    var call = words.copy()
+    call.extend(["{seen_as}/calx-clean/Host", "{seen_as}/calx-clean/{name}", "{seen_as}/calx-clean/story.trace"])
+    let first = call.remove(0)
+    // The folder is gone from that machine whichever way it went.
+    let said = match Command.new(first).args(call).output() {
+        ok(o) => {
+            remove_dir_all(folder)!
+            if not o.status.success() {
+                stop(1, "the host there: {o.status}\n{o.text()}{o.error_text()}")
+            }
+            o.text()
+        },
+        err(e) => {
+            remove_dir_all(folder)!
+            stop(1, "can't run the host there: {e}")
+        },
+    }
+    let right = read_text("examples/replay/traces/story.answers")! ?? String()
+    if said.lines() != right.lines() {
+        stop(1, "expected\n{right}\nand got\n{said}")
+    }
+    println("{right.lines().len()} answers, the same as the reference's")
+}

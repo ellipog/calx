@@ -1,0 +1,134 @@
+// A made-up world of regions, ticked 20 times a second's worth: `sparse`, `dense` or `skewed` says how
+// its entities are spread, `one` or `all` how many workers tick it, and the size is how many
+// regions there are.
+//
+//     calx run --release bench/ab/simulation.calx -- skewed all 4096
+//
+// An entity moves, bounces off the world's walls, and now and then draws a new speed from its
+// region's own random stream, and the regions are cut into stretches with about as many entities
+// each. After every tick each region's hash is joined to the tick's, in the regions' order, and the
+// tick's to the run's, so one bit that depends on the workers shows. The run fails if an entity
+// is lost or leaves the world. Its times are of these made-up ticks, and say nothing of how many
+// players a server holds.
+import fixtures.{Spread, regions}
+import report
+import report.{check, job, metric, mix, now, unknown}
+import std.blocks
+import std.kernels
+import std.observe.{Latency}
+import std.pool.{set_workers}
+import std.process
+import std.random.{Random}
+
+// How long a tick may take at 20 a second.
+const BUDGET: u64 = 50000000
+const EDGE: f32 = 1000.0
+
+struct Region {
+    x: List<f32>
+    z: List<f32>
+    vx: List<f32>
+    vz: List<f32>
+    random: Random
+    hash: u64
+}
+
+fn region(count: u32, seed: u64) -> Region {
+    var r = Region { x: [], z: [], vx: [], vz: [], random: Random.new(seed), hash: seed }
+    for _ in 0u32..count {
+        r.x.push(f32.nearest(r.random.uniform(0.0, 1000.0)))
+        r.z.push(f32.nearest(r.random.uniform(0.0, 1000.0)))
+        r.vx.push(f32.nearest(r.random.uniform(-40.0, 40.0)))
+        r.vz.push(f32.nearest(r.random.uniform(-40.0, 40.0)))
+    }
+    return r
+}
+
+fn tick(r: mut Region) {
+    if r.x.is_empty() {
+        return
+    }
+    kernels.bounce_f32(mut r.x, mut r.vx, 0.05, 0.0, EDGE)
+    kernels.bounce_f32(mut r.z, mut r.vz, 0.05, 0.0, EDGE)
+    let turned = r.random.index(r.x.len())
+    r.vx[turned] = f32.nearest(r.random.uniform(-40.0, 40.0))
+    var h = r.hash
+    for i in 0usize..r.x.len() {
+        h = mix(h, (u64(r.x[i].to_bits()) << 32) | u64(r.z[i].to_bits()))
+    }
+    r.hash = h
+}
+
+// Neighbouring regions with about an even share of the entities, which one worker ticks.
+struct Stretch {
+    regions: List<Region>
+}
+
+fn main() {
+    let j = job()
+    let spread = match j.what {
+        "sparse" => Spread.Sparse,
+        "skewed" => Spread.Skewed,
+        _ => Spread.Dense,
+    }
+    if (j.what != "sparse" and j.what != "skewed" and j.what != "dense") or (j.how != "one" and j.how != "all") {
+        unknown(j)
+    }
+    if j.how == "one" {
+        set_workers(1)
+    }
+    let counts = regions(spread, j.size, 64, 11)
+    var before: usize = 0
+    for c in counts {
+        before += usize(c)
+    }
+    // An empty region still costs a look, so it isn't free.
+    var costs = counts.copy()
+    for i in 0usize..costs.len() {
+        costs[i] += 1
+    }
+    let cuts = blocks.balance(costs, 256usize.min(j.size).max(1))
+    var world = List<Stretch>()
+    for p in 1usize..cuts.len() {
+        var here = List<Region>()
+        for k in cuts[p - 1]..cuts[p] {
+            here.push(region(counts[k], u64(k) + 1))
+        }
+        world.push(Stretch { regions: here })
+    }
+    var times = Latency.new(BUDGET)
+    var h: u64 = 1
+    let ticks: u64 = if j.size < 256 { 5 } else { 400 }
+    let start = now()
+    for t in 0u64..ticks {
+        let from = now()
+        parallel for p in 0usize..world.len() {
+            for r in mut world[p].regions {
+                tick(mut r)
+            }
+        }
+        for s in world {
+            for r in s.regions {
+                h = mix(h, r.hash)
+            }
+        }
+        times.add(t, now().nanos_since(from))
+    }
+    metric("ticks", f64.nearest(ticks) / now().secs_since(start).max(1e-9), "per_second", higher: true)
+    report.turns(times)
+    var after: usize = 0
+    for s in world {
+        for r in s.regions {
+            after += r.x.len()
+            if r.x.any(|x| x < 0.0 or x > EDGE) or r.z.any(|z| z < 0.0 or z > EDGE) {
+                eprintln("an entity left the world")
+                process.exit(1)
+            }
+        }
+    }
+    if after != before {
+        eprintln("there were {before} entities, and now there are {after}")
+        process.exit(1)
+    }
+    check(mix(h, u64(after)))
+}

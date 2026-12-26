@@ -1,0 +1,62 @@
+// What bench/ab/run.calx reads of the programs it runs: which one ran and as what, a hash of what it
+// worked out, and its numbers. A program that prints another name, or another hash than the rest,
+// isn't compared.
+import std.env
+import std.observe.{Latency}
+import std.process
+import std.time.{Instant}
+
+/// The program's arguments: what to do, how, and how much of it.
+pub struct Job {
+    pub what: String
+    pub how: String
+    pub size: usize
+}
+
+/// Reads them, and says which job this is.
+pub fn job() -> Job {
+    let args = env.args()
+    if args.len() == 3 {
+        if let size = u64.parse(args[2]) {
+            println("ran {args[0]} {args[1]} {size}")
+            return Job { what: args[0].copy(), how: args[1].copy(), size: usize.wrap(size) }
+        }
+    }
+    eprintln("give what to do, how, and a size")
+    process.exit(2)
+}
+
+pub fn unknown(j: Job) {
+    eprintln("there's no `{j.what}` done as `{j.how}`")
+    process.exit(2)
+}
+
+/// The hash of what was worked out, which must be the same however it was done.
+pub fn check(hash: u64) {
+    println("check {hash:x}")
+}
+
+/// A number that's better lower, or with `higher`, better higher.
+pub fn metric(name: str, value: f64, unit: str, higher: bool = false) {
+    println("metric {name} {value} {unit} {if higher { "higher" } else { "lower" }}")
+}
+
+/// A clock for the part of the program that counts.
+pub fn now() -> Instant {
+    return unsafe { Instant.now() }
+}
+
+/// How long each turn took: the median, the slow ends, and how many were over the limit.
+pub fn turns(l: Latency) {
+    metric("p50", f64.nearest(l.quantile(500) ?? 0), "ns")
+    metric("p95", f64.nearest(l.quantile(950) ?? 0), "ns")
+    metric("p99", f64.nearest(l.quantile(990) ?? 0), "ns")
+    metric("worst", f64.nearest(l.quantile(1000) ?? 0), "ns")
+    metric("missed", f64.nearest(l.outliers()), "turns")
+}
+
+/// `h` with `x` mixed in.
+pub fn mix(h: u64, x: u64) -> u64 {
+    let m = ((h ^ x) + 0x632BE59BD9B4E019) * 0x9E3779B97F4A7C15
+    return m ^ (m >> 29)
+}

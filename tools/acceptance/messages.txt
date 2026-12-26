@@ -1,0 +1,1587 @@
+# The errors the tests of an earlier version expected; see messages.calx.
+tests/aliases/alias_errors.calx
+    the type alias `Loop` names itself
+    the type alias `A` names itself
+    unknown type `Nope`
+    type alias `Unused` is never used
+    generic parameter `T` isn't used by the type it names
+    a type alias has no bounds, which are for an interface's associated types; write `type Shown = i32`
+    give the type alias `Missing` the type it names
+    `Pt` is already defined
+    `i64` is a built-in name
+    an `ArenaList` can only be the type of a variable
+    `Secret` isn't `pub`, so a `pub` type alias can't name it
+    expected `Pt`, which is `(f64, f64)`, found `f64`
+    `(f64, f64)` has no `Hash`, which `Keys` needs for `T`
+    expected `Pt`, which is `(f64, f64)`, found `f64`
+    expected `Pt`, which is `(f64, f64)`, found `f64`
+    expected `List<Pt>`, which is `List<(f64, f64)>`, found `List<f64>`
+    expected `(f64, f64)`, found `f64`
+    `Pair` is generic; give its type, as in `Pair<...>`
+    `Pair` takes 1 type, but 2 were given
+    `Pt` doesn't take generic arguments
+    `Raw` is `*u8`, which holds a pointer, and a pointer can only be
+    `Pair` is a type, not a value
+tests/aliases/module_errors.calx
+    `Inner` isn't `pub` in `geo.shape`
+    `Inner` isn't `pub` in `geo.shape`
+tests/arenas/arena_errors.calx
+    an `ArenaList` can only be the type of a variable or of a parameter that isn't `own`
+    an `ArenaList` can only be the type of a variable or of a parameter that isn't `own`
+    an arena list is made in a `let` of its own
+    an `ArenaList` can only be the type of a variable or of a parameter that isn't `own`
+    `a` can't be changed while `xs` holds memory from it
+    `a` can't be changed while `xs` holds memory from it
+    `a` can't be changed while `xs` holds memory from it
+    an `ArenaList` can't be assigned to
+    an arena list is made in a `let` of its own
+    an arena list is made in a `let` of its own
+    an arena list holds only `Copy` elements, since an arena frees everything at once without dropping anything, and `String` owns memory
+    an arena list can't hold `()`
+    can't tell what this list holds; give it, as in `a.list<i32>()`
+    an `ArenaList` starts empty
+    an `ArenaList` is made by an arena, in a `let` of its own
+    an `ArenaList` can't be copied, since a copy couldn't hold the arena too; make a `List` of its elements with `to_list()`
+    `ArenaList<i32>?` holds an `ArenaList`, which can't be inside another type
+    `id` is generic, and a generic parameter can't be `ArenaList<i32>`
+    an arena list is made from an arena in a variable or a field
+    `Arena` has no method `alloc`; make a list from it with `list<T>()`
+    `Arena` has no method `clear`; free everything in it with `reset()`
+    `used` takes no arguments
+    `Arena` doesn't take generic arguments
+    `r.scratch` can't be changed while `ys` holds memory from it
+    taking memory from `shared` changes it, and every iteration of the `parallel for` shares it; give each iteration an arena of its own, as in `arenas[k].list<T>()`
+tests/arenas/arena_moves.calx
+    can't move `a` while `xs` holds memory from it
+    can't move `r` while `ys` holds memory from it
+tests/arrays/constant_errors.calx
+    a constant can't hold a `String`, which owns its memory; write `str`, which is a `String` where one is wanted
+    expected `[i32; 3]`, found `[i32; 2]`
+    a constant's value must be known at compile time
+    index 5 is out of bounds for `[i32; 2]`
+    can't assign to `T`: it isn't a variable
+tests/arrays/embed_errors.calx
+    there's no file `missing.bin` to embed
+    is 3 bytes, which isn't a whole number of `u16`s
+    is 3 bytes, so the array is `[u8; 3]`, not `[u8; 2]`
+    `empty.txt` is empty
+    `embed` is a constant's whole value
+    `embed` takes the file's path
+    a constant can't be made from `GOOD`
+    `embed` is a constant's whole value
+tests/arrays/method_errors.calx
+    `[i32; 3]` has no method `push`; an array's length is fixed, so make a list of it with `a.to_list()`, or declare it as a `List<i32>`
+    `[i32; 3]` has no method `retain`; an array's length is fixed, so make a list of it with `a.to_list()`, or declare it as a `List<i32>`
+    `[i32; 3]` has no method `clear`; an array's length is fixed, so make a list of it with `a.to_list()`, or declare it as a `List<i32>`
+    `sort` compares with `<`, which `f64` doesn't have
+    `b` can't be changed; declare it with `var` to change it
+    `map` makes an array of what the closure gives back, and it gives back nothing; go over the array with a `for` loop
+    an array holds at least one element; for none, use an empty list, `List<i32>()`
+    an array holds at least one element; for none, use an empty list, `List<i32>()`
+    `[i32; 3]` has no method `capacity`; an array's length is fixed, so make a list of it with `a.to_list()`, or declare it as a `List<i32>`
+    `[i32; 3]` has no method `first`
+tests/attributes/attribute_errors.calx
+    `@track_caller` is only for a function written in Calx
+    there's no attribute `@message` here
+    an attribute on a field is for the attribute on its struct to read, and `Msg` has none
+    `@track_caller` is for a function, a type's own method, or an operator's or `Index`'s impl, such as `Div`'s, not `Shape`'s
+    `@track_caller` takes no arguments
+    `@track_caller` is already on `half`
+    an attribute from a library goes on a struct, an enum or a function on its own, not one in an `impl`
+    `main` can't be `@track_caller`, since no Calx code calls it
+tests/attributes/attribute_panic.calx
+    `@first_field` stopped while it generated code for `Empty`
+tests/attributes/caller_errors.calx
+    `caller()` is for a `@track_caller` function, which is given the place that called it; mark `plain` `@track_caller`, or name a `caller` of your own
+    `caller()` can't be in a closure, which is a function of its own; read it outside the closure
+    `caller()` can't be in a `parallel for`, whose iterations run on threads of their own; read it before the loop
+    `caller` takes nothing: `caller()` is the place that called this function
+tests/attributes/definition_errors.calx
+    an attribute can't be generic
+    `String`, integers, `bool` and enums without data
+    an attribute's first parameter is the declaration it's on
+    `String`, integers, `bool` and enums without data
+    `String`, integers, `bool` and enums without data
+    `String`, integers, `bool` and enums without data
+    `String`, integers, `bool` and enums without data
+    its first parameter isn't `mut` or `own`
+    an attribute's parameters are looked at, not `mut` or `own`
+    an attribute returns a `Generated`
+    fails with a `String`: the reason
+    `@attribute` takes the names of the attributes it reads on fields
+    `@attribute` is for a function written in Calx
+    `@attribute` is for a function on its own, not one in an `impl`
+    `@attribute` is already on `twice`
+tests/attributes/field_errors.calx
+    `@packet` doesn't read `@max`; the attributes it reads on fields are `@varint`
+    `@plain` doesn't read `@varint`, or any attribute on a field
+tests/attributes/generated_errors.calx
+    expected `usize`, found `str`
+tests/attributes/handle_errors.calx
+    `@handle` is for a struct, one that stands for something of the system's
+    `@handle` takes no arguments
+    `@handle` is already on `Lock`
+    `Door` can't be copied; it's `@handle`
+    `House` can't be copied, since it holds `Door`
+tests/attributes/handle_move_errors.calx
+    moved
+tests/attributes/own_module.calx
+    `@mark` is defined in this module, so it can't be used here
+    `@tidy` can't be used in `helper`, since the attributes need that module themselves
+tests/attributes/refuse.calx
+    `Pair` has 2 fields, and `@at_most` takes at most 1
+tests/attributes/require_use_answer_errors.calx
+    `@wrong` asks for `Nope` to be used, but the code it generated for `quit` has no type, function or constant `Nope`
+    `@silent` asks for `Kept` to be used, with no message to give when it isn't
+tests/attributes/require_use_errors.calx
+    `joined` is a part that no struct lists, so it never runs: add `joined: Joined` to it
+    `stop` is a command that nothing registers: call `register_stop()`
+tests/attributes/test_errors.calx
+    `@test` is for a function on its own, not one in an `impl`
+    `@test` is for a function written in Calx
+    `@test` takes no arguments: a test is named by its function
+    the test `takes` takes no parameters and returns nothing, though it can fail: `fn takes() ! E`
+    the test `gives` takes no parameters and returns nothing, though it can fail: `fn gives() ! E`
+    the test `generic` can't be generic
+    the test `risky` can't be `unsafe`; use `unsafe { }` inside it
+    `@test` is already on `twice`
+tests/attributes/use_errors.calx
+    `@tag` is for a struct, since its first parameter is a `StructDecl`
+    `@tag`'s `name` is a `String`, so it takes a string literal
+    300 doesn't fit in a `u8`
+    -1 doesn't fit in a `u8`
+    `@tag`'s `loud` is a `bool`, so it takes `true` or `false`
+    `Color` has no variant `Pink`
+    `@tag`'s `color` is a `Color`, so it takes one of its variants, such as `Color.Red`
+    `@tag` needs its `color` argument
+    `@tag` takes 4 arguments
+    `@tag` has no parameter `size`
+    `color` is given twice
+    `@tag`'s `times` is a `u8`, not `u16`
+tests/basics/bom_errors.calx
+    expected `i32`, found `str`
+tests/basics/bom_inside_errors.calx
+    unexpected character `﻿` (U+FEFF), a byte order mark, which only the start of a file may have
+    (U+201C)
+tests/basics/reserved_name_errors.calx
+    `fail` is a reserved word, so it can't be used as the function's name; pick another name, such as `die` or `abort`
+    `type` is a reserved word, so it can't be used as a parameter name; pick another name, such as `kind`
+    `in` is a reserved word, so it can't be used as a field name; pick another name, such as `input`
+    `while` is a reserved word, so it can't be used as the constant's name; pick another name
+    `match` is a reserved word, so it can't be used as a name; pick another name, such as `found`
+tests/basics/shebang_errors.calx
+    expected `i32`, found `str`
+tests/basics/untyped_const_errors.calx
+    give the constant a type: `const API: str = ...`
+    give the constant a type: `const LIMIT: i32 = ...`
+    give the constant a type: `const MASK: u8 = ...`
+    give the constant a type: `const RATE: f64 = ...`
+    give the constant a type: `const BIG: i64 = ...`
+    give the constant a type: `const ON: bool = ...`
+    give the constant a type: `const NAMES: [str; 3] = ...`
+    give the constant a type, its value's: `const OTHER: Type = ...`
+tests/closures/errors.calx
+    `G` already has an `Fn` bound
+    a closure reads what it captures where it is, so it can't change `n`
+    `return` would leave the function around the closure
+    expected `i32`, found `usize`
+    expected `i32`, found `bool`
+    this closure takes 2 parameters, but 1 is wanted
+    can't tell what `x` is; give it a type
+    this closure reads `n`, so it can't be a `fn(...)`
+    `Fn(...)` is what a closure is called as, a bound
+    this closure reads `n`, so it can't be a `fn(...)`
+    `break` can't leave a closure
+    `map` makes a list of what the closure gives back, and it gives back nothing
+    expected `bool`, found `i32`
+    expected `Ordering`, found `bool`
+    `xs` is changed by `sort_by`, so the closure can't read it
+    `map` calls what it's given on each element, so it takes a closure
+    `sort_by` calls it as `Fn(i32, i32) -> Ordering`, so it can't be an `fn(String, String) -> Ordering`
+    `sort_by_key` compares the keys the closure gives back with `<`, so they must be `Copy`
+    an optional can't hold another optional
+    `count` takes one argument, a closure
+    `ws` can't be changed
+    `List<i32>` has no method `nope`
+    `map` makes an optional of what the closure gives back, and it gives back nothing
+    expected `bool`, found `i32`
+tests/closures/fnmut_errors.calx
+    `f` can change what it captures, so it's called one call at a time
+    `Fn(i32)` is an `Fn` bound, whose closures only read what they capture
+    `map` takes an `Fn`, whose closures only read what they capture
+    `f` can change what it captures, so a closure that uses it changes it too, and can only be passed to a parameter with an `FnMut` bound
+    `f` can change what it captures, so a closure that uses it changes it too
+    this `i32` value is unused
+    parameter `n` can't be changed; take it as `mut` to change it
+    `fixed` can't be changed; declare it with `var` to change it
+    a closure reads what it captures where it is, so it can't change `total` unless it's passed to a parameter with an `FnMut` bound
+    `total` is changed by the closure, so it can't be used again in the same call
+    `list` is changed by the closure, so it can't be used again in the same call
+    `list` can't be changed while a `for` loop goes over it
+    `total` is shared by every iteration of the `parallel for`
+    a closure reads what it captures where it is, so it can't change `total` unless it's passed to a parameter with an `FnMut` bound
+    `bag` is changed by the closure, so it can't be used again in the same call
+tests/closures/fnmut_moves.calx
+    `s` is what the closure reads from the code around it, where it is, so it can't be moved
+tests/closures/moves.calx
+    `f` is a closure or a function the caller passed, which can only be called
+    `s` is what the closure reads from the code around it, where it is, so it can't be moved
+    can't move `t` while the closure before it in this call reads `t`
+    `u` was moved, so it can't be used here
+    `n` is what the closure is given to read, so it can't be moved; move a copy with `n.copy()`
+tests/control/adaptor_errors.calx
+    `rev` goes backwards over a range, a list, an array or a zip of them, not the text's runes
+    `zip` goes over two lists or arrays side by side, not a `String`
+    `zip` goes over a list in a variable, or in a part of one
+    `step_by` goes over a range, as in `(0..n).step_by(2)`, not a `List<i32>`
+    `for x in mut` changes each element where it is, so it can't count with `enumerate`
+    the loop already counts with `enumerate`
+    the loop already goes backwards with `rev`
+    `rev` goes outside `zip` and `step_by`, as in `(0..n).step_by(2).rev()`
+    a `parallel for` goes over a range or a list's elements as they are
+    `rev` goes backwards over a range, a list, an array or a zip of them, not a `Map<String, i32>`
+    `enumerate` is only what a `for` loop goes over, as in `for (i, x) in xs.enumerate()`
+    `zip` takes one argument, the list or array to go over beside this one
+    `xs` can't be changed while a `for` loop goes over it
+    expected `i32`, found `u8`
+tests/control/for_mut_errors.calx
+    parameter `xs` can't be changed; take it as `mut` to change it
+    `x` never changes an element, so go over them without `mut`
+    `xs` can't be used while a `for ... in mut` loop changes its elements; reach them through `x`
+    `xs[...]` can't be used while a `for ... in mut` loop changes the elements of `xs`; reach them through `x`
+    `r.a` can't be used while a `for ... in mut` loop changes its elements; reach them through `x`
+    `r` can't be used while a `for ... in mut` loop changes the elements of `r.a`; reach them through `x`
+    `xs` can't be used while a `for ... in mut` loop changes its elements; reach them through `x`
+    a range's numbers can't be changed; `for x in mut` goes over the elements of a list, an array or a deque
+    a set's elements can't be changed where they are, since a change could move one; remove it and insert the new value
+    a map's keys can't be changed where they are, since a change could move one; change its values with `for v in mut m.values()`
+    `for x in mut` changes the elements of a list, an array, a deque or a slot map, or a map's values, not a text's runes
+    `for x in mut` changes the elements where they are, so it goes over a variable or a part of one, not a value made here
+    `for _ in mut` changes nothing; go over the elements without `mut`
+    a `for ... in mut` loop's variable is one name, a view of each element; take it apart in the body
+    a `for` loop's variable can't be `mut`; to change the elements, write `for y in mut ...`, or copy it into a `var`
+    the loop variable `y` can't be changed; copy it into a `var`, or change the elements with `for y in mut ...`
+tests/control/for_mut_moves.calx
+    `n` is a `mut` view of an element, so it can't be moved; move a copy with `n.copy()`, or take the element out of the list
+tests/control/iterator_errors.calx
+    `c` can't be changed; declare it with `var` to change it
+    an iterator gives values, not places
+    a loop over an iterator owns each value, so its pattern can't leave out a part that owns memory
+    `Both` is an iterator of `i32` and of `bool`, so a loop can't tell which it goes over
+    a `parallel for` goes over a range or a list's elements, not an iterator
+    `rev` goes backwards over a range, a list, an array or a zip of them, not a `Counter`
+tests/control/iterator_moves.calx
+    `w` might have been moved, so it can't be used here
+    `x` was moved, so it can't be used here
+tests/control/struct_head_errors.calx
+    `{` starts the block here; wrap the struct literal in parentheses or bind it to a name first
+    wrap the struct literal in parentheses
+    wrap the struct literal in parentheses
+    wrap the struct literal in parentheses
+    wrap the struct literal in parentheses
+    wrap the struct literal in parentheses
+    wrap the struct literal in parentheses
+    expected the end of the line, found `:`
+tests/control/while_let_errors.calx
+    function `ends` can reach its end without returning a value
+    this pattern matches every `i32`, so the loop would never stop there; write `loop`, with `let` inside
+    this pattern matches every `(usize, i32)`, so the loop would never stop there; write `loop`, with `let` inside
+    `while let x = opt` already unwraps the optional; match its value directly
+    only `loop` can break with a value
+    unknown name `y`
+tests/control/while_let_moves.calx
+    `s` is moved here on every pass through the loop, so the next pass can't use it; move a copy with `s.copy()`, or give it a new value before the loop comes around
+    `w` can't be changed while `x` is a view into it
+tests/derived/errors.calx
+    values of type `Boxed<T>` can't be compared with `==`; give `T` the bound `Equal`
+    `(T, i32)` can't be shown in a string; give `T` the bound `Display`
+    `Display` is already a bound of `T`
+    `Equal` is a built-in name
+    `*const i32` can't be shown in a string
+    `*const i32` can't be shown in a string, which `shown` needs for `T`
+tests/derived/hand_errors.calx
+    `eq` doesn't match `Equal`, which declares it as `fn eq(self, other: Wrong) -> bool`
+    the impl of `Order` for `Wrong` is missing `cmp`
+    `i32`'s `Display` is built in; only a struct or an enum can write its own
+    `Hash` needs `Equal`, which `Cell<T>` doesn't have; give `T` the bound `Equal`
+    `Hasher` is a built-in name
+    values of type `f64` can't be hashed, and floats have no `Hash`
+    parameter `h` can't be changed; take it as `mut` to change it
+    `Pos` can't be a key of a map or a set, since it has no `Hash`, and `Pos` has an `Equal` of its own, so it needs a `Hash` of its own that agrees with it
+    `Holder` can't be a key of a map or a set, since it has no `Hash`, since it holds `Pos`, and `Pos` has an `Equal` of its own
+    `eq` is what `==` calls; compare with `a == b`
+    `show` is what `{x}` calls; show a value with `print("{x}")`
+    `eq` is what `==` calls
+    field `state` of `Hasher` is private to `std.core`
+tests/derived/order_errors.calx
+    values of type `Boxed<T>` can't be compared with `<`; give `T` the bound `Order`
+    `Order` is already a bound of `T`
+    `Ordering` is a built-in name
+    values of type `Point` can't be compared with `<`, since it holds `f64`, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    values of type `f64` can't be compared with `cmp`, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    `sort` compares with `<`, which `f32` doesn't have, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    `Point` can't be compared with `<`, which `least` needs for `T`, since it holds `f64`, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    `sort` compares with `<`, which `Set<i32>` doesn't have, and maps and sets have no `Order`
+    values of type `Map<i32, i32>` can't be compared with `<`, and maps and sets have no `Order`
+    `xs` can't be changed; declare it with `var` to change it
+tests/errors/error_type_errors.calx
+    which can't become an `Error`
+    which can't become an `Error`
+    `.context` takes one argument
+    expected `String`
+    declare `! Error` on `kept` too
+    `half` can fail, so handle its error here
+tests/errors/errors.calx
+    `try` passes the error up, but `plain` can't fail; handle the error with `match`, or declare `! ParseError` on `plain`
+    `fail` returns an error, but `plain` can't fail
+    this call fails with an `IoError` and `mixed` fails with a `ParseError`
+    expected `ParseError`, found `IoError`
+    function `short` can reach its end without returning a value
+    a function can't fail with `()`
+    a C function can't fail
+    `parse` can fail, so handle its error here
+    `parse` can fail, so handle its error here
+    `parse` can fail, so handle its error here
+    `parse` can fail, so handle its error here
+    `ok` only matches a result
+    `ok` holds nothing here, since the call returns no value: write `ok`
+    this `match` doesn't cover `err(ParseError.Bad(_))`
+    `ok` matches the result of a call that can fail, and this is an `i32`
+    `try` passes the error up, but `main` can't fail; handle the error with `match`, or declare `! ParseError` on `main`
+    `try` passes up the error of a call that can fail, but this is an `i32`, which can't fail
+    its body can't pass an error up with `try`
+tests/errors/from_errors.calx
+    `From<IoError>` is already implemented for `AppError`
+    a value is already its own type; `try` passes `AppError` up as it is, so it needs no `From<AppError>`
+    `from` doesn't match `From<IoError>`, which declares it as `fn from(value: own IoError) -> Wrong`
+    generic parameter `T` isn't used by any of its members
+    `From` is a built-in name
+    `try` passes the error up, but this call fails with a `Wrong` and `pass` fails with an `AppError`; to convert one to the other, implement `From<Wrong>` for `AppError`
+    `From` is generic; give its type, as in `From<...>`
+    `Plain` isn't generic
+    `AppError` doesn't implement `From<Wrong>`
+    can't tell what `T` is in this call to `pick`
+tests/errors/main_errors.calx
+    `main` takes no parameters and returns nothing, though it can fail: `fn main() ! E`
+tests/errors/other_languages.calx
+    `str` has no method `lower`; write `to_lower_root()`, which changes the case as Java's `toLowerCase(Locale.ROOT)` does
+    has no method `toUpperCase`; write `to_upper_root()`
+    has no method `strip`; text's is `trim`
+    has no method `startswith`; text's is `starts_with`
+    has no method `length`; text's is `len`
+    has no method `slice`; a part of text is `s[a..b]`, from byte `a` up to `b`
+    has no method `substring`; a part of text is `s[a..b]`
+    has no method `to_string`; a `String` of a `str` is `String(s)`
+    has no method `to_string`; a copy of a `String` is `copy()`
+    `usize` has no method `to_f64`; write `f64.nearest(x)`, which rounds to the nearest f64
+    `u8` has no method `to_u64`; write `u64(x)`, which converts exactly
+    `i64` has no method `to_u8`; write `u8.wrap(x)` to keep the low bits, or `u8.try_from(x)`
+    `f64` has no method `to_i64`; write `i64.saturate(x)`
+    write `i64.saturate(x)`, which drops the fraction and clamps, then `u8.try_from` or `u8.wrap` of that
+    unknown name `List`; a list is `[]`, with its type on the variable
+tests/errors/private.calx
+    a `pub` function can't fail with it
+tests/errors/private_function_types.calx
+    `Gone` isn't `pub`, so a `pub` field of a `pub` struct can't hold it
+    `Part` isn't `pub`, so a `pub` field of a `pub` struct can't hold it
+tests/errors/range_literals.calx
+    `c` counts over a range of literals, which is an `i32`, but it's used as an index, a `usize`; write `0..names.len()` to go over its indexes, or `0usize..2`
+    `k` counts over a range of literals, which is an `i32`, but it's used as a `u8`; write `1u8..=3`
+tests/floats/mul_add_errors.calx
+    `mul_add` takes two arguments
+    `i32` has no method `mul_add`
+tests/floats/round_errors.calx
+    a constant's value must be known at compile time
+    a constant's value must be known at compile time
+    `i32.round` takes an `f32`, as Java's `Math.round(float)` does; for an `f64`, it's `i64.round`
+    `i64.round` takes an `f64`, as Java's `Math.round(double)` does; for an `f32`, it's `i32.round`, or `i64.round(f64(f))`
+    only `i32.round` and `i64.round` exist, matching Java's `Math.round`
+    `i64.round` rounds a float; write `i64(...)`
+    `i32` has no method `rint`
+    `n` is already an `i32`; remove the conversion
+    this is already an `i32`; remove the conversion
+tests/functions/default_errors.calx
+    an interface's functions can't have defaults; the types implementing it can give theirs
+    a parameter without a default can't follow one with a default; move `b` before `a`
+    a `mut` parameter can't have a default, since the function changes the variable it's given
+    a `List<i32>` parameter can't have a default; give it a `Copy` type, a `String`, an optional of one, or a list whose default is `[]`
+    a parameter's default must be a constant, such as a literal or a `const`
+    a parameter whose type is generic can't have a default yet
+    expected `i32`, found `str`
+    unknown name `a`
+    `some_of` takes 1 to 2 arguments, but more were given
+    missing argument `n` for `some_of`
+    missing argument `n` for `some_of`
+tests/functions/errors.calx
+    is `@track_caller`, so it can only be called
+    expected `fn(i64) -> i64`, found `fn(i32) -> i32`
+    so pass it as `mut ...` to show that
+    takes 1 argument, but 2 were given
+    a function value's parameters have no names
+    so calling it needs `unsafe`
+    can't tell what `T` is in `id` as a value
+    a function isn't compared, shown, hashed or ordered
+    a function isn't compared, shown, hashed or ordered
+    call the function it holds with `(h.f)(...)`
+    `n` is an `i32`, not a function
+    a parameter can't be `()`
+    a pointer can only be
+tests/functions/never_errors.calx
+    function `ends` returns `never`, but it can reach its end; end it with `panic`, a `loop` without `break`, or a call to another function that returns `never`
+    function `returns` returns `never`, so it can't `return`
+    `never` is only what a function returns, for one that never returns, as in `fn die(why: String) -> never`
+    a function that can fail can't return `never`
+    this code is never reached
+    `never` is only what a function returns, for one that never returns, as in `fn die(why: String) -> never`
+tests/generics/assoc_type_errors.calx
+    the impl of `Container` for `Bag` is missing `Item`
+    `List<String>` isn't `Copy`, which `Container` needs for `Self.Item`
+    `Other` isn't a type of `Container`
+    the interface gives the bounds of `Item`; an impl says which type it is
+    `+`
+    `C` has no type `Nope`; none of its bounds' interfaces has one
+    `T` has no type `Item`; give it a bound whose interface has one
+    `Plain` has no type `Item`
+tests/generics/dyn_errors.calx
+    `same` can't be called through a `dyn`, since its parameter `other` mentions `Self`
+    `into_parts` can't be called through a `dyn`, since it takes `own self`
+    `scaled` can't be called through a `dyn`, since what it gives back mentions `Self`
+    `SIDES` is a constant of the interface, which a `dyn` doesn't have
+    `dyn Shape` has no method `perimeter`
+    which doesn't implement `Shape`
+    a `mut` parameter of type `dyn Shape` takes a variable of that type
+    `==`
+    can't be shown
+tests/generics/index_errors.calx
+    `T` can't be indexed; give it a bound that can, such as `T: Index<usize>`
+    `Plain` can't be indexed; implement `Index<K>` for it, where `K` is the type of the index
+    `Cells` can't be set by index; implement `SetIndex<K, V>` for it
+    is a value its `Index` gives, so a part of it can't be set
+    `index` is what `a[k]` calls; write `a[k]`
+    so its key can't be a call, which would run twice
+    expected `usize`, found `str`
+tests/generics/instance_errors.calx
+    the instances of `S` never end
+    the instances of `L` never end
+    the instances of `E` never end
+    the instances of `D` never end
+    the instances of `Branch` never end
+    the instances of `MutA` never end
+    the instances of `Holder` never end
+    the instances of `FnGrow` never end
+    the instances of `DynGrow` never end
+    the instances of `MapGrow` never end
+    the instances of `SetGrow` never end
+    the instances of `HandleGrow` never end
+    the instances of `AssocGrow` never end
+    the instances of `PtrGrow` never end
+    the instances of `DefGrow` never end
+    expected `str`, found `i32`
+    can't be compared with `==`
+    can't be compared with `==`
+    can't be compared with `==`
+    the instances of `Remote` never end
+tests/generics/interface_generic_fn_errors.calx
+    `keep` takes 1 generic parameter in `Store`, so its impl does too
+    expected `i32`
+    `keep`'s `T` needs `Hash`, which `Store` doesn't give its `T`, so a call through the interface couldn't have it
+    `keep` can't be called through a `dyn`, since it's generic
+tests/generics/interface_repeated_fn_errors.calx
+    `count` is already in `Store`
+    which doesn't implement `Store`
+tests/generics/length_errors.calx
+    a length parameter is an array's length, so it's a `usize`, not a `u32`
+    `N` is a length, a `usize`, not a type; it's an array's length, as in `[T; N]`
+    generic parameter `N` is never used
+    expected `[i32; N]`, found `[i32; 2]`
+    can't tell what `N` is in this call to `zeros`; it's the length of an array
+    expected `[i32; 2]`, found `[i32; 3]`
+    can't tell what `N` is in this call to `unused`
+    `N` is a length, a `usize`, so it takes a number or a constant, as in `<8>`, not the type `i32`
+    expected `[i32; 2]`, found `[i32; 1]`
+tests/generics/length_type_errors.calx
+    an interface can't have a length parameter, `const N: usize`; a function, a struct, an enum, an impl or a type alias can
+    `take`'s `N` is a length, `const N: usize`, in `Sink`, so it is in its impl too
+    `W` is an array's length, and an array holds at least one element
+    `W` is a length, a `usize`, so it takes a number or a constant, as in `<8>`, not the type `i32`
+    `T` is a type, so it takes a type, not the length `4`
+    `W` is a length, which must be a constant
+    `Grid` takes 1 length, but 2 were given
+    expected `[i32; 2]`, found `[i32; 3]`
+    `repeated` takes 2 generic arguments, its types and lengths, or 1 type, whose lengths come from its arrays, but 3 were given
+    `T` is a type, so it takes a type, not the length `3`
+tests/generics/list_impl_errors.calx
+    is missing `len`
+    `List<i32>` has a method `len` of its own
+    `Named` is already implemented for `List<u8>`
+tests/generics/method_arg_errors.calx
+    `with` takes 1 type, but 2 were given
+    a float literal isn't an `i64`
+    `get` isn't generic
+    `len` doesn't take generic arguments
+    generic arguments after a name with a `.` are for calling a method
+tests/generics/prim_impl_errors.calx
+    is missing `parse`
+    `i64` has a function `parse` of its own, so its impl of `Read` can't have one
+    is missing `abs`, `MAX`
+    `f32` has a method `abs` of its own, so its impl of `Size` can't have one
+    `f32` has a constant `MAX` of its own
+    is missing `split`
+    `str` has a method `split` of its own
+tests/integers/byte_literal_errors.calx
+    a byte literal holds an ASCII character; write `\xHH` for a byte above 127
+    a byte literal holds exactly one byte
+    a byte literal holds exactly one byte
+    `\x` in a byte literal needs two hex digits, such as `b'\x7F'`
+    unknown escape `\q`
+tests/integers/div_wide_errors.calx
+    `i64` has no
+    takes three arguments
+    `usize` has no
+tests/integers/parse_radix_errors.calx
+    takes two arguments
+    takes a `str` or a `String` first
+    `f64` has no function `parse_radix`
+    can't be negative
+tests/integers/widening_errors.calx
+    it's for `u8`, `u16`, `u32` and `u64`
+    `usize` can be 32 or 64 bits, so use `u64(n)`
+    takes one argument
+tests/library/cdylib_errors.calx
+    a shared library exports at least one function to C: mark it `@export_c`
+tests/library/cdylib_main.calx
+    a shared library has no `main`
+tests/library/close_errors.calx
+    `lib` was moved
+tests/library/export_errors.calx
+    `fine` is already defined
+    an `@export` function can't be generic
+    an `@export` function can't be `@track_caller`
+    names that start with `cx_` are the runtime's
+    `@export` takes no arguments
+    `@export` is for a function written in Calx
+    `@export` is for a function on its own, not one in an `impl`
+    `@export` is already on `twice`
+    a library has no `main`
+tests/library/library_errors.calx
+    `Library.open` runs code from outside the program
+    this call can fail, so handle its error here
+    a `Library` is opened with `Library.open(path)`
+    `Library` has no function `load`
+    can't tell what type of function to find
+    `find` gives a function, so what it finds is a `fn(...)`, not an `i32`
+    `find` takes one generic argument
+    `Library` has no method `get`; find an exported function with `find<fn(...)>(name)`
+    `Library` has no method `unload`; unload it with `close()`
+    `find` takes the name as a `str` or a `String`, not an `i32`
+    a library is a handle to code the program loaded
+    `Library` can't be copied; a library is closed once, by whatever holds it
+    `has` takes one argument
+    `close` unloads the library
+tests/library/no_exports.calx
+    a library exports at least one function: mark it `@export`
+tests/library/on_load_errors.calx
+    a library has one `@on_load` function; call the others from it
+    `@on_load` takes no arguments: the library runs the function as it's loaded
+    an `@on_load` function takes nothing and returns nothing: `fn takes()`
+    an `@on_load` function takes nothing and returns nothing: `fn gives()`
+    an `@on_load` function can't fail, since nothing calls it that could take the error
+    a function is `@on_load` or `@export_c`, not both; mark one that calls the other
+    an `@on_load` function can't be generic
+    an `@on_load` function can't be `unsafe`
+    an `@on_load` function can't be `@track_caller`
+    `@on_load` is already on `twice`
+    a library has one `@on_load` function
+    `@on_load` is for a function written in Calx
+    `@on_load` is for a function on its own, not one in an `impl`; mark one that calls it
+    `@on_load` is for a function in the library's main file, which the library runs as it's loaded; call this one from there
+tests/library/on_load_lib_errors.calx
+    `@on_load` runs as a static or shared library is loaded, so it's for `--staticlib` and `--cdylib` builds
+tests/library/on_load_plugin_errors.calx
+    a plugin runs only when its host calls it, after `bind` and `calx_init()`, so it has no `@on_load`
+tests/library/on_load_program_errors.calx
+    `@on_load` runs as a static or shared library is loaded, so it's for `--staticlib` and `--cdylib` builds; a program starts in `main`
+tests/library/plugin_errors.calx
+    `extern` isn't allowed in `--safe-only` builds
+    `host: true` is only for a native program
+    `unsafe` isn't allowed in `--safe-only` builds
+tests/library/safe_only_errors.calx
+    `extern` isn't allowed in `--safe-only` builds
+    `extern` isn't allowed in `--safe-only` builds
+    `unsafe fn` isn't allowed in `--safe-only` builds
+    `unsafe` isn't allowed in `--safe-only` builds
+    a raw pointer type isn't allowed in `--safe-only` builds
+    an `extern "C" fn` type isn't allowed in `--safe-only` builds
+    `unsafe impl` isn't allowed in `--safe-only` builds
+    `unsafe` isn't allowed in `--safe-only` builds
+tests/library/staticlib_errors.calx
+    a static library exports at least one function to C: mark it `@export_c`
+tests/library/staticlib_main.calx
+    a static library has no `main`
+tests/lists/box_errors.calx
+    `Node` holds itself, so it would have no end; hold it through a `Box`, which keeps it on the heap: `Box<Node>`
+    a `Box` holds one value, which isn't indexed; it's `b.value`
+    `Box<i32>` has no method `push`; its value is `b.value`, as in `b.value.push()`
+    `Box<i32>` has no method `len`; its value is `b.value`, as in `b.value.len()`
+    a `Box` isn't written as a list; make it with `Box(value)`
+    expected `Box<i32>`, found `List<i32>`
+    a `for` loop doesn't go over a `Box`, which holds one value: `b.value`
+    `Box<Cell>` has one field, `value`, the value it holds: `cell.value.name`
+    `Box` takes one value, the one it holds: `Box(n)`
+    `Box` takes one value, the one it holds: `Box(n)`
+    `Box` takes one generic argument, the type of the value it holds: `Box<Node>(n)`
+    a box can't hold `()`
+    `Box<i32>` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`, and a `Box` has no `JavaHash`, since Java has no boxes to have one
+tests/lists/box_moves.calx
+    can't move the value out of `cell`, which keeps it; move a copy with `.copy()`
+tests/lists/deque_errors.calx
+    `Deque<T>()` takes no arguments; push the elements, or write them as `[a, b]`
+    can't tell what this deque holds; give it, as in `Deque<i32>()`, or give the variable a type
+    `Deque` takes one generic argument, the type of its elements: `Deque<i32>`
+    a deque can't hold `()`
+    a list can't hold `()`
+    unknown type `Nope`
+    `Deque<i32>` has no method `push`; a deque adds at either end, with `push_last`, or `push_first`, which is Java's `push`
+    `Deque<i32>` has no method `pop`; a deque takes from either end, with `pop_last`, or `pop_first`, which is Java's `pop`
+    `Deque<i32>` has no method `offer`; a deque's is `push_last`
+    `Deque<i32>` has no method `push_front`; a deque's is `push_first`
+    `Deque<i32>` has no method `poll`; a deque's is `pop_first`
+    `Deque<i32>` has no method `pollLast`; a deque's is `pop_last`
+    `Deque<i32>` has no method `peek`; a deque's is `first`
+    `Deque<i32>` has no method `back`; a deque's is `last`
+    `Deque<i32>` has no method `size`; a deque's is `len`
+    `Deque<i32>` has no method `sort`
+    a float literal isn't an `i32`
+    `first` copies the element out, so it needs elements that are `Copy`, and `String` owns memory; read it in place with `d[0]`
+    `last` copies the element out, so it needs elements that are `Copy`, and `String` owns memory; read it in place with `d[d.len() - 1]`
+    values of type `Deque<i32>` can't be compared with `<`
+    `Deque<Cell>` can't be a key of a map or a set, since it has no `Hash`
+tests/lists/deque_moves.calx
+    can't move an element out of `d`; take it out with `pop_first` or `pop_last`, or move a copy with `.copy()`
+tests/lists/extend_slice_errors.calx
+    `xs` is changed by `extend`, so it can't be what's added; add a copy
+    `xs` is changed by `extend`, so it can't be what's added; add a copy
+    `extend` adds the elements of a list or an array of `i32`, not a `List<String>`
+    `extend` adds the elements of a list or an array of `i32`, not an `i32`
+    `extend` takes one argument, the list or array whose elements it adds
+    `fixed` can't be changed; declare it with `var` to change it
+    a slice of a list is a new list, so changing it wouldn't change this one; change the elements by index: `xs[i] = ...`
+    index 5 is past the end of the array, which has 3 elements
+    the range starts after it ends
+    `..=` needs the index it goes up to
+    `extend` copies the elements, and `Receiver<i32>` can't be copied
+    a slice copies the elements, and `Receiver<i32>` can't be copied
+tests/lists/priority_queue_errors.calx
+    `T` can't be in a `PriorityQueue`, since it has no `Order`; give `T` the bound `Order`
+    `T` can't be in a `PriorityQueue`, since it has no `Order`; give `T` the bound `Order`
+    `f64` can't be in a `PriorityQueue`, since it has no `Order`, and floats have no `Order`
+    `PriorityQueue<T>()` takes no arguments, since its elements go in their `Order`
+    a `PriorityQueue` can't be indexed, since only its least element has a place that means anything; read it with `peek`, or go over the queue in a loop
+    `PriorityQueue<i32>` has no method `add`; Java's `add` is `push`
+    `PriorityQueue<i32>` has no method `poll`; Java's `poll` is `pop`
+    `PriorityQueue<i32>` has no method `sort`
+    `PriorityQueue<i32>` has no method `remove_if`; mark the elements in a loop over the queue, then take them out with `remove_marked(marks)`
+    a `PriorityQueue` isn't written as a list; make it with `PriorityQueue<T>()` and `push` each element
+    expected `PriorityQueue<i32>`, found `List<i32>`
+    `peek` copies the element out, so it needs elements that are `Copy`, and `String` owns memory; take it out with `pop`, or read it in a loop, which starts with it
+    `PriorityQueue<i32>` can't be a key of a map or a set, since it has no `Hash`, and a `PriorityQueue` has no `Hash`
+    `q` can't be changed while a `for` loop goes over it
+    `Job` can't be in a `PriorityQueue`, since it has no `Order`, since it holds `f64`
+tests/lists/shared_errors.calx
+    a `Shared` holds only what's `Send`, so `T` needs the bound: `T: Send`
+    `c.value.scale` can't be changed: every copy of `c` reads the one value it shares, so nothing changes it; change a copy, `c.value.copy()`, and share that
+    `c.value.names` can't be changed
+    `c.value` can't be changed
+    `c.value` can't be changed
+    `c.value` can't be changed
+    `c.value.names` can't be changed
+    a `Shared` holds one value, which isn't indexed; it's `c.value`
+    a `Shared` isn't written as a list; make it with `Shared(value)`
+    expected `Shared<i32>`, found `Box<i32>`
+    `Shared` takes one value, the one it holds: `Shared(c)`
+    a `for` loop doesn't go over a `Shared`, which holds one value
+tests/lists/shared_moves.calx
+    can't move the value out of `c`, which keeps it; move a copy with `.copy()`
+    can't move `c.value.names` out of `c`; move a copy with `c.value.names.copy()`
+tests/lists/sum_min_max_errors.calx
+    `sum` adds numbers, and `List<String>` holds `String`
+    `sum` adds numbers, and `List<bool>` holds `bool`
+    `max` compares with `<`, which `Mob` doesn't have, since it holds `f64`, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    `min` compares with `<`, which `Receiver<i32>` doesn't have
+    `sum` takes no arguments
+tests/mail/send_errors.calx
+    `T` isn't `Send`, which `Outbox` needs for `M`; give `T` the bound `Send`
+    `Send` is already a bound of `T`
+tests/maps/errors.calx
+    `T` can't be a key of a map or a set, since it has no `Hash`; give `T` the bound `Hash`
+    `T` can't be a key of a map or a set, since it has no `Hash`; give `T` the bound `Hash`
+    `f64` can't be a key of a map or a set, since it has no `Hash`, and floats have no `Hash`, since `NaN` isn't equal to itself
+    `Point` can't be a key of a map or a set, since it has no `Hash`, since it holds `f64`, and floats have no `Hash`, since `NaN` isn't equal to itself
+    a set can't be indexed; ask whether it has a value with `contains`
+    `get` copies the value out, so it needs values that are `Copy`, and `String` owns memory; look at it where it is with `if let v = m.find(key)`, or with `m[key]` when the key is there
+    `m` can't be changed while a `for` loop goes over it
+    can't tell what this map holds
+tests/maps/find_errors.calx
+    `find` gives a view of the value where it is, so it's what `if let`, `while let` or `let ... else` matches: `if let v = m.find(key) { ... }`
+    `find` gives a view of the value where it is, so it's what `if let`, `while let` or `let ... else` matches: `if let v = m.find(key) { ... }`
+    `find` gives a view of the value where it is, so it's what `if let`, `while let` or `let ... else` matches: `if let v = m.find(key) { ... }`; `get` gives a copy
+    `fixed` can't be changed; declare it with `var` to change it
+    nothing is changed through the names `if let ... = mut` binds; match without `mut`
+    `find` looks in a map in a variable or a part of one, which the names hold; put the map in a variable first
+    `if let x = opt` already unwraps the optional; match its value directly
+    expected `i32`, found `str`
+    `find` takes one argument, the key
+    `Set<i32>` has no method `find`
+    `m` can't be used while `if let ... = mut` changes `m.find(...)`; reach it through the names the pattern binds
+tests/maps/find_moves.calx
+    `m` can't be changed while `v` is a view into it
+    `v` is a view of the value in `m`, so it can't be moved; move a copy with `v.copy()`, or take the value out with `m.remove(key)`
+    `v` is a view of the value in `lists`, so it can't be moved; move a copy with `v.copy()`, or take the value out with `lists.remove(key)`
+    `m` can't be changed while `w` is a view into it
+    a `var` owns its value, and what `m.find(...)` finds stays in `m`; change it there with `let v = mut m.find(key) else { ... }`, or take it out with `m.remove(key)`
+    `lv` is a view of the value in `lists`, so it can't be moved; move a copy with `lv.copy()`, or take the value out with `lists.remove(key)`
+tests/maps/java_errors.calx
+    `JavaHash` needs `Equal`, which `Holder<T>` doesn't have; give `T` the bound `Equal`
+    `i32`'s `JavaHash` is built in; only a struct or an enum can write its own
+    `T` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`; give `T` the bound `JavaHash`
+    `T` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`; give `T` the bound `JavaHash`
+    `f64` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`, and floats have no `JavaHash`: `==` on them isn't Java's `equals`, so they can't be keys
+    `Point` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`, and a struct or an enum has the `JavaHash` it writes, as a Java class has the `hashCode` it writes: `impl JavaHash for Point`
+    `(i32, i32)` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`, and only numbers, `bool`, `char`, `rune`, text and lists have a `JavaHash` built in
+    `List<Point>` can't be a key of a `JavaHashMap` or a `JavaHashSet`, since it has no `JavaHash`, since it holds `Point`, and a struct or an enum has the `JavaHash` it writes, as a Java class has the `hashCode` it writes: `impl JavaHash for Point`
+    `JavaHashMap<i32, i32>` has no method `capacity`
+    `Map<i32, i32>` has no method `compute_if_absent`
+    `JavaHashMap<...>()` takes at most one argument, the capacity Java's `new HashMap<>(n)` starts with
+    expected `JavaHashMap<i32, i32>`, found `Map<i32, i32>`
+    `(i32, i32)` has no `java_hash`, since it has no `JavaHash`, and only numbers, `bool`, `char`, `rune`, text and lists have a `JavaHash` built in
+    call `java_hash` on a value: `x.java_hash()`
+    `java_hash` takes no arguments
+tests/maps/linked_errors.calx
+    `T` can't be a key of a map or a set, since it has no `Hash`; give `T` the bound `Hash`
+    `T` can't be a key of a map or a set, since it has no `Hash`; give `T` the bound `Hash`
+    `f64` can't be a key of a map or a set, since it has no `Hash`
+    `LinkedMap<...>()` takes no arguments, since how big a table starts doesn't change the order of its keys; make room with `reserve(n)`
+    `first` copies the key out, so it needs keys that are `Copy`, and `String` owns memory; take it out with `pop_first`, or read it in a loop, which starts at the first
+    `LinkedSet<String>` has no method `trim`
+    `LinkedMap<i32, i32>` has no method `compute_if_absent`
+    `m` can't be changed while a `for` loop goes over it
+    `fixed` can't be changed; declare it with `var` to change it
+    `Map<i32, i32>` has no method `insert_last`
+    expected `LinkedMap<i32, i32>`, found `Map<i32, i32>`
+tests/maps/moves.calx
+    can't move a value out of `m`; take it out with `remove`, or move a copy with `.copy()`
+tests/maps/open_errors.calx
+    `T` can't be a key of an `OpenHashMap` or an `OpenHashSet`, since it has no `JavaHash`; give `T` the bound `JavaHash`
+    `T` can't be a key of an `OpenHashMap` or an `OpenHashSet`, since it has no `JavaHash`; give `T` the bound `JavaHash`
+    `f64` can't be a key of an `OpenHashMap` or an `OpenHashSet`, since it has no `JavaHash`, and floats have no `JavaHash`: `==` on them isn't Java's `equals`, so they can't be keys
+    `Point` can't be a key of an `OpenHashMap` or an `OpenHashSet`, since it has no `JavaHash`, and a struct or an enum has the `JavaHash` it writes, as a Java class has the `hashCode` it writes: `impl JavaHash for Point`
+    `OpenHashMap<i32, i32>` has no method `capacity`
+    `OpenHashMap<i32, i32>` has no method `compute_if_absent`
+    `JavaHashMap<i32, i32>` has no method `trim`
+    `JavaHashMap<i32, i32>` has no method `remove_marked`
+    this `List<usize>` value is unused; discard it with `_ = ...` if that's intended
+    `OpenHashMap<...>()` takes at most two arguments, the expected size and the load factor, as fastutil's constructor does
+    expected `f32`, found `f64`
+    expected `OpenHashMap<i32, i32>`, found `JavaHashMap<i32, i32>`
+tests/maps/slot_map_errors.calx
+    a `Handle` comes from its slot map's `insert`
+    can't tell what this slot map holds
+    `SlotMap` takes one generic argument, the type of its values: `SlotMap<Entity>`
+    a slot map can't hold `()`
+    `SlotMap<T>()` takes no arguments; put the values in with `insert`
+    expected `Handle<String>`
+    expected `Handle<String>`, found `Handle<Pos>`
+    `get` copies the value out, so it needs values that are `Copy`
+    has no method `push`; a slot map's is `insert`, which gives the handle of the value
+    a slot map's keys are its handles, from `handles()`
+    a `SlotMap` isn't written as a list
+    `find` gives a view of the value where it is
+    and a `SlotMap` has no `Hash`
+    `Handle<String>` has no method `slot`
+    `fixed` can't be changed; declare it with `var` to change it
+tests/maps/slot_map_moves.calx
+    can't move a value out of `m`; take it out with `remove`, or move a copy with `.copy()`
+tests/maps/sorted_errors.calx
+    `T` can't be a key of a `SortedMap` or a `SortedSet`, since it has no `Order`; give `T` the bound `Order`
+    `T` can't be a key of a `SortedMap` or a `SortedSet`, since it has no `Order`; give `T` the bound `Order`
+    `f64` can't be a key of a `SortedMap` or a `SortedSet`, since it has no `Order`, and floats have no `Order`, since `NaN` is neither less than nor greater than anything; compare them with `total_cmp`
+    `SortedMap<...>()` takes no arguments, since its keys go in their `Order`; keys that go in another order are of a type with that `Order`
+    `first` copies the key out, so it needs keys that are `Copy`, and `String` owns memory; take it out with `pop_first`, or read it in a loop, which starts at the least
+    `floor` copies the key out, so it needs keys that are `Copy`, and `String` owns memory; go over the keys from it with `for k in s.range(x..)`
+    `SortedSet<String>` has no method `reserve`
+    `SortedMap<i32, i32>` has no method `insert_last`
+    `range` goes over the keys in a `for` loop: `for (k, v) in m.range(a..b)`
+    `range` takes a range of keys: `a..b`, `a..=b`, `a..`, `..b` or `..=b`
+    expected `i32`, found `str`
+    `m` can't be changed while a `for` loop goes over it
+    `fixed` can't be changed; declare it with `var` to change it
+    expected `SortedMap<i32, i32>`, found `Map<i32, i32>`
+tests/maps/sorted_moves.calx
+    can't move a value out of `m`; take it out with `remove`, or move a copy with `.copy()`
+tests/match/let_mut_errors.calx
+    `let ... = mut` changes the value where it is, so it matches a variable or a part of one, not a value made here; match without `mut`, or put the value in a `var` first
+    `let p = mut place` needs an `else`: it matches the place and binds `mut` views of its parts, as `if let` does; a pattern that always matches needs no views, so change the parts through the place
+    a `var` owns its value, and `= mut` binds views of a place's parts; write `let p = mut place else`, then change them through its names
+    nothing is changed through the names `let ... = mut` binds; match without `mut`
+    `d.root` can't be used while `let ... = mut` changes it; reach it through the names the pattern binds
+    `d` can't be used while `let ... = mut` changes `d.root`; reach it through the names the pattern binds
+    parameter `o` can't be changed; take it as `mut` to change it
+tests/match/match_mut_errors.calx
+    `match mut` changes the value where it is, so it matches a variable or a part of one, not a value made here; match without `mut`, or put the value in a `var` first
+    parameter `n` can't be changed; take it as `mut` to change it
+    `n` can't be changed; declare it with `var` to change it
+    nothing is changed through the names `match mut` binds; match without `mut`
+    `d.root` can't be used while `if let ... = mut` changes it; reach it through the names the pattern binds
+    `d` can't be used while `match mut` changes `d.root`; reach it through the names the pattern binds
+    `n` can't be used while `match mut` changes it; reach it through the names the pattern binds
+    each name `match mut` binds is a `mut` view already; leave out this `mut`
+    a pattern binds a copy; to change the value where it is, match it with `match mut` or `if let ... = mut`, or copy it into a `var`
+tests/match/match_mut_moves.calx
+    `s` is a `mut` view of a part of `n`, so it can't be moved; move a copy with `s.copy()`, or match without `mut` to take the value apart
+tests/modules/import_failed_errors.calx
+    `nums` has no `missing`
+    `hidden` isn't `pub` in `nums`
+    `f32` is a built-in name
+tests/modules/import_list_empty.calx
+    an import list names what it imports, as in `.{Name}`; to import the module itself, leave the list out
+tests/modules/module_line_errors.calx
+    expected identifier in a name, found end of line
+    expected the end of the line, found identifier
+    expected the end of the line, found integer literal
+tests/modules/qualified_errors.calx
+    `util` is already imported, as `util`
+    `geo.shapes as shapes` doesn't rename anything; import it as `geo.shapes`
+    `print` is a built-in name, so the module needs another
+    `Pt` is already the name of a struct here; Calx doesn't allow shadowing, but `as` can rename the import
+    `other` is imported but never used
+    `util` is already the name of the module `util`
+    `util` is already the name of the module `util`; Calx doesn't allow shadowing
+    `geo` is already the name of the module `geo.shapes`
+    `util` has no `nope`
+    `secret` isn't `pub` in `util`
+    `util` is the module `util`, not a value; write one of its items, as in `util.twice`
+    `util` is the module `util`, not a type
+    `geo` is the module `geo.shapes`, not a type; write one of its items, as in `geo.Square`
+    `twice` is imported by name, so write `twice` rather than `util.twice`
+    `geo.shapes` has no `Missing`
+    `geo.shapes` has no `Nope`
+    `util` is the module `util`, not a function
+tests/modules/rename_errors.calx
+    `area` is already imported, as `size`
+    `LIMIT as LIMIT` doesn't rename anything; import it as `LIMIT`
+    `main` is already the name of a function here; Calx doesn't allow shadowing
+    `double` is imported but never used
+tests/operators/errors.calx
+    `T` has no `+`; give it a bound that does, such as `T: Add<T>`
+    `Pt` has no `+`; implement `Add<T>` for it, where `T` is the type on the right
+    `Pt` has no `-`; implement `Neg` for it
+    `+` calls `Add` on the value on its left, and a number can't implement it; put a `V` first: `x + 2.0`
+    `-` calls `Sub` on the value on its left, and a number can't implement it
+    `add` is what `+` calls; write `a + b`
+    `add` is what `+` calls; write `a + b`
+    expected `V`, found `f64`
+    `V` has no `*`; implement `Mul<T>` for it, where `T` is the type on the right
+    the place can't hold a call, which would run twice
+    `&` needs integers, not `V`
+tests/operators/reserved.calx
+    `Add` is a built-in name
+    `Neg` is a built-in name
+tests/optionals/call_errors.calx
+    `?.` calls a method of an optional, but this is a `Crate`; write `.`
+    `?.bump()` changes the value, and `?.` only looks at it or takes it
+    `Crate` has no method `thrice`
+    this `i32?` value is unused
+tests/optionals/inner_errors.calx
+    `xs` is a `List<i32>?`, which has no method `len`; for `List<i32>.len`, take the value out first: `xs ?? List<i32>()`, `let x = xs else { ... }` or `xs?.len()`
+    `page` is a `String?`, and `String?.replace` takes one argument; for `String.replace`, take the value out first: `page ?? String()`, `let page = ... else { ... }` or `page?.replace(...)`
+    `page` is a `String?`, which has no method `len`; for `String.len`
+    this is a `String?`, which has no method `trim`; for `String.trim`, take the value out first: `read_page() ?? String()`, `let x = read_page() else { ... }` or `read_page()?.trim()`
+    `c` is a `Crate?`, which has no method `grow`; for `Crate.grow`, take the value out first: `c ?? ...`
+    `k` is an `i32?`, which has no method `abs`; for `i32.abs`, take the value out first: `k ?? 0`
+    `i32?` has no method `sqrt`
+    `ws` is a `List<i32>?`, and `List<i32>?.map` takes one argument, a closure; for `List<i32>.map`
+    `take` takes no arguments
+tests/optionals/take_errors.calx
+    take it as `mut` to change it
+    declare it with `var`
+    expected `i32`
+    has no method `put`
+tests/ownership/mut_parts_errors.calx
+    `w` is passed as `mut`, so it can't be used again in the same call
+    `w` is passed as `mut`, so it can't be used again in the same call
+    `w` is passed as `mut`, so it can't be used again in the same call
+    `w` is passed as `mut`, so it can't be used again in the same call
+tests/ownership/var_let_else_errors.calx
+    a `var` owns its value, and `self.part` can't be taken apart here; take the value out with `self.part.take()`, or change a copy, from `self.part.copy()`
+    a `var` owns its value, and `h.part` can't be taken apart here; take the value out with `h.part.take()`, or change a copy, from `h.part.copy()`
+    a `var` owns its value, and `h.pair` can't be taken apart here; change a copy, from `h.pair.copy()`
+tests/parallel/element_errors.calx
+    `total` is shared by every iteration of the `parallel for`, so it can't be changed here; an iteration can change only its own element, through `x`
+    `out[i]` can be reached by more than one iteration of the `parallel for`, so it can't be changed here; an iteration can change only its own locals; to change each element, go over them with `parallel for i in mut ...`
+    `xs` can't be used while a `for ... in mut` loop changes its elements; reach them through `x`
+    `xs` can't be changed while a `for` loop goes over it
+    a `parallel for` goes over a range of indexes, such as `0..xs.len()`, or the elements of a list, an array, a slot map, a map or a set, not a `Deque<i32>`
+    a `parallel for` doesn't go over a sorted table, whose keys are in a tree; go over it with `for`, or put what each iteration needs in a list and go over that
+    a `parallel for` goes over a range of indexes, such as `0..xs.len()`, or the elements of a list, an array, a slot map, a map or a set, not the text's runes
+    a map's keys can't be changed where they are, since a change could move one; change its values with `for v in mut m.values()`
+    `total` is shared by every iteration of the `parallel for`, so it can't be changed here; an iteration can change only its own element, through `v`
+    `m` can't be used while a `for ... in mut` loop changes its elements; reach them through `v`
+    `sm` can't be used while a `for ... in mut` loop changes its elements; reach them through `x`
+    `values` goes over a map's values in a `for` loop: `for v in m.values()`, or `for v in mut m.values()` to change them
+tests/parallel/errors.calx
+    its body can't `return`
+    `c.total` is shared by every iteration of the `parallel for`
+    `xs` is shared by every iteration
+    `xs[n - 1 - k]` can be reached by more than one iteration
+    `xs[0]` can't be read in this `parallel for`
+    `c.parts` can't be read in this `parallel for`
+    it can't `break`
+tests/parallel/pool_errors.calx
+    `parallel(...)` takes the pool the loop runs on, a `Pool` from `std.pool`, not an `i32`
+    a `parallel(pool) for` runs on a pool in a variable, which it only reads; make it with `let pool = Pool.new(4)`, and close it with `pool.close()`
+    can't be copied
+tests/plugin/read_escape.calx
+    can't move `s.names` out of `s`, a view of the caller's value
+    can't move an element out of `s.names`
+    can't move an element out of `s.lists`
+tests/plugin/read_refuse.calx
+    parameter `s` can't be changed
+    `read` can't be given `Arena`
+    `read` can't be given `ArenaHolder`, which holds `Arena`
+    `read` can't be given `Shared<List<i64>>`
+    `read` can't be given `Receiver<i64>`
+    `read` can't be given `dyn Sized`
+    expected `fn(Counts, I) -> O`
+    expected `fn(mut Counts, I) -> O`
+    this closure reads `k`, so it can't be a `fn(...)`
+    this closure reads `names`, so it can't be a `fn(...)`
+    a plugin's call can't use `unsafe`
+    `cx_fuel_left` is a C function, so calling it needs `unsafe`
+tests/plugin/refuse.calx
+    a plugin's call can't use `unsafe`
+    `run` can't be given `Sender<i32>`
+    a plugin's call can't use `unsafe`
+    `run` can't be given `Shared<List<String>>`
+    `run` can't be given `Sender<i32>`: what a plugin keeps
+    `run` can't be given `dyn Named`
+    `start` can't be given `Holder`, which holds `Shared<List<String>>`
+    `start` can't be given `DynHolder`, which holds `dyn Named`
+    a closure given to a plugin's call can't read `names`
+    a closure given to a plugin's call can't read `r`
+    a closure given to a plugin's call can't read `d`
+    a closure given to a plugin's call can't read `mixed`
+    a closure given to a plugin's call can't read `pair`
+    a plugin's call can't use `unsafe`
+    a plugin's call can't use `unsafe`
+    a closure given to a plugin's call can't read `names`
+    a closure given to a plugin's call can't read `d`
+    a plugin's call can't use `unsafe`
+    `run` can't be given `Arena`
+    `start` can't be given `Arena`
+    `start` can't be given `ArenaHolder`, which holds `Arena`
+    `call` can't be given `Arena`
+    `call` can't be given `ArenaHolder`, which holds `Arena`
+    a closure given to a plugin's call can't read `a`
+    a closure given to a plugin's call can't read `a`
+    a closure given to a plugin's call can't read `a`
+    a closure given to a plugin's call can't read `mixed_arena`
+    a closure given to a plugin's call can't read `xs`
+    a closure given to a plugin's call can't read `xs`
+tests/simd/errors.calx
+    `f32x4` takes 4 lane values
+    `from_halves` is for 256-bit SIMD vectors, not `f32x4`
+    `shuffle` lane index must be a compile-time constant
+    `shuffle` lane index 8 is out of range (0 to 7)
+    `bitcast` needs a SIMD type of the same byte size (16 bytes), not an `f32x8`
+    `select` is called on an integer mask vector, not an `f32x4`
+    an unsigned `u32x4` can't be negated
+    loading a SIMD vector from a raw pointer needs `unsafe`
+    this is a pointer, `*const f32`, which can only be used inside `unsafe`
+tests/std/cli_commands_errors.calx
+    `@cli` is for a struct, or an enum whose variants are commands
+    `Rect` is a command, so it holds one struct with `@cli`, which reads its arguments, or nothing
+    `Two` is a command, so it holds one struct with `@cli`, which reads its arguments, or nothing
+    `Tuple` is a command, so it holds one struct with `@cli`, which reads its arguments, not a `(i32, i32)`
+    `@cli` reads a command into an enum that isn't generic
+    `command` takes the command, so `again` can't too
+    `command` takes the command, which is the first argument by place, so `file` can't be by place
+    `command` takes the command, which is the first argument by place, so `file` can't be by place
+    `command` takes the command, so it's neither by place nor has `@short`
+    `commands` takes the command, so it's an enum with `@cli`, or an optional one, with no default, not a `List<Command>`
+    `command` takes the command, so it's an enum with `@cli`, or an optional one, with no default, not a `Command`
+    `@command` takes no arguments
+tests/std/cli_errors.calx
+    `@cli` can't read `pair`, a `(i32, i32)`; a field is a `T`, a `T?` or a `List<T>`
+    a flag is `false` until it's given, so `quiet` can't start `true`
+    `maybe` is a flag, a `bool` that's given or not, so it's neither optional, a list nor by place
+    `-h` is the help's, so `height` can't have it
+    `-v` is given to two fields
+    `out` comes after `files`, which takes the arguments left
+    `to` is needed, so it can't come after `from`, which isn't
+    `@short` takes the option's letter, as a string: `@short("n")`
+    `--help` is the help's, so a field can't be named `help`
+    `file` is an argument by place, so it can't have `@short`
+    `@cli` reads arguments into a struct that isn't generic
+    `@choices` is for an enum whose variants hold no data, and `Size` does
+tests/std/enum_attr_errors.calx
+    `@json_enum` writes an enum as the name of its variant, so its variants can't hold anything, as `Circle` does
+    `@toml_enum` writes an enum as the name of its variant, so its variants can't hold anything, as `Move` does
+tests/std/json_attr_errors.calx
+    `@json` can't write a generic struct's JSON yet
+    `@json` writes maps with `String` keys, since JSON's keys are text, not `Map<i32, String>`
+    `@json` can't write a `(i32, i32)` field yet: it writes numbers, `bool`, `String`, `Json`, lists, maps with `String` keys, optionals, and types with `@json` of their own
+    `@json_key` takes the key, as a string: `@json_key("serverPort")`
+    `@json` can't write two fields as the member `port`; give one another name with `@json_key`
+tests/std/json_field_errors.calx
+    `@json` doesn't read `@json_name`; the attributes it reads on fields are `@json_key`
+tests/std/memory_global_errors.calx
+    `put` is an `unsafe` function, so calling it needs `unsafe`
+    `take` is an `unsafe` function, so calling it needs `unsafe`
+    `Pointing` isn't `Send`, which `put` needs for `T`
+    `Pointing` isn't `Send`, which `Global` needs for `T`
+tests/std/memory_uninit_errors.calx
+    `uninit` is an `unsafe` function, so calling it needs `unsafe`
+    `String` isn't `Copy`, which `uninit` needs for `T`
+tests/std/missing.calx
+    the standard library has no module `std.nothing`
+tests/std/own_std.calx
+    `std` is the standard library's name
+tests/std/panic_isolate_errors.calx
+    a closure given to `isolate` can't change `n`, which is outside it
+    a closure given to `isolate` can't use `unsafe`
+    `abs` is a C function, so calling it needs `unsafe`
+    `isolate_owned` gives its input to a function that takes it with `own`
+tests/std/panic_raw_trace_private.calx
+    field `raw_trace` of `Panic` is private to `std.panic`
+    field `raw_trace` of `Panic` is private to `std.panic`
+    field `raw_trace` of `Panic` is private to `std.panic`
+    field `raw_trace` of `Panic` is private to `std.panic`
+    `Panic` has a private field, so a pattern matching it outside `std.panic` must end with `..`
+tests/std/toml_derive_errors.calx
+    `@toml` can't write a generic struct's TOML yet
+    `@toml` writes maps with `String` keys, since TOML's keys are text, not `Map<i32, String>`
+    `@toml` can't write a `(i32, i32)` field yet: it writes numbers, `bool`, `String`, `Toml`, lists, maps with `String` keys, optionals, and types with `@toml` of their own
+    `@toml_key` takes the key, as a string: `@toml_key("max-players")`
+tests/std/toml_field_errors.calx
+    `@toml` doesn't read `@toml_name`; the attributes it reads on fields are `@toml_key`
+tests/std/yaml_derive_errors.calx
+    `@yaml` can't write a generic struct's YAML yet
+    `@yaml` writes maps with `String` keys, as a struct's fields are, not `Map<i32, String>`
+    `@yaml` can't write a `(i32, i32)` field yet: it writes numbers, `bool`, `String`, `Yaml`, lists, maps with `String` keys, optionals, and types with `@yaml` or `@yaml_enum` of their own
+    `@yaml_key` takes the key, as a string: `@yaml_key("max-players")`
+    `@yaml_enum` writes an enum as the name of its variant, so its variants can't hold anything, as `Circle` does
+tests/std/yaml_enum_errors.calx
+    `@yaml` is for a struct, since its first parameter is a `StructDecl`
+tests/std/yaml_field_errors.calx
+    `@yaml` doesn't read `@yaml_name`; the attributes it reads on fields are `@yaml_key`
+tests/strict/chained.calx
+    comparisons don't chain
+tests/strict/control.calx
+    can reach its end without returning a value
+    write `loop` for a loop that only ends with `break`
+    this condition is always true
+    an `if` used as a value needs an `else`
+    this code is never reached
+tests/strict/conversions.calx
+    expected `i64`, found `i32`; convert it with `i64(...)`
+    can lose information; keep the low bits with `i32.wrap(...)`
+    Java's cast is `i32.saturate(...)`
+    is already an `i64`
+    can't lose information; write `i64(...)`
+    only `i32.saturate` and `i64.saturate` exist
+    is exact; write `f64(...)`
+    round it with `f32.nearest(...)`
+    bools don't convert
+    keep the low bits with `u32.wrap(...)`
+    expected `f64`, found `i32`
+tests/strict/enums.calx
+    an enum needs at least one variant
+    variant `A` is already declared
+    give the enum a representation, such as `enum Valued: u8`
+    the value of `B` would overflow `u8`
+    `B` has the same value as `A`
+    an enum's representation must be an integer type
+    only an enum without data can have a representation
+    holds data; write `Shape.Circle(...)`
+    holds no data; write it without parentheses
+    holds 1 value, but 2 were given
+    `Shape` has no variant `Square`
+    `Color` has no number to convert; give it a representation
+    build a `Flag` from one of its variants, such as `Flag.On`
+    converts to a `u8` exactly; write `u8(...)`
+    has no representation to convert from
+    expected `u8`, found `i32`
+tests/strict/generic_space.calx
+    write `pick<...>` with no space before `<`
+tests/strict/generics.calx
+    expected `T`, found `i32`
+    `Node` holds itself, so it would have no end
+    generic parameter `T` must appear in the impl's type, `Square`
+    `T` has no method `area`; give it a bound that has one
+    generic parameter `T` is never used
+    values of type `T` can't be compared with `==`; give `T` the bound `Equal`
+    `T` has no `+`; give it a bound that does, such as `T: Add<T>`
+    `T` can't be shown in a string; give `T` the bound `Display`
+    `T` is a generic parameter, so there's nothing to build
+    `Square` is already the name of a struct
+    generic parameter `T` is already declared
+    the instances of `grow` never end
+    can't tell what kind of optional `none` is
+    can't tell what `T` is in this call to `empty`
+    `Pair` is generic; give its types, as in `Pair<...>`
+    `Pair` takes 2 types, but 1 was given
+    `one` isn't generic
+    expected `str`, found `i32`
+    can't tell what types this `Either` has
+    missing field `b` in `Pair`
+    `pick` takes 1 type, but 2 were given
+    expected `str`, found `i32`
+tests/strict/initialization.calx
+    give `x` a value; Calx has no uninitialized variables
+    the loop variable `i` can't be changed; copy it into a `var`
+tests/strict/interfaces.calx
+    `Shape` is already implemented for `Square`
+    the impl of `Shape` for `Tri` is missing `sides`
+    `area` doesn't match `Shape`, which declares it as `fn area(self) -> f64`
+    `perimeter` isn't part of `Shape`; put it in a separate `impl Tri` block
+    this impl of `Shape` for `Hex` is never used
+    `sides` is an `i32` in `Shape`
+    `grow` doesn't match `Grow`, which declares it as `fn grow(self, by: f64) -> f64`
+    `Shape` is an interface, not a type
+    `Square` isn't an interface
+    `i32` doesn't implement `Shape`, which `total` needs for `T`
+    `go` is in more than one interface `Lift` implements; say which, as in `Up.go(x)`
+    `Square` doesn't implement `Up`
+    `Shape` is an interface, not a value
+tests/strict/literals.calx
+    256 doesn't fit in `u8` (0 to 255)
+    0x9E3779B9 doesn't fit in `i32`
+    `u32` can't be negative
+    -129 doesn't fit in `i8`
+    write `5.0`
+    write a float literal with a fraction
+    a float literal isn't an `i32`
+    too large for any integer type
+    too large for f64
+    doesn't fit in a char
+tests/strict/loop_fields.calx
+    `o.inner.a` can't be changed while a `for` loop goes over it
+    `o.inner` can't be changed while a `for` loop goes over `o.inner.a`
+    `o` can't be changed while a `for` loop goes over `o.inner.a`
+    `o.items[...].b` can't be changed while a `for` loop goes over `o.items[...].a`
+tests/strict/match.calx
+    doesn't cover `Shape.Empty`
+    doesn't cover `Color.Blue`
+    doesn't cover `101..=199`
+    doesn't cover `some(_)`
+    doesn't cover `(false, false)`
+    doesn't cover `i32.MIN..=-1`
+    doesn't cover `Step.Walk { fast: false, dx: _ }`
+    this arm never matches
+    this arm never matches
+    this arm never matches
+    leaves out field `h`
+    holds 1 value, but the pattern has 0
+    holds no data
+    match a float with comparisons
+    `Purple` isn't a variant of `Color`
+    this range is empty
+    `some` only matches an optional
+    a pattern binds a copy
+    can't bind names yet
+    doesn't match every `Shape`, such as `Shape.Rect { .. }`
+    matches every `(i32, i32)`; remove the `else`
+    must leave
+    already unwraps the optional
+    matches every `(i32, i32)`; use `let`
+tests/strict/module_files.calx
+    there's no module `nowhere`; it would be the file
+    there's no module `B`
+    there's no module `sub.inner`
+    this file is module `b` by its place, so its `module` line must say `module b`
+    imports can't form a cycle: `a` imports `b`, which imports `a`
+    a module in a folder starts with its `module` line: `module sub.bare`
+tests/strict/modules.calx
+    `secret` isn't `pub` in `util`
+    `util` has no `missing`
+    `LIMIT` is imported but never used
+    `twice` is already imported
+    `Point` is already the name of a struct here
+    `util` is imported but never used
+    `Hidden` isn't `pub` in `util`
+    methods for `Counter` go in its module, `util`
+    an impl of `Show` for `i32` goes in `Show`'s module, `util`
+    field `hits` of `Counter` is private to `util`
+    `reset` is private to `util`
+    field `hits` of `Counter` is private to `util`
+    `Sealed` can only be built in `util`, since its field `key` is private there
+    `Hidden` isn't `pub`, so a `pub` function can't return it
+    `Hidden` isn't `pub`, so a `pub` field of a `pub` struct can't hold it
+tests/strict/moves.calx
+    `p` is a view of the caller's value, so it can't be moved; take it as `p: own P`
+    `s` is a `mut` view of the caller's value, so it can't be moved; move a copy with `s.copy()`
+    can't move `p.name` out of `p`, a view of the caller's value; move a copy with `p.name.copy()`
+    `n` is part of `s`, which can't be taken apart here, so `n` can't be moved
+    `a` was moved, so it can't be used here
+    `b` might have been moved, so it can't be used here
+    `c` is moved here on every pass through the loop, so the next pass can't use it
+    `w` is an element the loop looks at, so it can't be moved; move a copy with `w.copy()`
+    can't move an element out of `words`; take it out with `remove` or `swap_remove`
+    can't move `words` while a `for` loop goes over it
+    can't move `two.a` while a `for` loop goes over it
+    can't move `two` while a `for` loop goes over `two.a`
+    can't take `two` apart while a `for` loop goes over `two.a`
+    `p.name` was moved, so `p` can't be used here
+    `q` can't be changed while `qn` is a view into it
+    can't move `r` while `rn` is a view into it
+    `?.` can only read a field that's `Copy` for now; unwrap the optional first
+tests/strict/mutability.calx
+    parameter `p` can't be changed; take it as `mut`
+    `fixed` can't be changed; declare it with `var`
+    so pass it as `mut ...`
+    is passed as `mut`, so it can't be used again in the same call
+    is passed as `mut`, so it can't be used again in the same call
+    can't be changed while a `for` loop goes over it
+tests/strict/nested_optional.calx
+    expected the end of the line
+tests/strict/operators.calx
+    an unsigned `u32` can't be negated
+    `~` is for integers; negate a bool with `not`
+    for bools use `and`
+    shifts work on i32, i64, u32, u64 and usize
+    `>>>` is the same as `>>` on an unsigned type
+    a constant shift count must be from 0 to 31
+    division by zero
+    comparing with NaN is always false
+    this constant expression overflows `i32`
+    expected `i32`, found `f64`
+    is never negative; remove `.abs()`
+    `>>>` is the same as `>>` on an unsigned type
+    a constant shift count must be from 0 to 63 for `usize`
+tests/strict/optionals.calx
+    write `some(...)`
+    unwrap it with `??`, `!`, `if let` or `let ... else`
+    `some(...)` makes an optional, so remove it
+    can't tell what kind of optional `none` is
+    expected `i32`, found `i32?`
+    `??` needs an optional on the left
+    `??` needs an `i32` or an `i32?` on the right
+    `??` next to another operator needs parentheses
+    `!` unwraps an optional
+    `?.` reads a field of an optional
+    read its field with `?.`, or unwrap it first
+    a value doesn't become an optional by itself
+    an optional can't hold
+tests/strict/precedence.calx
+    `and` and `or` together need parentheses
+    `&`, `|` and `^` together need parentheses
+    a shift next to `+` or `-` needs parentheses
+    a shift next to `+` or `-` needs parentheses
+tests/strict/recovery.calx
+    Calx writes `not x`, not `!x`
+    Calx writes `and`, not `&&`
+    Calx writes `or`, not `||`
+tests/strict/shadowing.calx
+    `x` is already defined; Calx doesn't allow shadowing
+    `a` is already defined
+    is already the name of a constant
+    is already the name of a function
+    `i32` is a built-in name
+tests/strict/string_parts.calx
+    `xs` can't be changed after `{xs}` in the same string
+    `ls` can't be changed after `{ls[...]}` in the same string
+    `p.a` can't be changed after `{p.a}` in the same string
+    `p.b` can't be changed after `{p}` in the same string
+    `m` can't be changed after `{m}` in the same string
+tests/strict/string_parts_moves.calx
+    can't move `ys` after `{ys}` in the same string
+tests/strict/strings_lists.calx
+    `fixed` can't be changed; declare it with `var`
+    `s` is changed by `push_str`, so it can't be what's pushed; push a copy
+    `[x; n]` copies `x`, but `String` isn't `Copy`; push copies in a loop instead
+    `i32` is `Copy`, so use it as it is
+    `String` has no method `reverse`
+    `contains` takes a `str` or a `String`, not a `rune`
+    `len` takes no arguments
+    can't tell what this list holds
+    `List<T>()` takes no arguments
+    expected `str`
+tests/strict/unused.calx
+    constant `UNUSED` is never used
+    struct `Lonely` is never used
+    parameter `b` is never used
+    function `never_called` is never used
+    parameter `n` is `mut` but never changed
+    `x` is never used
+    `y` is declared with `var` but never changed
+    `counter` is never used
+tests/strict/usize.calx
+    can lose information
+    can lose information
+    expected `usize`, found `i32`
+    which is 32 bits on some targets
+tests/strict/values.calx
+    a function gives back its value with `return`
+    value is unused; discard it with `_ = ...`
+    value is unused
+    write `_ = ...` to discard a value
+    there's no value here to discard
+tests/strings/braces_errors.calx
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+    an interpolation can't start and end with a string
+tests/strings/constant_errors.calx
+    a constant can't be a `String`, which owns its memory; write `str`, which is a `String` where one is wanted
+    a constant's text must be known at compile time, so it can't interpolate `{...}`; write `\{` for a brace
+    expected `str`, found `i32`
+tests/strings/format_spec_errors.calx
+    a `:` in `{...}` needs a format after it
+    `f` isn't needed: `.2` already means two digits after the point
+    `d` isn't needed: integers are written in decimal
+    Calx has no `g`
+    Calx has no debug format
+    a negative number has its `-` already
+    `0` pads with zeros up to a width
+    write a fill and an alignment or `0`, not both
+    `.` needs a number after it
+    a width or precision is at most 65535
+    unexpected `q` in the format
+    Calx has no `=` alignment
+tests/strings/format_type_errors.calx
+    an integer has no digits after the point
+    `e` is for floats; convert the integer first
+    `%` is for floats
+    `+` is for decimal numbers
+    `,` groups decimal digits; group hex, octal and binary digits with `_`
+    `#` puts `0x`, `0o` or `0b` before hex, octal or binary digits
+    a float isn't written in hex, octal or binary
+    `#` is for integers in hex, octal or binary
+    the digits of scientific notation aren't grouped
+    `x` is for numbers, not
+    `+` is for numbers, not
+    `.N` is the most runes of text, or the digits after a float's point
+    `0` is for numbers, not
+tests/strings/iter_errors.calx
+    `runes` goes over the text in a `for` loop: `for x in s.runes()`
+    a `for` loop goes over a range, an array, a list, a map, a set or a slot map, not `String`; go over its runes with `s.runes()`, or its UTF-16 units with `s.chars()`
+    `t` can't be changed while a `for` loop goes over it
+tests/strings/methods_errors.calx
+    `split` takes a `str` or a `String`, not
+    has no method `join`
+    `s` can't be changed while a `for` loop goes over it
+tests/strings/methods_move_errors.calx
+    `part` is an element the loop looks at, so it can't be moved; move a copy with `part.copy()`
+    `line` is an element the loop looks at
+tests/strings/raw_errors.calx
+    this line is indented less than the raw string's closing
+    a block's closing `"#` goes on a line of its own
+    empty `#{}` in a raw string
+    unclosed raw string; one that spans lines starts its text on the line after `#"`
+tests/strings/slice_errors.calx
+    a part of a text can't be changed where it is; build a new `String` from the parts
+    `push` changes `String`, so call it on a variable
+    `Map<i32, i32>` can't be sliced; text, lists and arrays can be
+    the range starts after it ends
+    byte 5 is past the end of the text, which is 3 bytes long
+    byte 4 is past the end of the text, which is 3 bytes long
+    byte 2 is inside a rune, not where one starts
+    byte 2 is inside a rune, not where one starts
+    expected `usize`, found `i32`; keep the low bits with `usize.wrap(...)`, as Java's cast does
+    expected `str`, found `String`; take a `String` here instead
+    `..=` needs the byte it goes up to
+    `i32` has no method `to_lower_root`
+tests/strings/str_for_string_errors.calx
+    expected `String`, found `str`; make one with `String(...)`
+    expected `String`, found `str`; make one with `String(...)`
+    expected `String`, found `str`; make one with `String(...)`
+    expected `String`, found `str`; make one with `String(...)`
+    expected `str`, found `i32`
+tests/strings/truncate_errors.calx
+    a `str` can't change
+tests/structs/constant_errors.calx
+    a constant can't hold a `String`, which owns its memory; write `str`, which is a `String` where one is wanted
+    constants of this type aren't implemented yet
+    a constant's value must be known at compile time
+    can't assign to `P`: it isn't a variable
+tests/structs/default_errors.calx
+    a field's default must be a constant, or an array, tuple or struct literal of constants
+    a field's default must be a constant, or an array, tuple or struct literal of constants
+    a field's default must be a constant, or an array, tuple or struct literal of constants
+tests/thread/errors.calx
+    `T` isn't `Send`, so it can't go to another thread in a queue; give `T` the bound `Send`
+    `T` isn't `Send`
+    `T` isn't `Send`, so it can't go to another thread; give `T` the bound `Send`
+    `Thread` doesn't take generic arguments
+    calling it needs `unsafe`
+    `i32` doesn't implement `Task`
+    can't tell what this queue carries
+    a `Sender` comes from the `Receiver` of its queue
+    `Receiver<i32>` can't be copied; make another end of the same queue with `share()`
+    `Holder` can't be copied, since it holds `Receiver<i32>`
+    `tx` can't be changed
+    `Sender<i32>` has no method `next`; the queue's `Receiver` takes its messages
+    take the next message with `next()`, or wait for one with `wait()`
+    send with a `Sender`, which `sender()` makes
+    an end of a queue is a handle
+    `wait_for` gives `none` once its time is up, which depends on timing, so calling it needs `unsafe`
+    `wait_for` takes one argument, the most nanoseconds to wait, a `u64`
+    `q` can't be changed
+    a queue can't be used inside a `parallel for`
+tests/tuples/constant_errors.calx
+    a constant can't hold a `String`, which owns its memory; write `str`, which is a `String` where one is wanted
+    expected `(i32, i32)`, found `(i32, i32, i32)`
+    a constant's value must be known at compile time
+    can't assign to `P`: it isn't a variable
+tests/unsafe/addr_of_errors.calx
+    parameter `p` can't be changed; take it as `mut` to change it
+    this is a pointer, `*const i32`, which can only be used inside `unsafe`
+    `k` can't be changed; declare it with `var` to change it
+    `addr_of` takes a variable, or a field, element or box value of one
+    `addr_of` takes a variable, or a field, element or box value of one
+    `addr_of` takes a variable, or a field, element or box value of one
+    `addr_of` takes one place
+    `xs` can't be changed while a `for` loop goes over it
+tests/unsafe/address_errors.calx
+    this is a pointer, `*u8`, which can only be used inside `unsafe`
+    making a pointer from an address needs `unsafe`, since nothing checks what's there; write `unsafe { addr.to_ptr<T>() }`
+    making a C function from an address needs `unsafe`
+    can't tell what `null_ptr` points to here; give it, as in `null_ptr<u8>()`
+    `null_ptr` takes one generic argument, the type it points to
+    `null_ptr` takes nothing
+    a pointer can't point to `()`; point to a `u8`
+    `to_ptr` takes an address as a `usize`, and this is a `u64`; convert it with `usize.wrap(...)`
+    `to_ptr` takes an address as a `usize`, and this is a `u32`; convert it with `usize(...)`
+    `to_fn` takes an address as a `usize`, and this is an `i64`; convert it with `usize.wrap(...)`
+    `to_ptr` takes an address as a `usize`, and this is an `i32`; write the address as one, as in `4096usize`
+    `to_ptr` takes one generic argument, the type: `addr.to_ptr<u8>()`
+    `to_ptr` takes no arguments
+    `to_fn` makes a C function from an address, so its type is an `extern "C" fn(...)`, not
+    `to_fn` makes a C function from an address, so its type is an `extern "C" fn(...)`, not
+tests/unsafe/errors.calx
+    `String` isn't a C type
+    `List<u8>` isn't a C type
+    can't be `mut` or `own`
+    has no body
+    a pointer can only be the type of a variable
+    a pointer can only be the type of a variable
+    can only be used inside `unsafe`
+    calling it needs `unsafe`
+    nothing in this block needs `unsafe`
+    already inside `unsafe`
+    can't write through `*const u8`
+    needs a `Copy` type
+    holds a pointer, which can't be inside another type
+    a generic parameter can't be a pointer
+    a pointer can only be the type of a variable
+    needs `unsafe`
+    needs elements that are `Copy`
+tests/unsafe/extern_modules.calx
+    C function `abs` is declared differently in `other`
+tests/unsafe/extern_std_errors.calx
+    C function `memmove` is declared differently in `std.io`; to call it with these types as well, mark this declaration `@link_name("memmove")`
+    C function `memset` is declared differently in `std.image.png`; to call it with these types as well, mark this declaration `@link_name("memset")`
+tests/unsafe/ffi_errors.calx
+    `String` isn't a C type; an `@export_c` function takes
+    can't be `mut` or `own`
+    an `@export_c` function can't fail
+    an `@export_c` function can't be generic
+    function `unwritten` needs a body
+    isn't a name C can call
+    names that start with `cx_` or `calx_` are the runtime's
+    is a word of C's
+    a function is already exported to C as `twice`
+    `String` isn't a C type; a C function takes
+    a `@handle` struct's `drop` is `fn drop(mut self)`
+    only a `@handle` struct has a `drop` that runs by itself
+    `Send` is worked out from what a type holds
+    only `Send` is implemented with `unsafe impl`
+    this is a pointer, `*const u8`, which can only be used inside `unsafe`
+    isn't `Send`
+    calling it needs `unsafe`
+    taking a C function's address needs `unsafe`
+    has no method `addr`
+    `plain` is a Calx function
+    a closure can't be
+    `drop` runs by itself
+    has a `drop`, which runs on the whole value
+    `addr` takes no arguments
+    `addr` isn't generic
+    has no method `read`
+    `to_fn` makes a C function's address
+    `to_box` takes back what `into_ptr` gave
+    `cast` takes one generic argument
+tests/unsafe/link_errors.calx
+    `@link` goes on an `extern "C"` block or a C function
+    `@link` takes the C library's name
+    `-lgreet` isn't a library's name
+    `../greet` isn't a library's name
+    `plan9` isn't a system Calx builds for
+    `@link` takes the C library's name
+    `@link` takes the C library's name
+tests/unsafe/link_name_errors.calx
+    `@link_name` goes on a C function, naming the C function it calls
+    `@link_name` goes on a C function
+    `@link_name` takes the name of the C function it calls, as a string literal
+    `@link_name` takes the name of the C function it calls
+    `@link_name` takes the name of the C function it calls
+    `@link_name` needs the name of the C function it calls, which can't be empty
+    `mem move` isn't a C function's name
+    `2abs` isn't a C function's name
+    names that start with `cx_` or `calx_` are the runtime's
+    names that start with `cx_` or `calx_` are the runtime's
+    `while` is a word of C's, so no C function has that name
+    `@link_name` is already on `tenth`
+tests/unsafe/unsafe_fn_errors.calx
+    `abs` is a C function, so calling it needs `unsafe`
+    an interface's functions can't be `unsafe`
+    so it can't be `unsafe`
+    `magnitude` is an `unsafe` function, so calling it needs `unsafe`
+tests/wasm/import_module_errors.calx
+    `@import_module` goes on an `extern "C"` block or a C function
+    a WebAssembly import module name can't be empty
+    an import symbol name goes on an individual `extern "C" fn`, not an `extern` block
+    `calx_panic` must have signature
+tests/wasm/os_modules_errors.calx
+    `std.fs` isn't available when targeting `wasm32`
+    `std.net` isn't available when targeting `wasm32`
+    `std.process` isn't available when targeting `wasm32`
+    `std.thread` isn't available when targeting `wasm32`
+    `std.xz` isn't available when targeting `wasm32`
+    `std.zstd` isn't available when targeting `wasm32`
+    `std.bz2` isn't available when targeting `wasm32`
+    `std.crypto` isn't available when targeting `wasm32`
+    `std.term` isn't available when targeting `wasm32`
+    `std.log` isn't available when targeting `wasm32`
+    `std.image.jpeg` isn't available when targeting `wasm32`
+    `std.opus` isn't available when targeting `wasm32`
+    `std.panic` isn't available when targeting `wasm32`
+    `std.stacks` isn't available when targeting `wasm32`
+    `std.plugin` isn't available when targeting `wasm32`
+tests/wasm/target_active.calx
+    `extern` isn't allowed in `--safe-only` builds
+    `unsafe` isn't allowed in `--safe-only` builds
+tests/wasm/target_duplicate.calx
+    `entry` is already defined
+tests/wasm/target_errors.calx
+    use `@target("native")` or `@target("wasm32")`
+    use `@target("native")` or `@target("wasm32")`
+    `@target` is already set
+    `@target` goes on a top-level function
+    `@target` goes on a top-level function
+    `@target` goes on a top-level function
+tests/wasm/transitive_os_errors.calx
+    `std.nbt.open` uses `std.fs`, which isn't available when targeting `wasm32`
+    `std.hash.file_digest` uses `std.fs`, which isn't available when targeting `wasm32`
+    `std.io.next` uses `std.term`, which isn't available when targeting `wasm32`
+    `Sender` and `Receiver` aren't available when targeting `wasm32`
+tests/wasm/usize_const_errors.calx
+    this constant expression overflows `usize`
+    a constant shift count must be from 0 to 31 for `usize`
+    a constant shift count must be from 0 to 31 for `usize`
+    a constant shift count must be from 0 to 31 for `usize`

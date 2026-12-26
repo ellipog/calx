@@ -1,0 +1,630 @@
+# What the real-time and verification work has to do, one line each: ID | NEEDS | WHAT IS OBSERVED
+#
+# NEEDS says what a machine has to have for the check to run: `any` for every supported system, or
+# some of windows, linux, macos, dotnet, c, ffmpeg, d3d11, wgc, dup, wasapi, nvidia, amd, mf, intel, desktop and
+# heavy, where desktop is what shows on the screen of whoever is there and heavy a run too long or too loud for it.
+# checks.txt says which check answers for each ID.
+
+# 2 Baseline and the first slice
+02-BASE-PIPELINE | any | A small program is traced from source to tokens, tree, checked program, moves, C, object and link, with the file that does each step
+02-BASE-FEATURES | any | Each feature the work starts from is shown to work by a test: SIMD, arenas, Shared, memory, thread, pool, parallel for, mail, time limits, C callbacks, export_c, libraries, plugins, start, panic containment, incremental builds
+02-BASE-DOCS | any | The examples of embedding, unsafe, simd, parallel and command pass with the built compiler
+02-BASE-ABIKINDS | any | The C ABI of a cdylib and a plugin's are told apart by a test that loads one of each
+02-REPLAY-REF | any | The sequential reference picks the right window on hand-worked traces
+02-REPLAY-BOUND | any | The bounded library picks the same window as the reference with storage made once
+02-REPLAY-NOALLOC | any | The bounded library allocates nothing between start and stop, counted by the allocator
+02-REPLAY-HEADER | c | The header calx writes compiles as C and as C++ and matches the library
+02-REPLAY-CHOST | c | A C program drives the library through the header
+02-REPLAY-NETHOST | dotnet | A .NET program drives the same library file
+02-REPLAY-NETOPT | any | Without dotnet the build and tests of Calx work and say what was skipped
+02-REPLAY-SIZES | any | Packets of many sizes agree with the reference
+02-REPLAY-KEYFRAMES | any | A window starts where its first shown frame can be decoded, and after a frame is refused none is taken until a keyframe
+02-REPLAY-AUDIO | any | Several audio tracks agree with the reference
+02-REPLAY-GAP | any | A gap in time is reported, not hidden
+02-REPLAY-DISCONT | any | A discontinuity ends what can be played together
+02-REPLAY-RESTART | any | A device restart starts a new epoch and old handles are refused
+02-REPLAY-WRAP | any | The ring wraps with nothing lost or repeated
+02-REPLAY-PINNED | any | A save made while the ring overwrites keeps its packets
+02-REPLAY-SHUTDOWN | any | Stopping with a save open ends in the state documented
+02-REPLAY-ERRORS | any | Both give the same explicit error for the same bad call
+02-REPLAY-COMPARE | any | IDs, timing, order, continuity and errors are compared on seeded traces
+02-REPLAY-PREFIX | any | Each real defect found has a fixture that fails on the version before its fix
+
+# 3 Contracts and effects
+03-EFF-ALLOC | any | Allocation and reallocation reach the caller's effects through any number of calls
+03-EFF-FREE | any | Freeing and drops that do work are an effect of their own
+03-EFF-BLOCK | any | Waiting and locking are effects
+03-EFF-SPIN | any | A retry without a bound is told apart from a bounded loop
+03-EFF-IO | any | File and console I/O is an effect
+03-EFF-CLOCK | any | Reading a clock is an effect
+03-EFF-RANDOM | any | Randomness is an effect
+03-EFF-ENV | any | Reading the environment is an effect
+03-EFF-NET | any | The network is an effect
+03-EFF-PROC | any | Starting a process is an effect
+03-EFF-GLOBAL | any | Changing global state is an effect
+03-EFF-TASK | any | Starting a thread or task is an effect
+03-EFF-NATIVE | any | A C call without a contract is an effect, and refused in a checked function
+03-EFF-COPY | any | A CPU copy, a device copy and a readback are three effects
+03-EFF-TRANSFER | any | A resource transfer declared by a C function reaches its callers
+03-INF-RECURSE | any | Functions that call each other settle on the same effects
+03-INF-GENERIC | any | Each specialization of a generic function has its own effects
+03-INF-CLOSURE | any | A closure's effects reach the function that calls it
+03-INF-FNVALUE | any | A call through a function value is unknown unless its type says otherwise
+03-INF-DYN | any | A call through dyn has the effects of every implementation in the program
+03-INF-GENERATED | any | Code an attribute generated is checked, and named in the chain
+03-INF-MODULES | any | Effects cross modules
+03-INF-PACKAGES | any | A clean call graph across packages passes, and one with a hidden effect fails
+03-INF-LIBRARY | any | A call into a library opened while running is unknown
+03-INF-DROP | any | An implicit drop's effects are the function's
+03-INF-ERROR | any | Effects on the error path count
+03-INF-RUNTIME | any | The runtime's own helpers have a checked table of effects
+03-INF-CACHE | any | A cached dependency that gains an effect, or whose type changes its layout, is refused by the next incremental build
+03-UNK-CLOSED | any | An unknown call fails in a checked function
+03-UNK-FOREIGN | any | A C function's effects can be declared only at an unsafe boundary, with a named assumption
+03-UNK-BLESS | any | An ordinary attribute can't make an unknown call safe
+03-UNK-SAFEONLY | any | safe-only builds and plugins refuse such a declaration
+03-UNK-REPORT | any | A report tells apart what was checked, what was assumed and what is a driver's
+03-LOW-GROW | any | Growing a list, map, deque or string is caught
+03-LOW-FORMAT | any | Formatting an error or an interpolation is caught
+03-LOW-CLOSURE | any | A closure that allocates is caught
+03-LOW-FIRSTUSE | any | Runtime state started at first use is caught or shown not to happen
+03-LOW-REFCOUNT | any | Dropping a Shared that may free is caught
+03-LOW-HIDDENCOPY | any | A hidden copy of a buffer is caught
+03-LOW-PANIC | any | A path that can panic is refused by the strict contract, or the bound is stated
+03-LOW-PHASES | any | The docs say whether a contract covers setup, running, failure and end, and a test shows each
+03-DIAG-EXPR | any | The error is at the expression that breaks the contract
+03-DIAG-CHAIN | any | The error lists the calls that lead there
+03-DIAG-NAME | any | The error names the contract
+03-DIAG-HELP | any | The error offers something to do instead
+03-DIAG-JSON | any | Editors get the same error as JSON
+03-CON-NOALLOC | any | no_alloc passes and fails programs
+03-CON-NOBLOCK | any | no_blocking passes and fails programs
+03-CON-NOCOPY | any | no_hidden_copies passes and fails programs
+03-CON-DETERM | any | deterministic passes and fails programs
+03-CON-REALTIME | any | realtime passes and fails programs
+03-CON-BOUNDED | any | The bounded-work subset refuses a loop with no bound and recursion
+03-CON-HONEST | any | The docs say what no contract proves, deadlines first
+03-CON-ELSEWHERE | any | A contract changes nothing in the C of its program
+03-SIM-CLOCK | any | A virtual monotonic clock drives code that asks for the time
+03-SIM-RANDOM | any | A seeded generator replaces randomness
+03-SIM-FS | any | A file system in memory has the faults of a real one
+03-SIM-DEVICE | any | A fake device completes, delays, fails and is lost on command
+03-SIM-NET | any | A simulated transport delays, loses, times out, cancels and reorders
+03-SIM-RELEASE | any | A release build holds no call to a test provider unless the program asks
+03-ACC-AUDIO | any | A checked audio callback compiles, runs and allocates nothing
+03-ACC-ENQUEUE | any | A checked packet enqueue compiles, runs and allocates nothing
+03-ACC-HIDALLOC | any | A hidden allocation added to it is refused
+03-ACC-LOCK | any | A lock added to it is refused
+03-ACC-UNKNOWN | any | An unknown callback added to it is refused
+03-ACC-READBACK | any | A readback added to it is refused
+03-ACC-PROBE | any | Counters independent of the compiler see allocations and blocking calls in a measured part, and see planted ones
+03-ACC-BLIND | any | The docs list what the counters can't see
+
+# 4 Memory, ownership, concurrency
+04-BUF-FIXED | any | A container of fixed capacity refuses the item past it and never allocates
+04-BUF-POOL | any | A pool gives aligned buffers and refuses when empty
+04-BUF-VIEW | any | A borrowed view of bytes can't outlive or resize what it views
+04-BUF-SPSC | any | A bounded ring passes items between two threads in order with none lost
+04-BUF-SPSCFREE | any | The ring's enqueue and dequeue satisfy the realtime contract
+04-BUF-SPSCWRAP | any | The ring is right when its counters wrap, tried with tiny ones
+04-BUF-SPSCEDGE | any | Full and empty are told apart at every capacity from the smallest
+04-BUF-ALIGN | any | Each end of a ring changes only words on lines of its own
+04-BUF-NOWAIT | any | The producer never waits for the consumer
+04-OWN-STATES | any | A buffer is owned, borrowed, mapped, submitted or retired, and only the right calls work in each
+04-OWN-SUCCESS | any | Everything is released after success
+04-OWN-TIMEOUT | any | Everything is released after a timeout
+04-OWN-FAIL | any | Everything is released after a failure
+04-OWN-CANCEL | any | Everything is released after a cancel
+04-OWN-SHUTDOWN | any | Everything is released at shutdown
+04-OWN-STALE | any | A handle of an earlier generation is refused
+04-OWN-DOUBLE | any | A second release is refused
+04-OWN-UNMAP | any | Unmapping out of order is refused
+04-OWN-LOST | any | Use after the device is lost is refused
+04-OWN-LEAK | any | A reference never released is reported at the end
+04-OWN-ABA | any | A slot given back and reused isn't taken for the old one
+04-OWN-REUSE | any | A buffer isn't reused before its last consumer is done
+04-OWN-GPUDONE | any | Submitting isn't completion: only the fence says so
+04-OWN-OPERANDS | any | What an expression looks at is reached after its operands, so an operand that changes it never leaves a view of freed memory, and a local, a field and an element behave alike
+04-OWN-LOOPS | any | What a `for` loop looks at on each pass, its separator and its range's ends included, can't change while it runs, also through a `!` and through a closure
+04-OWN-GUARDS | any | A `match` guard can't change or move what the match looks at, and what it moves otherwise counts for the arms after it
+04-ORD-DOC | any | Each ring and pool documents its happens-before edges and where each call takes effect
+04-ORD-MODEL | any | The orders are explored by the schedule checker, and a weakened ring is caught
+04-ORD-GENC | any | The C of the ring, the pool, the stage and std.sync uses acquire and release where the docs say, or where what they say is done by when needs it
+04-ORD-RACE | any | Two threads hammer the ring and every item arrives once
+04-ORD-OWNER | any | Blocking work and the last drop happen on the owner's thread
+04-ORD-COUNT | any | Every drop and fallback has a counter
+04-ORD-POLICY | any | Refuse, drop newest and drop oldest are chosen explicitly and tested
+04-TASK-GROUP | any | A group owns its workers and can't end before them
+04-TASK-CANCEL | any | A cancel reaches every worker
+04-TASK-STOPNEW | any | A stopping group takes no new work
+04-TASK-DRAIN | any | Drain finishes what was accepted
+04-TASK-ORDER | any | Workers end in the order of their dependencies
+04-TASK-PANIC | any | A worker's panic is reported by the group
+04-TASK-LOCKWAIT | any | Waiting for a worker while holding a lock it needs is caught
+04-TASK-LOCKORDER | any | A cycle of locks is found in a debug build and both places are named
+04-TASK-LOCKSTATIC | any | calx analyze reports a cycle of locks without running the program and names each place, and doesn't report a consistent order
+04-WAIT-EVENT | any | A thread that waits on an event, a stop, a word, a lock, a stage or a ring sleeps until it's woken, with no polling
+04-WAIT-PRESSURE | any | A full stage pushes back within a bound
+04-WAIT-PRIORITY | any | Urgent work passes ordinary work
+04-WAIT-OVERLOAD | any | Under overload what's kept can still be decoded and the gap is reported
+04-WAIT-PIN | any | Pinned data is never overwritten and memory stays bounded
+04-WAIT-SAVE | any | A slow save never blocks the capture callback
+
+# 5 Native interop
+05-ABI-EXPORT | c | Exported symbols are found by name in the built library
+05-ABI-HEADERC | c | The header compiles as C11 with warnings as errors
+05-ABI-HEADERCXX | c | The header compiles as C++17
+05-ABI-CALLCONV | c | Integers, floats, pointers and structs by pointer arrive as sent
+05-ABI-ARCH | c | A library of another architecture is refused with a clear error
+05-ABI-SIZEOF | c | Sizes agree on both sides and a wrong one stops the compile
+05-ABI-ALIGN | c | Alignments agree
+05-ABI-OFFSETS | c | Offsets agree
+05-ABI-INTS | c | Each integer width keeps its extremes
+05-ABI-PACKING | c | Padding is explicit and zeroed
+05-ABI-ENUM | c | Enums have a fixed width and an unknown value is refused
+05-ABI-NULL | c | A null where one isn't allowed gives an error, not a crash
+05-ABI-UTF8 | c | Bad UTF-8 is refused
+05-ABI-UTF16 | windows | UTF-16 converts both ways, lone surrogates included
+05-ABI-STATUS | c | Every call says how it went by a status
+05-ABI-VERSION | c | Structs of an older, newer and wrong size are negotiated
+05-ABI-MALFORMED | c | Malformed and truncated packets are refused
+05-ABI-LINUX | linux | The C host passes on Linux
+05-ABI-MACOS | macos | The C host passes on macOS
+05-OWN-HANDLES | c | Handles are opaque numbers, and a made-up one is refused
+05-OWN-SPANS | c | Spans have a length and a documented owner
+05-OWN-ALLOCATOR | c | What the library allocates the library frees
+05-OWN-BATCH | c | Packets cross in batches, not one call each
+05-LIFE-INIT | c | The library starts and starts again as documented
+05-LIFE-LOADER | c | Loading a library starts no thread, reads and writes nothing, and takes next to no processor time, memory or time, and a loaded library that's left alone costs nothing
+05-LIFE-HOSTTHREAD | c | Threads the host made can call in
+05-LIFE-CALLBACK | c | A callback into the host works from the library's thread
+05-LIFE-CBLIFETIME | c | After unregistering returns the callback isn't called again
+05-LIFE-REENTER | c | A callback that calls back in is served or refused as documented
+05-LIFE-UNLOAD | c | Stopping with work outstanding ends it first
+05-LIFE-CANCEL | c | A cancelled request says so
+05-LIFE-PANIC | c | A panic becomes a status and never crosses into the host
+05-LIFE-PROCESS | c | A fatal fault in a worker process leaves its owner running
+05-NET-LIBIMPORT | dotnet | A LibraryImport host works
+05-NET-SAFEHANDLE | dotnet | SafeHandles release what they hold
+05-NET-RESOLVE | dotnet | The library is found by an explicit resolver
+05-NET-FNPTR | dotnet | Unmanaged function pointers and rooted delegates work as callbacks
+05-NET-GC | dotnet | Collections forced during callbacks break nothing
+05-NET-TEARDOWN | dotnet | The host shuts down in order, with work outstanding too
+05-NET-SAMEBIN | dotnet | The C host and .NET use the same file
+05-NET-DEPS | windows | The library imports only system libraries
+05-NET-CLEAN | heavy | It runs on a clean machine
+05-WIN-SYNTH | any | The synthetic adapter runs capture to encode end to end
+05-WIN-HANDLE | windows | Win32 handles close once
+05-WIN-COMINIT | windows | COM starts and ends per thread
+05-WIN-REFCOUNT | windows | COM references balance, counted
+05-WIN-APARTMENT | windows | A call from the wrong thread is refused
+05-WIN-HRESULT | windows | An HRESULT becomes an error with its text
+05-WIN-EVENTS | windows | Events wake a wait and time out
+05-WIN-TIME | windows | Timestamps are monotonic and convert exactly
+05-WIN-SHUTDOWN | windows | Shutdown is clean with waits outstanding
+05-D3D-TEXTURE | d3d11 | D3D11 textures are made and described
+05-D3D-SHARE | d3d11 | A texture is shared between two devices
+05-D3D-MAP | d3d11 | Mapping reads what was drawn, and out of order is refused
+05-D3D-SYNC | d3d11 | A keyed mutex or fence orders two devices
+05-D3D-12STATE | windows | D3D12 resource states are tracked
+05-D3D-12QUEUE | windows | D3D12 queues run work
+05-D3D-12FENCE | windows | D3D12 fences signal completion
+05-D3D-RULES | windows | Each API's rules are kept apart in the docs and the types
+05-CAP-WGC | wgc | Windows Graphics Capture takes a synthetic window's frames
+05-CAP-DUP | dup | Desktop Duplication takes an approved surface's frames
+05-CAP-RESIZE | windows | On a script and made-up captures, a resize remakes the pool
+05-CAP-TARGETLOST | windows | On a script and made-up captures, a closed target is reported
+05-CAP-ROTATION | windows | On a script and made-up displays, rotated outputs come out upright
+05-CAP-CURSOR | windows | On a script and made-up captures, the cursor is drawn or left out as asked
+05-CAP-OUTPUT | windows | On a script and made-up displays, an output change is followed or reported
+05-CAP-ACCESSLOST | windows | On a script and made-up displays, lost access is recovered or reported
+05-CAP-HDR | windows | On a script and made-up displays, HDR is converted to SDR as specified
+05-CAP-POOL | windows | On a script and made-up captures, a frame pool's frames go back once
+05-CAP-ADAPTER | windows | On a script, a target on another adapter is reported, and a real display's own adapter is told apart without opening it
+05-CAP-DEVICELOST | windows | On a script, a removed device is remade
+05-CAP-PERMISSION | windows | On a script and made-up captures, a refused or protected capture is reported, not worked around
+05-CAP-REAL-RESIZE | wgc | Windows' own capture of a window goes on when the window is resized
+05-CAP-REAL-TARGETLOST | wgc | Windows' own capture ends when its window closes
+05-CAP-REAL-PERMISSION | wgc | A real window that asks not to be captured is left out, and that's said
+05-CAP-REAL-POOL | wgc | Every frame that Windows' own pool gave went back
+05-CAP-REAL-CURSOR | wgc | The cursor is in Windows' own capture, or left out, as asked
+05-CAP-REAL-ROTATION | dup | A real display that's turned comes out upright
+05-CAP-REAL-HDR | dup | A real display in HDR comes out in SDR as specified
+05-CAP-REAL-CHANGES | dup | A real display that's turned, put into HDR or unplugged while it's captured is followed or reported
+05-AUD-CAPTURE | wasapi | Event-driven capture of approved loopback works
+05-AUD-SYNTH | any | The same path runs with a synthetic endpoint
+05-AUD-DEVICE | windows | A device change is followed, with made-up devices
+05-AUD-SILENCE | windows | Silence is filled with zeros of the right length, with made-up devices
+05-AUD-DISCONT | windows | Discontinuities are reported, with made-up devices
+05-AUD-MIX | any | Mixing saturates and is exact
+05-AUD-TRACKS | any | Tracks stay independent
+05-AUD-RESAMPLE | any | Resampling is bounded and keeps the length
+05-AUD-DRIFT | any | A drifting clock is corrected within a bound
+05-AUD-REAL-CHANGES | wasapi | A change of the real default device and a silent stretch on it are followed
+05-ENC-FAKE | any | The fake encoder is deterministic and decodable
+05-ENC-NVENC | nvidia | NVENC encodes synthetic textures to H.264 that decodes
+05-ENC-AMF | amd | AMF encodes synthetic textures to H.264 that decodes
+05-ENC-VPL | intel | VPL encodes synthetic textures to H.264 that decodes
+05-ENC-QUERY | any | Capabilities are asked, not assumed
+05-ENC-VALIDATE | any | Codec, preset, format, rate control, adapter and size are validated
+05-ENC-SATURATED | any | A full encoder pushes back
+05-ENC-MISSING | any | A missing runtime is a clear error
+05-ENC-FORMAT | any | An unsupported format is refused
+05-ENC-RESET | any | A reset recovers with a keyframe
+05-ENC-FALLBACK | any | A fallback is reported as one and never as the hardware asked for
+05-FF-MUX | ffmpeg | Packets are muxed to a file players open
+05-FF-PROBE | ffmpeg | Streams, durations and time bases are probed
+05-FF-DECODE | ffmpeg | The file decodes to the frames that went in
+05-FF-RESTORE | ffmpeg | A damaged or partial file is repaired or refused
+05-FF-LICENCE | any | The licence choices are documented and ffmpeg is optional
+05-FF-ORDER | ffmpeg | Packet order, time bases and keyframe flags survive
+05-FF-SYNC | ffmpeg | Audio stays in step with video
+05-FF-META | ffmpeg | Stream metadata survives
+05-FF-REMUX | ffmpeg | Compatible segments join without encoding again
+05-FF-INCOMPAT | ffmpeg | Segments that don't fit together are refused
+05-GPU-STAY | any | Frames stay on the device between capture and encoder
+05-GPU-COPYCOUNT | any | The copy that frees a capture surface is counted
+05-GPU-DIRECTIONS | any | CPU to GPU, GPU to CPU and GPU to GPU are counted apart
+05-GPU-WORDS | any | Reports tell avoided readback from zero copy, and call a driver's copies unknown
+05-GPU-OPTIONAL | any | No GPU kit is needed to build Calx or its tests
+
+# 6 End to end
+06-E2E-NOCLR | any | The pipeline runs in one Calx process
+06-E2E-GENERATE | any | Frames and audio are generated
+06-E2E-RETAIN | any | Encoded packets are retained
+06-E2E-SELECT | any | A window is selected
+06-E2E-SAVE | any | It's saved to a disposable folder
+06-E2E-DECODE | any | It's decoded and compared by content
+06-E2E-RECOVER | any | It recovers after a fault
+06-E2E-CLEANSCOPE | any | Nothing of a product is in it
+06-E2E-MADEUP | any | The packages' made-up devices are public so that programs can test with them, and only tests, examples and each other import them
+06-STAGE-QUEUES | any | Capture, convert, encode, audio, retain, save and notify have bounded queues, and so do the replies to commands
+06-STAGE-MACHINE | any | The state machine refuses moves it doesn't have
+06-STAGE-IDLE | any | Idle pause and resume work
+06-STAGE-ENCLOSS | any | Losing the encoder is recovered from
+06-STAGE-CTRLLOSS | any | Losing the controller leaves recording running
+06-STAGE-CONCURRENT | any | Commands at once give one outcome each
+06-STAGE-WORKERLOSS | any | A lost worker is restarted
+06-STAGE-RESTART | any | The whole restarts
+06-CMD-VERSION | any | A command of another version is refused
+06-CMD-REQID | any | Request IDs match answers to requests
+06-CMD-TIMEOUT | any | A command times out
+06-CMD-SIZE | any | A command over the size is refused
+06-CMD-IDEMP | any | A repeated command does its work once
+06-CMD-USER | windows | Only the same user can connect
+06-CMD-PEER | windows | The peer's identity is checked by both ends, and a host drops and counts another user's program
+06-TIME-PTSDTS | any | Presentation and decode times are kept apart
+06-TIME-RESCALE | any | Rescaling is exact, checked and rounds as documented
+06-TIME-NODRIFT | any | Times come from the epoch, so rounding never adds up
+06-TIME-60 | any | 60 frames a second
+06-TIME-5994 | any | 60000/1001 frames a second
+06-TIME-VFR | any | Variable cadence
+06-TIME-48K | any | 48 kHz audio
+06-TIME-CLOCKDRIFT | any | Clock drift
+06-TIME-MISSING | any | Missing timestamps
+06-TIME-DISCONT | any | Discontinuities
+06-TIME-BFRAMES | any | B-frames
+06-TIME-OUTOFORDER | any | Completion out of order
+06-TIME-LONG | any | Long durations
+06-TIME-ROLLOVER | any | Counter rollover
+06-CAP-BUDGET | any | The budget counts payload, audio, lead-in, metadata, spikes and segments apart, 300,000,000 bytes at 20 Mbps for 120 s, and a store of that size keeps the whole length
+06-CAP-TIME | any | The time cap holds
+06-CAP-BYTES | any | The byte cap holds
+06-CAP-ACTUAL | any | The duration kept is reported
+06-RET-MEMORY | any | Retention in memory
+06-RET-DISK | any | Retention on disk
+06-RET-TRADEOFF | any | The docs compare RAM, file cache and writes
+06-RET-PROTECT | any | Segments being saved are protected
+06-RET-ATOMIC | any | A clip appears whole or not at all
+06-RET-PARTIAL | any | Partial writes are recovered from
+06-RET-DISKFULL | any | A full disk is reported and leaves no clip
+06-RET-CANCEL | any | A cancelled save leaves nothing
+06-RET-CRASH | any | A crash leaves something recoverable
+06-RET-OWNED | any | Only files it made are cleaned
+06-RET-JUNCTION | windows | A junction isn't followed when cleaning
+06-RET-REPORT | any | An unfinished save is reported
+06-CTL-EXIT | any | The controller leaves and recording goes on
+06-CTL-RECONNECT | any | It connects again
+06-CTL-MISMATCH | any | A version mismatch is refused
+06-CTL-DUPLICATE | any | Duplicate requests
+06-CTL-LATEACK | any | Late acknowledgements
+06-CTL-STALE | any | Handles from before a restart are refused
+06-CTL-WRAPSAVE | any | A save at the exact wrap boundary
+06-CTL-CONTENT | any | Decoded content, timeline, tracks and duration equal the reference
+06-UI-LOOP | windows | An event loop
+06-UI-WINDOW | windows | A window's lifetime
+06-UI-TRAY | windows | A tray icon's lifecycle, with simulated messages and nothing shown
+06-UI-NOTIFY | windows | Notifications, with simulated messages and nothing shown
+06-UI-HOTKEY | windows | Hotkeys register and unregister, with simulated messages and none taken from the system
+06-UI-SIMULATED | windows | Dispatch and cleanup pass with simulated messages, with nothing shown or registered
+06-UI-REAL-HOTKEY | desktop | The system registers a real hotkey, which no one else gets meanwhile, and takes it back
+06-UI-REAL-ICON | desktop | The system takes a real icon and a real notice, and takes them away again
+
+# 7 Verification
+07-GEN-PRIMS | any | Primitives
+07-GEN-EDGES | any | Boundary values
+07-GEN-FLOATS | any | Float bit patterns
+07-GEN-UNICODE | any | Unicode
+07-GEN-BADBYTES | any | Invalid byte streams
+07-GEN-NESTED | any | Nested collections
+07-GEN-TUPLES | any | Tuples
+07-GEN-STRUCTS | any | Structs
+07-GEN-ENUMS | any | Enums
+07-GEN-OPTIONALS | any | Optionals
+07-GEN-CONSTRAINED | any | Constrained data
+07-GEN-STATEFUL | any | Sequences of operations
+07-GEN-CUSTOM | any | A generator of one's own
+07-GEN-CUSTOMSHRINK | any | A shrinker of one's own that keeps values valid
+07-GEN-CAPS | any | Recursion, memory, retries and time are capped
+07-GEN-REJECTS | any | Too many rejected inputs are reported
+07-GEN-SEEDED | any | The same seed gives the same inputs
+07-SHR-CLASS | any | Shrinking keeps the same failure
+07-SHR-INPUTS | any | Inputs shrink
+07-SHR-OPS | any | Lists of operations shrink
+07-SHR-WORKERS | any | Worker counts shrink
+07-SHR-TIMING | any | Timing choices shrink
+07-SHR-SCHEDULE | any | Schedules shrink
+07-SHR-REPORT | any | The report has seed, generator version, input, place, expected, seen and a command
+07-SHR-COMMAND | any | The command given reproduces the failure in a new process
+07-SHR-FIXTURE | any | Failures are kept as bounded fixtures
+07-SHR-SURVIVES | any | A kept input still replays after its generator changes
+07-MOD-API | any | Initial states, transitions, invariants, pre and postconditions, ends and progress
+07-MOD-EXHAUST | any | The plain explorer visits every state of models counted by hand
+07-MOD-SHORTEST | any | Traces are shortest
+07-MOD-BOUNDED | any | A frugal search within a bound
+07-MOD-DEADLOCK | any | Deadlock is told from ending
+07-MOD-FAIRNESS | any | Liveness names its fairness assumption
+07-MOD-CYCLES | any | Cycles without progress are found
+07-MOD-NOPROGRESS | any | Bounded lack of progress is told from a proved violation
+07-SCH-THREADS | any | Threads
+07-SCH-QUEUES | any | Queues
+07-SCH-MESSAGES | any | Message delivery
+07-SCH-LOCKS | any | Locks
+07-SCH-CANCEL | any | Cancellation
+07-SCH-ATOMICS | any | Atomics
+07-SCH-LOOPS | any | Parallel loops
+07-SCH-BARRIERS | any | Barriers
+07-SCH-MAILORDER | any | std.mail's sender and send order holds in every schedule
+07-SCH-NEGATIVE | any | Invalid sequences are injected apart as negative tests
+07-SCH-LIMITS | any | The docs say native scheduling and weak memory outside the model aren't explored
+07-BND-STATES | any | States are bounded
+07-BND-TRANS | any | Transitions are bounded
+07-BND-DEPTH | any | Depth is bounded
+07-BND-MEMORY | any | Memory is bounded
+07-BND-SWITCHES | any | Context switches are bounded
+07-BND-TIME | any | Time is bounded
+07-BND-COLLIDE | any | States whose hashes collide are told apart
+07-BND-FULLSTATE | any | All that affects the future is in the state
+07-BND-REMAINING | any | A state reached with more depth left is looked at again
+07-RED-ORACLE | any | Each reduction agrees with the plain search on small models
+07-RED-CANON | any | Canonicalization
+07-RED-SYMMETRY | any | Symmetry
+07-RED-DPOR | any | Partial-order reduction, with its independence conditions documented
+07-RED-CYCLES | any | The safeguard for cycles
+07-OUT-PROVED | any | Exhaustive proof of a finite model
+07-OUT-WITHIN | any | No violation within bounds
+07-OUT-COUNTER | any | A counterexample, minimized, that replays
+07-OUT-UNSUPPORTED | any | Unsupported semantics
+07-OUT-INCONCLUSIVE | any | Out of resources isn't a pass
+07-OUT-COUNTS | any | Counts and assumptions are in every result
+07-CTR-ARITH | any | Arithmetic contracts model widths, overflow, shifts, rounding and special cases exactly
+07-CTR-BOUNDS | any | Bounds contracts
+07-CTR-LIFETIME | any | Lifetime contracts
+07-CTR-STATE | any | State machine contracts
+07-CTR-GAP | any | Each analysis used names the gap it closes, and solvers stay optional
+07-REC-MODEL | any | The recorder model holds with two and three slots
+07-REC-REUSE | any | The variant that reuses a pending surface is caught
+07-REC-LOSE | any | The variant that loses a completion is caught
+07-REC-STATUS | any | Every accepted request ends with one status
+07-SIM-MODEL | any | The simulation model holds
+07-SIM-TRANSIT | any | Entities in transit have an owner
+07-SIM-REFERENCE | any | Each tick's state equals the sequential reference at every worker count
+07-SIM-DUPLICATE | any | Duplicate delivery is caught
+07-SIM-LOST | any | Lost ownership is caught
+07-SIM-BARRIER | any | A bad barrier is caught
+07-DIF-PARALLEL | any | Sequential against parallel
+07-DIF-SIMD | any | Scalar against SIMD
+07-DIF-OPT | any | Reference against optimized
+07-DIF-MODES | any | Debug against release
+07-DIF-INCR | any | Clean against incremental
+07-DIF-ARCH | heavy | One architecture against another
+07-DIF-JAVA | any | Java's results where Calx promises them
+07-DIF-EXACT | any | Exact bits, special values included
+07-DIF-TOLERANCE | any | Tolerances are defined before media is compared
+07-TRC-CAPTURE | any | Time, seeds, choices, outcomes, messages, discontinuities and device events are recorded
+07-TRC-CHECKPOINT | any | Checkpoints
+07-TRC-RING | any | A ring of the last events is kept when something fails
+07-TRC-DIVERGE | any | The first difference is found
+07-TRC-CONFIRM | any | Fingerprints locate and exact state confirms
+07-TRC-PRIVATE | any | Media, credentials, private paths and personal data stay out
+07-TRC-CORRUPT | any | A damaged trace is refused
+07-TRC-VERSION | any | A trace of another version is refused
+07-TRC-OVERHEAD | any | Off, it adds nothing to the C; on, the cost is measured
+07-FUZ-VALID | any | Well-typed programs are generated and behave as the reference says
+07-FUZ-INVALID | any | Invalid programs are refused without a crash
+07-FUZ-MOVES | any | Moves
+07-FUZ-ARENAS | any | Arenas
+07-FUZ-REFS | any | References and lifetime escape
+07-FUZ-CALLBACKS | any | Callbacks
+07-FUZ-UNSAFE | any | Unsafe interfaces
+07-FUZ-ALIAS | any | Aliasing
+07-FUZ-UNINIT | any | Values not set
+07-FUZ-INTS | any | Integer boundaries
+07-FUZ-DROPS | any | Destruction
+07-FUZ-LAYOUT | any | Layouts and generated C
+07-FUZ-SANITIZE | any | Undefined behaviour in the generated C is trapped where the toolchain can
+07-FUZ-MINIMIZE | any | Crashes and wrong answers are minimized
+07-FUZ-DIAGS | any | Diagnostics that existed before are kept
+
+# 8 Code generation
+08-SIMD-MIX | any | Audio mixing
+08-SIMD-PCM | any | PCM conversion
+08-SIMD-COLOR | any | Colour conversion
+08-SIMD-MOVE | any | Entity movement
+08-SIMD-COLLIDE | any | Collision filters
+08-SIMD-PALETTE | any | Palette or packet work
+08-SIMD-EDGES | any | Alignment, odd lengths, masks, overlap, saturation and tails agree with scalar code
+08-SIMD-FALLBACK | any | The portable path gives the same bits
+08-SIMD-DISPATCH | any | Only features the processor has are used
+08-SIMD-NOFAST | any | No fast-math anywhere
+08-OPT-COPIES | any | Copy and allocation analysis
+08-OPT-ESCAPE | any | Escape analysis
+08-OPT-MOVES | any | Move elision
+08-OPT-SCRATCH | any | Scratch reuse
+08-OPT-STATIC | any | Static evaluation
+08-OPT-RANGES | any | Range analysis
+08-OPT-BOUNDS | any | Bounds checks removed only where proved
+08-OPT-COST | any | Code size, compile time and peak memory are recorded for each change
+08-OPT-DEFINED | any | The C stays defined: aliasing, alignment, signed arithmetic
+08-OPT-SMALLPROOF | any | Small domains are checked in full
+08-OPT-RANDOM | any | Larger ones by random differential runs
+08-OPT-SWITCH | any | Each change can be switched off by itself during development
+08-OPT-PORTABLE | any | No target has to have an optimization that's for one platform
+08-LAY-FORMS | any | AoS, SoA and blocks through one opt-in interface
+08-LAY-HOTCOLD | any | Hot and cold parts
+08-LAY-SHARING | any | False sharing avoided
+08-LAY-STABLE | any | No layout, address, ABI, order or drop changes unasked
+08-LAY-CONVERT | heavy | The cost of converting is measured with the loop's
+08-PAR-PARTITION | any | Safe partitioning
+08-PAR-GRAIN | any | Grain selection
+08-PAR-BALANCE | any | Load balancing
+08-PAR-MERGE | any | Deterministic merges
+08-PAR-OVERHEAD | heavy | Scheduling cost against sequential code
+08-PAR-SMALL | any | Small jobs stay on one thread
+08-PAR-OVERSUB | any | No more threads work than were given, or than there are processors
+08-PAR-INFER | any | Nothing runs in parallel unless it's independent, and a refusal says why
+08-PGO-HOLDOUT | heavy | Profiles are trained on one workload and judged on another
+08-PGO-STALE | any | A stale profile is detected
+08-PGO-THINLTO | heavy | Selective ThinLTO is evaluated
+08-PGO-CPU | any | CPU specialization keeps a portable default
+08-PGO-TARGET | any | The emitted code is checked on the target it's for
+08-PGO-PLACEMENT | any | Inlining and hot and cold placement
+08-PGO-MODES | any | Debug builds stay quick to make
+08-DIA-ALLOC | any | Allocations are listed at their source
+08-DIA-COPIES | any | Implicit copies are listed
+08-DIA-VECTOR | any | Loops not vectorized are listed with the reason
+08-DIA-SYNC | any | Synchronization that could go is listed
+08-DIA-LATENCY | any | Latency outliers are observed
+08-DIA-QUEUES | any | Queue pressure is observed
+08-DIA-WORKERS | any | Worker imbalance is observed
+08-DIA-MOVEMENT | any | Data movement is observed
+08-DIA-LABELS | any | Findings say whether they're static, observed or a guess
+
+# 9 Affected tests
+09-INC-STUDY | any | Each idea is investigated with numbers and a decision: queries, identity, lazy, incremental checks, reuse, selective C, parallel passes, linking
+09-AFF-OPTIN | any | Affected runs are asked for
+09-AFF-FULL | any | The full run stays unconditional
+09-AFF-ISOLATION | any | The tests that run are kept apart from each other as in a plain run
+09-AFF-FUNCS | any | Functions
+09-AFF-TYPES | any | Types
+09-AFF-LAYOUT | any | Layouts
+09-AFF-CONSTS | any | Constants
+09-AFF-GENERIC | any | Generic instances
+09-AFF-IFACE | any | Interface implementations
+09-AFF-GENCODE | any | Generated code
+09-AFF-ATTRS | any | Attributes
+09-AFF-IMPORTS | any | Imports
+09-AFF-FIXTURES | any | Fixtures
+09-AFF-FLAGS | any | Flags
+09-AFF-LOCK | any | Package locks
+09-AFF-TARGET | any | Affected tests refuse a target other than the host, just as an ordinary test run does
+09-AFF-RUNTIME | any | Runtime
+09-AFF-COMPILER | any | Compiler version
+09-AFF-EXTLIB | any | External libraries
+09-SEL-FAILED | any | Failed tests run again
+09-SEL-INTERRUPTED | any | Interrupted tests run again
+09-SEL-MOVE | any | Moves and renames
+09-SEL-DELETE | any | Deletions
+09-SEL-NEW | any | New tests
+09-SEL-DYN | any | Dynamic dispatch
+09-SEL-INIT | any | Global initialization
+09-SEL-IMPURE | any | Impure tests always run
+09-SEL-UNKNOWN | any | Unknown dependencies select more
+09-SEL-NOHISTORY | any | No history runs everything
+09-SEL-CORRUPT | any | A corrupt cache runs everything
+09-SEL-DIAGS | any | Compile errors are never skipped
+09-SEL-NOTCACHED | any | Selection is kept apart from reusing a result
+09-CACHE-VERSION | any | Caches have versions
+09-CACHE-ATOMIC | any | Writes are atomic
+09-CACHE-BOUND | any | Size is bounded
+09-CACHE-ISOLATE | any | Projects, configurations and toolchains are kept apart
+09-CACHE-INTERRUPT | any | Interrupted writes
+09-CACHE-READERS | any | Readers at once
+09-CACHE-STALE | any | What's kept from before a change isn't used after it
+09-CACHE-RECOVER | any | After a stop or damage the next run is right, and keeps its results again
+09-CACHE-EXPLAIN | any | Each run or skip has a reason
+09-CACHE-HATCH | any | Full and no-cache runs
+09-VAL-EDITS | any | Edit sequences against a full run
+09-VAL-MUTANTS | any | Edits meant to break a test select it
+09-VAL-THOUSANDS | heavy | Thousands of edits
+09-VAL-REPORT | any | Samples, misses and extra runs are reported
+09-VAL-DEFAULT | any | It's off by default
+
+# 10 Tools
+10-CLI-CHECK | any | calx check gives the effect error
+10-CLI-VERIFY | any | calx verify tells its outcomes apart by text and exit code
+10-CLI-PROPERTY | any | calx test FILE --seed N and --inputs N choose the made-up inputs, and a failure prints a smaller one with the --replay that runs it again
+10-CLI-SCHEDULE | any | calx test FILE TEST --replay ORDER runs the order again in which a std.schedule test failed, and calx verify FILE says whether every order was tried
+10-CLI-REPLAY | any | calx replay FILE
+10-CLI-AFFECTED | any | calx test --affected --explain
+10-CLI-ALL | any | calx test --all and --no-cache
+10-CLI-ANALYZE | any | calx analyze
+10-ERR-MISSING | any | Missing files
+10-ERR-OPTIONS | any | Invalid options
+10-ERR-CORRUPT | any | Corrupted input
+10-ERR-TIMEOUT | any | Timeouts
+10-ERR-INTERRUPT | any | Interrupted runs
+10-ERR-SPACES | any | Paths with spaces
+10-ERR-UNICODE | any | File names outside ASCII
+10-ERR-EMPTY | any | Empty selections
+10-ERR-PERMISSION | any | Permission failures
+10-ERR-EXITCODES | any | Exit codes that existed are kept
+10-ERR-INCOMPLETE | any | An incomplete check never exits as a success
+10-OUT-JSON | any | Structured output with schema version, places, seed, bounds, counts, reason and what to do
+10-OUT-PARSE | any | The output is parsed back and checked
+10-OUT-HUMAN | any | People get ordinary text
+10-SUR-HELP | any | Help
+10-SUR-COMPLETE | any | Completions
+10-SUR-REFERENCE | any | Reference docs
+10-SUR-EDITOR | any | Editor diagnostics
+10-TUT-CALLBACK | any | Tutorial: a checked callback
+10-TUT-CONSUMERS | c dotnet | Tutorial: a C and a .NET consumer
+10-TUT-QUEUE | any | Tutorial: a bounded queue
+10-TUT-MODEL | any | Tutorial: a model that fails, then passes
+10-TUT-PROPERTY | any | Tutorial: a reproducible generated test
+10-TUT-INCREMENTAL | any | Tutorial: an incremental invalidation
+10-TUT-SIMULATION | any | Tutorial: a deterministic simulation
+
+# 11 Evidence
+11-HAR-AB | any | The harness interleaves, has A/A controls, keeps samples and checks what ran
+11-HAR-MATH | any | Savings, speedups and zero denominators are computed as defined
+11-HAR-NOISE | any | A gain within the noise is called inconclusive
+11-HAR-SAME | any | Both sides have the same sources, definitions, dependencies and flags but for the one under test
+11-HAR-POWER | any | Both sides run under the same power policy
+11-HAR-LOAD | any | Both sides run under the same background load
+11-HAR-WARMUP | any | Both sides are as warm
+11-BEN-COMPILER | heavy | Compiler measurements
+11-BEN-RUNTIME | heavy | Runtime measurements
+11-BEN-VERIFY | heavy | Verification measurements
+11-BEN-MEDIA | heavy | Media at 2560 x 1440, 60 frames a second, 20 Mbps, 120 s
+11-BEN-SIMULATION | heavy | Simulation measurements
+11-BEN-DISABLED | any | Tracing, checks and diagnostics switched off leave the same C
+11-FIX-COMPILER | any | Medium and large module fixtures are generated
+11-FIX-SCHEDULES | any | Sparse, dense and skewed regions are generated
+11-RUN-FAST | any | A fast mode
+11-RUN-FULL | any | A full mode that isn't green if a required check was skipped
+11-RUN-HARDWARE | any | Hardware is chosen explicitly
+11-RUN-NOSURPRISE | any | It never picks a real source or starts a performance run by itself
+11-RUN-REPORT | any | Required and available capabilities, IDs and reasons
+11-ALL-REGRESSION | c | The cross-feature regression: checked callback, library, host, delayed completion in a wrapped save, no early reuse
+11-ALL-COUNTER | any | The broken fixture gives a minimized counterexample that replays in a clean process
+11-ALL-INCREMENTAL | any | A dependency that starts to allocate is refused by incremental and clean builds alike, and the fix runs the right tests
+11-ALL-EXAMPLE | any | Commands and expected output are a tested example
+
+# 12 Release gate
+12-GATE-REVIEW | any | An independent pass over every ID
+12-GATE-CROSS | any | Cross-feature bugs are looked for: lost effects, escaping callbacks, cache bypass, replay after an ABI change
+12-GATE-SUITE | heavy | The whole suite in debug and release
+12-GATE-CLEAN | heavy | Clean and incremental builds of the combined tree
+12-GATE-PLATFORMS | heavy | The platform matrix
+12-GATE-DIFF | any | The diff is free of junk, leaks, temporary code and stale docs

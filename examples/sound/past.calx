@@ -1,0 +1,104 @@
+/// The last samples that came, in memory that's made once.
+///
+/// Samples are numbered as the device takes them. Number `n` has its place at the remainder of `n` by
+/// the size of the memory, so a new one goes where the oldest was. A save reads them where they are,
+/// for as long as the disk takes, so it holds them: until it lets go, nothing takes their place.
+import std.bounded.{BoundedList}
+
+import frames.{until_next}
+
+/// How many saves can be under way at once.
+const SAVES: usize = 4
+
+struct Hold {
+    save: u32
+    from: u64
+}
+
+/// `n` samples that lie one after another, where they are.
+pub struct Piece {
+    pub at: *const f32
+    pub n: usize
+}
+
+pub struct Past {
+    samples: List<f32>
+    /// It has the samples from this number up to that one.
+    pub from: u64 = 0
+    to: u64 = 0
+    holds: BoundedList<Hold>
+    /// How many samples are silence, since the real ones never came, or came while there was no place.
+    pub missed: u64 = 0
+}
+
+impl Past {
+    pub fn new(size: usize) -> Past {
+        return Past { samples: [0.0; size], holds: BoundedList.new(SAVES) }
+    }
+
+    fn place(self, n: u64) -> usize {
+        return usize.wrap(n % u64(self.samples.len()))
+    }
+
+    /// Whether the samples up to number `to` have a place, with all that's held left where it is.
+    fn has_room(self, to: u64) -> bool {
+        for i in 0..self.holds.len() {
+            if to - self.holds[i].from > u64(self.samples.len()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Adds `new`, whose first sample is number `at`. Samples that were left out before it are silence,
+    /// so each one keeps its place in time. It's left out itself if there's no room.
+    pub fn add(mut self, at: u64, new: List<f32>) {
+        let to = at + u64(new.len())
+        if at < self.to or new.len() > self.samples.len() or not self.has_room(to) {
+            return
+        }
+        let size = u64(self.samples.len())
+        for n in self.to.max(at.saturating_sub(size))..at {
+            let i = self.place(n)
+            self.samples[i] = 0.0
+        }
+        for (k, x) in new.enumerate() {
+            let i = self.place(at + u64(k))
+            self.samples[i] = x
+        }
+        self.missed += at - self.to
+        self.to = to
+        self.from = self.from.max(to.saturating_sub(size))
+    }
+
+    /// Holds all there is for a save, and gives the number of the first sample. `none` with nothing to
+    /// save, or too many saves under way.
+    pub fn hold(mut self, save: u32) -> u64? {
+        if self.from == self.to or self.holds.push(Hold { save: save, from: self.from }) != none {
+            return none
+        }
+        return some(self.from)
+    }
+
+    /// Where the samples from number `from` to the newest are: up to the end of the memory, and, if they
+    /// go over it, from its start.
+    pub fn pieces(self, from: u64) -> (Piece, Piece) {
+        let n = usize.wrap(self.to - from)
+        let first = until_next(from, n, self.samples.len())
+        unsafe {
+            let start = self.samples.as_ptr()
+            return (Piece { at: start.add(self.place(from)), n: first }, Piece { at: start, n: n - first })
+        }
+    }
+
+    /// Lets go of what a save held. Whether it held anything.
+    pub fn let_go(mut self, save: u32) -> bool {
+        for i in 0..self.holds.len() {
+            if self.holds[i].save == save {
+                _ = self.holds.remove(i)
+                return true
+            }
+        }
+        return false
+    }
+}

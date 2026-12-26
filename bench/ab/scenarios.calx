@@ -1,0 +1,95 @@
+// What bench/ab/run.calx can compare: each scenario is a program of this folder with two ways to do
+// the same work, or a change to a made-up program that a compiler builds again.
+import fixtures.{Edit}
+
+/// What a scenario runs.
+pub enum Work {
+    /// A program of this folder, given what to do, the way the baseline does it and the way the
+    /// candidate does.
+    Program { file: String, what: String, from: String, to: String }
+    /// A build, of a program that was built before and then changed.
+    Build { edit: Edit, release: bool, warm: bool }
+}
+
+pub struct Scenario {
+    pub name: String
+    /// Which kind of measurement it's part of.
+    pub group: String
+    pub about: String
+    pub work: Work
+    /// How much of it: the size given to the program, for showing that it runs and for measuring.
+    /// Builds take the tiny program and the medium or large one.
+    pub smoke: usize
+    pub full: usize
+    /// A module of the standard library it needs, if some Calx may not have it.
+    pub needs: String?
+    /// The baseline is built without ThinLTO, and the candidate, which does the same, with it.
+    pub lto: bool
+}
+
+fn program(group: str, file: str, what: str, from: str, to: str, smoke: usize, full: usize, about: str, needs: own String? = none) -> Scenario {
+    return Scenario {
+        name: "{group}/{what}", group: String(group), about: String(about),
+        work: Work.Program { file: String(file), what: String(what), from: String(from), to: String(to) }, smoke: smoke, full: full,
+        needs: needs, lto: false,
+    }
+}
+
+fn build(name: str, edit: Edit, release: bool, warm: bool, about: str) -> Scenario {
+    let mode = if release { "release" } else { "debug" }
+    return Scenario {
+        name: "compiler/{name}-{mode}", group: "compiler", about: "{about}, in {mode}", work: Work.Build { edit: edit, release: release, warm: warm },
+        smoke: 0, full: 1, needs: none, lto: false,
+    }
+}
+
+/// Every scenario, in the order they're run.
+pub fn scenarios() -> List<Scenario> {
+    var all = List<Scenario>()
+    for release in [false, true] {
+        all.push(build("cold", Edit.None, release, false, "a build with an empty cache"))
+        all.push(build("unchanged", Edit.None, release, true, "a build again with nothing changed"))
+        all.push(build("leaf", Edit.Leaf, release, true, "a function's body changed in a module only main imports"))
+        all.push(build("central", Edit.Central, release, true, "a function's body changed in the module every other imports"))
+        all.push(build("signature", Edit.Signature, release, true, "a public function's parameters changed there"))
+        all.push(build("generic", Edit.Generic, release, true, "a generic function's body changed there"))
+        all.push(build("effect", Edit.Effect, release, true, "a function there allocates, which didn't"))
+    }
+    for what in ["mix", "pcm", "color", "move", "collide", "pack"] {
+        all.push(program("kernels", "kernels", what, "loop", "kernel", 128, 16384, "a plain loop and std.kernels"))
+    }
+    all.push(program("runtime", "runtime", "lists", "all", "all", 100, 1000000, "pushing, sorting and popping"))
+    all.push(program("runtime", "runtime", "maps", "all", "all", 100, 4000000, "adding to a map and removing from it"))
+    all.push(program("runtime", "runtime", "texts", "all", "all", 100, 2000000, "making text and splitting it"))
+    all.push(program("runtime", "runtime", "json", "all", "all", 100, 200000, "reading and writing JSON"))
+    all.push(program("runtime", "runtime", "queue", "all", "all", 100, 200000, "a number to another thread and back"))
+    all.push(program("runtime", "runtime", "actors", "one", "all", 20, 20000, "messages between 64 actors, on one worker and on all"))
+    all.push(program("runtime", "runtime", "uneven", "one", "all", 500, 4000000, "a loop of uneven work, on one worker and on all"))
+    all.push(program("runtime", "runtime", "overhead", "plain", "parallel", 20, 4000, "small loops, plain and shared out between threads"))
+    for how in ["columns", "blocks"] {
+        for what in ["once", "many"] {
+            all.push(Scenario {
+                name: "layout/{how}-{what}", group: "layout",
+                about: "rows, and {how} with converting there and back, for {if what == "once" { "one pass" } else { "64 passes" }} each time",
+                work: Work.Program { file: "layout", what: String(what), from: "rows", to: String(how) }, smoke: 100, full: 65536, needs: none, lto: false,
+            })
+        }
+    }
+    for (file, what, smoke, full) in [("runtime", "texts", 100usize, 2000000usize), ("runtime", "json", 100, 200000), ("simulation", "dense", 64, 4096)] {
+        all.push(Scenario {
+            name: "lto/{what}", group: "lto", about: "{file}/{what}, built without ThinLTO and with it",
+            work: Work.Program { file: String(file), what: String(what), from: "one", to: "one" }, smoke: smoke, full: full, needs: none, lto: true,
+        })
+    }
+    for what in ["lock", "broken", "threads"] {
+        let from = if what == "threads" { "std.schedule" } else { "std.model" }
+        all.push(program("verify", "verify", what, "exhaustive", "reduced", 2, if what == "threads" { 2 } else { 6 },
+            "every state or order, and only those that differ", some(String(from))))
+    }
+    all.push(program("media", "media", "pipeline", "loop", "kernel", 64, 2560,
+        "150 s of made-up 1440p at 60 a second into a 120 s window, with plain loops and std.kernels"))
+    for what in ["sparse", "dense", "skewed"] {
+        all.push(program("simulation", "simulation", what, "one", "all", 64, 4096, "400 ticks of a made-up world, on one worker and on all"))
+    }
+    return all
+}

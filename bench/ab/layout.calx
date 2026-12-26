@@ -1,0 +1,144 @@
+// A layout of std.layout with what it costs to get there: `calx run --release
+// bench/ab/layout.calx -- many columns 65536`. The program has a list of rows and must end with one,
+// so `columns` and `blocks` convert it, go over it and convert it back, and `rows` only goes over it.
+// `once` goes over it one time for each conversion and `many` 64 times, and the size is how many rows.
+import report.{check, job, metric, mix, now, unknown}
+import std.layout.{Layout, table}
+import std.random.{Random}
+
+// 64 bytes, of which the loop reads and writes 16.
+@table(Layout.Columns)
+struct Body {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    health: f32
+    kind: u32
+    flags: u64
+    seen: [u64; 4]
+}
+
+@table(Layout.Blocks)
+struct Blocked {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    health: f32
+    kind: u32
+    flags: u64
+    seen: [u64; 4]
+}
+
+const STEP: f32 = 0.05
+
+fn start(n: usize) -> List<Body> {
+    var r = Random.new(4)
+    var rows = List<Body>()
+    for i in 0usize..n {
+        rows.push(Body {
+            x: f32.nearest(r.uniform(-100.0, 100.0)), y: f32.nearest(r.uniform(-100.0, 100.0)),
+            vx: f32.nearest(r.uniform(-4.0, 4.0)), vy: f32.nearest(r.uniform(-4.0, 4.0)),
+            health: 20.0, kind: u32.wrap(i % 90), flags: r.next_u64(), seen: [u64(i); 4],
+        })
+    }
+    return rows
+}
+
+fn go_rows(rows: mut List<Body>, passes: usize) {
+    for _ in 0usize..passes {
+        for i in 0usize..rows.len() {
+            rows[i].x += rows[i].vx * STEP
+            rows[i].y += rows[i].vy * STEP
+        }
+    }
+}
+
+fn go_columns(t: mut BodyTable, passes: usize) {
+    for _ in 0usize..passes {
+        for i in 0usize..t.x.len().min(t.vx.len()) {
+            t.x[i] += t.vx[i] * STEP
+        }
+        for i in 0usize..t.y.len().min(t.vy.len()) {
+            t.y[i] += t.vy[i] * STEP
+        }
+    }
+}
+
+// Whole blocks, the last one's empty lanes too, which nothing reads.
+fn go_blocks(t: mut BlockedTable, passes: usize) {
+    for _ in 0usize..passes {
+        for b in 0usize..t.blocks.len() {
+            for k in 0usize..8 {
+                t.blocks[b].x[k] += t.blocks[b].vx[k] * STEP
+                t.blocks[b].y[k] += t.blocks[b].vy[k] * STEP
+            }
+        }
+    }
+}
+
+fn to_blocks(rows: List<Body>) -> BlockedTable {
+    var t = BlockedTable.new()
+    t.reserve(rows.len())
+    for b in rows {
+        t.push(Blocked { x: b.x, y: b.y, vx: b.vx, vy: b.vy, health: b.health, kind: b.kind, flags: b.flags, seen: b.seen })
+    }
+    return t
+}
+
+fn from_blocks(t: BlockedTable) -> List<Body> {
+    var rows = List<Body>()
+    rows.reserve(t.len())
+    for i in 0usize..t.len() {
+        let b = t.get(i)
+        rows.push(Body { x: b.x, y: b.y, vx: b.vx, vy: b.vy, health: b.health, kind: b.kind, flags: b.flags, seen: b.seen })
+    }
+    return rows
+}
+
+fn main() {
+    let j = job()
+    if (j.what != "once" and j.what != "many") or (j.how != "rows" and j.how != "columns" and j.how != "blocks") {
+        unknown(j)
+    }
+    let passes: usize = if j.what == "many" { 64 } else { 1 }
+    // About 64 million rows gone over, or a turn or two when the size is made small to try it.
+    let turns: usize = if j.size < 1024 { 2 } else { (67108864 / j.size / passes).max(1) }
+    var rows = start(j.size)
+    var converting: u64 = 0
+    var looping: u64 = 0
+    for _ in 0usize..turns {
+        let begin = now()
+        if j.how == "rows" {
+            go_rows(mut rows, passes)
+            looping += now().nanos_since(begin)
+        } else if j.how == "columns" {
+            var t = BodyTable.from_rows(rows)
+            let ready = now()
+            go_columns(mut t, passes)
+            let done = now()
+            rows = t.to_rows()
+            looping += done.nanos_since(ready)
+            converting += ready.nanos_since(begin) + now().nanos_since(done)
+        } else {
+            var t = to_blocks(rows)
+            let ready = now()
+            go_blocks(mut t, passes)
+            let done = now()
+            rows = from_blocks(t)
+            looping += done.nanos_since(ready)
+            converting += ready.nanos_since(begin) + now().nanos_since(done)
+        }
+    }
+    let each = f64.nearest(turns)
+    metric("both", f64.nearest(looping + converting) / each, "ns")
+    metric("looping", f64.nearest(looping) / each, "ns")
+    metric("converting", f64.nearest(converting) / each, "ns")
+    var h: u64 = 1
+    for b in rows {
+        h = mix(mix(h, u64(b.x.to_bits())), u64(b.y.to_bits()))
+        h = mix(mix(h, b.flags + u64(b.kind)), b.seen[3] + u64(b.health.to_bits()))
+    }
+    check(h)
+}

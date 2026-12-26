@@ -1,0 +1,315 @@
+// Made-up inputs for the scenarios, the same for the same seed: programs of many modules, and
+// worlds of regions with few, many or unevenly many things in them.
+import std.fs
+import std.fs.{FsError}
+import std.random.{Random}
+
+/// How large a program is.
+pub struct Size {
+    pub modules: usize
+    /// Functions in each module, besides its type's methods.
+    pub functions: usize
+}
+
+/// For showing that a scenario runs, in seconds.
+pub const TINY: Size = Size { modules: 5, functions: 3 }
+/// About 7,000 lines.
+pub const MEDIUM: Size = Size { modules: 60, functions: 20 }
+/// About 65,000 lines.
+pub const LARGE: Size = Size { modules: 400, functions: 32 }
+
+/// A change to a program, each of a kind that makes a compiler do a different amount again.
+pub enum Edit {
+    /// None: the program as it's first written.
+    None
+    /// The body of a function in the last module, which only main imports.
+    Leaf
+    /// The body of a function in the first module, which others call.
+    Central
+    /// The parameters of a public function of the first module: one more, which has a default.
+    Signature
+    /// The body of a generic function of the first module, which others make their own copies of.
+    Generic
+    /// A function of the first module allocates, which it didn't.
+    Effect
+}
+
+/// One function of a program: what it multiplies by and adds, and the function of an earlier module
+/// it calls first, if it calls one.
+struct Step {
+    times: i64
+    plus: i64
+    calls: (usize, usize)?
+}
+
+/// A program of modules that call each other, and what it prints.
+pub struct Program {
+    size: Size
+    steps: List<List<Step>>
+    imports: List<List<usize>>
+}
+
+impl Program {
+    /// A program of `size`. Each module but the first imports the first and up to 3 others before
+    /// it, has a struct, an interface's implementation for it, and a generic function that calls
+    /// the first module's, and functions of which two in three call one of an imported module.
+    pub fn new(size: Size, seed: u64) -> Program {
+        var r = Random.new(seed)
+        var steps = List<List<Step>>()
+        var imports = List<List<usize>>()
+        for m in 0usize..size.modules {
+            var from: List<usize> = []
+            if m > 0 {
+                from.push(0)
+                for _ in 0..3 {
+                    let other = r.index(m)
+                    if not from.contains(other) {
+                        from.push(other)
+                    }
+                }
+                from.sort()
+            }
+            var here = List<Step>()
+            for _ in 0usize..size.functions {
+                let calls: (usize, usize)? = if m > 0 and r.below(3) < 2 { some((from[r.index(from.len())], r.index(size.functions))) } else { none }
+                here.push(Step { times: r.range(1, 1000) * 2 + 1, plus: r.range(-1000, 1000), calls: calls })
+            }
+            steps.push(here)
+            imports.push(from)
+        }
+        return Program { size: size, steps: steps, imports: imports }
+    }
+
+    // What function `k` of module `m` gives, after `edit`.
+    fn value(self, m: usize, k: usize, x: i64, edit: Edit) -> i64 {
+        let s = self.steps[m][k]
+        let from = if let (other, which) = s.calls { self.value(other, which, x, edit) } else { x }
+        let more: i64 = if k == m % self.size.functions and ((edit == Edit.Leaf and m == self.size.modules - 1) or (edit == Edit.Central and m == 0)) { 1 } else { 0 }
+        return from * s.times + s.plus + more
+    }
+
+    /// What the program prints after `edit`: main adds up a function of every module, a value through
+    /// the interface, and one through a generic function.
+    pub fn output(self, edit: Edit) -> String {
+        var sum: i64 = 0
+        for m in 0usize..self.size.modules {
+            sum = sum * 31 + self.value(m, m % self.size.functions, i64.wrap(m), edit)
+            sum += i64.wrap(m) * 3 + 1
+            sum += 7 + i64.wrap(m) + (if edit == Edit.Generic { 1i64 } else { 0 })
+        }
+        return "{sum}\n"
+    }
+
+    /// The text of module `m` after `edit`.
+    pub fn module_text(self, m: usize, edit: Edit) -> String {
+        var s = String("// A made-up module: see bench/ab/fixtures.calx.\n")
+        let last = m == self.size.modules - 1
+        if m == 0 {
+            s.push_str(#"
+
+                /// What a part weighs.
+                pub interface Weigh {
+                    fn weigh(self, by: i64) -> i64
+                }
+
+                /// The last of a list, or `other` when it's empty.
+                pub fn last_or<T: Copy>(xs: List<T>, other: T) -> T {
+                    return if xs.is_empty() { other } else { xs[xs.len() - 1] }
+                }
+
+                /// The sum of what `f` gives for each.
+                pub fn total<T: Copy, F: Fn(T) -> i64>(xs: List<T>, f: F) -> i64 {
+                    var sum: i64 = #{if edit == Edit.Generic { 1 } else { 0 }}
+                    for x in xs {
+                        sum += f(x)
+                    }
+                    return sum
+                }
+                "#)
+        } else {
+            for from in self.imports[m] {
+                var names: List<String> = []
+                if from == 0 {
+                    names.push("Weigh")
+                    names.push("last_or")
+                    names.push("total")
+                }
+                for (k, _) in self.steps[from].enumerate() {
+                    if self.steps[m].any(|t| t.calls == some((from, k))) {
+                        names.push("step{from}_{k}")
+                    }
+                }
+                if not names.is_empty() {
+                    s.push_str("import part{from}.\{{names.join(", ")}\}\n")
+                }
+            }
+            s.push_str(#"
+
+                pub struct Part#{m} {
+                    pub id: i64
+                    pub tags: List<i64>
+                }
+
+                impl Part#{m} {
+                    pub fn new(id: i64) -> Part#{m} {
+                        var tags = List<i64>()
+                        for k in 0i64..3 {
+                            tags.push(id + k)
+                        }
+                        return Part#{m} { id: id, tags: tags }
+                    }
+                }
+
+                impl Weigh for Part#{m} {
+                    fn weigh(self, by: i64) -> i64 {
+                        return self.id * by + last_or(self.tags, 0) - self.id - 1
+                    }
+                }
+
+                /// The tags' sum, made with the first module's generic function.
+                pub fn tags#{m}(p: Part#{m}) -> i64 {
+                    return total(p.tags, |t| t - p.id) + 4 + p.id
+                }
+                "#)
+        }
+        for (k, t) in self.steps[m].enumerate() {
+            let from = if let (other, which) = t.calls { "step{other}_{which}(x)" } else { "x" }
+            let extra = if k == 0 and edit == Edit.Signature and m == 0 { ", more: i64 = 0" } else { "" }
+            let more = if k != m % self.size.functions { "" } else if extra != "" { " + more" } else if (edit == Edit.Leaf and last) or (edit == Edit.Central and m == 0) { " + 1" } else { "" }
+            s.push_str("\n\npub fn step{m}_{k}(x: i64{extra}) -> i64 \{\n")
+            if edit == Edit.Effect and m == 0 and k == 0 {
+                s.push_str("    let kept: List<i64> = [x; 2]\n    return kept[1] * {t.times} + ({t.plus})\n")
+            } else {
+                s.push_str("    return {from} * {t.times} + ({t.plus}){more}\n")
+            }
+            s.push_str("\}")
+        }
+        s.push_str("\n")
+        return s
+    }
+
+    /// The text of the program's main module.
+    pub fn main_text(self) -> String {
+        var s = String("// A made-up program: see bench/ab/fixtures.calx.\n")
+        var body = String()
+        for m in 0usize..self.size.modules {
+            let k = m % self.size.functions
+            if m == 0 {
+                s.push_str("import part0.\{Weigh, step0_0, total\}\n")
+                body.push_str("    sum = sum * 31 + step0_0(0)\n    sum += 1\n    let none_yet: List<i64> = []\n    sum += 7 + total(none_yet, |t| t)\n")
+            } else {
+                s.push_str("import part{m}.\{Part{m}, step{m}_{k}, tags{m}\}\n")
+                body.push_str("    let p{m} = Part{m}.new({m})\n    sum = sum * 31 + step{m}_{k}({m})\n")
+                body.push_str("    sum += through(p{m})\n    sum += tags{m}(p{m})\n")
+            }
+        }
+        s.push_str(#"
+
+            // Called through the interface's table.
+            fn through(w: dyn Weigh) -> i64 {
+                return w.weigh(3)
+            }
+
+            fn main() {
+                var sum: i64 = 0
+            "#)
+        s.push_str("\n{body}    println(\"\{sum\}\")\n\}\n")
+        return s
+    }
+
+    /// Writes the program into folder `dir`, which must exist. Its main module is `main.calx`.
+    pub fn write(self, dir: String, edit: Edit = Edit.None) ! FsError {
+        for m in 0usize..self.size.modules {
+            try fs.write_text("{dir}/part{m}.calx", self.module_text(m, edit))
+        }
+        try fs.write_text("{dir}/main.calx", self.main_text())
+    }
+
+    /// The one module that `edit` changes, and the text it gets.
+    pub fn edited(self, edit: Edit) -> (String, String) {
+        let m = if edit == Edit.Leaf { self.size.modules - 1 } else { 0 }
+        return ("part{m}.calx", self.module_text(m, edit))
+    }
+}
+
+/// How things are spread over the regions of a world.
+pub enum Spread {
+    /// One region in 16 has any, from 1 to 4.
+    Sparse
+    /// Each region has about as many as the next: from three quarters of `each` to five quarters.
+    Dense
+    /// Region number `k` of a drawn order has `each * regions / 4 / (k + 1)`, so a few regions have
+    /// most of them and one alone is more than a thread's even share.
+    Skewed
+}
+
+/// How many things each of `n` regions has.
+pub fn regions(spread: Spread, n: usize, each: u32, seed: u64) -> List<u32> {
+    var r = Random.new(seed)
+    var out: List<u32> = [0; n]
+    match spread {
+        Sparse => {
+            for i in 0usize..n {
+                if r.below(16) == 0 {
+                    out[i] = u32.wrap(r.range(1, 4))
+                }
+            }
+        },
+        Dense => {
+            for i in 0usize..n {
+                out[i] = each - each / 4 + u32.wrap(r.below(u64(each / 2) + 1))
+            }
+        },
+        Skewed => {
+            var places = List<usize>()
+            for i in 0usize..n {
+                places.push(i)
+            }
+            r.shuffle(mut places)
+            for k in 0usize..n {
+                out[places[k]] = u32.wrap(u64(each) * u64(n) / 4 / u64(k + 1))
+            }
+        },
+    }
+    return out
+}
+
+@test
+fn spreads() {
+    for seed in 0u64..10 {
+        let sparse = regions(Spread.Sparse, 4096, 64, seed)
+        let some_in = sparse.count(|c| c > 0)
+        assert(some_in > 160 and some_in < 360 and sparse.max()! <= 4)
+        let dense = regions(Spread.Dense, 4096, 64, seed)
+        assert(dense.min()! >= 48 and dense.max()! <= 80)
+        let skewed = regions(Spread.Skewed, 4096, 64, seed)
+        var all: u64 = 0
+        for c in skewed {
+            all += u64(c)
+        }
+        // The largest has more than a tenth of them all, and half the regions have hardly any.
+        assert(u64(skewed.max()!) * 10 > all and skewed.count(|c| c < 64) > 2048)
+        assert(skewed == regions(Spread.Skewed, 4096, 64, seed))
+    }
+    assert(regions(Spread.Dense, 0, 64, 1).is_empty())
+}
+
+@test
+fn programs_differ_by_seed_and_edit() {
+    let a = Program.new(MEDIUM, 1)
+    let b = Program.new(MEDIUM, 1)
+    let c = Program.new(MEDIUM, 2)
+    assert(a.module_text(30, Edit.None) == b.module_text(30, Edit.None) and a.module_text(30, Edit.None) != c.module_text(30, Edit.None))
+    for edit in [Edit.Leaf, Edit.Central, Edit.Signature, Edit.Generic, Edit.Effect] {
+        var changed = 0
+        for m in 0usize..60 {
+            if a.module_text(m, edit) != a.module_text(m, Edit.None) {
+                changed += 1
+            }
+        }
+        assert(changed == 1, "{edit} changes {changed} modules")
+        // Changes to what a function works out show in what the program prints.
+        let shows = edit == Edit.Leaf or edit == Edit.Central or edit == Edit.Generic
+        assert((a.output(edit) != a.output(Edit.None)) == shows)
+    }
+}

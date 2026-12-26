@@ -22,6 +22,8 @@
 | Affected tests | `affected.h`, `affected.cpp` | What each test ran, so `calx test --affected` runs only those an edit reaches |
 | Analysis | `analyze.h`, `analyze.cpp` | `calx analyze`: where a program allocates, copies and waits, and what clang says of its loops |
 
+`tests/basics/stages.calx` takes one small program through them, and sees what each makes or refuses.
+
 Everything the tree points at lives in one arena per compile (`common.h`), and names are interned, so comparing two names compares two integers.
 
 ## Rules for the code

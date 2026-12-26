@@ -1,0 +1,149 @@
+// Read results from a separate measurement machine. Never start a benchmark here.
+//
+//     calx run --release bench/ab/run.calx -- measure --out runs.json --rounds 12 layout runtime/overhead
+//     CALX_AB_RESULTS=runs.json calx run bench/ab/evidence.calx -- layout
+//     CALX_AB_RESULTS=runs.json calx run bench/ab/evidence.calx -- overhead
+//
+// These checks only establish coverage of paired runs. A loss or an inconclusive
+// comparison is still a measurement. Verify the revision and host separately.
+import measure
+import std.env
+import std.fs
+import std.json
+import std.json.{Json}
+import std.process.{exit}
+
+fn field(j: Json, key: String) -> Json {
+    return j.get(key) ?? Json.Null
+}
+
+fn samples(s: Json, name: String, rounds: u64, seed: u64, layout: bool) ! String {
+    let all = field(s, "samples")
+    let Json.Array(xs) = all else fail "{name} has no samples"
+    if xs.len() % 3 != 0 or u64(xs.len() / 3) != rounds {
+        fail "{name} needs a baseline, candidate and control in each of {rounds} rounds"
+    }
+    // Derive the size from the samples so a bogus round count cannot allocate a large schedule.
+    let order = measure.schedule(xs.len() / 3, seed)
+    let hash = field(xs[0], "check").as_str() ?? String()
+    if hash.is_empty() {
+        fail "{name} has no result hash"
+    }
+    var metrics: List<String> = ["loop_of_64", "loop_of_1024", "loop_of_16384"]
+    if layout {
+        metrics = ["looping", "converting", "both"]
+    }
+    for (i, x) in xs.enumerate() {
+        let side = "{order[i / 3][i % 3]}".to_lower_root()
+        if field(x, "round").as_u64() != some(u64(i / 3)) or field(x, "place").as_u64() != some(u64(i % 3)) or field(x, "side").as_str() != some(side.copy()) {
+            fail "{name} sample {i} is out of order"
+        }
+        if field(x, "check").as_str() != some(hash.copy()) {
+            fail "{name} sample {i} disagrees with the first"
+        }
+        let numbers = field(x, "numbers")
+        for key in metrics {
+            let n = field(numbers, key).as_f64() else fail "{name} sample {i} has no {key}"
+            let rows = key == "converting" and side != "candidate"
+            if not n.is_finite() or (if rows { n != 0.0 } else { n <= 0.0 }) {
+                fail "{name} sample {i} has an invalid {key} time"
+            }
+        }
+    }
+}
+
+fn verify(doc: Json, layout: bool) ! String {
+    if field(doc, "tool").as_str() != some("bench/ab") or field(doc, "schema").as_i64() != some(1) or field(doc, "smoke").as_bool() != some(false) {
+        fail "expected a measurement from bench/ab, schema 1"
+    }
+    let rounds = field(doc, "rounds").as_u64() ?? 0
+    if rounds < u64(measure.ENOUGH) {
+        fail "too few rounds"
+    }
+    // run.calx writes the u64 seed as an i64 with the same bits.
+    let seed = field(doc, "seed").as_i64() else fail "missing seed"
+    let scenarios = field(doc, "scenarios")
+    let Json.Array(all) = scenarios else fail "missing scenarios"
+    var required: List<String> = ["runtime/overhead"]
+    if layout {
+        required = ["layout/columns-once", "layout/columns-many", "layout/blocks-once", "layout/blocks-many"]
+    }
+    for name in required {
+        var found = false
+        for s in all {
+            if field(s, "name").as_str() != some(name.copy()) {
+                continue
+            }
+            if found or s.get("skipped") != none or s.get("wrong") != none {
+                fail "{name} was repeated, skipped or wrong"
+            }
+            found = true
+            let from = if layout { "rows" } else { "plain" }
+            let to = if not layout { "parallel" } else if name.starts_with("layout/columns") { "columns" } else { "blocks" }
+            if field(s, "baseline").as_str() != some(String(from)) or field(s, "candidate").as_str() != some(String(to)) {
+                fail "{name} needs {from} and {to} from one compiler"
+            }
+            try samples(s, name, rounds, u64.wrap(seed), layout)
+        }
+        if not found {
+            fail "{name} wasn't measured"
+        }
+    }
+}
+
+fn stop(status: u8, why: String) -> never {
+    eprintln("bench/ab: {why}")
+    exit(status)
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() != 1 or (args[0] != "layout" and args[0] != "overhead") {
+        stop(2, "give layout or overhead")
+    }
+    let file = env.variable("CALX_AB_RESULTS") ?? stop(3, "set CALX_AB_RESULTS to a saved measurement")
+    let text = match fs.read_text(file.copy()) {
+        ok(t) => t ?? stop(1, "no such file {file}"),
+        err(e) => stop(1, "{e}"),
+    }
+    let doc = match json.parse(text) {
+        ok(j) => j,
+        err(e) => stop(1, "{e}"),
+    }
+    if let err(why) = verify(doc, args[0] == "layout") {
+        stop(1, why)
+    }
+    println("checked {args[0]} samples in {file}")
+}
+
+// Make a record entirely in memory. No benchmark or host query is involved.
+@test
+fn require_complete_rounds() {
+    var rows = List<Json>()
+    for (round, order) in measure.schedule(6, 1).enumerate() {
+        for (place, side) in order.enumerate() {
+            var row = LinkedMap<String, Json>()
+            row.insert("round", Json.Int(i64.wrap(round)))
+            row.insert("place", Json.Int(i64.wrap(place)))
+            row.insert("side", Json.Str("{side}".to_lower_root()))
+            row.insert("check", Json.Str("ace"))
+            row.insert("numbers", json.parse("\{\"loop_of_64\":3,\"loop_of_1024\":6,\"loop_of_16384\":70\}")!)
+            rows.push(Json.Object(row))
+        }
+    }
+    var s = LinkedMap<String, Json>()
+    s.insert("samples", Json.Array(rows.copy()))
+    samples(Json.Object(s.copy()), "runtime/overhead", 6, 1, false)!
+    if let err(why) = samples(Json.Object(s.copy()), "runtime/overhead", 7, 1, false) {
+        assert(why.contains("control"))
+    } else {
+        panic("a short run was accepted")
+    }
+    rows[1] = rows[0].copy()
+    s.insert("samples", Json.Array(rows))
+    if let err(why) = samples(Json.Object(s), "runtime/overhead", 6, 1, false) {
+        assert(why.contains("out of order"))
+    } else {
+        panic("a duplicate sample was accepted")
+    }
+}
