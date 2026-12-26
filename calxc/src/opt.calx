@@ -4986,8 +4986,12 @@ fn opt_rotate_loops(f: mut IrFn) {
         }
         if not ok_h or live_h.len() == 0 or live_h.len() > 6 { continue }
 
-        // Duplicate header test into every back-edge block `bi > hi` ending with `Br(hi)`!
-        for bi in (hi + 1)..n_blks {
+        // Duplicate header test into every back-edge block (`bi > hi`, or direct loop body `bi` targeted by `hi` for TCO loops!)
+        let h_t1 = usize.wrap(f.insts[hlu].imm)
+        let h_t2 = usize.wrap(f.insts[hlu].imm2)
+        for bi in 1usize..n_blks {
+            if bi == hi { continue }
+            if bi < hi and bi != h_t1 and bi != h_t2 { continue }
             let blen = f.blocks[bi].insts.len()
             if blen == 0 { continue }
             let lu = usize.wrap(f.blocks[bi].insts[blen - 1])
