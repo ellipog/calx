@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 #endif
 #endif
+#include "calx_probe.h"
 
 /* What went wrong, as std.keyring's Error numbers it. */
 enum { K_OK, K_NOT_FOUND, K_UNAVAILABLE, K_DENIED, K_TOO_LONG, K_NOT_TEXT, K_BAD_NAME, K_OS };
@@ -214,9 +215,9 @@ static void win_names_free(names* t) {
 /* The credential under `target` if its user name is `user`, or NULL with why in the last error. */
 static PCREDENTIALW win_read(const wchar_t* target, const wchar_t* user) {
     PCREDENTIALW c = NULL;
-    if (!cred.read(target, CRED_TYPE_GENERIC, 0, &c)) return NULL;
+    if (!(cred.read)(target, CRED_TYPE_GENERIC, 0, &c)) return NULL;
     if (wcscmp(c->UserName ? c->UserName : L"", user) != 0) {
-        cred.free(c);
+        (cred.free)(c);
         SetLastError(ERROR_NOT_FOUND);
         return NULL;
     }
@@ -274,7 +275,7 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
         c.CredentialBlob = blob_len ? blob : NULL;
         /* For this user on this computer, not roamed to others in a domain. */
         c.Persist = CRED_PERSIST_LOCAL_MACHINE;
-        r = cred.write(&c, 0) ? K_OK : win_error(GetLastError());
+        r = (cred.write)(&c, 0) ? K_OK : win_error(GetLastError());
     }
     if (w) {
         wipe(w, (size_t)units * 2);
@@ -324,7 +325,7 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
         }
     }
     wipe(c->CredentialBlob, n);
-    cred.free(c);
+    (cred.free)(c);
     return r;
 }
 
@@ -349,7 +350,7 @@ cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8
             continue;
         }
         wipe(c->CredentialBlob, c->CredentialBlobSize);
-        cred.free(c);
+        (cred.free)(c);
         if (cred.del(targets[i], CRED_TYPE_GENERIC, 0)) {
             found = 1;
         } else if (GetLastError() != ERROR_NOT_FOUND) {

@@ -23,6 +23,8 @@
 #include <arm_neon.h>
 #endif
 
+#include "calx_probe.h"
+
 extern void cx_rt_panic_text(const char* s);
 #define panic_text cx_rt_panic_text
 

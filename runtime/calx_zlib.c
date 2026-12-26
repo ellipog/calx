@@ -69,6 +69,7 @@
 #include <arm_neon.h>
 #define CX_ARM 1
 #endif
+#include "calx_probe.h"
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "calx_zlib.c reads and writes words as little-endian"

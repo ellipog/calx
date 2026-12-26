@@ -83,6 +83,7 @@ static cx_u64 zse_cycles[8];
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
+#include "calx_probe.h"
 
 #define BLOCK_MAX ((cx_u32)1 << 17)
 /* Room to put a block together in: its most, and the tables' descriptions. */

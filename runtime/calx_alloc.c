@@ -107,6 +107,8 @@ static inline cx_usize large_size(unsigned c) {
 #else
 #include <sys/mman.h>
 #endif
+#define CX_PROBE_ALLOCATOR
+#include "calx_probe.h"
 
 /* Panics a plugin's heap gives, in calx_rt.c: full at its limit of `limit` bytes. */
 CX_COLD void cx_panic_plugin_full(cx_usize limit);
@@ -2658,4 +2660,32 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     }
 }
 
+#endif
+
+#ifdef CX_PROBE
+#undef cx_alloc
+#undef cx_realloc
+#undef cx_realloc_keep
+#undef cx_free
+
+static void count_alloc(cx_usize n) {
+    cx_probe_counts[CX_PROBE_ALLOCATIONS]++;
+    cx_probe_counts[CX_PROBE_BYTES] += n;
+}
+void* cx_alloc(cx_usize n) {
+    count_alloc(n);
+    return probed_alloc(n);
+}
+void* cx_realloc(void* p, cx_usize old, cx_usize n) {
+    count_alloc(n);
+    return probed_realloc(p, old, n);
+}
+void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    count_alloc(n);
+    return probed_realloc_keep(p, old, n, keep);
+}
+void cx_free(void* p, cx_usize n) {
+    if (p) cx_probe_counts[CX_PROBE_FREES]++;
+    probed_free(p, n);
+}
 #endif

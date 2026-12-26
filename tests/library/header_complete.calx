@@ -1,7 +1,8 @@
 // Every C function a std module calls by a `cx_` name is one the runtime header declares with
 // `CX_FN`, so a library has a pointer to it from the program (D123). One declared only in a
 // module's own `extern "C"` would leave any library that uses the module unbuildable, as all of
-// std.fs and std.process once were (CLX-154).
+// std.fs and std.process once were (CLX-154). std.schedule's are left out: a library can't use it, which
+// tests/std/schedule_library.calx shows.
 
 import std.env.{script}
 import std.fs.{glob, read_text}
@@ -24,6 +25,9 @@ fn main() ! Error {
     var missing = List<String>()
     var seen: usize = 0
     for path in try glob("{root}/std/**/*.calx") {
+        if path.replace("\\", "/").ends_with("/std/schedule.calx") {
+            continue
+        }
         let text = try read_text(path) ?? String()
         var names = List<String>()
         for c in one.captures_all(text) {
@@ -37,8 +41,8 @@ fn main() ! Error {
         for name in names {
             seen += 1
             // Each program makes its own build ID and info; a library has none of its own to give. And
-            // one that uses std.schedule is refused, so what that calls is in calx_sched.c alone.
-            let of_checks = name.starts_with("cx_sched_") or name == "cx_parallel_order"
+            // a library cannot use std.schedule or std.probe.
+            let of_checks = name.starts_with("cx_sched_") or name == "cx_parallel_order" or name == "cx_probe_read"
             if not declared.contains(name) and name != "cx_build_id" and name != "cx_build_info" and not of_checks {
                 missing.push("{name} in {path[root.len() + 1..]}")
             }

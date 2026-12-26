@@ -144,6 +144,14 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #endif
 #endif
 #endif
+#include "calx_probe.h"
+
+#ifdef CX_PROBE
+/* --- std.probe ---------------------------------------------------------------------------- */
+
+_Thread_local cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
+void cx_probe_read(cx_u64* out) { memcpy(out, cx_probe_counts, sizeof cx_probe_counts); }
+#endif
 
 /* --- output ------------------------------------------------------------------------------- */
 

@@ -58,6 +58,8 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg);
 int cx_os_thread_hidden(pthread_t* thread, void* (*run)(void*), void* arg);
 #endif
 
+#include "calx_probe.h"
+
 /* Only a program that uses std.schedule is built with CX_SCHED: no other pays for asking, and there
  * these are never set. */
 #ifdef CX_SCHED

@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include "calx_probe.h"
 
 #define BITS 11
 #define ONE (1u << BITS)

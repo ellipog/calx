@@ -25,6 +25,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #endif
+#include "calx_probe.h"
 
 static void add(cx_String* s, const char* text) { cx_string_push_bytes(s, (const cx_u8*)text, strlen(text)); }
 

@@ -476,6 +476,9 @@ CX_FN(cx_usize, cx_alloc_live, (void));
  * the program started, writes each one's size and where it was allocated to standard error, and
  * returns 1; otherwise returns 0. Called in the runtime only. */
 int cx_alloc_report(void);
+/* What this thread's done so far, for std.probe: six counts, in the order of its `Counts`. Only in a
+ * runtime built with CX_PROBE, which a program that calls this gets (calx_probe.h). */
+void cx_probe_read(cx_u64* out) __asm__(CX_SYMBOL("cx_probe_read"));
 /* Gives the system back the memory of freed blocks that it can, and returns how many bytes. */
 CX_FN(cx_usize, cx_alloc_trim, (void));
 /* Makes room for `extra` more elements of `size` bytes in a list's buffer of `*cap`, holding

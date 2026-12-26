@@ -43,6 +43,8 @@ extern unsigned cx_signal_console;
 #endif
 #endif
 
+#include "calx_probe.h"
+
 #ifdef _WIN32
 void cx_console_hook(PHANDLER_ROUTINE handler, int on);
 #endif

@@ -36,6 +36,7 @@ __declspec(dllimport) long __stdcall BCryptGenRandom(void* hAlgorithm, unsigned 
 #include <arm_neon.h>
 #define CX_ARM 1
 #endif
+#include "calx_probe.h"
 
 /* --- random bytes -------------------------------------------------------------------------- */
 
