@@ -7,7 +7,7 @@
 //   5. Loop Bounds-Check Elimination (for i in 0..list.len() -> ListGetUnchecked / ListSetUnchecked)
 //   6. Dead Code Elimination (DCE) & Unreachable Block Pruning
 
-import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_str, new_block}
+import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_str, new_block, new_fn}
 
 fn is_pure(op: IrOp) -> bool {
     return match op {
@@ -5185,9 +5185,49 @@ fn opt_sink_pure_across_blocks(f: mut IrFn) {
     }
 }
 
+fn opt_prune_dead_fns(m: mut IrModule) {
+    let nf = m.fns.len()
+    if nf <= 1 or m.main_fn < 0 or usize.wrap(m.main_fn) >= nf { return }
+    var live: List<bool> = []
+    for _ in 0usize..nf { live.push(false) }
+    var work: List<i32> = [m.main_fn]
+    live[usize.wrap(m.main_fn)] = true
+    var wi: usize = 0
+    while wi < work.len() {
+        let fi = work[wi]
+        wi += 1
+        let fu = usize.wrap(fi)
+        let ninst = m.fns[fu].insts.len()
+        for ii in 0usize..ninst {
+            if m.fns[fu].insts[ii].dead { continue }
+            let op = m.fns[fu].insts[ii].op
+            if match op { Call | FnAddr => true, _ => false } {
+                let t = m.fns[fu].insts[ii].imm
+                if t >= 0 and usize.wrap(t) < nf {
+                    let tu = usize.wrap(t)
+                    if not live[tu] {
+                        live[tu] = true
+                        work.push(i32.wrap(t))
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..nf {
+        if not live[i] and m.fns[i].insts.len() > 1 {
+            var stub = new_fn(m.fns[i].name.copy(), m.fns[i].param_types.copy(), m.fns[i].ret_ty)
+            let eb = new_block(mut stub, String("entry"))
+            emit_void(mut stub, eb, IrOp.Ret, -1, -1, -1, 0, 0, [])
+            m.fns[i] = stub
+        }
+    }
+}
+
 pub fn optimize_module(m: mut IrModule) {
+    opt_prune_dead_fns(mut m)
     // 1. Pre-pass per function (simplifies small leaf functions for inlining!)
     for i in 0usize..m.fns.len() {
+        if m.fns[i].insts.len() <= 1 { continue }
         var f = m.fns[i].copy()
         opt_single_store_mem2reg(mut f)
         opt_store_load_fwd(mut f)
@@ -5199,6 +5239,7 @@ pub fn optimize_module(m: mut IrModule) {
     // 2. Multi-round cross-function inlining straight in memory (e.g. rotl64 -> round64 -> xxh64!)
     opt_inline_small(mut m)
     for i in 0usize..m.fns.len() {
+        if m.fns[i].insts.len() <= 1 { continue }
         var f = m.fns[i].copy()
         opt_single_store_mem2reg(mut f)
         opt_store_load_fwd(mut f)
@@ -5207,9 +5248,11 @@ pub fn optimize_module(m: mut IrModule) {
         m.fns[i] = f
     }
     opt_inline_small(mut m)
+    opt_prune_dead_fns(mut m)
     let oob_sid = i64(intern_str(mut m, String("panic: index out of bounds")))
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
     for i in 0usize..m.fns.len() {
+        if m.fns[i].insts.len() <= 1 { continue }
         var f = m.fns[i].copy()
         opt_single_store_mem2reg(mut f)
         opt_store_load_fwd(mut f)

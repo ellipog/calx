@@ -199,6 +199,7 @@ pub struct StructField {
 
 pub struct StructDecl {
     pub name: String
+    pub mod_name: String
     pub is_pub: bool
     pub type_params: List<String>
     pub fields: List<StructField>
@@ -207,6 +208,7 @@ pub struct StructDecl {
 
 pub struct EnumDecl {
     pub name: String
+    pub mod_name: String
     pub is_pub: bool
     pub variants: List<String>
     pub variant_types: List<String>

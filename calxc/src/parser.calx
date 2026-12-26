@@ -2304,7 +2304,7 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
                 if p.pos == before { skip(mut p) }
             }
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
-            p.pool.structs.push(StructDecl { name: tok_text(p.src, nt), is_pub: is_pub, type_params: stparams, fields: fields, line: nt.line })
+            p.pool.structs.push(StructDecl { name: tok_text(p.src, nt), mod_name: String(), is_pub: is_pub, type_params: stparams, fields: fields, line: nt.line })
             continue
         }
         if eat(mut p, TokKind.KwType) {
@@ -2381,11 +2381,11 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
                 if p.pos == before { skip(mut p) }
             }
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
-            p.pool.enums.push(EnumDecl { name: tok_text(p.src, nt), is_pub: is_pub, variants: vars, variant_types: vtypes, variant_fields: vfields, variant_vals: vvals, has_explicit_vals: has_exp, has_payload: has_pay, line: nt.line })
+            p.pool.enums.push(EnumDecl { name: tok_text(p.src, nt), mod_name: String(), is_pub: is_pub, variants: vars, variant_types: vtypes, variant_fields: vfields, variant_vals: vvals, has_explicit_vals: has_exp, has_payload: has_pay, line: nt.line })
             continue
         }
         if eat(mut p, TokKind.KwImpl) {
-            _ = parse_generic_params(mut p)
+            let impl_tparams = parse_generic_params(mut p)
             let first_ty = parse_type_name(mut p)
             var owner = first_ty.copy()
             var trait_nm = String()
@@ -2406,7 +2406,14 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
                 let mpub = eat(mut p, TokKind.KwPub)
                 eat_opt(mut p, TokKind.KwUnsafe)
                 if at(p, TokKind.KwFn) {
-                    p.pool.fns.push(parse_fn_decl_ex(mut p, mpub, base_owner.copy(), trait_nm.copy(), true))
+                    var mfd = parse_fn_decl_ex(mut p, mpub, base_owner.copy(), trait_nm.copy(), true)
+                    if impl_tparams.len() > 0 {
+                        var merged: List<String> = []
+                        for ti in 0usize..impl_tparams.len() { merged.push(impl_tparams[ti].copy()) }
+                        for ti in 0usize..mfd.type_params.len() { merged.push(mfd.type_params[ti].copy()) }
+                        mfd.type_params = merged
+                    }
+                    p.pool.fns.push(mfd)
                 } else {
                     skip(mut p)
                 }
