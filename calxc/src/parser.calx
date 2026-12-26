@@ -1025,7 +1025,9 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
     if at(p, TokKind.FloatLit) {
         skip(mut p)
         var e = make_expr(ExprKind.FloatLit, t.line, t.col)
-        e.float_val = parse_float_literal(tok_text(p.src, t))
+        let fraw = tok_text(p.src, t)
+        e.float_val = parse_float_literal(fraw.copy())
+        if fraw.ends_with("f32") { e.type_arg = String("f32") }
         return add_expr(mut p.pool, e)
     }
     if at(p, TokKind.ByteLit) {
@@ -1993,6 +1995,38 @@ fn parse_tuple_pat_paths(p: mut Parser, prefix: String, out: mut List<String>) {
     }
 }
 
+fn parse_struct_pat_fields(p: mut Parser, prefix: String, out: mut List<String>) {
+    while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+        let pb = p.pos
+        if eat(mut p, TokKind.DotDot) { break }
+        let ft = expect(mut p, TokKind.Ident, String("field name"))
+        let fnm = tok_text(p.src, ft)
+        let fpath = if prefix.is_empty() { fnm.copy() } else { "{prefix}.{fnm}" }
+        if eat(mut p, TokKind.Colon) {
+            let bt = expect(mut p, TokKind.Ident, String("binding name"))
+            let bnm = tok_text(p.src, bt)
+            var is_nested = false
+            if bnm.len() > 0 and bnm.byte_at(0) >= b'A' and bnm.byte_at(0) <= b'Z' {
+                while eat(mut p, TokKind.Dot) {
+                    _ = expect(mut p, TokKind.Ident, String("nested type name"))
+                }
+                if eat(mut p, TokKind.LBrace) {
+                    parse_struct_pat_fields(mut p, fpath, mut out)
+                    expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+                    is_nested = true
+                }
+            }
+            if not is_nested {
+                out.push("{fpath}:{bnm}")
+            }
+        } else {
+            out.push("{fpath}:{fnm}")
+        }
+        if not eat(mut p, TokKind.Comma) { break }
+        if p.pos == pb { skip(mut p) }
+    }
+}
+
 fn parse_stmt(p: mut Parser) -> i32 {
     let t = cur(p)
     if eat(mut p, TokKind.KwLet) or eat(mut p, TokKind.KwVar) {
@@ -2021,24 +2055,11 @@ fn parse_stmt(p: mut Parser) -> i32 {
             vname = tok_text(p.src, vt)
             is_qualified = true
         }
-        // Struct destructuring `let House { door: d, name } = h` or `let Thing.Pair { a, b } = t else ...`
+        // Struct destructuring `let House { door: d, name } = h` or `let Gen { env: Env { facts: f, .. }, .. } = g`
         if (not is_var or is_qualified) and vname.len() > 0 and vname.byte_at(0) >= b'A' and vname.byte_at(0) <= b'Z' and eat(mut p, TokKind.LBrace) {
             var s = make_stmt(StmtKind.LetStruct, t.line, t.col)
             s.type_name = vname
-            while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
-                let pb = p.pos
-                if eat(mut p, TokKind.DotDot) { break }
-                let ft = expect(mut p, TokKind.Ident, String("field name"))
-                let fnm = tok_text(p.src, ft)
-                if eat(mut p, TokKind.Colon) {
-                    let bt = expect(mut p, TokKind.Ident, String("binding name"))
-                    s.names.push("{fnm}:{tok_text(p.src, bt)}")
-                } else {
-                    s.names.push("{fnm}:{fnm}")
-                }
-                if not eat(mut p, TokKind.Comma) { break }
-                if p.pos == pb { skip(mut p) }
-            }
+            parse_struct_pat_fields(mut p, String(), mut s.names)
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
             expect_tok(mut p, TokKind.Eq, String("`=`"))
             eat_opt(mut p, TokKind.KwMut)
@@ -2197,7 +2218,7 @@ fn parse_stmt(p: mut Parser) -> i32 {
                 }
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
-            eat_opt(mut p, TokKind.KwMut)
+            if eat(mut p, TokKind.KwMut) { s.is_mut = true }
             s.cond = parse_expr(mut p, false)
             s.body = parse_block_stmts(mut p)
             if eat(mut p, TokKind.KwElse) {
@@ -2297,7 +2318,7 @@ fn parse_stmt(p: mut Parser) -> i32 {
                 }
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
-            eat_opt(mut p, TokKind.KwMut)
+            if eat(mut p, TokKind.KwMut) { s.is_mut = true }
             s.cond = parse_expr(mut p, false)
             s.body = parse_block_stmts(mut p)
             return add_stmt(mut p.pool, s)

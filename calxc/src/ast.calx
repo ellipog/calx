@@ -159,6 +159,7 @@ pub struct Stmt {
     pub range_lo: i32   // expr id
     pub range_hi: i32   // expr id
     pub inclusive: bool
+    pub is_mut: bool
     pub body: List<i32>
     pub else_body: List<i32>
 }
@@ -317,6 +318,7 @@ pub fn make_stmt(kind: StmtKind, line: i64, col: i64) -> Stmt {
         range_lo: -1,
         range_hi: -1,
         inclusive: false,
+        is_mut: false,
         body: [],
         else_body: [],
     }

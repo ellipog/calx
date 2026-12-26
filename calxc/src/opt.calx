@@ -11,7 +11,7 @@ import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_st
 
 fn is_pure(op: IrOp) -> bool {
     return match op {
-        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | MapLen => true,
+        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | F32ToBits | F32FromBits | MapLen => true,
         _ => false,
     }
 }
@@ -1154,7 +1154,7 @@ fn opt_local_cse(f: mut IrFn) {
             let id = usize.wrap(f.blocks[bi].insts[ii])
             if f.insts[id].dead { continue }
             let op = f.insts[id].op
-            if match op { ListPush | ListPop | Call | StrPushByte | StrPushStr | MapInsert | MapRemove => true, _ => false } {
+            if match op { ListPush | ListPop | Call | StrPushByte | StrPushStr | MapSetCustom | MapInsert | MapRemove => true, _ => false } {
                 seen = Map<i64, i32>()
                 continue
             }
@@ -1754,7 +1754,7 @@ fn opt_loop_field_promote(f: mut IrFn) {
             let ins = f.insts[usize.wrap(id)].copy()
             if ins.dead { continue }
             match ins.op {
-                Call | ListPush | ListPop | ListSet | ListNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | CondBr | Ret => {
+                Call | ListPush | ListPop | ListSet | ListNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | CondBr | Ret => {
                     safe = false; break
                 },
                 ListGetUnchecked | ListSetUnchecked => {
@@ -1999,7 +1999,7 @@ fn opt_unroll_small_for(f: mut IrFn) {
             let ins = f.insts[usize.wrap(id)].copy()
             if ins.dead { continue }
             match ins.op {
-                Call | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | MapNew | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
+                Call | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | MapNew | MapSetCustom | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
                     body_ok = false; break
                 },
                 Store => {
@@ -4177,7 +4177,7 @@ fn opt_unroll_2x_hot_for(f: mut IrFn) {
             let ins = f.insts[usize.wrap(id)].copy()
             if ins.dead { continue }
             match ins.op {
-                Call | CallIndirect | HeapAlloc | MemStore | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | ListSet | MapNew | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
+                Call | CallIndirect | HeapAlloc | MemStore | Alloca | Br | CondBr | Ret | ListNew | ListPush | ListPop | ListSet | MapNew | MapSetCustom | MapInsert | MapRemove | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl => {
                     u2_ok = false; break
                 },
                 Load => {
@@ -4510,7 +4510,7 @@ fn opt_copy_elision(f: mut IrFn) {
                 let src = resolve(f, f.insts[usize.wrap(ra)].a)
                 if not mutated_s.contains(src) { f.insts[i].a = src }
             }
-        } else if match op { StrPushStr | MapGet | MapContains | MapRemove => true, _ => false } {
+        } else if match op { StrPushStr | MapGet | MapFindPtr | MapContains | MapRemove => true, _ => false } {
             let rb = resolve(f, f.insts[i].b)
             if rb >= 0 and not mutated_s.contains(rb) and match f.insts[usize.wrap(rb)].op { StrCopy => true, _ => false } {
                 let src = resolve(f, f.insts[usize.wrap(rb)].a)
@@ -4620,14 +4620,14 @@ fn opt_dce(f: mut IrFn) {
 // in compute-dense kernels (3D Perlin noise, terrain math, crypto) to eliminate stack spills!
 fn is_sched_pure(op: IrOp) -> bool {
     return match op {
-        Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | F64ToBits | F64FromBits | PtrLoadIdx8 | ListGetUnchecked => true,
+        Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I | F64ToBits | F64FromBits | F32ToBits | F32FromBits | PtrLoadIdx8 | ListGetUnchecked => true,
         _ => false,
     }
 }
 
 fn is_sched_barrier(op: IrOp) -> bool {
     return match op {
-        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
+        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | ListNew | ListRepeat | MapNew | MapSetCustom | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | CaptureStart | CaptureEnd | WriteRaw | StdinRead | WallClockMs | CryptoRandom | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
         _ => false,
     }
 }

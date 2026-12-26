@@ -168,7 +168,8 @@ const RT_THREAD_JOIN: i64 = 66
 const RT_STDIN_READ: i64 = 67
 const RT_WALL_CLOCK_MS: i64 = 68
 const RT_CRYPTO_RANDOM: i64 = 69
-const RT_COUNT: usize = 70
+const RT_MAP_FIND_PTR: i64 = 70
+const RT_COUNT: usize = 71
 
 struct LocalFix {
     code_off: i64
@@ -2571,10 +2572,10 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     // Header (32B): [0]=buckets*, [8]=len, [16]=cap, [24]=key_is_str
     // Entry (24B):  [0]=state(0=empty,1=used,2=tomb), [8]=key, [16]=val
 
-    // 36: RT_MAP_NEW(rcx = key_is_str) -> rax = MapHeader* (LAZY 32B empty header, cap=0 -> 13x RAM savings!)
+    // 36: RT_MAP_NEW(rcx = key_is_str) -> rax = MapHeader* (LAZY 48B empty header: [0]=buckets,[8]=len,[16]=cap,[24]=key_kind,[32]=hash_fn,[40]=eq_fn)
     rt_offs[usize.wrap(RT_MAP_NEW)] = here(a)
     load_data64(mut a, RAX, DATA_ARENA_CUR)
-    lea_disp(mut a, R8, RAX, 32)
+    lea_disp(mut a, R8, RAX, 48)
     load_data64(mut a, R9, DATA_ARENA_END)
     let l_mn_slow = new_label(mut a)
     cmp_rr(mut a, R8, R9)
@@ -2585,13 +2586,15 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     store64(mut a, RAX, 8, R11)
     store64(mut a, RAX, 16, R11)
     store64(mut a, RAX, 24, RCX)
+    store64(mut a, RAX, 32, R11)
+    store64(mut a, RAX, 40, R11)
     ret_op(mut a)
     bind_label(mut a, l_mn_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
     mov_rr(mut a, R12, RCX)
-    mov_ri64(mut a, RCX, 32)
+    mov_ri64(mut a, RCX, 48)
     call_rt(mut a, RT_ALLOC)
     store64(mut a, RAX, 24, R12)
     pop_r(mut a, R13)
@@ -2654,7 +2657,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     bind_label(mut a, l_mi_slow)
     push_r(mut a, RBP)
     mov_rr(mut a, RBP, RSP)
-    sub_ri32(mut a, RSP, 96)
+    sub_ri32(mut a, RSP, 112)
     store64(mut a, RBP, -8, RBX)
     store64(mut a, RBP, -16, R12)
     store64(mut a, RBP, -24, R13)
@@ -2719,11 +2722,14 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     bind_label(mut a, l_ree)
     bind_label(mut a, l_mi_nogrow)
     // Hash key (R12) -> R14 = start slot index
-    load64(mut a, R9, RBX, 24)  // key_is_str
+    load64(mut a, R9, RBX, 24)  // key_kind: 0=int, 1=str, 2=custom
     let l_h_str = new_label(mut a)
+    let l_h_cust = new_label(mut a)
     let l_h_done = new_label(mut a)
-    test_rr(mut a, R9, R9)
-    jcc_label(mut a, 0x85, l_h_str)
+    cmp_ri32(mut a, R9, 1)
+    jcc_label(mut a, 0x84, l_h_str)
+    cmp_ri32(mut a, R9, 2)
+    jcc_label(mut a, 0x84, l_h_cust)
     mov_rr(mut a, RAX, R12)
     mov_rr(mut a, R8, RAX)
     shr_imm(mut a, R8, 33)
@@ -2732,6 +2738,11 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     mov_rr(mut a, R8, RAX)
     shr_imm(mut a, R8, 16)
     xor_rr(mut a, RAX, R8)
+    jmp_label(mut a, l_h_done)
+    bind_label(mut a, l_h_cust)
+    mov_rr(mut a, RCX, R12)
+    load64(mut a, R10, RBX, 32)
+    call_r10(mut a)
     jmp_label(mut a, l_h_done)
     bind_label(mut a, l_h_str)
     mov_ri64(mut a, RAX, 0x100000001b3)
@@ -2790,11 +2801,22 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     jcc_label(mut a, 0x84, l_mp_tomb)  // tombstone (2) -> record & continue scanning for existing key!
     // Check if entry.key == R12
     load64(mut a, R9, RBX, 24)
-    test_rr(mut a, R9, R9)
-    jcc_label(mut a, 0x85, l_mp_eqs)
+    let l_mp_eqc = new_label(mut a)
+    cmp_ri32(mut a, R9, 1)
+    jcc_label(mut a, 0x84, l_mp_eqs)
+    cmp_ri32(mut a, R9, 2)
+    jcc_label(mut a, 0x84, l_mp_eqc)
     load64(mut a, RAX, R10, 8)
     cmp_rr(mut a, RAX, R12)
     jcc_label(mut a, 0x84, l_mp_upd)
+    jmp_label(mut a, l_mp_next)
+    bind_label(mut a, l_mp_eqc)
+    load64(mut a, RCX, R10, 8)
+    mov_rr(mut a, RDX, R12)
+    load64(mut a, R10, RBX, 40)
+    call_r10(mut a)
+    test_rr(mut a, RAX, RAX)
+    jcc_label(mut a, 0x85, l_mp_upd)
     jmp_label(mut a, l_mp_next)
     bind_label(mut a, l_mp_eqs)
     load64(mut a, RCX, R10, 8)
@@ -2856,11 +2878,12 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
 
     // 38: RT_MAP_GET(rcx = map, rdx = key) -> rax = Option<V> Pair(1, val) or Pair(0, 0)
     // 39: RT_MAP_CONTAINS(rcx = map, rdx = key) -> rax = 0 or 1
-    // 40: RT_MAP_REMOVE(rcx = map, rdx = key) -> void
-    for mode in 0i64..3 {
-        let rt_id = if mode == 0 { RT_MAP_GET } else if mode == 1 { RT_MAP_CONTAINS } else { RT_MAP_REMOVE }
+    // 40: RT_MAP_REMOVE(rcx = map, rdx = key) -> Option<V>
+    // 70: RT_MAP_FIND_PTR(rcx = map, rdx = key) -> rax = &entry.val or 0
+    for mode in 0i64..4 {
+        let rt_id = if mode == 0 { RT_MAP_GET } else if mode == 1 { RT_MAP_CONTAINS } else if mode == 2 { RT_MAP_REMOVE } else { RT_MAP_FIND_PTR }
         rt_offs[usize.wrap(rt_id)] = here(a)
-        // Instant O(1) empty-map fast exit (cap == 0 -> miss for both int & str keys!)
+        // Instant O(1) empty-map fast exit (cap == 0 -> miss for all key kinds!)
         let l_g_slow = new_label(mut a)
         let l_imiss = new_label(mut a)
         load64(mut a, R9, RCX, 16)
@@ -2904,7 +2927,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         } else if mode == 1 {
             mov_ri64(mut a, RAX, 1)
             ret_op(mut a)
-        } else {
+        } else if mode == 2 {
             mov_ri64(mut a, R11, 2)
             store64(mut a, R10, 0, R11)
             load64(mut a, R11, RCX, 8)
@@ -2913,6 +2936,9 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
             mov_ri64(mut a, RCX, 1)
             load64(mut a, RDX, R10, 16)
             jmp_rt(mut a, RT_PAIR)
+        } else {
+            lea_disp(mut a, RAX, R10, 16)
+            ret_op(mut a)
         }
         bind_label(mut a, l_imiss)
         if mode == 0 or mode == 2 {
@@ -2925,7 +2951,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         bind_label(mut a, l_g_slow)
         push_r(mut a, RBP)
         mov_rr(mut a, RBP, RSP)
-        sub_ri32(mut a, RSP, 64)
+        sub_ri32(mut a, RSP, 96)
         store64(mut a, RBP, -8, RBX)
         store64(mut a, RBP, -16, R12)
         store64(mut a, RBP, -24, R14)
@@ -2935,13 +2961,21 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         // Hash key
         load64(mut a, R9, RBX, 24)
         let l_gs = new_label(mut a)
+        let l_gc = new_label(mut a)
         let l_gd = new_label(mut a)
-        test_rr(mut a, R9, R9)
-        jcc_label(mut a, 0x85, l_gs)
+        cmp_ri32(mut a, R9, 1)
+        jcc_label(mut a, 0x84, l_gs)
+        cmp_ri32(mut a, R9, 2)
+        jcc_label(mut a, 0x84, l_gc)
         mov_rr(mut a, RAX, R12)
         mov_rr(mut a, R8, RAX); shr_imm(mut a, R8, 33); xor_rr(mut a, RAX, R8)
         imul_rri32(mut a, RAX, RAX, 0x45d9f3b)
         mov_rr(mut a, R8, RAX); shr_imm(mut a, R8, 16); xor_rr(mut a, RAX, R8)
+        jmp_label(mut a, l_gd)
+        bind_label(mut a, l_gc)
+        mov_rr(mut a, RCX, R12)
+        load64(mut a, R10, RBX, 32)
+        call_r10(mut a)
         jmp_label(mut a, l_gd)
         bind_label(mut a, l_gs)
         mov_ri64(mut a, RAX, 0x100000001b3)
@@ -2984,6 +3018,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         let l_gnext = new_label(mut a)
         let l_ghit = new_label(mut a)
         let l_geqs = new_label(mut a)
+        let l_geqc = new_label(mut a)
         let l_gret = new_label(mut a)
         bind_label(mut a, l_gp)
         load64(mut a, R10, RBX, 0)
@@ -2996,11 +3031,21 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         cmp_ri32(mut a, RAX, 2)
         jcc_label(mut a, 0x84, l_gnext)
         load64(mut a, R9, RBX, 24)
-        test_rr(mut a, R9, R9)
-        jcc_label(mut a, 0x85, l_geqs)
+        cmp_ri32(mut a, R9, 1)
+        jcc_label(mut a, 0x84, l_geqs)
+        cmp_ri32(mut a, R9, 2)
+        jcc_label(mut a, 0x84, l_geqc)
         load64(mut a, RAX, R10, 8)
         cmp_rr(mut a, RAX, R12)
         jcc_label(mut a, 0x84, l_ghit)
+        jmp_label(mut a, l_gnext)
+        bind_label(mut a, l_geqc)
+        load64(mut a, RCX, R10, 8)
+        mov_rr(mut a, RDX, R12)
+        load64(mut a, R10, RBX, 40)
+        call_r10(mut a)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_ghit)
         jmp_label(mut a, l_gnext)
         bind_label(mut a, l_geqs)
         load64(mut a, RCX, R10, 8)
@@ -3028,7 +3073,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
             call_rt(mut a, RT_PAIR)
         } else if mode == 1 {
             mov_ri64(mut a, RAX, 1)
-        } else {
+        } else if mode == 2 {
             mov_ri64(mut a, RAX, 2)
             store64(mut a, R10, 0, RAX)
             load64(mut a, R8, RBX, 8)
@@ -3037,6 +3082,8 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
             mov_ri64(mut a, RCX, 1)
             load64(mut a, RDX, R10, 16)
             call_rt(mut a, RT_PAIR)
+        } else {
+            lea_disp(mut a, RAX, R10, 16)
         }
         jmp_label(mut a, l_gret)
         bind_label(mut a, l_gmiss)
@@ -3056,16 +3103,18 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         resolve_local_labels(mut a)
     }
 
-    // 41: RT_MAP_COPY(rcx = map) -> rax = cloned MapHeader* (lazy 32B empty header when cap==0!)
+    // 41: RT_MAP_COPY(rcx = map) -> rax = cloned MapHeader* (lazy 48B empty header when cap==0!)
     rt_offs[usize.wrap(RT_MAP_COPY)] = here(a)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
     mov_rr(mut a, R12, RCX)
-    mov_ri64(mut a, RCX, 32)
+    mov_ri64(mut a, RCX, 48)
     call_rt(mut a, RT_ALLOC)
     mov_rr(mut a, RBX, RAX)
     load64(mut a, R8, R12, 24); store64(mut a, RBX, 24, R8)
+    load64(mut a, R8, R12, 32); store64(mut a, RBX, 32, R8)
+    load64(mut a, R8, R12, 40); store64(mut a, RBX, 40, R8)
     load64(mut a, R13, R12, 16) // cap
     let l_mcp_done = new_label(mut a)
     test_rr(mut a, R13, R13)
@@ -4388,7 +4437,7 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
@@ -4768,6 +4817,8 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         for ci in 0usize..cands.len() {
             let id = cands[ci]
             if alloca_gpr.contains(id) or ssa_gpr.contains(id) or skipped_cands.contains(id) { continue }
+            // Never promote an escaping Alloca into ssa_gpr (must stay in alloca_offs + slot_offs)!
+            if match f.insts[usize.wrap(id)].op { Alloca => not scalar_allocas.contains(id), _ => false } { continue }
             let sc = scores.get(id) ?? 0
             if sc > best_sc { best_sc = sc; best_id = id }
         }
@@ -5475,7 +5526,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // Check which multi-block SSA values are used ONLY in their def block + unique-pred children of def block!
     var fn_has_div = false
     for i in 0usize..n_insts {
-        if not f.insts[i].dead and match f.insts[i].op { SDiv | SRem | UDiv | URem => true, _ => false } {
+        if not f.insts[i].dead and match f.insts[i].op { SDiv | SRem | UDiv | URem | UMulHi | UDivWideQ | UDivWideR => true, _ => false } {
             fn_has_div = true; break
         }
     }
@@ -5677,7 +5728,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     continue
                 }
             }
-            if match iop { SDiv | SRem | UDiv | URem => true, _ => false } {
+            if match iop { SDiv | SRem | UDiv | URem | UMulHi | UDivWideQ | UDivWideR => true, _ => false } {
                 if g_owner[rdx_slot] >= 0 { g_owner[rdx_slot] = -1; g_end[rdx_slot] = -1 }
             }
 
@@ -5697,7 +5748,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                         let ku = usize.wrap(kid)
                         if not f.insts[ku].dead and not skip_inst.contains(kid) {
                             let kop = f.insts[ku].op
-                            if match kop { SDiv | SRem | UDiv | URem => true, _ => false } {
+                            if match kop { SDiv | SRem | UDiv | URem | UMulHi | UDivWideQ | UDivWideR => true, _ => false } {
                                 forbid_rdx = true
                             }
                             if i32.wrap(k) < end_p and is_call_clobber(kop) {
@@ -6821,16 +6872,20 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     store_val(mut a, fa, ins.id, RDX)
                 },
                 UDivWideQ => {
-                    load_val(mut a, f, fa, R10, ins.c)
-                    load_val(mut a, f, fa, RAX, ins.b)
+                    load_val(mut a, f, fa, RAX, ins.c); push_r(mut a, RAX)
+                    load_val(mut a, f, fa, RAX, ins.b); push_r(mut a, RAX)
                     load_val(mut a, f, fa, RDX, ins.a)
+                    pop_r(mut a, RAX)
+                    pop_r(mut a, R10)
                     div_r(mut a, R10)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 UDivWideR => {
-                    load_val(mut a, f, fa, R10, ins.c)
-                    load_val(mut a, f, fa, RAX, ins.b)
+                    load_val(mut a, f, fa, RAX, ins.c); push_r(mut a, RAX)
+                    load_val(mut a, f, fa, RAX, ins.b); push_r(mut a, RAX)
                     load_val(mut a, f, fa, RDX, ins.a)
+                    pop_r(mut a, RAX)
+                    pop_r(mut a, R10)
                     div_r(mut a, R10)
                     store_val(mut a, fa, ins.id, RDX)
                 },
@@ -7446,10 +7501,42 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         store_val(mut a, fa, ins.id, sr)
                     }
                 },
+                F32ToBits => {
+                    load_f64_xmm(mut a, f, fa, 0, ins.a)
+                    // cvtsd2ss xmm0, xmm0 (F2 0F 5A C0)
+                    emit8(mut a, 0xF2); emit8(mut a, 0x0F); emit8(mut a, 0x5A); emit8(mut a, 0xC0)
+                    // movd eax, xmm0 (66 0F 7E C0) — zero-extends to 64-bit RAX!
+                    emit8(mut a, 0x66); emit8(mut a, 0x0F); emit8(mut a, 0x7E); emit8(mut a, 0xC0)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                F32FromBits => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    // movd xmm0, eax (66 0F 6E C0)
+                    emit8(mut a, 0x66); emit8(mut a, 0x0F); emit8(mut a, 0x6E); emit8(mut a, 0xC0)
+                    // cvtss2sd xmm0, xmm0 (F3 0F 5A C0)
+                    emit8(mut a, 0xF3); emit8(mut a, 0x0F); emit8(mut a, 0x5A); emit8(mut a, 0xC0)
+                    if let dx = fa.temp_xmm.get(ins.id) {
+                        if dx != 0 { movsd_xx(mut a, dx, 0) }
+                    } else {
+                        movq_r_x(mut a, RAX, 0)
+                        store_val(mut a, fa, ins.id, RAX)
+                    }
+                },
                 MapNew => {
                     mov_ri64(mut a, RCX, ins.imm)
                     call_rt(mut a, RT_MAP_NEW)
                     store_val(mut a, fa, ins.id, RAX)
+                },
+                MapSetCustom => {
+                    load_val(mut a, f, fa, RAX, ins.b); push_r(mut a, RAX)
+                    load_val(mut a, f, fa, RAX, ins.c); push_r(mut a, RAX)
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    pop_r(mut a, R8)
+                    pop_r(mut a, RDX)
+                    mov_ri64(mut a, RAX, 2)
+                    store64(mut a, RCX, 24, RAX)
+                    store64(mut a, RCX, 32, RDX)
+                    store64(mut a, RCX, 40, R8)
                 },
                 MapInsert => {
                     load_val(mut a, f, fa, RCX, ins.a)
@@ -7463,6 +7550,13 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     load_val(mut a, f, fa, RDX, ins.b)
                     if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
                     call_rt(mut a, RT_MAP_GET)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                MapFindPtr => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    load_val(mut a, f, fa, RDX, ins.b)
+                    if ins.imm == 1 { mov_ri64(mut a, RAX, 1); store64(mut a, RCX, 24, RAX) }
+                    call_rt(mut a, RT_MAP_FIND_PTR)
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 MapContains => {
