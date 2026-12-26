@@ -54,6 +54,7 @@ const std::vector<RuntimeRow>& runtime_rows() {
          "cx_lk_move cx_handle_key cx_div_wide_u64 cx_jt_spread cx_jt_first cx_java_long_hash cx_java_float_hash "
          "cx_java_double_hash cx_jt_release cx_oh_mix32 cx_oh_mix64 cx_oh_tag cx_oh_ready cx_f64_to_i32 "
          "cx_f64_to_i64 cx_f32_to_i32 cx_f32_to_i64 cx_round_f64 cx_round_f32 cx_abs_f32 cx_abs_f64 "
+         "cx_u64_to_f32 cx_i64_to_f32 "
          "cx_simd_movemask_f32x4 cx_simd_movemask_f32x8 cx_simd_movemask_f64x2 cx_simd_movemask_f64x4 "
          "cx_simd_movemask_i32x4 cx_simd_movemask_u32x4 cx_simd_movemask_i32x8 cx_simd_movemask_u32x8 "
          "cx_simd_movemask_i64x2 cx_simd_movemask_u64x2 cx_simd_movemask_i64x4 cx_simd_movemask_u64x4 "
