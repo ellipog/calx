@@ -1,0 +1,327 @@
+// `calx test` runs std.check's properties: a failure says the smallest input found and how to run it
+// again, `--replay` does, `--save` keeps it in a file beside the test's, and `--seed` and `--inputs`
+// change what's tried.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without times and stack traces, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                if line.trim_start().starts_with("at ") or line.trim_start().starts_with("made smaller") or
+                    line.trim_start().starts_with("it was first") {
+                    continue
+                }
+                // Where the test's own panic is would be in the cache.
+                if line.trim_start().starts_with("panic at") {
+                    let from = line.find(": ") ?? 0
+                    lines.push("    panic{line[from..]}")
+                    continue
+                }
+                // Where the library is depends on the machine.
+                if line.contains("/std/check.calx:") {
+                    lines.push("{line[..line.find(", at ")!]}")
+                    continue
+                }
+                let cut = line.find(" (") ?? line.len()
+                lines.push(if line.ends_with(" s)") { line[..cut] } else { line.copy() })
+            }
+            for line in o.error_text().lines() {
+                lines.push(line.copy())
+            }
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", #"
+        import std.check.{Source, arbitrary, check, property}
+
+        @arbitrary
+        enum Shape {
+            Dot,
+            Square(u8),
+            Named { name: String, sides: List<i8> },
+        }
+
+        @property
+        fn few_sides(s: Shape, _other: bool?) -> bool {
+            return match s {
+                Named { sides, .. } => sides.len() < 3,
+                _ => true,
+            }
+        }
+
+        @property(inputs: 20)
+        fn doubles(xs: mut List<i32>, by: own String) {
+            let n = xs.len() + by.len()
+            xs.push(1)
+            assert(xs.len() + by.len() == n + 1)
+        }
+
+        fn small(s: mut Source) -> i64 {
+            return s.int(0, 1000)
+        }
+
+        @test
+        fn twice() {
+            check(small, |n| assert(n >= 0))
+            check(small, |n| assert(n < 77, "too big"))
+        }
+        "#)!
+    println(calx(dir, ["test", "p.calx", "--save"]))
+    // out: FAIL  twice: exit status 101
+    // out:     twice fails after 3 inputs that held:
+    // out:         77
+    // out:       assertion failed: too big, at p.calx:32:22
+    // out:       to run it again: calx test p.calx twice --replay 1-l6yhvr2wtaza-25-2
+    // out:       saved in p.cases
+    // out:     panic: the property doesn't hold
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     few_sides_holds fails after 9 inputs that held:
+    // out:         s = Shape.Named { name: "", sides: [0, 0, 0] }, _other = none
+    // out:       `few_sides` is false
+    // out:       to run it again: calx test p.calx few_sides_holds --replay 1-33xmq50j8ky3r-2.0.1.0.1.0.1.0.0.0
+    // out:       saved in p.cases
+    // out:     panic: the property doesn't hold
+    // out: ok    doubles_holds
+    // out: 1 passed, 2 failed
+    // out: [exited with status 1]
+    print("{read_text("{dir}/p.cases")!!}")
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: twice 1-l6yhvr2wtaza-25-2  # 77
+    // out: few_sides_holds 1-33xmq50j8ky3r-2.0.1.0.1.0.1.0.0.0  # s = Shape.Named { name: "", sides: [0, 0, 0] }, _other = none
+    println(calx(dir, ["test", "p.calx", "few_sides"]))
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     few_sides_holds fails again with an input saved in p.cases:
+    // out:         s = Shape.Named { name: "", sides: [0, 0, 0] }, _other = none
+    // out:       `few_sides` is false
+    // out:     panic: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "twice", "--replay", "1-l6yhvr2wtaza-25-2"]))
+    // out: FAIL  twice: exit status 101
+    // out:     twice fails with the input it was given:
+    // out:         77
+    // out:       assertion failed: too big, at p.calx:32:22
+    // out:     panic: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "twice", "--replay=1-l6yhvr2wtaza-1-2"]))
+    // out: ok    twice
+    // out:       twice holds with the input it was given
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "p.calx", "twice", "--replay", "nonsense"]))
+    // out: FAIL  twice: exit status 101
+    // out:     panic: `nonsense` isn't an input that std.check wrote
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "--replay", "1-l6yhvr2wtaza-25-2"]))
+    // out: calx: --replay is for one test; name it after the file
+    // out: [exited with status 2]
+    println(calx(dir, ["test", "p.calx", "doubles", "--seed", "random", "--inputs=3"]))
+    // out: ok    doubles_holds
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "p.calx", "--seed", "x"]))
+    // out: calx: --seed takes a whole number of up to 64 bits, or `random`
+    // out: [exited with status 2]
+    println(calx(dir, ["test", "p.calx", "--seed", "18446744073709551616"]))
+    // out: calx: --seed takes a whole number of up to 64 bits, or `random`
+    // out: [exited with status 2]
+    println(calx(dir, ["test", "p.calx", "doubles", "--seed", "18446744073709551615"]))
+    // out: ok    doubles_holds
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "p.calx", "--inputs", "0"]))
+    // out: calx: --inputs takes how many inputs each property is tried with
+    // out: [exited with status 2]
+    println(calx(dir, ["run", "p.calx", "--save"]))
+    // out: calx: unknown option --save
+    // out: [exited with status 2]
+
+    // A generator that never ends or asks for what can't be is said to be at fault, not the property.
+    write_text("{dir}/g.calx", #"
+        import std.check.{Source, Steps, arbitrary, check, check_steps, property}
+
+        @arbitrary
+        struct Endless {
+            next: Box<Other>,
+        }
+
+        @arbitrary
+        struct Other {
+            next: Box<Endless>,
+        }
+
+        fn pair(s: mut Source) -> (i64, i64) {
+            let a = s.int(0, 1000)
+            return (a, s.int(10, a.max(9)))
+        }
+
+        @test
+        fn never_ends() {
+            check(Endless.arbitrary, |_x| {})
+        }
+
+        @test
+        fn wrong_range() {
+            check(pair, |p| assert(p.0 < 2000))
+        }
+
+        enum Wrong {
+            Big,
+            One,
+        }
+
+        impl Display for Wrong {
+            fn show(self) {
+                match self {
+                    Big => print("big"),
+                    One => print("one"),
+                }
+            }
+        }
+
+        // A smaller number fails in another way, which isn't the failure that was found.
+        @property
+        fn two_errors(n: i64) ! Wrong {
+            if n > 5000 {
+                fail Wrong.Big
+            }
+            if n == 1 {
+                fail Wrong.One
+            }
+        }
+
+        fn number(s: mut Source) -> i64 {
+            return s.int(0, 1000000)
+        }
+
+        // Making the input smaller comes to one the generator itself is wrong about.
+        fn wrong_when_small(s: mut Source) -> i64 {
+            let a = s.int(0, 100000)
+            if a > 0 and a < 40 {
+                panic("the generator's own")
+            }
+            return a
+        }
+
+        // Whether it's asked the first time, which nothing in a property should depend on.
+        struct Asked {
+            p: *i32
+        }
+
+        impl Asked {
+            fn new() -> Asked {
+                return unsafe { Asked { p: Box(0i32).into_ptr() } }
+            }
+            fn first(self) -> bool {
+                unsafe {
+                    let n = self.p.read() + 1
+                    self.p.write(n)
+                    return n == 1
+                }
+            }
+        }
+
+        @test
+        fn wrong_later() {
+            check(wrong_when_small, |n| assert(n == 0, "over"))
+        }
+
+        @test
+        fn comes_and_goes() {
+            let asked = Asked.new()
+            check(number, |n| assert(n < 5000 or not asked.first(), "comes and goes"))
+        }
+
+        struct Never {
+            n: i32
+        }
+
+        impl Steps for Never {
+            type Step = i32
+            fn start(s: mut Source) -> Never {
+                return Never { n: i32.wrap(s.int(0, 0)) }
+            }
+            fn choose(self, s: mut Source) -> i32 {
+                return self.n + i32.wrap(s.int(0, 3))
+            }
+            fn take(mut self, step: i32) {
+                panic("always wrong {step}")
+            }
+        }
+
+        // With only one run, that one tries something, not the plainest there is.
+        @test
+        fn one_run() {
+            check_steps<Never>(steps: 10, runs: 1)
+        }
+        "#)!
+    println(calx(dir, ["test", "g.calx"]))
+    // out: FAIL  never_ends: exit status 101
+    // out:     never_ends can't go on after 0 inputs: the function that makes them panicked:
+    // out:       a generated value holds itself without end; give it a variant that doesn't, or a generator of its own
+    // out:     panic: an input can't be made
+    // out: FAIL  wrong_range: exit status 101
+    // out:     wrong_range can't go on after 0 inputs: the function that makes them panicked:
+    // out:       `int` needs its first number at or below its second, and 10 is above 9
+    // out:     panic: an input can't be made
+    // out: FAIL  wrong_later: exit status 101
+    // out:     wrong_later fails after 4 inputs that held:
+    // out:         40
+    // out:       assertion failed: over, at g.calx:86:33
+    // out:       to run it again: calx test g.calx wrong_later --replay 1-3p2mukkerkwq6-14
+    // out:     panic: the property doesn't hold
+    // out: FAIL  comes_and_goes: exit status 101
+    // out:     comes_and_goes failed once with this input, and then didn't, so it depends on something else too:
+    // out:         331199
+    // out:       assertion failed: comes and goes, at g.calx:92:23, seed 5542918675104188096
+    // out:     panic: the property fails only sometimes
+    // out: FAIL  one_run: exit status 101
+    // out:     one_run fails after 0 inputs that held:
+    // out:         0
+    // out:       always wrong 0, at g.calx:108:9
+    // out:       to run it again: calx test g.calx one_run --replay 1-27eu1ilnhkcxd-0.1.0
+    // out:     panic: the property doesn't hold
+    // out: FAIL  two_errors_holds: exit status 101
+    // out:     two_errors_holds fails after 1 input that held:
+    // out:         n = 5001
+    // out:       `two_errors` failed: big
+    // out:       to run it again: calx test g.calx two_errors_holds --replay 1-1lie859hzamce-7pt
+    // out:     panic: the property doesn't hold
+    // out: 0 passed, 6 failed
+    // out: [exited with status 1]
+    // The command can be pasted, whatever the folder and the file are called, and has the options that
+    // matter for it.
+    make_dir_all("{dir}/my $HOME")!
+    write_text("{dir}/my $HOME/a b.calx", #"
+        import std.check.{property}
+
+        @property
+        fn small(n: i32) {
+            assert(n < 500)
+        }
+        "#)!
+    println(calx(dir, ["test", "--release", "--workers", "2", "my $HOME/a b.calx"]))
+    // out: FAIL  small_holds: exit status 101
+    // out:     small_holds fails after 10 inputs that held:
+    // out:         n = 500
+    // out:       assertion failed, at my $HOME/a b.calx:5:5
+    // out:       to run it again: calx test --release --workers 2 'my $HOME/a b.calx' small_holds --replay 1-18v0zlt28iqzf-rr
+    // out:     panic: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    remove_dir_all(dir)!
+}

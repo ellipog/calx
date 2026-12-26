@@ -1,0 +1,495 @@
+// A world of regions that tick in a `parallel for` and talk through std.mail, as a game server's
+// do, checked in every state it can reach when it's small, and in random larger ones: each entity
+// is in exactly one region, none is lost or runs twice in a tick, a region that's unloaded gets
+// what it was sent once it's back, and a tick that fails changes nothing. Each mistake these are
+// there to stop is also made on purpose, and has to be found.
+import std.check.{Source, check}
+import std.mail.{Inbox, Mail, Outbox}
+import std.model.{Machine, explore}
+import std.panic.{isolate}
+import std.pool.{set_workers}
+import std.schedule.{with_loop_order}
+
+const WIDE: i32 = 2
+
+struct Entity {
+    id: u32,
+    x: i32,
+    v: i32,
+    // How many times it ran in the last tick.
+    ran: u32,
+}
+
+enum Msg {
+    Arrive(Entity),
+    // Something changed next to the block at this place.
+    Touch(i32),
+    // A region asks another for the item it holds, and gets it.
+    Want(u32),
+    Give(u32),
+}
+
+struct Region {
+    id: u32,
+    loaded: bool,
+    entities: List<Entity>,
+    items: List<u32>,
+    // Whether each of its blocks was touched an odd number of times.
+    blocks: List<bool>,
+}
+
+struct Saved {
+    to: u32,
+    message: Msg,
+}
+
+// A mistake to make.
+enum Fault {
+    Right,
+    KeepsToo,
+    ForgetsUnloaded,
+    RunsArrivals,
+    GivesToAll,
+    HalfDone,
+}
+
+struct World {
+    regions: List<Region>,
+    saved: List<Saved>,
+    fault: Fault,
+}
+
+enum Step {
+    Tick,
+    Toggle(u32),
+    // The region's thread panics halfway through its tick.
+    Breaks(u32),
+}
+
+struct Actor {
+    region: Region,
+    inbox: Inbox<Msg>,
+    outbox: Outbox<u32, Msg>,
+}
+
+fn region_of(x: i32) -> u32 {
+    return u32.wrap(x / WIDE)
+}
+
+// Where an entity goes in a tick, back from the end of the world if it's there.
+fn moved(e: Entity, size: i32) -> Entity {
+    var to = Entity { id: e.id, x: e.x + e.v, v: e.v, ran: e.ran + 1 }
+    if to.x < 0 {
+        to.x = -to.x - 1
+        to.v = -to.v
+    }
+    if to.x >= size {
+        to.x = 2 * size - 1 - to.x
+        to.v = -to.v
+    }
+    return to
+}
+
+fn next_to(a: u32, b: u32) -> bool {
+    return a + 1 == b or b + 1 == a
+}
+
+fn flip(r: mut Region, x: i32) {
+    let i = usize.wrap(x % WIDE)
+    r.blocks[i] = not r.blocks[i]
+}
+
+fn add(r: mut Region, e: Entity) {
+    var at: usize = 0
+    while at < r.entities.len() and r.entities[at].id < e.id {
+        at += 1
+    }
+    r.entities.insert(at, e)
+}
+
+// A region's own part of a tick: it moves what it holds and tells the others.
+fn act(a: mut Actor, loaded: List<bool>, holds: List<bool>, fault: Fault, breaks: bool) {
+    let id = a.region.id
+    let size = i32.wrap(loaded.len()) * WIDE
+    let all = a.region.entities.copy()
+    a.region.entities.clear()
+    for e in all {
+        let to = moved(e, size)
+        let there = region_of(to.x)
+        if there == id {
+            add(mut a.region, to)
+        } else {
+            a.outbox.send(there, Msg.Arrive(to))
+            if fault == Fault.KeepsToo and not next_to(there, id) {
+                add(mut a.region, to)
+            }
+        }
+        for x in [to.x - 1, to.x + 1] {
+            if x >= 0 and x < size {
+                if region_of(x) == id {
+                    flip(mut a.region, x)
+                } else {
+                    a.outbox.send(region_of(x), Msg.Touch(x))
+                }
+            }
+        }
+        if breaks {
+            panic("region {id} broke")
+        }
+    }
+    if breaks {
+        panic("region {id} broke")
+    }
+    if a.region.items.is_empty() {
+        for other in 0u32..u32.wrap(loaded.len()) {
+            if next_to(other, id) and holds[usize(other)] and loaded[usize(other)] {
+                a.outbox.send(other, Msg.Want(id))
+            }
+        }
+    }
+}
+
+// What it does with what it was sent, in the order it comes.
+fn receive(a: mut Actor, size: i32, fault: Fault) {
+    var kept: u32? = none
+    while let (from, m) = a.inbox.next() {
+        match m {
+            Arrive(e) => {
+                var to = e
+                if fault == Fault.RunsArrivals and from < a.region.id {
+                    to = moved(e, size)
+                    to.x = e.x
+                }
+                for other in a.region.entities {
+                    if other.x == to.x {
+                        to.v = -to.v
+                        break
+                    }
+                }
+                add(mut a.region, to)
+            },
+            Touch(x) => flip(mut a.region, x),
+            Want(who) => {
+                if let item = a.region.items.pop() {
+                    a.outbox.send(who, Msg.Give(item))
+                    kept = some(item)
+                } else if fault == Fault.GivesToAll {
+                    if let item = kept {
+                        a.outbox.send(who, Msg.Give(item))
+                    }
+                }
+            },
+            Give(item) => a.region.items.push(item),
+        }
+    }
+}
+
+// Hands over what the regions sent. What's for a region that isn't there waits for it.
+fn exchange(actors: mut List<Actor>, mail: mut Mail<u32, Msg>, saved: mut List<Saved>, fault: Fault) {
+    for k in 0..actors.len() {
+        mail.collect(u32.wrap(k), mut actors[k].outbox)
+    }
+    while let l = mail.next() {
+        if actors[usize(l.to)].region.loaded {
+            actors[usize(l.to)].inbox.deliver(l.from, l.message)
+        } else if fault != Fault.ForgetsUnloaded {
+            saved.push(Saved { to: l.to, message: l.message })
+        }
+    }
+}
+
+// One tick of the world, with a thread for each region. It works on a copy, so one that panics
+// leaves `w` as it was.
+fn tick(w: World, breaks: u32?) -> World {
+    let loaded = w.regions.map(|r| r.loaded)
+    let holds = w.regions.map(|r| not r.items.is_empty())
+    let size = i32.wrap(w.regions.len()) * WIDE
+    var actors = List<Actor>()
+    for r in w.regions {
+        var region = r.copy()
+        for i in 0..region.entities.len() {
+            region.entities[i].ran = 0
+        }
+        actors.push(Actor { region: region, inbox: Inbox.new(), outbox: Outbox.new() })
+    }
+    var saved = w.saved.copy()
+    var mail: Mail<u32, Msg> = Mail.new()
+    parallel for k in 0usize..actors.len() {
+        if loaded[k] {
+            act(mut actors[k], loaded, holds, w.fault, breaks == some(u32.wrap(k)))
+        }
+    }
+    // Once for what they told each other, and once for what they answered.
+    for _ in 0..2 {
+        exchange(mut actors, mut mail, mut saved, w.fault)
+        parallel for k in 0usize..actors.len() {
+            receive(mut actors[k], size, w.fault)
+        }
+    }
+    exchange(mut actors, mut mail, mut saved, w.fault)
+    return World { regions: actors.map(|a| a.region.copy()), saved: saved, fault: w.fault }
+}
+
+// The same tick as one plain list of everything, to hold the other to.
+fn plain(w: World) -> World {
+    let size = i32.wrap(w.regions.len()) * WIDE
+    var regions = w.regions.copy()
+    var saved = w.saved.copy()
+    var going = List<(u32, Entity)>()
+    for k in 0..regions.len() {
+        for i in 0..regions[k].entities.len() {
+            regions[k].entities[i].ran = 0
+        }
+        if not regions[k].loaded {
+            continue
+        }
+        let all = regions[k].entities.copy()
+        regions[k].entities.clear()
+        for e in all {
+            let to = moved(e, size)
+            if region_of(to.x) == u32.wrap(k) {
+                add(mut regions[k], to)
+            } else {
+                going.push((region_of(to.x), to))
+            }
+            for x in [to.x - 1, to.x + 1] {
+                if x >= 0 and x < size {
+                    let r = usize(region_of(x))
+                    if regions[r].loaded {
+                        flip(mut regions[r], x)
+                    }
+                }
+            }
+        }
+    }
+    for (to, e) in going {
+        let r = usize(to)
+        if regions[r].loaded {
+            var there = e
+            if regions[r].entities.any(|o| o.x == e.x) {
+                there.v = -e.v
+            }
+            add(mut regions[r], there)
+        }
+    }
+    // What waits for a region is in the order the regions sent it.
+    for k in 0..w.regions.len() {
+        if not w.regions[k].loaded {
+            continue
+        }
+        for e in w.regions[k].entities {
+            let to = moved(Entity { id: e.id, x: e.x, v: e.v, ran: 0 }, size)
+            let r = region_of(to.x)
+            if not regions[usize(r)].loaded {
+                saved.push(Saved { to: r, message: Msg.Arrive(to) })
+            }
+            for x in [to.x - 1, to.x + 1] {
+                if x >= 0 and x < size and not regions[usize(region_of(x))].loaded {
+                    saved.push(Saved { to: region_of(x), message: Msg.Touch(x) })
+                }
+            }
+        }
+    }
+    // The region with the lowest number that asks for an item gets it.
+    var gifts = List<(usize, u32)>()
+    for k in 0..w.regions.len() {
+        if not w.regions[k].loaded or w.regions[k].items.is_empty() {
+            continue
+        }
+        for near in [k.wrapping_sub(1), k + 1] {
+            if near < w.regions.len() and w.regions[near].loaded and w.regions[near].items.is_empty() {
+                if let item = regions[k].items.pop() {
+                    gifts.push((near, item))
+                }
+            }
+        }
+    }
+    for (to, item) in gifts {
+        regions[to].items.push(item)
+    }
+    return World { regions: regions, saved: saved, fault: w.fault }
+}
+
+fn toggled(w: World, k: u32) -> World {
+    var regions = w.regions.copy()
+    var saved = List<Saved>()
+    let r = usize(k)
+    regions[r].loaded = not regions[r].loaded
+    var a = Actor { region: regions[r].copy(), inbox: Inbox.new(), outbox: Outbox.new() }
+    for s in w.saved {
+        if s.to == k and regions[r].loaded {
+            a.inbox.deliver(k, s.message)
+        } else {
+            saved.push(s)
+        }
+    }
+    receive(mut a, i32.wrap(regions.len()) * WIDE, Fault.Right)
+    regions[r] = a.region.copy()
+    return World { regions: regions, saved: saved, fault: w.fault }
+}
+
+// Where each entity is, by its number: a region, or waiting for one.
+fn owners(w: World) -> List<Entity> {
+    var all = List<Entity>()
+    for r in w.regions {
+        for e in r.entities {
+            assert(region_of(e.x) == r.id, "entity {e.id} is at {e.x}, outside region {r.id}")
+            all.push(e)
+        }
+    }
+    for s in w.saved {
+        assert(not w.regions[usize(s.to)].loaded, "a message still waits for region {s.to}")
+        if let Arrive(e) = s.message {
+            all.push(e)
+        }
+    }
+    all.sort_by_key(|e| e.id)
+    return all
+}
+
+fn items(w: World) -> List<u32> {
+    var all = List<u32>()
+    for r in w.regions {
+        for i in r.items {
+            all.push(i)
+        }
+    }
+    all.sort()
+    return all
+}
+
+// What has to hold after any tick, whatever a tick is for.
+fn whole(before: World, after: World) {
+    let was = owners(before)
+    let now = owners(after)
+    for i in 0..was.len().min(now.len()) {
+        assert(was[i].id == now[i].id, "entity {was[i].id.min(now[i].id)} is {if was[i].id < now[i].id { "gone" } else { "in two places" }}")
+    }
+    assert(was.len() == now.len(), "there are {now.len()} entities, not {was.len()}")
+    for r in before.regions {
+        for e in r.entities {
+            let ran = now[now.position(|n| n.id == e.id) ?? 0].ran
+            assert(ran == if r.loaded { 1 } else { 0 }, "entity {e.id} ran {ran} times")
+        }
+    }
+    assert(items(before) == items(after), "the items were {items(before)} and are {items(after)}")
+}
+
+impl Machine for World {
+    type Step = Step
+
+    fn steps(self) -> List<Step> {
+        var out: List<Step> = [Step.Tick]
+        for k in 0u32..u32.wrap(self.regions.len()) {
+            out.push(Step.Toggle(k))
+            if self.regions[usize(k)].loaded {
+                out.push(Step.Breaks(k))
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: Step) {
+        match step {
+            Tick => {
+                let next = tick(self, none)
+                whole(self, next)
+                assert(next == plain(self), "it isn't what a plain loop gives")
+                self = next
+            },
+            Toggle(k) => self = toggled(self, k),
+            Breaks(k) => {
+                let was = self.copy()
+                match isolate(|| tick(was, some(k))) {
+                    ok(_) => panic("region {k} didn't break"),
+                    err(e) => assert(e.message == "region {k} broke"),
+                }
+                if self.fault == Fault.HalfDone {
+                    // The regions before it had already been written back.
+                    for i in 0..usize(k) {
+                        if was.regions[i].loaded {
+                            self.regions[i] = tick(was, none).regions[i].copy()
+                        }
+                    }
+                }
+                whole_again(was, self)
+            },
+        }
+        // How often each ran is only of interest right after, and would make more states.
+        for r in 0..self.regions.len() {
+            for i in 0..self.regions[r].entities.len() {
+                self.regions[r].entities[i].ran = 0
+            }
+        }
+    }
+
+    fn holds(self) {
+        _ = owners(self)
+    }
+}
+
+fn whole_again(was: World, now: World) {
+    assert(was == now, "a tick that failed changed the world")
+}
+
+fn world(count: u32, entities: List<Entity>, fault: Fault) -> World {
+    var regions = List<Region>()
+    for id in 0..count {
+        regions.push(Region { id: id, loaded: true, entities: [], items: [], blocks: [false; 2] })
+    }
+    for e in entities {
+        add(mut regions[usize(region_of(e.x))], e)
+    }
+    regions[1].items.push(7)
+    return World { regions: regions, saved: [], fault: fault }
+}
+
+fn random_world(s: mut Source) -> World {
+    let count = u32.wrap(s.index(2, 6))
+    var all = List<Entity>()
+    for id in 0u32..u32.wrap(s.index(0, 12)) {
+        all.push(Entity { id: id, x: i32.wrap(s.index(0, usize(count) * 2 - 1)), v: i32.wrap(s.index(0, 6)) - 3, ran: 0 })
+    }
+    return world(count, all, Fault.Right)
+}
+
+// A world, how many threads run it, and an order for its regions.
+fn random_case(s: mut Source) -> (World, usize, usize) {
+    let w = random_world(mut s)
+    return (w, s.index(1, 8), s.index(0, 1000000))
+}
+
+fn main() {
+    // One that crosses two regions in a tick, and one that gets to the same place in it.
+    let two = [Entity { id: 1, x: 0, v: 4, ran: 0 }, Entity { id: 2, x: 3, v: 1, ran: 0 }]
+    for fault in [Fault.Right, Fault.KeepsToo, Fault.ForgetsUnloaded, Fault.RunsArrivals, Fault.GivesToAll, Fault.HalfDone] {
+        let r = explore(world(3, [two[0], two[1]], fault))
+        match r.outcome {
+            Failed { why, .. } => println("{fault}: {why}, after {r.path.len()} steps"),
+            _ => println("{fault}: {r.outcome}, {r.states} states"),
+        }
+    }
+    // out: Right: Verified, 43344 states
+    // out: KeepsToo: assertion failed: entity 1 is at 4, outside region 0, after 1 steps
+    // out: ForgetsUnloaded: assertion failed: it isn't what a plain loop gives, after 2 steps
+    // out: RunsArrivals: assertion failed: entity 1 ran 2 times, after 1 steps
+    // out: GivesToAll: assertion failed: the items were [7] and are [7, 7], after 1 steps
+    // out: HalfDone: assertion failed: a tick that failed changed the world, after 1 steps
+    // The same world whichever thread runs which region, and in whichever order.
+    check(random_case, |p| {
+        let workers = p.1
+        let order = p.2
+        var one = p.0.copy()
+        for n in 0usize..6 {
+            set_workers(1)
+            let next = tick(one, none)
+            whole(one, next)
+            assert(next == plain(one), "tick {n} isn't what a plain loop gives")
+            set_workers(workers)
+            assert(tick(one, none) == next, "tick {n} is another with {workers} threads")
+            assert(with_loop_order(u64(order), || tick(one, none)) == next, "tick {n} is another in another order")
+            one = toggled(next, u32.wrap((order + n * 7) % next.regions.len()))
+        }
+    }, 200)
+    println("done")    // out: done
+}

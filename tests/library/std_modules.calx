@@ -1,7 +1,7 @@
 // A library uses the std modules whose runtime is in files of its own, through the program's
 // (D123, CLX-154): std.fs writes and reads a config, std.time reads the clocks, std.process runs
-// a program and finds one, std.thread sleeps, and std.stacks says where a thread is. The program uses
-// none of them itself.
+// a program and finds one, std.thread sleeps, std.stacks says where a thread is, and std.check and
+// std.replay test what the library does. The program uses none of them itself.
 // lib: plugin.calx
 // file: main.calx
 import std.env.{args}
@@ -17,11 +17,15 @@ fn main() {
     println(run())       // out: exit 0, said hi, found true
     let waits = lib.find<fn() -> String>("waits")!
     println(waits())     // out: waiter in wait_here true, its places true, itself true
+    let checks = lib.find<fn() -> String>("checks")!
+    println(checks())    // out: smallest 500, 1 event
 }
 
 // file: plugin.calx
+import std.check.{any, check, find}
 import std.fs.{list, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.process.{Command, which}
+import std.replay.{Tape}
 import std.stacks
 import std.thread.{Task, set_name, sleep}
 import std.time.{Instant, Timestamp}
@@ -62,6 +66,14 @@ fn run() -> String {
     }
     let said = String.from_utf8(out.stdout.copy()) ?? String()
     return "exit {out.status.code ?? -1}, said {said.trim()}, found {found}"
+}
+
+@export
+fn checks() -> String {
+    check(any<i64>, |n| assert(n == n))
+    var tape = Tape.record()
+    tape.check("one", 1)
+    return "smallest {find(any<i64>, |n| assert(n < 500))!}, {tape.events()} event"
 }
 
 struct Waiter {

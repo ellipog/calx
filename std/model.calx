@@ -1,0 +1,889 @@
+/// Every state a small system can get into, checked one by one, as TLA+'s TLC does for its models.
+///
+/// A test tries some orders of events. When a protocol goes wrong only if two messages cross, or a
+/// worker stops between two steps, the order that shows it may never come up. Written as a
+/// `Machine`, whose value is one state of the whole system and whose steps are what can happen next,
+/// `verify` goes through every order there is, and says which steps lead to a state that shouldn't
+/// be. It goes breadth first, so there are no fewer steps that do.
+///
+/// It answers for the machine it was given, not for a program the machine describes. `verify_against`
+/// takes the same steps in the real code beside it, so that the two can't come apart unseen.
+module std.model
+
+import std.check.cases.{Token, asked, kept, mix, next_part, replayed, save, test_name, text_hash}
+import std.panic.{isolate}
+
+extern "C" {
+    fn cx_clock_ns() -> u64
+    fn cx_process_memory() -> u64
+}
+
+/// A system whose value is one state of it.
+pub interface Machine {
+    /// Something that can happen.
+    type Step: Display
+
+    /// Everything that can happen in this state, in an order that depends on nothing else.
+    fn steps(self) -> List<Self.Step>
+
+    /// Makes one of those happen. It panics if something is wrong with it, which fails the check.
+    fn take(mut self, step: Self.Step)
+
+    /// Panics if this state shouldn't be. It's called for every state, the first ones too.
+    fn holds(self) {}
+
+    /// Whether the system may stop here, when nothing more can happen. A state with no steps is a
+    /// deadlock unless this says otherwise.
+    fn finished(self) -> bool {
+        return false
+    }
+
+    /// Whether something is still owed in this state, such as an answer to a request. From every
+    /// such state it must be possible to reach one where nothing is, and with `Limits.within`, that
+    /// must happen in that many steps whichever they are.
+    fn owes(self) -> bool {
+        return false
+    }
+
+    /// A state this one is the same as but for names, always the same one of those that are, so
+    /// that only one of them is looked at: three workers that differ only in number are one case,
+    /// not six. The steps, `holds`, `finished` and `owes` must say the same of both. That's tried
+    /// for the first state each one stands for, and a difference fails the check, but it isn't
+    /// proved. `reaches` doesn't use this.
+    fn canonical(self) -> Self {
+        return self.copy()
+    }
+}
+
+/// How far to look. A depth is a bound that was asked for, so a check that reaches it says what it
+/// covered. Running out of the others leaves the check with no answer, which fails a test.
+pub struct Limits {
+    /// The most steps from the start, or `none` for every state there is.
+    pub depth: usize? = none,
+    /// The most states.
+    pub states: usize = 2000000,
+    /// The most steps taken, over all the states.
+    pub steps: usize = 50000000,
+    /// The most memory the process may use, in bytes.
+    pub memory: u64 = 2000000000,
+    /// The longest it may take, in milliseconds, looked at between states.
+    pub milliseconds: u64 = 60000,
+    /// The most steps until nothing is owed, whatever they are, or `none` to only ask that it stays
+    /// possible.
+    pub within: usize? = none,
+}
+
+/// What a check found out.
+pub enum Outcome {
+    /// Every state the machine can reach was looked at, and none breaks a rule. That's a proof, of
+    /// the machine as it's written, from the state it was given, and with a `canonical` of its own, as
+    /// long as that's right.
+    Verified,
+    /// So was every state within this many steps, and there are others beyond.
+    Bounded(usize),
+    /// A state breaks a rule: what's wrong, and where the panic was if it was one.
+    Failed { why: String, at: String },
+    /// No state breaks a rule by itself, but something owed may never come, for the reason given.
+    Owed(String),
+    /// It ran out of what `Limits` names here, so it can't say.
+    Inconclusive(String),
+}
+
+/// What a check did, and the steps to what it found.
+pub struct Report {
+    pub outcome: Outcome,
+    /// How many different states it looked at.
+    pub states: usize,
+    /// How many steps it took, over all of them.
+    pub steps: usize,
+    /// The most steps any of the states is from the start.
+    pub depth: usize,
+    /// For a failure, which of `steps()` each step to it was.
+    pub path: List<usize>,
+    /// For something owed that never comes, where in `path` the steps start that can go round
+    /// for ever.
+    pub again_from: usize?,
+    /// Whether states that owe something were found but what comes after them wasn't all looked at,
+    /// so whether it comes isn't known.
+    pub unsettled: bool,
+    /// How many steps led to a state that `canonical` gives another for.
+    pub alike: usize,
+}
+
+// How each state was first reached.
+struct Reached {
+    from: u32,
+    by: u32,
+    depth: u32,
+}
+
+const NOWHERE: usize = 0xFFFFFFFF
+const NOT_ALIKE: str = "`canonical` gives a state for this one in which other things can happen"
+
+fn reached_by(from: usize, by: usize, depth: usize) -> Reached {
+    return Reached { from: u32.wrap(from), by: u32.wrap(by), depth: u32.wrap(depth) }
+}
+
+// Whether `c`, which `canonical` gives for `n`, can stand for it.
+fn stands_for<S: Machine + Hash + Equal>(n: S, c: S) -> bool {
+    return match isolate(|| n == c or alike(n, c)) {
+        ok(b) => b,
+        err(_) => false,
+    }
+}
+
+// Whether what can happen in two states is the same, but for names.
+fn alike<S: Machine + Hash + Equal>(a: S, b: S) -> bool {
+    if b.canonical() != b or a.finished() != b.finished() or a.owes() != b.owes() {
+        return false
+    }
+    return after(a) == after(b)
+}
+
+// The states a step leads to, by the ones that stand for them, and where each one that's wrong is.
+fn after<S: Machine + Hash + Equal>(s: S) -> (Set<S>, Set<String>) {
+    var good = Set<S>()
+    var wrong = Set<String>()
+    for by in 0..s.steps().len() {
+        match next_of(s, by) {
+            Good(n) => good.insert(n.canonical()),
+            Wrong(_, at) => wrong.insert(at),
+        }
+    }
+    return (good, wrong)
+}
+
+struct Search<S: Hash> {
+    limits: Limits,
+    until: u64,
+    report: Report,
+    known: Map<S, u32>,
+    reached: List<Reached>,
+    // The states of the last level found, in order, which are the next to look at.
+    level: List<(usize, S)>,
+    owing: List<bool>,
+    // Whether a state has been tried in place of one `canonical` gives it for.
+    stood: List<bool>,
+    // The steps out of states that owe something: from, to, and which step it was.
+    edges: List<(usize, usize, usize)>,
+    // The first state that stops with something owed.
+    stops: usize?,
+    // Whether there's more than the states within `limits.depth`.
+    beyond: bool,
+    // For `reaches`: whether it's only to find a state, and whether it has. Each state is looked at
+    // as it is then, since a goal can tell apart those that are the same but for names.
+    finds: bool,
+    found: bool,
+    memory_at: u64,
+}
+
+// How often the memory in use is asked for, in nanoseconds.
+const MEMORY_EVERY: u64 = 5000000
+
+fn failed(why: String, at: String) -> Outcome {
+    return Outcome.Failed { why: why.copy(), at: at.copy() }
+}
+
+// What a state says about itself, asked for with a panic caught.
+struct Seen<Step> {
+    steps: List<Step>,
+    finished: bool,
+}
+
+impl<S: Machine + Hash + Equal> Search<S> {
+    fn path_to(self, state: usize) -> List<usize> {
+        var path = List<usize>()
+        var at = state
+        loop {
+            let r = self.reached[at]
+            if usize(r.from) == NOWHERE {
+                path.reverse()
+                return path
+            }
+            path.push(usize(r.by))
+            at = usize(r.from)
+        }
+    }
+
+    fn wrong(mut self, state: usize, by: usize?, why: String, at: String) {
+        self.report.path = self.path_to(state)
+        if let s = by {
+            self.report.path.push(s)
+        }
+        self.report.outcome = failed(why, at)
+    }
+
+    fn never(mut self, state: usize, why: String) {
+        self.wrong(state, none, why, "")
+        self.report.outcome = Outcome.Owed(why.copy())
+    }
+
+    // Adds a state if it's new, and gives its number. `none` once there are too many.
+    fn add(mut self, s: own S, how: Reached) -> usize? {
+        if let i = self.known.get(s) {
+            return some(usize(i))
+        }
+        if self.reached.len() >= self.limits.states.min(NOWHERE) {
+            self.report.outcome = Outcome.Inconclusive("states: {self.limits.states}")
+            return none
+        }
+        let i = self.reached.len()
+        self.reached.push(how)
+        self.owing.push(false)
+        self.stood.push(false)
+        self.known.insert(s.copy(), u32.wrap(i))
+        self.level.push((i, s))
+        self.report.depth = usize(how.depth)
+        return some(i)
+    }
+
+    // Whether there's time and memory left.
+    fn goes_on(mut self) -> bool {
+        let now = unsafe { cx_clock_ns() }
+        if now >= self.until {
+            self.report.outcome = Outcome.Inconclusive("milliseconds: {self.limits.milliseconds}")
+            return false
+        }
+        if now - self.memory_at < MEMORY_EVERY {
+            return true
+        }
+        self.memory_at = now
+        if unsafe { cx_process_memory() } > self.limits.memory {
+            self.report.outcome = Outcome.Inconclusive("memory: {self.limits.memory}")
+            return false
+        }
+        return true
+    }
+
+    // Looks at every state, until one is a `goal`. The outcome says how it ended.
+    fn run<G: Fn(S) -> bool>(mut self, start: S, goal: G) {
+        self.look(start, goal)
+        self.report.states = self.reached.len()
+    }
+
+    fn look<G: Fn(S) -> bool>(mut self, start: S, goal: G) {
+        // The first state can be wrong already.
+        match isolate(|| {
+            start.holds()
+            if self.finds { start.copy() } else { start.canonical() }
+        }) {
+            ok(c) => {
+                let fits = c == start or stands_for(start, c)
+                if self.add(c, reached_by(NOWHERE, 0, 0)) == none {
+                    return
+                }
+                if not fits {
+                    self.wrong(0, none, NOT_ALIKE, "")
+                    return
+                }
+            },
+            err(e) => {
+                self.report.outcome = failed(e.message, e.location)
+                return
+            },
+        }
+        var depth: usize = 0
+        while not self.level.is_empty() {
+            // Of the last states asked for, it's only seen whether they stop, and whether there's more.
+            let last = self.limits.depth == some(depth)
+            if not last {
+                depth += 1
+            }
+            var level = List<(usize, S)>()
+            level.reserve(self.level.len())
+            while let one = self.level.pop() {
+                level.push(one)
+            }
+            level.reverse()
+            for (i, s) in level {
+                if not self.goes_on() {
+                    return
+                }
+                if goal(s) {
+                    self.found = true
+                    return
+                }
+                if not self.look_at(i, s, depth, last) {
+                    return
+                }
+            }
+        }
+        self.report.outcome = if self.beyond { Outcome.Bounded(depth) } else { Outcome.Verified }
+        if let i = self.stops {
+            self.never(i, "it stops with something still owed")
+        } else if self.beyond {
+            // What's beyond isn't known, and so neither is whether what's owed here comes.
+            self.report.unsettled = self.owing.contains(true)
+        } else {
+            self.owed()
+        }
+    }
+
+    // Looks at what can happen in a state, which leads to ones `depth` steps from the start. With `last`,
+    // it adds none.
+    fn look_at(mut self, i: usize, s: S, depth: usize, last: bool) -> bool {
+        let owes = match isolate(|| not self.finds and s.owes()) {
+            ok(b) => b,
+            err(e) => {
+                self.wrong(i, none, e.message, e.location)
+                return false
+            },
+        }
+        self.owing[i] = owes
+        let seen = match isolate(|| Seen { steps: s.steps(), finished: s.finished() }) {
+            ok(v) => v,
+            err(e) => {
+                self.wrong(i, none, e.message, e.location)
+                return false
+            },
+        }
+        if seen.steps.is_empty() {
+            if not seen.finished and not self.finds {
+                self.wrong(i, none, "nothing more can happen, and `finished` doesn't say it may stop", "")
+                return false
+            }
+            if owes and self.stops == none {
+                self.stops = some(i)
+            }
+        }
+        for k in 0..seen.steps.len() {
+            if last and self.beyond {
+                return true
+            }
+            if self.report.steps >= self.limits.steps {
+                self.report.outcome = Outcome.Inconclusive("steps: {self.limits.steps}")
+                return false
+            }
+            self.report.steps += 1
+            match isolate(|| {
+                var n = s.copy()
+                n.take(seen.steps[k])
+                n.holds()
+                let c = if self.finds { n.copy() } else { n.canonical() }
+                let same = c == n
+                (n, c, same)
+            }) {
+                ok((n, c, same)) => {
+                    let had = self.known.get(c)
+                    if last and had == none {
+                        self.beyond = true
+                        return true
+                    }
+                    // The first time a state stands for another, whether it can is looked into: one
+                    // that can't would hide what comes after the other.
+                    if not same {
+                        self.report.alike += 1
+                        let tried = if let j = had { self.stood[usize(j)] } else { false }
+                        if not tried and not stands_for(n, c) {
+                            self.wrong(i, some(k), NOT_ALIKE, "")
+                            return false
+                        }
+                    }
+                    let how = reached_by(i, k, depth)
+                    let to = self.add(c, how) else return false
+                    if not same {
+                        self.stood[to] = true
+                    }
+                    if owes {
+                        self.edges.push((i, to, k))
+                    }
+                },
+                err(e) => {
+                    if last {
+                        self.beyond = true
+                        return true
+                    }
+                    self.wrong(i, some(k), e.message, e.location)
+                    return false
+                },
+            }
+        }
+        return true
+    }
+
+    // Whether what's owed can always still come, and with `within`, whether it always does in time.
+    // Every state is known by now.
+    fn owed(mut self) {
+        if self.edges.is_empty() {
+            return
+        }
+        // Those from which a state that owes nothing can be reached, found backwards from those.
+        var into: List<List<usize>> = []
+        for _ in self.reached {
+            into.push([])
+        }
+        for (from, to, _) in self.edges {
+            into[to].push(from)
+        }
+        var good = self.owing.map(|o| not o)
+        var todo = List<usize>()
+        for i in 0..good.len() {
+            if good[i] {
+                todo.push(i)
+            }
+        }
+        while let i = todo.pop() {
+            for from in into[i] {
+                if not good[from] {
+                    good[from] = true
+                    todo.push(from)
+                }
+            }
+        }
+        for i in 0..good.len() {
+            if not good[i] {
+                self.never(i, "what's owed here can never come, whatever happens next")
+                return
+            }
+        }
+        if let most = self.limits.within {
+            self.owed_within(most)
+        }
+    }
+
+    // The longest that something can stay owed: the longest way through the states that owe, taken
+    // from the ends, or for ever if they go round.
+    fn owed_within(mut self, most: usize) {
+        let n = self.reached.len()
+        var out: List<List<(usize, usize)>> = []
+        var into: List<List<usize>> = []
+        for _ in 0..n {
+            out.push([])
+            into.push([])
+        }
+        for (from, to, by) in self.edges {
+            out[from].push((to, by))
+            into[to].push(from)
+        }
+        var left = List<usize>()
+        // The most steps from each, and the way that takes.
+        var longest: List<usize> = [0; n]
+        var way: List<(usize, usize)> = [(NOWHERE, 0); n]
+        var todo = List<usize>()
+        for i in 0..n {
+            left.push(out[i].len())
+            if out[i].is_empty() {
+                todo.push(i)
+            }
+        }
+        while let i = todo.pop() {
+            for (to, by) in out[i] {
+                if longest[to] + 1 > longest[i] {
+                    longest[i] = longest[to] + 1
+                    way[i] = (to, by)
+                }
+            }
+            for from in into[i] {
+                left[from] -= 1
+                if left[from] == 0 {
+                    todo.push(from)
+                }
+            }
+        }
+        for i in 0..n {
+            if left[i] > 0 {
+                // Each state left has a step to another that's left, so following them goes round.
+                self.goes_round(i, out, left)
+                return
+            }
+        }
+        for i in 0..n {
+            if longest[i] > most {
+                let steps = longest[i]
+                self.never(i, "what's owed can take {steps} steps to come, more than {most}")
+                var at = i
+                while way[at].0 != NOWHERE {
+                    self.report.path.push(way[at].1)
+                    at = way[at].0
+                }
+                return
+            }
+        }
+    }
+
+    fn goes_round(mut self, first: usize, out: List<List<(usize, usize)>>, left: List<usize>) {
+        var order = LinkedMap<usize, usize>()
+        var taken = List<usize>()
+        var at = first
+        while not order.contains(at) {
+            order.insert(at, order.len())
+            for (to, by) in out[at] {
+                if left[to] > 0 {
+                    taken.push(by)
+                    at = to
+                    break
+                }
+            }
+        }
+        // `at` is where it comes round to.
+        self.never(at, "what's owed may never come: the last steps can go round for ever")
+        self.report.again_from = some(self.report.path.len())
+        for by in taken[order[at]..] {
+            self.report.path.push(by)
+        }
+    }
+}
+
+fn search<S: Machine + Hash + Equal, G: Fn(S) -> bool>(start: S, limits: Limits, finds: bool, goal: G) -> (Report, bool) {
+    var s = Search<S> { limits: limits, until: ends(limits),
+        report: Report { outcome: Outcome.Verified, states: 0, steps: 0, depth: 0, path: [], again_from: none,
+            unsettled: false, alike: 0 },
+        known: Map(), reached: [], level: [], owing: [], stood: [], edges: [], stops: none, beyond: false,
+        finds: finds, found: false, memory_at: 0 }
+    s.run(start, goal)
+    return (s.report.copy(), s.found)
+}
+
+// When a check that starts now runs out of time.
+fn ends(limits: Limits) -> u64 {
+    return unsafe { cx_clock_ns() }.saturating_add(limits.milliseconds.saturating_mul(1000000))
+}
+
+/// Looks at every state that can be reached from `start`, and says what it found. It neither
+/// prints nor panics: `verify` is what a test calls.
+pub fn explore<S: Machine + Hash + Equal>(start: S, limits: Limits = Limits {}) -> Report {
+    let (r, _) = search(start, limits, false, |_| false)
+    return r
+}
+
+/// Whether some state that can be reached from `start` is a `goal`, which shows that a check isn't
+/// passing only because the machine never gets anywhere. It panics if it can't tell: if it runs into
+/// one of `limits`, or into a state that breaks a rule. It looks at every state as it is, without
+/// `canonical`, so there can be more of them than for `verify`.
+@track_caller
+pub fn reaches<S: Machine + Hash + Equal, G: Fn(S) -> bool>(start: S, goal: G, limits: Limits = Limits {}) -> bool {
+    let (r, found) = search(start, limits, true, goal)
+    if found {
+        return true
+    }
+    return match r.outcome {
+        Verified => false,
+        Owed(_) => false,
+        Bounded(depth) => panic("no such state is within {depth} steps, and there are more beyond"),
+        Inconclusive(what) => panic("no such state was found before the limit on {what}"),
+        Failed { why, at } => panic("no such state was found before one that breaks a rule: {place(why, at)}"),
+    }
+}
+
+fn place(why: String, at: String) -> String {
+    return if at.is_empty() { why.copy() } else { "{why}, at {at}" }
+}
+
+// --- the steps to a failure ---------------------------------------------------------------------
+
+// The steps that fail, as they'd happen from the state given, not from the one that stands for it
+// and those that are the same.
+struct Way {
+    steps: List<usize>,
+    lines: List<String>,
+    // What the last of them did, if it panicked.
+    why: String,
+    at: String,
+    // How the texts of the steps hash, so a saved way knows when it's of another machine.
+    shape: u64,
+}
+
+enum Next<S> {
+    Good(S),
+    Wrong(String, String),
+}
+
+fn next_of<S: Machine>(s: S, by: usize) -> Next<S> {
+    return match isolate(|| {
+        var n = s.copy()
+        n.take(s.steps()[by])
+        n.holds()
+        n
+    }) {
+        ok(n) => Next.Good(n),
+        err(e) => Next.Wrong(e.message.copy(), e.location.copy()),
+    }
+}
+
+// Follows a path whose steps are those of the canonical states, or, when `plainly`, of the states
+// themselves. `none` if there's no such way.
+fn follow<S: Machine + Hash + Equal + Display>(start: S, path: List<usize>, plainly: bool) -> Way? {
+    var w = Way { steps: [], lines: [], why: String(), at: String(), shape: text_hash("") }
+    var s = start.copy()
+    w.lines.push("start: {s}")
+    if let err(e) = isolate(|| s.holds()) {
+        w.why = e.message.copy()
+        w.at = e.location.copy()
+        return some(w)
+    }
+    for by in path {
+        let steps = s.steps()
+        var k = by
+        if not plainly {
+            let stands = s.canonical()
+            if stands != s {
+                // Which of this state's steps does what that one of the state it's the same as does.
+                let want = next_of(stands, by)
+                var found: usize? = none
+                for j in 0..steps.len() {
+                    if found == none and same_next(next_of(s, j), want) {
+                        found = some(j)
+                    }
+                }
+                let same = found else return none
+                k = same
+            }
+        }
+        if k >= steps.len() {
+            return none
+        }
+        w.steps.push(k)
+        w.shape = mix(w.shape, text_hash("{steps[k]}"))
+        match next_of(s, k) {
+            Good(n) => {
+                w.lines.push("{w.steps.len()}. {steps[k]}: {n}")
+                s = n
+            },
+            Wrong(why, at) => {
+                w.lines.push("{w.steps.len()}. {steps[k]}")
+                w.why = why
+                w.at = at
+                return some(w)
+            },
+        }
+    }
+    return some(w)
+}
+
+fn same_next<S: Machine + Equal>(a: Next<S>, b: Next<S>) -> bool {
+    return match a {
+        Good(x) => match b {
+            Good(y) => x.canonical() == y.canonical(),
+            Wrong(_, _) => false,
+        },
+        Wrong(_, x) => match b {
+            Good(_) => false,
+            Wrong(_, y) => x == y,
+        },
+    }
+}
+
+fn token_of(part: u64, w: Way) -> Token {
+    var choices = List<u64>()
+    for s in w.steps {
+        choices.push(u64(s))
+    }
+    return Token { part: part, shape: w.shape, choices: choices }
+}
+
+fn show(w: Way, again_from: usize?) {
+    for i in 0..w.lines.len() {
+        if again_from == some(i) {
+            println("    and from here, again and again:")
+        }
+        println("    {w.lines[i]}")
+    }
+}
+
+// The steps a case kept or `--replay` gives, which fail the test again if they still do something
+// wrong or can't go on. Steps that leave something owed aren't kept, since only a look at every
+// state can say whether it comes.
+@track_caller
+fn again<S: Machine + Hash + Equal + Display>(start: S, name: String, t: Token, from: String) -> bool {
+    var path = List<usize>()
+    for c in t.choices {
+        path.push(usize.wrap(c))
+    }
+    let w = follow(start, path, true) else {
+        println("note: the steps {from} aren't ones {name} can take now, so they test nothing")
+        return false
+    }
+    if token_of(t.part, w).shape != t.shape {
+        println("note: the steps {from} are others now that {name} has changed")
+    }
+    var why = place(w.why, w.at)
+    if w.why.is_empty() {
+        let end = end_of(start, w)
+        if not end.steps().is_empty() or end.finished() {
+            return true
+        }
+        why = String("nothing more can happen, and `finished` doesn't say it may stop")
+    }
+    println("{name} fails again with the steps {from}:")
+    show(w, none)
+    println("  {why}")
+    panic("the machine breaks a rule")
+}
+
+fn end_of<S: Machine>(start: S, w: Way) -> S {
+    var s = start.copy()
+    for k in w.steps {
+        let steps = s.steps()
+        s.take(steps[k])
+    }
+    return s
+}
+
+/// Tests that no state that can be reached from `start` breaks a rule of the machine's. A failure
+/// prints the fewest steps that lead to one and fails the test, and so does running out of
+/// anything in `limits` but its depth, since that's no answer. What was looked at is in a line
+/// under the test's name.
+@track_caller
+pub fn verify<S: Machine + Hash + Equal + Display>(start: S, limits: Limits = Limits {}) {
+    let name = test_name() ?? String("the machine")
+    let ask = asked(0)
+    let part = next_part()
+    if let text = ask.replay {
+        let t = Token.read(text) else panic("`{text}` isn't steps that std.model wrote")
+        if t.part == part {
+            if not again(start, name, t, "it was given") {
+                panic("those steps can't be taken now")
+            }
+            replayed("{name} holds with the steps it was given")
+        }
+        return
+    }
+    if let file = ask.file {
+        for t in kept(file, name, part) {
+            _ = again(start, name, t, "saved in {file}")
+        }
+    }
+    let r = explore(start, limits)
+    match r.outcome {
+        Verified => {
+            let merged = if r.alike > 0 { ", with those `canonical` makes one taken as one" } else { "" }
+            println("note: verified: all {r.states} states, {r.steps} steps between them, {r.depth} deep{merged}")
+        },
+        Bounded(depth) => {
+            let owed = if r.unsettled { ", though not whether what's owed there comes" } else { "" }
+            println("note: holds up to {depth} steps ({r.states} states){owed}; there are more beyond, which weren't looked at")
+        },
+        Inconclusive(what) => {
+            println("{name} has no answer: it ran out of {what}, after {r.states} states up to {r.depth} deep, none of them wrong")
+            panic("the check ran out of what it was allowed")
+        },
+        Failed { why, at } => {
+            println("{name} breaks a rule after {r.path.len()} step{if r.path.len() == 1 { "" } else { "s" }}, the fewest that do:")
+            let w = shown(start, r)
+            println("  {place(why, at)}")
+            let token = token_of(part, w)
+            if test_name() != none {
+                println("  to run it again: {ask.command} {name} --replay {token.text()}")
+            }
+            save(ask, name, token, why)
+            panic("the machine breaks a rule")
+        },
+        Owed(why) => {
+            println("{name} breaks no rule in the {r.states} states looked at, but these steps leave something owed:")
+            _ = shown(start, r)
+            println("  {why}")
+            panic("something owed may never come")
+        },
+    }
+}
+
+@track_caller
+fn shown<S: Machine + Hash + Equal + Display>(start: S, r: Report) -> Way {
+    let w = follow(start, r.path, false) else {
+        panic("`canonical` gives a state in which other things can happen, so one can't stand for the other")
+    }
+    show(w, r.again_from)
+    return w
+}
+
+// --- beside the real code -----------------------------------------------------------------------
+
+/// The real code a machine describes, taken through the same steps.
+pub interface Beside<S: Machine> {
+    /// The real thing as it is in the state `s` the machine starts from.
+    fn start(s: S) -> Self
+
+    /// Does what the step says.
+    fn take(mut self, step: S.Step)
+
+    /// Panics if it isn't as the machine says it is after the same steps.
+    fn agrees(self, s: S)
+}
+
+fn beside<S: Machine, R: Beside<S>>(first: S, path: List<usize>) {
+    var s = first.copy()
+    var r: R = R.start(s)
+    r.agrees(s)
+    for k in path {
+        let steps = s.steps()
+        r.take(steps[k])
+        s.take(steps[k])
+        r.agrees(s)
+    }
+}
+
+// What of `limits` has been used up, if anything has.
+fn out_of(limits: Limits, steps: usize, states: usize, until: u64) -> String? {
+    if steps > limits.steps {
+        return some("steps: {limits.steps}")
+    }
+    if states > limits.states {
+        return some("states: {limits.states}")
+    }
+    if unsafe { cx_clock_ns() } >= until {
+        return some("milliseconds: {limits.milliseconds}")
+    }
+    if unsafe { cx_process_memory() } > limits.memory {
+        return some("memory: {limits.memory}")
+    }
+    return none
+}
+
+/// As `verify`, and then takes every step out of every state in the real code too, each by the
+/// fewest steps there from the start, and tests that the two agree after each. The machine is what
+/// says which steps there are, so what the real code can do and the machine can't isn't found.
+/// `canonical` isn't used for that, and `limits` hold for it once more, with the steps it takes
+/// again from the start counted.
+@track_caller
+pub fn verify_against<S: Machine + Hash + Equal + Display, R: Beside<S>>(start: S, limits: Limits = Limits {}) {
+    verify(start, limits)
+    if asked(0).replay != none {
+        return
+    }
+    let name = test_name() ?? String("the machine")
+    // Each state, with the steps that lead to it.
+    var known = Set<S>()
+    known.insert(start.copy())
+    var level: List<(List<usize>, S)> = [([], start.copy())]
+    var ways: usize = 0
+    var taken: usize = 0
+    var depth: usize = 0
+    let end = ends(limits)
+    while not level.is_empty() and limits.depth != some(depth) {
+        depth += 1
+        var next = List<(List<usize>, S)>()
+        for (path, s) in level {
+            let steps = s.steps()
+            for k in 0..steps.len().max(1) {
+                var way = path.copy()
+                if k < steps.len() {
+                    way.push(k)
+                }
+                taken += way.len()
+                if let what = out_of(limits, taken, known.len(), end) {
+                    println("{name} has no answer: it ran out of {what}, after {ways} ways through the real code, which agreed")
+                    panic("the check ran out of what it was allowed")
+                }
+                ways += 1
+                if let err(e) = isolate(|| beside<S, R>(start, way)) {
+                    println("the real code and {name} come apart after these steps:")
+                    if let w = follow(start, way, true) {
+                        show(w, none)
+                    }
+                    println("  {place(e.message, e.location)}")
+                    panic("the real code isn't what the machine says")
+                }
+                if k < steps.len() {
+                    var n = s.copy()
+                    n.take(steps[k])
+                    if not known.contains(n) {
+                        known.insert(n.copy())
+                        next.push((way, n))
+                    }
+                }
+            }
+        }
+        level = next
+    }
+    println("note: the real code agrees after each of the {ways} steps between {known.len()} states")
+}

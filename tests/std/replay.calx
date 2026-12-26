@@ -1,0 +1,392 @@
+// std.replay: a run that's played back is given what it was given, stops at the first thing that's
+// another, and a log that's cut short or changed anywhere isn't played at all.
+import std.bytes.{find, put_u32_le, put_u64_le, u64_le}
+import std.check.{Source, arbitrary, check}
+import std.fs.{read, remove_dir_all, temp_dir}
+import std.panic.{isolate}
+import std.random.{Random}
+import std.replay.{Tape, first_difference, save_on_panic}
+import std.sim.{SystemClock}
+import std.zlib.{crc32}
+
+// A program with a clock, chance and something it reads, which works out a sum.
+struct Game {
+    sum: u64,
+    ticks: u32,
+}
+
+fn tick(g: mut Game, t: mut Tape, live: bool) {
+    let now = t.number("clock", || asked(live))
+    let luck = t.number("chance", || {
+        var r = Random.new(now)
+        r.below(6)
+    })
+    let came = t.bytes("net.receive", || [u8.wrap(luck), 9, 9, 9, 9, u8.wrap(now)])
+    g.sum = g.sum.wrapping_mul(31).wrapping_add(now ^ luck ^ u64(came[5]))
+    g.ticks += 1
+    t.check("tick", g.sum)
+}
+
+fn asked(live: bool) -> u64 {
+    assert(live, "a replay asked the clock")
+    var c = unsafe { SystemClock.new() }
+    return c.nanos() + u64.wrap(c.unix_ms())
+}
+
+fn plays(log: List<u8>, ticks: u32, off_by: u64) {
+    var t = Tape.play(log)!
+    var g = Game { sum: 0, ticks: 0 }
+    for _ in 0..ticks {
+        tick(mut g, mut t, false)
+        g.sum += off_by
+    }
+    t.ended()
+}
+
+fn why(log: List<u8>) -> String {
+    match Tape.play(log) {
+        ok(_) => return String("it plays"),
+        err(e) => return "{e}",
+    }
+}
+
+// Events of all kinds, and checkpoints, with what the tape is to keep.
+@arbitrary
+enum Do {
+    Number(u8, u64),
+    Bytes(u8, List<u8>),
+    Check(u64),
+    CheckBytes(List<u8>),
+    Checkpoint(List<u8>),
+}
+
+// Does it, and says what the tape gave. Only what the tape doesn't keep is asked for in a replay.
+fn does(d: Do, t: mut Tape, live: bool, scopes: List<String>) -> String {
+    match d {
+        Number(name, n) => return "{t.number("n{name % 3}", || if live or left_out("n{name % 3}", scopes) { n } else { panic("asked") })}",
+        Bytes(name, b) => return "{t.bytes("b{name % 3}.x", || if live or left_out("b{name % 3}", scopes) { b.copy() } else { panic("asked") })}",
+        Check(n) => t.check("check", n),
+        CheckBytes(b) => t.check_bytes("state", b),
+        Checkpoint(b) => t.checkpoint(b),
+    }
+    return String()
+}
+
+fn left_out(name: String, scopes: List<String>) -> bool {
+    return not scopes.is_empty() and not scopes.contains(name)
+}
+
+fn comes_back(all: List<Do>, most: usize, scopes: List<String> = []) {
+    var t = Tape.record([("a", "b")], most, scopes)
+    var said = List<String>()
+    // Where in the log each step starts.
+    var at = List<u64>()
+    for d in all {
+        at.push(t.events())
+        said.push(does(d, mut t, true, scopes))
+    }
+    let log = t.log()
+    match Tape.play(log) {
+        ok(p) => {
+            var tape = p
+            assert(tape.about("a") == some("b") and tape.about("c") == none)
+            let from = tape.events()
+            var skipped: usize = 0
+            for i in 0..all.len() {
+                // What isn't kept doesn't count, so it can come before the checkpoint at the same number.
+                let early = match all[i] {
+                    Checkpoint(_) => false,
+                    _ => not scopes.is_empty() and from > 0 and i == skipped,
+                }
+                if at[i] < from or early {
+                    skipped += 1
+                    continue
+                }
+                if i == skipped and i > 0 {
+                    // It starts at a checkpoint, with that state.
+                    if let Checkpoint(b) = all[i] {
+                        assert(tape.starts_from() == some(b.copy()))
+                    } else {
+                        panic("it starts at {all[i]}")
+                    }
+                }
+                assert(does(all[i], mut tape, false, scopes) == said[i])
+            }
+            tape.ended()
+            assert(skipped == 0 or log.len() > 40)
+        },
+        err(e) => {
+            // Only when all it kept is after the last checkpoint.
+            assert("{e}" == "its beginning was dropped, and it has no checkpoint to start from", "{e}")
+            assert(most < 10000)
+        },
+    }
+    assert(first_difference_text(log, log) == "none" or most < 10000)
+}
+
+fn first_difference_text(a: List<u8>, b: List<u8>) -> String {
+    match first_difference(a, b) {
+        ok(d) => return "{d}",
+        err(e) => return "{e}",
+    }
+}
+
+// A log whose checksums are right, but not what's in it.
+fn with_byte(log: List<u8>, i: usize, to: u8) -> List<u8> {
+    var out: List<u8> = log[..12].copy()
+    var at: usize = 12
+    while at < log.len() {
+        let n = usize.wrap(u64_le(log, at))
+        var part: List<u8> = log[at + 12..at + 12 + n].copy()
+        if i >= at + 12 and i < at + 12 + n {
+            part[i - at - 12] = to
+        }
+        put_u64_le(mut out, u64(n))
+        put_u32_le(mut out, crc32(part))
+        for b in part {
+            out.push(b)
+        }
+        at += 12 + n
+    }
+    return out
+}
+
+// The parts of a log after its first 12 bytes, the one that says what it's of first.
+fn parts(log: List<u8>) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    var at: usize = 12
+    while at < log.len() {
+        let end = at + 12 + usize.wrap(u64_le(log, at))
+        out.push(log[at..end].copy())
+        at = end
+    }
+    return out
+}
+
+fn joined(log: List<u8>, all: List<List<u8>>) -> List<u8> {
+    var out: List<u8> = log[..12].copy()
+    for p in all {
+        out.extend(p.copy())
+    }
+    return out
+}
+
+// Which checkpoint it starts from.
+fn starts(log: List<u8>) -> String {
+    match Tape.play(log) {
+        ok(p) => return match p.starts_from() {
+            some(b) => "from {b[0]}",
+            none => String("from the beginning"),
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn crashes(t: mut Tape) -> i32 {
+    var g = Game { sum: 0, ticks: 0 }
+    let live = not t.is_playing()
+    loop {
+        tick(mut g, mut t, live)
+        if g.ticks == 4 {
+            panic("tick {g.ticks} went wrong")
+        }
+    }
+}
+
+fn four(t: mut Tape) -> i32 {
+    t.check("x", 1)
+    return 4
+}
+
+fn says<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("nothing went wrong"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn steps(s: mut Source) -> List<Do> {
+    var all = List<Do>()
+    for _ in 0..s.index(0, 60) {
+        all.push(Do.arbitrary(mut s))
+    }
+    return all
+}
+
+fn main() {
+    var t = Tape.record([("version", "1")])
+    var g = Game { sum: 0, ticks: 0 }
+    for _ in 0..50 {
+        tick(mut g, mut t, true)
+    }
+    let log = t.log()
+    println("{t.events()} events, {log.len() < 50 * 30}, {t.is_recording()}")    // out: 200 events, true, true
+    says(|| plays(log, 50, 0))    // out: nothing went wrong
+
+    // The first thing that's another is what it stops at.
+    var known = Tape.record()
+    for n in 0u64..3 {
+        _ = known.number("clock", || 100 + n)
+        known.check("sum", n * n)
+        known.check_bytes("state", [u8.wrap(n); 40])
+    }
+    let small = known.log()
+    says(|| {
+        var p = Tape.play(small)!
+        println("{p.number("clock", || 0)}")
+        p.check("sum", 1)
+    })
+    // out: 100
+    // out: event 1 was `sum` 0, and it's `sum` 1 now
+    says(|| {
+        var p = Tape.play(small)!
+        _ = p.bytes("net", || [])
+    })    // out: event 0 was `clock` 100, and the program goes on to `net`
+    says(|| {
+        var p = Tape.play(small)!
+        _ = p.bytes("clock", || [])
+    })    // out: event 0 was `clock` 100, and the program goes on to `clock` in another way
+    says(|| {
+        var p = Tape.play(small)!
+        _ = p.number("clock", || 0)
+        p.ended()
+    })    // out: the program is done, and event 1 was `sum` 0
+    says(|| plays(log, 51, 0))    // out: the log ends after 200 events, and the program goes on to `clock`
+    says(|| {
+        var p = Tape.play(Tape.record().log())!
+        p.check("sum", 1)
+    })    // out: the log ends after 0 events, and the program goes on to `sum`
+    var other = Tape.record()
+    for n in 0u64..3 {
+        _ = other.number("clock", || 100 + n)
+        other.check("sum", n * n)
+        other.check_bytes("state", if n == 2 { [2, 3] } else { [u8.wrap(n); 40] })
+    }
+    println("{first_difference_text(small, other.log())}")    // out: some(Difference { event: 8, was: `state` 40 bytes, is: `state` [2, 3] })
+    println("{first_difference_text(small, small)}")    // out: none
+    println("{first_difference_text(small, Tape.record().log())}")    // out: some(Difference { event: 0, was: `clock` 100, is: nothing })
+
+    // Nothing that's been cut short or changed is played.
+    var bad: usize = 0
+    for n in 0..small.len() {
+        if why(small[..n].copy()) == "it plays" {
+            bad += 1
+        }
+    }
+    for i in 0..small.len() {
+        for bit in 0..8 {
+            var changed = small.copy()
+            changed[i] = changed[i] ^ u8.wrap(1u32 << bit)
+            if why(changed) == "it plays" {
+                bad += 1
+            }
+        }
+    }
+    println("{bad} of {small.len() * 9} damaged logs play")    // out: 0 of 1827 damaged logs play
+    println("{why([])}; {why(small[..20].copy())}")    // out: not a log of std.replay; damaged in the part at byte 12
+    var newer = small.copy()
+    newer[8] = 2
+    println("{why(newer)}")    // out: a log of version 2, and this program knows version 1
+    // And one that was changed with its checksums stops with a panic at worst.
+    for i in 12..small.len() {
+        for to in [0u8, 1, 127, 128, 255] {
+            let made = with_byte(small, i, to)
+            match isolate(|| if why(made) == "it plays" { first_difference_text(made, small) } else { String() }) {
+                ok(_) => {},
+                err(e) => assert(e.message.starts_with("the log is damaged at event "), "{e.message}"),
+            }
+        }
+    }
+
+    check(steps, |all| {
+        comes_back(all, 1000000)
+        comes_back(all, 200)
+        comes_back(all, 0)
+        comes_back(all, 1000000, ["n1", "b0"])
+        comes_back(all, 200, ["n1", "b0", "check"])
+    }, 100)
+
+    // It keeps no more than it's told to.
+    var long = Tape.record([], 4000)
+    for n in 0u64..20000 {
+        if n % 50 == 0 {
+            long.checkpoint([u8.wrap(n / 50)])
+        }
+        _ = long.number("n", || n * 1000)
+    }
+    println("{long.events()} events in {long.log().len() < 6000}")    // out: 20400 events in true
+    let end = Tape.play(long.log())!
+    println("{end.starts_from() != none} {end.events() > 19000}")    // out: true true
+
+    // Nor when a checkpoint is most of that, as long as one and what comes until the next fit.
+    for size in [100usize, 400, 900, 5000] {
+        var few = Tape.record([], 1000)
+        for n in 0u64..200 {
+            if n % 10 == 0 {
+                few.checkpoint([u8.wrap(n); 5000][..size].copy())
+            }
+            _ = few.number("n", || n)
+        }
+        let kept = few.log()
+        println("{size}: {kept.len()} bytes, {starts(kept)}")
+    }
+    // out: 100: 1019 bytes, from 140
+    // out: 400: 987 bytes, from 180
+    // out: 900: 1027 bytes, from 190
+    // out: 5000: 5089 bytes, from 190
+
+    // Its parts are played in the order they were written, and only that.
+    var numbers = Tape.record([], 8000)
+    for n in 0u64..3000 {
+        _ = numbers.number("n", || n * n)
+        if n % 500 == 0 {
+            numbers.checkpoint([1])
+        }
+    }
+    let whole = numbers.log()
+    var order = parts(whole)
+    println("{order.len() > 4} {why(whole)}")    // out: true it plays
+    let second = order.remove(2)
+    order.insert(1, second.copy())
+    println("{why(joined(whole, order)).starts_with("damaged in the part at byte ")}")    // out: true
+    println("{why(joined(whole, parts(whole).filter(|p| p != second))).starts_with("damaged in the part at byte ")}")    // out: true
+    // Playing one gives the same log back.
+    println("{Tape.play(whole)!.log() == whole}")    // out: true
+
+    // Only what's asked for is kept, and a secret never is.
+    var some_of = Tape.record([], 100000, ["net"])
+    _ = some_of.number("clock", || 5)
+    _ = some_of.bytes("net.in", || [1, 2])
+    let key: List<u8> = [77, 78, 79, 80]
+    _ = some_of.secret("net.key", || key.copy())
+    var again = Tape.play(some_of.log())!
+    println("{again.number("clock", || 6)} {again.bytes("net.in", || [])} {again.secret("net.key", || [1])}")    // out: 6 [1, 2] [1]
+    println("{find(some_of.log(), key)}")    // out: none
+
+    let dir = temp_dir()!
+    let path = "{dir}/crash.log"
+    says(|| {
+        _ = save_on_panic(path, Tape.record(), crashes)
+    })    // out: tick 4 went wrong
+    let saved = read(path)!
+    let from = Tape.play(saved)!
+    println("{from.about("panic")}")    // out: some(tick 4 went wrong)
+    says(|| {
+        var p = Tape.play(saved)!
+        _ = crashes(mut p)
+    })    // out: tick 4 went wrong
+    // A replay under it doesn't write over the log it plays, whatever comes of it.
+    says(|| {
+        _ = save_on_panic(path, Tape.play(saved)!, crashes)
+    })    // out: tick 4 went wrong
+    println("{read(path)! == saved}")    // out: true
+    // One that goes on after being saved keeps the last panic.
+    says(|| {
+        _ = save_on_panic(path, Tape.record([("panic", "mine"), ("seed", "7")]), crashes)
+    })    // out: tick 4 went wrong
+    let about = Tape.play(read(path)!)!
+    println("{about.about("panic")} {about.about("seed")}")    // out: some(tick 4 went wrong) some(7)
+    remove_dir_all(dir)!
+    var off = Tape.off()
+    println("{off.number("x", || 3)} {off.events()} {save_on_panic(path, Tape.off(), four)}")    // out: 3 0 4
+}

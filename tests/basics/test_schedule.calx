@@ -1,0 +1,253 @@
+// `calx test` with std.schedule: the order that breaks a test is printed with what takes it again,
+// kept with `--save`, and tried first from then on. A test that isn't sure fails, and so does an
+// order that tests nothing.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without times, stack traces and places, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                if line.trim_start().starts_with("at ") or line.trim_start().starts_with("made smaller") or
+                    line.trim_start().starts_with("it was first") {
+                    continue
+                }
+                // Where the test's own panic is would be in the cache.
+                if line.trim_start().starts_with("panic at") {
+                    let from = line.find(": ") ?? 0
+                    lines.push("    panic{line[from..]}")
+                    continue
+                }
+                let cut = line.find(" (") ?? line.len()
+                let place = line.find(", at ") ?? line.len()
+                lines.push(if line.ends_with(" s)") { line[..cut] } else { line[..place] })
+            }
+            for line in o.error_text().lines() {
+                lines.push(line.copy())
+            }
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let program = #"
+        import std.schedule.{Limits, choose, every_schedule, random_schedules}
+        import std.thread.{Task, set_name}
+
+        struct Tell {
+            n: i32,
+            to: Sender<i32>,
+        }
+
+        impl Task for Tell {
+            fn run(own self) {
+                self.to.send(self.n)
+            }
+        }
+
+        fn in_turn() {
+            var from = Receiver<i32>()
+            unsafe {
+                _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+                _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+            }
+            let a = from.wait() else panic("nothing came")
+            println("{a} came")
+            assert(a == 1, "{a} came first")
+        }
+
+        // Two threads that each wait for the other to say something.
+        struct Polite {
+            name: str,
+            mine: Receiver<i32>,
+            other: Sender<i32>,
+        }
+
+        impl Task for Polite {
+            fn run(own self) {
+                set_name(self.name)
+                let n = self.mine.wait() else return
+                self.other.send(n)
+            }
+        }
+
+        @test
+        fn first() {
+            every_schedule(in_turn)
+        }
+
+        @test
+        fn at_random() {
+            random_schedules(in_turn, 100)
+        }
+
+        @test
+        fn both_wait() {
+            every_schedule(|| {
+                let a = Receiver<i32>()
+                let b = Receiver<i32>()
+                let to_a = a.sender()
+                let to_b = b.sender()
+                unsafe {
+                    _ = Thread.spawn(Polite { name: "alice", mine: a, other: to_b })
+                    _ = Thread.spawn(Polite { name: "bob", mine: b, other: to_a })
+                }
+            })
+        }
+
+        @test
+        fn sum() {
+            every_schedule(|| {
+                var from = Receiver<i32>()
+                unsafe {
+                    _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+                    _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+                }
+                var all = 0
+                while let n = from.wait() {
+                    all += n
+                }
+                assert(all == 3)
+            })
+        }
+
+        @test
+        fn unsure() {
+            every_schedule(|| assert(choose(9) < 9), Limits { runs: 4 })
+        }
+
+        // It fails after steps inside a loop, whose thread can't be asked for its name there.
+        @test
+        fn in_a_loop() {
+            every_schedule(|| {
+                unsafe {
+                    let last = Box(0i64).into_ptr()
+                    parallel for i in 0i64..3 {
+                        last.atomic_store_relaxed(i)
+                    }
+                    assert(last.to_box().value == 0, "the last was another")
+                }
+            })
+        }
+        "#
+    write_text("{dir}/s.calx", program)!
+    println(calx(dir, ["test", "s.calx", "--save"]))
+    // out: FAIL  first: exit status 101
+    // out:     first fails in this order, found after 3 orders:
+    // out:         1. main starts
+    // out:         2. main makes a sender for queue 1
+    // out:         3. main makes a sender for queue 1
+    // out:         4. thread 2 starts
+    // out:         5. thread 2 sends to queue 1
+    // out:         6. thread 2 closes a sender of queue 1
+    // out:         7. main takes from queue 1
+    // out:              | 2 came
+    // out:       assertion failed: 2 came first
+    // out:       to run it again: calx test s.calx first --replay 1-1f8cahqu7mltr-0.0.1
+    // out:       saved in s.cases
+    // out:     panic: it fails in some order
+    // out: FAIL  at_random: exit status 101
+    // out:     at_random fails in this order, found after 5 orders:
+    // out:         1. main starts
+    // out:         2. main makes a sender for queue 1
+    // out:         3. main makes a sender for queue 1
+    // out:         4. thread 2 starts
+    // out:         5. thread 2 sends to queue 1
+    // out:         6. thread 2 closes a sender of queue 1
+    // out:         7. main takes from queue 1
+    // out:              | 2 came
+    // out:       assertion failed: 2 came first
+    // out:       to run it again: calx test s.calx at_random --replay 1-1f8cahqu7mltr-0.0.1
+    // out:       saved in s.cases
+    // out:     panic: it fails in some order
+    // out: FAIL  both_wait: exit status 101
+    // out:     both_wait fails in this order, found after 1 order:
+    // out:         1. main starts
+    // out:         2. main makes a sender for queue 1
+    // out:         3. main makes a sender for queue 2
+    // out:         4. alice starts
+    // out:         5. bob starts
+    // out:         alice waits for a message in queue 1
+    // out:         bob waits for a message in queue 2
+    // out:       threads wait for something that never comes
+    // out:       to run it again: calx test s.calx both_wait --replay 1-3dedmltvi997z-0
+    // out:       saved in s.cases
+    // out:     panic: it fails in some order
+    // out: ok    sum
+    // out:       verified: it holds in every order, tried in 2 runs of up to 13 steps
+    // out: FAIL  unsure: exit status 101
+    // out:     unsure has no answer: it ran out of runs: 4, after 4 orders, none of which failed
+    // out:     panic: the check ran out of what it was allowed
+    // out: FAIL  in_a_loop: exit status 101
+    // out:     in_a_loop fails in this order, found after 1 order:
+    // out:         1. main starts
+    // out:         2. main stores atomic 1
+    // out:         3. main stores atomic 1
+    // out:         4. main stores atomic 1
+    // out:       assertion failed: the last was another
+    // out:       to run it again: calx test s.calx in_a_loop --replay 1-38lqqeewk5gk3-0
+    // out:       saved in s.cases
+    // out:     panic: it fails in some order
+    // out: 1 passed, 5 failed
+    // out: [exited with status 1]
+    print("{read_text("{dir}/s.cases")!!}")
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: first 1-1f8cahqu7mltr-0.0.1  # assertion failed: 2 came first
+    // out: at_random 1-1f8cahqu7mltr-0.0.1  # assertion failed: 2 came first
+    // out: both_wait 1-3dedmltvi997z-0  # threads wait for something that never comes
+    // out: in_a_loop 1-38lqqeewk5gk3-0  # assertion failed: the last was another
+    println(calx(dir, ["test", "s.calx", "first"]))
+    // out: FAIL  first: exit status 101
+    // out:     first fails in the order saved in s.cases:
+    // out:         1. main starts
+    // out:         2. main makes a sender for queue 1
+    // out:         3. main makes a sender for queue 1
+    // out:         4. thread 2 starts
+    // out:         5. thread 2 sends to queue 1
+    // out:         6. thread 2 closes a sender of queue 1
+    // out:         7. main takes from queue 1
+    // out:              | 2 came
+    // out:       assertion failed: 2 came first
+    // out:     panic: it fails in that order
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "s.calx", "sum", "--replay", "1-0-0"]))
+    // out: ok    sum
+    // out:       the order it was given is another now that sum has changed
+    // out:       sum holds in the order it was given
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "s.calx", "sum", "--replay", "1-0-0.7"]))
+    // out: FAIL  sum: exit status 101
+    // out:     panic: the order it was given is one sum can't go in now, so it tests nothing
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "s.calx", "sum", "--replay", "1-0-0-2"]))
+    // out: FAIL  sum: exit status 1
+    // out:     nothing in it took the input of --replay, so it tested nothing
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text("{dir}/s.calx", program.replace("a == 1", "a < 3"))!
+    println(calx(dir, ["test", "s.calx", "first"]))
+    // out: ok    first
+    // out:       the order saved in s.cases is another now that first has changed
+    // out:       verified: it holds in every order, tried in 4 runs of up to 11 steps
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "s.calx", "at_random", "--seed", "4", "--inputs", "30"]))
+    // out: ok    at_random
+    // out:       the order saved in s.cases is another now that at_random has changed
+    // out:       holds in 30 orders at random, of up to 11 steps, seed 4; there may be others
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    remove_dir_all(dir)!
+}

@@ -1,0 +1,604 @@
+// Every order a program's threads can go in, looked for one that fails: messages in an order nobody
+// thought of, threads that wait for each other, an update lost between a load and a store. Two
+// orders that lead to the same are tried once.
+import std.memory.{Global}
+import std.panic.{isolate_unsafe}
+import std.pool.{Pool}
+import std.schedule.{Limits, Report, checking, choose, explore, point, sample, with_loop_order}
+import std.thread.{Task, name, sleep}
+import std.time.{Instant}
+
+fn show(r: Report) {
+    match r.outcome {
+        Failed { why, .. } => println("Failed: {why}"),
+        _ => println("{r.outcome}"),
+    }
+    println("  {r.runs} runs, {r.alike} of them alike, {r.threads} threads, {r.steps} steps")
+}
+
+// Sends its number.
+struct Tell {
+    n: i32,
+    to: Sender<i32>,
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(self.n)
+    }
+}
+
+fn first_is_one() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    let a = from.wait() else panic("nothing came")
+    let b = from.wait() else panic("nothing more came")
+    assert(a + b == 3)
+    println("got {a} and {b}")
+    assert(a == 1, "{a} came first")
+}
+
+fn all_come() {
+    var from = Receiver<i32>()
+    unsafe {
+        for n in 1..=3 {
+            _ = Thread.spawn(Tell { n: n, to: from.sender() })
+        }
+    }
+    var sum = 0
+    while let n = from.wait() {
+        sum += n
+    }
+    assert(sum == 6)
+}
+
+// Two that each wait for the other's word first.
+struct Polite {
+    mine: Receiver<i32>,
+    other: Sender<i32>,
+    speaks: bool,
+}
+
+impl Task for Polite {
+    fn run(own self) {
+        if self.speaks {
+            self.other.send(0)
+        }
+        let n = self.mine.wait() else return
+        self.other.send(n + 1)
+    }
+}
+
+fn polite(speaks: bool) {
+    let a = Receiver<i32>()
+    let b = Receiver<i32>()
+    let to_a = a.sender()
+    let to_b = b.sender()
+    unsafe {
+        _ = Thread.spawn(Polite { mine: a, other: to_b, speaks: speaks })
+        _ = Thread.spawn(Polite { mine: b, other: to_a, speaks: false })
+    }
+}
+
+// Adds one to a number they share, as a load and a store or as one step.
+struct Adds {
+    n: *i64,
+    at_once: bool,
+}
+
+unsafe impl Send for Adds {}
+
+impl Task for Adds {
+    fn run(own self) {
+        unsafe {
+            if self.at_once {
+                _ = self.n.atomic_fetch_add_relaxed(1)
+            } else {
+                self.n.atomic_store_relaxed(self.n.atomic_load_relaxed() + 1)
+            }
+        }
+    }
+}
+
+fn counts(at_once: bool) {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        let a = Thread.spawn(Adds { n: n, at_once: at_once })
+        let b = Thread.spawn(Adds { n: n, at_once: at_once })
+        a.join()
+        b.join()
+        let last = n.to_box()
+        assert(last.value == 2, "it's {last.value}, not 2")
+    }
+}
+
+struct Count {
+    n: i32,
+}
+
+struct Bumps {}
+
+impl Task for Bumps {
+    fn run(own self) {
+        let c = unsafe { Global<Count>.take() } ?? Count { n: 0 }
+        unsafe {
+            Global<Count>.put(Count { n: c.n + 1 })
+        }
+    }
+}
+
+// Taking a value leaves none only for the thread that has it, but one that's never been put is none
+// for both.
+fn bumps(starts: bool) {
+    if starts {
+        unsafe {
+            Global<Count>.put(Count { n: 0 })
+        }
+    }
+    unsafe {
+        let a = Thread.spawn(Bumps {})
+        let b = Thread.spawn(Bumps {})
+        a.join()
+        b.join()
+    }
+    let c = unsafe { Global<Count>.take() } else panic("no count")
+    assert(c.n == 2, "it's {c.n}, not 2")
+}
+
+struct Late {
+    to: Sender<i32>,
+}
+
+impl Task for Late {
+    fn run(own self) {
+        unsafe {
+            sleep(1000000)
+        }
+        self.to.send(1)
+    }
+}
+
+// A wait with a time can always end before the message comes, whatever the times are.
+fn in_time() {
+    var from = Receiver<i32>()
+    unsafe {
+        let start = Instant.now()
+        _ = Thread.spawn(Late { to: from.sender() })
+        let got = from.wait_for(1000000000)
+        assert(Instant.now().nanos_since(start) < 5000000000)
+        assert(got != none, "it came late")
+    }
+}
+
+fn loses_two() {
+    var lost: usize = 0
+    for _ in 0..3 {
+        lost += choose(2)
+    }
+    assert(lost < 2, "it lost {lost}")
+}
+
+fn fails<F: Fn()>(f: F) {
+    match unsafe { isolate_unsafe(f) } {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+struct Raises {
+    flag: *i64,
+}
+
+unsafe impl Send for Raises {}
+
+impl Task for Raises {
+    fn run(own self) {
+        unsafe {
+            self.flag.atomic_store_release(1)
+        }
+    }
+}
+
+fn spins() {
+    unsafe {
+        let flag = Box(0i64).into_ptr()
+        let t = Thread.spawn(Raises { flag: flag })
+        while flag.atomic_load_acquire() == 0 {}
+        t.join()
+        _ = flag.to_box()
+    }
+}
+
+fn spin_for_ever() {
+    unsafe {
+        let flag = Box(0i64).into_ptr()
+        while flag.atomic_load_acquire() == 0 {}
+        _ = flag.to_box()
+    }
+}
+
+struct Plain {
+    n: *i64,
+    says: bool,
+}
+
+unsafe impl Send for Plain {}
+
+impl Task for Plain {
+    fn run(own self) {
+        if self.says {
+            point()
+        }
+        unsafe {
+            let was = self.n.read()
+            if self.says {
+                point()
+            }
+            self.n.write(was + 1)
+        }
+    }
+}
+
+fn plain(says: bool) {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        let a = Thread.spawn(Plain { n: n, says: says })
+        let b = Thread.spawn(Plain { n: n, says: says })
+        a.join()
+        b.join()
+        let last = n.to_box()
+        assert(last.value == 2, "it's {last.value}, not 2")
+    }
+}
+
+// The place each iteration of a loop had among them.
+fn order_of(order: u64) -> String {
+    unsafe {
+        let next = Box(0i64).into_ptr()
+        let places = Box([0i64; 8]).into_ptr()
+        with_loop_order(order, || {
+            parallel for i in 0usize..8 {
+                places.cast<i64>().add(i).write(next.atomic_fetch_add_relaxed(1))
+            }
+        })
+        _ = next.to_box()
+        return "{places.to_box().value}"
+    }
+}
+
+// The last of a loop's iterations to run is what's left, which safe code can't write.
+fn loops(wrong: bool) {
+    unsafe {
+        let last = Box(0i64).into_ptr()
+        parallel for i in 0i64..6 {
+            last.atomic_store_relaxed(i)
+        }
+        let n = last.to_box().value
+        assert(not wrong or n == 5, "iteration {n} was last")
+    }
+}
+
+struct Idle {}
+
+impl Task for Idle {
+    fn run(own self) {}
+}
+
+fn crowd(n: usize) {
+    var all = List<Thread>()
+    for _ in 0..n {
+        all.push(unsafe { Thread.spawn(Idle {}) })
+    }
+}
+
+// Tells what it reads of a number another thread writes.
+struct Reads {
+    n: *i64,
+    to: Sender<i64>,
+}
+
+unsafe impl Send for Reads {}
+
+impl Task for Reads {
+    fn run(own self) {
+        var me = self
+        me.to.send(unsafe { me.n.atomic_load_acquire() })
+    }
+}
+
+// The first to start reads what's written and the second doesn't.
+fn two_read() {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        var a = Receiver<i64>()
+        var b = Receiver<i64>()
+        let w = Thread.spawn(Raises { flag: n })
+        let x = Thread.spawn(Reads { n: n, to: a.sender() })
+        let y = Thread.spawn(Reads { n: n, to: b.sender() })
+        w.join()
+        x.join()
+        y.join()
+        _ = n.to_box()
+        let first = a.wait() ?? 9
+        let second = b.wait() ?? 9
+        assert(first <= second, "they read {first} and {second}")
+    }
+}
+
+// Half of a number that's written whole.
+fn halves() {
+    unsafe {
+        let n = Box([0i32; 2]).into_ptr()
+        let t = Thread.spawn(Bits { n: n.cast<i64>() })
+        let upper = n.cast<i32>().add(1).atomic_load_acquire()
+        t.join()
+        _ = n.to_box()
+        assert(upper == 0, "the upper half was written already")
+    }
+}
+
+struct Bits {
+    n: *i64,
+}
+
+unsafe impl Send for Bits {}
+
+impl Task for Bits {
+    fn run(own self) {
+        unsafe {
+            self.n.atomic_store_release(-1)
+        }
+    }
+}
+
+// Waits on a queue that has no sender until the first thread makes one.
+struct Early {
+    from: Receiver<i32>,
+}
+
+impl Task for Early {
+    fn run(own self) {
+        var me = self
+        let got = me.from.wait()
+        assert(got == some(1), "the queue looked closed")
+    }
+}
+
+fn opens_late() {
+    let from = Receiver<i32>()
+    _ = unsafe { Thread.spawn(Early { from: from.share() }) }
+    var to = from.sender()
+    to.send(1)
+}
+
+// Says which thread let go of it last.
+@handle
+struct Says {
+    to: Sender<String>,
+}
+
+impl Says {
+    fn drop(mut self) {
+        self.to.send(name())
+    }
+}
+
+struct Owner {
+    held: Shared<Says>,
+}
+
+impl Task for Owner {
+    fn run(own self) {
+        _ = self
+    }
+}
+
+fn lets_go() {
+    var from = Receiver<String>()
+    let held = Shared(Says { to: from.sender() })
+    unsafe {
+        _ = Thread.spawn(Owner { held: held.copy() })
+        _ = Thread.spawn(Owner { held: held })
+    }
+    let who = from.wait() ?? String("nobody")
+    assert(who == "thread 2", "{who} let go last")
+}
+
+// Adds up in a loop, of the thread's own or on a pool.
+struct Sums {
+    on: Pool?,
+    to: Sender<i64>,
+}
+
+impl Task for Sums {
+    fn run(own self) {
+        var me = self
+        unsafe {
+            let n = Box(0i64).into_ptr()
+            if let pool = me.on {
+                parallel(pool) for i in 0i64..6 {
+                    _ = n.atomic_fetch_add_relaxed(i)
+                }
+            } else {
+                parallel for i in 0i64..6 {
+                    _ = n.atomic_fetch_add_relaxed(i)
+                }
+            }
+            me.to.send(n.to_box().value)
+        }
+    }
+}
+
+fn two_loops(on_pools: bool) {
+    var from = Receiver<i64>()
+    unsafe {
+        for _ in 0..2 {
+            _ = Thread.spawn(Sums { on: if on_pools { some(Pool.new(3)) } else { none }, to: from.sender() })
+        }
+    }
+    while let n = from.wait() {
+        assert(n == 15, "it's {n}, not 15")
+    }
+}
+
+// Counts its runs in memory from outside, which a check doesn't put back.
+unsafe fn changes(times: *i64) {
+    let n = unsafe { times.read() }
+    unsafe {
+        times.write(n + 1)
+    }
+    for _ in 0..n + 1 {
+        _ = choose(2)
+    }
+}
+
+fn uses(from: Receiver<i32>) {
+    var to = from.sender()
+    to.send(1)
+}
+
+fn main() {
+    show(explore(first_is_one))
+    // out: Failed: assertion failed: 2 came first
+    // out:   2 runs, 0 of them alike, 3 threads, 12 steps
+    show(explore(all_come))
+    // out: Verified
+    // out:   6 runs, 0 of them alike, 4 threads, 18 steps
+    show(explore(|| polite(true)))
+    // out: Verified
+    // out:   2 runs, 0 of them alike, 3 threads, 14 steps
+    show(explore(|| polite(false)))
+    // out: Failed: threads wait for something that never comes
+    // out:   1 runs, 0 of them alike, 3 threads, 5 steps
+    show(explore(|| polite(false), Limits { left_waiting: true }))
+    // out: Verified
+    // out:   1 runs, 0 of them alike, 3 threads, 5 steps
+    show(explore(|| polite(true), Limits { left_unread: false }))
+    // out: Failed: a message was never taken
+    // out:   1 runs, 0 of them alike, 3 threads, 14 steps
+    show(explore(|| counts(true)))
+    // out: Verified
+    // out:   2 runs, 0 of them alike, 3 threads, 7 steps
+    show(explore(|| counts(false)))
+    // out: Failed: assertion failed: it's 1, not 2
+    // out:   2 runs, 0 of them alike, 3 threads, 9 steps
+    show(explore(|| counts(false), Limits { turns: some(0) }))
+    // out: Bounded(0)
+    // out:   1 runs, 0 of them alike, 3 threads, 9 steps
+    show(explore(|| bumps(true)))
+    // out: Verified
+    // out:   2 runs, 0 of them alike, 3 threads, 11 steps
+    show(explore(|| bumps(false)))
+    // out: Failed: assertion failed: it's 1, not 2
+    // out:   2 runs, 0 of them alike, 3 threads, 10 steps
+    show(explore(in_time))
+    // out: Failed: assertion failed: it came late
+    // out:   1 runs, 0 of them alike, 2 threads, 7 steps
+    show(explore(loses_two))
+    // out: Failed: assertion failed: it lost 2
+    // out:   4 runs, 0 of them alike, 1 threads, 4 steps
+    show(explore(all_come, Limits { runs: 2 }))
+    // out: Inconclusive(runs: 2)
+    // out:   2 runs, 0 of them alike, 4 threads, 18 steps
+    show(sample(all_come, 5, Limits { runs: 50 }))
+    // out: Sampled(50)
+    // out:   50 runs, 0 of them alike, 4 threads, 18 steps
+    show(sample(|| counts(false), 5))
+    // out: Failed: assertion failed: it's 1, not 2
+    // out:   3 runs, 0 of them alike, 3 threads, 9 steps
+    // The time ran out first, so it tried fewer than it was to, and says how many.
+    let few = sample(|| point(), 5, Limits { runs: 100000000, milliseconds: 5 })
+    println(match few.outcome {
+        Sampled(n) => "{n == few.runs and n > 0 and n < 100000000}",
+        _ => "{few.outcome}",
+    })
+    // out: true
+    show(sample(all_come, 5, Limits { runs: 0 }))
+    // out: Inconclusive(runs: 0)
+    // out:   0 runs, 0 of them alike, 0 threads, 0 steps
+    // A thread that waits for another by trying again and again ends, as the others get a turn.
+    show(explore(spins, Limits { runs: 300 }))
+    // out: Inconclusive(runs: 300)
+    // out:   300 runs, 0 of them alike, 2 threads, 502 steps
+    show(explore(spin_for_ever, Limits { steps: 500 }))
+    // out: Inconclusive(steps: 500, in one run, which may never end)
+    // out:   1 runs, 0 of them alike, 1 threads, 500 steps
+    // Shared memory that isn't atomic is only seen to be shared where it says so.
+    show(explore(|| plain(true)))
+    // out: Failed: assertion failed: it's 1, not 2
+    // out:   2 runs, 0 of them alike, 3 threads, 9 steps
+    show(explore(|| plain(false)))
+    // out: Verified
+    // out:   1 runs, 0 of them alike, 3 threads, 5 steps
+    // Only at random are a loop's iterations in another order than they're written in.
+    show(explore(|| loops(false)))
+    // out: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders)
+    // out:   1 runs, 0 of them alike, 1 threads, 7 steps
+    show(sample(|| loops(true), 5, Limits { runs: 20 }))
+    // out: Failed: assertion failed: iteration 3 was last
+    // out:   2 runs, 0 of them alike, 1 threads, 7 steps
+    println("{order_of(1)} {order_of(1) == order_of(1)} {order_of(1) == order_of(2)}")    // out: [0, 1, 2, 3, 4, 5, 6, 7] true false
+    // Two threads each in a loop go one step at a time, and so does a loop on a pool.
+    show(sample(|| two_loops(false), 5, Limits { runs: 40 }))
+    // out: Sampled(40)
+    // out:   40 runs, 0 of them alike, 3 threads, 25 steps
+    show(sample(|| two_loops(true), 5, Limits { runs: 40 }))
+    // out: Sampled(40)
+    // out:   40 runs, 0 of them alike, 3 threads, 25 steps
+    show(explore(|| two_loops(true), Limits { turns: some(0) }))
+    // out: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders)
+    // out:   1 runs, 0 of them alike, 3 threads, 25 steps
+    // What makes two orders different: who reads before a write, a half and the whole, a wait before
+    // there's a sender, and who lets go last of what's shared.
+    show(explore(two_read))
+    // out: Failed: assertion failed: they read 1 and 0
+    // out:   4 runs, 0 of them alike, 4 threads, 20 steps
+    show(explore(halves))
+    // out: Failed: assertion failed: the upper half was written already
+    // out:   2 runs, 0 of them alike, 2 threads, 5 steps
+    show(explore(opens_late))
+    // out: Failed: assertion failed: the queue looked closed
+    // out:   4 runs, 0 of them alike, 2 threads, 8 steps
+    show(explore(lets_go))
+    // out: Failed: assertion failed: thread 1 let go last
+    // out:   2 runs, 0 of them alike, 3 threads, 10 steps
+    // What can't be checked says so.
+    show(explore(all_come, Limits { memory: 1 }))
+    // out: Inconclusive(memory: 1)
+    // out:   1 runs, 0 of them alike, 4 threads, 18 steps
+    show(explore(|| crowd(64)))
+    // out: Unsupported(it starts more than 64 threads)
+    // out:   1 runs, 0 of them alike, 64 threads, 1 steps
+    show(explore(|| crowd(63), Limits { runs: 1 }))
+    // out: Verified
+    // out:   1 runs, 0 of them alike, 64 threads, 64 steps
+    var kept_out = Receiver<i32>()
+    show(explore(|| uses(kept_out)))
+    // out: Failed: a queue made outside what std.schedule runs can't be used inside it, since it would keep its messages from one run to the next
+    // out:   1 runs, 0 of them alike, 1 threads, 1 steps
+    println("{kept_out.next()}")    // out: none
+    unsafe {
+        let times = Box(0i64).into_ptr()
+        show(explore(|| changes(times)))
+        _ = times.to_box()
+    }
+    // out: Unsupported(two runs with the same choices weren't the same, so it depends on something the check doesn't choose, such as the time, a file, or what an earlier run left)
+    // out:   1 runs, 0 of them alike, 1 threads, 2 steps
+    println("{checking()}")    // out: false
+    show(explore(|| assert(checking())))
+    // out: Verified
+    // out:   1 runs, 0 of them alike, 1 threads, 1 steps
+    show(explore(|| show(explore(first_is_one))))
+    // out: Failed: a check of std.schedule can't be run inside another's body
+    // out:   1 runs, 0 of them alike, 1 threads, 2 steps
+    // It all starts afresh after one that failed.
+    show(explore(|| counts(true)))
+    // out: Verified
+    // out:   2 runs, 0 of them alike, 3 threads, 7 steps
+    // Nothing is chosen outside a check.
+    point()
+    fails(|| println("{choose(2)}"))    // out: there's nothing to choose outside a check of std.schedule
+}

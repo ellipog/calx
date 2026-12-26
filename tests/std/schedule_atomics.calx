@@ -1,0 +1,65 @@
+// Atomics in memory that a run gives back: in the next run the same one can be elsewhere, and another
+// one where it was, which mustn't hide an update that's lost.
+import std.schedule.{explore}
+import std.thread.{Task}
+
+struct Counts {
+    number: *u32,
+}
+
+unsafe impl Send for Counts {}
+
+impl Task for Counts {
+    fn run(own self) {
+        for _ in 0..3 {
+            unsafe {
+                let v = self.number.atomic_load_acquire()
+                self.number.atomic_store_release(v + 1)
+            }
+        }
+    }
+}
+
+// Says that two threads that count to three each make at least three of it, which is wrong: the last
+// store of one can be of what it read before the other had stored twice.
+fn lost(before: usize) {
+    unsafe {
+        for _ in 0..before {
+            var other: List<u32> = [0]
+            other.as_mut_ptr().atomic_store_release(1)
+        }
+        var number: List<u32> = [0]
+        let p = number.as_mut_ptr()
+        let a = Thread.spawn(Counts { number: p })
+        let b = Thread.spawn(Counts { number: p })
+        a.join()
+        b.join()
+        assert(p.atomic_load_acquire() >= 3, "it counted to two")
+    }
+}
+
+// Two iterations of a loop that lose an update when they're run at once, which a check never does.
+fn in_a_loop() {
+    unsafe {
+        var number: List<u32> = [0]
+        let p = number.as_mut_ptr()
+        parallel for _ in 0..2 {
+            let v = p.atomic_load_acquire()
+            p.atomic_store_release(v + 1)
+        }
+        assert(p.atomic_load_acquire() == 2)
+    }
+}
+
+fn main() {
+    // Where memory comes from differs from one check to the next, so one isn't enough.
+    var found = 0
+    for i in 0usize..40 {
+        if "{explore(|| lost(i % 4)).outcome}".contains("it counted to two") {
+            found += 1
+        }
+    }
+    println("found by {found} of 40")    // out: found by 40 of 40
+    println("{explore(in_a_loop).outcome}")
+    // out: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders)
+}

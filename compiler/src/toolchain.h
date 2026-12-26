@@ -109,6 +109,9 @@ int run_last(const std::vector<std::string>& argv, const std::string& name, RunP
 // (CLX-414). "" otherwise.
 std::string why_not_started();
 
+// Sets a variable the programs calx starts see.
+void set_environment(const char* name, const std::string& value);
+
 // Sets this process's environment for the program `calx run` starts next: CALX, this compiler's
 // path, for a script that builds or checks with the compiler that ran it, as Python's
 // `sys.executable`, and CALX_SCRIPT, the full path of `source`, which is `std.env.script()`. The

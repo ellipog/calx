@@ -2770,8 +2770,8 @@ private:
             return nullptr;
         }
         if (iface && !nominal && !is_numeric(t) && t->kind != TypeKind::bool_ && t->kind != TypeKind::char_ &&
-            t->kind != TypeKind::rune && t->kind != TypeKind::str && t->kind != TypeKind::list &&
-            t->kind != TypeKind::array) {
+            t->kind != TypeKind::rune && t->kind != TypeKind::str && t->kind != TypeKind::string &&
+            t->kind != TypeKind::list && t->kind != TypeKind::array) {
             not_yet(impl->self_type->span, "interfaces for this kind of type");
             return nullptr;
         }
@@ -14850,7 +14850,11 @@ private:
         };
         // An array has a list's methods, or those of them that keep its length (CLX-324).
         if (t->kind == TypeKind::list || t->kind == TypeKind::array) return list_method(n) ? "a method" : nullptr;
-        if (t->kind == TypeKind::str) {
+        if (t->kind == TypeKind::string) {
+            if (in({"from_utf8"})) return "a function";
+            if (in({"push", "push_str", "clear", "truncate", "reserve"})) return "a method";
+        }
+        if (t->kind == TypeKind::str || t->kind == TypeKind::string) {
             if (in({"as_ptr", "byte_at", "chars", "contains", "ends_with", "find", "find_last", "interned", "is_empty", "len",
                     "lines", "pad_end", "pad_start", "repeat", "replace", "runes", "split", "split_once", "split_whitespace",
                     "starts_with", "to_bytes", "to_lower_root", "to_upper_root", "trim", "trim_end", "trim_prefix",
@@ -16302,7 +16306,7 @@ private:
         if (mod == "std.fs") return "WebAssembly modules have no filesystem access";
         if (mod == "std.net" || mod.rfind("std.net.", 0) == 0) return "WebAssembly modules have no direct network socket access";
         if (mod == "std.process") return "WebAssembly modules can't spawn OS processes";
-        if (mod == "std.thread") return "WebAssembly modules have no OS threads";
+        if (mod == "std.thread" || mod == "std.schedule") return "WebAssembly modules have no OS threads";
         if (mod == "std.http" || mod.rfind("std.http.", 0) == 0) return "WebAssembly modules have no direct network access";
         if (mod == "std.signal") return "WebAssembly modules have no OS signals";
         if (mod == "std.stacks") return "WebAssembly modules have no OS threads";
