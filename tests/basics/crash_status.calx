@@ -19,11 +19,11 @@ fn main() {
         let said = "{o.text()}{o.error_text()}"
         println("{args}: {not said.contains("can't run")} {not said.contains("couldn't start")}")
         if words[0] == "run" {
-            // On macOS a bad address can raise SIGBUS or SIGSEGV. Both test commands
-            // must report the same signal that run returned.
+            // On macOS run becomes the program. Its parent sees SIGBUS or SIGSEGV,
+            // while test and verify wait for it and report 128 plus that signal.
             if os() == "macos" {
-                assert(o.status.code == some(138) or o.status.code == some(139))
-                crashed = "{o.status.code!}"
+                assert(o.status.signal == some(10) or o.status.signal == some(11))
+                crashed = "{128 + o.status.signal!}"
             }
             // Elsewhere the shell says it, and the status is the signal's.
             println("  {o.status.success()} {o.status.code == some(1)} {said.contains(crashed) or os() != "windows"}")
