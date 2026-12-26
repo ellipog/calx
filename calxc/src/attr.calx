@@ -9,21 +9,21 @@ import std.process.{Command}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, FnDecl, ImportDecl, StructDecl, StructField}
 
 fn calx_str_lit(s: String) -> String {
-    var out = String("\"")
+    var out: List<u8> = [b'"']
     for i in 0usize..s.len() {
         let c = s.byte_at(i)
-        if c == b'\\' { out.push_str("\\\\") }
-        else if c == b'"' { out.push_str("\\\"") }
-        else if c == b'\n' { out.push_str("\\n") }
-        else if c == b'\r' { out.push_str("\\r") }
-        else if c == b'\t' { out.push_str("\\t") }
-        else if c == b'{' { out.push_str("\\\{") }
-        else if c == b'}' { out.push_str("\\\}") }
-        else if c == 0u8 { out.push_str("\\0") }
-        else { out.push_str(s[i..i + 1]) }
+        if c == b'\\' { out.push(b'\\'); out.push(b'\\') }
+        else if c == b'"' { out.push(b'\\'); out.push(b'"') }
+        else if c == b'\n' { out.push(b'\\'); out.push(b'n') }
+        else if c == b'\r' { out.push(b'\\'); out.push(b'r') }
+        else if c == b'\t' { out.push(b'\\'); out.push(b't') }
+        else if c == b'{' { out.push(b'\\'); out.push(b'{') }
+        else if c == b'}' { out.push(b'\\'); out.push(b'}') }
+        else if c == 0u8 { out.push(b'\\'); out.push(b'0') }
+        else { out.push(c) }
     }
-    out.push('"')
-    return out
+    out.push(b'"')
+    return String.from_utf8(out) ?? String("\"\"")
 }
 
 fn str_list_expr(xs: List<String>) -> String {
