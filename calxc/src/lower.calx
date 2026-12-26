@@ -1850,6 +1850,19 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     _ = lower_expr(mut lo, e.args[0])
                     return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
                 }
+                if e.text == "truncate" and e.args.len() == 1 {
+                    let n = lower_expr(mut lo, e.args[0])
+                    let ln = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
+                    let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, n, ln, -1, 0, 0, 0.0, [])
+                    let tb = new_block(mut lo.cur_fn, String("strn.t"))
+                    let eb = new_block(mut lo.cur_fn, String("strn.e"))
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(tb), i64(eb), [])
+                    lo.cur_blk = tb
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, recv, n, -1, 8, 0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+                    lo.cur_blk = eb
+                    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+                }
                 if e.text == "to_bytes" and e.args.len() == 0 {
                     let ln = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
                     let out = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, 8, 0, 0.0, [])

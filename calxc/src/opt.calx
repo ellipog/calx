@@ -3861,53 +3861,70 @@ fn opt_copy_elision(f: mut IrFn) {
     }
     if not has_str_copy { return }
     var use_cnt: List<i32> = [0; n]
+    var mutated_s = Set<i32>()
     for bi in 0usize..f.blocks.len() {
         let blen = f.blocks[bi].insts.len()
         for ii in 0usize..blen {
             let u = usize.wrap(f.blocks[bi].insts[ii])
             if f.insts[u].dead { continue }
+            let op = f.insts[u].op
             let ra = resolve(f, f.insts[u].a)
             let rb = resolve(f, f.insts[u].b)
             let rc = resolve(f, f.insts[u].c)
             if ra >= 0 and usize.wrap(ra) < n { use_cnt[usize.wrap(ra)] += 1 }
             if rb >= 0 and usize.wrap(rb) < n { use_cnt[usize.wrap(rb)] += 1 }
             if rc >= 0 and usize.wrap(rc) < n { use_cnt[usize.wrap(rc)] += 1 }
+            if match op { StrPushByte | StrPushStr | ListPop | ListPush => true, _ => false } and ra >= 0 {
+                mutated_s.insert(ra)
+            }
+            if match op { Store => true, _ => false } {
+                if f.insts[u].imm != 0 and ra >= 0 { mutated_s.insert(ra) }
+                if rb >= 0 { mutated_s.insert(rb) }
+            }
             for ai in 0usize..f.insts[u].args.len() {
                 let rav = resolve(f, f.insts[u].args[ai])
-                if rav >= 0 and usize.wrap(rav) < n { use_cnt[usize.wrap(rav)] += 1 }
+                if rav >= 0 and usize.wrap(rav) < n {
+                    use_cnt[usize.wrap(rav)] += 1
+                    if match op { Call => true, _ => false } { mutated_s.insert(rav) }
+                }
             }
         }
     }
-    // 1) Bypass StrCopy inside read-only string consumers
+    // 1) Bypass StrCopy inside read-only string consumers (only if NEITHER copy NOR source is mutated!)
     for i in 0usize..n {
         if f.insts[i].dead { continue }
         let op = f.insts[i].op
         if match op { StrEq | StrStartsWith | StrEndsWith | StrConcat => true, _ => false } {
             let ra = resolve(f, f.insts[i].a)
-            if ra >= 0 and match f.insts[usize.wrap(ra)].op { StrCopy => true, _ => false } {
-                f.insts[i].a = resolve(f, f.insts[usize.wrap(ra)].a)
+            if ra >= 0 and not mutated_s.contains(ra) and match f.insts[usize.wrap(ra)].op { StrCopy => true, _ => false } {
+                let src = resolve(f, f.insts[usize.wrap(ra)].a)
+                if not mutated_s.contains(src) { f.insts[i].a = src }
             }
             let rb = resolve(f, f.insts[i].b)
-            if rb >= 0 and match f.insts[usize.wrap(rb)].op { StrCopy => true, _ => false } {
-                f.insts[i].b = resolve(f, f.insts[usize.wrap(rb)].a)
+            if rb >= 0 and not mutated_s.contains(rb) and match f.insts[usize.wrap(rb)].op { StrCopy => true, _ => false } {
+                let src = resolve(f, f.insts[usize.wrap(rb)].a)
+                if not mutated_s.contains(src) { f.insts[i].b = src }
             }
         } else if match op { StrSlice | StrLen | StrByteAt | PrintStr | EPrintStr | F64Parse => true, _ => false } {
             let ra = resolve(f, f.insts[i].a)
-            if ra >= 0 and match f.insts[usize.wrap(ra)].op { StrCopy => true, _ => false } {
-                f.insts[i].a = resolve(f, f.insts[usize.wrap(ra)].a)
+            if ra >= 0 and not mutated_s.contains(ra) and match f.insts[usize.wrap(ra)].op { StrCopy => true, _ => false } {
+                let src = resolve(f, f.insts[usize.wrap(ra)].a)
+                if not mutated_s.contains(src) { f.insts[i].a = src }
             }
         } else if match op { StrPushStr | MapGet | MapContains | MapRemove => true, _ => false } {
             let rb = resolve(f, f.insts[i].b)
-            if rb >= 0 and match f.insts[usize.wrap(rb)].op { StrCopy => true, _ => false } {
-                f.insts[i].b = resolve(f, f.insts[usize.wrap(rb)].a)
+            if rb >= 0 and not mutated_s.contains(rb) and match f.insts[usize.wrap(rb)].op { StrCopy => true, _ => false } {
+                let src = resolve(f, f.insts[usize.wrap(rb)].a)
+                if not mutated_s.contains(src) { f.insts[i].b = src }
             }
         }
     }
-    // 2) Single-use fresh string -> StrCopy is a no-op Copy!
+    // 2) Single-use fresh owned string -> StrCopy is a no-op Copy!
     for i in 0usize..n {
         if f.insts[i].dead or not match f.insts[i].op { StrCopy => true, _ => false } { continue }
+        let id_i = f.insts[i].id
         let ra = resolve(f, f.insts[i].a)
-        if ra >= 0 and use_cnt[usize.wrap(ra)] == 1 {
+        if ra >= 0 and use_cnt[usize.wrap(ra)] == 1 and not mutated_s.contains(ra) and not mutated_s.contains(id_i) {
             if match f.insts[usize.wrap(ra)].op { StrSlice | StrConcat | StrCopy | StrReplace | I64ToStr | F64ToStr | BoolToStr | ConstStr => true, _ => false } {
                 f.insts[i].op = IrOp.Copy
                 f.insts[i].a = ra

@@ -5681,6 +5681,47 @@ fn emit_vec_maskdot_i64(a: mut Asm, f: IrFn, fa: FnAlloc, id: i32, list_v: i32, 
     store_val(mut a, fa, id, RAX)
 }
 
+fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32, ib: i32) {
+    let ra_eq = resolve_id(f, ia)
+    let rb_eq = resolve_id(f, ib)
+    if match op { StrEq => true, _ => false } {
+        if rb_eq >= 0 and fa.skip_inst.contains(rb_eq) and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
+            load_val(mut a, f, fa, RCX, ia)
+            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
+            call_rt(mut a, RT_STR_EQ_LIT)
+        } else if ra_eq >= 0 and fa.skip_inst.contains(ra_eq) and match f.insts[usize.wrap(ra_eq)].op { ConstStr => true, _ => false } {
+            load_val(mut a, f, fa, RCX, ib)
+            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(ra_eq)].imm))
+            call_rt(mut a, RT_STR_EQ_LIT)
+        } else {
+            load_val(mut a, f, fa, RCX, ia)
+            load_val(mut a, f, fa, RDX, ib)
+            call_rt(mut a, RT_STR_EQ)
+        }
+    } else if match op { StrStartsWith => true, _ => false } {
+        if rb_eq >= 0 and fa.skip_inst.contains(rb_eq) and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
+            load_val(mut a, f, fa, RCX, ia)
+            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
+            call_rt(mut a, RT_STR_SW_LIT)
+        } else {
+            load_val(mut a, f, fa, RCX, ia)
+            load_val(mut a, f, fa, RDX, ib)
+            call_rt(mut a, RT_STR_STARTS_WITH)
+        }
+    } else {
+        if rb_eq >= 0 and fa.skip_inst.contains(rb_eq) and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
+            load_val(mut a, f, fa, RCX, ia)
+            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
+            call_rt(mut a, RT_STR_EW_LIT)
+        } else {
+            load_val(mut a, f, fa, RCX, ia)
+            load_val(mut a, f, fa, RDX, ib)
+            call_rt(mut a, RT_STR_ENDS_WITH)
+        }
+    }
+    store_val(mut a, fa, id, RAX)
+}
+
 fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
     let fa = plan_fn_alloc(f, cur_fn_idx)
     let arg_regs: List<i32> = [RCX, RDX, R8, R9]
@@ -6630,23 +6671,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     call_rt(mut a, RT_STR_CONCAT)
                     store_val(mut a, fa, ins.id, RAX)
                 },
-                StrEq => {
-                    let ra_eq = resolve_id(f, ins.a)
-                    let rb_eq = resolve_id(f, ins.b)
-                    if rb_eq >= 0 and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
-                        call_rt(mut a, RT_STR_EQ_LIT)
-                    } else if ra_eq >= 0 and match f.insts[usize.wrap(ra_eq)].op { ConstStr => true, _ => false } {
-                        load_val(mut a, f, fa, RCX, ins.b)
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(ra_eq)].imm))
-                        call_rt(mut a, RT_STR_EQ_LIT)
-                    } else {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        load_val(mut a, f, fa, RDX, ins.b)
-                        call_rt(mut a, RT_STR_EQ)
-                    }
-                    store_val(mut a, fa, ins.id, RAX)
+                StrEq | StrStartsWith | StrEndsWith => {
+                    emit_str_cmp_op(mut a, f, fa, ins.op, ins.id, ins.a, ins.b)
                 },
                 StrCopy => {
                     load_val(mut a, f, fa, RCX, ins.a)
@@ -6668,32 +6694,6 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     if ins.b >= 0 { load_val(mut a, f, fa, RDX, ins.b) } else { mov_ri64(mut a, RDX, 0) }
                     if ins.c >= 0 { load_val(mut a, f, fa, R8, ins.c) } else { mov_ri64(mut a, R8, -1) }
                     call_rt(mut a, RT_STR_SLICE)
-                    store_val(mut a, fa, ins.id, RAX)
-                },
-                StrStartsWith => {
-                    let rb_sw = resolve_id(f, ins.b)
-                    if rb_sw >= 0 and match f.insts[usize.wrap(rb_sw)].op { ConstStr => true, _ => false } {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_sw)].imm))
-                        call_rt(mut a, RT_STR_SW_LIT)
-                    } else {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        load_val(mut a, f, fa, RDX, ins.b)
-                        call_rt(mut a, RT_STR_STARTS_WITH)
-                    }
-                    store_val(mut a, fa, ins.id, RAX)
-                },
-                StrEndsWith => {
-                    let rb_ew = resolve_id(f, ins.b)
-                    if rb_ew >= 0 and match f.insts[usize.wrap(rb_ew)].op { ConstStr => true, _ => false } {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_ew)].imm))
-                        call_rt(mut a, RT_STR_EW_LIT)
-                    } else {
-                        load_val(mut a, f, fa, RCX, ins.a)
-                        load_val(mut a, f, fa, RDX, ins.b)
-                        call_rt(mut a, RT_STR_ENDS_WITH)
-                    }
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 StrReplace => {
