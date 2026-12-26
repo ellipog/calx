@@ -58,6 +58,17 @@ private:
     std::string text_;
 };
 
+// A path for `#line`, whose string clang takes no numbered escapes in: a letter that isn't ASCII is
+// written as it is.
+static std::string line_path(std::string_view s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\' || c == '?') out += '\\';
+        out += static_cast<unsigned char>(c) < 0x20 ? '_' : c;
+    }
+    return out + "\"";
+}
+
 std::string c_string_literal(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -1417,7 +1428,8 @@ private:
             // persistent worker loop (`--calx-test-worker=R,W`). Without an arg, it lists its tests.
             out_ += "static int cx_run_test_one(cx_i64 cx_which) {\n    switch (cx_which) {\n";
             for (std::size_t i = 0; i < prog_.tests.size(); i++) {
-                out_ += "    case " + std::to_string(i) + ": {\n    " + call_entry(prog_.tests[i], true) + "return 0;\n    }\n";
+                out_ += "    case " + std::to_string(i) + ": {\n        cx_test_named(" +
+                        str_const(names_.text(prog_.tests[i]->name)) + ");\n    " + call_entry(prog_.tests[i], true) + "return 0;\n    }\n";
             }
             out_ += "    default:\n";
             for (const Item* t : prog_.tests) {
@@ -1913,6 +1925,14 @@ private:
     static bool is_niche_opt(const Type* t) {
         return t && t->kind == TypeKind::optional && is_single_ptr_box(t->elem);
     }
+    // Whether a value of `t` may start with a struct of no fields, whose `{0}` C doesn't take.
+    static bool starts_empty(const Type* t) {
+        if (t->kind == TypeKind::array) return starts_empty(t->elem);
+        if (t->kind == TypeKind::tuple) return std::any_of(t->elems.begin(), t->elems.end(), starts_empty);
+        if (t->kind != TypeKind::struct_) return false;
+        const Slice<FieldDecl>& fields = t->item->fields;
+        return fields.empty() || std::any_of(fields.begin(), fields.end(), [](const FieldDecl& f) { return f.resolved && starts_empty(f.resolved); });
+    }
     static std::string opt_has(const Type* t, const std::string& at, bool is_ptr = false) {
         std::string dot = is_ptr ? "->" : ".";
         return is_niche_opt(t) ? "(" + at + dot + "v.ptr != 0)" : at + dot + "has";
@@ -2284,6 +2304,8 @@ private:
                 case TypeKind::optional:
                     if (is_niche_opt(t)) {
                         out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v; };\n";
+                    } else if (starts_empty(t->elem)) {
+                        out_ += "struct " + ctype(t) + " { cx_bool has; " + ctype(t->elem) + " v; };\n";
                     } else {
                         out_ += "struct " + ctype(t) + " { " + ctype(t->elem) + " v; cx_bool has; };\n";
                     }
@@ -5315,7 +5337,7 @@ $dropall    m->len = 0;
         if (!opt_.line_directives || want_file_ == kNoFile) return;
         if (emitted_file_ == want_file_ && emitted_line_ == want_line_) return;
         if (emitted_file_ != want_file_) {
-            out_ += "#line " + std::to_string(want_line_) + " " + c_string_literal(abs_path(want_file_)) + "\n";
+            out_ += "#line " + std::to_string(want_line_) + " " + line_path(abs_path(want_file_)) + "\n";
         } else {
             out_ += "#line " + std::to_string(want_line_) + "\n";
         }
@@ -8718,7 +8740,7 @@ $dropall    m->len = 0;
             case TypeKind::set: case TypeKind::arena: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
             case TypeKind::library: case TypeKind::dyn: case TypeKind::slot_map: case TypeKind::handle:
             case TypeKind::simd:
-                return "(" + ctype(t) + "){0}";
+                return "(" + ctype(t) + (starts_empty(t) ? "){}" : "){0}");
             case TypeKind::enum_: return t->has_data ? "(" + ctype(t) + "){0}" : "(" + ctype(t) + ")0";
             default: return "(" + ctype(t) + ")0";
         }

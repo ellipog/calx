@@ -1,0 +1,83 @@
+// A failing input is made as small as it goes with the panic still at the same place.
+import std.check.{Source, any, assume, check, find}
+import std.panic.{isolate}
+
+fn number(s: mut Source) -> i64 {
+    return s.int(-1000000, 1000000)
+}
+
+fn pair(s: mut Source) -> (i64, i64) {
+    return (number(mut s), number(mut s))
+}
+
+fn words(s: mut Source) -> List<String> {
+    return s.list(0, 12, any<String>)
+}
+
+// A length chosen on its own, and then that many numbers.
+fn counted(s: mut Source) -> List<i64> {
+    var out = List<i64>()
+    for _ in 0..s.index(0, 30) {
+        out.push(s.int(0, 100))
+    }
+    return out
+}
+
+fn nested(s: mut Source) -> List<List<u8>> {
+    return s.list(0, 8, any<List<u8>>)
+}
+
+// Two failures in one function, at two places: only the one found first is made smaller.
+fn two_places(n: i64) {
+    assert(n < 500, "over 500")
+    assert(n > -3, "under -3")
+}
+
+fn in_order(xs: List<i32>) {
+    for i in 1..xs.len().max(1) {
+        assert(xs[i] >= xs[i - 1])
+    }
+}
+
+fn halves(s: mut Source) -> i64 {
+    let n = number(mut s)
+    if n % 2 != 0 {
+        s.refuse()
+    }
+    return n
+}
+
+fn main() {
+    println("{find(number, |n| assert(n < 4567))!}")    // out: 4567
+    println("{find(number, |n| assert(n > -4567))!}")    // out: -4567
+    println("{find(number, |n| assert(n % 1000 != 777))!}")    // out: 777
+    println("{find(pair, |p| assert(p.0 + p.1 < 1000))!}")    // out: (0, 1000)
+    println("{find(pair, |p| assert(p.0 != p.1 or p.0 < 10))!}")    // out: (10, 10)
+    println("{find(pair, |p| assert(p.0 - p.1 < 1000))!}")    // out: (0, -1000)
+    println("{find(words, |ws| assert(ws.len() < 3))!}")    // out: [, , ]
+    println("{find(words, |ws| assert(not ws.any(|w| w.contains("7"))))!}")    // out: [7]
+    println("{find(counted, |xs| assert(xs.len() < 5))!}")    // out: [0, 0, 0, 0, 0]
+    println("{find(counted, |xs| assert(not xs.contains(42)), inputs: 5000)!}")    // out: [42]
+    println("{find(nested, |xs| assert(not xs.any(|x| x.len() > 2)))!}")    // out: [[0, 0, 0]]
+    println("{find(any<List<i32>>, in_order)!}")    // out: [1, 0]
+    println("{find(any<f64>, |x| assert(x < 3.5))!} {find(any<f64>, |x| assert(x == x))!}")    // out: 4.0 NaN
+    println("{find(number, |n| assert(n == n))}")    // out: none
+
+    // Two failures: each is made smaller only while it stays the one it was.
+    var ends = SortedSet<i64>()
+    for seed in 0..20u64 {
+        ends.insert(find(number, two_places, seed: seed)!)
+    }
+    println("{ends}")    // out: {-3, 500}
+
+    // Values passed over, by the generator or by the property, are neither a failure nor a test.
+    println("{find(halves, |n| assert(n < 101))!}")    // out: 102
+    let odd = find(number, |n| {
+        assume(n % 2 != 0)
+        assert(n < 100)
+    })
+    println("{odd!}")    // out: 101
+    if let err(e) = isolate(|| check(number, |n| assume(n == 123456))) {
+        println(e.message)    // out: the property passed over 601 inputs and tried only 0, so it tests little; make inputs that fit (seed 2117771263647119598)
+    }
+}

@@ -1,0 +1,33 @@
+// An optional of a struct with no fields, or of a type that starts with one, and what stands for such a
+// value where a branch never gives one.
+struct Nothing {}
+
+struct Two {
+    a: Nothing,
+    b: u8,
+}
+
+fn or_panic(n: i32) -> (Nothing, i32) {
+    return if n > 0 { (Nothing {}, n) } else { panic("no") }
+}
+
+fn found(n: i32) -> Nothing? {
+    return if n > 0 { some(Nothing {}) } else { none }
+}
+
+fn main() {
+    println("{found(0) == none} {found(1) != none} {or_panic(3).1}")    // out: true true 3
+    var t: Two? = none
+    var pair: (Nothing, i64)? = none
+    var both: [Nothing; 2]? = none
+    println("{t == none} {pair == none} {both == none}")    // out: true true true
+    t = some(Two { a: Nothing {}, b: 7 })
+    pair = some((Nothing {}, 8))
+    both = some([Nothing {}, Nothing {}])
+    println("{t!.b} {pair!.1} {both != none}")    // out: 7 8 true
+    var xs: List<Two?> = [none, t]
+    println("{xs.pop()!!.b} {xs.pop()! == none} {xs.pop() == none}")    // out: 7 true true
+    var maps = Map<i32, Nothing>()
+    maps.insert(1, Nothing {})
+    println("{maps.get(1) != none} {maps.get(2) != none}")    // out: true false
+}

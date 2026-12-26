@@ -774,6 +774,14 @@ std::string hash_hex(const std::vector<std::string_view>& parts) {
     return buf;
 }
 
+void set_environment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    SetEnvironmentVariableW(widen(name).c_str(), widen(value).c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
 void set_run_environment(const std::string& source) {
     fs::path self = self_exe();
 #ifdef _WIN32
