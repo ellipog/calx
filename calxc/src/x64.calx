@@ -2,7 +2,7 @@
 // Emits raw x86-64 machine code directly into a byte buffer with exact relocation fixups.
 // Zero LLVM, zero Clang, zero external assembler, zero C runtime.
 
-import ir.{IrFn, IrModule, IrOp, intern_str}
+import ir.{IrFn, IrInst, IrModule, IrOp, intern_str}
 
 pub enum TargetOs {
     Windows
@@ -106,11 +106,29 @@ const DATA_MT_ACTIVE: i64 = 352
 const DATA_ALLOC_LOCK: i64 = 360
 const DATA_PANICKED: i64 = 368
 const DATA_LIB_INIT: i64 = 376
-const DATA_FREELISTS: i64 = 384 // 12 * 8 = 96 bytes (offsets 384..479)
-const DATA_RT_DLL: i64 = 480    // cached HMODULE for calx_rt.dll
-const DATA_PAR_DEPTH: i64 = 488 // active `parallel for` nesting depth
-const DATA_C_DLL: i64 = 496     // cached HMODULE for companion [c] sources DLL (-1 = not found)
-const DATA_TOTAL_SIZE: i64 = 512
+const DATA_FREELISTS: i64 = 384 // 16 * 8 = 128 bytes (offsets 384..511, classes 16..65536)
+const DATA_RT_DLL: i64 = 512    // cached HMODULE for calx_rt.dll
+const DATA_PAR_DEPTH: i64 = 520 // active `parallel for` nesting depth
+const DATA_C_DLL: i64 = 528     // cached HMODULE for companion [c] sources DLL (-1 = not found)
+const DATA_SCRATCH_ACTIVE: i64 = 544
+const DATA_SCRATCH_HEAD: i64 = 552
+const DATA_SCRATCH_CUR: i64 = 560
+const DATA_SCRATCH_END: i64 = 568
+const DATA_SAVED_CUR: i64 = 576
+const DATA_SAVED_END: i64 = 584
+const DATA_SCRATCH_BIG: i64 = 592
+const DATA_AST_ACTIVE: i64 = 600
+const DATA_AST_HEAD: i64 = 608
+const DATA_AST_CUR: i64 = 616
+const DATA_AST_END: i64 = 624
+const DATA_AST_SAVED_CUR: i64 = 632
+const DATA_AST_SAVED_END: i64 = 640
+const DATA_AST_BIG: i64 = 648
+const DATA_SCRATCH_PAUSE_DEPTH: i64 = 656
+const DATA_EMPTY_LIST: i64 = 664   // 24 bytes {0, 0, 0} static immutable empty ListHeader
+const DATA_EMPTY_STR: i64 = 688    // 24 bytes {&DATA_EMPTY_NUL, 0, 0} static immutable empty StrBuf
+const DATA_EMPTY_NUL: i64 = 712    // 8 bytes of 0 (NUL terminator)
+const DATA_TOTAL_SIZE: i64 = 720
 
 // Built-in native micro-runtime helper indices
 const RT_WRITE_RAW: i64 = 0
@@ -192,7 +210,8 @@ const RT_LIST_PUSH_W: i64 = 75
 const RT_LIST_POP_W: i64 = 76
 const RT_LIST_COPY_W: i64 = 77
 const RT_LIST_REPEAT_W: i64 = 78
-const RT_COUNT: usize = 79
+const RT_SCRATCH_CTRL: i64 = 79
+const RT_COUNT: usize = 80
 
 struct LocalFix {
     code_off: i64
@@ -267,8 +286,8 @@ fn resolve_local_labels(a: mut Asm) {
         let rel = target - (lf.code_off + 4)
         patch32(mut a, lf.code_off, rel)
     }
-    a.lfixes = []
-    a.labels = []
+    a.lfixes.clear()
+    a.labels.clear()
 }
 
 fn rex(w: i32, r: i32, x: i32, b: i32) -> i64 {
@@ -1250,10 +1269,10 @@ fn vfmadd213sd_x_rsp(a: mut Asm, dst: i32, s1: i32) {
 
 // --- Built-in Native Micro-Runtime Emission (Pure x86-64 Machine Code!) ---
 
-// Maps positive byte size in `sz_reg` (<= 4096) to size-class index (0..11) in `idx_reg`
-// and rounded class byte size in `rounded_reg`. Jumps to `l_gt_4096` if `sz_reg > 4096`.
-// Size classes: 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096.
-fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt_4096: i32) {
+// Maps positive byte size in `sz_reg` (<= 65536) to size-class index (0..15) in `idx_reg`
+// and rounded class byte size in `rounded_reg`. Jumps to `l_gt_max` if `sz_reg > 65536`.
+// Size classes: 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536.
+fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt_max: i32) {
     let l_hi = new_label(mut a)
     let l_49_128 = new_label(mut a)
     let l_25_48 = new_label(mut a)
@@ -1265,10 +1284,16 @@ fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt
     let l_257_512 = new_label(mut a)
     let l_1025_4096 = new_label(mut a)
     let l_2049_4096 = new_label(mut a)
+    let l_4097_65536 = new_label(mut a)
+    let l_8193_65536 = new_label(mut a)
+    let l_16385_65536 = new_label(mut a)
+    let l_32769_65536 = new_label(mut a)
     let l_done = new_label(mut a)
 
+    cmp_ri32(mut a, sz_reg, 65536)
+    jcc_label(mut a, 0x8F, l_gt_max)
     cmp_ri32(mut a, sz_reg, 4096)
-    jcc_label(mut a, 0x8F, l_gt_4096)
+    jcc_label(mut a, 0x8F, l_4097_65536)
     cmp_ri32(mut a, sz_reg, 128)
     jcc_label(mut a, 0x8F, l_hi)
 
@@ -1318,18 +1343,48 @@ fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt
     jcc_label(mut a, 0x8F, l_2049_4096)
     mov_ri64(mut a, idx_reg, 10); mov_ri64(mut a, rounded_reg, 2048); jmp_label(mut a, l_done)
     bind_label(mut a, l_2049_4096)
-    mov_ri64(mut a, idx_reg, 11); mov_ri64(mut a, rounded_reg, 4096)
+    mov_ri64(mut a, idx_reg, 11); mov_ri64(mut a, rounded_reg, 4096); jmp_label(mut a, l_done)
+
+    bind_label(mut a, l_4097_65536)
+    cmp_ri32(mut a, sz_reg, 8192)
+    jcc_label(mut a, 0x8F, l_8193_65536)
+    mov_ri64(mut a, idx_reg, 12); mov_ri64(mut a, rounded_reg, 8192); jmp_label(mut a, l_done)
+    bind_label(mut a, l_8193_65536)
+    cmp_ri32(mut a, sz_reg, 16384)
+    jcc_label(mut a, 0x8F, l_16385_65536)
+    mov_ri64(mut a, idx_reg, 13); mov_ri64(mut a, rounded_reg, 16384); jmp_label(mut a, l_done)
+    bind_label(mut a, l_16385_65536)
+    cmp_ri32(mut a, sz_reg, 32768)
+    jcc_label(mut a, 0x8F, l_32769_65536)
+    mov_ri64(mut a, idx_reg, 14); mov_ri64(mut a, rounded_reg, 32768); jmp_label(mut a, l_done)
+    bind_label(mut a, l_32769_65536)
+    mov_ri64(mut a, idx_reg, 15); mov_ri64(mut a, rounded_reg, 65536)
 
     bind_label(mut a, l_done)
 }
 
-fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
+fn module_has_scratch(m: IrModule) -> bool {
+    for fi in 0usize..m.fns.len() {
+        let ni = m.fns[fi].insts.len()
+        for ii in 0usize..ni {
+            if not m.fns[fi].insts[ii].dead and match m.fns[fi].insts[ii].op { ScratchCtrl => true, _ => false } {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn emit_micro_runtime(a: mut Asm, main_fn: i32, has_scratch: bool) -> (i64, List<i64>) {
     var rt_offs: List<i64> = []
     for _ in 0usize..RT_COUNT { rt_offs.push(0) }
 
     // Entry point `_start`
     let entry_off = here(a)
     let is_win = match a.os { Windows => true, Linux => false }
+    // Initialize DATA_EMPTY_STR.data = &DATA_EMPTY_NUL (so empty static string is NUL-terminated!)
+    lea_data(mut a, R8, DATA_EMPTY_NUL)
+    store_data64(mut a, DATA_EMPTY_STR, R8)
     if is_win {
         // Windows invokes entry with RSP%16 == 8 -> sub rsp, 40 aligns RSP to 16 + 32B shadow space!
         sub_ri32(mut a, RSP, 40)
@@ -1553,7 +1608,14 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     test_rr(mut a, R11, R11)
     jcc_label(mut a, 0x85, l_a_mt)  // multi-threaded path
 
-    // Single-threaded zero-lock fast path: check segregated free-list first!
+    // Single-threaded zero-lock fast path: check scratch/ast mode (only if used), else segregated free-list first!
+    if has_scratch {
+        load_data64(mut a, R11, DATA_SCRATCH_ACTIVE)
+        load_data64(mut a, R10, DATA_AST_ACTIVE)
+        or_rr(mut a, R11, R10)
+        test_rr(mut a, R11, R11)
+        jcc_label(mut a, 0x85, l_a_med)
+    }
     emit_size_class(mut a, RCX, R10, RCX, l_a_med)
     lea_data(mut a, R11, DATA_FREELISTS)
     load64_idx8(mut a, RAX, R11, R10)       // 1: rax = freelists[idx]
@@ -1611,6 +1673,38 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
         syscall_op(mut a)
         pop_r(mut a, RSI)
         pop_r(mut a, RDI)
+    }
+    if has_scratch {
+        let l_ar_ast = new_label(mut a)
+        let l_ar_main = new_label(mut a)
+        load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x84, l_ar_ast)
+        load_data64(mut a, R10, DATA_SCRATCH_HEAD)
+        store64(mut a, RAX, 0, R10)
+        store_data64(mut a, DATA_SCRATCH_HEAD, RAX)
+        lea_disp(mut a, R8, RAX, 4194304)
+        store_data64(mut a, DATA_ARENA_END, R8)
+        add_ri32(mut a, RAX, 16)
+        lea_sib_scale(mut a, R9, RAX, R12, 0)
+        store_data64(mut a, DATA_ARENA_CUR, R9)
+        pop_r(mut a, R12)
+        ret_op(mut a)
+        bind_label(mut a, l_ar_ast)
+        load_data64(mut a, R10, DATA_AST_ACTIVE)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x84, l_ar_main)
+        load_data64(mut a, R10, DATA_AST_HEAD)
+        store64(mut a, RAX, 0, R10)
+        store_data64(mut a, DATA_AST_HEAD, RAX)
+        lea_disp(mut a, R8, RAX, 4194304)
+        store_data64(mut a, DATA_ARENA_END, R8)
+        add_ri32(mut a, RAX, 16)
+        lea_sib_scale(mut a, R9, RAX, R12, 0)
+        store_data64(mut a, DATA_ARENA_CUR, R9)
+        pop_r(mut a, R12)
+        ret_op(mut a)
+        bind_label(mut a, l_ar_main)
     }
     lea_disp(mut a, R8, RAX, 4194304)
     store_data64(mut a, DATA_ARENA_END, R8)
@@ -1693,6 +1787,57 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     bind_label(mut a, l_a_big)
     add_ri32(mut a, RCX, 7)
     and_ri32(mut a, RCX, -8)
+    if has_scratch {
+        let l_ab_main = new_label(mut a)
+        load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+        load_data64(mut a, R11, DATA_AST_ACTIVE)
+        or_rr(mut a, R10, R11)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x84, l_ab_main)
+        push_r(mut a, R12)
+        lea_disp(mut a, R12, RCX, 16)
+        if is_win {
+            sub_ri32(mut a, RSP, 32)
+            mov_rr(mut a, R8, R12)
+            mov_ri64(mut a, RDX, 8)
+            load_data64(mut a, RCX, DATA_HEAP)
+            call_iat(mut a, IAT_HEAP_ALLOC)
+            add_ri32(mut a, RSP, 32)
+        } else {
+            push_r(mut a, RDI)
+            push_r(mut a, RSI)
+            mov_rr(mut a, RSI, R12)
+            mov_ri64(mut a, RDI, 0)
+            mov_ri64(mut a, RDX, 3)
+            mov_ri64(mut a, R10, 0x22)
+            mov_ri64(mut a, R8, -1)
+            mov_ri64(mut a, R9, 0)
+            mov_ri64(mut a, RAX, 9)
+            syscall_op(mut a)
+            pop_r(mut a, RSI)
+            pop_r(mut a, RDI)
+        }
+        let l_ab_ast = new_label(mut a)
+        let l_ab_done = new_label(mut a)
+        load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+        test_rr(mut a, R10, R10)
+        jcc_label(mut a, 0x84, l_ab_ast)
+        load_data64(mut a, R10, DATA_SCRATCH_BIG)
+        store64(mut a, RAX, 0, R10)
+        store64(mut a, RAX, 8, R12)
+        store_data64(mut a, DATA_SCRATCH_BIG, RAX)
+        jmp_label(mut a, l_ab_done)
+        bind_label(mut a, l_ab_ast)
+        load_data64(mut a, R10, DATA_AST_BIG)
+        store64(mut a, RAX, 0, R10)
+        store64(mut a, RAX, 8, R12)
+        store_data64(mut a, DATA_AST_BIG, RAX)
+        bind_label(mut a, l_ab_done)
+        add_ri32(mut a, RAX, 16)
+        pop_r(mut a, R12)
+        ret_op(mut a)
+        bind_label(mut a, l_ab_main)
+    }
     if is_win {
         sub_ri32(mut a, RSP, 40)
         mov_rr(mut a, R8, RCX)
@@ -1729,6 +1874,13 @@ fn emit_micro_runtime(a: mut Asm, main_fn: i32) -> (i64, List<i64>) {
     jcc_label(mut a, 0x84, l_f_ret)
     cmp_ri32(mut a, RDX, 0)
     jcc_label(mut a, 0x8E, l_f_ret)
+    if has_scratch {
+        load_data64(mut a, R8, DATA_SCRATCH_ACTIVE)
+        load_data64(mut a, R9, DATA_AST_ACTIVE)
+        or_rr(mut a, R8, R9)
+        test_rr(mut a, R8, R8)
+        jcc_label(mut a, 0x85, l_f_ret)
+    }
     cmp_ri32(mut a, RDX, 65536)
     jcc_label(mut a, 0x8F, l_f_big)
     emit_size_class(mut a, RDX, R10, R9, l_f_ret)
@@ -2287,14 +2439,16 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     pop_r(mut a, RBX)
     ret_op(mut a)
 
-    // 25: RT_STR_COPY(rcx = StrBuf*) -> rax = cloned StrBuf* (zero-data-copy for cap==0 literals, exact-fit otherwise!)
+    // 25: RT_STR_COPY(rcx = StrBuf*) -> rax = cloned StrBuf* (TRUE COW: freeze src->cap=0 only if non-zero, 24B header only, 0 memcpy!)
     rt_offs[usize.wrap(RT_STR_COPY)] = here(a)
-    load64(mut a, R8, RCX, 16) // cap
-    let l_sc_mut = new_label(mut a)
+    mov_ri64(mut a, R8, 0)
+    let l_sc_frozen = new_label(mut a)
+    load64(mut a, R9, RCX, 16)
+    test_rr(mut a, R9, R9)
+    jcc_label(mut a, 0x84, l_sc_frozen)
+    store64(mut a, RCX, 16, R8) // freeze src buffer as COW (RT_STR_ENSURE allocates fresh on mutate!)
+    bind_label(mut a, l_sc_frozen)
     let l_sc_slow = new_label(mut a)
-    test_rr(mut a, R8, R8)
-    jcc_label(mut a, 0x85, l_sc_mut)
-    // cap == 0 (immutable .rdata literal): allocate 24B header sharing data with cap=0 (COW on mutate!)
     load_data64(mut a, R10, DATA_MT_ACTIVE)
     test_rr(mut a, R10, R10)
     jcc_label(mut a, 0x85, l_sc_slow)
@@ -2308,53 +2462,88 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     load64(mut a, R11, RCX, 8)
     store64(mut a, RAX, 0, R10)
     store64(mut a, RAX, 8, R11)
-    mov_ri64(mut a, R11, 0)
-    store64(mut a, RAX, 16, R11)
+    store64(mut a, RAX, 16, R8)
     ret_op(mut a)
-    bind_label(mut a, l_sc_mut)
     bind_label(mut a, l_sc_slow)
     push_r(mut a, RBX)
     push_r(mut a, R12)
     push_r(mut a, R13)
     mov_rr(mut a, R12, RCX)
-    load64(mut a, R13, R12, 8) // len
     mov_ri64(mut a, RCX, 24)
     call_rt(mut a, RT_ALLOC)
-    mov_rr(mut a, RBX, RAX)
-    load64(mut a, R8, R12, 16)
-    let l_sc_s_mut = new_label(mut a)
-    test_rr(mut a, R8, R8)
-    jcc_label(mut a, 0x85, l_sc_s_mut)
     load64(mut a, R9, R12, 0)
-    store64(mut a, RBX, 0, R9)
-    store64(mut a, RBX, 8, R13)
-    mov_ri64(mut a, R9, 0)
-    store64(mut a, RBX, 16, R9)
-    mov_rr(mut a, RAX, RBX)
-    pop_r(mut a, R13)
-    pop_r(mut a, R12)
-    pop_r(mut a, RBX)
-    ret_op(mut a)
-    bind_label(mut a, l_sc_s_mut)
-    lea_disp(mut a, RCX, R13, 1)
-    call_rt(mut a, RT_ALLOC)
-    store64(mut a, RBX, 0, RAX)
-    store64(mut a, RBX, 8, R13)
-    lea_disp(mut a, R9, R13, 1)
-    store64(mut a, RBX, 16, R9)
-    mov_rr(mut a, RCX, RAX)
-    load64(mut a, RDX, R12, 0)
-    mov_rr(mut a, R8, R13)
-    call_rt(mut a, RT_MEMCPY)
-    mov_rr(mut a, RAX, RBX)
+    load64(mut a, R10, R12, 8)
+    mov_ri64(mut a, R11, 0)
+    store64(mut a, RAX, 0, R9)
+    store64(mut a, RAX, 8, R10)
+    store64(mut a, RAX, 16, R11)
     pop_r(mut a, R13)
     pop_r(mut a, R12)
     pop_r(mut a, RBX)
     ret_op(mut a)
     resolve_local_labels(mut a)
 
-    // 26: RT_STR_SLICE(rcx = StrBuf*, rdx = start, r8 = end (-1 = len)) -> rax = new StrBuf*
+    // 26: RT_STR_SLICE(rcx = StrBuf*, rdx = start, r8 = end (-1 = len)) -> rax = new COW StrBuf* (fast single-bump path!)
     rt_offs[usize.wrap(RT_STR_SLICE)] = here(a)
+    load64(mut a, R9, RCX, 8)   // len
+    let l_slf1 = new_label(mut a)
+    cmp_ri32(mut a, R8, 0)
+    jcc_label(mut a, 0x8D, l_slf1)
+    mov_rr(mut a, R8, R9)
+    bind_label(mut a, l_slf1)
+    let l_slf2 = new_label(mut a)
+    cmp_ri32(mut a, RDX, 0)
+    jcc_label(mut a, 0x8D, l_slf2)
+    mov_ri64(mut a, RDX, 0)
+    bind_label(mut a, l_slf2)
+    let l_slf3 = new_label(mut a)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x8E, l_slf3)
+    mov_rr(mut a, R8, R9)
+    bind_label(mut a, l_slf3)
+    sub_rr(mut a, R8, RDX)      // R8 = slice_len
+    let l_slf4 = new_label(mut a)
+    cmp_ri32(mut a, R8, 0)
+    jcc_label(mut a, 0x8D, l_slf4)
+    mov_ri64(mut a, R8, 0)
+    bind_label(mut a, l_slf4)
+    // Fast single-bump path for slice_len <= 4000 single-threaded (0 prologue, 0 RT_ALLOC, 0 RT_MEMCPY, COW cap=0!)
+    let l_sl_slow = new_label(mut a)
+    cmp_ri32(mut a, R8, 4000)
+    jcc_label(mut a, 0x8F, l_sl_slow)
+    load_data64(mut a, R10, DATA_MT_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sl_slow)
+    lea_disp(mut a, R9, R8, 32)  // 24 + slice_len + 1 + 7
+    and_ri32(mut a, R9, -8)      // 8-byte aligned total
+    load_data64(mut a, RAX, DATA_ARENA_CUR)
+    lea_sib_scale(mut a, R10, RAX, R9, 0)
+    load_data64(mut a, R11, DATA_ARENA_END)
+    cmp_rr(mut a, R10, R11)
+    jcc_label(mut a, 0x87, l_sl_slow)
+    store_data64(mut a, DATA_ARENA_CUR, R10)
+    lea_disp(mut a, R10, RAX, 24) // dst_data
+    store64(mut a, RAX, 0, R10)
+    store64(mut a, RAX, 8, R8)
+    mov_ri64(mut a, R11, 0)
+    store64(mut a, RAX, 16, R11)  // cap = 0 (COW!)
+    load64(mut a, R9, RCX, 0)
+    add_rr(mut a, R9, RDX)        // src_ptr = s->data + start
+    mov_ri64(mut a, RDX, 0)       // idx = 0
+    let l_sl_cp = new_label(mut a)
+    let l_sl_done = new_label(mut a)
+    bind_label(mut a, l_sl_cp)
+    cmp_rr(mut a, RDX, R8)
+    jcc_label(mut a, 0x8D, l_sl_done)
+    load_u8_idx(mut a, R11, R9, RDX)
+    store_u8_idx(mut a, R10, RDX, R11)
+    add_ri32(mut a, RDX, 1)
+    jmp_label(mut a, l_sl_cp)
+    bind_label(mut a, l_sl_done)
+    mov_ri64(mut a, R11, 0)
+    store_u8_idx(mut a, R10, R8, R11) // NUL terminate!
+    ret_op(mut a)
+    bind_label(mut a, l_sl_slow)
     push_r(mut a, RBP)
     mov_rr(mut a, RBP, RSP)
     sub_ri32(mut a, RSP, 64)
@@ -2364,29 +2553,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     store64(mut a, RBP, -32, R14)
     mov_rr(mut a, R12, RCX)     // s
     mov_rr(mut a, R13, RDX)     // start
-    mov_rr(mut a, R14, R8)      // end
-    load64(mut a, R9, R12, 8)   // len
-    let l_sl1 = new_label(mut a)
-    cmp_ri32(mut a, R14, 0)
-    jcc_label(mut a, 0x8D, l_sl1)
-    mov_rr(mut a, R14, R9)
-    bind_label(mut a, l_sl1)
-    let l_sl2 = new_label(mut a)
-    cmp_ri32(mut a, R13, 0)
-    jcc_label(mut a, 0x8D, l_sl2)
-    mov_ri64(mut a, R13, 0)
-    bind_label(mut a, l_sl2)
-    let l_sl3 = new_label(mut a)
-    cmp_rr(mut a, R14, R9)
-    jcc_label(mut a, 0x8E, l_sl3)
-    mov_rr(mut a, R14, R9)
-    bind_label(mut a, l_sl3)
-    sub_rr(mut a, R14, R13)     // slice_len
-    let l_sl4 = new_label(mut a)
-    cmp_ri32(mut a, R14, 0)
-    jcc_label(mut a, 0x8D, l_sl4)
-    mov_ri64(mut a, R14, 0)
-    bind_label(mut a, l_sl4)
+    mov_rr(mut a, R14, R8)      // slice_len (already clamped!)
     mov_ri64(mut a, RCX, 24)
     call_rt(mut a, RT_ALLOC)
     mov_rr(mut a, RBX, RAX)
@@ -2395,8 +2562,8 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     call_rt(mut a, RT_ALLOC)
     store64(mut a, RBX, 0, RAX)
     store64(mut a, RBX, 8, R14)
-    lea_disp(mut a, R9, R14, 1)
-    store64(mut a, RBX, 16, R9)
+    mov_ri64(mut a, R9, 0)
+    store64(mut a, RBX, 16, R9) // cap = 0 (COW!)
     mov_rr(mut a, RCX, RAX)
     load64(mut a, RDX, R12, 0)
     add_rr(mut a, RDX, R13)
@@ -5145,6 +5312,364 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     load64(mut a, RBX, RBP, -8)
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
     resolve_local_labels(mut a)
+
+    // 79: RT_SCRATCH_CTRL(rcx = mode: 0=begin, 1=pause, 2=end_reuse, 3=end_free_all, 4=ast_begin, 5=ast_pause, 6=ast_free, 7=main_enter, 8=main_exit)
+    rt_offs[usize.wrap(RT_SCRATCH_CTRL)] = here(a)
+    emit_rt_scratch_ctrl(mut a, is_win)
+}
+
+fn emit_rt_scratch_ctrl(a: mut Asm, is_win: bool) {
+    let l_sc_pause = new_label(mut a)
+    let l_sc_end = new_label(mut a)
+    let l_ast_beg = new_label(mut a)
+    let l_ast_pau = new_label(mut a)
+    let l_ast_fre = new_label(mut a)
+    let l_main_ent = new_label(mut a)
+    let l_main_ext = new_label(mut a)
+    let l_sc_ret = new_label(mut a)
+    cmp_ri32(mut a, RCX, 7)
+    jcc_label(mut a, 0x8D, l_main_ent)
+    cmp_ri32(mut a, RCX, 4)
+    jcc_label(mut a, 0x8D, l_ast_beg)
+    // While paused via main_enter (PAUSE_DEPTH > 0), ignore nested scratch_begin/pause/end/free!
+    load_data64(mut a, R10, DATA_SCRATCH_PAUSE_DEPTH)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sc_ret)
+    cmp_ri32(mut a, RCX, 0)
+    jcc_label(mut a, 0x85, l_sc_pause)
+    load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_SAVED_CUR, R8)
+    store_data64(mut a, DATA_SAVED_END, R9)
+    load_data64(mut a, R8, DATA_SCRATCH_CUR)
+    load_data64(mut a, R9, DATA_SCRATCH_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 1)
+    store_data64(mut a, DATA_SCRATCH_ACTIVE, R10)
+    ret_op(mut a)
+    bind_label(mut a, l_sc_pause)
+    cmp_ri32(mut a, RCX, 1)
+    jcc_label(mut a, 0x85, l_sc_end)
+    load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_SCRATCH_CUR, R8)
+    store_data64(mut a, DATA_SCRATCH_END, R9)
+    load_data64(mut a, R8, DATA_SAVED_CUR)
+    load_data64(mut a, R9, DATA_SAVED_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_SCRATCH_ACTIVE, R10)
+    ret_op(mut a)
+    bind_label(mut a, l_sc_end)
+    push_r(mut a, RBX)
+    push_r(mut a, R12)
+    push_r(mut a, R13)
+    push_r(mut a, R14)
+    mov_rr(mut a, RBX, RCX)
+    let l_sce_np = new_label(mut a)
+    load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_sce_np)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_SCRATCH_CUR, R8)
+    store_data64(mut a, DATA_SCRATCH_END, R9)
+    load_data64(mut a, R8, DATA_SAVED_CUR)
+    load_data64(mut a, R9, DATA_SAVED_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_SCRATCH_ACTIVE, R10)
+    bind_label(mut a, l_sce_np)
+    load_data64(mut a, R12, DATA_SCRATCH_BIG)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_SCRATCH_BIG, R10)
+    let l_sb_loop = new_label(mut a)
+    let l_sb_done = new_label(mut a)
+    bind_label(mut a, l_sb_loop)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x84, l_sb_done)
+    load64(mut a, R13, R12, 0)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, RDX, 0)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+    } else {
+        push_r(mut a, RDI); push_r(mut a, RSI)
+        mov_rr(mut a, RDI, R12)
+        load64(mut a, RSI, R12, 8)
+        mov_ri64(mut a, RAX, 11)
+        syscall_op(mut a)
+        pop_r(mut a, RSI); pop_r(mut a, RDI)
+    }
+    mov_rr(mut a, R12, R13)
+    jmp_label(mut a, l_sb_loop)
+    bind_label(mut a, l_sb_done)
+    load_data64(mut a, R14, DATA_SCRATCH_HEAD)
+    let l_sh_done = new_label(mut a)
+    test_rr(mut a, R14, R14)
+    jcc_label(mut a, 0x84, l_sh_done)
+    let l_sh_freeall = new_label(mut a)
+    cmp_ri32(mut a, RBX, 3)
+    jcc_label(mut a, 0x84, l_sh_freeall)
+    load64(mut a, R12, R14, 0)
+    mov_ri64(mut a, R10, 0)
+    store64(mut a, R14, 0, R10)
+    let l_ov_loop = new_label(mut a)
+    let l_ov_done = new_label(mut a)
+    bind_label(mut a, l_ov_loop)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x84, l_ov_done)
+    load64(mut a, R13, R12, 0)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, RDX, 0)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+    } else {
+        push_r(mut a, RDI); push_r(mut a, RSI)
+        mov_rr(mut a, RDI, R12)
+        mov_ri64(mut a, RSI, 4194304)
+        mov_ri64(mut a, RAX, 11)
+        syscall_op(mut a)
+        pop_r(mut a, RSI); pop_r(mut a, RDI)
+    }
+    mov_rr(mut a, R12, R13)
+    jmp_label(mut a, l_ov_loop)
+    bind_label(mut a, l_ov_done)
+    lea_disp(mut a, R8, R14, 16)
+    lea_disp(mut a, R9, R14, 4194304)
+    load_data64(mut a, R10, DATA_SCRATCH_CUR)
+    let l_z_clamp = new_label(mut a)
+    cmp_rr(mut a, R10, R8)
+    jcc_label(mut a, 0x82, l_z_clamp)
+    cmp_rr(mut a, R10, R9)
+    jcc_label(mut a, 0x87, l_z_clamp)
+    mov_rr(mut a, R9, R10)
+    bind_label(mut a, l_z_clamp)
+    mov_ri64(mut a, R11, 0)
+    let l_z_lp = new_label(mut a)
+    let l_z_dn = new_label(mut a)
+    bind_label(mut a, l_z_lp)
+    cmp_rr(mut a, R8, R9)
+    jcc_label(mut a, 0x8D, l_z_dn)
+    store64(mut a, R8, 0, R11)
+    add_ri32(mut a, R8, 8)
+    jmp_label(mut a, l_z_lp)
+    bind_label(mut a, l_z_dn)
+    lea_disp(mut a, R8, R14, 16)
+    lea_disp(mut a, R9, R14, 4194304)
+    store_data64(mut a, DATA_SCRATCH_CUR, R8)
+    store_data64(mut a, DATA_SCRATCH_END, R9)
+    jmp_label(mut a, l_sh_done)
+    bind_label(mut a, l_sh_freeall)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_SCRATCH_HEAD, R10)
+    store_data64(mut a, DATA_SCRATCH_CUR, R10)
+    store_data64(mut a, DATA_SCRATCH_END, R10)
+    mov_rr(mut a, R12, R14)
+    let l_fa_loop = new_label(mut a)
+    bind_label(mut a, l_fa_loop)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x84, l_sh_done)
+    load64(mut a, R13, R12, 0)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, RDX, 0)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+    } else {
+        push_r(mut a, RDI); push_r(mut a, RSI)
+        mov_rr(mut a, RDI, R12)
+        mov_ri64(mut a, RSI, 4194304)
+        mov_ri64(mut a, RAX, 11)
+        syscall_op(mut a)
+        pop_r(mut a, RSI); pop_r(mut a, RDI)
+    }
+    mov_rr(mut a, R12, R13)
+    jmp_label(mut a, l_fa_loop)
+    bind_label(mut a, l_sh_done)
+    pop_r(mut a, R14)
+    pop_r(mut a, R13)
+    pop_r(mut a, R12)
+    pop_r(mut a, RBX)
+    bind_label(mut a, l_sc_ret)
+    ret_op(mut a)
+    // mode 4: ast_begin
+    bind_label(mut a, l_ast_beg)
+    cmp_ri32(mut a, RCX, 4)
+    jcc_label(mut a, 0x85, l_ast_pau)
+    load_data64(mut a, R10, DATA_AST_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_AST_SAVED_CUR, R8)
+    store_data64(mut a, DATA_AST_SAVED_END, R9)
+    load_data64(mut a, R8, DATA_AST_CUR)
+    load_data64(mut a, R9, DATA_AST_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 1)
+    store_data64(mut a, DATA_AST_ACTIVE, R10)
+    ret_op(mut a)
+    // mode 5: ast_pause
+    bind_label(mut a, l_ast_pau)
+    cmp_ri32(mut a, RCX, 5)
+    jcc_label(mut a, 0x85, l_ast_fre)
+    load_data64(mut a, R10, DATA_AST_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_AST_CUR, R8)
+    store_data64(mut a, DATA_AST_END, R9)
+    load_data64(mut a, R8, DATA_AST_SAVED_CUR)
+    load_data64(mut a, R9, DATA_AST_SAVED_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_AST_ACTIVE, R10)
+    ret_op(mut a)
+    // mode 6: ast_free (frees all AST_BIG and AST_HEAD chunks!)
+    bind_label(mut a, l_ast_fre)
+    push_r(mut a, RBX)
+    push_r(mut a, R12)
+    push_r(mut a, R13)
+    push_r(mut a, R14)
+    let l_af_np = new_label(mut a)
+    load_data64(mut a, R10, DATA_AST_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_af_np)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_AST_CUR, R8)
+    store_data64(mut a, DATA_AST_END, R9)
+    load_data64(mut a, R8, DATA_AST_SAVED_CUR)
+    load_data64(mut a, R9, DATA_AST_SAVED_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_AST_ACTIVE, R10)
+    bind_label(mut a, l_af_np)
+    load_data64(mut a, R12, DATA_AST_BIG)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_AST_BIG, R10)
+    let l_afb_loop = new_label(mut a)
+    let l_afb_done = new_label(mut a)
+    bind_label(mut a, l_afb_loop)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x84, l_afb_done)
+    load64(mut a, R13, R12, 0)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, RDX, 0)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+    } else {
+        push_r(mut a, RDI); push_r(mut a, RSI)
+        mov_rr(mut a, RDI, R12)
+        load64(mut a, RSI, R12, 8)
+        mov_ri64(mut a, RAX, 11)
+        syscall_op(mut a)
+        pop_r(mut a, RSI); pop_r(mut a, RDI)
+    }
+    mov_rr(mut a, R12, R13)
+    jmp_label(mut a, l_afb_loop)
+    bind_label(mut a, l_afb_done)
+    load_data64(mut a, R12, DATA_AST_HEAD)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_AST_HEAD, R10)
+    store_data64(mut a, DATA_AST_CUR, R10)
+    store_data64(mut a, DATA_AST_END, R10)
+    let l_afh_loop = new_label(mut a)
+    bind_label(mut a, l_afh_loop)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x84, l_sh_done)
+    load64(mut a, R13, R12, 0)
+    if is_win {
+        sub_ri32(mut a, RSP, 40)
+        mov_rr(mut a, R8, R12)
+        mov_ri64(mut a, RDX, 0)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_FREE)
+        add_ri32(mut a, RSP, 40)
+    } else {
+        push_r(mut a, RDI); push_r(mut a, RSI)
+        mov_rr(mut a, RDI, R12)
+        mov_ri64(mut a, RSI, 4194304)
+        mov_ri64(mut a, RAX, 11)
+        syscall_op(mut a)
+        pop_r(mut a, RSI); pop_r(mut a, RDI)
+    }
+    mov_rr(mut a, R12, R13)
+    jmp_label(mut a, l_afh_loop)
+    // mode 7: main_enter (nested pause of active scratch arena; no-op if scratch not active!)
+    bind_label(mut a, l_main_ent)
+    cmp_ri32(mut a, RCX, 7)
+    jcc_label(mut a, 0x85, l_main_ext)
+    load_data64(mut a, R10, DATA_SCRATCH_PAUSE_DEPTH)
+    test_rr(mut a, R10, R10)
+    let l_me_first = new_label(mut a)
+    jcc_label(mut a, 0x84, l_me_first)
+    add_ri32(mut a, R10, 1)
+    store_data64(mut a, DATA_SCRATCH_PAUSE_DEPTH, R10)
+    ret_op(mut a)
+    bind_label(mut a, l_me_first)
+    load_data64(mut a, R10, DATA_SCRATCH_ACTIVE)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_SCRATCH_CUR, R8)
+    store_data64(mut a, DATA_SCRATCH_END, R9)
+    load_data64(mut a, R8, DATA_SAVED_CUR)
+    load_data64(mut a, R9, DATA_SAVED_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 0)
+    store_data64(mut a, DATA_SCRATCH_ACTIVE, R10)
+    mov_ri64(mut a, R10, 1)
+    store_data64(mut a, DATA_SCRATCH_PAUSE_DEPTH, R10)
+    ret_op(mut a)
+    // mode 8: main_exit (resume scratch arena when pause depth hits 0!)
+    bind_label(mut a, l_main_ext)
+    load_data64(mut a, R10, DATA_SCRATCH_PAUSE_DEPTH)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x84, l_sc_ret)
+    sub_ri32(mut a, R10, 1)
+    store_data64(mut a, DATA_SCRATCH_PAUSE_DEPTH, R10)
+    test_rr(mut a, R10, R10)
+    jcc_label(mut a, 0x85, l_sc_ret)
+    load_data64(mut a, R8, DATA_ARENA_CUR)
+    load_data64(mut a, R9, DATA_ARENA_END)
+    store_data64(mut a, DATA_SAVED_CUR, R8)
+    store_data64(mut a, DATA_SAVED_END, R9)
+    load_data64(mut a, R8, DATA_SCRATCH_CUR)
+    load_data64(mut a, R9, DATA_SCRATCH_END)
+    store_data64(mut a, DATA_ARENA_CUR, R8)
+    store_data64(mut a, DATA_ARENA_END, R9)
+    mov_ri64(mut a, R10, 1)
+    store_data64(mut a, DATA_SCRATCH_ACTIVE, R10)
+    ret_op(mut a)
+    resolve_local_labels(mut a)
 }
 
 // --- User Function Lowering: Register-Allocated, Instruction-Fused, TCO x86-64 Codegen ---
@@ -5181,6 +5706,12 @@ struct FnAlloc {
     frame_sz: i64
     omit_frame: bool
     omit_rbp: bool
+    // Flat O(1) lookup tables indexed by inst.id (0 hash lookups, 0 RT_PAIR allocs in emit_function!)
+    val_gpr: List<i32>
+    val_xmm: List<i32>
+    def_gpr: List<i32>
+    val_slot: List<i64>
+    skip_flags: List<u8>
 }
 
 fn resolve_id(f: IrFn, v: i32) -> i32 {
@@ -5196,6 +5727,19 @@ fn resolve_id(f: IrFn, v: i32) -> i32 {
         }
     }
     return cur
+}
+
+fn glob_reg_to_bit(r: i32) -> i64 {
+    if r == R12 { return 1i64 << 0 }
+    if r == R13 { return 1i64 << 1 }
+    if r == R14 { return 1i64 << 2 }
+    if r == R15 { return 1i64 << 3 }
+    if r == RBX { return 1i64 << 4 }
+    if r == RSI { return 1i64 << 5 }
+    if r == RDI { return 1i64 << 6 }
+    if r == R8 { return 1i64 << 7 }
+    if r == R9 { return 1i64 << 8 }
+    return 0
 }
 
 fn fits_i32(v: i64) -> bool {
@@ -5216,13 +5760,13 @@ fn const_i64_of(f: IrFn, v: i32) -> i64? {
 fn direct_gpr(f: IrFn, fa: FnAlloc, v: i32) -> i32 {
     let cur = resolve_id(f, v)
     if cur < 0 { return -1 }
-    if let r = fa.ssa_gpr.get(cur) { return r }
-    if let r = fa.temp_gpr.get(cur) { return r }
-    if let slot = fa.no_spill_load.get(cur) {
-        if let r = fa.alloca_gpr.get(slot) { return r }
+    let u = usize.wrap(cur)
+    if u < fa.val_gpr.len() {
+        let r = fa.val_gpr[u]
+        if r >= 0 { return r }
     }
-    if match f.insts[usize.wrap(cur)].op { ConstInt => true, _ => false } {
-        if let cr = fa.const_gpr.get(f.insts[usize.wrap(cur)].imm) { return cr }
+    if fa.const_gpr_vals.len() > 0 and match f.insts[u].op { ConstInt => true, _ => false } {
+        if let cr = fa.const_gpr.get(f.insts[u].imm) { return cr }
     }
     return -1
 }
@@ -5231,27 +5775,26 @@ fn direct_gpr(f: IrFn, fa: FnAlloc, v: i32) -> i32 {
 fn direct_xmm(f: IrFn, fa: FnAlloc, v: i32) -> i32 {
     let cur = resolve_id(f, v)
     if cur < 0 { return -1 }
-    if let x = fa.temp_xmm.get(cur) { return x }
-    if let slot = fa.no_spill_load.get(cur) {
-        if let x = fa.alloca_xmm.get(slot) { return x }
-    }
+    let u = usize.wrap(cur)
+    if u < fa.val_xmm.len() { return fa.val_xmm[u] }
     return -1
 }
 
 fn load_val(a: mut Asm, f: IrFn, fa: FnAlloc, reg: i32, v: i32) {
     let cur = resolve_id(f, v)
     if cur < 0 { mov_ri64(mut a, reg, 0); return }
-    let dr = direct_gpr(f, fa, cur)
-    if dr >= 0 {
-        mov_rr(mut a, reg, dr)
-        return
-    }
-    let dx = direct_xmm(f, fa, cur)
-    if dx >= 0 {
-        movq_r_x(mut a, reg, dx)
-        return
-    }
     let cu = usize.wrap(cur)
+    if cu < fa.val_gpr.len() {
+        let dr = fa.val_gpr[cu]
+        if dr >= 0 { mov_rr(mut a, reg, dr); return }
+    }
+    if fa.const_gpr_vals.len() > 0 and match f.insts[cu].op { ConstInt => true, _ => false } {
+        if let cr = fa.const_gpr.get(f.insts[cu].imm) { mov_rr(mut a, reg, cr); return }
+    }
+    if cu < fa.val_xmm.len() {
+        let dx = fa.val_xmm[cu]
+        if dx >= 0 { movq_r_x(mut a, reg, dx); return }
+    }
     if match f.insts[cu].op { ConstInt => true, _ => false } {
         mov_ri64(mut a, reg, f.insts[cu].imm)
         return
@@ -5261,7 +5804,8 @@ fn load_val(a: mut Asm, f: IrFn, fa: FnAlloc, reg: i32, v: i32) {
         mov_ri64(mut a, reg, bits)
         return
     }
-    if let soff = fa.slot_offs.get(cur) {
+    let soff: i64 = if cu < fa.val_slot.len() { fa.val_slot[cu] } else { 0 }
+    if soff != 0 {
         load64(mut a, reg, RBP, soff)
     } else {
         mov_ri64(mut a, reg, 0)
@@ -5302,16 +5846,13 @@ fn intern_f64_const(a: mut Asm, fp: mut F64Pool, bits: i64) -> i32 {
 }
 
 fn store_f64_val(a: mut Asm, fa: FnAlloc, v: i32, src_x: i32) {
-    if let r = fa.ssa_gpr.get(v) {
-        movq_r_x(mut a, r, src_x)
-        return
+    let u = usize.wrap(v)
+    if u < fa.def_gpr.len() {
+        let r = fa.def_gpr[u]
+        if r >= 0 { movq_r_x(mut a, r, src_x); return }
     }
-    if let r = fa.temp_gpr.get(v) {
-        movq_r_x(mut a, r, src_x)
-        return
-    }
-    if let soff = fa.slot_offs.get(v) {
-        movsd_mx(mut a, RBP, soff, src_x)
+    if u < fa.val_slot.len() and fa.val_slot[u] != 0 {
+        movsd_mx(mut a, RBP, fa.val_slot[u], src_x)
     }
 }
 
@@ -5332,8 +5873,8 @@ fn load_f64_xmm_p(a: mut Asm, f: IrFn, fa: FnAlloc, fp: mut F64Pool, dst_x: i32,
         movq_x_r(mut a, dst_x, dr)
         return
     }
-    if let soff = fa.slot_offs.get(cur) {
-        movsd_xm(mut a, dst_x, RBP, soff)
+    if cur >= 0 and usize.wrap(cur) < fa.val_slot.len() and fa.val_slot[usize.wrap(cur)] != 0 {
+        movsd_xm(mut a, dst_x, RBP, fa.val_slot[usize.wrap(cur)])
         return
     }
     let r = get_gpr(mut a, f, fa, v, RAX)
@@ -5352,8 +5893,8 @@ fn load_f64_xmm(a: mut Asm, f: IrFn, fa: FnAlloc, dst_x: i32, v: i32) {
         movq_x_r(mut a, dst_x, dr)
         return
     }
-    if let soff = fa.slot_offs.get(cur) {
-        movsd_xm(mut a, dst_x, RBP, soff)
+    if cur >= 0 and usize.wrap(cur) < fa.val_slot.len() and fa.val_slot[usize.wrap(cur)] != 0 {
+        movsd_xm(mut a, dst_x, RBP, fa.val_slot[usize.wrap(cur)])
         return
     }
     let r = get_gpr(mut a, f, fa, v, RAX)
@@ -5368,35 +5909,35 @@ fn get_xmm(a: mut Asm, f: IrFn, fa: FnAlloc, v: i32, scratch_x: i32) -> i32 {
 }
 
 fn store_val(a: mut Asm, fa: FnAlloc, v: i32, reg: i32) {
-    if let r = fa.ssa_gpr.get(v) {
-        mov_rr(mut a, r, reg)
-        return
+    let u = usize.wrap(v)
+    if u < fa.def_gpr.len() {
+        let r = fa.def_gpr[u]
+        if r >= 0 { mov_rr(mut a, r, reg); return }
     }
-    if let r = fa.temp_gpr.get(v) {
-        mov_rr(mut a, r, reg)
-        return
-    }
-    if let soff = fa.slot_offs.get(v) {
-        store64(mut a, RBP, soff, reg)
+    if u < fa.val_slot.len() and fa.val_slot[u] != 0 {
+        store64(mut a, RBP, fa.val_slot[u], reg)
     }
 }
 
 fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
-    if let r = fa.ssa_gpr.get(v) { return r }
-    if let r = fa.temp_gpr.get(v) { return r }
+    let u = usize.wrap(v)
+    if u < fa.def_gpr.len() {
+        let r = fa.def_gpr[u]
+        if r >= 0 { return r }
+    }
     return RAX
 }
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | CallIndirect | HeapAlloc | Free | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | Free | ScratchCtrl | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | WriteRaw | StdinRead | WallClockMs | CryptoRandom | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapFindPtr | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | OsSleep | OsCurrentExe | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | FsMkdir | FsIsDir | FsExists | DlOpen | DlSym | DlClose | ThreadSpawn | ThreadJoin | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Free | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Free | ScratchCtrl | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | CaptureEnd | WriteRaw | CryptoRandom | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit | OsSleep | DlClose | ThreadJoin => false,
         _ => true,
     }
 }
@@ -5422,23 +5963,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     let n_blks = f.blocks.len()
     let n_insts = f.insts.len()
 
-    // 1. Detect leaf function (no calls, runtime calls, or AVX2 vector kernels that clobber YMM0..5)
-    var is_leaf = true
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[u].dead { continue }
-            if is_call_clobber(f.insts[u].op) {
-                is_leaf = false
-                break
-            }
-        }
-        if not is_leaf { break }
-    }
-
-    // 2. Detect true loop nest depth via back-edges (ignoring `if.end` merge edges!)
+    // 1+2. Detect true loop nest depth via back-edges (ignoring `if.end` merge edges!)
     var loop_depth: List<i32> = [0; n_blks]
+    var has_any_loop = false
     for bi in 0usize..n_blks {
         let blen = f.blocks[bi].insts.len()
         if blen == 0 { continue }
@@ -5447,147 +5974,196 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         if match lop { Br => true, _ => false } {
             let tgt = usize.wrap(f.insts[lu].imm)
             if tgt <= bi and tgt < n_blks and f.blocks[tgt].name != "if.end" {
+                has_any_loop = true
                 for k in tgt..(bi + 1) { loop_depth[k] += 1 }
             }
         } else if match lop { CondBr => true, _ => false } {
             let t1 = usize.wrap(f.insts[lu].imm)
             let t2 = usize.wrap(f.insts[lu].imm2)
             if t1 <= bi and t1 < n_blks and f.blocks[t1].name != "if.end" {
+                has_any_loop = true
                 for k in t1..(bi + 1) { loop_depth[k] += 1 }
             }
             if t2 <= bi and t2 < n_blks and f.blocks[t2].name != "if.end" {
+                has_any_loop = true
                 for k in t2..(bi + 1) { loop_depth[k] += 1 }
             }
         }
     }
 
-    // 3. Find non-escaping 8-byte scalar Allocas and identify which are pure F64
-    var scalar_allocas = Set<i32>()
-    var f64_allocas = Set<i32>()
+    // 3. Single fused O(N) scan: leaf check, non-escaping 8-byte scalar/f64 allocas, scores,
+    // use_count, def_blk, min_blk, max_blk, use_blk, last_use_pos, and last_call_pos!
+    var is_scalar_alloca: List<u8> = [0u8; n_insts]
+    var is_f64_alloca: List<u8> = [0u8; n_insts]
+    var n_scalar_allocas: usize = 0
     for i in 0usize..n_insts {
         if not f.insts[i].dead and match f.insts[i].op { Alloca => f.insts[i].imm == 8, _ => false } {
-            scalar_allocas.insert(f.insts[i].id)
-            f64_allocas.insert(f.insts[i].id)
+            is_scalar_alloca[i] = 1u8
+            is_f64_alloca[i] = 1u8
+            n_scalar_allocas += 1
         }
     }
     var use_count: List<i32> = [0; n_insts]
     var def_blk: List<i32> = [-1; n_insts]
-    var scores = Map<i32, i64>()
+    var min_blk: List<i32> = [i32.wrap(n_blks); n_insts]
+    var max_blk: List<i32> = [-1; n_insts]
+    var use_blk: List<i32> = [-1; n_insts]
+    var last_use_pos: List<i32> = [-1; n_insts]
+    var scores: List<i64> = [0; n_insts]
+    var is_leaf = true
+    var has_list_get_or_ptr = false
+    var has_ptr_load = false
+    var has_ptr_load_any = false
+    var has_and_op = false
+    var has_f64_op = false
+    var has_str_cmp = false
+    var has_any_call = false
+    var fn_has_div = false
+    var blk_last_call: List<i32> = [-1; n_blks]
 
     for bi in 0usize..n_blks {
         let ld = loop_depth[bi]
         let wt: i64 = if ld >= 2 { 10000 } else if ld == 1 { 100 } else { 1 }
         let blen = f.blocks[bi].insts.len()
+        let bi32 = i32.wrap(bi)
+        var lcall: i32 = -1
         for ii in 0usize..blen {
             let id = f.blocks[bi].insts[ii]
             let u = usize.wrap(id)
             if f.insts[u].dead { continue }
-            def_blk[u] = i32.wrap(bi)
+            let ii32 = i32.wrap(ii)
+            def_blk[u] = bi32
+            if bi32 < min_blk[u] { min_blk[u] = bi32 }
+            if bi32 > max_blk[u] { max_blk[u] = bi32 }
             let iop = f.insts[u].op
+            if is_call_clobber(iop) {
+                is_leaf = false
+                lcall = ii32
+            }
+            if match iop { PtrLoadIdx8 => true, _ => false } { has_ptr_load = true; has_ptr_load_any = true; has_list_get_or_ptr = true }
+            else if match iop { PtrLoadIdx8Checked => true, _ => false } { has_ptr_load_any = true }
+            else if match iop { ListGetUnchecked => true, _ => false } { has_list_get_or_ptr = true }
+            else if match iop { And => true, _ => false } { has_and_op = true }
+            else if match iop { FAdd | FSub | FMul | FDiv => true, _ => false } { has_f64_op = true }
+            else if match iop { StrEq | StrStartsWith | StrEndsWith => true, _ => false } { has_str_cmp = true }
+            else if match iop { Call => true, _ => false } { has_any_call = true }
+            else if match iop { SDiv | SRem | UDiv | URem | UMulHi | UDivWideQ | UDivWideR => true, _ => false } { fn_has_div = true }
             let ra = resolve_id(f, f.insts[u].a)
             let rb = resolve_id(f, f.insts[u].b)
             let rc = resolve_id(f, f.insts[u].c)
-            if ra >= 0 and usize.wrap(ra) < n_insts { use_count[usize.wrap(ra)] += 1 }
-            if rb >= 0 and usize.wrap(rb) < n_insts { use_count[usize.wrap(rb)] += 1 }
-            if rc >= 0 and usize.wrap(rc) < n_insts { use_count[usize.wrap(rc)] += 1 }
+            if ra >= 0 and usize.wrap(ra) < n_insts {
+                let rau = usize.wrap(ra)
+                use_count[rau] += 1
+                if bi32 < min_blk[rau] { min_blk[rau] = bi32 }
+                if bi32 > max_blk[rau] { max_blk[rau] = bi32 }
+                if use_blk[rau] == -1 { use_blk[rau] = bi32 } else if use_blk[rau] != bi32 { use_blk[rau] = -2 }
+                if ii32 > last_use_pos[rau] { last_use_pos[rau] = ii32 }
+                if is_scalar_alloca[rau] != 0u8 {
+                    let ok_use = match iop { Load | Store => f.insts[u].imm == 0, _ => false }
+                    if not ok_use {
+                        is_scalar_alloca[rau] = 0u8
+                        is_f64_alloca[rau] = 0u8
+                    } else {
+                        scores[rau] += wt * 2
+                        if match iop { Load => not match f.insts[u].ty { F64 => true, _ => false }, _ => false } {
+                            is_f64_alloca[rau] = 0u8
+                        }
+                        if match iop { Store => true, _ => false } {
+                            if rb < 0 or not match f.insts[usize.wrap(rb)].ty { F64 => true, _ => false } {
+                                is_f64_alloca[rau] = 0u8
+                            }
+                        }
+                    }
+                } else if ld > 0 {
+                    let op_a = f.insts[rau].op
+                    if not match op_a { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
+                        if def_blk[rau] >= 0 and def_blk[rau] != bi32 { scores[rau] += wt }
+                    }
+                }
+            }
+            if rb >= 0 and usize.wrap(rb) < n_insts {
+                let rbu = usize.wrap(rb)
+                use_count[rbu] += 1
+                if bi32 < min_blk[rbu] { min_blk[rbu] = bi32 }
+                if bi32 > max_blk[rbu] { max_blk[rbu] = bi32 }
+                if use_blk[rbu] == -1 { use_blk[rbu] = bi32 } else if use_blk[rbu] != bi32 { use_blk[rbu] = -2 }
+                if ii32 > last_use_pos[rbu] { last_use_pos[rbu] = ii32 }
+                if is_scalar_alloca[rbu] != 0u8 {
+                    is_scalar_alloca[rbu] = 0u8
+                    is_f64_alloca[rbu] = 0u8
+                } else if ld > 0 {
+                    let op_b = f.insts[rbu].op
+                    if not match op_b { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
+                        if def_blk[rbu] >= 0 and def_blk[rbu] != bi32 { scores[rbu] += wt }
+                    }
+                }
+            }
+            if rc >= 0 and usize.wrap(rc) < n_insts {
+                let rcu = usize.wrap(rc)
+                use_count[rcu] += 1
+                if bi32 < min_blk[rcu] { min_blk[rcu] = bi32 }
+                if bi32 > max_blk[rcu] { max_blk[rcu] = bi32 }
+                if use_blk[rcu] == -1 { use_blk[rcu] = bi32 } else if use_blk[rcu] != bi32 { use_blk[rcu] = -2 }
+                if ii32 > last_use_pos[rcu] { last_use_pos[rcu] = ii32 }
+                if is_scalar_alloca[rcu] != 0u8 {
+                    is_scalar_alloca[rcu] = 0u8
+                    is_f64_alloca[rcu] = 0u8
+                } else if ld > 0 {
+                    let op_c = f.insts[rcu].op
+                    if not match op_c { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
+                        if def_blk[rcu] >= 0 and def_blk[rcu] != bi32 {
+                            let cw: i64 = if match iop { PtrLoadIdx8Checked => true, _ => false } { wt / 10 } else { wt }
+                            scores[rcu] += cw
+                        }
+                    }
+                }
+            }
             let n_args = f.insts[u].args.len()
             for ai in 0usize..n_args {
                 let rav = resolve_id(f, f.insts[u].args[ai])
-                if rav >= 0 and usize.wrap(rav) < n_insts { use_count[usize.wrap(rav)] += 1 }
-                if scalar_allocas.contains(rav) { scalar_allocas.remove(rav); f64_allocas.remove(rav) }
-            }
-            if rb >= 0 and scalar_allocas.contains(rb) { scalar_allocas.remove(rb); f64_allocas.remove(rb) }
-            if rc >= 0 and scalar_allocas.contains(rc) { scalar_allocas.remove(rc); f64_allocas.remove(rc) }
-            if ra >= 0 and scalar_allocas.contains(ra) {
-                let ok_use = match iop { Load | Store => f.insts[u].imm == 0, _ => false }
-                if not ok_use {
-                    scalar_allocas.remove(ra)
-                    f64_allocas.remove(ra)
-                } else {
-                    scores.insert(ra, (scores.get(ra) ?? 0) + wt * 2)
-                    if match iop { Load => not match f.insts[u].ty { F64 => true, _ => false }, _ => false } {
-                        f64_allocas.remove(ra)
-                    }
-                    if match iop { Store => true, _ => false } {
-                        if rb < 0 or not match f.insts[usize.wrap(rb)].ty { F64 => true, _ => false } {
-                            f64_allocas.remove(ra)
-                        }
-                    }
-                }
-            }
-            // Score non-const SSA operands used inside loops (loop-invariant values & Params!)
-            if ld > 0 {
-                if ra >= 0 and not scalar_allocas.contains(ra) {
-                    let op_a = f.insts[usize.wrap(ra)].op
-                    if not match op_a { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
-                        if def_blk[usize.wrap(ra)] >= 0 and def_blk[usize.wrap(ra)] != i32.wrap(bi) {
-                            scores.insert(ra, (scores.get(ra) ?? 0) + wt)
-                        }
-                    }
-                }
-                if rb >= 0 and not scalar_allocas.contains(rb) {
-                    let op_b = f.insts[usize.wrap(rb)].op
-                    if not match op_b { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
-                        if def_blk[usize.wrap(rb)] >= 0 and def_blk[usize.wrap(rb)] != i32.wrap(bi) {
-                            scores.insert(rb, (scores.get(rb) ?? 0) + wt)
-                        }
-                    }
-                }
-                if rc >= 0 and not scalar_allocas.contains(rc) {
-                    let op_c = f.insts[usize.wrap(rc)].op
-                    if not match op_c { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
-                        if def_blk[usize.wrap(rc)] >= 0 and def_blk[usize.wrap(rc)] != i32.wrap(bi) {
-                            let cw: i64 = if match iop { PtrLoadIdx8Checked => true, _ => false } { wt / 10 } else { wt }
-                            scores.insert(rc, (scores.get(rc) ?? 0) + cw)
-                        }
-                    }
-                }
-                for ai in 0usize..n_args {
-                    let rav = resolve_id(f, f.insts[u].args[ai])
-                    if rav >= 0 and not scalar_allocas.contains(rav) {
-                        let op_av = f.insts[usize.wrap(rav)].op
+                if rav >= 0 and usize.wrap(rav) < n_insts {
+                    let ravu = usize.wrap(rav)
+                    use_count[ravu] += 1
+                    if bi32 < min_blk[ravu] { min_blk[ravu] = bi32 }
+                    if bi32 > max_blk[ravu] { max_blk[ravu] = bi32 }
+                    if use_blk[ravu] == -1 { use_blk[ravu] = bi32 } else if use_blk[ravu] != bi32 { use_blk[ravu] = -2 }
+                    if ii32 > last_use_pos[ravu] { last_use_pos[ravu] = ii32 }
+                    if is_scalar_alloca[ravu] != 0u8 {
+                        is_scalar_alloca[ravu] = 0u8
+                        is_f64_alloca[ravu] = 0u8
+                    } else if ld > 0 {
+                        let op_av = f.insts[ravu].op
                         if not match op_av { ConstInt | ConstF64 | ConstStr | Load | Alloca => true, _ => false } {
-                            if def_blk[usize.wrap(rav)] >= 0 and def_blk[usize.wrap(rav)] != i32.wrap(bi) {
+                            if def_blk[ravu] >= 0 and def_blk[ravu] != bi32 {
                                 let aw: i64 = if match iop { PtrStoreIdx8Checked => true, _ => false } { wt / 10 } else { wt }
-                                scores.insert(rav, (scores.get(rav) ?? 0) + aw)
+                                scores[ravu] += aw
                             }
                         }
                     }
                 }
             }
         }
+        blk_last_call[bi] = lcall
     }
     // Score Params (prefer holding active parameters used in loops or multiple times)
-    // and Call results ONLY if used in another block or across another call!
+    // and Call results ONLY if used in another block or across another call (O(N) using blk_last_call!)
     for i in 0usize..n_insts {
-        if f.insts[i].dead { continue }
-        let pid = f.insts[i].id
-        if use_count[i] == 0 { continue }
+        if f.insts[i].dead or use_count[i] == 0 { continue }
         if match f.insts[i].op { Param => true, _ => false } {
-            if use_count[i] >= 2 {
-                scores.insert(pid, (scores.get(pid) ?? 0) + i64(use_count[i]) * 20)
-            } else {
-                scores.insert(pid, (scores.get(pid) ?? 0) + 5)
-            }
+            scores[i] += if use_count[i] >= 2 { i64(use_count[i]) * 20 } else { 5 }
         }
     }
-    // Check which Call results are actually live across a subsequent call (only those deserve callee-saved GPR!)
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let cid = f.blocks[bi].insts[ii]
-            let cu = usize.wrap(cid)
-            if f.insts[cu].dead or not match f.insts[cu].op { Call => true, _ => false } { continue }
-            if use_count[cu] == 0 { continue }
-            var crosses = false
-            for k in (ii + 1)..blen {
-                let ku = usize.wrap(f.blocks[bi].insts[k])
-                if not f.insts[ku].dead and is_call_clobber(f.insts[ku].op) {
-                    crosses = true; break
+    if has_any_call {
+        for bi in 0usize..n_blks {
+            let lcall = blk_last_call[bi]
+            if lcall <= 0 { continue }
+            let blen = f.blocks[bi].insts.len()
+            for ii in 0usize..blen {
+                if i32.wrap(ii) >= lcall { break }
+                let cu = usize.wrap(f.blocks[bi].insts[ii])
+                if not f.insts[cu].dead and use_count[cu] > 0 and match f.insts[cu].op { Call => true, _ => false } {
+                    scores[cu] += 15
                 }
-            }
-            if crosses {
-                scores.insert(cid, (scores.get(cid) ?? 0) + 15)
             }
         }
     }
@@ -5598,19 +6174,23 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     if is_leaf {
         let xmm_pool: List<i32> = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         var next_x: usize = 0
-        while next_x < xmm_pool.len() {
-            var best_id: i32 = -1
-            var best_sc: i64 = 0
-            for i in 0usize..n_insts {
-                let id = f.insts[i].id
-                if f64_allocas.contains(id) and not alloca_xmm.contains(id) {
-                    let sc = scores.get(id) ?? 0
-                    if sc > best_sc { best_sc = sc; best_id = id }
+        if n_scalar_allocas > 0 {
+            while next_x < xmm_pool.len() {
+                var best_id: i32 = -1
+                var best_sc: i64 = 0
+                for i in 0usize..n_insts {
+                    if is_f64_alloca[i] != 0u8 {
+                        let id = f.insts[i].id
+                        if not alloca_xmm.contains(id) and scores[i] > best_sc {
+                            best_sc = scores[i]
+                            best_id = id
+                        }
+                    }
                 }
+                if best_id < 0 { break }
+                alloca_xmm.insert(best_id, xmm_pool[next_x])
+                next_x += 1
             }
-            if best_id < 0 { break }
-            alloca_xmm.insert(best_id, xmm_pool[next_x])
-            next_x += 1
         }
         while next_x < xmm_pool.len() {
             free_xmms.push(xmm_pool[next_x])
@@ -5619,66 +6199,27 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     }
 
     // 5. Linear-Scan Disjoint-Interval GPR Allocation across [R12, R13, R14, R15, RBX, RSI, RDI]
-    // plus leaf-only volatile cross-block GPRs [R8, R9]! Non-entry SSA values with disjoint block
-    // live intervals (e.g. unswitched fast vs slow paths!) share the SAME physical GPR cleanly!
-    var min_blk: List<i32> = [i32.wrap(n_blks); n_insts]
-    var max_blk: List<i32> = [-1; n_insts]
-    for i in 0usize..n_insts {
-        if def_blk[i] >= 0 { min_blk[i] = def_blk[i]; max_blk[i] = def_blk[i] }
-    }
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        let bi32 = i32.wrap(bi)
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[u].dead { continue }
-            let r1 = resolve_id(f, f.insts[u].a)
-            let r2 = resolve_id(f, f.insts[u].b)
-            let r3 = resolve_id(f, f.insts[u].c)
-            if r1 >= 0 and usize.wrap(r1) < n_insts {
-                let ru = usize.wrap(r1)
-                if bi32 < min_blk[ru] { min_blk[ru] = bi32 }
-                if bi32 > max_blk[ru] { max_blk[ru] = bi32 }
-            }
-            if r2 >= 0 and usize.wrap(r2) < n_insts {
-                let ru = usize.wrap(r2)
-                if bi32 < min_blk[ru] { min_blk[ru] = bi32 }
-                if bi32 > max_blk[ru] { max_blk[ru] = bi32 }
-            }
-            if r3 >= 0 and usize.wrap(r3) < n_insts {
-                let ru = usize.wrap(r3)
-                if bi32 < min_blk[ru] { min_blk[ru] = bi32 }
-                if bi32 > max_blk[ru] { max_blk[ru] = bi32 }
-            }
-            for ai in 0usize..f.insts[u].args.len() {
-                let ra = resolve_id(f, f.insts[u].args[ai])
-                if ra >= 0 and usize.wrap(ra) < n_insts {
-                    let ru = usize.wrap(ra)
-                    if bi32 < min_blk[ru] { min_blk[ru] = bi32 }
-                    if bi32 > max_blk[ru] { max_blk[ru] = bi32 }
+    // Extend live intervals across any inner loop whose back-edge spans [b_tgt..b_src]
+    if has_any_loop {
+        for bi in 0usize..n_blks {
+            let blen = f.blocks[bi].insts.len()
+            if blen == 0 { continue }
+            let lu = usize.wrap(f.blocks[bi].insts[blen - 1])
+            let lop = f.insts[lu].op
+            var bt1: i32 = -1
+            var bt2: i32 = -1
+            if match lop { Br => true, _ => false } { bt1 = i32.wrap(f.insts[lu].imm) }
+            else if match lop { CondBr => true, _ => false } { bt1 = i32.wrap(f.insts[lu].imm); bt2 = i32.wrap(f.insts[lu].imm2) }
+            let bsrc = i32.wrap(bi)
+            if bt1 >= 0 and bt1 <= bsrc {
+                for i in 0usize..n_insts {
+                    if min_blk[i] <= bt1 and max_blk[i] >= bt1 and max_blk[i] < bsrc { max_blk[i] = bsrc }
                 }
             }
-        }
-    }
-    // Extend live intervals across any inner loop whose back-edge spans [b_tgt..b_src]
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        if blen == 0 { continue }
-        let lu = usize.wrap(f.blocks[bi].insts[blen - 1])
-        let lop = f.insts[lu].op
-        var bt1: i32 = -1
-        var bt2: i32 = -1
-        if match lop { Br => true, _ => false } { bt1 = i32.wrap(f.insts[lu].imm) }
-        else if match lop { CondBr => true, _ => false } { bt1 = i32.wrap(f.insts[lu].imm); bt2 = i32.wrap(f.insts[lu].imm2) }
-        let bsrc = i32.wrap(bi)
-        if bt1 >= 0 and bt1 <= bsrc {
-            for i in 0usize..n_insts {
-                if min_blk[i] <= bt1 and max_blk[i] >= bt1 and max_blk[i] < bsrc { max_blk[i] = bsrc }
-            }
-        }
-        if bt2 >= 0 and bt2 <= bsrc {
-            for i in 0usize..n_insts {
-                if min_blk[i] <= bt2 and max_blk[i] >= bt2 and max_blk[i] < bsrc { max_blk[i] = bsrc }
+            if bt2 >= 0 and bt2 <= bsrc {
+                for i in 0usize..n_insts {
+                    if min_blk[i] <= bt2 and max_blk[i] >= bt2 and max_blk[i] < bsrc { max_blk[i] = bsrc }
+                }
             }
         }
     }
@@ -5697,13 +6238,13 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     var sh_reg: List<i32> = []
     var sh_lo: List<i32> = []
     var sh_hi: List<i32> = []
-    var skipped_cands = Set<i32>()
+    var cand_done: List<u8> = [0u8; n_insts]
 
     var cands: List<i32> = []
     for i in 0usize..n_insts {
-        if not f.insts[i].dead {
+        if not f.insts[i].dead and scores[i] > 0 {
             let id = f.insts[i].id
-            if not alloca_xmm.contains(id) and (scores.get(id) ?? 0) > 0 {
+            if not alloca_xmm.contains(id) {
                 cands.push(id)
             }
         }
@@ -5715,47 +6256,49 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     var const_gpr_vals: List<i64> = []
     var const_gpr_regs: List<i32> = []
     var hot_c64_vals: List<i64> = []
-    var c64_counts = Map<i64, i32>()
-    var c64_keys: List<i64> = []
-    for bi in 0usize..n_blks {
-        if loop_depth[bi] == 0 { continue }
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[u].dead { continue }
-            let ia = resolve_id(f, f.insts[u].a)
-            let ib = resolve_id(f, f.insts[u].b)
-            if ia >= 0 and match f.insts[usize.wrap(ia)].op { ConstInt => true, _ => false } {
-                let iv = f.insts[usize.wrap(ia)].imm
-                if not fits_i32(iv) {
-                    let prev = c64_counts.get(iv) ?? 0
-                    if prev == 0 { c64_keys.push(iv) }
-                    c64_counts.insert(iv, prev + 1)
+    if has_any_loop {
+        var c64_counts = Map<i64, i32>()
+        var c64_keys: List<i64> = []
+        for bi in 0usize..n_blks {
+            if loop_depth[bi] == 0 { continue }
+            let blen = f.blocks[bi].insts.len()
+            for ii in 0usize..blen {
+                let u = usize.wrap(f.blocks[bi].insts[ii])
+                if f.insts[u].dead { continue }
+                let ia = resolve_id(f, f.insts[u].a)
+                let ib = resolve_id(f, f.insts[u].b)
+                if ia >= 0 and match f.insts[usize.wrap(ia)].op { ConstInt => true, _ => false } {
+                    let iv = f.insts[usize.wrap(ia)].imm
+                    if not fits_i32(iv) {
+                        let prev = c64_counts.get(iv) ?? 0
+                        if prev == 0 { c64_keys.push(iv) }
+                        c64_counts.insert(iv, prev + 1)
+                    }
                 }
-            }
-            if ib >= 0 and match f.insts[usize.wrap(ib)].op { ConstInt => true, _ => false } {
-                let iv = f.insts[usize.wrap(ib)].imm
-                if not fits_i32(iv) {
-                    let prev = c64_counts.get(iv) ?? 0
-                    if prev == 0 { c64_keys.push(iv) }
-                    c64_counts.insert(iv, prev + 1)
+                if ib >= 0 and match f.insts[usize.wrap(ib)].op { ConstInt => true, _ => false } {
+                    let iv = f.insts[usize.wrap(ib)].imm
+                    if not fits_i32(iv) {
+                        let prev = c64_counts.get(iv) ?? 0
+                        if prev == 0 { c64_keys.push(iv) }
+                        c64_counts.insert(iv, prev + 1)
+                    }
                 }
             }
         }
-    }
-    while hot_c64_vals.len() < 2 {
-        var best_iv: i64 = 0
-        var best_cnt: i32 = 2
-        for ki in 0usize..c64_keys.len() {
-            let kv = c64_keys[ki]
-            var already = false
-            for hi in 0usize..hot_c64_vals.len() { if hot_c64_vals[hi] == kv { already = true; break } }
-            if already { continue }
-            let cnt = c64_counts.get(kv) ?? 0
-            if cnt > best_cnt { best_cnt = cnt; best_iv = kv }
+        while hot_c64_vals.len() < 2 {
+            var best_iv: i64 = 0
+            var best_cnt: i32 = 2
+            for ki in 0usize..c64_keys.len() {
+                let kv = c64_keys[ki]
+                var already = false
+                for hi in 0usize..hot_c64_vals.len() { if hot_c64_vals[hi] == kv { already = true; break } }
+                if already { continue }
+                let cnt = c64_counts.get(kv) ?? 0
+                if cnt > best_cnt { best_cnt = cnt; best_iv = kv }
+            }
+            if best_cnt < 3 { break }
+            hot_c64_vals.push(best_iv)
         }
-        if best_cnt < 3 { break }
-        hot_c64_vals.push(best_iv)
     }
     let leaf_extra_limit: usize = if is_leaf and hot_c64_vals.len() > 0 {
         if hot_c64_vals.len() >= 2 { 0 } else { 1 }
@@ -5768,15 +6311,16 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         var best_sc: i64 = 0
         for ci in 0usize..cands.len() {
             let id = cands[ci]
-            if alloca_gpr.contains(id) or ssa_gpr.contains(id) or skipped_cands.contains(id) { continue }
+            let cu = usize.wrap(id)
+            if cand_done[cu] != 0u8 { continue }
             // Never promote an escaping Alloca into ssa_gpr (must stay in alloca_offs + slot_offs)!
-            if match f.insts[usize.wrap(id)].op { Alloca => not scalar_allocas.contains(id), _ => false } { continue }
-            let sc = scores.get(id) ?? 0
-            if sc > best_sc { best_sc = sc; best_id = id }
+            if match f.insts[cu].op { Alloca => is_scalar_alloca[cu] == 0u8, _ => false } { cand_done[cu] = 1u8; continue }
+            if scores[cu] > best_sc { best_sc = scores[cu]; best_id = id }
         }
         if best_id < 0 { break }
         let bu = usize.wrap(best_id)
-        let is_alloca = scalar_allocas.contains(best_id)
+        cand_done[bu] = 1u8
+        let is_alloca = is_scalar_alloca[bu] != 0u8
         let is_param = match f.insts[bu].op { Param => true, _ => false }
         let can_share = (not is_alloca) and (not is_param) and def_blk[bu] > 0 and min_blk[bu] <= max_blk[bu]
 
@@ -5825,8 +6369,6 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             } else {
                 excl_regs.insert(reg)
             }
-        } else {
-            skipped_cands.insert(best_id)
         }
     }
 
@@ -5851,77 +6393,33 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
 
-    // 6. Compute zero-spill promoted Loads (ZERO per-inst `ops` list allocations!)
+    // 6. Compute zero-spill promoted Loads (reuses `use_blk` & `last_use_pos` from fused Pass 3!)
     var no_spill_load = Map<i32, i32>()
-    var use_blk: List<i32> = [-1; n_insts]
-    var last_use_pos: List<i32> = [-1; n_insts]
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        let bi32 = i32.wrap(bi)
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[u].dead { continue }
-            let ii32 = i32.wrap(ii)
-            let ia = f.insts[u].a
-            let ib = f.insts[u].b
-            let ic = f.insts[u].c
-            if ia >= 0 {
-                let ov = resolve_id(f, ia)
-                if ov >= 0 and usize.wrap(ov) < n_insts {
-                    let ou = usize.wrap(ov)
-                    if use_blk[ou] == -1 { use_blk[ou] = bi32 } else if use_blk[ou] != bi32 { use_blk[ou] = -2 }
-                    if ii32 > last_use_pos[ou] { last_use_pos[ou] = ii32 }
-                }
-            }
-            if ib >= 0 {
-                let ov = resolve_id(f, ib)
-                if ov >= 0 and usize.wrap(ov) < n_insts {
-                    let ou = usize.wrap(ov)
-                    if use_blk[ou] == -1 { use_blk[ou] = bi32 } else if use_blk[ou] != bi32 { use_blk[ou] = -2 }
-                    if ii32 > last_use_pos[ou] { last_use_pos[ou] = ii32 }
-                }
-            }
-            if ic >= 0 {
-                let ov = resolve_id(f, ic)
-                if ov >= 0 and usize.wrap(ov) < n_insts {
-                    let ou = usize.wrap(ov)
-                    if use_blk[ou] == -1 { use_blk[ou] = bi32 } else if use_blk[ou] != bi32 { use_blk[ou] = -2 }
-                    if ii32 > last_use_pos[ou] { last_use_pos[ou] = ii32 }
-                }
-            }
-            for ai in 0usize..f.insts[u].args.len() {
-                let ov = resolve_id(f, f.insts[u].args[ai])
-                if ov >= 0 and usize.wrap(ov) < n_insts {
-                    let ou = usize.wrap(ov)
-                    if use_blk[ou] == -1 { use_blk[ou] = bi32 } else if use_blk[ou] != bi32 { use_blk[ou] = -2 }
-                    if ii32 > last_use_pos[ou] { last_use_pos[ou] = ii32 }
-                }
-            }
-        }
-    }
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let id = f.blocks[bi].insts[ii]
-            let u = usize.wrap(id)
-            if f.insts[u].dead { continue }
-            if match f.insts[u].op { Load => true, _ => false } {
-                let slot = f.insts[u].a
-                if alloca_gpr.contains(slot) or alloca_xmm.contains(slot) {
-                    if use_count[u] == 0 or (use_blk[u] == i32.wrap(bi) and last_use_pos[u] > i32.wrap(ii)) {
-                        var safe = true
-                        let end_p = if use_count[u] == 0 { i32.wrap(ii) } else { last_use_pos[u] }
-                        var k = ii + 1
-                        while i32.wrap(k) < end_p and k < blen {
-                            let ku = usize.wrap(f.blocks[bi].insts[k])
-                            if not f.insts[ku].dead and match f.insts[ku].op { Store => f.insts[ku].a == slot, _ => false } {
-                                safe = false
-                                break
+    if alloca_gpr.len() > 0 or alloca_xmm.len() > 0 {
+        for bi in 0usize..n_blks {
+            let blen = f.blocks[bi].insts.len()
+            for ii in 0usize..blen {
+                let id = f.blocks[bi].insts[ii]
+                let u = usize.wrap(id)
+                if f.insts[u].dead { continue }
+                if match f.insts[u].op { Load => true, _ => false } {
+                    let slot = f.insts[u].a
+                    if alloca_gpr.contains(slot) or alloca_xmm.contains(slot) {
+                        if use_count[u] == 0 or (use_blk[u] == i32.wrap(bi) and last_use_pos[u] > i32.wrap(ii)) {
+                            var safe = true
+                            let end_p = if use_count[u] == 0 { i32.wrap(ii) } else { last_use_pos[u] }
+                            var k = ii + 1
+                            while i32.wrap(k) < end_p and k < blen {
+                                let ku = usize.wrap(f.blocks[bi].insts[k])
+                                if not f.insts[ku].dead and match f.insts[ku].op { Store => f.insts[ku].a == slot, _ => false } {
+                                    safe = false
+                                    break
+                                }
+                                k += 1
                             }
-                            k += 1
-                        }
-                        if safe {
-                            no_spill_load.insert(id, slot)
+                            if safe {
+                                no_spill_load.insert(id, slot)
+                            }
                         }
                     }
                 }
@@ -5948,6 +6446,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     for bi in 0usize..n_blks {
         let blen = f.blocks[bi].insts.len()
         // D) Indexed-displacement fusion: `ListGetUnchecked/PtrLoadIdx8(base, Add(idx, ConstInt(c)))` -> `[r + idx*8 + c*8]`!
+        if has_list_get_or_ptr {
         for ii in 0usize..blen {
             let gid = f.blocks[bi].insts[ii]
             let gu = usize.wrap(gid)
@@ -5968,7 +6467,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+        }
         // E) Fused Add + PtrLoadIdx8: `t = PtrLoadIdx8(p, i); r = Add(acc, t)` -> `add dst, [p + i*8]`!
+        if has_ptr_load {
         for ii in 0usize..blen {
             let aid = f.blocks[bi].insts[ii]
             let au = usize.wrap(aid)
@@ -6010,7 +6511,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+        }
         // E1b) Fused Sub + PtrLoadIdx8 / PtrLoadIdx8Checked (`lv - opacity[nb]` -> check + `sub dst, [pr + ir*8]`)!
+        if has_ptr_load_any {
         for ii in 0usize..blen {
             let sid = f.blocks[bi].insts[ii]
             let su = usize.wrap(sid)
@@ -6076,7 +6579,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+        }
         // E2) Fused And(PtrLoadIdx8, 0xFFFFFFFF) -> single `mov dst32, dword [p + i*8]`!
+        if has_and_op and has_ptr_load {
         for ii in 0usize..blen {
             let aid = f.blocks[bi].insts[ii]
             let au = usize.wrap(aid)
@@ -6109,7 +6614,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+        }
         // F) Fused FAdd/FMul/FSub/FDiv + F64 PtrLoadIdx8 -> `vmulsd/vaddsd/vsubsd/vdivsd dst, x, [p + i*8]`!
+        if has_f64_op and has_ptr_load {
         for ii in 0usize..blen {
             let fid = f.blocks[bi].insts[ii]
             let fu = usize.wrap(fid)
@@ -6150,7 +6657,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+        }
         // G) Zero-alloc string literal comparison fusion: skip single-use ConstStr consumed by StrEq/StartsWith/EndsWith!
+        if has_str_cmp {
         for ii in 0usize..blen {
             let sid = f.blocks[bi].insts[ii]
             let su = usize.wrap(sid)
@@ -6170,6 +6679,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     skip_inst.insert(sb)
                 }
             }
+        }
         }
         // Collect live instruction ids in this block
         var live: List<i32> = []
@@ -6327,26 +6837,16 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // Compute exact 9-bit backward CFG liveness for the global GPRs [R12, R13, R14, R15, RBX, RSI, RDI, R8, R9]
     // so any global GPR that is strictly dead in block `bi` (e.g. slow-path vars inside an unswitched fast loop!)
     // is reclaimed as a zero-spill intra-block temp register in `bi`!
-    var glob_reg_bit = Map<i32, i64>()
-    glob_reg_bit.insert(R12, 1i64 << 0)
-    glob_reg_bit.insert(R13, 1i64 << 1)
-    glob_reg_bit.insert(R14, 1i64 << 2)
-    glob_reg_bit.insert(R15, 1i64 << 3)
-    glob_reg_bit.insert(RBX, 1i64 << 4)
-    glob_reg_bit.insert(RSI, 1i64 << 5)
-    glob_reg_bit.insert(RDI, 1i64 << 6)
-    glob_reg_bit.insert(R8, 1i64 << 7)
-    glob_reg_bit.insert(R9, 1i64 << 8)
     var val_reg_bit: List<i64> = [0; n_insts]
     var val_is_alloca: List<bool> = [false; n_insts]
     for i in 0usize..n_insts {
         if f.insts[i].dead { continue }
         let id = f.insts[i].id
         if let gr = alloca_gpr.get(id) {
-            val_reg_bit[i] = glob_reg_bit.get(gr) ?? 0
+            val_reg_bit[i] = glob_reg_to_bit(gr)
             val_is_alloca[i] = true
         } else if let sr = ssa_gpr.get(id) {
-            val_reg_bit[i] = glob_reg_bit.get(sr) ?? 0
+            val_reg_bit[i] = glob_reg_to_bit(sr)
         }
     }
     var reg_use: List<i64> = [0; n_blks]
@@ -6380,6 +6880,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     }
     var reg_live_in: List<i64> = [0; n_blks]
     var reg_live_out: List<i64> = [0; n_blks]
+    if n_blks > 1 and (saved_gprs.len() > 0 or r8_used_global or r9_used_global) {
     var live_changed = true
     var live_iters: i32 = 0
     while live_changed and live_iters < 64 {
@@ -6412,6 +6913,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             }
         }
     }
+    }
 
     var temp_gpr = Map<i32, i32>()
     var temp_xmm = Map<i32, i32>()
@@ -6436,7 +6938,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // Overflow spill-avoidance slots: dead global GPRs (only used when primary pool is full & not is_edge!)
     for sgi in 0usize..saved_gprs.len() {
         let sr = saved_gprs[sgi]
-        let sb = glob_reg_bit.get(sr) ?? 0
+        let sb = glob_reg_to_bit(sr)
         if sb != 0 {
             tmp_gpr_pool.push(sr)
             tmp_cond_bit.push(sb)
@@ -6476,15 +6978,9 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
     // Check which multi-block SSA values are used ONLY in their def block + unique-pred children of def block!
-    var fn_has_div = false
-    for i in 0usize..n_insts {
-        if not f.insts[i].dead and match f.insts[i].op { SDiv | SRem | UDiv | URem | UMulHi | UDivWideQ | UDivWideR => true, _ => false } {
-            fn_has_div = true; break
-        }
-    }
     var edge_only_ok: List<bool> = [false; n_insts]
     var edge_kid_last = Map<i64, i32>() // (cb << 32 | id) -> last use pos in cb
-    if is_leaf {
+    if is_leaf and n_blks > 1 {
         var saw_bad_blk: List<bool> = [false; n_insts]
         for bi in 0usize..n_blks {
             let blen = f.blocks[bi].insts.len()
@@ -6571,13 +7067,14 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
 
     var const_busy_mask: i64 = 0
     for ci in 0usize..const_gpr_regs.len() {
-        const_busy_mask = const_busy_mask | (glob_reg_bit.get(const_gpr_regs[ci]) ?? 0)
+        const_busy_mask = const_busy_mask | glob_reg_to_bit(const_gpr_regs[ci])
     }
 
     // 7b-0. In-Place Multi-Op `alloca_gpr` Chain Coalescing!
     // For any `Store(slot, op_k(... op_1(Load(slot), r1) ..., rk))` where `slot` lives in `alloca_gpr` (`slot_r`)
     // and `slot` is never read/written by anything else between `Load(slot)` and `Store(slot, ...)`,
     // coalesce every step in the chain directly into `slot_r` (eliminates 2 movs/lane in XXH64, hashes, PRNGs)!
+    if alloca_gpr.len() > 0 {
     for bi in 0usize..n_blks {
         let blen = f.blocks[bi].insts.len()
         if blen < 4 { continue }
@@ -6639,6 +7136,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                 }
             }
         }
+    }
     }
 
     for bi in 0usize..n_blks {
@@ -6839,13 +7337,14 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         }
     }
     // Add any callee-saved GPRs actually used by temp_gpr into saved_gprs!
-    var sg_seen = Set<i32>()
-    for si in 0usize..saved_gprs.len() { sg_seen.insert(saved_gprs[si]) }
+    var sg_mask: i64 = 0
+    for si in 0usize..saved_gprs.len() { sg_mask = sg_mask | (1i64 << i64(saved_gprs[si] & 31)) }
     for i in 0usize..n_insts {
         if f.insts[i].dead { continue }
         if let tr = temp_gpr.get(f.insts[i].id) {
-            if unused_cs_set.contains(tr) and not sg_seen.contains(tr) {
-                sg_seen.insert(tr)
+            let tb = 1i64 << i64(tr & 31)
+            if unused_cs_set.contains(tr) and (sg_mask & tb) == 0 {
+                sg_mask = sg_mask | tb
                 saved_gprs.push(tr)
             }
         }
@@ -6854,31 +7353,37 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // 7c. Re-check if function actually emits any real Call (excluding TCO jumps!) and track max call args
     var has_real_call = false
     var max_call_args: i64 = 0
-    for bi in 0usize..n_blks {
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let id = f.blocks[bi].insts[ii]
-            let u = usize.wrap(id)
-            if f.insts[u].dead or skip_inst.contains(id) { continue }
-            if is_call_clobber(f.insts[u].op) and not tco_calls.contains(id) {
-                has_real_call = true
-                let nargs = i64.wrap(f.insts[u].args.len())
-                if nargs > max_call_args { max_call_args = nargs }
+    if not is_leaf {
+        for bi in 0usize..n_blks {
+            let blen = f.blocks[bi].insts.len()
+            for ii in 0usize..blen {
+                let id = f.blocks[bi].insts[ii]
+                let u = usize.wrap(id)
+                if f.insts[u].dead or skip_inst.contains(id) { continue }
+                if is_call_clobber(f.insts[u].op) and not tco_calls.contains(id) {
+                    has_real_call = true
+                    let nargs = i64.wrap(f.insts[u].args.len())
+                    if nargs > max_call_args { max_call_args = nargs }
+                }
             }
         }
     }
 
     // 7d. Collect any Win64 callee-saved XMMs (>= 6) actually used in alloca_xmm or temp_xmm!
     var saved_xmms: List<i32> = []
-    var sx_seen = Set<i32>()
-    for i in 0usize..n_insts {
-        if f.insts[i].dead { continue }
-        let id = f.insts[i].id
-        if let xr = alloca_xmm.get(id) {
-            if xr >= 6 and not sx_seen.contains(xr) { sx_seen.insert(xr); saved_xmms.push(xr) }
-        }
-        if let xr = temp_xmm.get(id) {
-            if xr >= 6 and not sx_seen.contains(xr) { sx_seen.insert(xr); saved_xmms.push(xr) }
+    if alloca_xmm.len() > 0 or temp_xmm.len() > 0 {
+        var sx_mask: i64 = 0
+        for i in 0usize..n_insts {
+            if f.insts[i].dead { continue }
+            let id = f.insts[i].id
+            if let xr = alloca_xmm.get(id) {
+                let xb = 1i64 << i64(xr & 31)
+                if xr >= 6 and (sx_mask & xb) == 0 { sx_mask = sx_mask | xb; saved_xmms.push(xr) }
+            }
+            if let xr = temp_xmm.get(id) {
+                let xb = 1i64 << i64(xr & 31)
+                if xr >= 6 and (sx_mask & xb) == 0 { sx_mask = sx_mask | xb; saved_xmms.push(xr) }
+            }
         }
     }
 
@@ -6902,7 +7407,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             cur_off += 8
             alloca_offs.insert(id, -cur_off)
             spill_count += 1
-            if not scalar_allocas.contains(id) {
+            if is_scalar_alloca[i] == 0u8 {
                 cur_off += 8
                 slot_offs.insert(id, -cur_off)
             }
@@ -6932,6 +7437,32 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         if (frame_sz & 15) != 0 {
             frame_sz = (frame_sz + 15) & (~15)
         }
+    }
+
+    // Precompute O(1) flat lookup tables indexed by inst.id (allocated in SCRATCH -> 0 net RAM, 0 RT_PAIR allocs in emit!)
+    var val_gpr: List<i32> = [-1; n_insts]
+    var val_xmm: List<i32> = [-1; n_insts]
+    var def_gpr: List<i32> = [-1; n_insts]
+    var val_slot: List<i64> = [0; n_insts]
+    var skip_flags: List<u8> = [0u8; n_insts]
+    for i in 0usize..n_insts {
+        if f.insts[i].dead { continue }
+        let id = f.insts[i].id
+        if skip_inst.contains(id) { skip_flags[i] = 1u8 }
+        if let r = ssa_gpr.get(id) {
+            val_gpr[i] = r
+            def_gpr[i] = r
+        } else if let r = temp_gpr.get(id) {
+            val_gpr[i] = r
+            def_gpr[i] = r
+        } else if let slot = no_spill_load.get(id) {
+            if let r = alloca_gpr.get(slot) { val_gpr[i] = r }
+            if let x = alloca_xmm.get(slot) { val_xmm[i] = x }
+        }
+        if val_xmm[i] < 0 {
+            if let x = temp_xmm.get(id) { val_xmm[i] = x }
+        }
+        if let soff = slot_offs.get(id) { val_slot[i] = soff }
     }
 
     return FnAlloc {
@@ -6966,6 +7497,11 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
         frame_sz: frame_sz,
         omit_frame: omit_frame,
         omit_rbp: omit_rbp,
+        val_gpr: val_gpr,
+        val_xmm: val_xmm,
+        def_gpr: def_gpr,
+        val_slot: val_slot,
+        skip_flags: skip_flags,
     }
 }
 
@@ -7160,8 +7696,9 @@ fn emit_int_condbr(a: mut Asm, f: IrFn, fa: FnAlloc, cid: i32, tb: usize, eb: us
     let ca = f.insts[cu].a
     let cb = f.insts[cu].b
     var did_oob = false
-    if let flid = fa.cmp_fused_load.get(cid) {
-        let flu = usize.wrap(flid)
+    let flid_cmp = if fa.cmp_fused_load.len() > 0 { fa.cmp_fused_load.get(cid) ?? -1 } else { -1 }
+    if flid_cmp >= 0 {
+        let flu = usize.wrap(flid_cmp)
         let lr = get_gpr(mut a, f, fa, ca, RAX)
         let ir = get_gpr(mut a, f, fa, f.insts[flu].b, RCX)
         if match f.insts[flu].op { PtrLoadIdx8Checked => true, _ => false } {
@@ -7410,8 +7947,16 @@ fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32,
     store_val(mut a, fa, id, RAX)
 }
 
+fn __calxc_scratch_begin() {}
+fn __calxc_scratch_pause() {}
+fn __calxc_scratch_end() {}
+fn __calxc_scratch_free() {}
+fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
+
 fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
+    __calxc_scratch_begin()
     let fa = plan_fn_alloc(f, cur_fn_idx)
+    __calxc_scratch_pause()
     let arg_regs: List<i32> = [RCX, RDX, R8, R9]
 
     // Create labels for all basic blocks upfront (needed by shrink-wrapping fast path too!)
@@ -7664,9 +8209,9 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
         for ii in 0usize..n_inst {
             let cur_id = f.blocks[bi].insts[ii]
             let cur_u = usize.wrap(cur_id)
-            if f.insts[cur_u].dead or fa.skip_inst.contains(cur_id) { continue }
+            if f.insts[cur_u].dead or fa.skip_flags[cur_u] != 0u8 { continue }
             if match f.insts[cur_u].op { Nop | Copy | Param | ConstInt | ConstF64 => true, _ => false } { continue }
-            let ins = f.insts[cur_u].copy()
+            let ins = __calxc_borrow_inst(f.insts, cur_u)
             match ins.op {
                 Nop | Copy | Param | ConstInt | ConstF64 => {},
                 ConstStr => {
@@ -7705,13 +8250,17 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 },
                 Store => {
                     // 0a) Fused direct `v = arr[i] & 0xFFFFFFFF` -> `mov slot32, dword [pr + ir*8]`!
-                    if let alid = fa.store_fused_and32.get(ins.id) {
+                    let alid = if fa.store_fused_and32.len() > 0 { fa.store_fused_and32.get(ins.id) ?? -1 } else { -1 }
+                    let xid = if alid < 0 and fa.store_fused_mul_xor.len() > 0 { fa.store_fused_mul_xor.get(ins.id) ?? -1 } else { -1 }
+                    let op_id = if alid < 0 and xid < 0 and fa.store_fused_op.len() > 0 { fa.store_fused_op.get(ins.id) ?? -1 } else { -1 }
+                    let fop_id = if alid < 0 and xid < 0 and op_id < 0 and fa.store_fused_fop.len() > 0 { fa.store_fused_fop.get(ins.id) ?? -1 } else { -1 }
+                    if alid >= 0 {
                         let lins = f.insts[usize.wrap(alid)].copy()
                         let dst_r = fa.alloca_gpr.get(ins.a) ?? RAX
                         let pr = get_gpr(mut a, f, fa, lins.a, R10)
                         let ir = get_gpr(mut a, f, fa, lins.b, RCX)
                         load32_z_idx8(mut a, dst_r, pr, ir)
-                    } else if let xid = fa.store_fused_mul_xor.get(ins.id) {
+                    } else if xid >= 0 {
                         // 0b) Fused in-place `acc = (acc * C) ^ rhs` -> zero temp copy!
                         let xins = f.insts[usize.wrap(xid)].copy()
                         let mins = f.insts[usize.wrap(resolve_id(f, xins.a))].copy()
@@ -7722,11 +8271,12 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         }
                         let rr = get_gpr(mut a, f, fa, xins.b, RAX)
                         xor_rr(mut a, dst_r, rr)
-                    } else if let op_id = fa.store_fused_op.get(ins.id) {
+                    } else if op_id >= 0 {
                         // 1) Fused in-place GPR compound op (`sum += arr[i]` -> `add r13, [p + i*8]`, `i += 1` -> `add r12, 1`)!
                         let op_ins = f.insts[usize.wrap(op_id)].copy()
                         let dst_r = fa.alloca_gpr.get(ins.a) ?? RAX
-                        if let flid = fa.add_fused_load.get(op_id) {
+                        if fa.add_fused_load.len() > 0 and fa.add_fused_load.contains(op_id) {
+                            let flid = fa.add_fused_load.get(op_id) ?? -1
                             let lins = f.insts[usize.wrap(flid)].copy()
                             let pr = get_gpr(mut a, f, fa, lins.a, R10)
                             let ir = get_gpr(mut a, f, fa, lins.b, RCX)
@@ -7736,7 +8286,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                             let rhs_v = if (fa.no_spill_load.get(la) ?? -1) == ins.a { op_ins.b } else { op_ins.a }
                             emit_int_alu_inplace(mut a, f, fa, op_ins.op, dst_r, rhs_v)
                         }
-                    } else if let fop_id = fa.store_fused_fop.get(ins.id) {
+                    } else if fop_id >= 0 {
                         // 2) Fused in-place XMM compound op (`acc += term` -> `addsd`, `x += 0.0013` -> `addsd xmm, [rip+c]`)!
                         let fop_ins = f.insts[usize.wrap(fop_id)].copy()
                         let dst_x = fa.alloca_xmm.get(ins.a) ?? 0
@@ -7772,9 +8322,11 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 },
                 Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr => {
                     let dst = target_gpr(fa, ins.id)
-                    if let flid = fa.add_fused_load.get(ins.id) {
-                        let lins = f.insts[usize.wrap(flid)].copy()
-                        let acc_v = if resolve_id(f, ins.a) == flid { ins.b } else { ins.a }
+                    let flid_a = if fa.add_fused_load.len() > 0 { fa.add_fused_load.get(ins.id) ?? -1 } else { -1 }
+                    let slid_s = if flid_a < 0 and fa.sub_fused_load.len() > 0 { fa.sub_fused_load.get(ins.id) ?? -1 } else { -1 }
+                    if flid_a >= 0 {
+                        let lins = f.insts[usize.wrap(flid_a)].copy()
+                        let acc_v = if resolve_id(f, ins.a) == flid_a { ins.b } else { ins.a }
                         var eff_pr = get_gpr(mut a, f, fa, lins.a, R10)
                         var eff_ir = get_gpr(mut a, f, fa, lins.b, RCX)
                         if eff_pr == dst { mov_rr(mut a, R10, eff_pr); eff_pr = R10 }
@@ -7782,8 +8334,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         load_val(mut a, f, fa, dst, acc_v)
                         add_rm64_idx8(mut a, dst, eff_pr, eff_ir)
                         if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
-                    } else if let slid = fa.sub_fused_load.get(ins.id) {
-                        let lins = f.insts[usize.wrap(slid)].copy()
+                    } else if slid_s >= 0 {
+                        let lins = f.insts[usize.wrap(slid_s)].copy()
                         var eff_ir = get_gpr(mut a, f, fa, lins.b, RCX)
                         var disp: i64 = 0
                         if match lins.op { PtrLoadIdx8Checked => true, _ => false } {
@@ -7814,7 +8366,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         load_val(mut a, f, fa, dst, ins.a)
                         sub_rm64_idx8_disp(mut a, dst, eff_pr, eff_ir, disp)
                         if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
-                    } else if let alid = fa.and32_fused_load.get(ins.id) {
+                    } else if fa.and32_fused_load.len() > 0 and fa.and32_fused_load.contains(ins.id) {
+                        let alid = fa.and32_fused_load.get(ins.id) ?? 0
                         let lins = f.insts[usize.wrap(alid)].copy()
                         let pr = get_gpr(mut a, f, fa, lins.a, R10)
                         let ir = get_gpr(mut a, f, fa, lins.b, RCX)
@@ -7953,7 +8506,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     let is_comm = match ins.op { FAdd | FMul => true, _ => false }
                     let dx_opt = fa.temp_xmm.get(ins.id)
                     let dx: i32 = dx_opt ?? 0
-                    if let flid = fa.fop_fused_load.get(ins.id) {
+                    if fa.fop_fused_load.len() > 0 and fa.fop_fused_load.contains(ins.id) {
+                        let flid = fa.fop_fused_load.get(ins.id) ?? 0
                         // 1-instruction fused 3-operand AVX memory multiply/add: `vmulsd/vaddsd dx, sx, [pr + ir*8]`!
                         let lins = f.insts[usize.wrap(flid)].copy()
                         let other_v = if resolve_id(f, ins.a) == flid { ins.b } else { ins.a }
@@ -8194,7 +8748,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                 PtrLoadIdx8 => {
                     let pr = get_gpr(mut a, f, fa, ins.a, R10)
                     if ins.imm == 0 {
-                        if let b_idx = fa.idx_disp_base.get(ins.id) {
+                        if fa.idx_disp_base.len() > 0 and fa.idx_disp_base.contains(ins.id) {
+                            let b_idx = fa.idx_disp_base.get(ins.id) ?? 0
                             let disp = fa.idx_disp_off.get(ins.id) ?? 0
                             let ir = get_gpr(mut a, f, fa, b_idx, RCX)
                             if let dx = fa.temp_xmm.get(ins.id) {
@@ -8243,7 +8798,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     let lr = get_gpr(mut a, f, fa, ins.a, R10)
                     load64(mut a, R10, lr, 0)
                     if ins.imm == 0 {
-                        if let b_idx = fa.idx_disp_base.get(ins.id) {
+                        if fa.idx_disp_base.len() > 0 and fa.idx_disp_base.contains(ins.id) {
+                            let b_idx = fa.idx_disp_base.get(ins.id) ?? 0
                             let disp = fa.idx_disp_off.get(ins.id) ?? 0
                             let ir = get_gpr(mut a, f, fa, b_idx, RCX)
                             if let dx = fa.temp_xmm.get(ins.id) {
@@ -8978,6 +9534,18 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     load_val(mut a, f, fa, RDX, ins.b)
                     call_rt(mut a, RT_FREE)
                 },
+                ScratchCtrl => {
+                    mov_ri64(mut a, RCX, ins.imm)
+                    call_rt(mut a, RT_SCRATCH_CTRL)
+                },
+                StaticEmpty => {
+                    if ins.imm == 1 {
+                        lea_data(mut a, RAX, DATA_EMPTY_STR)
+                    } else {
+                        lea_data(mut a, RAX, DATA_EMPTY_LIST)
+                    }
+                    store_val(mut a, fa, ins.id, RAX)
+                },
                 MemLoad => {
                     load_val(mut a, f, fa, RAX, ins.a)
                     if ins.b >= 0 {
@@ -9182,6 +9750,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
         }
     }
     resolve_local_labels(mut a)
+    __calxc_scratch_end()
 }
 
 pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
@@ -9226,15 +9795,21 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         str_c_dll_path: str_c_dll_path,
     }
 
-    let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn)
+    let has_scratch = module_has_scratch(m)
+    let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
     var fn_offs: List<i64> = []
     for fi in 0usize..m.fns.len() {
+        if m.fns[fi].blocks.len() == 0 {
+            fn_offs.push(here(a))
+            continue
+        }
         while (a.buf.len() & 15) != 0 {
             a.buf.push(0xCCu8)
         }
         fn_offs.push(here(a))
         emit_function(mut a, m.fns[fi], i64.wrap(fi))
     }
+    __calxc_scratch_free()
 
     var remaining: List<Fixup> = []
     for i in 0usize..a.fixups.len() {
@@ -9317,15 +9892,21 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
     }
 
     let is_win = match os { Windows => true, Linux => false }
-    let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn)
+    let has_scratch = module_has_scratch(m)
+    let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn, has_scratch)
     var fn_offs: List<i64> = []
     for fi in 0usize..m.fns.len() {
+        if m.fns[fi].blocks.len() == 0 {
+            fn_offs.push(here(a))
+            continue
+        }
         while (a.buf.len() & 15) != 0 {
             a.buf.push(0xCCu8)
         }
         fn_offs.push(here(a))
         emit_function(mut a, m.fns[fi], i64.wrap(fi))
     }
+    __calxc_scratch_free()
 
     // 1. Emit C-ABI lifecycle export `calx_init()`
     while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
@@ -9338,6 +9919,8 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
     store_data64(mut a, DATA_LIB_INIT, RAX)
     mov_ri64(mut a, RAX, 0)
     store_data64(mut a, DATA_PANICKED, RAX)
+    lea_data(mut a, R8, DATA_EMPTY_NUL)
+    store_data64(mut a, DATA_EMPTY_STR, R8)
     if is_win {
         sub_ri32(mut a, RSP, 40)
         mov_ri64(mut a, RCX, -10)

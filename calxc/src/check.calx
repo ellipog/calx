@@ -103,8 +103,22 @@ struct Checker {
     in_for_iter_expr: bool
 }
 
+fn __calxc_scratch_begin() {}
+fn __calxc_scratch_end() {}
+fn __calxc_scratch_free() {}
+fn __calxc_main_enter() {}
+fn __calxc_main_exit() {}
+
+fn chk_fresh_str(s: String) -> String {
+    var out = String()
+    out.push_str(s)
+    return out
+}
+
 fn emit(c: mut Checker, line: i64, col: i64, msg: own String) {
-    c.diags.push(Diag { file: c.file.copy(), line: line, col: col, msg: msg })
+    __calxc_main_enter()
+    c.diags.push(Diag { file: chk_fresh_str(c.file.copy()), line: line, col: col, msg: chk_fresh_str(msg) })
+    __calxc_main_exit()
 }
 
 fn is_safe_only_mode(opts: CheckOpts) -> bool {
@@ -397,7 +411,10 @@ fn is_owning_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -> boo
             if cached >= 0 { return cached == 1 }
             return false
         }
-        c.owning_cache.insert(key.copy(), -1)
+        __calxc_main_enter()
+        let key_m = chk_fresh_str(key.copy())
+        c.owning_cache.insert(key_m.copy(), -1)
+        __calxc_main_exit()
         let saved_m = c.cur_mod.copy()
         c.cur_mod = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         var own_f = has_attr(sd.attrs, String("handle"))
@@ -410,7 +427,9 @@ fn is_owning_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -> boo
             }
         }
         c.cur_mod = saved_m
-        c.owning_cache.insert(key, if own_f { 1 } else { 0 })
+        __calxc_main_enter()
+        c.owning_cache.insert(key_m, if own_f { 1 } else { 0 })
+        __calxc_main_exit()
         return own_f
     }
     let eidx = lookup_enum_idx(c, base)
@@ -464,7 +483,10 @@ fn contains_handle_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) 
             if cached >= 0 { return cached == 1 }
             return false
         }
-        c.handle_cache.insert(key.copy(), -1)
+        __calxc_main_enter()
+        let key_m = chk_fresh_str(key.copy())
+        c.handle_cache.insert(key_m.copy(), -1)
+        __calxc_main_exit()
         let saved_m = c.cur_mod.copy()
         c.cur_mod = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         var has_h = has_attr(sd.attrs, String("handle"))
@@ -477,7 +499,9 @@ fn contains_handle_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) 
             }
         }
         c.cur_mod = saved_m
-        c.handle_cache.insert(key, if has_h { 1 } else { 0 })
+        __calxc_main_enter()
+        c.handle_cache.insert(key_m, if has_h { 1 } else { 0 })
+        __calxc_main_exit()
         return has_h
     }
     return false
@@ -514,7 +538,10 @@ fn contains_float_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -
             if cached >= 0 { return cached == 1 }
             return false
         }
-        c.float_cache.insert(key.copy(), -1)
+        __calxc_main_enter()
+        let key_m = chk_fresh_str(key.copy())
+        c.float_cache.insert(key_m.copy(), -1)
+        __calxc_main_exit()
         let saved_m = c.cur_mod.copy()
         c.cur_mod = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
         var has_f = false
@@ -525,7 +552,9 @@ fn contains_float_type(pool: AstPool, c: mut Checker, raw: String, depth: i32) -
             }
         }
         c.cur_mod = saved_m
-        c.float_cache.insert(key, if has_f { 1 } else { 0 })
+        __calxc_main_enter()
+        c.float_cache.insert(key_m, if has_f { 1 } else { 0 })
+        __calxc_main_exit()
         return has_f
     }
     return false
@@ -4952,9 +4981,12 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
     for i in 0usize..pool.fns.len() {
         if fn_matches_cur_target(pool.fns[i], c.opts.target_wasm) {
             let is_r = i < c.root_fn_end
+            __calxc_scratch_begin()
             check_fn_body(pool, mut c, pool.fns[i], is_r)
+            __calxc_scratch_end()
         }
     }
+    __calxc_scratch_free()
 
     return c.diags
 }

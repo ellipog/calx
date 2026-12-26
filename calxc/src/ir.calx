@@ -161,6 +161,8 @@ pub enum IrOp {
     CallIndirect // a = fn_ptr, args = call_args
     HeapAlloc  // a = byte_size -> Ptr (zero-initialized arena/heap alloc)
     Free       // a = ptr, b = bytes -> Void (segregated free-list / HeapFree / munmap)
+    ScratchCtrl // imm = 0:begin, 1:pause, 2:end_reuse, 3:end_free_all, 4:ast_begin, 5:ast_pause, 6:ast_free, 7:main_enter, 8:main_exit -> Void
+    StaticEmpty // imm = 0:empty List*, 1:empty StrBuf* (0-alloc static .data singleton!)
     MemLoad    // a = ptr, b = byte_off, imm = width (1/2/4/8) -> I64
     MemStore   // a = ptr, b = byte_off, c = val, imm = width (1/2/4/8) -> Void
     PrintStr   // a = str
@@ -238,37 +240,64 @@ pub fn new_module() -> IrModule {
     }
 }
 
+fn __calxc_main_enter() {}
+fn __calxc_main_exit() {}
+fn __calxc_empty_str() -> String { return String() }
+fn __calxc_empty_i32_list() -> List<i32> { return [] }
+
 pub fn intern_str(m: mut IrModule, s: own String) -> i32 {
     if let existing = m.string_map.get(s) {
         return existing
     }
+    __calxc_main_enter()
+    var fresh = String()
+    fresh.push_str(s)
     let id = i32.wrap(m.strings.len())
-    m.string_map.insert(s.copy(), id)
-    m.strings.push(s)
+    m.string_map.insert(fresh.copy(), id)
+    m.strings.push(fresh)
+    __calxc_main_exit()
     return id
 }
 
 pub fn new_fn(name: own String, param_types: own List<IrType>, ret_ty: IrType) -> IrFn {
-    return IrFn {
-        name: name,
-        param_count: i32.wrap(param_types.len()),
-        param_types: param_types,
+    __calxc_main_enter()
+    var fn_name = String()
+    fn_name.push_str(name)
+    let pt_copy = param_types.copy()
+    let f = IrFn {
+        name: fn_name,
+        param_count: i32.wrap(pt_copy.len()),
+        param_types: pt_copy,
         ret_ty: ret_ty,
         blocks: [],
         insts: [],
         next_val: 0,
     }
+    __calxc_main_exit()
+    return f
 }
 
 pub fn new_block(f: mut IrFn, name: own String) -> i32 {
+    __calxc_main_enter()
     let bid = i32.wrap(f.blocks.len())
-    f.blocks.push(IrBlock { id: bid, name: name, insts: [] })
+    let bname = if name == "for.cond" { String("for.cond") }
+        else if name == "for.body" { String("for.body") }
+        else if name == "for.step" { String("for.step") }
+        else if name == "for.unroll" { String("for.unroll") }
+        else if name == "while.cond" { String("while.cond") }
+        else if name == "if.end" { String("if.end") }
+        else if name == "if.then" { String("if.then") }
+        else { __calxc_empty_str() }
+    f.blocks.push(IrBlock { id: bid, name: bname, insts: [] })
+    __calxc_main_exit()
     return bid
 }
 
 pub fn emit_inst(f: mut IrFn, blk: i32, op: IrOp, ty: IrType, a: i32, b: i32, c: i32, imm: i64, imm2: i64, fval: f64, args: own List<i32>) -> i32 {
+    __calxc_main_enter()
     let id = f.next_val
     f.next_val += 1
+    let eff_args = if args.len() == 0 { __calxc_empty_i32_list() } else { args.copy() }
     let inst = IrInst {
         id: id,
         op: op,
@@ -279,11 +308,12 @@ pub fn emit_inst(f: mut IrFn, blk: i32, op: IrOp, ty: IrType, a: i32, b: i32, c:
         imm: imm,
         imm2: imm2,
         fval: fval,
-        args: args,
+        args: eff_args,
         dead: false,
     }
     f.insts.push(inst)
     f.blocks[usize.wrap(blk)].insts.push(id)
+    __calxc_main_exit()
     return id
 }
 
@@ -455,6 +485,8 @@ fn op_name(op: IrOp) -> String {
         CallIndirect => String("call.indirect"),
         HeapAlloc => String("heap.alloc"),
         Free => String("free"),
+        ScratchCtrl => String("scratch_ctrl"),
+        StaticEmpty => String("static_empty"),
         MemLoad => String("mem.load"),
         MemStore => String("mem.store"),
         PrintStr => String("print.str"),

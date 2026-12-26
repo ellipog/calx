@@ -152,6 +152,7 @@ fn header_stem_and_path(out_path: String) -> (String, String) {
 
 fn find_c_sources(input: String) -> List<String> {
     var out: List<String> = []
+    if input.ends_with("__calxc_attr_run.calx") { return out }
     var probe = path.parent_dir(input.copy()) ?? String(".")
     for _ in 0..8 {
         let toml_p = path.join(probe.copy(), String("calx.toml"))

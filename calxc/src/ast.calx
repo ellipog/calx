@@ -308,6 +308,7 @@ pub struct AstPool {
     pub type_aliases: Map<String, String>
     pub type_alias_decls: List<TypeAliasDecl>
     pub diags: List<Diag>
+    pub tok_intern: List<String>
 }
 
 pub fn new_pool(file_path: own String) -> AstPool {
@@ -327,8 +328,15 @@ pub fn new_pool(file_path: own String) -> AstPool {
         type_aliases: Map<String, String>(),
         type_alias_decls: [],
         diags: [],
+        tok_intern: [],
     }
 }
+
+fn __calxc_empty_str() -> String { return String() }
+fn __calxc_empty_i32_list() -> List<i32> { return [] }
+fn __calxc_empty_str_list() -> List<String> { return [] }
+fn __calxc_empty_arm_list() -> List<MatchArm> { return [] }
+fn __calxc_empty_bool_list() -> List<bool> { return [] }
 
 pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
     return Expr {
@@ -338,8 +346,8 @@ pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
         int_val: 0,
         float_val: 0.0,
         bool_val: false,
-        text: String(),
-        type_arg: String(),
+        text: __calxc_empty_str(),
+        type_arg: __calxc_empty_str(),
         un_op: UnOp.Neg,
         bin_op: BinOp.Add,
         lhs: -1,
@@ -348,11 +356,37 @@ pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
         inclusive: false,
         args: [],
         field_names: [],
-        stmts: [],
-        arms: [],
+        stmts: __calxc_empty_i32_list(),
+        arms: __calxc_empty_arm_list(),
         pat_kind: 0,
         is_unsafe: false,
         arg_is_mut: [],
+    }
+}
+
+pub fn make_expr_leaf(kind: ExprKind, line: i64, col: i64) -> Expr {
+    return Expr {
+        kind: kind,
+        line: line,
+        col: col,
+        int_val: 0,
+        float_val: 0.0,
+        bool_val: false,
+        text: __calxc_empty_str(),
+        type_arg: __calxc_empty_str(),
+        un_op: UnOp.Neg,
+        bin_op: BinOp.Add,
+        lhs: -1,
+        rhs: -1,
+        third: -1,
+        inclusive: false,
+        args: __calxc_empty_i32_list(),
+        field_names: __calxc_empty_str_list(),
+        stmts: __calxc_empty_i32_list(),
+        arms: __calxc_empty_arm_list(),
+        pat_kind: 0,
+        is_unsafe: false,
+        arg_is_mut: __calxc_empty_bool_list(),
     }
 }
 
@@ -361,9 +395,9 @@ pub fn make_stmt(kind: StmtKind, line: i64, col: i64) -> Stmt {
         kind: kind,
         line: line,
         col: col,
-        name: String(),
-        names: [],
-        type_name: String(),
+        name: __calxc_empty_str(),
+        names: __calxc_empty_str_list(),
+        type_name: __calxc_empty_str(),
         pat_kind: 0,
         assign_op: 0,
         target: -1,
@@ -375,8 +409,8 @@ pub fn make_stmt(kind: StmtKind, line: i64, col: i64) -> Stmt {
         is_mut: false,
         is_parallel: false,
         pool_expr: -1,
-        body: [],
-        else_body: [],
+        body: __calxc_empty_i32_list(),
+        else_body: __calxc_empty_i32_list(),
     }
 }
 
