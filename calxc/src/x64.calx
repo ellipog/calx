@@ -290,6 +290,13 @@ fn mov_ri64(a: mut Asm, dst: i32, imm: i64) {
         emit8(mut a, modrm(3, dst, dst))
         return
     }
+    if imm > 0 and imm <= 2147483647 {
+        // mov r32, imm32 (zero-extends to 64-bit, 5-6 bytes instead of 7!)
+        if dst >= 8 { emit8(mut a, rex(0, 0, 0, dst)) }
+        emit8(mut a, i64(0xB8 + (dst & 7)))
+        emit32(mut a, imm)
+        return
+    }
     if imm >= -2147483648 and imm <= 2147483647 {
         // mov r/m64, sign-extended imm32 (7 bytes instead of 10)
         emit8(mut a, rex(1, 0, 0, dst))

@@ -1471,6 +1471,29 @@ fn lower_deep_copy(lo: mut Lowerer, v: i32, raw_tn: String) -> i32 {
     if let sn = find_i32_str(lo.val_struct, v) {
         if not sn.starts_with("__") and lo.struct_map.contains(strip_generic_args(sn.copy())) {
             let full = if not raw_tn.is_empty() { raw_tn.copy() } else { sn.copy() }
+            // Fast path: if every field of this struct is a scalar/POD value, a single ListCopy is already a deep copy!
+            let si_chk = resolve_struct_idx(lo, strip_generic_args(sn.copy()))
+            var needs_deep = true
+            if si_chk >= 0 {
+                let sd_chk = lo.pool.structs[usize.wrap(si_chk)].copy()
+                if sd_chk.type_params.len() == 0 {
+                    needs_deep = false
+                    for fi in 0usize..sd_chk.fields.len() {
+                        let ft_c = resolve_alias(lo, sd_chk.fields[fi].type_name.copy())
+                        let ir_c = parse_ir_type(ft_c.copy(), lo.struct_map)
+                        if not (match ir_c { I64 | F64 | Bool => true, _ => false } and not lo.enum_has_payload.contains(strip_generic_args(ft_c))) {
+                            needs_deep = true
+                            break
+                        }
+                    }
+                }
+            }
+            if not needs_deep {
+                let c = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListCopy, IrType.Ptr, v, -1, -1, 0, 0, 0.0, [])
+                lo.val_struct.insert(c, sn)
+                lo.val_type_name.insert(c, full)
+                return c
+            }
             let fi = get_or_emit_derived_copy(mut lo, full.copy())
             if fi >= 0 {
                 let c = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(fi), 0, 0.0, [v])

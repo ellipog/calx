@@ -4301,34 +4301,37 @@ fn opt_unroll_2x_hot_for(f: mut IrFn) {
 }
 
 // Pass 5: Single-Block Inlining of Small Leaf Functions (zero LTO bitcode needed!).
-fn is_inline_candidate(callee: IrFn) -> bool {
-    if callee.blocks.len() != 1 { return false }
+fn inline_candidate_cost(callee: IrFn) -> i32 {
+    if callee.blocks.len() != 1 { return -1 }
     var live_cnt: i32 = 0
     for i in 0usize..callee.blocks[0].insts.len() {
         let u = usize.wrap(callee.blocks[0].insts[i])
         if callee.insts[u].dead { continue }
         let op = callee.insts[u].op
         if match op { Call | CallIndirect | HeapAlloc | Alloca => true, _ => false } {
-            return false
+            return -1
         }
         if not match op { Nop | Copy | Param | ConstInt | ConstF64 | Ret => true, _ => false } {
             live_cnt += 1
         }
     }
-    return live_cnt <= 26
+    if live_cnt <= 26 { return live_cnt }
+    return -1
 }
 
 fn opt_inline_small(m: mut IrModule) {
-    var inlineable: List<bool> = []
+    var inl_cost: List<i32> = []
     var any_inl = false
     for i in 0usize..m.fns.len() {
-        let inl_ok = is_inline_candidate(m.fns[i])
-        inlineable.push(inl_ok)
-        if inl_ok { any_inl = true }
+        let c = inline_candidate_cost(m.fns[i])
+        inl_cost.push(c)
+        if c >= 0 { any_inl = true }
     }
     if not any_inl { return }
     for fi in 0usize..m.fns.len() {
-        // Quick scan: skip function completely if it has ZERO inlineable calls (avoids copying IrFn + blocks!)
+        // Mega-function code-size guard: keep full 26-inst inlining on normal/kernel functions,
+        // and restrict giant dispatcher functions (>1500 insts) to tiny <= 4-inst helpers.
+        let max_cost: i32 = if m.fns[fi].insts.len() > 1500 { 4 } else { 26 }
         var fn_has_inl = false
         for bi in 0usize..m.fns[fi].blocks.len() {
             let blen = m.fns[fi].blocks[bi].insts.len()
@@ -4336,7 +4339,7 @@ fn opt_inline_small(m: mut IrModule) {
                 let u = usize.wrap(m.fns[fi].blocks[bi].insts[ii])
                 if not m.fns[fi].insts[u].dead and match m.fns[fi].insts[u].op { Call => true, _ => false } {
                     let cidx = usize.wrap(m.fns[fi].insts[u].imm)
-                    if cidx != fi and cidx < m.fns.len() and inlineable[cidx] { fn_has_inl = true; break }
+                    if cidx != fi and cidx < m.fns.len() and inl_cost[cidx] >= 0 and inl_cost[cidx] <= max_cost { fn_has_inl = true; break }
                 }
             }
             if fn_has_inl { break }
@@ -4350,7 +4353,7 @@ fn opt_inline_small(m: mut IrModule) {
                 let u = usize.wrap(f.blocks[bi].insts[ii])
                 if not f.insts[u].dead and match f.insts[u].op { Call => true, _ => false } {
                     let cidx = usize.wrap(f.insts[u].imm)
-                    if cidx != fi and cidx < m.fns.len() and inlineable[cidx] { blk_has_inl = true; break }
+                    if cidx != fi and cidx < m.fns.len() and inl_cost[cidx] >= 0 and inl_cost[cidx] <= max_cost { blk_has_inl = true; break }
                 }
             }
             if not blk_has_inl { continue }
@@ -4361,7 +4364,7 @@ fn opt_inline_small(m: mut IrModule) {
                 let ins = f.insts[usize.wrap(id)].copy()
                 if not ins.dead and match ins.op { Call => true, _ => false } {
                     let cidx = usize.wrap(ins.imm)
-                    if cidx != fi and cidx < m.fns.len() and inlineable[cidx] {
+                    if cidx != fi and cidx < m.fns.len() and inl_cost[cidx] >= 0 and inl_cost[cidx] <= max_cost {
                         let callee = m.fns[cidx].copy()
                         var vmap = Map<i32, i32>()
                         var ret_v: i32 = -1
@@ -4454,29 +4457,55 @@ fn opt_dse(f: mut IrFn) {
 // 1) Read-only string consumers bypass `StrCopy(x)` -> `x` directly (zero copy!).
 // 2) Single-use freshly-allocated strings (`StrSlice`, `StrConcat`, `StrCopy`, `StrReplace`, `I64ToStr`, `F64ToStr`, `BoolToStr`, `ConstStr`)
 //    passed to `StrCopy` are already unique owned buffers -> `Copy(x)`!
-fn opt_copy_elision(f: mut IrFn) {
+fn opt_copy_elision(f: mut IrFn, der_copy_fns: Set<i64>) {
     let n = f.insts.len()
-    var has_str_copy = false
+    var has_any_copy = false
     for i in 0usize..n {
-        if not f.insts[i].dead and match f.insts[i].op { StrCopy => true, _ => false } {
-            has_str_copy = true; break
+        if f.insts[i].dead { continue }
+        let op = f.insts[i].op
+        if match op { StrCopy | ListCopy => true, Call => f.insts[i].args.len() == 1 and der_copy_fns.contains(f.insts[i].imm), _ => false } {
+            has_any_copy = true; break
         }
     }
-    if not has_str_copy { return }
+    if not has_any_copy { return }
     var use_cnt: List<i32> = [0; n]
+    var use_blk: List<i32> = [-1; n]
+    var last_pos: List<i32> = [-1; n]
+    var read_only_ok: List<bool> = [true; n]
     var mutated_s = Set<i32>()
     for bi in 0usize..f.blocks.len() {
+        let bi32 = i32.wrap(bi)
         let blen = f.blocks[bi].insts.len()
         for ii in 0usize..blen {
+            let ii32 = i32.wrap(ii)
             let u = usize.wrap(f.blocks[bi].insts[ii])
             if f.insts[u].dead { continue }
             let op = f.insts[u].op
+            let is_pure_read_a = match op { ListGet | ListGetUnchecked | ListLen | ListData | PtrLoadIdx8 | PtrLoadIdx8Checked | StrLen | StrByteAt => true, _ => false }
             let ra = resolve(f, f.insts[u].a)
             let rb = resolve(f, f.insts[u].b)
             let rc = resolve(f, f.insts[u].c)
-            if ra >= 0 and usize.wrap(ra) < n { use_cnt[usize.wrap(ra)] += 1 }
-            if rb >= 0 and usize.wrap(rb) < n { use_cnt[usize.wrap(rb)] += 1 }
-            if rc >= 0 and usize.wrap(rc) < n { use_cnt[usize.wrap(rc)] += 1 }
+            if ra >= 0 and usize.wrap(ra) < n {
+                let ru = usize.wrap(ra)
+                use_cnt[ru] += 1
+                if use_blk[ru] == -1 { use_blk[ru] = bi32 } else if use_blk[ru] != bi32 { use_blk[ru] = -2 }
+                if ii32 > last_pos[ru] { last_pos[ru] = ii32 }
+                if not is_pure_read_a { read_only_ok[ru] = false }
+            }
+            if rb >= 0 and usize.wrap(rb) < n {
+                let ru = usize.wrap(rb)
+                use_cnt[ru] += 1
+                if use_blk[ru] == -1 { use_blk[ru] = bi32 } else if use_blk[ru] != bi32 { use_blk[ru] = -2 }
+                if ii32 > last_pos[ru] { last_pos[ru] = ii32 }
+                read_only_ok[ru] = false
+            }
+            if rc >= 0 and usize.wrap(rc) < n {
+                let ru = usize.wrap(rc)
+                use_cnt[ru] += 1
+                if use_blk[ru] == -1 { use_blk[ru] = bi32 } else if use_blk[ru] != bi32 { use_blk[ru] = -2 }
+                if ii32 > last_pos[ru] { last_pos[ru] = ii32 }
+                read_only_ok[ru] = false
+            }
             if match op { StrPushByte | StrPushStr | ListPop | ListPush => true, _ => false } and ra >= 0 {
                 mutated_s.insert(ra)
             }
@@ -4487,8 +4516,55 @@ fn opt_copy_elision(f: mut IrFn) {
             for ai in 0usize..f.insts[u].args.len() {
                 let rav = resolve(f, f.insts[u].args[ai])
                 if rav >= 0 and usize.wrap(rav) < n {
-                    use_cnt[usize.wrap(rav)] += 1
+                    let ru = usize.wrap(rav)
+                    use_cnt[ru] += 1
+                    if use_blk[ru] == -1 { use_blk[ru] = bi32 } else if use_blk[ru] != bi32 { use_blk[ru] = -2 }
+                    if ii32 > last_pos[ru] { last_pos[ru] = ii32 }
+                    read_only_ok[ru] = false
                     if match op { Call | CallIndirect => true, _ => false } { mutated_s.insert(rav) }
+                }
+            }
+        }
+    }
+    // 0) Intra-block read-only aggregate copy elision (`let ins = f.insts[u].copy(); ... only reads ...` -> zero alloc!)
+    for bi in 0usize..f.blocks.len() {
+        let bi32 = i32.wrap(bi)
+        let blen = f.blocks[bi].insts.len()
+        for ii in 0usize..blen {
+            let u = usize.wrap(f.blocks[bi].insts[ii])
+            if f.insts[u].dead { continue }
+            let op = f.insts[u].op
+            let is_agg_cp = match op {
+                ListCopy => true,
+                Call => f.insts[u].args.len() == 1 and der_copy_fns.contains(f.insts[u].imm),
+                _ => false,
+            }
+            if not is_agg_cp { continue }
+            if use_cnt[u] == 0 or use_blk[u] != bi32 or not read_only_ok[u] { continue }
+            let lp = last_pos[u]
+            if lp <= i32.wrap(ii) or usize.wrap(lp) >= blen { continue }
+            var safe = true
+            var k = ii + 1
+            while k < usize.wrap(lp) {
+                let ku = usize.wrap(f.blocks[bi].insts[k])
+                if not f.insts[ku].dead {
+                    if match f.insts[ku].op {
+                        ListSet | ListSetUnchecked | ListPush | ListPop | PtrStoreIdx8 | PtrStoreIdx8Checked | MemStore | Call | CallIndirect => true,
+                        _ => false,
+                    } {
+                        safe = false; break
+                    }
+                }
+                k += 1
+            }
+            if safe {
+                let src = if match op { ListCopy => true, _ => false } { resolve(f, f.insts[u].a) } else { resolve(f, f.insts[u].args[0]) }
+                if src >= 0 {
+                    f.insts[u].op = IrOp.Copy
+                    f.insts[u].a = src
+                    f.insts[u].b = -1
+                    f.insts[u].c = -1
+                    f.insts[u].args = []
                 }
             }
         }
@@ -5230,27 +5306,27 @@ fn opt_prune_dead_fns(m: mut IrModule) {
 
 pub fn optimize_module(m: mut IrModule) {
     opt_prune_dead_fns(mut m)
-    // 1. Pre-pass per function (simplifies small leaf functions for inlining!)
+    var der_copy_fns = Set<i64>()
+    for i in 0usize..m.fns.len() {
+        if m.fns[i].name.starts_with("__der_copy__") { der_copy_fns.insert(i64.wrap(i)) }
+    }
+    // 1. Pre-pass per function (simplifies small leaf functions for inlining — in-place zero-copy!)
     for i in 0usize..m.fns.len() {
         if m.fns[i].insts.len() <= 1 { continue }
-        var f = m.fns[i].copy()
-        opt_single_store_mem2reg(mut f)
-        opt_store_load_fwd(mut f)
-        opt_const_fold(mut f)
-        opt_local_cse(mut f)
-        opt_dce(mut f)
-        m.fns[i] = f
+        opt_single_store_mem2reg(mut m.fns[i])
+        opt_store_load_fwd(mut m.fns[i])
+        opt_const_fold(mut m.fns[i])
+        opt_local_cse(mut m.fns[i])
+        opt_dce(mut m.fns[i])
     }
     // 2. Multi-round cross-function inlining straight in memory (e.g. rotl64 -> round64 -> xxh64!)
     opt_inline_small(mut m)
     for i in 0usize..m.fns.len() {
         if m.fns[i].insts.len() <= 1 { continue }
-        var f = m.fns[i].copy()
-        opt_single_store_mem2reg(mut f)
-        opt_store_load_fwd(mut f)
-        opt_const_fold(mut f)
-        opt_dce(mut f)
-        m.fns[i] = f
+        opt_single_store_mem2reg(mut m.fns[i])
+        opt_store_load_fwd(mut m.fns[i])
+        opt_const_fold(mut m.fns[i])
+        opt_dce(mut m.fns[i])
     }
     opt_inline_small(mut m)
     opt_prune_dead_fns(mut m)
@@ -5258,80 +5334,78 @@ pub fn optimize_module(m: mut IrModule) {
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
     for i in 0usize..m.fns.len() {
         if m.fns[i].insts.len() <= 1 { continue }
-        var f = m.fns[i].copy()
-        opt_single_store_mem2reg(mut f)
-        opt_store_load_fwd(mut f)
-        opt_const_fold(mut f)
-        opt_local_cse(mut f)
-        opt_dce(mut f)
+        opt_single_store_mem2reg(mut m.fns[i])
+        opt_store_load_fwd(mut m.fns[i])
+        opt_const_fold(mut m.fns[i])
+        opt_local_cse(mut m.fns[i])
+        opt_dce(mut m.fns[i])
         // Cheap O(N) feature scan so non-loop / non-list / non-recursive functions skip 16 specialized passes!
         var has_for = false
         var has_while = false
         var has_list_op = false
         var has_self_call = false
         let fi64 = i64.wrap(i)
-        for bi in 0usize..f.blocks.len() {
-            if f.blocks[bi].name == "for.cond" { has_for = true }
-            else if f.blocks[bi].name == "while.cond" { has_while = true }
+        for bi in 0usize..m.fns[i].blocks.len() {
+            if m.fns[i].blocks[bi].name == "for.cond" { has_for = true }
+            else if m.fns[i].blocks[bi].name == "while.cond" { has_while = true }
         }
-        for ii in 0usize..f.insts.len() {
-            if f.insts[ii].dead { continue }
-            let op = f.insts[ii].op
+        for ii in 0usize..m.fns[i].insts.len() {
+            if m.fns[i].insts[ii].dead { continue }
+            let op = m.fns[i].insts[ii].op
             if match op { ListGet | ListSet | ListGetUnchecked | ListSetUnchecked => true, _ => false } {
                 has_list_op = true
-            } else if match op { Call => f.insts[ii].imm == fi64, _ => false } {
+            } else if match op { Call => m.fns[i].insts[ii].imm == fi64, _ => false } {
                 has_self_call = true
             }
         }
         if has_self_call {
-            opt_tco_to_loop(mut f, fi64)
-            opt_tail_accum(mut f, fi64)
+            opt_tco_to_loop(mut m.fns[i], fi64)
+            opt_tail_accum(mut m.fns[i], fi64)
         }
-        if has_for { opt_loop_field_promote(mut f) }
+        if has_for { opt_loop_field_promote(mut m.fns[i]) }
         if has_self_call or has_for {
-            opt_store_load_fwd(mut f)
-            opt_const_fold(mut f)
+            opt_store_load_fwd(mut m.fns[i])
+            opt_const_fold(mut m.fns[i])
         }
-        if has_list_op { opt_loop_bce(mut f) }
+        if has_list_op { opt_loop_bce(mut m.fns[i]) }
         if has_for {
-            opt_vectorize_loops(mut f)
-            opt_unroll_small_for(mut f)
-            opt_prune_unreachable(mut f)
-            opt_unswitch_for_unroll(mut f)
+            opt_vectorize_loops(mut m.fns[i])
+            opt_unroll_small_for(mut m.fns[i])
+            opt_prune_unreachable(mut m.fns[i])
+            opt_unswitch_for_unroll(mut m.fns[i])
         }
-        if has_for and has_list_op { opt_mask_loop_bce(mut f, oob_sid) }
+        if has_for and has_list_op { opt_mask_loop_bce(mut m.fns[i], oob_sid) }
         if has_for {
-            opt_vectorize_loops(mut f)
-            opt_unroll_2x_hot_for(mut f)
+            opt_vectorize_loops(mut m.fns[i])
+            opt_unroll_2x_hot_for(mut m.fns[i])
         }
-        if has_while and has_list_op { opt_while_unswitch_bce(mut f) }
-        if has_for and has_list_op { opt_for_monotone_bce(mut f) }
+        if has_while and has_list_op { opt_while_unswitch_bce(mut m.fns[i]) }
+        if has_for and has_list_op { opt_for_monotone_bce(mut m.fns[i]) }
         if has_while and has_list_op {
-            opt_fifo_queue_bce(mut f)
-            opt_bitfield_grid_bce(mut f)
+            opt_fifo_queue_bce(mut m.fns[i])
+            opt_bitfield_grid_bce(mut m.fns[i])
         }
         if has_list_op {
-            opt_dom_bce(mut f)
-            opt_hoist_list_data(mut f)
+            opt_dom_bce(mut m.fns[i])
+            opt_hoist_list_data(mut m.fns[i])
         }
         if has_while {
-            opt_unroll_shift_while(mut f)
-            opt_peel_break_while(mut f)
+            opt_unroll_shift_while(mut m.fns[i])
+            opt_peel_break_while(mut m.fns[i])
         }
-        opt_merge_blocks(mut f)
-        opt_store_load_fwd(mut f)
-        opt_dse(mut f)
-        opt_const_fold(mut f)
-        opt_copy_elision(mut f)
-        opt_dce(mut f)
-        if has_for { opt_reassoc_add_tree(mut f) }
-        opt_thread_jumps(mut f)
-        if has_for or has_while or has_self_call { opt_rotate_loops(mut f) }
-        opt_merge_blocks(mut f)
-        opt_prune_unreachable(mut f)
-        opt_dce(mut f)
-        opt_sink_pure_across_blocks(mut f)
-        opt_schedule_pressure(mut f)
-        m.fns[i] = f
+        opt_merge_blocks(mut m.fns[i])
+        opt_store_load_fwd(mut m.fns[i])
+        opt_dse(mut m.fns[i])
+        opt_const_fold(mut m.fns[i])
+        opt_copy_elision(mut m.fns[i], der_copy_fns)
+        opt_dce(mut m.fns[i])
+        if has_for { opt_reassoc_add_tree(mut m.fns[i]) }
+        opt_thread_jumps(mut m.fns[i])
+        if has_for or has_while or has_self_call { opt_rotate_loops(mut m.fns[i]) }
+        opt_merge_blocks(mut m.fns[i])
+        opt_prune_unreachable(mut m.fns[i])
+        opt_dce(mut m.fns[i])
+        opt_sink_pure_across_blocks(mut m.fns[i])
+        opt_schedule_pressure(mut m.fns[i])
     }
 }
