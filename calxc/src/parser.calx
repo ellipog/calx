@@ -2010,7 +2010,7 @@ fn parse_stmt(p: mut Parser) -> i32 {
             vname = tok_text(p.src, vt)
         }
         expect_tok(mut p, TokKind.KwIn, String("`in`"))
-        eat_opt(mut p, TokKind.KwMut)
+        let is_mut_iter = eat(mut p, TokKind.KwMut)
         let iter_e = parse_expr(mut p, false)
         let body = parse_block_stmts(mut p)
         let iu = usize.wrap(iter_e)
@@ -2027,6 +2027,7 @@ fn parse_stmt(p: mut Parser) -> i32 {
         s.name = vname
         s.names = vpaths
         s.value = iter_e
+        s.inclusive = is_mut_iter
         s.body = body
         return add_stmt(mut p.pool, s)
     }

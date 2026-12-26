@@ -2185,6 +2185,37 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     mov_ri64(mut a, RCX, 24)
     call_rt(mut a, RT_ALLOC)
     mov_rr(mut a, R14, RAX)     // out StrBuf
+    // Handle NaN, Infinity, -Infinity cleanly!
+    mov_ri64(mut a, RAX, 0x7FFFFFFFFFFFFFFF)
+    and_rr(mut a, RAX, R12)
+    mov_ri64(mut a, RDX, 0x7FF0000000000000)
+    cmp_rr(mut a, RAX, RDX)
+    let l_fs_fin = new_label(mut a)
+    let l_fs_nan = new_label(mut a)
+    let l_fs_ret = new_label(mut a)
+    jcc_label(mut a, 0x82, l_fs_fin)    // jb -> finite
+    jcc_label(mut a, 0x87, l_fs_nan)    // ja -> NaN
+    // Infinity or -Infinity
+    let l_fs_infp = new_label(mut a)
+    test_rr(mut a, R12, R12)
+    jcc_label(mut a, 0x8D, l_fs_infp)
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 45); call_rt(mut a, RT_STR_PUSH_BYTE)
+    bind_label(mut a, l_fs_infp)
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 73); call_rt(mut a, RT_STR_PUSH_BYTE)  // I
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 110); call_rt(mut a, RT_STR_PUSH_BYTE) // n
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 102); call_rt(mut a, RT_STR_PUSH_BYTE) // f
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 105); call_rt(mut a, RT_STR_PUSH_BYTE) // i
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 110); call_rt(mut a, RT_STR_PUSH_BYTE) // n
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 105); call_rt(mut a, RT_STR_PUSH_BYTE) // i
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 116); call_rt(mut a, RT_STR_PUSH_BYTE) // t
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 121); call_rt(mut a, RT_STR_PUSH_BYTE) // y
+    jmp_label(mut a, l_fs_ret)
+    bind_label(mut a, l_fs_nan)
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 78); call_rt(mut a, RT_STR_PUSH_BYTE)  // N
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 97); call_rt(mut a, RT_STR_PUSH_BYTE)  // a
+    mov_rr(mut a, RCX, R14); mov_ri64(mut a, RDX, 78); call_rt(mut a, RT_STR_PUSH_BYTE)  // N
+    jmp_label(mut a, l_fs_ret)
+    bind_label(mut a, l_fs_fin)
     let l_fs_pos = new_label(mut a)
     test_rr(mut a, R12, R12)
     jcc_label(mut a, 0x8D, l_fs_pos)
@@ -2263,6 +2294,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     add_ri32(mut a, RBX, 1)
     jmp_label(mut a, l_fsp)
     bind_label(mut a, l_fspe)
+    bind_label(mut a, l_fs_ret)
     mov_rr(mut a, RAX, R14)
     load64(mut a, R14, RBP, -32)
     load64(mut a, R13, RBP, -24)
@@ -4287,7 +4319,7 @@ fn is_fusible_f64_op(op: IrOp) -> bool {
 }
 
 fn is_cmp_op(op: IrOp) -> bool {
-    return match op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe => true, _ => false }
+    return match op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe => true, _ => false }
 }
 
 // Compute physical register assignment, instruction fusion, TCO, and minimal stack layout for `f`.
@@ -4913,10 +4945,13 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             }
         }
         // E1c) Fused CmpXX + PtrLoadIdx8 / PtrLoadIdx8Checked (`nl > light[nb]` -> check + `cmp nl, [pr + ir*8]`)!
+        // CRITICAL: Only fuse when `cid` is actually consumed by the immediately following `CondBr`!
         for ii in 0usize..blen {
             let cid = f.blocks[bi].insts[ii]
             let cu = usize.wrap(cid)
-            if f.insts[cu].dead or skip_inst.contains(cid) or not match f.insts[cu].op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => true, _ => false } { continue }
+            if f.insts[cu].dead or skip_inst.contains(cid) or use_count[cu] != 1 or ii + 1 >= blen or not match f.insts[cu].op { CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => true, _ => false } { continue }
+            let nxt_u = usize.wrap(f.blocks[bi].insts[ii + 1])
+            if f.insts[nxt_u].dead or not match f.insts[nxt_u].op { CondBr => resolve_id(f, f.insts[nxt_u].a) == cid, _ => false } { continue }
             let cb = resolve_id(f, f.insts[cu].b)
             if cb >= 0 and use_count[usize.wrap(cb)] == 1 and def_blk[usize.wrap(cb)] == i32.wrap(bi) and match f.insts[usize.wrap(cb)].op { PtrLoadIdx8 | PtrLoadIdx8Checked => not match f.insts[usize.wrap(cb)].ty { F64 => true, _ => false }, _ => false } and not idx_disp_base.contains(cb) {
                 var lpos: i32 = -1
@@ -5346,7 +5381,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
     // Check which multi-block SSA values are used ONLY in their def block + unique-pred children of def block!
     var fn_has_div = false
     for i in 0usize..n_insts {
-        if not f.insts[i].dead and match f.insts[i].op { SDiv | SRem => true, _ => false } {
+        if not f.insts[i].dead and match f.insts[i].op { SDiv | SRem | UDiv | URem => true, _ => false } {
             fn_has_div = true; break
         }
     }
@@ -5548,7 +5583,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     continue
                 }
             }
-            if match iop { SDiv | SRem => true, _ => false } {
+            if match iop { SDiv | SRem | UDiv | URem => true, _ => false } {
                 if g_owner[rdx_slot] >= 0 { g_owner[rdx_slot] = -1; g_end[rdx_slot] = -1 }
             }
 
@@ -5568,7 +5603,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                         let ku = usize.wrap(kid)
                         if not f.insts[ku].dead and not skip_inst.contains(kid) {
                             let kop = f.insts[ku].op
-                            if match kop { SDiv | SRem => true, _ => false } {
+                            if match kop { SDiv | SRem | UDiv | URem => true, _ => false } {
                                 forbid_rdx = true
                             }
                             if i32.wrap(k) < end_p and is_call_clobber(kop) {
@@ -6017,7 +6052,8 @@ fn emit_int_condbr(a: mut Asm, f: IrFn, fa: FnAlloc, cid: i32, tb: usize, eb: us
     if (eb == next_emit_blk and tb != next_emit_blk) or (tb_is_back and tb != next_emit_blk) {
         // Hot loop back-edge or fallthrough-else: direct macro-fused `cmp + jcc tb`, 1 single branch!
         let dir_cc: i64 = match cop {
-            CmpEq => 0x84, CmpNe => 0x85, CmpLt => 0x8C, CmpLe => 0x8E, CmpGt => 0x8F, _ => 0x8D,
+            CmpEq => 0x84, CmpNe => 0x85, CmpLt => 0x8C, CmpLe => 0x8E, CmpGt => 0x8F, CmpGe => 0x8D,
+            UCmpLt => 0x82, UCmpLe => 0x86, UCmpGt => 0x87, _ => 0x83,
         }
         jcc_label(mut a, dir_cc, blk_lbls[tb])
         if eb != next_emit_blk {
@@ -6026,7 +6062,8 @@ fn emit_int_condbr(a: mut Asm, f: IrFn, fa: FnAlloc, cid: i32, tb: usize, eb: us
         return did_oob
     }
     let inv_cc: i64 = match cop {
-        CmpEq => 0x85, CmpNe => 0x84, CmpLt => 0x8D, CmpLe => 0x8F, CmpGt => 0x8E, _ => 0x8C,
+        CmpEq => 0x85, CmpNe => 0x84, CmpLt => 0x8D, CmpLe => 0x8F, CmpGt => 0x8E, CmpGe => 0x8C,
+        UCmpLt => 0x83, UCmpLe => 0x87, UCmpGt => 0x86, _ => 0x82,
     }
     jcc_label(mut a, inv_cc, blk_lbls[eb])
     if tb != next_emit_blk {
@@ -6667,6 +6704,20 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
                     }
                 },
+                UDiv => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    xor_rr(mut a, RDX, RDX)
+                    div_r(mut a, divr)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                URem => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    let divr = get_gpr(mut a, f, fa, ins.b, RCX)
+                    xor_rr(mut a, RDX, RDX)
+                    div_r(mut a, divr)
+                    store_val(mut a, fa, ins.id, RDX)
+                },
                 SDiv => {
                     load_val(mut a, f, fa, RAX, ins.a)
                     let divr = get_gpr(mut a, f, fa, ins.b, RCX)
@@ -6786,7 +6837,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     cvttsd2si_rx(mut a, dst, sx)
                     if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
                 },
-                CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => {
+                CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => {
                     let lr = get_gpr(mut a, f, fa, ins.a, RAX)
                     if let imm = const_i64_of(f, ins.b) {
                         if fits_i32(imm) {
@@ -6800,7 +6851,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         cmp_rr(mut a, lr, rr)
                     }
                     let cc: i64 = match ins.op {
-                        CmpEq => 0x94, CmpNe => 0x95, CmpLt => 0x9C, CmpLe => 0x9E, CmpGt => 0x9F, _ => 0x9D,
+                        CmpEq => 0x94, CmpNe => 0x95, CmpLt => 0x9C, CmpLe => 0x9E, CmpGt => 0x9F, CmpGe => 0x9D,
+                        UCmpLt => 0x92, UCmpLe => 0x96, UCmpGt => 0x97, _ => 0x93,
                     }
                     setcc_rax(mut a, cc)
                     store_val(mut a, fa, ins.id, RAX)
@@ -7498,7 +7550,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         // Fused Compare-Branch: cmp + jcc (2 instructions, macro-fused on x86-64!)
                         let ci = f.insts[usize.wrap(cid)].copy()
                         match ci.op {
-                            CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe => {
+                            CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => {
                                 let tb_back = tb < n_blks_f and blk_pos[tb] <= oi
                                 if emit_int_condbr(mut a, f, fa, cid, tb, eb, next_emit_blk, tb_back, blk_lbls, oob_lbl) {
                                     used_oob = true

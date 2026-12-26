@@ -24,6 +24,8 @@ pub enum IrOp {
     Mul
     SDiv
     SRem
+    UDiv
+    URem
     And
     Or
     Xor
@@ -51,6 +53,10 @@ pub enum IrOp {
     CmpLe
     CmpGt
     CmpGe
+    UCmpLt
+    UCmpLe
+    UCmpGt
+    UCmpGe
     FCmpEq
     FCmpNe
     FCmpLt
@@ -288,6 +294,8 @@ fn op_name(op: IrOp) -> String {
         Mul => String("mul"),
         SDiv => String("sdiv"),
         SRem => String("srem"),
+        UDiv => String("udiv"),
+        URem => String("urem"),
         And => String("and"),
         Or => String("or"),
         Xor => String("xor"),
@@ -313,6 +321,10 @@ fn op_name(op: IrOp) -> String {
         CmpLe => String("cmp.le"),
         CmpGt => String("cmp.gt"),
         CmpGe => String("cmp.ge"),
+        UCmpLt => String("ucmp.lt"),
+        UCmpLe => String("ucmp.le"),
+        UCmpGt => String("ucmp.gt"),
+        UCmpGe => String("ucmp.ge"),
         FCmpEq => String("fcmp.eq"),
         FCmpNe => String("fcmp.ne"),
         FCmpLt => String("fcmp.lt"),

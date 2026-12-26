@@ -11,7 +11,7 @@ import ir.{IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, emit_void, intern_st
 
 fn is_pure(op: IrOp) -> bool {
     return match op {
-        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | MapLen => true,
+        Copy | ConstInt | ConstF64 | ConstStr | FnAddr | Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | ListData | PtrLoadIdx8 | StrEq | StrCopy | StrStartsWith | StrEndsWith | VecListSumI64 | VecAltRecipF64 | PairTag | PairVal | F64ToBits | F64FromBits | MapLen => true,
         _ => false,
     }
 }
@@ -21,6 +21,7 @@ fn op_tag(op: IrOp) -> i32 {
         Add => 1, Sub => 2, Mul => 3, And => 4, Or => 5, Xor => 6,
         Shl => 7, Shr => 8, UShr => 9, FAdd => 10, FSub => 11, FMul => 12, FDiv => 13,
         CmpEq => 14, CmpNe => 15, CmpLt => 16, CmpLe => 17, CmpGt => 18, CmpGe => 19,
+        UCmpLt => 22, UCmpLe => 23, UCmpGt => 24, UCmpGe => 25,
         ListLen => 20, StrLen => 21,
         _ => 0,
     }
