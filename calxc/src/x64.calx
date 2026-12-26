@@ -565,6 +565,22 @@ fn call_fn(a: mut Asm, fn_idx: i64) {
     a.fixups.push(Fixup { kind: FixKind.FnCall, code_off: off, target: fn_idx })
 }
 
+fn lea_fn(a: mut Asm, dst: i32, fn_idx: i64) {
+    emit8(mut a, rex(1, dst, 0, 0))
+    emit8(mut a, 0x8D)
+    emit8(mut a, modrm(0, dst, 5))
+    let off = here(a)
+    emit32(mut a, 0)
+    a.fixups.push(Fixup { kind: FixKind.FnCall, code_off: off, target: fn_idx })
+}
+
+fn call_r10(a: mut Asm) {
+    // call r10: 41 FF D2
+    emit8(mut a, 0x41)
+    emit8(mut a, 0xFF)
+    emit8(mut a, 0xD2)
+}
+
 fn jmp_label(a: mut Asm, lbl: i32) {
     emit8(mut a, 0xE9)
     let off = here(a)
@@ -4065,14 +4081,14 @@ fn target_gpr(fa: FnAlloc, v: i32) -> i32 {
 
 fn is_call_clobber(op: IrOp) -> bool {
     return match op {
-        Call | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
+        Call | CallIndirect | HeapAlloc | ConstStr | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | ListNew | ListRepeat | ListPush | ListPop | ListCopy | PairNew | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrSlice | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 | I64ToStr | F64ToStr | BoolToStr | F64Parse | MapNew | MapInsert | MapGet | MapContains | MapRemove | MapCopy | OsArgs | OsName | OsEnv | OsExit | TimeNowNs | FsIsFile | FsReadText | FsWriteBytes | FsRemove | FsTempDir | ProcRun | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | MemStore | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | VecListFillI64 | StrPushByte | StrPushStr | MapInsert | OsExit => false,
         _ => true,
     }
 }
@@ -5382,7 +5398,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                                 if is_call_clobber(kop) {
                                     forbid_rdx = true
                                 }
-                                if match kop { Call => f.insts[ku].args.len() >= 3, _ => false } {
+                                if match kop { Call | CallIndirect => f.insts[ku].args.len() >= 3, _ => false } {
                                     used_in_3arg_call = true
                                 }
                             }
@@ -7194,6 +7210,69 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         }
                         call_fn(mut a, ins.imm)
                         store_val(mut a, fa, ins.id, RAX)
+                    }
+                },
+                FnAddr => {
+                    let dr = target_gpr(fa, ins.id)
+                    lea_fn(mut a, dr, ins.imm)
+                    if dr == RAX { store_val(mut a, fa, ins.id, RAX) }
+                },
+                CallIndirect => {
+                    for ai in 4usize..ins.args.len() {
+                        load_val(mut a, f, fa, RAX, ins.args[ai])
+                        store64(mut a, RSP, 32 + i64.wrap(ai - 4) * 8, RAX)
+                    }
+                    load_val(mut a, f, fa, R10, ins.a)
+                    let nreg = if ins.args.len() < 4 { ins.args.len() } else { 4 }
+                    for ai in 0usize..nreg {
+                        load_val(mut a, f, fa, arg_regs[ai], ins.args[ai])
+                    }
+                    call_r10(mut a)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                HeapAlloc => {
+                    load_val(mut a, f, fa, RCX, ins.a)
+                    call_rt(mut a, RT_ALLOC)
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                MemLoad => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    if ins.b >= 0 {
+                        load_val(mut a, f, fa, RCX, ins.b)
+                        add_rr(mut a, RAX, RCX)
+                    }
+                    if ins.imm == 1 {
+                        // movzx rax, byte [rax] -> 48 0F B6 00
+                        emit8(mut a, 0x48); emit8(mut a, 0x0F); emit8(mut a, 0xB6); emit8(mut a, 0x00)
+                    } else if ins.imm == 2 {
+                        // movzx rax, word [rax] -> 48 0F B7 00
+                        emit8(mut a, 0x48); emit8(mut a, 0x0F); emit8(mut a, 0xB7); emit8(mut a, 0x00)
+                    } else if ins.imm == 4 {
+                        // mov eax, dword [rax] -> 8B 00
+                        emit8(mut a, 0x8B); emit8(mut a, 0x00)
+                    } else {
+                        load64(mut a, RAX, RAX, 0)
+                    }
+                    store_val(mut a, fa, ins.id, RAX)
+                },
+                MemStore => {
+                    load_val(mut a, f, fa, RAX, ins.a)
+                    if ins.b >= 0 {
+                        load_val(mut a, f, fa, RCX, ins.b)
+                        add_rr(mut a, RAX, RCX)
+                    }
+                    load_val(mut a, f, fa, R10, ins.c)
+                    if ins.imm == 1 {
+                        // mov byte [rax], r10b -> 44 88 10
+                        emit8(mut a, 0x44); emit8(mut a, 0x88); emit8(mut a, 0x10)
+                    } else if ins.imm == 2 {
+                        // mov word [rax], r10w -> 66 44 89 10
+                        emit8(mut a, 0x66); emit8(mut a, 0x44); emit8(mut a, 0x89); emit8(mut a, 0x10)
+                    } else if ins.imm == 4 {
+                        // mov dword [rax], r10d -> 44 89 10
+                        emit8(mut a, 0x44); emit8(mut a, 0x89); emit8(mut a, 0x10)
+                    } else {
+                        store64(mut a, RAX, 0, R10)
                     }
                 },
                 PrintStr => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_PRINT_STR) },

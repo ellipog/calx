@@ -127,6 +127,11 @@ pub enum IrOp {
     ProcRun          // a = prog_str, b = args_list, imm = capture(0/1) -> Result<ProcOut, Str>
     // Calls & Builtins
     Call       // imm = fn_idx, args = call_args
+    FnAddr     // imm = fn_idx -> i64 address of function
+    CallIndirect // a = fn_ptr, args = call_args
+    HeapAlloc  // a = byte_size -> Ptr (zero-initialized arena/heap alloc)
+    MemLoad    // a = ptr, b = byte_off, imm = width (1/2/4/8) -> I64
+    MemStore   // a = ptr, b = byte_off, c = val, imm = width (1/2/4/8) -> Void
     PrintStr   // a = str
     PrintInt   // a = i64
     PrintBool  // a = bool
@@ -366,6 +371,11 @@ fn op_name(op: IrOp) -> String {
         FsTempDir => String("fs.temp_dir"),
         ProcRun => String("proc.run"),
         Call => String("call"),
+        FnAddr => String("fn.addr"),
+        CallIndirect => String("call.indirect"),
+        HeapAlloc => String("heap.alloc"),
+        MemLoad => String("mem.load"),
+        MemStore => String("mem.store"),
         PrintStr => String("print.str"),
         PrintInt => String("print.i64"),
         PrintBool => String("print.bool"),
