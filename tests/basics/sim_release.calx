@@ -64,7 +64,8 @@ fn left(text: String) {
     }
     named.sort()
     println("in the C: {named}, {controlled}")
-    _ = ran(Command.new(calx).args(["build", "--release", "{dir}/p.calx", "-o", "{dir}/p.exe"]))
+    // The release linker removes unused definitions across modules.
+    _ = ran(Command.new(calx).env_remove("CALX_LTO").args(["build", "--release", "{dir}/p.calx", "-o", "{dir}/p.exe"]))
     println("it says {ran(Command.new("{dir}/p.exe")).trim()}")
     let exe = read("{dir}/p.exe")!
     // The name of a test's clock, which Linux keeps with each function's, or what it panics with, which

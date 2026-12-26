@@ -7,7 +7,7 @@
 import std.env.{script, variable}
 import std.json.{Json, parse}
 import std.path.{parent_dir}
-import std.process.{Command}
+import std.process.{Command, which}
 
 fn text(j: Json, key: String) -> String {
     return match j.get(key) {
@@ -51,8 +51,9 @@ fn main() {
         }
     }
     // The linker is beside this clang, so it's all that the PATH holds.
-    let clang = variable("CALX_CC") ?? String("clang")
-    let again = answers(Command.new(calx).dir(dir).env("PATH", parent_dir(clang) ?? variable("PATH")!))
+    let name = variable("CALX_CC") ?? String("clang")
+    let clang = which(name.copy()) ?? name
+    let again = answers(Command.new(calx).dir(dir).env("PATH", parent_dir(clang) ?? String()))
     println("{again == first}")
     // out: property test tested
     // out: model model verified
