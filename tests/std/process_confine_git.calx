@@ -4,8 +4,8 @@
 // The test runs itself as the confined program that lists one.
 // needs: git
 import std.env.{args, os, variable}
-import std.fs.{exists, is_dir, list, make_dir_all, remove_dir_all, separator, temp_dir}
-import std.path.{parent_dir}
+import std.fs.{exists, is_dir, list, make_dir, make_dir_all, remove_dir_all, separator, temp_dir}
+import std.path.{is_absolute, join, parent_dir}
 import std.process.{Command, Confine, confine_supported, current_exe}
 import std.uuid.{Uuid}
 
@@ -58,8 +58,17 @@ fn main() {
     }
     println("set up: {Confine.is_set_up()}")
     let s = separator()
-    // On Windows the temporary folder is in the home: C:\Users\NAME\AppData\Local\Temp.
-    let tmp = temp_dir()!
+    // The runner can redirect the temporary folder to a checkout on another drive.
+    // Exercise traversal of the user's home, the path Confine.setup prepares.
+    let tmp = if os() == "windows" {
+        let home = variable("USERPROFILE")!
+        assert(is_absolute(home) and is_dir(home))
+        let folder = join(home, "calx-git-test-{Uuid.random().simple()}")
+        make_dir(folder)!
+        folder
+    } else {
+        temp_dir()!
+    }
     let base = "{tmp}{s}calx-git-{Uuid.random().simple()}"
     make_dir_all(base)!
     let name = "calx-test-{Uuid.random().simple()}"
@@ -79,6 +88,6 @@ fn main() {
         ok => println("removed"),
         err(e) => println("remove: {e}"),
     }
-    // The test's own temporary folder, which the suite gives it, with what's in it.
+    // Only the private folder created above.
     remove_dir_all(tmp)!
 }
