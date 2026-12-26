@@ -953,8 +953,14 @@ private:
                         }
                     }
                     if (e->type->kind == TypeKind::float_ && a.kind == Val::Kind::int_) {
-                        double d = a.type->is_signed ? static_cast<double>(as_i64(a)) : static_cast<double>(as_u64(a));
-                        out = make_float(d, e->type);
+                        // Round to the requested precision before storing the result in a double.
+                        if (e->type->bits == 32) {
+                            float f = a.type->is_signed ? static_cast<float>(as_i64(a)) : static_cast<float>(as_u64(a));
+                            out = make_float(f, e->type);
+                        } else {
+                            double d = a.type->is_signed ? static_cast<double>(as_i64(a)) : static_cast<double>(as_u64(a));
+                            out = make_float(d, e->type);
+                        }
                         return Flow::normal;
                     }
                     if (e->type->kind == TypeKind::float_ && a.kind == Val::Kind::float_) {
