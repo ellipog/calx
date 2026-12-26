@@ -2,7 +2,7 @@
 // Translates calxc flat SSA IrModule directly into a valid standalone .wasm binary
 // with zero external tools (zero LLVM, zero wasm-ld, zero binaryen).
 
-import ir.{IrFn, IrInst, IrModule, IrType}
+import ir.{IrFn, IrInst, IrModule, IrType, ir_c, ir_dead, ir_fval, ir_ty}
 
 // Wasm value type bytes
 const WASM_I32: u8 = 0x7Fu8
@@ -208,14 +208,14 @@ fn call_indirect_sig(f: IrFn, ins: IrInst) -> WasmSig {
     for ai in 0usize..ins.args.len() {
         let arg_id = ins.args[ai]
         if arg_id >= 0 and usize.wrap(arg_id) < f.insts.len() {
-            params.push(ir_valtype(f.insts[usize.wrap(arg_id)].ty))
+            params.push(ir_valtype(ir_ty(f.insts[usize.wrap(arg_id)])))
         } else {
             params.push(WASM_I64)
         }
     }
     var results: List<u8> = []
-    if not is_void_ty(ins.ty) {
-        results.push(ir_valtype(ins.ty))
+    if not is_void_ty(ir_ty(ins)) {
+        results.push(ir_valtype(ir_ty(ins)))
     }
     return WasmSig { params: params, results: results }
 }
@@ -2156,7 +2156,7 @@ fn emit_inst_wasm(
         },
         ConstF64 => {
             if dst >= 0 {
-                emit_f64_const(mut c, ins.fval)
+                emit_f64_const(mut c, ir_fval(ins))
                 if not dst_f64 { c.push(0xBDu8) }
                 emit_local_set(mut c, dst)
             }
@@ -2227,7 +2227,7 @@ fn emit_inst_wasm(
         UDivWideQ => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             emit_i64_const(mut c, 0)
             emit_call(mut c, h.fn_udivwide)
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
@@ -2235,7 +2235,7 @@ fn emit_inst_wasm(
         UDivWideR => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             emit_i64_const(mut c, 1)
             emit_call(mut c, h.fn_udivwide)
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
@@ -2343,9 +2343,9 @@ fn emit_inst_wasm(
         FMulAdd => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, true)
-            c.push(0xA2u8)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, true)
-            c.push(0xA0u8)
+            c.push(0xA2u8) // f64.mul
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), true)
+            c.push(0xA0u8) // f64.add
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
         I2F => {
@@ -2553,7 +2553,7 @@ fn emit_inst_wasm(
                 c.push(0x7Cu8)
             }
             c.push(0xA7u8)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             if ins.imm == 1 {
                 c.push(0x3Cu8); emit_memarg(mut c, 0, 0)
             } else if ins.imm == 2 {
@@ -2690,7 +2690,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             if sh > 0 { emit_i64_const(mut c, sh); c.push(0x86u8) }
             c.push(0x7Cu8); c.push(0xA7u8)
-            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ins.c)
+            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ir_c(ins))
         },
         ListSetUnchecked => {
             let sh = elem_code_shift(ins.imm)
@@ -2699,7 +2699,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             if sh > 0 { emit_i64_const(mut c, sh); c.push(0x86u8) }
             c.push(0x7Cu8); c.push(0xA7u8)
-            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ins.c)
+            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ir_c(ins))
         },
         PtrLoadIdx8 => {
             let sh = elem_code_shift(ins.imm)
@@ -2711,7 +2711,7 @@ fn emit_inst_wasm(
         },
         PtrLoadIdx8Checked => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             c.push(0x5Au8) // i64.ge_u
             c.push(0x04u8); c.push(WASM_VOID_BLK)
             c.push(0x00u8)
@@ -2730,7 +2730,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             if sh > 0 { emit_i64_const(mut c, sh); c.push(0x86u8) }
             c.push(0x7Cu8); c.push(0xA7u8)
-            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ins.c)
+            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ir_c(ins))
         },
         PtrStoreIdx8Checked => {
             if ins.args.len() > 0 {
@@ -2746,7 +2746,7 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
             if sh > 0 { emit_i64_const(mut c, sh); c.push(0x86u8) }
             c.push(0x7Cu8); c.push(0xA7u8)
-            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ins.c)
+            emit_elem_store_op(mut c, val_local, val_is_f64, ins.imm, ir_c(ins))
         },
         // Auto-vectorized Reductions / Fills (scalar Wasm parity for -O2!)
         VecListSumI64 => {
@@ -2770,7 +2770,7 @@ fn emit_inst_wasm(
         VecListFillI64 => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             emit_call(mut c, h.fn_vec_fill)
         },
         VecListMaskDotI64 => {
@@ -2825,8 +2825,9 @@ fn emit_inst_wasm(
         StrSlice => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            if ins.c >= 0 {
-                emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            let ic = ir_c(ins)
+            if ic >= 0 {
+                emit_load_typed(mut c, val_local, val_is_f64, ic, false)
             } else {
                 emit_i64_const(mut c, -1)
             }
@@ -2848,7 +2849,7 @@ fn emit_inst_wasm(
         StrReplace => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             emit_call(mut c, h.fn_str_replace)
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
@@ -2890,12 +2891,12 @@ fn emit_inst_wasm(
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false); c.push(0xA7u8)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false); emit_store_i64(mut c, 32)
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false); c.push(0xA7u8)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false); emit_store_i64(mut c, 40)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false); emit_store_i64(mut c, 40)
         },
         MapInsert => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.c, false)
+            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
             emit_call(mut c, h.fn_map_insert)
         },
         MapGet => {
@@ -2966,7 +2967,7 @@ fn emit_inst_wasm(
             let tidx = find_sig(sigs, csig)
             for ai in 0usize..ins.args.len() {
                 let arg_id = ins.args[ai]
-                let want_f = if arg_id >= 0 and usize.wrap(arg_id) < f.insts.len() { is_f64_ty(f.insts[usize.wrap(arg_id)].ty) } else { false }
+                let want_f = if arg_id >= 0 and usize.wrap(arg_id) < f.insts.len() { is_f64_ty(ir_ty(f.insts[usize.wrap(arg_id)])) } else { false }
                 emit_load_typed(mut c, val_local, val_is_f64, arg_id, want_f)
             }
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
@@ -2974,7 +2975,7 @@ fn emit_inst_wasm(
             c.push(0x11u8) // call_indirect
             push_uleb_i64(mut c, tidx)
             c.push(0x00u8) // table 0
-            if not is_void_ty(ins.ty) {
+            if not is_void_ty(ir_ty(ins)) {
                 if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
             }
         },
@@ -3052,6 +3053,32 @@ fn emit_inst_wasm(
                 push_uleb_i64(mut c, dispatch_depth)
             }
         },
+        JumpTable => {
+            if dispatch_depth >= 0 {
+                let jti = usize.wrap(ins.imm2)
+                let def_b = m.jump_tables[jti][0]
+                let span = i64.wrap(m.jump_tables[jti].len() - 1)
+                emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
+                if ins.imm != 0 {
+                    emit_i64_const(mut c, ins.imm)
+                    c.push(0x7Du8) // i64.sub
+                }
+                emit_local_set(mut c, tmp_i64)
+                emit_i32_const(mut c, i64(def_b))
+                emit_local_set(mut c, bb_local)
+                for k in 0i64..span {
+                    emit_local_get(mut c, tmp_i64)
+                    emit_i64_const(mut c, k)
+                    c.push(0x51u8) // i64.eq
+                    c.push(0x04u8); c.push(WASM_VOID_BLK)
+                    emit_i32_const(mut c, i64(m.jump_tables[jti][usize.wrap(k + 1)]))
+                    emit_local_set(mut c, bb_local)
+                    c.push(0x0Bu8)
+                }
+                c.push(0x0Cu8)
+                push_uleb_i64(mut c, dispatch_depth)
+            }
+        },
         Ret => {
             if not is_void_ty(f.ret_ty) {
                 let want_f = is_f64_ty(f.ret_ty)
@@ -3093,9 +3120,9 @@ fn compile_wasm_fn(
     var val_is_f64: List<bool> = []
     for i in 0usize..n_vals {
         val_local.push(-1)
-        let is_f = is_f64_ty(f.insts[i].ty)
+        let is_f = is_f64_ty(ir_ty(f.insts[i]))
         val_is_f64.push(is_f)
-        if not is_void_ty(f.insts[i].ty) {
+        if not is_void_ty(ir_ty(f.insts[i])) {
             if is_f { f64_vids.push(i) } else { i64_vids.push(i) }
         }
     }
@@ -3132,8 +3159,8 @@ fn compile_wasm_fn(
     if n_blks == 1 {
         for ii in 0usize..f.blocks[0].insts.len() {
             let iid = usize.wrap(f.blocks[0].insts[ii])
-            if f.insts[iid].dead { continue }
-            if match f.insts[iid].op { Br | CondBr => true, _ => false } {
+            if ir_dead(f.insts[iid]) { continue }
+            if match f.insts[iid].op { Br | CondBr | JumpTable => true, _ => false } {
                 single_blk_has_br = true
                 break
             }
@@ -3144,7 +3171,7 @@ fn compile_wasm_fn(
         var has_ret = false
         for ii in 0usize..f.blocks[0].insts.len() {
             let iid = usize.wrap(f.blocks[0].insts[ii])
-            if f.insts[iid].dead { continue }
+            if ((f.insts[iid].c_ty & 1) != 0) { continue }
             if match f.insts[iid].op { Ret => true, _ => false } { has_ret = true }
             emit_inst_wasm(mut body, m, f, f.insts[iid], val_local, val_is_f64, str_addrs, sigs, h, bb_local, tmp_i64, -1)
         }
@@ -3174,8 +3201,8 @@ fn compile_wasm_fn(
         var terminated = false
         for ii in 0usize..f.blocks[bi].insts.len() {
             let iid = usize.wrap(f.blocks[bi].insts[ii])
-            if f.insts[iid].dead { continue }
-            if match f.insts[iid].op { Br | CondBr | Ret => true, _ => false } { terminated = true }
+            if ir_dead(f.insts[iid]) { continue }
+            if match f.insts[iid].op { Br | CondBr | JumpTable | Ret => true, _ => false } { terminated = true }
             emit_inst_wasm(mut body, m, f, f.insts[iid], val_local, val_is_f64, str_addrs, sigs, h, bb_local, tmp_i64, dispatch_depth)
         }
         if not terminated {
@@ -3248,7 +3275,7 @@ pub fn emit_wasm32(m: IrModule, exports: List<String>) -> List<u8> {
     let sig_thread_spawn = intern_sig(mut sigs, WasmSig { params: [WASM_I64], results: [] })
     for fi in 0usize..m.fns.len() {
         for ii in 0usize..m.fns[fi].insts.len() {
-            if m.fns[fi].insts[ii].dead { continue }
+            if ir_dead(m.fns[fi].insts[ii]) { continue }
             if match m.fns[fi].insts[ii].op { CallIndirect => true, _ => false } {
                 _ = intern_sig(mut sigs, call_indirect_sig(m.fns[fi], m.fns[fi].insts[ii]))
             }

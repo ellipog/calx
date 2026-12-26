@@ -177,26 +177,76 @@ pub enum IrOp {
     // Control flow terminators
     Br         // imm = target_block
     CondBr     // a = cond, imm = then_block, imm2 = else_block
+    JumpTable  // a = scrutinee, imm = min_val, imm2 = jump_table_idx into IrModule.jump_tables
     Ret        // a = ret_val (-1 for void)
 }
 
 pub struct IrInst {
     pub id: i32
     pub op: IrOp
-    pub ty: IrType
     pub a: i32
     pub b: i32
-    pub c: i32
-    pub imm: i64
+    pub c_ty: i64   // bits 32..63: signed c: i32, bits 1..3: IrType (0..6), bit 0: dead
+    pub imm: i64    // also holds f64.to_bits() for ConstF64
     pub imm2: i64
-    pub fval: f64
     pub args: List<i32>
-    pub dead: bool
+}
+
+pub fn ir_dead(ins: IrInst) -> bool { return (ins.c_ty & 1) != 0 }
+pub fn ir_set_dead(ins: mut IrInst) { ins.c_ty = ins.c_ty | 1 }
+pub fn ir_c(ins: IrInst) -> i32 { return i32.wrap(ins.c_ty >> 32) }
+pub fn ir_set_c(ins: mut IrInst, c: i32) { ins.c_ty = (i64(c) << 32) | (ins.c_ty & 15) }
+pub fn ir_ty_code(ty: IrType) -> i64 {
+    return match ty {
+        Void => 0,
+        Bool => 1,
+        I64 => 2,
+        F64 => 3,
+        Str => 4,
+        List => 5,
+        Ptr => 6,
+    }
+}
+pub fn ir_ty(ins: IrInst) -> IrType {
+    let k = (ins.c_ty >> 1) & 7
+    if k == 1 { return IrType.Bool }
+    if k == 2 { return IrType.I64 }
+    if k == 3 { return IrType.F64 }
+    if k == 4 { return IrType.Str }
+    if k == 5 { return IrType.List }
+    if k == 6 { return IrType.Ptr }
+    return IrType.Void
+}
+pub fn ir_pack_ctd(c: i32, ty: IrType) -> i64 {
+    return (i64(c) << 32) | (ir_ty_code(ty) << 1)
+}
+pub fn ir_fval(ins: IrInst) -> f64 {
+    return f64.from_bits(u64.wrap(ins.imm))
+}
+
+pub const BLK_OTHER: i32 = 0
+pub const BLK_FOR_COND: i32 = 1
+pub const BLK_FOR_BODY: i32 = 2
+pub const BLK_FOR_STEP: i32 = 3
+pub const BLK_FOR_UNROLL: i32 = 4
+pub const BLK_WHILE_COND: i32 = 5
+pub const BLK_IF_END: i32 = 6
+pub const BLK_IF_THEN: i32 = 7
+
+pub fn blk_tag_name(tag: i32) -> String {
+    if tag == 1 { return String("for.cond") }
+    if tag == 2 { return String("for.body") }
+    if tag == 3 { return String("for.step") }
+    if tag == 4 { return String("for.unroll") }
+    if tag == 5 { return String("while.cond") }
+    if tag == 6 { return String("if.end") }
+    if tag == 7 { return String("if.then") }
+    return __calxc_empty_str()
 }
 
 pub struct IrBlock {
     pub id: i32
-    pub name: String
+    pub tag: i32
     pub insts: List<i32>
 }
 
@@ -222,6 +272,7 @@ pub struct IrModule {
     pub export_param_names: List<List<String>>
     pub export_param_types: List<List<String>>
     pub on_load_fn: i32
+    pub jump_tables: List<List<i32>>
 }
 
 pub fn new_module() -> IrModule {
@@ -237,7 +288,18 @@ pub fn new_module() -> IrModule {
         export_param_names: [],
         export_param_types: [],
         on_load_fn: -1,
+        jump_tables: [],
     }
+}
+
+pub fn add_jump_table(m: mut IrModule, tbl: List<i32>) -> i64 {
+    __calxc_main_enter()
+    var copy_t: List<i32> = [0; tbl.len()]
+    for i in 0usize..tbl.len() { copy_t[i] = tbl[i] }
+    let idx = i64.wrap(m.jump_tables.len())
+    m.jump_tables.push(copy_t)
+    __calxc_main_exit()
+    return idx
 }
 
 fn __calxc_main_enter() {}
@@ -280,15 +342,23 @@ pub fn new_fn(name: own String, param_types: own List<IrType>, ret_ty: IrType) -
 pub fn new_block(f: mut IrFn, name: own String) -> i32 {
     __calxc_main_enter()
     let bid = i32.wrap(f.blocks.len())
-    let bname = if name == "for.cond" { String("for.cond") }
-        else if name == "for.body" { String("for.body") }
-        else if name == "for.step" { String("for.step") }
-        else if name == "for.unroll" { String("for.unroll") }
-        else if name == "while.cond" { String("while.cond") }
-        else if name == "if.end" { String("if.end") }
-        else if name == "if.then" { String("if.then") }
-        else { __calxc_empty_str() }
-    f.blocks.push(IrBlock { id: bid, name: bname, insts: [] })
+    let btag: i32 = if name == "for.cond" { BLK_FOR_COND }
+        else if name == "for.body" { BLK_FOR_BODY }
+        else if name == "for.step" { BLK_FOR_STEP }
+        else if name == "for.unroll" { BLK_FOR_UNROLL }
+        else if name == "while.cond" { BLK_WHILE_COND }
+        else if name == "if.end" { BLK_IF_END }
+        else if name == "if.then" { BLK_IF_THEN }
+        else { BLK_OTHER }
+    f.blocks.push(IrBlock { id: bid, tag: btag, insts: [] })
+    __calxc_main_exit()
+    return bid
+}
+
+pub fn new_block_tag(f: mut IrFn, btag: i32) -> i32 {
+    __calxc_main_enter()
+    let bid = i32.wrap(f.blocks.len())
+    f.blocks.push(IrBlock { id: bid, tag: btag, insts: [] })
     __calxc_main_exit()
     return bid
 }
@@ -298,18 +368,25 @@ pub fn emit_inst(f: mut IrFn, blk: i32, op: IrOp, ty: IrType, a: i32, b: i32, c:
     let id = f.next_val
     f.next_val += 1
     let eff_args = if args.len() == 0 { __calxc_empty_i32_list() } else { args.copy() }
+    let eff_imm = if match op { ConstF64 => imm == 0, _ => false } { i64.wrap(fval.to_bits()) } else { imm }
+    let tyc: i64 = match ty {
+        I64 => 2,
+        Ptr => 6,
+        Void => 0,
+        Bool => 1,
+        Str => 4,
+        List => 5,
+        F64 => 3,
+    }
     let inst = IrInst {
         id: id,
         op: op,
-        ty: ty,
         a: a,
         b: b,
-        c: c,
-        imm: imm,
+        c_ty: (i64(c) << 32) | (tyc << 1),
+        imm: eff_imm,
         imm2: imm2,
-        fval: fval,
         args: eff_args,
-        dead: false,
     }
     f.insts.push(inst)
     f.blocks[usize.wrap(blk)].insts.push(id)
@@ -328,7 +405,7 @@ pub fn block_terminated(f: IrFn, blk: i32) -> bool {
     }
     let last_id = f.blocks[u].insts[f.blocks[u].insts.len() - 1]
     return match f.insts[usize.wrap(last_id)].op {
-        Br | CondBr | Ret => true,
+        Br | CondBr | JumpTable | Ret => true,
         _ => false,
     }
 }
@@ -500,6 +577,7 @@ fn op_name(op: IrOp) -> String {
         Assert => String("assert"),
         Br => String("br"),
         CondBr => String("condbr"),
+        JumpTable => String("jtbl"),
         Ret => String("ret"),
     }
 }
@@ -516,14 +594,14 @@ pub fn dump_ir(m: IrModule) -> String {
         out.push_str(") -> {ty_name(f.ret_ty)} \{\n")
         for bi in 0usize..f.blocks.len() {
             let b = f.blocks[bi].copy()
-            out.push_str("  bb{b.id} ({b.name}):\n")
+            out.push_str("  bb{b.id} ({blk_tag_name(b.tag)}):\n")
             for ii in 0usize..b.insts.len() {
                 let ins = f.insts[usize.wrap(b.insts[ii])].copy()
-                if ins.dead { continue }
-                out.push_str("    v{ins.id}:{ty_name(ins.ty)} = {op_name(ins.op)}")
+                if ir_dead(ins) { continue }
+                out.push_str("    v{ins.id}:{ty_name(ir_ty(ins))} = {op_name(ins.op)}")
                 if ins.a >= 0 { out.push_str(" v{ins.a}") }
                 if ins.b >= 0 { out.push_str(", v{ins.b}") }
-                if ins.c >= 0 { out.push_str(", v{ins.c}") }
+                if ir_c(ins) >= 0 { out.push_str(", v{ir_c(ins)}") }
                 if match ins.op { ConstInt | Param | Alloca | Load | Store | ListNew | Br | CondBr | Call | ConstStr | Assert => true, _ => false } {
                     out.push_str(" #{ins.imm}")
                 }
@@ -531,7 +609,7 @@ pub fn dump_ir(m: IrModule) -> String {
                     out.push_str(" else #{ins.imm2}")
                 }
                 if match ins.op { ConstF64 => true, _ => false } {
-                    out.push_str(" {ins.fval}")
+                    out.push_str(" {ir_fval(ins)}")
                 }
                 if ins.args.len() > 0 {
                     out.push_str(" [")

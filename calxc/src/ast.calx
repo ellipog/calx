@@ -106,24 +106,79 @@ pub struct Expr {
     pub line: i64
     pub col: i64
     pub int_val: i64
-    pub float_val: f64
-    pub bool_val: bool
+    pub flags: i64
     pub text: String
     pub type_arg: String
-    pub un_op: UnOp
-    pub bin_op: BinOp
     pub lhs: i32
     pub rhs: i32
     pub third: i32
-    pub inclusive: bool
     pub args: List<i32>
     pub field_names: List<String>
-    pub stmts: List<i32>
     pub arms: List<MatchArm>
-    pub pat_kind: i32
-    pub is_unsafe: bool
-    pub arg_is_mut: List<bool>
 }
+
+pub fn expr_bool(e: Expr) -> bool { return (e.flags & 1) != 0 }
+pub fn expr_incl(e: Expr) -> bool { return (e.flags & 2) != 0 }
+pub fn expr_unsafe(e: Expr) -> bool { return (e.flags & 4) != 0 }
+pub fn expr_un_op(e: Expr) -> UnOp {
+    let c = (e.flags >> 3) & 3
+    if c == 1 { return UnOp.Not }
+    if c == 2 { return UnOp.BitNot }
+    return UnOp.Neg
+}
+pub fn expr_bin_op(e: Expr) -> BinOp {
+    let c = (e.flags >> 5) & 31
+    if c == 0 { return BinOp.Add }
+    if c == 1 { return BinOp.Sub }
+    if c == 2 { return BinOp.Mul }
+    if c == 3 { return BinOp.Div }
+    if c == 4 { return BinOp.Rem }
+    if c == 5 { return BinOp.Eq }
+    if c == 6 { return BinOp.Ne }
+    if c == 7 { return BinOp.Lt }
+    if c == 8 { return BinOp.Le }
+    if c == 9 { return BinOp.Gt }
+    if c == 10 { return BinOp.Ge }
+    if c == 11 { return BinOp.And }
+    if c == 12 { return BinOp.Or }
+    if c == 13 { return BinOp.BitAnd }
+    if c == 14 { return BinOp.BitOr }
+    if c == 15 { return BinOp.BitXor }
+    if c == 16 { return BinOp.Shl }
+    if c == 17 { return BinOp.Shr }
+    if c == 18 { return BinOp.UShr }
+    return BinOp.Coalesce
+}
+pub fn expr_pat_kind(e: Expr) -> i32 { return i32.wrap((e.flags >> 10) & 255) }
+pub fn expr_arg_mut(e: Expr, idx: usize) -> bool { return idx < 44 and ((e.flags >> i64.wrap(18 + idx)) & 1) != 0 }
+pub fn expr_f64(e: Expr) -> f64 { return f64.from_bits(u64.wrap(e.int_val)) }
+
+pub fn expr_set_bool(e: mut Expr, v: bool) { if v { e.flags = e.flags | 1 } else { e.flags = e.flags & (~1i64) } }
+pub fn expr_set_incl(e: mut Expr, v: bool) { if v { e.flags = e.flags | 2 } else { e.flags = e.flags & (~2i64) } }
+pub fn expr_set_unsafe(e: mut Expr, v: bool) { if v { e.flags = e.flags | 4 } else { e.flags = e.flags & (~4i64) } }
+pub fn expr_set_un_op(e: mut Expr, op: UnOp) {
+    let c: i64 = match op { Neg => 0, Not => 1, BitNot => 2 }
+    e.flags = (e.flags & (~(3i64 << 3))) | (c << 3)
+}
+pub fn expr_set_bin_op(e: mut Expr, op: BinOp) {
+    let c: i64 = match op {
+        Add => 0, Sub => 1, Mul => 2, Div => 3, Rem => 4,
+        Eq => 5, Ne => 6, Lt => 7, Le => 8, Gt => 9, Ge => 10,
+        And => 11, Or => 12, BitAnd => 13, BitOr => 14, BitXor => 15,
+        Shl => 16, Shr => 17, UShr => 18, Coalesce => 19,
+    }
+    e.flags = (e.flags & (~(31i64 << 5))) | (c << 5)
+}
+pub fn expr_set_pat_kind(e: mut Expr, pk: i32) {
+    e.flags = (e.flags & (~(255i64 << 10))) | ((i64(pk) & 255) << 10)
+}
+pub fn expr_set_arg_mut(e: mut Expr, idx: usize, v: bool) {
+    if idx < 44 {
+        let b = 1i64 << i64.wrap(18 + idx)
+        if v { e.flags = e.flags | b } else { e.flags = e.flags & (~b) }
+    }
+}
+pub fn expr_set_f64(e: mut Expr, v: f64) { e.int_val = i64.wrap(v.to_bits()) }
 
 pub enum StmtKind {
     Let
@@ -153,20 +208,28 @@ pub struct Stmt {
     pub name: String
     pub names: List<String>
     pub type_name: String
-    pub pat_kind: i32   // 0: some/opt, 1: ok, 2: err
-    pub assign_op: i32  // 0: =, 1: +=, 2: -=, 3: *=, 4: /=, 5: %=
+    pub flags: i64      // bits 0..7: pat_kind, bits 8..15: assign_op, bit 16: inclusive, bit 17: is_mut, bit 18: is_parallel
     pub target: i32     // expr id for lvalue (Ident / Index / Field)
     pub value: i32      // expr id
     pub cond: i32       // expr id
     pub range_lo: i32   // expr id
     pub range_hi: i32   // expr id
-    pub inclusive: bool
-    pub is_mut: bool
-    pub is_parallel: bool
     pub pool_expr: i32
     pub body: List<i32>
     pub else_body: List<i32>
 }
+
+pub fn stmt_pat_kind(s: Stmt) -> i32 { return i32.wrap(s.flags & 255) }
+pub fn stmt_assign_op(s: Stmt) -> i32 { return i32.wrap((s.flags >> 8) & 255) }
+pub fn stmt_incl(s: Stmt) -> bool { return (s.flags & 65536) != 0 }
+pub fn stmt_is_mut(s: Stmt) -> bool { return (s.flags & 131072) != 0 }
+pub fn stmt_is_par(s: Stmt) -> bool { return (s.flags & 262144) != 0 }
+
+pub fn stmt_set_pat_kind(s: mut Stmt, pk: i32) { s.flags = (s.flags & (~255i64)) | (i64(pk) & 255) }
+pub fn stmt_set_assign_op(s: mut Stmt, ao: i32) { s.flags = (s.flags & (~(255i64 << 8))) | ((i64(ao) & 255) << 8) }
+pub fn stmt_set_incl(s: mut Stmt, v: bool) { if v { s.flags = s.flags | 65536 } else { s.flags = s.flags & (~65536i64) } }
+pub fn stmt_set_mut(s: mut Stmt, v: bool) { if v { s.flags = s.flags | 131072 } else { s.flags = s.flags & (~131072i64) } }
+pub fn stmt_set_par(s: mut Stmt, v: bool) { if v { s.flags = s.flags | 262144 } else { s.flags = s.flags & (~262144i64) } }
 
 pub struct AttrUse {
     pub name: String
@@ -192,6 +255,7 @@ pub struct FnDecl {
     pub is_pub: bool
     pub is_unsafe: bool
     pub is_extern: bool
+    pub has_closure: bool = false
     pub type_params: List<String>
     pub type_bounds: List<String> = List<String>()
     pub lengths: List<String>
@@ -307,6 +371,9 @@ pub struct AstPool {
     pub imports: List<ImportDecl>
     pub type_aliases: Map<String, String>
     pub type_alias_decls: List<TypeAliasDecl>
+    pub impl_traits: List<String>
+    pub impl_owners: List<String>
+    pub impl_mods: List<String>
     pub diags: List<Diag>
     pub tok_intern: List<String>
 }
@@ -327,6 +394,9 @@ pub fn new_pool(file_path: own String) -> AstPool {
         imports: [],
         type_aliases: Map<String, String>(),
         type_alias_decls: [],
+        impl_traits: [],
+        impl_owners: [],
+        impl_mods: [],
         diags: [],
         tok_intern: [],
     }
@@ -336,7 +406,6 @@ fn __calxc_empty_str() -> String { return String() }
 fn __calxc_empty_i32_list() -> List<i32> { return [] }
 fn __calxc_empty_str_list() -> List<String> { return [] }
 fn __calxc_empty_arm_list() -> List<MatchArm> { return [] }
-fn __calxc_empty_bool_list() -> List<bool> { return [] }
 
 pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
     return Expr {
@@ -344,23 +413,15 @@ pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
         line: line,
         col: col,
         int_val: 0,
-        float_val: 0.0,
-        bool_val: false,
+        flags: 0,
         text: __calxc_empty_str(),
         type_arg: __calxc_empty_str(),
-        un_op: UnOp.Neg,
-        bin_op: BinOp.Add,
         lhs: -1,
         rhs: -1,
         third: -1,
-        inclusive: false,
-        args: [],
-        field_names: [],
-        stmts: __calxc_empty_i32_list(),
+        args: __calxc_empty_i32_list(),
+        field_names: __calxc_empty_str_list(),
         arms: __calxc_empty_arm_list(),
-        pat_kind: 0,
-        is_unsafe: false,
-        arg_is_mut: [],
     }
 }
 
@@ -370,23 +431,15 @@ pub fn make_expr_leaf(kind: ExprKind, line: i64, col: i64) -> Expr {
         line: line,
         col: col,
         int_val: 0,
-        float_val: 0.0,
-        bool_val: false,
+        flags: 0,
         text: __calxc_empty_str(),
         type_arg: __calxc_empty_str(),
-        un_op: UnOp.Neg,
-        bin_op: BinOp.Add,
         lhs: -1,
         rhs: -1,
         third: -1,
-        inclusive: false,
         args: __calxc_empty_i32_list(),
         field_names: __calxc_empty_str_list(),
-        stmts: __calxc_empty_i32_list(),
         arms: __calxc_empty_arm_list(),
-        pat_kind: 0,
-        is_unsafe: false,
-        arg_is_mut: __calxc_empty_bool_list(),
     }
 }
 
@@ -398,16 +451,12 @@ pub fn make_stmt(kind: StmtKind, line: i64, col: i64) -> Stmt {
         name: __calxc_empty_str(),
         names: __calxc_empty_str_list(),
         type_name: __calxc_empty_str(),
-        pat_kind: 0,
-        assign_op: 0,
+        flags: 0,
         target: -1,
         value: -1,
         cond: -1,
         range_lo: -1,
         range_hi: -1,
-        inclusive: false,
-        is_mut: false,
-        is_parallel: false,
         pool_expr: -1,
         body: __calxc_empty_i32_list(),
         else_body: __calxc_empty_i32_list(),
