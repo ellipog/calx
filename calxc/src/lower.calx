@@ -209,13 +209,13 @@ fn strip_opt_res(tn: String) -> String {
 fn parse_ir_type(tn: String, struct_map: Map<String, i32>) -> IrType {
     if tn.is_empty() or tn == "void" or tn == "()" { return IrType.Void }
     let (is_res, _, _) = split_result_type(tn.copy())
-    if is_res { return IrType.Ptr }
+    if is_res or tn.ends_with("?") { return IrType.Ptr }
     if tn == "bool" { return IrType.Bool }
     if tn == "f64" or tn == "f32" { return IrType.F64 }
     if tn == "str" or tn == "String" { return IrType.Str }
     if is_simd_type(tn.copy()) { return IrType.List }
     if tn.starts_with("List<") or tn.starts_with("Deque<") or tn.starts_with("PriorityQueue<") or tn.starts_with("SlotMap<") or tn.starts_with("ArenaList<") or tn.starts_with("[") { return IrType.List }
-    if tn.starts_with("Map<") or tn.starts_with("Set<") or tn.starts_with("LinkedMap<") or tn.starts_with("LinkedSet<") or tn.starts_with("SortedMap<") or tn.starts_with("SortedSet<") or tn.starts_with("JavaHashMap<") or tn.starts_with("JavaHashSet<") or tn.starts_with("OpenHashMap<") or tn.starts_with("OpenHashSet<") or tn.starts_with("(") or tn.ends_with("?") or tn.starts_with("fn(") or tn.starts_with("Fn(") or tn.starts_with("FnMut(") or tn.starts_with("FnOnce(") or tn.starts_with("Box<") or tn.starts_with("Shared<") or tn.starts_with("Sender<") or tn.starts_with("Receiver<") or tn.starts_with("dyn ") or tn.starts_with("*") or tn.starts_with("!") or tn == "Arena" or tn.starts_with("Handle<") { return IrType.Ptr }
+    if tn.starts_with("Map<") or tn.starts_with("Set<") or tn.starts_with("LinkedMap<") or tn.starts_with("LinkedSet<") or tn.starts_with("SortedMap<") or tn.starts_with("SortedSet<") or tn.starts_with("JavaHashMap<") or tn.starts_with("JavaHashSet<") or tn.starts_with("OpenHashMap<") or tn.starts_with("OpenHashSet<") or tn.starts_with("(") or tn.starts_with("fn(") or tn.starts_with("Fn(") or tn.starts_with("FnMut(") or tn.starts_with("FnOnce(") or tn.starts_with("Box<") or tn.starts_with("Shared<") or tn.starts_with("Sender<") or tn.starts_with("Receiver<") or tn.starts_with("dyn ") or tn.starts_with("*") or tn.starts_with("!") or tn == "Arena" or tn.starts_with("Handle<") { return IrType.Ptr }
     if struct_map.contains(tn) or struct_map.contains(strip_generic_args(tn.copy())) { return IrType.Ptr }
     return IrType.I64
 }
@@ -229,6 +229,9 @@ fn parse_list_inner(tn: String) -> String {
     }
     if tn.starts_with("Deque<") and tn.ends_with(">") and tn.len() > 7 {
         return tn.copy()[6..tn.len() - 1].copy()
+    }
+    if tn.starts_with("SlotMap<") and tn.ends_with(">") and tn.len() > 9 {
+        return tn.copy()[8..tn.len() - 1].copy()
     }
     if tn.starts_with("[") and tn.ends_with("]") and tn.len() > 2 {
         let inner = tn.copy()[1..tn.len() - 1].copy()
@@ -376,12 +379,23 @@ fn is_bool_ty(t: IrType) -> bool { return match t { Bool => true, _ => false } }
 
 fn resolve_alias(lo: Lowerer, tn: String) -> String {
     var cur = subst_type_name(tn.copy(), lo.tparam_subst)
-    if let ia = find_str_str(lo.item_aliases, cur.copy()) { cur = ia }
+    var seen = Set<String>()
     var step: i32 = 0
     while step < 8 {
+        if seen.contains(cur) { break }
+        seen.insert(cur.copy())
+        if let ia = find_str_str(lo.item_aliases, cur.copy()) {
+            if ia != cur and not seen.contains(ia) {
+                cur = ia
+                step += 1
+                continue
+            }
+        }
         if let nxt = find_str_str(lo.pool.type_aliases, cur.copy()) {
-            if nxt == cur { break }
-            cur = subst_type_name(nxt, lo.tparam_subst)
+            var resolved = subst_type_name(nxt, lo.tparam_subst)
+            if let ia2 = find_str_str(lo.item_aliases, resolved.copy()) { resolved = ia2 }
+            if resolved == cur or seen.contains(resolved) { break }
+            cur = resolved
             step += 1
         } else {
             break
@@ -468,10 +482,12 @@ fn tag_val_from_type_name(lo: mut Lowerer, v: i32, raw_tn: String) {
         lo.val_elem.insert(v, parse_ir_type(p_in.copy(), lo.struct_map))
         lo.val_inner_ty.insert(v, p_in)
     }
-    if tn.starts_with("List<") or tn.starts_with("Deque<") or tn.starts_with("ArenaList<") or tn.starts_with("[") {
+    if tn == "Thread" { lo.val_struct.insert(v, String("__Thread")) }
+    if tn == "Pool" { lo.val_struct.insert(v, String("__Pool")) }
+    if not tn.ends_with("?") and (tn.starts_with("List<") or tn.starts_with("Deque<") or tn.starts_with("ArenaList<") or tn.starts_with("SlotMap<") or tn.starts_with("[")) {
         let inn = resolve_alias(lo, parse_list_inner(tn.copy()))
         lo.val_elem.insert(v, parse_ir_type(inn.copy(), lo.struct_map))
-        if lo.struct_map.contains(strip_generic_args(inn.copy())) or lo.enum_map.contains(strip_generic_args(inn.copy())) or inn.ends_with("?") or inn.starts_with("dyn ") or inn.starts_with("(") or inn.starts_with("Map<") or inn.starts_with("SortedMap<") or inn.starts_with("LinkedMap<") { lo.val_elem_struct.insert(v, inn.copy()) }
+        if lo.struct_map.contains(strip_generic_args(inn.copy())) or lo.enum_map.contains(strip_generic_args(inn.copy())) or inn.ends_with("?") or inn.starts_with("dyn ") or inn.starts_with("(") or inn.starts_with("Map<") or inn.starts_with("SortedMap<") or inn.starts_with("LinkedMap<") or inn.starts_with("Box<") or inn.starts_with("Shared<") or inn.starts_with("List<") or inn == "Thread" or inn == "Pool" or inn == "Arena" or inn == "Library" { lo.val_elem_struct.insert(v, inn.copy()) }
     }
     if tn.starts_with("Map<") or tn.starts_with("SortedMap<") or tn.starts_with("LinkedMap<") or tn.starts_with("JavaHashMap<") or tn.starts_with("OpenHashMap<") {
         lo.val_is_map.insert(v)
@@ -535,15 +551,17 @@ fn bind_local_from_type_name(lo: mut Lowerer, name: String, val: i32, raw_tn: St
         if tn == "Arena" { sname = String("__Arena") }
         else if tn == "Hasher" { sname = String("__Hasher") }
         else if tn == "Library" { sname = String("__Library") }
+        else if tn == "Thread" { sname = String("__Thread") }
+        else if tn == "Pool" { sname = String("__Pool") }
         else if is_simd_type(tn.copy()) { sname = "__Simd_{tn}" }
         else if tn.starts_with("Sender<") and tn.ends_with(">") { sname = String("__Sender"); ity = tn.copy()[7..tn.len() - 1].copy() }
         else if tn.starts_with("Receiver<") and tn.ends_with(">") { sname = String("__Receiver"); ity = tn.copy()[9..tn.len() - 1].copy() }
         else if lo.struct_map.contains(btn) or tn.starts_with("__") or tn.starts_with("dyn ") { sname = if tn.starts_with("dyn ") { tn.copy() } else { btn.copy() } }
         if lo.enum_map.contains(btn) { ename = btn }
-        if tn.starts_with("List<") or tn.starts_with("Deque<") or tn.starts_with("ArenaList<") or tn.starts_with("[") {
+        if not tn.ends_with("?") and (tn.starts_with("List<") or tn.starts_with("Deque<") or tn.starts_with("ArenaList<") or tn.starts_with("SlotMap<") or tn.starts_with("[")) {
             let inn = resolve_alias(lo, parse_list_inner(tn.copy()))
             ety = parse_ir_type(inn.copy(), lo.struct_map)
-            if lo.struct_map.contains(strip_generic_args(inn.copy())) or lo.enum_map.contains(strip_generic_args(inn.copy())) or inn.ends_with("?") or inn.starts_with("dyn ") or inn.starts_with("(") or inn.starts_with("Map<") or inn.starts_with("SortedMap<") or inn.starts_with("LinkedMap<") { estruct = inn }
+            if lo.struct_map.contains(strip_generic_args(inn.copy())) or lo.enum_map.contains(strip_generic_args(inn.copy())) or inn.ends_with("?") or inn.starts_with("dyn ") or inn.starts_with("(") or inn.starts_with("Map<") or inn.starts_with("SortedMap<") or inn.starts_with("LinkedMap<") or inn.starts_with("Box<") or inn.starts_with("Shared<") or inn.starts_with("List<") or inn == "Thread" or inn == "Pool" or inn == "Arena" or inn == "Library" { estruct = inn }
         }
         if tn.starts_with("Map<") or tn.starts_with("SortedMap<") or tn.starts_with("LinkedMap<") or tn.starts_with("JavaHashMap<") or tn.starts_with("OpenHashMap<") {
             imap = true
@@ -2592,6 +2610,15 @@ fn lower_opt_method(lo: mut Lowerer, recv: i32, lhs_eid: i32, mname: String, arg
         if match le.kind { Ident => true, _ => false } {
             let li = find_local(lo, le.text.copy())
             if li >= 0 { emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, lo.locals[usize.wrap(li)].slot, nv, -1, 0, 0, []) }
+        } else if match le.kind { Field => true, _ => false } {
+            let base = lower_expr(mut lo, le.lhs)
+            if let sn = find_i32_str(lo.val_struct, base) {
+                let (fi, _, _) = find_struct_field(lo, sn, le.text.copy())
+                if fi >= 0 {
+                    let fiv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, i64(fi), 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListSetUnchecked, base, fiv, nv, 0, 0, [])
+                }
+            }
         }
         if not inn.is_empty() { lo.val_inner_ty.insert(recv, inn) }
         return recv
@@ -3475,7 +3502,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     let etn = resolve_alias(lo, e.text.copy())
                     elem_ty = parse_ir_type(etn.copy(), lo.struct_map)
                     let betn = strip_generic_args(etn.copy())
-                    if lo.struct_map.contains(betn) or lo.enum_map.contains(betn) or etn.starts_with("dyn ") { elem_sn = etn }
+                    if lo.struct_map.contains(betn) or lo.enum_map.contains(betn) or etn.starts_with("dyn ") or etn.starts_with("Box<") or etn.starts_with("Shared<") or etn.starts_with("List<") or etn.starts_with("(") or etn == "Thread" or etn == "Pool" or etn == "Arena" or etn == "Library" { elem_sn = etn }
                 }
                 for i in 0usize..e.args.len() {
                     let av = lower_expr(mut lo, e.args[i])
@@ -3730,6 +3757,10 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     return fv
                 }
             }
+            if e.text == "message" or e.text == "location" {
+                let s = lower_to_str(mut lo, base)
+                return s
+            }
             err_at(mut lo, e.line, e.col, "unknown field `{e.text}`")
             return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
         },
@@ -3807,7 +3838,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     lo.val_is_map.insert(res)
                     if es != "__Map" { lo.val_inner_ty.insert(res, parse_map_val_type(es.copy())) }
                     else if let mit = find_i32_str(lo.val_inner_ty, base) { lo.val_inner_ty.insert(res, mit) }
-                } else if es.ends_with("?") {
+                } else if es.ends_with("?") or es.starts_with("Box<") or es.starts_with("Shared<") or es.starts_with("List<") or es.starts_with("(") or es == "Thread" or es == "Pool" or es == "Arena" or es == "Library" {
                     tag_val_from_type_name(mut lo, res, es)
                 } else if lo.enum_map.contains(strip_generic_args(es.copy())) {
                     lo.val_enum.insert(res, strip_generic_args(es))
@@ -3854,6 +3885,29 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
         },
         MethodCall => {
             let le = lo.pool.exprs[usize.wrap(e.lhs)].copy()
+            // 3-segment static call `mod.Type.method(...)` (e.g. `ogg.Writer.new(serial)`)
+            if match le.kind { Field => le.lhs >= 0, _ => false } {
+                let root_e = lo.pool.exprs[usize.wrap(le.lhs)].copy()
+                if match root_e.kind { Ident => lo.mod_aliases.contains(root_e.text), _ => false } {
+                    let rmod = find_str_str(lo.mod_aliases, root_e.text.copy()) ?? root_e.text.copy()
+                    let tname = resolve_alias(lo, le.text.copy())
+                    let q1 = "{rmod}::{tname}__{e.text}"
+                    var fidx3 = lo.fn_map.get(q1.copy()) ?? -1
+                    var fkey3 = q1
+                    if fidx3 < 0 {
+                        let (fi2, fk2) = resolve_fn_name(lo, "{tname}__{e.text}")
+                        fidx3 = fi2
+                        fkey3 = fk2
+                    }
+                    if fidx3 >= 0 {
+                        let cargs = lower_ordered_call_args(mut lo, fidx3, fidx3, e.args.copy(), e.field_names.copy(), -1)
+                        let rty = lo.mod.fns[usize.wrap(fidx3)].ret_ty
+                        let res = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, rty, -1, -1, -1, i64(fidx3), 0, 0.0, cargs)
+                        if let rtn = find_str_str(lo.fn_ret_type_name, fkey3) { tag_val_from_type_name(mut lo, res, rtn) }
+                        return res
+                    }
+                }
+            }
             if match le.kind { Ident => true, _ => false } {
                 let rname = le.text.copy()
                 // Static stdlib modules & type constructors
@@ -4007,6 +4061,18 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                         let sv = lower_expr(mut lo, e.args[0])
                         return lower_i64_parse(mut lo, sv)
                     }
+                    if e.text == "parse_radix" and e.args.len() == 2 {
+                        let sv = lower_expr(mut lo, e.args[0])
+                        _ = lower_expr(mut lo, e.args[1])
+                        return lower_i64_parse(mut lo, sv)
+                    }
+                    if e.text == "try_from" and e.args.len() == 1 {
+                        let av = lower_expr(mut lo, e.args[0])
+                        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+                        let p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, one, av, -1, 0, 0, 0.0, [])
+                        lo.val_inner_ty.insert(p, rname.copy())
+                        return p
+                    }
                     if e.text == "wrap" or e.text == "saturate" or e.text == "exact" or e.text == "round" or e.text == "floor" or e.text == "ceil" or e.text == "trunc" {
                         let av = lower_expr(mut lo, e.args[0])
                         var r = if is_f64_ty(val_type(lo, av)) {
@@ -4091,7 +4157,22 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                         return res
                     }
                 }
-                let eff_rname = find_str_str(lo.item_aliases, rname.copy()) ?? rname.copy()
+                let eff_rname = resolve_alias(lo, rname.copy())
+                if lo.enum_has_payload.contains(eff_rname) {
+                    let key = "{eff_rname}.{e.text}"
+                    if let ev = lo.enum_vals.get(key) {
+                        let cap: i64 = 1 + i64.wrap(e.args.len())
+                        let ptr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.Ptr, -1, -1, -1, cap, 0, 0.0, [])
+                        let tv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, ev, 0, 0.0, [])
+                        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, ptr, tv, -1, 0, 0, [])
+                        for ai in 0usize..e.args.len() {
+                            let av = lower_expr(mut lo, e.args[ai])
+                            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, ptr, av, -1, 0, 0, [])
+                        }
+                        lo.val_enum.insert(ptr, eff_rname)
+                        return ptr
+                    }
+                }
                 let static_name = "{eff_rname}__{e.text}"
                 let (fidx, fkey) = resolve_fn_name(lo, static_name)
                 if fidx >= 0 {
@@ -4503,6 +4584,50 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                     lo.cur_blk = end_b
                     return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Bool, slot, -1, -1, 0, 0, 0.0, [])
                 }
+                if (e.text == "values" or e.text == "keys") and e.args.len() == 0 {
+                    let is_vals = e.text == "values"
+                    let kty = lo.val_elem.get(recv) ?? IrType.I64
+                    let vtn = find_i32_str(lo.val_inner_ty, recv) ?? String()
+                    let vty = if not vtn.is_empty() { parse_ir_type(vtn.copy(), lo.struct_map) } else { IrType.I64 }
+                    let ety = if is_vals { vty } else { kty }
+                    let out = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, 8, 0, 0.0, [])
+                    let bkts = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Ptr, recv, -1, -1, 0, 0, 0.0, [])
+                    let cap_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, recv, -1, -1, 16, 0, 0.0, [])
+                    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+                    let c24 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 24, 0, 0.0, [])
+                    let islot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, z, -1, 0, 0, [])
+                    let cb = new_block(mut lo.cur_fn, String("mkv.c"))
+                    let bb = new_block(mut lo.cur_fn, String("mkv.b"))
+                    let pb = new_block(mut lo.cur_fn, String("mkv.p"))
+                    let sb = new_block(mut lo.cur_fn, String("mkv.s"))
+                    let eb = new_block(mut lo.cur_fn, String("mkv.e"))
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+                    lo.cur_blk = cb
+                    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, islot, -1, -1, 0, 0, 0.0, [])
+                    let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, cap_v, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), [])
+                    lo.cur_blk = bb
+                    let off = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Mul, IrType.I64, iv, c24, -1, 0, 0, 0.0, [])
+                    let ent = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.Ptr, bkts, off, -1, 0, 0, 0.0, [])
+                    let st = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, ent, -1, -1, 0, 0, 0.0, [])
+                    let used = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpEq, IrType.Bool, st, one, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, used, -1, -1, i64(pb), i64(sb), [])
+                    lo.cur_blk = pb
+                    let fv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, ety, ent, -1, -1, if is_vals { 16 } else { 8 }, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, out, fv, -1, 0, 0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(sb), 0, [])
+                    lo.cur_blk = sb
+                    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, ni, -1, 0, 0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+                    lo.cur_blk = eb
+                    lo.val_elem.insert(out, ety)
+                    if is_vals and not vtn.is_empty() { lo.val_elem_struct.insert(out, vtn) }
+                    else if not is_vals { if let kes = find_i32_str(lo.val_elem_struct, recv) { lo.val_elem_struct.insert(out, kes) } }
+                    return out
+                }
                 if e.text == "copy" {
                     let c = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapCopy, IrType.Ptr, recv, -1, -1, 0, 0, 0.0, [])
                     lo.val_is_map.insert(c)
@@ -4572,6 +4697,45 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 if e.text == "find" and e.args.len() == 1 {
                     let sub = lower_expr(mut lo, e.args[0])
                     return lower_str_find(mut lo, recv, sub)
+                }
+                if e.text == "find" and e.args.len() == 1 {
+                    let needle = lower_expr(mut lo, e.args[0])
+                    let n1 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
+                    let n2 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, needle, -1, -1, 0, 0, 0.0, [])
+                    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+                    let rslot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+                    let nv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, z, z, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, nv, -1, 0, 0, [])
+                    let islot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, z, -1, 0, 0, [])
+                    let cb = new_block(mut lo.cur_fn, String("sf.c"))
+                    let bb = new_block(mut lo.cur_fn, String("sf.b"))
+                    let hb = new_block(mut lo.cur_fn, String("sf.h"))
+                    let nb = new_block(mut lo.cur_fn, String("sf.n"))
+                    let eb = new_block(mut lo.cur_fn, String("sf.e"))
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+                    lo.cur_blk = cb
+                    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, islot, -1, -1, 0, 0, 0.0, [])
+                    let end_p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, n2, -1, 0, 0, 0.0, [])
+                    let ok_i = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLe, IrType.Bool, end_p, n1, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, ok_i, -1, -1, i64(bb), i64(eb), [])
+                    lo.cur_blk = bb
+                    let sl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrSlice, IrType.Str, recv, iv, end_p, 0, 0, 0.0, [])
+                    let eq = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrEq, IrType.Bool, sl, needle, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, eq, -1, -1, i64(hb), i64(nb), [])
+                    lo.cur_blk = hb
+                    let sp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, one, iv, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, sp, -1, 0, 0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+                    lo.cur_blk = nb
+                    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, ni, -1, 0, 0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+                    lo.cur_blk = eb
+                    let r = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Ptr, rslot, -1, -1, 0, 0, 0.0, [])
+                    lo.val_inner_ty.insert(r, String("usize"))
+                    return r
                 }
                 if e.text == "find_last" and e.args.len() == 1 {
                     let sub = lower_expr(mut lo, e.args[0])
@@ -5254,6 +5418,13 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             }
             if match rt { List => true, _ => false } {
                 if e.text == "share" { return recv }
+                if e.text == "insert" and e.args.len() == 1 {
+                    let av = lower_expr(mut lo, e.args[0])
+                    let idx = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, recv, av, -1, 0, 0, [])
+                    return idx
+                }
+                if e.text == "values" and e.args.len() == 0 { return recv }
                 if (e.text == "min" or e.text == "max") and e.args.len() == 0 {
                     let is_min = e.text == "min"
                     let et = lo.val_elem.get(recv) ?? IrType.I64
@@ -5982,8 +6153,20 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             for ai in 0usize..e.arms.len() {
                 let arm = e.arms[ai].copy()
                 var is_wild = false
+                var catch_all_bind = String()
                 for pi in 0usize..arm.pats.len() {
                     if match arm.pats[pi].kind { Wild => true, _ => false } { is_wild = true }
+                }
+                if not is_wild and arm.pats.len() == 1 {
+                    let cp = arm.pats[0].copy()
+                    if match cp.kind { IdentPat => cp.sub_pats.len() == 0 and cp.bind_names.len() == 0 and cp.text != "_", _ => false } {
+                        let is_ev = lo.enum_vals.contains(cp.text) or (not scr_enum.is_empty() and lo.enum_vals.contains("{scr_enum}.{cp.text}"))
+                        let is_const = lo.const_ints.contains(cp.text) or lo.const_strs.contains(cp.text) or lo.const_f64s.contains(cp.text)
+                        if not is_ev and not is_const {
+                            is_wild = true
+                            catch_all_bind = cp.text.copy()
+                        }
+                    }
                 }
                 let body_b = new_block(mut lo.cur_fn, String("match.arm"))
                 let next_b = if ai + 1 < e.arms.len() { new_block(mut lo.cur_fn, String("match.nxt")) } else { end_b }
@@ -6000,6 +6183,10 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 }
                 lo.cur_blk = body_b
                 lo.scope_depth += 1
+                if not catch_all_bind.is_empty() {
+                    let scr_tn = find_i32_str(lo.val_type_name, scr) ?? (if not scr_enum.is_empty() { scr_enum.copy() } else { find_i32_str(lo.val_struct, scr) ?? String() })
+                    bind_local_from_type_name(mut lo, catch_all_bind, scr, scr_tn)
+                }
                 // Bind variable(s) and check nested sub-patterns from first pattern if applicable
                 if arm.pats.len() == 1 {
                     let p0 = arm.pats[0].copy()
@@ -6043,8 +6230,10 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                                 bind_local_from_type_name(mut lo, p0.bind_name.copy(), pv, scr_inner.copy())
                             },
                             ErrPat => {
-                                let pv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairVal, IrType.Str, scr, -1, -1, 0, 0, 0.0, [])
-                                bind_local_from_type_name(mut lo, p0.bind_name.copy(), pv, String("String"))
+                                let scr_err2 = find_i32_str(lo.val_err_ty, scr) ?? String("String")
+                                let et2 = parse_ir_type(scr_err2.copy(), lo.struct_map)
+                                let pv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairVal, et2, scr, -1, -1, 0, 0, 0.0, [])
+                                bind_local_from_type_name(mut lo, p0.bind_name.copy(), pv, scr_err2)
                             },
                             OkSomePat => {
                                 let p1 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairVal, IrType.Ptr, scr, -1, -1, 0, 0, 0.0, [])
@@ -6804,8 +6993,7 @@ pub fn lower_program(file_path: String, src: own String) -> (IrModule, List<Diag
             let sm = imp.path[1].copy()
             let is_self_host = file_path.ends_with("calxc/src/main.calx") or file_path.ends_with("calxc\\src\\main.calx")
             // Keep ultra-fast standalone zero-DLL native builtins for calxc self-hosting; load full official stdlib for user programs!
-            if sm == "meta" { continue }
-            if is_self_host and (sm == "env" or sm == "fs" or sm == "process" or sm == "time") { continue }
+            if is_self_host and (sm == "env" or sm == "fs" or sm == "process" or sm == "time" or sm == "meta") { continue }
             var rel = String()
             for pi in 1usize..imp.path.len() {
                 if pi > 1 { rel.push_str("/") }
