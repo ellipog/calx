@@ -1,26 +1,22 @@
 // Once a track is made, sound goes through it with no more memory asked for: packets, silence, gaps,
-// overlaps, a clock that's off and mixing. Only opening another device makes something. It's counted
-// where a debug build asks for memory, by a `malloc` that also sees one allocation made on purpose.
+// overlaps, a clock that's off and mixing. Only opening another device makes something. The synthetic
+// input and mixer run on this thread, so its runtime counters see every Calx allocation along the way.
 // mode: once
 import media.audio.{Gain, Mixer, pack, SampleFormat, unpack}
 import media.audio_input.{Listener}
 import media.audio_synthetic.{Act, Synthetic, SyntheticDevice}
 import media.audio_track.{TrackOptions}
 import media.time.{TICKS}
+import std.probe.{Counts}
 
-extern "C" fn asked_for() -> usize
-
-fn asked() -> usize {
-    return unsafe { asked_for() }
+fn asked() -> u64 {
+    return unsafe { Counts.now() }.allocations
 }
 
 fn main() {
     let first = asked()
     var block: List<f32> = [0.0; 960]
-    if asked() == first {
-        println("nothing was counted: only a debug build's allocator calls malloc for each block")
-        return
-    }
+    assert(asked() > first, "the counter missed the sample buffer")
     let ms = TICKS / 1000
     let acts: List<Act> = [
         Act.Shake(ms), Act.Play(200), Act.Lose(333), Act.Play(20), Act.Mute(20), Act.Rest(700 * ms), Act.Play(20),
@@ -36,10 +32,10 @@ fn main() {
     var bytes: List<u8> = [0; 960 * 3]
     var frames: usize = 0
     var steps = 0
-    var opened: List<usize> = [0; 8]
+    var opened: List<u64> = [0; 8]
     var opens: usize = 0
     var start = asked()
-    var running: usize = 0
+    var running: u64 = 0
     while not l.input.is_over() {
         let before = asked()
         var is_opened = false
