@@ -27,9 +27,9 @@ fn make_guard(stem: String) -> String {
     for i in 0usize..stem.len() {
         let b = stem.byte_at(i)
         if is_ascii_alnum(b) {
-            g.push(to_ascii_upper(b))
+            g.push(rune(to_ascii_upper(b)))
         } else {
-            g.push(b'_')
+            g.push(rune(b'_'))
         }
     }
     g.push_str("_H")
@@ -55,7 +55,7 @@ fn format_param(ty: String, name: String) -> String {
         nm.push_str("_")
     }
     if nm.len() == 0 {
-        return ty
+        return ty.copy()
     }
     return "{ty} {nm}"
 }
@@ -203,20 +203,19 @@ pub fn emit_c_header(stem: String, is_plugin: bool, exports: List<CExportSig>) -
     out.push_str("const calx_panic* calx_panicked(void);\n")
 
     for i in 0usize..exports.len() {
-        let ex = exports[i]
         out.push_str("\n")
         var params = String()
-        let n_params = ex.param_c_types.len()
+        let n_params = exports[i].param_c_types.len()
         if n_params == 0 {
             params.push_str("void")
         } else {
             for pi in 0usize..n_params {
                 if pi > 0 { params.push_str(", ") }
-                let pname = if pi < ex.param_names.len() { ex.param_names[pi].copy() } else { String() }
-                params.push_str(format_param(ex.param_c_types[pi].copy(), pname))
+                let pname = if pi < exports[i].param_names.len() { exports[i].param_names[pi].copy() } else { String() }
+                params.push_str(format_param(exports[i].param_c_types[pi].copy(), pname))
             }
         }
-        out.push_str("{ex.ret_c} {ex.sym}({params});\n")
+        out.push_str("{exports[i].ret_c} {exports[i].sym}({params});\n")
     }
 
     out.push_str("\n#ifdef __cplusplus\n")
