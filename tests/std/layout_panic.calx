@@ -1,0 +1,15 @@
+// A row past the end of a table panics where it's asked for, in blocks too, whose last one has lanes
+// past the end.
+import std.layout.{Layout, table}
+
+@table(Layout.Blocks)
+struct Dot {
+    x: f32
+}
+
+fn main() {
+    var t = DotTable.new()
+    t.push(Dot { x: 1.5 })
+    println("{t.blocks[0].x[7]} {t.x_at(0)}")    // out: 1.5 1.5
+    println("{t.x_at(1)}")    // panic: row 1 isn't in the table, which has 1
+}

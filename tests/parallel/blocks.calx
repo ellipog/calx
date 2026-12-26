@@ -1,0 +1,151 @@
+// std.blocks gives the same bits however many threads there are: a sum of floats, whose rounding
+// depends on the order it's added in, a hash joined in order, and lists of different lengths put
+// together. What fits in one block runs on the thread that asked. `balance` cuts a list of uneven
+// costs into stretches that cost about the same, checked for every short list.
+import std.blocks
+import std.layout.{Padded}
+import std.pool.{set_workers}
+import std.stacks.{thread_id}
+
+fn value(i: usize) -> f32 {
+    return f32.nearest(i32.wrap(i % 1000)) * 0.001 + 1.0 / f32.nearest(i32.wrap(i + 1))
+}
+
+fn sum(n: usize, grain: usize) -> u32 {
+    let total = blocks.reduce(n, grain, 0.0f32, |from, to| {
+        var s: f32 = 0.0
+        for i in from..to {
+            s += value(i)
+        }
+        s
+    }, |a, b| a + b)
+    return total.to_bits()
+}
+
+// The hash of a stretch, and 31 to its length: joining two is associative, and the order matters.
+fn hash(n: usize, grain: usize) -> (u64, u64) {
+    return blocks.reduce(n, grain, (0u64, 1u64), |from, to| {
+        var h: u64 = 0
+        var p: u64 = 1
+        for i in from..to {
+            h = h * 31 + u64(i) + 7
+            p *= 31
+        }
+        (h, p)
+    }, |a, b| (a.0 * b.1 + b.0, a.1 * b.1))
+}
+
+fn odd_ones(n: usize, grain: usize) -> List<String> {
+    return blocks.collect(n, grain, |from, to| {
+        var kept = List<String>()
+        for i in from..to {
+            if i * i % 7 == 2 {
+                kept.push("n{i}")
+            }
+        }
+        kept
+    })
+}
+
+// Every list of up to 5 costs from 0 to 3, cut into 1 to 4: each element is in one stretch, in order,
+// and none costs more than its share and one element more.
+fn balanced() -> i32 {
+    var wrong = 0
+    for len in 0usize..=5 {
+        for code in 0u32..(1u32 << (2 * i32.wrap(len))) {
+            var costs = List<u32>()
+            var total: u64 = 0
+            for k in 0usize..len {
+                let c = (code >> (2 * i32.wrap(k))) & 3
+                costs.push(c)
+                total += u64(c)
+            }
+            for parts in 1usize..=4 {
+                let cuts = blocks.balance(costs, parts)
+                var fine = cuts.len() == parts + 1 and cuts[0] == 0 and cuts[parts] == len
+                for p in 0..parts {
+                    fine = fine and cuts[p] <= cuts[p + 1]
+                    var cost: u64 = 0
+                    var most: u64 = 0
+                    for i in cuts[p]..cuts[p + 1] {
+                        cost += u64(costs[i])
+                        most = most.max(u64(costs[i]))
+                    }
+                    fine = fine and cost * u64(parts) <= total + most * u64(parts)
+                }
+                if not fine {
+                    wrong += 1
+                }
+            }
+        }
+    }
+    return wrong
+}
+
+fn digits(n: usize) -> i64 {
+    var cells: List<Padded<i64>> = []
+    return blocks.reduce_with(mut cells, n, 10, 1i64, |from, to| i64.wrap(from + to), |a, b| a * 100 + b)
+}
+
+fn main() {
+    let sum_alone = {
+        set_workers(1)
+        sum(100000, 1000)
+    }
+    let hash_alone = hash(5000, 5000)
+    let odd_alone = odd_ones(3000, 3000)
+    var same = true
+    for workers in [1usize, 2, 3, 8] {
+        set_workers(workers)
+        same = same and sum(100000, 1000) == sum_alone
+        for grain in [1usize, 7, 100, 4999, 5000, 6000] {
+            same = same and hash(5000, grain) == hash_alone and odd_ones(3000, grain) == odd_alone
+        }
+        var out: List<i64> = [0; 5000]
+        blocks.fill(mut out, 64, |i| i64.wrap(i * i))
+        for i in 0usize..5000 {
+            same = same and out[i] == i64.wrap(i * i)
+        }
+    }
+    println("{same} {odd_alone.len()} {odd_alone[2]}")    // out: true 857 n10
+    // The grain is part of a sum of floats, and so is adding from the first to the last.
+    var plain: f32 = 0.0
+    for i in 0usize..100000 {
+        plain += value(i)
+    }
+    println("{plain.to_bits() == sum_alone} {sum(100000, 100000) == plain.to_bits()}")    // out: false true
+
+    // One block, or none, is run where it's called.
+    let me = thread_id()
+    let ran_on = |n: usize, grain: usize| blocks.reduce(n, grain, 0u64, |from, _| thread_id() + u64(from) * 0, |a, b| a.max(b))
+    println("{ran_on(100, 100) == me} {ran_on(0, 1)}")    // out: true 0
+    println("{blocks.plan(100, 100)} {blocks.plan(101, 100)} {blocks.plan(0, 5)}")    // out: InPlace Blocks(2) InPlace
+    println("{blocks.grain_for(100, 64)} {blocks.grain_for(1000000, 64)}")    // out: 64 3907
+
+    // With the cells kept, a loop that's run again allocates nothing: the list stays as it is.
+    var cells: List<Padded<i64>> = []
+    for _ in 0..3 {
+        let top = blocks.reduce_with(mut cells, 1000, 10, 0i64, |from, to| i64.wrap(to - from), |a, b| a + b)
+        println("{top} {cells.capacity() >= 100}")
+        // out: 1000 true
+    }
+    // out: 1000 true
+    // out: 1000 true
+
+    // What's joined to `zero` is joined after it in one block too.
+    println("{digits(10)} {digits(20)}")    // out: 110 11030
+
+    println("{balanced()} wrong")    // out: 0 wrong
+    println("{blocks.balance([1, 1, 1, 9, 1, 1, 1, 1], 3)}")    // out: [0, 4, 4, 8]
+    println("{blocks.balance([4294967295, 4294967295, 4294967295, 4294967295], 2)}")    // out: [0, 2, 4]
+    // Twice as many parts as elements that cost the most there is: the shares don't fit in 64 bits.
+    let costs: List<u32> = [4294967295; 65536]
+    let cuts = blocks.balance(costs, 131072)
+    var uneven = 0
+    for p in 0usize..cuts.len() {
+        if cuts[p] != (p + 1) / 2 {
+            uneven += 1
+        }
+    }
+    println("{cuts.len()} {uneven}")    // out: 131073 0
+}

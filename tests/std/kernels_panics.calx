@@ -1,0 +1,66 @@
+// std.kernels checks each range once, before it changes anything, and says which list it doesn't
+// fit. A range that would wrap round a `usize` is refused too.
+import std.kernels
+import std.kernels.{Colors, Matrix, Range, Rows}
+import std.panic.{isolate}
+
+fn said<F: Fn() -> i32>(f: F) -> String {
+    return match isolate(f) {
+        ok(n) => "gave {n}",
+        err(p) => p.message.copy(),
+    }
+}
+
+fn mix(at: usize, from: usize, n: usize?) -> i32 {
+    var out: List<i16> = [1; 10]
+    kernels.mix_i16(mut out, [1; 6], at, from, n)
+    return i32(out[9])
+}
+
+fn nv12(y_stride: usize, px_at: usize, height: usize) -> i32 {
+    var y: List<u8> = [0; 16]
+    var uv: List<u8> = [0; 8]
+    let px: List<u8> = [255; 64]
+    let c = Colors.new(Matrix.Bt601, Range.Full)
+    kernels.bgra_to_nv12(mut y, Rows { at: 0, stride: y_stride }, mut uv, Rows { at: 0, stride: 4 }, px, Rows { at: px_at, stride: 16 }, 4,
+        height, c)
+    return i32(y[15])
+}
+
+fn main() {
+    println(said(|| mix(4, 0, none)))    // out: gave 2
+    println(said(|| mix(5, 0, none)))    // out: 6 elements from 5 aren't all in the list that's written, which has 10
+    println(said(|| mix(0, 7, none)))    // out: 0 elements from 7 aren't all in the list that's read, which has 6
+    println(said(|| mix(0, 3, some(4))))    // out: 4 elements from 3 aren't all in the list that's read, which has 6
+    let huge = usize.wrap(-1i64)
+    println("{said(|| mix(huge, 0, some(2))).starts_with("2 elements from ")}")    // out: true
+    println("{said(|| mix(0, 2, some(huge))).ends_with("the list that's read, which has 6")}")    // out: true
+
+    println(said(|| nv12(4, 0, 4)))    // out: gave 255
+    println(said(|| nv12(3, 0, 4)))    // out: the Y plane's rows are 4 bytes, more than its stride, 3
+    println(said(|| nv12(4, 1, 4)))    // out: 4 rows of 16 bytes, 16 apart from 1, aren't all in the picture, which has 64
+    println(said(|| nv12(5, 0, 4)))    // out: 4 rows of 4 bytes, 5 apart from 0, aren't all in the Y plane, which has 16
+    println("{said(|| nv12(huge, 0, 2)).ends_with("aren't all in the Y plane, which has 16")}")    // out: true
+
+    println(said(|| {
+        var out: List<u32> = [0; 3]
+        kernels.lookup(mut out, [0, 1, 2], [5, 6])
+        0
+    }))    // out: index 2 isn't in the table, which has 2 entries
+    println(said(|| {
+        var out: List<u8> = [0; 3]
+        kernels.pack4(mut out, [1, 2, 16])
+        0
+    }))    // out: index 16 doesn't fit in 4 bits
+    println(said(|| {
+        var out: List<i16> = [0]
+        kernels.mix_scaled_i16(mut out, [1], 65536)
+        0
+    }))    // out: a gain of 65536 isn't from -65535 to 65535
+    println(said(|| {
+        var x: List<f32> = [0.0]
+        var v: List<f32> = [0.0]
+        kernels.bounce_f32(mut x, mut v, 1.0, f32.NAN, 1.0)
+        0
+    }))    // out: the range is from NaN to 1.0
+}
