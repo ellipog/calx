@@ -1,6 +1,6 @@
 ---
 title: The calx command
-description: Starting, checking, building, running, testing and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
+description: Starting, checking, building, running, testing, verifying, replaying and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
 ---
 
 # The `calx` command
@@ -22,6 +22,10 @@ calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone,
 calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly module (plugin.wasm)
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
+calx test --affected tool.calx  # only those a change since they last passed can matter to
+calx verify tool.calx         # say which of its checks looked at every state or every order
+calx replay crash.log         # say what a log holds
+calx replay crash.log tool.calx  # run the program as it went when it wrote the log
 calx eval "1 << 20"           # run code given on the command line, and print its value
 calx fmt                       # format the .calx files here, in Calx's one format
 calx serve                     # serve this folder's files at http://127.0.0.1:8000/
@@ -184,14 +188,25 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 | --- | --- |
 | `--seed N` | Makes the inputs of [`std.check`](../std/check.md) and the random orders of [`std.schedule`](../std/schedule.md) from another seed. `--seed random` takes one from the system, and a failure says which |
 | `--inputs N` | Tries each property with N inputs, and N random orders |
-| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
-| `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file, and fails if nothing in it takes the input |
+| `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save`. `calx verify` takes it too. If nothing can be written there, a line says so |
 | `--affected` | Runs only the tests that a change since they last passed [can matter to](#only-what-a-change-can-matter-to) |
 | `--all` | Runs every test, and says if `--affected` would have left out one that failed |
 | `--explain` | With either, says why each test runs or doesn't |
-| `--no-cache` | With either, neither uses nor keeps what earlier runs found |
+| `--no-cache` | With either, neither uses nor keeps what earlier runs found. What was compiled is still reused, since the same C compiles to the same thing |
 | `--workers N` | Runs each test's `parallel for` loops on N workers |
 | `--compare` | Runs each test [four ways](#the-same-every-way), and says where they differ |
+| `--timeout N` | Ends a test that's still running after N seconds, which fails, with what it wrote until then. `calx verify` counts it as without an answer. Without it a test may take as long as it likes |
+
+A [property](../std/check.md) is a test like the others, so each `calx test` runs it, and needs no option of its own.
+
+A test that fails for an input says how to run it again:
+
+```text
+    to run it again: calx test tool.calx small_holds --replay 1-1lie859hzamce-49
+```
+
+The command has the options that matter to how the test runs: `--release`, `--fuel`, `--plugin-stack`, `--cpu`, `-l`, `-L` and `--workers`. A file whose name has a space, a quote or another character that a shell reads as its own is quoted so that PowerShell and `sh` both read the name as it is, and it's from the folder `calx` ran in.
 
 ### Only what a change can matter to
 
@@ -205,16 +220,19 @@ ok    reads_settings
 2 passed, 0 failed, 1 unchanged (0.02 s)
 ```
 
-For each test, `calx` makes a fingerprint of all the code it can reach: the functions, through calls, closures, interfaces and function values, the types and constants they use, the compiler, the runtime, the options, and the variables whose names start with `CALX_`. A test that passed with the same fingerprint isn't run again.
+For each test, `calx` makes a fingerprint of all the code it can reach: the functions, through calls, closures, interfaces and function values, the types, constants and generated code they use, the compiler, the runtime, the options, and the variables whose names start with `CALX_`. A test that passed with the same fingerprint isn't run again. The whole program is still checked, and errors and warnings are the ones `calx test` gives, also those of clang and the linker, and even if no test runs.
 
-- A test that can use anything from outside always runs: the clock, files, the network, the environment, other processes, threads or `Global`s. [`calx effects`](#what-a-function-depends-on) says why. So does one that uses C code of the program's own or of a library, whatever its declaration says it depends on, since that code can change without `calx` seeing it.
-- What `calx` can't follow counts as changed, and so does everything when the record of earlier runs is missing or damaged. A test that failed runs again.
-- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. They're kept for the last 1,024 files of tests, and `calx clean` removes them.
+- A test that can use anything from outside always runs: the clock, files, the network, the environment, other processes, threads, `Global`s, C code of the program's own, an address as a number (`addr()`), or the commit and the time that [`std.build_info`](../std/build-info.md) gives. [`calx effects`](#what-a-function-depends-on) says why.
+- C that a program or its packages compile, its headers and options, and the libraries it links count as one: a change to any of them runs each test that can call C. That's also what a new version of a package in `calx.lock` does. A library that's the system's own, such as `m` or `pthread`, isn't looked at, and one that `calx` can't find makes those tests run each time.
+- A function that an edit moved to another line counts as changed, since the line is part of what it says when it panics.
+- What `calx` can't follow counts as changed, and so does everything when the record of earlier runs is missing, damaged or another version's. A test that failed, or that was stopped, runs again.
+- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. There's a record for each file and each set of options, for up to 2048 of them and 256 MB, or as many megabytes as `CALX_CACHE_MB` says, and those used longest ago go first. `calx clean` removes them all.
+- Two runs of one file at a time are fine. Each keeps what it found once it's done, whole, so the record is of the one that ended last, and what only the other ran counts as not having run.
 - A test that fails now and then without using anything from outside can't be told from one that passes. `--all` runs everything, so it's the one for CI.
 
 ### The same every way
 
-`--compare` runs each test in debug and in release, each with one worker and with as many as there are processors, but at least four, and compares whether it passed and what it printed. The first line that differs is shown:
+`--compare` runs each test in debug and in release, each with one worker and with as many as there are processors, but at least four, and compares how it ended and what it printed. The first line that differs is shown:
 
 ```text
 $ calx test tool.calx --compare
@@ -225,20 +243,34 @@ DIFF  times_itself: line 1
 1 passed, 0 failed, 1 differ
 ```
 
-A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx.
-
-What's compared is every line but where a panic came from, since a release build has inlined some of it, and but for the `--release` in the command that runs a failure again. Of a [property](../std/check.md), it runs the same inputs each way, and doesn't make one that differs smaller.
+A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx. The calls that led to a panic aren't compared, since a release build has inlined some of them. A [property](../std/check.md) gets the same inputs each way. The comparison ignores the build and worker options in a command that reruns a failure.
 
 ### Results as JSON
 
 With `--json`, `calx test` prints an object for each test, and then one with the totals:
 
 ```json
-{"test":"doubles","result":"passed","status":0,"ms":19.1,"output":""}
-{"passed":1,"failed":0,"unchanged":0,"ms":67.5}
+{"schema":1,"file":"tool.calx","test":"doubles","result":"passed","status":0,"ms":19.1,"output":""}
+{"schema":1,"file":"tool.calx","test":"small_holds","result":"failed","status":101,"ms":20.4,"says":"`small` is false","at":"tool.calx:9:4","input":"n = 77","seed":"7","again":"calx test tool.calx small_holds --replay 1-1lie859hzamce-49","output":"..."}
+{"schema":1,"passed":1,"failed":1,"unchanged":0,"ms":67.5}
 ```
 
-`result` is `passed`, `failed`, `unchanged` for a test `--affected` left out, or `differs` with `--compare`. `--affected` and `--all` add `affected`, `why` and `fingerprint`, and a test that was left out has only `why` and `fingerprint` besides its `result`. With `--compare` a test has only its `result`, with `output` if it failed the same every way, and one that differs has `line`, and in `first` and `second` the `way` it ran and the line it `gives` there; the totals are `passed`, `failed` and `differs`. Output that isn't UTF-8 has U+FFFD in `output` where it isn't, and `output_bytes` has all of it in hexadecimal. If the program has errors, they're printed [as for an editor](#errors-for-editors) instead.
+| Field | Holds |
+| --- | --- |
+| `schema` | 1. It goes up when a field changes its meaning, and new ones can come without that |
+| `file`, `test` | The file, as it was given, and the test's name |
+| `result` | `passed`, `failed`, `unchanged` for a test `--affected` left out, or `differs` with `--compare` |
+| `status`, `ms`, `output` | How its program ended, how long it took, and all it wrote |
+| `output_bytes` | What it wrote in hexadecimal, if that isn't UTF-8. `output` then has U+FFFD for each byte that's none |
+| `timeout` | `true` for one that was ended after `--timeout` |
+| `says`, `at` | For a test that failed, what's wrong, and the file, line and column, if it said |
+| `input` | The input, the steps or the order that failed, for one of `std.check`, `std.model` or `std.schedule` |
+| `seed` | What the inputs were made from, for one of `std.check` or random orders. It's text, as it can be more than a JSON number holds exactly |
+| `again` | The command that runs it again as it failed |
+| `affected`, `why`, `fingerprint` | With `--affected` and `--all`, whether a change can matter to it, why, and the code and all else it was run with |
+| `line`, `first`, `second` | For one that `differs`, which line, and for two of the ways the `way` it ran and what it `gives` there |
+
+If the program has errors, they're printed [as for an editor](#errors-for-editors) instead.
 
 ## What a function depends on
 
@@ -251,9 +283,86 @@ size  files: std.fs.read_text
 main  files: tick > size > std.fs.read_text
 ```
 
+With `--json` each is an object, `{"schema":1,"function":"tick","line":4,"known":true,"effects":[{"effect":"files","through":"size > std.fs.read_text"}]}`. `known` is false for a generic function that nothing in the program uses.
+
 [`@deterministic`](attributes.md#effects) makes such a line an error for a function that should have none.
 
-With `--json` it's an object for each function: its name in `function`, its `line`, and in `effects` the `effect`s with the way `through` which it has each. `known` is false for a generic function that nothing here uses, since what it can depend on is up to the types it's for.
+## Checks that are proofs
+
+A test that passes says that what it tried was right. `calx verify` runs a file's tests as `calx test` does, and says what each check of [`std.model`](../std/model.md) or [`std.schedule`](../std/schedule.md) came to, so one that looked at everything there is isn't taken for one that looked at a part:
+
+```text
+$ calx verify ring.calx
+verified     never_too_full: all 95 states, 148 steps between them, 40 deep
+bounded      for_ever: holds up to 30 steps (74 states); there are more beyond, which weren't looked at
+verified     both_come: it holds in every order, tried in 4 runs of up to 12 steps
+2 verified, 1 bounded, 0 without an answer, 0 unsupported, 0 failed (0.13 s)
+What holds rests on this:
+    what's modelled does what the machine does
+    a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    the body depends on nothing but the order of its threads, queues and loops
+    memory is shared as those order it: what a processor may reorder isn't tried
+    the iterations of a `parallel for` give the same in any order and at once, as safe ones do: they go one at a time
+calx: nothing failed, but not everything was verified, so this ends with status 3
+```
+
+| Word | Means | Status |
+| --- | --- | --- |
+| `verified` | It holds in every state of the model, or in every order of the threads. That's a proof for that model, with those numbers in it, and not for the program it's a model of | 0 |
+| `bounded` | It holds as far as the check was told to look, or in the orders that were tried | 3 |
+| `no answer` | It ran out of the states, time or memory it was allowed | 3 |
+| `unsupported` | It does something the check can't choose the order of, or a model's value isn't all there is to a state | 3 |
+| `failed` | A rule is broken, or the test failed another way. The steps to it follow, and the command that takes them again | 1 |
+| `tested` | An ordinary test, which passed. It proves nothing, so it isn't counted | |
+
+The status is that of the worst of them: 0 only when every check is a proof, and 3 too when the file has none. It's 2 when there was nothing to run: the options are wrong, no test has the name, or the file has errors. So a build that needs proofs can't go on without them.
+
+`--json` prints a line of JSON for each check, and one with the totals at the end. `schema` is 1, and goes up when a field changes its meaning.
+
+| Field | Holds |
+| --- | --- |
+| `test`, `check` | The test's name, and which of its checks it is, from 1 |
+| `kind` | `model` or `schedules`, or `test` for a test that has neither |
+| `result` | `verified`, `bounded`, `inconclusive`, `unsupported`, `failed` or `tested` |
+| `says`, `at` | What was found, and where a rule was broken |
+| `counts` | How much was looked at: `states`, `steps` and `depth`, with `ways` for those taken through the real code, or `runs`, `steps` and `threads`. `alike` is how many steps led to a state that another stands for, or how many runs stopped as they'd go on as an earlier one did |
+| `bounds` | What it was allowed, `null` for what had no limit |
+| `assumes` | What has to be true for the answer to say something about the program. Without `--json`, those of all the checks that held come after the totals |
+| `again` | The command that shows a failure again |
+| `next` | What could be done about it |
+
+## Playing a log
+
+A program that asks for the time, its input and the rest of the outside through a [`Tape`](../std/replay.md) can write down what it was told, and be run again as it went. `calx replay` says what such a log holds, and where two of them first differ:
+
+```text
+$ calx replay crash.log
+crash.log holds 9 events
+  password  1
+  luck      4
+  sum       4
+game: dice
+log: crash.log
+panic: assertion failed: turn 3 went wrong
+panic_at: game.calx:21:9
+$ calx replay crash.log yesterday.log
+they differ at event 3:
+  crash.log: `luck` 2
+  yesterday.log: `luck` 6
+```
+
+With a program after the log, it runs the program, which plays the log if it was written by [`recorded`](../std/replay.md#from-the-command-line), and says whether it still does the same:
+
+```text
+$ calx replay crash.log game.calx
+panic at game.calx:21:9: assertion failed: turn 3 went wrong
+...
+the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
+```
+
+A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
+
+It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program never asked for it.
 
 ## Running code from the command line
 
@@ -335,6 +444,7 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 | 1 | The program has errors, or building it failed |
 | 2 | The command line is wrong, such as a name that's neither a command nor a file to run |
 | 1 | `calx test`: a test failed, no test's name held one of the names given, or the file has no tests |
+| 3 | [`calx verify`](#checks-that-are-proofs): nothing failed, but not everything is proved. [`calx replay`](#playing-a-log): it can't tell whether it's the same |
 | *the code's* | `calx eval` exits with the status of the program its code became, or 1 if the code has errors |
 | *the program's* | `calx run`, and `calx file.calx`, exit with the program's status: 0, 101 after a [panic](printing.md#panics), or 102 when a debug build finds memory that was never freed |
 

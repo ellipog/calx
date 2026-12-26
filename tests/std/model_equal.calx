@@ -1,0 +1,314 @@
+// What a state is: states with the same hash are told apart, and a `==` that leaves out something that
+// matters, or a step that depends on something outside the state, is found out.
+import std.memory.{Global}
+import std.model.{Limits, Machine, Report, explore, reaches, verify}
+import std.panic.{isolate}
+
+// Every state has the same hash.
+struct Same {
+    n: u64,
+    wrong: bool,
+}
+
+impl Hash for Same {
+    fn hash(self, h: mut Hasher) {
+        h.add(1)
+    }
+}
+
+// The same with a hash of all there is.
+struct Twin {
+    n: u64,
+    wrong: bool,
+}
+
+fn climb(n: u64) -> List<u64> {
+    return if n < 60 { [1, 2, 3] } else { [] }
+}
+
+impl Machine for Same {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return climb(self.n)
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+        assert(not self.wrong or self.n != 47, "forty-seven")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+impl Machine for Twin {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return climb(self.n)
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+        assert(not self.wrong or self.n != 47, "forty-seven")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+// Armed by its first step, or not, which makes a difference two steps later. The `==` of `Hides`
+// doesn't look at that, and that of `Shows` does.
+struct Hides {
+    n: u32,
+    armed: bool,
+}
+
+impl Equal for Hides {
+    fn eq(self, other: Hides) -> bool {
+        return self.n == other.n
+    }
+}
+
+impl Hash for Hides {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.n)
+    }
+}
+
+struct Shows {
+    n: u32,
+    armed: bool,
+}
+
+fn arming(n: u32) -> List<str> {
+    return if n == 0 { ["plain", "arms"] } else if n < 3 { ["plain"] } else { [] }
+}
+
+impl Machine for Hides {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return arming(self.n)
+    }
+
+    fn take(mut self, step: str) {
+        self.armed = self.armed or step == "arms"
+        self.n += 1
+        assert(self.n != 3 or not self.armed, "armed at three")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+impl Machine for Shows {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return arming(self.n)
+    }
+
+    fn take(mut self, step: str) {
+        self.armed = self.armed or step == "arms"
+        self.n += 1
+        assert(self.n != 3 or not self.armed, "armed at three")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+struct Taken {
+    n: u32,
+}
+
+// What a step does depends on how many were taken before, anywhere.
+struct Outside {
+    n: u32,
+}
+
+impl Machine for Outside {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        return [1, 2]
+    }
+
+    fn take(mut self, step: u32) {
+        var t = unsafe { Global<Taken>.take() } ?? Taken { n: 0 }
+        t.n += 1
+        self.n = (self.n + step + t.n / 5) % 10
+        unsafe { Global<Taken>.put(t) }
+    }
+}
+
+// One of its `==` states owes something and the other doesn't.
+struct Debt {
+    n: u32,
+    owed: bool,
+}
+
+impl Equal for Debt {
+    fn eq(self, other: Debt) -> bool {
+        return self.n == other.n
+    }
+}
+
+impl Hash for Debt {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.n)
+    }
+}
+
+impl Machine for Debt {
+    type Step = bool
+
+    fn steps(self) -> List<bool> {
+        return if self.n < 2 { [false, true] } else { [] }
+    }
+
+    fn take(mut self, step: bool) {
+        self.owed = step
+        self.n += 1
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.owed
+    }
+}
+
+// Its `==` leaves out what says where the last step goes, so one of the two places it can end in is
+// never come to. That breaks no rule, and nothing else is wrong.
+struct Fork {
+    at: u32,
+    left: bool,
+}
+
+impl Equal for Fork {
+    fn eq(self, other: Fork) -> bool {
+        return self.at == other.at
+    }
+}
+
+impl Hash for Fork {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.at)
+    }
+}
+
+impl Machine for Fork {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return match self.at {
+            0 => ["right", "left"],
+            1 => ["on"],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: str) {
+        self.left = self.left or step == "left"
+        self.at = if self.at == 0 {
+            1
+        } else if self.left {
+            7
+        } else {
+            8
+        }
+    }
+
+    fn finished(self) -> bool {
+        return self.at > 1
+    }
+}
+
+// What came of it, without the place in the file.
+fn what(r: Report) -> String {
+    return match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+}
+
+fn say(r: Report) {
+    println("{what(r)}, {r.states} states, {r.steps} steps, {r.path}")
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn main() {
+    let keeps: [usize?; 2] = [none, some(1000)]
+    for keep in keeps {
+        let limits = Limits { keep: keep }
+        for wrong in [false, true] {
+            say(explore(Same { n: 0, wrong: wrong }, limits))
+            say(explore(Twin { n: 0, wrong: wrong }, limits))
+        }
+    }
+    println("{reaches(Same { n: 0, wrong: false }, |s| s.n == 61)} {reaches(Same { n: 0, wrong: false }, |s| s.n == 63)}")
+
+    say(explore(Shows { n: 0, armed: false }))
+    fails(|| verify(Hides { n: 0, armed: false }))
+    fails(|| verify(Hides { n: 0, armed: false }, Limits { keep: some(100) }))
+    // Up to a bound at which it makes no difference yet.
+    say(explore(Hides { n: 0, armed: false }, Limits { depth: some(2) }))
+    fails(|| verify(Debt { n: 0, owed: false }))
+    fails(|| verify(Fork { at: 0, left: false }))
+    fails(|| verify(Fork { at: 0, left: false }, Limits { keep: some(100) }))
+    println("{explore(Outside { n: 0 }).outcome}")
+    // out: Verified, 63 states, 180 steps, []
+    // out: Verified, 63 states, 180 steps, []
+    // out: Failed: assertion failed: forty-seven, 47 states, 135 steps, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    // out: Failed: assertion failed: forty-seven, 47 states, 135 steps, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    // out: Verified, 1341 states, 3660 steps, []
+    // out: Verified, 1341 states, 3660 steps, []
+    // out: Failed: assertion failed: forty-seven, 752 states, 2073 steps, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    // out: Failed: assertion failed: forty-seven, 752 states, 2073 steps, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    // out: true false
+    // out: Failed: assertion failed: armed at three, 6 states, 6 steps, [1, 0, 0]
+    // out: the machine can't be checked: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:     start: Hides { n: 0, armed: false }
+    // out:     1. arms: Hides { n: 1, armed: true }
+    // out:     2. plain: Hides { n: 2, armed: true }
+    // out:     3. plain
+    // out: the machine can't be checked
+    // out: the machine can't be checked: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:     start: Hides { n: 0, armed: false }
+    // out:     1. arms: Hides { n: 1, armed: true }
+    // out:     2. plain: Hides { n: 2, armed: true }
+    // out:     3. plain
+    // out: the machine can't be checked
+    // out: Bounded(2), 3 states, 3 steps, []
+    // out: the machine can't be checked: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:     start: Debt { n: 0, owed: false }
+    // out:     1. false: Debt { n: 1, owed: false }
+    // out:     2. true: Debt { n: 2, owed: true }
+    // out: the machine can't be checked
+    // out: the machine can't be checked: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:     start: Fork { at: 0, left: false }
+    // out:     1. left: Fork { at: 1, left: true }
+    // out:     2. on: Fork { at: 7, left: true }
+    // out: the machine can't be checked
+    // out: the machine can't be checked: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:     start: Fork { at: 0, left: false }
+    // out:     1. left: Fork { at: 1, left: true }
+    // out:     2. on: Fork { at: 7, left: true }
+    // out: the machine can't be checked
+    // out: Unsupported(a step did something else when it was taken again in the same state, so it depends on something that isn't in it)
+}

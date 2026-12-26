@@ -51,6 +51,8 @@ enum Fault {
     RunsArrivals,
     GivesToAll,
     HalfDone,
+    // A message with an entity comes to its region a second time.
+    DeliversTwice,
 }
 
 struct World {
@@ -191,6 +193,11 @@ fn exchange(actors: mut List<Actor>, mail: mut Mail<u32, Msg>, saved: mut List<S
     }
     while let l = mail.next() {
         if actors[usize(l.to)].region.loaded {
+            if fault == Fault.DeliversTwice {
+                if let Arrive(e) = l.message {
+                    actors[usize(l.to)].inbox.deliver(l.from, Msg.Arrive(e))
+                }
+            }
             actors[usize(l.to)].inbox.deliver(l.from, l.message)
         } else if fault != Fault.ForgetsUnloaded {
             saved.push(Saved { to: l.to, message: l.message })
@@ -462,7 +469,7 @@ fn random_case(s: mut Source) -> (World, usize, usize) {
 fn main() {
     // One that crosses two regions in a tick, and one that gets to the same place in it.
     let two = [Entity { id: 1, x: 0, v: 4, ran: 0 }, Entity { id: 2, x: 3, v: 1, ran: 0 }]
-    for fault in [Fault.Right, Fault.KeepsToo, Fault.ForgetsUnloaded, Fault.RunsArrivals, Fault.GivesToAll, Fault.HalfDone] {
+    for fault in [Fault.Right, Fault.KeepsToo, Fault.ForgetsUnloaded, Fault.RunsArrivals, Fault.GivesToAll, Fault.HalfDone, Fault.DeliversTwice] {
         let r = explore(world(3, [two[0], two[1]], fault))
         match r.outcome {
             Failed { why, .. } => println("{fault}: {why}, after {r.path.len()} steps"),
@@ -475,6 +482,30 @@ fn main() {
     // out: RunsArrivals: assertion failed: entity 1 ran 2 times, after 1 steps
     // out: GivesToAll: assertion failed: the items were [7] and are [7, 7], after 1 steps
     // out: HalfDone: assertion failed: a tick that failed changed the world, after 1 steps
+    // out: DeliversTwice: assertion failed: entity 1 is in two places, after 1 steps
+    // Six regions, of which two are empty and one isn't there, with fewer threads than regions, as
+    // many, and more. Each tick is held to the plain list on its own, not to another tick.
+    var ticks = 0
+    for shift in 0i32..3 {
+        var w = world(6, [], Fault.Right)
+        for id in 0u32..9 {
+            let x = (i32.wrap(id) * 2 + shift) % 7
+            add(mut w.regions[usize(region_of(x))], Entity { id: id, x: x, v: i32.wrap(id) % 7 - 3, ran: 0 })
+        }
+        w = toggled(w, u32.wrap(shift) + 2)
+        for n in 0..5 {
+            let expected = plain(w)
+            whole(w, expected)
+            for workers in 1usize..=8 {
+                set_workers(workers)
+                assert(tick(w, none) == expected, "tick {n} with {workers} threads isn't what a plain loop gives")
+                ticks += 1
+            }
+            w = expected
+        }
+    }
+    println("{ticks} ticks as the plain loop's")
+    // out: 120 ticks as the plain loop's
     // The same world whichever thread runs which region, and in whichever order.
     check(random_case, |p| {
         let workers = p.1

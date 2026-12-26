@@ -66,10 +66,13 @@ private:
     const std::unordered_map<std::string, std::string>* open_ = nullptr;
 };
 
-// `s` as a JSON string, its quotes included.
+// `s` as a JSON string, its quotes included. A byte that isn't UTF-8, which a program's output can hold,
+// is U+FFFD in it.
 std::string json_string(std::string_view s);
 
-bool valid_utf8(std::string_view s);
+// Where the first byte that isn't UTF-8 is, or npos: one that belongs to no rune, or to one that's cut
+// short, written longer than it has to be, a surrogate or past U+10FFFF.
+std::size_t utf8_error(std::string_view s);
 
 enum class Severity { error, warning, note };
 

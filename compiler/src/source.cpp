@@ -148,7 +148,7 @@ std::string Diagnostics::excerpt(Span span, bool color, Severity severity) const
     const SourceFile& f = sources_.file(span.file);
     auto [line, col] = f.position(span.begin);
     std::string_view text = f.line_text(line);
-    // In colour, ` 12 │ ` before the line, and `    │ ` before the caret; otherwise two spaces.
+    // In colour, ` 12 â”‚ ` before the line, and `    â”‚ ` before the caret; otherwise two spaces.
     std::string gutter = "  ", blank = "  ";
     if (color) {
         std::string number = std::to_string(line);
@@ -236,34 +236,43 @@ void Diagnostics::print(std::FILE* out, bool color) const {
     std::fputs(s.c_str(), out);
 }
 
-// How many bytes the UTF-8 character at `s[i]` has, or 0 if there's none there.
-static std::size_t utf8_at(std::string_view s, std::size_t i) {
-    auto at = [&](std::size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
-    unsigned c = at(i);
-    if (c < 0x80) return 1;
-    std::size_t n = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
-    for (std::size_t k = 1; k < n; k++) {
-        if ((at(i + k) & 0xC0) != 0x80) return 0;
+std::size_t utf8_error(std::string_view s) {
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    std::size_t i = 0, n = s.size();
+    while (i < n) {
+        if (p[i] < 0x80) {
+            // Eight at a time, as nearly all of a source is ASCII.
+            std::uint64_t word;
+            while (n - i >= 8 && (std::memcpy(&word, p + i, 8), (word & 0x8080808080808080u) == 0)) i += 8;
+            while (i < n && p[i] < 0x80) i++;
+            continue;
+        }
+        std::size_t len = p[i] >= 0xF0 ? 4 : p[i] >= 0xE0 ? 3 : 2;
+        if (p[i] < 0xC2 || p[i] > 0xF4 || n - i < len) return i;
+        for (std::size_t k = 1; k < len; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return i;
+        }
+        unsigned char next = p[i + 1];
+        if ((p[i] == 0xE0 && next < 0xA0) || (p[i] == 0xED && next > 0x9F) || (p[i] == 0xF0 && next < 0x90) ||
+            (p[i] == 0xF4 && next > 0x8F)) {
+            return i;
+        }
+        i += len;
     }
-    unsigned d = at(i + 1);
-    // Longer than it has to be, half of a UTF-16 pair, or past the last character.
-    if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F)) return 0;
-    return n;
-}
-
-bool valid_utf8(std::string_view s) {
-    for (std::size_t i = 0; i < s.size();) {
-        std::size_t n = utf8_at(s, i);
-        if (!n) return false;
-        i += n;
-    }
-    return true;
+    return std::string_view::npos;
 }
 
 std::string json_string(std::string_view s) {
     std::string out = "\"";
+    std::size_t bad = utf8_error(s);
     for (std::size_t i = 0; i < s.size(); i++) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
+        auto c = static_cast<unsigned char>(s[i]);
+        if (i == bad) {
+            out += "\xEF\xBF\xBD";
+            bad = utf8_error(s.substr(i + 1));
+            if (bad != std::string_view::npos) bad += i + 1;
+            continue;
+        }
         if (c == '"' || c == '\\') {
             out += '\\';
             out += static_cast<char>(c);
@@ -275,11 +284,8 @@ std::string json_string(std::string_view s) {
             char buf[8];
             std::snprintf(buf, sizeof buf, "\\u%04x", c);
             out += buf;
-        } else if (std::size_t n = utf8_at(s, i)) {
-            out += s.substr(i, n);
-            i += n - 1;
         } else {
-            out += "\xEF\xBF\xBD";  // JSON is UTF-8, so a byte that isn't is U+FFFD
+            out += static_cast<char>(c);
         }
     }
     return out + "\"";

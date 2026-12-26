@@ -1120,6 +1120,62 @@ bool pkg_config(const std::vector<std::string>& args, std::vector<std::string>& 
     return true;
 }
 
+// The files that `text` includes by a path in quotes, as `#include "sub/x.h"` does.
+std::vector<std::string> quoted_includes(std::string_view text) {
+    // The preprocessor joins continued lines before recognizing a directive or a comment.
+    std::string joined;
+    if (text.find("\\\n") != std::string_view::npos || text.find("\\\r\n") != std::string_view::npos) {
+        joined.reserve(text.size());
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\\') {
+                std::size_t next = i + 1;
+                if (next < text.size() && text[next] == '\r') next++;
+                if (next < text.size() && text[next] == '\n') {
+                    i = next;
+                    continue;
+                }
+            }
+            joined += text[i];
+        }
+        text = joined;
+    }
+    std::vector<std::string> out;
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t end = std::min(text.find('\n', at), text.size()), i = at;
+        at = end + 1;
+        auto skip = [&] {
+            while (i < end) {
+                if (text[i] == ' ' || text[i] == '\t' || text[i] == '\v' || text[i] == '\f') {
+                    i++;
+                } else if (text.substr(i, 2) == "/*") {
+                    std::size_t close = text.find("*/", i + 2);
+                    if (close == std::string_view::npos) {
+                        i = end;
+                        return;
+                    }
+                    i = close + 2;
+                    if (i > end) {
+                        end = std::min(text.find('\n', i), text.size());
+                        at = end + 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+        };
+        skip();
+        if (i == end || text[i] != '#') continue;
+        i++;
+        skip();
+        if (text.compare(i, 7, "include") != 0) continue;
+        i += 7;
+        skip();
+        std::size_t close = i < end && text[i] == '"' ? text.find('"', i + 1) : std::string::npos;
+        if (close < end) out.emplace_back(text.substr(i + 1, close - i - 1));
+    }
+    return out;
+}
+
 }  // namespace
 
 std::vector<std::string> package_headers(const Linking& linking) {
@@ -1137,6 +1193,20 @@ std::vector<std::string> package_headers(const Linking& linking) {
                 fs::path rel = it->path().lexically_relative(long_path(d));
                 headers.insert(from_path(to_path(d) / rel));
             }
+        }
+    }
+    // Those, and the sources, can include others from folders below or beside theirs.
+    std::vector<std::string> work(headers.begin(), headers.end());
+    for (const ForeignSource& s : linking.sources) work.push_back(s.path);
+    while (!work.empty()) {
+        std::string from = std::move(work.back()), text;
+        work.pop_back();
+        if (!read_file(from, text)) continue;
+        for (const std::string& name : quoted_includes(text)) {
+            fs::path at = (to_path(from).parent_path() / to_path(name)).lexically_normal();
+            if (!fs::is_regular_file(long_path(from_path(at)), ec)) continue;
+            std::string found = from_path(at);
+            if (headers.insert(found).second) work.push_back(found);
         }
     }
     return {headers.begin(), headers.end()};

@@ -1,0 +1,41 @@
+// `calx test` killed at any moment takes the programs of its tests with it. On Windows one killed
+// between starting a program and letting it run left the program there for good, stopped, and its file
+// in the cache in use.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{remove_dir_all, write_text}
+import std.path.{parent_dir}
+import std.process.{Command, Stdio}
+import std.thread.{sleep}
+
+fn tests(dir: String) -> Command {
+    let calx = variable("CALX") ?? String("calx")
+    return Command.new(calx).args([String("test"), "{dir}/many.calx"]).env("CALX_CACHE", "{dir}/cache").stdout(Stdio.Null).stderr(Stdio.Null)
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    var many = String()
+    for i in 0..40 {
+        many.push_str("@test\nfn quick{i}() \{\}\n\n")
+    }
+    write_text("{dir}/many.calx", many)!
+    println("{tests(dir).output()!.status.success()}")    // out: true
+    for i in 0u64..40 {
+        var run = tests(dir).spawn()!
+        unsafe { sleep((20 + i * 3) * 1000000) }
+        run.kill()
+        _ = run.wait()
+    }
+    // Those killed with it may take a moment to go.
+    var gone = false
+    for _ in 0..50 {
+        match remove_dir_all("{dir}/cache") {
+            ok => gone = true,
+            err(_) => unsafe { sleep(100000000) },
+        }
+        if gone { break }
+    }
+    println("gone: {gone}")    // out: gone: true
+}

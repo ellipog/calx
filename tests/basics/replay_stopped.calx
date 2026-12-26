@@ -1,0 +1,85 @@
+// `calx replay` stopped in the middle, as Ctrl+C and a service's manager stop it: the folder it had for the
+// program's answer is gone with it, and so is the program. One that ends by itself leaves nothing either.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir, metadata, remove_dir_all, temp_dir, walk, write_text}
+import std.process.{Command, Stdio}
+import std.thread.{sleep}
+
+const PLAYED: str = #"
+import std.env.{args}
+import std.fs.{append_text}
+import std.replay.{Tape, recorded}
+import std.thread.{sleep}
+
+fn play(t: mut Tape) {
+    _ = t.number("n", || 13)
+}
+
+fn main() {
+    recorded("played.log", [], play, always: true)
+    // It says that it runs, until it's stopped.
+    for _ in 0..if args().is_empty() { 0 } else { 3000 } {
+        append_text("beats", "x")!
+        unsafe { sleep(20000000) }
+    }
+}
+"#
+
+fn calx(dir: String, line: str) -> Command {
+    var words = List<String>()
+    for w in line.split(" ") {
+        words.push(w.copy())
+    }
+    let temp = "{dir}/temp"
+    return Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir).env("TEMP", temp.copy()).env("TMP", temp.copy()).env("TMPDIR", temp)
+}
+
+fn size(file: String) -> u64 {
+    return match metadata(file) {
+        ok(m) => m.size,
+        err(_) => 0,
+    }
+}
+
+fn pause(ms: u64) {
+    unsafe { sleep(ms * 1000000) }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let beats = "{dir}/beats"
+    make_dir("{dir}/temp")!
+    write_text("{dir}/played.calx", PLAYED)!
+    write_text(beats.copy(), "")!
+    let first = calx(dir.copy(), "run played.calx").output()!
+    assert(first.status.success(), first.error_text())
+
+    println("{calx(dir.copy(), "replay played.log played.calx").output()!.text().trim_end()}")
+    println("{walk("{dir}/temp")!.len()} left")
+
+    var c = calx(dir.copy(), "replay played.log played.calx -- wait").stdout(Stdio.Pipe).stderr(Stdio.Pipe).own_group().spawn()!
+    for _ in 0..3000 {
+        if size(beats.copy()) > 0 {
+            break
+        }
+        pause(20)
+    }
+    println("began {size(beats.copy()) > 0}, with {walk("{dir}/temp")!.len() > 0}")
+    c.stop()
+    let ended = c.wait_timeout(20000) != none
+    if not ended {
+        c.kill_tree()
+    }
+    let o = c.wait()
+    println("ended {ended}, success {o.status.success()}, claims {"{o.text()}{o.error_text()}".contains("the same")}")
+    let was = size(beats.copy())
+    pause(500)
+    println("the program is gone {size(beats) == was}, {walk("{dir}/temp")!.len()} left")
+    remove_dir_all(dir)!
+    // out: the same: 1 event
+    // out: 0 left
+    // out: began true, with true
+    // out: ended true, success false, claims false
+    // out: the program is gone true, 0 left
+}

@@ -1,0 +1,57 @@
+// A change to a header compiles the C that includes it again, wherever in the package the header is: beside the
+// file, in a folder below it or beside that, or only included by another header. One that nothing includes, and
+// one that a comment names, change nothing. `calx test --affected` runs the tests that can call that C again.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    let out = Command.new(exe).args(args).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").output()!
+    let said = "{out.text()}{out.error_text()}"
+    return if out.status.success() { said.trim() } else { "failed: {said.trim()}" }
+}
+
+fn tested(dir: String) -> String {
+    let said = calx(dir, ["test", "main.calx", "--affected"])
+    for line in said.lines() {
+        if line.contains("passed") {
+            return line[..line.find(" (") ?? line.len()]
+        }
+    }
+    return said
+}
+
+fn main() {
+    let dir = temp_dir()!
+    for d in ["c", "c/below", "vendor/deep"] {
+        make_dir_all("{dir}/{d}")!
+    }
+    write_text("{dir}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/sum.c\"]\n")!
+    write_text("{dir}/c/sum.c", "#include \"beside.h\"\n#  include /* local */ \"below/below.h\"\n#include \\\n\"../vendor/vendor.h\"\n// #include \"gone.h\"\nint sum(void) \{ return BESIDE + BELOW + VENDOR + DEEP; \}\n")!
+    write_text("{dir}/c/beside.h", "#define BESIDE 1\n")!
+    write_text("{dir}/c/below/below.h", "#define BELOW 10\n")!
+    write_text("{dir}/c/below/other.h", "#define OTHER 1\n")!
+    write_text("{dir}/vendor/vendor.h", "#define VENDOR 100\n#include \"deep/deep.h\"\n")!
+    write_text("{dir}/vendor/deep/deep.h", "#define DEEP 1000\n")!
+    write_text("{dir}/main.calx", "@deterministic\nextern \"C\" fn sum() -> i32\n\nfn main() \{\n    println(\"\{unsafe \{ sum() \}\}\")\n\}\n\n@test\nfn is_more() \{\n    assert(unsafe \{ sum() \} > 1000)\n\}\n")!
+
+    let run: List<String> = ["run", "main.calx"]
+    println("{calx(dir.copy(), run.copy())}, {tested(dir.copy())}")    // out: 1111, 1 passed, 0 failed
+    println(tested(dir.copy()))    // out: 0 passed, 0 failed, 1 unchanged
+    for (path, text) in [
+        ("c/beside.h", "#define BESIDE 2\n"), ("c/below/below.h", "#define BELOW 20\n"),
+        ("vendor/vendor.h", "#define VENDOR 200\n#include \"deep/deep.h\"\n"), ("vendor/deep/deep.h", "#define DEEP 2000\n"),
+        ("c/below/other.h", "#define OTHER 2\n"),
+    ] {
+        write_text("{dir}/{path}", text)!
+        println("{path}: {calx(dir.copy(), run.copy())}, {tested(dir.copy())}")
+    }
+    // out: c/beside.h: 1112, 1 passed, 0 failed
+    // out: c/below/below.h: 1122, 1 passed, 0 failed
+    // out: vendor/vendor.h: 1222, 1 passed, 0 failed
+    // out: vendor/deep/deep.h: 2222, 1 passed, 0 failed
+    // out: c/below/other.h: 2222, 0 passed, 0 failed, 1 unchanged
+    remove_dir_all(dir)!
+}

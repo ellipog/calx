@@ -1,0 +1,37 @@
+// A program builds and runs, in debug and release, from a folder and a file whose names have letters
+// past ASCII, spaces and signs in them, and a panic names the file as it is.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "José's räume & 部屋 (1)")
+    make_dir(folder)!
+    write_text(join(folder.copy(), "naïve été.calx"), #"
+        import helper.{twice}
+
+        fn main() {
+            println("{twice(21)}")
+            assert(twice(1) == 3, "no")
+        }
+    "#)!
+    write_text(join(folder.copy(), "helper.calx"), "pub fn twice(n: i32) -> i32 \{\n    return 2 * n\n\}\n")!
+    for mode in ["--verbose", "--release"] {
+        let o = Command.new(calx.copy()).args(["run", String(mode), "naïve été.calx"]).dir(folder).output()!
+        print(o.text())
+        for line in o.error_text().lines() {
+            if line.starts_with("panic") {
+                println("{o.status.code ?? -1} {line}")
+            }
+        }
+    }
+    // out: 42
+    // out: 101 panic at naïve été.calx:5:9: assertion failed: no
+    // out: 42
+    // out: 101 panic at naïve été.calx:5:9: assertion failed: no
+    remove_dir_all(dir)!
+}

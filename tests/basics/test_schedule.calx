@@ -249,5 +249,90 @@ fn main() {
     // out:       holds in 30 orders at random, of up to 11 steps, seed 4; there may be others
     // out: 1 passed, 0 failed
     // out: [exited with status 0]
+    // Two locks taken in opposite orders: who holds what, and who waits for it. And two numbers that
+    // are too much together, found at random and made as low as they can be.
+    let locks = #"
+        import std.memory.{Global}
+        import std.schedule.{choose, every_schedule, random_schedules}
+        import std.thread.{Task, set_name}
+
+        struct Left {
+            n: i32,
+        }
+
+        struct Right {
+            n: i32,
+        }
+
+        struct Locks {
+            left_first: bool,
+        }
+
+        impl Task for Locks {
+            fn run(own self) {
+                set_name(if self.left_first { "one" } else { "other" })
+                unsafe {
+                    if self.left_first {
+                        let l = Global<Left>.take()!
+                        let r = Global<Right>.take()!
+                        Global<Right>.put(r)
+                        Global<Left>.put(l)
+                    } else {
+                        let r = Global<Right>.take()!
+                        let l = Global<Left>.take()!
+                        Global<Left>.put(l)
+                        Global<Right>.put(r)
+                    }
+                }
+            }
+        }
+
+        @test
+        fn opposite() {
+            every_schedule(|| {
+                unsafe {
+                    Global<Left>.put(Left { n: 1 })
+                    Global<Right>.put(Right { n: 2 })
+                    _ = Thread.spawn(Locks { left_first: true })
+                    _ = Thread.spawn(Locks { left_first: false })
+                }
+            })
+        }
+
+        @test
+        fn sums() {
+            random_schedules(|| {
+                let first = choose(20)
+                let second = choose(9)
+                assert(first < 3 or first + second < 12, "{first} and {second}")
+            }, 1000)
+        }
+        "#
+    write_text("{dir}/l.calx", locks)!
+    println(calx(dir, ["test", "l.calx"]))
+    // out: FAIL  opposite: exit status 101
+    // out:     opposite fails in this order, found after 2 orders:
+    // out:         1. main starts
+    // out:         2. main puts a value in `Global` 1
+    // out:         3. main puts a value in `Global` 2
+    // out:         4. one starts
+    // out:         5. one takes the value of `Global` 1
+    // out:         6. other starts
+    // out:         7. other takes the value of `Global` 2
+    // out:         one waits for the value of `Global` 2
+    // out:         other waits for the value of `Global` 1
+    // out:       threads wait for something that never comes
+    // out:       to run it again: calx test l.calx opposite --replay 1-30ymmtrp54bkn-0.0.0.1
+    // out:     panic: it fails in some order
+    // out: FAIL  sums: exit status 101
+    // out:     sums fails in this order, found after 3 orders:
+    // out:         1. main starts
+    // out:         2. main gets 12 of the 20 to choose from
+    // out:         3. main gets 0 of the 9 to choose from
+    // out:       assertion failed: 12 and 0
+    // out:       to run it again: calx test l.calx sums --replay 1-2rwkgms9jstha-0.c
+    // out:     panic: it fails in some order
+    // out: 0 passed, 2 failed
+    // out: [exited with status 1]
     remove_dir_all(dir)!
 }

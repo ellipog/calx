@@ -54,6 +54,22 @@ fn fails() { assert(1 == 2) }
 fn number(s: mut Source) -> i64 { return s.int(0, 1000000) }
 @test
 fn inputs() { check(number, |x| assert(x != 5)) }
+@test
+fn by_build() {
+    var a = Arena()
+    var at: usize = 0
+    {
+        var xs = a.list<u8>()
+        xs.push(7)
+        at = unsafe { xs.as_ptr().addr() }
+    }
+    // A debug build writes over what an arena takes back, and a release build leaves it.
+    a.reset()
+    println("the same")
+    println("{if unsafe { at.to_ptr<u8>().read() } == 7 { "left" } else { "written over" }}")
+}
+@test
+fn tells() { check(number, |x| println("{x}")) }
 "#
 
 const RAW: str = #"
@@ -89,17 +105,22 @@ fn main() {
     // out:       made smaller 0 times in 69 tries, seed 13885047690793922564
     // out:       to run it again: calx test t.calx inputs --replay 1-qur0vjk7k8l4-5
     // out:     panic at t.calx:27:15: the property doesn't hold
-    // out: 1 passed, 2 failed, 3 differ
+    // out: DIFF  by_build: line 2
+    // out:     debug with 1 worker: written over
+    // out:     release with 1 worker: left
+    // out: ok    tells
+    // out: 2 passed, 2 failed, 4 differ
     calx(dir, ["--compare", "--json", "same", "by_workers", "fails"])
     // out: $ calx test t.calx [--compare, --json, same, by_workers, fails]
-    // out: {"test":"same","result":"passed"}
-    // out: {"test":"by_workers","result":"differs","line":2,"first":{"way":"debug with 1 worker","gives":"false"},"second":{"way":"debug with N workers","gives":"true"}}
-    // out: {"test":"fails_by_workers","result":"differs","line":1,"first":{"way":"debug with 1 worker","gives":"nothing more, and it passed"},"second":{"way":"debug with N workers","gives":"panic at t.calx:22:25: assertion failed"}}
-    // out: {"test":"fails","result":"failed","output":"panic at t.calx:24:14: assertion failed\n"}
-    // out: {"passed":1,"failed":1,"differs":2}
-    calx(dir, ["--compare", "inputs", "--seed", "random", "--inputs", "20"])
-    // out: $ calx test t.calx [--compare, inputs, --seed, random, --inputs, 20]
-    // out: ok    inputs
+    // out: {"schema":1,"file":"t.calx","test":"same","result":"passed"}
+    // out: {"schema":1,"file":"t.calx","test":"by_workers","result":"differs","line":2,"first":{"way":"debug with 1 worker","gives":"false"},"second":{"way":"debug with N workers","gives":"true"}}
+    // out: {"schema":1,"file":"t.calx","test":"fails_by_workers","result":"differs","line":1,"first":{"way":"debug with 1 worker","gives":"nothing more, and it passed"},"second":{"way":"debug with N workers","gives":"panic at t.calx:22:25: assertion failed"}}
+    // out: {"schema":1,"file":"t.calx","test":"fails","result":"failed","output":"panic at t.calx:24:14: assertion failed\n"}
+    // out: {"schema":1,"passed":1,"failed":1,"differs":2}
+    // Each way has the same inputs, or what it tells of them would differ.
+    calx(dir, ["--compare", "tells", "--seed", "random", "--inputs", "20"])
+    // out: $ calx test t.calx [--compare, tells, --seed, random, --inputs, 20]
+    // out: ok    tells
     // out: 1 passed, 0 failed, 0 differ
     calx(dir, ["--workers", "1", "by_workers", "fails_by"])
     // out: $ calx test t.calx [--workers, 1, by_workers, fails_by]

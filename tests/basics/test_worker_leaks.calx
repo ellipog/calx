@@ -1,0 +1,92 @@
+// What a test may leave allocated. With more than four to run, `calx test` runs several in one
+// process (not on Windows), and looks at what each one left. A panic that `isolate` caught leaves
+// what the code inside had made, and a thread that's still running has what it needs, as in a
+// program by itself, so neither is a leak, and the tests after them are looked at as before.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!.copy()
+    let o = Command.new(variable("CALX") ?? String("calx")).args(["test", "t.calx"]).dir(dir).output()!
+    for line in "{o.text()}{o.error_text()}".lines() {
+        // Without the time it took.
+        println(match line.split_once(" (") { some((a, _)) => a, none => line.copy() })
+    }
+    println("{o.status.code ?? -1}")
+    // out: ok    plain
+    // out: ok    caught
+    // out: ok    left_running
+    // out: ok    after_it
+    // out: ok    and_after
+    // out: FAIL  leaks: exit status 102
+    // out:     calx: 1 allocation was never freed; this is a bug in calx, please report it
+    // out:     calx: run it with CALX_LEAKS=1 to see where each was allocated
+    // out: ok    last
+    // out: 6 passed, 1 failed
+    // out: 1
+}
+
+// file: t.calx
+import std.panic.{isolate}
+import std.thread.{Task, sleep}
+
+extern "C" fn cx_alloc(size: usize) -> *u8
+
+struct Waits {
+    text: String,
+}
+
+impl Task for Waits {
+    fn run(own self) {
+        loop {
+            unsafe { sleep(1000000) }
+        }
+    }
+}
+
+@test
+fn plain() {
+    assert(1 + 1 == 2)
+}
+
+@test
+fn caught() {
+    if let ok = isolate(|| {
+        let held: List<String> = ["one of {1}", "two of {2}"]
+        assert(held.len() == 3)
+    }) {
+        panic("it should have panicked")
+    }
+}
+
+@test
+fn left_running() {
+    unsafe {
+        _ = Thread.spawn(Waits { text: "still here {1}" })
+    }
+}
+
+@test
+fn after_it() {
+    assert("a{1}" == "a1")
+}
+
+@test
+fn and_after() {
+    assert("b{1}" == "b1")
+}
+
+@test
+fn leaks() {
+    unsafe {
+        _ = cx_alloc(16)
+    }
+}
+
+@test
+fn last() {
+    assert("c{1}" == "c1")
+}

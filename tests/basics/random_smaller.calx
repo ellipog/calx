@@ -1,0 +1,48 @@
+// A wrong answer is reported with a program that has little but what gives it: with a reference that takes
+// `>>>` for `>>`, what random_programs.calx finds is some 6,000 bytes with up to eight functions, and
+// what it reports has one or two, four statements at most besides those every function has, and one or
+// two `>>>`. That program runs as it's shown, and prints what the right reference says.
+// CALX_TEST_INPUTS makes it more seeds.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command, Output}
+
+fn said(o: Output) -> String {
+    return "{o.text()}{o.error_text()}".replace("\r", "")
+}
+
+/// The part of `text` between `from` and `to`, which it has to have.
+fn between(text: String, from: str, to: str) -> String {
+    let (_, rest) = text.split_once(from) else panic("no {from} in\n{text}")
+    let (part, _) = rest.split_once(to) else panic("no {to} in\n{rest}")
+    return part.copy()
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    var fine = 0
+    let seeds = u64.parse(variable("CALX_TEST_INPUTS") ?? String("4"))!
+    for seed in 1..=seeds {
+        let words: List<String> = ["run", "tests/basics/random_programs.calx", "--", "broken"]
+        let out = said(Command.new(calx.copy()).args(words).env("CALX_TEST_SEED", "{seed}").env("CALX_TEST_INPUTS", "200").output()!)
+        let program = between(out, " that held:\n", "\n  assertion failed: expected\n")
+        let right = between(out, "\n  assertion failed: expected\n", "\n, at ")
+        write_text("{dir}/p.calx", program)!
+        let ran = said(Command.new(calx.copy()).args(["run", "{dir}/p.calx"]).output()!)
+        let shifts = program.split(">>>").len() - 1
+        let fns = program.split("let hs: ")
+        var extra: usize = 0
+        for f in fns[1..] {
+            extra += f.split_once("    v0 ^= v1\n")!.0.lines().len() - 1
+        }
+        if ran.trim() == right.trim() and shifts >= 1 and shifts <= 2 and fns.len() <= 3 and extra <= 4 {
+            fine += 1
+        } else {
+            println("seed {seed}, {extra} statements, expected\n{right}\nand got\n{ran}\nfrom\n{program}")
+        }
+    }
+    remove_dir_all(dir)!
+    println("{fine == i32.wrap(seeds)}")    // out: true
+}

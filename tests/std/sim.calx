@@ -156,6 +156,21 @@ fn left_of(want: List<u8>) {
     assert(left != want, "it can hold {left}")
 }
 
+// Of a file that's written over and over and never synced, what was synced and the last few contents
+// are kept, and no more memory is taken than for those.
+fn written_often() {
+    var luck = Every {}
+    var f = MemoryFiles.new()
+    f.write("log", [0])!
+    f.sync("log")!
+    for n in 1..=20u8 {
+        f.write("log", [n])!
+    }
+    f.crash(mut luck)
+    let left = f.read("log")!
+    assert(left.is_empty() or left[0] == 0 or left[0] > 12, "it holds {left}")
+}
+
 // A folder is kept once a file in it is synced, and not before.
 fn folder(syncs: bool) {
     var luck = Every {}
@@ -177,6 +192,52 @@ fn show(r: Report) {
         Failed { why, .. } => println("{why}, in run {r.runs}"),
         _ => println("{r.outcome}, {r.runs} runs"),
     }
+}
+
+// Gives the same number each time there are several, and keeps how many there were.
+struct Nth {
+    n: u64,
+    most: u64,
+}
+
+impl Chances for Nth {
+    fn of(mut self, n: u64) -> u64 {
+        self.most = self.most.max(n)
+        return if n == 1 { 0 } else { self.n }
+    }
+}
+
+enum Change {
+    Append(List<u8>),
+    Write(List<u8>),
+    Sync,
+}
+
+// Everything a power cut can leave of a file that `changes` were done to after it was synced as [1, 2].
+fn left_after(changes: List<Change>) -> List<List<u8>> {
+    var all = List<List<u8>>()
+    var luck = Nth { n: 0, most: 1 }
+    while luck.n < luck.most {
+        var f = MemoryFiles.new()
+        f.write("s", [1, 2])!
+        f.sync("s")!
+        for c in changes {
+            match c {
+                Append(bytes) => f.append("s", bytes)!,
+                Write(bytes) => f.write("s", bytes)!,
+                Sync => f.sync("s")!,
+            }
+        }
+        f.crash(mut luck)
+        let left = f.read("s")!
+        // What's there once it's back is on the disk, so another loses nothing.
+        var worst = Nth { n: 1, most: 1 }
+        f.crash(mut worst)
+        assert(worst.most == 1 and f.read("s")! == left)
+        all.push(left)
+        luck.n += 1
+    }
+    return all
 }
 
 // Sends numbers from place 0 to place 1, each again until it's answered, and gives what came.
@@ -293,6 +354,7 @@ fn main() {
     // out: assertion failed: it can hold [2, 1], in run 2
     // out: assertion failed: it can hold [2, 1, 2], in run 1
     // out: Verified, 5 runs
+    show(explore(written_often))    // out: Verified, 10 runs
     show(explore(|| folder(true)))    // out: Verified, 1 runs
     show(explore(|| folder(false)))    // out: the folder is gone: not found, in run 4
 
@@ -310,6 +372,16 @@ fn main() {
     println("{f.read("log")!}")    // out: [1, 2, 3]
     f.room = some(4)
     println("{one(mut f, String(), "append", "log", "6789")} {f.used()}")    // out: system error 28 4
+
+    // Writing the whole of one in place can lose what was synced, and can leave the old bytes, but
+    // never what was before those.
+    println("{left_after([Change.Append([3])])}")    // out: [[1, 2, 3], [1, 2]]
+    println("{left_after([Change.Write([1, 2, 3])])}")    // out: [[1, 2, 3], [1, 2], [1], []]
+    println("{left_after([Change.Write([3, 4])])}")    // out: [[3, 4], [3], [], [1, 2]]
+    println("{left_after([Change.Write([1, 2])])}")    // out: [[1, 2], [1], []]
+    println("{left_after([Change.Write([])])}")    // out: [[], [1, 2]]
+    println("{left_after([Change.Append([3]), Change.Write([1, 9]), Change.Write([5])])}")    // out: [[5], [], [1, 9], [1], [1, 2, 3], [1, 2]]
+    println("{left_after([Change.Write([3, 4]), Change.Sync, Change.Write([5])])}")    // out: [[5], [], [3, 4]]
 
     show(explore(|| all_come_once(true)))    // out: Verified, 1681 runs
     show(explore(|| all_come_once(false)))    // out: assertion failed: it got [0, 0], in run 7

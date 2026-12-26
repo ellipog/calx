@@ -14,7 +14,7 @@
 /// again.
 module std.schedule
 
-import std.check.cases.{Asked, Token, asked, kept, mix, next_part, replayed, save, test_name, text_hash}
+import std.check.cases.{Asked, Token, Verdict, asked, kept, mix, next_part, nth_seed, replayed, save, tell, test_name, text_hash}
 import std.sim.{Chances}
 import std.thread.{Task}
 import std.time.{Instant}
@@ -97,8 +97,8 @@ pub struct Limits {
     pub steps: usize = 20000,
     /// How long the check may take, looked at between runs.
     pub milliseconds: u64 = 60000,
-    /// The most memory the process may use, in bytes, looked at between runs. A run that's stopped
-    /// early, as the rest is alike or its threads wait for ever, leaves what its threads held.
+    /// The most memory the process may use, in bytes, looked at between runs. What a run that's
+    /// stopped early had allocated is never given back.
     pub memory: u64 = 2000000000,
     /// Tries only the orders with at most this many turns away from the plain one, in which a thread
     /// goes on until it waits, and then the next one goes. Most mistakes need one or two.
@@ -142,6 +142,8 @@ pub struct Report {
     /// The choices that lead to the failure, and the order of the iterations of its loops.
     pub choices: List<u32>,
     pub loops: u64,
+    /// Whether iterations of a `parallel for` took steps, which they never do two at once here.
+    pub in_loops: bool,
 }
 
 // The kinds of step, as runtime/calx_sched.c numbers them.
@@ -160,6 +162,15 @@ const LOAD: u32 = 14
 const UPDATE: u32 = 16
 const POINT: u32 = 18
 const TOOK: u32 = 19
+const ASLEEP: u32 = 20
+const AWAKE: u32 = 21
+const AWAKE_FOR: u32 = 22
+const WAKE_ALL: u32 = 24
+const LOCK: u32 = 25
+const TRY: u32 = 26
+const GIVE: u32 = 27
+const EVENT: u32 = 28
+const EVENT_FOR: u32 = 29
 
 // How a run ended, as it numbers them.
 const FINE: u32 = 1
@@ -172,6 +183,9 @@ const THREADS: u32 = 7
 const NO_ROOM: u32 = 8
 
 const NEVER: u32 = 0xFFFFFFFF
+// How many steps on end a thread takes before the rule lets another go, as the runtime has it.
+const TURNS: usize = 100
+const IN_LOOPS: str = "the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders"
 // How long a thread may go on without a step.
 const STUCK_MS: u64 = 20000
 
@@ -307,6 +321,8 @@ struct Node {
     back: u64,
     done: u64,
     sleep: u64,
+    // Those that were put off.
+    off: u64,
 }
 
 fn bit(i: u32) -> u64 {
@@ -342,7 +358,7 @@ fn node(i: usize, all: bool) -> Node {
         act: act_of(i),
         enabled: enabled,
         first: step_of(i, 5), values: step_of(i, 6), value: step_of(i, 7),
-        back: if all { enabled } else { bit(thread) }, done: 0, sleep: bits_of(i, 11) }
+        back: if all { enabled } else { bit(thread) }, done: 0, sleep: bits_of(i, 11), off: 0 }
 }
 
 fn choices_of(path: List<Node>) -> List<u32> {
@@ -366,8 +382,15 @@ fn groups(kind: u32, object: u32) -> (usize?, usize?) {
     if kind == SLEEP or kind == NOW {
         return (some(1), none)
     }
-    if kind >= LOAD and kind <= UPDATE {
-        return (some(2), none)
+    if (kind >= LOAD and kind <= UPDATE) or (kind >= ASLEEP and kind <= WAKE_ALL) {
+        return (some(2), if kind == AWAKE_FOR { some(1) } else { none })
+    }
+    if kind >= LOCK and kind <= GIVE {
+        return (some(usize(object) + 3), none)
+    }
+    // A thread can wait for several events at once.
+    if kind >= EVENT {
+        return (some(3), if kind == EVENT_FOR { some(1) } else { none })
     }
     return if kind == POINT { (some(0), none) } else { (none, none) }
 }
@@ -496,14 +519,14 @@ impl Before {
     fn without(self, path: List<Node>, g: usize, k: usize, thread: u32, act: Act) -> Could {
         let i = usize(self.grouped[g][k] - 1)
         let was = path[i].act.kind
-        if act.kind == TAKE {
-            return if self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
+        if act.kind == TAKE or act.kind == LOCK {
+            return if was == GIVE or self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
         }
         // It took just that message, or waited for all the senders to go, of which that's one.
         if act.kind == WAIT and (was == SEND or was == CLOSE_S) {
             return Could.No
         }
-        if act.kind == WAIT {
+        if act.kind == WAIT or act.kind == AWAKE or act.kind == EVENT {
             // Whether it could go there as it was, if the thread had come to it by then.
             let there = self.last(thread) != 0 and self.last(thread) <= u32.wrap(i) and (path[i].enabled & bit(thread)) != 0
             return if there or (path[i].act.did == TOOK and act.did == TOOK) { Could.Yes } else { Could.Maybe }
@@ -511,19 +534,19 @@ impl Before {
         return Could.Yes
     }
 
-    // Whether another thread than `thread` had the value of a `Global` out where the `k`th step of its
-    // group is. It can be taken only once that one has put it back, and each step on it depends on each
-    // other, so what's left out leaves it as that step found it.
+    // Whether another thread than `thread` had the value of a `Global` out, or a lock, where the `k`th
+    // step of its group is. It can be taken only once that one has put it back, and each step on it
+    // depends on each other, so what's left out leaves it as that step found it.
     fn held_at(self, path: List<Node>, g: usize, k: usize, thread: u32) -> bool {
         var j = k
         while j > 0 {
             j -= 1
             let i = usize(self.grouped[g][j] - 1)
             let kind = path[i].act.kind
-            if kind == PUT {
+            if kind == PUT or kind == GIVE {
                 return false
             }
-            if kind == TAKE and step_of(i, 8) != 0 {
+            if (kind == TAKE or kind == LOCK or kind == TRY) and step_of(i, 8) != 0 {
                 return path[i].thread != thread
             }
         }
@@ -726,8 +749,6 @@ fn look_back(path: mut List<Node>, from: usize) {
     }
 }
 
-const IN_LOOPS: str = "the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders"
-
 const UNSTEADY: str = "so it depends on something the check doesn't choose, such as the time, a file, or what an earlier run left"
 
 // Whether the body did the same as far as the choices are the same, and where it didn't.
@@ -770,35 +791,54 @@ fn no_answer(how: u32, limits: Limits) -> Outcome? {
     }
 }
 
-// What of `limits` has been used up after so many runs, if anything has.
-fn out_of(limits: Limits, runs: usize, since: Instant) -> String? {
-    if runs >= limits.runs {
-        return some("runs: {limits.runs}")
+// The limit a check that began at `since` has come to, if it has.
+fn over(since: Instant, limits: Limits) -> Outcome? {
+    if unsafe { Instant.now() }.nanos_since(since) / 1000000 >= limits.milliseconds {
+        return some(Outcome.Inconclusive("milliseconds: {limits.milliseconds}"))
     }
-    if runs > 0 and unsafe { Instant.now() }.nanos_since(since) / 1000000 >= limits.milliseconds {
-        return some("milliseconds: {limits.milliseconds}")
-    }
-    if runs % 16 == 1 and unsafe { cx_process_memory() } > limits.memory {
-        return some("memory: {limits.memory}")
+    if unsafe { cx_process_memory() } > limits.memory {
+        return some(Outcome.Inconclusive("memory: {limits.memory}"))
     }
     return none
 }
 
+fn nothing(outcome: own Outcome) -> Report {
+    return Report { outcome: outcome, runs: 0, alike: 0, steps: 0, threads: 0, choices: [], loops: 0, in_loops: false }
+}
+
 /// Runs `body` in every order that can matter, as far as `limits` allows. The iterations of a
-/// `parallel for` go one at a time in the order they're written, since safe ones give the same in any.
-/// If they take steps that others can see, as an atomic's are, the answer is `Unsupported`. `sample`
-/// also changes that order.
+/// `parallel for` go one at a time, in the order they're written, since safe ones give the same in
+/// any. If they take steps that others can see, that isn't every order, and it says so. `sample`
+/// changes the order of the iterations.
 pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
-    var r = Report { outcome: Outcome.Verified, runs: 0, alike: 0, steps: 0, threads: 0, choices: [], loops: 0 }
+    var r = nothing(Outcome.Verified)
     let since = unsafe { Instant.now() }
+    // First without the orders in which a thread goes on for long though another could go. One that
+    // waits by looking again and again has no end of those, and they'd keep out all the others.
+    if orders_of(body, limits, since, true, mut r) {
+        r.outcome = Outcome.Verified
+        _ = orders_of(body, limits, since, false, mut r)
+    }
+    return r
+}
+
+// Gives whether it put off any, which it does if it's `brief`, and found nothing.
+fn orders_of<F: Fn()>(body: F, limits: Limits, since: Instant, brief: bool, r: mut Report) -> bool {
     let all = limits.turns != none or not limits.skip_alike
     var path = List<Node>()
     var plan = Plan { choices: [], sleep_from: if all { NEVER } else { 0 } }
     var cut = false
+    var off = false
     loop {
-        if let what = out_of(limits, r.runs, since) {
-            r.outcome = Outcome.Inconclusive(what)
-            return r
+        if r.runs >= limits.runs {
+            r.outcome = Outcome.Inconclusive("runs: {limits.runs}")
+            return false
+        }
+        if r.runs > 0 {
+            if let o = over(since, limits) {
+                r.outcome = o
+                return false
+            }
         }
         let how = run_once(body, plan, limits)
         r.runs += 1
@@ -809,11 +849,11 @@ pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
         }
         if let o = no_answer(how, limits) {
             r.outcome = o
-            return r
+            return false
         }
         if let what = differs(path) {
             r.outcome = Outcome.Unsupported("{what}, {UNSTEADY}")
-            return r
+            return false
         }
         if r.runs == 1 and wrong(how, limits) == none {
             // The same again, to see that it does the same: one that goes on from what its last run
@@ -822,7 +862,7 @@ pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
             let second = run_once(body, plan, limits)
             if second != how or shape() != first {
                 r.outcome = Outcome.Unsupported("two runs with the same choices weren't the same, {UNSTEADY}")
-                return r
+                return false
             }
         }
         let from = path.len().max(1) - 1
@@ -831,10 +871,11 @@ pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
             var now = node(from, all)
             now.back |= was.back
             now.done = was.done
+            now.off = was.off
             now.sleep = was.sleep
             path[from] = now
         }
-        // An atomic's number is of one run: its memory can come from elsewhere in the next, and what was
+        // An atomic's number is of one run: its memory comes from elsewhere in the next, and what was
         // two places can be one. So the steps before are taken as this run has them too.
         for i in 0..from {
             path[i].act = act_of(i)
@@ -845,16 +886,17 @@ pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
         if let (why, at) = wrong(how, limits) {
             r.outcome = Outcome.Failed { why: why, at: at }
             r.choices = choices_of(path)
-            return r
+            return false
         }
         if ran(5) > 0 {
+            r.in_loops = true
             r.outcome = Outcome.Unsupported(String(IN_LOOPS))
-            return r
+            return false
         }
         if not all {
             look_back(mut path, from)
         }
-        if not advance(mut path, limits, mut cut) {
+        if not advance(mut path, limits, brief, mut cut, mut off) {
             break
         }
         plan.choices = choices_of(path)
@@ -867,12 +909,26 @@ pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
     if cut {
         r.outcome = Outcome.Bounded(limits.turns ?? 0)
     }
-    return r
+    return off
+}
+
+// Whether `thread` would go on at the last step of the path after so many that it's another's turn.
+fn goes_on_long(path: List<Node>, thread: u32) -> bool {
+    let k = path.len() - 1
+    if path[k].first == thread or k < TURNS {
+        return false
+    }
+    for i in k - TURNS..k {
+        if path[i].thread != thread {
+            return false
+        }
+    }
+    return true
 }
 
 // Goes to the last step that has something left to try, and takes that. `cut` is set when something
-// is left out for its turns.
-fn advance(path: mut List<Node>, limits: Limits, cut: mut bool) -> bool {
+// is left out for its turns, and `off` when it's put off since it's `brief`.
+fn advance(path: mut List<Node>, limits: Limits, brief: bool, cut: mut bool, off: mut bool) -> bool {
     var turns: usize = 0
     for n in path {
         turns += n.turns()
@@ -885,7 +941,12 @@ fn advance(path: mut List<Node>, limits: Limits, cut: mut bool) -> bool {
         }
         turns -= path[k].turns()
         path[k].done |= bit(path[k].thread)
-        let left = path[k].back & ~path[k].done & ~path[k].sleep
+        var left = path[k].back & ~path[k].done & ~path[k].sleep & ~path[k].off
+        if brief and k > 0 and left & bit(path[k - 1].thread) != 0 and goes_on_long(path, path[k - 1].thread) {
+            off = true
+            path[k].off |= bit(path[k - 1].thread)
+            left = left & ~path[k].off
+        }
         if left != 0 {
             path[k].thread = u32.wrap(left.trailing_zeros())
             path[k].values = 0
@@ -905,21 +966,26 @@ fn advance(path: mut List<Node>, limits: Limits, cut: mut bool) -> bool {
     return false
 }
 
-/// Runs `body` in `limits.runs` orders chosen at random by `seed`, or fewer if it runs out of time or
-/// memory first. The outcome says how many.
+/// Runs `body` in `limits.runs` orders chosen at random by `seed`.
 pub fn sample<F: Fn()>(body: F, seed: u64, limits: Limits = Limits { runs: 1000 }) -> Report {
-    var r = Report { outcome: Outcome.Sampled(0), runs: 0, alike: 0, steps: 0, threads: 0, choices: [], loops: 0 }
+    var r = nothing(Outcome.Sampled(0))
     if limits.runs == 0 {
         r.outcome = Outcome.Inconclusive("runs: 0")
         return r
     }
     let since = unsafe { Instant.now() }
-    while out_of(limits, r.runs, since) == none {
+    while r.runs < limits.runs {
+        if r.runs > 0 {
+            if let o = over(since, limits) {
+                r.outcome = o
+                return r
+            }
+        }
         // The first is the plain order. After it, half choose any thread at each step. The others
         // give each thread a rank, let the highest that can go do so, and change the ranks at a few
         // steps, which finds what takes few turns in a long run sooner.
         let n = u32.wrap(r.runs)
-        let s = mix(seed, u64(n))
+        let s = nth_seed(seed, u64(n))
         let mode = if n == 0 { 0u32 } else { n % 2 + 1 }
         let plan = Plan { choices: [], mode: mode, seed: s, changes: n / 2 % 4, about: r.steps,
             loops: if n == 0 { 0 } else { s % 1000000 + 1 } }
@@ -927,6 +993,7 @@ pub fn sample<F: Fn()>(body: F, seed: u64, limits: Limits = Limits { runs: 1000 
         r.runs += 1
         r.steps = r.steps.max(steps_taken())
         r.threads = r.threads.max(ran(0))
+        r.in_loops = r.in_loops or ran(5) > 0
         if let o = no_answer(how, limits) {
             r.outcome = o
             return r
@@ -1007,7 +1074,7 @@ fn fails<F: Fn()>(body: F, way: List<u32>, loops: u64, what: (String, String), l
 }
 
 // Looks for a way with fewer turns that fails in the same place: it takes out runs of choices, long
-// ones first, by making them the plain ones or by leaving them out.
+// ones first, by making them the plain ones or by leaving them out, and then lowers what's left.
 fn simpler<F: Fn()>(body: F, first: Way, what: (String, String), limits: Limits) -> Way {
     var best = Way { choices: trimmed(first.choices), loops: first.loops, tries: 0 }
     let since = unsafe { Instant.now() }
@@ -1048,6 +1115,26 @@ fn simpler<F: Fn()>(body: F, first: Way, what: (String, String), limits: Limits)
             size = size / 2
         }
     }
+    var k: usize = 0
+    while k < best.choices.len() {
+        // 0 doesn't fail there, or it would be 0, and what's there does.
+        var low: u32 = 0
+        while k < best.choices.len() and best.choices[k] > low + 1 {
+            if best.tries >= MOST_TRIES or unsafe { Instant.now() }.nanos_since(since) / 1000000 > MOST_MS {
+                return best
+            }
+            let half = low + (best.choices[k] - low) / 2
+            var way = best.choices.copy()
+            way[k] = half
+            best.tries += 1
+            if fails(body, way, best.loops, what, limits) and plainer(trimmed(choices_made()), best.choices) {
+                best.choices = trimmed(choices_made())
+            } else {
+                low = half
+            }
+        }
+        k += 1
+    }
     return best
 }
 
@@ -1080,7 +1167,39 @@ fn said(kind: u32, object: u32, got: bool, values: u32, value: u32) -> String {
         15 => "stores atomic {object >> 8}",
         16 => "updates atomic {object >> 8}",
         17 => "gets {value} of the {values} to choose from",
-        _ => String("is at a point"),
+        18 => String("is at a point"),
+        20 => if got { "goes to sleep on word {object >> 8}" } else { "sees that word {object >> 8} has changed" },
+        21 => "wakes up from word {object >> 8}",
+        22 => if got { "wakes up from word {object >> 8}" } else { "stops sleeping on word {object >> 8}, as its time is up" },
+        23 => if not got {
+            "wakes nobody on word {object >> 8}"
+        } else if values > 1 {
+            "wakes the {ordinal(value)} of the {values} that sleep on word {object >> 8}"
+        } else {
+            "wakes the one that sleeps on word {object >> 8}"
+        },
+        24 => if got { "wakes all that sleep on word {object >> 8}" } else { "wakes nobody on word {object >> 8}" },
+        25 => "takes lock {object}",
+        26 => if got { "takes lock {object}" } else { "tries lock {object}, which another has" },
+        27 => "gives lock {object} back",
+        28 => "sees that {event(object)} is set",
+        29 => if got { "sees that {event(object)} is set" } else { "stops waiting for {event(object)}, as its time is up" },
+        30 => "sets event {object}",
+        31 => if got { "resets event {object}" } else { "resets event {object}, which wasn't set" },
+        _ => "takes a step of kind {kind}",
+    }
+}
+
+fn event(object: u32) -> String {
+    return if object == 0 { String("one of the events it waits for") } else { "event {object}" }
+}
+
+fn ordinal(i: u32) -> String {
+    return match i {
+        0 => String("first"),
+        1 => String("second"),
+        2 => String("third"),
+        _ => "{i + 1}th",
     }
 }
 
@@ -1090,6 +1209,9 @@ fn waits(kind: u32, object: u32) -> String {
         4 => "a message in queue {object}",
         9 => "{name_of(object)} to end",
         12 => "the value of `Global` {object}",
+        21 => "another to wake it on word {object >> 8}",
+        25 => "lock {object}",
+        28 => event(object),
         _ => String("its turn"),
     }
 }
@@ -1193,21 +1315,31 @@ fn check<F: Fn()>(body: F, seed: u64?, limits: Limits, name: String, ask: Asked)
         }
     }
     let r = if seed == none { explore(body, limits) } else { sample(body, seed ?? 0, limits) }
-    let runs = "{r.runs} order{if r.runs == 1 { "" } else { "s" }}"
+    let runs = count_of(r.runs, "order")
     match r.outcome {
-        Verified => println("note: verified: it holds in every order, tried in {r.runs} run{if r.runs == 1 { "" } else { "s" }} of up to {r.steps} steps"),
-        Bounded(turns) => println("note: holds in every order with at most {turns} turn{if turns == 1 { "" } else { "s" }} ({r.runs}); there are others, which weren't tried"),
+        Verified => {
+            let says = "it holds in every order, tried in {count_of(r.runs, "run")} of up to {count_of(r.steps, "step")}"
+            println("note: verified: {says}")
+            tell(verdict("verified", says, "", r, limits, ""))
+        },
+        Bounded(turns) => {
+            let says = "holds in every order with at most {count_of(turns, "turn")} ({r.runs}); there are others, which weren't tried"
+            println("note: {says}")
+            tell(verdict("bounded", says, "", r, limits, ""))
+        },
         Sampled(n) => {
-            // A test of fewer than it asked for says so, rather than look like one of them all.
-            let rest = if n < limits.runs { ", and it ran out of time or memory before the {limits.runs} it was to try" } else { "" }
-            println("note: holds in {n} orders at random, of up to {r.steps} steps, seed {seed ?? 0}; there may be others{rest}")
+            let says = "holds in {count_of(n, "order")} at random, of up to {count_of(r.steps, "step")}, seed {seed ?? 0}; there may be others"
+            println("note: {says}")
+            tell(verdict("bounded", says, "", r, limits, ""))
         },
         Inconclusive(what) => {
             println("{name} has no answer: it ran out of {what}, after {runs}, none of which failed")
+            tell(verdict("inconclusive", "ran out of {what}, after {runs}, none of which failed", "", r, limits, ""))
             panic("the check ran out of what it was allowed")
         },
         Unsupported(why) => {
             println("{name} can't be checked: {why}")
+            tell(verdict("unsupported", why, "", r, limits, ""))
             panic("the body's order can't be chosen")
         },
         Failed { why, at } => {
@@ -1224,12 +1356,43 @@ fn check<F: Fn()>(body: F, seed: u64?, limits: Limits, name: String, ask: Asked)
             show_run(how)
             println("  {place(w, a)}")
             let token = token_of(part, way)
+            let command = "{ask.command} {name} --replay {token.text()}"
             if test_name() != none {
-                println("  to run it again: {ask.command} {name} --replay {token.text()}")
+                println("  to run it again: {command}")
             }
+            tell(verdict("failed", "{w}, found after {runs}", a, r, limits, command))
             save(ask, name, token, w)
             panic("it fails in some order")
         },
+    }
+}
+
+fn count_of(n: usize, what: str) -> String {
+    return "{n} {what}{if n == 1 { "" } else { "s" }}"
+}
+
+fn verdict(result: str, says: String, at: String, r: Report, limits: Limits, command: String) -> Verdict {
+    var assumes: List<String> = [
+        String("the body depends on nothing but the order of its threads, queues and loops"),
+        String("memory is shared as those order it: what a processor may reorder isn't tried"),
+        if r.in_loops {
+            String("what the iterations of a `parallel for` do at once isn't tried, though they take steps that others can see: they go one at a time")
+        } else {
+            String("the iterations of a `parallel for` give the same in any order and at once, as safe ones do: they go one at a time")
+        },
+    ]
+    if limits.left_waiting {
+        assumes.push(String("threads may be left waiting once the body has ended, as `left_waiting` says"))
+    }
+    return Verdict {
+        kind: "schedules", result: result, says: says.copy(), at: at.copy(),
+        counts: [("runs", u64(r.runs)), ("alike", u64(r.alike)), ("steps", u64(r.steps)), ("threads", u64(r.threads))],
+        bounds: [
+            ("runs", some(u64(limits.runs))), ("steps", some(u64(limits.steps))), ("milliseconds", some(limits.milliseconds)),
+            ("memory", some(limits.memory)), ("turns", limits.turns.map(|n| u64(n))),
+        ],
+        assumes: assumes,
+        again: command.copy(),
     }
 }
 
@@ -1239,7 +1402,8 @@ fn named() -> String {
 
 /// Tests that `body` fails in no order its threads can go in, as far as they can tell the orders
 /// apart. It stops the test at the first that fails, or if there are more than `limits` allows. A
-/// `parallel for` runs its iterations in the order they're written, which `random_schedules` changes.
+/// `parallel for` runs its iterations one at a time in the order they're written, which
+/// `random_schedules` changes, so a body whose iterations take steps that others can see stops it too.
 @track_caller
 pub fn every_schedule<F: Fn()>(body: F, limits: Limits = Limits {}) {
     check(body, none, limits, named(), asked(0))

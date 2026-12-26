@@ -28,6 +28,7 @@ add_executable(calx
     src/emit.cpp
     src/eval_fast.cpp
     src/affected.cpp
+    src/verify.cpp
     src/effects.cpp
     src/toolchain.cpp
     src/clib.cpp

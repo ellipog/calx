@@ -66,14 +66,14 @@ fn main() {
     // out: main        clock: both > stamp > std.time.Timestamp.now
     // out:             files: both > std.fs.read_text
     print("{effects(["effects", "--json", path])}")
-    // out: {"function":"plain","line":4,"known":true,"effects":[]}
-    // out: {"function":"stamp","line":5,"known":true,"effects":[{"effect":"clock","through":"std.time.Timestamp.now"}]}
-    // out: {"function":"both","line":6,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"},{"effect":"files","through":"std.fs.read_text"}]}
-    // out: {"function":"many","line":12,"known":true,"effects":[{"effect":"clock","through":"a closure > stamp > std.time.Timestamp.now"}]}
-    // out: {"function":"generic","line":13,"known":true,"effects":[{"effect":"clock","through":"Timed.show > stamp > std.time.Timestamp.now"}]}
-    // out: {"function":"not_used","line":14,"known":false,"effects":[]}
-    // out: {"function":"Timed.show","line":17,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"}]}
-    // out: {"function":"main","line":19,"known":true,"effects":[{"effect":"clock","through":"both > stamp > std.time.Timestamp.now"},{"effect":"files","through":"both > std.fs.read_text"}]}
+    // out: {"schema":1,"function":"plain","line":4,"known":true,"effects":[]}
+    // out: {"schema":1,"function":"stamp","line":5,"known":true,"effects":[{"effect":"clock","through":"std.time.Timestamp.now"}]}
+    // out: {"schema":1,"function":"both","line":6,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"},{"effect":"files","through":"std.fs.read_text"}]}
+    // out: {"schema":1,"function":"many","line":12,"known":true,"effects":[{"effect":"clock","through":"a closure > stamp > std.time.Timestamp.now"}]}
+    // out: {"schema":1,"function":"generic","line":13,"known":true,"effects":[{"effect":"clock","through":"Timed.show > stamp > std.time.Timestamp.now"}]}
+    // out: {"schema":1,"function":"not_used","line":14,"known":false,"effects":[]}
+    // out: {"schema":1,"function":"Timed.show","line":17,"known":true,"effects":[{"effect":"clock","through":"stamp > std.time.Timestamp.now"}]}
+    // out: {"schema":1,"function":"main","line":19,"known":true,"effects":[{"effect":"clock","through":"both > stamp > std.time.Timestamp.now"},{"effect":"files","through":"both > std.fs.read_text"}]}
     remove_dir_all(dir)!
 
     var modules = List<String>()

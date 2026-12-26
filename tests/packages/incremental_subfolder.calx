@@ -1,0 +1,57 @@
+// A build after an edit, of a program that uses a module in a folder of a package. The module's own
+// `module` line leaves the package's name out, and the second build took it for its whole name, so the
+// program asked the linker for functions that nobody had.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir, remove_dir, remove_file, temp_dir, write_text}
+import std.process.{Command}
+
+fn run(dir: String, release: bool) -> String {
+    var args: List<String> = ["run", "main.calx"]
+    if release {
+        args.push("--release")
+    }
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir.copy()).output()!
+    return if o.status.success() { o.text().trim() } else { o.error_text() }
+}
+
+fn main() {
+    let tmp = temp_dir()!
+    let (app, deep) = ("{tmp}/app", "{tmp}/tools/deep")
+    for dir in ["app", "tools", "tools/deep"] {
+        make_dir("{tmp}/{dir}")!
+    }
+    write_text("{app}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ntools = \{ path = \"../tools\" \}\n")!
+    write_text("{tmp}/tools/calx.toml", "[package]\nname = \"tools\"\nversion = \"0.1.0\"\n")!
+    for release in [false, true] {
+        let mode = if release { "release" } else { "debug" }
+        write_text("{deep}/down.calx", "module deep.down\n\npub fn number() -> i32 \{\n    return 7\n\}\n")!
+        for n in 1..4 {
+            write_text("{app}/main.calx", "import tools.deep.down.\{number\}\n\nfn main() \{\n    println(\"{mode} {n}: \{number() * {n}\}\")\n\}\n")!
+            println(run(app, release))
+        }
+        // The package's module is another one now, and then both are.
+        write_text("{deep}/down.calx", "module deep.down\n\npub fn number() -> i32 \{\n    return 9\n\}\n")!
+        println(run(app, release))
+        write_text("{deep}/down.calx", "module deep.down\n\npub fn number() -> i32 \{\n    return 11\n\}\n")!
+        write_text("{app}/main.calx", "import tools.deep.down.\{number\}\n\nfn main() \{\n    println(\"both: \{number()\}\")\n\}\n")!
+        println(run(app, release))
+    }
+    // out: debug 1: 7
+    // out: debug 2: 14
+    // out: debug 3: 21
+    // out: debug 3: 27
+    // out: both: 11
+    // out: release 1: 7
+    // out: release 2: 14
+    // out: release 3: 21
+    // out: release 3: 27
+    // out: both: 11
+    for file in ["app/main.calx", "app/calx.toml", "tools/deep/down.calx", "tools/calx.toml"] {
+        remove_file("{tmp}/{file}")!
+    }
+    for dir in ["tools/deep", "tools", "app"] {
+        remove_dir("{tmp}/{dir}")!
+    }
+    remove_dir(tmp)!
+}

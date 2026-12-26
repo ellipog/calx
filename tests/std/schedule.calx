@@ -460,6 +460,22 @@ fn uses(from: Receiver<i32>) {
     to.send(1)
 }
 
+// How many of the orders that four seeds try none of the others does. Each starts with the plain one.
+fn others_of(runs: usize) -> String {
+    unsafe {
+        let seen = Box(Set<u64>()).into_ptr()
+        for seed in 1u64..=4 {
+            _ = sample(|| {
+                let one = u64(choose(1000)) * 1000000 + u64(choose(1000)) * 1000 + u64(choose(1000))
+                var all = seen.to_box()
+                all.value.insert(one)
+                _ = all.into_ptr()
+            }, seed, Limits { runs: runs })
+        }
+        return "{seen.to_box().value.len()} of {4 * runs} are new"
+    }
+}
+
 fn main() {
     show(explore(first_is_one))
     // out: Failed: assertion failed: 2 came first
@@ -508,21 +524,18 @@ fn main() {
     // out:   50 runs, 0 of them alike, 4 threads, 18 steps
     show(sample(|| counts(false), 5))
     // out: Failed: assertion failed: it's 1, not 2
-    // out:   3 runs, 0 of them alike, 3 threads, 9 steps
-    // The time ran out first, so it tried fewer than it was to, and says how many.
+    // out:   5 runs, 0 of them alike, 3 threads, 9 steps
+    println("{others_of(300)}")    // out: 1197 of 1200 are new
+    // The time ran out first, so it tried fewer than it was to.
     let few = sample(|| point(), 5, Limits { runs: 100000000, milliseconds: 5 })
-    println(match few.outcome {
-        Sampled(n) => "{n == few.runs and n > 0 and n < 100000000}",
-        _ => "{few.outcome}",
-    })
-    // out: true
+    println("{few.outcome} {few.runs > 0 and few.runs < 100000000}")    // out: Inconclusive(milliseconds: 5) true
     show(sample(all_come, 5, Limits { runs: 0 }))
     // out: Inconclusive(runs: 0)
     // out:   0 runs, 0 of them alike, 0 threads, 0 steps
     // A thread that waits for another by trying again and again ends, as the others get a turn.
     show(explore(spins, Limits { runs: 300 }))
     // out: Inconclusive(runs: 300)
-    // out:   300 runs, 0 of them alike, 2 threads, 502 steps
+    // out:   300 runs, 0 of them alike, 2 threads, 302 steps
     show(explore(spin_for_ever, Limits { steps: 500 }))
     // out: Inconclusive(steps: 500, in one run, which may never end)
     // out:   1 runs, 0 of them alike, 1 threads, 500 steps
@@ -533,7 +546,8 @@ fn main() {
     show(explore(|| plain(false)))
     // out: Verified
     // out:   1 runs, 0 of them alike, 3 threads, 5 steps
-    // Only at random are a loop's iterations in another order than they're written in.
+    // Only at random are a loop's iterations in another order than they're written in, so with steps
+    // that others can see, every order that's tried isn't every one there is.
     show(explore(|| loops(false)))
     // out: Unsupported(the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders)
     // out:   1 runs, 0 of them alike, 1 threads, 7 steps

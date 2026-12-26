@@ -1,5 +1,5 @@
 // A failing input is made as small as it goes with the panic still at the same place.
-import std.check.{Source, any, assume, check, find}
+import std.check.{Source, any, arbitrary, assume, check, find}
 import std.panic.{isolate}
 
 fn number(s: mut Source) -> i64 {
@@ -47,10 +47,53 @@ fn halves(s: mut Source) -> i64 {
     return n
 }
 
+@arbitrary
+enum Tree { Leaf(u8), Node(Box<Tree>, Box<Tree>, Box<Tree>) }
+
+fn leaf(t: Tree) -> i64 {
+    match t {
+        Leaf(n) => return i64(n)
+        Node(_, _, _) => return -1000
+    }
+}
+
+// Whether the three leaves of a node somewhere in it come to 500.
+fn heavy(t: Tree) -> bool {
+    match t {
+        Leaf(_) => return false
+        Node(a, b, c) => {
+            return leaf(a.value) + leaf(b.value) + leaf(c.value) >= 500 or heavy(a.value) or heavy(b.value) or heavy(c.value)
+        }
+    }
+}
+
+fn by_hand(s: mut Source) -> Tree {
+    if s.variant(2, 1) == 0 {
+        return Tree.Leaf(any<u8>(mut s))
+    }
+    let (a, b, c) = (s.nested(by_hand), s.nested(by_hand), s.nested(by_hand))
+    return Tree.Node(Box(a), Box(b), Box(c))
+}
+
+// With numbers after it, so nothing can be taken out of the tree's front alone.
+fn tree_and_two(s: mut Source) -> (Tree, i64, i64) {
+    return (any<Tree>(mut s), s.int(0, 100), s.int(0, 100))
+}
+
+fn by_hand_and_two(s: mut Source) -> (Tree, i64, i64) {
+    return (s.nested(by_hand), s.int(0, 100), s.int(0, 100))
+}
+
 fn main() {
     println("{find(number, |n| assert(n < 4567))!}")    // out: 4567
     println("{find(number, |n| assert(n > -4567))!}")    // out: -4567
     println("{find(number, |n| assert(n % 1000 != 777))!}")    // out: 777
+    // One that fails for each so many, however big the first of them is.
+    var twelfths = Set<u64>()
+    for seed in 0..10u64 {
+        twelfths.insert(find(any<u64>, |n| assert(n % 12 != 11), seed: seed)!)
+    }
+    println("{twelfths}")    // out: {11}
     println("{find(pair, |p| assert(p.0 + p.1 < 1000))!}")    // out: (0, 1000)
     println("{find(pair, |p| assert(p.0 != p.1 or p.0 < 10))!}")    // out: (10, 10)
     println("{find(pair, |p| assert(p.0 - p.1 < 1000))!}")    // out: (0, -1000)
@@ -62,6 +105,12 @@ fn main() {
     println("{find(any<List<i32>>, in_order)!}")    // out: [1, 0]
     println("{find(any<f64>, |x| assert(x < 3.5))!} {find(any<f64>, |x| assert(x == x))!}")    // out: 4.0 NaN
     println("{find(number, |n| assert(n == n))}")    // out: none
+
+    // A node deep in a tree takes the place of the whole of it.
+    let least = find(tree_and_two, |t| assert(not heavy(t.0) or t.1 < 20 or t.2 < 20), inputs: 5000)
+    println("{least!}")    // out: (Node(Leaf(0), Leaf(245), Leaf(255)), 20, 20)
+    let same = find(by_hand_and_two, |t| assert(not heavy(t.0) or t.1 < 20 or t.2 < 20), inputs: 5000)
+    println("{same!}")    // out: (Node(Leaf(0), Leaf(246), Leaf(254)), 20, 20)
 
     // Two failures: each is made smaller only while it stays the one it was.
     var ends = SortedSet<i64>()

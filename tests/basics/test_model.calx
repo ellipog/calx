@@ -12,7 +12,7 @@ fn calx(dir: String, args: List<String>) -> String {
         ok(o) => {
             var lines = List<String>()
             for line in o.text().lines() {
-                if line.trim_start().starts_with("at ") or line.trim_start().starts_with("made smaller") or
+                if line.trim_start().starts_with("at ") or line.trim_start().starts_with(", at ") or line.trim_start().starts_with("made smaller") or
                     line.trim_start().starts_with("it was first") {
                     continue
                 }
@@ -177,6 +177,8 @@ fn main() {
     // out:         2. 1: Ring { held: [1, 1] }
     // out:         3. 1: Ring { held: [1, 1, 1] }
     // out:       assertion failed: it holds 0, not 3
+    // out:       to run it again: calx test m.calx ring --replay 1-339oqu5pu0cmn-0.0.0
+    // out:       saved in m.cases
     // out:     panic: the real code isn't what the machine says
     // out: ok    shallow
     // out:       holds up to 2 steps (7 states); there are more beyond, which weren't looked at
@@ -188,6 +190,7 @@ fn main() {
     print("{read_text("{dir}/m.cases")!!}")
     // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
     // out: never_four 1-1hjywzdbk0ery-1.5.2.5.1.5  # assertion failed: four
+    // out: ring 1-339oqu5pu0cmn-0.0.0  # assertion failed: it holds 0, not 3
     println(calx(dir, ["test", "m.calx", "four"]))
     // out: FAIL  never_four: exit status 101
     // out:     never_four fails again with the steps saved in m.cases:
@@ -214,11 +217,141 @@ fn main() {
     // out:     panic: those steps can't be taken now
     // out: 0 passed, 1 failed
     // out: [exited with status 1]
+    println(calx(dir, ["test", "m.calx", "ring"]))
+    // out: FAIL  ring: exit status 101
+    // out:     the real code and ring come apart again with the steps saved in m.cases:
+    // out:         start: Ring { held: [] }
+    // out:         1. 1: Ring { held: [1] }
+    // out:         2. 1: Ring { held: [1, 1] }
+    // out:         3. 1: Ring { held: [1, 1, 1] }
+    // out:       assertion failed: it holds 0, not 3
+    // out:     panic: the real code isn't what the machine says
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // The same ring with a place more than it can hold.
+    let mended = program.replace("% 3", "% 4").replace("+ 3 -", "+ 4 -").replace("[i32; 3]", "[i32; 4]").replace("[0, 0, 0]", "[0, 0, 0, 0]")
+    write_text("{dir}/m.calx", mended)!
+    println(calx(dir, ["test", "m.calx", "ring"]))
+    // out: ok    ring
+    // out:       verified: all 15 states, 28 steps between them, 3 deep
+    // out:       the real code agrees after each of the 28 steps between 15 states
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
     write_text("{dir}/m.calx", program.replace("five != 4", "five != 7"))!
     println(calx(dir, ["test", "m.calx", "four"]))
     // out: ok    never_four
     // out:       verified: all 16 states, 96 steps between them, 7 deep
     // out: 1 passed, 0 failed
     // out: [exited with status 0]
+    write_text("{dir}/n.calx", #"
+        import std.model.{Beside, Limits, Machine, verify, verify_against}
+
+        // Goes 0, 1, 2 and back to 0.
+        struct Round {
+            n: i32,
+        }
+
+        impl Machine for Round {
+            type Step = String
+
+            fn steps(self) -> List<String> {
+                return [String("tick")]
+            }
+
+            fn take(mut self, step: String) {
+                self.n = (self.n + i32.wrap(step.len()) - 3) % 3
+            }
+        }
+
+        // The real one doesn't go back.
+        struct RealRound {
+            n: i32,
+        }
+
+        impl Beside<Round> for RealRound {
+            fn start(s: Round) -> RealRound {
+                return RealRound { n: s.n }
+            }
+
+            fn take(mut self, step: String) {
+                self.n += i32.wrap(step.len()) - 3
+            }
+
+            fn agrees(self, s: Round) {
+                assert(self.n == s.n, "it's at {self.n}, not {s.n}")
+            }
+        }
+
+        @test
+        fn round_one() {
+            verify_against<Round, RealRound>(Round { n: 0 }, Limits { depth: some(1) })
+        }
+
+        // All the states are within two steps, but the one that goes wrong is the third.
+        @test
+        fn round_two() {
+            verify_against<Round, RealRound>(Round { n: 0 }, Limits { depth: some(2) })
+        }
+
+        // Breaks its rule without a word.
+        struct Quiet {
+            n: i32,
+        }
+
+        impl Machine for Quiet {
+            type Step = i32
+
+            fn steps(self) -> List<i32> {
+                return [1, 2]
+            }
+
+            fn take(mut self, step: i32) {
+                self.n += step
+            }
+
+            fn holds(self) {
+                if self.n > 2 {
+                    panic("")
+                }
+            }
+        }
+
+        @test
+        fn quiet() {
+            verify(Quiet { n: 0 })
+        }
+        "#)!
+    println(calx(dir, ["test", "n.calx"]))
+    // out: ok    round_one
+    // out:       holds up to 1 step (2 states); there are more beyond, which weren't looked at
+    // out:       the real code agrees after each of the 1 steps between 2 states
+    // out: FAIL  round_two: exit status 101
+    // out:     note: verified: all 3 states, 3 steps between them, 2 deep
+    // out:     the real code and round_two come apart after these steps:
+    // out:         start: Round { n: 0 }
+    // out:         1. tick: Round { n: 1 }
+    // out:         2. tick: Round { n: 2 }
+    // out:         3. tick: Round { n: 0 }
+    // out:       assertion failed: it's at 3, not 0
+    // out:       to run it again: calx test n.calx round_two --replay 1-11ahrfiv7b0uy-0.0.0
+    // out:     panic: the real code isn't what the machine says
+    // out: FAIL  quiet: exit status 101
+    // out:     quiet breaks a rule after 2 steps, the fewest that do:
+    // out:         start: Quiet { n: 0 }
+    // out:         1. 1: Quiet { n: 1 }
+    // out:         2. 2
+    // out:       to run it again: calx test n.calx quiet --replay 1-2bw7oajk5sdoa-0.1
+    // out:     panic: the machine breaks a rule
+    // out: 1 passed, 2 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "n.calx", "quiet", "--replay", "1-2bw7oajk5sdoa-0.1"]))
+    // out: FAIL  quiet: exit status 101
+    // out:     quiet fails again with the steps it was given:
+    // out:         start: Quiet { n: 0 }
+    // out:         1. 1: Quiet { n: 1 }
+    // out:         2. 2
+    // out:     panic: the machine breaks a rule
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
     remove_dir_all(dir)!
 }

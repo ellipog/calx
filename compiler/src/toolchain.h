@@ -109,6 +109,14 @@ int run_last(const std::vector<std::string>& argv, const std::string& name, RunP
 // (CLX-414). "" otherwise.
 std::string why_not_started();
 
+// The status in place of a program's own when it couldn't be started. On Windows a crash's is
+// negative too, as an access violation's 0xC0000005 is.
+constexpr int kNotStarted = -1;
+
+// How a program that didn't end with 0 ended, for a message: `exit status 3`, or on Windows
+// `exit status 0xC0000005`.
+std::string exit_text(int status);
+
 // Sets a variable the programs calx starts see.
 void set_environment(const char* name, const std::string& value);
 
@@ -121,6 +129,18 @@ void set_run_environment(const std::string& source);
 
 // Runs a program with its standard output and error going to the file `output`.
 int run_to_file(const std::vector<std::string>& argv, const std::string& output);
+
+// Runs a test so, and ends it after `seconds`, with status 124 and `late` set, unless that's 0. On Windows
+// it ends with this process too, and so does what it started.
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late);
+
+#ifndef _WIN32
+// A timed test has its own group. On interruption the workers stop their groups before the
+// main thread raises the signal again.
+void begin_timed_tests();
+bool timed_tests_interrupted();
+void end_timed_tests();
+#endif
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
 // error written to the files `output` and `errors`. With `any_repository`, it's git, asked about the
@@ -250,6 +270,10 @@ struct Trimmed {
     std::uintmax_t left = 0;   // the bytes of those still there
 };
 Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget);
+
+// Does so, at most every 30 seconds, for what `calx test --affected` keeps of each file's tests, and
+// clears up after runs of `calx test` that were killed.
+void trim_test_files(const std::string& cache);
 
 // What a built library's file name ends with: `.dll`, `.so` or `.dylib`.
 const char* library_suffix(Target t);

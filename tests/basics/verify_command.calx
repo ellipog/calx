@@ -1,0 +1,277 @@
+// `calx verify`: a proof, a check that held as far as it went, one without an answer, one that can't be
+// made and one that fails each have a word, a status and a line of JSON of their own, and only proofs
+// end with 0. The command a failure gives makes it fail again.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{make_dir, read_text, write_text}
+import std.json.{Json, parse}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+struct Ran {
+    status: i32,
+    out: List<String>,
+    err: String,
+}
+
+fn calx(dir: String, args: List<String>) -> Ran {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).output()!
+    var lines = List<String>()
+    for line in o.text().lines() {
+        lines.push(line.copy())
+    }
+    return Ran { status: o.status.code ?? -1, out: lines, err: o.error_text().trim_end().copy() }
+}
+
+// Verifies the test `name` alone, and prints what's said of it, without the test's own output.
+fn one(dir: String, name: String) {
+    let r = calx(dir, ["verify", "checks.calx", name.copy()])
+    for line in r.out {
+        // From the totals on it's of all of them, which `verify_assumes` looks at.
+        if line.contains(" verified, ") {
+            break
+        }
+        if not line.starts_with("    ") {
+            println("{r.status} {line}")
+        }
+    }
+}
+
+fn text(j: Json, key: String) -> String {
+    return match j.get(key) {
+        some(Json.Str(s)) => s.copy(),
+        some(v) => "{v}",
+        none => String("nothing"),
+    }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    for name in ["all_of_it", "some_of_it", "too_much", "wrong", "sums_only", "bad_sums", "orders", "first_come", "chance", "too_many"] {
+        one(dir, String(name))
+    }
+
+    let r = calx(dir, ["verify", "--json", "checks.calx"])
+    println("{r.status}")
+    var totals = String()
+    for line in r.out {
+        let j = parse(line)!
+        assert(text(j, "schema") == "1")
+        if text(j, "result") != "nothing" and text(j, "kind") != "test" {
+            let counts = j.get("counts")!
+            let looked = if text(j, "kind") == "model" { text(counts, "states") } else { text(counts, "runs") }
+            println("{text(j, "test")} {text(j, "check")}: {text(j, "result")}, {looked}{if text(j, "at").starts_with("checks.calx:") { ", with its place" } else { "" }}")
+            if not text(j, "next").is_empty() {
+                println("  next: {text(j, "next")}")
+            }
+            assert(j.get("bounds")!.get("milliseconds") != none and text(j, "file") == "checks.calx")
+            // What every model's answer rests on, and every body's. `verify_assumes` has the rest.
+            let rests = if text(j, "kind") == "model" { "what's modelled does what the machine does" } else { "the body depends on nothing but the order of its threads, queues and loops" }
+            assert(text(j, "assumes").contains(rests), text(j, "assumes"))
+        }
+        if text(j, "result") == "failed" and text(j, "again").starts_with("calx test ") {
+            // As someone would paste it.
+            var words = List<String>()
+            for w in text(j, "again")["calx ".len()..].split(" ") {
+                words.push(w.copy())
+            }
+            let again = calx(dir, words)
+            println("  again: {again.status}, {again.out[1].trim()}")
+        }
+        totals = line.copy()
+    }
+    let t = parse(totals)!
+    println("{text(t, "verified")} {text(t, "bounded")} {text(t, "inconclusive")} {text(t, "unsupported")} {text(t, "failed")} {text(t, "tested")} {text(t, "proved")}")
+
+    // In release, and in a folder and a file whose names have a space and more than ASCII.
+    let there = join(dir.copy(), "wide räume")
+    make_dir(there)!
+    write_text(join(there.copy(), "prüf ung.calx"), read_text(join(dir.copy(), "checks.calx"))! ?? "")!
+    let named = calx(there, ["verify", "--release", "prüf ung.calx", "all_of_it"])
+    println("{named.status} {named.out[0]}")
+
+    // Nothing to verify, and what the command doesn't take.
+    let none_there = calx(dir, ["verify", "checks.calx", "sums_only"])
+    println("{none_there.err}")
+    println("{calx(dir, ["verify", "checks.calx", "no_such"]).status}")
+    println("{calx(dir, ["verify", "nowhere.calx"]).status}")
+    println("{calx(dir, ["verify"]).status}")
+    for option in ["--affected", "--all", "--compare", "--replay=1-1-0", "--nonsense"] {
+        println("{calx(dir, ["verify", "checks.calx", String(option)]).status}")
+    }
+
+    // With `--save`, a way that fails is kept as `calx test` keeps it, and tried first from then on.
+    for line in ["verify --save checks.calx wrong", "verify checks.calx wrong", "verify --json --save checks.calx first_come"] {
+        var words = List<String>()
+        for w in line.split(" ") {
+            words.push(w.copy())
+        }
+        let kept = calx(dir, words)
+        for l in kept.out {
+            if l.contains("save") {
+                println("{kept.status} {if l.starts_with("\{") { "in the JSON: {text(parse(l)!, "output").contains("\n  saved in checks.cases\n")}" } else { l.trim().copy() }}")
+            }
+        }
+    }
+    for line in (read_text(join(dir.copy(), "checks.cases"))! ?? "").lines() {
+        if not line.starts_with("#") {
+            println("{line.split(" ")[0]}{line[line.find("  #") ?? 0..]}")
+        }
+    }
+    // out: 0 verified     all_of_it: all 8 states, 12 steps between them, 4 deep
+    // out: 3 bounded      some_of_it (1): holds up to 4 steps (9 states); there are more beyond, which weren't looked at
+    // out: 3 verified     some_of_it (2): all 8 states, 12 steps between them, 4 deep
+    // out: 3 no answer    too_much: ran out of states: 100, after 100 states up to 50 deep, none of them wrong
+    // out: 1 failed       wrong: assertion failed: it's 5 "now", after 3 steps, the fewest that do
+    // out: 3 tested       sums_only: it checks nothing in every state or every order
+    // out: 1 failed       bad_sums: the test ended with status 101
+    // out: 0 verified     orders: it holds in every order, tried in 2 runs of up to 12 steps
+    // out: 1 failed       first_come: assertion failed: 2 came first, found after 2 orders
+    // out: 3 bounded      chance: holds in 20 orders at random, of up to 12 steps, seed 15679451706486685888; there may be others
+    // out: 3 unsupported  too_many: it starts more than 64 threads
+    // out: 1
+    // out: all_of_it 1: verified, 8
+    // out: some_of_it 1: bounded, 9
+    // out:   next: leave out `depth` to look at every state
+    // out: some_of_it 2: verified, 8
+    // out: too_much 1: inconclusive, 100
+    // out:   next: raise the limit it ran out of, or make what's checked smaller
+    // out: wrong 1: failed, 5, with its place
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, wrong fails again with the steps it was given:
+    // out: orders 1: verified, 2
+    // out: first_come 1: failed, 2, with its place
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, first_come fails in the order it was given:
+    // out: chance 1: bounded, 20
+    // out:   next: check with `every_schedule` and without `turns` to try every order
+    // out: too_many 1: unsupported, 1
+    // out:   next: leave out of the check what its order can't be chosen for
+    // out: 3 2 1 1 3 1 false
+    // out: 0 verified     all_of_it: all 8 states, 12 steps between them, 4 deep
+    // out: calx: nothing in checks.calx was verified: its tests call neither std.model's `verify` nor std.schedule's `every_schedule`
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 2
+    // out: 1 saved in checks.cases
+    // out: 1 wrong fails again with the steps saved in checks.cases:
+    // out: 1 in the JSON: true
+    // out: wrong  # assertion failed: it's 5 "now"
+    // out: first_come  # assertion failed: 2 came first
+}
+
+// file: checks.calx
+import std.model.{Limits, Machine, verify}
+import std.schedule.{every_schedule, random_schedules}
+import std.thread.{Task}
+
+struct Count {
+    n: u64,
+    wrong: u64,
+    stops: bool,
+}
+
+impl Machine for Count {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return if self.stops and self.n >= 6 { [] } else { [1, 2] }
+    }
+
+    fn take(mut self, step: u64) {
+        assert(self.n + step != self.wrong, "it's {self.wrong} \"now\"")
+        self.n += step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+@test
+fn all_of_it() {
+    verify(Count { n: 0, wrong: 100, stops: true })
+}
+
+@test
+fn some_of_it() {
+    verify(Count { n: 0, wrong: 0, stops: false }, Limits { depth: some(4) })
+    verify(Count { n: 0, wrong: 100, stops: true })
+}
+
+@test
+fn too_much() {
+    verify(Count { n: 0, wrong: 0, stops: false }, Limits { states: 100 })
+}
+
+@test
+fn wrong() {
+    verify(Count { n: 0, wrong: 5, stops: true })
+}
+
+@test
+fn sums_only() {
+    assert(1 + 1 == 2)
+}
+
+@test
+fn bad_sums() {
+    assert(1 + 1 == 3)
+}
+
+struct Tell {
+    n: i32,
+    to: Sender<i32>,
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(self.n)
+    }
+}
+
+fn two_tell(first: bool) {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    let a = from.wait() ?? 0
+    let b = from.wait() ?? 0
+    assert(a + b == 3 and (a == 1 or not first), "{a} came first")
+}
+
+@test
+fn orders() {
+    every_schedule(|| two_tell(false))
+}
+
+@test
+fn first_come() {
+    every_schedule(|| two_tell(true))
+}
+
+@test
+fn chance() {
+    random_schedules(|| two_tell(false), 20)
+}
+
+fn crowd() {
+    let from = Receiver<i32>()
+    for n in 0..70 {
+        unsafe {
+            _ = Thread.spawn(Tell { n: n, to: from.sender() })
+        }
+    }
+}
+
+@test
+fn too_many() {
+    every_schedule(|| crowd())
+}

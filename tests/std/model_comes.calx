@@ -1,0 +1,151 @@
+// Whether what's owed comes in the end: that it stays possible isn't enough, and which steps are sure
+// to happen is for the machine to say.
+import std.model.{Limits, Machine, Report, explore, verify}
+import std.panic.{isolate}
+
+// What's taken for granted of the line.
+enum Trust {
+    Nothing,
+    // A request that's sent again and again is answered in the end.
+    Answers,
+    // Only that it's sent again, which doesn't help while it can be lost each time.
+    Sends,
+}
+
+// A request that can be lost each time it's sent, and is sent again.
+struct Line {
+    asked: bool,
+    sent: bool,
+    trust: Trust,
+}
+
+enum Move {
+    Ask,
+    Send,
+    Lose,
+    Answer,
+}
+
+impl Machine for Line {
+    type Step = Move
+
+    fn steps(self) -> List<Move> {
+        return if not self.asked { [Move.Ask] } else if self.sent { [Move.Lose, Move.Answer] } else { [Move.Send] }
+    }
+
+    fn take(mut self, step: Move) {
+        self.asked = step != Move.Answer
+        self.sent = step == Move.Ask or step == Move.Send
+    }
+
+    fn owes(self) -> bool {
+        return self.asked
+    }
+
+    fn fair(self, step: Move) -> bool {
+        return match self.trust {
+            Nothing => false,
+            Answers => step == Move.Answer,
+            Sends => step == Move.Send,
+        }
+    }
+}
+
+// Two that take turns, or not: `next` is whose turn it is, and each is owed one.
+struct Turns {
+    left: [i32; 2],
+    // Whether the first may go again and again before the second.
+    again: bool,
+    just: bool,
+}
+
+impl Machine for Turns {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        if self.left[1] == 0 {
+            return []
+        }
+        return if self.again or self.left[0] > 0 { [0, 1] } else { [1] }
+    }
+
+    fn take(mut self, step: usize) {
+        self.left[step] = 0
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.left[1] > 0
+    }
+
+    fn fair(self, step: usize) -> bool {
+        return self.just and step == 1
+    }
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn say(r: Report) {
+    println("{r.outcome} {r.path} {r.again_from} {r.fair}")
+}
+
+fn main() {
+    let line = |trust: Trust| Line { asked: false, sent: false, trust: trust }
+    let comes = Limits { comes: true }
+    // It can always still be answered. That's all that's asked without `comes`.
+    say(explore(line(Trust.Nothing)))
+    // It needn't be, unless answers are fair. That sending is doesn't change it.
+    say(explore(line(Trust.Nothing), comes))
+    say(explore(line(Trust.Sends), comes))
+    say(explore(line(Trust.Answers), comes))
+    verify(line(Trust.Answers), comes)
+    fails(|| verify(line(Trust.Sends), comes))
+    // In so many steps, whatever they are: what's fair says nothing about how soon.
+    say(explore(line(Trust.Answers), Limits { within: some(100) }))
+
+    // With no way round, it comes without anything fair, and with one, only if the other's turn is.
+    for again in [false, true] {
+        for just in [false, true] {
+            say(explore(Turns { left: [1, 1], again: again, just: just }, comes))
+        }
+    }
+    verify(Turns { left: [1, 1], again: false, just: true }, comes)
+    verify(Turns { left: [1, 1], again: false, just: false }, Limits { within: some(2) })
+    say(explore(Turns { left: [1, 1], again: false, just: false }, Limits { within: some(1) }))
+    // Up to a bound, what goes round before it is known, and what comes after it isn't.
+    say(explore(line(Trust.Nothing), Limits { comes: true, depth: some(2) }))
+    say(explore(line(Trust.Nothing), Limits { comes: true, depth: some(1) }))
+    verify(line(Trust.Nothing), Limits { comes: true, depth: some(1) })
+    // out: Verified [] none []
+    // out: Owed(what's owed may never come: the last steps can go round for ever) [0, 0, 0] some(1) []
+    // out: Owed(what's owed may never come: the last steps can go round for ever) [0, 0, 0] some(1) [Send]
+    // out: Verified [] none [Answer]
+    // out: note: verified: all 3 states, 4 steps between them, 2 deep; what's owed comes if `Answer` happens in the end
+    // out: the machine breaks no rule in any state, but these steps leave something owed:
+    // out:     start: Line { asked: false, sent: false, trust: Sends }
+    // out:     1. Ask: Line { asked: true, sent: true, trust: Sends }
+    // out:     and from here, again and again:
+    // out:     2. Lose: Line { asked: true, sent: false, trust: Sends }
+    // out:     3. Send: Line { asked: true, sent: true, trust: Sends }
+    // out:   what's owed may never come: the last steps can go round for ever
+    // out: something owed may never come
+    // out: Owed(what's owed may never come: the last steps can go round for ever) [0, 0, 0] some(1) []
+    // out: Verified [] none []
+    // out: Verified [] none []
+    // out: Owed(what's owed may never come: the last steps can go round for ever) [0, 0] some(1) []
+    // out: Verified [] none [1]
+    // out: note: verified: all 4 states, 3 steps between them, 2 deep; what's owed comes
+    // out: note: verified: all 4 states, 3 steps between them, 2 deep; what's owed comes in 2 steps
+    // out: Owed(what's owed can take 2 steps to come, more than 1) [0, 0] none []
+    // out: Owed(what's owed may never come: the last steps can go round for ever) [0, 0, 0] some(1) []
+    // out: Bounded(1) [] none []
+    // out: note: holds up to 1 step (2 states), though not whether what's owed there comes; there are more beyond, which weren't looked at
+}

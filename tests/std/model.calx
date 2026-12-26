@@ -222,7 +222,7 @@ fn main() {
     // out: states 64, steps 230, depth 12, path [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], again from none
     show(explore(Count { n: 0, wrong: 0 }, Limits { depth: some(4) }))
     // out: Bounded(4)
-    // out: states 13, steps 33, depth 4, path [], again from none
+    // out: states 13, steps 30, depth 4, path [], again from none
     show(explore(Count { n: 0, wrong: 0 }, Limits { states: 1000 }))
     // out: Inconclusive(states: 1000)
     // out: states 1000, steps 2994, depth 333, path [], again from none
@@ -244,8 +244,7 @@ fn main() {
     println("{reaches(peterson(true), |s| s.at[0] == 3)} {reaches(peterson(true), |s| s.at == [3, 3])}")    // out: true false
     if let err(e) = isolate(|| reaches(Count { n: 0, wrong: 0 }, |s| s.n == 100, Limits { depth: some(5) })) {
         println("{e.message}")
-    }
-    // out: no such state is within 5 steps, and there are more beyond
+    }    // out: no such state is within 5 steps, and there are more beyond
     verify(peterson(true))    // out: note: verified: all 20 states, 34 steps between them, 6 deep
     if let err(e) = isolate(|| verify(Locks { held: [0, 0], at: [0, 0], same_order: false })) {
         println("{e.message}")
@@ -259,7 +258,7 @@ fn main() {
     if let err(e) = isolate(|| verify(peterson(true), Limits { within: some(6) })) {
         println("{e.message}")
     }
-    // out: the machine breaks no rule in the 20 states looked at, but these steps leave something owed:
+    // out: the machine breaks no rule in any state, but these steps leave something owed:
     // out:     start: Peterson { wants: [false, false], turn: 0, at: [0, 0], polite: true }
     // out:     1. 0: Peterson { wants: [true, false], turn: 0, at: [1, 0], polite: true }
     // out:     2. 1: Peterson { wants: [true, true], turn: 0, at: [1, 1], polite: true }

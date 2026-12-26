@@ -81,6 +81,7 @@ struct Reached {
     std::vector<const Item*> fns;      // it calls these, or makes values of them
     std::vector<const Item*> consts;
     std::vector<const Type*> types;
+    std::string c_name;               // a type's name in C, which no other type has
 };
 class Reach {
 public:

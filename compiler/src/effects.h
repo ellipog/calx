@@ -61,6 +61,8 @@ public:
     // A function's name as code writes it: `std.time.now`, `Clock.wait`, or where a closure is.
     std::string name(const Item* f) const;
     std::string module_of(const Item* f) const;
+    // Whether `f` is a C function the program declares itself, and not the standard library.
+    bool foreign(const Item* f) const;
 
 private:
     struct Own {

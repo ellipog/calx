@@ -1,7 +1,8 @@
 // What `@deterministic` and `@effects(...)` refuse, however a function comes to it.
 import std.fs.{read_text}
+import std.log
 import std.memory.{Global}
-import std.panic.{isolate}
+import std.panic.{context, isolate}
 import std.pool.{workers}
 import std.random.{Random}
 import std.sim.{Clock, Files, SystemClock, SystemFiles}
@@ -209,6 +210,18 @@ fn shared() -> i32 {    // error: `shared` is `@deterministic`, but it can use w
     return c.n
 }
 
+// Writing to the log isn't seen, but what the log is set to is.
+@deterministic
+fn quiet() -> bool {    // error: `quiet` is `@deterministic`, but it can use what the whole program shares
+    log.info("about to ask")
+    return not log.enabled(log.Level.Debug)
+}
+
+@deterministic
+fn on_the_way() -> usize {    // error: `on_the_way` is `@deterministic`, but it can use what the whole program shares
+    return context().len()
+}
+
 @deterministic
 fn threads() -> i32 {    // error: `threads` is `@deterministic`, but it can use threads or queues
     var results = Receiver<i32>()
@@ -231,6 +244,11 @@ fn place(xs: List<u8>) -> usize {
 @deterministic
 fn even_place(xs: List<u8>) -> bool {    // error: `even_place` is `@deterministic`, but it can tell where things are in memory
     return place(xs) % 2 == 0
+}
+
+@effects("clock", "native")
+fn odd_place(xs: List<u8>) -> bool {    // error: `odd_place` is `@effects("clock", "native")`, but it can tell where things are in memory
+    return place(xs) % 2 == 1
 }
 
 // A C function's address is another each run as well.
@@ -262,7 +280,7 @@ fn main() {
     println("{direct()} {more()} {names(shapes)} {call(add_stamp)} {call_held(Holder { f: |x| x })} {shows([])} {loops()}")
     var files = SystemFiles {}
     println("{own_too(mut files)}")
-    println("{in_closures(xs)} {even(1)} {ask(mut c)} {given(mut c)} {chance()} {how_many()} {shared()} {threads()} {foreign(1)}")
+    println("{in_closures(xs)} {even(1)} {ask(mut c)} {given(mut c)} {chance()} {how_many()} {shared()} {quiet()} {on_the_way()} {threads()} {foreign(1)}")
     let bytes: List<u8> = [1]
-    println("{even_place(bytes)} {of_code()} {aligned(bytes)} {same_place(bytes, bytes)}")
+    println("{even_place(bytes)} {odd_place(bytes)} {of_code()} {aligned(bytes)} {same_place(bytes, bytes)}")
 }

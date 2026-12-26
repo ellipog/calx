@@ -1,0 +1,211 @@
+// `calx test --affected` keeps apart what one compiler, one runtime, one CPU or one project gave from what
+// another did. A changed compiler or runtime, or another `--cpu`, runs every test; a changed function of
+// the standard library only those that use it; and a file of the same name with the same tests in another
+// folder has nothing to do with this one's.
+// mode: once
+import std.env.{arch, os, script, variable}
+import std.fs.{append_text, copy, copy_dir_all, make_dir_all, read_text, remove_dir_all, set_mode, set_modified, temp_dir, write_text}
+import std.path.{parent_dir}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+const TESTS: str = #"
+import std.textwrap.{indent_where}
+
+@test
+fn indents() { assert(indent_where("a\nb", "- ", |line| line == "b\n" or line == "b") == "a\n- b") }
+@test
+fn alone() { assert(1 + 1 == NUMBER) }
+"#
+
+// Of `indent_where`, and what makes it give something else.
+const WAS: str = "var out = String()\n    out.reserve(text.len() + prefix.len() * 8)"
+const NOW: str = "var out = prefix.copy()\n    out.reserve(text.len() + prefix.len() * 8)"
+
+struct Setup {
+    dir: String
+    exe: String
+    home: String
+}
+
+impl Setup {
+    // What a run says, but for how long it took.
+    fn test(self, what: String, folder: String, more: List<String>) {
+        var args: List<String> = ["test", "t.calx", "--affected", "--explain"]
+        for m in more {
+            args.push(m.copy())
+        }
+        let cmd = Command.new(self.exe.copy()).dir("{self.dir}/{folder}").env("CALX_CACHE", "{self.dir}/cache").env("CALX_HOME", self.home.copy())
+        let o = cmd.args(args).output()!
+        println("-- {what}")
+        for line in "{o.error_text()}{o.text()}".lines() {
+            if line.starts_with("ok ") or line.starts_with("    ") {
+                continue
+            }
+            // Not which system this one is.
+            if let at = line.find(" doesn't run on this ") {
+                println("{line[0..at]} doesn't run on this ...")
+                continue
+            }
+            println(if line.contains(" passed, ") { line[0..line.find(" (") ?? line.len()] } else { line.copy() })
+        }
+        println("status {o.status.code ?? -1}")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    for folder in ["one", "two", "home", "bin"] {
+        make_dir_all("{dir}/{folder}")!
+    }
+    // A compiler and what it takes from its folder, to change.
+    let from = variable("CALX") ?? String("calx")
+    let home = parent_dir(parent_dir(parent_dir(script()!)!)!)!
+    for folder in ["runtime", "std"] {
+        copy_dir_all("{home}/{folder}", "{dir}/home/{folder}")!
+    }
+    let exe = "{dir}/bin/calx{if os() == "windows" { ".exe" } else { "" }}"
+    copy(from.copy(), exe.copy())!
+    if os() != "windows" {
+        set_mode(exe.copy(), 0o755)!
+    }
+    let now = unsafe { Timestamp.now() }
+    let first = Timestamp { unix_ms: now.unix_ms - 3600000 }
+    set_modified(exe.copy(), first)!
+    let s = Setup { dir: dir.copy(), exe: exe.copy(), home: "{dir}/home" }
+    write_text("{dir}/one/t.calx", TESTS.replace("NUMBER", "2"))!
+    write_text("{dir}/two/t.calx", TESTS.replace("NUMBER", "3"))!
+
+    s.test("new", "one", [])
+    s.test("the same", "one", [])
+    s.test("with a deadline", "one", ["--timeout", "5"])
+    s.test("the same deadline", "one", ["--timeout", "5"])
+    s.test("keeping failures", "one", ["--timeout", "5", "--save"])
+    s.test("the same file name in another folder", "two", [])
+    s.test("and the first one again", "one", [])
+
+    let wrap = "{dir}/home/std/textwrap.calx"
+    let was = read_text(wrap.copy())!!
+    assert(was.contains(WAS))
+    write_text(wrap.copy(), was.replace(WAS, NOW))!
+    s.test("a function of the standard library changed", "one", [])
+    write_text(wrap, was)!
+    s.test("and back", "one", [])
+
+    // Calx knows itself by its path, its size and its time.
+    set_modified(exe.copy(), Timestamp { unix_ms: now.unix_ms - 1800000 })!
+    s.test("another compiler", "one", [])
+    s.test("the same one again", "one", [])
+    set_modified(exe.copy(), first)!
+    s.test("the first one again", "one", [])
+
+    append_text("{dir}/home/runtime/calx_trace.c", "// changed\n")!
+    s.test("the runtime changed", "one", [])
+    s.test("and is the same again", "one", [])
+
+    // Any level but the one it's for otherwise. macOS has only that one, so `--fuel` stands in there.
+    let other: List<String> = if os() == "macos" { ["--fuel"] } else if arch() == "x86_64" { ["--cpu", "x86-64-v2"] } else { ["--cpu", "armv8-a"] }
+    var release: List<String> = ["--release"]
+    release.extend(other)
+    s.test("in release", "one", ["--release"])
+    s.test("built another way", "one", release.copy())
+    s.test("the same way again", "one", release.copy())
+    s.test("and the first one", "one", ["--release"])
+    s.test("another system", "one", ["--target", "wasm32"])
+    remove_dir_all(dir)!
+    // out: -- new
+    // out: run   indents: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- with a deadline
+    // out: run   indents: the compiler, the runtime or how the tests run has changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same deadline
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- keeping failures
+    // out: run   indents: the compiler, the runtime or how the tests run has changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same file name in another folder
+    // out: run   indents: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: FAIL  alone: exit status 101
+    // out: 1 passed, 1 failed
+    // out: status 1
+    // out: -- and the first one again
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- a function of the standard library changed
+    // out: run   indents: `std.textwrap.indent_where` changed
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: FAIL  indents: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+    // out: status 1
+    // out: -- and back
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- another compiler
+    // out: run   indents: the compiler, the runtime or how the tests run has changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same one again
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- the first one again
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- the runtime changed
+    // out: run   indents: the compiler, the runtime or how the tests run has changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- and is the same again
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- in release
+    // out: run   indents: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- built another way
+    // out: run   indents: the compiler, the runtime or how the tests run has changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same way again
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- and the first one
+    // out: skip  indents: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- another system
+    // out: calx: a program built for wasm32 doesn't run on this ...
+    // out: status 2
+}

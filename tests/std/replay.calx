@@ -2,10 +2,10 @@
 // another, and a log that's cut short or changed anywhere isn't played at all.
 import std.bytes.{find, put_u32_le, put_u64_le, u64_le}
 import std.check.{Source, arbitrary, check}
-import std.fs.{read, remove_dir_all, temp_dir}
+import std.fs.{exists, read, remove_dir_all, temp_dir}
 import std.panic.{isolate}
 import std.random.{Random}
-import std.replay.{Tape, first_difference, save_on_panic}
+import std.replay.{Tape, first_difference, recorded, save_on_panic}
 import std.sim.{SystemClock}
 import std.zlib.{crc32}
 
@@ -198,6 +198,10 @@ fn four(t: mut Tape) -> i32 {
     return 4
 }
 
+fn quiet(t: mut Tape) {
+    t.check("tick", 1)
+}
+
 fn says<F: Fn()>(f: F) {
     match isolate(f) {
         ok => println("nothing went wrong"),
@@ -262,7 +266,8 @@ fn main() {
         other.check("sum", n * n)
         other.check_bytes("state", if n == 2 { [2, 3] } else { [u8.wrap(n); 40] })
     }
-    println("{first_difference_text(small, other.log())}")    // out: some(Difference { event: 8, was: `state` 40 bytes, is: `state` [2, 3] })
+    println("{first_difference_text(small, other.log())}")
+    // out: some(Difference { event: 8, was: `state` 40 bytes, is: `state` [2, 3] })
     println("{first_difference_text(small, small)}")    // out: none
     println("{first_difference_text(small, Tape.record().log())}")    // out: some(Difference { event: 0, was: `clock` 100, is: nothing })
 
@@ -287,16 +292,17 @@ fn main() {
     var newer = small.copy()
     newer[8] = 2
     println("{why(newer)}")    // out: a log of version 2, and this program knows version 1
-    // And one that was changed with its checksums stops with a panic at worst.
+    // One that was changed with its checksums is read to its end first, so it's refused too, or it plays.
+    var ends = LinkedMap<String, i32>()
     for i in 12..small.len() {
         for to in [0u8, 1, 127, 128, 255] {
-            let made = with_byte(small, i, to)
-            match isolate(|| if why(made) == "it plays" { first_difference_text(made, small) } else { String() }) {
-                ok(_) => {},
-                err(e) => assert(e.message.starts_with("the log is damaged at event "), "{e.message}"),
-            }
+            let said = first_difference_text(with_byte(small, i, to), small)
+            let how = said[..said.find(" at ") ?? said.len().min(4)].copy()
+            let n = ends.get(how) ?? 0
+            ends.insert(how, n + 1)
         }
     }
+    println("{ends}")    // out: {none: 217, damaged: 127, damaged in the part: 14, some: 597}
 
     check(steps, |all| {
         comes_back(all, 1000000)
@@ -348,8 +354,8 @@ fn main() {
     println("{order.len() > 4} {why(whole)}")    // out: true it plays
     let second = order.remove(2)
     order.insert(1, second.copy())
-    println("{why(joined(whole, order)).starts_with("damaged in the part at byte ")}")    // out: true
-    println("{why(joined(whole, parts(whole).filter(|p| p != second))).starts_with("damaged in the part at byte ")}")    // out: true
+    println("{why(joined(whole, order))}")    // out: damaged at event 343
+    println("{why(joined(whole, parts(whole).filter(|p| p != second)))}")    // out: damaged in the part at byte 7224
     // Playing one gives the same log back.
     println("{Tape.play(whole)!.log() == whole}")    // out: true
 
@@ -364,6 +370,20 @@ fn main() {
     println("{find(some_of.log(), key)}")    // out: none
 
     let dir = temp_dir()!
+    // What a log is told by the module that writes it isn't the program's to say.
+    for own_key in ["log", "test", "panic", "panic_at", "panic_asking"] {
+        says(|| recorded("{dir}/none.log", [(String(own_key), "mine")], quiet, always: true))
+    }
+    // out: std.replay tells a log its `log` itself, so what it's about can't have one
+    // out: std.replay tells a log its `test` itself, so what it's about can't have one
+    // out: std.replay tells a log its `panic` itself, so what it's about can't have one
+    // out: std.replay tells a log its `panic_at` itself, so what it's about can't have one
+    // out: std.replay tells a log its `panic_asking` itself, so what it's about can't have one
+    says(|| {
+        _ = save_on_panic("{dir}/none.log", Tape.record([("panic_at", "mine")]), crashes)
+    })    // out: std.replay tells a log its `panic_at` itself, so what it's about can't have one
+    println("{exists("{dir}/none.log")}")    // out: false
+
     let path = "{dir}/crash.log"
     says(|| {
         _ = save_on_panic(path, Tape.record(), crashes)
@@ -380,12 +400,6 @@ fn main() {
         _ = save_on_panic(path, Tape.play(saved)!, crashes)
     })    // out: tick 4 went wrong
     println("{read(path)! == saved}")    // out: true
-    // One that goes on after being saved keeps the last panic.
-    says(|| {
-        _ = save_on_panic(path, Tape.record([("panic", "mine"), ("seed", "7")]), crashes)
-    })    // out: tick 4 went wrong
-    let about = Tape.play(read(path)!)!
-    println("{about.about("panic")} {about.about("seed")}")    // out: some(tick 4 went wrong) some(7)
     remove_dir_all(dir)!
     var off = Tape.off()
     println("{off.number("x", || 3)} {off.events()} {save_on_panic(path, Tape.off(), four)}")    // out: 3 0 4

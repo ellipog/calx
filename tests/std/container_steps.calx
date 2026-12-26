@@ -1,6 +1,29 @@
 // The maps, the deque and the priority queue beside a plain list, over runs of steps std.check
 // chooses: each says the same after every step, whatever the order of the steps.
 import std.check.{Source, Steps, any, check_steps, same}
+import std.memory.{Global}
+
+// How many steps of each kind there were, how many keys and values were held at most, and how often a
+// key that's there was put in again, removed or bumped.
+struct Tally {
+    steps: [i32; 5],
+    most: usize,
+    there: i32,
+}
+
+fn tally() -> Tally {
+    return unsafe { Global<Tally>.take() } ?? Tally { steps: [0; 5], most: 0, there: 0 }
+}
+
+fn count(kind: usize, held: usize, there: bool) {
+    var t = tally()
+    t.steps[kind] += 1
+    t.most = t.most.max(held)
+    if there {
+        t.there += 1
+    }
+    unsafe { Global<Tally>.put(t) }
+}
 
 enum MapStep {
     Insert(i32, i32),
@@ -55,6 +78,7 @@ impl Steps for Maps {
     fn take(mut self, step: MapStep) {
         match step {
             Insert(k, v) => {
+                count(0, self.plain.len(), self.hash.contains(k))
                 self.hash.insert(k, v)
                 self.linked.insert(k, v)
                 self.sorted.insert(k, v)
@@ -66,6 +90,7 @@ impl Steps for Maps {
                 }
             },
             Remove(k) => {
+                count(1, self.plain.len(), self.hash.contains(k))
                 _ = self.hash.remove(k)
                 _ = self.linked.remove(k)
                 _ = self.sorted.remove(k)
@@ -73,6 +98,7 @@ impl Steps for Maps {
                 self.plain.retain(|p| p.0 != k)
             },
             Bump(k) => {
+                count(2, self.plain.len(), self.hash.contains(k))
                 if let i = self.plain.position(|p| p.0 == k) {
                     self.plain[i].1 += 1
                     self.hash[k] += 1
@@ -82,6 +108,7 @@ impl Steps for Maps {
                 }
             },
             Clear => {
+                count(3, self.plain.len(), false)
                 self.hash.clear()
                 self.linked.clear()
                 self.sorted.clear()
@@ -89,6 +116,7 @@ impl Steps for Maps {
                 self.plain.clear()
             },
             Copy => {
+                count(4, self.plain.len(), false)
                 self.hash = self.hash.copy()
                 self.linked = self.linked.copy()
                 self.sorted = self.sorted.copy()
@@ -159,6 +187,7 @@ impl Steps for Ends {
 
     fn take(mut self, step: (usize, String)) {
         let x = step.1.copy()
+        count(step.0, self.plain.len(), self.plain.contains(x))
         match step.0 {
             0 | 1 => {
                 self.plain.push(x.copy())
@@ -208,7 +237,11 @@ impl Ends {
 }
 
 fn main() {
+    // Each kind of step is taken often, on tables that grow, and to keys that are there.
     check_steps<Maps>(steps: 120, runs: 60)
+    let maps = tally()
+    println("{maps.steps.all(|n| n > 20)} {maps.most > 30} {maps.there > 100}")    // out: true true true
     check_steps<Ends>(steps: 80, runs: 60)
-    println("done")    // out: done
+    let ends = tally()
+    println("{ends.steps.all(|n| n > 100)} {ends.most > 15} {ends.there > 100}")    // out: true true true
 }

@@ -1,0 +1,257 @@
+// What `calx replay` calls the same. A run that ended as it asked for something ends there again, whatever
+// that would give by now. A panic that says the same somewhere else is another one. The test that's named
+// plays the log of any, and nothing is written over the log that's played. Two logs whose runs were told
+// different things about themselves aren't the same.
+// mode: once
+import std.env.{variable}
+import std.fs.{read, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+// Written down here, so that its lines count from its own top.
+const GAME: str = #"
+import std.env.{args, variable}
+import std.fs.{read}
+import std.replay.{Tape, recorded, save_on_panic}
+
+fn when(what: str) -> bool {
+    return variable("GAME") == some(String(what))
+}
+
+fn letter() -> List<u8> {
+    return if when("it's there") { [1, 2, 3] } else { read("letter.txt")! }
+}
+
+fn play(t: mut Tape) {
+    let what = args()[0].copy()
+    let n = t.number("n", || 13)
+    if what == "bytes" {
+        if not when("asking less") {
+            _ = t.bytes(if when("asking otherwise") { "note" } else { "letter" }, || letter())
+        }
+    } else if what == "number" {
+        _ = t.number("length", || u64(letter().len()))
+    } else if what == "media" {
+        _ = t.media("picture", || letter())
+    } else if what == "secret" {
+        _ = t.secret("key", || letter())
+    }
+    assert(n < 10 or when("mended"))
+    println("past the first")
+    assert(n < 11 or what != "twice")
+}
+
+fn played(t: mut Tape) -> bool {
+    play(mut t)
+    return true
+}
+
+fn main() {
+    if args()[0] == "saved" {
+        _ = save_on_panic("saved.log", Tape.record([("seed", args()[1].copy())]), played)
+        return
+    }
+    let seed = if args().len() > 1 { args()[1].copy() } else { String("1") }
+    var more: List<(String, String)> = if when("asked more") { [(String("seed"), seed), (String("map"), String("hills"))] } else { [(String("seed"), seed)] }
+    // The same fallback in both logs mustn't hide the different seeds Tape.about gives them.
+    if args().len() > 1 {
+        more.push((String("seed"), String("fallback")))
+    }
+    recorded(if args().len() > 1 { "seed{args()[1]}.log" } else { "{args()[0]}.log" }, more, play, always: true)
+}
+"#
+
+const TESTS: str = #"
+import std.replay.{Tape, recorded}
+
+fn play(t: mut Tape) {
+    let n = t.number("n", || 13)
+    t.check("half", n / 2)
+}
+
+fn differently(t: mut Tape) {
+    let n = t.number("n", || 13)
+    t.check("half", n / 2 + 1)
+}
+
+@test
+fn first() {
+    recorded("first.log", [], play, always: true)
+}
+
+@test
+fn second() {
+    recorded("first.log", [], play, always: true)
+}
+
+@test
+fn third() {
+    recorded("first.log", [], differently, always: true)
+}
+
+@test
+fn elsewhere() {
+    recorded("elsewhere.log", [], play, always: true)
+}
+"#
+
+fn calx(dir: String, line: String, game: str = "") {
+    var words = List<String>()
+    for w in line.split(" ") {
+        words.push(w.copy())
+    }
+    let o = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy()).env("GAME", String(game)).output()!
+    println("{o.status.code ?? -1} {line}{if game.is_empty() { "" } else { ", when " }}{game}")
+    for l in "{o.text()}{o.error_text()}".lines() {
+        let t = l.trim()
+        if not t.starts_with("at ") and not t.contains("std/replay.calx") and not t.contains(" passed, ") {
+            println("  {t}")
+        }
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text(join(dir.copy(), "game.calx"), GAME)!
+    write_text(join(dir.copy(), "tests.calx"), TESTS)!
+    for what in ["number", "bytes", "media", "secret"] {
+        calx(dir, "run game.calx -- {what}")
+        calx(dir, "replay {what}.log game.calx -- {what}")
+        calx(dir, "replay {what}.log game.calx -- {what}", "it's there")
+    }
+    calx(dir, "replay bytes.log")
+    // It asks for something else there, or for nothing.
+    calx(dir, "replay bytes.log game.calx -- bytes", "asking otherwise")
+    calx(dir, "replay bytes.log game.calx -- bytes", "asking less")
+    calx(dir, "run game.calx -- twice")
+    calx(dir, "replay twice.log game.calx -- twice")
+    calx(dir, "replay twice.log game.calx -- twice", "mended")
+    calx(dir, "run game.calx -- saved 5")
+    calx(dir, "replay saved.log")
+
+    calx(dir, "test tests.calx first")
+    let first = read(join(dir.copy(), "first.log"))!
+    calx(dir, "replay first.log tests.calx")
+    calx(dir, "replay first.log tests.calx elsewhere")
+    // Two tests have these letters in their names, and the one that wrote the log plays it.
+    calx(dir, "replay first.log tests.calx ir")
+    println("as it was: {read(join(dir.copy(), "first.log"))! == first}")
+    calx(dir, "replay first.log tests.calx second")
+    calx(dir, "replay first.log tests.calx third")
+
+    calx(dir, "run game.calx -- twice 2", "mended")
+    calx(dir, "run game.calx -- twice 3", "mended")
+    calx(dir, "run game.calx -- number 4", "asked more")
+    calx(dir, "replay seed2.log seed2.log")
+    calx(dir, "replay seed2.log seed3.log")
+    calx(dir, "replay --json seed2.log seed3.log")
+    calx(dir, "replay seed3.log seed4.log")
+    calx(dir, "replay --json seed4.log seed3.log")
+    remove_dir_all(dir)!
+    // out: 101 run game.calx -- number
+    // out:   panic at game.calx:10:55: unwrapped an error with `!`
+    // out: 0 replay number.log game.calx -- number
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:21:13: unwrapped an error with `!`
+    // out: 0 replay number.log game.calx -- number, when it's there
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:21:13: unwrapped an error with `!`
+    // out: 101 run game.calx -- bytes
+    // out:   panic at game.calx:10:55: unwrapped an error with `!`
+    // out: 0 replay bytes.log game.calx -- bytes
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:18:17: unwrapped an error with `!`
+    // out: 0 replay bytes.log game.calx -- bytes, when it's there
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:18:17: unwrapped an error with `!`
+    // out: 101 run game.calx -- media
+    // out:   panic at game.calx:10:55: unwrapped an error with `!`
+    // out: 0 replay media.log game.calx -- media
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:23:13: unwrapped an error with `!`
+    // out: 0 replay media.log game.calx -- media, when it's there
+    // out:   the same: 1 event, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:23:13: unwrapped an error with `!`
+    // out: 101 run game.calx -- secret
+    // out:   panic at game.calx:10:55: unwrapped an error with `!`
+    // out: 0 replay secret.log game.calx -- secret
+    // out:   the same: 2 events, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:25:13: unwrapped an error with `!`
+    // out: 0 replay secret.log game.calx -- secret, when it's there
+    // out:   the same: 2 events, and the same panic, `unwrapped an error with `!``
+    // out:   panic at game.calx:25:13: unwrapped an error with `!`
+    // out: 0 replay bytes.log
+    // out:   bytes.log holds 1 event
+    // out:   n  1
+    // out:   seed: 1
+    // out:   log: bytes.log
+    // out:   panic: unwrapped an error with `!`
+    // out:   panic_at: game.calx:10:55
+    // out:   panic_asking: letter
+    // out: 1 replay bytes.log game.calx -- bytes, when asking otherwise
+    // out:   it differs: the log ends after 1 events, and the program goes on to `note`
+    // out:   panic at game.calx:18:17: the log ends after 1 events, and the program goes on to `note`
+    // out: 1 replay bytes.log game.calx -- bytes, when asking less
+    // out:   it differs: it panicked with `unwrapped an error with `!`` then, and panics with `assertion failed` now
+    // out:   panic at game.calx:27:5: assertion failed
+    // out: 101 run game.calx -- twice
+    // out:   panic at game.calx:27:5: assertion failed
+    // out: 0 replay twice.log game.calx -- twice
+    // out:   the same: 1 event, and the same panic, `assertion failed`
+    // out:   panic at game.calx:27:5: assertion failed
+    // out: 1 replay twice.log game.calx -- twice, when mended
+    // out:   past the first
+    // out:   it differs: it panicked with `assertion failed` at game.calx:27:5 then, and at game.calx:29:5 now
+    // out:   panic at game.calx:29:5: assertion failed
+    // out: 101 run game.calx -- saved 5
+    // out: 0 replay saved.log
+    // out:   saved.log holds 1 event
+    // out:   n  1
+    // out:   seed: 5
+    // out:   panic: assertion failed
+    // out:   panic_at: game.calx:27:5
+    // out: 0 test tests.calx first
+    // out:   ok    first
+    // out: 0 replay first.log tests.calx
+    // out:   ok    first
+    // out:   the same: 2 events
+    // out: 3 replay first.log tests.calx elsewhere
+    // out:   ok    elsewhere
+    // out:   calx replay: tests.calx didn't play the log: it never called std.replay's `recorded` with a path that ends in first.log
+    // out: 0 replay first.log tests.calx ir
+    // out:   ok    first
+    // out:   ok    third
+    // out:   the same: 2 events
+    // out: as it was: true
+    // out: 0 replay first.log tests.calx second
+    // out:   ok    second
+    // out:   the same: 2 events
+    // out: 1 replay first.log tests.calx third
+    // out:   FAIL  third: exit status 101
+    // out:   panic at tests.calx:10:5: event 1 was `half` 6, and it's `half` 7 now
+    // out:   it differs: event 1 was `half` 6, and it's `half` 7 now
+    // out: 101 run game.calx -- twice 2, when mended
+    // out:   past the first
+    // out:   panic at game.calx:29:5: assertion failed
+    // out: 101 run game.calx -- twice 3, when mended
+    // out:   past the first
+    // out:   panic at game.calx:29:5: assertion failed
+    // out: 101 run game.calx -- number 4, when asked more
+    // out:   panic at game.calx:10:55: unwrapped an error with `!`
+    // out: 0 replay seed2.log seed2.log
+    // out:   the same: 1 event
+    // out: 1 replay seed2.log seed3.log
+    // out:   the same 1 event, but not what the runs were told about themselves:
+    // out:   seed: `2` in seed2.log, `3` in seed3.log
+    // out: 1 replay --json seed2.log seed3.log
+    // out:   {"schema":1,"result":"differs","events":1,"about":{"seed":{"was":"2","is":"3"}}}
+    // out: 1 replay seed3.log seed4.log
+    // out:   the same 1 event, and then:
+    // out:   seed3.log: panicked with `assertion failed` at game.calx:29:5
+    // out:   seed4.log: panicked with `unwrapped an error with `!`` at game.calx:10:55 as it asked for `length`
+    // out:   and in what they were told about themselves:
+    // out:   seed: `3` in seed3.log, `4` in seed4.log
+    // out:   map: nothing in seed3.log, `hills` in seed4.log
+    // out: 1 replay --json seed4.log seed3.log
+    // out:   {"schema":1,"result":"differs","event":1,"was":"panicked with `unwrapped an error with `!`` at game.calx:10:55 as it asked for `length`","is":"panicked with `assertion failed` at game.calx:29:5","about":{"seed":{"was":"4","is":"3"},"map":{"was":"hills","is":null}}}
+}

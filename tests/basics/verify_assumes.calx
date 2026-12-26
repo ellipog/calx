@@ -1,0 +1,544 @@
+// What `calx verify --json` says each answer rests on, what was counted, and what was allowed: for
+// models with names swapped, something owed, few states kept, several to start from or real code
+// beside them, and for orders of threads with loops. A failure with a command fails again with it.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.json.{Json, parse}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+struct Ran {
+    status: i32,
+    out: List<String>,
+}
+
+fn calx(dir: String, args: List<String>) -> Ran {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).output()!
+    var lines = List<String>()
+    for line in o.text().lines() {
+        lines.push(line.copy())
+    }
+    return Ran { status: o.status.code ?? -1, out: lines }
+}
+
+fn text(j: Json, key: String) -> String {
+    return match j.get(key) {
+        some(Json.Str(s)) => s.copy(),
+        some(v) => "{v}",
+        none => String("nothing"),
+    }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let r = calx(dir, ["verify", "--json", "checks.calx"])
+    println("{r.status}")
+    for line in r.out {
+        let j = parse(line)!
+        if text(j, "result") == "nothing" or text(j, "kind") == "nothing" {
+            continue
+        }
+        println("{text(j, "test")}: {text(j, "result")}: {text(j, "says")}")
+        if text(j, "kind") == "test" {
+            continue
+        }
+        println("  counts {text(j, "counts")}")
+        println("  bounds {text(j, "bounds")}")
+        if let Json.Array(all) = j.get("assumes")! {
+            for a in all {
+                if let Json.Str(s) = a {
+                    println("  if {s}")
+                }
+            }
+        }
+        if not text(j, "next").is_empty() {
+            println("  next: {text(j, "next")}")
+        }
+        if text(j, "again").starts_with("calx test ") {
+            // As someone would paste it. The first line of what the test prints is after its name.
+            var words = List<String>()
+            for w in text(j, "again")["calx ".len()..].split(" ") {
+                words.push(w.copy())
+            }
+            let again = calx(dir, words)
+            println("  again: {again.status}, {again.out[1].trim()}")
+        }
+    }
+
+    // As text it says so once for all that hold, and nothing of the one that doesn't.
+    for name in ["comes", "from_either"] {
+        let t = calx(dir, ["verify", "checks.calx", String(name)])
+        var after = false
+        for line in t.out {
+            if after {
+                println("{line}")
+            }
+            after = after or line.contains(" verified, ")
+        }
+    }
+    // out: 1
+    // out: plain: verified: all 8 states, 12 steps between them, 4 deep
+    // out:   counts {"states":8,"steps":12,"depth":4,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out: swapped: verified: all 6 states, 8 steps between them, 4 deep, with those `canonical` makes one taken as one
+    // out:   counts {"states":6,"steps":8,"depth":4,"alike":2}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if `canonical` gives a state that's the same but for names, which was tried once for each and isn't proved
+    // out: stays_possible: verified: all 3 states, 4 steps between them, 2 deep
+    // out:   counts {"states":3,"steps":4,"depth":2,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if what's owed only had to stay possible: whether it comes wasn't asked
+    // out: comes_if_fair: verified: all 3 states, 4 steps between them, 2 deep; what's owed comes if `Answer` happens in the end
+    // out:   counts {"states":3,"steps":4,"depth":2,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if something happens for as long as something can
+    // out:   if `Answer` happens in the end in a state the system is in again and again, as `fair` says
+    // out: comes_unfair: failed: what's owed may never come: the last steps can go round for ever
+    // out:   counts {"states":3,"steps":4,"depth":2,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if something happens for as long as something can
+    // out:   next: look at the steps the test prints, and mend the first that shouldn't be, or add the one that's missing
+    // out: comes_in_time: failed: what's owed may never come: the last steps can go round for ever
+    // out:   counts {"states":3,"steps":4,"depth":2,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":10,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if something happens for as long as something can
+    // out:   next: look at the steps the test prints, and mend the first that shouldn't be, or add the one that's missing
+    // out: not_all_of_it: bounded: holds up to 1 step (2 states), though not whether what's owed there comes; there are more beyond, which weren't looked at
+    // out:   counts {"states":2,"steps":1,"depth":1,"alike":0}
+    // out:   bounds {"depth":1,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if what's owed only had to stay possible: whether it comes wasn't asked
+    // out:   next: leave out `depth` to look at every state
+    // out: keeps_few: verified: all states, in 22 looks at a state, 26 steps between them, 6 deep
+    // out:   counts {"states":22,"steps":26,"depth":6,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":4}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out: keeps_few_wrong: failed: assertion failed: it's 6, after 5 steps
+    // out:   counts {"states":6,"steps":7,"depth":5,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":7,"memory":2000000000,"milliseconds":60000,"within":null,"keep":4}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, keeps_few_wrong fails again with the steps it was given:
+    // out: keeps_few_owed: bounded: holds up to 2 steps (3 looks at a state), though not whether what's owed there comes
+    // out:   counts {"states":3,"steps":4,"depth":2,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":4}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if what's owed only had to stay possible: whether it comes wasn't asked
+    // out:   next: leave out `depth` and `keep` to look at every state and at what's owed
+    // out: from_either: failed: assertion failed: it's 5, after 1 step, the fewest that do
+    // out:   counts {"states":3,"steps":2,"depth":1,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, from_either fails again with the steps it was given:
+    // out: hides: unsupported: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out:   counts {"states":4,"steps":4,"depth":3,"alike":0}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   next: change what it says the check can't work with, such as a `==` that leaves something out
+    // out: real: verified: all 8 states, 12 steps between them, 4 deep; the real code agrees after each of 12 steps
+    // out:   counts {"states":8,"steps":12,"depth":4,"alike":0,"ways":12}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if the real code depends on nothing but the steps it's taken through, which are the machine's, and each state's are the fewest to it
+    // out: real_differs: failed: the real code isn't what the machine says after 3 steps: assertion failed: it holds 5
+    // out:   counts {"states":8,"steps":12,"depth":4,"alike":0,"ways":8}
+    // out:   bounds {"depth":null,"states":2000000,"steps":50000000,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if the real code depends on nothing but the steps it's taken through, which are the machine's, and each state's are the fewest to it
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, the real code and real_differs come apart again with the steps it was given:
+    // out: real_runs_out: inconclusive: ran out of steps: 20, after 9 ways through the real code, none of them wrong
+    // out:   counts {"states":8,"steps":12,"depth":4,"alike":0,"ways":9}
+    // out:   bounds {"depth":null,"states":2000000,"steps":20,"memory":2000000000,"milliseconds":60000,"within":null,"keep":null}
+    // out:   if what's modelled does what the machine does
+    // out:   if a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:   if the real code depends on nothing but the steps it's taken through, which are the machine's, and each state's are the fewest to it
+    // out:   next: raise the limit it ran out of, or make what's checked smaller
+    // out: orders: verified: it holds in every order, tried in 1 run of up to 1 step
+    // out:   counts {"runs":1,"alike":0,"steps":1,"threads":1}
+    // out:   bounds {"runs":200000,"steps":20000,"milliseconds":60000,"memory":2000000000,"turns":null}
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out:   if the iterations of a `parallel for` give the same in any order and at once, as safe ones do: they go one at a time
+    // out: left_waiting: verified: it holds in every order, tried in 1 run of up to 1 step
+    // out:   counts {"runs":1,"alike":0,"steps":1,"threads":1}
+    // out:   bounds {"runs":200000,"steps":20000,"milliseconds":60000,"memory":2000000000,"turns":null}
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out:   if the iterations of a `parallel for` give the same in any order and at once, as safe ones do: they go one at a time
+    // out:   if threads may be left waiting once the body has ended, as `left_waiting` says
+    // out: sums: failed: assertion failed: too much, found after 45 orders
+    // out:   counts {"runs":45,"alike":0,"steps":3,"threads":1}
+    // out:   bounds {"runs":200000,"steps":20000,"milliseconds":60000,"memory":2000000000,"turns":null}
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out:   if the iterations of a `parallel for` give the same in any order and at once, as safe ones do: they go one at a time
+    // out:   next: run it again with the command it gives, and mend the first step that shouldn't be
+    // out:   again: 1, sums fails in the order it was given:
+    // out: loops_at_random: bounded: holds in 5 orders at random, of up to 5 steps, seed 3147077140762613947; there may be others
+    // out:   counts {"runs":5,"alike":0,"steps":5,"threads":1}
+    // out:   bounds {"runs":5,"steps":20000,"milliseconds":60000,"memory":2000000000,"turns":null}
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out:   if what the iterations of a `parallel for` do at once isn't tried, though they take steps that others can see: they go one at a time
+    // out:   next: check with `every_schedule` and without `turns` to try every order
+    // out: loops: unsupported: the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders
+    // out:   counts {"runs":1,"alike":0,"steps":5,"threads":1}
+    // out:   bounds {"runs":200000,"steps":20000,"milliseconds":60000,"memory":2000000000,"turns":null}
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out:   if what the iterations of a `parallel for` do at once isn't tried, though they take steps that others can see: they go one at a time
+    // out:   next: leave out of the check what its order can't be chosen for
+    // out: What holds rests on this:
+    // out:     what's modelled does what the machine does
+    // out:     a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+    // out:     something happens for as long as something can
+    // out:     `Answer` happens in the end in a state the system is in again and again, as `fair` says
+}
+
+// file: checks.calx
+import std.model.{Beside, Limits, Machine, verify, verify_against, verify_from}
+import std.schedule
+import std.schedule.{choose, every_schedule, random_schedules}
+
+// A request that can be lost each time it's sent, and is sent again. `just` is whether one that's
+// sent again and again is answered in the end.
+struct Line {
+    asked: bool,
+    sent: bool,
+    just: bool,
+}
+
+enum Move {
+    Ask,
+    Send,
+    Lose,
+    Answer,
+}
+
+impl Machine for Line {
+    type Step = Move
+
+    fn steps(self) -> List<Move> {
+        return if not self.asked { [Move.Ask] } else if self.sent { [Move.Lose, Move.Answer] } else { [Move.Send] }
+    }
+
+    fn take(mut self, step: Move) {
+        self.asked = step != Move.Answer
+        self.sent = step == Move.Ask or step == Move.Send
+    }
+
+    fn owes(self) -> bool {
+        return self.asked
+    }
+
+    fn fair(self, step: Move) -> bool {
+        return self.just and step == Move.Answer
+    }
+}
+
+fn line(just: bool = false) -> Line {
+    return Line { asked: false, sent: false, just: just }
+}
+
+// Two that count to two, which only differ in their names.
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+impl Machine for Pair {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        var out = List<i32>()
+        if self.a < 2 {
+            out.push(1)
+        }
+        if self.b < 2 {
+            out.push(2)
+        }
+        return out
+    }
+
+    fn take(mut self, step: i32) {
+        if step == 1 {
+            self.a += 1
+        } else {
+            self.b += 1
+        }
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Pair {
+        return Pair { a: self.a.min(self.b), b: self.a.max(self.b) }
+    }
+}
+
+// Counts up by one or two, with one number it must not come to.
+struct Climb {
+    n: u64,
+    bar: u64,
+}
+
+impl Machine for Climb {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return if self.n < 6 { [1, 2] } else { [] }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn holds(self) {
+        assert(self.n != self.bar, "it's {self.n}")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+fn climb(n: u64 = 0, bar: u64 = 99) -> Climb {
+    return Climb { n: n, bar: bar }
+}
+
+// All its states have one hash, so only `==` tells them apart.
+struct Same {
+    n: u64,
+}
+
+impl Hash for Same {
+    fn hash(self, h: mut Hasher) {
+        h.add(1)
+    }
+}
+
+impl Machine for Same {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return if self.n < 6 { [1, 2] } else { [] }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+// The real one, which goes wrong at five.
+struct Real {
+    n: u64,
+}
+
+impl Beside<Same> for Real {
+    fn start(s: Same) -> Real {
+        return Real { n: s.n }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn agrees(self, s: Same) {
+        assert(self.n == s.n and self.n != 5, "it holds {self.n}")
+    }
+}
+
+// And one that's right.
+struct Right {
+    n: u64,
+}
+
+impl Beside<Climb> for Right {
+    fn start(s: Climb) -> Right {
+        return Right { n: s.n }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn agrees(self, s: Climb) {
+        assert(self.n == s.n)
+    }
+}
+
+// Its `==` leaves out what matters two steps later.
+struct Hides {
+    n: u32,
+    armed: bool,
+}
+
+impl Equal for Hides {
+    fn eq(self, other: Hides) -> bool {
+        return self.n == other.n
+    }
+}
+
+impl Hash for Hides {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.n)
+    }
+}
+
+impl Machine for Hides {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return if self.n == 0 { ["plain", "arms"] } else if self.n < 3 { ["plain"] } else { [] }
+    }
+
+    fn take(mut self, step: str) {
+        self.armed = self.armed or step == "arms"
+        self.n += 1
+        assert(self.n != 3 or not self.armed, "armed at three")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+@test
+fn plain() {
+    verify(climb())
+}
+
+@test
+fn swapped() {
+    verify(Pair { a: 0, b: 0 })
+}
+
+@test
+fn stays_possible() {
+    verify(line())
+}
+
+@test
+fn comes_if_fair() {
+    verify(line(just: true), Limits { comes: true })
+}
+
+@test
+fn comes_unfair() {
+    verify(line(), Limits { comes: true })
+}
+
+@test
+fn comes_in_time() {
+    verify(line(just: true), Limits { within: some(10) })
+}
+
+@test
+fn not_all_of_it() {
+    verify(line(), Limits { depth: some(1) })
+}
+
+@test
+fn keeps_few() {
+    verify(climb(), Limits { keep: some(4) })
+}
+
+// It comes to six by ones before it's looked for a shorter way.
+@test
+fn keeps_few_wrong() {
+    verify(climb(0, bar: 6), Limits { keep: some(4), steps: 7 })
+}
+
+@test
+fn keeps_few_owed() {
+    verify(line(), Limits { keep: some(4) })
+}
+
+@test
+fn from_either() {
+    let starts: List<Climb> = [climb(6), climb(3, bar: 5)]
+    verify_from(starts)
+}
+
+@test
+fn hides() {
+    verify(Hides { n: 0, armed: false })
+}
+
+@test
+fn real() {
+    verify_against<Climb, Right>(climb())
+}
+
+@test
+fn real_differs() {
+    verify_against<Same, Real>(Same { n: 0 })
+}
+
+@test
+fn real_runs_out() {
+    verify_against<Climb, Right>(climb(), Limits { steps: 20 })
+}
+
+@test
+fn orders() {
+    every_schedule(|| {})
+}
+
+@test
+fn left_waiting() {
+    every_schedule(|| {}, schedule.Limits { left_waiting: true })
+}
+
+@test
+fn sums() {
+    every_schedule(|| assert(choose(20) + choose(9) < 12, "too much"))
+}
+
+@test
+fn loops_at_random() {
+    random_schedules(adds, 5)
+}
+
+@test
+fn loops() {
+    every_schedule(adds)
+}
+
+fn adds() {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        parallel for _ in 0..4 {
+            _ = n.atomic_fetch_add_relaxed(1)
+        }
+        assert(n.to_box().value == 4)
+    }
+}

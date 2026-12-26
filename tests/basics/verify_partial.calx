@@ -1,0 +1,86 @@
+// A test can leave a line unfinished before a check runs out. The verdict must still
+// have a line of its own so the command can tell exhaustion from a broken rule.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.json.{Json, parse}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let o = Command.new(calx).dir(dir).args(["verify", "--json", "checks.calx"]).output()!
+    assert(o.status.code == some(3), o.text())
+    var checks = List<String>()
+    for line in o.text().lines() {
+        let j = parse(line)!
+        if let Json.Str(result) = j.get("result") {
+            assert(result == "inconclusive", line)
+            assert(j.get("counts") != none and j.get("bounds") != none, line)
+            let name = j.get("test")!.as_str()!
+            let kind = j.get("kind")!.as_str()!
+            checks.push("{name} {kind}")
+        }
+    }
+    checks.sort()
+    println("{checks}")
+    // out: [beside model, model model, orders schedules]
+}
+
+// file: checks.calx
+import std.model.{Beside, Limits, Machine, verify, verify_against}
+import std.schedule.{Limits as ScheduleLimits, every_schedule}
+
+struct Bit {
+    n: i32,
+}
+
+impl Machine for Bit {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return [1]
+    }
+
+    fn take(mut self, step: i32) {
+        self.n = (self.n + step) % 2
+    }
+}
+
+struct Real {
+    n: i32,
+}
+
+impl Beside<Bit> for Real {
+    fn start(s: Bit) -> Real {
+        return Real { n: s.n }
+    }
+
+    fn take(mut self, step: i32) {
+        print("counting ")
+        self.n = (self.n + step) % 2
+    }
+
+    fn agrees(self, s: Bit) {
+        assert(self.n == s.n)
+    }
+}
+
+@test
+fn model() {
+    print("counting ")
+    verify(Bit { n: 0 }, Limits { states: 1 })
+}
+
+@test
+fn beside() {
+    // The model takes two steps. Replaying both paths takes one plus two.
+    verify_against<Bit, Real>(Bit { n: 0 }, Limits { steps: 2 })
+}
+
+@test
+fn orders() {
+    print("counting ")
+    every_schedule(|| {}, ScheduleLimits { runs: 0 })
+}

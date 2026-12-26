@@ -9,10 +9,15 @@
 | Sources | `source.h`, `source.cpp` | Loads files, maps offsets to lines and columns, and collects and prints diagnostics, as text or as JSON lines for editors |
 | Lexer | `lexer.h`, `lexer.cpp` | Turns text into tokens, and records which tokens start a line, since lines end statements |
 | Parser | `parser.h`, `parser.cpp`, `ast.h` | Builds the syntax tree for a whole file. It parses every planned feature, so the checker can say which ones aren't built yet |
+| Modules | `modules.h`, `modules.cpp`, `packages.h`, `packages.cpp` | Finds and parses every module the main file imports, from its folder, the packages in `calx.toml` and `std` |
+| Attributes | `expand.h`, `expand.cpp` | Builds and runs the attributes a library defines, and adds the code they write to the program. `calx expand` shows it |
 | Checker | `check.h`, `check.cpp`, `types.h`, `types.cpp` | Resolves names, gives every expression a type, folds constants and applies the strictness rules (D63). It writes what it finds into the tree, such as each call's kind and each name's target |
+| Moves | `moves.h`, `moves.cpp` | Follows each value that isn't `Copy` through its function: reports a use after it moved away, and records in the tree what's dropped where |
 | Emitter | `emit.h`, `emit.cpp` | Writes one C file from the checked tree, keeping Java's evaluation order and semantics |
 | Driver | `toolchain.h`, `toolchain.cpp`, `main.cpp` | Finds clang, caches objects and executables, runs clang in parallel and links (D64) |
 | Language server | `lsp.h`, `lsp.cpp`, `index.h`, `index.cpp`, `cursor.h`, `cursor.cpp`, `builtins.h`, `builtins.cpp`, `jsonrpc.h`, `jsonrpc.cpp` | `calx lsp`. Checks an open file as `calx check` does, keeps what each name in it is (`Index`) and frees the rest, and answers the editor from that. For completion it checks the text with a marker at the cursor, which the checker reports from (`Completion`) |
+| Shortcuts | `record.h`, `record.cpp`, `incr.h`, `incr.cpp` | Goes straight to the program an earlier build made when nothing it read has changed, or else checks and emits only the modules a change reaches |
+| Affected tests | `affected.h`, `affected.cpp` | What each test ran, so `calx test --affected` runs only those an edit reaches |
 
 Everything the tree points at lives in one arena per compile (`common.h`), and names are interned, so comparing two names compares two integers.
 

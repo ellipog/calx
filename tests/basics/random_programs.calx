@@ -1,11 +1,16 @@
 // Programs written at random do what the reference says, in debug and in release: whole numbers of 32
-// and 64 bits with Java's rules, floats, conditions, loops, lists, calls and `parallel for`. The
-// reference, `Env`, runs the same program without the operations it checks: it adds in halves, doubles
-// to shift and multiplies by adding. std.check makes a program that fails smaller. CALX_TEST_INPUTS
-// makes it more programs, and CALX_TEST_SEED others. A list is only looked at where it has something.
+// and 64 bits with Java's rules, floats, conditions, loops, lists, calls, `parallel for`, closures that
+// read and that change what's around them, passed on through a second function, and functions kept in a
+// list. The reference, `Env`, runs the same program without the operations it checks: it adds in halves,
+// doubles to shift and multiplies by adding. std.check makes a program that fails smaller.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+//
+// `calx run random_programs.calx -- write SEED COUNT FOLDER` writes COUNT programs there as p0.calx and on,
+// and what each has to print as p0.out, for the tests that run them in other ways. `-- broken` holds the
+// reference to one that's wrong about `>>>`, for random_smaller.calx.
 // mode: once
 import std.check.{Source, check}
-import std.env.{variable}
+import std.env.{args, variable}
 import std.fs.{remove_dir_all, temp_dir, write_text}
 import std.process.{Command}
 
@@ -40,6 +45,10 @@ enum Op {
     If
     // Function `n` of `(a, b, c)`, which gives an `i64`.
     Call
+    // A closure on `x`, which can read all the rest, called twice `n` times through two functions.
+    Through
+    // One of two functions of `x` alone that are in a list, by the index's low bit.
+    Kept
     // The element of `xs` at the index's low three bits.
     At
     Less
@@ -60,6 +69,8 @@ enum Do {
     Loop
     Break
     Each
+    // A closure that changes `n` and `v0` for each element of `xs`.
+    Gather
 }
 
 struct Stmt {
@@ -71,13 +82,18 @@ struct Stmt {
 }
 
 struct Func {
+    // Whether the program has it: any that one after it calls, and most of the others.
+    there: bool
     body: List<Stmt>
     result: Expr
 }
 
 struct Program {
+    kept: List<Expr>
     fns: List<Func>
     calls: List<(i64, i64, i64)>
+    // Which operation the reference gets wrong, if any.
+    broken: Op?
 }
 
 // Each function's variables: its parameters, then `v0` to `v5`, then what a loop counts with.
@@ -103,9 +119,13 @@ struct Maker {
     s: Source
     loops: usize
     each: bool
+    // In a closure, where there's an `x` as well, and in one that has nothing else.
+    closure: bool
+    alone: bool
     calls: usize
-    // How many functions there are before this one, for it to call.
+    // How many functions there are before this one, for it to call, and which of all are.
     before: usize
+    called: List<bool>
 }
 
 fn lit(ty: Ty, n: i64) -> Expr {
@@ -127,13 +147,16 @@ impl Maker {
     fn any_var(mut self, ty: Ty) -> Expr {
         var fits = List<usize>()
         for i in 0..12usize {
-            let there = if self.each { i < 3 or i == 11 } else { i < 9 + self.loops }
+            let there = if self.alone { i == 11 } else if self.each { i < 3 or i == 11 } else { i < 9 + self.loops or (self.closure and i == 11) }
             if there and type_of(i) == ty {
                 fits.push(i)
             }
         }
+        if self.alone and (ty == Ty.Int or ty == Ty.Double) {
+            return Expr { ty: ty, op: Op.From, n: 0, of: [self.any_var(if ty == Ty.Int { Ty.Long } else { Ty.Int })] }
+        }
         if fits.is_empty() {
-            // Only for a condition inside a `parallel for`.
+            // Only for a condition where there's no `v5`.
             return Expr { ty: ty, op: Op.Less, n: 0, of: [self.any_var(Ty.Int), self.any_var(Ty.Int)] }
         }
         return Expr { ty: ty, op: Op.Var, n: i64.wrap(fits[self.s.pick(fits.len())]), of: [] }
@@ -172,18 +195,32 @@ impl Maker {
         }
         let ops = [
             Op.Add, Op.Sub, Op.Mul, Op.And, Op.Or, Op.Xor, Op.Div, Op.Rem, Op.Mod, Op.Shl, Op.Shr, Op.Ushr, Op.Min, Op.Max,
-            Op.Neg, Op.Not, Op.From, Op.At, Op.Call,
+            Op.Neg, Op.Not, Op.From, Op.At, Op.Call, Op.Through, Op.Kept,
         ]
-        let op = ops[self.s.pick(19)]
-        if op == Op.At or op == Op.Call {
-            if ty == Ty.Long and op == Op.At and not self.each {
-                return Expr { ty: ty, op: op, n: 0, of: [self.expr(Ty.Int, d)] }
+        let op = ops[self.s.pick(21)]
+        if op == Op.At or op == Op.Call or op == Op.Through or op == Op.Kept {
+            if ty != Ty.Long or self.each or self.alone {
+                return self.any_var(ty)
+            }
+            if op == Op.At or op == Op.Kept {
+                let which = self.expr(Ty.Int, d)
+                return Expr { ty: ty, op: op, n: 0, of: if op == Op.At { [which] } else { [which, self.expr(ty, d)] } }
+            }
+            if op == Op.Through and not self.closure {
+                let n = self.s.int(0, 3)
+                let from = self.expr(ty, d)
+                self.closure = true
+                let body = self.expr(ty, d)
+                self.closure = false
+                return Expr { ty: ty, op: op, n: n, of: [from, body] }
             }
             // A call in a loop would make some programs take hours.
-            if ty == Ty.Long and self.before > 0 and self.loops == 0 and not self.each and self.calls < 2 {
+            if op == Op.Call and self.before > 0 and self.loops == 0 and not self.closure and self.calls < 2 {
                 self.calls += 1
                 let of = [self.expr(Ty.Int, d), self.expr(Ty.Long, d), self.expr(Ty.Double, d)]
-                return Expr { ty: ty, op: Op.Call, n: i64.wrap(self.s.pick(self.before)), of: [of[0].copy(), of[1].copy(), of[2].copy()] }
+                let which = self.s.pick(self.before)
+                self.called[which] = true
+                return Expr { ty: ty, op: Op.Call, n: i64.wrap(which), of: [of[0].copy(), of[1].copy(), of[2].copy()] }
             }
             return self.any_var(ty)
         }
@@ -202,14 +239,15 @@ impl Maker {
 
     fn block(mut self, depth: usize) -> List<Stmt> {
         var out = List<Stmt>()
-        for _ in 0..self.s.pick(4) {
+        // Asked before each one, so any one can be left out to make a failing program smaller.
+        while out.len() < 3 and self.s.pick(3) != 0 {
             out.push(self.stmt(depth))
         }
         return out
     }
 
     fn stmt(mut self, depth: usize) -> Stmt {
-        let what = [Do.Set, Do.SetAt, Do.When, Do.Loop, Do.Each, Do.Break][self.s.pick(6)]
+        let what = [Do.Set, Do.SetAt, Do.When, Do.Loop, Do.Each, Do.Break, Do.Gather][self.s.pick(7)]
         if what == Do.SetAt {
             return Stmt { what: what, n: 0, e: [self.expr(Ty.Int, 1), self.expr(Ty.Long, 3)], body: [], other: [] }
         }
@@ -233,24 +271,35 @@ impl Maker {
             return Stmt { what: what, n: 0, e: [e], body: [], other: [] }
         }
         let to = 3 + self.s.pick(6)
-        return Stmt { what: Do.Set, n: to, e: [self.expr(type_of(to), 3)], body: [], other: [] }
+        self.closure = what == Do.Gather
+        let e = self.expr(type_of(to), 3)
+        self.closure = false
+        return Stmt { what: if what == Do.Gather { what } else { Do.Set }, n: to, e: [e], body: [], other: [] }
     }
 }
 
 fn program(s: mut Source) -> Program {
-    var m = Maker { s: s.copy(), loops: 0, each: false, calls: 0, before: 0 }
+    var m = Maker { s: s.copy(), loops: 0, each: false, closure: false, alone: true, calls: 0, before: 0, called: [] }
+    let both: List<Expr> = [m.expr(Ty.Long, 3), m.expr(Ty.Long, 3)]
+    m.alone = false
     var fns = List<Func>()
     for i in 0..1 + m.s.pick(8) {
         m.before = i
         m.calls = 0
-        fns.push(Func { body: m.block(3), result: m.expr(Ty.Long, 3) })
+        fns.push(Func { there: false, body: m.block(3), result: m.expr(Ty.Long, 3) })
+        m.called.push(false)
+    }
+    var none_yet = true
+    for i in 0..fns.len() {
+        fns[i].there = m.s.pick(6) != 0 or m.called[i] or (none_yet and i + 1 == fns.len())
+        none_yet = none_yet and not fns[i].there
     }
     var calls = List<(i64, i64, i64)>()
     for _ in 0..1 + m.s.pick(4) {
         calls.push((m.any_int(Ty.Int), m.any_int(Ty.Long), SOME[m.s.pick(12)]))
     }
     s = m.s
-    return Program { fns: fns, calls: calls }
+    return Program { kept: both, fns: fns, calls: calls, broken: none }
 }
 
 // Writing it.
@@ -302,6 +351,8 @@ impl Expr {
             From => if self.ty == Ty.Double { "f64({a[0]})" } else if long { "i64({a[0]})" } else { "i32.wrap({a[0]})" },
             If => "(if {a[0]} \{ {a[1]} \} else \{ {a[2]} \})",
             Call => "f{self.n}({a[0]}, {a[1]}, {a[2]})",
+            Through => "pass({a[0]}, {self.n}, |x| {a[1]} - x)",
+            Kept => "hs[usize.wrap({a[0]} & 1)]({a[1]})",
             At => "xs[usize.wrap({a[0]} & 7)]",
             Less => "({a[0]} < {a[1]})",
             Same => "({a[0]} == {a[1]})",
@@ -317,6 +368,7 @@ fn write_block(body: List<Stmt>, indent: String, out: mut String) {
             SetAt => out.push_str("{indent}xs[usize.wrap({s.e[0].text()} & 7)] = {s.e[1].text()}\n"),
             Break => out.push_str("{indent}if {s.e[0].text()} \{ break \}\n"),
             Each => out.push_str("{indent}parallel for x in mut xs \{ x = {s.e[0].text()} \}\n"),
+            Gather => out.push_str("{indent}each(xs, |x| \{\n{more}{NAMES[s.n]} = {s.e[0].text()}\n{more}v0 += i32.wrap(x)\n{indent}\})\n"),
             Loop => {
                 out.push_str("{indent}for i{s.n} in 0..{s.e[0].n} \{\n{more}v0 += i{s.n}\n")
                 write_block(s.body, more, mut out)
@@ -333,22 +385,55 @@ fn write_block(body: List<Stmt>, indent: String, out: mut String) {
     }
 }
 
+const HELPERS: str = #"
+fn twice<F: Fn(i64) -> i64>(y: i64, f: F) -> i64 {
+    return f(f(y))
+}
+
+fn pass<F: Fn(i64) -> i64>(y: i64, times: i64, f: F) -> i64 {
+    var z = y
+    for i in 0..times {
+        z = twice(z ^ i, f)
+    }
+    return z
+}
+
+fn one<F: FnMut(i64)>(x: i64, f: F) {
+    f(x)
+}
+
+fn each<F: FnMut(i64)>(xs: List<i64>, f: F) {
+    for x in xs {
+        one(x, f)
+    }
+}
+"#
+
 impl Display for Program {
     fn show(self) {
+        println(HELPERS)
+        println("fn h0(x: i64) -> i64 \{\n    return {self.kept[0].text()}\n\}\n")
         for i in 0..self.fns.len() {
+            if not self.fns[i].there {
+                continue
+            }
             var t = "fn f{i}(a: i32, b: i64, c: f64) -> i64 \{\n"
             t.push_str("    var v0 = a\n    var v1 = i32.wrap(b)\n    var v2 = b\n    var v3 = i64(a)\n    var v4 = c\n    var v5 = a < 0\n")
             t.push_str("    var xs: List<i64> = [b, 1, 2, 3, 4, 5, 6, 7]\n")
+            t.push_str("    let hs: List<fn(i64) -> i64> = [h0, |x| {self.kept[1].text()}]\n")
             write_block(self.fns[i].body, String("    "), mut t)
             // Each is changed and used, so none is a mistake.
             t.push_str("    v0 ^= v1\n    v1 += 1\n    v2 += v3\n    v3 ^= v2\n    v4 += 1.0\n    v5 = v5 != (v1 < v0)\n    xs[0] += v3\n")
             t.push_str("    var sum = {self.fns[i].result.text()} + i64(v0) * 3 + i64(v1) * 5 + v2 * 7 + v3 * 11\n")
             t.push_str("    sum += if v5 \{ 1 \} else \{ 0 \}\n    sum ^= if v4.is_nan() \{ 0 \} else \{ i64.wrap(v4.to_bits()) \}\n")
-            t.push_str("    for x in xs \{ sum = sum * 31 + x \}\n    return sum\n\}\n")
+            t.push_str("    each(xs, |x| \{ sum = sum * 31 + x \})\n    return pass(sum, 1, |x| hs[usize.wrap(x & 1)](x) ^ v2)\n\}\n")
             print("{t}")
         }
         println("fn main() \{")
         for i in 0..self.fns.len() {
+            if not self.fns[i].there {
+                continue
+            }
             for (a, b, c) in self.calls {
                 println("    println(\"\{f{i}({number(Ty.Int, a)}, {number(Ty.Long, b)}, {number(Ty.Double, c)})\}\")")
             }
@@ -454,6 +539,16 @@ fn value(p: Program, e: Expr, env: Env) -> i64 {
         At => return env.xs[usize.wrap(value(p, e.of[0], env) & 7)],
         If => return value(p, e.of[if value(p, e.of[0], env) == 1 { 1 } else { 2 }], env),
         Call => return run(p, usize.wrap(e.n), value(p, e.of[0], env), value(p, e.of[1], env), value(p, e.of[2], env)),
+        Kept => return kept(p, value(p, e.of[0], env), value(p, e.of[1], env)),
+        Through => {
+            var x = value(p, e.of[0], env)
+            var inside = env.copy()
+            for i in 0..2 * e.n {
+                inside.vars[11] = if i % 2 == 0 { x ^ (i / 2) } else { x }
+                x = add(value(p, e.of[1], inside), negate(inside.vars[11]))
+            }
+            return x
+        },
         _ => {},
     }
     let a = value(p, e.of[0], env)
@@ -489,21 +584,27 @@ fn value(p: Program, e: Expr, env: Env) -> i64 {
         Rem => remainder(a, b),
         Mod => {
             let r = remainder(a, b)
-            if r != 0 and (r < 0) != (b < 0) { r + b } else { r }
+            if p.broken != some(Op.Mod) and r != 0 and (r < 0) != (b < 0) { r + b } else { r }
         },
         And => a & b,
         Or => a | b,
         Xor => a ^ b,
         Shl => shift(e.op, long, a, b),
         Shr => shift(e.op, long, a, b),
-        Ushr => shift(e.op, long, a, b),
+        Ushr => shift(if p.broken == some(Op.Ushr) { Op.Shr } else { e.op }, long, a, b),
         Neg => negate(a),
         Not => a ^ -1,
-        Min => if a < b { a } else { b },
+        Min => if (a < b) != (p.broken == some(Op.Min)) { a } else { b },
         Max => if a < b { b } else { a },
         _ => a,
     }
     return if long { x } else { fit(x) }
+}
+
+fn kept(p: Program, which: i64, x: i64) -> i64 {
+    var env = Env { vars: [0; 12], xs: [] }
+    env.vars[11] = x
+    return value(p, p.kept[usize.wrap(which & 1)], env)
 }
 
 // Whether it came to a `break`.
@@ -540,6 +641,14 @@ fn go(p: Program, body: List<Stmt>, env: mut Env) -> bool {
                     return true
                 }
             },
+            Gather => {
+                for i in 0..8usize {
+                    env.vars[11] = env.xs[i]
+                    let v = value(p, s.e[0], env)
+                    env.vars[s.n] = v
+                    env.vars[3] = fit(env.vars[3] + fit(env.xs[i]))
+                }
+            },
             Each => {
                 for i in 0..8usize {
                     env.vars[11] = env.xs[i]
@@ -570,11 +679,27 @@ fn run(p: Program, f: usize, a: i64, b: i64, c: i64) -> i64 {
     for x in env.xs {
         sum = add(multiply(sum, 31), x)
     }
+    for _ in 0..2 {
+        sum = kept(p, sum, sum) ^ v2
+    }
     return sum
 }
 
-// What the program does other than `expected` says, or nothing.
-fn faults(p: Program, expected: String) -> String {
+// What the program has to print.
+fn expected(p: Program) -> String {
+    var out = String()
+    for i in 0..p.fns.len() {
+        if not p.fns[i].there {
+            continue
+        }
+        for (a, b, c) in p.calls {
+            out.push_str("{run(p, i, a, b, bits(f64(i32.wrap(c))))}\n")
+        }
+    }
+    return out
+}
+
+fn faults(p: Program, right: String, control: String? = none) -> String {
     let dir = temp_dir()!
     write_text("{dir}/p.calx", "{p}")!
     var wrong = String()
@@ -585,68 +710,61 @@ fn faults(p: Program, expected: String) -> String {
         }
         let out = cmd.arg("{dir}/p.calx").output()!
         let got = "{out.text()}{out.error_text()}".replace("\r", "")
-        if got != expected {
-            wrong.push_str("{mode}: expected\n{expected}and got\n{got}")
+        if let actual = control {
+            assert(out.status.success() and got == actual, "{mode}: expected\n{actual}and got\n{got}")
+        }
+        if not out.status.success() or got != right {
+            wrong.push_str("{mode}: expected\n{right}and got\n{got}")
         }
     }
     remove_dir_all(dir)!
     return wrong
 }
 
-fn said(p: Program) -> String {
-    var out = String()
-    for i in 0..p.fns.len() {
-        for (a, b, c) in p.calls {
-            out.push_str("{run(p, i, a, b, bits(f64(i32.wrap(c))))}\n")
-        }
-    }
-    return out
-}
-
 fn holds(p: Program) {
-    let wrong = faults(p, said(p))
+    let wrong = faults(p, expected(p))
     if not wrong.is_empty() {
         panic(wrong)
     }
 }
 
-// The program with another operator in place of each `was`, for a reference that has it wrong.
-fn slip(p: Program, was: Op, now: Op) -> Program {
-    return Program { fns: p.fns.map(|f| Func { body: slip_block(f.body, was, now), result: slip_expr(f.result, was, now) }), calls: p.calls.copy() }
-}
-
-fn slip_block(body: List<Stmt>, was: Op, now: Op) -> List<Stmt> {
-    var out = List<Stmt>()
-    for s in body {
-        out.push(Stmt { what: s.what, n: s.n, e: s.e.map(|e| slip_expr(e, was, now)), body: slip_block(s.body, was, now), other: slip_block(s.other, was, now) })
-    }
-    return out
-}
-
-fn slip_expr(e: Expr, was: Op, now: Op) -> Expr {
-    var of = List<Expr>()
-    for x in e.of {
-        of.push(slip_expr(x, was, now))
-    }
-    return Expr { ty: e.ty, op: if e.op == was { now } else { e.op }, n: e.n, of: of }
-}
-
-// Whether a reference with that slip is found out by the first program whose answers it changes.
-fn noticed(was: Op, now: Op) -> bool {
+// The first program affected by each wrong reference must catch the mistake.
+fn noticed(op: Op) -> bool {
     var s = Source.new(1)
     for _ in 0..1000 {
-        let p = program(mut s)
-        let expected = said(slip(p, was, now))
-        if expected != said(p) {
-            return not faults(p, expected).is_empty()
+        var p = program(mut s)
+        let right = expected(p)
+        p.broken = some(op)
+        let wrong = expected(p)
+        p.broken = none
+        if wrong != right {
+            return not faults(p, wrong, some(right)).is_empty()
         }
     }
     return false
 }
 
 fn main() {
+    let words = args()
+    if words.len() == 4 and words[0] == "write" {
+        for i in 0..u64.parse(words[2])! {
+            var s = Source.new(u64.parse(words[1])! + i)
+            let p = program(mut s)
+            write_text("{words[3]}/p{i}.calx", "{p}")!
+            write_text("{words[3]}/p{i}.out", expected(p))!
+        }
+        return
+    }
+    if words.contains("broken") {
+        check(program, |p| {
+            let right = expected(p)
+            var broken = p.copy()
+            broken.broken = some(Op.Ushr)
+            assert(expected(broken) == right, "expected\n{right}")
+        }, inputs: 200)
+        return
+    }
     check(program, holds, inputs: 4)
     println("held")    // out: held
-    // If the reference were wrong, or the compiler were, it would be noticed.
-    println("{noticed(Op.Ushr, Op.Shr)} {noticed(Op.Mod, Op.Rem)} {noticed(Op.Min, Op.Max)}")    // out: true true true
+    println("{noticed(Op.Ushr)} {noticed(Op.Mod)} {noticed(Op.Min)}")    // out: true true true
 }

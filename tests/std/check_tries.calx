@@ -1,0 +1,35 @@
+// Making a failing input smaller has a limit of its own: 4,000 goes, whatever is still left to try. The
+// input here has so many ways to be a little smaller that it runs into that.
+import std.check.{Source, find}
+
+fn number(s: mut Source) -> u64 {
+    return s.uint(0, 1000000)
+}
+
+fn many(s: mut Source) -> List<u64> {
+    return s.list(300, 300, number)
+}
+
+// Fails for a list of many different numbers whose sum is large, and leaves 3 over when it's shared by 7.
+fn is_wrong(xs: List<u64>) -> bool {
+    var all = Set<u64>()
+    var sum: u64 = 0
+    for x in xs {
+        all.insert(x)
+        sum += x
+    }
+    return all.len() >= 100 and sum >= 20000000 and sum % 7 == 3
+}
+
+fn main() {
+    // How many inputs the property was asked about: those until one failed, that one again, and each go.
+    var asked: List<u64> = [0]
+    let at = unsafe { asked.as_mut_ptr().addr() }
+    let found = find(many, |xs| {
+        unsafe {
+            _ = at.to_ptr<u64>().atomic_fetch_add_relaxed(1)
+        }
+        assert(not is_wrong(xs))
+    }, inputs: 200)
+    println("{is_wrong(found!)} {asked[0] > 4000} {asked[0] <= 4000 + 201}")    // out: true true true
+}

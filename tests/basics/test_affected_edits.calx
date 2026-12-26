@@ -1,18 +1,38 @@
-// `calx test --affected` never leaves out a test that a change matters to: a program of a few modules
-// is edited at random, and after each edit every test runs. One with a fingerprint it has had before
-// has to print just what it did then, whether it's said to need running or not. CALX_EDITS and CALX_EDIT_SEED make it more edits, or others.
-// The tests run once more as `calx test` does without it, which builds only what the edit changed, and
-// have to give the same as this build of everything. Now and then the edit is a mistake, and what's
-// said of it has to be the same too.
+// `calx test --affected` never leaves out a test that a change matters to: a program of a few modules is
+// edited at random, tests come, go, move and are renamed, some fail, and after each edit `--affected` runs in
+// one cache and `--all` in another, which tells what each test gives now. One that was left out has to pass,
+// and print what it did when it passed with the fingerprint it has: an edit can take a program back to what it was.
+// Now and then everything is built in a cache with nothing in it, or by plain `calx test`, which builds only
+// what changed, or the edit is a mistake: all have to say the same.
+//
+// It makes 40 edits, which takes some 15 seconds. `calx run tests/basics/test_affected_edits.calx --
+// --edits 2000 --seconds 1800` makes thousands, 2,000 in about 8 minutes, and `--seed` others. What's
+// printed is the same however many there are, and `--report FILE` keeps what was counted, as JSON. It
+// ends with 1 when anything was missed, and when it made fewer edits than it was asked for.
 // mode: once
+import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
-import std.json.{parse}
-import std.process.{Command}
+import std.json.{Json, parse}
+import std.process.{Command, Output, exit, output_all}
 import std.random.{Random}
+import std.time.{Instant}
+
+/// Edits a program and compares `calx test --affected` with a full run each time.
+@cli
+struct Args {
+    /// How many edits to make.
+    edits: u64 = 40
+    /// What they're drawn from.
+    seed: u64 = 4
+    /// Stop after this many seconds, however many were made. 0 is no limit.
+    seconds: u64 = 0
+    /// Write what was counted to this file, as JSON.
+    report: String?
+}
 
 const TESTS: usize = 12
-const PARTS: usize = 40
+const PARTS: usize = 60
 
 // What the program is written from: each number picks something in it.
 struct Shape {
@@ -71,7 +91,7 @@ fn shapes(s: Shape) -> String {
 // The body of a function that takes `x: i64` and gives one, in one of a few ways.
 fn body(s: Shape, i: usize) -> String {
     let k = s.at(i + 1) % 9
-    match s.at(i) % 12 {
+    match s.at(i) % 14 {
         0 => return "x {s.op(i + 2)} {k}",
         1 => return "table(x) {s.op(i + 2)} LIMIT",
         2 => return "twice(x, |v: i64| v {s.op(i + 2)} {k})",
@@ -81,6 +101,8 @@ fn body(s: Shape, i: usize) -> String {
         6 => return "i64.wrap(\"\{Tall \{ h: x \}\}\".len()) + {k}",
         7 => return "i64.wrap(all(x)[0].value.name().len()) {s.op(i + 2)} weigh(Kind.Red)",
         8 => return "most([x, {k}, 2]) * {k}",
+        9 => return "if (Pair \{ a: x, b: {k} \}) < (Pair \{ a: 2, b: 2 \}) \{ x \} else \{ {k} \}",
+        10 => return "if Kind.Red < Kind.Green \{ {k} \} else \{ x \}",
         _ => return "all(x).map(|a| a.value.area() {s.op(i + 2)} {k}).sum()",
     }
 }
@@ -92,19 +114,26 @@ fn main_file(s: Shape) -> String {
         let next = if i > 0 and s.at(i + 5) % 3 > 0 { "f{usize(s.at(i + 21)) % i}(x) + " } else { "" }
         t.push_str("{s.gap(i + 22)}fn f{i}(x: i64) -> i64 \{ return {next}({body(s, i * 3 + 1)}) \}\n")
     }
-    for i in 0..TESTS {
-        t.push_str("@test\nfn t{i}() \{ println(\"\{f{i}({s.at(i + 24) % 4})\} \{f{usize(s.at(i + 3)) % TESTS}(2)\}\") \}\n")
+    for k in 0..TESTS {
+        // From another one on, so they change places.
+        let i = (k + usize(s.at(52) % 5)) % TESTS
+        let name = match s.at(i + 40) % 8 {
+            0 => continue,
+            1 => "another{i}",
+            _ => "t{i}",
+        }
+        let fails = if s.at(i + 24) % 4 == 0 { "\n    assert(f{i}(1) % 5 != 0, \"a fifth\")\n" } else { String() }
+        t.push_str("@test\nfn {name}() \{ println(\"\{f{i}({s.at(i + 24) % 4})\} \{f{usize(s.at(i + 3)) % TESTS}(2)\}\"){fails} \}\n")
     }
     t.push_str("fn most(xs: List<i64>) -> i64 \{\n    var m = {s.at(39) % 4}i64\n    for x in xs \{ m = m.max(x) \}\n    return m\n\}\n")
     // Something of everything, so nothing's unused.
     t.push_str("pub fn used() -> i64 \{ return twice(LIMIT, table) + weigh(Kind.Red) + SCALE + Pair \{ a: 1, b: 2 \}.a ")
-    t.push_str("+ i64.wrap(all(1).len()) + Tall \{ h: 1 \}.h + most([1]) + weigh(Kind.Green) + weigh(Kind.Blue(1)) \}\n")
+    t.push_str("+ i64.wrap(all(1).len()) + Tall \{ h: 1 \}.h + most([1]) + weigh(Kind.Green) + weigh(Kind.Blue(1))")
+    for i in 0..TESTS {
+        t.push_str(" + f{i}(1)")
+    }
+    t.push_str(" \}\n")
     return t
-}
-
-fn number(name: str, other: u64) -> u64 {
-    let v = variable(name) else return other
-    return u64.parse(v) ?? other
 }
 
 // The program `s` says, with `more` at the end of one of its modules.
@@ -114,103 +143,181 @@ fn write(dir: String, s: Shape, more: str) {
     write_text("{dir}/main.calx", main_file(s))!
 }
 
-// What each test gave, or what's wrong with the program.
-fn results(exe: String, dir: String, args: List<str>) -> String {
-    var cmd = Command.new(exe.copy()).args(["test", "{dir}/main.calx", "--json"]).env("CALX_CACHE", "{dir}/cache")
+// What a test gave, how it went and what it's for `--affected`.
+struct Gave {
+    name: String,
+    left_out: bool,
+    passed: bool,
+    output: String,
+    // All it uses, as `--affected` has it.
+    fingerprint: String,
+}
+
+// What `calx test --json` says of each test, in a cache of the test's.
+fn run(exe: String, dir: String, cache: str, args: List<str>) -> (List<Gave>, String) {
+    return said(command(exe, dir, cache, args).output()!)
+}
+
+fn command(exe: String, dir: String, cache: str, args: List<str>) -> Command {
+    var cmd = Command.new(exe.copy()).args(["test", "{dir}/main.calx", "--json"]).env("CALX_CACHE", "{dir}/{cache}")
     for a in args {
         cmd = cmd.arg(a)
     }
-    var out = String()
-    for line in cmd.output()!.text().lines() {
-        if line.contains("\"severity\"") {
-            out.push_str("{line}\n")
-            continue
-        }
+    return cmd
+}
+
+fn said(o: Output) -> (List<Gave>, String) {
+    var all = List<Gave>()
+    var errors = o.error_text()
+    for line in o.text().lines() {
         let j = parse(line)!
-        if let name = j.get("test") {
-            out.push_str("{name} {j.get("result")!} {j.get("output")!}\n")
+        if j.get("severity") != none {
+            errors.push_str("{line}\n")
+        } else if let name = j.get("test")?.as_str() {
+            let result = j.get("result")!.as_str()!
+            all.push(Gave { name: name, left_out: result == "unchanged", passed: result != "failed", output: j.get("output")?.as_str() ?? String(), fingerprint: j.get("fingerprint")?.as_str() ?? String() })
         }
+    }
+    return (all, errors)
+}
+
+fn before(last: Map<String, String>, name: String) -> String {
+    if let was = last.find(name) {
+        return was.copy()
+    }
+    return String("nothing")
+}
+
+fn told(all: List<Gave>, errors: String) -> String {
+    var out = errors.copy()
+    for g in all {
+        out.push_str("{g.name} {g.passed} {g.output}\n")
     }
     return out
 }
 
-// Whether a build of what changed gives what one of everything does.
-fn same(exe: String, dir: String) -> bool {
-    let changed = results(exe, dir, [])
-    let whole = results(exe, dir, ["--all"])
-    if changed != whole {
-        println("built from what changed:\n{changed}and all of it:\n{whole}")
+struct Counts {
+    edits: u64 = 0,
+    tests: u64 = 0,      // each of them, after each edit
+    selected: u64 = 0,
+    left_out: u64 = 0,
+    extra: u64 = 0,      // selected, and the same as the last time
+    failed: u64 = 0,     // of those selected
+    misses: u64 = 0,     // left out, and it fails or prints something else
+    noisy: u64 = 0,      // selected, and another run of the same program gives something else
+    differ: u64 = 0,     // programs that another build gives something else for
+    mistakes: u64 = 0,   // programs that don't build
+}
+
+impl Counts {
+    fn json(self) -> String {
+        return "\{\"schema\":1,\"edits\":{self.edits},\"tests\":{self.tests},\"selected\":{self.selected},\"left_out\":{self.left_out},\"extra\":{self.extra},\"failed\":{self.failed},\"misses\":{self.misses},\"noisy\":{self.noisy},\"differ\":{self.differ},\"mistakes\":{self.mistakes}\}"
     }
-    return changed == whole
 }
 
 fn main() {
+    let asked = Args.parse()
+    let started = unsafe { Instant.now() }
     let exe = variable("CALX") ?? String("calx")
     let dir = temp_dir()!
-    var rng = Random.new(number("CALX_EDIT_SEED", 1))
+    let seed = asked.seed
+    var rng = Random.new(seed)
     var s = Shape { n: List<u32>() }
     for _ in 0..PARTS {
         s.n.push(rng.next_u32() % 1000)
     }
-    // What each test printed with each fingerprint.
-    var printed = Map<String, String>()
-    var left_out = 0usize
-    var ran = 0usize
-    var wrong = 0usize
-    var errors = 0
-    let edits = number("CALX_EDITS", 40)
+    let edits = asked.edits
+    // Those that take long go less often when there are many.
+    let rare = if edits > 100 { 50u64 } else { 10 }
+    var c = Counts {}
+    // What each test gave when it last ran.
+    var last = Map<String, String>()
+    // And each time it passed, by its name and fingerprint.
+    var passed = Map<String, String>()
     make_dir_all("{dir}/cache")!
     for edit in 0..=edits {
+        if asked.seconds > 0 and unsafe { Instant.now() }.secs_since(started) > f64.nearest(asked.seconds) {
+            break
+        }
         write(dir, s, "")
-        let out = Command.new(exe).args(["test", "{dir}/main.calx", "--all", "--json"]).env("CALX_CACHE", "{dir}/cache").output()!
-        var seen = 0usize
-        for line in out.text().lines() {
-            let j = match parse(line) {
-                ok(j) => j,
-                err(e) => {
-                    println("edit {edit}: {line}: {e}")
-                    continue
-                },
+        let both = output_all([command(exe, dir, "cache", ["--affected"]), command(exe, dir, "other", ["--all"])], 2)!
+        let (affected, errors) = said(both[0])
+        let (all, more) = said(both[1])
+        if all.is_empty() or affected.len() != all.len() or not errors.is_empty() {
+            println("seed {seed}, edit {edit}: {affected.len()} tests of {all.len()}: {errors}{more}")
+            c.differ += 1
+        }
+        // The first is the program before any.
+        c.edits += if edit > 0 { 1 } else { 0 }
+        for now in all {
+            // `--json` says which are left out before it runs the rest.
+            let i = affected.position(|a| a.name == now.name) else {
+                c.differ += 1
+                println("seed {seed}, edit {edit}: --affected says nothing of {now.name}")
+                continue
             }
-            let name = j.get("test")?.as_str() else continue
-            seen += 1
-            let output = j.get("output")?.as_str() ?? String()
-            let left = not (j.get("affected")?.as_bool() ?? true)
-            if left {
-                left_out += 1
-            } else {
-                ran += 1
-            }
-            let key = "{name} {j.get("fingerprint")?.as_str() ?? String()}"
-            if let before = printed.find(key) {
-                if output != before {
-                    wrong += 1
-                    println("edit {edit}: {name} printed {output}, and {before} with the same fingerprint")
+            let was = before(last, now.name)
+            let what = "{now.passed} {now.output}"
+            c.tests += 1
+            if affected[i].left_out {
+                c.left_out += 1
+                let then = before(passed, "{now.name} {affected[i].fingerprint}")
+                if not now.passed or then != what {
+                    c.misses += 1
+                    println("seed {seed}, edit {edit}: {now.name} was left out, and gives {what}, and as it's said to be it gave {then}")
                 }
-            } else if left {
-                wrong += 1
-                println("edit {edit}: {name} wouldn't have run, and its fingerprint is new")
+                continue
             }
-            printed.insert(key, output)
+            c.selected += 1
+            c.extra += if was == what { 1 } else { 0 }
+            c.failed += if now.passed { 0 } else { 1 }
+            if affected[i].output != now.output or affected[i].passed != now.passed {
+                c.noisy += 1
+                println("seed {seed}, edit {edit}: {now.name} gives {what}, and with --affected {affected[i].output}")
+            }
+            if now.passed {
+                passed.insert("{now.name} {affected[i].fingerprint}", what.copy())
+            }
+            last.insert(now.name.copy(), what)
         }
-        if seen != TESTS {
-            println("edit {edit}: {seen} tests: {out.text()}{out.error_text()}")
-            return
+        let whole = told(all, more)
+        if edit % 5 == 0 {
+            let (changed, wrong) = run(exe, dir, "cache", [])
+            if told(changed, wrong) != whole {
+                c.differ += 1
+                println("seed {seed}, edit {edit}, built from what changed:\n{told(changed, wrong)}and all of it:\n{whole}")
+            }
         }
-        if not same(exe, dir) {
-            wrong += 1
-            println("edit {edit}")
+        if edit % rare == rare - 1 {
+            let (fresh, wrong) = run(exe, dir, "fresh", [])
+            if told(fresh, wrong) != whole {
+                c.differ += 1
+                println("seed {seed}, edit {edit}, built with an empty cache:\n{told(fresh, wrong)}and with a full one:\n{whole}")
+            }
+            make_dir_all("{dir}/fresh")!
+            remove_dir_all("{dir}/fresh")!
         }
-        if edit % 5 == 4 {
+        if edit % rare == 4 {
             let mistakes: List<str> = [
                 "pub fn bad() -> i64 \{ return \"\" \}\n", "fn unused() \{\}\n", "pub fn table() \{\}\n",
                 "pub fn cut(", "import nowhere.\{x\}\n", "pub const LIMIT: i64 = 1\npub const LIMIT: i64 = 2\n",
             ]
             write(dir, s, mistakes[rng.index(mistakes.len())])
-            errors += 1
-            if not same(exe, dir) or not results(exe, dir, []).contains("error") {
-                wrong += 1
-                println("edit {edit}, with a mistake")
+            c.mistakes += 1
+            let (none1, first) = run(exe, dir, "cache", ["--affected"])
+            for (cache, how) in [("other", "--all"), ("cache", "")] {
+                let (none2, second) = run(exe, dir, cache, if how.is_empty() { [] } else { [how] })
+                if not none1.is_empty() or not none2.is_empty() or not first.contains("error") or first != second {
+                    c.differ += 1
+                    println("seed {seed}, edit {edit}, with a mistake, {how}:\n{second}and with --affected:\n{first}")
+                }
+            }
+        }
+        // The programs it built, which are large and nothing here goes by.
+        if edit % 50 == 49 {
+            for cache in ["cache", "other"] {
+                make_dir_all("{dir}/{cache}/bin")!
+                remove_dir_all("{dir}/{cache}/bin")!
             }
         }
         // One part, or a few, or back to an earlier value.
@@ -219,8 +326,27 @@ fn main() {
         }
     }
     remove_dir_all(dir)!
-    if edits > 40 {
-        println("{ran} ran, {left_out} left out")
+    let report = c.json()
+    if let file = asked.report {
+        write_text(file, "{report}\n")!
     }
-    println("{left_out > ran / 4} {errors} {wrong}")    // out: true 8 0
+    // As whoever reads it has it.
+    let j = parse(report)!
+    let (tests, selected, left_out) = (count(j, "tests"), count(j, "selected"), count(j, "left_out"))
+    println("adds up: {selected + left_out == tests and count(j, "extra") <= selected and count(j, "failed") <= selected and count(j, "edits") <= edits}")
+    println("some left out: {left_out > tests / 5}, some not: {selected > tests / 5}, some failed: {count(j, "failed") > 0}, mistakes: {count(j, "mistakes") > 0}")
+    println("misses {count(j, "misses")}, noisy {count(j, "noisy")}, differ {count(j, "differ")}")
+    // out: adds up: true
+    // out: some left out: true, some not: true, some failed: true, mistakes: true
+    // out: misses 0, noisy 0, differ 0
+    if c.edits < edits {
+        eprintln("made {c.edits} of {edits} edits in {asked.seconds} s")
+    }
+    if c.edits < edits or c.misses + c.noisy + c.differ > 0 {
+        exit(1)
+    }
+}
+
+fn count(report: Json, name: String) -> u64 {
+    return report.get(name)!.as_u64()!
 }

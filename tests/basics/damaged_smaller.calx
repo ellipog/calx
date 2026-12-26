@@ -1,0 +1,78 @@
+// What damaged_sources.calx shows of a source that crashes the compiler is only what's needed for it:
+// a stand-in for calx ends with status 3 for any source with both of the words `match` and `while` in it,
+// and of this repository's tests that crash it, some hundred lines each, those two words are left, and
+// what keeps them apart.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let build = Command.new(calx.copy()).args(["build", "{dir}/crashes.calx", "-o", "{dir}/crashes.exe"]).output()!
+    print("{build.text()}{build.error_text()}")
+    var shown = 0
+    for seed in 1..=4 {
+        let out = Command.new(calx.copy()).args(["run", "tests/basics/damaged_sources.calx", "--", "{dir}/crashes.exe"]).env("CALX_DAMAGED", "120").env("CALX_DAMAGE_SEED", "{seed}").output()!
+        let text = out.text().replace("\r", "")
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            // "from FILE, try N: STATUS: ", what it said, and the source.
+            if lines[i].starts_with("from ") and lines[i].contains("status 3: ") {
+                shown += 1
+                var rest = String()
+                var j = i + 1
+                while j < lines.len() and not lines[j].starts_with("from ") and not lines[j].ends_with(" crashed") {
+                    rest.push_str("{lines[j]}\n")
+                    j += 1
+                }
+                let from = lines[i].split_once(", try ")!.0
+                let left = rest.trim()
+                let both = (left.starts_with("match") and left.ends_with("while")) or (left.starts_with("while") and left.ends_with("match"))
+                // Between them, spaces, which are one part of a line, or a sign.
+                if not both or left[5..left.len() - 5].trim().len() > 1 {
+                    println("{from}:\n{rest}")
+                }
+            }
+        }
+    }
+    // Three of each are made smaller, and the rest named.
+    println("{shown}")    // out: 12
+}
+
+// file: crashes.calx
+import std.env.{args}
+import std.fs.{read_text}
+import std.process.{exit}
+
+/// Whether `word` is one of the words of `text`.
+fn has(text: String, word: str) -> bool {
+    var rest = text.copy()
+    while let (_, after) = rest.split_once(word) {
+        let before = rest[..rest.len() - after.len() - word.len()].copy()
+        if not in_word(before, true) and not in_word(after, false) {
+            return true
+        }
+        rest = after
+    }
+    return false
+}
+
+/// Whether the end of `text`, or its start, is part of a word.
+fn in_word(text: String, end: bool) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let c = text.to_bytes()[if end { text.len() - 1 } else { 0 }]
+    return c == b'_' or (c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+}
+
+fn main() {
+    let text = read_text(args()[1])!!
+    if has(text, "match") and has(text, "while") {
+        print("giving up\n")
+        exit(3)
+    }
+}

@@ -1,0 +1,108 @@
+// std.sim's network at the edges of time: a packet that's cancelled while it's on its way never comes,
+// one that's late comes after one sent later, and what a sender sees when its time is up is that nothing
+// came.
+import std.schedule.{Every, Report, explore}
+import std.sim.{Chances, Never, SimNet, VirtualClock, Weather}
+
+// Takes these answers in turn, and then nothing goes wrong.
+struct Script {
+    answers: List<u64>
+}
+
+impl Chances for Script {
+    fn of(mut self, n: u64) -> u64 {
+        if self.answers.is_empty() {
+            return 0
+        }
+        let a = self.answers.remove(0)
+        assert(a < n, "{a} isn't one of {n}")
+        return a
+    }
+}
+
+// What comes for place 1 at each time up to `last`.
+fn comes<C: Chances>(net: mut SimNet<C>, last: u64) -> List<(u64, List<u8>)> {
+    var out = List<(u64, List<u8>)>()
+    while net.now <= last {
+        while let p = net.receive(1) {
+            out.push((net.now, p.bytes))
+        }
+        let now = net.now
+        net.advance_to(now + 1)
+    }
+    return out
+}
+
+// Asks until it's answered or its time is up, and takes the last question back if it wasn't answered: what
+// comes to the other side after that would be a question nobody waits on.
+fn asks(cancels: bool) {
+    var net = SimNet<Every> { luck: Every {}, weather: Weather { least: 1, most: 4, lost_one_in: 2 } }
+    var clock = VirtualClock {}
+    net.send(0, 1, [1])
+    let question = net.sent
+    var answered = false
+    while clock.now < 3 and not answered {
+        clock.advance(1)
+        net.advance_to(clock.now)
+        while let p = net.receive(1) {
+            net.send(1, 0, p.bytes)
+        }
+        answered = net.receive(0) != none
+    }
+    if not answered and cancels {
+        assert(net.cancel(question) <= 1)
+    }
+    let given_up = clock.now
+    net.advance_to(20)
+    let late = net.receive(1) != none
+    assert(not late, "asked by {given_up}, and it came after that")
+}
+
+fn show(r: Report) {
+    match r.outcome {
+        Failed { why, .. } => println("{why}, in run {r.runs}"),
+        _ => println("{r.outcome}, {r.runs} runs"),
+    }
+}
+
+fn main() {
+    // The first takes 9 and the second 1.
+    var net = SimNet<Script> { luck: Script { answers: [9, 1] }, weather: Weather { least: 0, most: 9 } }
+    net.send(0, 1, [1])
+    net.send(0, 1, [2])
+    println("{comes(mut net, 12)}")    // out: [(1, [2]), (9, [1])]
+
+    // Cancelled on its way, it never comes, and the other still does.
+    net = SimNet<Script> { luck: Script { answers: [9, 7] }, weather: Weather { least: 0, most: 9 } }
+    net.send(0, 1, [1])
+    let first = net.sent
+    net.send(0, 1, [2])
+    let second = net.sent
+    println("{comes(mut net, 4)} {net.now} {net.next_due()}")    // out: [] 5 some(7)
+    println("{net.cancel(first)} {net.cancel(first)} {net.next_due()}")    // out: 1 0 some(7)
+    println("{comes(mut net, 12)} {net.cancel(second)} {net.next_due()}")    // out: [(7, [2])] 0 none
+
+    // Both copies of one that comes twice are taken back, or the one that's left.
+    let twice = Weather { least: 2, most: 5, twice_one_in: 2 }
+    net = SimNet<Script> { luck: Script { answers: [1, 0, 3, 1, 0, 3] }, weather: twice }
+    net.send(0, 1, [1])
+    println("{net.cancel(1)} {net.next_due()}")    // out: 2 none
+    net.send(0, 1, [2])
+    println("{comes(mut net, 3)} {net.cancel(2)} {comes(mut net, 9)}")    // out: [(2, [2])] 1 []
+
+    // One that was lost has nothing to take back, and neither has a number no packet has.
+    var lossy = SimNet<Script> { luck: Script { answers: [1] }, weather: Weather { lost_one_in: 2 } }
+    lossy.send(0, 1, [1])
+    println("{lossy.lost} {lossy.cancel(1)} {lossy.cancel(2)}")    // out: 1 0 0
+
+    // In every weather: with the question taken back nothing comes after its time, and without, it can.
+    show(explore(|| asks(true)))    // out: Verified, 17 runs
+    show(explore(|| asks(false)))    // out: assertion failed: asked by 3, and it came after that, in run 16
+
+    // Two places that are cut off lose what's sent from then on, and cancel takes the rest.
+    var cut = SimNet<Never> { luck: Never {}, weather: Weather { least: 3 } }
+    cut.send(0, 1, [1])
+    cut.cut(0, 1)
+    cut.send(0, 1, [2])
+    println("{cut.lost} {cut.cancel(1)} {comes(mut cut, 9)}")    // out: 1 1 []
+}

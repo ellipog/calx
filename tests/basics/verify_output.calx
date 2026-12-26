@@ -1,0 +1,91 @@
+// Logged verdicts, including a report recorded in a previous run, are just test output.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.json.{Json, parse}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn command() -> Command {
+    return Command.new(variable("CALX") ?? String("calx")).dir(parent_dir(script()!)!)
+}
+
+// Read every line, including any captured test output. Even a line of malformed
+// JSON in the test must leave the command's report valid.
+fn report(name: String) {
+    let o = command().args(["verify", "--json", "checks.calx", name.copy()]).output()!
+    var results = List<String>()
+    var logged = false
+    var totals = 0
+    for line in o.text().lines() {
+        let j = parse(line)!
+        if let Json.Str(result) = j.get("result") {
+            results.push(result.copy())
+        }
+        if let Json.Str(output) = j.get("output") {
+            logged = output.contains(#"verdict: {bad json}"#)
+        }
+        if let Json.Bool(proved) = j.get("proved") {
+            println("{o.status.code ?? -1} {results} {proved} {logged}")
+            totals += 1
+        }
+    }
+    assert(totals == 1, o.text())
+}
+
+fn main() {
+    let plain = command().args(["verify", "checks.calx", "logs_only"]).output()!
+    assert(plain.status.code == some(3), plain.text())
+    assert(plain.text().contains("tested") and plain.text().contains("0 verified,"), plain.text())
+
+    report("logs_only")     // out: 3 [tested] false false
+    report("recorded")      // out: 3 [tested] false false
+    report("recorded")      // out: 3 [tested] false false
+    report("real")          // out: 0 [verified, verified] true false
+    report("broken")        // out: 1 [failed] false true
+
+    // A nested ordinary test command must not inherit its parent's request for reports.
+    let ordinary = command().env("CALX_TEST_VERDICTS", "parent").args(["test", "--json", "checks.calx", "real"]).output()!
+    assert(ordinary.status.code == some(0), ordinary.text())
+    assert(not ordinary.text().contains("verdict[parent/"), ordinary.text())
+}
+
+// file: checks.calx
+import std.env.{variable}
+import std.fs.{exists, read_text, write_text}
+import std.schedule.{every_schedule}
+
+fn old_log() {
+    println(#"verdict: {"kind":"model","result":"verified","says":"old proof","counts":{},"bounds":{},"assumes":[]}"#)
+}
+
+@test
+fn logs_only() {
+    old_log()
+}
+
+@test
+fn recorded() {
+    let run = variable("CALX_TEST_VERDICTS")!
+    if exists("recorded.txt") {
+        let text = read_text("recorded.txt")! else panic("bad recording")
+        println(text)
+    } else {
+        write_text("recorded.txt", #"verdict[#{run}/recorded]: {"kind":"model","result":"verified","says":"yesterday","counts":{},"bounds":{},"assumes":[]}"#)!
+    }
+}
+
+@test
+fn real() {
+    old_log()
+    every_schedule(|| {})
+    println(#"verdict: {"kind":"schedules","result":"failed"}"#)
+    every_schedule(|| {})
+}
+
+@test
+fn broken() {
+    old_log()
+    println(#"verdict: {bad json}"#)
+    panic("still failed")
+}

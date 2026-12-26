@@ -1,0 +1,50 @@
+// A program that crashes isn't one that couldn't start: `calx run` ends with its status and says so,
+// and `calx test` and `calx verify` say the status. On Windows a crash's is a negative number.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    // Nobody can read the address 8.
+    let crashed = if os() == "windows" { "0xC0000005" } else if os() == "macos" { "138" } else { "139" }
+    for args in ["run crash.calx", "test crash.calx", "verify crash.calx"] {
+        var words = List<String>()
+        for w in args.split(" ") {
+            words.push(w.copy())
+        }
+        let o = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(words).output()!
+        let said = "{o.text()}{o.error_text()}"
+        println("{args}: {not said.contains("can't run")} {not said.contains("couldn't start")}")
+        if words[0] == "run" {
+            // Elsewhere the shell says it, and the status is the signal's.
+            println("  {o.status.success()} {o.status.code == some(1)} {said.contains(crashed) or os() != "windows"}")
+        } else {
+            println("  {o.status} {said.contains(crashed)}")
+        }
+    }
+    // out: run crash.calx: true true
+    // out:   false false true
+    // out: test crash.calx: true true
+    // out:   exited with status 1 true
+    // out: verify crash.calx: true true
+    // out:   exited with status 1 true
+}
+
+// file: crash.calx
+fn crash() {
+    unsafe {
+        println("{8usize.to_ptr<i32>().read()}")
+    }
+}
+
+@test
+fn crashes() {
+    crash()
+}
+
+fn main() {
+    crash()
+}

@@ -20,18 +20,58 @@ pub fn mix(h: u64, x: u64) -> u64 {
     return a ^ (a >> 32)
 }
 
+/// The seed for the input, or the order, numbered `i` of those that follow from `seed`. `mix(seed, i)`
+/// is the same for the seeds 1 and 2 with their numbers swapped, so a thousand inputs of one would be
+/// a thousand of the other. One that a person or a clock gives is such a small number, and is spread
+/// out first. A test's own is a hash already.
+pub fn nth_seed(seed: u64, i: u64) -> u64 {
+    return mix(if seed < 1 << 48 { mix(seed, FIRST) } else { seed }, i)
+}
+
 /// Which of the test's calls of std.check, std.model and std.schedule this is, from 1.
 pub fn next_part() -> u64 {
     return unsafe { cx_test_part() }
 }
 
+/// The longest line kept for a failure, in bytes, and the most lines kept for one test.
+pub const MOST_LINE: usize = 16384
+pub const MOST_KEPT: usize = 100
+
 /// Prints an input that failed for `calx test --save` to keep.
 pub fn save(ask: Asked, name: String, token: Token, shown: String) {
-    if ask.saves {
-        // `calx test` writes these to the file, so tests that fail at once don't both.
-        let was = shown.replace("\n", " ").replace("\r", " ")
-        println("save: {name} {token.text()}  # {short(was, 200)}")
+    save_line(ask, name, "{name} {token.text()}  # {short(one_line(shown), 200)}")
+}
+
+/// The same for one of std.check's, whose line also says what each choice gave, `made`, and has a hash
+/// of the whole input, so that input can be made again once the function that makes it has changed.
+pub fn save_input(ask: Asked, name: String, token: Token, made: String, shown: String) {
+    let text = one_line(shown)
+    var hash = String()
+    write_number(mut hash, text_hash(text))
+    save_line(ask, name, "{name} {token.text()} {hash}:{made}  # {short(text, 1000)}")
+}
+
+/// An input as its line in a file has it.
+pub fn one_line(shown: String) -> String {
+    return shown.lines().map(|l| l.trim().copy()).join(" ")
+}
+
+fn save_line(ask: Asked, name: String, line: String) {
+    if not ask.saves {
+        return
     }
+    let file = ask.file.copy() ?? String("the file")
+    if line.len() > MOST_LINE {
+        println("  not saved in {file}: the input takes {line.len()} bytes, and one kept there takes {MOST_LINE} at most")
+        return
+    }
+    let had = if ask.file == none { List<String>() } else { lines_of(file, name) }
+    if had.len() >= MOST_KEPT and not had.contains(line) {
+        println("  not saved in {file}: it keeps {MOST_KEPT} for a test at most, and has that many for {name}")
+        return
+    }
+    // `calx test` writes these to the file, so tests that fail at once don't both.
+    println("save: {line}")
 }
 
 /// Prints that the input of `--replay` was one of this test's, and held. `calx test` fails a test
@@ -51,6 +91,69 @@ pub struct Asked {
     pub file: String?,
     pub saves: bool,
     pub command: String,
+}
+
+/// What a check of every state or every order came to, for `calx verify`.
+pub struct Verdict {
+    /// `model` or `schedules`.
+    pub kind: str,
+    /// `verified`, `bounded`, `inconclusive`, `unsupported` or `failed`.
+    pub result: str,
+    /// The same in a sentence, and where a panic was.
+    pub says: String,
+    pub at: String,
+    /// How much was looked at, and how much it might have been.
+    pub counts: List<(str, u64)>,
+    pub bounds: List<(str, u64?)>,
+    /// What the answer takes for granted.
+    pub assumes: List<String>,
+    /// How to run a failure again, or nothing.
+    pub again: String,
+}
+
+fn quoted(out: mut String, s: String) {
+    out.push('"')
+    for c in s.runes() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(if c < ' ' { ' ' } else { c }),
+        }
+    }
+    out.push('"')
+}
+
+/// Prints a verdict on a line of its own, if `calx verify` asked for them.
+pub fn tell(v: Verdict) {
+    let run = env.variable("CALX_TEST_VERDICTS") else return
+    if run.is_empty() {
+        return
+    }
+    let name = test_name() else return
+    var out = "verdict[{run}/{name}]: \{"
+    for (key, value) in [("kind", String(v.kind)), ("result", String(v.result)), ("says", v.says.copy()), ("at", v.at.copy()), ("again", v.again.copy())] {
+        out.push_str("\"{key}\":")
+        quoted(mut out, value)
+        out.push(',')
+    }
+    var parts = List<String>()
+    for (key, n) in v.counts {
+        parts.push("\"{key}\":{n}")
+    }
+    var bounds = List<String>()
+    for (key, n) in v.bounds {
+        bounds.push("\"{key}\":{if let x = n { "{x}" } else { String("null") }}")
+    }
+    var assumes = List<String>()
+    for a in v.assumes {
+        var text = String()
+        quoted(mut text, a)
+        assumes.push(text)
+    }
+    println("{out}\"counts\":\{{parts.join(",")}\},\"bounds\":\{{bounds.join(",")}\},\"assumes\":[{assumes.join(",")}]\}")
 }
 
 pub fn asked(cases: usize) -> Asked {
@@ -176,10 +279,10 @@ impl Token {
     }
 }
 
-// The cases kept for `name` in the file beside the test, a line each: the test's name, the input as
-// `Token.text` writes it, and, after a `#`, what it was.
-pub fn kept(file: String, name: String, part: u64) -> List<Token> {
-    var out = List<Token>()
+// The lines kept for `name` in the file beside the test, one for each input: the test's name, the
+// input as `Token.text` writes it, for std.check what `save_input` adds, and, after a `#`, what it was.
+fn lines_of(file: String, name: String) -> List<String> {
+    var out = List<String>()
     if not fs.exists(file) {
         return out
     }
@@ -189,17 +292,50 @@ pub fn kept(file: String, name: String, part: u64) -> List<Token> {
     }
     for line in text.lines() {
         let words = line.split_whitespace()
-        if words.len() < 2 or words[0].starts_with("#") {
-            continue
-        }
-        if words[0] == name {
-            let t = Token.read(words[1]) else panic("`{file}` holds a case that isn't one: {line}")
-            if t.part == part {
-                out.push(t)
-            }
+        if words.len() >= 2 and words[0] == name {
+            out.push(line.copy())
         }
     }
     return out
+}
+
+/// An input kept for one of std.check's tests.
+pub struct Input {
+    pub token: Token,
+    /// A hash of the input as it's written, and what each choice gave, or nothing for a line that has
+    /// only the token.
+    pub hash: u64?,
+    pub made: String,
+    /// The input as it was written, or how that starts.
+    pub text: String,
+}
+
+/// The inputs kept for one of a test's calls of std.check.
+pub fn kept_inputs(file: String, name: String, part: u64) -> List<Input> {
+    var out = List<Input>()
+    for line in lines_of(file, name) {
+        let words = line.split_whitespace()
+        let t = Token.read(words[1]) else panic("`{file}` holds a case that isn't one: {line}")
+        if t.part != part {
+            continue
+        }
+        var input = Input { token: t, hash: none, made: String(), text: String() }
+        if let at = line.find("  # ") {
+            input.text = line[at + 4..]
+        }
+        if words.len() > 2 and words[2] != "#" {
+            let at = words[2].find(":") else panic("`{file}` holds a case that isn't one: {line}")
+            input.hash = read_number(words[2][..at])
+            input.made = words[2][at + 1..]
+        }
+        out.push(input)
+    }
+    return out
+}
+
+/// The same for std.model and std.schedule, which keep no more than a token.
+pub fn kept(file: String, name: String, part: u64) -> List<Token> {
+    return kept_inputs(file, name, part).map(|k| k.token.copy())
 }
 
 pub fn short(s: String, n: usize) -> String {

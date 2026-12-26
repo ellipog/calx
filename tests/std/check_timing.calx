@@ -1,0 +1,140 @@
+// Delays, luck and numbers of threads are made smaller like the rest of an input: the least wait that
+// sends a message twice, the one packet that had to be late or lost, the one write that had to fail, and
+// the fewest threads and items that lose work.
+import std.check.{Luck, Source, any, find, same}
+import std.fs.{FsError}
+import std.panic.{isolate}
+import std.pool.{set_workers, workers}
+import std.sim.{FailingFiles, MemoryFiles, SimNet, VirtualClock, Weather}
+
+const MS: u64 = 1000000
+
+// How long the answer to each message takes, in milliseconds.
+fn answers(s: mut Source) -> List<u64> {
+    return s.list(1, 10, delay)
+}
+
+fn delay(s: mut Source) -> u64 {
+    return s.uint(0, 500)
+}
+
+// How often a sender sends messages whose answers take that long, when it asks again after 100 ms.
+fn sends(delays: List<u64>) -> i32 {
+    var clock = VirtualClock {}
+    var sent = 0
+    for d in delays {
+        let answer = clock.nanos() + d * MS
+        sent += 1
+        var again = clock.nanos() + 100 * MS
+        while clock.nanos() < answer {
+            let left = answer.min(again) - clock.nanos()
+            clock.wait(left)
+            if clock.nanos() == again {
+                sent += 1
+                again += 100 * MS
+            }
+        }
+    }
+    return sent
+}
+
+fn luck(s: mut Source) -> Luck {
+    return s.luck(12)
+}
+
+// The order in which 4 packets come when they're sent 10 ns apart and each takes up to `most` ns.
+fn arrivals(l: Luck, weather: Weather) -> List<u8> {
+    var net = SimNet<Luck> { luck: l.copy(), weather: weather }
+    for i in 0..4u8 {
+        net.advance_to(u64(i) * 10)
+        net.send(1, 2, [i])
+    }
+    var out = List<u8>()
+    while let due = net.next_due() {
+        let next = due.max(net.now)
+        net.advance_to(next)
+        while let p = net.receive(2) {
+            out.push(p.bytes[0])
+        }
+    }
+    return out
+}
+
+// Writes a file in place, which leaves half of it when the write fails.
+fn save(files: mut FailingFiles<MemoryFiles, Luck>, bytes: List<u8>) ! FsError {
+    try files.make_dir_all("saves")
+    try files.write("saves/a", bytes)
+    try files.sync("saves/a")
+}
+
+fn halved(l: Luck) {
+    var inner = MemoryFiles.new()
+    inner.make_dir_all("saves")!
+    inner.write("saves/a", [1, 1, 1])!
+    var files = FailingFiles<MemoryFiles, Luck> { files: inner, luck: l.copy(), one_in: 4 }
+    if let err(_) = save(mut files, [2, 2, 2]) {
+        let now = files.files.read("saves/a")!
+        assert(now == [1, 1, 1] or now == [2, 2, 2], "a save that failed left {now}")
+    }
+}
+
+// Items and threads.
+fn split(s: mut Source) -> (usize, usize) {
+    return (s.index(0, 100), s.index(1, 8))
+}
+
+// Counts `n` items in as many equal parts as there are threads, which forgets what's left over.
+fn counted(n: usize) -> usize {
+    let parts = unsafe { workers() }
+    var done: List<usize> = [0; parts]
+    parallel for i in 0usize..parts {
+        done[i] = n / parts
+    }
+    var sum: usize = 0
+    for d in done {
+        sum += d
+    }
+    return sum
+}
+
+fn all_counted(p: (usize, usize)) {
+    set_workers(p.1)
+    same(counted(p.0), p.0)
+}
+
+fn main() {
+    println("{find(answers, |ds| assert(sends(ds) == i32.wrap(ds.len())))!}")    // out: [100]
+    println("{find(answers, |ds| assert(sends(ds) < i32.wrap(ds.len()) + 3))!}")    // out: [300]
+
+    // All of them come as they were sent when none takes longer than the next is sent after.
+    println("{find(luck, |l| assert(arrivals(l, Weather { most: 9 }) == [0, 1, 2, 3])) == none}")    // out: true
+    // One that takes 11 comes after the next, and the third does if the first two take nothing.
+    println("{find(luck, |l| assert(arrivals(l, Weather { most: 11 }) == [0, 1, 2, 3]))!}")    // out: Luck.new([11])
+    // Of all the numbers that do that, the least, whichever came first.
+    var found = Set<String>()
+    // The first of these seeds comes to 35, which is 11 more than 24, by halving alone.
+    for seed in [2117771263647119598u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        if let l = find(luck, |l| assert(arrivals(l, Weather { most: 11 }) == [0, 1, 2, 3]), 100, seed) {
+            found.insert("{l}")
+        }
+    }
+    println("{found}")    // out: {Luck.new([11])}
+    println("{find(luck, |l| assert(arrivals(l, Weather { most: 200 })[3] != 2))!}")    // out: Luck.new([0, 0, 11])
+    println("{find(luck, |l| assert(arrivals(l, Weather { lost_one_in: 5 }).len() == 4))!}")    // out: Luck.new([4])
+    println("{find(luck, |l| assert(arrivals(l, Weather { twice_one_in: 5 }).len() < 6))!}")    // out: Luck.new([4, 0, 0, 4])
+    // The directory is made, and the write after it fails.
+    println("{find(luck, halved)!}")    // out: Luck.new([0, 3])
+
+    // What's printed for a failure can be pasted into a test, and goes the same way there.
+    if let err(e) = isolate(|| halved(Luck.new([0, 3, 1]))) {
+        println(e.message)    // out: assertion failed: a save that failed left [2]
+    }
+    var none_left = Luck.new([7])
+    println("{none_left.of(5)} {none_left.of(5)}")    // out: 2 0
+    var two = Source.from_choices([1, 9, 1, 8])
+    println(any<Luck>(mut two).written())    // out: Luck.new([9, 8])
+
+    let before = unsafe { workers() }
+    println("{find(split, all_counted)!}")    // out: (1, 2)
+    set_workers(before)
+}

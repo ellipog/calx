@@ -1,0 +1,61 @@
+// The program decides which version and ABI a recording must have. Ordinary settings can change.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{exists, write}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.replay.{Tape}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let log = join(dir.copy(), "game.log")
+    var t = Tape.record([("log", "game.log"), ("seed", "1"), ("abi", "1"), ("abi", "2"), ("version", "3")])
+    t.check("position", 7)
+    write(log, t.log())!
+    for mode in ["same", "other_abi", "other_version", "no_tags", "missing"] {
+        if mode == "missing" {
+            write(log, Tape.record([("log", "game.log")]).log())!
+        }
+        let o = Command.new(calx.copy()).args(["replay", "--json", "game.log", "game.calx", "--", String(mode)]).dir(dir.copy()).output()!
+        println("{mode} {o.status.code ?? -1} {o.text().trim()}")
+        assert(not exists(join(dir.copy(), "unexpected")))
+    }
+    // out: same 0 {"schema":1,"result":"same","events":1,"panic":""}
+    // out: other_abi 3 {"schema":1,"result":"unknown","why":"game.log couldn't be played: the log's `abi` is missing or incompatible"}
+    // out: other_version 3 {"schema":1,"result":"unknown","why":"game.log couldn't be played: the log's `version` is missing or incompatible"}
+    // out: no_tags 0 {"schema":1,"result":"same","events":1,"panic":""}
+    // out: missing 3 {"schema":1,"result":"unknown","why":"game.log couldn't be played: the log's `abi` is missing or incompatible"}
+}
+
+// file: game.calx
+import std.env.{args}
+import std.fs.{write_text}
+import std.replay.{Tape, recorded, recorded_value}
+
+fn play(t: mut Tape) {
+    if args()[0] != "same" and args()[0] != "no_tags" {
+        write_text("unexpected", "the body ran")!
+    }
+    t.check("position", 7)
+    assert(t.about("seed") == some(String("1")))
+}
+
+fn value(t: mut Tape) -> i32 {
+    play(mut t)
+    return 1
+}
+
+fn main() {
+    let mode = args()[0].copy()
+    if mode == "no_tags" {
+        recorded("game.log", [("seed", "77")], play)
+    } else if mode == "other_version" {
+        _ = recorded_value("game.log", [("version", "4")], value)
+    } else if mode == "other_abi" {
+        recorded("game.log", [("abi", "2")], play)
+    } else {
+        _ = recorded_value("game.log", [("seed", "77"), ("version", "3"), ("abi", "1"), ("abi", "8")], value)
+    }
+}

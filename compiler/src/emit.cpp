@@ -1828,6 +1828,7 @@ public:
         }
         for (int prop = 0; prop < kProps; prop++) call(hand(t, prop));
         r.hash = hash_strings(text);
+        r.c_name = text[0];
         return r;
     }
 

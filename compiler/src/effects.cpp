@@ -37,19 +37,20 @@ constexpr ModuleEffect kModules[] = {
     {"std.fs", fx_files}, {"std.sqlite", fx_files},
     {"std.net", fx_network}, {"std.net.", fx_network}, {"std.http", fx_network}, {"std.http.", fx_network},
     {"std.env", fx_environment}, {"std.keyring", fx_environment},
+    // The commit, the branch and the time are of the build, and none of them is in the program.
+    {"std.build", fx_environment}, {"std.build_info", fx_environment},
     {"std.process", fx_processes}, {"std.signal", fx_processes},
     {"std.time", fx_clock}, {"std.sim", fx_clock},
     {"std.thread", fx_threads}, {"std.stacks", fx_threads},
+    {"std.sync", fx_threads}, {"std.ring", fx_threads}, {"std.buffers", fx_threads}, {"std.stage", fx_threads}, {"std.workers", fx_threads},
     {"std.io", fx_terminal}, {"std.term", fx_terminal},
-    {"std.random", fx_random},
+    {"std.probe", fx_globals}, {"std.random", fx_random},
     {"std.plugin", fx_native}, {"std.plugin.", fx_native}, {"std.c", fx_native}, {"std.registration", fx_globals},
     // These give the same answer for the same bytes, or keep what they read to themselves.
-    {"std.bytes", 0}, {"std.csv", 0}, {"std.html", 0}, {"std.json", 0}, {"std.bz2", 0}, {"std.crypto", 0}, {"std.crypto.", 0}, {"std.hash", 0},
+    {"std.bytes", 0}, {"std.csv", 0}, {"std.json", 0}, {"std.html", 0}, {"std.bz2", 0}, {"std.crypto", 0}, {"std.crypto.", 0}, {"std.hash", 0},
     {"std.xz", 0}, {"std.image.", 0}, {"std.image", 0}, {"std.lz4", 0}, {"std.opus", 0}, {"std.regex", 0}, {"std.regex.", 0},
     {"std.textwrap", 0}, {"std.unicode", 0}, {"std.unicode.", 0}, {"std.zlib", 0}, {"std.zstd", 0}, {"std.zip", 0},
-    {"std.path", 0}, {"std.panic", 0}, {"std.pool", 0}, {"std.memory", 0}, {"std.core", 0}, {"std.check.", 0},
-    // When and from what the program was built.
-    {"std.build", fx_environment}, {"std.build_info", fx_environment},
+    {"std.path", 0}, {"std.panic", 0}, {"std.pool", 0}, {"std.memory", 0}, {"std.core", 0}, {"std.bounded", 0}, {"std.check.", 0},
     // How long a check may take, and how much memory. See `limits_count`.
     {"std.check", 0}, {"std.model", 0}, {"std.schedule", fx_clock},
     // Its level and where it writes, which are the program's. The functions that only log are `closed`.
@@ -70,7 +71,7 @@ constexpr FunctionEffect kFunctions[] = {
     {"cx_process_memory", fx_environment}, {"cx_process_memory_limit", fx_environment},
     {"cx_sched_inside", fx_globals}, {"cx_sched_choose", fx_globals},
     {"cx_log_config", fx_files | fx_globals}, {"cx_log_write", fx_terminal},
-    {"memcpy", 0}, {"memmove", 0}, {"memset", 0}, {"strlen", 0},
+    {"cx_alloc", 0}, {"cx_free", 0}, {"memcpy", 0}, {"memmove", 0}, {"memset", 0}, {"strlen", 0},
 };
 
 // Functions that aren't looked into: what they read goes nowhere but a log, or is what the test was
@@ -81,15 +82,16 @@ bool closed(std::string_view module, std::string_view name) {
                                    name == "critical" || name == "log");
 }
 
+// They're beside each other in `BMethod`, the first and the last of them here.
+bool is_atomic(BMethod m) { return m >= BMethod::ptr_atomic_load_relaxed && m <= BMethod::ptr_atomic_fetch_add_acq_rel; }
+
 std::uint16_t of_method(BMethod m) {
+    if (is_atomic(m)) return fx_threads;
     switch (m) {
         case BMethod::queue_send: case BMethod::queue_next: case BMethod::queue_wait: case BMethod::queue_wait_for:
         case BMethod::queue_sender: case BMethod::queue_share: case BMethod::queue_close: case BMethod::thread_spawn:
         case BMethod::thread_join: return fx_threads;
         case BMethod::lib_open: case BMethod::lib_find: case BMethod::lib_has: case BMethod::lib_close: return fx_native;
-        case BMethod::ptr_atomic_load_relaxed: case BMethod::ptr_atomic_load_acquire: case BMethod::ptr_atomic_store_relaxed:
-        case BMethod::ptr_atomic_store_release: case BMethod::ptr_atomic_cas_acq_rel: case BMethod::ptr_atomic_fetch_add_relaxed:
-        case BMethod::ptr_atomic_fetch_add_acq_rel: return fx_threads;
         case BMethod::ptr_addr: return fx_addresses;
         default: return 0;
     }
@@ -101,7 +103,7 @@ const char* words_of_method(BMethod m) {
         case BMethod::thread_join: return "waits for a thread";
         case BMethod::lib_open: case BMethod::lib_find: case BMethod::lib_has: case BMethod::lib_close: return "uses a library it opens";
         case BMethod::ptr_addr: return "takes an address as a number, which is another each time it runs";
-        default: return of_method(m) == fx_threads && m < BMethod::queue_send ? "uses memory that threads share" : "uses a queue";
+        default: return is_atomic(m) ? "uses memory that threads share" : "uses a queue";
     }
 }
 
@@ -228,10 +230,14 @@ std::string Effects::name(const Item* f) const {
     return m.rfind("std.", 0) == 0 && !f->is_extern ? m + "." + s : s;
 }
 
+bool Effects::foreign(const Item* f) const {
+    return f->is_extern && module_of(f).rfind("std.", 0) != 0 && !(f->module && f->module->builtin);
+}
+
 std::uint16_t Effects::c_function(const Item* f) const {
     if (f->effects_said) return f->effects & ((1u << kEffects) - 1);
+    if (foreign(f)) return fx_native;
     std::string m = module_of(f);
-    if (m.rfind("std.", 0) != 0 && !(f->module && f->module->builtin)) return fx_native;
     std::string_view n = names_.text(f->name);
     if (!limits_count_ && (m == "std.check" || m == "std.model" || m == "std.schedule")) return 0;
     for (const FunctionEffect& e : kFunctions) {
@@ -260,7 +266,7 @@ const Effects::Own& Effects::own(const Item* f) {
     const Item* written = f->origin ? f->origin : f;
     if (written->isolate == 9 || written->isolate == 10) add(fx_globals, "uses a `Global`");
     if (written->isolate >= 4 && written->isolate <= 8) add(fx_native, "calls a plugin");
-    if (names_.text(written->name) == "context" && module_of(written) == "std.panic") add(fx_globals, "reads what its callers pushed");
+    if (f->name && names_.text(written->name) == "context" && module_of(written) == "std.panic") add(fx_globals, "reads the context its callers gave the thread");
     auto calls = [&](const Type* t, std::uint32_t k) {
         std::pair<const Type*, std::uint32_t> v{t, k};
         if (std::find(o.values.begin(), o.values.end(), v) == o.values.end()) o.values.push_back(v);
@@ -268,6 +274,8 @@ const Effects::Own& Effects::own(const Item* f) {
     walk(f, [&](Expr* e) {
         if (e->kind != ExprKind::call) return;
         if (e->call == CallKind::builtin_method) {
+            // The standard library's own are how it finds memory that threads share, which counts as that.
+            if (e->bmethod == BMethod::ptr_addr && module_of(written).rfind("std.", 0) == 0) return;
             if (std::uint16_t b = of_method(e->bmethod)) add(b, words_of_method(e->bmethod));
             const Type* receiver = e->callee && e->callee->lhs ? e->callee->lhs->type : nullptr;
             for (const Arg& a : e->args) {
@@ -423,7 +431,13 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
         for (const auto& [at, how] : seen) {
             if (!how.fn) continue;
             walk(how.fn, [&](Expr* e) {
-                if (e->kind == ExprKind::struct_lit) left.erase(e->type);
+                // A constant or a variant without a payload can look like an ordinary name.
+                if (e->is_const || e->ref == Ref::const_ || e->ref == Ref::variant ||
+                    e->kind == ExprKind::struct_lit || e->kind == ExprKind::array_lit || e->kind == ExprKind::tuple ||
+                    e->call == CallKind::construct || e->call == CallKind::variant || e->call == CallKind::convert ||
+                    e->call == CallKind::prim_static || e->kind == ExprKind::binary || e->kind == ExprKind::unary) {
+                    left.erase(e->type);
+                }
             });
         }
     }
@@ -595,7 +609,7 @@ std::string list_effects(const Program& program, const Sources& sources, const N
         auto [line, col] = sources.file(r.fn->name_span.file).position(r.fn->name_span.begin);
         (void)col;
         if (json) {
-            out += "{\"function\":\"" + name + "\",\"line\":" + std::to_string(line) + ",\"known\":" + (r.used ? "true" : "false") + ",\"effects\":[";
+            out += "{\"schema\":1,\"function\":\"" + name + "\",\"line\":" + std::to_string(line) + ",\"known\":" + (r.used ? "true" : "false") + ",\"effects\":[";
             for (std::size_t i = 0; i < r.paths.size(); i++) {
                 out += std::string(i ? "," : "") + "{\"effect\":\"" + std::string(effect_name(r.paths[i].bit)) + "\",\"through\":\"" +
                        through(r.paths[i]) + "\"}";

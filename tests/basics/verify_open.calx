@@ -1,0 +1,168 @@
+// What each analysis leaves open is said with its answer: a property is only ever tested, since other
+// values weren't tried, a check of every order doesn't try what a processor may reorder, one of orders at
+// random says there may be others, and a model says that it's about the model. None of them asks a solver
+// or any other program: with nothing but the toolchain on the PATH the answers are the same.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.json.{Json, parse}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn text(j: Json, key: String) -> String {
+    return match j.get(key) {
+        some(Json.Str(s)) => s.copy(),
+        some(v) => "{v}",
+        none => String("nothing"),
+    }
+}
+
+// The answers, with what each assumes.
+fn answers(cmd: own Command) -> List<String> {
+    let o = cmd.args(["verify", "--json", "checks.calx"]).output()!
+    assert(o.error_text().is_empty(), o.error_text())
+    var out = List<String>()
+    for line in o.text().lines() {
+        let j = parse(line)!
+        if text(j, "check") != "nothing" or text(j, "result") == "tested" {
+            let says = if text(j, "kind") == "schedules" { ": {text(j, "says")}" } else { "" }
+            out.push("{text(j, "test")} {text(j, "kind")} {text(j, "result")}{says}")
+        }
+        if let Json.Array(all) = j.get("assumes") {
+            for a in all {
+                if let Json.Str(s) = a {
+                    out.push("  if {s}")
+                }
+            }
+        }
+    }
+    out.push("status {o.status.code ?? -1}")
+    return out
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let first = answers(Command.new(calx.copy()).dir(dir))
+    for line in first {
+        // What a model assumes besides is std.model's to say.
+        if not line.starts_with("  if ") or line.contains("modelled") or line.contains("processor") or line.contains("nothing but the order") {
+            println(line)
+        }
+    }
+    // The linker is beside this clang, so it's all that the PATH holds.
+    let clang = variable("CALX_CC") ?? String("clang")
+    let again = answers(Command.new(calx).dir(dir).env("PATH", parent_dir(clang) ?? variable("PATH")!))
+    println("{again == first}")
+    // out: property test tested
+    // out: model model verified
+    // out:   if what's modelled does what the machine does
+    // out: model_and_code model verified
+    // out:   if what's modelled does what the machine does
+    // out: in_steps model verified
+    // out:   if what's modelled does what the machine does
+    // out: schedule schedules verified: it holds in every order, tried in 1 run of up to 7 steps
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out: some_schedules schedules bounded: holds in 5 orders at random, of up to 7 steps, seed 5257009829446446643; there may be others
+    // out:   if the body depends on nothing but the order of its threads, queues and loops
+    // out:   if memory is shared as those order it: what a processor may reorder isn't tried
+    // out: status 3
+    // out: true
+}
+
+// file: checks.calx
+import std.check.{Source, check}
+import std.model.{Beside, Limits, Machine, verify, verify_against}
+import std.schedule.{every_schedule, random_schedules}
+import std.thread.{Task}
+
+fn small(s: mut Source) -> i64 {
+    return s.int(0, 99)
+}
+
+@test
+fn property() {
+    check(small, |n| assert(n < 100), inputs: 20)
+}
+
+struct Count {
+    n: u64
+}
+
+impl Machine for Count {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return [1, 2]
+    }
+
+    fn take(mut self, step: u64) {
+        self.n = (self.n + step) % 6
+    }
+
+    fn canonical(self) -> Count {
+        return Count { n: self.n }
+    }
+}
+
+struct Real {
+    n: u64
+}
+
+impl Beside<Count> for Real {
+    fn start(s: Count) -> Real {
+        return Real { n: s.n }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n = (self.n + step) % 6
+    }
+
+    fn agrees(self, s: Count) {
+        assert(self.n == s.n)
+    }
+}
+
+@test
+fn model() {
+    verify(Count { n: 0 })
+}
+
+@test
+fn model_and_code() {
+    verify_against<Count, Real>(Count { n: 0 })
+}
+
+@test
+fn in_steps() {
+    verify(Count { n: 0 }, Limits { within: some(3) })
+}
+
+struct Tell {
+    to: Sender<i32>
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(1)
+    }
+}
+
+fn told() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { to: from.sender() })
+    }
+    assert(from.wait() == some(1))
+}
+
+@test
+fn schedule() {
+    every_schedule(told)
+}
+
+@test
+fn some_schedules() {
+    random_schedules(told, 5)
+}

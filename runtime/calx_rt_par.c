@@ -575,7 +575,9 @@ static cx_u64 par_nth(cx_u64 i, cx_u64 n) {
         }
         if (a == 1) break;
     }
-    return (cx_u64)(((unsigned __int128)i * (step % n) + (par_order >> 32)) % n);
+    /* Both factors are below n, which fits in 31 bits (see par_run), and the offset is
+     * 32 bits. Use ordinary 64-bit remainder even on Windows without a 128-bit runtime. */
+    return (i * (step % n) + (par_order >> 32)) % n;
 }
 #endif
 
@@ -3191,7 +3193,10 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
     }
     par_meter m = {0, 0};
     if (base == n) {
-    } else if (par_order && n > 1 && n <= UINT32_MAX) {
+    } else if (par_order && n > 1) {
+        /* Each iteration gets its own chunk. PAR_JOINED occupies the high bit of the
+         * range's lower endpoint, which must be able to advance all the way to n. */
+        if (n > INT32_MAX) cx_panic_text("<parallel>", "too many iterations to choose an order for");
         if (!par_cur) par_top(p, 1, 0, n, body, ctx, 0);
         else if (!par_inner(p, 0, n, body, ctx, 1, 0, &m)) cx_panic_text("<parallel>", "too many loops inside each other to choose an order for");
     } else if (threads <= 1 || n == 1 || (par_cur && !par_inner(p, base, n - base, body, ctx, threads, site ? par_cost(site, body) : 0, &m))) {

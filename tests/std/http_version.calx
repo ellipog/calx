@@ -39,14 +39,16 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: List<u8>) -> List<u8> {
 // The answer to an HTTP/2 GET on `stream`: `:status: 200` from HPACK's static table, 0x88, and
 // `x-thing: seven` written out, in a HEADERS frame, then the body in a DATA frame that ends the
 // stream.
-fn h2_answer(stream: u32, number: u32) -> List<u8> {
+fn h2_headers(stream: u32) -> List<u8> {
     var head: List<u8> = [0x88, 0x00, 7]
     head.extend("x-thing".to_bytes())
     head.push(5)
     head.extend("seven".to_bytes())
-    var out = frame(1, 4, stream, head)
-    out.extend(frame(0, 1, stream, "stream {stream} on connection {number}".to_bytes()))
-    return out
+    return frame(1, 4, stream, head)
+}
+
+fn h2_body(stream: u32, number: u32) -> List<u8> {
+    return frame(0, 1, stream, "stream {stream} on connection {number}".to_bytes())
 }
 
 fn starts_with(bytes: List<u8>, prefix: List<u8>) -> bool {
@@ -62,8 +64,9 @@ fn starts_with(bytes: List<u8>, prefix: List<u8>) -> bool {
 }
 
 // Reads what the peer has sent, and answers each whole request in it. On HTTP/2 the first two
-// streams are answered once both have come, so they must have come over this one connection at
-// once.
+// streams must overlap on one connection. Some libcurl versions wait for response headers
+// before opening another stream. Send those immediately, but hold both bodies until both
+// requests have arrived. Neither request can finish before the second stream opens.
 fn take(net: Net, c: Conn, p: mut Peer) {
     let pre = preface()
     if not p.h2 and starts_with(p.buf, pre) {
@@ -83,13 +86,16 @@ fn take(net: Net, c: Conn, p: mut Peer) {
             p.buf = p.buf[9 + n..]
             if kind == 4 and flags & 1 == 0 {
                 net.write(c, frame(4, 1, 0, List<u8>()))
-            } else if kind == 1 and stream > 3 {
-                net.write(c, h2_answer(stream, p.number))
             } else if kind == 1 {
+                net.write(c, h2_headers(stream))
+                if stream > 3 {
+                    net.write(c, h2_body(stream, p.number))
+                    continue
+                }
                 p.held.push(stream)
                 if p.held.len() == 2 {
                     for s in p.held {
-                        net.write(c, h2_answer(s, p.number))
+                        net.write(c, h2_body(s, p.number))
                     }
                 }
             }

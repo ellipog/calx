@@ -1,0 +1,111 @@
+// `calx test --affected` after only calx.lock changed, so that a git dependency is another commit of
+// its branch: the tests that use the package run, and one that uses nothing of it is left out. A commit
+// that the lock doesn't name changes nothing, and nor does the first one again.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command, Output}
+
+const APP: str = #"
+import dep.{one, two}
+
+@test
+fn uses_one() { assert(one() < 3) }
+@test
+fn uses_two() { assert(two() == 2) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+fn git(dir: String, args: List<String>) -> Output {
+    return Command.new("git").args(args).dir(dir).output()!
+}
+
+// Commits what's in the repository, and gives the commit. It's made by whoever git says is here, and
+// where it knows nobody, as on a build machine, by the test.
+fn commit(repo: String, said: str) -> String {
+    var words: List<String> = []
+    if not git(repo.copy(), ["config", "user.email"]).status.success() {
+        words = ["-c", "user.name=calx", "-c", "user.email=calx@example.com"]
+    }
+    _ = git(repo.copy(), ["add", "-A"])
+    words.extend(["-c", "commit.gpgsign=false", "commit", "--quiet", "-m", String(said)])
+    let made = git(repo.copy(), words)
+    assert(made.status.success(), made.error_text())
+    return git(repo.copy(), ["rev-parse", "HEAD"]).text().trim()
+}
+
+fn dep(repo: String, one: i32, more: str) {
+    write_text("{repo}/dep.calx", "pub fn one() -> i32 \{ return {one} \}\npub fn two() -> i32 \{ return 2 \}\n{more}")!
+}
+
+// What ran and why, what was left out, and the counts.
+fn affected(dir: String, what: str) {
+    println("-- {what}")
+    let o = Command.new(variable("CALX") ?? String("calx")).args(["test", "app.calx", "--affected", "--explain"]).dir("{dir}/app").env("CALX_CACHE", "{dir}/cache").output()!
+    for line in "{o.error_text()}{o.text()}".lines() {
+        if line.starts_with("run ") or line.starts_with("skip ") or line.starts_with("FAIL ") or line.contains("error: ") {
+            println(line)
+        } else if line.contains(" passed, ") {
+            println(line.split(" (")[0])
+        }
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!.replace("\\", "/")
+    let repo = "{dir}/dep"
+    make_dir_all(repo.copy())!
+    make_dir_all("{dir}/app")!
+    _ = git(repo.copy(), ["-c", "init.defaultBranch=main", "init", "--quiet"])
+    write_text("{repo}/calx.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n")!
+    dep(repo, 1, "")
+    let first = commit(repo, "one")
+    let url = if repo.starts_with("/") { "file://{repo}" } else { "file:///{repo}" }
+    write_text("{dir}/app/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = \{ git = \"{url}\", branch = \"main\" \}\n")!
+    write_text("{dir}/app/app.calx", String(APP))!
+    affected(dir, "new")
+    // out: -- new
+    // out: run   uses_one: it hasn't run before
+    // out: run   uses_two: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 3 passed, 0 failed
+    let lock = "{dir}/app/calx.lock"
+    let pinned = read_text(lock.copy())! ?? String()
+    println("{pinned.contains(first)}")    // out: true
+
+    // The branch moves on, and the lock doesn't.
+    dep(repo, 2, "")
+    let second = commit(repo, "two")
+    affected(dir, "a commit that isn't in the lock")
+    // out: -- a commit that isn't in the lock
+    // out: skip  uses_one: it passed with all it uses as it is now
+    // out: skip  uses_two: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 3 unchanged
+    write_text(lock.copy(), pinned.replace(first, second))!
+    // A package at another commit is in another folder, which is part of where a panic says it was.
+    affected(dir, "the lock moved to it")
+    // out: -- the lock moved to it
+    // out: run   uses_one: `one` changed
+    // out: run   uses_two: `two` changed
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 2 passed, 0 failed, 1 unchanged
+    dep(repo, 2, "pub fn three() -> i32 \{ return 3 \}\n")
+    let third = commit(repo, "three")
+    write_text(lock.copy(), pinned.replace(first, third))!
+    affected(dir, "one with a function that nothing uses")
+    // out: -- one with a function that nothing uses
+    // out: run   uses_one: `one` changed
+    // out: run   uses_two: `two` changed
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 2 passed, 0 failed, 1 unchanged
+    write_text(lock, pinned)!
+    affected(dir, "the first again")
+    // out: -- the first again
+    // out: skip  uses_one: it passed with all it uses as it is now
+    // out: skip  uses_two: it passed with all it uses as it is now
+    // out: skip  alone: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 3 unchanged
+    remove_dir_all(dir)!
+}

@@ -1,0 +1,327 @@
+// What `calx test --affected` keeps from one run to the next: it's written whole or not at all, with runs
+// at once and with one that's killed; one a different Calx wrote counts for nothing; a run of some of the
+// tests keeps what's known of the others; and there's a limit to how much of it there is.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, list, make_dir_all, read_text, remove_dir_all, set_modified, temp_dir, write_text}
+import std.process.{Child, Command, Stdio, output_all}
+import std.time.{Timestamp}
+
+// Rounds enough to take some seconds.
+const LONG: u32 = 1500000000
+
+const TESTS: str = #"
+const START: u32 = 1
+fn mix(rounds: u32) -> u32 {
+    var x = START
+    for i in 0..rounds {
+        x = x.wrapping_mul(1664525).wrapping_add(i)
+    }
+    return x
+}
+fn half(n: i32) -> i32 { return n / 2 }
+
+@test
+fn quick() { assert(mix(10) != 0) }
+@test
+fn slow() { assert(mix(ROUNDS) != 7) }
+@test
+fn halves() { assert(half(4) == 2) }
+@test
+fn wrong() { assert(half(4) == 3) }
+"#
+
+fn test(dir: String, more: List<String>) -> Command {
+    var args: List<String> = ["test", "t.calx", "--affected", "--explain"]
+    for m in more {
+        args.push(m.copy())
+    }
+    return Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(args)
+}
+
+// What ran, what was left out, and what else was said, but for the totals and what a failure says.
+fn told(text: String) -> String {
+    var out = List<String>()
+    for line in text.lines() {
+        if line.starts_with("run  ") or line.starts_with("skip ") {
+            let name = line[6..line.find(":")!]
+            out.push(if line.starts_with("run") { "{name}" } else { "({name})" })
+        } else if not (line.starts_with("ok   ") or line.starts_with("FAIL ") or line.starts_with("  ") or line.contains(" passed, ") or line.is_empty()) {
+            out.push(line.copy())
+        }
+    }
+    return out.join(" ")
+}
+
+fn show(what: String, dir: String, more: List<String>) {
+    let o = test(dir, more).output()!
+    println("{what}: {told("{o.error_text()}{o.text()}")}")
+}
+
+fn program(rounds: u32, start: u32, half: str) -> String {
+    return TESTS.replace("ROUNDS", "{rounds}").replace("START: u32 = 1", "START: u32 = {start}").replace("n / 2", half)
+}
+
+// What's kept, which is one file for one test file in debug.
+fn records(dir: String) -> List<String> {
+    var found = List<String>()
+    for name in list("{dir}/cache/affected")! {
+        if name.ends_with(".txt") {
+            found.push("{dir}/cache/affected/{name}")
+        }
+    }
+    return found
+}
+
+struct Lanes {
+    a: u64
+    b: u64
+}
+
+impl Lanes {
+    fn step(mut self, w: u64) {
+        self.a = (self.a ^ w).wrapping_mul(0x9e3779b97f4a7c15)
+        self.a = self.a ^ (self.a >> 32)
+        self.b = (self.b ^ ((w << 23) | (w >> 41))).wrapping_mul(0xc2b2ae3d27d4eb4f)
+        self.b = self.b ^ (self.b >> 29)
+    }
+}
+
+// The hash at the end of a record, of all that's before it.
+fn hash(text: String) -> String {
+    let b = text.to_bytes()
+    var h = Lanes { a: 0xcbf29ce484222325, b: 0x84222325cbf29ce4 }
+    var i: usize = 0
+    var more = true
+    while more {
+        // The last step is of what's left, which can be nothing.
+        more = i + 8 <= b.len()
+        var w: u64 = 0
+        for k in 0usize..8 {
+            if i + k < b.len() {
+                w = w | (u64(b[i + k]) << u32.wrap(8 * k))
+            }
+        }
+        h.step(w)
+        i += 8
+    }
+    h.step(u64(b.len()))
+    return "{h.a:016x}{h.b:016x}"
+}
+
+// Runs at once, all of them in the same cache.
+fn together(what: String, dir: String, runs: List<List<String>>) {
+    let cmds = runs.map(|r| test(dir.copy(), r.copy()))
+    var said = List<String>()
+    for o in output_all(cmds, runs.len())! {
+        let t = told("{o.error_text()}{o.text()}")
+        if not said.contains(t) {
+            said.push(t)
+        }
+    }
+    println("{what}: {said.join(", then ")}")
+}
+
+fn spawn(dir: String, more: List<String>) -> Child {
+    return test(dir, more).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+}
+
+fn old(path: String, hours: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - hours * 3600000 })!
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let source = "{dir}/t.calx"
+    write_text(source.copy(), program(10, 1, "n / 2"))!
+
+    // Six at once with nothing kept yet, and then with all of it.
+    var six = List<List<String>>()
+    for _ in 0..6 {
+        six.push(List<String>())
+    }
+    together("six at once", dir.copy(), six.copy())
+    together("and again", dir.copy(), six.copy())
+
+    // While they run, whoever reads the record finds a whole one.
+    var reads = 0
+    var torn = 0
+    var said = String()
+    for round in 0u32..4 {
+        write_text(source.copy(), program(10, round + 2, "n / 2"))!
+        var children = List<Child>()
+        for _ in 0..6 {
+            children.push(spawn(dir.copy(), []))
+        }
+        while not children.is_empty() {
+            for file in records(dir.copy()) {
+                let text = match read_text(file) {
+                    ok(t) => t ?? String(),
+                    // Windows may not let it be opened as it's replaced.
+                    err(_) => continue,
+                }
+                reads += 1
+                let body = text[0..text.len().saturating_sub(33)]
+                if not text.starts_with("calx tests ") or text != "{body}{hash(body.copy())}\n" {
+                    torn += 1
+                }
+            }
+            var running = List<Child>()
+            while let child = children.pop() {
+                var c = child
+                if c.wait_timeout(0) == none {
+                    running.push(c)
+                } else {
+                    said.push_str(c.wait().error_text())
+                }
+            }
+            children = running
+        }
+    }
+    print(said)
+    println("read some {reads > 20}, {torn} torn, {count(dir.copy(), ".tmp")} left behind")
+    show("after them", dir.copy(), [])
+
+    // Two that run different tests at once: one may lose what the other found, but a test that failed
+    // is never one that passed.
+    for _ in 0..4 {
+        write_text(source.copy(), program(10, 1, "n / 2 + 0"))!
+        _ = output_all([test(dir.copy(), ["wrong"]), test(dir.copy(), ["halves"])], 2)!
+        let o = test(dir.copy(), ["wrong"]).output()!
+        assert(o.text().contains("FAIL  wrong"), o.text())
+    }
+
+    // Some of the tests, which leaves what's known of the others, and why they'd run.
+    write_text(source.copy(), program(10, 1, "n / 2"))!
+    show("all", dir.copy(), [])
+    write_text(source.copy(), program(10, 9, "0 + n / 2"))!
+    show("one", dir.copy(), ["halves"])
+    let o = test(dir.copy(), []).output()!
+    for line in o.text().lines() {
+        if line.starts_with("run ") or line.starts_with("skip ") {
+            println(line)
+        }
+    }
+
+    // Killed as it says how it went, which is when it writes, or before: the next run knows, or it runs
+    // them again.
+    var bad = 0
+    for round in 0u32..8 {
+        write_text(source.copy(), program(10, round + 20, "n / 2"))!
+        var c = spawn(dir.copy(), ["quick", "slow", "halves"])
+        _ = c.wait_for_line(if round % 2 == 0 { " passed, " } else { "ok    halves" }, 60000)
+        c.kill()
+        _ = c.wait()
+        let after = test(dir.copy(), ["quick", "slow", "halves"]).output()!
+        let t = told("{after.error_text()}{after.text()}")
+        if t != "quick slow (halves)" and t != "(quick) (slow) (halves)" {
+            println(t)
+            bad += 1
+        }
+    }
+    println("{bad} wrong after being killed")
+
+    // Stopped in the middle, with one test that had passed: it's a run that never was.
+    write_text(source.copy(), program(10, 1, "n / 2"))!
+    show("before", dir.copy(), ["quick", "slow"])
+    write_text(source.copy(), program(LONG, 2, "n / 2"))!
+    // JSON is flushed after each result. Plain text on a pipe may arrive only after both finish.
+    var c = spawn(dir.copy(), ["quick", "slow", "--json"])
+    let first = c.wait_for_line("\"test\":\"quick\",\"result\":\"passed\"", 60000)
+    c.kill()
+    let killed = c.wait()
+    println("interrupted after quick: {first != none and not killed.status.success()}")
+    show("killed", dir.copy(), ["quick", "slow"])
+
+    // Going back and forth between versions: the last eight that passed are known.
+    for v in 0u32..9 {
+        write_text(source.copy(), program(10, 100 + v, "n / 2"))!
+        _ = test(dir.copy(), ["quick"]).output()!
+    }
+    write_text(source.copy(), program(10, 101, "n / 2"))!
+    show("the eighth from the last", dir.copy(), ["quick"])
+    write_text(source.copy(), program(10, 100, "n / 2"))!
+    show("the ninth", dir.copy(), ["quick"])
+
+    // One another version of Calx wrote, whole as it is, isn't damaged, and says nothing.
+    let file = records(dir.copy())[0].copy()
+    let kept = read_text(file.copy())!!
+    let version = kept.lines()[0].copy()
+    show("as it is", dir.copy(), ["quick"])
+    let body = kept[0..kept.len() - 33]
+    println("sealed the same way {kept == "{body}{hash(body.copy())}\n"}")
+    for other in ["calx tests 1", "calx tests 99"] {
+        assert(other != version)
+        let another = body.replace(version, other)
+        write_text(file.copy(), "{another}{hash(another.copy())}\n")!
+        show("from {other}", dir.copy(), ["quick"])
+    }
+    // Cut short, it is damaged.
+    for part in [1usize, 2, 3] {
+        write_text(file.copy(), kept[0..kept.len() * part / 4])!
+        show("cut", dir.copy(), ["quick"])
+    }
+
+    // What's old goes, as the rest of the cache does: beyond a limit, and what a killed run left.
+    let folder = "{dir}/cache/affected"
+    let large = "x".repeat(400 * 1024)
+    for (name, hours) in [("a", 3), ("b", 2), ("c", 1), ("d", 0)] {
+        write_text("{folder}/{name.repeat(32)}.txt", large.copy())!
+        old("{folder}/{name.repeat(32)}.txt", i64(hours))
+    }
+    for (name, hours) in [("old", 1), ("new", 0)] {
+        write_text("{folder}/{name}.txt.tmp1", "part")!
+        old("{folder}/{name}.txt.tmp1", i64(hours))
+    }
+    for (name, hours) in [("lasting", 72), ("lately", 3)] {
+        make_dir_all("{dir}/cache/tests/{name}")!
+        old("{dir}/cache/tests/{name}", i64(hours))
+    }
+    if exists("{folder}/.trimmed") {
+        old("{folder}/.trimmed", 1)
+    }
+    _ = test(dir.copy(), ["quick"]).env("CALX_CACHE_MB", "1").output()!
+    for name in list(folder.copy())! {
+        if name.starts_with("aa") or name.starts_with("bb") or name.starts_with("cc") or name.starts_with("dd") {
+            println("kept {name[0..1]}")
+        } else if name.contains(".tmp") {
+            println("kept {name}")
+        }
+    }
+    println("kept a run's folder: lately {exists("{dir}/cache/tests/lately")}, lasting {exists("{dir}/cache/tests/lasting")}")
+    show("this one too", dir.copy(), ["halves"])
+    remove_dir_all(dir)!
+    // out: six at once: quick slow halves wrong
+    // out: and again: (quick) (slow) (halves) wrong
+    // out: read some true, 0 torn, 0 left behind
+    // out: after them: (quick) (slow) (halves) wrong
+    // out: all: (quick) (slow) (halves) wrong
+    // out: one: halves
+    // out: run   quick: `mix` changed
+    // out: run   slow: `mix` changed
+    // out: skip  halves: it passed with all it uses as it is now
+    // out: run   wrong: it failed the last time
+    // out: 0 wrong after being killed
+    // out: before: quick slow
+    // out: interrupted after quick: true
+    // out: killed: quick slow
+    // out: the eighth from the last: (quick)
+    // out: the ninth: quick
+    // out: as it is: (quick)
+    // out: sealed the same way true
+    // out: from calx tests 1: quick
+    // out: from calx tests 99: quick
+    // out: cut: calx: what's kept of earlier runs is damaged, so every test counts as new quick
+    // out: cut: calx: what's kept of earlier runs is damaged, so every test counts as new quick
+    // out: cut: calx: what's kept of earlier runs is damaged, so every test counts as new quick
+    // out: kept c
+    // out: kept d
+    // out: kept new.txt.tmp1
+    // out: kept a run's folder: lately true, lasting false
+    // out: this one too: halves
+}
+
+fn count(dir: String, part: str) -> usize {
+    return list("{dir}/cache/affected")!.filter(|n| n.contains(part)).len()
+}

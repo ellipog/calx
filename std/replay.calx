@@ -7,23 +7,34 @@
 /// first that differs in a replay stops it there.
 ///
 /// Nothing is written down but what's given to the tape, and with `Tape.off()` the call costs one
-/// branch, and what it takes to make its name. A log says which version of the format it is, has a checksum for each part, and takes at
-/// most the memory it's given: the oldest parts go first, and a replay then starts from the first
-/// `checkpoint` that's left.
+/// branch, or nothing at all with a `NoTape` in its place. A log says which version of the format it
+/// is, has a checksum for each part, and takes at most the memory it's given: the oldest parts go
+/// first, and a replay then starts from the first `checkpoint` that's left.
 module std.replay
 
-import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
-import std.fs.{FsError, remove_file, rename_synced, write_parts}
-import std.panic.{isolate_unsafe}
+import std.bytes.{hex, put_u32_be, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.check.cases.{test_name}
+import std.env
+import std.fs.{FsError, read, real_path, remove_file, rename_synced, write_parts, write_text}
+import std.panic.{Panic, isolate_unsafe}
+import std.path.{file_name}
 import std.zlib.{crc32_range}
 
 const MAGIC: [u8; 8] = [b'c', b'a', b'l', b'x', b'l', b'o', b'g', 0]
 const VERSION: u32 = 1
 // A part is closed once it's this long, or an eighth of what's kept if that's less.
 const PART: usize = 65536
-// What a part takes in a log besides its bytes: its length and checksum.
+// What a part takes in a log besides its bytes: its length and its checksum.
 const PART_HEAD: usize = 12
 const CHECKPOINT: str = "checkpoint"
+
+// What a log is told about itself here, which `about` can't have in it. std.replay.command has them too.
+const LOG: str = "log"
+const TEST: str = "test"
+const PANIC: str = "panic"
+const PANIC_AT: str = "panic_at"
+const ASKING: str = "panic_asking"
+const OWN: [str; 5] = [PANIC, PANIC_AT, ASKING, LOG, TEST]
 
 /// Why bytes aren't a log that can be played.
 pub enum LogError {
@@ -32,6 +43,8 @@ pub enum LogError {
     Version(u32),
     /// A checksum is wrong, or it ends too soon, in the part at this byte.
     Damaged(usize),
+    /// Its checksums are right, but what it has for the event with this number isn't one.
+    BadEvent(u64),
     /// Its beginning was dropped to save space, and there's no checkpoint after that.
     NoStart,
 }
@@ -42,6 +55,7 @@ impl Display for LogError {
             NotALog => print("not a log of std.replay"),
             Version(n) => print("a log of version {n}, and this program knows version {VERSION}"),
             Damaged(at) => print("damaged in the part at byte {at}"),
+            BadEvent(n) => print("damaged at event {n}"),
             NoStart => print("its beginning was dropped, and it has no checkpoint to start from"),
         }
     }
@@ -58,6 +72,7 @@ enum Mode {
 const NUMBER: u64 = 0
 const BYTES: u64 = 1
 const SECRET: u64 = 2
+const MEDIA: u64 = 3
 const CHECKED: u64 = 4
 
 // What each name's last event held, which the next is written as a change to.
@@ -83,17 +98,24 @@ pub struct Tape {
     scopes: List<String>,
     // How many events there were before the ones that are kept.
     dropped: u64,
-    parts: Deque<List<u8>>,
+    parts: List<List<u8>>,
     kept: usize,
+    // Which of them a replay reads next.
+    reads: usize,
     // The part being written, or read, how far that is, and the event it starts with.
     now: List<u8>,
     at: usize,
     since: u64,
-    // Which of `parts` a replay reads next.
-    next_part: usize,
     names: List<Last>,
     event: u64,
     start: List<u8>?,
+    // The first event a replay didn't come to as it was.
+    strayed: u64?,
+    // Whether what's asked for hasn't come yet, and what it is.
+    asking: bool,
+    asks: String,
+    // Whether a replay came to where its log's run ended as it asked for something, and ended there too.
+    failed_again: bool,
 }
 
 /// Where two logs first differ.
@@ -179,6 +201,8 @@ fn shown(e: Event) -> String {
         String("something it didn't keep")
     } else if (e.kind & 3) == NUMBER {
         "{e.number}"
+    } else if (e.kind & 3) == MEDIA {
+        "{e.number >> 32} bytes with the CRC-32 {hex_of(e.number)}"
     } else if e.bytes.len() <= 24 {
         "{e.bytes}"
     } else {
@@ -187,10 +211,95 @@ fn shown(e: Event) -> String {
     return "`{e.name}` {what}"
 }
 
+// How many bytes there are, and their CRC-32 below that.
+fn fingerprint(bytes: List<u8>) -> u64 {
+    return (u64(bytes.len()).min(0xFFFFFFFF) << 32) | u64(crc32_range(bytes, 0, bytes.len()))
+}
+
+fn hex_of(n: u64) -> String {
+    var sum = List<u8>()
+    put_u32_be(mut sum, u32.wrap(n))
+    return hex(sum)
+}
+
+/// What a program calls on its tape as it runs. `NoTape` has each, and `Tape` has its own.
+pub interface Taped {
+    fn is_on(self) -> bool
+    fn is_recording(self) -> bool
+    fn is_playing(self) -> bool
+    fn number<F: FnMut() -> u64>(mut self, name: String, ask: F) -> u64
+    fn bytes<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8>
+    fn secret<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8>
+    fn media<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8>
+    fn check(mut self, name: String, value: u64)
+    fn check_bytes(mut self, name: String, value: List<u8>)
+    fn checkpoint(mut self, state: List<u8>)
+    fn starts_from(self) -> List<u8>?
+    fn events(self) -> u64
+    fn ended(mut self)
+}
+
+/// A `Tape` that isn't there: it asks what it's asked and does nothing else, without the branch that
+/// `Tape.off()` costs. A program names its tape in one place, `type Trace = NoTape`, and is built with
+/// `Tape` there when there's something to record or replay.
+pub struct NoTape {}
+
+impl NoTape {
+    pub fn off() -> NoTape {
+        return NoTape {}
+    }
+}
+
+impl Taped for NoTape {
+    fn is_on(self) -> bool {
+        return false
+    }
+
+    fn is_recording(self) -> bool {
+        return false
+    }
+
+    fn is_playing(self) -> bool {
+        return false
+    }
+
+    fn number<F: FnMut() -> u64>(mut self, name: String, ask: F) -> u64 {
+        return ask()
+    }
+
+    fn bytes<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8> {
+        return ask()
+    }
+
+    fn secret<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8> {
+        return ask()
+    }
+
+    fn media<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8> {
+        return ask()
+    }
+
+    fn check(mut self, name: String, value: u64) {}
+
+    fn check_bytes(mut self, name: String, value: List<u8>) {}
+
+    fn checkpoint(mut self, state: List<u8>) {}
+
+    fn starts_from(self) -> List<u8>? {
+        return none
+    }
+
+    fn events(self) -> u64 {
+        return 0
+    }
+
+    fn ended(mut self) {}
+}
+
 impl Tape {
     fn of(mode: Mode, about: List<(String, String)>, most: usize, scopes: List<String>) -> Tape {
-        return Tape { mode: mode, told: about.copy(), most: most, scopes: scopes.copy(), dropped: 0, parts: Deque<List<u8>>(), kept: 0,
-            now: [], at: 0, since: 0, next_part: 0, names: [], event: 0, start: none }
+        return Tape { mode: mode, told: about.copy(), most: most, scopes: scopes.copy(), dropped: 0, parts: [], kept: 0, reads: 0, since: 0,
+            now: [], at: 0, names: [], event: 0, start: none, strayed: none, asking: false, asks: String(), failed_again: false }
     }
 
     /// One that does nothing: what's asked through it is asked.
@@ -202,8 +311,6 @@ impl Tape {
     /// to run the program again: its version, its settings, its seed.
     ///
     /// It keeps at most `most` bytes of events, or one part if that's longer, and the oldest go first.
-    /// For a replay to have somewhere to start from, that has to hold a checkpoint and what comes
-    /// after it until the next.
     /// With `scopes`, it writes down only the names that start with one, up to their first `.`: with
     /// `["net"]`, `net.receive` but not `clock`, for which a replay asks the clock again.
     pub fn record(about: List<(String, String)> = [], most: usize = 16777216, scopes: List<String> = []) -> Tape {
@@ -228,37 +335,28 @@ impl Tape {
         var at: usize = 12
         let head = part_at(log, mut at) else fail LogError.Damaged(12)
         let parts = t.read_head(head) else fail LogError.Damaged(12)
-        // Each part goes on after the one before it, and the first where the head says.
-        var last: u64? = none
         while at < log.len() {
             let from = at
             let part = part_at(log, mut at) else fail LogError.Damaged(from)
-            var start: usize = 1
-            let first = take(part, mut start) else fail LogError.Damaged(from)
-            if (if let n = last { first <= n } else { first != t.dropped }) {
-                fail LogError.Damaged(from)
-            }
-            last = some(first)
-            t.parts.push_last(part)
+            t.parts.push(part)
         }
         if u64(t.parts.len()) != parts {
             fail LogError.Damaged(at)
         }
+        if let n = t.first_bad() {
+            fail LogError.BadEvent(n)
+        }
         t.event = t.dropped
-        if t.dropped > 0 and t.parts.len() > 0 {
+        if t.dropped > 0 {
             // Up to the first part that starts with a checkpoint.
-            while t.next_part < t.parts.len() and t.parts[t.next_part][0] == 0 {
-                t.next_part += 1
+            while t.reads < t.parts.len() and t.parts[t.reads][0] == 0 {
+                t.reads += 1
             }
-            if t.next_part == t.parts.len() {
+            if t.reads == t.parts.len() {
                 fail LogError.NoStart
             }
-            var start: usize = 1
-            t.event = take(t.parts[t.next_part], mut start) ?? 0
         }
-        if not t.open_part() {
-            fail LogError.Damaged(12)
-        }
+        _ = t.open_part()
         return t
     }
 
@@ -282,28 +380,55 @@ impl Tape {
         return if at == head.len() { some(parts) } else { none }
     }
 
-    // Goes to the next part of a log that's played, and says whether what it starts with is right.
-    fn open_part(mut self) -> bool {
+    // Goes through every event of every part, so that a replay never comes to what isn't one: right
+    // checksums only say that a log is as it was written, and anything can write one. Gives the number
+    // of the first that's wrong.
+    fn first_bad(mut self) -> u64? {
+        var next = self.dropped
+        for i in 0..self.parts.len() {
+            let part = self.parts[i].copy()
+            if not self.open(part) or self.event != next {
+                return some(next)
+            }
+            while self.at < self.now.len() {
+                if self.read_event() == none {
+                    return some(self.event)
+                }
+            }
+            next = self.event
+        }
         self.now = []
         self.at = 0
         self.names.clear()
-        if self.next_part == self.parts.len() {
-            return true
-        }
-        self.now = self.parts[self.next_part].copy()
-        self.next_part += 1
+        self.start = none
+        return none
+    }
+
+    // Starts to read a part, and says whether what it starts with is right.
+    fn open(mut self, part: own List<u8>) -> bool {
+        self.now = part
         self.at = 1
+        self.names.clear()
         let first = take(self.now, mut self.at) else return false
-        if first != self.event {
-            return false
-        }
-        if self.now[0] != 0 {
+        self.event = first
+        if self.now[0] == 1 {
             let state = take_all(self.now, mut self.at) else return false
             self.names.push(Last { name: String(CHECKPOINT), number: 0, bytes: state.copy() })
             if self.start == none {
                 self.start = some(state)
             }
         }
+        return self.now[0] <= 1
+    }
+
+    // Goes to the next part of a log that's played, and says whether there is one.
+    fn open_part(mut self) -> bool {
+        if self.reads == self.parts.len() {
+            return false
+        }
+        let part = self.parts[self.reads].copy()
+        self.reads += 1
+        assert(self.open(part))
         return true
     }
 
@@ -326,14 +451,19 @@ impl Tape {
             return
         }
         self.kept += self.now.len() + PART_HEAD
-        self.parts.push_last(self.now.copy())
+        self.parts.push(self.now.copy())
         self.now = []
         while self.kept > self.most and self.parts.len() > 1 {
             self.kept -= self.parts[0].len() + PART_HEAD
-            _ = self.parts.pop_first()
+            _ = self.parts.remove(0)
             var at: usize = 1
             self.dropped = take(self.parts[0], mut at) ?? 0
         }
+    }
+
+    /// Whether this one records or plays: what's only worked out for `check` can wait for it.
+    pub fn is_on(self) -> bool {
+        return self.mode != Mode.Off
     }
 
     /// Whether this one writes down what it's asked.
@@ -346,12 +476,7 @@ impl Tape {
         return self.mode == Mode.Playing
     }
 
-    fn tell(mut self, key: str, value: String) {
-        self.told = self.told.filter(|t| t.0 != key)
-        self.told.push((String(key), value.copy()))
-    }
-
-    /// What the recording was told about itself as `key`.
+    /// What the recording was told about itself as `key`, the first value if it was given several.
     pub fn about(self, key: String) -> String? {
         for (k, v) in self.told {
             if k == key {
@@ -365,6 +490,37 @@ impl Tape {
         return self.scopes.is_empty() or self.scopes.contains(scope(name))
     }
 
+    // Keeps what's being asked for, so that a log whose run ended there says so.
+    fn asks_for(mut self, name: String) {
+        self.asking = true
+        self.asks.clear()
+        self.asks.push_str(name)
+    }
+
+    // Ends the replay of a run that ended while it asked for `name` where that did, with the same
+    // panic: there's nothing in the log to give, and what was asked may have an answer by now.
+    @track_caller
+    fn fails_again(mut self, name: String) {
+        if self.mode != Mode.Playing or self.at < self.now.len() or self.reads < self.parts.len() {
+            return
+        }
+        if self.about(ASKING) == some(name.copy()) {
+            self.failed_again = true
+            panic(self.about(PANIC) ?? String())
+        }
+    }
+
+    // Writes down that the run ended with a panic, and where.
+    fn fell(mut self, e: Fell) {
+        self.told.push((String(PANIC), e.said.copy()))
+        if not e.at.is_empty() {
+            self.told.push((String(PANIC_AT), e.at.copy()))
+        }
+        if self.asking {
+            self.told.push((String(ASKING), self.asks.copy()))
+        }
+    }
+
     /// Gives the number `ask` does, from wherever that has it, or the one that's in the log.
     @track_caller
     pub fn number<F: FnMut() -> u64>(mut self, name: String, ask: F) -> u64 {
@@ -372,9 +528,12 @@ impl Tape {
             return ask()
         }
         if self.mode == Mode.Playing {
+            self.fails_again(name)
             return self.next_as(name, NUMBER).number
         }
+        self.asks_for(name)
         let n = ask()
+        self.asking = false
         self.add(name, NUMBER, n, [])
         return n
     }
@@ -386,9 +545,12 @@ impl Tape {
             return ask()
         }
         if self.mode == Mode.Playing {
+            self.fails_again(name)
             return self.next_as(name, BYTES).bytes
         }
+        self.asks_for(name)
         let b = ask()
+        self.asking = false
         self.add(name, BYTES, 0, b)
         return b
     }
@@ -397,14 +559,35 @@ impl Tape {
     /// key, which mustn't be in a log. A replay asks for them again.
     @track_caller
     pub fn secret<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8> {
-        if self.mode != Mode.Off and self.keeps(name) {
-            if self.mode == Mode.Playing {
-                _ = self.next_as(name, SECRET)
-            } else {
-                self.add(name, SECRET, 0, [])
-            }
+        if self.mode == Mode.Off or not self.keeps(name) {
+            return ask()
         }
-        return ask()
+        if self.mode == Mode.Playing {
+            _ = self.next_as(name, SECRET)
+            self.fails_again(name)
+        } else {
+            self.add(name, SECRET, 0, [])
+        }
+        self.asks_for(name)
+        let b = ask()
+        self.asking = false
+        return b
+    }
+
+    /// Gives the bytes `ask` does, and writes down only how many they are and their CRC-32: for a
+    /// picture or a sound, which is long, and which shows what someone saw or said. A replay asks for
+    /// them again, and panics if they aren't the same. `bytes` keeps all of them.
+    @track_caller
+    pub fn media<F: FnMut() -> List<u8>>(mut self, name: String, ask: F) -> List<u8> {
+        if self.mode == Mode.Off or not self.keeps(name) {
+            return ask()
+        }
+        self.fails_again(name)
+        self.asks_for(name)
+        let b = ask()
+        self.asking = false
+        self.checks(Event { name: name.copy(), kind: MEDIA, number: fingerprint(b), bytes: [] })
+        return b
     }
 
     /// Something the program worked out, such as a hash of its state after a tick. A replay that comes
@@ -426,7 +609,7 @@ impl Tape {
 
     @track_caller
     fn checks(mut self, e: Event) {
-        if self.mode == Mode.Off or not self.keeps(e.name) {
+        if not self.keeps(e.name) {
             return
         }
         if self.mode == Mode.Recording {
@@ -441,6 +624,7 @@ impl Tape {
         let at = self.event
         let was = self.next_as(e.name, e.kind)
         if was != e {
+            self.strayed = some(at)
             panic("event {at} was {shown(was)}, and it's {shown(e)} now")
         }
     }
@@ -480,7 +664,7 @@ impl Tape {
     }
 
     fn add(mut self, name: String, kind: u64, number: u64, bytes: List<u8>) {
-        // A checkpoint's own event stays in the part it starts.
+        // A checkpoint's own event stays in the part that starts with it.
         if self.now.is_empty() or (self.now.len() >= PART.min(self.most / 8) and self.event > self.since) {
             self.new_part(none)
         }
@@ -492,7 +676,7 @@ impl Tape {
             self.names.push(Last { name: name.copy(), number: 0, bytes: [] })
         }
         self.event += 1
-        if (kind & 3) == NUMBER {
+        if (kind & 3) == NUMBER or (kind & 3) == MEDIA {
             put(mut self.now, change(self.names[i].number, number))
             self.names[i].number = number
         } else if (kind & 3) == BYTES {
@@ -518,21 +702,19 @@ impl Tape {
     // The next event of a log that's played, or `none` at its end.
     fn next(mut self) -> Event? {
         while self.at >= self.now.len() {
-            if self.next_part == self.parts.len() {
+            if not self.open_part() {
                 return none
             }
-            if not self.open_part() {
-                panic("the log is damaged at event {self.event}")
-            }
         }
-        return some(self.read_event() ?? panic("the log is damaged at event {self.event}"))
+        // `play` went through them all.
+        return some(self.read_event()!)
     }
 
     fn read_event(mut self) -> Event? {
         let first = take(self.now, mut self.at) else return none
         let kind = first & 7
         let i = usize.wrap(first >> 3)
-        if i > self.names.len() or (kind & 3) == 3 {
+        if i > self.names.len() or kind > (BYTES | CHECKED) {
             return none
         }
         if i == self.names.len() {
@@ -540,7 +722,7 @@ impl Tape {
             self.names.push(Last { name: name, number: 0, bytes: [] })
         }
         var e = Event { name: self.names[i].name.copy(), kind: kind, number: 0, bytes: [] }
-        if (kind & 3) == NUMBER {
+        if (kind & 3) == NUMBER or (kind & 3) == MEDIA {
             let by = take(self.now, mut self.at) else return none
             e.number = changed(self.names[i].number, by)
             self.names[i].number = e.number
@@ -568,8 +750,12 @@ impl Tape {
     @track_caller
     fn next_as(mut self, name: String, kind: u64) -> Event {
         let at = self.event
-        let e = self.next() ?? panic("the log ends after {at} events, and the program goes on to `{name}`")
+        let e = self.next() else {
+            self.strayed = some(at)
+            panic("the log ends after {at} events, and the program goes on to `{name}`")
+        }
         if e.name != name or e.kind != kind {
+            self.strayed = some(at)
             panic("event {at} was {shown(e)}, and the program goes on to `{name}`{if e.name == name { " in another way" } else { "" }}")
         }
         return e
@@ -646,8 +832,7 @@ fn part_at(log: List<u8>, at: mut usize) -> List<u8>? {
 }
 
 /// Where two logs first differ, or `none` if the same happened in both, such as those of one program
-/// with one thread and with eight. Events that one of them has dropped are left out of both, and one
-/// that dropped some is compared from its first checkpoint, without which it's `NoStart`.
+/// with one thread and with eight. Events that one of them has dropped are left out of both.
 pub fn first_difference(a: List<u8>, b: List<u8>) -> Difference? ! LogError {
     var x = try Tape.play(a)
     var y = try Tape.play(b)
@@ -675,10 +860,24 @@ pub fn first_difference(a: List<u8>, b: List<u8>) -> Difference? ! LogError {
     }
 }
 
-/// Runs `body` with a tape, and if it panics, writes the log to `path` and panics the same. The log's
-/// `about("panic")` is what the panic said, so that mustn't quote a secret. A tape that plays a log
-/// writes none: there's nothing in it that isn't in the one it plays.
-pub fn save_on_panic<O>(path: String, tape: own Tape, body: fn(mut Tape) -> O) -> O {
+// How a run ended with a panic: what it said and the file's name, line and column, without folders.
+struct Fell {
+    said: String,
+    at: String,
+}
+
+fn fell(e: Panic) -> Fell {
+    let from = e.location.to_bytes()
+    var start = from.len()
+    while start > 0 and not is_slash(from[start - 1]) {
+        start -= 1
+    }
+    return Fell { said: without_paths(e.message), at: e.location[start..].copy() }
+}
+
+// Runs `body` with a tape, and gives the tape back with what `body` gave, or its panic. With
+// `tells` the panic is printed, as the one that goes on from here is at another place.
+fn go<O>(tape: own Tape, body: fn(mut Tape) -> O, tells: bool) -> (Box<Tape>, O?, Panic?) {
     unsafe {
         let p = Box(tape).into_ptr()
         // A panic in `body` leaves the tape whole: it writes only once it has what was asked for.
@@ -688,21 +887,342 @@ pub fn save_on_panic<O>(path: String, tape: own Tape, body: fn(mut Tape) -> O) -
             _ = t.into_ptr()
             o
         }) {
-            ok(o) => {
-                _ = p.to_box()
-                return o
-            },
+            ok(o) => return (p.to_box(), some(o), none),
             err(e) => {
-                var t = p.to_box()
-                if t.value.is_recording() {
-                    t.value.tell("panic", e.message)
-                    match t.value.save(path) {
-                        ok => {},
-                        err(why) => println("the log couldn't be written to {path}: {why}"),
-                    }
+                if tells {
+                    eprint("{e}")
                 }
-                panic("{e.message}")
+                return (p.to_box(), none, some(e))
             },
         }
     }
+}
+
+// What a panic said, with each full path in it as `<path>`: the folders it goes through are nobody's
+// business, and the same panic in another folder is still the same. A path starts at the start of a
+// word with a drive, a `/`, a `\` or a `~/`, and has a folder in it. One with a space goes on as long
+// as another part of it follows.
+fn without_paths(said: String) -> String {
+    let home = (env.variable("USERPROFILE") ?? env.variable("HOME") ?? String()).replace("\\", "/")
+    var out = String()
+    // What's in `out` ends here.
+    var done: usize = 0
+    var i: usize = 0
+    while i < said.len() {
+        let end = if starts_word(said, i) { path_end(said, i, home) } else { none }
+        if let to = end {
+            out.push_str(said[done..i])
+            out.push_str("<path>")
+            done = to
+            i = to
+        } else {
+            i += 1
+        }
+    }
+    out.push_str(said[done..])
+    return out
+}
+
+fn is_slash(b: u8) -> bool {
+    return b == b'/' or b == b'\\'
+}
+
+fn starts_word(said: String, i: usize) -> bool {
+    if i == 0 {
+        return true
+    }
+    let b = said.byte_at(i - 1)
+    // `file:///home/ann/x` is a path, and `https://example.com/x` isn't.
+    let after_colon = b == b':' and (not said[i..].starts_with("//") or said[..i].ends_with("file:"))
+    return after_colon or b <= b' ' or "\"'`([\{<=,;|".to_bytes().contains(b)
+}
+
+// Where the first folder's name starts in a path that starts at `from`, or `none` if none does.
+fn path_start(said: String, from: usize) -> usize? {
+    let drive = from + 2 < said.len() and said.byte_at(from + 1) == b':' and is_slash(said.byte_at(from + 2)) and
+        (said.byte_at(from) | 32) >= b'a' and (said.byte_at(from) | 32) <= b'z'
+    let slash = if drive { from + 2 } else if from < said.len() and said.byte_at(from) == b'~' { from + 1 } else { from }
+    var i = slash
+    while i < said.len() and is_slash(said.byte_at(i)) {
+        i += 1
+    }
+    return if i > slash and i < said.len() and said.byte_at(i) > b' ' { some(i) } else { none }
+}
+
+// Where the path that starts at `from` ends, or `none` if there's none, or no folder in it.
+fn path_end(said: String, from: usize, home: String) -> usize? {
+    let first = path_start(said, from) else return none
+    var i = first
+    // A home's name can have a space in it with nothing after it.
+    if not home.is_empty() and said[from..].replace("\\", "/").starts_with(home) {
+        i = i.max(from + home.len())
+    }
+    // How far it goes for sure, which is to the end of the word after its last slash.
+    var end = i
+    var folders = i > first
+    var in_word = true
+    while i < said.len() {
+        let b = said.byte_at(i)
+        if b == b':' or b == b'"' or b == b'`' or b == b'<' or b == b'>' or b == b'|' or b == b'\n' {
+            break
+        }
+        if b == b' ' or b == b'\t' {
+            if path_start(said, i + 1) != none {
+                break
+            }
+            in_word = false
+        } else if is_slash(b) {
+            folders = true
+            in_word = true
+        }
+        i += 1
+        if in_word {
+            end = i
+        }
+    }
+    // What closes the sentence isn't part of it.
+    while end > first and ".,;)]\}'".to_bytes().contains(said.byte_at(end - 1)) {
+        end -= 1
+    }
+    return if folders { some(end) } else { none }
+}
+
+// Whether `path` is the log that `calx replay` gave the program to play.
+fn is_played(path: String) -> bool {
+    let from = env.variable("CALX_REPLAY_LOG") else return false
+    match real_path(path) {
+        ok(a) => match real_path(from) {
+            ok(b) => return a == b,
+            err(_) => return false,
+        },
+        err(_) => return false,
+    }
+}
+
+fn keep(t: Tape, path: String) {
+    if is_played(path) {
+        println("the log isn't written to {path}, which is the one that's played")
+        return
+    }
+    match t.save(path) {
+        ok => {},
+        err(why) => println("the log couldn't be written to {path}: {why}"),
+    }
+}
+
+/// Runs `body` with a tape, and if it panics, writes the log to `path` and panics the same. The log's
+/// `about("panic")` is what the panic said, with `<path>` for each full path in it, and
+/// `about("panic_at")` the name of the file it was in, its line and its column. A tape that plays a
+/// log writes none, as there's nothing in it that isn't in the one it plays.
+pub fn save_on_panic<O>(path: String, tape: own Tape, body: fn(mut Tape) -> O) -> O {
+    if not tape.is_playing() {
+        refuse(tape.told, OWN[..3])
+    }
+    let (back, gave, why) = go(tape, body, false)
+    var t = back
+    if let e = why {
+        if not t.value.is_playing() {
+            t.value.fell(fell(e))
+            keep(t.value, path)
+        }
+        panic("{e.message}")
+    }
+    return gave!
+}
+
+/// Runs `body` with a tape that writes down what's asked through it, for `calx replay` to run the
+/// program again as it went. If `body` panics, the log goes to `path` first, and with `always` it goes
+/// there at the end too.
+///
+/// `calx replay LOG FILE.calx` runs the program with the log, or with the name of a test after it, that
+/// test. The call whose `path` ends in the log's own name plays it, and says whether everything went the
+/// same or which event is the first that didn't. The same is also the same panic at the same place after
+/// the same events, or as the same thing was asked for. `about` can't have a key that the log is told
+/// here: `log`, `test`, `panic`, `panic_at` or `panic_asking`.
+/// Pass `abi` or `version` in `about` to require a matching value before the replay body runs.
+pub fn recorded(path: String, about: List<(String, String)>, body: fn(mut Tape), always: bool = false) {
+    let (tape, plays) = begun(path, about)
+    var why: Panic? = none
+    unsafe {
+        let p = Box(tape).into_ptr()
+        if let err(e) = isolate_unsafe(|| {
+            var t = p.to_box()
+            body(mut t.value)
+            _ = t.into_ptr()
+        }) {
+            eprint("{e}")
+            why = some(e)
+        }
+        var t = p.to_box()
+        ended(mut t.value, plays, path, always, why)
+    }
+}
+
+/// As `recorded`, for a `body` that gives something, which this gives back.
+pub fn recorded_value<O>(path: String, about: List<(String, String)>, body: fn(mut Tape) -> O, always: bool = false) -> O {
+    let (tape, plays) = begun(path, about)
+    let (back, gave, why) = go(tape, body, true)
+    var t = back
+    ended(mut t.value, plays, path, always, why)
+    return gave!
+}
+
+// A log is told each of `keys` by this module, and one that has its own as well can't be played.
+@track_caller
+fn refuse(about: List<(String, String)>, keys: List<str>) {
+    for (key, _) in about {
+        for k in keys {
+            if key == k {
+                panic("std.replay tells a log its `{key}` itself, so what it's about can't have one")
+            }
+        }
+    }
+}
+
+// Only the program knows which ABI and application version it can replay. As in Tape.about,
+// the first value of each key counts. Ordinary settings come from the recording.
+fn compatible(t: Tape, about: List<(String, String)>) {
+    for key in ["abi", "version"] {
+        for (k, v) in about {
+            if k == key {
+                if t.about(k) != some(v.copy()) {
+                    let why = "the log's `{key}` is missing or incompatible"
+                    told("unreadable", 0, why)
+                    panic("{why}")
+                }
+                break
+            }
+        }
+    }
+}
+
+// The tape for a run that keeps its log at `path`, and whether it plays the log `calx replay` gave.
+fn begun(path: String, about: List<(String, String)>) -> (Tape, bool) {
+    refuse(about, OWN[..])
+    let own_name = file_name(path) ?? panic("a log needs a file name, not `{path}`")
+    let test = test_name()
+    if let from = env.variable("CALX_REPLAY_LOG") {
+        let log = match read(from) {
+            ok(bytes) => bytes,
+            err(e) => {
+                told("unreadable", 0, "{e}")
+                panic("the log {from} can't be read: {e}")
+            },
+        }
+        match Tape.play(log) {
+            // A test that `calx replay` was given the name of plays the log of any, such as of the same
+            // under the name it had.
+            ok(t) => if t.about(LOG) == some(own_name.copy()) and (t.about(TEST) == test or (test != none and test == env.variable("CALX_REPLAY_TEST"))) {
+                compatible(t, about)
+                return (t, true)
+            },
+            err(e) => {
+                told("unreadable", 0, "{e}")
+                panic("{from} can't be played: {e}")
+            },
+        }
+    }
+    var known = about.copy()
+    known.push((String(LOG), own_name))
+    if let name = test {
+        known.push((String(TEST), name))
+    }
+    return (Tape.record(known), false)
+}
+
+// What's left once the run is over: to write the log down, or to say how the replay went. It panics if the
+// run did, with `panicked`, or if the replay didn't go as the log says.
+fn ended(t: mut Tape, plays: bool, path: String, always: bool, panicked: Panic?) {
+    // As the log has it.
+    let now = panicked.map(|e| fell(e))
+    if not plays {
+        if let e = now {
+            t.fell(e)
+        }
+        if always or now != none {
+            keep(t, path)
+        }
+    } else {
+        let events = t.event
+        let said = now.map(|e| e.said.copy())
+        var differs: String? = none
+        if let e = t.strayed {
+            told("differs", e, said ?? "")
+        } else if let left = t.next() {
+            let how = if let p = said { "panicked, `{p}`," } else { String("was done") }
+            differs = some("the program {how} before event {events}, {shown(left)}")
+        } else if let how = ends_otherwise(t, now) {
+            differs = some(how)
+        } else {
+            told("same", events, said ?? "")
+        }
+        if let how = differs {
+            told("differs", events, how)
+            panic("{how}")
+        }
+    }
+    if let e = panicked {
+        panic("{e.message}")
+    }
+}
+
+// How a replay that ended as `now` did something else at its end than its log says, if it did. Many
+// mistakes say the same, such as a failed `assert`, so where it was counts too.
+fn ends_otherwise(t: Tape, now: Fell?) -> String? {
+    let then = t.about(PANIC)
+    if then != now.map(|e| e.said.copy()) {
+        let was = if let p = then { "panicked with `{p}`" } else { String("ended without a panic") }
+        let is = if let e = now { "panics with `{e.said}`" } else { String("ends without a panic") }
+        return some("it {was} then, and {is} now")
+    }
+    let e = now else return none
+    let was = t.about(PANIC_AT) else return none
+    if was == e.at or t.failed_again {
+        return none
+    }
+    let is = if e.at.is_empty() { String("no known place") } else { e.at.copy() }
+    return some("it panicked with `{e.said}` at {was} then, and at {is} now")
+}
+
+// Says how a replay went where `calx replay` looks for it.
+fn told(result: str, event: u64, why: String) {
+    if let to = env.variable("CALX_REPLAY_RESULT") {
+        match write_text(to, "{result}\n{event}\n{why}") {
+            ok => {},
+            err(e) => println("how the replay went couldn't be written to {to}: {e}"),
+        }
+    }
+}
+
+/// What a log holds.
+pub struct Summary {
+    /// The first value for each key, in the order the keys were given.
+    pub about: List<(String, String)>,
+    /// The first event that's kept, and how many there were in all.
+    pub first: u64,
+    pub events: u64,
+    /// The names of the events that are kept, in the order they first came, and how many of each.
+    pub names: List<(String, u64)>,
+}
+
+/// Goes through a log, and says what's in it.
+pub fn summary(log: List<u8>) -> Summary ! LogError {
+    var t = try Tape.play(log)
+    var s = Summary { about: [], first: t.event, events: 0, names: [] }
+    // The command's display and comparison must see the same values as Tape.about.
+    var seen = Set<String>()
+    for (k, v) in t.told {
+        if not seen.contains(k) {
+            seen.insert(k.copy())
+            s.about.push((k.copy(), v.copy()))
+        }
+    }
+    while let e = t.next() {
+        match s.names.position(|n| n.0 == e.name) {
+            some(i) => s.names[i].1 += 1,
+            none => s.names.push((e.name.copy(), 1)),
+        }
+    }
+    s.events = t.event
+    return s
 }

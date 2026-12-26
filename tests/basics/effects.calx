@@ -122,7 +122,7 @@ fn less_than_it_may() -> i64 {
 
 // A C function's effects are what its declaration says, for one or for a block of them.
 @deterministic
-extern "C" fn labs(a: i32) -> i32
+extern "C" fn abs(a: i32) -> i32
 
 @effects("terminal")
 extern "C" {
@@ -131,17 +131,17 @@ extern "C" {
 
 @deterministic
 fn positive(a: i32) -> i32 {
-    return unsafe { labs(a) }
+    return unsafe { abs(a) }
 }
 
 @effects("terminal")
 fn shout() {
-    if labs_of(1) == 2 {
+    if abs_of(1) == 2 {
         _ = unsafe { puts("x".as_ptr()) }
     }
 }
 
-fn labs_of(a: i32) -> i32 {
+fn abs_of(a: i32) -> i32 {
     return positive(a)
 }
 

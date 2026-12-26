@@ -182,23 +182,23 @@ fn main() {
     // It can always be answered, though it may be lost each time.
     verify(Line { asked: false, sent: false, retries: true })    // out: note: verified: all 3 states, 4 steps between them, 2 deep
     fails(|| verify(Line { asked: false, sent: false, retries: true }, Limits { within: some(10) }))
-    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out: the machine breaks no rule in any state, but these steps leave something owed:
     // out:     start: Line { asked: false, sent: false, retries: true }
-    // out:     and from here, again and again:
     // out:     1. Ask: Line { asked: true, sent: true, retries: true }
+    // out:     and from here, again and again:
     // out:     2. Lose: Line { asked: true, sent: false, retries: true }
     // out:     3. Send: Line { asked: true, sent: true, retries: true }
     // out:   what's owed may never come: the last steps can go round for ever
     // out: something owed may never come
     fails(|| verify(Line { asked: false, sent: false, retries: false }))
-    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out: the machine leaves something owed after these steps, none of which breaks a rule:
     // out:     start: Line { asked: false, sent: false, retries: false }
     // out:     1. Ask: Line { asked: true, sent: true, retries: false }
     // out:     2. Lose: Line { asked: true, sent: false, retries: false }
     // out:   it stops with something still owed
     // out: something owed may never come
     fails(|| verify(Doors { at: 0 }))
-    // out: the machine breaks no rule in the 3 states looked at, but these steps leave something owed:
+    // out: the machine breaks no rule in any state, but these steps leave something owed:
     // out:     start: Doors { at: 0 }
     // out:     1. 1: Doors { at: 1 }
     // out:   what's owed here can never come, whatever happens next

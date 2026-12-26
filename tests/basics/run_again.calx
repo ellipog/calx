@@ -1,0 +1,235 @@
+// The command a failure gives can be pasted into a shell and fails the same way again, whatever the file and
+// its folder are called: with spaces, with letters past ASCII, and with what a shell takes for itself. The
+// other commands take such a file too, and so do the inputs `--save` keeps and a log.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{list, make_dir, remove_dir_all, temp_dir, write_text}
+import std.json.{parse}
+import std.path.{parent_dir}
+import std.process.{Command, Output}
+
+const TESTS: str = #"
+import std.check.{property}
+import std.model.{Machine, verify}
+import std.schedule.{every_schedule}
+import std.thread.{Task}
+
+@property
+fn small(n: i64) -> bool { return n < 77 }
+
+struct Up { n: i64 }
+impl Machine for Up {
+    type Step = i64
+    fn steps(self) -> List<i64> { return [1, 2] }
+    fn take(mut self, step: i64) {
+        self.n += step
+        assert(self.n != 5, "it's five")
+    }
+    fn finished(self) -> bool { return true }
+}
+@test
+fn five() { verify(Up { n: 0 }) }
+
+struct Tell { n: i32, to: Sender<i32> }
+impl Task for Tell { fn run(own self) { self.to.send(self.n) } }
+fn two() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    let a = from.wait() ?? 0
+    _ = from.wait()
+    assert(a == 1, "2 came first")
+}
+@test
+fn order() { every_schedule(|| two()) }
+"#
+
+const LOGGED: str = #"
+import std.replay.{Tape, recorded_value}
+
+fn play(t: mut Tape) -> u64 {
+    let n = t.number("luck", || 3)
+    t.check("sum", n * 2)
+    return n
+}
+
+fn main() {
+    println("{recorded_value("NAME.log", [("game", "dice")], play, always: true)}")
+    // out: calx test --workers 2 plain.calx small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out: calx test --workers 2 "my p.calx" small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out:   five true
+    // out:   order true
+    // out:   verify true true
+    // out: calx test --workers 2 'a&b; (c)!.calx' small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out: calx test --workers 2 '$HOME `x`.calx' small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out: calx test --workers 2 "größe.calx" small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out:   five true
+    // out:   order true
+    // out:   verify true true
+    // out: calx test --workers 2 i't'"'"'s $5.calx' small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out: calx test --workers 2 '$1.calx' small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out: calx test --workers 2 ./'$1'"'"'s '"‘"'x'"’"'.calx' small_holds --replay 1-1lie859hzamce-49
+    // out:   1 true
+    // out:   five true
+    // out:   order true
+    // out:   verify true true
+    // out: true
+    // out: seed 7: small_holds fails after 9 inputs that held:
+    // out: seed 7: n = 77
+    // out: seed 7: it was first n = 4246449983328456924
+    // out: seed 7: made smaller 59 times in 160 tries, seed 7
+    // out: seed 8: small_holds fails after 2 inputs that held:
+    // out: seed 8: n = 77
+    // out: seed 8: it was first n = 7096298321383893475
+    // out: seed 8: made smaller 60 times in 161 tries, seed 8
+    // out: my p:
+    // out:   saved in my p.cases
+    // out:   small_holds fails again with an input saved in my p.cases:
+    // out:   [my p.cases]
+    // out:   run   holds: it hasn't run before
+    // out:   skip  holds: it passed with all it uses as it is now
+    // out:   effects holds  none
+    // out:   check 1 "my p.calx" "`x` is never used"
+    // out:   3
+    // out:   replay 0 log: my p.log
+    // out:   replay 0 the same: 2 events
+    // out: größe:
+    // out:   saved in größe.cases
+    // out:   small_holds fails again with an input saved in größe.cases:
+    // out:   [größe.cases]
+    // out:   run   holds: it hasn't run before
+    // out:   skip  holds: it passed with all it uses as it is now
+    // out:   effects holds  none
+    // out:   check 1 "größe.calx" "`x` is never used"
+    // out:   3
+    // out:   replay 0 log: größe.log
+    // out:   replay 0 the same: 2 events
+}
+"#
+
+fn calx(dir: String, args: List<String>) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).dir(dir).env("CALX_CACHE", "{dir}/cache").args(args).output()!
+}
+
+// What it says with what a failure is, and to run it again with.
+fn command(o: Output) -> String {
+    for line in o.text().lines() {
+        if let (_, words) = line.split_once("to run it again: ") {
+            return words
+        }
+    }
+    panic("nothing to run again: {o.text()}{o.error_text()}")
+}
+
+// Runs a line in a shell in which `calx` is this one. Which shells there are: the system's own, and sh on
+// Windows too, where it's there, as in Git's terminal.
+fn paste(dir: String, line: String) -> List<Output> {
+    var all = List<Output>()
+    let exe = variable("CALX") ?? String("calx")
+    if os() == "windows" {
+        let first = "function calx \{ & $env:CALX_PASTED @args \}; {line}; exit $LASTEXITCODE"
+        all.push(Command.new("powershell").dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").env("CALX_PASTED", exe.copy()).args(["-NoProfile", "-NonInteractive", "-Command", first]).output()!)
+    }
+    match Command.new("sh").dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").env("CALX_PASTED", exe.copy()).args(["-c", "calx() \{ \"$CALX_PASTED\" \"$@\"; \}; {line}"]).output() {
+        ok(o) => all.push(o),
+        err(e) => assert(os() == "windows", "{e}"),
+    }
+    return all
+}
+
+// Whether each shell runs that one test, and it fails as it did.
+fn again(dir: String, line: String, name: String, why: String) -> bool {
+    var same = true
+    for o in paste(dir.copy(), line.copy()) {
+        let text = o.text()
+        let one = text.contains("FAIL  {name}") and text.contains(why.copy()) and text.contains("0 passed, 1 failed")
+        if o.status.code != some(1) or not one {
+            println("{line}: {o.status}\n{text}{o.error_text()}")
+            same = false
+        }
+    }
+    return same
+}
+
+// What it said, but for how long it took.
+fn untimed(o: Output) -> String {
+    let text = o.text()
+    return text[0..text.find_last(" (")!].copy()
+}
+
+fn main() {
+    let dir = "{temp_dir()!}/wide räume"
+    make_dir(dir.copy())!
+    let names = ["plain", "my p", "a&b; (c)!", "$HOME `x`", "größe", "it's $5", "$1", "$1's ‘x’"]
+    for (i, name) in names.enumerate() {
+        let file = "{name}.calx"
+        write_text("{dir}/{file}", TESTS)!
+        let o = calx(dir.copy(), ["test", file.copy(), "small", "--seed", "7", "--workers", "2"])
+        let line = command(o)
+        println(line)
+        println("  {o.status.code ?? -1} {again(dir.copy(), line, "small_holds", "small_holds fails with the input it was given")}")
+        if i % 3 != 1 {
+            continue
+        }
+        for (test, why) in [("five", "it's five"), ("order", "2 came first")] {
+            let one = command(calx(dir.copy(), ["test", file.copy(), String(test)]))
+            println("  {test} {again(dir.copy(), one, String(test), String(why))}")
+        }
+        // And `calx verify` gives the same one.
+        for text in calx(dir.copy(), ["verify", "--json", file.copy(), "five"]).text().lines() {
+            let j = parse(text)!
+            if let last = j.get("again")?.as_str() {
+                println("  verify {j.get("file")?.as_str() == some(file.copy())} {again(dir.copy(), last, "five", "it's five")}")
+            }
+        }
+    }
+    // The same seed gives the same inputs, and so the same words. Another finds it with others.
+    let first = calx(dir.copy(), ["test", "plain.calx", "small", "--seed", "7"])
+    let second = calx(dir.copy(), ["test", "plain.calx", "small", "--seed", "7"])
+    println("{untimed(first) == untimed(second)}")
+    let other = calx(dir.copy(), ["test", "plain.calx", "small", "--seed", "8"])
+    for (seed, o) in [(7, first), (8, other)] {
+        for line in o.text().lines() {
+            if line.contains("n = ") or line.contains(", seed ") or line.contains("fails after") {
+                println("seed {seed}: {line.trim()}")
+            }
+        }
+    }
+    for name in ["my p", "größe"] {
+        let file = "{name}.calx"
+        println("{name}:")
+        for o in [calx(dir.copy(), ["test", file.copy(), "small", "--save"]), calx(dir.copy(), ["test", file.copy(), "small"])] {
+            for line in o.text().lines() {
+                if line.contains("saved") or line.contains("kept") {
+                    println("  {line.trim()}")
+                }
+            }
+        }
+        println("  {list(dir.copy())!.filter(|f| f.starts_with(name) and f.ends_with(".cases"))}")
+        write_text("{dir}/{file}", "@test\nfn holds() \{ assert(1 + 1 == 2) \}\n")!
+        for _ in 0..2 {
+            println("  {calx(dir.copy(), ["test", file.copy(), "--affected", "--explain"]).text().lines()[0]}")
+        }
+        println("  effects {calx(dir.copy(), ["effects", file.copy()]).text().trim()}")
+        write_text("{dir}/{file}", "fn main() \{ let x: u8 = \"\" \}\n")!
+        let text = calx(dir.copy(), ["check", "--json", file.copy()])
+        let j = parse(text.text().lines()[0])!
+        println("  check {text.status.code ?? -1} {j.get("file")!} {j.get("message")!}")
+        write_text("{dir}/{file}", LOGGED.replace("NAME", name))!
+        println("  {calx(dir.copy(), ["run", file.copy()]).text().trim()}")
+        for o in [calx(dir.copy(), ["replay", "{name}.log"]), calx(dir.copy(), ["replay", "{name}.log", file.copy()])] {
+            let said = o.text().lines()
+            println("  replay {o.status.code ?? -1} {said[said.len() - 1]}")
+        }
+    }
+    remove_dir_all(parent_dir(dir)!)!
+}
