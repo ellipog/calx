@@ -1,0 +1,70 @@
+import std.env.{args, os, variable}
+import std.fs.{is_file, read_text}
+import std.path
+import std.time.{Instant}
+
+enum MyKind {
+    Alpha
+    Beta
+    Gamma
+}
+
+struct ItemBox {
+    pub k: MyKind
+    pub s: String
+    pub xs: List<i64>
+}
+
+fn ret_pair(a: i64) -> (i64, String) {
+    return (a + 1, "val={a}")
+}
+
+fn main() {
+    println("1: os={os()}")
+    let t0 = unsafe { Instant.now() }
+    let av = args()
+    println("2: args_len={av.len()}")
+    if let v = variable("PATH") {
+        println("3: env PATH non_empty={not v.is_empty()}")
+    }
+    let isf = is_file("tests/basics/hello.calx")
+    println("4: is_file={isf}")
+    let src = match read_text("tests/basics/hello.calx") {
+        ok(some(t)) => t,
+        ok(none) => String("none"),
+        err(_) => String("err"),
+    }
+    println("5: read_text len={src.len()}")
+    var m = Map<String, i64>()
+    for i in 0i64..40 {
+        m.insert("key_{i}", i * 10)
+    }
+    let mv = m.get("key_25") ?? -1
+    println("6: map get={mv} len={m.len()}")
+    var m2 = Map<i32, String>()
+    m2.insert(7, String("seven"))
+    if let s7 = m2.find(7) {
+        println("7: map i32->str={s7}")
+    }
+    let (p1, p2) = ret_pair(41)
+    println("8: tuple=({p1}, {p2})")
+    var sb = String("hello")
+    sb.push(' ')
+    sb.push_str("world")
+    let sl = sb[0..5]
+    println("9: sb={sb} sl={sl} sw={sb.starts_with("hel")} ew={sb.ends_with("rld")}")
+    let bx = ItemBox { k: MyKind.Beta, s: String("ok"), xs: [10, 20, 30] }
+    let knum = match bx.k {
+        Alpha => 1,
+        Beta | Gamma => 2,
+    }
+    let bx2 = bx.copy()
+    println("10: struct={bx2.s} knum={knum} xs1={bx2.xs[1]}")
+    let t1 = unsafe { Instant.now() }
+    println("11: elapsed_ok={t1.secs_since(t0) >= 0.0}")
+    let fp = f64.parse("3.14159") ?? 0.0
+    println("12: f64.parse={i64.saturate(fp * 1000.0)}")
+    let pdir = path.parent_dir("a/b/c.calx") ?? String("?")
+    let pj = path.join(pdir, "d.calx")
+    println("13: path={pj}")
+}

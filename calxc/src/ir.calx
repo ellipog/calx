@@ -30,6 +30,8 @@ pub enum IrOp {
     Shl
     Shr
     UShr
+    Rotl
+    Rotr
     Neg
     Not
     BitNot
@@ -39,6 +41,7 @@ pub enum IrOp {
     FMul
     FDiv
     FNeg
+    FSqrt
     I2F
     F2I
     // Comparisons (result is Bool 0/1)
@@ -67,11 +70,52 @@ pub enum IrOp {
     ListGetUnchecked // a = list, b = index (BCE-proven safe)
     ListSet    // a = list, b = index, c = val (bounds-checked)
     ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
-    // Strings (length-prefixed [len: i64][bytes...][0])
-    StrLen     // a = str
-    StrByteAt  // a = str, b = idx
-    StrConcat  // a = str1, b = str2
-    StrEq      // a = str1, b = str2
+    ListCopy         // a = list -> deep-copied 1-level List<T>
+    // Auto-vectorized AVX2 256-bit reductions (with automatic scalar tail!)
+    VecListSumI64    // a = list -> i64 sum of all elements via 16-wide AVX2 vpaddq
+    VecAltRecipF64   // a = steps(i64), b = init_sign(f64), imm = stride, imm2 = offset -> f64 via 8-wide AVX2 vdivpd/vaddpd
+    // Option / Result tagged pair [tag: i64, val: i64]
+    PairNew          // a = tag, b = val -> ptr
+    PairTag          // a = pair -> i64
+    PairVal          // a = pair -> i64
+    // Strings (unified mutable/immutable StrBuf { data: *u8, len: i64, cap: i64 })
+    StrLen           // a = str -> i64
+    StrByteAt        // a = str, b = idx -> i64 (0..255)
+    StrConcat        // a = str1, b = str2 -> str
+    StrEq            // a = str1, b = str2 -> bool
+    StrCopy          // a = str -> str
+    StrPushByte      // a = str, b = byte -> void (mutates str in-place)
+    StrPushStr       // a = str, b = other -> void (mutates str in-place)
+    StrSlice         // a = str, b = start, c = end (-1 = len) -> str
+    StrStartsWith    // a = str, b = prefix -> bool
+    StrEndsWith      // a = str, b = suffix -> bool
+    StrReplace       // a = str, b = from, c = to -> str
+    StrFromUtf8      // a = list_u8 -> Option<Str>
+    I64ToStr         // a = i64 -> str
+    F64ToStr         // a = f64 -> str
+    BoolToStr        // a = bool -> str
+    F64Parse         // a = str -> Option<f64>
+    F64ToBits        // a = f64 -> i64
+    // Hash Tables: Map<K, V> & Set<K>
+    MapNew           // imm = key_is_str (0 or 1) -> ptr
+    MapInsert        // a = map, b = key, c = val -> void
+    MapGet           // a = map, b = key -> Option<V>
+    MapContains      // a = map, b = key -> bool
+    MapRemove        // a = map, b = key -> void
+    MapLen           // a = map -> i64
+    MapCopy          // a = map -> ptr
+    // Native OS / FS / Time / Process Runtime (zero libc, direct KERNEL32 / Linux syscalls)
+    OsArgs           // -> List<Str> (argv[1..])
+    OsName           // -> Str ("windows" / "linux")
+    OsEnv            // a = name_str -> Option<Str>
+    OsExit           // a = exit_code -> void
+    TimeNowNs        // -> i64 monotonic nanoseconds
+    FsIsFile         // a = path_str -> bool
+    FsReadText       // a = path_str -> Result<Option<Str>, Str>
+    FsWriteBytes     // a = path_str, b = list_u8 -> Result<void, Str>
+    FsRemove         // a = path_str -> Result<void, Str>
+    FsTempDir        // -> Result<Str, Str>
+    ProcRun          // a = prog_str, b = args_list, imm = capture(0/1) -> Result<ProcOut, Str>
     // Calls & Builtins
     Call       // imm = fn_idx, args = call_args
     PrintStr   // a = str
@@ -226,6 +270,8 @@ fn op_name(op: IrOp) -> String {
         Shl => String("shl"),
         Shr => String("shr"),
         UShr => String("ushr"),
+        Rotl => String("rotl"),
+        Rotr => String("rotr"),
         Neg => String("neg"),
         Not => String("not"),
         BitNot => String("bitnot"),
@@ -234,6 +280,7 @@ fn op_name(op: IrOp) -> String {
         FMul => String("fmul"),
         FDiv => String("fdiv"),
         FNeg => String("fneg"),
+        FSqrt => String("fsqrt"),
         I2F => String("i2f"),
         F2I => String("f2i"),
         CmpEq => String("cmp.eq"),
@@ -259,10 +306,47 @@ fn op_name(op: IrOp) -> String {
         ListGetUnchecked => String("list.get.unchecked"),
         ListSet => String("list.set"),
         ListSetUnchecked => String("list.set.unchecked"),
+        ListCopy => String("list.copy"),
+        VecListSumI64 => String("vec.list.sum.i64"),
+        VecAltRecipF64 => String("vec.alt.recip.f64"),
+        PairNew => String("pair.new"),
+        PairTag => String("pair.tag"),
+        PairVal => String("pair.val"),
         StrLen => String("str.len"),
         StrByteAt => String("str.byte_at"),
         StrConcat => String("str.concat"),
         StrEq => String("str.eq"),
+        StrCopy => String("str.copy"),
+        StrPushByte => String("str.push_byte"),
+        StrPushStr => String("str.push_str"),
+        StrSlice => String("str.slice"),
+        StrStartsWith => String("str.starts_with"),
+        StrEndsWith => String("str.ends_with"),
+        StrReplace => String("str.replace"),
+        StrFromUtf8 => String("str.from_utf8"),
+        I64ToStr => String("i64.to_str"),
+        F64ToStr => String("f64.to_str"),
+        BoolToStr => String("bool.to_str"),
+        F64Parse => String("f64.parse"),
+        F64ToBits => String("f64.to_bits"),
+        MapNew => String("map.new"),
+        MapInsert => String("map.insert"),
+        MapGet => String("map.get"),
+        MapContains => String("map.contains"),
+        MapRemove => String("map.remove"),
+        MapLen => String("map.len"),
+        MapCopy => String("map.copy"),
+        OsArgs => String("os.args"),
+        OsName => String("os.name"),
+        OsEnv => String("os.env"),
+        OsExit => String("os.exit"),
+        TimeNowNs => String("time.now_ns"),
+        FsIsFile => String("fs.is_file"),
+        FsReadText => String("fs.read_text"),
+        FsWriteBytes => String("fs.write_bytes"),
+        FsRemove => String("fs.remove"),
+        FsTempDir => String("fs.temp_dir"),
+        ProcRun => String("proc.run"),
         Call => String("call"),
         PrintStr => String("print.str"),
         PrintInt => String("print.i64"),
