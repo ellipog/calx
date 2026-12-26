@@ -1,0 +1,33 @@
+// A library runs on the runtime of the program that opens it, which wasn't built to count, so std.probe is
+// refused in one. Nor does a WebAssembly module's runtime count.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/lib.calx", #"
+    import std.probe.{Counts}
+
+    @export
+    pub fn quiet() -> bool {
+        return unsafe { Counts.now() }.is_quiet()
+    }
+    "#)!
+    let exe = variable("CALX") ?? String("calx")
+    let ways: List<List<String>> = [
+        ["build", "--lib", "lib.calx"],
+        ["build", "--lib", "--release", "lib.calx"],
+        ["build", "--target", "wasm32", "lib.calx"],
+    ]
+    for args in ways {
+        let out = Command.new(exe.copy()).args(args).dir(dir.copy()).output()!
+        let first = out.error_text().lines()[0].copy()
+        println("{out.status.success()} {first}")
+    }
+    // out: false calx: a library made with --lib runs on the runtime of the program that opens it, so std.probe can't count there; use it in the program
+    // out: false calx: a library made with --lib runs on the runtime of the program that opens it, so std.probe can't count there; use it in the program
+    // out: false lib.calx:1:1: error: `std.probe` isn't available when targeting `wasm32`: the runtime of a WebAssembly module doesn't count what it does
+    remove_dir_all(dir)!
+}

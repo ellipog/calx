@@ -1,0 +1,406 @@
+// The compiler works out what each function can do, and the runtime counts what it does. Whatever is
+// counted has to be something the compiler said: the two share nothing but the program.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/main.calx", #"
+    import std.bigint.{BigInt}
+    import std.csv
+    import std.decimal.{Decimal}
+    import std.diff
+    import std.env
+    import std.fs.{exists, read_text, write_text}
+    import std.hash.{sha256}
+    import std.html
+    import std.json
+    import std.memory.{Global, trim}
+    import std.panic.{isolate}
+    import std.path.{parent_dir}
+    import std.probe.{Counts}
+    import std.random.{Random}
+    import std.regex.{Regex}
+    import std.textwrap
+    import std.thread.{Task, sleep}
+    import std.time.{Instant, ThreadClock, Timestamp}
+    import std.url
+    import std.zlib.{Format, compress}
+
+    struct Pair {
+        a: String
+        b: List<i32>
+    }
+
+    interface Shape {
+        fn name(self) -> String
+    }
+
+    struct Square {
+        side: i32
+    }
+
+    impl Shape for Square {
+        fn name(self) -> String {
+            return "square {self.side}"
+        }
+    }
+
+    struct Sends {
+        out: Sender<i32>
+    }
+
+    impl Task for Sends {
+        fn run(own self) {
+            self.out.send(5)
+        }
+    }
+
+    fn nothing() {
+    }
+
+    fn arithmetic() {
+        var t = 1i64
+        for i in 1..50 {
+            t = t.wrapping_mul(i64(i)) ^ (t >> 3)
+        }
+        assert(t != 0)
+    }
+
+    fn array() {
+        var xs: [i32; 16] = [0; 16]
+        for i in 0usize..16 {
+            xs[i] = i32.wrap(i) * 3
+        }
+        assert(xs[15] == 45)
+    }
+
+    fn list() {
+        var xs = List<i32>()
+        for i in 0..100 {
+            xs.push(i)
+        }
+        xs.sort()
+        assert(xs.len() == 100)
+    }
+
+    fn list_of_texts() {
+        var xs: List<String> = ["b", "a", "c"]
+        xs.sort()
+        xs.reverse()
+        assert(xs.join(",") == "c,b,a")
+    }
+
+    fn deque() {
+        var d = Deque<i32>()
+        for i in 0..20 {
+            d.push_last(i)
+        }
+        assert(d.pop_first() == some(0))
+    }
+
+    fn queue() {
+        var q = PriorityQueue<i32>()
+        for i in 0..20 {
+            q.push(20 - i)
+        }
+        assert(q.pop() == some(1))
+    }
+
+    fn map() {
+        var m = Map<String, i32>()
+        m.insert("one", 1)
+        m.insert("two", 2)
+        assert(m.len() == 2 and m["two"] == 2)
+    }
+
+    fn sorted_map() {
+        var m = SortedMap<i32, i32>()
+        for i in 0..100 {
+            m.insert(i, i)
+        }
+        assert(m.len() == 100)
+    }
+
+    fn linked_map() {
+        var m = LinkedMap<i32, String>()
+        m.insert(1, "x")
+        assert(m.len() == 1)
+    }
+
+    fn slot_map() {
+        var m = SlotMap<String>()
+        let h = m.insert("x")
+        assert(m[h] == "x")
+    }
+
+    fn arena() {
+        let a = Arena()
+        var xs = a.list<i32>()
+        for i in 0..100 {
+            xs.push(i)
+        }
+        assert(xs.len() == 100)
+    }
+
+    fn text() {
+        var s = String()
+        for i in 0..20 {
+            s.push_str("{i},")
+        }
+        assert(s.split(",").len() == 21 and s.contains("19"))
+    }
+
+    fn floats() {
+        assert("{1.5f64.sqrt():.3}" == "1.225")
+    }
+
+    fn parse_number() {
+        assert(i32.parse("42") == some(42))
+    }
+
+    fn shared() {
+        let s = Shared([1, 2, 3].to_list())
+        let t = s.copy()
+        assert(t.value.len() == 3)
+    }
+
+    fn boxed() {
+        let b: Box<dyn Shape> = Box(Square { side: 2 })
+        assert(b.value.name() == "square 2")
+    }
+
+    fn pair() {
+        let p = Pair { a: String("a"), b: [1, 2] }
+        let q = p.copy()
+        assert(q.a == p.a and q.b == p.b)
+    }
+
+    fn closures() {
+        let xs: List<i32> = [1, 2, 3]
+        assert(xs.map(|x| x + 1).filter(|x| x > 2).len() == 2)
+    }
+
+    fn in_parallel() {
+        var xs = List<i64>()
+        for i in 0i64..10000 {
+            xs.push(i)
+        }
+        parallel for x in mut xs {
+            x *= 2
+        }
+        assert(xs[9999] == 19998)
+    }
+
+    fn threads() {
+        var r = Receiver<i32>()
+        let t = unsafe { Thread.spawn(Sends { out: r.sender() }) }
+        assert(r.wait() == some(5))
+        t.join()
+    }
+
+    fn global() {
+        unsafe {
+            Global<i32>.put(4)
+            assert(Global<i32>.take() == some(4))
+        }
+    }
+
+    fn caught() {
+        match isolate(|| panic("no")) {
+            ok => panic("it went on"),
+            err(e) => assert(e.message == "no"),
+        }
+    }
+
+    fn sleeps() {
+        unsafe { sleep(1000) }
+    }
+
+    fn clocks() {
+        let a = unsafe { Instant.now() }
+        let b = unsafe { Timestamp.now() }
+        assert(unsafe { Instant.now() }.nanos_since(a) >= 0 and b.unix_ms > 0)
+    }
+
+    fn thread_clock() {
+        let a = unsafe { ThreadClock.now() }
+        assert(a == a)
+    }
+
+    fn files() {
+        write_text("made.txt", "hello")!
+        assert(exists("made.txt") and read_text("made.txt")! == some("hello"))
+    }
+
+    fn environment() {
+        assert(env.variable("NOT_THERE_AT_ALL") == none)
+    }
+
+    fn trims() {
+        trim()
+    }
+
+    fn prints() {
+        print("")
+    }
+
+    fn jsons() {
+        assert("{json.parse("[1, 2.5]")!}" == "[1,2.5]")
+    }
+
+    fn regexes() {
+        var r = Regex.new("a+b")!
+        assert(r.is_match("xaab"))
+    }
+
+    fn csvs() {
+        assert(csv.parse("a,b\nc,d").len() == 2)
+    }
+
+    fn htmls() {
+        assert(html.escape("<a>") == "&lt;a&gt;")
+    }
+
+    fn urls() {
+        assert(url.decode(url.encode("a b")) == "a b")
+    }
+
+    fn wraps() {
+        assert(textwrap.wrap("one two three", 7).len() == 2)
+    }
+
+    fn diffs() {
+        assert(diff.unified("a\nb", "a\nc").len() > 0)
+    }
+
+    fn big() {
+        assert(BigInt.parse("123456789012345678901234567890") != none)
+    }
+
+    fn decimals() {
+        assert(Decimal.parse("1.10") != none)
+    }
+
+    fn randoms() {
+        var r = Random.new(5)
+        assert(r.next_u64() != r.next_u64())
+    }
+
+    fn hashes() {
+        assert(sha256([1u8, 2, 3].to_list()).len() == 32)
+    }
+
+    fn zlibs() {
+        assert(compress([0u8; 1000].to_list(), Format.Zlib, 6).len() < 100)
+    }
+
+    fn paths() {
+        assert(parent_dir("a/b") == some("a"))
+    }
+
+    fn run(name: str, f: fn()) {
+        let before = unsafe { Counts.now() }
+        f()
+        let did = unsafe { Counts.now() }.since(before)
+        println("{name} {did.allocations} {did.frees} {did.locks} {did.waits} {did.system}")
+    }
+
+    fn main() {
+        run("nothing", nothing)
+        run("arithmetic", arithmetic)
+        run("array", array)
+        run("list", list)
+        run("list_of_texts", list_of_texts)
+        run("deque", deque)
+        run("queue", queue)
+        run("map", map)
+        run("sorted_map", sorted_map)
+        run("linked_map", linked_map)
+        run("slot_map", slot_map)
+        run("arena", arena)
+        run("text", text)
+        run("floats", floats)
+        run("parse_number", parse_number)
+        run("shared", shared)
+        run("boxed", boxed)
+        run("pair", pair)
+        run("closures", closures)
+        run("in_parallel", in_parallel)
+        run("threads", threads)
+        run("global", global)
+        run("caught", caught)
+        run("sleeps", sleeps)
+        run("clocks", clocks)
+        run("thread_clock", thread_clock)
+        run("files", files)
+        run("environment", environment)
+        run("trims", trims)
+        run("prints", prints)
+        run("jsons", jsons)
+        run("regexes", regexes)
+        run("csvs", csvs)
+        run("htmls", htmls)
+        run("urls", urls)
+        run("wraps", wraps)
+        run("diffs", diffs)
+        run("big", big)
+        run("decimals", decimals)
+        run("randoms", randoms)
+        run("hashes", hashes)
+        run("zlibs", zlibs)
+        run("paths", paths)
+    }
+    "#)!
+    // Which of the compiler's words cover each count, in the order the program prints them.
+    let words: List<List<String>> = [
+        ["allocates"], ["frees"], ["locks"], ["waits", "spins"],
+        ["system", "files", "terminal", "network", "processes", "threads", "random"],
+    ]
+    let exe = variable("CALX") ?? String("calx")
+    let told = Command.new(exe.copy()).args(["effects", "--contracts", "--json", "main.calx"]).dir(dir.copy()).output()!
+    var can = Map<String, List<String>>()
+    for line in told.text().lines() {
+        let f = json.parse(line)!
+        var all = List<String>()
+        for i in 0..20 {
+            let what = f.pointer("/can/{i}/what") else break
+            all.push(what.as_str()!)
+        }
+        can.insert(f.get("function")!.as_str()!, all)
+    }
+    println("{told.status.success()} {can.len()}{told.error_text()}")    // out: true 47
+
+    let options: List<List<String>> = [["run", "main.calx"], ["run", "--release", "main.calx"]]
+    for option in options {
+        let out = Command.new(exe.copy()).args(option).dir(dir.copy()).output()!
+        var ran: usize = 0
+        var counted: usize = 0
+        var trim_locks = false
+        for line in out.text().lines() {
+            let parts = line.split(" ")
+            let name = parts[0].copy()
+            let said = can.find(name) else panic("nothing about {name}")
+            ran += 1
+            // A debug build's memory is malloc's, so only a release one has the allocator's locks.
+            if name == "trims" {
+                trim_locks = parts[3] != "0"
+            }
+            for i in 0..5usize {
+                if parts[i + 1] != "0" {
+                    counted += 1
+                    if not said.any(|w| words[i].contains(w)) {
+                        println("{name}: {words[i][0]} {parts[i + 1]} times, and only said to {said}")
+                    }
+                }
+            }
+        }
+        println("{out.status.success()} {ran} run, {counted > 40} counted, {trim_locks}{out.error_text()}")
+    }
+    // out: true 43 run, true counted, false
+    // out: true 43 run, true counted, true
+    remove_dir_all(dir)!
+}

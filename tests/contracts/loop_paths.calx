@@ -1,0 +1,55 @@
+// Each path back to the condition has taken one step.
+@bounded
+fn positives(xs: List<i32>) -> i32 {
+    var i: usize = 0
+    var sum = 0
+    while i < xs.len() {
+        if xs[i] <= 0 {
+            i += 1
+            continue
+        }
+        sum += xs[i]
+        i += 1
+    }
+    return sum
+}
+
+@bounded
+fn branches(n: u8) -> u8 {
+    var i: u8 = 0
+    while i < n {
+        if i % 2 == 0 {
+            i += 1
+        } else {
+            i = i + 1
+        }
+    }
+    return i
+}
+
+unsafe fn count(hits: *u32) {
+    _ = unsafe { hits.atomic_fetch_add_relaxed(1) }
+}
+
+// The counter records progress. Its value cannot tell the loop when to stop.
+@no_blocking
+unsafe fn drain(xs: mut List<i32>, hits: *u32) -> i32 {
+    var sum = 0
+    while let x = xs.pop() {
+        if x > 3 {
+            _ = unsafe { hits.atomic_fetch_add_relaxed(1) }
+        } else {
+            unsafe { count(hits) }
+        }
+        sum += x
+    }
+    return sum
+}
+
+fn main() {
+    var xs: List<i32> = [1, 0, 5, -1]
+    println("{positives(xs)} {branches(255)}")    // out: 6 255
+    var hits = 0u32
+    let sum = unsafe { drain(mut xs, addr_of(mut hits)) }
+    println("{sum} {hits}")    // out: 5 4
+}

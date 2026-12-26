@@ -1,0 +1,48 @@
+// What `@no_panic` refuses: an index that's checked, a division, unwrapping, `assert` and `panic`, and
+// whatever allocates, since memory can run out.
+@no_panic
+pub fn index(xs: List<i32>, i: usize) -> i32 {
+    return xs[i]    // error: this can panic, and `index` is `@no_panic`
+}
+
+@no_panic
+pub fn divide(x: i32, y: i32) -> i32 {
+    return x / y    // error: this can panic, and `divide` is `@no_panic`
+}
+
+@no_panic
+pub fn unwrap(x: i32?) -> i32 {
+    return x!    // error: this can panic, and `unwrap` is `@no_panic`
+}
+
+@no_panic
+pub fn asserts(x: i32) {
+    assert(x > 0, "{x} is too small")    // error: this can panic, and `asserts` is `@no_panic`
+}
+
+fn check(x: i32) {
+    if x > 3 {
+        panic("{x} is too big")    // error: this can panic, and `gives_up` is `@no_panic`
+    }
+}
+
+@no_panic
+pub fn gives_up(x: i32) {
+    check(x)
+}
+
+@no_panic
+pub fn grows(xs: mut List<i32>) {
+    xs.push(1)    // error: this can panic, and `grows` is `@no_panic`
+}
+
+// Threads that can't be started end the program.
+@no_panic
+pub fn splits(xs: mut List<i32>) {
+    parallel for x in mut xs {    // error: this can panic, and `splits` is `@no_panic`
+        x = 1
+    }
+}
+
+fn main() {
+}

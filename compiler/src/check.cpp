@@ -1,5 +1,6 @@
 #include "check.h"
 #include "jobs.h"
+#include "contracts.h"
 #include "effects.h"
 #include "moves.h"
 
@@ -2180,6 +2181,87 @@ private:
         }
     }
 
+
+    // `@no_alloc`, `@realtime` and the others of contracts.h, which hold a function to what they say.
+    void check_contract_attribute(Item* it, const Attribute& a, std::string_view name) {
+        std::string at = q("@" + std::string(name));
+        std::uint16_t bit = contract_named(name);
+        if (it->kind == ItemKind::extern_block || it->is_extern) {
+            error(a.span, at + " is checked, and there's nothing of a C function to check; what's known of one is said with "
+                               "`@assume(" + std::string(name) + ", reason: \"...\")`");
+        } else if (it->kind != ItemKind::fn) {
+            error(a.span, at + " is for a function");
+        } else if (!a.args.empty()) {
+            error(a.span, at + " takes no arguments");
+        } else if (it->contracts & bit) {
+            error(a.span, at + " is already on " + q(text(it->name)));
+        } else {
+            if (!it->contracts) it->contracts_at = a.span;
+            it->contracts |= bit;
+        }
+    }
+
+    // `@assume(no_alloc, reason: "...")` on a C function or a block of them: what nothing can check. The
+    // names are the contracts', and what else its callers then do: `copies`, `copies_on_device`,
+    // `reads_back` and `transfers`.
+    void check_assume(Item* it, const Attribute& a) {
+        bool block = it->kind == ItemKind::extern_block;
+        if (!block && !(it->kind == ItemKind::fn && it->is_extern)) {
+            error(a.span, "`@assume` is for a C function, or a block of them; what a function written in Calx does is checked, "
+                          "not assumed");
+            return;
+        }
+        if (in_generated(a.span)) {
+            error(a.span, "an attribute can't write `@assume`: what a C function does is for whoever declares it to say");
+            return;
+        }
+        if (!note_unsafe_use(a.span, "`@assume`")) return;
+        if (it->assumes) {
+            error(a.span, "what's assumed of " + (block ? std::string("this block") : q(text(it->name))) + " is already said");
+            return;
+        }
+        std::uint16_t bits = 0;
+        std::string_view reason;
+        bool has_reason = false;
+        for (const Arg& arg : a.args) {
+            const Expr* e = arg.value;
+            if (arg.name) {
+                bool plain = e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() == 1;
+                if (text(arg.name) != "reason" || !plain) {
+                    error(arg.span, "`@assume` takes what's assumed, then `reason:` and why that's true, as a string literal");
+                    return;
+                }
+                has_reason = true;
+                reason = e->literal->parts[0].text;
+                continue;
+            }
+            std::uint16_t bit = e->kind == ExprKind::name && e->path.parts.size() == 1 ? contract_named(text(e->path.parts[0]), kAssumptions) : 0;
+            if (!bit) {
+                std::string all;
+                for (int i = 0; i < kAssumptions; i++) all += (i ? i + 1 == kAssumptions ? " and " : ", " : "") + q(contract_name(i));
+                error(arg.span, "`@assume` takes names of what's assumed, which are " + all);
+                return;
+            }
+            bits |= bit;
+        }
+        bool says = false;
+        for (char c : reason) says = says || (c != ' ' && c != '\t' && c != '\n');
+        if (!bits) {
+            error(a.span, "`@assume` takes what's assumed, such as `@assume(no_alloc, reason: \"...\")`");
+        } else if (!has_reason || !says) {
+            error(a.span, "`@assume` needs a reason, since nothing checks it: `reason:` and why it's true, such as what the "
+                          "function's documentation says");
+        } else {
+            it->assumes = bits;
+            it->assume_reason = ctx_.arena.copy(std::string(reason));
+            if (!block) return;
+            for (Item* m : it->members) {
+                m->assumes = bits;
+                m->assume_reason = it->assume_reason;
+            }
+        }
+    }
+
     void check_attributes(Item* it, const Item* owner) {
         for (const FieldDecl& f : it->fields) {
             for (const Attribute& a : f.attributes) field_attributes_.push_back(FieldAttribute{it, &a});
@@ -2298,6 +2380,14 @@ private:
             }
             if ((name == "deterministic" || name == "effects") && !a.from_library) {
                 check_effects_attribute(it, a, name == "effects");
+                continue;
+            }
+            if (contract_named(name) && !a.from_library) {
+                check_contract_attribute(it, a, name);
+                continue;
+            }
+            if (name == "assume" && !a.from_library) {
+                check_assume(it, a);
                 continue;
             }
             if (name == "on_load") {

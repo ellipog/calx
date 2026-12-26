@@ -1,0 +1,11 @@
+// Nor does a plugin, whose contracts are checked as a program's are.
+// kind: plugin
+extern "C" {    // error: `extern` isn't allowed in `--safe-only` builds
+    @assume(no_alloc, reason: "it's arithmetic")    // error: `@assume` isn't allowed in `--safe-only` builds
+    fn abs(x: i32) -> i32
+}
+
+@export_c
+pub fn size(x: i32) -> i32 {
+    return x
+}

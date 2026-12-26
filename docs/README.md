@@ -68,6 +68,7 @@ What's built, one page per feature:
 39. [Parallel loops](reference/parallel.md): `parallel for` over a range or a list's elements, the capture check, and the same result with any number of threads
 40. [SIMD vectors](reference/simd.md): fixed-width 128-bit and 256-bit SIMD vector types, arithmetic, masks, shuffles, loads and stores, and bit-exact floats across x86-64, Arm64 and wasm32
 41. [Strictness](reference/strictness.md): the rules that make the checker stricter than Rust's
+42. [Contracts](reference/contracts.md): `@realtime`, `@no_alloc`, `@no_blocking`, `@no_hidden_copies`, `@bounded` and `@no_panic` checked through every call, `@assume` for C functions, what each function can do, and what none of it proves
 
 ### Standard library
 

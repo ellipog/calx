@@ -33,6 +33,7 @@ calx lsp                       # answer an editor: errors, completion and the re
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
 calx effects hello.calx        # say what each function depends on, such as the clock or files
+calx effects --contracts hello.calx  # say what each function can do: allocate, wait, copy, panic and so on
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -72,6 +73,8 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
 | `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx test` gives its [results](#results-as-json) that way too, and `calx effects` what it finds |
+| `--contracts` | With `calx effects`, say what each of the file's functions can do and through which calls, and what of its [contracts](contracts.md#what-was-checked-and-what-wasnt) was checked and what was assumed. `--json` gives a line of JSON for each |
+| `--runtime` | With `calx effects` and no file, print what the compiler takes each of the runtime's functions to do |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program

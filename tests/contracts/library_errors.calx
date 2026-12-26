@@ -1,0 +1,37 @@
+// A library is opened by programs that can have types of their own for its interfaces, so what a `dyn`
+// holds isn't known in one, and each of its functions is checked though nothing in it calls them.
+// kind: library
+pub interface Shape {
+    fn area(self) -> i32
+}
+
+pub struct Square {
+    n: i32
+}
+
+impl Shape for Square {
+    fn area(self) -> i32 {
+        return self.n * self.n
+    }
+}
+
+@export
+@no_alloc
+pub fn area_of(s: Box<dyn Shape>) -> i32 {
+    return s.value.area()    // error: a program that opens this library can pass any `dyn`, so what this calls isn't known, and `area_of` is `@no_alloc`
+}
+
+@no_alloc
+pub fn square_of(s: Square) -> i32 {
+    return s.area()
+}
+
+@realtime
+fn inside(xs: mut List<i32>) {
+    xs.push(1)    // error: this can allocate memory, and `inside` is `@realtime`
+}
+
+@export
+pub fn calls(xs: mut List<i32>) {
+    inside(mut xs)
+}

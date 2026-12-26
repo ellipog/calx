@@ -1,0 +1,226 @@
+// What `@no_alloc` refuses, at the expression that allocates, however far from the function that has it.
+pub struct Point {
+    x: i32
+    y: i32
+}
+
+// Growing a list, a map, a deque and a string.
+@no_alloc
+pub fn grow_list(xs: mut List<i32>) {
+    xs.push(1)    // error: this can allocate memory, and `grow_list` is `@no_alloc`
+}
+
+@no_alloc
+pub fn grow_map(m: mut Map<i32, i32>) {
+    m.insert(1, 2)    // error: this can allocate memory, and `grow_map` is `@no_alloc`
+}
+
+@no_alloc
+pub fn grow_deque(q: mut Deque<i32>) {
+    q.push_last(1)    // error: this can allocate memory, and `grow_deque` is `@no_alloc`
+}
+
+@no_alloc
+pub fn grow_string(s: mut String) {
+    s.push('a')    // error: this can allocate memory, and `grow_string` is `@no_alloc`
+    s.push_str("b")    // error: this can allocate memory, and `grow_string` is `@no_alloc`
+}
+
+// Asking for room is allocating too, though nothing is added.
+@no_alloc
+pub fn reserve(xs: mut List<i32>) {
+    xs.reserve(100)    // error: this can allocate memory, and `reserve` is `@no_alloc`
+}
+
+@no_alloc
+pub fn sort(xs: mut List<Point>) {
+    xs.sort_by(|a, b| a.x.cmp(b.x))    // error: this can allocate memory, and `sort` is `@no_alloc`
+}
+
+// Making things.
+@no_alloc
+pub fn show(n: i32) -> String {
+    return "n is {n}"    // error: this can allocate memory, and `show` is `@no_alloc`
+}
+
+@no_alloc
+pub fn boxed(n: i32) -> Box<i32> {
+    return Box(n)    // error: this can allocate memory, and `boxed` is `@no_alloc`
+}
+
+@no_alloc
+pub fn copied(xs: List<i32>) -> List<i32> {
+    return xs.copy()    // error: copying a `List<i32>` can allocate memory, and `copied` is `@no_alloc`
+}
+
+// Through three calls: the error is at the one that allocates, once for all who come to it.
+fn deepest(xs: mut List<i32>) {
+    xs.push(3)    // error: this can allocate memory, and `far` is `@no_alloc`
+}
+
+fn deeper(xs: mut List<i32>) {
+    deepest(mut xs)
+}
+
+fn deep(xs: mut List<i32>) {
+    deeper(mut xs)
+}
+
+@no_alloc
+pub fn far(xs: mut List<i32>) {
+    deep(mut xs)
+}
+
+@no_alloc
+pub fn far_too(xs: mut List<i32>) {
+    deep(mut xs)
+}
+
+// On the way out with an error, whose text is formatted.
+fn checked(n: i32) -> i32 ! String {
+    if n < 0 {
+        fail "{n} is below zero"    // error: this can allocate memory, and `asks` is `@no_alloc`
+    }
+    return n
+}
+
+@no_alloc
+pub fn asks(n: i32) -> i32 ! String {
+    return try checked(n) + 1
+}
+
+// A closure's body, in the function that calls it.
+fn each<F: Fn(i32) -> usize>(n: i32, f: F) -> usize {
+    var sum: usize = 0
+    for i in 0..n {
+        sum += f(i)
+    }
+    return sum
+}
+
+@no_alloc
+pub fn closure(n: i32) -> usize {
+    return each(n, |i| "{i}".len())    // error: this can allocate memory, and `closure` is `@no_alloc`
+}
+
+// Each instance of a generic function is checked for itself: `give<Quiet>` allocates nothing.
+interface Adds {
+    fn add_to(self, xs: mut List<i32>)
+}
+
+struct Quiet {}
+
+struct Loud {}
+
+impl Adds for Quiet {
+    fn add_to(self, xs: mut List<i32>) {
+        xs.clear()
+    }
+}
+
+impl Adds for Loud {
+    fn add_to(self, xs: mut List<i32>) {
+        xs.push(1)    // error: this can allocate memory, and `loud` is `@no_alloc`
+    }
+}
+
+fn give<T: Adds>(t: T, xs: mut List<i32>) {
+    t.add_to(mut xs)
+}
+
+@no_alloc
+pub fn quiet(xs: mut List<i32>) {
+    give(Quiet {}, mut xs)
+}
+
+@no_alloc
+pub fn loud(xs: mut List<i32>) {
+    give(Loud {}, mut xs)
+}
+
+// Functions that call each other, one of which allocates.
+fn ping(n: i32, xs: mut List<i32>) {
+    if n > 0 {
+        pong(n - 1, mut xs)
+    }
+}
+
+fn pong(n: i32, xs: mut List<i32>) {
+    xs.push(n)    // error: this can allocate memory, and `from_ping` is `@no_alloc`
+    ping(n, mut xs)
+}
+
+@no_alloc
+pub fn from_ping(xs: mut List<i32>) {
+    ping(3, mut xs)
+}
+
+@no_alloc
+pub fn from_pong(xs: mut List<i32>) {
+    pong(3, mut xs)
+}
+
+// A method, whose name the error has too.
+pub struct Log {
+    lines: List<String>
+}
+
+impl Log {
+    @no_alloc
+    pub fn add(mut self) {
+        self.lines.push("again")    // error: this can allocate memory, and `Log.add` is `@no_alloc`
+    }
+}
+
+// The last receiver drops the messages nobody took.
+pub struct Note {
+    text: String
+}
+
+@handle
+pub struct Bell {
+    n: i32
+}
+
+impl Bell {
+    fn drop(mut self) {
+        println("dropped {self.n}")    // error: this can allocate memory, and `forgets` is `@no_alloc`
+    }
+}
+
+@no_alloc
+pub fn forgets(_r: own Receiver<Bell>) {
+}
+
+pub struct Inbox {
+    from: Receiver<List<Bell>>
+}
+
+@no_alloc
+pub fn closes(_b: own Inbox) {
+}
+
+// Dropping these gives memory back, and that's all.
+@no_alloc
+pub fn plain(_r: own Receiver<Note>, _n: own Receiver<i32>) {
+}
+
+// The message of a panic isn't counted, but what's worked out for it before is when it can fail instead.
+fn fails(xs: mut List<i32>, n: i32) -> i32 ! str {
+    xs.push(n)    // error: this can allocate memory, and `gives_back` is `@no_alloc`
+    if n == 1 {
+        fail "one"
+    }
+    return n
+}
+
+@no_alloc
+pub fn gives_back(xs: mut List<i32>, n: i32) -> i32 ! str {
+    if n < 5 {
+        panic("bad {try fails(mut xs, n)}")
+    }
+    return n
+}
+
+fn main() {
+}

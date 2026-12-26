@@ -8,6 +8,8 @@
 
 #include "ast.h"
 #include "builtins.h"
+#include "contracts.h"
+#include "effects.h"
 #include "expand.h"
 #include "modules.h"
 #include "toolchain.h"
@@ -114,6 +116,11 @@ struct Checked {
             co.completion = &completion;
         }
         check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co);
+        if (whole && !diags.has_errors() && request.marker.empty()) {
+            // What functions say they do, or don't: `@effects`, `@no_alloc` and the like.
+            check_effects(program, sources, names, EmitOptions{}, diags);
+            if (!diags.has_errors()) check_contracts(program, sources, names, EmitOptions{}, diags);
+        }
         if (whole) shown = diags.all().size();
     }
 

@@ -444,6 +444,8 @@ const std::vector<Option>& options() {
         {"--workers", "test verify", "how many workers a parallel for has", "workers"},
         {"--compare", "test", "run in debug and release, on one worker and on many"},
         {"--timeout", "test verify", "end a test after so many seconds", "seconds"},
+        {"--contracts", "effects", "say whether each function allocates, waits, copies or panics"},
+        {"--runtime", "effects", "say what each function of the runtime can do"},
         {"--json", "replay", "print JSON, for tools"},
         {"--check", "fmt", "change nothing, and say what would"},
         {"--stdin", "fmt", "format standard input to standard output"},

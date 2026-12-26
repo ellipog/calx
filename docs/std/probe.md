@@ -5,7 +5,7 @@ description: Counts what a part of a program makes its thread do as it runs - al
 
 # `std.probe`
 
-`Counts` records the work of the current thread inside a region.
+A [contract](../reference/contracts.md) such as `@realtime` says what a function can't do, as far as the compiler can work it out. `Counts` looks at it from the other side: the runtime counts what the thread does as it does it, without asking the compiler. A test that runs the function and finds that nothing was counted checks both.
 
 ```calx
 import std.probe.{Counts}
@@ -64,7 +64,7 @@ Counting nothing doesn't show that nothing happened. These aren't counted:
 - **What the system's libraries do inside a call** that is counted, or in one that isn't thought to take long, such as reading a clock.
 - **Other threads.** Each has its own counts, so take them on the thread that does the work. A thread that waits for the measured one isn't seen either.
 - **Loops in Calx** that spin on an [atomic](../reference/unsafe.md#pointers). Only the runtime's own turns are counted.
-- **Ways not taken.** Only what ran is counted. A full buffer, an error or a first use needs a test of its own.
+- **Ways not taken.** Only what ran is counted. A full buffer, an error or a first use needs a test of its own, and a contract covers them all.
 
 Counts start at the thread's start, so what a thread does once, such as filling its store of small blocks, falls in whichever part comes first. Run the code once before you measure it, if that's not what you're after, and measure the first run on its own if it is.
 

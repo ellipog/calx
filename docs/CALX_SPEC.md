@@ -208,6 +208,10 @@ Built: `Arena`, whose lists take memory from its chunks and are freed all at onc
 
 - Other values from an arena, such as maps and strings, once there's a use that a list doesn't cover.
 
+### Contracts
+
+Built: `@no_alloc`, `@no_blocking`, `@no_hidden_copies`, `@bounded`, `@no_panic` and `@realtime` hold a function, and all it calls, to [what they say](reference/contracts.md). The compiler works it out from the C it generates and a table of what the runtime's own functions do, so a build is refused for what the program really does, inserted drops and copies included, and code outside contracts needs no marks. What isn't known, such as a C function, breaks a contract unless an `@assume` with a reason says otherwise. A contract isn't a part of a function's type, changes nothing in the C, and promises no deadline. [std.probe](std/probe.md) counts the same things as a program runs, without the compiler.
+
 ## Panics
 
 Built: what a panic does in a plain program, its stack trace, a static library's panics coming back to its host ([Printing and panics](reference/printing.md#panics), [embedding](reference/embedding.md#panics)), and [`std.panic`](std/panic.md): the context a thread pushes around its work, which a panic prints, a program's hook, which runs on a thread of its own at the first panic or crash, before the program ends (CLX-533, CLX-534), and `isolate`, which catches a panic around code that can't change anything outside it (CLX-535), and [`std.plugin`](std/plugin.md), whose calls stop alone when they panic or run past their budget of ticks, with their heaps freed (CLX-74, CLX-6). Calcite's dispatch and its disabling of a plugin that keeps panicking aren't built yet.

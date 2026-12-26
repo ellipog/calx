@@ -1,0 +1,16 @@
+// A plugin that's trusted can say it, and what's not said is refused in one too.
+// kind: plugin-unsafe
+@assume(no_alloc, reason: "it's arithmetic")
+extern "C" fn abs(x: i32) -> i32
+
+@no_alloc
+@export_c
+pub fn size(x: i32) -> i32 {
+    return unsafe { abs(x) }
+}
+
+@bounded
+@export_c
+pub fn turns(x: i32) -> i32 {
+    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `bounded`, and `turns` is `@bounded`
+}
