@@ -10,7 +10,7 @@
 // CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
 // mode: once
 // file: main.calx
-import std.env.{args, script, variable}
+import std.env.{arch, args, os, script, variable}
 import std.fs.{make_dir, read_text}
 import std.path.{parent_dir}
 import std.process.{Command, output_all}
@@ -41,13 +41,15 @@ fn outs(path: String) -> String {
     return text
 }
 
-/// Each case's program, run from an empty cache at `cache`, with the checks or without.
-fn run(cases: List<Case>, cache: String, checks: bool) -> List<String> {
+/// Use a separate cache for the runtime compiled with the checks.
+fn run(cases: List<Case>, checked_cache: String?, expect_trap: bool = false) -> List<String> {
     var cmds: List<Command> = []
     for c in cases {
-        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run").env("CALX_CACHE", cache.copy())
-        if checks {
-            cmd = cmd.env("CCC_OVERRIDE_OPTIONS", CHECKS)
+        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run").timeout(60000)
+        if let cache = checked_cache {
+            cmd = cmd.env("CALX_CACHE", cache.copy()).env("CCC_OVERRIDE_OPTIONS", CHECKS)
+        } else {
+            cmd = cmd.env_remove("CCC_OVERRIDE_OPTIONS")
         }
         if c.release {
             cmd = cmd.arg("--release")
@@ -56,6 +58,21 @@ fn run(cases: List<Case>, cache: String, checks: bool) -> List<String> {
     }
     var said: List<String> = []
     for o in output_all(cmds, 4)! {
+        assert(not o.status.timed_out, "{cases[said.len()].path} timed out")
+        if expect_trap {
+            // A failed build or a runtime panic isn't evidence of a sanitizer trap.
+            let code = o.status.code ?? 0
+            let trapped = if os() == "windows" {
+                code == i32.wrap(0xc000001du32) or code == i32.wrap(0x80000003u32)
+            } else if os() == "macos" {
+                o.status.signal == some(4) or o.status.signal == some(5)
+            } else if arch() == "x86_64" {
+                code == 83
+            } else {
+                code == 83 or code == 133
+            }
+            assert(trapped, "expected a sanitizer trap, got {o.status}: {o.error_text()}")
+        }
         var text = String()
         for line in "{o.text()}{o.error_text()}".lines() {
             text.push_str("{line.trim()}\n")
@@ -98,7 +115,14 @@ fn main() {
             cases.push(Case { path: path.copy(), release: true, right: right.copy() })
         }
     }
-    let said = run(cases, cache.copy(), true)
+    // First build one checked runtime of each kind. Otherwise the first four
+    // compilers can each build a copy of the runtime from an empty cache.
+    var odd: List<Case> = []
+    for release in [false, true] {
+        odd.push(Case { path: "{dir}/odd.calx", release: release, right: String("3978425819141910832\n") })
+    }
+    let stopped = run(odd, some(cache.copy()), true)
+    let said = run(cases, some(cache))
     var wrong = String()
     for (i, c) in cases.enumerate() {
         if said[i] != c.right {
@@ -107,12 +131,7 @@ fn main() {
     }
 
     // The same command stops at a read of eight bytes at an odd address, which prints without the checks.
-    var odd: List<Case> = []
-    for release in [false, true] {
-        odd.push(Case { path: "{dir}/odd.calx", release: release, right: String("3978425819141910832\n") })
-    }
-    let stopped = run(odd, cache.copy(), true)
-    let plain = run(odd, "{dir}/plain", false)
+    let plain = run(odd, none)
     print(wrong)
     println("{wrong.is_empty()}")    // out: true
     for i in 0..odd.len() {
@@ -123,7 +142,26 @@ fn main() {
 }
 
 // file: odd.calx
+import std.env.{os}
+import std.panic.{Panic, PanicHook, on_panic}
+import std.process.{exit}
+
+// A trap on Linux can otherwise involve the host's core collector.
+struct Trap {}
+
+impl PanicHook for Trap {
+    fn run(own self, p: Panic) {
+        if p.location == "<signal>" and p.message.contains("illegal instruction") {
+            exit(83)
+        }
+        exit(84)
+    }
+}
+
 fn main() {
+    if os() == "linux" {
+        unsafe { on_panic(Trap {}) }
+    }
     let text = "0123456789abcdefghijklmnopqrstuvwxyz"
     var bytes = text.to_bytes()
     unsafe {
