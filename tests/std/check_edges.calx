@@ -1,0 +1,127 @@
+// std.check at its edges: types that hold themselves many times over, generated code whose names could
+// meet, and a check of nothing.
+import std.check.{Source, Steps, arbitrary, check, check_steps, find, property}
+import std.panic.{isolate}
+
+@arbitrary
+enum Tree {
+    Leaf,
+    Node(Box<Tree>, Box<Tree>, Box<Tree>),
+}
+
+// The one that ends isn't the first, and the other goes round through another type.
+@arbitrary
+enum Expr {
+    Call(Box<Args>),
+    Add(Box<Expr>, Box<Expr>),
+    Num(i32),
+}
+
+@arbitrary
+struct Args {
+    first: Expr,
+    more: List<Expr>,
+}
+
+fn tree_depth(t: Tree) -> usize {
+    return match t {
+        Leaf => 0,
+        Node(a, b, c) => 1 + tree_depth(a.value).max(tree_depth(b.value)).max(tree_depth(c.value)),
+    }
+}
+
+fn size(e: Expr) -> usize {
+    return match e {
+        Call(args) => {
+            var n = 1 + size(args.value.first)
+            for m in args.value.more {
+                n += size(m)
+            }
+            n
+        },
+        Add(a, b) => 1 + size(a.value) + size(b.value),
+        Num(_) => 1,
+    }
+}
+
+@property
+fn small(e: Expr) -> bool {
+    return size(e) > 0
+}
+
+// A type and a property whose generated helpers would have the same name, but for their letters.
+@arbitrary
+struct Shape {
+    sides: List<i32>,
+}
+
+@property
+fn shape(sides: List<i32>) -> bool {
+    return sides.len() < 1000
+}
+
+@property
+fn uses(s: Shape) -> bool {
+    return s.sides.len() < 1000
+}
+
+@arbitrary
+struct Nothing {}
+
+@property
+fn unit(_n: Nothing, _x: u8) -> bool {
+    return true
+}
+
+fn number(s: mut Source) -> i64 {
+    return s.int(0, 1000000)
+}
+
+struct Never {
+    n: i32
+}
+
+impl Steps for Never {
+    type Step = i32
+    fn start(s: mut Source) -> Never {
+        return Never { n: i32.wrap(s.int(0, 0)) }
+    }
+    fn choose(self, s: mut Source) -> i32 {
+        return self.n + i32.wrap(s.int(0, 3))
+    }
+    fn take(mut self, step: i32) {
+        panic("always wrong {step}")
+    }
+}
+
+fn says<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("nothing went wrong"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn main() {
+    var most: usize = 0
+    var deep: usize = 0
+    var leaves = 0
+    for seed in 0u64..200 {
+        var s = Source.new(seed)
+        let t = Tree.arbitrary(mut s)
+        leaves += if t == Tree.Leaf { 1 } else { 0 }
+        deep = deep.max(tree_depth(t))
+        most = most.max(s.choices().len())
+        var again = Source.new(seed)
+        _ = Expr.arbitrary(mut again)
+        most = most.max(again.choices().len())
+    }
+    println("{most < 5000} {deep > 3} {deep < 40} {leaves > 20} {leaves < 180}")    // out: true true true true true
+    println("{size(find(Expr.arbitrary, |e| assert(size(e) < 4))!)}")    // out: 4
+    small_holds()
+    shape_holds()
+    uses_holds()
+    unit_holds()
+    says(|| check(number, |_n| panic("never holds"), inputs: 0))    // out: the property needs at least one input, or it tests nothing
+    says(|| check_steps<Never>(steps: 0))    // out: `check_steps` needs at least one step, or it tests nothing
+    says(|| check_steps<Never>(steps: 10, runs: 0))    // out: the property needs at least one input, or it tests nothing
+}

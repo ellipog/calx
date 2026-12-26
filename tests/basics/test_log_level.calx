@@ -1,0 +1,40 @@
+// A test that sets std.log up leaves nothing of it to the next, also where `calx test` runs one after
+// another in the same process, as it does on Linux and macOS.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/l.calx", #"
+        import std.log.{Level, config, enabled, set_level}
+
+        @test
+        fn a_first() {
+            assert(not enabled(Level.Debug))
+            set_level(Level.Debug)
+            assert(enabled(Level.Debug))
+        }
+
+        @test
+        fn b_then() {
+            assert(not enabled(Level.Debug), "the level is what the last test set")
+            config(level: Level.Debug)!
+        }
+
+        @test
+        fn c_last() {
+            assert(not enabled(Level.Debug), "the settings are the last test's")
+        }
+        "#)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(["test", "l.calx"]).dir(dir).output()!
+    for line in out.text().lines() {
+        println("{line[..line.find(" (") ?? line.len()]}")
+    }
+    // out: ok    a_first
+    // out: ok    b_then
+    // out: ok    c_last
+    // out: 3 passed, 0 failed
+    remove_dir_all(dir)!
+}
