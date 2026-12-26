@@ -2222,9 +2222,11 @@ fn parse_stmt(p: mut Parser) -> i32 {
             } else {
                 let pt = expect(mut p, TokKind.Ident, String("binding name"))
                 var ptxt = tok_text(p.src, pt)
+                var had_dot = false
                 while eat(mut p, TokKind.Dot) {
                     let vt = expect(mut p, TokKind.Ident, String("variant name"))
                     ptxt = tok_text(p.src, vt)
+                    had_dot = true
                 }
                 if eat(mut p, TokKind.LParen) {
                     if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
@@ -2281,6 +2283,10 @@ fn parse_stmt(p: mut Parser) -> i32 {
                         if p.pos == pb { skip(mut p) }
                     }
                     expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+                } else if had_dot {
+                    s.pat_kind = 4
+                    s.type_name = ptxt
+                    s.name = String("_")
                 } else {
                     s.pat_kind = 0
                     s.name = ptxt
@@ -2322,9 +2328,11 @@ fn parse_stmt(p: mut Parser) -> i32 {
             } else {
                 let pt = expect(mut p, TokKind.Ident, String("binding name"))
                 var ptxt = tok_text(p.src, pt)
+                var had_dot = false
                 while eat(mut p, TokKind.Dot) {
                     let vt = expect(mut p, TokKind.Ident, String("variant name"))
                     ptxt = tok_text(p.src, vt)
+                    had_dot = true
                 }
                 if eat(mut p, TokKind.LParen) {
                     if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
@@ -2381,6 +2389,10 @@ fn parse_stmt(p: mut Parser) -> i32 {
                         if p.pos == pb { skip(mut p) }
                     }
                     expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+                } else if had_dot {
+                    s.pat_kind = 4
+                    s.type_name = ptxt
+                    s.name = String("_")
                 } else {
                     s.pat_kind = 0
                     s.name = ptxt
