@@ -2373,8 +2373,10 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     load64(mut a, R9, RCX, 0)
     add_rr(mut a, R9, R11)
     load64(mut a, R11, R9, 0)
-    cmp_ri32(mut a, R11, 1)
-    jcc_label(mut a, 0x85, l_mip_st)
+    cmp_ri32(mut a, R11, 0)
+    jcc_label(mut a, 0x84, l_mip_st)
+    cmp_ri32(mut a, R11, 2)
+    jcc_label(mut a, 0x84, l_mi_slow)
     load64(mut a, R11, R9, 8)
     cmp_rr(mut a, R11, RDX)
     jcc_label(mut a, 0x84, l_mip_up)
@@ -2396,7 +2398,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     bind_label(mut a, l_mi_slow)
     push_r(mut a, RBP)
     mov_rr(mut a, RBP, RSP)
-    sub_ri32(mut a, RSP, 80)
+    sub_ri32(mut a, RSP, 96)
     store64(mut a, RBP, -8, RBX)
     store64(mut a, RBP, -16, R12)
     store64(mut a, RBP, -24, R13)
@@ -2501,8 +2503,13 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     sub_ri32(mut a, R15, 1)     // mask = cap - 1
     and_rr(mut a, RAX, R15)
     mov_rr(mut a, R14, RAX)     // idx
-    // Linear probe!
+    mov_ri64(mut a, RAX, -1)
+    store64(mut a, RBP, -64, RAX) // first_tomb = -1
+    mov_ri64(mut a, RAX, 0)
+    store64(mut a, RBP, -72, RAX) // probes = 0
+    // Tombstone-aware linear probe (never duplicates keys across tombstones!)
     let l_mp = new_label(mut a)
+    let l_mp_tomb = new_label(mut a)
     let l_mp_store = new_label(mut a)
     let l_mp_next = new_label(mut a)
     let l_mp_upd = new_label(mut a)
@@ -2513,8 +2520,10 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     shl_imm(mut a, R11, 3)
     add_rr(mut a, R10, R11)     // entry*
     load64(mut a, RAX, R10, 0)  // state
-    cmp_ri32(mut a, RAX, 1)
-    jcc_label(mut a, 0x85, l_mp_store) // empty (0) or tombstone (2) -> insert here!
+    cmp_ri32(mut a, RAX, 0)
+    jcc_label(mut a, 0x84, l_mp_store) // empty (0) -> insert at first_tomb or R14
+    cmp_ri32(mut a, RAX, 2)
+    jcc_label(mut a, 0x84, l_mp_tomb)  // tombstone (2) -> record & continue scanning for existing key!
     // Check if entry.key == R12
     load64(mut a, R9, RBX, 24)
     test_rr(mut a, R9, R9)
@@ -2529,11 +2538,28 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
     call_rt(mut a, RT_STR_EQ)
     test_rr(mut a, RAX, RAX)
     jcc_label(mut a, 0x85, l_mp_upd)
+    jmp_label(mut a, l_mp_next)
+    bind_label(mut a, l_mp_tomb)
+    load64(mut a, RAX, RBP, -64)
+    cmp_ri32(mut a, RAX, 0)
+    jcc_label(mut a, 0x8D, l_mp_next)
+    store64(mut a, RBP, -64, R14)
     bind_label(mut a, l_mp_next)
+    load64(mut a, RAX, RBP, -72)
+    add_ri32(mut a, RAX, 1)
+    store64(mut a, RBP, -72, RAX)
+    cmp_rr(mut a, RAX, R15)
+    jcc_label(mut a, 0x8F, l_mp_store) // scanned all slots -> reuse first_tomb!
     add_ri32(mut a, R14, 1)
     and_rr(mut a, R14, R15)
     jmp_label(mut a, l_mp)
     bind_label(mut a, l_mp_store)
+    load64(mut a, RAX, RBP, -64)
+    let l_mp_use_cur = new_label(mut a)
+    cmp_ri32(mut a, RAX, 0)
+    jcc_label(mut a, 0x8C, l_mp_use_cur)
+    mov_rr(mut a, R14, RAX)
+    bind_label(mut a, l_mp_use_cur)
     load64(mut a, R10, RBX, 0)
     lea_sib_scale(mut a, R11, R14, R14, 1)
     shl_imm(mut a, R11, 3)
@@ -2595,7 +2621,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         cmp_ri32(mut a, R11, 0)
         jcc_label(mut a, 0x84, l_imiss)
         cmp_ri32(mut a, R11, 2)
-        jcc_label(mut a, 0x84, l_inext)
+        jcc_label(mut a, 0x84, l_g_slow)
         load64(mut a, R11, R10, 8)
         cmp_rr(mut a, R11, RDX)
         jcc_label(mut a, 0x84, l_ihit)
@@ -2617,17 +2643,17 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
             load64(mut a, R11, RCX, 8)
             sub_ri32(mut a, R11, 1)
             store64(mut a, RCX, 8, R11)
-            ret_op(mut a)
+            mov_ri64(mut a, RCX, 1)
+            load64(mut a, RDX, R10, 16)
+            jmp_rt(mut a, RT_PAIR)
         }
         bind_label(mut a, l_imiss)
-        if mode == 0 {
+        if mode == 0 or mode == 2 {
             mov_ri64(mut a, RCX, 0)
             mov_ri64(mut a, RDX, 0)
             jmp_rt(mut a, RT_PAIR)
-        } else if mode == 1 {
-            mov_ri64(mut a, RAX, 0)
-            ret_op(mut a)
         } else {
+            mov_ri64(mut a, RAX, 0)
             ret_op(mut a)
         }
         bind_label(mut a, l_g_slow)
@@ -2685,6 +2711,8 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         sub_ri32(mut a, R15, 1)
         and_rr(mut a, RAX, R15)
         mov_rr(mut a, R14, RAX)
+        mov_ri64(mut a, RAX, 0)
+        store64(mut a, RBP, -40, RAX) // probes = 0
         let l_gp = new_label(mut a)
         let l_gmiss = new_label(mut a)
         let l_gnext = new_label(mut a)
@@ -2715,6 +2743,11 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
         test_rr(mut a, RAX, RAX)
         jcc_label(mut a, 0x85, l_ghit)
         bind_label(mut a, l_gnext)
+        load64(mut a, RAX, RBP, -40)
+        add_ri32(mut a, RAX, 1)
+        store64(mut a, RBP, -40, RAX)
+        cmp_rr(mut a, RAX, R15)
+        jcc_label(mut a, 0x8F, l_gmiss)
         add_ri32(mut a, R14, 1)
         and_rr(mut a, R14, R15)
         jmp_label(mut a, l_gp)
@@ -2735,10 +2768,13 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>) {
             load64(mut a, R8, RBX, 8)
             sub_ri32(mut a, R8, 1)
             store64(mut a, RBX, 8, R8)
+            mov_ri64(mut a, RCX, 1)
+            load64(mut a, RDX, R10, 16)
+            call_rt(mut a, RT_PAIR)
         }
         jmp_label(mut a, l_gret)
         bind_label(mut a, l_gmiss)
-        if mode == 0 {
+        if mode == 0 or mode == 2 {
             mov_ri64(mut a, RCX, 0)
             mov_ri64(mut a, RDX, 0)
             call_rt(mut a, RT_PAIR)
@@ -3642,7 +3678,7 @@ fn is_call_clobber(op: IrOp) -> bool {
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | StrPushByte | StrPushStr | MapInsert | MapRemove | OsExit => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | StrPushByte | StrPushStr | MapInsert | OsExit => false,
         _ => true,
     }
 }
@@ -5448,6 +5484,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     load_val(mut a, f, fa, RCX, ins.a)
                     load_val(mut a, f, fa, RDX, ins.b)
                     call_rt(mut a, RT_MAP_REMOVE)
+                    store_val(mut a, fa, ins.id, RAX)
                 },
                 MapLen => {
                     let mr = get_gpr(mut a, f, fa, ins.a, RAX)

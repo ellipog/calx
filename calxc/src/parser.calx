@@ -479,7 +479,11 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
     if at(p, TokKind.IntLit) {
         skip(mut p)
         var e = make_expr(ExprKind.IntLit, t.line, t.col)
-        e.int_val = parse_int_literal(tok_text(p.src, t))
+        let lit = tok_text(p.src, t)
+        e.int_val = parse_int_literal(lit.copy())
+        if lit.ends_with("u8") or lit.ends_with("u16") or lit.ends_with("u32") or lit.ends_with("u64") or lit.ends_with("usize") {
+            e.bool_val = true
+        }
         return add_expr(mut p.pool, e)
     }
     if at(p, TokKind.FloatLit) {
