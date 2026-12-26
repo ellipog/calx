@@ -666,13 +666,15 @@ fn filter_rows(pixels: List<u8>, len: usize, height: usize, bpp: usize, out: mut
             let cur = base.add(y * len)
             let dst = dst0.add(y * (len + 1))
             let have_up = y > 0
+            // The row before, where there is one.
+            let up = if have_up { base.add((y - 1) * len) } else { cur }
             var sums: [u64; 5] = [0; 5]
             var i: usize = 0
             while i < len {
                 let x = cur.add(i).read()
                 let a = if i >= bpp { cur.add(i - bpp).read() } else { 0u8 }
-                let b = if have_up { cur.add(i - len).read() } else { 0u8 }
-                let c = if have_up and i >= bpp { cur.add(i - len - bpp).read() } else { 0u8 }
+                let b = if have_up { up.add(i).read() } else { 0u8 }
+                let c = if have_up and i >= bpp { up.add(i - bpp).read() } else { 0u8 }
                 sums[0] += signed_size(x)
                 sums[1] += signed_size(x - a)
                 sums[2] += signed_size(x - b)
@@ -692,13 +694,13 @@ fn filter_rows(pixels: List<u8>, len: usize, height: usize, bpp: usize, out: mut
             while i < len {
                 let x = cur.add(i).read()
                 let a = if i >= bpp { cur.add(i - bpp).read() } else { 0u8 }
-                let b = if have_up { cur.add(i - len).read() } else { 0u8 }
+                let b = if have_up { up.add(i).read() } else { 0u8 }
                 let v = match best {
                     0 => x,
                     1 => x - a,
                     2 => x - b,
                     3 => x - u8.wrap((u32(a) + u32(b)) >> 1),
-                    _ => x - paeth(a, b, if have_up and i >= bpp { cur.add(i - len - bpp).read() } else { 0u8 }),
+                    _ => x - paeth(a, b, if have_up and i >= bpp { up.add(i - bpp).read() } else { 0u8 }),
                 }
                 row.add(i).write(v)
                 i += 1

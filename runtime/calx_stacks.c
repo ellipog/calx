@@ -277,6 +277,7 @@ static void look_thread(cx_look* s, cx_u64 limit) {
     CONTEXT c;
     DWORD64 sp = 0, top = 0;
     int got = 0, room = copy_ready((cx_usize)256 << 10);
+    int again = 0;
     for (int turn = 0; room && turn < 3 && !got; turn++) {
         cx_usize want = 0;
         cx_u64 now = cx_clock_ns();
@@ -317,6 +318,13 @@ static void look_thread(cx_look* s, cx_u64 limit) {
         }
         ResumeThread(h);
         cx_threads_unlock();
+        /* At some moments Windows can't say where a thread is, and a little later it can. */
+        if (error == ERROR_GEN_FAILURE && again < 20) {
+            again++;
+            turn--;
+            Sleep(again < 10 ? 0 : 1);
+            continue;
+        }
         if (!read) {
             snprintf(s->state, sizeof s->state, "its registers couldn't be read, error %lu", (unsigned long)error);
             break;
