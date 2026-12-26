@@ -184,13 +184,53 @@ fn keyword_kind(s: String) -> TokKind {
     return TokKind.Ident
 }
 
+fn hex_digit_val(b: u8) -> i64 {
+    if b >= b'0' and b <= b'9' { return i64(b - b'0') }
+    if b >= b'a' and b <= b'f' { return i64(b - b'a') + 10 }
+    if b >= b'A' and b <= b'F' { return i64(b - b'A') + 10 }
+    return -1
+}
+
+fn hex_char(v: i64) -> u8 {
+    if v < 10 { return u8.wrap(i64(b'0') + v) }
+    return u8.wrap(i64(b'A') + (v - 10))
+}
+
 pub fn tok_text(src: String, t: Token) -> String {
     if t.len <= 0 {
         return String()
     }
     let lo = usize.wrap(t.start)
     let hi = usize.wrap(t.start + t.len)
-    return src[lo..hi].copy()
+    let raw = src[lo..hi].copy()
+    if match t.kind { ByteLit => true, _ => false } {
+        // Normalize valid Calx byte escapes `b'\{'`, `b'\}'`, and ASCII `b'\u{HH}'`
+        if raw.len() == 5 and raw.byte_at(0) == b'b' and raw.byte_at(1) == b'\'' and raw.byte_at(2) == b'\\' and raw.byte_at(4) == b'\'' {
+            let ec = raw.byte_at(3)
+            if ec == b'{' { return String("b'\{'") }
+            if ec == b'}' { return String("b'\}'") }
+        }
+        if raw.len() >= 8 and raw.byte_at(0) == b'b' and raw.byte_at(1) == b'\'' and raw.byte_at(2) == b'\\' and raw.byte_at(3) == b'u' and raw.byte_at(4) == b'{' and raw.byte_at(raw.len() - 2) == b'}' and raw.byte_at(raw.len() - 1) == b'\'' {
+            let hex = raw[5..raw.len() - 2].copy()
+            if hex.len() >= 1 and hex.len() <= 6 {
+                var cp: i64 = 0
+                var ok_h = true
+                for hi_i in 0usize..hex.len() {
+                    let dv = hex_digit_val(hex.byte_at(hi_i))
+                    if dv < 0 { ok_h = false; break }
+                    cp = (cp << 4) | dv
+                }
+                if ok_h and cp >= 0 and cp <= 127 {
+                    var out = String("b'\\x")
+                    out.push(rune(hex_char((cp >> 4) & 15)))
+                    out.push(rune(hex_char(cp & 15)))
+                    out.push('\'')
+                    return out
+                }
+            }
+        }
+    }
+    return raw
 }
 
 pub fn lex(src: String) -> List<Token> {
