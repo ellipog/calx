@@ -90,7 +90,8 @@ impl Project {
             cc.extend(["-L", ".", "-lcore"])
             cc.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
         }
-        _ = run(self.clang.copy(), cc, here.copy(), cache.copy())
+        let built = run(self.clang.copy(), cc, here.copy(), cache.copy())
+        assert(built == "full", "{what}: building the host: {built}")
         copy("{here}{s}{host}", "{clean}{s}{host}")!
         let ran = run("{here}{s}{host}", [], here.copy(), cache.copy())
         let full = run("{clean}{s}{host}", [], clean.copy(), cache)
@@ -138,6 +139,11 @@ fn main() {
     let root = temp_dir()!
     let here = "{root}{s}here"
     make_dir_all(here.copy())!
+    // macOS puts debug information beside the library. Keep that directory in the
+    // first snapshot so its creation doesn't look like a new module on the first edit.
+    if os() == "macos" {
+        make_dir_all("{here}{s}libcore.dylib.dSYM")!
+    }
     var p = Project {
         calx: variable("CALX") ?? String("calx"), clang: variable("CALX_CC") ?? String("clang"), root: root.copy(), files: files, minutes: 60,
     }
