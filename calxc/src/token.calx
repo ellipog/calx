@@ -41,6 +41,7 @@ pub enum TokKind {
     KwUnsafe
     KwAs
     KwTry
+    KwType
     // Delimiters
     LParen
     RParen
@@ -89,6 +90,9 @@ pub enum TokKind {
     AmpEq
     PipeEq
     CaretEq
+    ShlEq
+    ShrEq
+    UShrEq
     Error
 }
 
@@ -162,6 +166,7 @@ fn keyword_kind(s: String) -> TokKind {
     } else if c0 == b't' {
         if s == "true" { return TokKind.KwTrue }
         if s == "try" { return TokKind.KwTry }
+        if s == "type" { return TokKind.KwType }
     } else if c0 == b'u' {
         if s == "unsafe" { return TokKind.KwUnsafe }
     } else if c0 == b'v' {
@@ -191,6 +196,12 @@ pub fn lex(src: String) -> List<Token> {
     // Skip UTF-8 BOM if present
     if n >= 3 and src.byte_at(0) == 0xEF and src.byte_at(1) == 0xBB and src.byte_at(2) == 0xBF {
         i = 3
+    }
+    // Skip Unix shebang line `#!...` at start of file
+    if i + 1 < n and src.byte_at(usize.wrap(i)) == b'#' and src.byte_at(usize.wrap(i + 1)) == b'!' {
+        while i < n and src.byte_at(usize.wrap(i)) != b'\n' {
+            i += 1
+        }
     }
 
     while i < n {
@@ -413,7 +424,20 @@ pub fn lex(src: String) -> List<Token> {
         // Multi-char & single-char punctuation/operators
         let b1: u8 = if i + 1 < n { src.byte_at(usize.wrap(i + 1)) } else { 0u8 }
         let b2: u8 = if i + 2 < n { src.byte_at(usize.wrap(i + 2)) } else { 0u8 }
+        let b3: u8 = if i + 3 < n { src.byte_at(usize.wrap(i + 3)) } else { 0u8 }
 
+        if b == b'>' and b1 == b'>' and b2 == b'>' and b3 == b'=' {
+            out.push(Token { kind: TokKind.UShrEq, start: start, len: 4, line: sline, col: scol })
+            i += 4; col += 4; continue
+        }
+        if b == b'<' and b1 == b'<' and b2 == b'=' {
+            out.push(Token { kind: TokKind.ShlEq, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
+        if b == b'>' and b1 == b'>' and b2 == b'=' {
+            out.push(Token { kind: TokKind.ShrEq, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
         if b == b'.' and b1 == b'.' and b2 == b'=' {
             out.push(Token { kind: TokKind.DotDotEq, start: start, len: 3, line: sline, col: scol })
             i += 3; col += 3; continue

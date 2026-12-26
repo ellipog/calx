@@ -4855,7 +4855,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
             }
             // B) In-Place GPR Compound Op: Store(slot, BinOp(Load(slot), rhs))
             // Also fires when `id1` has subsequent same-block reads (e.g. rotated loop `i += k; cmp i, hi`)!
-            if is_fusible_int_op(op1) and match op2 { Store => true, _ => false } {
+            if is_fusible_int_op(op1) and not sub_fused_load.contains(id1) and not and32_fused_load.contains(id1) and match op2 { Store => true, _ => false } {
                 let slot = f.insts[u2].a
                 if alloca_gpr.contains(slot) and resolve_id(f, f.insts[u2].b) == id1 {
                     let la = resolve_id(f, f.insts[u1].a)
@@ -5045,7 +5045,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                             if db >= 0 and db != bi32 { if up_bi == db and db < bi32 { edge_only_ok[ou] = true; edge_kid_last.insert((i64.wrap(bi) << 32) | (i64(ov) & 0xFFFFFFFF), ii32) } else { saw_bad_blk[ou] = true } }
                         }
                     }
-                    child_id = cmp_fused_load.get(child_id) ?? -1
+                    child_id = cmp_fused_load.get(child_id) ?? (add_fused_load.get(child_id) ?? -1)
                 }
             }
         }
@@ -5959,12 +5959,19 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         let rr = get_gpr(mut a, f, fa, xins.b, RAX)
                         xor_rr(mut a, dst_r, rr)
                     } else if let op_id = fa.store_fused_op.get(ins.id) {
-                        // 1) Fused in-place GPR compound op (e.g. `sum += i` -> `add r13, r12`, `i += 1` -> `add r12, 1`)!
+                        // 1) Fused in-place GPR compound op (`sum += arr[i]` -> `add r13, [p + i*8]`, `i += 1` -> `add r12, 1`)!
                         let op_ins = f.insts[usize.wrap(op_id)].copy()
                         let dst_r = fa.alloca_gpr.get(ins.a) ?? RAX
-                        let la = resolve_id(f, op_ins.a)
-                        let rhs_v = if (fa.no_spill_load.get(la) ?? -1) == ins.a { op_ins.b } else { op_ins.a }
-                        emit_int_alu_inplace(mut a, f, fa, op_ins.op, dst_r, rhs_v)
+                        if let flid = fa.add_fused_load.get(op_id) {
+                            let lins = f.insts[usize.wrap(flid)].copy()
+                            let pr = get_gpr(mut a, f, fa, lins.a, R10)
+                            let ir = get_gpr(mut a, f, fa, lins.b, RCX)
+                            add_rm64_idx8(mut a, dst_r, pr, ir)
+                        } else {
+                            let la = resolve_id(f, op_ins.a)
+                            let rhs_v = if (fa.no_spill_load.get(la) ?? -1) == ins.a { op_ins.b } else { op_ins.a }
+                            emit_int_alu_inplace(mut a, f, fa, op_ins.op, dst_r, rhs_v)
+                        }
                     } else if let fop_id = fa.store_fused_fop.get(ins.id) {
                         // 2) Fused in-place XMM compound op (`acc += term` -> `addsd`, `x += 0.0013` -> `addsd xmm, [rip+c]`)!
                         let fop_ins = f.insts[usize.wrap(fop_id)].copy()

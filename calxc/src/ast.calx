@@ -31,6 +31,7 @@ pub enum ExprKind {
     MapNew
     SetNew
     Range
+    TryExpr
 }
 
 pub enum MatchPatKind {
@@ -192,6 +193,9 @@ pub struct EnumDecl {
     pub is_pub: bool
     pub variants: List<String>
     pub variant_types: List<String>
+    pub variant_fields: List<String>
+    pub variant_vals: List<i64>
+    pub has_explicit_vals: bool
     pub has_payload: bool
     pub line: i64
 }
@@ -226,6 +230,7 @@ pub struct AstPool {
     pub enums: List<EnumDecl>
     pub consts: List<ConstDecl>
     pub imports: List<ImportDecl>
+    pub type_aliases: Map<String, String>
     pub diags: List<Diag>
 }
 
@@ -240,6 +245,7 @@ pub fn new_pool(file_path: own String) -> AstPool {
         enums: [],
         consts: [],
         imports: [],
+        type_aliases: Map<String, String>(),
         diags: [],
     }
 }
