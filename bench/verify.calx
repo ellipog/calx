@@ -1,0 +1,271 @@
+// Times what the testing modules do for each thing they try: an input of std.check, a state of
+// std.model, an order of std.schedule, and an event of std.replay's `Tape` when it's off, when it's
+// recording and when it's played back. And how long the first three take to find something wrong, from
+// nothing to the smallest input, the fewest steps and the order that fails.
+//
+//     calx run --release bench/verify.calx -- [--rounds 9] [--scale 1] [--out FILE]
+//
+// Each round does all of them once, in turn, so that a machine that slows down slows them all. The
+// work is the same each round, and the counts of it are printed, so that two builds can be seen to
+// have done the same. It's nanoseconds for one, the median of the rounds, with the least and the
+// most. The record has every sample.
+import machine.{machine, now_utc, round_to}
+import std.check.{Source, any, find}
+import std.cli.{cli}
+import std.fs
+import std.hint.{black_box}
+import std.json.{Json, pretty}
+import std.model
+import std.model.{Machine}
+import std.replay.{Tape}
+import std.schedule
+import std.stats.{median}
+import std.thread.{Task}
+import std.time.{Instant}
+
+/// Times the testing modules for each input, state, order and event.
+@cli(name: "bench/verify.calx")
+struct Args {
+    /// How many times each is timed.
+    rounds: u32 = 9
+    /// How much of the work to do, in hundredths. 1 only shows that it runs, and its times mean nothing.
+    scale: u32 = 100
+    /// Where to write the record.
+    out: String = ""
+}
+
+// Tokens that go round a ring of places, each to the next if that's free: every way to have `n` of
+// them in the places can be reached.
+struct Ring {
+    taken: u32
+    places: u32
+}
+
+impl Machine for Ring {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        var out = List<u32>()
+        for i in 0u32..self.places {
+            let next = (i + 1) % self.places
+            if (self.taken >> i) & 1 == 1 and (self.taken >> next) & 1 == 0 {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: u32) {
+        self.taken = (self.taken & ~(1u32 << step)) | (1u32 << ((step + 1) % self.places))
+    }
+}
+
+struct Sends {
+    out: Sender<i32>
+    n: i32
+}
+
+impl Task for Sends {
+    fn run(own self) {
+        var me = self
+        for i in 0..me.n {
+            me.out.send(i)
+        }
+    }
+}
+
+fn two_send() {
+    var from = Receiver<i32>()
+    let a = unsafe { Thread.spawn(Sends { out: from.sender(), n: 2 }) }
+    let b = unsafe { Thread.spawn(Sends { out: from.sender(), n: 2 }) }
+    var got = 0
+    while from.wait() != none {
+        got += 1
+    }
+    a.join()
+    b.join()
+    assert(got == 4)
+}
+
+// Adds one to a number it shares, as a load and a store, so an update can be lost.
+struct Adds {
+    n: *i32
+}
+
+unsafe impl Send for Adds {}
+
+impl Task for Adds {
+    fn run(own self) {
+        unsafe {
+            self.n.atomic_store_relaxed(self.n.atomic_load_relaxed() + 1)
+        }
+    }
+}
+
+fn lost_update() {
+    unsafe {
+        let n = Box(0i32).into_ptr()
+        let a = Thread.spawn(Adds { n: n })
+        let b = Thread.spawn(Adds { n: n })
+        let c = Thread.spawn(Adds { n: n })
+        a.join()
+        b.join()
+        c.join()
+        let last = n.to_box()
+        assert(last.value == 3, "an update was lost")
+    }
+}
+
+// The ring, with a rule that's broken once every token is in the far half.
+struct Crowded {
+    ring: Ring
+}
+
+impl Machine for Crowded {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        return self.ring.steps()
+    }
+
+    fn take(mut self, step: u32) {
+        self.ring.take(step)
+    }
+
+    fn holds(self) {
+        assert(self.ring.taken & ((1u32 << (self.ring.places / 2)) - 1) != 0, "they're all in the far half")
+    }
+}
+
+fn numbers(s: mut Source) -> List<i32> {
+    return s.list(0, 20, any<i32>)
+}
+
+fn sorted(xs: List<i32>) {
+    var ys = xs.copy()
+    ys.sort()
+    for i in 1..ys.len() {
+        assert(ys[i - 1] <= ys[i])
+    }
+}
+
+// Wrong for a list that has a number twice.
+fn all_differ(xs: List<i32>) {
+    var seen = Set<i32>()
+    for x in xs {
+        assert(not seen.contains(x))
+        seen.insert(x)
+    }
+}
+
+fn play(tape: mut Tape, events: u64) -> u64 {
+    var state: u64 = 1
+    for i in 0u64..events {
+        state = state.wrapping_mul(31).wrapping_add(tape.number("clock", || i * 50))
+        tape.check("state", state)
+    }
+    return state
+}
+
+// What a piece of work did: how many of its things, and something it worked out.
+struct Did {
+    n: u64
+    sum: u64
+}
+
+struct Timed {
+    name: str
+    unit: str
+    did: Did
+    samples: List<f64>
+}
+
+fn time<F: Fn() -> Did>(into: mut List<Timed>, name: str, unit: str, work: F) {
+    let start = unsafe { Instant.now() }
+    let did = work()
+    let ns = f64.nearest(unsafe { Instant.now() }.nanos_since(start)) / f64.nearest(did.n)
+    for t in mut into {
+        if t.name == name {
+            assert(t.did.n == did.n and t.did.sum == did.sum, "{name} did something else this time")
+            t.samples.push(ns)
+            return
+        }
+    }
+    into.push(Timed { name: name, unit: unit, did: did, samples: [ns] })
+}
+
+fn main() {
+    let args = Args.parse()
+    let scale = u64(args.scale.max(1))
+    let inputs = usize.wrap(2000 * scale)
+    let events = 10000 * scale
+    // 2^places / places or so states, of which the scale picks how many places.
+    let places: u32 = if scale >= 100 { 20 } else { 10 }
+    var recorded = Tape.record([], 1 << 30)
+    _ = play(mut recorded, events)
+    let log = recorded.log()
+    var all = List<Timed>()
+    for _ in 0u32..args.rounds.max(1) {
+        time(mut all, "std.check", "input", || {
+            assert(find(numbers, sorted, inputs) == none)
+            Did { n: u64(inputs), sum: 0 }
+        })
+        time(mut all, "std.model", "state", || {
+            let r = model.explore(Ring { taken: (1u32 << (places / 2)) - 1, places: places })
+            assert(r.outcome == model.Outcome.Verified, "{r.outcome}")
+            Did { n: u64(r.states), sum: u64(r.steps) }
+        })
+        time(mut all, "std.schedule", "order", || {
+            let r = schedule.explore(two_send)
+            assert(r.outcome == schedule.Outcome.Verified, "{r.outcome}")
+            Did { n: u64(r.runs), sum: u64(r.steps) }
+        })
+        // Each seed starts from other numbers, and all must end at the same two.
+        time(mut all, "check, wrong", "failure", || {
+            for seed in 1u64..21 {
+                assert(find(numbers, all_differ, 100000, seed) == some([0, 0]))
+            }
+            Did { n: 20, sum: 0 }
+        })
+        time(mut all, "model, wrong", "failure", || {
+            let r = model.explore(Crowded { ring: Ring { taken: (1u32 << (places / 2)) - 1, places: places } })
+            assert(r.path.len() == usize(places / 2) * usize(places / 2), "{r.outcome} after {r.path.len()}")
+            Did { n: 1, sum: u64(r.states) }
+        })
+        time(mut all, "schedule, wrong", "failure", || {
+            let r = schedule.explore(lost_update)
+            assert(match r.outcome { schedule.Outcome.Failed { why, at } => why.contains("lost") and not at.is_empty(), _ => false }, "{r.outcome}")
+            Did { n: 1, sum: u64(r.runs) }
+        })
+        time(mut all, "Tape.off", "event", || {
+            var t = Tape.off()
+            Did { n: events * 2, sum: black_box(play(mut t, events)) }
+        })
+        time(mut all, "Tape.record", "event", || {
+            var t = Tape.record([], 1 << 30)
+            Did { n: events * 2, sum: play(mut t, events) }
+        })
+        time(mut all, "Tape.play", "event", || {
+            var t = Tape.play(log)!
+            Did { n: events * 2, sum: play(mut t, events) }
+        })
+    }
+    var record = LinkedMap<String, Json>()
+    record.insert("at", Json.Str(now_utc()))
+    record.insert("machine", machine())
+    record.insert("scale", Json.Int(i64(args.scale)))
+    for t in all {
+        let least = t.samples.min() ?? 0.0
+        let most = t.samples.max() ?? 0.0
+        println("{t.name:<17}{median(t.samples) ?? 0.0:>12,.1} ns for each {t.unit}, {least:,.1} to {most:,.1}, {t.did.n:,} of them")
+        var m = LinkedMap<String, Json>()
+        m.insert("unit", Json.Str(String(t.unit)))
+        m.insert("count", Json.Int(i64.wrap(t.did.n)))
+        m.insert("ns", Json.Array(t.samples.map(|x| Json.Float(round_to(x, 2)))))
+        record.insert(String(t.name), Json.Object(m))
+    }
+    println("{f64.nearest(log.len()) / f64.nearest(events * 2):.2} bytes of log for each event")
+    if not args.out.is_empty() {
+        fs.write_text(args.out.copy(), "{pretty(Json.Object(record), 2)}\n")!
+    }
+}

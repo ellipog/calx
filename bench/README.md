@@ -36,6 +36,32 @@ build/pool-demand 16 2 100 50000 0
 
 The optional fifth argument is the gap in nanoseconds between timed waves (default 2 ms). Use zero for back-to-back waves.
 
+## Two compilers against each other
+
+[`compare.calx`](compare.calx) times a change to Calx against the commit it starts from. The two take turns, and swap who goes first each round. It has three kinds of work:
+
+- twelve of the suite's programs: checking, building and rebuilding them, how large they are, and how fast they run and what they hold;
+- the simulation in [`calx/`](calx/), with the mean, median, P95 and P99 of its ticks as well. Its regions, chunks, entities, collisions and messages are test data, so a shorter tick here isn't a number of players;
+- edits of a program of 64 modules and a long one: nothing changed, a function's body, a new public function, one function of the long module, and then its tests, all of them and with `--affected`. It also counts the files of C each edit has clang compile again, since the others come from the cache.
+
+```sh
+calx run --release bench/compare.calx -- --baseline OLD/bin/calx --candidate build/compiler/calx --out compare.json
+calx run --release bench/compare.calx -- --baseline OLD/bin/calx --candidate build/compiler/calx --only ticks,edits
+calx run --release bench/compare.calx -- --baseline OLD/bin/calx --candidate build/compiler/calx --quick    # see that it works
+```
+
+`OLD` is an installation, with `bin/`, `runtime/` and `std/` in it, since a compiler is timed with the runtime and std it goes with. The `calx` that runs it has to be a third one, such as the one you have installed: on Windows a program that's already running is given more of its file's pages, up to 3 MB of them. The runner stops when the two programs print different things, or the simulations end with different checksums.
+
+For medians `b` and `c`, where less is better, speedup is `b / c`, and how much less is `(b - c) / b * 100`. Beside it are the ends that 95 of 100 speedups fall between when the samples are drawn again from themselves; with 1 between them, or fewer than five rounds, the difference is called noise. The record keeps every sample.
+
+[`verify.calx`](verify.calx) times the testing modules: an input of [`std.check`](../docs/std/check.md), a state of [`std.model`](../docs/std/model.md), an order of [`std.schedule`](../docs/std/schedule.md), and an event of [`std.replay`](../docs/std/replay.md) with the tape off, recording and playing. It also times how long the first three take to find something wrong and make it as small as it goes.
+
+```sh
+calx run --release bench/verify.calx -- --out verify.json
+```
+
+Neither has recorded results yet. How many allocations a program makes isn't measured, since the allocator doesn't count them.
+
 ## The Rust reference (`P3.1`)
 
 [`rust/`](rust/) is idiomatic, safe Rust with only the standard library: no `unsafe`, bounds checks left in, and wrapping arithmetic where Java wraps. It builds with the release profile `docs/benchmarks.md` sets: thin LTO, one codegen unit, `panic = "abort"`, and `x86-64-v3`. Run it directly with:

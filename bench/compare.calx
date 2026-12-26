@@ -1,0 +1,489 @@
+// Times two compilers against each other: what each takes to check and build the programs of
+// bench/suite, how large the programs are, how fast they run and what memory they hold; the ticks of
+// the simulation in bench/calx; and what each takes after an edit of a program of many modules.
+//
+//     calx run --release bench/compare.calx -- --baseline PATH --candidate PATH [--rounds 9]
+//         [--only json,ticks,edits] [--quick] [--out FILE]
+//
+// Each PATH is a `calx` with the runtime and std it goes with, so the baseline is a build of the
+// commit a change starts from. The two take turns, baseline first in one round and candidate first
+// in the next, and each round's steps are the same for both. For a program they are check, a build
+// with nothing cached, a build with nothing changed, and a run. Both programs must print the same, but
+// for the lines that start with `info `, or the runner stops; the ticks must end with one checksum.
+//
+// For the edits, each compiler has a copy of the program to itself, whose modules each use the one
+// before. A round checks it with nothing changed, then changes the constants in the first module's
+// functions and checks, builds in debug and in release; adds a function other modules could use and
+// builds; and changes one function of a module many times as long and builds. Then the last module is
+// edited and its tests run, all of them and with --affected, if both compilers have it. How many ran
+// is printed, since a time for fewer tests than an edit can matter to would say nothing. "Compiled" is
+// how many of the program's files of C clang had to do again, since the others were in the cache.
+//
+// For a median of the baseline's `b` and the candidate's `c`, where less is better:
+//
+//     speedup = b / c                 1.25x is a quarter more work in the same time
+//     less    = (b - c) / b * 100     20% less time, and below 0 for more
+//
+// Beside each speedup are the ends that 95 of 100 speedups fall between when the samples are drawn
+// again from themselves. With 1 between them, or fewer than five rounds, a difference is called noise.
+// The record in --out has every sample, in the order it was taken, and leaves out nothing.
+//
+// A program's allocations aren't counted, since the allocator keeps no count of them: the memory is
+// the most a program held at once. On Windows that's of its working set, which has the pages of the
+// program's own file in it too, and more of those while another process runs the same file. So neither
+// of the two can be the `calx` that runs this: it would hold up to 3 MB more than the other.
+import dx.{module_text}
+import inputs.{make_input}
+import machine.{exe, machine, now_utc, output_of, repo_root, round_to}
+import std.cli.{cli}
+import std.env.{variable}
+import std.fs
+import std.json
+import std.json.{Json, pretty}
+import std.process
+import std.process.{Command, which}
+import std.random.{Random}
+import std.stats.{geometric_mean, median}
+import std.thread.{sleep}
+
+/// Times two compilers against each other on bench/suite's programs, the tick simulation and edits.
+@cli(name: "bench/compare.calx")
+struct Args {
+    /// The compiler to compare with.
+    baseline: String
+    /// The compiler that's changed.
+    candidate: String
+    /// How many times each does each step.
+    rounds: u32 = 9
+    /// The programs, `ticks` and `edits`, with commas between. All of them if empty.
+    only: String = ""
+    /// Small inputs and one round, to see that it works. Its times mean nothing.
+    quick: bool
+    /// Where to write the record.
+    out: String = ""
+}
+
+struct Program {
+    name: str
+    args: List<String>
+    quick: List<String>
+}
+
+fn programs() -> List<Program> {
+    return [
+        Program { name: "nbody", args: ["10000000"], quick: ["1000"] },
+        Program { name: "fannkuch", args: ["11"], quick: ["7"] },
+        Program { name: "binarytrees", args: ["18"], quick: ["10"] },
+        Program { name: "knucleotide", args: ["@fasta"], quick: ["@fasta"] },
+        Program { name: "json", args: ["@json"], quick: ["@json"] },
+        Program { name: "csv", args: ["@csv"], quick: ["@csv"] },
+        Program { name: "sort", args: ["@numbers"], quick: ["@numbers"] },
+        Program { name: "hashmap", args: ["@numbers", "2000000"], quick: ["@numbers", "5000"] },
+        Program { name: "objects", args: ["20", "200000"], quick: ["2", "1000"] },
+        Program { name: "text", args: ["1000000"], quick: ["1000"] },
+        Program { name: "png", args: ["@rgb", "2048", "2048"], quick: ["@rgb", "256", "256"] },
+        Program { name: "parsum", args: ["2000000000", "4"], quick: ["100000", "4"] },
+        Program { name: "ticks", args: ["--threads", "4"], quick: ["--threads", "2", "--warmup", "1", "--ticks", "3"] },
+    ]
+}
+
+fn stop(why: String) -> never {
+    eprintln("compare: {why}")
+    process.exit(1)
+}
+
+// The file a compiler is, however its path is written.
+fn file_of(calx: String) -> String {
+    return match fs.real_path(which(calx.copy()) ?? calx.copy()) {
+        ok(p) => p,
+        err(_) => stop("there's no {calx}"),
+    }
+}
+
+// What's measured, each in the unit it's named with. Less is better for all of them.
+const PROGRAM: [str; 9] = ["check ms", "check MB", "build ms", "build MB", "rebuild ms", "size KB", "run ms", "run CPU ms", "run MB"]
+// What the simulation says of its own ticks, besides those.
+const TICKS: [str; 4] = ["mean tick us", "median tick us", "p95 tick us", "p99 tick us"]
+const EDITS: [str; 12] = [
+    "no change, check ms", "body, check ms", "body, debug ms", "body, debug MB", "body, compiled", "body, release ms", "new function, debug ms",
+    "new function, compiled", "long module, debug ms", "long module, compiled", "all tests ms", "affected tests ms",
+]
+
+// One step: how long it took, the processor time of all its threads, and the most memory it held.
+struct Once {
+    wall: f64
+    cpu: f64
+    peak: f64
+    out: String
+    err: String
+}
+
+fn once(cmd: String, args: List<String>, dir: String, cache: String) -> Once {
+    // CALX_HOME would give both compilers one std and one runtime.
+    let c = Command.new(cmd.copy()).args(args.copy()).dir(dir).env_remove("CALX_HOME").env("CALX_CACHE", cache).env("CALX_NO_UPDATE_CHECK", "1").env("CALX_TIMINGS_DETAIL", "1").env("NO_COLOR", "1").timeout(1800000).measured()
+    let o = match c.output() {
+        ok(o) => o,
+        err(e) => stop("can't run {cmd}: {e}"),
+    }
+    if not o.status.success() {
+        stop("{cmd} {args.join(" ")} {o.status}: {o.error_text()}{o.text()}")
+    }
+    let u = unsafe { o.status.usage() }
+    return Once { wall: f64.nearest(u.wall_ns) / 1e6, cpu: f64.nearest(u.cpu_ns) / 1e6, peak: f64.nearest(u.peak_memory) / 1048576.0, out: o.text().replace("\r\n", "\n"), err: o.error_text() }
+}
+
+fn checked(out: String) -> String {
+    var kept = List<String>()
+    for line in out.lines() {
+        if not line.starts_with("info ") {
+            kept.push(line.copy())
+        }
+    }
+    return kept.join("\n")
+}
+
+// One compiler's samples, a list for each thing measured, and what its program printed.
+struct Side {
+    calx: String
+    cache: String
+    program: String
+    samples: List<List<f64>>
+    out: String?
+}
+
+fn side(calx: String, folder: String, name: String, measures: usize) -> Side {
+    var samples = List<List<f64>>()
+    for _ in 0..measures {
+        samples.push([])
+    }
+    return Side { calx: calx.copy(), cache: "{folder}/cache-{name}", program: "{folder}/{name}{exe()}", samples: samples, out: none }
+}
+
+impl Side {
+    fn run(self, args: List<String>, dir: String) -> Once {
+        return once(self.calx, args, dir, self.cache.copy())
+    }
+
+    // An empty cache, but for the runtime, which belongs to no program.
+    fn start_again(self, dir: String) {
+        if fs.is_dir(self.cache.copy()) {
+            fs.remove_dir_all(self.cache.copy())!
+        }
+        fs.make_dir_all(self.cache.copy())!
+        _ = self.run(["build", "{dir}/empty.calx", "-o", "{dir}/empty{exe()}"], dir)
+        _ = self.run(["build", "--release", "{dir}/empty.calx", "-o", "{dir}/empty{exe()}"], dir)
+    }
+
+    fn sampled(mut self, got: List<f64>, out: String, what: String) {
+        for i in 0..got.len() {
+            self.samples[i].push(got[i])
+        }
+        if let was = self.out {
+            if was != out {
+                stop("{what} built by {self.calx} printed something else this time")
+            }
+        }
+        self.out = some(out.copy())
+    }
+}
+
+fn round(s: mut Side, source: String, args: List<String>, dir: String, ticks: bool) {
+    s.start_again(dir)
+    let check = s.run(["check", source.copy()], dir)
+    let build = s.run(["build", "--release", source.copy(), "-o", s.program.copy()], dir)
+    let again = s.run(["build", "--release", source.copy(), "-o", s.program.copy()], dir)
+    let size = f64.nearest(fs.metadata(s.program.copy())!.size) / 1024.0
+    let run = once(s.program, args, dir, s.cache.copy())
+    var got: List<f64> = [check.wall, check.peak, build.wall, build.peak, again.wall, size, run.wall, run.cpu, run.peak]
+    var out = checked(run.out)
+    if ticks {
+        let said = match json.parse(run.out) {
+            ok(j) => j,
+            err(e) => stop("the simulation didn't print JSON: {e}"),
+        }
+        for key in ["mean_tick_us", "median_tick_us", "p95_tick_us", "p99_tick_us"] {
+            got.push((said.get(key) ?? Json.Null).as_f64() ?? stop("the simulation doesn't say `{key}`"))
+        }
+        out = "{said.get("checksum") ?? Json.Null}"
+    }
+    s.sampled(got, out, source)
+}
+
+// The program that's edited: `modules` modules, a long one, and a file with a test for each module.
+fn write_modules(dir: String, modules: u32) {
+    fs.make_dir_all(dir.copy())!
+    var tests = String()
+    for i in 0u32..modules {
+        write_module(dir, i, 0)
+        tests.push_str("import m{i}.\{score{i}\}\n")
+    }
+    for i in 0u32..modules {
+        tests.push_str("\n@test\nfn same{i}() \{\n    assert(score{i}(3) == score{i}(3))\n\}\n")
+    }
+    fs.write_text("{dir}/tests.calx", tests)!
+    write_long(dir, modules, 0)
+    let last = modules - 1
+    fs.write_text("{dir}/main.calx", "import long.\{part0\}\nimport m{last}.\{score{last}\}\n\nfn main() \{\n    println(\"\{score{last}(4)\} \{part0(5)\}\")\n\}\n")!
+}
+
+fn write_module(dir: String, i: u32, tweak: u32) {
+    fs.write_text("{dir}/m{i}.calx", module_text("calx", i, tweak))!
+}
+
+fn write_long(dir: String, modules: u32, tweak: u32) {
+    var t = String()
+    for i in 0u32..modules * 20 {
+        let next = if i + 1 < modules * 20 { "part{i + 1}(n + 1)" } else { "n" }
+        let by = if i == 0 { 3 + tweak } else { 3 + i }
+        t.push_str("pub fn part{i}(n: i64) -> i64 \{\n    var sum = {next}\n    for k in 0i64..n % 7 \{\n        sum = (sum * {by} + k) % 1000003\n    \}\n    return sum\n\}\n\n")
+    }
+    fs.write_text("{dir}/long.calx", t)!
+}
+
+// How many tests a run of `calx test` says it ran.
+fn ran(out: String) -> u32 {
+    for line in out.lines() {
+        if let at = line.find(" passed") {
+            return u32.parse(line[..at].trim()) ?? 0
+        }
+    }
+    return 0
+}
+
+fn built(s: Side, source: String, release: bool, dir: String) -> Once {
+    var args: List<String> = ["build", "--timings", source.copy(), "-o", s.program.copy()]
+    if release {
+        args.push("--release")
+    }
+    return s.run(args, dir)
+}
+
+// How many files of C a build with --timings had clang compile. The others were in the cache.
+fn compiled(b: Once) -> f64 {
+    for line in b.err.lines() {
+        if let at = line.find(" jobs)") {
+            let before = line[..at]
+            let from = before.find_last("(") ?? stop("can't read `{line}`")
+            return f64.parse(before[from + 1..]) ?? stop("can't read `{line}`")
+        }
+    }
+    return 0.0
+}
+
+fn edit_round(s: mut Side, dir: String, modules: u32, tweak: u32, affected: bool) {
+    let whole = "{dir}/main.calx"
+    let tests = "{dir}/tests.calx"
+    // What the round before left is as it would be built from nothing.
+    _ = built(s, whole, false, dir)
+    _ = built(s, whole, true, dir)
+    // A file changed in the last two seconds isn't one the compiler goes by without reading it again.
+    unsafe {
+        sleep(2100000000)
+    }
+    _ = s.run(["check", whole.copy()], dir)
+    let same = s.run(["check", whole.copy()], dir)
+    write_module(dir, 0, tweak)
+    let check = s.run(["check", whole.copy()], dir)
+    let debug = built(s, whole, false, dir)
+    let release = built(s, whole, true, dir)
+    fs.write_text("{dir}/m0.calx", "{module_text("calx", 0, tweak)}\npub fn extra{tweak}() -> i32 \{\n    return {tweak}\n\}\n")!
+    let new = built(s, whole, false, dir)
+    write_long(dir, modules, tweak)
+    let long = built(s, whole, false, dir)
+    // Every test has passed once, and then the last module changes, which only its own test uses.
+    _ = s.run(["test", tests.copy()], dir)
+    if affected {
+        _ = s.run(["test", tests.copy(), "--affected"], dir)
+    }
+    write_module(dir, modules - 1, tweak)
+    let all = s.run(["test", tests.copy()], dir)
+    var got: List<f64> = [same.wall, check.wall, debug.wall, debug.peak, compiled(debug), release.wall, new.wall, compiled(new), long.wall, compiled(long), all.wall]
+    var out = "{ran(all.out)} tests"
+    if affected {
+        write_module(dir, modules - 1, tweak + 1000)
+        let some_ran = s.run(["test", tests.copy(), "--affected"], dir)
+        got.push(some_ran.wall)
+        out.push_str(", {ran(some_ran.out)} of them affected")
+    }
+    let printed = once(s.program, [], dir, s.cache.copy()).out
+    s.sampled(got, "{out}, and the program printed {printed.trim()}", "the edited program")
+}
+
+// The ends of the middle 95% of the speedups of 2,000 pairs of samples drawn again from these. None
+// with fewer than five of each, which say too little about the next one.
+fn interval(b: List<f64>, c: List<f64>) -> (f64, f64)? {
+    if b.len() < 5 or c.len() < 5 {
+        return none
+    }
+    var rng = Random.new(1)
+    var all = List<f64>()
+    for _ in 0..2000 {
+        let was = median(drawn(b, mut rng)) ?? 0.0
+        let now = median(drawn(c, mut rng)) ?? 0.0
+        all.push(if now > 0.0 { was / now } else { 1.0 })
+    }
+    all.sort_by(|x, y| x.total_cmp(y))
+    return some((all[50], all[1949]))
+}
+
+fn drawn(xs: List<f64>, rng: mut Random) -> List<f64> {
+    var out = List<f64>()
+    for _ in 0..xs.len() {
+        out.push(xs[rng.index(xs.len())])
+    }
+    return out
+}
+
+fn floats(xs: List<f64>) -> Json {
+    return Json.Array(xs.map(|x| Json.Float(round_to(x, 4))))
+}
+
+// The table of one program, and its part of the record. The speedups go into `ratios` by name.
+fn report(title: String, names: List<str>, b: Side, c: Side, ratios: mut LinkedMap<str, List<f64>>) -> Json {
+    println("\n{title}")
+    println("  {"":<22}{"baseline":>12}{"candidate":>12}{"speedup":>10}{"less":>9}  95 of 100")
+    var measures = LinkedMap<String, Json>()
+    for i in 0..names.len() {
+        let was = median(b.samples[i]) ?? 0.0
+        let now = median(c.samples[i]) ?? 0.0
+        let ratio = if now > 0.0 { was / now } else { 1.0 }
+        let less = if was > 0.0 { (was - now) / was * 100.0 } else { 0.0 }
+        let ends = interval(b.samples[i], c.samples[i])
+        let noise = match ends {
+            some((low, high)) => low <= 1.0 and high >= 1.0,
+            none => true,
+        }
+        let range = match ends {
+            some((low, high)) => "{low:.3}x to {high:.3}x",
+            none => String("too few rounds"),
+        }
+        println("  {names[i]:<22}{was:>12.2}{now:>12.2}{ratio:>9.3}x{less:>8.1}%  {range}{if noise { ", noise" } else { "" }}")
+        var each: List<f64> = ratios.remove(names[i]) ?? []
+        each.push(ratio)
+        ratios.insert(names[i], each)
+        var m = LinkedMap<String, Json>()
+        m.insert("baseline", floats(b.samples[i]))
+        m.insert("candidate", floats(c.samples[i]))
+        m.insert("speedup", Json.Float(round_to(ratio, 4)))
+        m.insert("less_percent", Json.Float(round_to(less, 2)))
+        if let (low, high) = ends {
+            m.insert("speedup_95", Json.Array([Json.Float(round_to(low, 4)), Json.Float(round_to(high, 4))]))
+        }
+        m.insert("noise", Json.Bool(noise))
+        measures.insert(String(names[i]), Json.Object(m))
+    }
+    return Json.Object(measures)
+}
+
+fn main() {
+    let args = Args.parse()
+    let root = repo_root()
+    let folder = fs.temp_dir()!.replace("\\", "/")
+    fs.write_text("{folder}/empty.calx", "fn main() \{\}\n")!
+    let rounds: u32 = if args.quick { 1 } else { args.rounds.max(1) }
+    let only: List<String> = if args.only.is_empty() { [] } else { args.only.split(",").map(|s| s.copy()) }
+    var known = programs()
+    for name in only {
+        if name != "edits" and not known.any(|p| p.name == name) {
+            stop("there's no program `{name}`")
+        }
+    }
+    known = known.filter(|p| only.is_empty() or only.any(|name| p.name == name))
+
+    if let running = variable("CALX") {
+        for calx in [args.baseline.copy(), args.candidate.copy()] {
+            if not args.quick and file_of(calx) == file_of(running) {
+                stop("{calx} runs this, which adds to the memory it's measured with; run it with another calx, such as the installed one")
+            }
+        }
+    }
+
+    var record = LinkedMap<String, Json>()
+    record.insert("at", Json.Str(now_utc()))
+    record.insert("machine", machine())
+    record.insert("quick", Json.Bool(args.quick))
+    record.insert("rounds", Json.Int(i64(rounds)))
+    for (name, calx) in [("baseline", args.baseline.copy()), ("candidate", args.candidate.copy())] {
+        let version = output_of(Command.new(calx.copy()).args(["version"])) ?? stop("can't run {calx}")
+        println("{name}: {version.lines()[0]}")
+        record.insert(String(name), Json.Str(version))
+    }
+    var all = LinkedMap<String, Json>()
+    // For each measure, each program's baseline over candidate, for one number at the end.
+    var ratios = LinkedMap<str, List<f64>>()
+    for p in known {
+        let ticks = p.name == "ticks"
+        let source = if ticks { "{root}/bench/calx/tickbench.calx" } else { "{root}/bench/suite/{p.name}/{p.name}.calx" }
+        let run_args = (if args.quick { p.quick.copy() } else { p.args.copy() }).map(|a| {
+            if a.starts_with("@") { make_input(a[1..].copy(), "{folder}/inputs", args.quick) } else { a.copy() }
+        })
+        var names = List<str>()
+        names.extend(PROGRAM)
+        if ticks {
+            names.extend(TICKS)
+        }
+        var b = side(args.baseline, folder, "baseline", names.len())
+        var c = side(args.candidate, folder, "candidate", names.len())
+        for r in 0u32..rounds {
+            if r % 2 == 0 {
+                round(mut b, source, run_args, folder, ticks)
+                round(mut c, source, run_args, folder, ticks)
+            } else {
+                round(mut c, source, run_args, folder, ticks)
+                round(mut b, source, run_args, folder, ticks)
+            }
+        }
+        if b.out != c.out {
+            stop("{p.name} prints something else with the candidate, so its times say nothing")
+        }
+        all.insert(String(p.name), report("{p.name}, {rounds} rounds", names, b, c, mut ratios))
+    }
+    if only.is_empty() or only.any(|name| name == "edits") {
+        let modules: u32 = if args.quick { 4 } else { 64 }
+        // An older baseline doesn't know --affected. Then neither is asked.
+        let affected = [args.baseline.copy(), args.candidate.copy()].all(|calx| {
+            (output_of(Command.new(calx.copy()).args(["help", "test"])) ?? "").contains("--affected")
+        })
+        let names = EDITS.to_list().filter(|name| affected or name != "affected tests ms")
+        var b = side(args.baseline, folder, "edits-baseline", names.len())
+        var c = side(args.candidate, folder, "edits-candidate", names.len())
+        for s in [b.copy(), c.copy()] {
+            s.start_again(folder)
+        }
+        write_modules("{folder}/baseline", modules)
+        write_modules("{folder}/candidate", modules)
+        var ran_last = String()
+        for r in 0u32..rounds {
+            if r % 2 == 0 {
+                edit_round(mut b, "{folder}/baseline", modules, r + 1, affected)
+                edit_round(mut c, "{folder}/candidate", modules, r + 1, affected)
+            } else {
+                edit_round(mut c, "{folder}/candidate", modules, r + 1, affected)
+                edit_round(mut b, "{folder}/baseline", modules, r + 1, affected)
+            }
+            if b.out != c.out {
+                stop("the edited program or its tests differ: {b.out.copy() ?? ""}, and with the candidate {c.out.copy() ?? ""}")
+            }
+            // The next edit changes what the program prints.
+            ran_last = b.out.take() ?? ""
+            c.out = none
+        }
+        all.insert("edits", report("edits of {modules} modules and a long one, {rounds} rounds", names, b, c, mut ratios))
+        println("  In the last round {ran_last}")
+        if not affected {
+            println("  --affected isn't timed, since one of the two doesn't have it")
+        }
+    }
+    println("\nThe geometric mean of the speedups")
+    for (name, each) in ratios {
+        println("  {name:<22}{geometric_mean(each) ?? 1.0:>9.3}x")
+    }
+    if args.quick {
+        println("\nThese are small inputs and one round, so the times mean nothing.")
+    }
+    record.insert("programs", Json.Object(all))
+    if not args.out.is_empty() {
+        fs.write_text(args.out.copy(), "{pretty(Json.Object(record), 2)}\n")!
+    }
+    fs.remove_dir_all(folder)!
+}
