@@ -1477,7 +1477,7 @@ fn opt_vectorize_loops(f: mut IrFn) {
                     ListGetUnchecked => {
                         let gl = resolve(f, ins.a)
                         let gi = resolve(f, ins.b)
-                        if gl == list_v and gi >= 0 and match f.insts[usize.wrap(gi)].op { Load => f.insts[usize.wrap(gi)].a == i_slot, _ => false } {
+                        if ins.imm == 0 and gl == list_v and gi >= 0 and match f.insts[usize.wrap(gi)].op { Load => f.insts[usize.wrap(gi)].a == i_slot, _ => false } {
                             found_get = ins.id
                         } else { clean_a = false }
                     },
@@ -1604,7 +1604,9 @@ fn opt_vectorize_loops(f: mut IrFn) {
                     Load => {
                         if ins.a != i_slot { clean_c = false }
                     },
-                    ListSetUnchecked => { fill_set = ins.id },
+                    ListSetUnchecked => {
+                        if ins.imm == 0 { fill_set = ins.id } else { clean_c = false }
+                    },
                     _ => { clean_c = false },
                 }
             }
@@ -1646,7 +1648,9 @@ fn opt_vectorize_loops(f: mut IrFn) {
                 let ins = f.insts[usize.wrap(blist[k])].copy()
                 match ins.op {
                     Load => {},
-                    ListGetUnchecked => { d_get = ins.id },
+                    ListGetUnchecked => {
+                        if ins.imm == 0 { d_get = ins.id } else { clean_d = false }
+                    },
                     And => { d_and = ins.id },
                     Mul => { d_mul = ins.id },
                     Add => {
@@ -1762,6 +1766,7 @@ fn opt_loop_field_promote(f: mut IrFn) {
                     safe = false; break
                 },
                 ListGetUnchecked | ListSetUnchecked => {
+                    if ins.imm != 0 { safe = false; break }
                     let bv = resolve(f, ins.a)
                     let iv = resolve(f, ins.b)
                     if bv < 0 or body_defs.contains(bv) {

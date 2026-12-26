@@ -71,22 +71,22 @@ pub enum IrOp {
     Alloca     // imm = byte size (multiple of 8)
     Load       // a = addr_val, imm = byte offset
     Store      // a = addr_val, b = val, imm = byte offset
-    // Lists (heap-backed growable 8-byte-element arrays)
-    ListNew    // imm = initial cap
-    ListRepeat // a = count, b = init_val -> pre-sized & AVX2-filled List (O(1) for val == 0!)
-    ListPush   // a = list, b = val
-    ListPop    // a = list
+    // Lists (heap-backed growable arrays; 24B header {data, len, cap}; elem_code: 0=8B, 1=u8/bool, -1=i8, 2=u16, -2=i16, 4=u32, -4=i32, 5=f32)
+    ListNew    // imm = initial cap, imm2 = elem_code
+    ListRepeat // a = count, b = init_val, imm = elem_code -> pre-sized & filled List (O(1) for val == 0!)
+    ListPush   // a = list, b = val, imm = elem_code
+    ListPop    // a = list, imm = elem_code
     ListLen    // a = list
     ListData   // a = list -> data ptr ([list + 0])
-    ListGet    // a = list, b = index (bounds-checked)
-    ListGetUnchecked // a = list, b = index (BCE-proven safe)
-    PtrLoadIdx8 // a = data_ptr, b = index -> [data_ptr + index*8] (LICM-hoisted!)
-    PtrLoadIdx8Checked // a = data_ptr, b = index, c = len -> bounds-checked [data_ptr + index*8] (LICM-hoisted!)
-    ListSet    // a = list, b = index, c = val (bounds-checked)
-    ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
-    PtrStoreIdx8 // a = data_ptr, b = index, c = val -> [data_ptr + index*8] = val (LICM-hoisted!)
-    PtrStoreIdx8Checked // a = data_ptr, b = index, c = val, args[0] = len -> bounds-checked store (LICM-hoisted!)
-    ListCopy         // a = list -> deep-copied 1-level List<T>
+    ListGet    // a = list, b = index, imm = elem_code (bounds-checked)
+    ListGetUnchecked // a = list, b = index, imm = elem_code (BCE-proven safe)
+    PtrLoadIdx8 // a = data_ptr, b = index, imm = elem_code -> [data_ptr + index*stride] (LICM-hoisted!)
+    PtrLoadIdx8Checked // a = data_ptr, b = index, c = len, imm = elem_code -> bounds-checked [data_ptr + index*stride] (LICM-hoisted!)
+    ListSet    // a = list, b = index, c = val, imm = elem_code (bounds-checked)
+    ListSetUnchecked // a = list, b = index, c = val, imm = elem_code (BCE-proven safe)
+    PtrStoreIdx8 // a = data_ptr, b = index, c = val, imm = elem_code -> [data_ptr + index*stride] = val (LICM-hoisted!)
+    PtrStoreIdx8Checked // a = data_ptr, b = index, c = val, args[0] = len, imm = elem_code -> bounds-checked store (LICM-hoisted!)
+    ListCopy         // a = list, imm = elem_code -> deep-copied 1-level List<T>
     // Auto-vectorized AVX2 256-bit reductions & fills (with automatic scalar tail!)
     VecListSumI64    // a = list -> i64 sum of all elements via 16-wide AVX2 vpaddq
     VecAltRecipF64   // a = steps(i64), b = init_sign(f64), imm = stride, imm2 = offset -> f64 via 8-wide AVX2 vdivpd/vaddpd
