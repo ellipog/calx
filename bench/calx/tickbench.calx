@@ -947,6 +947,12 @@ fn fixed3(x: f64) -> String {
     return "{n / 1000}.{pad}{frac}"
 }
 
+// The time that `percent` in 100 of these, which are in order, are at or below.
+fn ranked(times: List<u64>, percent: usize) -> u64 {
+    let rank = (times.len() * percent + 99) / 100
+    return if rank == 0 { 0 } else { times[rank - 1] }
+}
+
 fn main() {
     let o = parse_args()
     set_workers(o.threads)
@@ -989,8 +995,9 @@ fn main() {
     }
     let mean = f64.nearest(sum) / f64.nearest(times.len().max(1))
     sort(mut times)
-    let rank = (times.len() * 99 + 99) / 100
-    let p99 = if rank == 0 { 0u64 } else { times[rank - 1] }
+    let p50 = ranked(times, 50)
+    let p95 = ranked(times, 95)
+    let p99 = ranked(times, 99)
     let total_s = unsafe { Instant.now() }.secs_since(started)
-    println("\{\"impl\": \"calx\", \"threads\": {o.threads}, \"warmup\": {o.warmup}, \"ticks\": {o.ticks}, \"checksum\": \"{hex16(checksum.h)}\", \"mean_tick_us\": {fixed3(mean / 1000.0)}, \"p99_tick_us\": {fixed3(f64.nearest(p99) / 1000.0)}, \"generate_s\": {fixed3(generated)}, \"total_s\": {fixed3(total_s)}\}")
+    println("\{\"impl\": \"calx\", \"threads\": {o.threads}, \"warmup\": {o.warmup}, \"ticks\": {o.ticks}, \"checksum\": \"{hex16(checksum.h)}\", \"mean_tick_us\": {fixed3(mean / 1000.0)}, \"median_tick_us\": {fixed3(f64.nearest(p50) / 1000.0)}, \"p95_tick_us\": {fixed3(f64.nearest(p95) / 1000.0)}, \"p99_tick_us\": {fixed3(f64.nearest(p99) / 1000.0)}, \"generate_s\": {fixed3(generated)}, \"total_s\": {fixed3(total_s)}\}")
 }

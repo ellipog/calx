@@ -443,7 +443,7 @@ fn go_module(i: u32, tweak: u32) -> String {
 }
 
 // Module `i` of the large program in `lang`, with the hashing loops' constant moved by `tweak`.
-fn module_text(lang: String, i: u32, tweak: u32) -> String {
+pub fn module_text(lang: String, i: u32, tweak: u32) -> String {
     return if lang == "calx" {
         calx_module(i, tweak)
     } else if lang == "c" {
