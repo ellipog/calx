@@ -1,0 +1,325 @@
+// Flat Cache-Resident SSA IR for calxc.
+// Every function owns contiguous arrays of blocks and instructions; every SSA value is an i32 ID.
+
+pub enum IrType {
+    Void
+    Bool
+    I64
+    F64
+    Str
+    List
+    Ptr
+}
+
+pub enum IrOp {
+    Nop
+    Copy
+    Param
+    ConstInt
+    ConstF64
+    ConstStr
+    // Integer arithmetic & bitwise
+    Add
+    Sub
+    Mul
+    SDiv
+    SRem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    UShr
+    Neg
+    Not
+    BitNot
+    // IEEE-754 f64 arithmetic (strict, no hidden contraction)
+    FAdd
+    FSub
+    FMul
+    FDiv
+    FNeg
+    I2F
+    F2I
+    // Comparisons (result is Bool 0/1)
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+    FCmpEq
+    FCmpNe
+    FCmpLt
+    FCmpLe
+    FCmpGt
+    FCmpGe
+    // Memory / stack slots / structs
+    Alloca     // imm = byte size (multiple of 8)
+    Load       // a = addr_val, imm = byte offset
+    Store      // a = addr_val, b = val, imm = byte offset
+    // Lists (heap-backed growable 8-byte-element arrays)
+    ListNew    // imm = initial cap
+    ListPush   // a = list, b = val
+    ListPop    // a = list
+    ListLen    // a = list
+    ListGet    // a = list, b = index (bounds-checked)
+    ListGetUnchecked // a = list, b = index (BCE-proven safe)
+    ListSet    // a = list, b = index, c = val (bounds-checked)
+    ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
+    // Strings (length-prefixed [len: i64][bytes...][0])
+    StrLen     // a = str
+    StrByteAt  // a = str, b = idx
+    StrConcat  // a = str1, b = str2
+    StrEq      // a = str1, b = str2
+    // Calls & Builtins
+    Call       // imm = fn_idx, args = call_args
+    PrintStr   // a = str
+    PrintInt   // a = i64
+    PrintBool  // a = bool
+    PrintF64   // a = f64
+    PrintNl
+    EPrintStr  // a = str
+    EPrintInt  // a = i64
+    EPrintNl
+    Assert     // a = cond, imm = str_idx (panic message)
+    // Control flow terminators
+    Br         // imm = target_block
+    CondBr     // a = cond, imm = then_block, imm2 = else_block
+    Ret        // a = ret_val (-1 for void)
+}
+
+pub struct IrInst {
+    pub id: i32
+    pub op: IrOp
+    pub ty: IrType
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub imm: i64
+    pub imm2: i64
+    pub fval: f64
+    pub args: List<i32>
+    pub dead: bool
+}
+
+pub struct IrBlock {
+    pub id: i32
+    pub name: String
+    pub insts: List<i32>
+}
+
+pub struct IrFn {
+    pub name: String
+    pub param_count: i32
+    pub param_types: List<IrType>
+    pub ret_ty: IrType
+    pub blocks: List<IrBlock>
+    pub insts: List<IrInst>
+    pub next_val: i32
+}
+
+pub struct IrModule {
+    pub fns: List<IrFn>
+    pub strings: List<String>
+    pub main_fn: i32
+}
+
+pub fn new_module() -> IrModule {
+    return IrModule { fns: [], strings: [], main_fn: -1 }
+}
+
+pub fn intern_str(m: mut IrModule, s: own String) -> i32 {
+    for i in 0usize..m.strings.len() {
+        if m.strings[i] == s {
+            return i32.wrap(i)
+        }
+    }
+    let id = i32.wrap(m.strings.len())
+    m.strings.push(s)
+    return id
+}
+
+pub fn new_fn(name: own String, param_types: own List<IrType>, ret_ty: IrType) -> IrFn {
+    return IrFn {
+        name: name,
+        param_count: i32.wrap(param_types.len()),
+        param_types: param_types,
+        ret_ty: ret_ty,
+        blocks: [],
+        insts: [],
+        next_val: 0,
+    }
+}
+
+pub fn new_block(f: mut IrFn, name: own String) -> i32 {
+    let bid = i32.wrap(f.blocks.len())
+    f.blocks.push(IrBlock { id: bid, name: name, insts: [] })
+    return bid
+}
+
+pub fn emit_inst(f: mut IrFn, blk: i32, op: IrOp, ty: IrType, a: i32, b: i32, c: i32, imm: i64, imm2: i64, fval: f64, args: own List<i32>) -> i32 {
+    let id = f.next_val
+    f.next_val += 1
+    let inst = IrInst {
+        id: id,
+        op: op,
+        ty: ty,
+        a: a,
+        b: b,
+        c: c,
+        imm: imm,
+        imm2: imm2,
+        fval: fval,
+        args: args,
+        dead: false,
+    }
+    f.insts.push(inst)
+    f.blocks[usize.wrap(blk)].insts.push(id)
+    return id
+}
+
+pub fn emit_void(f: mut IrFn, blk: i32, op: IrOp, a: i32, b: i32, c: i32, imm: i64, imm2: i64, args: own List<i32>) {
+    _ = emit_inst(mut f, blk, op, IrType.Void, a, b, c, imm, imm2, 0.0, args)
+}
+
+pub fn block_terminated(f: IrFn, blk: i32) -> bool {
+    let u = usize.wrap(blk)
+    if f.blocks[u].insts.len() == 0 {
+        return false
+    }
+    let last_id = f.blocks[u].insts[f.blocks[u].insts.len() - 1]
+    return match f.insts[usize.wrap(last_id)].op {
+        Br | CondBr | Ret => true,
+        _ => false,
+    }
+}
+
+pub fn ty_name(t: IrType) -> String {
+    return match t {
+        Void => String("void"),
+        Bool => String("bool"),
+        I64 => String("i64"),
+        F64 => String("f64"),
+        Str => String("str"),
+        List => String("list"),
+        Ptr => String("ptr"),
+    }
+}
+
+fn op_name(op: IrOp) -> String {
+    return match op {
+        Nop => String("nop"),
+        Copy => String("copy"),
+        Param => String("param"),
+        ConstInt => String("const.i64"),
+        ConstF64 => String("const.f64"),
+        ConstStr => String("const.str"),
+        Add => String("add"),
+        Sub => String("sub"),
+        Mul => String("mul"),
+        SDiv => String("sdiv"),
+        SRem => String("srem"),
+        And => String("and"),
+        Or => String("or"),
+        Xor => String("xor"),
+        Shl => String("shl"),
+        Shr => String("shr"),
+        UShr => String("ushr"),
+        Neg => String("neg"),
+        Not => String("not"),
+        BitNot => String("bitnot"),
+        FAdd => String("fadd"),
+        FSub => String("fsub"),
+        FMul => String("fmul"),
+        FDiv => String("fdiv"),
+        FNeg => String("fneg"),
+        I2F => String("i2f"),
+        F2I => String("f2i"),
+        CmpEq => String("cmp.eq"),
+        CmpNe => String("cmp.ne"),
+        CmpLt => String("cmp.lt"),
+        CmpLe => String("cmp.le"),
+        CmpGt => String("cmp.gt"),
+        CmpGe => String("cmp.ge"),
+        FCmpEq => String("fcmp.eq"),
+        FCmpNe => String("fcmp.ne"),
+        FCmpLt => String("fcmp.lt"),
+        FCmpLe => String("fcmp.le"),
+        FCmpGt => String("fcmp.gt"),
+        FCmpGe => String("fcmp.ge"),
+        Alloca => String("alloca"),
+        Load => String("load"),
+        Store => String("store"),
+        ListNew => String("list.new"),
+        ListPush => String("list.push"),
+        ListPop => String("list.pop"),
+        ListLen => String("list.len"),
+        ListGet => String("list.get"),
+        ListGetUnchecked => String("list.get.unchecked"),
+        ListSet => String("list.set"),
+        ListSetUnchecked => String("list.set.unchecked"),
+        StrLen => String("str.len"),
+        StrByteAt => String("str.byte_at"),
+        StrConcat => String("str.concat"),
+        StrEq => String("str.eq"),
+        Call => String("call"),
+        PrintStr => String("print.str"),
+        PrintInt => String("print.i64"),
+        PrintBool => String("print.bool"),
+        PrintF64 => String("print.f64"),
+        PrintNl => String("print.nl"),
+        EPrintStr => String("eprint.str"),
+        EPrintInt => String("eprint.i64"),
+        EPrintNl => String("eprint.nl"),
+        Assert => String("assert"),
+        Br => String("br"),
+        CondBr => String("condbr"),
+        Ret => String("ret"),
+    }
+}
+
+pub fn dump_ir(m: IrModule) -> String {
+    var out = String()
+    for fi in 0usize..m.fns.len() {
+        let f = m.fns[fi].copy()
+        out.push_str("fn @{f.name}(")
+        for pi in 0usize..f.param_types.len() {
+            if pi > 0 { out.push_str(", ") }
+            out.push_str(ty_name(f.param_types[pi]))
+        }
+        out.push_str(") -> {ty_name(f.ret_ty)} \{\n")
+        for bi in 0usize..f.blocks.len() {
+            let b = f.blocks[bi].copy()
+            out.push_str("  bb{b.id} ({b.name}):\n")
+            for ii in 0usize..b.insts.len() {
+                let ins = f.insts[usize.wrap(b.insts[ii])].copy()
+                if ins.dead { continue }
+                out.push_str("    v{ins.id}:{ty_name(ins.ty)} = {op_name(ins.op)}")
+                if ins.a >= 0 { out.push_str(" v{ins.a}") }
+                if ins.b >= 0 { out.push_str(", v{ins.b}") }
+                if ins.c >= 0 { out.push_str(", v{ins.c}") }
+                if match ins.op { ConstInt | Param | Alloca | Load | Store | ListNew | Br | CondBr | Call | ConstStr | Assert => true, _ => false } {
+                    out.push_str(" #{ins.imm}")
+                }
+                if match ins.op { CondBr => true, _ => false } {
+                    out.push_str(" else #{ins.imm2}")
+                }
+                if match ins.op { ConstF64 => true, _ => false } {
+                    out.push_str(" {ins.fval}")
+                }
+                if ins.args.len() > 0 {
+                    out.push_str(" [")
+                    for ai in 0usize..ins.args.len() {
+                        if ai > 0 { out.push_str(", ") }
+                        out.push_str("v{ins.args[ai]}")
+                    }
+                    out.push_str("]")
+                }
+                out.push_str("\n")
+            }
+        }
+        out.push_str("\}\n")
+    }
+    return out
+}

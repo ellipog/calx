@@ -1,0 +1,257 @@
+// Greenfield Windows PE32+ (x86-64 .exe) Executable Linker & Emitter.
+// Synthesizes a complete, directly runnable Windows 11 PE32+ console executable in memory
+// with zero external linker (zero lld, zero link.exe, zero CRT), importing KERNEL32.dll directly.
+
+import x64.{CodeImage}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    return (v + a - 1) & (~(a - 1))
+}
+
+fn push_u16(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+}
+
+fn push_u32(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+    b.push(u8.wrap((v >> 16) & 0xFF))
+    b.push(u8.wrap((v >> 24) & 0xFF))
+}
+
+fn push_u64(b: mut List<u8>, v: i64) {
+    push_u32(mut b, v & 0xFFFFFFFF)
+    push_u32(mut b, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn push_zeros(b: mut List<u8>, n: i64) {
+    for _ in 0i64..n { b.push(0u8) }
+}
+
+fn push_ascii(b: mut List<u8>, s: String) {
+    for i in 0usize..s.len() { b.push(s.byte_at(i)) }
+}
+
+fn push_name8(b: mut List<u8>, s: String) {
+    for i in 0usize..8usize {
+        if i < s.len() { b.push(s.byte_at(i)) } else { b.push(0u8) }
+    }
+}
+
+fn patch_u32(b: mut List<u8>, off: i64, v: i64) {
+    let u = usize.wrap(off)
+    b[u] = u8.wrap(v & 0xFF)
+    b[u + 1] = u8.wrap((v >> 8) & 0xFF)
+    b[u + 2] = u8.wrap((v >> 16) & 0xFF)
+    b[u + 3] = u8.wrap((v >> 24) & 0xFF)
+}
+
+fn patch_u64(b: mut List<u8>, off: i64, v: i64) {
+    patch_u32(mut b, off, v & 0xFFFFFFFF)
+    patch_u32(mut b, off + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+pub fn emit_pe64(img: CodeImage) -> List<u8> {
+    let sec_align: i64 = 0x1000
+    let file_align: i64 = 0x200
+    let image_base: i64 = 0x140000000
+    let headers_raw: i64 = 0x200
+
+    // Section 1: .text
+    let text_rva: i64 = 0x1000
+    let text_vsize: i64 = i64.wrap(img.code.len())
+    let text_raw_sz: i64 = align_up(if text_vsize > 0 { text_vsize } else { 1 }, file_align)
+    let text_raw_ptr: i64 = headers_raw
+
+    // Section 2: .rdata (IAT + Import Directory + ILT + Hint/Names + KERNEL32.dll + strings)
+    let rdata_rva: i64 = align_up(text_rva + text_vsize, sec_align)
+    let imports: List<String> = [
+        String("GetStdHandle"),
+        String("WriteFile"),
+        String("ExitProcess"),
+        String("GetProcessHeap"),
+        String("HeapAlloc"),
+        String("HeapReAlloc"),
+    ]
+    let n_imp = i64.wrap(imports.len())
+    var rdata: List<u8> = []
+
+    // Layout inside .rdata:
+    // [0 .. (n_imp+1)*8): IAT (Import Address Table)
+    let iat_off: i64 = 0
+    let iat_size: i64 = (n_imp + 1) * 8
+    push_zeros(mut rdata, iat_size)
+
+    // Import Directory Table: 20 bytes for KERNEL32.dll + 20 bytes null terminator = 40 bytes
+    let idt_off: i64 = i64.wrap(rdata.len())
+    let idt_size: i64 = 40
+    push_zeros(mut rdata, idt_size)
+
+    // ILT (Import Lookup Table): identical copy of IAT thunks
+    let ilt_off: i64 = i64.wrap(rdata.len())
+    push_zeros(mut rdata, iat_size)
+
+    // DLL name string "KERNEL32.dll\0"
+    let dll_name_off: i64 = i64.wrap(rdata.len())
+    push_ascii(mut rdata, String("KERNEL32.dll"))
+    rdata.push(0u8)
+    while (rdata.len() & 1) != 0 { rdata.push(0u8) }
+
+    // Hint/Name entries (2-byte hint=0 + ASCII name + NUL, 2-byte aligned)
+    var hn_rvas: List<i64> = []
+    for i in 0usize..imports.len() {
+        while (rdata.len() & 1) != 0 { rdata.push(0u8) }
+        let hn_rva = rdata_rva + i64.wrap(rdata.len())
+        hn_rvas.push(hn_rva)
+        push_u16(mut rdata, 0) // Hint
+        push_ascii(mut rdata, imports[i].copy())
+        rdata.push(0u8)
+    }
+
+    // Fill IAT and ILT with Hint/Name RVAs
+    for i in 0usize..imports.len() {
+        patch_u64(mut rdata, iat_off + i64.wrap(i) * 8, hn_rvas[i])
+        patch_u64(mut rdata, ilt_off + i64.wrap(i) * 8, hn_rvas[i])
+    }
+    // Fill IMAGE_IMPORT_DESCRIPTOR (OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk)
+    patch_u32(mut rdata, idt_off + 0, rdata_rva + ilt_off)
+    patch_u32(mut rdata, idt_off + 4, 0)
+    patch_u32(mut rdata, idt_off + 8, 0)
+    patch_u32(mut rdata, idt_off + 12, rdata_rva + dll_name_off)
+    patch_u32(mut rdata, idt_off + 16, rdata_rva + iat_off)
+
+    // String literals: 8-byte aligned [len: u64][bytes...][0]
+    var str_rvas: List<i64> = []
+    for i in 0usize..img.strings.len() {
+        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
+        str_rvas.push(rdata_rva + i64.wrap(rdata.len()))
+        let s = img.strings[i].copy()
+        push_u64(mut rdata, i64.wrap(s.len()))
+        push_ascii(mut rdata, s.copy())
+        rdata.push(0u8)
+    }
+
+    let rdata_vsize: i64 = i64.wrap(rdata.len())
+    let rdata_raw_sz: i64 = align_up(if rdata_vsize > 0 { rdata_vsize } else { 1 }, file_align)
+    let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
+
+    // Section 3: .data (RW globals)
+    let data_rva: i64 = align_up(rdata_rva + rdata_vsize, sec_align)
+    let data_vsize: i64 = img.data_size
+    let data_raw_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
+    let data_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
+
+    let size_of_image: i64 = align_up(data_rva + data_vsize, sec_align)
+
+    // Patch all RIP-relative fixups in a mutable copy of .text
+    var text = img.code.copy()
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip_rva = text_rva + fx.code_off + 4
+        var target_rva: i64 = 0
+        match fx.kind {
+            IatCall => { target_rva = rdata_rva + iat_off + fx.target * 8 },
+            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
+            DataAddr => { target_rva = data_rva + fx.target },
+            _ => {},
+        }
+        patch_u32(mut text, fx.code_off, target_rva - next_rip_rva)
+    }
+
+    // --- Assemble Complete PE32+ File ---
+    var pe: List<u8> = []
+
+    // 1. DOS Header (64 bytes, e_lfanew = 0x40)
+    pe.push(b'M'); pe.push(b'Z')
+    push_zeros(mut pe, 58)
+    push_u32(mut pe, 0x40) // e_lfanew -> PE signature at offset 0x40
+
+    // 2. PE Signature ("PE\0\0")
+    pe.push(b'P'); pe.push(b'E'); pe.push(0u8); pe.push(0u8)
+
+    // 3. COFF File Header (20 bytes)
+    push_u16(mut pe, 0x8664)  // Machine: AMD64
+    push_u16(mut pe, 3)       // NumberOfSections
+    push_u32(mut pe, 0)       // TimeDateStamp (deterministic!)
+    push_u32(mut pe, 0)       // PointerToSymbolTable
+    push_u32(mut pe, 0)       // NumberOfSymbols
+    push_u16(mut pe, 240)     // SizeOfOptionalHeader (PE32+ = 240)
+    push_u16(mut pe, 0x0022)  // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 4. Optional Header PE32+ (240 bytes)
+    push_u16(mut pe, 0x020B)                  // Magic: PE32+
+    pe.push(1u8); pe.push(0u8)                // LinkerVersion 1.0
+    push_u32(mut pe, text_raw_sz)             // SizeOfCode
+    push_u32(mut pe, rdata_raw_sz + data_raw_sz) // SizeOfInitializedData
+    push_u32(mut pe, 0)                       // SizeOfUninitializedData
+    push_u32(mut pe, text_rva + img.entry_off)// AddressOfEntryPoint
+    push_u32(mut pe, text_rva)                // BaseOfCode
+    push_u64(mut pe, image_base)              // ImageBase
+    push_u32(mut pe, sec_align)               // SectionAlignment
+    push_u32(mut pe, file_align)              // FileAlignment
+    push_u16(mut pe, 6); push_u16(mut pe, 0)  // Major/MinorOSVersion (6.0)
+    push_u16(mut pe, 0); push_u16(mut pe, 0)  // ImageVersion
+    push_u16(mut pe, 6); push_u16(mut pe, 0)  // SubsystemVersion (6.0)
+    push_u32(mut pe, 0)                       // Win32VersionValue
+    push_u32(mut pe, size_of_image)           // SizeOfImage
+    push_u32(mut pe, headers_raw)             // SizeOfHeaders
+    push_u32(mut pe, 0)                       // CheckSum
+    push_u16(mut pe, 3)                       // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
+    push_u16(mut pe, 0x0100)                  // DllCharacteristics: NX_COMPAT
+    push_u64(mut pe, 0x800000)                // SizeOfStackReserve (8 MiB, matches Calx D135!)
+    push_u64(mut pe, 0x10000)                 // SizeOfStackCommit (64 KiB)
+    push_u64(mut pe, 0x100000)                // SizeOfHeapReserve (1 MiB)
+    push_u64(mut pe, 0x10000)                 // SizeOfHeapCommit (64 KiB)
+    push_u32(mut pe, 0)                       // LoaderFlags
+    push_u32(mut pe, 16)                      // NumberOfRvaAndSizes
+
+    // Data Directories (16 entries * 8 bytes = 128 bytes)
+    push_u32(mut pe, 0); push_u32(mut pe, 0)                 // 0: Export
+    push_u32(mut pe, rdata_rva + idt_off); push_u32(mut pe, idt_size) // 1: Import
+    for _ in 2..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
+    push_u32(mut pe, rdata_rva + iat_off); push_u32(mut pe, iat_size) // 12: IAT
+    for _ in 13..16 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
+
+    // 5. Section Headers (3 * 40 bytes = 120 bytes)
+    // .text
+    push_name8(mut pe, String(".text"))
+    push_u32(mut pe, text_vsize)
+    push_u32(mut pe, text_rva)
+    push_u32(mut pe, text_raw_sz)
+    push_u32(mut pe, text_raw_ptr)
+    push_zeros(mut pe, 12)
+    push_u32(mut pe, 0x60000020) // CODE | EXECUTE | READ
+    // .rdata
+    push_name8(mut pe, String(".rdata"))
+    push_u32(mut pe, rdata_vsize)
+    push_u32(mut pe, rdata_rva)
+    push_u32(mut pe, rdata_raw_sz)
+    push_u32(mut pe, rdata_raw_ptr)
+    push_zeros(mut pe, 12)
+    push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
+    // .data
+    push_name8(mut pe, String(".data"))
+    push_u32(mut pe, data_vsize)
+    push_u32(mut pe, data_rva)
+    push_u32(mut pe, data_raw_sz)
+    push_u32(mut pe, data_raw_ptr)
+    push_zeros(mut pe, 12)
+    push_u32(mut pe, 0xC0000040) // INITIALIZED_DATA | READ | WRITE
+
+    // Pad headers to headers_raw (0x200)
+    while i64.wrap(pe.len()) < headers_raw { pe.push(0u8) }
+
+    // Write .text + padding
+    for i in 0usize..text.len() { pe.push(text[i]) }
+    while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
+
+    // Write .rdata + padding
+    for i in 0usize..rdata.len() { pe.push(rdata[i]) }
+    while i64.wrap(pe.len()) < data_raw_ptr { pe.push(0u8) }
+
+    // Write .data (zero-initialized)
+    push_zeros(mut pe, data_raw_sz)
+
+    return pe
+}

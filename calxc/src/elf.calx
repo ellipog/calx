@@ -1,0 +1,138 @@
+// Greenfield Linux x86-64 ELF64 Static Executable Emitter.
+// Synthesizes a standalone Linux ELF64 executable using raw syscalls (zero libc, zero ld).
+
+import x64.{CodeImage}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    return (v + a - 1) & (~(a - 1))
+}
+
+fn push_u16(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+}
+
+fn push_u32(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+    b.push(u8.wrap((v >> 16) & 0xFF))
+    b.push(u8.wrap((v >> 24) & 0xFF))
+}
+
+fn push_u64(b: mut List<u8>, v: i64) {
+    push_u32(mut b, v & 0xFFFFFFFF)
+    push_u32(mut b, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn push_zeros(b: mut List<u8>, n: i64) {
+    for _ in 0i64..n { b.push(0u8) }
+}
+
+fn push_ascii(b: mut List<u8>, s: String) {
+    for i in 0usize..s.len() { b.push(s.byte_at(i)) }
+}
+
+fn patch_u32(b: mut List<u8>, off: i64, v: i64) {
+    let u = usize.wrap(off)
+    b[u] = u8.wrap(v & 0xFF)
+    b[u + 1] = u8.wrap((v >> 8) & 0xFF)
+    b[u + 2] = u8.wrap((v >> 16) & 0xFF)
+    b[u + 3] = u8.wrap((v >> 24) & 0xFF)
+}
+
+pub fn emit_elf64(img: CodeImage) -> List<u8> {
+    let base_vaddr: i64 = 0x400000
+    let page_align: i64 = 0x1000
+    let ehdr_sz: i64 = 64
+    let phdr_sz: i64 = 56
+    let hdr_total: i64 = ehdr_sz + 2 * phdr_sz // 176 bytes
+
+    let text_off: i64 = align_up(hdr_total, 16) // 0xB0
+    let text_vaddr: i64 = base_vaddr + text_off
+    let text_sz: i64 = i64.wrap(img.code.len())
+
+    // Build .rdata (length-prefixed strings) right after .text in the RX segment
+    let rdata_off: i64 = align_up(text_off + text_sz, 16)
+    let rdata_vaddr: i64 = base_vaddr + rdata_off
+    var rdata: List<u8> = []
+    var str_vaddrs: List<i64> = []
+    for i in 0usize..img.strings.len() {
+        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
+        str_vaddrs.push(rdata_vaddr + i64.wrap(rdata.len()))
+        let s = img.strings[i].copy()
+        push_u64(mut rdata, i64.wrap(s.len()))
+        push_ascii(mut rdata, s.copy())
+        rdata.push(0u8)
+    }
+    let rx_filesz: i64 = rdata_off + i64.wrap(rdata.len())
+
+    // Segment 2: RW .data on next page
+    let data_file_off: i64 = align_up(rx_filesz, page_align)
+    let data_vaddr: i64 = base_vaddr + data_file_off
+    let data_sz: i64 = img.data_size
+
+    // Patch RIP-relative fixups in .text
+    var text = img.code.copy()
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip = text_vaddr + fx.code_off + 4
+        var target: i64 = 0
+        match fx.kind {
+            StrAddr => { target = str_vaddrs[usize.wrap(fx.target)] },
+            DataAddr => { target = data_vaddr + fx.target },
+            _ => {},
+        }
+        patch_u32(mut text, fx.code_off, target - next_rip)
+    }
+
+    var elf: List<u8> = []
+    // ELF64 Header (64 bytes)
+    elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
+    elf.push(2u8) // ELFCLASS64
+    elf.push(1u8) // ELFDATA2LSB
+    elf.push(1u8) // EV_CURRENT
+    elf.push(0u8) // ELFOSABI_NONE
+    push_zeros(mut elf, 8)
+    push_u16(mut elf, 2) // ET_EXEC
+    push_u16(mut elf, 62) // EM_X86_64
+    push_u32(mut elf, 1) // EV_CURRENT
+    push_u64(mut elf, text_vaddr + img.entry_off) // e_entry
+    push_u64(mut elf, ehdr_sz) // e_phoff
+    push_u64(mut elf, 0) // e_shoff
+    push_u32(mut elf, 0) // e_flags
+    push_u16(mut elf, ehdr_sz)
+    push_u16(mut elf, phdr_sz)
+    push_u16(mut elf, 2) // e_phnum
+    push_u16(mut elf, 0)
+    push_u16(mut elf, 0)
+    push_u16(mut elf, 0)
+
+    // Program Header 0: PT_LOAD (RX)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 5) // PF_R | PF_X
+    push_u64(mut elf, 0) // p_offset
+    push_u64(mut elf, base_vaddr) // p_vaddr
+    push_u64(mut elf, base_vaddr) // p_paddr
+    push_u64(mut elf, rx_filesz) // p_filesz
+    push_u64(mut elf, rx_filesz) // p_memsz
+    push_u64(mut elf, page_align)
+
+    // Program Header 1: PT_LOAD (RW)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 6) // PF_R | PF_W
+    push_u64(mut elf, data_file_off)
+    push_u64(mut elf, data_vaddr)
+    push_u64(mut elf, data_vaddr)
+    push_u64(mut elf, data_sz)
+    push_u64(mut elf, data_sz)
+    push_u64(mut elf, page_align)
+
+    while i64.wrap(elf.len()) < text_off { elf.push(0u8) }
+    for i in 0usize..text.len() { elf.push(text[i]) }
+    while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
+    for i in 0usize..rdata.len() { elf.push(rdata[i]) }
+    while i64.wrap(elf.len()) < data_file_off { elf.push(0u8) }
+    push_zeros(mut elf, data_sz)
+
+    return elf
+}

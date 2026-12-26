@@ -1,0 +1,682 @@
+// In-Memory Flat SSA Optimizer for calxc (zero LLVM, zero bitcode).
+// Operates directly on dense IrModule / IrFn arrays:
+//   1. Store-to-Load Forwarding & Local Mem2Reg
+//   2. Constant Folding, Algebraic Identities & Strength Reduction (x * 2^k -> x << k, etc.)
+//   3. Local CSE (Common Subexpression Elimination)
+//   4. Cross-Function Inlining (small leaf functions inlined straight in memory)
+//   5. Loop Bounds-Check Elimination (for i in 0..list.len() -> ListGetUnchecked / ListSetUnchecked)
+//   6. Dead Code Elimination (DCE) & Unreachable Block Pruning
+
+import ir.{IrFn, IrModule, IrOp, IrType}
+
+fn is_pure(op: IrOp) -> bool {
+    return match op {
+        Copy | ConstInt | ConstF64 | ConstStr | Add | Sub | Mul | And | Or | Xor | Shl | Shr | UShr | Neg | Not | BitNot | FAdd | FSub | FMul | FDiv | FNeg | I2F | F2I | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe | StrLen | ListLen | StrEq => true,
+        _ => false,
+    }
+}
+
+fn op_tag(op: IrOp) -> i32 {
+    return match op {
+        Add => 1, Sub => 2, Mul => 3, And => 4, Or => 5, Xor => 6,
+        Shl => 7, Shr => 8, UShr => 9, FAdd => 10, FSub => 11, FMul => 12, FDiv => 13,
+        CmpEq => 14, CmpNe => 15, CmpLt => 16, CmpLe => 17, CmpGt => 18, CmpGe => 19,
+        ListLen => 20, StrLen => 21,
+        _ => 0,
+    }
+}
+
+fn pow2_shift(v: i64) -> i64 {
+    if v <= 0 { return -1 }
+    if (v & (v - 1)) != 0 { return -1 }
+    var sh: i64 = 0
+    var x = v
+    while x > 1 {
+        x = x >> 1
+        sh += 1
+    }
+    return sh
+}
+
+// Resolve Copy chains to their root SSA value ID.
+fn resolve(f: IrFn, v: i32) -> i32 {
+    var cur = v
+    var steps: i32 = 0
+    while cur >= 0 and steps < 16 {
+        let u = usize.wrap(cur)
+        if match f.insts[u].op { Copy => true, _ => false } and f.insts[u].a >= 0 {
+            cur = f.insts[u].a
+            steps += 1
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+// Find all non-escaping 8-byte scalar Allocas (used only as Load/Store base with imm == 0).
+fn find_scalar_allocas(f: IrFn) -> Set<i32> {
+    var cand = Set<i32>()
+    for i in 0usize..f.insts.len() {
+        if not f.insts[i].dead and match f.insts[i].op { Alloca => f.insts[i].imm == 8, _ => false } {
+            cand.insert(f.insts[i].id)
+        }
+    }
+    for i in 0usize..f.insts.len() {
+        if f.insts[i].dead { continue }
+        let ins = f.insts[i].copy()
+        if ins.b >= 0 and cand.contains(ins.b) { cand.remove(ins.b) }
+        if ins.c >= 0 and cand.contains(ins.c) { cand.remove(ins.c) }
+        for ai in 0usize..ins.args.len() {
+            if cand.contains(ins.args[ai]) { cand.remove(ins.args[ai]) }
+        }
+        if ins.a >= 0 and cand.contains(ins.a) {
+            let ok_use = match ins.op {
+                Load | Store => ins.imm == 0,
+                _ => false,
+            }
+            if not ok_use { cand.remove(ins.a) }
+        }
+    }
+    return cand
+}
+
+// Pass 0: Whole-Function Single-Store Mem2Reg (promotes immutable `let` vars and un-reassigned Params).
+// If a scalar Alloca has exactly 1 live Store in block 0 (entry, which dominates every block),
+// every Load of that Alloca anywhere in the function becomes a direct Copy of the stored SSA value!
+fn opt_single_store_mem2reg(f: mut IrFn) {
+    if f.blocks.len() == 0 { return }
+    let scalars = find_scalar_allocas(f)
+    var store_count = Map<i32, i32>()
+    var store_val = Map<i32, i32>()
+    var store_in_entry = Set<i32>()
+    for bi in 0usize..f.blocks.len() {
+        let bl = f.blocks[bi].insts.copy()
+        for ii in 0usize..bl.len() {
+            let u = usize.wrap(bl[ii])
+            if f.insts[u].dead { continue }
+            if match f.insts[u].op { Store => true, _ => false } {
+                let sl = f.insts[u].a
+                if scalars.contains(sl) {
+                    let prev = store_count.get(sl) ?? 0
+                    store_count.insert(sl, prev + 1)
+                    if bi == 0 and prev == 0 {
+                        store_val.insert(sl, resolve(f, f.insts[u].b))
+                        store_in_entry.insert(sl)
+                    }
+                }
+            }
+        }
+    }
+    for bi in 0usize..f.blocks.len() {
+        let bl = f.blocks[bi].insts.copy()
+        for ii in 0usize..bl.len() {
+            let u = usize.wrap(bl[ii])
+            if f.insts[u].dead { continue }
+            if match f.insts[u].op { Load => true, _ => false } {
+                let sl = f.insts[u].a
+                if (store_count.get(sl) ?? 0) == 1 and store_in_entry.contains(sl) {
+                    if let sv = store_val.get(sl) {
+                        f.insts[u].op = IrOp.Copy
+                        f.insts[u].a = sv
+                        f.insts[u].b = -1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pass 1: Local Store-to-Load Forwarding (within each basic block, scalar allocas only).
+fn opt_store_load_fwd(f: mut IrFn) {
+    let scalars = find_scalar_allocas(f)
+    for bi in 0usize..f.blocks.len() {
+        var slot_val = Map<i32, i32>()
+        let insts = f.blocks[bi].insts.copy()
+        for ii in 0usize..insts.len() {
+            let id = usize.wrap(insts[ii])
+            if f.insts[id].dead { continue }
+            let ins = f.insts[id].copy()
+            match ins.op {
+                Store => {
+                    if ins.imm == 0 and scalars.contains(ins.a) {
+                        let v = resolve(f, ins.b)
+                        slot_val.insert(ins.a, v)
+                    }
+                },
+                Load => {
+                    if ins.imm == 0 and scalars.contains(ins.a) {
+                        if let cached = slot_val.get(ins.a) {
+                            f.insts[id].op = IrOp.Copy
+                            f.insts[id].a = cached
+                            f.insts[id].b = -1
+                        } else {
+                            slot_val.insert(ins.a, ins.id)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// Pass 2: Constant Folding, Algebraic Identities & Strength Reduction.
+fn opt_const_fold(f: mut IrFn) {
+    for bi in 0usize..f.blocks.len() {
+        var new_insts: List<i32> = []
+        let insts = f.blocks[bi].insts.copy()
+        for ii in 0usize..insts.len() {
+            let id = usize.wrap(insts[ii])
+            if f.insts[id].dead { continue }
+            if f.insts[id].a >= 0 { f.insts[id].a = resolve(f, f.insts[id].a) }
+            if f.insts[id].b >= 0 { f.insts[id].b = resolve(f, f.insts[id].b) }
+            if f.insts[id].c >= 0 { f.insts[id].c = resolve(f, f.insts[id].c) }
+            for ai in 0usize..f.insts[id].args.len() {
+                f.insts[id].args[ai] = resolve(f, f.insts[id].args[ai])
+            }
+            let ins = f.insts[id].copy()
+            if ins.a < 0 {
+                new_insts.push(insts[ii])
+                continue
+            }
+            let ia = f.insts[usize.wrap(ins.a)].copy()
+            let a_const = match ia.op { ConstInt => true, _ => false }
+
+            // Unary integer folding & constant CondBr folding
+            if a_const and ins.b < 0 {
+                if match ins.op { Neg => true, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = -ia.imm
+                    f.insts[id].a = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { Not => true, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = if ia.imm == 0 { 1 } else { 0 }
+                    f.insts[id].a = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { BitNot => true, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = ~ia.imm
+                    f.insts[id].a = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { CondBr => true, _ => false } {
+                    let target = if ia.imm != 0 { ins.imm } else { ins.imm2 }
+                    f.insts[id].op = IrOp.Br
+                    f.insts[id].a = -1
+                    f.insts[id].imm = target
+                    f.insts[id].imm2 = 0
+                    new_insts.push(insts[ii])
+                    continue
+                }
+            }
+
+            if ins.b < 0 {
+                new_insts.push(insts[ii])
+                continue
+            }
+            let ib = f.insts[usize.wrap(ins.b)].copy()
+            let b_const = match ib.op { ConstInt => true, _ => false }
+
+            // Same-operand identities (x - x = 0, x ^ x = 0, x == x = 1, x != x = 0, x & x = x, x | x = x)
+            if ins.a == ins.b {
+                if match ins.op { Sub | Xor | CmpNe | CmpLt | CmpGt => true, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = 0
+                    f.insts[id].a = -1
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { CmpEq | CmpLe | CmpGe => true, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = 1
+                    f.insts[id].a = -1
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { And | Or => true, _ => false } {
+                    f.insts[id].op = IrOp.Copy
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+            }
+
+            // Both integer constants -> fold completely
+            if a_const and b_const {
+                let x = ia.imm
+                let y = ib.imm
+                var folded = true
+                var res: i64 = 0
+                match ins.op {
+                    Add => { res = x + y },
+                    Sub => { res = x - y },
+                    Mul => { res = x * y },
+                    SDiv => { if y != 0 { res = x / y } else { folded = false } },
+                    SRem => { if y != 0 { res = x % y } else { folded = false } },
+                    And => { res = x & y },
+                    Or => { res = x | y },
+                    Xor => { res = x ^ y },
+                    Shl => { res = x << y },
+                    Shr => { res = x >> y },
+                    CmpEq => { res = if x == y { 1 } else { 0 } },
+                    CmpNe => { res = if x != y { 1 } else { 0 } },
+                    CmpLt => { res = if x < y { 1 } else { 0 } },
+                    CmpLe => { res = if x <= y { 1 } else { 0 } },
+                    CmpGt => { res = if x > y { 1 } else { 0 } },
+                    CmpGe => { res = if x >= y { 1 } else { 0 } },
+                    _ => { folded = false },
+                }
+                if folded {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = res
+                    f.insts[id].a = -1
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+            }
+
+            // Both f64 constants -> fold completely
+            if match ia.op { ConstF64 => true, _ => false } and match ib.op { ConstF64 => true, _ => false } {
+                let fx = ia.fval
+                let fy = ib.fval
+                var ffolded = true
+                var fres: f64 = 0.0
+                match ins.op {
+                    FAdd => { fres = fx + fy },
+                    FSub => { fres = fx - fy },
+                    FMul => { fres = fx * fy },
+                    FDiv => { fres = fx / fy },
+                    _ => { ffolded = false },
+                }
+                if ffolded {
+                    f.insts[id].op = IrOp.ConstF64
+                    f.insts[id].fval = fres
+                    f.insts[id].a = -1
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+            }
+
+            // Algebraic identities & strength reduction when RHS is constant
+            if b_const {
+                let y = ib.imm
+                if match ins.op { Add | Sub | Or | Xor | Shl | Shr | UShr => y == 0, _ => false } {
+                    f.insts[id].op = IrOp.Copy
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { Mul | SDiv => y == 1, _ => false } {
+                    f.insts[id].op = IrOp.Copy
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                if match ins.op { Mul | And => y == 0, _ => false } {
+                    f.insts[id].op = IrOp.ConstInt
+                    f.insts[id].imm = 0
+                    f.insts[id].a = -1
+                    f.insts[id].b = -1
+                    new_insts.push(insts[ii])
+                    continue
+                }
+                // Strength reduction: x * 2^k -> x << k (inserting shift const right before id!)
+                if match ins.op { Mul => true, _ => false } {
+                    let sh = pow2_shift(y)
+                    if sh > 0 {
+                        let sh_id = f.next_val
+                        f.next_val += 1
+                        var sh_inst = ib.copy()
+                        sh_inst.id = sh_id
+                        sh_inst.op = IrOp.ConstInt
+                        sh_inst.ty = IrType.I64
+                        sh_inst.a = -1
+                        sh_inst.b = -1
+                        sh_inst.c = -1
+                        sh_inst.imm = sh
+                        sh_inst.dead = false
+                        f.insts.push(sh_inst)
+                        new_insts.push(sh_id)
+                        f.insts[id].op = IrOp.Shl
+                        f.insts[id].b = sh_id
+                        new_insts.push(insts[ii])
+                        continue
+                    }
+                }
+            }
+            if a_const and match ins.op { Add => ia.imm == 0, _ => false } {
+                f.insts[id].op = IrOp.Copy
+                f.insts[id].a = ins.b
+                f.insts[id].b = -1
+                new_insts.push(insts[ii])
+                continue
+            }
+            new_insts.push(insts[ii])
+        }
+        f.blocks[bi].insts = new_insts
+    }
+}
+
+// Pass 3: Local Common Subexpression Elimination (CSE) within each basic block.
+fn opt_local_cse(f: mut IrFn) {
+    for bi in 0usize..f.blocks.len() {
+        var seen = Map<String, i32>()
+        let insts = f.blocks[bi].insts.copy()
+        for ii in 0usize..insts.len() {
+            let id = usize.wrap(insts[ii])
+            if f.insts[id].dead { continue }
+            let ins = f.insts[id].copy()
+            if match ins.op { ListPush | ListPop | Call => true, _ => false } {
+                seen = Map<String, i32>()
+                continue
+            }
+            let tag = op_tag(ins.op)
+            if tag == 0 { continue }
+            var ka = ins.a
+            var kb = ins.b
+            if (tag == 1 or tag == 3 or tag == 4 or tag == 5 or tag == 6 or tag == 14 or tag == 15) and ka > kb {
+                let tmp = ka; ka = kb; kb = tmp
+            }
+            let key = "{tag}:{ka}:{kb}"
+            if let prev = seen.get(key) {
+                f.insts[id].op = IrOp.Copy
+                f.insts[id].a = prev
+                f.insts[id].b = -1
+            } else {
+                seen.insert(key, ins.id)
+            }
+        }
+    }
+}
+
+// Pass 4: Loop Bounds-Check Elimination (BCE) on `for i in 0..list.len()`.
+// Detects for.cond comparing `Load(i_slot) < ListLen(list_val)` where list_val is never mutated
+// by ListPush/ListPop in the function, and upgrades ListGet/ListSet(list, i) -> Unchecked!
+fn opt_loop_bce(f: mut IrFn) {
+    // Collect list slots/vals that are mutated (ListPush / ListPop)
+    var mutated_lists = Set<i32>()
+    for i in 0usize..f.insts.len() {
+        if f.insts[i].dead { continue }
+        if match f.insts[i].op { ListPush | ListPop => true, _ => false } {
+            let lv = resolve(f, f.insts[i].a)
+            mutated_lists.insert(lv)
+            if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
+                mutated_lists.insert(f.insts[usize.wrap(lv)].a)
+            }
+        }
+    }
+    // Find `for.cond` blocks: `iv = Load(i_slot); cmp = CmpLt(iv, hi)` where hi = ListLen(list)
+    // and i_slot was initialized to ConstInt(0) in entry/predecessor!
+    var zero_init_slots = Set<i32>()
+    for i in 0usize..f.insts.len() {
+        if f.insts[i].dead { continue }
+        if match f.insts[i].op { Store => true, _ => false } {
+            let rv = resolve(f, f.insts[i].b)
+            if rv >= 0 and match f.insts[usize.wrap(rv)].op { ConstInt => f.insts[usize.wrap(rv)].imm == 0, _ => false } {
+                zero_init_slots.insert(f.insts[i].a)
+            }
+        }
+    }
+    for bi in 0usize..f.blocks.len() {
+        if f.blocks[bi].name != "for.cond" { continue }
+        let insts = f.blocks[bi].insts.copy()
+        if insts.len() < 3 { continue }
+        let last = f.insts[usize.wrap(insts[insts.len() - 1])].copy()
+        if not match last.op { CondBr => true, _ => false } { continue }
+        let cmp_id = resolve(f, last.a)
+        if cmp_id < 0 { continue }
+        let cmp = f.insts[usize.wrap(cmp_id)].copy()
+        if not match cmp.op { CmpLt => true, _ => false } { continue }
+        let iv_id = resolve(f, cmp.a)
+        let hi_id = resolve(f, cmp.b)
+        if iv_id < 0 or hi_id < 0 { continue }
+        let iv_ins = f.insts[usize.wrap(iv_id)].copy()
+        let hi_ins = f.insts[usize.wrap(hi_id)].copy()
+        if not match iv_ins.op { Load => true, _ => false } { continue }
+        if not match hi_ins.op { ListLen => true, _ => false } { continue }
+        let i_slot = iv_ins.a
+        if not zero_init_slots.contains(i_slot) { continue }
+        let list_v = resolve(f, hi_ins.a)
+        var list_slot: i32 = -1
+        if list_v >= 0 and match f.insts[usize.wrap(list_v)].op { Load => true, _ => false } {
+            list_slot = f.insts[usize.wrap(list_v)].a
+        }
+        if mutated_lists.contains(list_v) or (list_slot >= 0 and mutated_lists.contains(list_slot)) {
+            continue
+        }
+        // Check body blocks [body_bi .. end_bi) -> upgrade ListGet/ListSet(list, Load(i_slot)) to Unchecked!
+        let body_bi = usize.wrap(last.imm)
+        let end_bi = usize.wrap(last.imm2)
+        if body_bi >= f.blocks.len() or end_bi > f.blocks.len() or body_bi >= end_bi { continue }
+        // Verify i_slot is never decremented / overwritten with negative values
+        var iv_monotonic = true
+        for si in 0usize..f.insts.len() {
+            if f.insts[si].dead { continue }
+            if match f.insts[si].op { Store => f.insts[si].a == i_slot, _ => false } {
+                let sv = resolve(f, f.insts[si].b)
+                if sv < 0 { iv_monotonic = false; break }
+                let sins = f.insts[usize.wrap(sv)].copy()
+                let ok_store = match sins.op {
+                    ConstInt => sins.imm >= 0,
+                    Add => {
+                        let la = resolve(f, sins.a)
+                        let lb = resolve(f, sins.b)
+                        la >= 0 and lb >= 0 and match f.insts[usize.wrap(la)].op { Load => f.insts[usize.wrap(la)].a == i_slot, _ => false } and match f.insts[usize.wrap(lb)].op { ConstInt => f.insts[usize.wrap(lb)].imm > 0, _ => false }
+                    },
+                    _ => false,
+                }
+                if not ok_store { iv_monotonic = false; break }
+            }
+        }
+        if not iv_monotonic { continue }
+        for bbi in body_bi..end_bi {
+            let binsts = f.blocks[bbi].insts.copy()
+            for ii in 0usize..binsts.len() {
+                let u = usize.wrap(binsts[ii])
+                if f.insts[u].dead { continue }
+                if match f.insts[u].op { ListGet | ListSet => true, _ => false } {
+                    let acc_list = resolve(f, f.insts[u].a)
+                    let acc_idx = resolve(f, f.insts[u].b)
+                    let same_list = acc_list == list_v or (list_slot >= 0 and acc_list >= 0 and match f.insts[usize.wrap(acc_list)].op { Load => f.insts[usize.wrap(acc_list)].a == list_slot, _ => false })
+                    let same_idx = acc_idx == iv_id or (acc_idx >= 0 and match f.insts[usize.wrap(acc_idx)].op { Load => f.insts[usize.wrap(acc_idx)].a == i_slot, _ => false })
+                    if same_list and same_idx {
+                        if match f.insts[u].op { ListGet => true, _ => false } {
+                            f.insts[u].op = IrOp.ListGetUnchecked
+                        } else {
+                            f.insts[u].op = IrOp.ListSetUnchecked
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pass 5: Single-Block Inlining of Small Leaf Functions (zero LTO bitcode needed!).
+fn is_inline_candidate(callee: IrFn) -> bool {
+    if callee.blocks.len() != 1 { return false }
+    if callee.blocks[0].insts.len() > 24 { return false }
+    for i in 0usize..callee.blocks[0].insts.len() {
+        let u = usize.wrap(callee.blocks[0].insts[i])
+        if callee.insts[u].dead { continue }
+        if match callee.insts[u].op { Call | Alloca => true, _ => false } {
+            return false
+        }
+    }
+    return true
+}
+
+fn opt_inline_small(m: mut IrModule) {
+    var inlineable: List<bool> = []
+    for i in 0usize..m.fns.len() {
+        inlineable.push(is_inline_candidate(m.fns[i]))
+    }
+    for fi in 0usize..m.fns.len() {
+        var f = m.fns[fi].copy()
+        var changed = false
+        for bi in 0usize..f.blocks.len() {
+            var new_list: List<i32> = []
+            let old_list = f.blocks[bi].insts.copy()
+            for ii in 0usize..old_list.len() {
+                let id = old_list[ii]
+                let ins = f.insts[usize.wrap(id)].copy()
+                if not ins.dead and match ins.op { Call => true, _ => false } {
+                    let cidx = usize.wrap(ins.imm)
+                    if cidx != fi and cidx < m.fns.len() and inlineable[cidx] {
+                        let callee = m.fns[cidx].copy()
+                        var vmap = Map<i32, i32>()
+                        var ret_v: i32 = -1
+                        let cinsts = callee.blocks[0].insts.copy()
+                        for ci in 0usize..cinsts.len() {
+                            let old_cid = cinsts[ci]
+                            let cins = callee.insts[usize.wrap(old_cid)].copy()
+                            if cins.dead { continue }
+                            if match cins.op { Param => true, _ => false } {
+                                let pi = usize.wrap(cins.imm)
+                                if pi < ins.args.len() {
+                                    vmap.insert(old_cid, ins.args[pi])
+                                }
+                                continue
+                            }
+                            if match cins.op { Ret => true, _ => false } {
+                                if cins.a >= 0 {
+                                    ret_v = vmap.get(cins.a) ?? cins.a
+                                }
+                                continue
+                            }
+                            let nid = f.next_val
+                            f.next_val += 1
+                            var cloned = cins
+                            cloned.id = nid
+                            if cloned.a >= 0 { cloned.a = vmap.get(cloned.a) ?? cloned.a }
+                            if cloned.b >= 0 { cloned.b = vmap.get(cloned.b) ?? cloned.b }
+                            if cloned.c >= 0 { cloned.c = vmap.get(cloned.c) ?? cloned.c }
+                            for ai in 0usize..cloned.args.len() {
+                                cloned.args[ai] = vmap.get(cloned.args[ai]) ?? cloned.args[ai]
+                            }
+                            f.insts.push(cloned)
+                            new_list.push(nid)
+                            vmap.insert(old_cid, nid)
+                        }
+                        if ret_v >= 0 {
+                            f.insts[usize.wrap(id)].op = IrOp.Copy
+                            f.insts[usize.wrap(id)].a = ret_v
+                            f.insts[usize.wrap(id)].b = -1
+                            f.insts[usize.wrap(id)].args = []
+                            new_list.push(id)
+                        } else {
+                            f.insts[usize.wrap(id)].dead = true
+                        }
+                        changed = true
+                        continue
+                    }
+                }
+                new_list.push(id)
+            }
+            if changed {
+                f.blocks[bi].insts = new_list
+            }
+        }
+        m.fns[fi] = f
+    }
+}
+
+// Pass 6: Dead Code Elimination (mark used values backward, sweep dead pure instructions & unused scalar allocas).
+fn opt_dce(f: mut IrFn) {
+    let n = f.insts.len()
+    let scalars = find_scalar_allocas(f)
+    var used: List<bool> = [false; n]
+    var loaded_slots = Set<i32>()
+    for bi in 0usize..f.blocks.len() {
+        let insts = f.blocks[bi].insts.copy()
+        for ii in 0usize..insts.len() {
+            let u = usize.wrap(insts[ii])
+            if f.insts[u].dead { continue }
+            if match f.insts[u].op { Load => true, _ => false } and f.insts[u].a >= 0 {
+                loaded_slots.insert(f.insts[u].a)
+            }
+        }
+    }
+    for bi in 0usize..f.blocks.len() {
+        let insts = f.blocks[bi].insts.copy()
+        for ii in 0usize..insts.len() {
+            let id = usize.wrap(insts[ii])
+            if f.insts[id].dead { continue }
+            if match f.insts[id].op { Store => true, _ => false } {
+                if scalars.contains(f.insts[id].a) and not loaded_slots.contains(f.insts[id].a) {
+                    f.insts[id].dead = true
+                }
+            }
+        }
+    }
+    var iter: i32 = 0
+    while iter < 4 {
+        for i in 0usize..n { used[i] = false }
+        for bi in 0usize..f.blocks.len() {
+            let insts = f.blocks[bi].insts.copy()
+            for ii in 0usize..insts.len() {
+                let ins = f.insts[usize.wrap(insts[ii])].copy()
+                if ins.dead { continue }
+                if ins.a >= 0 and usize.wrap(ins.a) < n { used[usize.wrap(ins.a)] = true }
+                if ins.b >= 0 and usize.wrap(ins.b) < n { used[usize.wrap(ins.b)] = true }
+                if ins.c >= 0 and usize.wrap(ins.c) < n { used[usize.wrap(ins.c)] = true }
+                for ai in 0usize..ins.args.len() {
+                    let av = ins.args[ai]
+                    if av >= 0 and usize.wrap(av) < n { used[usize.wrap(av)] = true }
+                }
+            }
+        }
+        var killed = false
+        for bi in 0usize..f.blocks.len() {
+            let insts = f.blocks[bi].insts.copy()
+            for ii in 0usize..insts.len() {
+                let id = usize.wrap(insts[ii])
+                if f.insts[id].dead { continue }
+                let op = f.insts[id].op
+                if (is_pure(op) or match op { Alloca => true, _ => false }) and not used[id] {
+                    f.insts[id].dead = true
+                    killed = true
+                }
+            }
+        }
+        if not killed { break }
+        iter += 1
+    }
+}
+
+pub fn optimize_module(m: mut IrModule) {
+    // 1. Pre-pass per function (simplifies small leaf functions for inlining!)
+    for i in 0usize..m.fns.len() {
+        var f = m.fns[i].copy()
+        opt_single_store_mem2reg(mut f)
+        opt_store_load_fwd(mut f)
+        opt_const_fold(mut f)
+        opt_local_cse(mut f)
+        opt_dce(mut f)
+        m.fns[i] = f
+    }
+    // 2. Cross-function inlining straight in memory
+    opt_inline_small(mut m)
+    // 3. Post-inline cleanup + Loop BCE
+    for i in 0usize..m.fns.len() {
+        var f = m.fns[i].copy()
+        opt_single_store_mem2reg(mut f)
+        opt_store_load_fwd(mut f)
+        opt_const_fold(mut f)
+        opt_local_cse(mut f)
+        opt_loop_bce(mut f)
+        opt_dce(mut f)
+        m.fns[i] = f
+    }
+}

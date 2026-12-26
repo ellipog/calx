@@ -1,0 +1,40 @@
+fn compute_mix(n: i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..n {
+        if i % 7 == 0 {
+            continue
+        }
+        let shifted = i * 8 + (i ^ 13)
+        acc += shifted
+        if acc > 500000000 {
+            break
+        }
+    }
+    return acc
+}
+
+fn main() {
+    let a = (10 + 20) * 3 - 7
+    let b = (a << 3) >> 1
+    let c = (0xFF & 0x0F) | (0xA0 ^ 0x50)
+    println("a={a} b={b} c={c}")
+
+    var w: i64 = 10
+    var fact: i64 = 1
+    while w > 1 {
+        fact *= w
+        w -= 1
+    }
+    println("10!={fact}")
+
+    var inc_sum: i64 = 0
+    for i in 1i64..=100 {
+        inc_sum += i
+    }
+    println("sum1..=100={inc_sum}")
+
+    let mixed = compute_mix(5000)
+    println("mix={mixed}")
+    assert(fact == 3628800, "factorial mismatch")
+    assert(inc_sum == 5050, "gauss sum mismatch")
+}

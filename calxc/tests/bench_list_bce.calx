@@ -1,0 +1,20 @@
+// 50M element-accesses via BCE-optimized indexed loop over List<i64>
+fn sum_list(xs: List<i64>) -> i64 {
+    var total: i64 = 0
+    for i in 0usize..xs.len() {
+        total += xs[i]
+    }
+    return total
+}
+
+fn main() {
+    var xs: List<i64> = []
+    for i in 0i64..10000 {
+        xs.push((i * 17 + 3) ^ (i >> 1))
+    }
+    var grand: i64 = 0
+    for r in 0i64..5000 {
+        grand += sum_list(xs) + r
+    }
+    println("{grand}")
+}

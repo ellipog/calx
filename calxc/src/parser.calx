@@ -1,0 +1,944 @@
+// Greenfield recursive-descent + Pratt parser for Calx -> flat AstPool.
+
+import token.{TokKind, Token, lex, tok_text}
+import ast.{AstPool, BinOp, ConstDecl, EnumDecl, ExprKind, FnDecl, ImportDecl, ParamDecl, StmtKind, StructDecl, StructField, UnOp, add_diag, add_expr, add_stmt, make_expr, make_stmt, new_pool}
+
+struct Parser {
+    src: String
+    toks: List<Token>
+    pos: usize
+    pool: AstPool
+}
+
+fn kind_eq(a: TokKind, b: TokKind) -> bool {
+    return match (a, b) {
+        (Eof, Eof) => true,
+        (Ident, Ident) => true,
+        (IntLit, IntLit) => true,
+        (FloatLit, FloatLit) => true,
+        (StrLit, StrLit) => true,
+        (CharLit, CharLit) => true,
+        (ByteLit, ByteLit) => true,
+        (KwFn, KwFn) => true,
+        (KwPub, KwPub) => true,
+        (KwLet, KwLet) => true,
+        (KwVar, KwVar) => true,
+        (KwConst, KwConst) => true,
+        (KwStruct, KwStruct) => true,
+        (KwEnum, KwEnum) => true,
+        (KwImpl, KwImpl) => true,
+        (KwModule, KwModule) => true,
+        (KwImport, KwImport) => true,
+        (KwIf, KwIf) => true,
+        (KwElse, KwElse) => true,
+        (KwWhile, KwWhile) => true,
+        (KwFor, KwFor) => true,
+        (KwIn, KwIn) => true,
+        (KwLoop, KwLoop) => true,
+        (KwBreak, KwBreak) => true,
+        (KwContinue, KwContinue) => true,
+        (KwReturn, KwReturn) => true,
+        (KwMatch, KwMatch) => true,
+        (KwTrue, KwTrue) => true,
+        (KwFalse, KwFalse) => true,
+        (KwNone, KwNone) => true,
+        (KwAnd, KwAnd) => true,
+        (KwOr, KwOr) => true,
+        (KwNot, KwNot) => true,
+        (KwMut, KwMut) => true,
+        (KwOwn, KwOwn) => true,
+        (KwUnsafe, KwUnsafe) => true,
+        (KwAs, KwAs) => true,
+        (KwTry, KwTry) => true,
+        (LParen, LParen) => true,
+        (RParen, RParen) => true,
+        (LBrace, LBrace) => true,
+        (RBrace, RBrace) => true,
+        (LBracket, LBracket) => true,
+        (RBracket, RBracket) => true,
+        (Comma, Comma) => true,
+        (Colon, Colon) => true,
+        (ColonColon, ColonColon) => true,
+        (Semi, Semi) => true,
+        (Dot, Dot) => true,
+        (DotDot, DotDot) => true,
+        (DotDotEq, DotDotEq) => true,
+        (Arrow, Arrow) => true,
+        (FatArrow, FatArrow) => true,
+        (At, At) => true,
+        (Question, Question) => true,
+        (QuestionQuestion, QuestionQuestion) => true,
+        (Bang, Bang) => true,
+        (Plus, Plus) => true,
+        (Minus, Minus) => true,
+        (Star, Star) => true,
+        (Slash, Slash) => true,
+        (Percent, Percent) => true,
+        (Eq, Eq) => true,
+        (EqEq, EqEq) => true,
+        (NotEq, NotEq) => true,
+        (Lt, Lt) => true,
+        (LtEq, LtEq) => true,
+        (Gt, Gt) => true,
+        (GtEq, GtEq) => true,
+        (Amp, Amp) => true,
+        (Pipe, Pipe) => true,
+        (Caret, Caret) => true,
+        (Tilde, Tilde) => true,
+        (Shl, Shl) => true,
+        (Shr, Shr) => true,
+        (UShr, UShr) => true,
+        (PlusEq, PlusEq) => true,
+        (MinusEq, MinusEq) => true,
+        (StarEq, StarEq) => true,
+        (SlashEq, SlashEq) => true,
+        (PercentEq, PercentEq) => true,
+        (AmpEq, AmpEq) => true,
+        (PipeEq, PipeEq) => true,
+        (CaretEq, CaretEq) => true,
+        _ => false,
+    }
+}
+
+fn cur(p: Parser) -> Token {
+    if p.pos < p.toks.len() {
+        return p.toks[p.pos]
+    }
+    return p.toks[p.toks.len() - 1]
+}
+
+fn at(p: Parser, k: TokKind) -> bool {
+    return kind_eq(cur(p).kind, k)
+}
+
+fn bump(p: mut Parser) -> Token {
+    let t = cur(p)
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    return t
+}
+
+fn skip(p: mut Parser) {
+    _ = bump(mut p)
+}
+
+fn eat(p: mut Parser, k: TokKind) -> bool {
+    if at(p, k) {
+        skip(mut p)
+        return true
+    }
+    return false
+}
+
+fn eat_opt(p: mut Parser, k: TokKind) {
+    _ = eat(mut p, k)
+}
+
+fn expect(p: mut Parser, k: TokKind, what: String) -> Token {
+    let t = cur(p)
+    if kind_eq(t.kind, k) {
+        skip(mut p)
+        return t
+    }
+    add_diag(mut p.pool, t.line, t.col, "expected {what}")
+    return t
+}
+
+fn expect_tok(p: mut Parser, k: TokKind, what: String) {
+    _ = expect(mut p, k, what)
+}
+
+fn parse_int_literal(raw: String) -> i64 {
+    let n = raw.len()
+    var i: usize = 0
+    var base: i64 = 10
+    if n >= 2 and raw.byte_at(0) == b'0' {
+        let c1 = raw.byte_at(1)
+        if c1 == b'x' or c1 == b'X' { base = 16; i = 2 }
+        else if c1 == b'b' or c1 == b'B' { base = 2; i = 2 }
+        else if c1 == b'o' or c1 == b'O' { base = 8; i = 2 }
+    }
+    var acc: i64 = 0
+    while i < n {
+        let c = raw.byte_at(i)
+        if c == b'_' {
+            i += 1
+            continue
+        }
+        var d: i64 = -1
+        if c >= b'0' and c <= b'9' {
+            d = i64(c - b'0')
+        } else if base == 16 and c >= b'a' and c <= b'f' {
+            d = 10 + i64(c - b'a')
+        } else if base == 16 and c >= b'A' and c <= b'F' {
+            d = 10 + i64(c - b'A')
+        } else {
+            break // hit type suffix like i32/u64/usize
+        }
+        if d >= base {
+            break
+        }
+        acc = acc * base + d
+        i += 1
+    }
+    return acc
+}
+
+fn parse_float_literal(raw: String) -> f64 {
+    // Strip underscores and trailing f32/f64 suffix
+    var bytes: List<u8> = []
+    for i in 0usize..raw.len() {
+        let c = raw.byte_at(i)
+        if c == b'_' {
+            continue
+        }
+        if c == b'f' or c == b'F' {
+            break
+        }
+        bytes.push(c)
+    }
+    let clean = String.from_utf8(bytes) ?? String()
+    return f64.parse(clean) ?? 0.0
+}
+
+fn decode_escape(c: u8) -> u8 {
+    if c == b'n' { return b'\n' }
+    if c == b'r' { return b'\r' }
+    if c == b't' { return b'\t' }
+    if c == b'0' { return 0u8 }
+    if c == b'\\' { return b'\\' }
+    if c == b'"' { return b'"' }
+    if c == b'\'' { return b'\'' }
+    return c
+}
+
+fn parse_byte_or_char(raw: String) -> i64 {
+    var i: usize = 0
+    if raw.len() >= 1 and raw.byte_at(0) == b'b' {
+        i = 1
+    }
+    if i < raw.len() and raw.byte_at(i) == b'\'' {
+        i += 1
+    }
+    if i >= raw.len() {
+        return 0
+    }
+    if raw.byte_at(i) == b'\\' and i + 1 < raw.len() {
+        return i64(decode_escape(raw.byte_at(i + 1)))
+    }
+    return i64(raw.byte_at(i))
+}
+
+fn parse_type_name(p: mut Parser) -> String {
+    if eat(mut p, TokKind.LBracket) {
+        let inner = parse_type_name(mut p)
+        if eat(mut p, TokKind.Semi) {
+            skip(mut p)
+        }
+        expect_tok(mut p, TokKind.RBracket, String("`]`"))
+        return "[{inner}]"
+    }
+    if eat(mut p, TokKind.LParen) {
+        var out = String("(")
+        var first = true
+        while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+            if not first { out.push_str(", ") }
+            first = false
+            out.push_str(parse_type_name(mut p))
+            if not eat(mut p, TokKind.Comma) { break }
+        }
+        expect_tok(mut p, TokKind.RParen, String("`)`"))
+        out.push_str(")")
+        return out
+    }
+    let t = bump(mut p)
+    var name = tok_text(p.src, t)
+    if eat(mut p, TokKind.Lt) {
+        name.push_str("<")
+        var first = true
+        while not at(p, TokKind.Gt) and not at(p, TokKind.Eof) {
+            if not first { name.push_str(",") }
+            first = false
+            name.push_str(parse_type_name(mut p))
+            if not eat(mut p, TokKind.Comma) { break }
+        }
+        expect_tok(mut p, TokKind.Gt, String("`>`"))
+        name.push_str(">")
+    }
+    if eat(mut p, TokKind.Question) {
+        name.push_str("?")
+    }
+    return name
+}
+
+fn bin_prec(k: TokKind) -> i32 {
+    return match k {
+        QuestionQuestion => 1,
+        KwOr => 2,
+        KwAnd => 3,
+        Pipe => 4,
+        Caret => 5,
+        Amp => 6,
+        EqEq | NotEq => 7,
+        Lt | LtEq | Gt | GtEq => 8,
+        Shl | Shr | UShr => 9,
+        Plus | Minus => 10,
+        Star | Slash | Percent => 11,
+        _ => 0,
+    }
+}
+
+fn tok_to_binop(k: TokKind) -> BinOp {
+    return match k {
+        QuestionQuestion => BinOp.Coalesce,
+        KwOr => BinOp.Or,
+        KwAnd => BinOp.And,
+        Pipe => BinOp.BitOr,
+        Caret => BinOp.BitXor,
+        Amp => BinOp.BitAnd,
+        EqEq => BinOp.Eq,
+        NotEq => BinOp.Ne,
+        Lt => BinOp.Lt,
+        LtEq => BinOp.Le,
+        Gt => BinOp.Gt,
+        GtEq => BinOp.Ge,
+        Shl => BinOp.Shl,
+        Shr => BinOp.Shr,
+        UShr => BinOp.UShr,
+        Plus => BinOp.Add,
+        Minus => BinOp.Sub,
+        Star => BinOp.Mul,
+        Slash => BinOp.Div,
+        Percent => BinOp.Rem,
+        _ => BinOp.Add,
+    }
+}
+
+// Decodes a string literal (including `"hello {expr}"` interpolation parts).
+// Interpolation turns into a Call to `__interp` with alternating literal and expr args.
+fn parse_string_expr(p: mut Parser, t: Token) -> i32 {
+    let raw = tok_text(p.src, t)
+    let n = raw.len()
+    var parts: List<i32> = []
+    var has_interp = false
+    var cur_lit: List<u8> = []
+    var i: usize = 1 // skip leading '"'
+    let end_i: usize = if n >= 2 { n - 1 } else { n }
+
+    while i < end_i {
+        let c = raw.byte_at(i)
+        if c == b'\\' and i + 1 < end_i {
+            let nx = raw.byte_at(i + 1)
+            if nx == b'u' and i + 2 < end_i and raw.byte_at(i + 2) == b'{' {
+                i += 3
+                var cp: u32 = 0
+                while i < end_i and raw.byte_at(i) != b'}' {
+                    let hc = raw.byte_at(i)
+                    var hd: u32 = 0
+                    if hc >= b'0' and hc <= b'9' { hd = u32(hc - b'0') }
+                    else if hc >= b'a' and hc <= b'f' { hd = 10 + u32(hc - b'a') }
+                    else if hc >= b'A' and hc <= b'F' { hd = 10 + u32(hc - b'A') }
+                    cp = (cp << 4) | hd
+                    i += 1
+                }
+                if i < end_i and raw.byte_at(i) == b'}' { i += 1 }
+                if cp < 0x80 {
+                    cur_lit.push(u8.wrap(cp))
+                } else if cp < 0x800 {
+                    cur_lit.push(u8.wrap(0xC0 | (cp >> 6)))
+                    cur_lit.push(u8.wrap(0x80 | (cp & 0x3F)))
+                } else if cp < 0x10000 {
+                    cur_lit.push(u8.wrap(0xE0 | (cp >> 12)))
+                    cur_lit.push(u8.wrap(0x80 | ((cp >> 6) & 0x3F)))
+                    cur_lit.push(u8.wrap(0x80 | (cp & 0x3F)))
+                } else {
+                    cur_lit.push(u8.wrap(0xF0 | (cp >> 18)))
+                    cur_lit.push(u8.wrap(0x80 | ((cp >> 12) & 0x3F)))
+                    cur_lit.push(u8.wrap(0x80 | ((cp >> 6) & 0x3F)))
+                    cur_lit.push(u8.wrap(0x80 | (cp & 0x3F)))
+                }
+                continue
+            }
+            if nx == b'{' or nx == b'}' {
+                cur_lit.push(nx)
+            } else {
+                cur_lit.push(decode_escape(nx))
+            }
+            i += 2
+            continue
+        }
+        if c == b'{' {
+            if i + 1 < end_i and raw.byte_at(i + 1) == b'{' {
+                cur_lit.push(b'{')
+                i += 2
+                continue
+            }
+            // Flush current literal chunk if non-empty
+            if cur_lit.len() > 0 {
+                var le = make_expr(ExprKind.StrLit, t.line, t.col)
+                le.text = String.from_utf8(cur_lit) ?? String()
+                parts.push(add_expr(mut p.pool, le))
+                cur_lit = []
+            }
+            has_interp = true
+            i += 1
+            let expr_start = i
+            var depth: i32 = 1
+            while i < end_i and depth > 0 {
+                let cc = raw.byte_at(i)
+                if cc == b'{' { depth += 1 }
+                else if cc == b'}' { depth -= 1 }
+                if depth > 0 { i += 1 }
+            }
+            let sub_src = raw[expr_start..i].copy()
+            if i < end_i and raw.byte_at(i) == b'}' {
+                i += 1
+            }
+            // Sub-parse interpolation expression
+            let sub_toks = lex(sub_src.copy())
+            var sp = Parser { src: sub_src, toks: sub_toks, pos: 0, pool: p.pool.copy() }
+            let sub_id = parse_expr(mut sp, true)
+            p.pool = sp.pool
+            parts.push(sub_id)
+            continue
+        }
+        if c == b'}' and i + 1 < end_i and raw.byte_at(i + 1) == b'}' {
+            cur_lit.push(b'}')
+            i += 2
+            continue
+        }
+        cur_lit.push(c)
+        i += 1
+    }
+
+    if not has_interp {
+        var e = make_expr(ExprKind.StrLit, t.line, t.col)
+        e.text = String.from_utf8(cur_lit) ?? String()
+        return add_expr(mut p.pool, e)
+    }
+    if cur_lit.len() > 0 {
+        var le = make_expr(ExprKind.StrLit, t.line, t.col)
+        le.text = String.from_utf8(cur_lit) ?? String()
+        parts.push(add_expr(mut p.pool, le))
+    }
+    var call = make_expr(ExprKind.Call, t.line, t.col)
+    call.text = String("__interp")
+    call.args = parts
+    return add_expr(mut p.pool, call)
+}
+
+fn parse_block_stmts(p: mut Parser) -> List<i32> {
+    expect_tok(mut p, TokKind.LBrace, String("`\{`"))
+    var stmts: List<i32> = []
+    while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+        while eat(mut p, TokKind.Semi) {}
+        if at(p, TokKind.RBrace) or at(p, TokKind.Eof) { break }
+        stmts.push(parse_stmt(mut p))
+        while eat(mut p, TokKind.Semi) {}
+    }
+    expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+    return stmts
+}
+
+fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
+    let t = cur(p)
+    if at(p, TokKind.IntLit) {
+        skip(mut p)
+        var e = make_expr(ExprKind.IntLit, t.line, t.col)
+        e.int_val = parse_int_literal(tok_text(p.src, t))
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.FloatLit) {
+        skip(mut p)
+        var e = make_expr(ExprKind.FloatLit, t.line, t.col)
+        e.float_val = parse_float_literal(tok_text(p.src, t))
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.ByteLit) or at(p, TokKind.CharLit) {
+        skip(mut p)
+        var e = make_expr(ExprKind.IntLit, t.line, t.col)
+        e.int_val = parse_byte_or_char(tok_text(p.src, t))
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.StrLit) {
+        skip(mut p)
+        return parse_string_expr(mut p, t)
+    }
+    if at(p, TokKind.KwTrue) {
+        skip(mut p)
+        var e = make_expr(ExprKind.BoolLit, t.line, t.col)
+        e.bool_val = true
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.KwFalse) {
+        skip(mut p)
+        var e = make_expr(ExprKind.BoolLit, t.line, t.col)
+        e.bool_val = false
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.LParen) {
+        skip(mut p)
+        let inner = parse_expr(mut p, true)
+        expect_tok(mut p, TokKind.RParen, String("`)`"))
+        return inner
+    }
+    if at(p, TokKind.LBracket) {
+        skip(mut p)
+        var e = make_expr(ExprKind.ListLit, t.line, t.col)
+        while not at(p, TokKind.RBracket) and not at(p, TokKind.Eof) {
+            let elem = parse_expr(mut p, true)
+            if eat(mut p, TokKind.Semi) {
+                // [val; count]
+                e.lhs = elem
+                e.rhs = parse_expr(mut p, true)
+                break
+            }
+            e.args.push(elem)
+            if not eat(mut p, TokKind.Comma) { break }
+        }
+        expect_tok(mut p, TokKind.RBracket, String("`]`"))
+        return add_expr(mut p.pool, e)
+    }
+    if at(p, TokKind.KwIf) {
+        skip(mut p)
+        let c = parse_expr(mut p, false)
+        let then_s = parse_block_stmts(mut p)
+        var then_b = make_expr(ExprKind.BlockExpr, t.line, t.col)
+        then_b.stmts = then_s
+        let then_id = add_expr(mut p.pool, then_b)
+        var else_id: i32 = -1
+        if eat(mut p, TokKind.KwElse) {
+            if at(p, TokKind.KwIf) {
+                else_id = parse_primary(mut p, allow_struct)
+            } else {
+                let es = parse_block_stmts(mut p)
+                var eb = make_expr(ExprKind.BlockExpr, t.line, t.col)
+                eb.stmts = es
+                else_id = add_expr(mut p.pool, eb)
+            }
+        }
+        var ie = make_expr(ExprKind.IfExpr, t.line, t.col)
+        ie.lhs = c
+        ie.rhs = then_id
+        ie.third = else_id
+        return add_expr(mut p.pool, ie)
+    }
+    if at(p, TokKind.KwUnsafe) {
+        skip(mut p)
+        let bs = parse_block_stmts(mut p)
+        var be = make_expr(ExprKind.BlockExpr, t.line, t.col)
+        be.stmts = bs
+        return add_expr(mut p.pool, be)
+    }
+    if at(p, TokKind.Ident) {
+        skip(mut p)
+        let name = tok_text(p.src, t)
+        // Struct literal `Type { f: v, ... }`
+        if allow_struct and at(p, TokKind.LBrace) and name.len() > 0 {
+            let b0 = name.byte_at(0)
+            if b0 >= b'A' and b0 <= b'Z' {
+                skip(mut p) // `{`
+                var se = make_expr(ExprKind.StructLit, t.line, t.col)
+                se.text = name
+                while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                    let ft = expect(mut p, TokKind.Ident, String("field name"))
+                    let fname = tok_text(p.src, ft)
+                    expect_tok(mut p, TokKind.Colon, String("`:`"))
+                    let fval = parse_expr(mut p, true)
+                    se.field_names.push(fname)
+                    se.args.push(fval)
+                    if not eat(mut p, TokKind.Comma) { break }
+                }
+                expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+                return add_expr(mut p.pool, se)
+            }
+        }
+        var e = make_expr(ExprKind.Ident, t.line, t.col)
+        e.text = name
+        return add_expr(mut p.pool, e)
+    }
+    add_diag(mut p.pool, t.line, t.col, "unexpected token `{tok_text(p.src, t)}` in expression")
+    skip(mut p)
+    return add_expr(mut p.pool, make_expr(ExprKind.IntLit, t.line, t.col))
+}
+
+fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
+    var lhs = parse_primary(mut p, allow_struct)
+    loop {
+        let t = cur(p)
+        if eat(mut p, TokKind.LParen) {
+            var args: List<i32> = []
+            while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+                eat_opt(mut p, TokKind.KwMut)
+                args.push(parse_expr(mut p, true))
+                if not eat(mut p, TokKind.Comma) { break }
+            }
+            expect_tok(mut p, TokKind.RParen, String("`)`"))
+            var call = make_expr(ExprKind.Call, t.line, t.col)
+            call.lhs = lhs
+            // If callee is a plain Ident, store name directly for fast dispatch
+            let lidx = usize.wrap(lhs)
+            if match p.pool.exprs[lidx].kind { Ident => true, _ => false } {
+                call.text = p.pool.exprs[lidx].text.copy()
+            }
+            call.args = args
+            lhs = add_expr(mut p.pool, call)
+            continue
+        }
+        if eat(mut p, TokKind.Dot) {
+            let mt = expect(mut p, TokKind.Ident, String("field or method name"))
+            let mname = tok_text(p.src, mt)
+            if eat(mut p, TokKind.LParen) {
+                var args: List<i32> = []
+                while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+                    eat_opt(mut p, TokKind.KwMut)
+                    args.push(parse_expr(mut p, true))
+                    if not eat(mut p, TokKind.Comma) { break }
+                }
+                expect_tok(mut p, TokKind.RParen, String("`)`"))
+                var mc = make_expr(ExprKind.MethodCall, t.line, t.col)
+                mc.lhs = lhs
+                mc.text = mname
+                mc.args = args
+                lhs = add_expr(mut p.pool, mc)
+            } else {
+                var fe = make_expr(ExprKind.Field, t.line, t.col)
+                fe.lhs = lhs
+                fe.text = mname
+                lhs = add_expr(mut p.pool, fe)
+            }
+            continue
+        }
+        if eat(mut p, TokKind.LBracket) {
+            let idx = parse_expr(mut p, true)
+            expect_tok(mut p, TokKind.RBracket, String("`]`"))
+            var ie = make_expr(ExprKind.Index, t.line, t.col)
+            ie.lhs = lhs
+            ie.rhs = idx
+            lhs = add_expr(mut p.pool, ie)
+            continue
+        }
+        break
+    }
+    return lhs
+}
+
+fn parse_unary(p: mut Parser, allow_struct: bool) -> i32 {
+    let t = cur(p)
+    if eat(mut p, TokKind.Minus) {
+        let sub = parse_unary(mut p, allow_struct)
+        var e = make_expr(ExprKind.Unary, t.line, t.col)
+        e.un_op = UnOp.Neg
+        e.lhs = sub
+        return add_expr(mut p.pool, e)
+    }
+    if eat(mut p, TokKind.KwNot) or eat(mut p, TokKind.Bang) {
+        let sub = parse_unary(mut p, allow_struct)
+        var e = make_expr(ExprKind.Unary, t.line, t.col)
+        e.un_op = UnOp.Not
+        e.lhs = sub
+        return add_expr(mut p.pool, e)
+    }
+    if eat(mut p, TokKind.Tilde) {
+        let sub = parse_unary(mut p, allow_struct)
+        var e = make_expr(ExprKind.Unary, t.line, t.col)
+        e.un_op = UnOp.BitNot
+        e.lhs = sub
+        return add_expr(mut p.pool, e)
+    }
+    return parse_postfix(mut p, allow_struct)
+}
+
+fn parse_prec(p: mut Parser, min_prec: i32, allow_struct: bool) -> i32 {
+    var lhs = parse_unary(mut p, allow_struct)
+    loop {
+        let t = cur(p)
+        let pr = bin_prec(t.kind)
+        if pr == 0 or pr < min_prec {
+            break
+        }
+        skip(mut p)
+        let rhs = parse_prec(mut p, pr + 1, allow_struct)
+        var e = make_expr(ExprKind.Binary, t.line, t.col)
+        e.bin_op = tok_to_binop(t.kind)
+        e.lhs = lhs
+        e.rhs = rhs
+        lhs = add_expr(mut p.pool, e)
+    }
+    return lhs
+}
+
+fn parse_expr(p: mut Parser, allow_struct: bool) -> i32 {
+    let lhs = parse_prec(mut p, 1, allow_struct)
+    if at(p, TokKind.DotDot) or at(p, TokKind.DotDotEq) {
+        let t = bump(mut p)
+        let rhs = parse_prec(mut p, 1, allow_struct)
+        var re = make_expr(ExprKind.Range, t.line, t.col)
+        re.lhs = lhs
+        re.rhs = rhs
+        re.inclusive = kind_eq(t.kind, TokKind.DotDotEq)
+        return add_expr(mut p.pool, re)
+    }
+    return lhs
+}
+
+fn parse_stmt(p: mut Parser) -> i32 {
+    let t = cur(p)
+    if eat(mut p, TokKind.KwLet) or eat(mut p, TokKind.KwVar) {
+        let is_var = kind_eq(t.kind, TokKind.KwVar)
+        let nt = expect(mut p, TokKind.Ident, String("variable name"))
+        var s = make_stmt(if is_var { StmtKind.Var } else { StmtKind.Let }, t.line, t.col)
+        s.name = tok_text(p.src, nt)
+        if eat(mut p, TokKind.Colon) {
+            s.type_name = parse_type_name(mut p)
+        }
+        expect_tok(mut p, TokKind.Eq, String("`=`"))
+        s.value = parse_expr(mut p, true)
+        return add_stmt(mut p.pool, s)
+    }
+    if eat(mut p, TokKind.KwReturn) {
+        var s = make_stmt(StmtKind.Return, t.line, t.col)
+        if not at(p, TokKind.RBrace) and not at(p, TokKind.Semi) and not at(p, TokKind.Eof) {
+            let nxt = cur(p)
+            if nxt.line == t.line {
+                s.value = parse_expr(mut p, true)
+            }
+        }
+        return add_stmt(mut p.pool, s)
+    }
+    if eat(mut p, TokKind.KwBreak) {
+        return add_stmt(mut p.pool, make_stmt(StmtKind.Break, t.line, t.col))
+    }
+    if eat(mut p, TokKind.KwContinue) {
+        return add_stmt(mut p.pool, make_stmt(StmtKind.Continue, t.line, t.col))
+    }
+    if eat(mut p, TokKind.KwIf) {
+        var s = make_stmt(StmtKind.IfStmt, t.line, t.col)
+        s.cond = parse_expr(mut p, false)
+        s.body = parse_block_stmts(mut p)
+        if eat(mut p, TokKind.KwElse) {
+            if at(p, TokKind.KwIf) {
+                s.else_body = [parse_stmt(mut p)]
+            } else {
+                s.else_body = parse_block_stmts(mut p)
+            }
+        }
+        return add_stmt(mut p.pool, s)
+    }
+    if eat(mut p, TokKind.KwWhile) {
+        var s = make_stmt(StmtKind.WhileStmt, t.line, t.col)
+        s.cond = parse_expr(mut p, false)
+        s.body = parse_block_stmts(mut p)
+        return add_stmt(mut p.pool, s)
+    }
+    if eat(mut p, TokKind.KwLoop) {
+        var s = make_stmt(StmtKind.LoopStmt, t.line, t.col)
+        s.body = parse_block_stmts(mut p)
+        return add_stmt(mut p.pool, s)
+    }
+    if eat(mut p, TokKind.KwFor) {
+        let vt = expect(mut p, TokKind.Ident, String("loop variable"))
+        expect_tok(mut p, TokKind.KwIn, String("`in`"))
+        let iter_e = parse_expr(mut p, false)
+        let body = parse_block_stmts(mut p)
+        let iu = usize.wrap(iter_e)
+        if match p.pool.exprs[iu].kind { Range => true, _ => false } {
+            var s = make_stmt(StmtKind.ForRange, t.line, t.col)
+            s.name = tok_text(p.src, vt)
+            s.range_lo = p.pool.exprs[iu].lhs
+            s.range_hi = p.pool.exprs[iu].rhs
+            s.inclusive = p.pool.exprs[iu].inclusive
+            s.body = body
+            return add_stmt(mut p.pool, s)
+        }
+        var s = make_stmt(StmtKind.ForEach, t.line, t.col)
+        s.name = tok_text(p.src, vt)
+        s.value = iter_e
+        s.body = body
+        return add_stmt(mut p.pool, s)
+    }
+
+    // Expression statement or assignment
+    let lhs = parse_expr(mut p, true)
+    var aop: i32 = -1
+    if eat(mut p, TokKind.Eq) { aop = 0 }
+    else if eat(mut p, TokKind.PlusEq) { aop = 1 }
+    else if eat(mut p, TokKind.MinusEq) { aop = 2 }
+    else if eat(mut p, TokKind.StarEq) { aop = 3 }
+    else if eat(mut p, TokKind.SlashEq) { aop = 4 }
+    else if eat(mut p, TokKind.PercentEq) { aop = 5 }
+    if aop >= 0 {
+        var s = make_stmt(StmtKind.Assign, t.line, t.col)
+        s.target = lhs
+        s.assign_op = aop
+        s.value = parse_expr(mut p, true)
+        return add_stmt(mut p.pool, s)
+    }
+    var es = make_stmt(StmtKind.ExprStmt, t.line, t.col)
+    es.value = lhs
+    return add_stmt(mut p.pool, es)
+}
+
+fn parse_fn_decl(p: mut Parser, is_pub: bool, owner_type: own String) -> FnDecl {
+    let ft = expect(mut p, TokKind.KwFn, String("`fn`"))
+    let nt = expect(mut p, TokKind.Ident, String("function name"))
+    let name = tok_text(p.src, nt)
+    expect_tok(mut p, TokKind.LParen, String("`(`"))
+    var params: List<ParamDecl> = []
+    while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+        var is_mut = eat(mut p, TokKind.KwMut)
+        eat_opt(mut p, TokKind.KwOwn)
+        let pt = expect(mut p, TokKind.Ident, String("parameter name"))
+        let pname = tok_text(p.src, pt)
+        var ptype = String()
+        if eat(mut p, TokKind.Colon) {
+            if eat(mut p, TokKind.KwMut) { is_mut = true }
+            eat_opt(mut p, TokKind.KwOwn)
+            ptype = parse_type_name(mut p)
+        } else if pname == "self" {
+            ptype = owner_type.copy()
+        }
+        params.push(ParamDecl { name: pname, type_name: ptype, is_mut: is_mut })
+        if not eat(mut p, TokKind.Comma) { break }
+    }
+    expect_tok(mut p, TokKind.RParen, String("`)`"))
+    var ret_type = String("void")
+    if eat(mut p, TokKind.Arrow) {
+        ret_type = parse_type_name(mut p)
+    }
+    let body = parse_block_stmts(mut p)
+    return FnDecl {
+        name: name,
+        owner_type: owner_type,
+        is_pub: is_pub,
+        params: params,
+        ret_type: ret_type,
+        body: body,
+        line: ft.line,
+    }
+}
+
+fn skip_attrs(p: mut Parser) {
+    while eat(mut p, TokKind.At) {
+        skip(mut p) // attribute name
+        if eat(mut p, TokKind.LParen) {
+            var depth: i32 = 1
+            while not at(p, TokKind.Eof) and depth > 0 {
+                if eat(mut p, TokKind.LParen) { depth += 1 }
+                else if eat(mut p, TokKind.RParen) { depth -= 1 }
+                else { skip(mut p) }
+            }
+        }
+    }
+}
+
+pub fn parse_source(file_path: own String, src: own String) -> AstPool {
+    let toks = lex(src.copy())
+    var p = Parser { src: src, toks: toks, pos: 0, pool: new_pool(file_path) }
+    while not at(p, TokKind.Eof) {
+        skip_attrs(mut p)
+        if at(p, TokKind.Eof) { break }
+        if eat(mut p, TokKind.KwModule) {
+            var m = String()
+            let t0 = expect(mut p, TokKind.Ident, String("module name"))
+            m.push_str(tok_text(p.src, t0))
+            while eat(mut p, TokKind.Dot) {
+                m.push_str(".")
+                let tn = expect(mut p, TokKind.Ident, String("module part"))
+                m.push_str(tok_text(p.src, tn))
+            }
+            p.pool.module_name = m
+            continue
+        }
+        if eat(mut p, TokKind.KwImport) {
+            let lt = cur(p)
+            var path: List<String> = []
+            var items: List<String> = []
+            let t0 = expect(mut p, TokKind.Ident, String("import path"))
+            path.push(tok_text(p.src, t0))
+            while eat(mut p, TokKind.Dot) {
+                if eat(mut p, TokKind.LBrace) {
+                    while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                        let it = expect(mut p, TokKind.Ident, String("imported item"))
+                        items.push(tok_text(p.src, it))
+                        if not eat(mut p, TokKind.Comma) { break }
+                    }
+                    expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+                    break
+                }
+                let tn = expect(mut p, TokKind.Ident, String("import segment"))
+                path.push(tok_text(p.src, tn))
+            }
+            p.pool.imports.push(ImportDecl { path: path, items: items, line: lt.line })
+            continue
+        }
+        let is_pub = eat(mut p, TokKind.KwPub)
+        eat_opt(mut p, TokKind.KwUnsafe)
+        if at(p, TokKind.KwFn) {
+            let f = parse_fn_decl(mut p, is_pub, String())
+            p.pool.fns.push(f)
+            continue
+        }
+        if eat(mut p, TokKind.KwConst) {
+            let nt = expect(mut p, TokKind.Ident, String("const name"))
+            var tn = String()
+            if eat(mut p, TokKind.Colon) {
+                tn = parse_type_name(mut p)
+            }
+            expect_tok(mut p, TokKind.Eq, String("`=`"))
+            let val = parse_expr(mut p, true)
+            p.pool.consts.push(ConstDecl { name: tok_text(p.src, nt), type_name: tn, value: val, line: nt.line })
+            continue
+        }
+        if eat(mut p, TokKind.KwStruct) {
+            let nt = expect(mut p, TokKind.Ident, String("struct name"))
+            expect_tok(mut p, TokKind.LBrace, String("`\{`"))
+            var fields: List<StructField> = []
+            while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                eat_opt(mut p, TokKind.KwPub)
+                let ft = expect(mut p, TokKind.Ident, String("field name"))
+                expect_tok(mut p, TokKind.Colon, String("`:`"))
+                let ty = parse_type_name(mut p)
+                fields.push(StructField { name: tok_text(p.src, ft), type_name: ty })
+                eat_opt(mut p, TokKind.Comma)
+            }
+            expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+            p.pool.structs.push(StructDecl { name: tok_text(p.src, nt), is_pub: is_pub, fields: fields, line: nt.line })
+            continue
+        }
+        if eat(mut p, TokKind.KwEnum) {
+            let nt = expect(mut p, TokKind.Ident, String("enum name"))
+            expect_tok(mut p, TokKind.LBrace, String("`\{`"))
+            var vars: List<String> = []
+            while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                let vt = expect(mut p, TokKind.Ident, String("variant name"))
+                vars.push(tok_text(p.src, vt))
+                eat_opt(mut p, TokKind.Comma)
+            }
+            expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+            p.pool.enums.push(EnumDecl { name: tok_text(p.src, nt), is_pub: is_pub, variants: vars, line: nt.line })
+            continue
+        }
+        if eat(mut p, TokKind.KwImpl) {
+            let tt = expect(mut p, TokKind.Ident, String("type name"))
+            let owner = tok_text(p.src, tt)
+            expect_tok(mut p, TokKind.LBrace, String("`\{`"))
+            while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
+                skip_attrs(mut p)
+                let mpub = eat(mut p, TokKind.KwPub)
+                eat_opt(mut p, TokKind.KwUnsafe)
+                if at(p, TokKind.KwFn) {
+                    p.pool.fns.push(parse_fn_decl(mut p, mpub, owner.copy()))
+                } else {
+                    skip(mut p)
+                }
+            }
+            expect_tok(mut p, TokKind.RBrace, String("`\}`"))
+            continue
+        }
+        let bt = bump(mut p)
+        add_diag(mut p.pool, bt.line, bt.col, "unexpected top-level token `{tok_text(p.src, bt)}`")
+    }
+    return p.pool
+}

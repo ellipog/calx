@@ -1,0 +1,11 @@
+// 100M deep self-tail-recursion - tests TCO (would stack-overflow without TCO!)
+fn tco_mix(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
+        return acc
+    }
+    return tco_mix(n - 1, (acc + n) ^ (n >> 2))
+}
+
+fn main() {
+    println("{tco_mix(100000000, 0)}")
+}
