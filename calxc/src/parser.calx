@@ -640,7 +640,7 @@ fn parse_type_name(p: mut Parser) -> String {
                 var first = true
                 while not at_type_gt(p) and not at(p, TokKind.Eof) {
                     let before = p.pos
-                    if not first { name.push_str(",") }
+                    if not first { name.push_str(", ") }
                     first = false
                     name.push_str(parse_type_name(mut p))
                     if not eat(mut p, TokKind.Comma) { break }
@@ -920,12 +920,67 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
     var hcnt: usize = 0
     while hcnt < n and raw.byte_at(hcnt) == b'#' { hcnt += 1 }
     var i: usize = hcnt + 1
-    let end_i: usize = if n >= 2 * hcnt + 2 { n - hcnt - 1 } else { n }
+    var end_i: usize = if n >= 2 * hcnt + 2 { n - hcnt - 1 } else { n }
+    // Multiline block raw string dedent (D125): starts with newline right after `#"`
+    var is_block = false
+    var indent: List<u8> = []
+    if i < end_i and (raw.byte_at(i) == b'\n' or (raw.byte_at(i) == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n')) {
+        is_block = true
+        if raw.byte_at(i) == b'\r' { i += 1 }
+        i += 1
+        var last_nl: usize = end_i
+        var scan = i
+        while scan < end_i {
+            if raw.byte_at(scan) == b'\n' { last_nl = scan }
+            scan += 1
+        }
+        if last_nl == end_i {
+            // Only a closing indentation line (`#"\n        "#`) -> empty string!
+            var e = make_expr(ExprKind.StrLit, t.line, t.col)
+            e.text = String()
+            return add_expr(mut p.pool, e)
+        }
+        for k in (last_nl + 1)..end_i {
+            indent.push(raw.byte_at(k))
+        }
+        end_i = last_nl
+        if end_i > i and raw.byte_at(end_i - 1) == b'\r' { end_i -= 1 }
+    }
     var parts: List<i32> = []
     var has_interp = false
     var cur_lit: List<u8> = []
+    var at_line_start = is_block
     while i < end_i {
+        if at_line_start {
+            at_line_start = false
+            if raw.byte_at(i) == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n' {
+                cur_lit.push(b'\n')
+                i += 2
+                at_line_start = true
+                continue
+            }
+            if raw.byte_at(i) == b'\n' {
+                cur_lit.push(b'\n')
+                i += 1
+                at_line_start = true
+                continue
+            }
+            if indent.len() > 0 and i + indent.len() <= end_i {
+                var matched = true
+                for k in 0usize..indent.len() {
+                    if raw.byte_at(i + k) != indent[k] { matched = false; break }
+                }
+                if matched { i += indent.len() }
+            }
+            if i >= end_i { break }
+        }
         let c = raw.byte_at(i)
+        if is_block and c == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n' {
+            cur_lit.push(b'\n')
+            i += 2
+            at_line_start = true
+            continue
+        }
         if c == b'#' {
             var mc: usize = 0
             while mc < hcnt and i + mc < end_i and raw.byte_at(i + mc) == b'#' { mc += 1 }
@@ -977,6 +1032,7 @@ fn parse_raw_string_expr(p: mut Parser, t: Token) -> i32 {
             }
         }
         cur_lit.push(c)
+        if is_block and c == b'\n' { at_line_start = true }
         i += 1
     }
     if not has_interp {
