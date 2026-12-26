@@ -2,7 +2,7 @@
 // Keeps the legacy C++ compiler (`build/compiler/calx`) as an optional side-by-side differential oracle.
 
 import std.env.{args, os, variable}
-import std.fs.{is_file, read_text, remove_file, temp_dir, write}
+import std.fs.{is_file, make_dir_all, read_text, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command, exit}
 import std.time.{Instant}
@@ -23,7 +23,7 @@ fn print_usage() {
     println("Usage:")
     println("  calxc build <file.calx> [-o out] [--target windows-x64|linux-x64|wasm32] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [-O0|-O2] [--emit-ir] [--timings]")
     println("  calxc run <file.calx> [-O0|-O2] [--timings] [-- args...]")
-    println("  calxc test <file.calx> [-O0|-O2] [--timings]")
+    println("  calxc test <file.calx> [filter...] [-O0|-O2] [--timings]")
     println("  calxc check <file.calx> [--target windows-x64|linux-x64|wasm32] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [--legacy]")
     println("  calxc verify <file.calx> [more.calx...]   (differential check vs legacy compiler)")
 }
@@ -300,6 +300,46 @@ fn compile_c_sources_dll(c_sources: List<String>, dll_path: String, target: Targ
     return ok_build
 }
 
+fn ensure_parent_dir(out_path: String) {
+    if let dir = path.parent_dir(out_path) {
+        if dir.is_empty() or dir == "." { return }
+        for i in 1usize..dir.len() {
+            let b = dir.byte_at(i)
+            if b == b'/' or b == b'\\' {
+                let sub = dir[0..i].copy()
+                if not sub.is_empty() and not sub.ends_with(":") {
+                    match make_dir_all(sub) {
+                        ok => {},
+                        err(_) => {},
+                    }
+                }
+            }
+        }
+        match make_dir_all(dir) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+}
+
+fn parse_target_triple(tv: String, target: mut TargetOs, opts: mut CheckOpts) -> bool {
+    if tv == "linux-x64" or tv == "x86_64-linux" or tv == "x86_64-unknown-linux-gnu" or tv == "x86_64-unknown-linux-musl" {
+        target = TargetOs.Linux
+        opts.target_wasm = false
+        return true
+    }
+    if tv == "windows-x64" or tv == "x86_64-windows" or tv == "x86_64-pc-windows-msvc" or tv == "x86_64-w64-windows-gnu" {
+        target = TargetOs.Windows
+        opts.target_wasm = false
+        return true
+    }
+    if tv == "wasm32" or tv == "wasm32-unknown-unknown" or tv == "wasm32-wasi" {
+        opts.target_wasm = true
+        return true
+    }
+    return false
+}
+
 fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool) -> CompileStats {
     return compile_file_opts(input, output, target, opt_level, show_ir, do_write, false, default_check_opts())
 }
@@ -344,6 +384,7 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
             out_bytes: 0,
         }
     }
+    ensure_parent_dir(output.copy())
 
     if opts.target_wasm {
         for ei in 0usize..mod.export_fns.len() {
@@ -660,14 +701,18 @@ fn main() {
             i += 2
         } else if a == "--target" and i + 1 < argv.len() {
             let tv = argv[i + 1].copy()
-            if tv == "linux-x64" { target = TargetOs.Linux; opts.target_wasm = false }
-            else if tv == "windows-x64" { target = TargetOs.Windows; opts.target_wasm = false }
-            else if tv == "wasm32" { opts.target_wasm = true }
-            else {
-                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, or wasm32)")
+            if not parse_target_triple(tv.copy(), mut target, mut opts) {
+                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, wasm32, or standard target triple)")
                 exit(2)
             }
             i += 2
+        } else if a.starts_with("--target=") {
+            let tv = a[9..a.len()].copy()
+            if not parse_target_triple(tv.copy(), mut target, mut opts) {
+                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, wasm32, or standard target triple)")
+                exit(2)
+            }
+            i += 1
         } else if a == "--lib" {
             opts.is_lib = true
             i += 1
@@ -754,6 +799,11 @@ fn main() {
 
     if cmd == "run" or cmd == "test" {
         let is_test = cmd == "test"
+        if is_test and positional.len() > 1 {
+            for fi in 1usize..positional.len() {
+                opts.test_filters.push(positional[fi].copy())
+            }
+        }
         let tmp = match temp_dir() {
             ok(d) => d,
             err(e) => { eprintln("calxc: temp_dir: {e}"); exit(1) },
