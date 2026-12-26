@@ -1,0 +1,180 @@
+// A thread that waits is asleep: for an event, for several, for a stop, for a word, for a ring's next item,
+// for a stage's, and for what a device was given. It's looked at twice, a third of a second apart, and what
+// it did meanwhile is counted by the system: the processor's cycles on Windows, and how often it ran on
+// Linux. A wait that looked again every so often would show there, however little time that took.
+import std.buffers.{BufferId, BufferPool}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{read_text}
+import std.ring.{Consumer, ring}
+import std.stacks
+import std.stage.{Output, Policy, stage}
+import std.sync
+import std.sync.{Event, Stop, WaitSet}
+import std.thread.{Task, sleep}
+
+// Something a thread waits for, with no limit.
+interface Waits {
+    fn wait_for_it(mut self)
+}
+
+impl Waits for Event {
+    fn wait_for_it(mut self) {
+        _ = unsafe { self.wait() }
+    }
+}
+
+impl Waits for List<Event> {
+    fn wait_for_it(mut self) {
+        _ = unsafe { WaitSet.new(self.map(|e| e.share())).wait() }
+    }
+}
+
+impl Waits for Stop {
+    fn wait_for_it(mut self) {
+        _ = unsafe { self.wait() }
+    }
+}
+
+// A word at this address.
+impl Waits for usize {
+    fn wait_for_it(mut self) {
+        _ = unsafe { sync.wait_word(self.to_ptr<u32>(), 0) }
+    }
+}
+
+impl Waits for Consumer<u32> {
+    fn wait_for_it(mut self) {
+        _ = unsafe { self.wait() }
+    }
+}
+
+impl Waits for Output<u32> {
+    fn wait_for_it(mut self) {
+        _ = unsafe { self.take() }
+    }
+}
+
+// A buffer that a device has.
+struct Lent {
+    pool: BufferPool
+    buffer: BufferId
+    number: u64
+}
+
+impl Waits for Lent {
+    fn wait_for_it(mut self) {
+        _ = unsafe { self.pool.wait_done(self.number) }
+        self.pool.release(self.buffer)!
+    }
+}
+
+struct Waiter<W> {
+    what: W
+    ids: Sender<u64>
+}
+
+impl<W: Waits + Send> Task for Waiter<W> {
+    fn run(own self) {
+        self.ids.send(stacks.thread_id())
+        var what = self.what
+        what.wait_for_it()
+    }
+}
+
+struct Asleep {
+    name: str
+    id: u64
+    thread: Thread
+}
+
+fn start<W: Waits + Send>(name: str, what: own W) -> Asleep {
+    var ids = Receiver<u64>()
+    let thread = unsafe { Thread.spawn(Waiter<W> { what: what, ids: ids.sender() }) }
+    return Asleep { name: name, id: ids.wait()!, thread: thread }
+}
+
+// What the thread has done so far.
+fn work_of(id: u64) -> u64 {
+    if os() == "windows" {
+        unsafe {
+            let k = CLibrary.open("kernel32.dll")!
+            let thread = k.symbol("OpenThread").to_fn<extern "C" fn(u32, i32, u32) -> u64>()(0x0800, 0, u32.wrap(id))
+            assert(thread != 0)
+            var cycles: u64 = 0
+            assert(k.symbol("QueryThreadCycleTime").to_fn<extern "C" fn(u64, *u64) -> i32>()(thread, addr_of(mut cycles)) != 0)
+            _ = k.symbol("CloseHandle").to_fn<extern "C" fn(u64) -> i32>()(thread)
+            return cycles
+        }
+    }
+    if os() == "linux" {
+        var times: u64 = 0
+        for line in (read_text("/proc/self/task/{id}/status")! ?? String()).lines() {
+            if let (name, n) = line.split_once(":") {
+                if name.ends_with("ctxt_switches") {
+                    times += u64.parse(n.trim())!
+                }
+            }
+        }
+        return times
+    }
+    return unsafe { stacks.look_at(id, 5000000000)!.cpu_ns }
+}
+
+fn main() {
+    let event = Event.manual()
+    let stop = Stop.new()
+    var words: List<u32> = [0]
+    let word = unsafe { words.as_mut_ptr().addr() }
+    let (to_ring, consumer) = ring<u32>(4)
+    var producer = to_ring
+    let (input, output) = stage<u32>(4, Policy.Refuse)
+    var pool = BufferPool.new(1, 64)
+    let buffer = pool.take()!
+    let number = pool.submit(buffer)!
+    let device = pool.link()
+    var all = List<Asleep>()
+    all.push(start("an event", event.share()))
+    let several: List<Event> = [Event.auto(), event.share()]
+    all.push(start("events", several))
+    all.push(start("a stop", stop.share()))
+    all.push(start("a word", word))
+    all.push(start("a ring", consumer))
+    all.push(start("a stage", output))
+    all.push(start("a device", Lent { pool: pool, buffer: buffer, number: number }))
+    unsafe { sleep(200000000) }
+    let first = all.map(|w| work_of(w.id))
+    unsafe { sleep(300000000) }
+    // Room for a wake or two that the system has its own reasons for.
+    let little: u64 = match os() {
+        "windows" => 40000,
+        "linux" => 2,
+        _ => 16000000,
+    }
+    for (k, w) in all.enumerate() {
+        let more = work_of(w.id) - first[k]
+        println("{w.name}: {if more <= little { String("asleep") } else { "awake, {more}" }}")
+    }
+    // out: an event: asleep
+    // out: events: asleep
+    // out: a stop: asleep
+    // out: a word: asleep
+    // out: a ring: asleep
+    // out: a stage: asleep
+    // out: a device: asleep
+
+    event.set()
+    stop.finish()
+    unsafe {
+        word.to_ptr<u32>().atomic_store_release(1)
+        sync.wake_all(word.to_ptr<u32>())
+    }
+    _ = producer.try_push(1)
+    producer.wake()
+    _ = input.send(1)
+    device.signal(number)!
+    while let w = all.pop() {
+        w.thread.join()
+    }
+    println("all woken")    // out: all woken
+}

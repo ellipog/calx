@@ -1,0 +1,157 @@
+// A recording that keeps the last few pictures, and saves them while it goes on: a callback puts
+// pictures in a ring, a worker keeps them in a pool's buffers, and a save reads the ones it was
+// given, which stay as they were for as long as it takes. The save here doesn't start before the
+// callback has made its last call and the worker has kept its last picture, so if either waited for
+// the save, the test would hang. The memory is the pool's from start to end, and when the save has too
+// much of it, what isn't kept is counted.
+
+import std.bounded.{BoundedDeque}
+import std.buffers.{Borrowed, BufferId, BufferPool}
+import std.ring.{Consumer, ring}
+import std.sync.{Event, Stop}
+import std.workers.{Ending, Group, Work}
+
+const SIZE: usize = 512
+
+struct Report {
+    kept: i32
+    gap: i32
+    left: usize
+    most_free: usize
+}
+
+// Keeps the last `history` pictures, and hands them to the save at the 20th.
+struct Keeper {
+    from: Consumer<i32>
+    buffers: usize
+    history: usize
+    save: Sender<List<Borrowed>>
+    said: Sender<Report>
+}
+
+impl Work for Keeper {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        var save = self.save
+        var pool = BufferPool.new(self.buffers, SIZE)
+        let link = pool.link()
+        var kept = BoundedDeque<BufferId>.new(self.history)
+        var count = 0
+        var gap = 0
+        var bytes: List<u8> = [0; SIZE]
+        while unsafe { from.wait() } {
+            while let n = from.try_pop() {
+                if kept.is_full() {
+                    pool.release(kept.pop_first()!)!
+                }
+                // With none free, older pictures go until one is, unless the save has them all.
+                var free = pool.take()
+                while free == none {
+                    let old = kept.pop_first() else break
+                    pool.release(old)!
+                    free = pool.take()
+                }
+                let id = free else {
+                    gap += 1
+                    continue
+                }
+                for b in mut bytes {
+                    b = u8.wrap(n)
+                }
+                pool.write(id, 0, bytes)!
+                _ = kept.push_last(id)
+                count += 1
+                if count == 20 {
+                    var pins: List<Borrowed> = []
+                    for i in 0..kept.len() {
+                        pins.push(link.borrow(kept[i])!)
+                    }
+                    save.send(pins)
+                }
+            }
+        }
+        while let old = kept.pop_first() {
+            pool.release(old)!
+        }
+        let free = pool.free_count()
+        var said = self.said
+        said.send(Report { kept: count, gap: gap, left: 0, most_free: free })
+        // The save has its buffers still, and the pool waits for it to give them back.
+        let end = unsafe { pool.close(60000000000) }
+        said.send(Report { kept: count, gap: gap, left: end.leaks.len(), most_free: free })
+    }
+}
+
+struct Saver {
+    pins: Receiver<List<Borrowed>>
+    go: Event
+    said: Sender<String>
+}
+
+impl Work for Saver {
+    fn run(own self, stop: Stop) {
+        var pins = self.pins
+        let mine = pins.wait() else return
+        _ = unsafe { self.go.wait() }
+        var numbers: List<u8> = []
+        var whole = true
+        var out: List<u8> = []
+        for b in mine {
+            out.clear()
+            b.read(0, SIZE, mut out)!
+            numbers.push(out[0])
+            for x in out {
+                whole = whole and x == out[0]
+            }
+        }
+        var said = self.said
+        said.send("{numbers} whole {whole}")
+    }
+}
+
+fn record(buffers: usize, history: usize) {
+    let (p, c) = ring<i32>(256)
+    var to = p
+    let pins = Receiver<List<Borrowed>>()
+    var reports = Receiver<Report>()
+    var saved = Receiver<String>()
+    let go = Event.auto()
+    var g = Group.new()
+    let keeper = Keeper { from: c, buffers: buffers, history: history, save: pins.sender(), said: reports.sender() }
+    _ = unsafe { g.start(String("keeper"), keeper) }!
+    _ = unsafe { g.start(String("saver"), Saver { pins: pins, go: go.share(), said: saved.sender() }) }!
+    // The callback: 200 calls, each of which puts its picture in and returns.
+    var dropped = 0
+    for n in 0..200 {
+        if not to.push_or_drop(n) {
+            dropped += 1
+        }
+        to.wake()
+    }
+    to.close()
+    let r = reports.wait()!
+    // Only now does the save go on.
+    go.set()
+    println("{saved.wait() ?? String()}")
+    let end = reports.wait()!
+    println("dropped {dropped}, kept {r.kept}, gap {r.gap}, {r.most_free} of {buffers} free, {end.left} left")
+    println("{unsafe { g.finish(Ending.Drain) }.panics()} panicked")
+}
+
+fn main() {
+    // Room for the save and for the recording to go on.
+    record(8, 4)
+    // out: [16, 17, 18, 19] whole true
+    // out: dropped 0, kept 200, gap 0, 4 of 8 free, 0 left
+    // out: 0 panicked
+    // The save has all there is, so nothing more is kept until it's done.
+    record(4, 4)
+    // out: [16, 17, 18, 19] whole true
+    // out: dropped 0, kept 20, gap 180, 0 of 4 free, 0 left
+    // out: 0 panicked
+    // And with some left.
+    record(6, 5)
+    // out: [15, 16, 17, 18, 19] whole true
+    // out: dropped 0, kept 200, gap 0, 1 of 6 free, 0 left
+    // out: 0 panicked
+}

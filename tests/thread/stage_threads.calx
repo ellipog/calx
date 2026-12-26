@@ -1,0 +1,202 @@
+// std.stage between threads: a slow step holds back the ones before it, with no more items in
+// between than there's room for; several threads send into one stage and nothing is lost; the taker
+// ends when they have, and when a `Stop` says so; and a sender that waits for room gives up in time,
+// when it's cancelled, and when the taker goes. No wait but those that are meant to run out has a
+// limit, so a wake that's lost would hang the test.
+
+import std.stage.{Input, Output, Policy, Sent, Took, stage}
+import std.sync.{Event, FOREVER, Stop}
+import std.thread.{Task, sleep}
+
+struct Maker {
+    out: Input<i32>
+    from: i32
+    count: i32
+}
+
+impl Task for Maker {
+    fn run(own self) {
+        for n in self.from..self.from + self.count {
+            match unsafe { self.out.send_within(n, FOREVER) } {
+                Sent.Kept => {},
+                _ => println("{n} wasn't kept"),
+            }
+        }
+    }
+}
+
+// Passes everything on, doubled.
+struct Middle {
+    from: Output<i32>
+    to: Input<i32>
+}
+
+impl Task for Middle {
+    fn run(own self) {
+        loop {
+            match unsafe { self.from.take() } {
+                Took.Item(n, _) => {
+                    _ = unsafe { self.to.send_within(n * 2, FOREVER) }
+                },
+                _ => break,
+            }
+        }
+    }
+}
+
+// Sends one item more than there's room for, and says how its wait ended.
+struct Waiter {
+    to: Input<i32>
+    waits: Event
+    said: Sender<str>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        self.waits.set()
+        self.said.send(match unsafe { self.to.send_within(9, FOREVER) } {
+            Sent.Kept => "kept",
+            Sent.Refused(_) => "given up",
+            Sent.Dropped(_) => "dropped",
+            Sent.Closed(_) => "closed",
+        })
+    }
+}
+
+struct Taker {
+    from: Output<i32>
+    waits: Event
+    said: Sender<String>
+}
+
+impl Task for Taker {
+    fn run(own self) {
+        var got = 0
+        self.waits.set()
+        loop {
+            match unsafe { self.from.take() } {
+                Took.Item(_, _) => got += 1,
+                Took.TimedOut => self.said.send(String("timed out")),
+                Took.Ended(_) => break,
+            }
+        }
+        self.said.send("{got} and the end")
+    }
+}
+
+fn main() {
+    // Four threads, two steps, and room for three and for two. The first can't run ahead.
+    let (a, a_out) = stage<i32>(3, Policy.Refuse)
+    let (b, b_out) = stage<i32>(2, Policy.Refuse)
+    var threads: List<Thread> = []
+    for i in 0..4 {
+        threads.push(unsafe { Thread.spawn(Maker { out: a.share(), from: i * 1000, count: 1000 }) })
+    }
+    threads.push(unsafe { Thread.spawn(Middle { from: a_out, to: b }) })
+    var seen: List<bool> = [false; 4000]
+    var last: List<i32> = [-1; 4]
+    var got = 0
+    var in_order = true
+    while got < 4000 {
+        match unsafe { b_out.take() } {
+            Took.Item(n, _) => {
+                let i = usize.wrap(n / 2)
+                in_order = in_order and not seen[i] and last[i / 1000] < n
+                seen[i] = true
+                last[i / 1000] = n
+                got += 1
+            },
+            _ => break,
+        }
+    }
+    let first = a.counts()
+    a.close()
+    println("{match unsafe { b_out.take() } { Took.Ended(_) => "the end", _ => "more" }}")    // out: the end
+    while let t = threads.pop() {
+        t.join()
+    }
+    let second = b_out.counts()
+    println("{got} once each, in order {in_order}")    // out: 4000 once each, in order true
+    println("{first.most} and {second.most} at most, {first.dropped + second.dropped} dropped")    // out: 3 and 2 at most, 0 dropped
+
+    // A wait for room that runs out gives the item back.
+    let (c, c_out) = stage<i32>(1, Policy.DropOldest)
+    _ = c.send(1)
+    match unsafe { c.send_within(2, 3000000) } {
+        Sent.Refused(n) => println("{n} came back, {c.counts().waits_over}")    // out: 2 came back, 1
+        _ => println("it went in"),
+    }
+
+    // And one that's let in, cancelled, or left by the taker.
+    var said = Receiver<str>()
+    let waits = Event.auto()
+    let stop = Stop.new()
+    for what in ["room", "cancel", "gone"] {
+        let to = c.share()
+        var mine = to
+        mine.stop_with(stop.share())
+        let t = unsafe { Thread.spawn(Waiter { to: mine, waits: waits.share(), said: said.sender() }) }
+        _ = unsafe { waits.wait() }
+        match what {
+            "room" => {
+                _ = unsafe { c_out.take() }
+            },
+            "cancel" => stop.cancel(),
+            _ => {},
+        }
+        if what != "gone" {
+            println("{what}: {said.wait()}")
+        }
+        t.join()
+    }
+    // out: room: some(kept)
+    // out: cancel: some(given up)
+    // The third was cancelled before it began.
+    println("{said.wait()}")    // out: some(given up)
+    let t = unsafe { Thread.spawn(Waiter { to: c.share(), waits: waits.share(), said: said.sender() }) }
+    _ = unsafe { waits.wait() }
+    c_out.close()
+    println("{said.wait()}")    // out: some(closed)
+    t.join()
+
+    // The taking end can go inside a `parallel for` too, where no thread may wait for the stage's lock.
+    let (e, e_out) = stage<i32>(1, Policy.Refuse)
+    _ = e.send(1)
+    let asleep = unsafe { Thread.spawn(Waiter { to: e.share(), waits: waits.share(), said: said.sender() }) }
+    unsafe {
+        _ = waits.wait()
+        sleep(50000000)
+    }
+    var ends: List<Output<i32>?> = [some(e_out)]
+    parallel for end in mut ends {
+        end = none
+    }
+    println("in a loop: {said.wait()}")    // out: in a loop: some(closed)
+    asleep.join()
+
+    // The taker ends when the last sender goes, or as its stop says.
+    var heard = Receiver<String>()
+    for how in ["senders", "finish", "cancel"] {
+        let (d, d_out) = stage<i32>(4, Policy.Refuse)
+        let tell = Stop.new()
+        var out = d_out
+        out.stop_with(tell.share())
+        _ = d.send(1)
+        _ = d.send(2)
+        if how == "cancel" {
+            tell.cancel()
+        }
+        let taker = unsafe { Thread.spawn(Taker { from: out, waits: waits.share(), said: heard.sender() }) }
+        _ = unsafe { waits.wait() }
+        if how == "senders" {
+            d.close()
+        } else {
+            tell.finish()
+        }
+        println("{how}: {heard.wait() ?? String()}")
+        taker.join()
+    }
+    // out: senders: 2 and the end
+    // out: finish: 2 and the end
+    // out: cancel: 0 and the end
+}

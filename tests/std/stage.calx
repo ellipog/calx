@@ -1,0 +1,216 @@
+// std.stage on one thread: what a full stage does by each policy, that what's dropped comes back to
+// the sender and the taker is told how many it missed and where, that groups stay whole under
+// overload, that urgent items go first, and the counters. The items own memory, which is freed once
+// however they go: those that are left as the taking end goes, at once.
+
+import std.stage.{Input, Output, Policy, Sent, StageCounts, Took, stage}
+
+// An item that adds one to a count as it's dropped, and may have a sending end of the stage it's in.
+@handle
+struct Counted {
+    count: usize
+    again: Input<Counted>?
+}
+
+impl Counted {
+    fn drop(mut self) {
+        unsafe {
+            _ = self.count.to_ptr<u32>().atomic_fetch_add_relaxed(1)
+        }
+    }
+}
+
+fn counted(count: usize, again: own Input<Counted>?) -> Counted {
+    return Counted { count: count, again: again }
+}
+
+fn sent(r: own Sent<String>) -> String {
+    return match r {
+        Sent.Kept => String("kept"),
+        Sent.Refused(x) => "refused {x}",
+        Sent.Dropped(x) => "dropped {x}",
+        Sent.Closed(x) => "closed {x}",
+    }
+}
+
+fn next(o: Output<String>) -> String {
+    return match unsafe { o.take(0) } {
+        Took.Item(x, missed) => if missed == 0 { x } else { "({missed} missed) {x}" },
+        Took.TimedOut => String("nothing yet"),
+        Took.Ended(missed) => if missed == 0 { String("the end") } else { "({missed} missed) the end" },
+    }
+}
+
+fn show(n: StageCounts) -> String {
+    return "kept {n.kept} refused {n.refused} dropped {n.dropped} taken {n.taken} most {n.most}"
+}
+
+fn fill(i: Input<String>, names: str) {
+    var said: List<String> = []
+    for name in names.split(" ") {
+        said.push(sent(i.send("{name}")))
+    }
+    println(said.join(", "))
+}
+
+fn drain(o: Output<String>) {
+    var said: List<String> = []
+    loop {
+        let x = next(o)
+        let last = x == "nothing yet" or x.ends_with("the end")
+        said.push(x)
+        if last {
+            break
+        }
+    }
+    println(said.join(", "))
+}
+
+// Pictures, `K` for one that starts a group and `d` for one that builds on the one before it, and how
+// many can't be decoded of those that come out when the taker takes one for every `every` sent.
+fn decode(count: i32, group: i32, capacity: usize, every: i32, policy: Policy) -> (i32, i32, bool) {
+    let (i, o) = stage<i32>(capacity, policy)
+    var last = -1
+    var good = 0
+    var bad = 0
+    var gaps_right = true
+    var expected = 0
+    for n in 0..=count {
+        if n < count {
+            _ = i.send(n, starts: n % group == 0)
+        }
+        while n == count or n % every == every - 1 {
+            match unsafe { o.take(0) } {
+                Took.Item(x, missed) => {
+                    // What's missing is exactly what the taker is told.
+                    gaps_right = gaps_right and x == expected + i32.wrap(missed)
+                    expected = x + 1
+                    if x % group == 0 or last == x - 1 {
+                        good += 1
+                        last = x
+                    } else {
+                        bad += 1
+                        last = -1
+                    }
+                },
+                _ => break,
+            }
+            if n < count {
+                break
+            }
+        }
+    }
+    return (good, bad, gaps_right)
+}
+
+fn main() {
+    // Refuse: the sender has it back, and nothing is missed.
+    let (a, a_out) = stage<String>(2, Policy.Refuse)
+    fill(a, "1 2 3")    // out: kept, kept, refused 3
+    println("{next(a_out)}, {sent(a.send(String("3")))}")    // out: 1, kept
+    drain(a_out)    // out: 2, 3, nothing yet
+    println(show(a.counts()))    // out: kept 3 refused 1 dropped 0 taken 3 most 2
+
+    // Drop the newest: the gap is after what was kept.
+    let (b, b_out) = stage<String>(2, Policy.DropNewest)
+    fill(b, "1 2 3 4")    // out: kept, kept, dropped 3, dropped 4
+    println("{next(b_out)}, {sent(b.send(String("5")))}, {sent(b.send(String("6")))}")    // out: 1, kept, dropped 6
+    drain(b_out)    // out: 2, (2 missed) 5, nothing yet
+    b.close()
+    drain(b_out)    // out: (1 missed) the end
+    println(show(b_out.counts()))    // out: kept 3 refused 0 dropped 3 taken 3 most 2
+
+    // Drop the oldest: the gap is before what's left.
+    let (c, c_out) = stage<String>(2, Policy.DropOldest)
+    fill(c, "1 2 3 4 5")    // out: kept, kept, dropped 1, dropped 2, dropped 3
+    drain(c_out)    // out: (3 missed) 4, 5, nothing yet
+    println(show(c.counts()))    // out: kept 5 refused 0 dropped 3 taken 2 most 2
+    let (one, one_out) = stage<String>(1, Policy.DropOldest)
+    fill(one, "1 2 3")    // out: kept, dropped 1, dropped 2
+    drain(one_out)    // out: (2 missed) 3, nothing yet
+
+    // Urgent items are taken first, in their order, and have room of their own.
+    let (d, d_out) = stage<String>(2, Policy.DropNewest, urgent: 2)
+    fill(d, "1 2 3")    // out: kept, kept, dropped 3
+    println("{sent(d.send_urgent(String("stop")))}, {sent(d.send_urgent(String("now")))}, {sent(d.send_urgent(String("please")))}")
+    // out: kept, kept, refused please
+    drain(d_out)    // out: stop, now, 1, 2, nothing yet
+    let (plain, _plain_out) = stage<String>(1, Policy.Refuse)
+    println(sent(plain.send_urgent(String("no room was made"))))    // out: refused no room was made
+
+    // Groups: with room again, the rest of a group that has lost one is dropped too, up to the next
+    // that starts one. Nothing counts before the first start.
+    let (e, e_out) = stage<String>(3, Policy.KeepGroups)
+    println("{sent(e.send(String("d0")))}, {sent(e.send(String("K1"), starts: true))}, {sent(e.send(String("d2")))}, {sent(e.send(String("d3")))}, {sent(e.send(String("d4")))}")
+    // out: dropped d0, kept, kept, kept, dropped d4
+    println("{next(e_out)}, {sent(e.send(String("d5")))}, {sent(e.send(String("K6"), starts: true))}, {sent(e.send(String("K7"), starts: true))}, {sent(e.send(String("d8")))}")
+    // out: (1 missed) K1, dropped d5, kept, dropped K7, dropped d8
+    drain(e_out)    // out: d2, d3, (2 missed) K6, nothing yet
+
+    // Under overload, everything that comes out by groups can be decoded, and every gap is told.
+    // Dropping without regard to groups leaves some that can't be.
+    for (capacity, every) in [(3usize, 2), (5, 3), (12, 4), (30, 7), (1, 2)] {
+        let (good, bad, told) = decode(2000, 10, capacity, every, Policy.KeepGroups)
+        let (_, worse, too) = decode(2000, 10, capacity, every, Policy.DropOldest)
+        let (_, worst, as_well) = decode(2000, 10, capacity, every, Policy.DropNewest)
+        println("{good > 150} {bad} {worse > 0} {worst > 0} {told and too and as_well}")
+    }
+    // out: true 0 true true true
+    // out: true 0 true true true
+    // out: true 0 true true true
+    // out: true 0 true true true
+    // out: true 0 true true true
+
+    // A taker that has fallen behind goes on at the newest group.
+    let (f, f_out) = stage<String>(9, Policy.KeepGroups)
+    for name in ["K1", "d2", "d3", "K4", "d5", "K6", "d7"] {
+        _ = f.send(String(name), starts: name.starts_with("K"))
+    }
+    var gone: List<String> = []
+    println("{f_out.catch_up(mut gone)} {f_out.catch_up(mut gone)} {gone}")    // out: 5 0 [K1, d2, d3, K4, d5]
+    f.close()
+    drain(f_out)    // out: (5 missed) K6, d7, the end
+    println(show(f_out.counts()))    // out: kept 7 refused 0 dropped 5 taken 2 most 7
+
+    // Either end can go first, with items left.
+    let (g, g_out) = stage<String>(2, Policy.Refuse, urgent: 1)
+    fill(g, "1 2")    // out: kept, kept
+    _ = g.send_urgent(String("a third that nobody takes, long enough to be on the heap"))
+    g_out.close()
+    println("{sent(g.send(String("3")))}, {sent(g.send_urgent(String("4")))}")    // out: closed 3, closed 4
+
+    // The last item of a group that a wait ran out for: sent again before the next, it leaves no gap,
+    // and given up with `send` it takes the rest of its group with it.
+    let (k, k_out) = stage<String>(2, Policy.KeepGroups)
+    println("{sent(k.send(String("K1"), starts: true))}, {sent(k.send(String("d2")))}, {sent(unsafe { k.send_within(String("d3"), 1000) })}")
+    // out: kept, kept, refused d3
+    println("{next(k_out)}, {sent(unsafe { k.send_within(String("d3"), 1000) })}, {sent(unsafe { k.send_within(String("d4"), 1000) })}")
+    // out: K1, kept, refused d4
+    println("{sent(k.send(String("d4")))}, {next(k_out)}, {sent(k.send(String("d5")))}")    // out: dropped d4, d2, dropped d5
+    drain(k_out)    // out: d3, nothing yet
+
+    taker_goes()
+}
+
+// What's left as the taker goes is dropped then, though a sender stays, and with it the ends an item
+// had, of this very stage too.
+fn taker_goes() {
+    unsafe {
+        let count = Box(0u32).into_ptr()
+        let at = count.addr()
+        let (i, o) = stage<Counted>(3, Policy.Refuse, urgent: 1)
+        _ = i.send(counted(at, none))
+        _ = i.send(counted(at, some(i.share())))
+        _ = i.send_urgent(counted(at, some(i.share())))
+        println("{count.read()} dropped, {o.len()} left")    // out: 0 dropped, 3 left
+        o.close()
+        println("{count.read()} dropped")    // out: 3 dropped
+        let closed = match i.send(counted(at, none)) {
+            Sent.Closed(_) => true,
+            _ => false,
+        }
+        println("{closed} {count.read()} {i.counts().kept}")    // out: true 4 3
+        i.close()
+        _ = count.to_box()
+    }
+}

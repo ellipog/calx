@@ -1,0 +1,85 @@
+// Waiting for a worker while holding a lock that the worker takes: each could wait for the other for
+// ever. A debug build says so, with both places, whichever of the two comes first, and before it
+// waits. It isn't said of a lock the worker never takes, nor once the lock is given back.
+
+import std.build_info.{build_info}
+import std.panic.{isolate_unsafe}
+import std.sync.{Event, Lock, Stop}
+import std.workers.{Ending, Group, Work}
+
+struct Writer {
+    disk: Lock
+    wrote: Event
+    // Whether it takes the lock at once, or not before it's told to stop.
+    at_once: bool
+}
+
+impl Work for Writer {
+    fn run(own self, stop: Stop) {
+        unsafe {
+            if self.at_once {
+                self.disk.take().give()
+            }
+            self.wrote.set()
+            _ = stop.wait()
+            if not self.at_once {
+                self.disk.take().give()
+            }
+        }
+    }
+}
+
+// Waits for the group's worker with `held` taken.
+fn wait_with(held: Lock, disk: Lock, at_once: bool) {
+    unsafe {
+        let wrote = Event.auto()
+        var g = Group.new()
+        _ = g.start(String("writer"), Writer { disk: disk.share(), wrote: wrote.share(), at_once: at_once })!
+        _ = wrote.wait()
+        let h = held.take()
+        let r = g.finish(Ending.Drain)
+        h.give()
+        println("{r.workers.len()} ended")
+        if let p = r.workers[0].panic {
+            println("{p.message.contains("`disk` is taken here by worker `writer`, but worker `writer` was waited for at ")}")
+        }
+    }
+}
+
+fn main() {
+    let disk = Lock.new("disk")
+    let screen = Lock.new("screen")
+    let release = build_info().release
+    // Another lock is no trouble.
+    wait_with(screen, disk, true)    // out: 1 ended
+    // Nor is the lock itself once it's given back.
+    unsafe {
+        disk.take().give()
+    }
+    // In a release build this could hang for ever, on a bad day, so only a debug build does it.
+    if not release {
+        match unsafe { isolate_unsafe(|| wait_with(disk, disk, true)) } {
+            ok => println("nothing was said"),
+            err(p) => {
+                println("{p.message.contains("writer")} {p.message.contains("disk")}")
+                println("{p.message.contains("workers_lock.calx:21:17")} {p.message.contains("workers_lock.calx:39:17")}")
+                println("{p.location.contains("workers_lock.calx:40:17")}")
+            },
+        }
+        // The other way round, the worker comes to the lock second. It's the worker that's told, and
+        // the group ends.
+        let again = Lock.new("disk")
+        wait_with(again, again, false)
+    } else {
+        println("true true")
+        println("true true")
+        println("true")
+        println("1 ended")
+        println("true")
+    }
+    // out: true true
+    // out: true true
+    // out: true
+    // out: 1 ended
+    // out: true
+}

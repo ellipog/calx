@@ -73,7 +73,7 @@ $ calx test work.calx loses_one --replay 1-...
 
 `Verified` is about the body as it's written: with its number of threads, its messages, and nothing from outside that changes.
 
-What a check sees is what threads do through the runtime: starting and joining, queues, `Global`s, atomics, [`std.sync`](sync.md)'s locks, events and words to sleep on, sleeping, reading a clock, and `point`. In a check, time is the check's own: a `sleep` takes no time, and `Instant.now()` gives what the sleeps and waits add up to. Each run starts with every `Global` empty, whatever the program put in it, so the body puts in what it needs.
+What a check sees is what threads do through the runtime: starting and joining, queues, `Global`s, atomics, [`std.sync`](sync.md)'s locks, events and words to sleep on, sleeping, reading a clock, and `point`. So a [ring](ring.md), a [stage](stage.md) or a [group of workers](workers.md) can be checked as it is. In a check, time is the check's own: a `sleep` takes no time, and `Instant.now()` gives what the sleeps and waits add up to. Each run starts with every `Global` empty, whatever the program put in it, so the body puts in what it needs.
 
 What it doesn't see:
 

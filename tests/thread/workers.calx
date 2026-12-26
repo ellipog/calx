@@ -1,0 +1,329 @@
+// std.workers: a group ends after every worker has, whether it's finished, cancelled or dropped; it
+// takes no work once it's closed, and gives it back; draining does all that was accepted, step by
+// step in the order the work goes through them; and a worker's panic is the group's to report, with
+// the others going on, until draining tells those before it to end, since nobody takes what they
+// send it any more.
+
+import std.panic.{isolate_unsafe}
+import std.stage.{Input, Output, Policy, Sent, Took, stage}
+import std.sync.{Event, FOREVER, Stop, WaitSet}
+import std.thread.{Task, sleep}
+import std.workers.{Ending, Group, GroupReport, Work}
+
+// Waits to be told, then takes its time to end.
+struct Slow {
+    said: Sender<String>
+    name: String
+}
+
+impl Work for Slow {
+    fn run(own self, stop: Stop) {
+        unsafe {
+            _ = stop.wait()
+            sleep(3000000)
+        }
+        var said = self.said
+        said.send("{self.name} {if stop.is_cancelled() { "cancelled" } else { "finished" }}")
+    }
+}
+
+struct Failing {
+    n: i32
+}
+
+impl Work for Failing {
+    fn run(own self, stop: Stop) {
+        if not stop.is_told() {
+            let xs: List<i32> = [1, 2]
+            println("{xs[usize.wrap(self.n)]}")
+        }
+    }
+}
+
+// Goes on for ever unless it's told to end now.
+struct Stubborn {
+    started: Event
+}
+
+impl Work for Stubborn {
+    fn run(own self, stop: Stop) {
+        self.started.set()
+        while not stop.is_cancelled() {
+            _ = unsafe { stop.cancel_event().wait() }
+        }
+    }
+}
+
+// One step of a chain: passes on what it gets, until there's no more.
+struct Step {
+    from: Output<i32>
+    to: Input<i32>
+}
+
+impl Work for Step {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        from.stop_with(stop.share())
+        loop {
+            match unsafe { from.take() } {
+                Took.Item(n, _) => {
+                    _ = unsafe { self.to.send_within(n + 1, 60000000000) }
+                },
+                _ => break,
+            }
+        }
+    }
+}
+
+// One that lets go of what it sends to, and takes a while longer.
+struct Lingers {
+    to: Input<i32>
+}
+
+impl Work for Lingers {
+    fn run(own self, stop: Stop) {
+        give(self.to)
+        unsafe { sleep(100000000) }
+        _ = stop.share()
+    }
+}
+
+fn give(to: own Input<i32>) {
+    _ = unsafe { to.send_within(1, 60000000000) }
+}
+
+struct Last {
+    from: Output<i32>
+    total: Sender<(i32, i32)>
+}
+
+impl Work for Last {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        from.stop_with(stop.share())
+        var count = 0
+        var sum = 0
+        loop {
+            match unsafe { from.take() } {
+                Took.Item(n, _) => {
+                    count += 1
+                    sum += n
+                },
+                _ => break,
+            }
+        }
+        var total = self.total
+        total.send((count, sum))
+    }
+}
+
+// Passes on what it gets, and waits for room for as long as that takes.
+struct Packs {
+    from: Output<i32>
+    to: Input<i32>
+}
+
+impl Work for Packs {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        var to = self.to
+        from.stop_with(stop.share())
+        to.stop_with(stop.share())
+        loop {
+            let Took.Item(n, _) = (unsafe { from.take() }) else break
+            match unsafe { to.send_within(n, FOREVER) } {
+                Sent.Kept => {},
+                _ => break,
+            }
+        }
+    }
+}
+
+struct Writes {
+    from: Output<i32>
+}
+
+impl Work for Writes {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        from.stop_with(stop.share())
+        loop {
+            let Took.Item(n, _) = (unsafe { from.take() }) else break
+            if n == 3 {
+                panic("the disk is full")
+            }
+        }
+    }
+}
+
+// Leaves a thread behind that waits for its `Stop`.
+struct Leaves {
+    heard: Sender<bool>
+}
+
+struct Behind {
+    stop: Stop
+    heard: Sender<bool>
+}
+
+impl Task for Behind {
+    fn run(own self) {
+        var to = self.heard
+        // A drain first requests a normal finish. Only cancellation signals that
+        // the group has joined the worker and accounted for what it left behind.
+        to.send(unsafe { self.stop.cancel_event().wait(20000000000) } and self.stop.is_cancelled())
+    }
+}
+
+impl Work for Leaves {
+    fn run(own self, stop: Stop) {
+        _ = unsafe { Thread.spawn(Behind { stop: stop.share(), heard: self.heard }) }
+    }
+}
+
+fn show(r: GroupReport) {
+    var names: List<String> = []
+    for w in r.workers {
+        names.push(if let p = w.panic { "{w.name} ({p.message})" } else { w.name.copy() })
+    }
+    println("{names.join(", ")}: {r.panics()} panicked, {r.refused} refused, timed out {r.timed_out}")
+}
+
+fn heard(said: mut Receiver<String>) -> List<String> {
+    var all: List<String> = []
+    while let s = said.next() {
+        all.push(s)
+    }
+    all.sort()
+    return all
+}
+
+fn start_two(g: mut Group, said: Receiver<String>) {
+    for name in ["one", "two"] {
+        _ = unsafe { g.start(String(name), Slow { said: said.sender(), name: String(name) }) }!
+    }
+}
+
+fn dropped(said: Receiver<String>) {
+    var g = Group.new()
+    start_two(mut g, said)
+}
+
+fn cycle() {
+    var g = Group.new()
+    let r = Receiver<String>()
+    let a = unsafe { g.start(String("a"), Slow { said: r.sender(), name: String("a") }) }!
+    let b = unsafe { g.start(String("b"), Slow { said: r.sender(), name: String("b") }, after: [a]) }!
+    let c = unsafe { g.start(String("c"), Slow { said: r.sender(), name: String("c") }, after: [b]) }!
+    g.cancel()
+    g.ends_before(c, a)
+}
+
+fn main() {
+    // What the workers say last is there once the group has ended, however it ends.
+    var said = Receiver<String>()
+    for how in [Ending.Drain, Ending.Cancel, Ending.DrainWithin(60000000000)] {
+        var g = Group.new()
+        start_two(mut g, said)
+        println("{g.running()} running")
+        let r = unsafe { g.finish(how) }
+        println("{heard(mut said)} {r.workers.len()} {r.panics()} {r.timed_out}")
+    }
+    // out: 2 running
+    // out: [one finished, two finished] 2 0 false
+    // out: 2 running
+    // out: [one cancelled, two cancelled] 2 0 false
+    // out: 2 running
+    // out: [one finished, two finished] 2 0 false
+    dropped(said)
+    println("{heard(mut said)}")    // out: [one cancelled, two cancelled]
+
+    // Closed: no new work, and it comes back.
+    var closed = Group.new()
+    start_two(mut closed, said)
+    closed.close()
+    match unsafe { closed.start(String("three"), Slow { said: said.sender(), name: String("three") }) } {
+        ok(_) => println("it started"),
+        err(work) => println("{work.name} came back, {closed.running()} running"),    // out: three came back, 2 running
+    }
+    let r = unsafe { closed.finish(Ending.Drain) }
+    println("{heard(mut said)} {r.refused}")    // out: [one finished, two finished] 1
+
+    // A worker that won't finish is told to end when the time is up.
+    var late = Group.new()
+    let started = Event.auto()
+    _ = unsafe { late.start(String("stubborn"), Stubborn { started: started.share() }) }!
+    _ = unsafe { started.wait() }
+    show(unsafe { late.finish(Ending.DrainWithin(2000000)) })    // out: stubborn: 0 panicked, 0 refused, timed out true
+
+    // Draining a chain, each step with room for two: the first ends first, and all that went in at
+    // one end comes out at the other. They were started from the last to the first.
+    let (a, a_out) = stage<i32>(2, Policy.Refuse)
+    let (b, b_out) = stage<i32>(2, Policy.Refuse)
+    let (c, c_out) = stage<i32>(2, Policy.Refuse)
+    var total = Receiver<(i32, i32)>()
+    var chain = Group.new()
+    let last = unsafe { chain.start(String("last"), Last { from: c_out, total: total.sender() }) }!
+    let middle = unsafe { chain.start(String("middle"), Step { from: b_out, to: c }) }!
+    let first = unsafe { chain.start(String("first"), Step { from: a_out, to: b }) }!
+    chain.ends_before(middle, last)
+    chain.ends_before(first, middle)
+    for n in 0..500 {
+        _ = unsafe { a.send_within(n, 60000000000) }
+    }
+    show(unsafe { chain.finish(Ending.Drain) })    // out: first, middle, last: 0 panicked, 0 refused, timed out false
+    println("{total.next()}")    // out: some((500, 125750))
+
+    // The second is done long before the first is, once the first lets go of what it sends to. It
+    // still comes after it, as was said.
+    let (d, d_out) = stage<i32>(2, Policy.Refuse)
+    var pair = Group.new()
+    let slow = unsafe { pair.start(String("slow"), Lingers { to: d }) }!
+    _ = unsafe { pair.start(String("quick"), Last { from: d_out, total: total.sender() }, [slow]) }!
+    show(unsafe { pair.finish(Ending.Drain) })    // out: slow, quick: 0 panicked, 0 refused, timed out false
+    println("{total.next()}")                     // out: some((1, 1))
+
+    // A panic ends one worker. The group hears of it, and the others go on until it says.
+    var hurt = Group.new()
+    start_two(mut hurt, said)
+    _ = unsafe { hurt.start(String("failing"), Failing { n: 7 }) }!
+    let set = WaitSet.new([hurt.trouble()])
+    println("{unsafe { set.wait() }} {hurt.panicked()} {hurt.running()}")    // out: some(0) [failing] 2
+    let after = unsafe { hurt.finish(Ending.Cancel) }
+    if let p = after.workers[0].panic {
+        println("{after.workers[0].name}, on `{p.thread}`: {p.message}")
+        // out: failing, on `failing`: index 7 is out of bounds for length 2
+        println("{p.location.contains("workers.calx:")} {after.workers.len()} {heard(mut said)}")
+        // out: true 3 [one cancelled, two cancelled]
+    }
+
+    // The last of a chain fails, so the stage before it stays full, and the one that waits there for
+    // room is told to end once the group is.
+    let (blocks, to_pack) = stage<i32>(20, Policy.Refuse)
+    let (packed, to_write) = stage<i32>(4, Policy.Refuse)
+    var broken = Group.new()
+    let read = unsafe { broken.start(String("read"), Slow { said: said.sender(), name: String("read") }) }!
+    let pack = unsafe { broken.start(String("pack"), Packs { from: to_pack, to: packed }, after: [read]) }!
+    _ = unsafe { broken.start(String("write"), Writes { from: to_write }, after: [pack]) }!
+    for n in 1..=20 {
+        _ = blocks.send(n)
+    }
+    _ = unsafe { broken.trouble().wait() }
+    println("{broken.panicked()} {broken.running()}")    // out: [write] 2
+    show(unsafe { broken.finish(Ending.DrainWithin(20000000000)) })
+    // out: read, pack, write (the disk is full): 1 panicked, 0 refused, timed out false
+    println("{heard(mut said)}")    // out: [read cancelled]
+
+    // What a worker leaves behind hears from its `Stop` to end now.
+    var heard_it = Receiver<bool>()
+    var leaving = Group.new()
+    _ = unsafe { leaving.start(String("leaves"), Leaves { heard: heard_it.sender() }) }!
+    show(unsafe { leaving.finish(Ending.Drain) })    // out: leaves: 0 panicked, 0 refused, timed out false
+    println("{heard_it.wait()}")                     // out: some(true)
+
+    // What can't be: an order that goes round, and another group's worker.
+    match unsafe { isolate_unsafe(|| cycle()) } {
+        ok => println("no panic"),
+        err(p) => println(p.message),    // out: `a` ends before `c` already, so it can't end after it too
+    }
+}

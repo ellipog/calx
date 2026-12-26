@@ -1,0 +1,62 @@
+// What of std.sync, std.ring, std.stage and std.buffers a contract refuses: each one that can wait, take
+// a lock or give memory back, by the calls that lead to it.
+import std.ring.{Consumer, Producer, ring}
+import std.stage.{Input, Policy, stage}
+import std.sync.{Event, Held, Lock}
+
+@realtime
+fn waits(from: mut Consumer<i32>) -> bool {
+    return unsafe { from.wait(1000) }    // error: `std.ring.Consumer<i32>.wait` can try again until it works, however long that takes, and `waits` is `@realtime`
+}
+
+@no_blocking
+fn sleeps(e: Event) -> bool {
+    return unsafe { e.wait() }    // error: `std.sync.Event.wait` can wait, and `sleeps` is `@no_blocking`
+}
+
+@realtime
+fn locks(l: Lock) {
+    let held = unsafe { l.take() }    // error: `std.sync.Lock.take` can wait, and `locks` is `@realtime`
+    held.give()    // error: `std.sync.Held.give` can wait, and `locks` is `@realtime`
+}
+
+@no_blocking
+fn tries(l: Lock) -> Held? {
+    return unsafe { l.try_take() }    // error: `std.sync.Lock.try_take` can wait, and `tries` is `@no_blocking`
+}
+
+@no_alloc
+fn makes() -> Event {
+    return Event.auto()    // error: `std.sync.Event.auto` can allocate memory, and `makes` is `@no_alloc`
+}
+
+@realtime
+fn ends(to: own Producer<i32>) {
+    to.close()    // error: `std.ring.Producer<i32>.close` can give memory back, and `ends` is `@realtime`
+}
+
+@realtime
+fn sends(to: Input<i32>) {
+    _ = to.send(1)    // error: `std.stage.Input<i32>.send` can wait, and `sends` is `@realtime`
+}
+
+@no_blocking
+fn sets(e: Event) {
+    e.set()
+}
+
+fn main() {
+    let (to, consumer) = ring<i32>(4)
+    var from = consumer
+    println("{waits(mut from)}")
+    let e = makes()
+    sets(e)
+    println("{sleeps(e)}")
+    let l = Lock.new("one")
+    locks(l)
+    println("{tries(l) != none}")
+    ends(to)
+    let (input, output) = stage<i32>(2, Policy.DropNewest)
+    sends(input)
+    println("{output.len()}")
+}

@@ -1,0 +1,564 @@
+/// A queue with room for a fixed number of items between two steps of a program, which says what's
+/// done when the second step falls behind.
+///
+/// Work goes through steps, such as taking a picture, encoding it, and writing it to disk, each on
+/// a thread of its own. When one is slower than the one before it, something has to give, and a
+/// queue that grows only puts that off until there's no memory left. A stage holds up to `capacity`
+/// items and its `Policy` says what happens to the one past it: the step before waits or keeps it,
+/// the newest or the oldest is dropped, or whole groups are, so that what's kept can still be used.
+/// What's dropped goes back to the thread that sent, which owns it again, and the thread that takes
+/// is told how many it missed, and where.
+///
+/// Urgent items have room of their own and are taken first, so a command isn't stuck behind work.
+///
+/// Both ends use a lock, for a few steps at a time and never while they wait. A thread that a
+/// callback of the system's runs on can't use even that: give it a ring (std.ring).
+module std.stage
+
+import std.sync.{Event, FOREVER, Lock, Stop, WaitSet}
+import std.thread.{stopping}
+
+extern "C" {
+    fn cx_alloc(size: usize) -> *u8
+    fn cx_free(p: *u8, size: usize)
+    fn cx_clock_ns() -> u64
+    fn cx_sync_in_loop() -> bool
+}
+
+/// What a full stage does with the item past its room.
+pub enum Policy {
+    /// Gives it back to the sender, who may send it again. Nothing is missed.
+    Refuse,
+    /// Drops it.
+    DropNewest,
+    /// Drops the oldest item there is, and takes the new one.
+    DropOldest,
+    /// Drops it, and everything after it up to the next item that starts a group, as a picture that
+    /// others don't build on does. So every item that's kept has all it needs before it, as long as one
+    /// that comes back as `Refused`, which the stage doesn't count as missing, is sent again before
+    /// the next.
+    KeepGroups,
+}
+
+/// What became of an item that was sent.
+pub enum Sent<T> {
+    /// It's in the stage.
+    Kept,
+    /// There was no room, or its wait was over: here it is again.
+    Refused(T),
+    /// This item was dropped: the one that was sent, or, with `DropOldest`, the oldest, in whose
+    /// place the sent one is. The sender has it now, to let go of what it stands for.
+    Dropped(T),
+    /// Nothing takes from the stage any more: here it is again.
+    Closed(T),
+}
+
+/// What the taking end got.
+pub enum Took<T> {
+    /// An item, and how many were dropped between it and the ordinary one before it.
+    Item(T, u64),
+    /// Nothing came in time.
+    TimedOut,
+    /// Nothing will come any more. This many were dropped after the last item.
+    Ended(u64),
+}
+
+/// What went through a stage, and what didn't.
+pub struct StageCounts {
+    /// Items kept, urgent ones among them.
+    pub kept: u64,
+    /// Items given back as `Refused`.
+    pub refused: u64,
+    /// Items dropped, by the policy or by `catch_up`.
+    pub dropped: u64,
+    /// Items taken.
+    pub taken: u64,
+    /// Waits for room that ended with the item given back.
+    pub waits_over: u64,
+    /// The most items there were at once.
+    pub most: usize,
+}
+
+struct Entry<T> {
+    value: T
+    starts: bool
+    // How many were dropped just before it.
+    missed: u64
+}
+
+// What both ends have, which only the one with the lock looks at.
+struct Inside<T> {
+    items: Deque<Entry<T>>
+    urgent: Deque<T>
+    // Dropped since the last item that was kept.
+    missed: u64
+    // Whether the group that items belong to now has lost one, or hasn't started.
+    broken: bool
+    counts: StageCounts
+}
+
+// Both ends' memory: how many ends there are, how many of them send, and whether the other is gone.
+const OWNERS: usize = 0
+const SENDERS: usize = 1
+const GONE: usize = 2
+
+// One end's hold on what's shared. It isn't generic, so what frees the items comes with it.
+@handle
+struct Core {
+    words: usize
+    inside: usize
+    free: fn(usize)
+    empty: fn(usize)
+    lock: Lock
+    // Set when there may be an item, and when there may be room.
+    items: Event
+    room: Event
+    sends: bool
+}
+
+fn free_inside<T>(at: usize) {
+    unsafe {
+        _ = at.to_ptr<Inside<T>>().to_box()
+    }
+}
+
+// Drops what's in the stage, for the taking end as it goes, which is the only one that looks at the
+// items from then on: the others see that it's gone, and look only at the counts. So it takes no
+// lock, and what an item's drop does is its own, such as ending a sender of this very stage.
+fn empty_inside<T>(at: usize) {
+    unsafe {
+        var b = at.to_ptr<Inside<T>>().to_box()
+        b.value.items = Deque<Entry<T>>()
+        b.value.urgent = Deque<T>()
+        _ = b.into_ptr()
+    }
+}
+
+impl Core {
+    unsafe fn word(self, i: usize) -> *u32 {
+        unsafe {
+            return self.words.to_ptr<u32>().add(i)
+        }
+    }
+
+    fn share(self) -> Core {
+        unsafe {
+            _ = self.word(OWNERS).atomic_fetch_add_relaxed(1)
+            _ = self.word(SENDERS).atomic_fetch_add_relaxed(1)
+        }
+        return Core { words: self.words, inside: self.inside, free: self.free, empty: self.empty, lock: self.lock.share(), items: self.items.share(), room: self.room.share(), sends: true }
+    }
+
+    fn is_gone(self) -> bool {
+        return unsafe { self.word(GONE).atomic_load_acquire() } != 0
+    }
+
+    // Whether every sender has ended. What they sent is there to be seen by then.
+    fn is_over(self) -> bool {
+        return unsafe { self.word(SENDERS).atomic_load_acquire() } == 0
+    }
+
+    // The taking end goes. A sender puts its item in with the lock: either before this has it, and the
+    // item is dropped here, or after, and it comes back. Those that wait for room are told first, since
+    // an item's drop may wait for one of them.
+    unsafe fn leave(self) {
+        unsafe {
+            if cx_sync_in_loop() {
+                // Nothing can wait for a lock there, so the items go with the last end.
+                self.word(GONE).atomic_store_release(1)
+                self.room.set()
+                return
+            }
+            let hold = self.lock.take()
+            self.word(GONE).atomic_store_release(1)
+            hold.give()
+            self.room.set()
+            let f = self.empty
+            f(self.inside)
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if self.sends {
+                if self.word(SENDERS).atomic_fetch_sub_acq_rel(1) == 1 {
+                    self.items.set()
+                }
+            } else {
+                self.leave()
+            }
+            if self.word(OWNERS).atomic_fetch_sub_acq_rel(1) == 1 {
+                let f = self.free
+                f(self.inside)
+                cx_free(self.words.to_ptr<u8>(), 12)
+            }
+        }
+    }
+}
+
+/// Makes a stage with room for `capacity` ordinary items and `urgent` urgent ones, and gives its two
+/// ends. Panics if `capacity` is 0.
+@track_caller
+pub fn stage<T: Send>(capacity: usize, policy: Policy, urgent: usize = 0) -> (Input<T>, Output<T>) {
+    if capacity == 0 {
+        panic("a stage needs room for at least one item")
+    }
+    var items = Deque<Entry<T>>()
+    items.reserve(capacity)
+    var first = Deque<T>()
+    first.reserve(urgent)
+    let inside = Inside<T> { items: items, urgent: first, missed: 0, broken: true, counts: StageCounts { kept: 0, refused: 0, dropped: 0, taken: 0, waits_over: 0, most: 0 } }
+    unsafe {
+        let words = cx_alloc(12).cast<u32>()
+        words.write_at(OWNERS, 2)
+        words.write_at(SENDERS, 1)
+        words.write_at(GONE, 0)
+        let at = Box(inside).into_ptr().addr()
+        let core = Core { words: words.addr(), inside: at, free: free_inside<T>, empty: empty_inside<T>, lock: Lock.new("a stage"), items: Event.auto(), room: Event.auto(), sends: true }
+        let other = Core { words: words.addr(), inside: at, free: free_inside<T>, empty: empty_inside<T>, lock: core.lock.share(), items: core.items.share(), room: core.room.share(), sends: false }
+        let wakes = WaitSet.new([core.room.share()])
+        let comes = WaitSet.new([core.items.share()])
+        return (
+            Input<T> { core: core, holds: capacity, urgent_holds: urgent, policy: policy, wakes: wakes, stop: none, of: [] },
+            Output<T> { core: other, comes: comes, stop: none, of: [] },
+        )
+    }
+}
+
+/// The end that sends. Several threads can, each with an end of its own from `share`. The stage
+/// ends for the thread that takes once all of them are gone and it has taken what's left.
+pub struct Input<T: Send> {
+    core: Core,
+    holds: usize,
+    urgent_holds: usize,
+    policy: Policy,
+    wakes: WaitSet,
+    stop: Stop?,
+    // Always empty: a field that names `T`.
+    of: List<T>,
+}
+
+impl<T: Send> Input<T> {
+    /// Sends `value`, and does what the stage's policy says when there's no room. It never waits for
+    /// room. `starts` says that the item starts a group, for `Policy.KeepGroups`.
+    pub fn send(self, value: own T, starts: bool = false) -> Sent<T> {
+        return self.put(value, starts, self.policy, false)
+    }
+
+    /// Sends `value`, and when there's no room waits for it, for `ns` nanoseconds at most, whatever
+    /// the policy. So the step before goes no faster than the one after. The item comes back as
+    /// `Refused` when the time is up, or once a `Stop` given to `stop_with` says to end now, or once
+    /// the library this is in has stopped. The stage waits for it to be sent again. A sender that won't
+    /// wait any longer gives it to `send`, which goes by the policy: with `KeepGroups` it's kept, or
+    /// dropped with the rest of its group.
+    pub unsafe fn send_within(self, value: own T, ns: u64, starts: bool = false) -> Sent<T> {
+        let from = unsafe { cx_clock_ns() }
+        var held = value
+        var stopped = false
+        loop {
+            match self.put(held, starts, Policy.Refuse, true) {
+                Sent.Refused(back) => held = back,
+                other => return other,
+            }
+            let gone = unsafe { cx_clock_ns() } - from
+            let cancelled = if let s = self.stop { s.is_cancelled() } else { false }
+            if cancelled or stopped or (ns != FOREVER and gone >= ns) {
+                break
+            }
+            // Once the library this is in has stopped, no wait sleeps any more.
+            stopped = unsafe { self.wakes.wait(if ns == FOREVER { FOREVER } else { ns - gone }) == none and stopping() }
+        }
+        // If it was this thread that the room's event let through, `put` has used that or passed it on.
+        unsafe {
+            let hold = self.core.lock.take()
+            var b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            b.value.counts.refused += 1
+            b.value.counts.waits_over += 1
+            _ = b.into_ptr()
+            hold.give()
+        }
+        return Sent<T>.Refused(held)
+    }
+
+    /// Sends `value` into the urgent items' room, to be taken before every ordinary item. It comes
+    /// back as `Refused` when that's full.
+    pub fn send_urgent(self, value: own T) -> Sent<T> {
+        unsafe {
+            let hold = self.core.lock.take()
+            if self.core.is_gone() {
+                hold.give()
+                return Sent<T>.Closed(value)
+            }
+            var b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            let full = b.value.urgent.len() >= self.urgent_holds
+            var back: T? = none
+            if full {
+                b.value.counts.refused += 1
+                back = some(value)
+            } else {
+                b.value.urgent.push_last(value)
+                b.value.counts.kept += 1
+                b.value.note_most()
+            }
+            _ = b.into_ptr()
+            hold.give()
+            if let v = back {
+                return Sent<T>.Refused(v)
+            }
+            self.core.items.set()
+            return Sent<T>.Kept
+        }
+    }
+
+    /// Has `send_within` give up when `stop` says to end now.
+    pub fn stop_with(mut self, stop: own Stop) {
+        self.wakes = WaitSet.new([stop.cancel_event(), self.core.room.share()])
+        self.stop = some(stop)
+    }
+
+    /// Another end, for one more thread that sends. It has no `Stop` until it's given one.
+    pub fn share(self) -> Input<T> {
+        let core = self.core.share()
+        let wakes = WaitSet.new([core.room.share()])
+        return Input<T> { core: core, holds: self.holds, urgent_holds: self.urgent_holds, policy: self.policy, wakes: wakes, stop: none, of: [] }
+    }
+
+    /// What went through so far, on every end.
+    pub fn counts(self) -> StageCounts {
+        return counts_of<T>(self.core)
+    }
+
+    /// Ends this end now, as dropping it does.
+    pub fn close(own self) {
+        _ = self
+    }
+
+    fn put(self, value: own T, starts: bool, policy: Policy, waits: bool) -> Sent<T> {
+        unsafe {
+            let hold = self.core.lock.take()
+            if self.core.is_gone() {
+                hold.give()
+                // The next thread that waits for room hears it too.
+                self.core.room.set()
+                return Sent<T>.Closed(value)
+            }
+            var b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            let full = b.value.items.len() >= self.holds
+            var back: T? = none
+            var refused = false
+            // An item whose group has lost one is no use, with room or without.
+            let useless = self.policy == Policy.KeepGroups and not starts and b.value.broken
+            if (full and policy == Policy.Refuse) and not useless {
+                refused = true
+                back = some(value)
+                if not waits {
+                    b.value.counts.refused += 1
+                }
+            } else if useless or (full and policy != Policy.DropOldest) {
+                b.value.missed += 1
+                b.value.broken = true
+                b.value.counts.dropped += 1
+                back = some(value)
+            } else {
+                if full {
+                    if let old = b.value.items.pop_first() {
+                        let Entry { value: gone, starts: _, missed: before } = old
+                        back = some(gone)
+                        b.value.counts.dropped += 1
+                        b.value.pass_on(before + 1)
+                    }
+                }
+                let missed = b.value.missed
+                b.value.missed = 0
+                b.value.broken = false
+                b.value.items.push_last(Entry<T> { value: value, starts: starts, missed: missed })
+                b.value.counts.kept += 1
+                b.value.note_most()
+            }
+            let kept = back == none or (full and policy == Policy.DropOldest)
+            let more = b.value.items.len() < self.holds
+            _ = b.into_ptr()
+            hold.give()
+            if kept {
+                self.core.items.set()
+            }
+            if waits and more {
+                // The event lets one thread through for any number of items taken.
+                self.core.room.set()
+            }
+            let v = back else return Sent<T>.Kept
+            return if refused { Sent<T>.Refused(v) } else { Sent<T>.Dropped(v) }
+        }
+    }
+}
+
+impl<T> Inside<T> {
+    fn note_most(mut self) {
+        self.counts.most = self.counts.most.max(self.items.len() + self.urgent.len())
+    }
+
+    // `n` items before the first one there is now were dropped.
+    fn pass_on(mut self, n: u64) {
+        if self.items.is_empty() {
+            self.missed += n
+        } else {
+            self.items[0].missed += n
+        }
+    }
+}
+
+fn counts_of<T>(core: Core) -> StageCounts {
+    unsafe {
+        let hold = core.lock.take()
+        let b = core.inside.to_ptr<Inside<T>>().to_box()
+        let n = b.value.counts
+        _ = b.into_ptr()
+        hold.give()
+        return n
+    }
+}
+
+/// The end that takes, which one thread has. Once it's gone, what's sent comes back as `Closed`, and
+/// what was sent before and not taken has been dropped.
+pub struct Output<T: Send> {
+    core: Core,
+    comes: WaitSet,
+    stop: Stop?,
+    // Always empty: a field that names `T`.
+    of: List<T>,
+}
+
+impl<T: Send> Output<T> {
+    /// Takes the next item: the oldest urgent one, or else the oldest. It waits for one, for `ns`
+    /// nanoseconds at most. It gives `Ended` once every sender has gone and nothing is left. With a
+    /// `Stop` given to `stop_with`, it does so once it's told to finish and nothing is left, and at once
+    /// when it's told to end now. Once the library this is in has stopped, it gives what's left, and
+    /// then `Ended`.
+    pub unsafe fn take(self, ns: u64 = FOREVER) -> Took<T> {
+        unsafe {
+            let from = cx_clock_ns()
+            var stopped = false
+            loop {
+                // In this order: whoever has ended or said so by now has sent all it will.
+                var over = self.core.is_over() or stopped
+                if let s = self.stop {
+                    if s.is_cancelled() {
+                        return Took<T>.Ended(self.missed())
+                    }
+                    over = over or s.is_told()
+                }
+                if let t = self.pop() {
+                    return t
+                }
+                if over {
+                    return Took<T>.Ended(self.missed())
+                }
+                let gone = cx_clock_ns() - from
+                if ns != FOREVER and gone >= ns {
+                    return Took<T>.TimedOut
+                }
+                // Once the library this is in has stopped, no wait sleeps any more.
+                stopped = self.comes.wait(if ns == FOREVER { FOREVER } else { ns - gone }) == none and stopping()
+            }
+        }
+    }
+
+    /// Drops the ordinary items before the newest one that starts a group, for a thread that has
+    /// fallen behind, and gives how many. They're put at the end of `gone`, to let go of what they stand
+    /// for. The next item says that they're missing.
+    pub fn catch_up(self, gone: mut List<T>) -> usize {
+        var n = 0usize
+        unsafe {
+            let hold = self.core.lock.take()
+            var b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            var newest = 0usize
+            for i in 0..b.value.items.len() {
+                if b.value.items[i].starts {
+                    newest = i
+                }
+            }
+            var missed: u64 = 0
+            while n < newest {
+                let old = b.value.items.pop_first() else break
+                let Entry { value: value, starts: _, missed: before } = old
+                gone.push(value)
+                missed += before + 1
+                n += 1
+            }
+            if n > 0 {
+                b.value.pass_on(missed)
+                b.value.counts.dropped += u64(n)
+            }
+            _ = b.into_ptr()
+            hold.give()
+        }
+        if n > 0 {
+            self.core.room.set()
+        }
+        return n
+    }
+
+    /// Has `take` give `Ended` when `stop` says so.
+    pub fn stop_with(mut self, stop: own Stop) {
+        self.comes = WaitSet.new([stop.event(), self.core.items.share()])
+        self.stop = some(stop)
+    }
+
+    /// How many items there are to take.
+    pub fn len(self) -> usize {
+        unsafe {
+            let hold = self.core.lock.take()
+            let b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            let n = b.value.items.len() + b.value.urgent.len()
+            _ = b.into_ptr()
+            hold.give()
+            return n
+        }
+    }
+
+    /// What went through so far.
+    pub fn counts(self) -> StageCounts {
+        return counts_of<T>(self.core)
+    }
+
+    /// Ends this end now, as dropping it does.
+    pub fn close(own self) {
+        _ = self
+    }
+
+    fn missed(self) -> u64 {
+        unsafe {
+            let hold = self.core.lock.take()
+            let b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            let n = b.value.missed
+            _ = b.into_ptr()
+            hold.give()
+            return n
+        }
+    }
+
+    fn pop(self) -> Took<T>? {
+        unsafe {
+            let hold = self.core.lock.take()
+            var b = self.core.inside.to_ptr<Inside<T>>().to_box()
+            var got: Took<T>? = none
+            var room = false
+            if let v = b.value.urgent.pop_first() {
+                got = some(Took<T>.Item(v, 0))
+            } else if let e = b.value.items.pop_first() {
+                let Entry { value: value, starts: _, missed: missed } = e
+                got = some(Took<T>.Item(value, missed))
+                room = true
+            }
+            if got != none {
+                b.value.counts.taken += 1
+            }
+            _ = b.into_ptr()
+            hold.give()
+            if room {
+                self.core.room.set()
+            }
+            return got
+        }
+    }
+}
