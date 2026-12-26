@@ -1,0 +1,72 @@
+// A shared library Calx builds needs nothing installed with it: on Windows, each DLL its import table names
+// is one that comes with Windows.
+// mode: once
+// file: main.calx
+import std.bytes.{u16_le, u32_le}
+import std.env.{os, script, variable}
+import std.fs.{read}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+// Where the byte the loader puts at `address` is in the file.
+fn place(b: List<u8>, address: usize) -> usize {
+    let pe = usize(u32_le(b, 0x3c))
+    let sections = pe + 24 + usize(u16_le(b, pe + 20))
+    for i in 0..usize(u16_le(b, pe + 6)) {
+        let s = sections + i * 40
+        let start = usize(u32_le(b, s + 12))
+        if address >= start and address < start + usize(u32_le(b, s + 16)) {
+            return address - start + usize(u32_le(b, s + 20))
+        }
+    }
+    panic("nothing is at {address}")
+}
+
+// The names in a 64-bit DLL's import table.
+fn imports(b: List<u8>) -> List<String> {
+    let pe = usize(u32_le(b, 0x3c))
+    assert(usize(u16_le(b, pe + 24)) == 0x20b)
+    var at = place(b, usize(u32_le(b, pe + 24 + 120)))
+    var names = List<String>()
+    while usize(u32_le(b, at + 12)) != 0 {
+        let name = place(b, usize(u32_le(b, at + 12)))
+        var end = name
+        while b[end] != 0 {
+            end += 1
+        }
+        names.push((String.from_utf8(b[name..end].copy()) ?? String("?")).to_lower_root())
+        at += 20
+    }
+    return names
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let of_windows = [
+        "kernel32.dll", "advapi32.dll", "ntdll.dll", "bcrypt.dll", "ws2_32.dll", "iphlpapi.dll", "winhttp.dll", "user32.dll",
+        "userenv.dll", "ucrtbase.dll", "shell32.dll", "ole32.dll",
+    ]
+    for (name, mode) in [("replay", "--cdylib"), ("jobs", "--cdylib"), ("jobs", "--release")] {
+        if os() != "windows" {
+            println("{name} {mode}: true")
+            continue
+        }
+        let source = if name == "replay" { "examples/replay/exports.calx" } else { "examples/native/jobs.calx" }
+        let lib = join(dir.copy(), "{name}.dll")
+        var words: List<String> = ["build", "--cdylib"]
+        if mode == "--release" {
+            words.push("--release")
+        }
+        words.extend([String(source), "-o", lib.copy()])
+        let o = Command.new(calx.copy()).args(words).output()!
+        print("{o.text()}{o.error_text()}")
+        var others = imports(read(lib)!)
+        assert(others.contains("kernel32.dll"))
+        others.retain(|n| not of_windows.any(|w| w == n) and not n.starts_with("api-ms-win-"))
+        println("{name} {mode}: {others.is_empty()}{others.join(" ")}")
+    }
+    // out: replay --cdylib: true
+    // out: jobs --cdylib: true
+    // out: jobs --release: true
+}

@@ -1,0 +1,51 @@
+// Work that could end the whole process, such as a call into a driver, done in a process of its own: when
+// that one is ended by a fault, the program that owns it goes on, says which job was lost, starts another
+// and does the rest. A panic, which a library contains by itself, isn't this: nothing in the same process
+// gets past a write to memory that isn't there.
+// stderr: lost job 3
+import std.env.{args}
+import std.io.{Lines}
+import std.process.{Child, Command, Stdio, current_exe}
+
+fn work() {
+    var input = Lines()
+    while let line = input.next() {
+        let job = i64.parse(line.trim()) else return
+        if job == 3 {
+            // Not address 0, which clang takes for a write that can't happen, and leaves out.
+            unsafe { 4096usize.to_ptr<i32>().write(1) }
+        }
+        println("{job * job}")
+    }
+}
+
+fn start() -> Child {
+    return Command.new(current_exe()).arg("work").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Null).spawn()!
+}
+
+fn main() {
+    if args().len() > 0 {
+        work()
+        return
+    }
+    var worker = start()
+    var workers = 1
+    for job in 1..6 {
+        worker.write_text("{job}\n")!
+        if let answer = worker.read_line(20000) {
+            println("{job}: {answer.trim()}")
+            continue
+        }
+        assert(not worker.wait().status.success())
+        eprintln("lost job {job}")
+        worker = start()
+        workers += 1
+    }
+    println("{workers} workers")
+    // out: 1: 1
+    // out: 2: 4
+    // out: 4: 16
+    // out: 5: 25
+    // out: 2 workers
+    println("{worker.wait().status.success()}")    // out: true
+}

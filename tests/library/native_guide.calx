@@ -1,0 +1,247 @@
+// The counter of docs/guide/native-hosts.md, taken from the page and built as it says: its C host prints
+// what the page has beside each line, threads that make the first counters together get one each, and a
+// host that's older or newer than the library is read no further than its own struct.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir, read_text, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    match Command.new(exe).args(args).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+// The first block of the page in this language.
+fn block(page: String, language: str) -> String {
+    let parts: List<String> = page.split("```{language}\n")
+    assert(parts.len() > 1, "the page has no {language}")
+    return parts[1].split("```")[0].copy()
+}
+
+fn library(source: String, dir: String, release: bool) {
+    make_dir(dir.copy())!
+    write_text(join(dir.copy(), "counter.calx"), source)!
+    let file = match os() {
+        "windows" => "counter.dll",
+        "macos" => "libcounter.dylib",
+        _ => "libcounter.so",
+    }
+    var words: List<String> = ["build", "--cdylib", join(dir.copy(), "counter.calx"), "-o", join(dir.copy(), file)]
+    if release {
+        words.push("--release")
+    }
+    print(run(variable("CALX") ?? String("calx"), words))
+}
+
+// Compiles a host with the header in `header`, puts it beside the library in `dir`, and runs it.
+fn host(source: String, header: String, dir: String, args: List<String>) -> String {
+    let exe = join(dir.copy(), if os() == "windows" { "host.exe" } else { "host" })
+    var words: List<String> = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", header.copy(), source.copy()]
+    if os() == "windows" {
+        words.push(join(header.copy(), "counter.lib"))
+    } else {
+        words.extend(["-L", header.copy(), "-lcounter", "-lpthread"])
+        words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+    }
+    words.extend(["-o", exe.copy()])
+    print(run(variable("CALX_CC") ?? String("clang"), words))
+    return run(exe, args)
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let page = (read_text("docs/guide/native-hosts.md")! ?? String()).replace("\r\n", "\n")
+    let counter = block(page, "calx")
+    let shown = join(dir.copy(), "shown.c")
+    write_text(shown.copy(), block(page, "c"))!
+    let more = join(dir.copy(), "more.c")
+
+    for (name, release) in [("debug", false), ("release", true)] {
+        let here = join(dir.copy(), name)
+        library(counter, here.copy(), release)
+        println(host(shown.copy(), here.copy(), here.copy(), []))
+        println(host(more.copy(), here.copy(), here.copy(), []))
+    }
+    // out: 42
+    // out: 3
+    // out: before the start: 3 3 3
+    // out: rounds in which a counter was shared or lost: 0
+    // out: after a second start: 0 1007
+    // out: too small, whole, more than whole: 2 0 0
+    // out: started at 5 and 6
+    // out: 42
+    // out: 3
+    // out: before the start: 3 3 3
+    // out: rounds in which a counter was shared or lost: 0
+    // out: after a second start: 0 1007
+    // out: too small, whole, more than whole: 2 0 0
+    // out: started at 5 and 6
+
+    // The same library once a field was added to its config: what a counter goes up by at first, which is
+    // refused over 100. A host built before that says the same of it, and one built after says the same of
+    // the library from before.
+    var grown = counter.copy()
+    for (from, to) in [
+        ("    first: i64\n\}", "    first: i64\n    more: i64\n\}"),
+        ("first: 0 \}", "first: 0, more: 0 \}"),
+        ("some(c.first)", "some(c.first + c.more)"),
+        ("        var all = Global<Counters>.take() else return 3\n        let i = all", "        if c.more > 100 \{\n            return 1\n        \}\n        var all = Global<Counters>.take() else return 3\n        let i = all"),
+    ] {
+        assert(grown.split(from).len() == 2, "the page doesn't have `{from}` once")
+        grown = grown.replace(from, to)
+    }
+    let (old, new) = (join(dir.copy(), "debug"), join(dir.copy(), "grown"))
+    library(grown, new.copy(), false)
+    let expected = host(more.copy(), old.copy(), old.copy(), [])
+    println("built before: {host(more.copy(), old.copy(), new.copy(), []) == expected}")    // out: built before: true
+    println("built after: {host(more, new, old, []) == expected}")    // out: built after: true
+}
+// file: more.c
+/* What the page's own host doesn't do. Each struct is at the end of a page of memory with nothing after
+ * it, or has something of the host's after it that would be refused as a field. */
+#ifndef _WIN32
+#define _DEFAULT_SOURCE 1 /* MAP_ANON */
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "counter.h"
+
+#define THREADS 8
+
+typedef struct {
+    int64_t first;
+    uint64_t counter;
+    int32_t status;
+} starter;
+
+static void make(starter* s) {
+    counter_config config;
+    memset(&config, 0, sizeof config);
+    config.struct_size = sizeof config;
+    config.first = s->first;
+    s->status = counter_new(&config, &s->counter);
+}
+
+#ifdef _WIN32
+#include <windows.h>
+static HANDLE all_go;
+static DWORD WINAPI work(void* given) {
+    WaitForSingleObject(all_go, INFINITE);
+    make((starter*)given);
+    return 0;
+}
+static void together(starter* s) {
+    HANDLE t[THREADS];
+    int i;
+    all_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (i = 0; i < THREADS; i++) t[i] = CreateThread(NULL, 0, work, &s[i], 0, NULL);
+    SetEvent(all_go);
+    WaitForMultipleObjects(THREADS, t, TRUE, INFINITE);
+    for (i = 0; i < THREADS; i++) CloseHandle(t[i]);
+    CloseHandle(all_go);
+}
+static uint8_t* end_of_memory(void) {
+    SYSTEM_INFO info;
+    uint8_t* two;
+    GetSystemInfo(&info);
+    two = (uint8_t*)VirtualAlloc(NULL, 2 * info.dwPageSize, MEM_RESERVE, PAGE_NOACCESS);
+    if (!two || !VirtualAlloc(two, info.dwPageSize, MEM_COMMIT, PAGE_READWRITE)) exit(4);
+    return two + info.dwPageSize;
+}
+#else
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t change = PTHREAD_COND_INITIALIZER;
+static int go;
+static void* work(void* given) {
+    pthread_mutex_lock(&lock);
+    while (!go) pthread_cond_wait(&change, &lock);
+    pthread_mutex_unlock(&lock);
+    make((starter*)given);
+    return NULL;
+}
+static void together(starter* s) {
+    pthread_t t[THREADS];
+    int i;
+    go = 0;
+    for (i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, work, &s[i]);
+    pthread_mutex_lock(&lock);
+    go = 1;
+    pthread_cond_broadcast(&change);
+    pthread_mutex_unlock(&lock);
+    for (i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+}
+static uint8_t* end_of_memory(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* two = (uint8_t*)mmap(NULL, 2 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (two == (uint8_t*)MAP_FAILED || mprotect(two, page, PROT_READ | PROT_WRITE)) exit(4);
+    return two + page;
+}
+#endif
+
+int main(void) {
+    starter s[THREADS];
+    struct {
+        counter_config config;
+        int64_t after;
+    } bigger;
+    counter_config* last = (counter_config*)(void*)(end_of_memory() - sizeof(counter_config));
+    uint64_t one = 0, other = 0;
+    int64_t now = 0, then = 0;
+    int round, i, wrong = 0, statuses[3];
+
+    calx_init();
+    s[0].first = 1;
+    make(&s[0]);
+    printf("before the start: %d %d %d\n", s[0].status, counter_add(0, 1, &now), counter_free(0));
+    for (round = 0; round < 300; round++) {
+        int bad = counter_start() != 0;
+        for (i = 0; i < THREADS; i++) s[i].first = 100 * i;
+        together(s);
+        for (i = 0; i < THREADS; i++) {
+            if (s[i].status != 0 || counter_add(s[i].counter, 7, &now) != 0 || now != 100 * i + 7) bad = 1;
+        }
+        wrong += bad;
+        if (calx_shutdown()) return 5;
+        calx_init();
+    }
+    printf("rounds in which a counter was shared or lost: %d\n", wrong);
+
+    counter_start();
+    s[0].first = 1000;
+    make(&s[0]);
+    i = counter_start();
+    counter_add(s[0].counter, 7, &now);
+    printf("after a second start: %d %lld\n", i, (long long)now);
+
+    memset(&bigger, 0, sizeof bigger);
+    bigger.config.struct_size = sizeof(uint32_t);
+    statuses[0] = counter_new(&bigger.config, &one);
+    memcpy(last, &bigger.config, sizeof *last);
+    last->struct_size = sizeof *last;
+    last->first = 5;
+    statuses[1] = counter_new(last, &one);
+    /* Of the program's own, or a field the library doesn't know, by what `struct_size` says. */
+    bigger.after = 1000000;
+    bigger.config.struct_size = sizeof bigger.config;
+    bigger.config.first = 6;
+    counter_new(&bigger.config, &other);
+    counter_add(other, 0, &then);
+    bigger.config.struct_size = sizeof bigger;
+    bigger.after = 0;
+    statuses[2] = counter_new(&bigger.config, &other);
+    printf("too small, whole, more than whole: %d %d %d\n", statuses[0], statuses[1], statuses[2]);
+    counter_add(one, 0, &now);
+    printf("started at %lld and %lld\n", (long long)now, (long long)then);
+    return calx_shutdown();
+}

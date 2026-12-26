@@ -44,6 +44,7 @@ extern "C" {
     fn cx_net_number(net: u64) -> u32
     fn cx_net_drain(net: u64, timeout_ms: i64) -> bool
     fn cx_net_peer(net: u64, conn: u32, out: *u8) -> u32
+    fn cx_net_local_peer(net: u64, conn: u32, process: *u32) -> i32
     fn cx_net_error_kind() -> u32
     fn cx_net_error_code() -> i32
     fn cx_net_udp_open(net: u64, host: *const u8, len: usize, port: u16, reuse: bool) -> u32
@@ -631,6 +632,15 @@ pub fn resolve(host: String) -> List<Ip> ! NetError {
     return out
 }
 
+/// The program at the other end of a local connection.
+pub struct LocalPeer {
+    /// The number of the process that opened that end, or 0 if the system doesn't say. It can have
+    /// handed its end to another since, and once it has ended its number can be another's.
+    pub process: u32
+    /// Whether it runs as the same user as this program.
+    pub is_same_user: bool
+}
+
 /// What a poll reports.
 pub enum Event {
     /// A listening socket accepted this new connection.
@@ -1008,6 +1018,21 @@ impl Net {
             out.set_len(22)
         }
         return address_from(out, 0, family)
+    }
+
+    /// Who's at the other end of a local connection, one of `listen_local` or `connect_local`, as
+    /// the system knows it and not as the other program says. A client asks before it trusts what
+    /// answers: on Windows another user's program can take a pipe's name before the one that's meant
+    /// to have it. `BadAddress` for a connection that isn't local or isn't open.
+    @track_caller
+    pub fn local_peer(self, conn: Conn) -> LocalPeer ! NetError {
+        let id = self.id_of(conn)
+        var process: List<u32> = [0]
+        let same = unsafe { cx_net_local_peer(self.handle, id, process.as_mut_ptr()) }
+        if same < 0 {
+            fail last_error()
+        }
+        return LocalPeer { process: process[0], is_same_user: same == 1 }
     }
 
     /// The system's socket of the connection, its file descriptor, to hand to a program this one

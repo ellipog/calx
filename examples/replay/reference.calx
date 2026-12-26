@@ -1,0 +1,378 @@
+/// The replay window as plainly as it can be written, to hold the real one against.
+///
+/// It keeps lists, goes through all of them for every answer and copies whatever a save asks for, so
+/// there's nothing in it to get wrong but the rules themselves.
+import packet.{Config, Counts, CUT, FURTHEST, LATER, Opened, Packet, REORDER, Replay, Selection, SHORT, Status, TrackPart}
+
+/// A packet the window has, with its bytes.
+struct Kept {
+    packet: Packet
+    epoch: u32
+    /// Its place among all that were ever kept.
+    seq: u64
+    bytes: List<u8>
+}
+
+/// A save, with a copy of all it holds.
+struct Save {
+    packets: List<Kept>
+    /// How many have been read.
+    read: usize
+}
+
+/// Room for a save, and how many times it has been given out.
+struct Place {
+    generation: u32
+    save: Save?
+}
+
+pub struct Reference {
+    config: Config
+    stopped: bool = false
+    kept: List<Kept> = []
+    places: List<Place>
+    epoch: u32 = 0
+    done: Counts = Counts {}
+    seq: u64 = 0
+    /// When the last packet of each track in this epoch is decoded.
+    last: List<i64?>
+    /// The video packets of the newest epoch that has a keyframe, those let go included.
+    frames: List<Kept> = []
+    /// A video packet was refused or dropped since the last keyframe, or the epoch has had no keyframe
+    /// yet.
+    wants_key: bool = true
+    /// Frames shown before this need some that were dropped.
+    lead: i64 = -FURTHEST
+}
+
+impl Reference {
+    pub fn new(config: Config, saves: usize) -> Reference {
+        var places = List<Place>()
+        for _ in 0..saves {
+            places.push(Place { generation: 1, save: none })
+        }
+        var last = List<i64?>()
+        for _ in 0..config.tracks {
+            last.push(none)
+        }
+        return Reference { config: config, places: places, last: last }
+    }
+
+    /// Whether this epoch has had a keyframe.
+    fn has_key(self) -> bool {
+        return not self.frames.is_empty() and self.frames[0].epoch == self.epoch
+    }
+
+    fn fits(self, p: Packet, bytes: usize) -> bool {
+        if usize(p.track) >= self.config.tracks or p.reserved != 0 or p.flags > 1 or p.size == 0 {
+            return false
+        }
+        if usize(p.size) != bytes or bytes > self.config.bytes {
+            return false
+        }
+        if p.pts.abs() >= FURTHEST or p.dts.abs() >= FURTHEST or p.duration <= 0 or p.duration >= FURTHEST {
+            return false
+        }
+        if let before = self.last[usize(p.track)] {
+            if p.dts <= before {
+                return false
+            }
+        }
+        if not p.is_video() {
+            // Audio is heard in the order it's decoded, and each packet of it stands alone.
+            return p.pts == p.dts and p.is_key()
+        }
+        if p.pts < p.dts {
+            return false
+        }
+        if not self.has_key() {
+            return true
+        }
+        var waiting: usize = 0
+        for f in self.frames {
+            if f.packet.pts == p.pts or (p.is_key() and f.packet.pts > p.pts) {
+                return false
+            }
+            if f.packet.pts > p.dts {
+                waiting += 1
+            }
+        }
+        return waiting < REORDER
+    }
+
+    fn held(self) -> usize {
+        var sum: usize = 0
+        for k in self.kept {
+            sum += k.bytes.len()
+        }
+        return sum
+    }
+
+    /// Whether a save still has this packet or an older one to read.
+    fn pinned(self, seq: u64) -> bool {
+        for p in self.places {
+            if let s = p.save {
+                if s.read < s.packets.len() and s.packets[s.read].seq <= seq {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn drop_oldest(mut self) {
+        _ = self.kept.remove(0)
+        self.done.let_go += 1
+    }
+
+    /// Where the newest stretch ends. No frame still to come is shown before the last one decoded,
+    /// so there's nothing missing up to there.
+    fn end(self) -> i64 {
+        let decoded = self.frames[self.frames.len() - 1].packet.dts
+        var end = self.frames[0].packet.end()
+        for f in self.frames {
+            if f.packet.pts <= decoded {
+                end = end.max(f.packet.end())
+            }
+        }
+        return self.follow(end)
+    }
+
+    /// How far frames go on from `time`, each starting by the time the one before it ends.
+    fn follow(self, time: i64) -> i64 {
+        var end = time
+        var more = true
+        while more {
+            more = false
+            for f in self.frames {
+                if f.packet.pts <= end and f.packet.end() > end {
+                    end = f.packet.end()
+                    more = true
+                }
+            }
+        }
+        return end
+    }
+
+    /// The keyframe to start at for `length` ticks: the last that's early enough, or else the first
+    /// there is. Its place in `kept`.
+    fn key(self, length: i64) -> usize? {
+        if self.frames.is_empty() {
+            return none
+        }
+        let from = self.end() - length
+        var found: usize? = none
+        for i in 0..self.kept.len() {
+            let (epoch, p) = (self.kept[i].epoch, self.kept[i].packet)
+            if epoch == self.frames[0].epoch and p.is_video() and p.is_key() {
+                if found == none or p.pts <= from {
+                    found = some(i)
+                }
+            }
+        }
+        return found
+    }
+
+    /// Lets go of what even the longest save doesn't need.
+    fn let_old_go(mut self) {
+        let i = self.key(self.config.keep) else return
+        let (epoch, seq, start) = (self.kept[i].epoch, self.kept[i].seq, self.kept[i].packet.pts)
+        loop {
+            let (e, s, p) = (self.kept[0].epoch, self.kept[0].seq, self.kept[0].packet)
+            let needed = e > epoch or (e == epoch and (s >= seq or (not p.is_video() and p.end() > start)))
+            if needed or self.pinned(s) {
+                return
+            }
+            self.drop_oldest()
+        }
+    }
+
+    /// What a selection has of one track, going by when its packets are shown or heard.
+    fn part(self, chosen: List<Kept>, track: usize, start: i64, end: i64) -> TrackPart {
+        var part = TrackPart {}
+        var times = List<(i64, i64)>()
+        for k in chosen {
+            if usize(k.packet.track) == track {
+                part.packets += 1
+                if k.packet.pts < end {
+                    times.push((k.packet.pts, k.packet.end()))
+                }
+            }
+        }
+        times.sort()
+        times.push((end, end))
+        var at = start
+        for (from, to) in times {
+            if from - at > self.config.tolerance {
+                part.gaps += 1
+                part.missing += from - at
+            }
+            at = at.max(to)
+        }
+        return part
+    }
+
+    /// The last `length` ticks that can be played, and the packets that takes.
+    fn select(self, length: i64) -> (Selection, List<Kept>)? {
+        // More than the window keeps may be there while another save needs it, but not for this one.
+        let wanted = length.min(self.config.keep)
+        let i = self.key(wanted) else return none
+        let (epoch, seq, start) = (self.kept[i].epoch, self.kept[i].seq, self.kept[i].packet.pts)
+        var end = self.end()
+        if start >= end {
+            // Only a keyframe that was decoded early is left. Nothing before it is asked for, so
+            // what's missing there doesn't matter.
+            end = self.follow(self.kept[i].packet.end())
+        }
+        var last = seq
+        var flags: u32 = 0
+        for f in self.frames {
+            if f.packet.pts >= end {
+                flags |= LATER
+            } else {
+                last = last.max(f.seq)
+            }
+        }
+        if start > end - length {
+            flags |= SHORT
+            if epoch > 0 and self.frames[0].seq == seq {
+                flags |= CUT
+            }
+        }
+
+        var chosen = List<Kept>()
+        var bytes: u64 = 0
+        for k in self.kept {
+            let has = if k.packet.is_video() {
+                // A frame shown before the keyframe it comes after needs ones from before that.
+                k.seq >= seq and k.seq <= last and k.packet.pts >= start
+            } else {
+                k.packet.pts < end and k.packet.end() > start
+            }
+            if has and k.epoch == epoch {
+                chosen.push(k.copy())
+                bytes += u64(k.packet.size)
+            }
+        }
+        var tracks = [TrackPart {}; 5]
+        for t in 0..self.config.tracks {
+            tracks[t] = self.part(chosen, t, start, end)
+        }
+        let s = Selection {
+            start: start, from: start.max(end - length), end: end, packets: u32.wrap(chosen.len()), bytes: bytes, epoch: epoch,
+            flags: flags, tracks: tracks,
+        }
+        return some((s, chosen))
+    }
+
+    /// The place a save's number is for.
+    fn place(self, save: u64) -> usize ! Status {
+        let (index, generation) = (usize(u32.wrap(save)), u32.wrap(save >> 32))
+        if index >= self.places.len() or generation == 0 or generation > self.places[index].generation {
+            fail Status.BadHandle
+        }
+        if generation < self.places[index].generation or self.places[index].save == none {
+            fail Status.Stale
+        }
+        return index
+    }
+}
+
+impl Replay for Reference {
+    fn push(mut self, p: Packet, bytes: List<u8>) -> Status {
+        if self.stopped {
+            return Status.Stopped
+        }
+        if not self.fits(p, bytes.len()) {
+            self.done.refused += 1
+            self.wants_key = self.wants_key or p.is_video()
+            return Status.BadPacket
+        }
+        if p.is_video() and not p.is_key() and (self.wants_key or p.pts < self.lead) {
+            self.done.undecodable += 1
+            return Status.NeedsKey
+        }
+        while self.kept.len() >= self.config.packets or self.held() + bytes.len() > self.config.bytes {
+            if self.pinned(self.kept[0].seq) {
+                self.done.full += 1
+                self.wants_key = self.wants_key or p.is_video()
+                return Status.Full
+            }
+            self.drop_oldest()
+        }
+        let k = Kept { packet: p, epoch: self.epoch, seq: self.seq, bytes: bytes.copy() }
+        self.last[usize(p.track)] = some(p.dts)
+        if p.is_video() {
+            if p.is_key() {
+                self.lead = if self.wants_key { p.pts } else { -FURTHEST }
+                self.wants_key = false
+            }
+            if not self.has_key() {
+                self.frames.clear()
+            }
+            self.frames.push(k.copy())
+        }
+        self.kept.push(k)
+        self.seq += 1
+        self.done.kept += 1
+        self.let_old_go()
+        return Status.Ok
+    }
+
+    fn cut(mut self) {
+        self.epoch += 1
+        self.wants_key = true
+        for i in 0..self.last.len() {
+            self.last[i] = none
+        }
+    }
+
+    fn open(mut self, length: i64) -> Opened ! Status {
+        if self.stopped {
+            fail Status.Stopped
+        }
+        if length <= 0 or length >= FURTHEST {
+            fail Status.BadArgument
+        }
+        for i in 0..self.places.len() {
+            if self.places[i].save == none {
+                let (selection, packets) = self.select(length) else fail Status.Nothing
+                self.places[i].save = some(Save { packets: packets, read: 0 })
+                return Opened { save: u64(self.places[i].generation) << 32 | u64(i), selection: selection }
+            }
+        }
+        fail Status.Busy
+    }
+
+    fn next(mut self, save: u64, into: mut List<u8>) -> Packet ! Status {
+        let i = try self.place(save)
+        if let s = mut self.places[i].save {
+            if s.read < s.packets.len() {
+                s.read += 1
+                into.clear()
+                into.extend(s.packets[s.read - 1].bytes)
+                return s.packets[s.read - 1].packet
+            }
+        }
+        fail Status.Nothing
+    }
+
+    fn close(mut self, save: u64) -> Status {
+        match self.place(save) {
+            ok(i) => {
+                self.places[i].save = none
+                self.places[i].generation += 1
+                return Status.Ok
+            }
+            err(e) => return e,
+        }
+    }
+
+    fn stop(mut self) {
+        self.stopped = true
+    }
+
+    fn counts(self) -> Counts {
+        return self.done
+    }
+}

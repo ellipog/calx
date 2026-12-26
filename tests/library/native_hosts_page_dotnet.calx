@@ -1,0 +1,112 @@
+// The .NET host of docs/guide/native-hosts.md: the page's own declarations, in a program that does what
+// the page's C host does, with the library that the page's own command builds. The struct and the way
+// the library is found are written as the page says they are.
+// mode: once
+// needs: dotnet
+import std.env.{os, variable}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+const HOST: str = #"
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct CounterConfig
+{
+    public uint StructSize;
+    public uint Reserved;
+    public long First;
+}
+
+internal static partial class Program
+{
+    THE PAGE'S DECLARATIONS
+    [LibraryImport("counter")] internal static partial int calx_shutdown();
+
+    private static int Main(string[] args)
+    {
+        NativeLibrary.SetDllImportResolver(Assembly.GetExecutingAssembly(), (_, _, _) => NativeLibrary.Load(args[0]));
+        var config = new CounterConfig { StructSize = (uint)Marshal.SizeOf<CounterConfig>(), First = 40 };
+        calx_init();
+        Console.WriteLine($"start: {counter_start()}");
+        Console.WriteLine($"new: {counter_new(in config, out ulong counter)}");
+        Console.WriteLine($"add: {counter_add(counter, 2, out long now)}, {now}");
+        Console.WriteLine($"free: {counter_free(counter)}, again: {counter_free(counter)}");
+        Console.WriteLine($"add: {counter_add(counter, 1, out now)}");
+        config.StructSize = 8;
+        Console.WriteLine($"a smaller struct: {counter_new(in config, out counter)}");
+        return calx_shutdown();
+    }
+}
+"#
+
+const PROJECT: str = #"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+</Project>
+"#
+
+// The one block of a language that's under a heading of the page.
+fn block(page: String, heading: str, language: str) -> String {
+    let (_, from) = page.split_once("\n## {heading}\n") ?? panic("the page has no `## {heading}`")
+    let section = if let (s, _) = from.split_once("\n## ") { s } else { from }
+    let parts = section.split("\n```{language}\n")
+    assert(parts.len() == 2, "`## {heading}` has {parts.len() - 1} blocks of {language}")
+    let (text, _) = parts[1].split_once("\n```")!
+    return "{text}\n"
+}
+
+fn run(dir: String, exe: String, args: List<String>) -> String {
+    // What dotnet leaves in the temporary folder goes in the test's own.
+    let kept = join(dir.copy(), "dotnet")
+    make_dir_all(kept.copy())!
+    var c = Command.new(exe.copy()).args(args).dir(dir.copy()).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1")
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        c = c.env(name, kept.copy())
+    }
+    match c.output() {
+        ok(o) => {
+            let said = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { said } else { "{said} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let page = read_text("docs/guide/native-hosts.md")!!.replace("\r", "")
+    let dir = temp_dir()!
+    write_text(join(dir.copy(), "counter.calx"), block(page, "The library", "calx"))!
+    let library = match os() {
+        "windows" => "counter.dll",
+        "macos" => "libcounter.dylib",
+        _ => "libcounter.so",
+    }
+    let command = block(page, "A host in C", "sh").lines()[0].replace("counter.dll", library)
+    assert(command.starts_with("calx build --cdylib "), command)
+    print(run(dir, variable("CALX") ?? String("calx"), command.split_whitespace()[1..].map(|w| w.copy())))
+
+    write_text(join(dir.copy(), "Host.cs"), HOST.replace("THE PAGE'S DECLARATIONS", block(page, "A host in .NET", "csharp")))!
+    write_text(join(dir.copy(), "Host.csproj"), PROJECT.trim_start())!
+    let built = run(dir, "dotnet", ["build", "-c", "Release", "-v", "quiet", "-o", "host", "--disable-build-servers", "Host.csproj"])
+    println(if built.contains("0 Warning(s)") and built.contains("0 Error(s)") { String("built") } else { built })    // out: built
+    println(run(dir, "dotnet", [join(join(dir.copy(), "host"), "Host.dll"), join(dir.copy(), library)]))
+    // out: start: 0
+    // out: new: 0
+    // out: add: 0, 42
+    // out: free: 0, again: 3
+    // out: add: 3
+    // out: a smaller struct: 2
+    remove_dir_all(dir)!
+}

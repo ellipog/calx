@@ -1,0 +1,289 @@
+// What crosses between a C program and a shared library arrives as it was sent: every width at its ends,
+// floats bit for bit, more arguments than fit in registers, structs by pointer with nothing left unset in
+// them, and text that isn't UTF-8 or isn't there refused. And a library for another processor is refused
+// by name, not run.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{arch, os, script, variable}
+import std.fs.{write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    match Command.new(exe).args(args).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn library(name: str) -> String {
+    return match os() {
+        "windows" => "{name}.dll",
+        "macos" => "lib{name}.dylib",
+        _ => "lib{name}.so",
+    }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let windows = os() == "windows"
+    for release in [false, true] {
+        let lib = join(dir.copy(), library("wide"))
+        var build: List<String> = ["build", "--cdylib", join(dir.copy(), "wide.calx"), "-o", lib.copy()]
+        if release {
+            build.push("--release")
+        }
+        print(run(calx.copy(), build))
+        let exe = join(dir.copy(), if windows { "host.exe" } else { "host" })
+        var words: List<String> = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", dir.copy(), join(dir.copy(), "host.c")]
+        if windows {
+            words.push(join(dir.copy(), "wide.lib"))
+        } else {
+            words.extend(["-L", dir.copy(), "-lwide"])
+            words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+        }
+        words.extend(["-o", exe.copy()])
+        print(run(clang.copy(), words))
+        println(run(exe, []))
+    }
+    // out: integers 0
+    // out: floats 0
+    // out: arguments 0
+    // out: structs 0
+    // out: nulls 3 3 3
+    // out: text 0 5 1 1 1 1
+    // out: integers 0
+    // out: floats 0
+    // out: arguments 0
+    // out: structs 0
+    // out: nulls 3 3 3
+    // out: text 0 5 1 1 1 1
+
+    // A library for the processor this isn't.
+    let other = if arch() == "x86_64" { "aarch64" } else { "x86_64" }
+    let foreign = join(dir.copy(), library("foreign"))
+    var words: List<String> = ["-shared", "-nostdlib", "-x", "c", join(dir.copy(), "foreign.txt"), "-o", foreign.copy()]
+    match os() {
+        "windows" => words.extend(["--target={other}-w64-windows-gnu", "-Wl,-e,foreign"]),
+        "macos" => words.push("--target={if other == "aarch64" { "arm64" } else { other }}-apple-macos11"),
+        _ => words.extend(["--target={other}-linux-gnu", "-fuse-ld=lld"]),
+    }
+    let built = run(clang, words)
+    match unsafe { CLibrary.open(foreign) } {
+        ok(_) => println("opened it {built}"),
+        err(e) => {
+            // Windows' own words name no processor, so Calx's do. The others' loaders have some, each its own.
+            let clear = not windows or "{e}".ends_with("it's built for {if other == "aarch64" { "Arm64" } else { "x64" }}, and this program for {if other == "aarch64" { "x64" } else { "Arm64" }}")
+            println("refused {clear} {built.is_empty()}")    // out: refused true true
+        },
+    }
+    if windows {
+        write_text(join(dir.copy(), "text.dll"), "not a library")!
+        if let err(e) = unsafe { CLibrary.open(join(dir.copy(), "text.dll")) } {
+            assert("{e}".ends_with("text.dll: it isn't a library"), "{e}")
+        }
+    }
+}
+
+// file: wide.calx
+/// The ends of each width.
+@repr(c, "wide_all")
+struct All {
+    a: i8
+    b: u8
+    c: i16
+    d: i32
+    e: i64
+    f: u64
+    g: u32
+    h: u16
+    i: bool
+    /// 0, so no byte of it is left unset.
+    pad: u8
+    j: f64
+    k: f32
+    pad2: u32
+}
+
+@export_c
+fn wide_ints(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: i64, h: u64, low: bool) -> bool {
+    return if low {
+        a == i8.MIN and b == 0 and c == i16.MIN and d == 0 and e == i32.MIN and f == 0 and g == i64.MIN and h == 0
+    } else {
+        a == i8.MAX and b == u8.MAX and c == i16.MAX and d == u16.MAX and e == i32.MAX and f == u32.MAX and g == i64.MAX and h == u64.MAX
+    }
+}
+
+@export_c
+fn wide_i8(x: i8) -> i8 {
+    return x
+}
+
+@export_c
+fn wide_u8(x: u8) -> u8 {
+    return x
+}
+
+@export_c
+fn wide_i16(x: i16) -> i16 {
+    return x
+}
+
+@export_c
+fn wide_u16(x: u16) -> u16 {
+    return x
+}
+
+@export_c
+fn wide_i64(x: i64) -> i64 {
+    return x
+}
+
+@export_c
+fn wide_u64(x: u64) -> u64 {
+    return x
+}
+
+@export_c
+fn wide_f32(x: f32) -> f32 {
+    return x
+}
+
+@export_c
+fn wide_f64(x: f64) -> f64 {
+    return x
+}
+
+/// More than any system passes in registers, of both kinds in turn.
+@export_c
+fn wide_many(a: i32, b: f64, c: i64, d: f32, e: u8, f: f64, g: i16, h: f64, i: u64, j: f32, k: i32, l: f64, m: i64, n: f64, o: i8, p: f64, q: f64, r: u32) -> f64 {
+    // Each counts another number of times, so two that changed places change the sum.
+    let ints = i64(a) + 2 * c + 3 * i64(e) + 4 * i64(g) + 5 * i64.wrap(i) + 6 * i64(k) + 7 * m + 8 * i64(o) + 9 * i64(r)
+    return f64.nearest(ints) + 10.0 * b + 11.0 * f64(d) + 12.0 * f + 13.0 * h + 14.0 * f64(j) + 15.0 * l + 16.0 * n + 17.0 * p + 18.0 * q
+}
+
+/// Writes `from` to `to`, with each number turned into the one at the other end of its width.
+@export_c
+fn wide_turn(from: *const All, to: *All) -> i32 {
+    unsafe {
+        if from.is_null() or to.is_null() {
+            return 3
+        }
+        let x = from.read()
+        to.write(All {
+            a: ~x.a, b: ~x.b, c: ~x.c, d: ~x.d, e: ~x.e, f: ~x.f, g: ~x.g, h: ~x.h, i: not x.i, pad: 0, j: -x.j, k: -x.k, pad2: 0,
+        })
+    }
+    return 0
+}
+
+/// Counts the characters of `size` bytes of UTF-8: 0 when that's what they are, 1 when they aren't, and 3
+/// for a null pointer.
+@export_c
+fn wide_text(bytes: *const u8, size: u32, count: *u32) -> i32 {
+    var copy = List<u8>()
+    unsafe {
+        if bytes.is_null() or count.is_null() {
+            return 3
+        }
+        copy = [0; usize(size)]
+        copy.as_mut_ptr().copy_from(bytes, usize(size))
+    }
+    let text = String.from_utf8(copy) else return 1
+    var n: u32 = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    unsafe { count.write(n) }
+    return 0
+}
+
+// file: host.c
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wide.h"
+
+static int integers(void) {
+    int bad = 0;
+    bad += !wide_ints(INT8_MIN, 0, INT16_MIN, 0, INT32_MIN, 0, INT64_MIN, 0, 1);
+    bad += !wide_ints(INT8_MAX, UINT8_MAX, INT16_MAX, UINT16_MAX, INT32_MAX, UINT32_MAX, INT64_MAX, UINT64_MAX, 0);
+    bad += wide_i8(INT8_MIN) != INT8_MIN || wide_i8(-1) != -1;
+    bad += wide_u8(UINT8_MAX) != UINT8_MAX;
+    bad += wide_i16(INT16_MIN) != INT16_MIN || wide_i16(-1) != -1;
+    bad += wide_u16(UINT16_MAX) != UINT16_MAX;
+    bad += wide_i64(INT64_MIN) != INT64_MIN;
+    bad += wide_u64(UINT64_MAX) != UINT64_MAX;
+    return bad;
+}
+
+static int floats(void) {
+    const double d[] = {0.0, -0.0, 1.5, DBL_MAX, -DBL_MAX, DBL_MIN, DBL_MIN / 4, INFINITY, -INFINITY};
+    const float f[] = {0.0f, -0.0f, 1.5f, FLT_MAX, -FLT_MAX, FLT_MIN, FLT_MIN / 4, INFINITY, -INFINITY};
+    int bad = 0;
+    unsigned i;
+    for (i = 0; i < sizeof d / sizeof *d; i++) {
+        double a = wide_f64(d[i]);
+        float b = wide_f32(f[i]);
+        bad += memcmp(&a, &d[i], sizeof a) != 0;
+        bad += memcmp(&b, &f[i], sizeof b) != 0;
+    }
+    bad += !isnan(wide_f64(NAN)) || !isnan(wide_f32(NAN));
+    return bad;
+}
+
+static int structs(void) {
+    wide_all x, y, z;
+    const unsigned char* p = (const unsigned char*)&y;
+    int bad = 0;
+    unsigned i;
+    memset(&x, 0, sizeof x);
+    x.a = INT8_MIN; x.b = 0; x.c = INT16_MIN; x.d = INT32_MIN; x.e = INT64_MIN; x.f = 0; x.g = 0; x.h = 0; x.i = 0;
+    x.j = 0.0; x.k = 0.0f;
+    memset(&y, 0xAA, sizeof y);
+    bad += wide_turn(&x, &y) != 0;
+    bad += y.a != INT8_MAX || y.b != UINT8_MAX || y.c != INT16_MAX || y.d != INT32_MAX || y.e != INT64_MAX;
+    bad += y.f != UINT64_MAX || y.g != UINT32_MAX || y.h != UINT16_MAX || y.i != 1 || !signbit(y.j) || !signbit(y.k);
+    /* Every byte of it was written: none is what the memory held before. */
+    for (i = 0; i < sizeof y; i++) bad += p[i] == 0xAA;
+    bad += wide_turn(&y, &z) != 0;
+    bad += memcmp(&x, &z, sizeof x) != 0;
+    return bad;
+}
+
+static int text(const char* s, uint32_t size, uint32_t* n) { return wide_text((const uint8_t*)s, size, n); }
+
+int main(void) {
+    uint32_t n = 0;
+    wide_all x;
+    int good, cut, lone, low, byte;
+    double sum;
+    calx_init();
+    printf("integers %d\n", integers());
+    printf("floats %d\n", floats());
+    sum = wide_many(1, 0.5, -20, 0.25f, 200, 0.125, -300, 3.0, 5000, 0.75f, 60000, 7.0, -700000, 9.5, 100, 11.0, 13.0, 4000000000u);
+    printf("arguments %d\n", sum != (1.0 - 40 + 600 - 1200 + 25000 + 360000 - 4900000 + 800 + 36000000000.0) +
+                                        (5.0 + 2.75 + 1.5 + 39 + 10.5 + 105 + 152 + 187 + 234));
+    printf("structs %d\n", structs());
+    memset(&x, 0, sizeof x);
+    printf("nulls %d %d %d\n", wide_turn(NULL, &x), wide_turn(&x, NULL), wide_text(NULL, 1, &n));
+    good = text("h\xC3\xA9llo", 6, &n);
+    cut = text("h\xC3", 2, &x.g);
+    lone = text("\x80", 1, &x.g);
+    low = text("\xC0\x80", 2, &x.g);
+    byte = text("\xED\xA0\x80", 3, &x.g);
+    printf("text %d %u %d %d %d %d\n", good, n, cut, lone, low, byte);
+    calx_shutdown();
+    return 0;
+}
+
+// file: foreign.txt
+int foreign(void) { return 1; }

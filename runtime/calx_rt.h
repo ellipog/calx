@@ -1652,6 +1652,7 @@ CX_FN(cx_bool, cx_net_signalled, (cx_u64 h));
 CX_FN(cx_u32, cx_net_number, (cx_u64 h));
 CX_FN(cx_bool, cx_net_drain, (cx_u64 h, cx_i64 timeout_ms));
 CX_FN(cx_u32, cx_net_peer, (cx_u64 h, cx_u32 id, cx_u8* out));
+CX_FN(cx_i32, cx_net_local_peer, (cx_u64 h, cx_u32 id, cx_u32* process));
 CX_FN(cx_u32, cx_net_error_kind, (void));
 CX_FN(cx_i32, cx_net_error_code, (void));
 /* UDP sockets in the same `Net` (CLX-412), the machine's interfaces and its name. */
