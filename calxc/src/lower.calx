@@ -17363,9 +17363,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             }
             let ptr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.Ptr, -1, -1, -1, nfields, 0, 0.0, [])
             var ordered: List<i32> = []
-            var ordered_eids: List<i32> = []
-            for _ in 0i64..nfields { ordered.push(-1); ordered_eids.push(-1) }
-            let sl_is_gen = sl_si >= 0 and lo.pool.structs[usize.wrap(sl_si)].type_params.len() > 0
+            for _ in 0i64..nfields { ordered.push(-1) }
             for i in 0usize..e.field_names.len() {
                 let (fidx, _, ftn_sl) = find_struct_field(lo, sl_base_name.copy(), e.field_names[i].copy())
                 var fexp_sl = resolve_alias(lo, ftn_sl)
@@ -17405,7 +17403,6 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 mark_expr_moved(mut lo, e.args[i])
                 if fidx >= 0 and i64(fidx) < nfields {
                     ordered[usize.wrap(fidx)] = fv
-                    ordered_eids[usize.wrap(fidx)] = e.args[i]
                 }
             }
             var sl_sub = Map<String, String>()
