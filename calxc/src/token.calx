@@ -607,6 +607,25 @@ pub fn lex(src: String) -> List<Token> {
             i += 2; col += 2; continue
         }
 
+        // Interior UTF-8 BOM (0xEF 0xBB 0xBF after offset 0) -> single 3-byte Error token
+        if b == 0xEF and i + 2 < n and b1 == 0xBB and b2 == 0xBF {
+            out.push(Token { kind: TokKind.Error, start: start, len: 3, line: sline, col: scol })
+            i += 3
+            col += 1
+            continue
+        }
+        // Any other non-ASCII byte >= 0x80 -> advance across full UTF-8 codepoint so tok_text never panics
+        if b >= 0x80 {
+            var clen: i64 = 1
+            if (b & 0xE0) == 0xC0 and i + 2 <= n { clen = 2 }
+            else if (b & 0xF0) == 0xE0 and i + 3 <= n { clen = 3 }
+            else if (b & 0xF8) == 0xF0 and i + 4 <= n { clen = 4 }
+            out.push(Token { kind: TokKind.Error, start: start, len: clen, line: sline, col: scol })
+            i += clen
+            col += 1
+            continue
+        }
+
         let sk = if b == b'(' { TokKind.LParen }
             else if b == b')' { TokKind.RParen }
             else if b == b'{' { TokKind.LBrace }

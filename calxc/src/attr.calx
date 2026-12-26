@@ -3,10 +3,11 @@
 // AND arbitrary user-defined `@attribute` functions via `std.meta` + native self-invocation.
 
 import std.env.{started_as}
-import std.fs.{remove_file, write}
+import std.fs.{remove_dir_all, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, FnDecl, ImportDecl, StructDecl, StructField}
+import parser.{parse_source}
 
 fn calx_str_lit(s: String) -> String {
     var out: List<u8> = [b'"']
@@ -40,10 +41,126 @@ fn str_list_expr(xs: List<String>) -> String {
 fn trim_s(s: String) -> String {
     var lo: usize = 0
     var hi = s.len()
-    while lo < hi and (s.byte_at(lo) == b' ' or s.byte_at(lo) == b'\t') { lo += 1 }
-    while hi > lo and (s.byte_at(hi - 1) == b' ' or s.byte_at(hi - 1) == b'\t') { hi -= 1 }
+    while lo < hi and (s.byte_at(lo) == b' ' or s.byte_at(lo) == b'\t' or s.byte_at(lo) == b'\r' or s.byte_at(lo) == b'\n') { lo += 1 }
+    while hi > lo and (s.byte_at(hi - 1) == b' ' or s.byte_at(hi - 1) == b'\t' or s.byte_at(hi - 1) == b'\r' or s.byte_at(hi - 1) == b'\n') { hi -= 1 }
     if lo >= hi { return String() }
     return s[lo..hi].copy()
+}
+
+fn utf8_prefix(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes { return s.copy() }
+    var cut = max_bytes
+    while cut > 0 and (s.byte_at(cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    return s[0..cut].copy()
+}
+
+fn hash_path_hex(s: String) -> String {
+    var h: u64 = 2166136261u64
+    for i in 0usize..s.len() {
+        h = ((h ^ u64(s.byte_at(i))) & 0x0FFFFFFFu64) * 31u64 + u64(s.byte_at(i))
+    }
+    let digits = "0123456789abcdef"
+    var out: List<u8> = []
+    var sh: u64 = 28
+    for _ in 0usize..8 {
+        let nib = usize.wrap((h >> sh) & 15u64)
+        out.push(digits.byte_at(nib))
+        if sh >= 4 { sh -= 4 }
+    }
+    return String.from_utf8(out) ?? String("00000000")
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+fn text_mentions_ident(hay: String, needle: String) -> bool {
+    if needle.is_empty() or hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len()
+    var i: usize = 0
+    while i <= limit {
+        var eq = true
+        for k in 0usize..needle.len() {
+            if hay.byte_at(i + k) != needle.byte_at(k) { eq = false; break }
+        }
+        if eq {
+            let left_ok = i == 0 or not is_ident_byte(hay.byte_at(i - 1))
+            let right_ok = i + needle.len() == hay.len() or not is_ident_byte(hay.byte_at(i + needle.len()))
+            if left_ok and right_ok { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn generated_defines_name(codes: List<String>, name: String) -> bool {
+    for ci in 0usize..codes.len() {
+        let sub = parse_source(String("<attr_gen>"), codes[ci].copy())
+        for i in 0usize..sub.structs.len() {
+            if sub.structs[i].name == name { return true }
+        }
+        for i in 0usize..sub.enums.len() {
+            if sub.enums[i].name == name { return true }
+        }
+        for i in 0usize..sub.fns.len() {
+            if sub.fns[i].owner_type.is_empty() and sub.fns[i].name == name { return true }
+        }
+        for i in 0usize..sub.consts.len() {
+            if sub.consts[i].name == name { return true }
+        }
+        for i in 0usize..sub.interfaces.len() {
+            if sub.interfaces[i].name == name { return true }
+        }
+        for i in 0usize..sub.type_alias_decls.len() {
+            if sub.type_alias_decls[i].name == name { return true }
+        }
+    }
+    return false
+}
+
+fn pool_mentions_name(pool: AstPool, name: String) -> bool {
+    for i in 0usize..pool.exprs.len() {
+        if pool.exprs[i].text == name { return true }
+        if not pool.exprs[i].type_arg.is_empty() and text_mentions_ident(pool.exprs[i].type_arg.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.stmts.len() {
+        if not pool.stmts[i].type_name.is_empty() and text_mentions_ident(pool.stmts[i].type_name.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.structs.len() {
+        let sd = pool.structs[i].copy()
+        for fi in 0usize..sd.fields.len() {
+            if text_mentions_ident(sd.fields[fi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.enums.len() {
+        let ed = pool.enums[i].copy()
+        for vi in 0usize..ed.variant_types.len() {
+            if text_mentions_ident(ed.variant_types[vi].copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if text_mentions_ident(fd.ret_type.copy(), name.copy()) { return true }
+        for pi in 0usize..fd.params.len() {
+            if text_mentions_ident(fd.params[pi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.extern_fns.len() {
+        let fd = pool.extern_fns[i].copy()
+        if text_mentions_ident(fd.ret_type.copy(), name.copy()) { return true }
+        for pi in 0usize..fd.params.len() {
+            if text_mentions_ident(fd.params[pi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.consts.len() {
+        if text_mentions_ident(pool.consts[i].type_name.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.type_alias_decls.len() {
+        if text_mentions_ident(pool.type_alias_decls[i].rhs.copy(), name.copy()) { return true }
+    }
+    return false
 }
 
 fn split_top_level(s: String, sep: u8) -> List<String> {
@@ -389,30 +506,68 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         return (gen_mods, gen_codes, diags)
     }
 
-    // 3. Generate a batched native runner `.calx` file in `base_dir`
-    // Only import modules that define the actually-used `@attribute` functions (avoids re-parsing huge projects like Calcite!).
+    // 3. Generate a batched native runner `.calx` file
+    // Only import modules that define the actually-used `@attribute` functions and enum parameter types
+    // (avoids re-parsing huge projects like Calcite!).
+    var enum_mod_map = Map<String, String>()
+    for ei in 0usize..pool.enums.len() {
+        let ed = pool.enums[ei].copy()
+        enum_mod_map.insert(ed.name.copy(), ed.mod_name.copy())
+    }
     var needed_mods = Set<String>()
     var needed_fns = Set<String>()
+    var needed_enums = Set<String>()
     for ui in 0usize..uses.len() {
         let afd = pool.fns[uses[ui].fn_idx].copy()
         if not afd.mod_name.is_empty() { needed_mods.insert(afd.mod_name.copy()) }
         needed_fns.insert(afd.name.copy())
+        for pi in 0usize..afd.params.len() {
+            var ptn = trim_s(afd.params[pi].type_name.copy())
+            if ptn.ends_with("?") and ptn.len() > 1 {
+                ptn = ptn[0..ptn.len() - 1].copy()
+            }
+            let pshort = attr_short_name(ptn.copy())
+            if let emod = enum_mod_map.find(pshort.copy()) {
+                needed_enums.insert(pshort)
+                if not emod.is_empty() { needed_mods.insert(emod.copy()) }
+            }
+            // If qualified like `state.State`, also mark module prefix as needed
+            for ci in 0usize..ptn.len() {
+                if ptn.byte_at(ci) == b'.' {
+                    let qual = ptn[0..ci].copy()
+                    if not qual.is_empty() { needed_mods.insert(qual) }
+                    break
+                }
+            }
+        }
     }
     var src = String()
     src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
     var seen_imp = Set<String>()
+    var has_local_import = false
     for ii in 0usize..pool.imports.len() {
         let imp = pool.imports[ii].copy()
         if imp.path.len() == 0 { continue }
         if imp.path.len() >= 2 and imp.path[0] == "std" and imp.path[1] == "meta" { continue }
         let mstem = imp.path[imp.path.len() - 1].copy()
         var keep = needed_mods.contains(mstem)
+        if not keep and not imp.alias.is_empty() and needed_mods.contains(imp.alias) {
+            keep = true
+        }
         if not keep {
             for k in 0usize..imp.items.len() {
-                if needed_fns.contains(imp.items[k]) { keep = true; break }
+                if needed_fns.contains(imp.items[k]) or needed_enums.contains(imp.items[k]) {
+                    keep = true
+                    break
+                }
+                if k < imp.item_aliases.len() and (needed_fns.contains(imp.item_aliases[k]) or needed_enums.contains(imp.item_aliases[k])) {
+                    keep = true
+                    break
+                }
             }
         }
         if not keep { continue }
+        if imp.path[0] != "std" { has_local_import = true }
         let line = format_import(imp)
         if not line.is_empty() and not seen_imp.contains(line) {
             seen_imp.insert(line.copy())
@@ -457,23 +612,82 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     }
     src.push_str("\}\n")
 
-    let runner_path = path.join(base_dir.copy(), String("__calxc_attr_run.calx"))
-    if let err(e) = write(runner_path.copy(), src.to_bytes()) {
-        diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute runner: {e}" })
+    // Filename MUST end with `__calxc_attr_run.calx` so lower.calx skips recursive attribute expansion.
+    let runner_fname = "calxc_{hash_path_hex(file_path.copy())}___calxc_attr_run.calx"
+    var runner_path = String()
+    var cleanup_dir = String()
+    var wrote_ok = false
+    var write_err_msg = String()
+    if has_local_import {
+        let cand = path.join(base_dir.copy(), runner_fname.copy())
+        match write(cand.copy(), src.to_bytes()) {
+            ok => { runner_path = cand; wrote_ok = true },
+            err(e) => { write_err_msg = "{e}" },
+        }
+    }
+    if not wrote_ok {
+        match temp_dir() {
+            ok(td) => {
+                let cand = path.join(td.copy(), runner_fname.copy())
+                match write(cand.copy(), src.to_bytes()) {
+                    ok => { runner_path = cand; cleanup_dir = td; wrote_ok = true },
+                    err(e) => {
+                        match remove_dir_all(td) { ok => {}, err(_) => {} }
+                        write_err_msg = "{e}"
+                    },
+                }
+            },
+            err(e) => {
+                // Last-resort fallback to base_dir if temp_dir failed and we didn't try base_dir yet
+                if not has_local_import {
+                    let cand = path.join(base_dir.copy(), runner_fname.copy())
+                    match write(cand.copy(), src.to_bytes()) {
+                        ok => { runner_path = cand; wrote_ok = true },
+                        err(e2) => { write_err_msg = "{e2}" },
+                    }
+                } else {
+                    write_err_msg = "{e}"
+                }
+            },
+        }
+    }
+    if not wrote_ok {
+        diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute runner: {write_err_msg}" })
         return (gen_mods, gen_codes, diags)
     }
     let self_exe = started_as()
     let out_txt = match Command.new(self_exe).arg("run").arg(runner_path.copy()).output() {
         ok(o) => {
-            match remove_file(runner_path) { ok => {}, err(_) => {} }
+            if not cleanup_dir.is_empty() {
+                match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
+            } else {
+                match remove_file(runner_path) { ok => {}, err(_) => {} }
+            }
             if not o.status.success() {
-                diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "attribute expansion failed" })
+                let err_txt = trim_s(o.error_text())
+                let std_txt = trim_s(o.text())
+                let detail = if not err_txt.is_empty() and not std_txt.is_empty() {
+                    "{err_txt}\n{std_txt}"
+                } else if not err_txt.is_empty() {
+                    err_txt
+                } else {
+                    std_txt
+                }
+                if not detail.is_empty() {
+                    diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "attribute expansion failed: {utf8_prefix(detail, 400)}" })
+                } else {
+                    diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("attribute expansion failed") })
+                }
                 return (gen_mods, gen_codes, diags)
             }
             o.text()
         },
         err(e) => {
-            match remove_file(runner_path) { ok => {}, err(_) => {} }
+            if not cleanup_dir.is_empty() {
+                match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
+            } else {
+                match remove_file(runner_path) { ok => {}, err(_) => {} }
+            }
             diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
             return (gen_mods, gen_codes, diags)
         },
@@ -483,6 +697,11 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     let marker = String("\0calx answer\0")
     var pos: usize = 0
     var uidx: usize = 0
+    var use_gen_start: List<usize> = []
+    var use_gen_end: List<usize> = []
+    var req_uidxs: List<usize> = []
+    var req_names: List<String> = []
+    var req_msgs: List<String> = []
     while uidx < uses.len() and pos < out_txt.len() {
         // Find marker starting at pos
         var found: usize = out_txt.len()
@@ -498,6 +717,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         if found >= out_txt.len() { break }
         pos = found + marker.len()
         let status = read_piece(out_txt.copy(), mut pos)
+        let g_start = gen_codes.len()
         if status == "ok" {
             let n_items = parse_usize_str(read_piece(out_txt.copy(), mut pos))
             for _ in 0usize..n_items {
@@ -507,14 +727,63 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             }
             let n_req = parse_usize_str(read_piece(out_txt.copy(), mut pos))
             for _ in 0usize..n_req {
-                _ = read_piece(out_txt.copy(), mut pos)
-                _ = read_piece(out_txt.copy(), mut pos)
+                let rname = read_piece(out_txt.copy(), mut pos)
+                let rmsg = read_piece(out_txt.copy(), mut pos)
+                req_uidxs.push(uidx)
+                req_names.push(rname)
+                req_msgs.push(rmsg)
             }
         } else {
             let msg = read_piece(out_txt.copy(), mut pos)
             diags.push(Diag { file: file_path.copy(), line: uses[uidx].line, col: 1, msg: msg })
         }
+        use_gen_start.push(g_start)
+        use_gen_end.push(gen_codes.len())
         uidx += 1
+    }
+
+    // 5. Validate `require_use` records (CLX-713)
+    for ri in 0usize..req_names.len() {
+        let ru = req_uidxs[ri]
+        let rname = req_names[ri].copy()
+        let rmsg = req_msgs[ri].copy()
+        let u = uses[ru].copy()
+        if trim_s(rmsg.copy()).is_empty() {
+            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, with no message to give when it isn't" })
+            continue
+        }
+        var own_codes: List<String> = []
+        if ru < use_gen_start.len() {
+            for gi in use_gen_start[ru]..use_gen_end[ru] {
+                own_codes.push(gen_codes[gi].copy())
+            }
+        }
+        if not generated_defines_name(own_codes, rname.copy()) {
+            let dname = if u.decl_kind == 0 {
+                pool.structs[u.decl_idx].name.copy()
+            } else if u.decl_kind == 1 {
+                pool.enums[u.decl_idx].name.copy()
+            } else {
+                pool.fns[u.decl_idx].name.copy()
+            }
+            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, but the code it generated for `{dname}` has no type, function or constant `{rname}`" })
+            continue
+        }
+        var used_outside = pool_mentions_name(pool, rname.copy())
+        if not used_outside {
+            for gi in 0usize..gen_codes.len() {
+                if ru < use_gen_start.len() and gi >= use_gen_start[ru] and gi < use_gen_end[ru] {
+                    continue
+                }
+                if text_mentions_ident(gen_codes[gi].copy(), rname.copy()) {
+                    used_outside = true
+                    break
+                }
+            }
+        }
+        if not used_outside {
+            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: rmsg })
+        }
     }
     return (gen_mods, gen_codes, diags)
 }

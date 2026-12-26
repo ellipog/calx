@@ -1,7 +1,19 @@
-// Greenfield Linux x86-64 ELF64 Static Executable Emitter.
-// Synthesizes a standalone Linux ELF64 executable using raw syscalls (zero libc, zero ld).
+// Greenfield Linux x86-64 ELF64 Executable, Shared Object (.so), & Static Library (.a) Emitter.
+// Synthesizes standalone Linux ELF64 executables, PIC ET_DYN shared objects,
+// and ET_REL static library archives with zero libc and zero external linker/archiver.
 
 import x64.{CodeImage}
+
+pub struct ElfExport {
+    pub name: String
+    pub code_off: i64
+}
+
+pub struct ElfReloc {
+    pub rdata_off: i64
+}
+
+// --- Binary Encoding Helpers ---
 
 fn align_up(v: i64, a: i64) -> i64 {
     return (v + a - 1) & (~(a - 1))
@@ -19,6 +31,13 @@ fn push_u32(b: mut List<u8>, v: i64) {
     b.push(u8.wrap((v >> 24) & 0xFF))
 }
 
+fn push_u32_be(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap((v >> 24) & 0xFF))
+    b.push(u8.wrap((v >> 16) & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+    b.push(u8.wrap(v & 0xFF))
+}
+
 fn push_u64(b: mut List<u8>, v: i64) {
     push_u32(mut b, v & 0xFFFFFFFF)
     push_u32(mut b, (v >> 32) & 0xFFFFFFFF)
@@ -32,6 +51,12 @@ fn push_ascii(b: mut List<u8>, s: String) {
     for i in 0usize..s.len() { b.push(s.byte_at(i)) }
 }
 
+fn push_padded_ascii(b: mut List<u8>, s: String, width: usize) {
+    for i in 0usize..width {
+        if i < s.len() { b.push(s.byte_at(i)) } else { b.push(0x20u8) }
+    }
+}
+
 fn patch_u32(b: mut List<u8>, off: i64, v: i64) {
     let u = usize.wrap(off)
     b[u] = u8.wrap(v & 0xFF)
@@ -39,6 +64,81 @@ fn patch_u32(b: mut List<u8>, off: i64, v: i64) {
     b[u + 2] = u8.wrap((v >> 16) & 0xFF)
     b[u + 3] = u8.wrap((v >> 24) & 0xFF)
 }
+
+fn read_u64_le(b: List<u8>, off: i64) -> i64 {
+    if off < 0 or off + 8 > i64.wrap(b.len()) { return 0 }
+    let u = usize.wrap(off)
+    var v: i64 = 0
+    for i in 0usize..8usize {
+        v = v | (i64(b[u + i]) << i64.wrap(i * 8))
+    }
+    return v
+}
+
+fn dec_string(v: i64) -> String {
+    if v == 0 { return String("0") }
+    var x = v
+    var rev: List<u8> = []
+    while x > 0 {
+        let d = x % 10
+        rev.push(u8.wrap(48 + d))
+        x = x / 10
+    }
+    var out = String()
+    var i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rune(rev[i]))
+    }
+    return out
+}
+
+fn elf_sysv_hash(name: String) -> i64 {
+    var h: i64 = 0
+    for i in 0usize..name.len() {
+        h = ((h << 4) + i64(name.byte_at(i))) & 0xFFFFFFFF
+        let g = h & 0xF0000000
+        if g != 0 {
+            h = h ^ ((g >> 24) & 0xFF)
+        }
+        h = h & (~g) & 0xFFFFFFFF
+    }
+    return h
+}
+
+fn push_shdr(
+    elf: mut List<u8>,
+    sh_name: i64,
+    sh_type: i64,
+    sh_flags: i64,
+    sh_addr: i64,
+    sh_offset: i64,
+    sh_size: i64,
+    sh_link: i64,
+    sh_info: i64,
+    sh_addralign: i64,
+    sh_entsize: i64,
+) {
+    push_u32(mut elf, sh_name)
+    push_u32(mut elf, sh_type)
+    push_u64(mut elf, sh_flags)
+    push_u64(mut elf, sh_addr)
+    push_u64(mut elf, sh_offset)
+    push_u64(mut elf, sh_size)
+    push_u32(mut elf, sh_link)
+    push_u32(mut elf, sh_info)
+    push_u64(mut elf, sh_addralign)
+    push_u64(mut elf, sh_entsize)
+}
+
+fn add_strtab(tab: mut List<u8>, s: String) -> i64 {
+    let off = i64.wrap(tab.len())
+    push_ascii(mut tab, s)
+    tab.push(0u8)
+    return off
+}
+
+// --- ELF64 Static Executable Emitter ---
 
 pub fn emit_elf64(img: CodeImage) -> List<u8> {
     let base_vaddr: i64 = 0x400000
@@ -135,4 +235,631 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
     push_zeros(mut elf, data_sz)
 
     return elf
+}
+
+// --- ELF64 PIC Shared Object Emitter (.so, ET_DYN) ---
+
+pub fn emit_elf64_so(
+    img: CodeImage,
+    soname: String,
+    exports: List<ElfExport>,
+    rdata_relocs: List<ElfReloc>,
+    init_off: i64,
+    fini_off: i64,
+) -> List<u8> {
+    let page_align: i64 = 0x1000
+    let ehdr_sz: i64 = 64
+    let phdr_sz: i64 = 56
+    let n_phdrs: i64 = 3 // PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC
+    let hdr_total: i64 = ehdr_sz + n_phdrs * phdr_sz // 232 bytes
+
+    let has_soname = soname.len() > 0
+    let has_init = init_off >= 0
+    let has_fini = fini_off >= 0
+
+    // Build .dynstr
+    var dynstr: List<u8> = [0u8]
+    var soname_str_off: i64 = 0
+    if has_soname {
+        soname_str_off = add_strtab(mut dynstr, soname.copy())
+    }
+    var exp_name_offs: List<i64> = []
+    for i in 0usize..exports.len() {
+        exp_name_offs.push(add_strtab(mut dynstr, exports[i].name.copy()))
+    }
+    let dynstr_sz = i64.wrap(dynstr.len())
+
+    // Build .hash (SysV ELF hash table)
+    let n_dynsym: i64 = 1 + i64.wrap(exports.len())
+    let nbucket: i64 = if exports.len() == 0 { 1 } else { i64.wrap(exports.len()) | 1 }
+    var buckets: List<i64> = []
+    for _ in 0i64..nbucket { buckets.push(0) }
+    var chains: List<i64> = []
+    for _ in 0i64..n_dynsym { chains.push(0) }
+    for i in 0usize..exports.len() {
+        let sym_idx = 1 + i64.wrap(i)
+        let b = elf_sysv_hash(exports[i].name.copy()) % nbucket
+        chains[usize.wrap(sym_idx)] = buckets[usize.wrap(b)]
+        buckets[usize.wrap(b)] = sym_idx
+    }
+    var hash_buf: List<u8> = []
+    push_u32(mut hash_buf, nbucket)
+    push_u32(mut hash_buf, n_dynsym)
+    for i in 0usize..buckets.len() { push_u32(mut hash_buf, buckets[i]) }
+    for i in 0usize..chains.len() { push_u32(mut hash_buf, chains[i]) }
+    let hash_sz = i64.wrap(hash_buf.len())
+
+    // Build .rodata (length-prefixed strings)
+    var rdata: List<u8> = []
+    var str_offs: List<i64> = []
+    for i in 0usize..img.strings.len() {
+        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
+        str_offs.push(i64.wrap(rdata.len()))
+        let s = img.strings[i].copy()
+        push_u64(mut rdata, i64.wrap(s.len()))
+        push_ascii(mut rdata, s.copy())
+        rdata.push(0u8)
+    }
+    let rdata_sz = i64.wrap(rdata.len())
+
+    // Count .rela.dyn entries (rdata_relocs + init_array + fini_array)
+    let n_rela: i64 = i64.wrap(rdata_relocs.len()) + (if has_init { 1 } else { 0 }) + (if has_fini { 1 } else { 0 })
+    let rela_sz: i64 = n_rela * 24
+
+    // Layout RX Segment (base vaddr = 0)
+    let hash_off: i64 = align_up(hdr_total, 8)
+    let dynsym_off: i64 = align_up(hash_off + hash_sz, 8)
+    let dynsym_sz: i64 = n_dynsym * 24
+    let dynstr_off: i64 = dynsym_off + dynsym_sz
+    let rela_off: i64 = align_up(dynstr_off + dynstr_sz, 8)
+    let text_off: i64 = align_up(rela_off + rela_sz, 16)
+    let text_sz: i64 = i64.wrap(img.code.len())
+    let rdata_off: i64 = align_up(text_off + text_sz, 16)
+    let rx_end: i64 = rdata_off + rdata_sz
+
+    // Layout RW Segment (next 4 KiB page)
+    let rw_off: i64 = align_up(rx_end, page_align)
+    var rw_cur: i64 = rw_off
+
+    var init_arr_off: i64 = 0
+    if has_init {
+        init_arr_off = rw_cur
+        rw_cur += 8
+    }
+    var fini_arr_off: i64 = 0
+    if has_fini {
+        fini_arr_off = rw_cur
+        rw_cur += 8
+    }
+
+    // Count .dynamic entries
+    var n_dyn: i64 = 6 // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_NULL
+    if has_soname { n_dyn += 1 }
+    if n_rela > 0 { n_dyn += 4 } // DT_RELA, DT_RELASZ, DT_RELAENT, DT_RELACOUNT
+    if rdata_relocs.len() > 0 { n_dyn += 1 } // DT_TEXTREL
+    if has_init { n_dyn += 2 } // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
+    if has_fini { n_dyn += 2 } // DT_FINI_ARRAY, DT_FINI_ARRAYSZ
+    let dynamic_off: i64 = align_up(rw_cur, 8)
+    let dynamic_sz: i64 = n_dyn * 16
+
+    let data_off: i64 = align_up(dynamic_off + dynamic_sz, 16)
+    let data_sz: i64 = img.data_size
+    let rw_end: i64 = data_off + data_sz
+    let rw_filesz: i64 = rw_end - rw_off
+
+    // Build .dynsym (section index of .text is 5)
+    let sec_text_idx: i64 = 5
+    var dynsym_buf: List<u8> = []
+    push_zeros(mut dynsym_buf, 24) // STN_UNDEF
+    for i in 0usize..exports.len() {
+        push_u32(mut dynsym_buf, exp_name_offs[i]) // st_name
+        dynsym_buf.push(0x12u8)                    // STB_GLOBAL (1) << 4 | STT_FUNC (2)
+        dynsym_buf.push(0u8)                       // STV_DEFAULT
+        push_u16(mut dynsym_buf, sec_text_idx)     // st_shndx (.text)
+        push_u64(mut dynsym_buf, text_off + exports[i].code_off) // st_value
+        push_u64(mut dynsym_buf, 0)                // st_size
+    }
+
+    // Build .rela.dyn (R_X86_64_RELATIVE = 8)
+    var rela_buf: List<u8> = []
+    for i in 0usize..rdata_relocs.len() {
+        let roff = rdata_relocs[i].rdata_off
+        let addend = read_u64_le(rdata, roff)
+        push_u64(mut rela_buf, rdata_off + roff) // r_offset
+        push_u64(mut rela_buf, 8)                // r_info = R_X86_64_RELATIVE
+        push_u64(mut rela_buf, addend)           // r_addend
+    }
+    if has_init {
+        push_u64(mut rela_buf, init_arr_off)
+        push_u64(mut rela_buf, 8)
+        push_u64(mut rela_buf, text_off + init_off)
+    }
+    if has_fini {
+        push_u64(mut rela_buf, fini_arr_off)
+        push_u64(mut rela_buf, 8)
+        push_u64(mut rela_buf, text_off + fini_off)
+    }
+
+    // Build .dynamic
+    var dyn_buf: List<u8> = []
+    if has_soname {
+        push_u64(mut dyn_buf, 14); push_u64(mut dyn_buf, soname_str_off) // DT_SONAME
+    }
+    push_u64(mut dyn_buf, 4); push_u64(mut dyn_buf, hash_off)     // DT_HASH
+    push_u64(mut dyn_buf, 5); push_u64(mut dyn_buf, dynstr_off)   // DT_STRTAB
+    push_u64(mut dyn_buf, 6); push_u64(mut dyn_buf, dynsym_off)   // DT_SYMTAB
+    push_u64(mut dyn_buf, 10); push_u64(mut dyn_buf, dynstr_sz)   // DT_STRSZ
+    push_u64(mut dyn_buf, 11); push_u64(mut dyn_buf, 24)          // DT_SYMENT
+    if n_rela > 0 {
+        push_u64(mut dyn_buf, 7); push_u64(mut dyn_buf, rela_off)          // DT_RELA
+        push_u64(mut dyn_buf, 8); push_u64(mut dyn_buf, rela_sz)           // DT_RELASZ
+        push_u64(mut dyn_buf, 9); push_u64(mut dyn_buf, 24)                // DT_RELAENT
+        push_u64(mut dyn_buf, 0x6FFFFFF9); push_u64(mut dyn_buf, n_rela)   // DT_RELACOUNT
+    }
+    if rdata_relocs.len() > 0 {
+        push_u64(mut dyn_buf, 22); push_u64(mut dyn_buf, 0)                // DT_TEXTREL
+    }
+    if has_init {
+        push_u64(mut dyn_buf, 25); push_u64(mut dyn_buf, init_arr_off)     // DT_INIT_ARRAY
+        push_u64(mut dyn_buf, 27); push_u64(mut dyn_buf, 8)                // DT_INIT_ARRAYSZ
+    }
+    if has_fini {
+        push_u64(mut dyn_buf, 26); push_u64(mut dyn_buf, fini_arr_off)     // DT_FINI_ARRAY
+        push_u64(mut dyn_buf, 28); push_u64(mut dyn_buf, 8)                // DT_FINI_ARRAYSZ
+    }
+    push_u64(mut dyn_buf, 0); push_u64(mut dyn_buf, 0)                     // DT_NULL
+
+    // Patch RIP-relative fixups in .text (PIC vaddr == file offset in ET_DYN)
+    var text = img.code.copy()
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip = text_off + fx.code_off + 4
+        var target: i64 = 0
+        match fx.kind {
+            StrAddr => { target = rdata_off + str_offs[usize.wrap(fx.target)] },
+            DataAddr => { target = data_off + fx.target },
+            _ => {},
+        }
+        patch_u32(mut text, fx.code_off, target - next_rip)
+    }
+
+    // Build .shstrtab (placed after RW segment, unmapped)
+    var shstrtab: List<u8> = [0u8]
+    let nm_hash = add_strtab(mut shstrtab, String(".hash"))
+    let nm_dynsym = add_strtab(mut shstrtab, String(".dynsym"))
+    let nm_dynstr = add_strtab(mut shstrtab, String(".dynstr"))
+    let nm_rela = add_strtab(mut shstrtab, String(".rela.dyn"))
+    let nm_text = add_strtab(mut shstrtab, String(".text"))
+    let nm_rodata = add_strtab(mut shstrtab, String(".rodata"))
+    let nm_dynamic = add_strtab(mut shstrtab, String(".dynamic"))
+    let nm_data = add_strtab(mut shstrtab, String(".data"))
+    var nm_init: i64 = 0
+    if has_init { nm_init = add_strtab(mut shstrtab, String(".init_array")) }
+    var nm_fini: i64 = 0
+    if has_fini { nm_fini = add_strtab(mut shstrtab, String(".fini_array")) }
+    let nm_shstrtab = add_strtab(mut shstrtab, String(".shstrtab"))
+
+    let shstrtab_off: i64 = rw_end
+    let shstrtab_sz: i64 = i64.wrap(shstrtab.len())
+    let shdr_off: i64 = align_up(shstrtab_off + shstrtab_sz, 8)
+    let n_shdrs: i64 = 10 + (if has_init { 1 } else { 0 }) + (if has_fini { 1 } else { 0 })
+    let shstrndx: i64 = n_shdrs - 1
+
+    // --- Assemble ELF64 Shared Object ---
+    var elf: List<u8> = []
+
+    // ELF64 Header (64 bytes)
+    elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
+    elf.push(2u8) // ELFCLASS64
+    elf.push(1u8) // ELFDATA2LSB
+    elf.push(1u8) // EV_CURRENT
+    elf.push(0u8) // ELFOSABI_NONE
+    push_zeros(mut elf, 8)
+    push_u16(mut elf, 3)         // ET_DYN
+    push_u16(mut elf, 62)        // EM_X86_64
+    push_u32(mut elf, 1)         // EV_CURRENT
+    push_u64(mut elf, 0)         // e_entry
+    push_u64(mut elf, ehdr_sz)   // e_phoff
+    push_u64(mut elf, shdr_off)  // e_shoff
+    push_u32(mut elf, 0)         // e_flags
+    push_u16(mut elf, ehdr_sz)
+    push_u16(mut elf, phdr_sz)
+    push_u16(mut elf, n_phdrs)
+    push_u16(mut elf, 64)        // e_shentsize
+    push_u16(mut elf, n_shdrs)   // e_shnum
+    push_u16(mut elf, shstrndx)  // e_shstrndx
+
+    // PHDR 0: PT_LOAD (RX)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 5) // PF_R | PF_X
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, rx_end)
+    push_u64(mut elf, rx_end)
+    push_u64(mut elf, page_align)
+
+    // PHDR 1: PT_LOAD (RW)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 6) // PF_R | PF_W
+    push_u64(mut elf, rw_off)
+    push_u64(mut elf, rw_off)
+    push_u64(mut elf, rw_off)
+    push_u64(mut elf, rw_filesz)
+    push_u64(mut elf, rw_filesz)
+    push_u64(mut elf, page_align)
+
+    // PHDR 2: PT_DYNAMIC
+    push_u32(mut elf, 2) // PT_DYNAMIC
+    push_u32(mut elf, 6) // PF_R | PF_W
+    push_u64(mut elf, dynamic_off)
+    push_u64(mut elf, dynamic_off)
+    push_u64(mut elf, dynamic_off)
+    push_u64(mut elf, dynamic_sz)
+    push_u64(mut elf, dynamic_sz)
+    push_u64(mut elf, 8)
+
+    // Write RX segment contents
+    while i64.wrap(elf.len()) < hash_off { elf.push(0u8) }
+    for i in 0usize..hash_buf.len() { elf.push(hash_buf[i]) }
+
+    while i64.wrap(elf.len()) < dynsym_off { elf.push(0u8) }
+    for i in 0usize..dynsym_buf.len() { elf.push(dynsym_buf[i]) }
+
+    while i64.wrap(elf.len()) < dynstr_off { elf.push(0u8) }
+    for i in 0usize..dynstr.len() { elf.push(dynstr[i]) }
+
+    while i64.wrap(elf.len()) < rela_off { elf.push(0u8) }
+    for i in 0usize..rela_buf.len() { elf.push(rela_buf[i]) }
+
+    while i64.wrap(elf.len()) < text_off { elf.push(0u8) }
+    for i in 0usize..text.len() { elf.push(text[i]) }
+
+    while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
+    for i in 0usize..rdata.len() { elf.push(rdata[i]) }
+
+    // Write RW segment contents
+    while i64.wrap(elf.len()) < rw_off { elf.push(0u8) }
+    if has_init {
+        while i64.wrap(elf.len()) < init_arr_off { elf.push(0u8) }
+        push_u64(mut elf, text_off + init_off)
+    }
+    if has_fini {
+        while i64.wrap(elf.len()) < fini_arr_off { elf.push(0u8) }
+        push_u64(mut elf, text_off + fini_off)
+    }
+    while i64.wrap(elf.len()) < dynamic_off { elf.push(0u8) }
+    for i in 0usize..dyn_buf.len() { elf.push(dyn_buf[i]) }
+
+    while i64.wrap(elf.len()) < data_off { elf.push(0u8) }
+    push_zeros(mut elf, data_sz)
+
+    // Write .shstrtab
+    for i in 0usize..shstrtab.len() { elf.push(shstrtab[i]) }
+    while i64.wrap(elf.len()) < shdr_off { elf.push(0u8) }
+
+    // Section Headers
+    // 0: NULL
+    push_shdr(mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // 1: .hash
+    push_shdr(mut elf, nm_hash, 5, 2, hash_off, hash_off, hash_sz, 2, 0, 8, 4)
+    // 2: .dynsym
+    push_shdr(mut elf, nm_dynsym, 11, 2, dynsym_off, dynsym_off, dynsym_sz, 3, 1, 8, 24)
+    // 3: .dynstr
+    push_shdr(mut elf, nm_dynstr, 3, 2, dynstr_off, dynstr_off, dynstr_sz, 0, 0, 1, 0)
+    // 4: .rela.dyn
+    push_shdr(mut elf, nm_rela, 4, 2, rela_off, rela_off, rela_sz, 2, 0, 8, 24)
+    // 5: .text
+    push_shdr(mut elf, nm_text, 1, 6, text_off, text_off, text_sz, 0, 0, 16, 0)
+    // 6: .rodata
+    push_shdr(mut elf, nm_rodata, 1, 2, rdata_off, rdata_off, rdata_sz, 0, 0, 16, 0)
+    // 7: .dynamic
+    push_shdr(mut elf, nm_dynamic, 6, 3, dynamic_off, dynamic_off, dynamic_sz, 3, 0, 8, 16)
+    // 8: .data
+    push_shdr(mut elf, nm_data, 1, 3, data_off, data_off, data_sz, 0, 0, 16, 0)
+    // Optional .init_array / .fini_array
+    if has_init {
+        push_shdr(mut elf, nm_init, 14, 3, init_arr_off, init_arr_off, 8, 0, 0, 8, 8)
+    }
+    if has_fini {
+        push_shdr(mut elf, nm_fini, 15, 3, fini_arr_off, fini_arr_off, 8, 0, 0, 8, 8)
+    }
+    // Last: .shstrtab
+    push_shdr(mut elf, nm_shstrtab, 3, 0, 0, shstrtab_off, shstrtab_sz, 0, 0, 1, 0)
+
+    return elf
+}
+
+// --- ELF64 Relocatable Object (.o) & GNU Archive Static Library (.a) Emitter ---
+
+fn push_gnu_ar_header(out: mut List<u8>, name: String, size: i64) {
+    push_padded_ascii(mut out, name, 16)
+    push_padded_ascii(mut out, String("0"), 12)
+    push_padded_ascii(mut out, String("0"), 6)
+    push_padded_ascii(mut out, String("0"), 6)
+    push_padded_ascii(mut out, String("100644"), 8)
+    push_padded_ascii(mut out, dec_string(size), 10)
+    out.push(0x60u8)
+    out.push(0x0Au8)
+}
+
+pub fn emit_elf64_staticlib(
+    img: CodeImage,
+    obj_name: String,
+    exports: List<ElfExport>,
+    init_off: i64,
+) -> List<u8> {
+    let has_init = init_off >= 0
+
+    // Build .rodata (length-prefixed strings)
+    var rdata: List<u8> = []
+    var str_offs: List<i64> = []
+    for i in 0usize..img.strings.len() {
+        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
+        str_offs.push(i64.wrap(rdata.len()))
+        let s = img.strings[i].copy()
+        push_u64(mut rdata, i64.wrap(s.len()))
+        push_ascii(mut rdata, s.copy())
+        rdata.push(0u8)
+    }
+
+    // Section indices in ET_REL:
+    //   0: NULL
+    //   1: .text
+    //   2: .rodata
+    //   3: .data
+    //   4: .rela.text
+    //   (if has_init: 5 = .init_array, 6 = .rela.init_array)
+    //   symtab_idx, strtab_idx, shstrtab_idx
+    let init_sec_idx: i64 = 5
+    let symtab_idx: i64 = if has_init { 7 } else { 5 }
+    let strtab_idx: i64 = symtab_idx + 1
+    let shstrtab_idx: i64 = symtab_idx + 2
+    let n_shdrs: i64 = shstrtab_idx + 1
+
+    // Symbol table indices:
+    //   0: NULL
+    //   1: STT_SECTION (.text, shndx=1)
+    //   2: STT_SECTION (.rodata, shndx=2)
+    //   3: STT_SECTION (.data, shndx=3)
+    //   4..: global exported functions
+    let sym_text: i64 = 1
+    let sym_rodata: i64 = 2
+    let sym_data: i64 = 3
+    let first_global: i64 = 4
+
+    // Build .rela.text and zero the 4-byte disp32 slots in .text
+    var text = img.code.copy()
+    var rela_text: List<u8> = []
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        match fx.kind {
+            StrAddr => {
+                patch_u32(mut text, fx.code_off, 0)
+                push_u64(mut rela_text, fx.code_off)                     // r_offset
+                push_u64(mut rela_text, (sym_rodata << 32) | 2)          // R_X86_64_PC32
+                push_u64(mut rela_text, str_offs[usize.wrap(fx.target)] - 4) // r_addend
+            },
+            DataAddr => {
+                patch_u32(mut text, fx.code_off, 0)
+                push_u64(mut rela_text, fx.code_off)
+                push_u64(mut rela_text, (sym_data << 32) | 2)            // R_X86_64_PC32
+                push_u64(mut rela_text, fx.target - 4)
+            },
+            _ => {},
+        }
+    }
+
+    // Optional .init_array + .rela.init_array
+    var init_arr: List<u8> = []
+    var rela_init: List<u8> = []
+    if has_init {
+        push_u64(mut init_arr, 0)
+        push_u64(mut rela_init, 0)                          // r_offset = 0
+        push_u64(mut rela_init, (sym_text << 32) | 1)       // R_X86_64_64 (1)
+        push_u64(mut rela_init, init_off)                   // r_addend = init_off
+    }
+
+    // Build .strtab and .symtab
+    var strtab: List<u8> = [0u8]
+    var symtab: List<u8> = []
+    // 0: NULL symbol
+    push_zeros(mut symtab, 24)
+    // 1..3: section symbols (.text, .rodata, .data)
+    for sec in 1i64..4i64 {
+        push_u32(mut symtab, 0)
+        symtab.push(0x03u8) // STB_LOCAL (0) << 4 | STT_SECTION (3)
+        symtab.push(0u8)
+        push_u16(mut symtab, sec)
+        push_u64(mut symtab, 0)
+        push_u64(mut symtab, 0)
+    }
+    // 4..: global exported function symbols
+    for i in 0usize..exports.len() {
+        let nm_off = add_strtab(mut strtab, exports[i].name.copy())
+        push_u32(mut symtab, nm_off)
+        symtab.push(0x12u8) // STB_GLOBAL (1) << 4 | STT_FUNC (2)
+        symtab.push(0u8)
+        push_u16(mut symtab, 1) // .text
+        push_u64(mut symtab, exports[i].code_off)
+        push_u64(mut symtab, 0)
+    }
+
+    // Build .shstrtab
+    var shstrtab: List<u8> = [0u8]
+    let nm_text = add_strtab(mut shstrtab, String(".text"))
+    let nm_rodata = add_strtab(mut shstrtab, String(".rodata"))
+    let nm_data = add_strtab(mut shstrtab, String(".data"))
+    let nm_rela_text = add_strtab(mut shstrtab, String(".rela.text"))
+    var nm_init: i64 = 0
+    var nm_rela_init: i64 = 0
+    if has_init {
+        nm_init = add_strtab(mut shstrtab, String(".init_array"))
+        nm_rela_init = add_strtab(mut shstrtab, String(".rela.init_array"))
+    }
+    let nm_symtab = add_strtab(mut shstrtab, String(".symtab"))
+    let nm_strtab = add_strtab(mut shstrtab, String(".strtab"))
+    let nm_shstrtab = add_strtab(mut shstrtab, String(".shstrtab"))
+
+    // Compute exact section file offsets in ET_REL object
+    var cur: i64 = 64 // ELF64 header
+    let text_off = align_up(cur, 16)
+    cur = text_off + i64.wrap(text.len())
+
+    let rodata_off = align_up(cur, 8)
+    cur = rodata_off + i64.wrap(rdata.len())
+
+    let data_off = align_up(cur, 16)
+    cur = data_off + img.data_size
+
+    let rela_text_off = align_up(cur, 8)
+    cur = rela_text_off + i64.wrap(rela_text.len())
+
+    var init_arr_off: i64 = 0
+    var rela_init_off: i64 = 0
+    if has_init {
+        init_arr_off = align_up(cur, 8)
+        cur = init_arr_off + i64.wrap(init_arr.len())
+        rela_init_off = align_up(cur, 8)
+        cur = rela_init_off + i64.wrap(rela_init.len())
+    }
+
+    let symtab_off = align_up(cur, 8)
+    cur = symtab_off + i64.wrap(symtab.len())
+
+    let strtab_off = cur
+    cur = strtab_off + i64.wrap(strtab.len())
+
+    let shstrtab_off = cur
+    cur = shstrtab_off + i64.wrap(shstrtab.len())
+
+    let shdr_off = align_up(cur, 8)
+
+    // Assemble ET_REL ELF64 object
+    var obj: List<u8> = []
+    obj.push(0x7Fu8); obj.push(b'E'); obj.push(b'L'); obj.push(b'F')
+    obj.push(2u8) // ELFCLASS64
+    obj.push(1u8) // ELFDATA2LSB
+    obj.push(1u8) // EV_CURRENT
+    obj.push(0u8) // ELFOSABI_NONE
+    push_zeros(mut obj, 8)
+    push_u16(mut obj, 1)            // ET_REL
+    push_u16(mut obj, 62)           // EM_X86_64
+    push_u32(mut obj, 1)            // EV_CURRENT
+    push_u64(mut obj, 0)            // e_entry
+    push_u64(mut obj, 0)            // e_phoff
+    push_u64(mut obj, shdr_off)     // e_shoff
+    push_u32(mut obj, 0)            // e_flags
+    push_u16(mut obj, 64)           // e_ehsize
+    push_u16(mut obj, 0)            // e_phentsize
+    push_u16(mut obj, 0)            // e_phnum
+    push_u16(mut obj, 64)           // e_shentsize
+    push_u16(mut obj, n_shdrs)      // e_shnum
+    push_u16(mut obj, shstrtab_idx) // e_shstrndx
+
+    while i64.wrap(obj.len()) < text_off { obj.push(0u8) }
+    for i in 0usize..text.len() { obj.push(text[i]) }
+
+    while i64.wrap(obj.len()) < rodata_off { obj.push(0u8) }
+    for i in 0usize..rdata.len() { obj.push(rdata[i]) }
+
+    while i64.wrap(obj.len()) < data_off { obj.push(0u8) }
+    push_zeros(mut obj, img.data_size)
+
+    while i64.wrap(obj.len()) < rela_text_off { obj.push(0u8) }
+    for i in 0usize..rela_text.len() { obj.push(rela_text[i]) }
+
+    if has_init {
+        while i64.wrap(obj.len()) < init_arr_off { obj.push(0u8) }
+        for i in 0usize..init_arr.len() { obj.push(init_arr[i]) }
+        while i64.wrap(obj.len()) < rela_init_off { obj.push(0u8) }
+        for i in 0usize..rela_init.len() { obj.push(rela_init[i]) }
+    }
+
+    while i64.wrap(obj.len()) < symtab_off { obj.push(0u8) }
+    for i in 0usize..symtab.len() { obj.push(symtab[i]) }
+
+    for i in 0usize..strtab.len() { obj.push(strtab[i]) }
+    for i in 0usize..shstrtab.len() { obj.push(shstrtab[i]) }
+
+    while i64.wrap(obj.len()) < shdr_off { obj.push(0u8) }
+
+    // Section Headers
+    // 0: NULL
+    push_shdr(mut obj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // 1: .text
+    push_shdr(mut obj, nm_text, 1, 6, 0, text_off, i64.wrap(text.len()), 0, 0, 16, 0)
+    // 2: .rodata
+    push_shdr(mut obj, nm_rodata, 1, 2, 0, rodata_off, i64.wrap(rdata.len()), 0, 0, 8, 0)
+    // 3: .data
+    push_shdr(mut obj, nm_data, 1, 3, 0, data_off, img.data_size, 0, 0, 16, 0)
+    // 4: .rela.text
+    push_shdr(mut obj, nm_rela_text, 4, 0x40, 0, rela_text_off, i64.wrap(rela_text.len()), symtab_idx, 1, 8, 24)
+    if has_init {
+        // 5: .init_array
+        push_shdr(mut obj, nm_init, 14, 3, 0, init_arr_off, i64.wrap(init_arr.len()), 0, 0, 8, 8)
+        // 6: .rela.init_array
+        push_shdr(mut obj, nm_rela_init, 4, 0x40, 0, rela_init_off, i64.wrap(rela_init.len()), symtab_idx, init_sec_idx, 8, 24)
+    }
+    // .symtab
+    push_shdr(mut obj, nm_symtab, 2, 0, 0, symtab_off, i64.wrap(symtab.len()), strtab_idx, first_global, 8, 24)
+    // .strtab
+    push_shdr(mut obj, nm_strtab, 3, 0, 0, strtab_off, i64.wrap(strtab.len()), 0, 0, 1, 0)
+    // .shstrtab
+    push_shdr(mut obj, nm_shstrtab, 3, 0, 0, shstrtab_off, i64.wrap(shstrtab.len()), 0, 0, 1, 0)
+
+    // Wrap ET_REL object in GNU `!<arch>\n` archive with `/` symbol index
+    let n_syms = i64.wrap(exports.len())
+    var sym_strtab_sz: i64 = 0
+    for i in 0usize..exports.len() {
+        sym_strtab_sz += i64.wrap(exports[i].name.len()) + 1
+    }
+    let idx_body_sz: i64 = 4 + n_syms * 4 + sym_strtab_sz
+    let idx_total_sz: i64 = 60 + idx_body_sz + (idx_body_sz & 1)
+
+    // Optional GNU extended filename table "//" if obj_name.len() > 15
+    var ext_names: List<u8> = []
+    var obj_hdr_name = String()
+    if obj_name.len() <= 15 {
+        obj_hdr_name = "{obj_name}/"
+    } else {
+        push_ascii(mut ext_names, obj_name.copy())
+        ext_names.push(b'/')
+        ext_names.push(0x0Au8)
+        obj_hdr_name = String("/0")
+    }
+    let ext_body_sz = i64.wrap(ext_names.len())
+    let ext_total_sz = if ext_body_sz > 0 { 60 + ext_body_sz + (ext_body_sz & 1) } else { 0 }
+
+    let obj_member_off: i64 = 8 + idx_total_sz + ext_total_sz
+
+    var ar: List<u8> = []
+    push_ascii(mut ar, String("!<arch>\n"))
+
+    // "/" symbol index member
+    push_gnu_ar_header(mut ar, String("/"), idx_body_sz)
+    push_u32_be(mut ar, n_syms)
+    for _ in 0usize..exports.len() {
+        push_u32_be(mut ar, obj_member_off)
+    }
+    for i in 0usize..exports.len() {
+        push_ascii(mut ar, exports[i].name.copy())
+        ar.push(0u8)
+    }
+    if (idx_body_sz & 1) != 0 { ar.push(0x0Au8) }
+
+    // Optional "//" extended filename table
+    if ext_body_sz > 0 {
+        push_gnu_ar_header(mut ar, String("//"), ext_body_sz)
+        for i in 0usize..ext_names.len() { ar.push(ext_names[i]) }
+        if (ext_body_sz & 1) != 0 { ar.push(0x0Au8) }
+    }
+
+    // Object member
+    let obj_sz = i64.wrap(obj.len())
+    push_gnu_ar_header(mut ar, obj_hdr_name, obj_sz)
+    for i in 0usize..obj.len() { ar.push(obj[i]) }
+    if (obj_sz & 1) != 0 { ar.push(0x0Au8) }
+
+    return ar
 }

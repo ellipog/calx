@@ -1,0 +1,228 @@
+// Greenfield C99 Header Emitter for Calx Libraries (--cdylib, --staticlib, --plugin).
+// Generates self-contained C99 headers matching compiler/src/emit.cpp ABI & conventions.
+
+pub struct CExportSig {
+    pub sym: String
+    pub ret_c: String
+    pub param_names: List<String>
+    pub param_c_types: List<String>
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    if b >= b'a' and b <= b'z' { return true }
+    if b >= b'A' and b <= b'Z' { return true }
+    if b >= b'0' and b <= b'9' { return true }
+    return false
+}
+
+fn to_ascii_upper(b: u8) -> u8 {
+    if b >= b'a' and b <= b'z' {
+        return u8.wrap(i64(b) - 32)
+    }
+    return b
+}
+
+fn make_guard(stem: String) -> String {
+    var g = String("CALX_")
+    for i in 0usize..stem.len() {
+        let b = stem.byte_at(i)
+        if is_ascii_alnum(b) {
+            g.push(to_ascii_upper(b))
+        } else {
+            g.push(b'_')
+        }
+    }
+    g.push_str("_H")
+    return g
+}
+
+fn is_c_reserved_word(s: String) -> bool {
+    if s == "auto" or s == "break" or s == "case" or s == "char" or s == "const" { return true }
+    if s == "continue" or s == "default" or s == "do" or s == "double" or s == "else" { return true }
+    if s == "enum" or s == "extern" or s == "float" or s == "for" or s == "goto" { return true }
+    if s == "if" or s == "inline" or s == "int" or s == "long" or s == "register" { return true }
+    if s == "restrict" or s == "return" or s == "short" or s == "signed" or s == "sizeof" { return true }
+    if s == "static" or s == "struct" or s == "switch" or s == "typedef" or s == "union" { return true }
+    if s == "unsigned" or s == "void" or s == "volatile" or s == "while" or s == "bool" { return true }
+    if s == "true" or s == "false" or s == "class" or s == "new" or s == "delete" { return true }
+    if s == "this" or s == "template" or s == "namespace" { return true }
+    return false
+}
+
+fn format_param(ty: String, name: String) -> String {
+    var nm = name.copy()
+    if nm.len() > 0 and is_c_reserved_word(nm.copy()) {
+        nm.push_str("_")
+    }
+    if nm.len() == 0 {
+        return ty
+    }
+    return "{ty} {nm}"
+}
+
+pub fn emit_c_header(stem: String, is_plugin: bool, exports: List<CExportSig>) -> String {
+    let guard = make_guard(stem.copy())
+    var out = String()
+
+    if is_plugin {
+        out.push_str("/* {stem}.h: the C functions of the Calx plugin {stem}, which `calxc build --plugin` made.\n")
+        out.push_str(" * It's made again with the plugin, so edits to it don't last.\n")
+        out.push_str(" *\n")
+        out.push_str(" * Call calx_plugin_info() first, before calx_init(), to inspect abi_version, trusted_required\n")
+        out.push_str(" * and the exported symbol table. If the plugin is accepted, call calx_init() before calling any\n")
+        out.push_str(" * exported function, and calx_shutdown() after the last call.\n")
+        out.push_str(" *\n")
+        out.push_str(" * A panic in the plugin doesn't end the process: the call it happened in returns, with the value\n")
+        out.push_str(" * its `on_panic` gives or else 0, false or NULL, and the host hears of it through calx_on_panic()\n")
+        out.push_str(" * and calx_panicked(). */\n")
+    } else {
+        out.push_str("/* {stem}.h: the C functions of the Calx library {stem}, which `calxc build` made.\n")
+        out.push_str(" * It's made again with the library, so edits to it don't last.\n")
+        out.push_str(" *\n")
+        out.push_str(" * Call calx_init() before anything else in the library, and calx_shutdown() after the last call,\n")
+        out.push_str(" * once any threads the library started have stopped.\n")
+        out.push_str(" *\n")
+        out.push_str(" * A panic in the library doesn't end the process: the call it happened in returns, with the value\n")
+        out.push_str(" * its `on_panic` gives or else 0, false or NULL, and the host hears of it through calx_on_panic()\n")
+        out.push_str(" * and calx_panicked(). */\n")
+    }
+
+    out.push_str("#ifndef {guard}\n")
+    out.push_str("#define {guard}\n\n")
+    out.push_str("#include <stdbool.h>\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdint.h>\n\n")
+    out.push_str("#ifdef __cplusplus\n")
+    out.push_str("extern \"C\" \{\n")
+    out.push_str("#endif\n\n")
+
+    if is_plugin {
+        out.push_str("#define CALX_PLUGIN_ABI_VERSION 1u\n")
+        out.push_str("#define CALX_HOST_ABI_VERSION 1u\n\n")
+        out.push_str("/* One C-ABI symbol exported by the plugin. */\n")
+        out.push_str("typedef struct calx_plugin_symbol \{\n")
+        out.push_str("    const char* name;\n")
+        out.push_str("    void* addr;\n")
+        out.push_str("\} calx_plugin_symbol;\n\n")
+
+        out.push_str("/* Host runtime state for a bound plugin call. */\n")
+        out.push_str("typedef struct calx_host_call \{\n")
+        out.push_str("    int64_t fuel;\n")
+        out.push_str("    int64_t fuel_given;\n")
+        out.push_str("    uintptr_t stack_floor;\n")
+        out.push_str("    uintptr_t heap_lo;\n")
+        out.push_str("    size_t heap_span;\n")
+        out.push_str("    size_t heap_limit;\n")
+        out.push_str("    bool heap;\n")
+        out.push_str("    bool catching;\n")
+        out.push_str("    void (*abandon)(void);\n")
+        out.push_str("\} calx_host_call;\n\n")
+
+        out.push_str("typedef struct calx_host_frame \{\n")
+        out.push_str("    const uint8_t* text;\n")
+        out.push_str("    size_t len;\n")
+        out.push_str("    uint32_t values;\n")
+        out.push_str("    int64_t value[4];\n")
+        out.push_str("\} calx_host_frame;\n\n")
+
+        out.push_str("typedef struct calx_host_panic \{\n")
+        out.push_str("    const char* location;\n")
+        out.push_str("    const char* message;\n")
+        out.push_str("    const char* trace;\n")
+        out.push_str("    const calx_host_frame* context;\n")
+        out.push_str("    uint32_t context_count, context_more;\n")
+        out.push_str("    uint32_t out_of_fuel;\n")
+        out.push_str("\} calx_host_panic;\n\n")
+
+        out.push_str("typedef struct calx_host_trace_segment \{\n")
+        out.push_str("    void* const* frames;\n")
+        out.push_str("    uint32_t count;\n")
+        out.push_str("    int32_t mode;\n")
+        out.push_str("    int32_t ending;\n")
+        out.push_str("\} calx_host_trace_segment;\n\n")
+
+        out.push_str("typedef struct calx_host \{\n")
+        out.push_str("    uint32_t abi_version;\n")
+        out.push_str("    uint32_t struct_size;\n")
+        out.push_str("    void (*enter)(calx_host_call* call);\n")
+        out.push_str("    void (*spend)(int64_t ticks);\n")
+        out.push_str("    void* (*heap_alloc)(size_t n);\n")
+        out.push_str("    void (*heap_free)(void* p, size_t n);\n")
+        out.push_str("    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);\n")
+        out.push_str("    bool (*take_panic)(const calx_host_panic* panic);\n")
+        out.push_str("    void (*raise)(void);\n")
+        out.push_str("    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);\n")
+        out.push_str("    void (*meter)(int64_t* fuel);\n")
+        out.push_str("    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n")
+        out.push_str("    bool (*take_panic_frames)(const calx_host_panic* panic, const calx_host_trace_segment* segments,\n")
+        out.push_str("                              uint32_t segment_count);\n")
+        out.push_str("    const uint32_t* (*interrupt)(void);\n")
+        out.push_str("    uint64_t* (*interrupt_position)(void);\n")
+        out.push_str("    uint64_t* (*interrupt_timing)(void);\n")
+        out.push_str("\} calx_host;\n\n")
+
+        out.push_str("/* Static metadata stamped into the plugin binary by `calxc build --plugin`. */\n")
+        out.push_str("typedef struct calx_plugin_descriptor \{\n")
+        out.push_str("    uint32_t abi_version;\n")
+        out.push_str("    uint32_t struct_size;\n")
+        out.push_str("    bool trusted_required;\n")
+        out.push_str("    bool fuel;\n")
+        out.push_str("    uint8_t reserved[6];\n")
+        out.push_str("    const char* calx_version;\n")
+        out.push_str("    const char* name;\n")
+        out.push_str("    const char* version;\n")
+        out.push_str("    size_t symbol_count;\n")
+        out.push_str("    const calx_plugin_symbol* symbols;\n")
+        out.push_str("    int32_t (*bind)(const calx_host* host);\n")
+        out.push_str("\} calx_plugin_descriptor;\n\n")
+
+        out.push_str("/* Returns the plugin's descriptor. Safe to call before calx_init(). */\n")
+        out.push_str("const calx_plugin_descriptor* calx_plugin_info(void);\n\n")
+    }
+
+    out.push_str("/* Starts the library's runtime. Calling it again while it runs does nothing; after calx_shutdown(),\n")
+    out.push_str(" * it starts it again. */\n")
+    out.push_str("void calx_init(void);\n\n")
+
+    out.push_str("/* Ends the library's runtime. Returns 101 if a panic had stopped the library, or 0 otherwise. */\n")
+    out.push_str("int calx_shutdown(void);\n\n")
+
+    out.push_str("/* A panic captured at the C ABI boundary. */\n")
+    out.push_str("typedef struct calx_panic \{\n")
+    out.push_str("    const char* message;\n")
+    out.push_str("    const char* location;\n")
+    out.push_str("    const char* trace;\n")
+    out.push_str("    const char* function;\n")
+    out.push_str("    const char* context;\n")
+    out.push_str("\} calx_panic;\n\n")
+
+    out.push_str("/* Registers a panic hook called before a panicking @export_c call returns. Pass NULL to clear. */\n")
+    out.push_str("void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx);\n\n")
+
+    out.push_str("/* Returns the panic that stopped the library, or NULL if none has. */\n")
+    out.push_str("const calx_panic* calx_panicked(void);\n")
+
+    for i in 0usize..exports.len() {
+        let ex = exports[i]
+        out.push_str("\n")
+        var params = String()
+        let n_params = ex.param_c_types.len()
+        if n_params == 0 {
+            params.push_str("void")
+        } else {
+            for pi in 0usize..n_params {
+                if pi > 0 { params.push_str(", ") }
+                let pname = if pi < ex.param_names.len() { ex.param_names[pi].copy() } else { String() }
+                params.push_str(format_param(ex.param_c_types[pi].copy(), pname))
+            }
+        }
+        out.push_str("{ex.ret_c} {ex.sym}({params});\n")
+    }
+
+    out.push_str("\n#ifdef __cplusplus\n")
+    out.push_str("\}\n")
+    out.push_str("#endif\n\n")
+    out.push_str("#endif\n")
+
+    return out
+}
