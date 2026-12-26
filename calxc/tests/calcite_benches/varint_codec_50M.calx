@@ -1,0 +1,72 @@
+// Calcite Real-World Benchmark 6: Minecraft Protocol VarInt Codec (50,000,000 encode+decode round-trips).
+// Exact 7-bit LEB128 wire format from calcite/src/protocol/wire.calx (Reader.varint / Writer.varint).
+
+fn encode_varints(values: List<i64>, buf: mut List<i64>) -> usize {
+    var pos: usize = 0
+    for i in 0usize..values.len() {
+        var v = values[i] & 0xFFFFFFFF
+        while v >= 128 {
+            buf[pos] = (v & 127) | 128
+            pos += 1
+            v = v >>> 7
+        }
+        buf[pos] = v
+        pos += 1
+    }
+    return pos
+}
+
+fn decode_varints(buf: List<i64>, byte_len: usize) -> i64 {
+    var pos: usize = 0
+    var acc: i64 = 0
+    while pos < byte_len {
+        let b0 = buf[pos]
+        if b0 < 128 {
+            acc = (acc * 31) ^ b0
+            pos += 1
+        } else {
+            var val = b0 & 127
+            var shift: i64 = 7
+            pos += 1
+            while pos < byte_len {
+                let b = buf[pos]
+                pos += 1
+                val |= (b & 127) << shift
+                if b < 128 {
+                    break
+                }
+                shift += 7
+            }
+            acc = (acc * 31) ^ val
+        }
+    }
+    return acc
+}
+
+fn main() {
+    // Build a realistic 10,000-entry Minecraft packet value stream (mix of 1B, 2B, 3B, 4B, 5B VarInts)
+    var vals: List<i64> = []
+    var st: i64 = 0x123456789ABCDEF
+    for i in 0..10000 {
+        st = (st * 6364136223846793005) + 1442695040888963407
+        let bucket = i & 7
+        let v: i64 = if bucket < 4 {
+            st & 127
+        } else if bucket < 6 {
+            st & 16383
+        } else if bucket == 6 {
+            st & 2097151
+        } else {
+            st & 0x7FFFFFFF
+        }
+        vals.push(v)
+    }
+    var buf: List<i64> = [0; 50000]
+    var checksum: i64 = 0
+    // 5,000 rounds * 10,000 VarInts = 50,000,000 VarInt encode + 50,000,000 decode round-trips!
+    for r in 0i64..5000 {
+        let nbytes = encode_varints(vals, mut buf)
+        checksum = (checksum * 131) ^ (decode_varints(buf, nbytes) + i64.wrap(nbytes) + r)
+    }
+    println("{checksum}")
+}

@@ -3642,7 +3642,7 @@ fn is_call_clobber(op: IrOp) -> bool {
 
 fn needs_def_storage(op: IrOp) -> bool {
     return match op {
-        Nop | Copy | ConstInt | ConstF64 | Store | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | StrPushByte | StrPushStr | MapInsert | MapRemove | OsExit => false,
+        Nop | Copy | ConstInt | ConstF64 | Store | Br | CondBr | Ret | PrintStr | EPrintStr | PrintInt | EPrintInt | PrintBool | PrintF64 | PrintNl | EPrintNl | Assert | ListPush | ListSet | ListSetUnchecked | PtrStoreIdx8 | StrPushByte | StrPushStr | MapInsert | MapRemove | OsExit => false,
         _ => true,
     }
 }
@@ -3980,7 +3980,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     if bl[k] == lid { lpos = i32.wrap(k) }
                     else if lpos >= 0 {
                         let ku = usize.wrap(bl[k])
-                        if not f.insts[ku].dead and match f.insts[ku].op { ListSet | ListSetUnchecked | ListPush | ListPop | Call => true, _ => false } {
+                        if not f.insts[ku].dead and match f.insts[ku].op { ListSet | ListSetUnchecked | PtrStoreIdx8 | ListPush | ListPop | Call => true, _ => false } {
                             safe_fl = false; break
                         }
                     }
@@ -4021,7 +4021,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     if bl[k] == lid { lpos = i32.wrap(k) }
                     else if lpos >= 0 {
                         let ku = usize.wrap(bl[k])
-                        if not f.insts[ku].dead and match f.insts[ku].op { ListSet | ListSetUnchecked | ListPush | ListPop | Call => true, _ => false } {
+                        if not f.insts[ku].dead and match f.insts[ku].op { ListSet | ListSetUnchecked | PtrStoreIdx8 | ListPush | ListPop | Call => true, _ => false } {
                             safe_fl = false; break
                         }
                     }
@@ -4171,7 +4171,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64) -> FnAlloc {
                     if not crosses_call {
                         let is_f64_res = match ins.op {
                             FAdd | FSub | FMul | FDiv | FNeg | FSqrt | I2F | F64FromBits => true,
-                            ListGet | ListGetUnchecked | PtrLoadIdx8 => match ins.ty { F64 => true, _ => false },
+                            ListGet | ListGetUnchecked | PtrLoadIdx8 | PtrLoadIdx8Checked => match ins.ty { F64 => true, _ => false },
                             _ => false,
                         }
                         if is_f64_res and free_xmms.len() > 0 {
@@ -4427,6 +4427,57 @@ fn emit_int_alu_inplace(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, dst: i32, rh
             }
         },
     }
+}
+
+// 1-2 cycle strength-reduced constant multiply (LEA for 2/3/5/9, shift+sub/add for 2^k +- 1 like *31!)
+fn emit_mul_const_fast(a: mut Asm, dst: i32, ra: i32, imm: i64) -> bool {
+    if imm == 2 {
+        if ra == dst { add_rr(mut a, dst, dst) } else { lea_sib_scale(mut a, dst, ra, ra, 0) }
+        return true
+    }
+    if imm == 3 { lea_sib_scale(mut a, dst, ra, ra, 1); return true }
+    if imm == 5 { lea_sib_scale(mut a, dst, ra, ra, 2); return true }
+    if imm == 9 { lea_sib_scale(mut a, dst, ra, ra, 3); return true }
+    var sh_sub: i64 = 0
+    if imm == 7 { sh_sub = 3 }
+    else if imm == 15 { sh_sub = 4 }
+    else if imm == 31 { sh_sub = 5 }
+    else if imm == 63 { sh_sub = 6 }
+    else if imm == 127 { sh_sub = 7 }
+    if sh_sub > 0 {
+        if ra != dst {
+            mov_rr(mut a, dst, ra)
+            shl_imm(mut a, dst, sh_sub)
+            sub_rr(mut a, dst, ra)
+        } else {
+            mov_rr(mut a, RCX, ra)
+            shl_imm(mut a, dst, sh_sub)
+            sub_rr(mut a, dst, RCX)
+        }
+        return true
+    }
+    var sh_add: i64 = 0
+    if imm == 17 { sh_add = 4 }
+    else if imm == 33 { sh_add = 5 }
+    else if imm == 65 { sh_add = 6 }
+    else if imm == 129 { sh_add = 7 }
+    if sh_add > 0 {
+        if ra != dst {
+            mov_rr(mut a, dst, ra)
+            shl_imm(mut a, dst, sh_add)
+            add_rr(mut a, dst, ra)
+        } else {
+            mov_rr(mut a, RCX, ra)
+            shl_imm(mut a, dst, sh_add)
+            add_rr(mut a, dst, RCX)
+        }
+        return true
+    }
+    if ra != dst and fits_i32(imm) {
+        imul_rri32(mut a, dst, ra, imm)
+        return true
+    }
+    return false
 }
 
 fn find_loop_headers(f: IrFn, emit_order: List<usize>, align_entry: bool) -> List<bool> {
@@ -4788,19 +4839,12 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                             }
                         } else if match ins.op { Mul => true, _ => false } {
                             if let imm = const_i64_of(f, ins.b) {
-                                if imm == 2 { lea_sib_scale(mut a, dst, ra, ra, 0); emitted_fast = true }
-                                else if imm == 3 { lea_sib_scale(mut a, dst, ra, ra, 1); emitted_fast = true }
-                                else if imm == 5 { lea_sib_scale(mut a, dst, ra, ra, 2); emitted_fast = true }
-                                else if imm == 9 { lea_sib_scale(mut a, dst, ra, ra, 3); emitted_fast = true }
-                                else if fits_i32(imm) { imul_rri32(mut a, dst, ra, imm); emitted_fast = true }
+                                emitted_fast = emit_mul_const_fast(mut a, dst, ra, imm)
                             }
                         }
                     } else if ra >= 0 and ra == dst and match ins.op { Mul => true, _ => false } {
                         if let imm = const_i64_of(f, ins.b) {
-                            if imm == 2 { add_rr(mut a, dst, dst); emitted_fast = true }
-                            else if imm == 3 { lea_sib_scale(mut a, dst, ra, ra, 1); emitted_fast = true }
-                            else if imm == 5 { lea_sib_scale(mut a, dst, ra, ra, 2); emitted_fast = true }
-                            else if imm == 9 { lea_sib_scale(mut a, dst, ra, ra, 3); emitted_fast = true }
+                            emitted_fast = emit_mul_const_fast(mut a, dst, ra, imm)
                         }
                     }
                     if not emitted_fast {
@@ -5033,6 +5077,21 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         }
                     }
                 },
+                PtrLoadIdx8Checked => {
+                    let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                    let lenr = get_gpr(mut a, f, fa, ins.c, RAX)
+                    cmp_rr(mut a, ir, lenr)
+                    jcc_label(mut a, 0x83, oob_lbl) // jae (unsigned >= len)
+                    used_oob = true
+                    let pr = get_gpr(mut a, f, fa, ins.a, R10)
+                    if let dx = fa.temp_xmm.get(ins.id) {
+                        movsd_x_idx8(mut a, dx, pr, ir)
+                    } else {
+                        let dst = target_gpr(fa, ins.id)
+                        load64_idx8(mut a, dst, pr, ir)
+                        if dst == RAX { store_val(mut a, fa, ins.id, RAX) }
+                    }
+                },
                 ListGet => {
                     let lr = get_gpr(mut a, f, fa, ins.a, R10)
                     let ir = get_gpr(mut a, f, fa, ins.b, RCX)
@@ -5088,6 +5147,12 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     let ir = get_gpr(mut a, f, fa, ins.b, RCX)
                     let vr = get_gpr(mut a, f, fa, ins.c, RAX)
                     store64_idx8(mut a, R10, ir, vr)
+                },
+                PtrStoreIdx8 => {
+                    let pr = get_gpr(mut a, f, fa, ins.a, R10)
+                    let ir = get_gpr(mut a, f, fa, ins.b, RCX)
+                    let vr = get_gpr(mut a, f, fa, ins.c, RAX)
+                    store64_idx8(mut a, pr, ir, vr)
                 },
                 ListCopy => {
                     load_val(mut a, f, fa, RCX, ins.a)

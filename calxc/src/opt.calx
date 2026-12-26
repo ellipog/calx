@@ -1775,7 +1775,26 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
         }
         if pre_cnt != 1 or pre_bi < 0 { continue }
 
-        // Collect all `(list_v -> max_mask)` for `ListGet(list_v, And(x, ConstInt(M)))` in `for.body`
+        // Collect all `(list_v -> max_idx)` for `ListGet(list_v, And(x, M))` AND `ListGet/ListSet(list_v, Load(i_slot))`
+        // (for countable `for i in 0..hi` with `i_slot` initialized to 0 and non-negative!)
+        let iv_slot = f.insts[usize.wrap(iv_id)].a
+        var hi_const: i64 = -1
+        if match f.insts[usize.wrap(hi_id)].op { ConstInt => f.insts[usize.wrap(hi_id)].imm > 0, _ => false } {
+            hi_const = f.insts[usize.wrap(hi_id)].imm
+        }
+        var iv_zero_init = false
+        if hi_const > 0 {
+            let p_insts = f.blocks[usize.wrap(pre_bi)].insts.copy()
+            for ii in 0usize..p_insts.len() {
+                let u = usize.wrap(p_insts[ii])
+                if not f.insts[u].dead and match f.insts[u].op { Store => f.insts[u].a == iv_slot, _ => false } {
+                    let sv = resolve(f, f.insts[u].b)
+                    if sv >= 0 and match f.insts[usize.wrap(sv)].op { ConstInt => f.insts[usize.wrap(sv)].imm == 0, _ => false } {
+                        iv_zero_init = true
+                    }
+                }
+            }
+        }
         var list_max_m = Map<i32, i64>()
         var lists_seen: List<i32> = []
         var target_gets: List<i32> = []
@@ -1783,7 +1802,7 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
         for ii in 0usize..binsts.len() {
             let gid = binsts[ii]
             let gu = usize.wrap(gid)
-            if f.insts[gu].dead or not match f.insts[gu].op { ListGet => true, _ => false } { continue }
+            if f.insts[gu].dead or not match f.insts[gu].op { ListGet | ListSet => true, _ => false } { continue }
             let lv = resolve(f, f.insts[gu].a)
             let iv = resolve(f, f.insts[gu].b)
             if lv < 0 or iv < 0 or not in_entry.contains(lv) or mutated.contains(lv) { continue }
@@ -1800,6 +1819,15 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
                     }
                     target_gets.push(gid)
                 }
+            } else if iv_zero_init and hi_const > 0 and match iins.op { Load => iins.a == iv_slot, _ => false } {
+                let mval = hi_const - 1
+                if let prev = list_max_m.get(lv) {
+                    if mval > prev { list_max_m.insert(lv, mval) }
+                } else {
+                    list_max_m.insert(lv, mval)
+                    lists_seen.push(lv)
+                }
+                target_gets.push(gid)
             }
         }
         if target_gets.len() == 0 { continue }
@@ -1814,7 +1842,6 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
         let pre_u = usize.wrap(pre_bi)
         let old_br = f.blocks[pre_u].insts.pop() ?? -1
         if old_br >= 0 { f.insts[usize.wrap(old_br)].dead = true }
-        let iv_slot = f.insts[usize.wrap(iv_id)].a
         let i_init = emit_inst(mut f, pre_bi, IrOp.Load, IrType.I64, iv_slot, -1, -1, 0, 0, 0.0, [])
         let will_run = emit_inst(mut f, pre_bi, IrOp.CmpLt, IrType.Bool, i_init, hi_id, -1, 0, 0, 0.0, [])
         emit_void(mut f, pre_bi, IrOp.CondBr, will_run, -1, -1, i64(chk_b), i64.wrap(bi), [])
@@ -1829,9 +1856,14 @@ fn opt_mask_loop_bce(f: mut IrFn, oob_sid: i64) {
         }
         emit_void(mut f, chk_b, IrOp.Br, -1, -1, -1, i64.wrap(bi), 0, [])
 
-        // Upgrade all matched ListGets in `for.body` to `ListGetUnchecked`!
+        // Upgrade all matched ListGets/ListSets in `for.body` to Unchecked!
         for gi in 0usize..target_gets.len() {
-            f.insts[usize.wrap(target_gets[gi])].op = IrOp.ListGetUnchecked
+            let tu = usize.wrap(target_gets[gi])
+            if match f.insts[tu].op { ListGet => true, _ => false } {
+                f.insts[tu].op = IrOp.ListGetUnchecked
+            } else {
+                f.insts[tu].op = IrOp.ListSetUnchecked
+            }
         }
     }
 }
@@ -1859,19 +1891,25 @@ fn opt_hoist_list_data(f: mut IrFn) {
     for ii in 0usize..b0.len() {
         if not f.insts[usize.wrap(b0[ii])].dead { in_entry.insert(b0[ii]) }
     }
-    // Count ListGetUnchecked uses per entry-block unmutated list in blocks >= 1
+    // Count ListGet / ListGetUnchecked / ListSetUnchecked uses per entry-block unmutated list in blocks >= 1
     var hoist_lists: List<i32> = []
     var seen_list = Set<i32>()
+    var need_len = Set<i32>()
     for bi in 1usize..f.blocks.len() {
         let bl = f.blocks[bi].insts.copy()
         for ii in 0usize..bl.len() {
             let u = usize.wrap(bl[ii])
             if f.insts[u].dead { continue }
-            if match f.insts[u].op { ListGetUnchecked => true, _ => false } {
+            if match f.insts[u].op { ListGet | ListGetUnchecked | ListSetUnchecked => true, _ => false } {
                 let lv = resolve(f, f.insts[u].a)
-                if lv >= 0 and in_entry.contains(lv) and not mutated.contains(lv) and not seen_list.contains(lv) {
-                    seen_list.insert(lv)
-                    hoist_lists.push(lv)
+                if lv >= 0 and in_entry.contains(lv) and not mutated.contains(lv) {
+                    if not seen_list.contains(lv) {
+                        seen_list.insert(lv)
+                        hoist_lists.push(lv)
+                    }
+                    if match f.insts[u].op { ListGet => true, _ => false } {
+                        need_len.insert(lv)
+                    }
                 }
             }
         }
@@ -1879,10 +1917,15 @@ fn opt_hoist_list_data(f: mut IrFn) {
     if hoist_lists.len() == 0 { return }
     let b0_term = f.blocks[0].insts.pop() ?? -1
     var data_ptr = Map<i32, i32>()
+    var len_val = Map<i32, i32>()
     for hi in 0usize..hoist_lists.len() {
         let lv = hoist_lists[hi]
         let dp = emit_inst(mut f, 0, IrOp.ListData, IrType.Ptr, lv, -1, -1, 0, 0, 0.0, [])
         data_ptr.insert(lv, dp)
+        if need_len.contains(lv) {
+            let ll = emit_inst(mut f, 0, IrOp.ListLen, IrType.I64, lv, -1, -1, 0, 0, 0.0, [])
+            len_val.insert(lv, ll)
+        }
     }
     if b0_term >= 0 { f.blocks[0].insts.push(b0_term) }
     for bi in 1usize..f.blocks.len() {
@@ -1890,11 +1933,20 @@ fn opt_hoist_list_data(f: mut IrFn) {
         for ii in 0usize..bl.len() {
             let u = usize.wrap(bl[ii])
             if f.insts[u].dead { continue }
-            if match f.insts[u].op { ListGetUnchecked => true, _ => false } {
+            if match f.insts[u].op { ListGet | ListGetUnchecked | ListSetUnchecked => true, _ => false } {
                 let lv = resolve(f, f.insts[u].a)
                 if let dp = data_ptr.get(lv) {
-                    f.insts[u].op = IrOp.PtrLoadIdx8
-                    f.insts[u].a = dp
+                    if match f.insts[u].op { ListGetUnchecked => true, _ => false } {
+                        f.insts[u].op = IrOp.PtrLoadIdx8
+                        f.insts[u].a = dp
+                    } else if match f.insts[u].op { ListSetUnchecked => true, _ => false } {
+                        f.insts[u].op = IrOp.PtrStoreIdx8
+                        f.insts[u].a = dp
+                    } else if let ll = len_val.get(lv) {
+                        f.insts[u].op = IrOp.PtrLoadIdx8Checked
+                        f.insts[u].a = dp
+                        f.insts[u].c = ll
+                    }
                 }
             }
         }
@@ -2243,7 +2295,7 @@ fn is_sched_pure(op: IrOp) -> bool {
 
 fn is_sched_barrier(op: IrOp) -> bool {
     return match op {
-        Store | Call | ListSet | ListSetUnchecked | ListPush | ListPop | ListNew | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 => true,
+        Store | Call | ListSet | ListSetUnchecked | PtrStoreIdx8 | ListPush | ListPop | ListNew | MapNew | MapInsert | MapRemove | StrPushByte | StrPushStr | PrintInt | PrintF64 | PrintBool | PrintStr | PrintNl | EPrintInt | EPrintStr | EPrintNl | Assert | Br | CondBr | Ret | VecListSumI64 | VecAltRecipF64 => true,
         _ => false,
     }
 }

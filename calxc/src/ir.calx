@@ -70,8 +70,10 @@ pub enum IrOp {
     ListGet    // a = list, b = index (bounds-checked)
     ListGetUnchecked // a = list, b = index (BCE-proven safe)
     PtrLoadIdx8 // a = data_ptr, b = index -> [data_ptr + index*8] (LICM-hoisted!)
+    PtrLoadIdx8Checked // a = data_ptr, b = index, c = len -> bounds-checked [data_ptr + index*8] (LICM-hoisted!)
     ListSet    // a = list, b = index, c = val (bounds-checked)
     ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
+    PtrStoreIdx8 // a = data_ptr, b = index, c = val -> [data_ptr + index*8] = val (LICM-hoisted!)
     ListCopy         // a = list -> deep-copied 1-level List<T>
     // Auto-vectorized AVX2 256-bit reductions (with automatic scalar tail!)
     VecListSumI64    // a = list -> i64 sum of all elements via 16-wide AVX2 vpaddq
@@ -309,8 +311,10 @@ fn op_name(op: IrOp) -> String {
         ListGet => String("list.get"),
         ListGetUnchecked => String("list.get.unchecked"),
         PtrLoadIdx8 => String("ptr.load.idx8"),
+        PtrLoadIdx8Checked => String("ptr.load.idx8.chk"),
         ListSet => String("list.set"),
         ListSetUnchecked => String("list.set.unchecked"),
+        PtrStoreIdx8 => String("ptr.store.idx8"),
         ListCopy => String("list.copy"),
         VecListSumI64 => String("vec.list.sum.i64"),
         VecAltRecipF64 => String("vec.alt.recip.f64"),
